@@ -1707,3 +1707,307 @@ fn main() -> i32 {
 
     run_dual_native(&dir, "reverse_chain_uncapped", &src, 42);
 }
+
+// ============================================================================
+// 13. Regression test: True CFG control flow for `break`, `continue`,
+//     loop-exit `defer`, and ambiguous multi-`break` rejection on compact arenas
+// ============================================================================
+
+#[test]
+fn cfg_break_continue_and_ambiguous_break_compact_dual_native() {
+    let dir = temp_dir("cfg_break_continue_compact");
+    let src = r#"
+struct Node {
+    val: i64,
+}
+
+struct @C32A: u32 { m: i64 }
+struct @C32B: u32 { m: i64 }
+struct @C16A: u16 { m: i64 }
+struct @C16B: u16 { m: i64 }
+
+fn read_compact_node<@w>(n: Node@w) -> i64 {
+    return n.val
+}
+
+fn break_to_b_u32() -> i64 {
+    var a_arena = C32A { m: 0 }
+    var b_arena = C32B { m: 0 }
+    // Place padding nodes so C32A and C32B have distinct offsets and values.
+    let _pad_a = Node { val: 1001 }@a_arena
+    let a = Node { val: 3 }@a_arena
+    let _pad_b1 = Node { val: 2001 }@b_arena
+    let _pad_b2 = Node { val: 2002 }@b_arena
+    let b = Node { val: 15 }@b_arena
+
+    var p = a
+    var i: i64 = 0
+    loop {
+        if i == 1 {
+            p = b
+            break
+        }
+        p = a
+        i += 1
+    }
+    // Exit is ONLY reachable from `p = b; break`: MUST use C32B's base and return 15!
+    return read_compact_node(p)
+}
+
+fn continue_skips_overwrite_u16() -> i64 {
+    var a_arena = C16A { m: 0 }
+    var b_arena = C16B { m: 0 }
+    let a = Node { val: 4 }@a_arena
+    let _pad_b = Node { val: 3001 }@b_arena
+    let b = Node { val: 13 }@b_arena
+
+    var p = a
+    var i: i64 = 0
+    loop {
+        if i == 0 {
+            i = 1
+            continue
+        }
+        p = b
+        break
+    }
+    return read_compact_node(p)
+}
+
+fn break_runs_loop_defer_u32() -> i64 {
+    var a_arena = C32A { m: 0 }
+    var b_arena = C32B { m: 0 }
+    let a = Node { val: 5 }@a_arena
+    let _pad_b = Node { val: 4001 }@b_arena
+    let b = Node { val: 14 }@b_arena
+
+    var p = a
+    loop {
+        defer { p = b }
+        break
+    }
+    // `defer { p = b }` ran on the `break` exit edge: MUST use C32B's base and return 14!
+    return read_compact_node(p)
+}
+
+fn main() -> i32 {
+    // 15 + 13 + 14 = 42
+    return i32(break_to_b_u32() + continue_skips_overwrite_u16() + break_runs_loop_defer_u32())
+}
+"#;
+
+    let (_lowered, ir) = lower_verify_and_emit_ir(
+        "cfg_break_continue_compact",
+        src,
+        zil_typeck::Limits::default(),
+    );
+    let read_defs: Vec<&str> = ir
+        .lines()
+        .filter(|l| l.starts_with("define ") && l.contains("read_compact_node"))
+        .collect();
+    assert_eq!(
+        read_defs.len(),
+        2,
+        "expected 2 compact read_compact_node defs (sa_u32 + sa_u16), got:\n{}",
+        read_defs.join("\n")
+    );
+    run_dual_native(&dir, "cfg_break_continue_compact", src, 42);
+
+    // Negative check: ambiguous multi-break from two distinct compact arenas MUST NOT
+    // silently select stale arena A; compiler must reject unknown compact base.
+    let ambig_src = r#"
+struct Node { val: i64 }
+struct @C32A: u32 { m: i64 }
+struct @C32B: u32 { m: i64 }
+
+fn read_compact_node<@w>(n: Node@w) -> i64 {
+    return n.val
+}
+
+fn main() -> i32 {
+    var a_arena = C32A { m: 0 }
+    var b_arena = C32B { m: 0 }
+    let a = Node { val: 1 }@a_arena
+    let b = Node { val: 2 }@b_arena
+    var p = a
+    var i: i64 = 0
+    loop {
+        if i == 0 {
+            p = a
+            break
+        }
+        if i == 1 {
+            p = b
+            break
+        }
+        i += 1
+    }
+    return i32(read_compact_node(p))
+}
+"#;
+    let ambig_entry = dir.join("ambig_break_compact.zil");
+    std::fs::write(&ambig_entry, ambig_src).expect("write ambig break test");
+    let mut session = CompilationSession::new();
+    let report = session.compile_path(
+        &ambig_entry,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            ..CompileOptions::default()
+        },
+    );
+    assert_ne!(
+        report.status,
+        ResultCategory::Success,
+        "ambiguous multi-break across C32A and C32B MUST be rejected instead of using stale arena A"
+    );
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .all(|d| !d.code.starts_with("E-PARSE-")),
+        "ambig_break_compact must fail semantically, not at parse: {:?}",
+        report.diagnostics
+    );
+}
+
+// ============================================================================
+// 14. Regression test: `defer` executes on scope exit (AFTER return/tail value),
+//     never at registration time, on compact `: u32` / `: u16` arenas
+// ============================================================================
+
+#[test]
+fn cfg_defer_return_and_block_exit_compact_dual_native() {
+    let dir = temp_dir("cfg_defer_compact");
+    let src = r#"
+struct Node {
+    val: i64,
+}
+
+struct @C32A: u32 { m: i64 }
+struct @C32B: u32 { m: i64 }
+struct @C16A: u16 { m: i64 }
+struct @C16B: u16 { m: i64 }
+
+fn overwrite_ptr<T>(slot: T~, val: T) {
+    slot.* = val
+}
+
+fn read_compact_node<@w>(n: Node@w) -> i64 {
+    return n.val
+}
+
+fn return_before_defer_u32() -> i64 {
+    var a_arena = C32A { m: 0 }
+    var b_arena = C32B { m: 0 }
+    let c32_a = Node { val: 11 }@a_arena
+    let _pad_b = Node { val: 9001 }@b_arena
+    let c32_b = Node { val: 99 }@b_arena
+    var cp = c32_a
+    defer { overwrite_ptr(cp~, c32_b) }
+    // Return expression evaluates BEFORE defer runs: MUST keep exact C32A base and return 11!
+    return read_compact_node(cp)
+}
+
+fn return_before_defer_u16() -> i64 {
+    var a_arena = C16A { m: 0 }
+    var b_arena = C16B { m: 0 }
+    let c16_a = Node { val: 7 }@a_arena
+    let _pad_b = Node { val: 9002 }@b_arena
+    let c16_b = Node { val: 88 }@b_arena
+    var cp = c16_a
+    defer { overwrite_ptr(cp~, c16_b) }
+    return read_compact_node(cp)
+}
+
+fn nested_block_defer_switches_arena() -> i64 {
+    var a_arena = C32A { m: 0 }
+    var b_arena = C32B { m: 0 }
+    let c32_a = Node { val: 10 }@a_arena
+    let _pad_b1 = Node { val: 7001 }@b_arena
+    let _pad_b2 = Node { val: 7002 }@b_arena
+    let c32_b = Node { val: 14 }@b_arena
+
+    var cp = c32_a
+    var before: i64 = 0
+    blk: {
+        defer { cp = c32_b }
+        // Inside block before exit: cp is still C32A (10).
+        before = read_compact_node(cp)
+    }
+    // After inner block exit: defer reassigned cp to C32B (14)!
+    let after = read_compact_node(cp)
+    return before + after
+}
+
+fn main() -> i32 {
+    // 11 + 7 + (10 + 14) = 42
+    return i32(return_before_defer_u32() + return_before_defer_u16() + nested_block_defer_switches_arena())
+}
+"#;
+
+    let (_lowered, ir) =
+        lower_verify_and_emit_ir("cfg_defer_compact", src, zil_typeck::Limits::default());
+    let read_defs: Vec<&str> = ir
+        .lines()
+        .filter(|l| l.starts_with("define ") && l.contains("read_compact_node"))
+        .collect();
+    assert_eq!(
+        read_defs.len(),
+        2,
+        "expected 2 compact read_compact_node defs (sa_u32 + sa_u16), got:\n{}",
+        read_defs.join("\n")
+    );
+    run_dual_native(&dir, "cfg_defer_compact", src, 42);
+
+    // Negative check: a read AFTER a nested block whose `defer` mutably borrowed `cp~`
+    // MUST be rejected (proving the defer ran on block exit and invalidated `cp`'s base).
+    let post_defer_borrow_src = r#"
+struct Node { val: i64 }
+struct @C32A: u32 { m: i64 }
+struct @C32B: u32 { m: i64 }
+
+fn overwrite_ptr<T>(slot: T~, val: T) {
+    slot.* = val
+}
+
+fn read_compact_node<@w>(n: Node@w) -> i64 {
+    return n.val
+}
+
+fn main() -> i32 {
+    var a_arena = C32A { m: 0 }
+    var b_arena = C32B { m: 0 }
+    let c32_a = Node { val: 1 }@a_arena
+    let c32_b = Node { val: 2 }@b_arena
+    var cp = c32_a
+    blk: {
+        defer { overwrite_ptr(cp~, c32_b) }
+        let _ = read_compact_node(cp)
+    }
+    return i32(read_compact_node(cp))
+}
+"#;
+    let post_entry = dir.join("post_defer_borrow_compact.zil");
+    std::fs::write(&post_entry, post_defer_borrow_src).expect("write post defer test");
+    let mut session = CompilationSession::new();
+    let report = session.compile_path(
+        &post_entry,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            ..CompileOptions::default()
+        },
+    );
+    assert_ne!(
+        report.status,
+        ResultCategory::Success,
+        "compact read AFTER a nested block whose defer mutably borrowed `cp~` MUST be rejected"
+    );
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .all(|d| !d.code.starts_with("E-PARSE-")),
+        "post_defer_borrow_compact must fail semantically, not at parse: {:?}",
+        report.diagnostics
+    );
+}
