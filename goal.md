@@ -22,8 +22,8 @@
 | **G6** | 语义内核与独立安全核验 | ✅ 已就绪 | `zil-semantics` 单一规则源 + `zil-check` 独立证书/保真/CT 原定义核验；状态协议、`Replace`/`Store`/`Task`/`Cancel`、`dyn Trait@p` 域权限合同与 `serial @w {}` 全交权点借用/THIR 清理展开闭环（**G6.4 / G6.5 已合入**） | 保持稳定 | 放宽 Alpha profile 上限（64 态/4 层路径等） |
 | **G7** | 外部接口、C ABI 与裸指针 | ✅ 已就绪 | `T^&`/`T~&`/`c_void`（含空指针 niche）、`unsafe` 深度核验、Linux SysV & Win64 MSVC C ABI、`c_with_callback`、`AsyncRegistration` | 保持零退化 | 跨线程借入捕获回调、非 x86_64 目标 ABI |
 | **G8** | 非染色无栈异步与并发 | ✅ 已就绪 | 自动挂起推导（含分支作用域、直接表达式回调与 THIR 动态回调）、双 ABI 稳定帧、无锁 Vyukov M:N 调度与统一 Dekker 回收、`Chan`、`go`/`select`/`sync`/`for` `close`、词法串行执行器 `serial @w {}`（**G8.7 已合入**）、零堆/裸机/RAM 上界、仿射 `Mutex`/原子 | ZUI 真实事件循环集成验证 | 更复杂跨模块无栈组合与泛型并发派生细节 |
-| **G9** | 标准库与 ZUI | 🔄 0.10 深化 | `Vec`/`Pool`/`Cell`/UTF-8 & `Str<@a>`/`iter`（`Map<I, F>`/`Filter<I, F>`）/`cmp`（`Eq`/`Hash`/`Ord`）/`HashMap`/`HashSet`/`graph`/`buffered_io`/`fs`/`path`/`env`/`time`/异步 `net` TCP+UDP；软件 UI 核（**G9.7**）、`serial @w {}` ZUI 虚拟列表与真实窗口集成（**G9.8-A/B/C/E 已合入**）、`ui_font` 5×7 字形图集/`ui_scene` 脏矩形与 Z 序缓存基础层（**G9.9 已合入**） | `G9.10` 保留式 `WidgetHost` 与脏矩形集成（`#268`）合入收口 | `G9.4–G9.6` ZUI（OS 窗口/GPU/字体/IME/应用层）、TLS/Unicode 排版 |
-| **G10** | 工具链、性能与产品交付 | 🔄 0.10 性能 | Linux x86_64 & Win64 双后端（LLVM 23 + Clang）、8 类日常应用、常驻/语义/对象缓存、`domain_borrow_deps` 优化（**G10.9-D**）、精确 `!range` / `Vec` 溢出检查与调度快路径（**G10.9-P 已合入**）、双平台 `v0.9.1` 发布 | 细粒度增量失效（`#267`）、域擦除泛型代码共享（`#269`）、`v0.10.0` 联合验收（含 `Alpha Acceptance`）与发版（**G10.8**） | LSP/格式化器/包生态、macOS/ARM64、`G10.6` 终态产品门（`1.0.0`） |
+| **G9** | 标准库与 ZUI | 🔄 0.10 深化 | `Vec`/`Pool`/`Cell`/UTF-8 & `Str<@a>`/`iter`（`Map<I, F>`/`Filter<I, F>`）/`cmp`（`Eq`/`Hash`/`Ord`）/`HashMap`/`HashSet`/`graph`/`buffered_io`/`fs`/`path`/`env`/`time`/异步 `net` TCP+UDP；软件 UI 核（**G9.7**）、`serial @w {}` ZUI 虚拟列表与真实窗口集成（**G9.8-A/B/C/E**）、`ui_font`/`ui_scene`（**G9.9**）与保留式 `WidgetHost` / `paint_dirty`（**G9.10 已合入**） | 保持稳定，待 `v0.10.0` 发版后继续 ZUI 上层组件与应用深化 | `G9.4–G9.6` ZUI（OS 窗口/GPU/字体/IME/应用层）、TLS/Unicode 排版 |
+| **G10** | 工具链、性能与产品交付 | 🔄 0.10 性能 | Linux x86_64 & Win64 双后端（LLVM 23 + Clang）、8 类日常应用、常驻/语义/对象缓存、`domain_borrow_deps`（**G10.9-D**）、精确 `!range`/调度快路径（**G10.9-P**）、细粒度增量失效与 SCC 记忆化（**G10.9 已合入**）、双平台 `v0.9.1` 发布 | 域擦除泛型代码共享（`#269`）终审合入，冻结主干执行双平台联合验证、`Alpha Acceptance` 与 `v0.10.0` 正式发版（**G10.8**） | LSP/格式化器/包生态、macOS/ARM64、`G10.6` 终态产品门（`1.0.0`） |
 
 ---
 
@@ -31,9 +31,7 @@
 
 | 编号 | 事项 | 分支 / PR | 当前状态 | 退出条件 |
 | --- | --- | --- | --- | --- |
-| **G10.9** | 细粒度增量失效（遮蔽/后缀/SCC 记忆化） | `perf/010-incremental-export-isolation` · [#267](https://github.com/zil-lang/zil/pull/267) | 🟢 双平台 4/4 CI 全绿（`ee7e021`），待终审合入 | 私有方法遮蔽 `E-VISIBILITY`、`7u8` 等字面量后缀、Tarjan SCC 记忆化 $O(V+E)$ 摘要与优化前后同热编对照 |
-| **G9.10** | 保留式 `WidgetHost` 与脏矩形实战接入 | `feat/010-zui-retained-host` · [#268](https://github.com/zil-lang/zil/pull/268) | 🟢 双平台 4/4 CI 全绿（`2f4a15d`），待终审合入 | 卸载稳定默认 Z 序、`unmount_all()` 标脏、直接索引 $O(N)$ 绘制、去校验公平纯光栅计时与 7 中间帧像素等价 |
-| **G10.10** | 域擦除泛型代码共享与 TBAA 别名加固 | `perf/010-generic-sharing-and-spec` · [#269](https://github.com/zil-lang/zil/pull/269) | 🟢 双平台 4/4 CI 全绿（`0c3ee63`），待终审合入 | 未知域保守别名、闭包完整继承域上下文与紧凑域句柄、真实 `main@dbdc490` 编译器对照、缓存 ABI v23 |
+| **G10.10** | 域擦除泛型代码共享与 TBAA 别名加固 | `perf/010-generic-sharing-and-spec` · [#269](https://github.com/zil-lang/zil/pull/269) | 🟢 双平台 4/4 CI 全绿（`61ce252`，已同步 `main@85c4c71`），待终审合入 | 全函数域来源单调不动点（消除重赋值经不可变中转陈旧来源）、闭包域上下文穿透泛型函数（Native/u32/u16/别名）、真实主干对照与 ABI v23 |
 
 ---
 
@@ -43,7 +41,7 @@
 
 | 编号 | 事项 | 规划分支 | 核心范围 |
 | --- | --- | --- | --- |
-| **G10.8** | `v0.10.0` 里程碑验收与正式发布 | `release/0.10.0` | `#267`/`#268`/`#269` 合入后冻结提交执行 Linux + Windows 联合验证、`Alpha Acceptance`（Fixed Projects 21/21、Roam 42+24）与冻结基准重采样，签发双平台 `v0.10.0` |
+| **G10.8** | `v0.10.0` 里程碑验收与正式发布 | `release/0.10.0` | `#269` 合入后冻结主干执行 Linux + Windows 联合验证、`Alpha Acceptance`（Fixed Projects 21/21、Roam 42+24）与四组性能重采样，签发双平台 `v0.10.0` |
 
 ---
 
@@ -51,14 +49,14 @@
 
 | 完成项 | 关联域 | PR | 提交 |
 | --- | --- | --- | --- |
+| 细粒度增量失效：按 trait/type/blanket 分桶、私有方法遮蔽、数值后缀与 Tarjan SCC 记忆化（`G10.9`） | G10 / G6 | [#267](https://github.com/zil-lang/zil/pull/267) | `85c4c71` |
+| 保留式 ZUI：`WidgetHost` 稳定 Z 序、`paint_dirty` 直接索引 $O(N)$ 绘制、`Utf8TextBuffer` 与公平计时（`G9.10`） | G9 | [#268](https://github.com/zil-lang/zil/pull/268) | `70f83a4` |
 | 正式 ZUI 架构基础层：`ui_font` 5×7 字形图集、`ui_raster` 脏矩形绘制、`ui_scene` `i64` 边界原语（`G9.9`） | G9 | [#266](https://github.com/zil-lang/zil/pull/266) | `dbdc490` |
 | ZUI 真实窗口联合集成：`ListViewWidget` 真实行绑定、串行域坐标统一与 `600×360` 采样隔离（`G9.8-E`） | G9 / G8 | [#264](https://github.com/zil-lang/zil/pull/264) | `d078009` |
 | 性能专项：精确 `[0, i64::MIN)` `!range`、`Vec` 溢出检查、调度快路径与持久化 Rust 四组对照（`G10.9-P`） | G10 / G8 | [#265](https://github.com/zil-lang/zil/pull/265) | `0b54f53` |
 | ZUI 基础设施：Flex/滚动布局、绘制/命中 Z 序与裁剪统一、焦点环与 4 标准组件（`G9.8-B`） | G9 | [#263](https://github.com/zil-lang/zil/pull/263) | `99f27bb` |
 | 旧 ZIL / 串行域 ZIL / Rust 三组同负载对照基准（逐样本全量校验 + 原始 JSON，`G9.8-C`） | G9 / G10 | [#260](https://github.com/zil-lang/zil/pull/260) | `558071a` |
 | `domain_borrow_deps` / `extract_effective_signature` 优化（跨提交 256 位指纹 0 差异）与 `!` 真错误 `defer` 回归（`G10.9-D`） | G6 / G10 | [#261](https://github.com/zil-lang/zil/pull/261) | `55cde3d` |
-| ZUI 状态管理与异步搜索接入 `serial @w {}`（原子 36→0、`Cell` 8→0、`GetMessageW` 置于域外，`G9.8-A`） | G9 / G8 | [#262](https://github.com/zil-lang/zil/pull/262) | `eab4c43` |
-| 词法串行执行器 `serial @w {}`、THIR `domain_borrow_deps`（含全路径清理展开）与无界域来源核验（`G3.6`/`G6.5`/`G8.7`） | G3 / G6 / G8 | [#259](https://github.com/zil-lang/zil/pull/259) | `72846ea` |
 
 ---
 
