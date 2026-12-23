@@ -2373,7 +2373,7 @@ fn main() -> i32 {
     assert_eq!(warm.status, ResultCategory::Success);
     assert!(warm.cache_hit);
 
-    // Verify `.zbase` header encodes ABI 21 + WIRE_VERSION 7, and rewrite every `.zsem` header
+    // Verify `.zbase` header encodes ABI 22 + WIRE_VERSION 7, and rewrite every `.zsem` header
     // wire version (bytes 4..8) to stale v6; next build MUST miss cache and rebuild cleanly.
     let mut rewrote = 0usize;
     let mut checked_zbase = 0usize;
@@ -2395,7 +2395,7 @@ fn main() -> i32 {
                 let raw = std::fs::read(&p).expect("read zbase");
                 assert!(raw.len() >= 12);
                 assert_eq!(&raw[0..4], b"ZBAS");
-                assert_eq!(&raw[4..8], &21u32.to_le_bytes());
+                assert_eq!(&raw[4..8], &22u32.to_le_bytes());
                 assert_eq!(&raw[8..12], &7u32.to_le_bytes());
                 checked_zbase += 1;
             }
@@ -2411,6 +2411,6 @@ fn main() -> i32 {
     assert_eq!(after_stale.status, ResultCategory::Success);
     assert!(
         !after_stale.cache_hit,
-        "stale v6 `.zsem` snapshot must never produce a cache hit under WIRE_VERSION=7 / ABI=21"
+        "stale v6 `.zsem` snapshot must never produce a cache hit under WIRE_VERSION=7 / ABI=22"
     );
 }
