@@ -44,20 +44,26 @@ fn arrange(bounds:Rect,tracks:[Track]^,gap:i64,output:[Rect]~,vertical:bool)->vo
         if gap>available/(count-1){return Error.Space}
         available-=(count-1)*gap
     }
-    var minimum:i64=0;var i:i64=0
+    var minimum:i64=0;var flex_count:i64=0;var single_flex_cap:i64=0;var i:i64=0
     while i<count {
         let track=tracks[i]
         if track.min<0 || track.max<track.min || track.max>2147483647{return Error.Invalid}
         if track.min>available-minimum{return Error.Space}
+        if track.flex { flex_count+=1; single_flex_cap=track.max-track.min }
         minimum+=track.min;i+=1
     }
     let spare=available-minimum
-    var low:i64=0;var high=spare
-    while low<high {
-        let mid=low+(high-low+1)/2
-        if growth(tracks,mid,spare)<=spare{low=mid}else{high=mid-1}
+    var low:i64=0;var remaining:i64=0
+    if flex_count==1 {
+        low=smaller(single_flex_cap,spare)
+    } else if flex_count>1 {
+        var high=spare
+        while low<high {
+            let mid=low+(high-low+1)/2
+            if growth(tracks,mid,spare)<=spare{low=mid}else{high=mid-1}
+        }
+        remaining=spare-growth(tracks,low,spare)
     }
-    var remaining=spare-growth(tracks,low,spare)
     var offset:i64=0;i=0
     while i<count {
         let track=tracks[i];var extent=track.min

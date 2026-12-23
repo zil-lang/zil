@@ -100,6 +100,9 @@ pub enum Attr {
     NoReturn,
     /// Conservative pointer parameter non-aliasing attribute (`zil_scope.md §11.1`).
     NoAlias,
+    Cold,
+    NoUnwind,
+    WillReturn,
 }
 impl Attr {
     pub fn name(self) -> &'static str {
@@ -111,6 +114,9 @@ impl Attr {
             Self::NoBuiltin => "nobuiltin",
             Self::NoReturn => "noreturn",
             Self::NoAlias => "noalias",
+            Self::Cold => "cold",
+            Self::NoUnwind => "nounwind",
+            Self::WillReturn => "willreturn",
         }
     }
 }
@@ -597,22 +603,36 @@ pub struct TbaaNode {
     pub operands: Vec<TbaaOperand>,
 }
 
+const NO_MD_ID: u32 = u32::MAX;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Inst {
     pub result: Option<String>,
     pub op: Op,
-    pub tbaa: Option<u32>,
+    tbaa_raw: u32,
+    range_raw: u32,
 }
 impl Inst {
     pub fn new(result: Option<String>, op: Op) -> Self {
         Self {
             result,
             op,
-            tbaa: None,
+            tbaa_raw: NO_MD_ID,
+            range_raw: NO_MD_ID,
         }
     }
+    pub fn tbaa(&self) -> Option<u32> {
+        (self.tbaa_raw != NO_MD_ID).then_some(self.tbaa_raw)
+    }
+    pub fn range(&self) -> Option<u32> {
+        (self.range_raw != NO_MD_ID).then_some(self.range_raw)
+    }
     pub fn with_tbaa(mut self, tbaa: Option<u32>) -> Self {
-        self.tbaa = tbaa;
+        self.tbaa_raw = tbaa.unwrap_or(NO_MD_ID);
+        self
+    }
+    pub fn with_range(mut self, range: Option<u32>) -> Self {
+        self.range_raw = range.unwrap_or(NO_MD_ID);
         self
     }
 }
@@ -1088,8 +1108,11 @@ fn write_inst(s: &mut String, instruction: &Inst) {
             s.push_str(", ptr ");
             write_value(s, ptr);
             write_alignment(s, *align);
-            if let Some(tbaa) = instruction.tbaa {
+            if let Some(tbaa) = instruction.tbaa() {
                 write!(s, ", !tbaa !{tbaa}").unwrap();
+            }
+            if let Some(range) = instruction.range() {
+                write!(s, ", !range !{range}").unwrap();
             }
         }
         Op::Store { arg, ptr, align } => {
@@ -1098,7 +1121,7 @@ fn write_inst(s: &mut String, instruction: &Inst) {
             s.push_str(", ptr ");
             write_value(s, ptr);
             write_alignment(s, *align);
-            if let Some(tbaa) = instruction.tbaa {
+            if let Some(tbaa) = instruction.tbaa() {
                 write!(s, ", !tbaa !{tbaa}").unwrap();
             }
         }

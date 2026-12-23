@@ -399,6 +399,10 @@ fn parse_fn_header(
                 cur.advance("signext".len());
                 result_attrs.push(Attr::SignExt);
             }
+            Some("noalias") => {
+                cur.advance("noalias".len());
+                result_attrs.push(Attr::NoAlias);
+            }
             _ => break,
         }
     }
@@ -483,6 +487,18 @@ fn parse_fn_header(
             Some("nonlazybind") => {
                 cur.advance("nonlazybind".len());
                 fn_attrs.push(Attr::NonLazyBind);
+            }
+            Some("cold") => {
+                cur.advance("cold".len());
+                fn_attrs.push(Attr::Cold);
+            }
+            Some("nounwind") => {
+                cur.advance("nounwind".len());
+                fn_attrs.push(Attr::NoUnwind);
+            }
+            Some("willreturn") => {
+                cur.advance("willreturn".len());
+                fn_attrs.push(Attr::WillReturn);
             }
             None => break,
             Some(other) => {
@@ -610,6 +626,7 @@ fn parse_instruction(stmt: &str) -> Result<Inst, StructuredBuildError> {
         .ok_or_else(|| StructuredBuildError::new(format!("missing opcode in: {stmt}")))?;
 
     let mut tbaa: Option<u32> = None;
+    let mut range: Option<u32> = None;
     let op = match opcode {
         "alloca" => {
             let ty = cur.parse_type()?;
@@ -644,7 +661,7 @@ fn parse_instruction(stmt: &str) -> Result<Inst, StructuredBuildError> {
                 cur.expect_word("ptr")?;
                 let ptr = cur.parse_val(&Ty::Ptr)?;
                 let align = parse_optional_align(&mut cur)?;
-                tbaa = parse_optional_tbaa(&mut cur)?;
+                (tbaa, range) = parse_optional_load_md(&mut cur)?;
                 Op::Load { ty, ptr, align }
             }
         }
@@ -1033,7 +1050,7 @@ fn parse_instruction(stmt: &str) -> Result<Inst, StructuredBuildError> {
         }
     };
 
-    Ok(Inst::new(result, op).with_tbaa(tbaa))
+    Ok(Inst::new(result, op).with_tbaa(tbaa).with_range(range))
 }
 
 fn natural_align(ty: &Ty) -> u32 {
@@ -1071,6 +1088,34 @@ fn parse_optional_tbaa(cur: &mut Cursor<'_>) -> Result<Option<u32>, StructuredBu
         cur.pos = saved;
     }
     Ok(None)
+}
+
+fn parse_optional_load_md(
+    cur: &mut Cursor<'_>,
+) -> Result<(Option<u32>, Option<u32>), StructuredBuildError> {
+    let mut tbaa = None;
+    let mut range = None;
+    loop {
+        cur.skip_ws();
+        let saved = cur.pos;
+        if !cur.eat_char(',') {
+            break;
+        }
+        cur.skip_ws();
+        if cur.eat_str("!tbaa") {
+            cur.skip_ws();
+            cur.expect_char('!')?;
+            tbaa = Some(cur.parse_u32()?);
+        } else if cur.eat_str("!range") {
+            cur.skip_ws();
+            cur.expect_char('!')?;
+            range = Some(cur.parse_u32()?);
+        } else {
+            cur.pos = saved;
+            break;
+        }
+    }
+    Ok((tbaa, range))
 }
 
 fn parse_ordering(cur: &mut Cursor<'_>) -> Result<AtomicOrdering, StructuredBuildError> {

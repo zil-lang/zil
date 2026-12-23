@@ -125,8 +125,11 @@ fn write_inst(s: &mut String, i: &Inst) {
             if *align != 0 {
                 write!(s, ", align {align}").unwrap();
             }
-            if let Some(tbaa) = i.tbaa {
+            if let Some(tbaa) = i.tbaa() {
                 write!(s, ", !tbaa !{tbaa}").unwrap();
+            }
+            if let Some(range) = i.range() {
+                write!(s, ", !range !{range}").unwrap();
             }
             Ok(())
         }
@@ -135,7 +138,7 @@ fn write_inst(s: &mut String, i: &Inst) {
             if *align != 0 {
                 write!(s, ", align {align}").unwrap();
             }
-            if let Some(tbaa) = i.tbaa {
+            if let Some(tbaa) = i.tbaa() {
                 write!(s, ", !tbaa !{tbaa}").unwrap();
             }
             Ok(())

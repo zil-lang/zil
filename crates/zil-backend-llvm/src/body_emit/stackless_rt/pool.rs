@@ -351,6 +351,47 @@ overflow:\n\
 done:\n\
   ret void\n\
 }}\n\
+define internal void @__zil_ws_push_local_requeue(i32 %wid, ptr %w) {{\n\
+entry:\n\
+  %w64 = sext i32 %wid to i64\n\
+  %q = getelementptr inbounds [16 x %__zil_worker_q], ptr @__zil_exec_workers, i64 0, i64 %w64\n\
+  %hp = getelementptr inbounds %__zil_worker_q, ptr %q, i32 0, i32 0\n\
+  %tp = getelementptr inbounds %__zil_worker_q, ptr %q, i32 0, i32 2\n\
+  %h_pk = load atomic i64, ptr %hp acquire, align 8\n\
+  %steal = lshr i64 %h_pk, 32\n\
+  %t = load i64, ptr %tp\n\
+  %diff = sub i64 %t, %steal\n\
+  %used = and i64 %diff, 4294967295\n\
+  %has_room = icmp ult i64 %used, 256\n\
+  br i1 %has_room, label %store_slot, label %overflow\n\
+store_slot:\n\
+  %idx = and i64 %t, 255\n\
+  %slot = getelementptr inbounds %__zil_worker_q, ptr %q, i32 0, i32 4, i64 %idx\n\
+  store ptr %w, ptr %slot\n\
+  %t1 = add i64 %t, 1\n\
+  store atomic i64 %t1, ptr %tp seq_cst, align 8\n\
+  %has_other_q = icmp ugt i64 %used, 0\n\
+  %rn = load ptr, ptr @__zil_tls_runnext\n\
+  %has_rn = icmp ne ptr %rn, null\n\
+  %has_extra = or i1 %has_other_q, %has_rn\n\
+  br i1 %has_extra, label %chk_slp, label %done\n\
+chk_slp:\n\
+  %slp = load atomic i32, ptr @__zil_exec_sleeping seq_cst, align 4\n\
+  %has_slp = icmp sgt i32 %slp, 0\n\
+  br i1 %has_slp, label %chk_srch, label %done\n\
+chk_srch:\n\
+  %srch = load atomic i32, ptr @__zil_exec_searching acquire, align 4\n\
+  %no_srch = icmp eq i32 %srch, 0\n\
+  br i1 %no_srch, label %wake_one, label %done\n\
+wake_one:\n\
+  call void @__zil_async_pool_wake_sleepers(i1 false)\n\
+  br label %done\n\
+overflow:\n\
+  call void @__zil_async_pool_enqueue_chain(ptr %w, ptr %w, i32 1)\n\
+  br label %done\n\
+done:\n\
+  ret void\n\
+}}\n\
 define internal ptr @__zil_ws_pop_local(i32 %wid) {{\n\
 entry:\n\
   %w64 = sext i32 %wid to i64\n\
@@ -596,6 +637,18 @@ push_inj:\n\
   call void @__zil_async_pool_enqueue_chain(ptr %w, ptr %w, i32 1)\n\
   ret void\n\
 }}\n\
+define internal void @__zil_async_pool_enqueue_requeue(ptr %w) {{\n\
+entry:\n\
+  %wid = load i32, ptr @__zil_tls_worker_id\n\
+  %on_w = icmp sge i32 %wid, 0\n\
+  br i1 %on_w, label %push_loc, label %push_inj\n\
+push_loc:\n\
+  call void @__zil_ws_push_local_requeue(i32 %wid, ptr %w)\n\
+  ret void\n\
+push_inj:\n\
+  call void @__zil_async_pool_enqueue_chain(ptr %w, ptr %w, i32 1)\n\
+  ret void\n\
+}}\n\
 define internal i1 @__zil_ws_any_work_visible(i32 %nw) {{\n\
 entry:\n\
   %stub_i = ptrtoint ptr @__zil_exec_inj_stub to i64\n\
@@ -669,7 +722,18 @@ periodic_io:\n\
 periodic_inj:\n\
   %pi_w = call ptr @__zil_ws_pop_injector(i32 %wid)\n\
   %pi_ok = icmp ne ptr %pi_w, null\n\
-  br i1 %pi_ok, label %run_waker, label %try_lifo\n\
+  br i1 %pi_ok, label %periodic_inj_hit, label %try_lifo\n\
+periodic_inj_hit:\n\
+  %pi_slp = load atomic i32, ptr @__zil_exec_sleeping acquire, align 4\n\
+  %pi_has_slp = icmp sgt i32 %pi_slp, 0\n\
+  br i1 %pi_has_slp, label %periodic_inj_chk_srch, label %run_waker\n\
+periodic_inj_chk_srch:\n\
+  %pi_srch = load atomic i32, ptr @__zil_exec_searching acquire, align 4\n\
+  %pi_no_srch = icmp eq i32 %pi_srch, 0\n\
+  br i1 %pi_no_srch, label %periodic_inj_wake, label %run_waker\n\
+periodic_inj_wake:\n\
+  call void @__zil_async_pool_wake_sleepers(i1 false)\n\
+  br label %run_waker\n\
 try_lifo:\n\
   %rn = load ptr, ptr @__zil_tls_runnext\n\
   %has_rn = icmp ne ptr %rn, null\n\
@@ -804,7 +868,7 @@ wake_from_sleep:\n\
   call void @__zil_os_mu_unlock(ptr @__zil_exec_mu)\n\
   br label %next_work\n\
 run_waker:\n\
-  %hd = phi ptr [ %pi_w, %periodic_inj ], [ %rn, %use_lifo ], [ %loc_w, %try_local ], [ %inj_w, %try_inj ], [ %rn_d, %use_deferred_rn ], [ %found_w, %search_won ], [ %found_w, %chk_notify_next ], [ %found_w, %notify_next ]{periodic_io_phi}\n\
+  %hd = phi ptr [ %pi_w, %periodic_inj_hit ], [ %pi_w, %periodic_inj_chk_srch ], [ %pi_w, %periodic_inj_wake ], [ %rn, %use_lifo ], [ %loc_w, %try_local ], [ %inj_w, %try_inj ], [ %rn_d, %use_deferred_rn ], [ %found_w, %search_won ], [ %found_w, %chk_notify_next ], [ %found_w, %notify_next ]{periodic_io_phi}\n\
   %wst_p = getelementptr inbounds %__zil_waker, ptr %hd, i32 0, i32 0\n\
   %__wprev = atomicrmw xchg ptr %wst_p, i32 1 seq_cst, align 4\n\
   %wkp = getelementptr inbounds %__zil_waker, ptr %hd, i32 0, i32 1\n\
@@ -844,7 +908,7 @@ serial_requeue:\n\
   call void @__zil_serial_exec_yield(ptr %wowner, ptr %hd)\n\
   br label %next_work\n\
 pool_requeue:\n\
-  call void @__zil_ws_push_local(i32 %wid, ptr %hd)\n\
+  call void @__zil_ws_push_local_requeue(i32 %wid, ptr %hd)\n\
   br label %next_work\n\
 after_done:\n\
   call void @__zil_async_task_finish(ptr %task, i32 %pst)\n\

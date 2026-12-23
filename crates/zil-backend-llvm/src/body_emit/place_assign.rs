@@ -365,7 +365,11 @@ impl<'a> FnEmitter<'a> {
                             "  {len_slot} = getelementptr inbounds {hdr_ty}, ptr {ptr}, i32 0, i32 1"
                         );
                         let len_val = self.fresh();
-                        let _ = writeln!(self.out, "  {len_val} = load i64, ptr {len_slot}");
+                        let len_range = self.refs.tbaa.nonneg_len_range_id();
+                        let _ = writeln!(
+                            self.out,
+                            "  {len_val} = load i64, ptr {len_slot}, !range !{len_range}"
+                        );
                         let in_bounds = self.fresh();
                         let _ = writeln!(
                             self.out,
@@ -1771,7 +1775,11 @@ impl<'a> FnEmitter<'a> {
                             "  {len_ptr} = getelementptr inbounds {{ ptr, i64 }}, ptr {p_ptr}, i32 0, i32 1"
                         );
                         let len = self.fresh();
-                        let _ = writeln!(self.out, "  {len} = load i64, ptr {len_ptr}");
+                        let len_range = self.refs.tbaa.nonneg_len_range_id();
+                        let _ = writeln!(
+                            self.out,
+                            "  {len} = load i64, ptr {len_ptr}, !range !{len_range}"
+                        );
                         let _ = writeln!(self.out, "  store i64 {len}, ptr {d_ptr}");
                     }
                     _ => return Err(BodyEmitError::new("Len on non-array/slice")),

@@ -8,8 +8,9 @@ Compiles and compares three implementations of the exact same workload:
 
 Verifies 100% assertion parity in `--smoke` mode, validates EVERY individual
 sample across all runs and all 3 implementations in `--bench <rounds>` mode
-(checksum, row lifecycle, task lifecycle, op counts, and input-to-paint P50/P95
-latencies), and optionally writes the full raw results to `--json-out PATH`.
+(checksum, row lifecycle, task lifecycle, op counts, and event-dispatch to
+logical-render P50/P95 latencies), and optionally writes the full raw results to
+`--json-out PATH`.
 """
 
 from __future__ import annotations
@@ -615,8 +616,8 @@ def format_markdown(summary: dict[str, Any]) -> str:
         f"| Bench total elapsed (internal) | {zlb['median_elapsed_us']:,} us ({zlb['median_elapsed_us']/1000:.2f} ms) | {zsb['median_elapsed_us']:,} us ({zsb['median_elapsed_us']/1000:.2f} ms) | {rb['median_elapsed_us']:,} us ({rb['median_elapsed_us']/1000:.2f} ms) | {fmt_ratio(zsb['median_elapsed_us'], rb['median_elapsed_us'])} |",
         f"| Bench wall-clock (process) | {zlb['median_wall_us']:,} us ({zlb['median_wall_us']/1000:.2f} ms) | {zsb['median_wall_us']:,} us ({zsb['median_wall_us']/1000:.2f} ms) | {rb['median_wall_us']:,} us ({rb['median_wall_us']/1000:.2f} ms) | {fmt_ratio(zsb['median_wall_us'], rb['median_wall_us'])} |",
         f"| Scroll / resize / hit-test sync (mean) | {zlb['median_scroll_sync_ns_per_op']:,} ns/op | {zsb['median_scroll_sync_ns_per_op']:,} ns/op | {rb['median_scroll_sync_ns_per_op']:,} ns/op | {fmt_ratio(zsb['median_scroll_sync_ns_per_op'], rb['median_scroll_sync_ns_per_op'])} |",
-        f"| Input-to-paint latency P50 | {zlb['median_input_to_paint_p50_ns']:,} ns ({zlb['median_input_to_paint_p50_us']:.3f} us) | {zsb['median_input_to_paint_p50_ns']:,} ns ({zsb['median_input_to_paint_p50_us']:.3f} us) | {rb['median_input_to_paint_p50_ns']:,} ns ({rb['median_input_to_paint_p50_us']:.3f} us) | {fmt_ratio(zsb['median_input_to_paint_p50_ns'], rb['median_input_to_paint_p50_ns'])} |",
-        f"| Input-to-paint latency P95 | {zlb['median_input_to_paint_p95_ns']:,} ns ({zlb['median_input_to_paint_p95_us']:.3f} us) | {zsb['median_input_to_paint_p95_ns']:,} ns ({zsb['median_input_to_paint_p95_us']:.3f} us) | {rb['median_input_to_paint_p95_ns']:,} ns ({rb['median_input_to_paint_p95_us']:.3f} us) | {fmt_ratio(zsb['median_input_to_paint_p95_ns'], rb['median_input_to_paint_p95_ns'])} |",
+        f"| Event-dispatch to logical-render latency P50 | {zlb['median_input_to_paint_p50_ns']:,} ns ({zlb['median_input_to_paint_p50_us']:.3f} us) | {zsb['median_input_to_paint_p50_ns']:,} ns ({zsb['median_input_to_paint_p50_us']:.3f} us) | {rb['median_input_to_paint_p50_ns']:,} ns ({rb['median_input_to_paint_p50_us']:.3f} us) | {fmt_ratio(zsb['median_input_to_paint_p50_ns'], rb['median_input_to_paint_p50_ns'])} |",
+        f"| Event-dispatch to logical-render latency P95 | {zlb['median_input_to_paint_p95_ns']:,} ns ({zlb['median_input_to_paint_p95_us']:.3f} us) | {zsb['median_input_to_paint_p95_ns']:,} ns ({zsb['median_input_to_paint_p95_us']:.3f} us) | {rb['median_input_to_paint_p95_ns']:,} ns ({rb['median_input_to_paint_p95_us']:.3f} us) | {fmt_ratio(zsb['median_input_to_paint_p95_ns'], rb['median_input_to_paint_p95_ns'])} |",
         f"| 10k chunked async search | {zlb['median_search_10k_us']:,} us/search | {zsb['median_search_10k_us']:,} us/search | {rb['median_search_10k_us']:,} us/search | {fmt_ratio(zsb['median_search_10k_us'], rb['median_search_10k_us'])} |",
         f"| Peak RSS (`/proc/self/status` VmHWM) | {zlb['median_vmhwm_kb']:,} KiB | {zsb['median_vmhwm_kb']:,} KiB | {rb['median_vmhwm_kb']:,} KiB | {fmt_ratio(zsb['median_vmhwm_kb'], rb['median_vmhwm_kb'])} |",
         "",

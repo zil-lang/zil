@@ -185,6 +185,7 @@ pub(super) fn tbaa_record_layout(
 pub(super) struct TbaaTable {
     pub(super) nodes: Vec<String>,
     pub(super) char_node: Option<u32>,
+    pub(super) nonneg_len_range: Option<u32>,
     pub(super) scalar_nodes: std::collections::HashMap<TbaaScalarKind, u32>,
     pub(super) struct_nodes: std::collections::HashMap<TyId, u32>,
     pub(super) access_tags: std::collections::HashMap<(u32, u32, u64), u32>,
@@ -194,6 +195,17 @@ impl TbaaTable {
     pub(super) fn push_node(&mut self, body: String) -> u32 {
         let id = self.nodes.len() as u32;
         self.nodes.push(body);
+        id
+    }
+
+    pub(super) fn nonneg_len_range_id(&mut self) -> u32 {
+        if let Some(id) = self.nonneg_len_range {
+            return id;
+        }
+        // Any valid Vec/Slice length or capacity on 64-bit targets is strictly
+        // non-negative and bounded well below i64::MAX (< 2^62).
+        let id = self.push_node("!{i64 0, i64 4611686018427387904}".to_string());
+        self.nonneg_len_range = Some(id);
         id
     }
 

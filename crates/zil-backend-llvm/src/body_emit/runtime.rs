@@ -40,10 +40,10 @@ pub fn prepare_verified_body_units_with_no_heap<'a>(
     let mut header = String::with_capacity(2048);
     header.push_str("; ZIL Verified Body IR -> LLVM 23 IR\n");
     let _ = writeln!(header, "target triple = \"{target_triple}\"\n");
-    header.push_str("declare ptr @calloc(i64, i64) nobuiltin\n");
-    header.push_str("declare ptr @realloc(ptr, i64) nobuiltin\n");
-    header.push_str("declare void @free(ptr) nobuiltin\n");
-    header.push_str("declare void @abort() noreturn\n");
+    header.push_str("declare noalias ptr @calloc(i64, i64) nobuiltin nounwind willreturn\n");
+    header.push_str("declare noalias ptr @realloc(ptr, i64) nobuiltin nounwind willreturn\n");
+    header.push_str("declare void @free(ptr) nobuiltin nounwind willreturn\n");
+    header.push_str("declare void @abort() noreturn cold nounwind\n");
     header.push_str("declare i32 @printf(ptr, ...)\n");
     if is_windows {
         header.push_str("declare void @InitializeSRWLock(ptr)\n");
@@ -162,8 +162,11 @@ pub fn prepare_verified_body_units_with_no_heap<'a>(
         runtime_decls.push_str("declare void @__zil_pool_drop(ptr)\n");
     }
     if reach.uses_vec {
-        runtime_decls.push_str("declare ptr @__zil_vec_realloc_or_abort(ptr, i64, i64)\n");
-        runtime_decls.push_str("declare ptr @__zil_vec_try_realloc(ptr, i64, i64)\n");
+        runtime_decls
+            .push_str("declare noalias ptr @__zil_vec_realloc_or_abort(ptr, i64, i64) nounwind\n");
+        runtime_decls.push_str(
+            "declare noalias ptr @__zil_vec_try_realloc(ptr, i64, i64) nounwind willreturn\n",
+        );
     }
     if reach.uses_stackless_async {
         stackless_rt::emit_stackless_async_runtime_decls(
@@ -722,7 +725,7 @@ done:\n\
     if reach.uses_vec {
         let _ = writeln!(
             runtime_defs,
-            "define {runtime_linkage}ptr @__zil_vec_realloc_or_abort(ptr %old_data, i64 %new_cap, i64 %elem_sz) noinline {{\n\
+            "define {runtime_linkage}noalias ptr @__zil_vec_realloc_or_abort(ptr %old_data, i64 %new_cap, i64 %elem_sz) noinline nounwind {{\n\
 entry:\n\
   %total_bytes = mul i64 %new_cap, %elem_sz\n\
   %new_data = call ptr @realloc(ptr %old_data, i64 %total_bytes)\n\
@@ -734,7 +737,7 @@ oom:\n\
 ret_ok:\n\
   ret ptr %new_data\n\
 }}\n\
-define {runtime_linkage}ptr @__zil_vec_try_realloc(ptr %old_data, i64 %need, i64 %elem_sz) noinline {{\n\
+define {runtime_linkage}noalias ptr @__zil_vec_try_realloc(ptr %old_data, i64 %need, i64 %elem_sz) noinline nounwind willreturn {{\n\
 entry:\n\
   %total_bytes = mul i64 %need, %elem_sz\n\
   %new_data = call ptr @realloc(ptr %old_data, i64 %total_bytes)\n\
