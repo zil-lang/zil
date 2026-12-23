@@ -1032,6 +1032,8 @@ do_drop:\n\
   store ptr null, ptr %fr_p\n\
   br label %set_state\n\
 set_state:\n\
+  %w_fin_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 15\n\
+  call void @__zil_async_waker_wait_quiesce(ptr %w_fin_p)\n\
 {pending_ir}\
   %sc_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 14\n\
   %sc = load ptr, ptr %sc_p\n\
@@ -1139,10 +1141,12 @@ entry:\n\
   %wt_p = getelementptr inbounds %__zil_waker, ptr %w_p, i32 0, i32 2\n\
   %wo_p = getelementptr inbounds %__zil_waker, ptr %w_p, i32 0, i32 3\n\
   %wsc_p = getelementptr inbounds %__zil_waker, ptr %w_p, i32 0, i32 5\n\
+  %wif_p = getelementptr inbounds %__zil_waker, ptr %w_p, i32 0, i32 6\n\
   store atomic i32 2, ptr %wst_p release, align 4\n\
   store i32 %eff_pin, ptr %wk_p\n\
   store ptr %task_mem, ptr %wt_p\n\
   store ptr %scope, ptr %wsc_p\n\
+  store atomic i32 0, ptr %wif_p release, align 4\n\
   %nx_p = getelementptr inbounds %__zil_async_task, ptr %task_mem, i32 0, i32 13\n\
   store ptr null, ptr %nx_p\n\
   %sc_p = getelementptr inbounds %__zil_async_task, ptr %task_mem, i32 0, i32 14\n\

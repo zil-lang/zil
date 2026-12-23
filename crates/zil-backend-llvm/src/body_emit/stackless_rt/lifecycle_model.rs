@@ -749,3 +749,229 @@ fn host_legacy_hd2_predicate_is_caught_by_model_checker() {
         "unexpected host model-checker error: {err}"
     );
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ProducerPc {
+    /// Node is still armed in the wait source (timer heap / park bucket / io entry).
+    Armed,
+    /// Producer holds the wait-source lock and has loaded `%w` from the node.
+    LockedLoadedW,
+    /// Producer pinned `waker->in_flight` under the wait-source lock (fixed protocol only).
+    LockedPinned,
+    /// Producer cleared node active flag (`hi=-1`/`in_list=0`/`io_sl=0`) and unlocked;
+    /// about to call `__zil_async_waker_wake(%w)`.
+    UnlockedBeforeWake,
+    /// Producer finished `__zil_async_waker_wake(%w)`; about to call `__zil_async_waker_unpin(%w)`.
+    AfterWakeBeforeUnpin,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum TaskFinishPc {
+    Running,
+    /// Executing `__zil_async_node_disarm` on wait node 0.
+    DisarmNode0,
+    /// Executing `__zil_async_node_disarm` on wait node 1.
+    DisarmNode1,
+    /// Waiting in `__zil_async_waker_wait_quiesce` (fixed protocol only).
+    WaitQuiesce,
+    /// Published `QUIESCED | RECLAIMABLE`; scope thread may now `free(task)`.
+    Quiesced,
+    /// Scope drain freed `%__zil_async_task` (and its embedded `%__zil_waker`).
+    Freed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct WakerPinState {
+    /// Two concurrent wait sources (e.g., timer + park/cancel in `select`).
+    node_active: [bool; 2],
+    lock_held: [bool; 2],
+    prod_pc: [ProducerPc; 2],
+    in_flight: u8,
+    task_pc: TaskFinishPc,
+}
+
+fn explore_waker_inflight_quiesce(use_pin_protocol: bool) -> Result<usize, String> {
+    let init = WakerPinState {
+        node_active: [true, true],
+        lock_held: [false, false],
+        prod_pc: [ProducerPc::Armed, ProducerPc::Armed],
+        in_flight: 0,
+        task_pc: TaskFinishPc::Running,
+    };
+    let mut visited = HashSet::new();
+    let mut q = VecDeque::new();
+    visited.insert(init);
+    q.push_back(init);
+
+    while let Some(st) = q.pop_front() {
+        let mut nexts = Vec::new();
+        let mut push = |nxt: WakerPinState| {
+            nexts.push(nxt);
+        };
+
+        // Producers 0 and 1 (timer pop_expired / park wake_addr / io_reactor).
+        for pi in 0..2 {
+            match st.prod_pc[pi] {
+                ProducerPc::Armed => {
+                    if !st.lock_held[pi] {
+                        let mut nxt = st;
+                        if nxt.node_active[pi] {
+                            nxt.lock_held[pi] = true;
+                            nxt.prod_pc[pi] = ProducerPc::LockedLoadedW;
+                        } else {
+                            // Already disarmed by task before producer locked.
+                            nxt.prod_pc[pi] = ProducerPc::Done;
+                        }
+                        push(nxt);
+                    }
+                }
+                ProducerPc::LockedLoadedW => {
+                    if use_pin_protocol {
+                        if st.task_pc == TaskFinishPc::Freed {
+                            return Err(format!("WAKER UAF on pin (producer {pi}): {st:?}"));
+                        }
+                        let mut nxt = st;
+                        nxt.in_flight += 1;
+                        nxt.prod_pc[pi] = ProducerPc::LockedPinned;
+                        push(nxt);
+                    } else {
+                        // Legacy protocol: unlink + unlock without pinning.
+                        let mut nxt = st;
+                        nxt.node_active[pi] = false;
+                        nxt.lock_held[pi] = false;
+                        nxt.prod_pc[pi] = ProducerPc::UnlockedBeforeWake;
+                        push(nxt);
+                    }
+                }
+                ProducerPc::LockedPinned => {
+                    let mut nxt = st;
+                    nxt.node_active[pi] = false;
+                    nxt.lock_held[pi] = false;
+                    nxt.prod_pc[pi] = ProducerPc::UnlockedBeforeWake;
+                    push(nxt);
+                }
+                ProducerPc::UnlockedBeforeWake => {
+                    if st.task_pc == TaskFinishPc::Freed {
+                        return Err(format!("WAKER UAF on wake (producer {pi}): {st:?}"));
+                    }
+                    let mut nxt = st;
+                    nxt.prod_pc[pi] = if use_pin_protocol {
+                        ProducerPc::AfterWakeBeforeUnpin
+                    } else {
+                        ProducerPc::Done
+                    };
+                    push(nxt);
+                }
+                ProducerPc::AfterWakeBeforeUnpin => {
+                    if st.task_pc == TaskFinishPc::Freed {
+                        return Err(format!("WAKER UAF on unpin (producer {pi}): {st:?}"));
+                    }
+                    if st.in_flight == 0 {
+                        return Err(format!("WAKER PIN UNDERFLOW (producer {pi}): {st:?}"));
+                    }
+                    let mut nxt = st;
+                    nxt.in_flight -= 1;
+                    nxt.prod_pc[pi] = ProducerPc::Done;
+                    push(nxt);
+                }
+                ProducerPc::Done => {}
+            }
+        }
+
+        // Task finish & scope drain actor.
+        match st.task_pc {
+            TaskFinishPc::Running => {
+                let mut nxt = st;
+                nxt.task_pc = TaskFinishPc::DisarmNode0;
+                push(nxt);
+            }
+            TaskFinishPc::DisarmNode0 => {
+                if !st.node_active[0] {
+                    // Lock-free fast path in node_disarm / timer_disarm!
+                    let mut nxt = st;
+                    nxt.task_pc = TaskFinishPc::DisarmNode1;
+                    push(nxt);
+                } else if !st.lock_held[0] {
+                    // Slow path: acquire lock, unlink node 0, unlock.
+                    let mut nxt = st;
+                    nxt.node_active[0] = false;
+                    nxt.task_pc = TaskFinishPc::DisarmNode1;
+                    push(nxt);
+                }
+            }
+            TaskFinishPc::DisarmNode1 => {
+                if !st.node_active[1] {
+                    let mut nxt = st;
+                    nxt.task_pc = if use_pin_protocol {
+                        TaskFinishPc::WaitQuiesce
+                    } else {
+                        TaskFinishPc::Quiesced
+                    };
+                    push(nxt);
+                } else if !st.lock_held[1] {
+                    let mut nxt = st;
+                    nxt.node_active[1] = false;
+                    nxt.task_pc = if use_pin_protocol {
+                        TaskFinishPc::WaitQuiesce
+                    } else {
+                        TaskFinishPc::Quiesced
+                    };
+                    push(nxt);
+                }
+            }
+            TaskFinishPc::WaitQuiesce => {
+                if st.in_flight == 0 {
+                    let mut nxt = st;
+                    nxt.task_pc = TaskFinishPc::Quiesced;
+                    push(nxt);
+                }
+            }
+            TaskFinishPc::Quiesced => {
+                let mut nxt = st;
+                nxt.task_pc = TaskFinishPc::Freed;
+                push(nxt);
+            }
+            TaskFinishPc::Freed => {}
+        }
+
+        // Deadlock check: any non-terminal state MUST have at least one enabled transition.
+        let terminal = st.task_pc == TaskFinishPc::Freed
+            && st.prod_pc[0] == ProducerPc::Done
+            && st.prod_pc[1] == ProducerPc::Done;
+        if !terminal && nexts.is_empty() {
+            return Err(format!("WAKER PIN DEADLOCK: {st:?}"));
+        }
+        if terminal && st.in_flight != 0 {
+            return Err(format!("WAKER PIN LEAK at terminal state: {st:?}"));
+        }
+
+        for nxt in nexts {
+            if visited.insert(nxt) {
+                q.push_back(nxt);
+            }
+        }
+    }
+    Ok(visited.len())
+}
+
+#[test]
+fn waker_inflight_pin_quiesce_exhaustive_zero_uaf_zero_deadlock() {
+    let states = explore_waker_inflight_quiesce(true).expect(
+        "pinned waker quiesce protocol must have zero UAF, zero deadlock, and zero pin leak",
+    );
+    assert!(
+        states >= 100,
+        "expected rich two-producer waker quiesce state space, got only {states} states"
+    );
+}
+
+#[test]
+fn waker_legacy_unpinned_unlock_before_wake_is_caught_by_model_checker() {
+    let err = explore_waker_inflight_quiesce(false)
+        .expect_err("legacy unpinned unlock-before-wake MUST fail model check with WAKER UAF");
+    assert!(
+        err.contains("WAKER UAF on wake"),
+        "unexpected model-checker error: {err}"
+    );
+}

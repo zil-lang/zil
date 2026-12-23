@@ -2,7 +2,7 @@
 //! `DONE=3`), thread-local active waker slot, cooperative `yield_cur`, and
 //! root `block_on` driver (brief bounded spin before zero-CPU condvar sleep).
 //!
-//! `%__zil_waker = type { i32 sched_state, i32 kind, ptr target, ptr owner, ptr q_next, ptr scope }`
+//! `%__zil_waker = type { i32 sched_state, i32 kind, ptr target, ptr owner, ptr q_next, ptr scope, i32 in_flight }`
 //! - `kind == 0`: movable pool task (`target = %__zil_async_task*`)
 //! - `kind == 1`: pinned owner-thread task (`target = %__zil_async_task*`, `owner = parent %__zil_waker*`)
 //! - `kind == 2`: root `main` waiter (`target = { [8 x i64] mu, [8 x i64] cv, i32 sleeping }*`)
@@ -138,7 +138,44 @@ entry:\n\
     }
     let _ = write!(
         out,
-        "define internal void @__zil_async_waker_wake(ptr %w) {{\n\
+        "declare void @llvm.x86.sse2.pause()\n\
+define internal void @__zil_async_waker_pin(ptr %w) {{\n\
+entry:\n\
+  %is_null = icmp eq ptr %w, null\n\
+  br i1 %is_null, label %done, label %do_pin\n\
+do_pin:\n\
+  %if_p = getelementptr inbounds %__zil_waker, ptr %w, i32 0, i32 6\n\
+  %__p = atomicrmw add ptr %if_p, i32 1 seq_cst, align 4\n\
+  br label %done\n\
+done:\n\
+  ret void\n\
+}}\n\
+define internal void @__zil_async_waker_unpin(ptr %w) {{\n\
+entry:\n\
+  %is_null = icmp eq ptr %w, null\n\
+  br i1 %is_null, label %done, label %do_unpin\n\
+do_unpin:\n\
+  %if_p = getelementptr inbounds %__zil_waker, ptr %w, i32 0, i32 6\n\
+  %__u = atomicrmw sub ptr %if_p, i32 1 acq_rel, align 4\n\
+  br label %done\n\
+done:\n\
+  ret void\n\
+}}\n\
+define internal void @__zil_async_waker_wait_quiesce(ptr %w) {{\n\
+entry:\n\
+  %if_p = getelementptr inbounds %__zil_waker, ptr %w, i32 0, i32 6\n\
+  %c0 = load atomic i32, ptr %if_p acquire, align 4\n\
+  %ok0 = icmp eq i32 %c0, 0\n\
+  br i1 %ok0, label %done, label %spin\n\
+spin:\n\
+  call void @llvm.x86.sse2.pause()\n\
+  %c = load atomic i32, ptr %if_p acquire, align 4\n\
+  %ok = icmp eq i32 %c, 0\n\
+  br i1 %ok, label %done, label %spin\n\
+done:\n\
+  ret void\n\
+}}\n\
+define internal void @__zil_async_waker_wake(ptr %w) {{\n\
 entry:\n\
   %is_null = icmp eq ptr %w, null\n\
   br i1 %is_null, label %done, label %cas_loop\n\
@@ -306,10 +343,21 @@ next:\n\
   br label %loop\n\
 flush:\n\
   %has_chain = icmp sgt i32 %cn, 0\n\
-  br i1 %has_chain, label %do_flush, label %done\n\
+  br i1 %has_chain, label %do_flush, label %unpin_loop\n\
 do_flush:\n\
   call void @__zil_async_pool_enqueue_chain(ptr %hd, ptr %tl, i32 %cn)\n\
-  ret void\n\
+  br label %unpin_loop\n\
+unpin_loop:\n\
+  %ui = phi i32 [ 0, %flush ], [ 0, %do_flush ], [ %ui1, %unpin_step ]\n\
+  %umore = icmp slt i32 %ui, %count\n\
+  br i1 %umore, label %unpin_step, label %done\n\
+unpin_step:\n\
+  %ui64 = sext i32 %ui to i64\n\
+  %uwp = getelementptr inbounds ptr, ptr %wakes, i64 %ui64\n\
+  %uw = load ptr, ptr %uwp\n\
+  call void @__zil_async_waker_unpin(ptr %uw)\n\
+  %ui1 = add i32 %ui, 1\n\
+  br label %unpin_loop\n\
 done:\n\
   ret void\n\
 }}\n\
@@ -417,10 +465,21 @@ next:\n\
   br label %loop\n\
 flush:\n\
   %has_chain = icmp sgt i32 %cn, 0\n\
-  br i1 %has_chain, label %do_flush, label %done\n\
+  br i1 %has_chain, label %do_flush, label %unpin_loop\n\
 do_flush:\n\
   call void @__zil_async_pool_dispatch_batch(i32 %wid, ptr %hd, ptr %tl, i32 %cn)\n\
-  ret ptr %first_out\n\
+  br label %unpin_loop\n\
+unpin_loop:\n\
+  %ui = phi i32 [ 0, %flush ], [ 0, %do_flush ], [ %ui1, %unpin_step ]\n\
+  %umore = icmp slt i32 %ui, %count\n\
+  br i1 %umore, label %unpin_step, label %done\n\
+unpin_step:\n\
+  %ui64 = sext i32 %ui to i64\n\
+  %uwp = getelementptr inbounds ptr, ptr %wakes, i64 %ui64\n\
+  %uw = load ptr, ptr %uwp\n\
+  call void @__zil_async_waker_unpin(ptr %uw)\n\
+  %ui1 = add i32 %ui, 1\n\
+  br label %unpin_loop\n\
 done:\n\
   ret ptr %first_out\n\
 }}\n\
@@ -487,6 +546,7 @@ sleep_exit:\n\
   br label %poll_loop\n\
 finish:\n\
   store atomic i32 3, ptr %st_p release, align 4\n\
+  call void @__zil_async_waker_wait_quiesce(ptr %w)\n\
   store ptr %prev_w, ptr @__zil_tls_cur_waker\n\
   ret i32 %pst\n\
 }}\n"

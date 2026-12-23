@@ -778,6 +778,7 @@ fire_step:\n\
   %wp = getelementptr inbounds [32 x ptr], ptr %exp_buf, i64 0, i64 %fi64\n\
   %ew = load ptr, ptr %wp\n\
   call void @__zil_async_waker_wake(ptr %ew)\n\
+  call void @__zil_async_waker_unpin(ptr %ew)\n\
   %fi_next = add i32 %fi, 1\n\
   br label %fire_loop\n\
 search_start:\n\

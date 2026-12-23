@@ -398,6 +398,7 @@ dclr_w:\n\
   store ptr null, ptr %dwn0\n\
   br label %dstore_r\n\
 dstore_r:\n\
+  call void @__zil_async_waker_pin(ptr %drw)\n\
   %rdl = getelementptr inbounds %__zil_wait_node, ptr %drn, i32 0, i32 9\n\
   %r64 = zext i32 %ready to i64\n\
   store i64 %r64, ptr %rdl\n\
@@ -431,6 +432,7 @@ dclr_r:\n\
   store ptr null, ptr %drn1\n\
   br label %dstore_w\n\
 dstore_w:\n\
+  call void @__zil_async_waker_pin(ptr %dww)\n\
   %wdl = getelementptr inbounds %__zil_wait_node, ptr %dwn, i32 0, i32 9\n\
   %w64 = zext i32 %ready to i64\n\
   store i64 %w64, ptr %wdl\n\
@@ -558,6 +560,20 @@ found:\n\
   %rn = load ptr, ptr %rn_p\n\
   %ww = load ptr, ptr %ww_p\n\
   %wn = load ptr, ptr %wn_p\n\
+  %w_r_pin = icmp ne ptr %rw, null\n\
+  br i1 %w_r_pin, label %pin_rw, label %chk_pin_ww\n\
+pin_rw:\n\
+  call void @__zil_async_waker_pin(ptr %rw)\n\
+  br label %chk_pin_ww\n\
+chk_pin_ww:\n\
+  %w_w_pin = icmp ne ptr %ww, null\n\
+  %diff_w_pin = icmp ne ptr %ww, %rw\n\
+  %do_pin_ww = and i1 %w_w_pin, %diff_w_pin\n\
+  br i1 %do_pin_ww, label %pin_ww, label %chk_rn\n\
+pin_ww:\n\
+  call void @__zil_async_waker_pin(ptr %ww)\n\
+  br label %chk_rn\n\
+chk_rn:\n\
   %has_rn = icmp ne ptr %rn, null\n\
   br i1 %has_rn, label %mark_rn, label %chk_wn\n\
 mark_rn:\n\
@@ -602,6 +618,7 @@ rel_slot:\n\
   br i1 %w_r, label %do_wr, label %chk_ww\n\
 do_wr:\n\
   call void @__zil_async_waker_wake(ptr %rw)\n\
+  call void @__zil_async_waker_unpin(ptr %rw)\n\
   br label %chk_ww\n\
 chk_ww:\n\
   %w_w = icmp ne ptr %ww, null\n\
@@ -610,6 +627,7 @@ chk_ww:\n\
   br i1 %do_ww, label %do_wake_w, label %done\n\
 do_wake_w:\n\
   call void @__zil_async_waker_wake(ptr %ww)\n\
+  call void @__zil_async_waker_unpin(ptr %ww)\n\
   ret void\n\
 unlock_done:\n\
   call void @__zil_os_mu_unlock(ptr @__zil_io_mu)\n\
