@@ -758,6 +758,9 @@ enum ProducerPc {
     LockedLoadedW,
     /// Producer pinned `waker->in_flight` under the wait-source lock (fixed protocol only).
     LockedPinned,
+    /// Producer completed step 1 of unlink (either touching node next/prev in the fixed order,
+    /// or prematurely publishing `in_list = 0` in the buggy order), still holding the lock.
+    LockedUnlinkMid,
     /// Producer cleared node active flag (`hi=-1`/`in_list=0`/`io_sl=0`) and unlocked;
     /// about to call `__zil_async_waker_wake(%w)`.
     UnlockedBeforeWake,
@@ -773,6 +776,9 @@ enum TaskFinishPc {
     DisarmNode0,
     /// Executing `__zil_async_node_disarm` on wait node 1.
     DisarmNode1,
+    /// Coroutine `drop_fn` frees the heap-allocated frame containing both `%__zil_wait_node`s
+    /// (happens BEFORE `__zil_async_waker_wait_quiesce`!).
+    DropFrameFreeNodes,
     /// Waiting in `__zil_async_waker_wait_quiesce` (fixed protocol only).
     WaitQuiesce,
     /// Published `QUIESCED | RECLAIMABLE`; scope thread may now `free(task)`.
@@ -788,15 +794,20 @@ struct WakerPinState {
     lock_held: [bool; 2],
     prod_pc: [ProducerPc; 2],
     in_flight: u8,
+    nodes_freed: bool,
     task_pc: TaskFinishPc,
 }
 
-fn explore_waker_inflight_quiesce(use_pin_protocol: bool) -> Result<usize, String> {
+fn explore_waker_inflight_quiesce(
+    use_pin_protocol: bool,
+    publish_before_unlink: bool,
+) -> Result<usize, String> {
     let init = WakerPinState {
         node_active: [true, true],
         lock_held: [false, false],
         prod_pc: [ProducerPc::Armed, ProducerPc::Armed],
         in_flight: 0,
+        nodes_freed: false,
         task_pc: TaskFinishPc::Running,
     };
     let mut visited = HashSet::new();
@@ -817,6 +828,11 @@ fn explore_waker_inflight_quiesce(use_pin_protocol: bool) -> Result<usize, Strin
                     if !st.lock_held[pi] {
                         let mut nxt = st;
                         if nxt.node_active[pi] {
+                            if st.nodes_freed {
+                                return Err(format!(
+                                    "WAIT_NODE UAF on load_w (producer {pi}): {st:?}"
+                                ));
+                            }
                             nxt.lock_held[pi] = true;
                             nxt.prod_pc[pi] = ProducerPc::LockedLoadedW;
                         } else {
@@ -835,21 +851,63 @@ fn explore_waker_inflight_quiesce(use_pin_protocol: bool) -> Result<usize, Strin
                         nxt.in_flight += 1;
                         nxt.prod_pc[pi] = ProducerPc::LockedPinned;
                         push(nxt);
+                    } else if publish_before_unlink {
+                        let mut nxt = st;
+                        nxt.node_active[pi] = false;
+                        nxt.prod_pc[pi] = ProducerPc::LockedUnlinkMid;
+                        push(nxt);
                     } else {
-                        // Legacy protocol: unlink + unlock without pinning.
+                        if st.nodes_freed {
+                            return Err(format!("WAIT_NODE UAF on unlink (producer {pi}): {st:?}"));
+                        }
+                        let mut nxt = st;
+                        nxt.prod_pc[pi] = ProducerPc::LockedUnlinkMid;
+                        push(nxt);
+                    }
+                }
+                ProducerPc::LockedPinned => {
+                    if publish_before_unlink {
+                        // Buggy park_unlink_locked order: publish `in_list = 0` BEFORE
+                        // reading/clearing `node->next`/`node->prev`.
+                        let mut nxt = st;
+                        nxt.node_active[pi] = false;
+                        nxt.prod_pc[pi] = ProducerPc::LockedUnlinkMid;
+                        push(nxt);
+                    } else {
+                        // Fixed order: read/clear `node->next`/`node->prev` while `node_active`
+                        // is still true (so fast-path disarm cannot bypass the lock).
+                        if st.nodes_freed {
+                            return Err(format!("WAIT_NODE UAF on unlink (producer {pi}): {st:?}"));
+                        }
+                        let mut nxt = st;
+                        nxt.prod_pc[pi] = ProducerPc::LockedUnlinkMid;
+                        push(nxt);
+                    }
+                }
+                ProducerPc::LockedUnlinkMid => {
+                    if publish_before_unlink {
+                        // Step 2 in buggy order: touch `node->next`/`node->prev` AFTER `in_list = 0`!
+                        if st.nodes_freed {
+                            return Err(format!("WAIT_NODE UAF on unlink (producer {pi}): {st:?}"));
+                        }
+                        let mut nxt = st;
+                        nxt.lock_held[pi] = false;
+                        nxt.prod_pc[pi] = ProducerPc::UnlockedBeforeWake;
+                        push(nxt);
+                    } else {
+                        // Step 2 in fixed order: publish `in_list = 0` (release) as the final
+                        // node access, then release the bucket/shard lock.
+                        if st.nodes_freed {
+                            return Err(format!(
+                                "WAIT_NODE UAF on publish_detached (producer {pi}): {st:?}"
+                            ));
+                        }
                         let mut nxt = st;
                         nxt.node_active[pi] = false;
                         nxt.lock_held[pi] = false;
                         nxt.prod_pc[pi] = ProducerPc::UnlockedBeforeWake;
                         push(nxt);
                     }
-                }
-                ProducerPc::LockedPinned => {
-                    let mut nxt = st;
-                    nxt.node_active[pi] = false;
-                    nxt.lock_held[pi] = false;
-                    nxt.prod_pc[pi] = ProducerPc::UnlockedBeforeWake;
-                    push(nxt);
                 }
                 ProducerPc::UnlockedBeforeWake => {
                     if st.task_pc == TaskFinishPc::Freed {
@@ -903,22 +961,26 @@ fn explore_waker_inflight_quiesce(use_pin_protocol: bool) -> Result<usize, Strin
             TaskFinishPc::DisarmNode1 => {
                 if !st.node_active[1] {
                     let mut nxt = st;
-                    nxt.task_pc = if use_pin_protocol {
-                        TaskFinishPc::WaitQuiesce
-                    } else {
-                        TaskFinishPc::Quiesced
-                    };
+                    nxt.task_pc = TaskFinishPc::DropFrameFreeNodes;
                     push(nxt);
                 } else if !st.lock_held[1] {
                     let mut nxt = st;
                     nxt.node_active[1] = false;
-                    nxt.task_pc = if use_pin_protocol {
-                        TaskFinishPc::WaitQuiesce
-                    } else {
-                        TaskFinishPc::Quiesced
-                    };
+                    nxt.task_pc = TaskFinishPc::DropFrameFreeNodes;
                     push(nxt);
                 }
+            }
+            TaskFinishPc::DropFrameFreeNodes => {
+                // `drop_fn` finishes disarming all wait nodes and frees the heap frame
+                // containing `%__zil_wait_node` BEFORE `__zil_async_waker_wait_quiesce`.
+                let mut nxt = st;
+                nxt.nodes_freed = true;
+                nxt.task_pc = if use_pin_protocol {
+                    TaskFinishPc::WaitQuiesce
+                } else {
+                    TaskFinishPc::Quiesced
+                };
+                push(nxt);
             }
             TaskFinishPc::WaitQuiesce => {
                 if st.in_flight == 0 {
@@ -957,21 +1019,32 @@ fn explore_waker_inflight_quiesce(use_pin_protocol: bool) -> Result<usize, Strin
 
 #[test]
 fn waker_inflight_pin_quiesce_exhaustive_zero_uaf_zero_deadlock() {
-    let states = explore_waker_inflight_quiesce(true).expect(
-        "pinned waker quiesce protocol must have zero UAF, zero deadlock, and zero pin leak",
+    let states = explore_waker_inflight_quiesce(true, false).expect(
+        "pinned waker quiesce + unlink-before-publish protocol must have zero WaitNode/Waker UAF, zero deadlock, and zero pin leak",
     );
     assert!(
-        states >= 100,
-        "expected rich two-producer waker quiesce state space, got only {states} states"
+        states >= 150,
+        "expected rich two-producer waker/wait-node quiesce state space, got only {states} states"
     );
 }
 
 #[test]
 fn waker_legacy_unpinned_unlock_before_wake_is_caught_by_model_checker() {
-    let err = explore_waker_inflight_quiesce(false)
+    let err = explore_waker_inflight_quiesce(false, false)
         .expect_err("legacy unpinned unlock-before-wake MUST fail model check with WAKER UAF");
     assert!(
         err.contains("WAKER UAF on wake"),
+        "unexpected model-checker error: {err}"
+    );
+}
+
+#[test]
+fn wait_node_premature_publish_before_unlink_is_caught_by_model_checker() {
+    let err = explore_waker_inflight_quiesce(true, true).expect_err(
+        "premature in_list=0 publish before WaitNode unlink MUST fail model check with WAIT_NODE UAF",
+    );
+    assert!(
+        err.contains("WAIT_NODE UAF on unlink"),
         "unexpected model-checker error: {err}"
     );
 }

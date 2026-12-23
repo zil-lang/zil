@@ -60,8 +60,6 @@ entry:\n\
 }}\n\
 define internal void @__zil_park_unlink_locked(ptr %b, ptr %node) {{\n\
 entry:\n\
-  %in_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 0\n\
-  store atomic i32 0, ptr %in_p release, align 4\n\
   %wc_p = getelementptr inbounds %__zil_park_bucket, ptr %b, i32 0, i32 3\n\
   %__wdec = atomicrmw sub ptr %wc_p, i32 1 release, align 4\n\
   %nx_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 7\n\
@@ -86,10 +84,14 @@ after_pv:\n\
 fix_nx:\n\
   %nx_pv_p = getelementptr inbounds %__zil_wait_node, ptr %nx, i32 0, i32 8\n\
   store ptr %pv, ptr %nx_pv_p\n\
-  ret void\n\
+  br label %publish_unlinked\n\
 fix_tail:\n\
   %tl_p = getelementptr inbounds %__zil_park_bucket, ptr %b, i32 0, i32 2\n\
   store ptr %pv, ptr %tl_p\n\
+  br label %publish_unlinked\n\
+publish_unlinked:\n\
+  %in_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 0\n\
+  store atomic i32 0, ptr %in_p release, align 4\n\
   ret void\n\
 }}\n\
 define {linkage}void @__zil_async_node_disarm(ptr %node) {{\n\
