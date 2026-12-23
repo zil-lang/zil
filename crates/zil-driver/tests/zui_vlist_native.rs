@@ -3,17 +3,19 @@
 //! ZUI Virtual List with Async Search application (`examples/mainline/zui-vlist/`).
 //!
 //! Exercises:
-//! - Unified `event_loop.AppController<@c>` shared by both `main.zil` and `win32_host.zil`
+//! - Unified `event_loop.AppController<@c>` on `@w` managed by `serial @w {}` and shared
+//!   by both `main.zil` and `win32_host.zil` (zero atomics, zero `Cell`, zero `Mutex`)
 //! - 10,000-item deterministic catalog virtualized through `Pool<RowWidget<@c>>`
 //!   and `Vec<VisibleSlot<@self.pool>>` (only ~16-20 visible rows materialized at once)
 //! - Scope-allocated chrome widgets (`Vec<dyn Widget@w>`) and `(dyn Fn^)@w`
-//!   selection callbacks (zero heap per widget/callback)
+//!   selection & search-chunk callbacks (zero heap per widget/callback)
 //! - `std.ui_layout` deterministic frame & scrollbar geometry + `layout.hit_test_row`
 //! - Multi-character query editing (`'4'` -> 1,111 matches, `'2'` -> `"42"` -> 111 matches,
-//!   `Backspace` -> `"4"` -> 1,111 matches) with `std.task` chunked async search & `query_gen` superseding
+//!   `Backspace` -> `"4"` -> 1,111 matches) with direct `serial @w {}` chunked async search & `query_gen` superseding
 //! - Mid-search `CloseWindow` cancellation, quiescence, and exact `rows_created == rows_destroyed`
-//! - Win32 GDI host (`win32_host.zil`) full semantic + independent `zil-check` verification
-//!   on host & `win64` profiles, plus native Windows `Stage::Build` + `ZIL_ZUI_WIN32_SMOKE=1` run
+//! - Win32 GDI host (`win32_host.zil`) keeping `GetMessageW` strictly outside `serial @w {}`,
+//!   full semantic + independent `zil-check` verification on host & `win64` profiles, plus
+//!   native Windows `Stage::Build` + `ZIL_ZUI_WIN32_SMOKE=1` run
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
