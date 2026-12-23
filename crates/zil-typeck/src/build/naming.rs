@@ -210,6 +210,7 @@ pub fn eval_ct_type_expr<'a>(
         &synthetic_thir,
         Vec::new(),
         Vec::new(),
+        Vec::new(),
         sig.clone(),
     );
     b.function(&synthetic_thir);

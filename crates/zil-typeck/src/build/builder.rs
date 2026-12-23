@@ -7,6 +7,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         thir: &ThirFn,
         subst: Vec<Ty>,
         scope_addrs: Vec<ScopeAddr>,
+        scope_eq: Vec<u32>,
         sig: FnSig,
     ) -> Self {
         let mut b = Builder {
@@ -14,6 +15,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             owner_fn,
             subst,
             scope_addrs,
+            scope_eq,
             param_scope_arenas: HashMap::new(),
             param_task_scopes: HashMap::new(),
             locals: Vec::new(),
@@ -74,14 +76,28 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         &self.mono.module.tys
     }
 
+    fn owner_scope_addr_specs(&self) -> Vec<ScopeAddrSpec> {
+        let n = self.mono.items.func(self.owner_fn).region_params.len();
+        let len = n.max(self.scope_addrs.len());
+        if len == 0 {
+            return Vec::new();
+        }
+        (0..len)
+            .map(|i| {
+                ScopeAddrSpec::Concrete(
+                    self.scope_addrs
+                        .get(i)
+                        .copied()
+                        .unwrap_or(ScopeAddr::Native),
+                )
+            })
+            .collect()
+    }
+
     pub(super) fn ty(&mut self, ty: Ty, span: Span) -> TyId {
         let mut t = self.mono.types.subst(ty, &self.subst);
-        if !self.scope_addrs.is_empty() {
-            let specs: Vec<ScopeAddrSpec> = self
-                .scope_addrs
-                .iter()
-                .map(|&a| ScopeAddrSpec::Concrete(a))
-                .collect();
+        let specs = self.owner_scope_addr_specs();
+        if !specs.is_empty() {
             t = self.mono.types.subst_scope_addrs(t, &specs);
         }
         match self.mono.lower_ty(t, span) {
@@ -95,12 +111,8 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
 
     pub(super) fn closed(&mut self, ty: Ty) -> Ty {
         let mut t = self.mono.types.subst(ty, &self.subst);
-        if !self.scope_addrs.is_empty() {
-            let specs: Vec<ScopeAddrSpec> = self
-                .scope_addrs
-                .iter()
-                .map(|&a| ScopeAddrSpec::Concrete(a))
-                .collect();
+        let specs = self.owner_scope_addr_specs();
+        if !specs.is_empty() {
             t = self.mono.types.subst_scope_addrs(t, &specs);
         }
         let t = self.mono.resolve_opaque_ty(t);
@@ -356,10 +368,16 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             .iter()
             .map(|a| self.resolve_scope_addr(*a))
             .collect();
-        let Some(f) = self
-            .mono
-            .instance_scoped(plan.close_fn, closed, closed_scope_addrs, span)
-        else {
+        let Some(f) = self.mono.instance_scoped_with_sharing(
+            plan.close_fn,
+            closed,
+            closed_scope_addrs,
+            &[],
+            &self.scope_eq,
+            &[],
+            None,
+            span,
+        ) else {
             self.failed = true;
             return;
         };
@@ -1522,7 +1540,16 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             }
             ExprKind::FnRef { func, type_args } => {
                 let closed: Vec<Ty> = type_args.iter().map(|a| self.closed(*a)).collect();
-                match self.mono.instance(*func, closed, e.span) {
+                match self.mono.instance_scoped_with_sharing(
+                    *func,
+                    closed,
+                    Vec::new(),
+                    &[],
+                    &self.scope_eq,
+                    &[],
+                    None,
+                    e.span,
+                ) {
                     Some(id) => Rvalue::FnRef(id),
                     None => {
                         self.failed = true;

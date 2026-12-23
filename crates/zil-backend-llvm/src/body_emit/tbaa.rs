@@ -181,13 +181,219 @@ pub(super) fn tbaa_record_layout(
     })
 }
 
+/// Formats a deterministic, region-erased structural type key for TBAA struct nodes.
+///
+/// Erasing `Region` ensures that `Boxed<@a>`, `Boxed<@b>`, and `Boxed<@static>`
+/// (same nominal `AdtId`, same non-region type arguments, same `ScopeAddr` layout)
+/// map to the exact same TBAA struct node — keeping LLVM `-O2` TBAA 100% sound
+/// across both aliased scope instantiations (`f<@s, @s>`) and inlining into
+/// concrete-scope callers, while keeping distinct ADTs and distinct `ScopeAddr`
+/// layouts (`Native` vs `U32` vs `U16`) separate.
+fn format_tbaa_erased_ty(tys: &TyTable, id: TyId, visiting: &mut Vec<TyId>, out: &mut String) {
+    if visiting.contains(&id) {
+        let _ = write!(out, "rec{}", id.0);
+        return;
+    }
+    let Some(kind) = tys.get(id) else {
+        out.push_str("unk");
+        return;
+    };
+    visiting.push(id);
+    match kind {
+        TyKind::Unit => out.push_str("unit"),
+        TyKind::Bool => out.push_str("bool"),
+        TyKind::Never => out.push_str("never"),
+        TyKind::Int(i) => {
+            let s = match i {
+                IntTy::I8 => "i8",
+                IntTy::I16 => "i16",
+                IntTy::I32 => "i32",
+                IntTy::I64 => "i64",
+                IntTy::Isize => "isize",
+                IntTy::U8 => "u8",
+                IntTy::U16 => "u16",
+                IntTy::U32 => "u32",
+                IntTy::U64 => "u64",
+                IntTy::Usize => "usize",
+            };
+            out.push_str(s);
+        }
+        TyKind::Float(f) => out.push_str(match f {
+            FloatTy::F32 => "f32",
+            FloatTy::F64 => "f64",
+        }),
+        TyKind::Ref {
+            mutability,
+            pointee,
+            ..
+        } => {
+            out.push_str(match mutability {
+                zil_ir::body::Mutability::Shared => "ref_s_",
+                zil_ir::body::Mutability::Exclusive => "ref_m_",
+            });
+            format_tbaa_erased_ty(tys, *pointee, visiting, out);
+        }
+        TyKind::ScopePtr { addr, pointee, .. } => {
+            out.push_str(match addr {
+                ScopeAddr::Native => "sp_nat_",
+                ScopeAddr::U32 => "sp_u32_",
+                ScopeAddr::U16 => "sp_u16_",
+            });
+            format_tbaa_erased_ty(tys, *pointee, visiting, out);
+        }
+        TyKind::RawPtr { write, pointee } => {
+            out.push_str(if *write { "raw_w_" } else { "raw_r_" });
+            format_tbaa_erased_ty(tys, *pointee, visiting, out);
+        }
+        TyKind::Tuple(elems) => {
+            out.push_str("tup(");
+            for (i, &e) in elems.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                format_tbaa_erased_ty(tys, e, visiting, out);
+            }
+            out.push(')');
+        }
+        TyKind::Array { element, length } => {
+            out.push_str("arr[");
+            format_tbaa_erased_ty(tys, *element, visiting, out);
+            let _ = write!(out, ";{length}]");
+        }
+        TyKind::Slice(element) => {
+            out.push_str("slice[");
+            format_tbaa_erased_ty(tys, *element, visiting, out);
+            out.push(']');
+        }
+        TyKind::Adt { adt, args } => {
+            let _ = write!(out, "adt{}", adt.0);
+            if let Some(ga) = tys.get_args(*args)
+                && !ga.tys.is_empty()
+            {
+                out.push('<');
+                for (i, &t) in ga.tys.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    format_tbaa_erased_ty(tys, t, visiting, out);
+                }
+                out.push('>');
+            }
+        }
+        TyKind::ErrorUnion { ok, err } => {
+            out.push_str("eu(");
+            format_tbaa_erased_ty(tys, *ok, visiting, out);
+            out.push(',');
+            format_tbaa_erased_ty(tys, *err, visiting, out);
+            out.push(')');
+        }
+        TyKind::FnPtr { params, result } => {
+            out.push_str("fn(");
+            for (i, &p) in params.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                format_tbaa_erased_ty(tys, p, visiting, out);
+            }
+            out.push_str(")->");
+            format_tbaa_erased_ty(tys, *result, visiting, out);
+        }
+        TyKind::Closure { def, .. } => {
+            let _ = write!(out, "cl{}", def.0);
+        }
+        TyKind::Dyn { def, .. } => {
+            let _ = write!(out, "dyn{}", def.0);
+        }
+        TyKind::BoxDyn { def, context, .. } => {
+            let _ = write!(out, "bdyn{}", def.0);
+            if let Some(c) = context {
+                out.push('(');
+                format_tbaa_erased_ty(tys, *c, visiting, out);
+                out.push(')');
+            }
+        }
+        TyKind::Param(i) => {
+            let _ = write!(out, "p{i}");
+        }
+        TyKind::Opaque(op) => match op {
+            OpaqueTy::ForeignHandle => out.push_str("op_fh"),
+            OpaqueTy::CVoid => out.push_str("op_cvoid"),
+            OpaqueTy::CWideString => out.push_str("op_cwstr"),
+            OpaqueTy::SyncCell(k) => {
+                let _ = write!(out, "op_sc_{k:?}");
+            }
+            OpaqueTy::ScopeArena { addr } => out.push_str(match addr {
+                ScopeAddr::Native => "op_sa_nat",
+                ScopeAddr::U32 => "op_sa_u32",
+                ScopeAddr::U16 => "op_sa_u16",
+            }),
+            OpaqueTy::Mutex { payload } => {
+                out.push_str("op_mtx(");
+                format_tbaa_erased_ty(tys, *payload, visiting, out);
+                out.push(')');
+            }
+            OpaqueTy::MutexGuard { payload, .. } => {
+                out.push_str("op_mxg(");
+                format_tbaa_erased_ty(tys, *payload, visiting, out);
+                out.push(')');
+            }
+            OpaqueTy::ForeignCallback { params, result } => {
+                out.push_str("op_fcb(");
+                for (i, &p) in params.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    format_tbaa_erased_ty(tys, p, visiting, out);
+                }
+                out.push_str(")->");
+                format_tbaa_erased_ty(tys, *result, visiting, out);
+            }
+            OpaqueTy::Pool { element } => {
+                out.push_str("op_pool(");
+                format_tbaa_erased_ty(tys, *element, visiting, out);
+                out.push(')');
+            }
+            OpaqueTy::Vec { element } => {
+                out.push_str("op_vec(");
+                format_tbaa_erased_ty(tys, *element, visiting, out);
+                out.push(')');
+            }
+            OpaqueTy::VecIntoIter { element } => {
+                out.push_str("op_veci(");
+                format_tbaa_erased_ty(tys, *element, visiting, out);
+                out.push(')');
+            }
+            OpaqueTy::Cell { inner } => {
+                out.push_str("op_cell(");
+                format_tbaa_erased_ty(tys, *inner, visiting, out);
+                out.push(')');
+            }
+            OpaqueTy::PoolKey { .. } => out.push_str("op_pkey"),
+            OpaqueTy::AsyncTaskScope { .. } => out.push_str("op_ats"),
+            OpaqueTy::AsyncTask { result, .. } => {
+                out.push_str("op_at(");
+                format_tbaa_erased_ty(tys, *result, visiting, out);
+                out.push(')');
+            }
+            OpaqueTy::AsyncTaskGroup => out.push_str("op_atg"),
+            OpaqueTy::AsyncTaskReservation { result, .. } => {
+                out.push_str("op_atr(");
+                format_tbaa_erased_ty(tys, *result, visiting, out);
+                out.push(')');
+            }
+            OpaqueTy::SerialExec => out.push_str("op_ser"),
+        },
+    }
+    visiting.pop();
+}
+
 #[derive(Default)]
 pub(super) struct TbaaTable {
     pub(super) nodes: Vec<String>,
     pub(super) char_node: Option<u32>,
     pub(super) nonneg_len_range: Option<u32>,
     pub(super) scalar_nodes: std::collections::HashMap<TbaaScalarKind, u32>,
-    pub(super) struct_nodes: std::collections::HashMap<TyId, u32>,
+    pub(super) struct_nodes: std::collections::HashMap<String, u32>,
     pub(super) access_tags: std::collections::HashMap<(u32, u32, u64), u32>,
 }
 
@@ -231,7 +437,10 @@ impl TbaaTable {
     }
 
     pub(super) fn struct_node(&mut self, tys: &TyTable, id: TyId) -> Option<u32> {
-        if let Some(&nid) = self.struct_nodes.get(&id) {
+        let mut label = String::from("zil.struct.");
+        let mut label_vis = Vec::new();
+        format_tbaa_erased_ty(tys, id, &mut label_vis, &mut label);
+        if let Some(&nid) = self.struct_nodes.get(&label) {
             return Some(nid);
         }
         let mut visiting = Vec::new();
@@ -245,13 +454,13 @@ impl TbaaTable {
             };
             entries.push((fnid, off));
         }
-        let mut body = format!("!{{!\"zil.struct.{}\"", id.0);
+        let mut body = format!("!{{!\"{label}\"");
         for (fnid, off) in entries {
             let _ = write!(body, ", !{fnid}, i64 {off}");
         }
         body.push('}');
         let nid = self.push_node(body);
-        self.struct_nodes.insert(id, nid);
+        self.struct_nodes.insert(label, nid);
         Some(nid)
     }
 
@@ -344,6 +553,7 @@ pub(super) fn eligible_noalias_params(module: &Module, func: &Function) -> Vec<b
         || func.body.closure.is_some()
         || !func.sig.state_contracts.is_empty()
         || func.name.contains("::")
+        || func.name.contains("$seq_")
     {
         return flags;
     }

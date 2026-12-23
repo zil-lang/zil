@@ -1320,6 +1320,7 @@ impl CompilationSession {
 
             let typeck_limits = TypeckLimits {
                 instances: options.limits.max_functions,
+                ..TypeckLimits::default()
             };
             let analysis_steps = options.limits.max_analysis_steps as u64;
             let mut used_incremental = false;

@@ -61,6 +61,11 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 let callee_regions = decl.region_params.len() as u32;
                 let callee_placing = decl.placing_scope_params.clone();
                 let callee_task_scopes = decl.task_scope_params.clone();
+                let callee_param_tys: Vec<Ty> = if callee_regions > 0 {
+                    decl.params.iter().map(|p| p.ty).collect()
+                } else {
+                    Vec::new()
+                };
                 for r_idx in 0..callee_regions {
                     let addr = closed_scope_addrs
                         .get(r_idx as usize)
@@ -88,10 +93,160 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         return;
                     }
                 }
-                let Some(f) = self
-                    .mono
-                    .instance_scoped(*callee, closed, closed_scope_addrs, span)
-                else {
+                #[derive(Clone, Copy, PartialEq, Eq)]
+                enum CallScopeOrigin {
+                    LocalArena(LocalId),
+                    StructLocal(LocalId),
+                    ParamClass(u32),
+                    ArgLocal(LocalId),
+                    Distinct(u32),
+                }
+                let mut callee_scope_eq = Vec::new();
+                let mut seeded_region_map: Vec<(u32, u32)> = Vec::new();
+                let mut unshared_tag: Option<u64> = None;
+                if callee_regions > 0 {
+                    let mut region_bindings: Vec<Option<Option<u32>>> =
+                        vec![None; callee_regions as usize];
+                    let closed_arg_tys: Vec<Ty> = args.iter().map(|a| self.closed(a.ty)).collect();
+                    let addr_specs: Vec<ScopeAddrSpec> = closed_scope_addrs
+                        .iter()
+                        .map(|&a| ScopeAddrSpec::Concrete(a))
+                        .collect();
+                    for (&p_ty, &a_ty) in callee_param_tys.iter().zip(&closed_arg_tys) {
+                        let mut p_sub = self.mono.types.subst(p_ty, &closed);
+                        if !addr_specs.is_empty() {
+                            p_sub = self.mono.types.subst_scope_addrs(p_sub, &addr_specs);
+                        }
+                        self.mono
+                            .types
+                            .collect_region_bindings(p_sub, a_ty, &mut region_bindings);
+                    }
+                    let mut origins: Vec<CallScopeOrigin> =
+                        Vec::with_capacity(callee_regions as usize);
+                    for r_idx in 0..callee_regions {
+                        let origin = if let Some(&(_, target, _)) =
+                            scope_args.iter().find(|(r, _, _)| *r == r_idx)
+                        {
+                            match target {
+                                ScopeTarget::LocalArena(lid) => CallScopeOrigin::LocalArena(lid),
+                                ScopeTarget::StructLocal { local, .. } => {
+                                    CallScopeOrigin::StructLocal(local)
+                                }
+                                ScopeTarget::ParamArena(caller_r) => {
+                                    let rep = self
+                                        .scope_eq
+                                        .get(caller_r as usize)
+                                        .copied()
+                                        .unwrap_or(caller_r);
+                                    CallScopeOrigin::ParamClass(rep)
+                                }
+                            }
+                        } else if let Some(caller_r) = region_bindings
+                            .get(r_idx as usize)
+                            .copied()
+                            .flatten()
+                            .flatten()
+                        {
+                            let rep = self
+                                .scope_eq
+                                .get(caller_r as usize)
+                                .copied()
+                                .unwrap_or(caller_r);
+                            CallScopeOrigin::ParamClass(rep)
+                        } else {
+                            // Fallback for non-ScopePtr wrappers passed by local variable:
+                            // if two parameters referencing distinct callee scope params
+                            // receive the exact same local variable, treat them as aliased.
+                            let mut matched_local = None;
+                            for (&p_ty, arg_expr) in callee_param_tys.iter().zip(args) {
+                                let mut probe = vec![None; callee_regions as usize];
+                                self.mono
+                                    .types
+                                    .collect_region_bindings(p_ty, p_ty, &mut probe);
+                                if probe.get(r_idx as usize).copied().flatten().flatten()
+                                    == Some(r_idx)
+                                {
+                                    let arg_lid = if let ExprKind::Local(lid) = &arg_expr.kind {
+                                        Some(*lid)
+                                    } else if let ExprKind::Borrow { place, .. } = &arg_expr.kind
+                                        && let ExprKind::Local(lid) = &place.kind
+                                    {
+                                        Some(*lid)
+                                    } else {
+                                        None
+                                    };
+                                    if arg_lid.is_some() {
+                                        matched_local = arg_lid;
+                                        break;
+                                    }
+                                }
+                            }
+                            match matched_local {
+                                Some(lid) => CallScopeOrigin::ArgLocal(lid),
+                                None => CallScopeOrigin::Distinct(r_idx),
+                            }
+                        };
+                        if let CallScopeOrigin::ParamClass(caller_rep) = origin
+                            && !seeded_region_map.iter().any(|&(src, _)| src == caller_rep)
+                        {
+                            seeded_region_map.push((caller_rep, r_idx));
+                        }
+                        origins.push(origin);
+                    }
+                    if callee_regions >= 2 {
+                        callee_scope_eq = origins
+                            .iter()
+                            .map(|o| {
+                                origins.iter().position(|x| x == o).expect("origin present") as u32
+                            })
+                            .collect();
+                    }
+                    if !self.mono.limits.share_generics {
+                        // Deterministic FNV-1a 64-bit tag of caller + concrete scope origins
+                        // to model unshared per-scope monomorphization in A/B benchmarks.
+                        let mut h: u64 = 0xcbf29ce484222325;
+                        let mut mix = |v: u64| {
+                            h ^= v;
+                            h = h.wrapping_mul(0x100000001b3);
+                        };
+                        mix(u64::from(self.owner_fn.0));
+                        for &o in &origins {
+                            match o {
+                                CallScopeOrigin::LocalArena(lid) => {
+                                    mix(1);
+                                    mix(u64::from(lid.0));
+                                }
+                                CallScopeOrigin::StructLocal(lid) => {
+                                    mix(2);
+                                    mix(u64::from(lid.0));
+                                }
+                                CallScopeOrigin::ParamClass(c) => {
+                                    mix(3);
+                                    mix(u64::from(c));
+                                }
+                                CallScopeOrigin::ArgLocal(lid) => {
+                                    mix(4);
+                                    mix(u64::from(lid.0));
+                                }
+                                CallScopeOrigin::Distinct(i) => {
+                                    mix(5);
+                                    mix(u64::from(i));
+                                }
+                            }
+                        }
+                        unshared_tag = Some(h);
+                    }
+                }
+                let Some(f) = self.mono.instance_scoped_with_sharing(
+                    *callee,
+                    closed,
+                    closed_scope_addrs,
+                    &callee_scope_eq,
+                    &self.scope_eq,
+                    &seeded_region_map,
+                    unshared_tag,
+                    span,
+                ) else {
                     self.failed = true;
                     return;
                 };
@@ -668,7 +823,16 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 };
                 full_args.extend(closed_method_args);
                 let operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
-                let Some(f) = self.mono.instance(fn_ref, full_args, span) else {
+                let Some(f) = self.mono.instance_scoped_with_sharing(
+                    fn_ref,
+                    full_args,
+                    Vec::new(),
+                    &[],
+                    &self.scope_eq,
+                    &[],
+                    None,
+                    span,
+                ) else {
                     self.failed = true;
                     return;
                 };
@@ -1669,6 +1833,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             &synthetic_thir,
             subst,
             self.scope_addrs.clone(),
+            self.scope_eq.clone(),
             sig.clone(),
         );
         b.function(&synthetic_thir);
