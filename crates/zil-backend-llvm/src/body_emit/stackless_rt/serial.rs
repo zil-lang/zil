@@ -190,27 +190,51 @@ define internal void @__zil_serial_exec_yield(ptr %exec, ptr %w) {{\n\
 entry:\n\
   %mu_p = getelementptr inbounds %__zil_serial_exec, ptr %exec, i32 0, i32 0\n\
   call void @__zil_os_mu_lock(ptr %mu_p)\n\
-  %wnx_p = getelementptr inbounds %__zil_waker, ptr %w, i32 0, i32 4\n\
-  store ptr null, ptr %wnx_p\n\
-  %qh_p = getelementptr inbounds %__zil_serial_exec, ptr %exec, i32 0, i32 1\n\
-  %qt_p = getelementptr inbounds %__zil_serial_exec, ptr %exec, i32 0, i32 2\n\
-  %tl = load ptr, ptr %qt_p\n\
-  %is_empty = icmp eq ptr %tl, null\n\
-  br i1 %is_empty, label %push_first, label %push_link\n\
-push_first:\n\
-  store ptr %w, ptr %qh_p\n\
-  store ptr %w, ptr %qt_p\n\
-  br label %handoff\n\
-push_link:\n\
-  %tnx_p = getelementptr inbounds %__zil_waker, ptr %tl, i32 0, i32 4\n\
-  store ptr %w, ptr %tnx_p\n\
-  store ptr %w, ptr %qt_p\n\
-  br label %handoff\n\
-handoff:\n\
   %pwt_p = getelementptr inbounds %__zil_serial_exec, ptr %exec, i32 0, i32 4\n\
   %pwt = load i32, ptr %pwt_p\n\
   %want_p = icmp ne i32 %pwt, 0\n\
-  br i1 %want_p, label %wake_parent, label %pop_next\n\
+  br i1 %want_p, label %push_and_wake_parent, label %chk_empty\n\
+chk_empty:\n\
+  %qh_p = getelementptr inbounds %__zil_serial_exec, ptr %exec, i32 0, i32 1\n\
+  %hd = load ptr, ptr %qh_p\n\
+  %is_sole = icmp eq ptr %hd, null\n\
+  br i1 %is_sole, label %fast_self, label %rotate_fifo\n\
+fast_self:\n\
+  call void @__zil_os_mu_unlock(ptr %mu_p)\n\
+  call void @__zil_async_pool_enqueue_requeue(ptr %w)\n\
+  ret void\n\
+rotate_fifo:\n\
+  %wnx_p = getelementptr inbounds %__zil_waker, ptr %w, i32 0, i32 4\n\
+  store ptr null, ptr %wnx_p\n\
+  %qt_p = getelementptr inbounds %__zil_serial_exec, ptr %exec, i32 0, i32 2\n\
+  %tl = load ptr, ptr %qt_p\n\
+  %tnx_p = getelementptr inbounds %__zil_waker, ptr %tl, i32 0, i32 4\n\
+  store ptr %w, ptr %tnx_p\n\
+  store ptr %w, ptr %qt_p\n\
+  %nx_p = getelementptr inbounds %__zil_waker, ptr %hd, i32 0, i32 4\n\
+  %nx = load ptr, ptr %nx_p\n\
+  store ptr null, ptr %nx_p\n\
+  store ptr %nx, ptr %qh_p\n\
+  call void @__zil_os_mu_unlock(ptr %mu_p)\n\
+  call void @__zil_async_pool_enqueue_requeue(ptr %hd)\n\
+  ret void\n\
+push_and_wake_parent:\n\
+  %pwnx_p = getelementptr inbounds %__zil_waker, ptr %w, i32 0, i32 4\n\
+  store ptr null, ptr %pwnx_p\n\
+  %pqh_p = getelementptr inbounds %__zil_serial_exec, ptr %exec, i32 0, i32 1\n\
+  %pqt_p = getelementptr inbounds %__zil_serial_exec, ptr %exec, i32 0, i32 2\n\
+  %ptl = load ptr, ptr %pqt_p\n\
+  %pis_empty = icmp eq ptr %ptl, null\n\
+  br i1 %pis_empty, label %ppush_first, label %ppush_link\n\
+ppush_first:\n\
+  store ptr %w, ptr %pqh_p\n\
+  store ptr %w, ptr %pqt_p\n\
+  br label %wake_parent\n\
+ppush_link:\n\
+  %ptnx_p = getelementptr inbounds %__zil_waker, ptr %ptl, i32 0, i32 4\n\
+  store ptr %w, ptr %ptnx_p\n\
+  store ptr %w, ptr %pqt_p\n\
+  br label %wake_parent\n\
 wake_parent:\n\
   store i32 0, ptr %pwt_p\n\
   %pht_p = getelementptr inbounds %__zil_serial_exec, ptr %exec, i32 0, i32 6\n\
@@ -220,21 +244,6 @@ wake_parent:\n\
   store ptr null, ptr %pw_p\n\
   call void @__zil_async_waker_wake(ptr %pw)\n\
   call void @__zil_os_mu_unlock(ptr %mu_p)\n\
-  ret void\n\
-pop_next:\n\
-  %hd = load ptr, ptr %qh_p\n\
-  %nx_p = getelementptr inbounds %__zil_waker, ptr %hd, i32 0, i32 4\n\
-  %nx = load ptr, ptr %nx_p\n\
-  store ptr null, ptr %nx_p\n\
-  store ptr %nx, ptr %qh_p\n\
-  %now_empty = icmp eq ptr %nx, null\n\
-  br i1 %now_empty, label %clear_tail, label %unlock_and_dispatch\n\
-clear_tail:\n\
-  store ptr null, ptr %qt_p\n\
-  br label %unlock_and_dispatch\n\
-unlock_and_dispatch:\n\
-  call void @__zil_os_mu_unlock(ptr %mu_p)\n\
-  call void @__zil_async_pool_enqueue_global(ptr %hd)\n\
   ret void\n\
 }}\n\
 define internal void @__zil_serial_exec_release(ptr %exec) {{\n\
@@ -273,7 +282,7 @@ clear_tail:\n\
   br label %unlock_and_dispatch\n\
 unlock_and_dispatch:\n\
   call void @__zil_os_mu_unlock(ptr %mu_p)\n\
-  call void @__zil_async_pool_enqueue_global(ptr %hd)\n\
+  call void @__zil_async_pool_enqueue_requeue(ptr %hd)\n\
   ret void\n\
 set_free:\n\
   %tok_p = getelementptr inbounds %__zil_serial_exec, ptr %exec, i32 0, i32 3\n\

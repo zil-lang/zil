@@ -218,6 +218,7 @@ struct Construction<'a> {
     locals: HashMap<&'a str, Handle>,
     blocks: HashMap<&'a str, Handle>,
     tbaa_kind: c_uint,
+    range_kind: c_uint,
     tbaa_md: HashMap<u32, Handle>,
 }
 impl<'a> Construction<'a> {
@@ -659,7 +660,7 @@ impl<'a> Construction<'a> {
         if out.is_null() {
             return Err(error(ErrorKind::Emit, "LLVMBuilder returned NULL"));
         }
-        if let Some(tid) = inst.tbaa {
+        if let Some(tid) = inst.tbaa() {
             let md = *self
                 .tbaa_md
                 .get(&tid)
@@ -669,6 +670,18 @@ impl<'a> Construction<'a> {
             unsafe {
                 let md_val = LLVMMetadataAsValue(self.context, md);
                 LLVMSetMetadata(out, self.tbaa_kind, md_val);
+            }
+        }
+        if let Some(rid) = inst.range() {
+            let md = *self
+                .tbaa_md
+                .get(&rid)
+                .ok_or_else(|| error(ErrorKind::Verify, format!("unbuilt range node !{rid}")))?;
+            // SAFETY: preflight verified `!rid` is a valid range metadata node in
+            // this context and `out` is a `Load` instruction of integer type.
+            unsafe {
+                let md_val = LLVMMetadataAsValue(self.context, md);
+                LLVMSetMetadata(out, self.range_kind, md_val);
             }
         }
         if let Some(name) = &inst.result {
@@ -790,6 +803,7 @@ pub(super) fn build(
         return Err(error(ErrorKind::Emit, "LLVM builder creation failed"));
     }
     let tbaa_kind = unsafe { LLVMGetMDKindIDInContext(context, c"tbaa".as_ptr(), 4) };
+    let range_kind = unsafe { LLVMGetMDKindIDInContext(context, c"range".as_ptr(), 5) };
     let mut state = Construction {
         context,
         module: &module,
@@ -800,6 +814,7 @@ pub(super) fn build(
         locals: HashMap::with_capacity(128),
         blocks: HashMap::with_capacity(32),
         tbaa_kind,
+        range_kind,
         tbaa_md: HashMap::new(),
     };
     let i64_ty = state.ty(&m::Ty::Int(64))?;

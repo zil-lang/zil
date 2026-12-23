@@ -117,6 +117,7 @@ fn parse_tbaa_node(line: &str) -> Result<TbaaNode, StructuredBuildError> {
             } else if cur.eat_word("i64") {
                 cur.skip_ws();
                 let start = cur.pos;
+                let neg = cur.eat_char('-');
                 while let Some(c) = cur.peek_char() {
                     if c.is_ascii_digit() {
                         cur.advance(1);
@@ -124,7 +125,13 @@ fn parse_tbaa_node(line: &str) -> Result<TbaaNode, StructuredBuildError> {
                         break;
                     }
                 }
-                let val = cur.s[start..cur.pos].parse::<u64>().map_err(|_| {
+                let tok = &cur.s[start..cur.pos];
+                let val = if neg {
+                    tok.parse::<i64>().map(|v| v as u64)
+                } else {
+                    tok.parse::<u64>()
+                }
+                .map_err(|_| {
                     StructuredBuildError::new(format!("invalid i64 metadata operand in: {line}"))
                 })?;
                 operands.push(TbaaOperand::I64(val));
@@ -399,6 +406,10 @@ fn parse_fn_header(
                 cur.advance("signext".len());
                 result_attrs.push(Attr::SignExt);
             }
+            Some("noalias") => {
+                cur.advance("noalias".len());
+                result_attrs.push(Attr::NoAlias);
+            }
             _ => break,
         }
     }
@@ -483,6 +494,18 @@ fn parse_fn_header(
             Some("nonlazybind") => {
                 cur.advance("nonlazybind".len());
                 fn_attrs.push(Attr::NonLazyBind);
+            }
+            Some("cold") => {
+                cur.advance("cold".len());
+                fn_attrs.push(Attr::Cold);
+            }
+            Some("nounwind") => {
+                cur.advance("nounwind".len());
+                fn_attrs.push(Attr::NoUnwind);
+            }
+            Some("willreturn") => {
+                cur.advance("willreturn".len());
+                fn_attrs.push(Attr::WillReturn);
             }
             None => break,
             Some(other) => {
@@ -610,6 +633,7 @@ fn parse_instruction(stmt: &str) -> Result<Inst, StructuredBuildError> {
         .ok_or_else(|| StructuredBuildError::new(format!("missing opcode in: {stmt}")))?;
 
     let mut tbaa: Option<u32> = None;
+    let mut range: Option<u32> = None;
     let op = match opcode {
         "alloca" => {
             let ty = cur.parse_type()?;
@@ -644,7 +668,7 @@ fn parse_instruction(stmt: &str) -> Result<Inst, StructuredBuildError> {
                 cur.expect_word("ptr")?;
                 let ptr = cur.parse_val(&Ty::Ptr)?;
                 let align = parse_optional_align(&mut cur)?;
-                tbaa = parse_optional_tbaa(&mut cur)?;
+                (tbaa, range) = parse_optional_load_md(&mut cur)?;
                 Op::Load { ty, ptr, align }
             }
         }
@@ -1033,7 +1057,7 @@ fn parse_instruction(stmt: &str) -> Result<Inst, StructuredBuildError> {
         }
     };
 
-    Ok(Inst::new(result, op).with_tbaa(tbaa))
+    Ok(Inst::new(result, op).with_tbaa(tbaa).with_range(range))
 }
 
 fn natural_align(ty: &Ty) -> u32 {
@@ -1071,6 +1095,34 @@ fn parse_optional_tbaa(cur: &mut Cursor<'_>) -> Result<Option<u32>, StructuredBu
         cur.pos = saved;
     }
     Ok(None)
+}
+
+fn parse_optional_load_md(
+    cur: &mut Cursor<'_>,
+) -> Result<(Option<u32>, Option<u32>), StructuredBuildError> {
+    let mut tbaa = None;
+    let mut range = None;
+    loop {
+        cur.skip_ws();
+        let saved = cur.pos;
+        if !cur.eat_char(',') {
+            break;
+        }
+        cur.skip_ws();
+        if cur.eat_str("!tbaa") {
+            cur.skip_ws();
+            cur.expect_char('!')?;
+            tbaa = Some(cur.parse_u32()?);
+        } else if cur.eat_str("!range") {
+            cur.skip_ws();
+            cur.expect_char('!')?;
+            range = Some(cur.parse_u32()?);
+        } else {
+            cur.pos = saved;
+            break;
+        }
+    }
+    Ok((tbaa, range))
 }
 
 fn parse_ordering(cur: &mut Cursor<'_>) -> Result<AtomicOrdering, StructuredBuildError> {
@@ -2011,5 +2063,74 @@ entry:
             .expect("structured concurrency IR must parse into structured LLVM API model");
         zil_llvm_api::validate_module(&module)
             .expect("structured concurrency 3-arg poll + atomics must pass zil-llvm-api preflight");
+    }
+
+    #[test]
+    fn nonneg_i64_range_metadata_and_checked_overflow_intrinsics_pass_preflight_and_native() {
+        let ir = r#"; ZIL Verified Body IR -> LLVM 23 IR
+target triple = "x86_64-unknown-linux-gnu"
+
+declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)
+declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)
+
+define i64 @load_len_and_checked_mul(ptr %hdr, i64 %elem_sz) {
+entry:
+  %len_slot = getelementptr inbounds { ptr, i64, i64 }, ptr %hdr, i32 0, i32 1
+  %len = load i64, ptr %len_slot, !range !0
+  %dbl = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %len, i64 %len)
+  %dval = extractvalue { i64, i1 } %dbl, 0
+  %dov = extractvalue { i64, i1 } %dbl, 1
+  %capped = select i1 %dov, i64 9223372036854775807, i64 %dval
+  %mul = call { i64, i1 } @llvm.smul.with.overflow.i64(i64 %capped, i64 %elem_sz)
+  %bytes = extractvalue { i64, i1 } %mul, 0
+  %mov = extractvalue { i64, i1 } %mul, 1
+  %out = select i1 %mov, i64 -1, i64 %bytes
+  ret i64 %out
+}
+
+!0 = !{i64 0, i64 -9223372036854775808}
+"#;
+        let triple = "x86_64-unknown-linux-gnu";
+        let module = build_structured_module(ir, triple, "nonneg-range-checked-ov")
+            .expect("nonneg i64 !range and overflow intrinsics must parse");
+        let range_node = module
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::TbaaNode(n) if n.id == 0 => Some(n),
+                _ => None,
+            })
+            .expect("range metadata node !0 must be parsed");
+        assert_eq!(
+            range_node.operands,
+            vec![TbaaOperand::I64(0), TbaaOperand::I64(i64::MIN as u64),]
+        );
+        let rendered = module.to_text();
+        assert!(
+            rendered.contains("!0 = !{i64 0, i64 -9223372036854775808}"),
+            "rendered IR must preserve signed i64::MIN upper bound: {rendered}"
+        );
+        zil_llvm_api::validate_module(&module)
+            .expect("nonneg !range and overflow intrinsics must pass zil-llvm-api preflight");
+        #[cfg(feature = "llvm-api")]
+        {
+            for opt in [
+                zil_llvm_api::Optimization::O0,
+                zil_llvm_api::Optimization::O2,
+            ] {
+                let obj = zil_llvm_api::compile_module(
+                    &module,
+                    &zil_llvm_api::Config {
+                        triple,
+                        optimization: opt,
+                    },
+                    &|| false,
+                )
+                .expect(
+                    "native LLVM-C API must verify and emit !range !{i64 0, i64 -9223372036854775808}",
+                );
+                assert!(!obj.bytes.is_empty());
+            }
+        }
     }
 }

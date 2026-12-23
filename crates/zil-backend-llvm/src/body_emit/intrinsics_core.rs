@@ -645,7 +645,11 @@ impl<'a> FnEmitter<'a> {
                     "  {slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {h}, i32 0, i32 1"
                 );
                 let val = self.fresh();
-                let _ = writeln!(self.out, "  {val} = load i64, ptr {slot}");
+                let len_range = self.refs.tbaa.nonneg_len_range_id();
+                let _ = writeln!(
+                    self.out,
+                    "  {val} = load i64, ptr {slot}, !range !{len_range}"
+                );
                 let _ = writeln!(self.out, "  store i64 {val}, ptr {d_ptr}");
                 Ok(())
             }
@@ -657,7 +661,11 @@ impl<'a> FnEmitter<'a> {
                     "  {slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {h}, i32 0, i32 2"
                 );
                 let val = self.fresh();
-                let _ = writeln!(self.out, "  {val} = load i64, ptr {slot}");
+                let len_range = self.refs.tbaa.nonneg_len_range_id();
+                let _ = writeln!(
+                    self.out,
+                    "  {val} = load i64, ptr {slot}, !range !{len_range}"
+                );
                 let _ = writeln!(self.out, "  store i64 {val}, ptr {d_ptr}");
                 Ok(())
             }
@@ -676,7 +684,11 @@ impl<'a> FnEmitter<'a> {
                     "  {len_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {h}, i32 0, i32 1"
                 );
                 let len = self.fresh();
-                let _ = writeln!(self.out, "  {len} = load i64, ptr {len_slot}");
+                let len_range = self.refs.tbaa.nonneg_len_range_id();
+                let _ = writeln!(
+                    self.out,
+                    "  {len} = load i64, ptr {len_slot}, !range !{len_range}"
+                );
                 let out_p0 = self.fresh();
                 let _ = writeln!(
                     self.out,
@@ -707,21 +719,31 @@ impl<'a> FnEmitter<'a> {
                     "  {cap_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {h}, i32 0, i32 2"
                 );
                 let cur_cap = self.fresh();
-                let _ = writeln!(self.out, "  {cur_cap} = load i64, ptr {cap_slot}");
-                let need_grow = self.fresh();
-                let _ = writeln!(self.out, "  {need_grow} = icmp sgt i64 {need}, {cur_cap}");
+                let len_range = self.refs.tbaa.nonneg_len_range_id();
+                let _ = writeln!(
+                    self.out,
+                    "  {cur_cap} = load i64, ptr {cap_slot}, !range !{len_range}"
+                );
+                let is_neg = self.fresh();
+                let _ = writeln!(self.out, "  {is_neg} = icmp slt i64 {need}, 0");
+                let check_bb = self.fresh();
                 let grow_bb = self.fresh();
                 let commit_bb = self.fresh();
                 let fail_bb = self.fresh();
                 let ok_bb = self.fresh();
                 let done_bb = self.fresh();
-                let (gl, cl, fl, ol, dl) = (
+                let (ckl, gl, cl, fl, ol, dl) = (
+                    &check_bb[1..],
                     &grow_bb[1..],
                     &commit_bb[1..],
                     &fail_bb[1..],
                     &ok_bb[1..],
                     &done_bb[1..],
                 );
+                let _ = writeln!(self.out, "  br i1 {is_neg}, label %{fl}, label %{ckl}");
+                let _ = writeln!(self.out, "{ckl}:");
+                let need_grow = self.fresh();
+                let _ = writeln!(self.out, "  {need_grow} = icmp sgt i64 {need}, {cur_cap}");
                 let _ = writeln!(self.out, "  br i1 {need_grow}, label %{gl}, label %{ol}");
                 let _ = writeln!(self.out, "{gl}:");
                 let sz_ptr = self.fresh();
@@ -776,10 +798,17 @@ impl<'a> FnEmitter<'a> {
                     self.out,
                     "  {cap_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {h}, i32 0, i32 2"
                 );
+                let len_range = self.refs.tbaa.nonneg_len_range_id();
                 let len = self.fresh();
-                let _ = writeln!(self.out, "  {len} = load i64, ptr {len_slot}");
+                let _ = writeln!(
+                    self.out,
+                    "  {len} = load i64, ptr {len_slot}, !range !{len_range}"
+                );
                 let cap = self.fresh();
-                let _ = writeln!(self.out, "  {cap} = load i64, ptr {cap_slot}");
+                let _ = writeln!(
+                    self.out,
+                    "  {cap} = load i64, ptr {cap_slot}, !range !{len_range}"
+                );
                 let has_space = self.fresh();
                 let _ = writeln!(self.out, "  {has_space} = icmp slt i64 {len}, {cap}");
                 let write_bb = self.fresh();
@@ -851,17 +880,39 @@ impl<'a> FnEmitter<'a> {
                     self.out,
                     "  {cap_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {h}, i32 0, i32 2"
                 );
+                let len_range = self.refs.tbaa.nonneg_len_range_id();
                 let len = self.fresh();
-                let _ = writeln!(self.out, "  {len} = load i64, ptr {len_slot}");
+                let _ = writeln!(
+                    self.out,
+                    "  {len} = load i64, ptr {len_slot}, !range !{len_range}"
+                );
                 let cap = self.fresh();
-                let _ = writeln!(self.out, "  {cap} = load i64, ptr {cap_slot}");
+                let _ = writeln!(
+                    self.out,
+                    "  {cap} = load i64, ptr {cap_slot}, !range !{len_range}"
+                );
                 let full = self.fresh();
                 let _ = writeln!(self.out, "  {full} = icmp eq i64 {len}, {cap}");
                 let grow_bb = self.fresh();
+                let cap_ov_bb = self.fresh();
+                let calc_cap_bb = self.fresh();
                 let write_bb = self.fresh();
-                let (gl, wl) = (&grow_bb[1..], &write_bb[1..]);
+                let (gl, ovl, calcl, wl) = (
+                    &grow_bb[1..],
+                    &cap_ov_bb[1..],
+                    &calc_cap_bb[1..],
+                    &write_bb[1..],
+                );
                 let _ = writeln!(self.out, "  br i1 {full}, label %{gl}, label %{wl}");
                 let _ = writeln!(self.out, "{gl}:");
+                let at_max = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {at_max} = icmp eq i64 {cap}, 9223372036854775807"
+                );
+                let _ = writeln!(self.out, "  br i1 {at_max}, label %{ovl}, label %{calcl}");
+                let _ = writeln!(self.out, "{ovl}:\n  call void @abort()\n  unreachable");
+                let _ = writeln!(self.out, "{calcl}:");
                 let sz_ptr = self.fresh();
                 let _ = writeln!(
                     self.out,
@@ -871,12 +922,30 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {elem_sz} = ptrtoint ptr {sz_ptr} to i64");
                 let is_zero = self.fresh();
                 let _ = writeln!(self.out, "  {is_zero} = icmp eq i64 {cap}, 0");
+                let dbl_pair = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {dbl_pair} = call {{ i64, i1 }} @llvm.sadd.with.overflow.i64(i64 {cap}, i64 {cap})"
+                );
                 let doubled = self.fresh();
-                let _ = writeln!(self.out, "  {doubled} = shl i64 {cap}, 1");
+                let _ = writeln!(
+                    self.out,
+                    "  {doubled} = extractvalue {{ i64, i1 }} {dbl_pair}, 0"
+                );
+                let dbl_ov = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {dbl_ov} = extractvalue {{ i64, i1 }} {dbl_pair}, 1"
+                );
+                let grown = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {grown} = select i1 {dbl_ov}, i64 9223372036854775807, i64 {doubled}"
+                );
                 let new_cap = self.fresh();
                 let _ = writeln!(
                     self.out,
-                    "  {new_cap} = select i1 {is_zero}, i64 8, i64 {doubled}"
+                    "  {new_cap} = select i1 {is_zero}, i64 8, i64 {grown}"
                 );
                 let old_data = self.fresh();
                 let _ = writeln!(self.out, "  {old_data} = load ptr, ptr {data_slot}");
@@ -921,7 +990,11 @@ impl<'a> FnEmitter<'a> {
                     "  {len_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {h}, i32 0, i32 1"
                 );
                 let len = self.fresh();
-                let _ = writeln!(self.out, "  {len} = load i64, ptr {len_slot}");
+                let len_range = self.refs.tbaa.nonneg_len_range_id();
+                let _ = writeln!(
+                    self.out,
+                    "  {len} = load i64, ptr {len_slot}, !range !{len_range}"
+                );
                 let has = self.fresh();
                 let _ = writeln!(self.out, "  {has} = icmp sgt i64 {len}, 0");
                 let tid = self.tmp;
@@ -1151,13 +1224,13 @@ impl<'a> FnEmitter<'a> {
                     "  {len_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {h}, i32 0, i32 1"
                 );
                 let cur_len = self.fresh();
-                let _ = writeln!(self.out, "  {cur_len} = load i64, ptr {len_slot}");
-                let non_neg = self.fresh();
-                let _ = writeln!(self.out, "  {non_neg} = icmp sge i64 {new_len}, 0");
-                let le_cur = self.fresh();
-                let _ = writeln!(self.out, "  {le_cur} = icmp sle i64 {new_len}, {cur_len}");
+                let len_range = self.refs.tbaa.nonneg_len_range_id();
+                let _ = writeln!(
+                    self.out,
+                    "  {cur_len} = load i64, ptr {len_slot}, !range !{len_range}"
+                );
                 let ok = self.fresh();
-                let _ = writeln!(self.out, "  {ok} = and i1 {non_neg}, {le_cur}");
+                let _ = writeln!(self.out, "  {ok} = icmp ule i64 {new_len}, {cur_len}");
                 let set_bb = self.fresh();
                 let done_bb = self.fresh();
                 let (sl, dl) = (&set_bb[1..], &done_bb[1..]);
@@ -1220,13 +1293,13 @@ impl<'a> FnEmitter<'a> {
                     "  {len_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {h}, i32 0, i32 1"
                 );
                 let len = self.fresh();
-                let _ = writeln!(self.out, "  {len} = load i64, ptr {len_slot}");
-                let non_neg = self.fresh();
-                let _ = writeln!(self.out, "  {non_neg} = icmp sge i64 {idx}, 0");
-                let in_len = self.fresh();
-                let _ = writeln!(self.out, "  {in_len} = icmp slt i64 {idx}, {len}");
+                let len_range = self.refs.tbaa.nonneg_len_range_id();
+                let _ = writeln!(
+                    self.out,
+                    "  {len} = load i64, ptr {len_slot}, !range !{len_range}"
+                );
                 let in_bounds = self.fresh();
-                let _ = writeln!(self.out, "  {in_bounds} = and i1 {non_neg}, {in_len}");
+                let _ = writeln!(self.out, "  {in_bounds} = icmp ult i64 {idx}, {len}");
                 let ok_bb = self.fresh();
                 let oob_bb = self.fresh();
                 let (ol, fl) = (&ok_bb[1..], &oob_bb[1..]);
