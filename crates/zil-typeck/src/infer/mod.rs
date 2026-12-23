@@ -398,6 +398,26 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         {
             return self.scope_from_param_ty(args[0]);
         }
+        if let TyData::Adt {
+            adt,
+            regions,
+            scope_addrs,
+            ..
+        } = self.types.data(t)
+            && *adt != AdtRef(0)
+            && regions.len() == 1
+            && let Some(r) = regions[0]
+        {
+            let addr = scope_addrs
+                .first()
+                .copied()
+                .unwrap_or(ScopeAddrSpec::Param(r));
+            return Some(ResolvedScope {
+                target: ScopeTarget::ParamArena(r),
+                region: Some(r),
+                addr,
+            });
+        }
         None
     }
 
@@ -870,6 +890,26 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         {
             return fields.first().and_then(|f| self.infer_expr_scope(f));
         }
+        if let ExprKind::Adt { adt, fields, .. } = &e.kind
+            && *adt != AdtRef(0)
+            && self.items.adt(*adt).region_params == 1
+        {
+            let mut agreed: Option<ResolvedScope> = None;
+            for f in fields {
+                if let Some(rs) = self.infer_expr_scope(f) {
+                    match agreed {
+                        None => agreed = Some(rs),
+                        Some(prev) if prev.target == rs.target && prev.addr == rs.addr => {}
+                        Some(_) => return None,
+                    }
+                } else if self.ty_may_carry_scope(f.ty) {
+                    return None;
+                }
+            }
+            if agreed.is_some() {
+                return agreed;
+            }
+        }
         if let ExprKind::Block(stmts) = &e.kind {
             return stmts.last().and_then(|s| {
                 if let Stmt::Expr(inner) = s {
@@ -879,13 +919,46 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
             });
         }
-        if let ExprKind::Match { scrutinee, arms } = &e.kind {
-            return arms
-                .iter()
-                .find_map(|a| self.infer_expr_scope(&a.body))
-                .or_else(|| self.infer_expr_scope(scrutinee));
+        if let ExprKind::Match { arms, .. } = &e.kind {
+            let mut agreed: Option<ResolvedScope> = None;
+            for a in arms {
+                if self.types.is_never(a.body.ty) {
+                    continue;
+                }
+                if matches!(
+                    a.body.kind,
+                    ExprKind::Adt {
+                        adt: AdtRef(0),
+                        variant: 0,
+                        ..
+                    }
+                ) {
+                    continue;
+                }
+                if let Some(rs) = self.infer_expr_scope(&a.body) {
+                    match agreed {
+                        None => agreed = Some(rs),
+                        Some(prev) if prev.target == rs.target && prev.addr == rs.addr => {}
+                        Some(_) => return None,
+                    }
+                } else if self.ty_may_carry_scope(a.body.ty) {
+                    return None;
+                }
+            }
+            return agreed;
         }
         None
+    }
+
+    fn ty_may_carry_scope(&self, ty: Ty) -> bool {
+        let fty = self.types.shallow(ty);
+        matches!(
+            self.types.data(fty),
+            TyData::ScopePtr { .. } | TyData::Adt { .. } | TyData::Ref { .. } | TyData::Tuple(_)
+        ) && !matches!(
+            self.types.data(fty),
+            TyData::Adt { regions, args, .. } if regions.is_empty() && args.is_empty()
+        )
     }
 
     fn resolve_scope_deref_arena(

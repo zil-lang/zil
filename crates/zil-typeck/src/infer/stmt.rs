@@ -64,7 +64,17 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         (init, ty)
                     }
                 };
-                let inferred_scope = scope_override.or_else(|| self.infer_expr_scope(&init));
+                let is_mut_wrapper_adt = *mutable
+                    && matches!(
+                        self.types.data(self.types.shallow(declared)),
+                        TyData::Adt { adt, .. }
+                            if *adt != AdtRef(0) && self.items.adt(*adt).scope_addr.is_none()
+                    );
+                let inferred_scope = if is_mut_wrapper_adt {
+                    None
+                } else {
+                    scope_override.or_else(|| self.infer_expr_scope(&init))
+                };
                 let pattern = self.pattern(pattern, declared, *mutable);
                 if let Some(rs) = inferred_scope {
                     self.record_pat_scope(&pattern, rs);

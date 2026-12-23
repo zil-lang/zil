@@ -629,8 +629,445 @@ fn main() -> i32 {
 }
 
 // ============================================================================
-// 5. Measured Compile-Time, IR Function Count, and Stripped Binary Size A/B
-//    Benchmark on a 32-Scope Generic Program
+// 5. Regression test (P1-A): Wrapper struct same-scope vs distinct-scope
+//    (GPT-6 counterexample) + Conservative-on-Unknown rule at `-O2`
+// ============================================================================
+
+#[test]
+fn wrapper_same_scope_vs_distinct_and_conservative_unknown_dual_native() {
+    let dir = temp_dir("wrapper_same_vs_distinct");
+    let src = r#"
+struct Node {
+    val: i64,
+}
+
+struct Wrapper<@w> {
+    node: Node@w,
+}
+
+struct @S1 { marker: i64 }
+struct @S2 { marker: i64 }
+struct @S3 { marker: i64 }
+struct @S4 { marker: i64 }
+
+// Distinct-vs-aliased wrapper mutation: when `a` and `b` wrap the SAME scope
+// (`let a = Wrapper { node: n }; let b = Wrapper { node: n }`), this MUST call
+// the aliased `$seq_0_0` specialization so `-O2` TBAA sees `b.node.val` write!
+fn pair_wrap<@a, @b>(a: Wrapper<@a>, b: Wrapper<@b>, delta: i64) -> i64 {
+    let before: i64 = a.node.val
+    b.node.val = before + delta
+    return a.node.val
+}
+
+// Separate helper called ONLY with unknown/mutable provenance (`var` wrappers
+// and cross-scope `match`) to prove Conservative-on-Unknown emits ONLY `$seq_0_0`!
+fn pair_wrap_unknown<@a, @b>(a: Wrapper<@a>, b: Wrapper<@b>, delta: i64) -> i64 {
+    let before: i64 = a.node.val
+    b.node.val = before + delta
+    return a.node.val
+}
+
+// Separate helper called ONLY with a reassigned `var` ScopePtr (`p1 = n2`) to prove
+// mutable unpinned pointer locals conservatively collapse to `$seq_0_0`!
+fn pair_ptr_reassigned<@a, @b>(p1: Node@a, p2: Node@b, delta: i64) -> i64 {
+    let before: i64 = p1.val
+    p2.val = before + delta
+    return p1.val
+}
+
+fn pick_flag(flag: bool) -> bool {
+    return flag
+}
+
+fn main() -> i32 {
+    var s1 = S1 { marker: 1 }
+    var s2 = S2 { marker: 2 }
+    var s3 = S3 { marker: 3 }
+    var s4 = S4 { marker: 4 }
+
+    let n1 = Node { val: 10 }@s1
+    let n2 = Node { val: 20 }@s2
+    let n3 = Node { val: 5 }@s3
+    let n4 = Node { val: 7 }@s4
+
+    // GPT-6 counterexample: two distinct local variables wrapping the SAME scope!
+    let a = Wrapper { node: n1 }
+    let b = Wrapper { node: n1 }
+    let same_res = pair_wrap(a, b, 5) // n1.val becomes 15, returns 15
+
+    // Distinct lexical scopes wrapped in immutable Wrapper bindings -> distinct specialization!
+    let w1 = Wrapper { node: n1 }
+    let w2 = Wrapper { node: n2 }
+    let w3 = Wrapper { node: n3 }
+    let w4 = Wrapper { node: n4 }
+    let dist1 = pair_wrap(w1, w2, 3) // n2.val = 18, returns n1.val = 15
+    let dist2 = pair_wrap(w3, w4, 1) // n4.val = 6, returns n3.val = 5
+
+    // Unknown provenance 1: mutable `var` wrappers (could be reassigned to alias!)
+    var mv1 = Wrapper { node: n3 }
+    var mv2 = Wrapper { node: n4 }
+    mv1 = Wrapper { node: n4 }
+    let unk1 = pair_wrap_unknown(mv1, mv2, 2) // n4.val = 6 + 2 = 8, returns 8
+
+    // Unknown provenance 2: cross-scope `match` whose arms come from `@s1` vs `@s2`
+    let picked = pick_flag(false) match {
+        true => n1,
+        false => n2,
+    }
+    let unk2 = pair_wrap_unknown(Wrapper { node: picked }, Wrapper { node: n2 }, 1) // n2.val = 19, returns 19
+
+    // Unknown provenance 3: reassigned `var` ScopePtr (`mp1` starts `@s1`, reassigned to `@s2`)
+    var mp1 = n1
+    mp1 = n2
+    let unk3 = pair_ptr_reassigned(mp1, n2, -19) // n2.val = 0, returns 0
+
+    // same_res(15) + dist1(15) + dist2(5) + unk1(8) + unk2(19) + unk3(0) - 20 = 42
+    return i32(same_res + dist1 + dist2 + unk1 + unk2 + unk3 - 20)
+}
+"#;
+
+    let (_lowered, ir) = lower_verify_and_emit_ir(
+        "wrapper_same_vs_distinct",
+        src,
+        zil_typeck::Limits::default(),
+    );
+
+    // `pair_wrap` MUST emit EXACTLY 2 definitions: distinct `(0, 1)` + aliased `$seq_0_0`.
+    let pair_wrap_defs: Vec<&str> = ir
+        .lines()
+        .filter(|l| l.starts_with("define ") && l.contains("pair_wrap") && !l.contains("unknown"))
+        .collect();
+    assert_eq!(
+        pair_wrap_defs.len(),
+        2,
+        "expected EXACTLY 2 pair_wrap defs (distinct + aliased seq_0_0), got:\n{}",
+        pair_wrap_defs.join("\n")
+    );
+    assert!(
+        pair_wrap_defs.iter().any(|l| l.contains("seq_0_0")),
+        "GPT-6 counterexample `let a = Wrapper{{node:n}}; let b = Wrapper{{node:n}}; pair_wrap(a,b)` MUST emit seq_0_0, got:\n{}",
+        pair_wrap_defs.join("\n")
+    );
+
+    // `pair_wrap_unknown` MUST emit ONLY 1 definition, and it MUST be `$seq_0_0`!
+    let unknown_defs: Vec<&str> = ir
+        .lines()
+        .filter(|l| l.starts_with("define ") && l.contains("pair_wrap_unknown"))
+        .collect();
+    assert_eq!(
+        unknown_defs.len(),
+        1,
+        "expected ONLY 1 conservative seq_0_0 def for pair_wrap_unknown, got:\n{}",
+        unknown_defs.join("\n")
+    );
+    assert!(
+        unknown_defs[0].contains("seq_0_0"),
+        "pair_wrap_unknown MUST conservatively use seq_0_0, got: {}",
+        unknown_defs[0]
+    );
+
+    // `pair_ptr_reassigned` MUST emit ONLY 1 definition, and it MUST be `$seq_0_0`!
+    let reassigned_defs: Vec<&str> = ir
+        .lines()
+        .filter(|l| l.starts_with("define ") && l.contains("pair_ptr_reassigned"))
+        .collect();
+    assert_eq!(
+        reassigned_defs.len(),
+        1,
+        "expected ONLY 1 conservative seq_0_0 def for pair_ptr_reassigned, got:\n{}",
+        reassigned_defs.join("\n")
+    );
+    assert!(
+        reassigned_defs[0].contains("seq_0_0"),
+        "pair_ptr_reassigned MUST conservatively use seq_0_0, got: {}",
+        reassigned_defs[0]
+    );
+
+    run_dual_native(&dir, "wrapper_same_vs_distinct", src, 42);
+}
+
+// ============================================================================
+// 6. Regression test (P1-A): Closures capturing wrapped & direct scope handles
+//    propagate owner `scope_addrs` and `scope_eq` across distinct, aliased,
+//    and compact `: u32` / `: u16` scopes
+// ============================================================================
+
+#[test]
+fn closures_propagate_owner_scope_addrs_and_scope_eq_dual_native() {
+    let dir = temp_dir("closure_scope_ctx");
+    let src = r#"
+struct Node {
+    val: i64,
+}
+
+struct Wrapper<@w> {
+    node: Node@w,
+}
+
+struct @Nat1 { m: i64 }
+struct @Nat2 { m: i64 }
+struct @Nat3 { m: i64 }
+struct @Nat4 { m: i64 }
+
+struct @U32A: u32 { m: i64 }
+struct @U32B: u32 { m: i64 }
+struct @U16A: u16 { m: i64 }
+struct @U16B: u16 { m: i64 }
+
+fn mutate_pair_inner<@a, @b>(p1: Node@a, p2: Node@b, delta: i64) -> i64 {
+    let before: i64 = p1.val
+    p2.val = before + delta
+    return p1.val
+}
+
+fn mutate_wrap_inner<@a, @b>(w1: Wrapper<@a>, w2: Wrapper<@b>, delta: i64) -> i64 {
+    let before: i64 = w1.node.val
+    w2.node.val = before + delta
+    return w1.node.val
+}
+
+fn run_closure_direct<@a, @b>(p1: Node@a, p2: Node@b, delta: i64) -> i64 {
+    let f = (d: i64) => mutate_pair_inner(p1, p2, d)
+    return f(delta)
+}
+
+fn run_closure_wrapped<@a, @b>(w1: Wrapper<@a>, w2: Wrapper<@b>, delta: i64) -> i64 {
+    let g = (d: i64) => mutate_wrap_inner(w1, w2, d)
+    return g(delta)
+}
+
+fn read_via_closure<@w>(p: Node@w, bias: i64) -> i64 {
+    let h = (b: i64) => p.val + b
+    return h(bias)
+}
+
+fn main() -> i32 {
+    var n1s = Nat1 { m: 0 }
+    var n2s = Nat2 { m: 0 }
+    var n3s = Nat3 { m: 0 }
+    var n4s = Nat4 { m: 0 }
+    let n1 = Node { val: 4 }@n1s
+    let n2 = Node { val: 5 }@n2s
+    let n3 = Node { val: 6 }@n3s
+    let n4 = Node { val: 7 }@n4s
+
+    // Distinct pairs share 1 closure instance; aliased pair gets `$seq_0_0` closure
+    // which propagates `scope_eq = [0, 0]` to `mutate_pair_inner$seq_0_0`!
+    let d1 = run_closure_direct(n1, n2, 2)  // n2.val = 6, returns n1.val = 4
+    let d2 = run_closure_direct(n3, n4, 2)  // n4.val = 8, returns n3.val = 6
+    let a1 = run_closure_direct(n1, n1, 3)  // n1.val = 7, returns 7
+
+    // Same test with closures capturing `Wrapper<@a>` and `Wrapper<@b>`!
+    let wd = run_closure_wrapped(Wrapper { node: n3 }, Wrapper { node: n4 }, 1) // n4.val = 7, returns 6
+    let wa = run_closure_wrapped(Wrapper { node: n2 }, Wrapper { node: n2 }, 4) // n2.val = 10, returns 10
+
+    // Compact `: u32` and `: u16` scopes captured by closures MUST NOT conflate with Native!
+    var c32a = U32A { m: 0 }
+    var c32b = U32B { m: 0 }
+    var c16a = U16A { m: 0 }
+    var c16b = U16B { m: 0 }
+    let p32a = Node { val: 2 }@c32a
+    let p32b = Node { val: 3 }@c32b
+    let p16a = Node { val: 1 }@c16a
+    let p16b = Node { val: 2 }@c16b
+
+    let r_nat = read_via_closure(n1, 0) + read_via_closure(n3, 0)   // 7 + 6 = 13 (Wait: adjust sum below)
+    let r_u32 = read_via_closure(p32a, 1) + read_via_closure(p32b, 1) // 3 + 4 = 7
+    let r_u16 = read_via_closure(p16a, 0) + read_via_closure(p16b, 0) // 1 + 2 = 3
+
+    // d1(4) + d2(6) + a1(7) + wd(6) + wa(10) + r_nat(13) + r_u32(7) + r_u16(3) - 14 = 42
+    return i32(d1 + d2 + a1 + wd + wa + r_nat + r_u32 + r_u16 - 14)
+}
+"#;
+
+    let (_lowered, ir) =
+        lower_verify_and_emit_ir("closure_scope_ctx", src, zil_typeck::Limits::default());
+
+    // `run_closure_direct`'s closure MUST have 2 definitions: distinct + `$seq_0_0`!
+    let direct_closures: Vec<&str> = ir
+        .lines()
+        .filter(|l| {
+            l.starts_with("define ")
+                && l.contains("run_closure_direct")
+                && l.contains("___closure_")
+        })
+        .collect();
+    assert_eq!(
+        direct_closures.len(),
+        2,
+        "expected EXACTLY 2 closure defs for run_closure_direct (distinct + seq_0_0), got:\n{}",
+        direct_closures.join("\n")
+    );
+    assert!(
+        direct_closures.iter().any(|l| l.contains("seq_0_0")),
+        "aliased closure inside run_closure_direct MUST carry seq_0_0, got:\n{}",
+        direct_closures.join("\n")
+    );
+
+    // `run_closure_wrapped`'s closure MUST also have 2 definitions: distinct + `$seq_0_0`!
+    let wrapped_closures: Vec<&str> = ir
+        .lines()
+        .filter(|l| {
+            l.starts_with("define ")
+                && l.contains("run_closure_wrapped")
+                && l.contains("___closure_")
+        })
+        .collect();
+    assert_eq!(
+        wrapped_closures.len(),
+        2,
+        "expected EXACTLY 2 closure defs for run_closure_wrapped (distinct + seq_0_0), got:\n{}",
+        wrapped_closures.join("\n")
+    );
+    assert!(
+        wrapped_closures.iter().any(|l| l.contains("seq_0_0")),
+        "aliased closure inside run_closure_wrapped MUST carry seq_0_0, got:\n{}",
+        wrapped_closures.join("\n")
+    );
+
+    // Both callees invoked FROM INSIDE the closures must also have 2 defs (distinct + seq_0_0),
+    // proving the closure Builder inherited `scope_eq` from its enclosing owner!
+    for callee in ["mutate_pair_inner", "mutate_wrap_inner"] {
+        let defs: Vec<&str> = ir
+            .lines()
+            .filter(|l| l.starts_with("define ") && l.contains(callee))
+            .collect();
+        assert_eq!(
+            defs.len(),
+            2,
+            "expected EXACTLY 2 defs (distinct + seq_0_0) for closure callee `{callee}`, got:\n{}",
+            defs.join("\n")
+        );
+        assert!(
+            defs.iter().any(|l| l.contains("seq_0_0")),
+            "expected seq_0_0 def for closure callee `{callee}`, got:\n{}",
+            defs.join("\n")
+        );
+    }
+
+    // `read_via_closure`'s closure MUST have EXACTLY 3 defs (Native, sa_u32, sa_u16), NOT 6 and NOT 1!
+    let read_closures: Vec<&str> = ir
+        .lines()
+        .filter(|l| {
+            l.starts_with("define ") && l.contains("read_via_closure") && l.contains("___closure_")
+        })
+        .collect();
+    assert_eq!(
+        read_closures.len(),
+        3,
+        "expected EXACTLY 3 closure defs for read_via_closure (native + u32 + u16), got:\n{}",
+        read_closures.join("\n")
+    );
+    assert!(
+        read_closures.iter().any(|l| l.contains("sa_u32"))
+            && read_closures.iter().any(|l| l.contains("sa_u16")),
+        "read_via_closure closures MUST keep u32 and u16 separate, got:\n{}",
+        read_closures.join("\n")
+    );
+
+    run_dual_native(&dir, "closure_scope_ctx", src, 42);
+}
+
+// ============================================================================
+// 7. Regression test (P1-A): Mixed compact + native scopes (`pair<@nat, @u32>`
+//    vs `pair<@u32, @u32>` distinct vs `pair<@u32, @u32>` aliased)
+// ============================================================================
+
+#[test]
+fn mixed_compact_and_native_scopes_preserve_repr_and_aliasing_dual_native() {
+    let dir = temp_dir("mixed_compact_native");
+    let src = r#"
+struct Node {
+    val: i64,
+}
+
+struct @Nat0 { m: i64 }
+struct @Nat1 { m: i64 }
+struct @U32_0: u32 { m: i64 }
+struct @U32_1: u32 { m: i64 }
+struct @U16_0: u16 { m: i64 }
+
+fn pair_mixed<@a, @b>(p1: Node@a, p2: Node@b, delta: i64) -> i64 {
+    let before: i64 = p1.val
+    p2.val = before + delta
+    return p1.val
+}
+
+fn main() -> i32 {
+    var nat0 = Nat0 { m: 0 }
+    var nat1 = Nat1 { m: 0 }
+    var u32_0 = U32_0 { m: 0 }
+    var u32_1 = U32_1 { m: 0 }
+    var u16_0 = U16_0 { m: 0 }
+
+    let pn0 = Node { val: 5 }@nat0
+    let pn1 = Node { val: 6 }@nat1
+    let pc0 = Node { val: 7 }@u32_0
+    let pc1 = Node { val: 8 }@u32_1
+    let pu0 = Node { val: 9 }@u16_0
+
+    // Two mixed `(native, u32)` calls -> MUST share 1 `sa_nat_u32` specialization!
+    let m1 = pair_mixed(pn0, pc0, 2) // pc0.val = 7, returns pn0.val = 5
+    let m2 = pair_mixed(pn1, pc1, 2) // pc1.val = 8, returns pn1.val = 6
+
+    // Distinct `(u32, u32)` -> `sa_u32_u32` (non-aliased)
+    let c_dist = pair_mixed(pc0, pc1, 3) // pc1.val = 10, returns pc0.val = 7
+
+    // Aliased `(u32, u32)` -> `sa_u32_u32$seq_0_0` (aliased!)
+    let c_alias = pair_mixed(pc0, pc0, 4) // pc0.val = 11, returns 11
+
+    // Mixed `(u16, u32)` -> `sa_u16_u32`
+    let m3 = pair_mixed(pu0, pc1, 1) // pc1.val = 10, returns pu0.val = 9
+
+    // m1(5) + m2(6) + c_dist(7) + c_alias(11) + m3(9) + 4 = 42
+    return i32(m1 + m2 + c_dist + c_alias + m3 + 4)
+}
+"#;
+
+    let (_lowered, ir) =
+        lower_verify_and_emit_ir("mixed_compact_native", src, zil_typeck::Limits::default());
+
+    let defs: Vec<&str> = ir
+        .lines()
+        .filter(|l| l.starts_with("define ") && l.contains("pair_mixed"))
+        .collect();
+    assert_eq!(
+        defs.len(),
+        4,
+        "expected EXACTLY 4 pair_mixed defs (nat_u32, u32_u32 distinct, u32_u32 aliased seq_0_0, u16_u32), got:\n{}",
+        defs.join("\n")
+    );
+    assert!(
+        defs.iter()
+            .any(|l| l.contains("sa_nat_u32") && !l.contains("seq_0_0")),
+        "expected shared sa_nat_u32 def, got:\n{}",
+        defs.join("\n")
+    );
+    assert!(
+        defs.iter()
+            .any(|l| l.contains("sa_u32_u32") && !l.contains("seq_0_0")),
+        "expected distinct sa_u32_u32 def, got:\n{}",
+        defs.join("\n")
+    );
+    assert!(
+        defs.iter()
+            .any(|l| l.contains("sa_u32_u32") && l.contains("seq_0_0")),
+        "expected aliased sa_u32_u32$seq_0_0 def, got:\n{}",
+        defs.join("\n")
+    );
+    assert!(
+        defs.iter()
+            .any(|l| l.contains("sa_u16_u32") && !l.contains("seq_0_0")),
+        "expected sa_u16_u32 def, got:\n{}",
+        defs.join("\n")
+    );
+
+    run_dual_native(&dir, "mixed_compact_native", src, 42);
+}
+
+// ============================================================================
+// 8. In-Tree Sharing Unit Check: `share_generics=true` vs `simulated_no_sharing`
+//    (`share_generics=false` synthetic baseline; NOT a `main` baseline!)
 // ============================================================================
 
 #[test]
@@ -695,36 +1132,36 @@ fn benchmark_32_scope_generic_sharing_ir_compile_and_binary_size() {
             )
         };
 
-    let (unshared_mod_fns, unshared_ir_defs, unshared_hits, unshared_o0_ms, unshared_o0_bytes) =
-        compile_variant("bench32_unshared_o0", false, "-O0");
+    let (sim_mod_fns, sim_ir_defs, sim_hits, sim_o0_ms, sim_o0_bytes) =
+        compile_variant("bench32_simulated_no_sharing_o0", false, "-O0");
     let (shared_mod_fns, shared_ir_defs, shared_hits, shared_o0_ms, shared_o0_bytes) =
         compile_variant("bench32_shared_o0", true, "-O0");
-    let (_, _, _, unshared_o2_ms, unshared_o2_bytes) =
-        compile_variant("bench32_unshared_o2", false, "-O2");
+    let (_, _, _, sim_o2_ms, sim_o2_bytes) =
+        compile_variant("bench32_simulated_no_sharing_o2", false, "-O2");
     let (_, _, _, shared_o2_ms, shared_o2_bytes) =
         compile_variant("bench32_shared_o2", true, "-O2");
 
     eprintln!(
-        "\n[G10.10 32-scope A/B benchmark]\n\
-         \x20 UNSHARED: module_fns={unshared_mod_fns}, llvm_defines={unshared_ir_defs}, shared_hits={unshared_hits}, O0_ms={unshared_o0_ms}, O0_bytes={unshared_o0_bytes}, O2_ms={unshared_o2_ms}, O2_bytes={unshared_o2_bytes}\n\
-         \x20 SHARED:   module_fns={shared_mod_fns}, llvm_defines={shared_ir_defs}, shared_hits={shared_hits}, O0_ms={shared_o0_ms}, O0_bytes={shared_o0_bytes}, O2_ms={shared_o2_ms}, O2_bytes={shared_o2_bytes}"
+        "\n[G10.10 32-scope in-tree unit check (share_generics=true vs simulated_no_sharing)]\n\
+         \x20 simulated_no_sharing: module_fns={sim_mod_fns}, llvm_defines={sim_ir_defs}, shared_hits={sim_hits}, O0_ms={sim_o0_ms}, O0_bytes={sim_o0_bytes}, O2_ms={sim_o2_ms}, O2_bytes={sim_o2_bytes}\n\
+         \x20 share_generics=true:  module_fns={shared_mod_fns}, llvm_defines={shared_ir_defs}, shared_hits={shared_hits}, O0_ms={shared_o0_ms}, O0_bytes={shared_o0_bytes}, O2_ms={shared_o2_ms}, O2_bytes={shared_o2_bytes}"
     );
 
-    // Sharing MUST dramatically reduce emitted IR function definitions (at least 4x fewer!).
+    // Sharing MUST dramatically reduce emitted IR function definitions vs simulated_no_sharing.
     assert!(
-        shared_ir_defs * 4 <= unshared_ir_defs,
-        "expected >=4x reduction in LLVM IR definitions with sharing enabled: shared={shared_ir_defs}, unshared={unshared_ir_defs}"
+        shared_ir_defs * 4 <= sim_ir_defs,
+        "expected >=4x reduction in LLVM IR definitions vs simulated_no_sharing: shared={shared_ir_defs}, simulated_no_sharing={sim_ir_defs}"
     );
     assert!(
         shared_hits >= 100,
         "expected >=100 sharing hits across 32 scopes, got {shared_hits}"
     );
     assert!(
-        shared_o0_bytes < unshared_o0_bytes,
-        "expected shared O0 stripped binary ({shared_o0_bytes} B) < unshared ({unshared_o0_bytes} B)"
+        shared_o0_bytes < sim_o0_bytes,
+        "expected shared O0 stripped binary ({shared_o0_bytes} B) < simulated_no_sharing ({sim_o0_bytes} B)"
     );
     assert!(
-        shared_o2_bytes <= unshared_o2_bytes,
-        "expected shared O2 stripped binary ({shared_o2_bytes} B) <= unshared ({unshared_o2_bytes} B)"
+        shared_o2_bytes <= sim_o2_bytes,
+        "expected shared O2 stripped binary ({shared_o2_bytes} B) <= simulated_no_sharing ({sim_o2_bytes} B)"
     );
 }
