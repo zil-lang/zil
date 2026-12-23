@@ -191,7 +191,12 @@ impl FocusManager {
         return -1
     }
 
+    // Registers a focusable widget ID in Tab traversal order.
+    // Rejects negative widget IDs (`widget_id < 0`) and duplicate IDs.
     pub fn register(self~, widget_id: i64) -> bool {
+        if widget_id < 0 {
+            return false
+        }
         if self.index_of(widget_id) >= 0 {
             return false
         }

@@ -876,14 +876,14 @@ UI 输入事件、命中测试与焦点管理。源码：[`lib/std/ui_input.zil`
 - [`L168`](../../lib/std/ui_input.zil#L168) `pub fn focused_id(self^) -> Option<i64>`
 - [`L172`](../../lib/std/ui_input.zil#L172) `pub fn change_count(self^) -> i64`
 - [`L176`](../../lib/std/ui_input.zil#L176) `pub fn is_focused(self^, widget_id: i64) -> bool`
-- [`L194`](../../lib/std/ui_input.zil#L194) `pub fn register(self~, widget_id: i64) -> bool`
-- [`L202`](../../lib/std/ui_input.zil#L202) `pub fn unregister(self~, widget_id: i64) -> bool`
-- [`L227`](../../lib/std/ui_input.zil#L227) `pub fn clear(self~)`
-- [`L239`](../../lib/std/ui_input.zil#L239) `pub fn set_focus(self~, widget_id: i64) -> bool`
-- [`L251`](../../lib/std/ui_input.zil#L251) `pub fn blur(self~) -> bool`
-- [`L265`](../../lib/std/ui_input.zil#L265) `pub fn focus_next(self~) -> Option<i64>`
-- [`L288`](../../lib/std/ui_input.zil#L288) `pub fn focus_prev(self~) -> Option<i64>`
-- [`L311`](../../lib/std/ui_input.zil#L311) `pub fn handle_key(self~, key: KeyCode, mods: Modifiers) -> bool`
+- [`L196`](../../lib/std/ui_input.zil#L196) `pub fn register(self~, widget_id: i64) -> bool`
+- [`L207`](../../lib/std/ui_input.zil#L207) `pub fn unregister(self~, widget_id: i64) -> bool`
+- [`L232`](../../lib/std/ui_input.zil#L232) `pub fn clear(self~)`
+- [`L244`](../../lib/std/ui_input.zil#L244) `pub fn set_focus(self~, widget_id: i64) -> bool`
+- [`L256`](../../lib/std/ui_input.zil#L256) `pub fn blur(self~) -> bool`
+- [`L270`](../../lib/std/ui_input.zil#L270) `pub fn focus_next(self~) -> Option<i64>`
+- [`L293`](../../lib/std/ui_input.zil#L293) `pub fn focus_prev(self~) -> Option<i64>`
+- [`L316`](../../lib/std/ui_input.zil#L316) `pub fn handle_key(self~, key: KeyCode, mods: Modifiers) -> bool`
 
 **公开函数**
 
@@ -1089,22 +1089,22 @@ UI 软件光栅化、裁剪栈与绘制命令缓冲。源码：[`lib/std/ui_rast
 
 - [`L996`](../../lib/std/ui_widget.zil#L996) `pub fn new() -> WidgetHost<@w>`
 - [`L1010`](../../lib/std/ui_widget.zil#L1010) `pub fn widget_count(self^) -> i64`
-- [`L1014`](../../lib/std/ui_widget.zil#L1014) `pub fn mount_widget(self~, widget: dyn UiWidget<@w>@w) -> bool`
-- [`L1043`](../../lib/std/ui_widget.zil#L1043) `pub fn set_widget_clip(self~, widget_id: i64, clip: layout.Rect) -> bool`
-- [`L1058`](../../lib/std/ui_widget.zil#L1058) `pub fn clear_widget_clip(self~, widget_id: i64) -> bool`
-- [`L1075`](../../lib/std/ui_widget.zil#L1075) `pub fn set_widget_enabled(self~, widget_id: i64, enabled: bool) -> bool`
-- [`L1107`](../../lib/std/ui_widget.zil#L1107) `pub fn set_widget_z_index(self~, widget_id: i64, z_index: i32) -> bool`
-- [`L1122`](../../lib/std/ui_widget.zil#L1122) `pub fn set_widget_bounds(self~, widget_id: i64, bounds: layout.Rect) -> bool`
-- [`L1135`](../../lib/std/ui_widget.zil#L1135) `pub fn sync_hit_regions(self~)`
-- [`L1140`](../../lib/std/ui_widget.zil#L1140) `pub fn unmount_widget(self~, widget_id: i64) -> bool`
-- [`L1199`](../../lib/std/ui_widget.zil#L1199) `pub fn unmount_all(self~)`
-- [`L1355`](../../lib/std/ui_widget.zil#L1355) `pub fn layout_stack( self~, bounds: layout.Rect, axis: layout.FlexAxis, gap: i64, cross_align: layout.Align, ) -> void!layout.Error`
-- [`L1420`](../../lib/std/ui_widget.zil#L1420) `pub fn layout_flex_items( self~, bounds: layout.Rect, axis: layout.FlexAxis, items: Vec<layout.FlexItem>, gap: i64, main_align: layout.Align, cross_align: layout.Align, ) -> void!layout.Error`
-- [`L1477`](../../lib/std/ui_widget.zil#L1477) `pub fn dispatch_event(self~, event: input.InputEvent) -> bool`
-- [`L1730`](../../lib/std/ui_widget.zil#L1730) `pub fn route_scoped(host: WidgetHost<@w>@w, event: input.InputEvent) -> EventOutcome<@w> with sync`
-- [`L2018`](../../lib/std/ui_widget.zil#L2018) `pub fn dispatch_scoped(host: WidgetHost<@w>@w, event: input.InputEvent) -> bool`
-- [`L2024`](../../lib/std/ui_widget.zil#L2024) `pub fn paint(self~, clip_bounds: layout.Rect)`
-- [`L2038`](../../lib/std/ui_widget.zil#L2038) `pub fn rasterize(self^, surface: raster.Surface~) -> u64!raster.Error`
+- [`L1018`](../../lib/std/ui_widget.zil#L1018) `pub fn mount_widget(self~, widget: dyn UiWidget<@w>@w) -> bool`
+- [`L1051`](../../lib/std/ui_widget.zil#L1051) `pub fn set_widget_clip(self~, widget_id: i64, clip: layout.Rect) -> bool`
+- [`L1066`](../../lib/std/ui_widget.zil#L1066) `pub fn clear_widget_clip(self~, widget_id: i64) -> bool`
+- [`L1083`](../../lib/std/ui_widget.zil#L1083) `pub fn set_widget_enabled(self~, widget_id: i64, enabled: bool) -> bool`
+- [`L1122`](../../lib/std/ui_widget.zil#L1122) `pub fn set_widget_z_index(self~, widget_id: i64, z_index: i32) -> bool`
+- [`L1137`](../../lib/std/ui_widget.zil#L1137) `pub fn set_widget_bounds(self~, widget_id: i64, bounds: layout.Rect) -> bool`
+- [`L1150`](../../lib/std/ui_widget.zil#L1150) `pub fn sync_hit_regions(self~)`
+- [`L1155`](../../lib/std/ui_widget.zil#L1155) `pub fn unmount_widget(self~, widget_id: i64) -> bool`
+- [`L1214`](../../lib/std/ui_widget.zil#L1214) `pub fn unmount_all(self~)`
+- [`L1437`](../../lib/std/ui_widget.zil#L1437) `pub fn layout_stack( self~, bounds: layout.Rect, axis: layout.FlexAxis, gap: i64, cross_align: layout.Align, ) -> void!layout.Error`
+- [`L1502`](../../lib/std/ui_widget.zil#L1502) `pub fn layout_flex_items( self~, bounds: layout.Rect, axis: layout.FlexAxis, items: Vec<layout.FlexItem>, gap: i64, main_align: layout.Align, cross_align: layout.Align, ) -> void!layout.Error`
+- [`L1559`](../../lib/std/ui_widget.zil#L1559) `pub fn dispatch_event(self~, event: input.InputEvent) -> bool`
+- [`L1813`](../../lib/std/ui_widget.zil#L1813) `pub fn route_scoped(host: WidgetHost<@w>@w, event: input.InputEvent) -> EventOutcome<@w> with sync`
+- [`L2102`](../../lib/std/ui_widget.zil#L2102) `pub fn dispatch_scoped(host: WidgetHost<@w>@w, event: input.InputEvent) -> bool`
+- [`L2108`](../../lib/std/ui_widget.zil#L2108) `pub fn paint(self~, clip_bounds: layout.Rect)`
+- [`L2164`](../../lib/std/ui_widget.zil#L2164) `pub fn rasterize(self^, surface: raster.Surface~) -> u64!raster.Error`
 
 **公开函数**
 

@@ -1237,3 +1237,439 @@ fn main() -> i32!layout.Error {
     assert_eq!(build_and_run_dual(&dir, &entry), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn zui_widget_host_paint_zorder_and_clip_matches_hit_test_dual_backend() {
+    let dir = temp_dir("paint-zorder-clip");
+    let src = r#"
+import std.ui_input as input
+import std.ui_layout as layout
+import std.ui_raster as raster
+import std.ui_widget as widget
+
+struct ColorPanelButton<@w> {
+    pub id: i64;
+    pub bounds: layout.Rect;
+    pub fill_color: raster.Color;
+    pub pressed: bool;
+    pub focused: bool;
+    pub mounted: bool;
+    pub clicks: i64;
+    pub on_click: Option<(dyn Fn^() -> void)@w>;
+}
+
+impl<@w> ColorPanelButton<@w> {
+    fn with_callback(
+        id: i64,
+        fill_color: raster.Color,
+        on_click: (dyn Fn^() -> void)@w,
+    ) -> ColorPanelButton<@w> {
+        return ColorPanelButton {
+            id: id,
+            bounds: layout.Rect.empty(),
+            fill_color: fill_color,
+            pressed: false,
+            focused: false,
+            mounted: false,
+            clicks: 0,
+            on_click: Option.Some(on_click),
+        }
+    }
+
+    fn new(id: i64, fill_color: raster.Color) -> ColorPanelButton<@w> {
+        return ColorPanelButton {
+            id: id,
+            bounds: layout.Rect.empty(),
+            fill_color: fill_color,
+            pressed: false,
+            focused: false,
+            mounted: false,
+            clicks: 0,
+            on_click: Option.None(),
+        }
+    }
+}
+
+impl<@w> widget.UiWidget<@w> for ColorPanelButton<@w> {
+    fn widget_id(self^) -> i64 with sync {
+        return self.id
+    }
+
+    fn bounds(self^) -> layout.Rect with sync {
+        return self.bounds
+    }
+
+    fn is_focusable(self^) -> bool with sync {
+        return true
+    }
+
+    fn is_mounted(self^) -> bool with sync {
+        return self.mounted
+    }
+
+    fn set_focused(self~, focused: bool) with sync {
+        self.focused = focused
+    }
+
+    fn mount(self~) -> bool with sync {
+        if self.mounted {
+            return false
+        }
+        self.mounted = true
+        return true
+    }
+
+    fn unmount(self~) -> bool with sync {
+        if !self.mounted {
+            return false
+        }
+        self.mounted = false
+        self.pressed = false
+        self.focused = false
+        return true
+    }
+
+    fn measure(self^, available: widget.Size) -> widget.Size with sync {
+        return available
+    }
+
+    fn layout(self~, bounds: layout.Rect) with sync {
+        self.bounds = bounds
+    }
+
+    fn paint(self^, list: raster.PaintList~, focused: bool) with sync {
+        let _ = focused
+        list.fill_rect(self.bounds, self.fill_color, false)
+    }
+
+    fn handle_event(self~, event: input.InputEvent, focused: bool) -> widget.EventOutcome<@w> with sync {
+        let _ = focused
+        event match {
+            input.InputEvent.PointerDown(x, y, button) => {
+                if button == 0 && self.bounds.contains(x, y) {
+                    self.pressed = true
+                    return widget.EventOutcome.handled_only(true, true)
+                }
+                return widget.EventOutcome.ignored()
+            }
+            input.InputEvent.PointerUp(x, y, button) => {
+                if button == 0 && self.pressed {
+                    self.pressed = false
+                    if self.bounds.contains(x, y) {
+                        self.clicks += 1
+                        return widget.EventOutcome.with_callback(true, true, self.on_click)
+                    }
+                    return widget.EventOutcome.handled_only(true, false)
+                }
+                return widget.EventOutcome.ignored()
+            }
+            _ => {
+                return widget.EventOutcome.ignored()
+            }
+        }
+    }
+}
+
+fn click_at<@w>(host: widget.WidgetHost<@w>@w, x: i64, y: i64) {
+    let _ = widget.WidgetHost::<@w>.dispatch_scoped(host, input.InputEvent.PointerDown(x, y, 0))
+    let _ = widget.WidgetHost::<@w>.dispatch_scoped(host, input.InputEvent.PointerUp(x, y, 0))
+}
+
+fn main() -> i32 {
+    let red = raster.Color.rgb(220u8, 40u8, 40u8)
+    let blue = raster.Color.rgb(40u8, 80u8, 220u8)
+    let green = raster.Color.rgb(30u8, 200u8, 60u8)
+    let bg = raster.Color.rgb(16u8, 16u8, 16u8)
+    let viewport = layout.Rect.new(0, 0, 80, 40)
+
+    var balanced = false
+
+    w: {
+        let a_clicks = Cell.new(0i64)@w
+        let b_clicks = Cell.new(0i64)@w
+
+        let cb_a: (dyn Fn^() -> void)@w = (move () => { a_clicks.set(a_clicks.get() + 1) })@w
+        let cb_b: (dyn Fn^() -> void)@w = (move () => { b_clicks.set(b_clicks.get() + 1) })@w
+
+        // Mount A first (index 0) and B second (index 1), plus C with empty effective clip.
+        let a = ColorPanelButton::<@w>.with_callback(1, red, cb_a)@w
+        let b = ColorPanelButton::<@w>.with_callback(2, blue, cb_b)@w
+        let c = ColorPanelButton::<@w>.new(3, green)@w
+
+        let host = widget.WidgetHost::<@w>.new()@w
+        if !host.mount_widget(a) || !host.mount_widget(b) || !host.mount_widget(c) {
+            return 1
+        }
+
+        // Overlapping full-viewport bounds:
+        // A: z=100, custom clip [0..40)x[0..40)
+        // B: z=0, unclipped [0..80)x[0..40)
+        // C: z=500, clip disjoint from bounds -> empty effective clip, must be skipped cleanly
+        if !host.set_widget_bounds(1, viewport) { return 2 }
+        if !host.set_widget_z_index(1, 100) { return 3 }
+        if !host.set_widget_clip(1, layout.Rect.new(0, 0, 40, 40)) { return 4 }
+
+        if !host.set_widget_bounds(2, viewport) { return 5 }
+        if !host.set_widget_z_index(2, 0) { return 6 }
+
+        if !host.set_widget_bounds(3, viewport) { return 7 }
+        if !host.set_widget_z_index(3, 500) { return 8 }
+        if !host.set_widget_clip(3, layout.Rect.new(100, 0, 20, 20)) { return 9 }
+
+        // Paint & rasterize onto 80x40 surface cleared to bg.
+        host.paint(viewport)
+        var surf = raster.Surface.new(80, 40) match {
+            .ok(s) => s,
+            .err(_) => { return 10 }
+        }
+        surf.clear(bg) match {
+            .ok(_) => {}
+            .err(_) => { return 11 }
+        }
+        host.rasterize(surf~) match {
+            .ok(_) => {}
+            .err(_) => { return 12 }
+        }
+
+        // (20, 20) is inside A's clip -> A (z=100) MUST paint red on top of B (z=0),
+        // and clicking (20, 20) MUST hit A!
+        let px_left = surf.pixel(20, 20) match {
+            .ok(col) => col,
+            .err(_) => { return 13 }
+        }
+        if !px_left.eq(red) {
+            return 14
+        }
+        click_at(host, 20, 20)
+        if a_clicks.get() != 1 || b_clicks.get() != 0 || a.clicks != 1 || b.clicks != 0 {
+            return 15
+        }
+
+        // (60, 20) is outside A's clip [0..40), inside B -> MUST be B's blue (proving A was clipped),
+        // and clicking (60, 20) MUST hit B!
+        let px_right = surf.pixel(60, 20) match {
+            .ok(col) => col,
+            .err(_) => { return 16 }
+        }
+        if !px_right.eq(blue) {
+            return 17
+        }
+        click_at(host, 60, 20)
+        if a_clicks.get() != 1 || b_clicks.get() != 1 || a.clicks != 1 || b.clicks != 1 {
+            return 18
+        }
+
+        // Direct hit_regions z_order mutation must be synced into widget_meta before paint:
+        // raise B's hit_regions z_order to 200 -> B now paints on top at (20, 20) AND wins click!
+        var reg_b = host.hit_regions.at(1).*
+        reg_b.z_order = 200
+        host.hit_regions.at_mut(1).* = reg_b
+        host.paint(viewport)
+        surf.clear(bg) match {
+            .ok(_) => {}
+            .err(_) => { return 19 }
+        }
+        host.rasterize(surf~) match {
+            .ok(_) => {}
+            .err(_) => { return 20 }
+        }
+        let px_after_swap = surf.pixel(20, 20) match {
+            .ok(col) => col,
+            .err(_) => { return 21 }
+        }
+        if !px_after_swap.eq(blue) {
+            return 22
+        }
+        click_at(host, 20, 20)
+        if a_clicks.get() != 1 || b_clicks.get() != 2 {
+            return 23
+        }
+
+        // Equal z-order tie-break: A (idx 0) and B (idx 1) both z=10, full clip ->
+        // later mount index B paints last on top and wins hit_test.
+        if !host.clear_widget_clip(1) { return 24 }
+        if !host.set_widget_z_index(1, 10) || !host.set_widget_z_index(2, 10) { return 25 }
+        host.paint(viewport)
+        surf.clear(bg) match {
+            .ok(_) => {}
+            .err(_) => { return 26 }
+        }
+        host.rasterize(surf~) match {
+            .ok(_) => {}
+            .err(_) => { return 27 }
+        }
+        let px_tie = surf.pixel(20, 20) match {
+            .ok(col) => col,
+            .err(_) => { return 28 }
+        }
+        if !px_tie.eq(blue) {
+            return 29
+        }
+        click_at(host, 20, 20)
+        if a_clicks.get() != 1 || b_clicks.get() != 3 {
+            return 30
+        }
+
+        host.unmount_all()
+        balanced = host.lifecycle.is_balanced() && host.lifecycle.mounted == 3
+    }
+
+    if !balanced {
+        return 31
+    }
+    return 0
+}
+"#;
+    let entry = write_source(&dir, "main.zil", src);
+    assert_eq!(build_and_run_dual(&dir, &entry), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zui_widget_host_disabled_focus_exclusion_and_negative_id_rejection_dual_backend() {
+    let dir = temp_dir("disabled-focus-neg-id");
+    let src = r#"
+import std.ui_input as input
+import std.ui_layout as layout
+import std.ui_widget as widget
+
+fn expect_none(opt: Option<i64>) -> bool {
+    return opt match {
+        Option.Some(_) => false,
+        Option.None() => true,
+    }
+}
+
+fn main() -> i32 {
+    var balanced = false
+
+    // 1. FocusManager rejects negative widget IDs while accepting 0 and positive IDs.
+    var fm = input.FocusManager.new()
+    if fm.register(-1) || fm.register(-42) || fm.len() != 0 {
+        return 1
+    }
+    if !fm.register(0) || !fm.register(5) || fm.len() != 2 {
+        return 2
+    }
+    if fm.set_focus(-1) || !fm.set_focus(0) || !fm.is_focused(0) {
+        return 3
+    }
+
+    w: {
+        let w1 = widget.ButtonWidget::<@w>.new(1, "One")@w
+        let w2 = widget.ButtonWidget::<@w>.new(2, "Two")@w
+        let w3 = widget.ButtonWidget::<@w>.new(3, "Three")@w
+        let neg1 = widget.ButtonWidget::<@w>.new(-1, "NegOne")@w
+        let neg42 = widget.ButtonWidget::<@w>.new(-42, "NegFortyTwo")@w
+        let zero = widget.ButtonWidget::<@w>.new(0, "Zero")@w
+
+        var host = widget.WidgetHost::<@w>.new()
+        if !host.mount_widget(w1) || !host.mount_widget(w2) || !host.mount_widget(w3) {
+            return 4
+        }
+
+        // Negative widget IDs must be rejected before calling widget.mount() and without mutating host state.
+        if host.mount_widget(neg1) || host.mount_widget(neg42) {
+            return 5
+        }
+        if neg1.mounted || neg42.mounted {
+            return 6
+        }
+        if host.widget_count() != 3 || host.lifecycle.mounted != 3 || host.lifecycle.unmounted != 0 || host.focus.len() != 3 || host.hit_regions.len() != 3 {
+            return 7
+        }
+
+        // Layout so PointerDown checks work against real bounds.
+        host.layout_stack(layout.Rect.new(0, 0, 200, 140), layout.FlexAxis.Column, 4, layout.Align.Stretch) match {
+            .ok(_) => {}
+            .err(_) => { return 8 }
+        }
+
+        // Focus widget 2 via Tab x2.
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.Tab(), input.Modifiers.none()))
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.Tab(), input.Modifiers.none()))
+        if !host.focus.is_focused(2) || !w2.focused || w1.focused || w3.focused {
+            return 9
+        }
+
+        // Disable currently focused widget 2: must blur focus, clear w2.focused, and exclude 2 from Tab/Shift+Tab!
+        if !host.set_widget_enabled(2, false) {
+            return 10
+        }
+        if !expect_none(host.focus.focused_id()) || host.focus.is_focused(2) || w2.focused || host.focus.len() != 2 {
+            return 11
+        }
+        if host.focus.set_focus(2) {
+            return 12
+        }
+
+        // Clicking disabled widget 2 must NOT focus it.
+        let _ = host.dispatch_event(input.InputEvent.PointerDown(w2.bounds.x + 5, w2.bounds.y + 5, 0))
+        if host.focus.is_focused(2) || w2.focused {
+            return 13
+        }
+
+        // Tab forward must cycle 1 -> 3 -> 1 (skipping disabled 2).
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.Tab(), input.Modifiers.none()))
+        if !host.focus.is_focused(1) || !w1.focused || w2.focused || w3.focused {
+            return 14
+        }
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.Tab(), input.Modifiers.none()))
+        if !host.focus.is_focused(3) || !w3.focused || w1.focused || w2.focused {
+            return 15
+        }
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.Tab(), input.Modifiers.none()))
+        if !host.focus.is_focused(1) || !w1.focused || w2.focused || w3.focused {
+            return 16
+        }
+
+        // Shift+Tab backward from 1 must cycle 1 -> 3 -> 1 (skipping disabled 2).
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.Tab(), input.Modifiers.shift_only()))
+        if !host.focus.is_focused(3) || !w3.focused || w1.focused || w2.focused {
+            return 17
+        }
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.Tab(), input.Modifiers.shift_only()))
+        if !host.focus.is_focused(1) || !w1.focused || w2.focused || w3.focused {
+            return 18
+        }
+
+        // Re-enable widget 2 while widget 1 is focused:
+        // 1 stays focused, and Tab visits 1 -> 2 -> 3 in original mount order!
+        if !host.set_widget_enabled(2, true) {
+            return 19
+        }
+        if !host.focus.is_focused(1) || !w1.focused || w2.focused || host.focus.len() != 3 {
+            return 20
+        }
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.Tab(), input.Modifiers.none()))
+        if !host.focus.is_focused(2) || !w2.focused || w1.focused || w3.focused {
+            return 21
+        }
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.Tab(), input.Modifiers.none()))
+        if !host.focus.is_focused(3) || !w3.focused || w2.focused || w1.focused {
+            return 22
+        }
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.Tab(), input.Modifiers.none()))
+        if !host.focus.is_focused(1) || !w1.focused || w2.focused || w3.focused {
+            return 23
+        }
+
+        // Non-negative boundary widget_id = 0 must still mount cleanly.
+        if !host.mount_widget(zero) || !zero.mounted || host.widget_count() != 4 {
+            return 24
+        }
+
+        host.unmount_all()
+        balanced = host.lifecycle.is_balanced() && host.lifecycle.mounted == 4
+    }
+
+    if !balanced {
+        return 25
+    }
+    return 0
+}
+"#;
+    let entry = write_source(&dir, "main.zil", src);
+    assert_eq!(build_and_run_dual(&dir, &entry), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

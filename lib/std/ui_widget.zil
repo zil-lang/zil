@@ -1011,8 +1011,15 @@ impl<@w> WidgetHost<@w> {
         return self.widgets.len()
     }
 
+    // Mounts a scope-allocated widget into the host.
+    // Widget IDs must be non-negative (`widget_id() >= 0`); negative sentinel
+    // values are reserved for hover/capture tracking and are rejected before
+    // calling `widget.mount()` without mutating host state.
     pub fn mount_widget(self~, widget: dyn UiWidget<@w>@w) -> bool {
         let wid = widget.widget_id()
+        if wid < 0 {
+            return false
+        }
         if self.find_widget_index(wid) >= 0 {
             return false
         }
@@ -1033,7 +1040,8 @@ impl<@w> WidgetHost<@w> {
             enabled: true,
         })
         self.hit_regions.push(input.HitRegion.new(wid, b, b, z))
-        if widget.is_focusable() {
+        let new_idx = self.widgets.len() - 1
+        if widget.is_focusable() && self.is_widget_enabled(new_idx) {
             let _ = self.focus.register(wid)
         }
         self.needs_repaint = true
@@ -1079,6 +1087,7 @@ impl<@w> WidgetHost<@w> {
             return false
         }
         var m = self.widget_meta.at(idx).*
+        let was_enabled = m.enabled
         m.enabled = enabled
         self.widget_meta.at_mut(idx).* = m
         if !enabled {
@@ -1100,6 +1109,12 @@ impl<@w> WidgetHost<@w> {
             }
         }
         self.rebuild_hit_regions()
+        if !enabled {
+            let _ = self.focus.unregister(widget_id)
+            self.sync_focus_flags()
+        } else if !was_enabled {
+            self.rebuild_focus_order()
+        }
         self.needs_repaint = true
         return true
     }
@@ -1221,6 +1236,7 @@ impl<@w> WidgetHost<@w> {
         if self.hit_regions.len() != count || self.widget_meta.len() != count {
             return
         }
+        var enabled_changed = false
         var i: i64 = 0
         while i < count {
             let wid = self.widgets.at(i).*.widget_id()
@@ -1231,6 +1247,7 @@ impl<@w> WidgetHost<@w> {
                 if reg.enabled != m.enabled {
                     m.enabled = reg.enabled
                     changed = true
+                    enabled_changed = true
                 }
                 if reg.z_order != m.z_order {
                     m.z_order = reg.z_order
@@ -1247,6 +1264,9 @@ impl<@w> WidgetHost<@w> {
                 }
             }
             i += 1
+        }
+        if enabled_changed {
+            self.rebuild_focus_order()
         }
     }
 
@@ -1284,6 +1304,68 @@ impl<@w> WidgetHost<@w> {
             i += 1
         }
         self.hit_regions = next
+    }
+
+    fn rebuild_focus_order(self~) with sync {
+        let prev_focused = self.focus.focused_id()
+        self.focus.clear()
+        var i: i64 = 0
+        while i < self.widgets.len() {
+            let w = self.widgets.at(i).*
+            let enabled = if i < self.widget_meta.len() {
+                self.widget_meta.at(i).*.enabled
+            } else {
+                true
+            }
+            if enabled && w.is_focusable() {
+                let _ = self.focus.register(w.widget_id())
+            }
+            i += 1
+        }
+        prev_focused match {
+            Option.Some(fid) => {
+                let idx = self.find_widget_index(fid)
+                if idx >= 0 {
+                    let enabled = if idx < self.widget_meta.len() {
+                        self.widget_meta.at(idx).*.enabled
+                    } else {
+                        true
+                    }
+                    if enabled {
+                        let _ = self.focus.set_focus(fid)
+                    }
+                }
+            }
+            Option.None() => {}
+        }
+        self.sync_focus_flags()
+    }
+
+    fn widget_z_order(self^, idx: i64) -> i32 with sync {
+        if idx >= 0 && idx < self.widget_meta.len() {
+            let m = self.widget_meta.at(idx).*
+            if m.has_custom_z {
+                return m.z_order
+            }
+        }
+        return i32(idx)
+    }
+
+    fn effective_widget_clip(self^, idx: i64) -> layout.Rect with sync {
+        if idx < 0 || idx >= self.widgets.len() {
+            return layout.Rect.empty()
+        }
+        let b = self.widgets.at(idx).*.bounds()
+        if idx < self.widget_meta.len() {
+            let m = self.widget_meta.at(idx).*
+            if m.has_custom_clip || m.has_container_clip {
+                return layout.intersect(b, m.clip) match {
+                    .ok(r) => r,
+                    .err(_) => layout.Rect.empty(),
+                }
+            }
+        }
+        return b
     }
 
     fn sync_focus_flags(self~) with sync {
@@ -1480,6 +1562,7 @@ impl<@w> WidgetHost<@w> {
 
         event match {
             input.InputEvent.KeyDown(key, mods) => {
+                self.sync_meta_from_hit_regions()
                 if self.focus.handle_key(key, mods) {
                     self.sync_focus_flags()
                     self.needs_repaint = true
@@ -1547,13 +1630,13 @@ impl<@w> WidgetHost<@w> {
                         let idx = self.find_widget_index(hid)
                         if idx >= 0 {
                             let w = self.widgets.at(idx).*
-                            if w.is_focusable() {
+                            if w.is_focusable() && self.is_widget_enabled(idx) {
                                 let _ = self.focus.set_focus(hid)
                                 self.sync_focus_flags()
                             }
                             let is_foc = self.focus.is_focused(hid)
                             let out = w.handle_event(input.InputEvent.PointerDown(x, y, button), is_foc)
-                            if out.request_focus && w.is_focusable() {
+                            if out.request_focus && w.is_focusable() && self.is_widget_enabled(idx) {
                                 let _ = self.focus.set_focus(hid)
                                 self.sync_focus_flags()
                             }
@@ -1639,7 +1722,7 @@ impl<@w> WidgetHost<@w> {
                         if out.needs_repaint {
                             self.needs_repaint = true
                         }
-                        if out.request_focus && w.is_focusable() {
+                        if out.request_focus && w.is_focusable() && self.is_widget_enabled(idx) {
                             let _ = self.focus.set_focus(cap_id)
                             self.sync_focus_flags()
                         }
@@ -1735,6 +1818,7 @@ impl<@w> WidgetHost<@w> {
 
         event match {
             input.InputEvent.KeyDown(key, mods) => {
+                host.sync_meta_from_hit_regions()
                 if host.focus.handle_key(key, mods) {
                     host.sync_focus_flags()
                     host.needs_repaint = true
@@ -1817,13 +1901,13 @@ impl<@w> WidgetHost<@w> {
                         let idx = host.find_widget_index(hid)
                         WidgetHost::<@w>.get_widget_scoped(host, idx) match {
                             Option.Some(w) => {
-                                if w.is_focusable() {
+                                if w.is_focusable() && host.is_widget_enabled(idx) {
                                     let _ = host.focus.set_focus(hid)
                                     host.sync_focus_flags()
                                 }
                                 let is_foc = host.focus.is_focused(hid)
                                 let out = w.handle_event(input.InputEvent.PointerDown(x, y, button), is_foc)
-                                if out.request_focus && w.is_focusable() {
+                                if out.request_focus && w.is_focusable() && host.is_widget_enabled(idx) {
                                     let _ = host.focus.set_focus(hid)
                                     host.sync_focus_flags()
                                     request_focus = true
@@ -1921,7 +2005,7 @@ impl<@w> WidgetHost<@w> {
                                 host.needs_repaint = true
                                 needs_repaint = true
                             }
-                            if out.request_focus && w.is_focusable() {
+                            if out.request_focus && w.is_focusable() && host.is_widget_enabled(idx) {
                                 let _ = host.focus.set_focus(cap_id)
                                 host.sync_focus_flags()
                                 request_focus = true
@@ -2022,14 +2106,56 @@ impl<@w> WidgetHost<@w> {
     }
 
     pub fn paint(self~, clip_bounds: layout.Rect) {
+        self.sync_meta_from_hit_regions()
         self.paint_list.clear()
         self.paint_list.push_clip(clip_bounds)
+        let count = self.widgets.len()
+        var paint_order: Vec<i64> = Vec.new()
+        if count > 0 {
+            let _ = paint_order.reserve(count)
+        }
         var i: i64 = 0
-        while i < self.widgets.len() {
-            let w = self.widgets.at(i).*
-            let is_foc = self.focus.is_focused(w.widget_id())
-            w.paint(self.paint_list~, is_foc)
+        while i < count {
+            paint_order.push(i)
             i += 1
+        }
+        // Painter's algorithm: ascending by (z_order, mount_index) so lowest z_order
+        // paints first and highest z_order paints last on top (inverse of hit_test).
+        var pos: i64 = 1
+        while pos < count {
+            let key_idx = paint_order.at(pos).*
+            let key_z = self.widget_z_order(key_idx)
+            var j = pos - 1
+            while j >= 0 {
+                let prev_idx = paint_order.at(j).*
+                let prev_z = self.widget_z_order(prev_idx)
+                if prev_z > key_z || (prev_z == key_z && prev_idx > key_idx) {
+                    paint_order.at_mut(j + 1).* = prev_idx
+                    j -= 1
+                } else {
+                    break
+                }
+            }
+            paint_order.at_mut(j + 1).* = key_idx
+            pos += 1
+        }
+        var k: i64 = 0
+        while k < count {
+            let idx = paint_order.at(k).*
+            let w_clip = self.effective_widget_clip(idx)
+            clip_bounds.intersect(w_clip) match {
+                .ok(eff_clip) => {
+                    if !eff_clip.is_empty() {
+                        let w = self.widgets.at(idx).*
+                        let is_foc = self.focus.is_focused(w.widget_id())
+                        self.paint_list.push_clip(eff_clip)
+                        w.paint(self.paint_list~, is_foc)
+                        self.paint_list.pop_clip()
+                    }
+                }
+                .err(_) => {}
+            }
+            k += 1
         }
         self.paint_list.pop_clip()
         self.needs_repaint = false
