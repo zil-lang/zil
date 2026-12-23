@@ -1,4 +1,5 @@
 import std.string
+import std.ui_font as font
 import std.ui_layout as layout
 
 pub struct Color { pub r:u8; pub g:u8; pub b:u8; pub a:u8 }
@@ -309,6 +310,101 @@ fn stroke_clipped(
     return ()
 }
 
+fn draw_text_into(
+    data: [u8]~,
+    width: i64,
+    height: i64,
+    stride: i64,
+    x: i64,
+    y: i64,
+    text: [u8]^,
+    color: Color,
+    clip: layout.Rect,
+    scale: i64,
+) -> void!Error {
+    if !layout.valid(clip) || !valid_color(color) {
+        return Error.Invalid
+    }
+    if !valid_buffer(data.len(), width, height, stride) {
+        return Error.Buffer
+    }
+    let surface_bounds = layout.Rect { x: 0, y: 0, width: width, height: height }
+    let eff_clip = clip_rect(clip, surface_bounds)!
+    if eff_clip.width <= 0 || eff_clip.height <= 0 {
+        return ()
+    }
+    let s = if scale > 1 { scale } else { 1 }
+    let adv = font.glyph_advance(s)
+    let gw = font.glyph_width() * s
+    let gh = font.glyph_height() * s
+    let clip_right = eff_clip.x + eff_clip.width
+    let clip_bottom = eff_clip.y + eff_clip.height
+    if y >= clip_bottom || y + gh <= eff_clip.y {
+        return ()
+    }
+    let opaque = color.a == 255u8
+    var byte_idx: i64 = 0
+    var cell_idx: i64 = 0
+    let text_len = text.len()
+    while byte_idx < text_len {
+        let next_idx = font.next_utf8_codepoint_end(text, byte_idx)
+        let cell_x = x + cell_idx * adv
+        if cell_x >= clip_right {
+            break
+        }
+        if cell_x + gw > eff_clip.x {
+            let glyph_code = if next_idx == byte_idx + 1 { text[byte_idx] } else { 255u8 }
+            var row: i64 = 0
+            while row < 7 {
+                let row_bits = font.glyph_row_bits(glyph_code, row)
+                if row_bits != 0u8 {
+                    let py = y + row * s
+                    if py < clip_bottom && py + s > eff_clip.y {
+                        var col: i64 = 0
+                        while col < 5 {
+                            if font.glyph_pixel(glyph_code, col, row) {
+                                var x0 = cell_x + col * s
+                                var y0 = py
+                                var x1 = x0 + s
+                                var y1 = y0 + s
+                                if x0 < eff_clip.x { x0 = eff_clip.x }
+                                if y0 < eff_clip.y { y0 = eff_clip.y }
+                                if x1 > clip_right { x1 = clip_right }
+                                if y1 > clip_bottom { y1 = clip_bottom }
+                                if x0 < x1 && y0 < y1 {
+                                    if opaque {
+                                        var yy = y0
+                                        while yy < y1 {
+                                            var xx = x0
+                                            while xx < x1 {
+                                                let at = yy * stride + xx * 4
+                                                data[at] = color.r
+                                                data[at + 1] = color.g
+                                                data[at + 2] = color.b
+                                                data[at + 3] = 255u8
+                                                xx += 1
+                                            }
+                                            yy += 1
+                                        }
+                                    } else {
+                                        let px = layout.Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
+                                        fill(data, width, height, stride, px, color, true)!
+                                    }
+                                }
+                            }
+                            col += 1
+                        }
+                    }
+                }
+                row += 1
+            }
+        }
+        byte_idx = next_idx
+        cell_idx += 1
+    }
+    return ()
+}
+
 fn draw_text_clipped(
     data: [u8]~,
     width: i64,
@@ -326,35 +422,30 @@ fn draw_text_clipped(
     if text_clip.width <= 0 || text_clip.height <= 0 {
         return ()
     }
-    var idx: i64 = 0
-    while idx < text.len() {
-        let ch = text[idx]
-        let cell_x = rect.x + idx * 6
-        if cell_x >= text_clip.x + text_clip.width {
-            break
-        }
-        if ch > 32u8 {
-            // Deterministic miniature 4x5 glyph cell driven by character bits,
-            // strictly clipped to `intersect(rect, current_clip)`.
-            var row: i64 = 0
-            while row < 5 {
-                let row_y = rect.y + 1 + row
-                var col: i64 = 0
-                while col < 4 {
-                    let bit_index = u32((row * 4 + col) % 7)
-                    let pattern = u32(ch) |^ u32(row * 17 + col * 31)
-                    if ((pattern >> bit_index) & 1u32) != 0u32 || row == 0 && col == 1 {
-                        let px = layout.Rect { x: cell_x + col, y: row_y, width: 1, height: 1 }
-                        fill_clipped(data, width, height, stride, px, text_clip, color, true)!
-                    }
-                    col += 1
-                }
-                row += 1
-            }
-        }
-        idx += 1
-    }
-    return ()
+    return draw_text_into(data, width, height, stride, rect.x, rect.y, text, color, text_clip, 1)
+}
+
+pub fn draw_text_scaled(
+    surface: Surface~,
+    x: i64,
+    y: i64,
+    text: [u8]^,
+    color: Color,
+    clip: layout.Rect,
+    scale: i64,
+) -> void!Error {
+    return draw_text_into(
+        surface.pixels.as_mut_slice(),
+        surface.width,
+        surface.height,
+        surface.stride,
+        x,
+        y,
+        text,
+        color,
+        clip,
+        scale,
+    )
 }
 
 pub fn rasterize_paint_list_into(
@@ -417,4 +508,91 @@ pub fn rasterize_paint_list(surface: Surface~, list: PaintList^) -> u64!Error {
         list,
     )
 }
+
+pub fn rasterize_dirty_into(
+    data: [u8]~,
+    width: i64,
+    height: i64,
+    stride: i64,
+    cmds: [PaintCmd]^,
+    dirty_rect: layout.Rect,
+) -> i64!Error {
+    if !valid_buffer(data.len(), width, height, stride) {
+        return Error.Buffer
+    }
+    let surface_bounds = layout.Rect { x: 0, y: 0, width: width, height: height }
+    let root_clip = clip_rect(surface_bounds, dirty_rect)!
+    var clip_stack: Vec<layout.Rect> = Vec.new()
+    clip_stack.push(root_clip)
+
+    var executed: i64 = 0
+    var i: i64 = 0
+    let count = cmds.len()
+    while i < count {
+        let active_clip = clip_stack.at(clip_stack.len() - 1).*
+        cmds[i]^ match {
+            PaintCmd.FillRect(rect, color, blend)^ => {
+                let eff = clip_rect(rect, active_clip)!
+                if eff.width > 0 && eff.height > 0 {
+                    fill(data, width, height, stride, eff, color, blend)!
+                    executed += 1
+                }
+            }
+            PaintCmd.StrokeRect(rect, color, thickness, blend)^ => {
+                let eff = clip_rect(rect, active_clip)!
+                if eff.width > 0 && eff.height > 0 {
+                    stroke_clipped(data, width, height, stride, rect, active_clip, color, thickness, blend)!
+                    executed += 1
+                }
+            }
+            PaintCmd.DrawText(rect, text^, color)^ => {
+                let eff = clip_rect(rect, active_clip)!
+                if eff.width > 0 && eff.height > 0 {
+                    draw_text_clipped(data, width, height, stride, rect, active_clip, string.as_bytes(text), color)!
+                    executed += 1
+                }
+            }
+            PaintCmd.PushClip(rect)^ => {
+                let next_clip = clip_rect(active_clip, rect)!
+                clip_stack.push(next_clip)
+            }
+            PaintCmd.PopClip()^ => {
+                if clip_stack.len() <= 1 {
+                    return Error.Invalid
+                }
+                let _ = clip_stack.pop()
+            }
+            PaintCmd.FocusRing(rect, color, thickness)^ => {
+                let eff = clip_rect(rect, active_clip)!
+                if eff.width > 0 && eff.height > 0 {
+                    let eff_t = if thickness > 0 { thickness } else { 1 }
+                    stroke_clipped(data, width, height, stride, rect, active_clip, color, eff_t, true)!
+                    executed += 1
+                }
+            }
+        }
+        i += 1
+    }
+
+    if clip_stack.len() != 1 {
+        return Error.Invalid
+    }
+    return executed
+}
+
+pub fn rasterize_dirty(
+    surface: Surface~,
+    cmds: [PaintCmd]^,
+    dirty_rect: layout.Rect,
+) -> i64!Error {
+    return rasterize_dirty_into(
+        surface.pixels.as_mut_slice(),
+        surface.width,
+        surface.height,
+        surface.stride,
+        cmds,
+        dirty_rect,
+    )
+}
+
 
