@@ -31,10 +31,10 @@
 
 | 编号 | 事项 | 分支 / PR | 当前状态 | 退出条件 |
 | --- | --- | --- | --- | --- |
-| **G9.8-A** | ZUI 状态管理接入 `serial @w {}` | `feat/010-zui-serial-state` | 🔄 并行开发中（基于 `72846ea`） | 减少 ZUI 通道/原子同步代码、`GetMessageW` 绝不持有串行域执行权、双平台通过 |
-| **G9.8-B** | ZUI 基础设施（布局/绘制/焦点/组件） | `feat/010-zui-widgets-core` | 🔄 并行开发中（基于 `72846ea`） | `std.ui_*` 扩展与标准组件生命周期双平台原生测试通过 |
-| **G9.8-C** | Rust 虚拟列表异步搜索对照基准 | `feat/010-zui-rust-parity` | 🔄 并行开发中（基于 `72846ea`） | 零外部依赖等价 Rust 版与可复现双语言内存/吞吐/延迟对比 |
-| **G10.9-D** | `domain_borrow_deps` 编译成本与复用优化 | `perf/010-domain-deps-compile-cost` | 🔄 并行开发中（基于 `72846ea`） | 实测编译耗时前后对比、落地快路径/复用优化、补齐 `!` 真错误 `defer` 回归 |
+| **G9.8-A** | ZUI 状态管理接入 `serial @w {}` | `feat/010-zui-serial-state` · [#262](https://github.com/zil-lang/zil/pull/262) | 🟢 双平台 4/4 CI 全绿，待验收合入 | `atomic_*` 36→0、`Cell` 8→0、`SearchUpdate` 10→0，`GetMessageW` 严格置于 `serial @w {}` 外 |
+| **G9.8-B** | ZUI 基础设施（布局/绘制/焦点/组件） | `feat/010-zui-widgets-core` · [#263](https://github.com/zil-lang/zil/pull/263) | 🟢 双平台 4/4 CI 全绿，待验收合入 | `std.ui_*` 扩展、`ui_widget` 生命周期、`field_ty_full` 域投影修复、ABI v21 |
+| **G9.8-C** | Rust 虚拟列表异步搜索对照基准 | `feat/010-zui-rust-parity` · [#260](https://github.com/zil-lang/zil/pull/260) | 🟢 远端 3/3 CI 全绿，待验收合入 | 零外部依赖等价 Rust 版与可复现双语言内存/体积/吞吐/延迟对比 |
+| **G10.9-D** | `domain_borrow_deps` 编译成本与复用优化 | `perf/010-domain-deps-compile-cost` · [#261](https://github.com/zil-lang/zil/pull/261) | 🟢 双平台 4/4 CI 全绿，待验收合入 | ZUI 编译耗时降 93x–2,254x（指纹逐位一致）+ `!` 真错误路径 `defer` 单次执行回归 |
 
 ---
 
