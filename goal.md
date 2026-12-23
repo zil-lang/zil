@@ -31,7 +31,8 @@
 
 | 编号 | 事项 | 分支 / PR | 当前状态 | 退出条件 |
 | --- | --- | --- | --- | --- |
-| **G10.10** | 域擦除泛型代码共享与 TBAA 别名加固 | `perf/010-generic-sharing-and-spec` · [#269](https://github.com/zil-lang/zil/pull/269) | 🟢 双平台 4/4 CI 全绿（`61ce252`，已同步 `main@85c4c71`），待终审合入 | 全函数域来源单调不动点（消除重赋值经不可变中转陈旧来源）、闭包域上下文穿透泛型函数（Native/u32/u16/别名）、真实主干对照与 ABI v23 |
+| **G10.10** | 域擦除泛型代码共享与 TBAA 别名加固 | `perf/010-generic-sharing-and-spec` · [#269](https://github.com/zil-lang/zil/pull/269) | 🟢 双平台 4/4 CI 全绿（`54c968f`，已同步 `main@85c4c71`），待终审合入 | 移除 256 轮不动点截断（>256 变量反向链回归）、分离整函数别名与流敏感使用点紧凑寻址基址（`cp` 先读后借回归）、闭包泛型穿透与 ABI v23 |
+| **G8.8** | 异步运行时 Waker 在途唤醒 UAF 修复 | `fix/010-waker-inflight-quiesce` · [#270](https://github.com/zil-lang/zil/pull/270) | 🟢 双平台 4/4 CI 全绿（`e8a65f0`，基于 `main@85c4c71`），待终审合入 | 统一 `in_flight` pin/unpin/quiesce 协议覆盖 `timer`/`park`/`io_reactor` 全部唤醒源、BFS 状态空间模型 0 UAF/0 死锁与 TSan 压测零竞态 |
 
 ---
 
@@ -41,7 +42,7 @@
 
 | 编号 | 事项 | 规划分支 | 核心范围 |
 | --- | --- | --- | --- |
-| **G10.8** | `v0.10.0` 里程碑验收与正式发布 | `release/0.10.0` | `#269` 合入后冻结主干执行 Linux + Windows 联合验证、`Alpha Acceptance`（Fixed Projects 21/21、Roam 42+24）与四组性能重采样，签发双平台 `v0.10.0` |
+| **G10.8** | `v0.10.0` 里程碑验收与正式发布 | `release/0.10.0` | `#269`、`#270` 合入后冻结主干执行 Linux + Windows 联合验证、`Alpha Acceptance`（Fixed Projects 21/21、Roam 42+24）与四组性能重采样，签发双平台 `v0.10.0` |
 
 ---
 
