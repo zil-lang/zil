@@ -449,33 +449,121 @@ pub fn work(x: i64) -> i64 {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// 4. Soundness INVALIDATE (`domain_borrow_deps` change):
-///    Editing a public function body in `core` to hold a domain borrow (`s.count^`)
-///    across `yield_now()` — WITHOUT changing its syntax signature OR its `may_suspend`
-///    bit (both v1 and v2 already call `yield_now()`!) — MUST invalidate downstream
-///    `consumer` calling it inside `serial @w { ... }` and REJECT!
+/// 4. Soundness INVALIDATE (`domain_borrow_deps` change, including GPT-6 `return pause() + r.*`):
+///    Editing a public function body in `core` to hold a domain borrow across a
+///    suspension point — including the expression-level `return pause() + r.*` case
+///    where `pause()` suspends while `r` is live for the right operand — WITHOUT
+///    changing its syntax signature OR its `may_suspend` bit MUST invalidate downstream
+///    `consumer` calling it inside `serial @w { ... }` (`0` reused at `Stage::Types`)
+///    and produce the exact same `SafeReject` as a cold build!
 #[test]
 fn soundness_invalidate_domain_borrow_deps_change_rejects_serial_caller() {
     let dir = temp_dir("domain-borrow-inval");
     let sem_cache = dir.join("sem-cache");
 
-    // v1: already suspends (`may_suspend == true`), copies scalar `s.count` BEFORE `yield_now()`.
-    fs::write(
-        dir.join("core.zil"),
-        r#"
+    let core_v1_safe = r#"
 pub struct State {
     pub count: i64,
 }
 
-pub fn touch<@w>(s: State@w) -> i64 with @w^ {
-    let v = s.count + 1
-    yield_now()
-    return v
+fn unrelated_priv(x: i64) -> i64 {
+    return x + 1
 }
-"#,
-    )
-    .expect("write core v1");
 
+pub fn pure_helper(x: i64) -> i64 {
+    return unrelated_priv(x)
+}
+
+fn pause() -> i64 {
+    yield_now()
+    return 10
+}
+
+pub fn helper<@w>(s: State@w) -> i64 with @w^ {
+    let v = s.count
+    return pause() + v
+}
+"#;
+
+    // Control check: editing an unrelated private helper in `core` (not reachable from `helper<@w>`)
+    // MUST still reuse `consumer` + `main`!
+    let core_v1b_unrelated_priv = r#"
+pub struct State {
+    pub count: i64,
+}
+
+fn unrelated_priv(x: i64) -> i64 {
+    return x * 3 + 7
+}
+
+pub fn pure_helper(x: i64) -> i64 {
+    return unrelated_priv(x)
+}
+
+fn pause() -> i64 {
+    yield_now()
+    return 10
+}
+
+pub fn helper<@w>(s: State@w) -> i64 with @w^ {
+    let v = s.count
+    return pause() + v
+}
+"#;
+
+    // GPT-6 counterexample: `let r = s.count^; return pause() + r.*`
+    // Syntax signature AND `may_suspend == true` are 100% identical to v1!
+    let core_v2_expr_borrow_across_call = r#"
+pub struct State {
+    pub count: i64,
+}
+
+fn unrelated_priv(x: i64) -> i64 {
+    return x + 1
+}
+
+pub fn pure_helper(x: i64) -> i64 {
+    return unrelated_priv(x)
+}
+
+fn pause() -> i64 {
+    yield_now()
+    return 10
+}
+
+pub fn helper<@w>(s: State@w) -> i64 with @w^ {
+    let r = s.count^
+    return pause() + r.*
+}
+"#;
+
+    // Direct statement-level borrow across `yield_now()`
+    let core_v3_stmt_borrow_across_yield = r#"
+pub struct State {
+    pub count: i64,
+}
+
+fn unrelated_priv(x: i64) -> i64 {
+    return x + 1
+}
+
+pub fn pure_helper(x: i64) -> i64 {
+    return unrelated_priv(x)
+}
+
+fn pause() -> i64 {
+    yield_now()
+    return 10
+}
+
+pub fn helper<@w>(s: State@w) -> i64 with @w^ {
+    let r = s.count^
+    yield_now()
+    return r.*
+}
+"#;
+
+    fs::write(dir.join("core.zil"), core_v1_safe).expect("write core v1");
     fs::write(
         dir.join("consumer.zil"),
         r#"
@@ -486,7 +574,7 @@ pub fn run_serial() -> i64 {
     w: {
         let s = core.State { count: 20 }@w
         serial @w {
-            out = core.touch(s)
+            out = core.helper(s)
         }
     }
     return out
@@ -514,93 +602,98 @@ fn main() -> i32 {
         ..Default::default()
     };
 
+    // 1. Cold build of v1 succeeds.
     let cold = zil_driver::compile_path(&main_path, &opts);
     assert_eq!(
         cold.status,
         ResultCategory::Success,
-        "v1 scalar read across yield inside serial @w must succeed: {:?}",
+        "v1 scalar read before pause() inside serial @w must succeed: {:?}",
         cold.diagnostics
     );
     assert_eq!(cold.verification_runs, 1);
 
-    // Control check: pure scalar arithmetic edit across `yield_now()` STILL hits cache for consumer + main!
-    fs::write(
-        dir.join("core.zil"),
-        r#"
-pub struct State {
-    pub count: i64,
-}
-
-pub fn touch<@w>(s: State@w) -> i64 with @w^ {
-    let v = s.count + 2
-    yield_now()
-    return v
-}
-"#,
-    )
-    .expect("write core v1b scalar edit");
+    // 2. Control check: unrelated private helper edit in `core` reuses `consumer` + `main`!
+    fs::write(dir.join("core.zil"), core_v1b_unrelated_priv).expect("write core v1b");
     let warm_safe = zil_driver::compile_path(&main_path, &opts);
     assert_eq!(
         warm_safe.status,
         ResultCategory::Success,
-        "scalar edit across yield must still pass: {:?}",
+        "unrelated private helper edit must still pass: {:?}",
         warm_safe.diagnostics
     );
     assert_eq!(
         warm_safe.reused_typeck_fns, 2,
-        "scalar edit preserving domain_borrow_deps must reuse consumer + main (got {}/{})",
+        "unrelated private helper edit must reuse consumer + main (got {}/{})",
         warm_safe.reused_typeck_fns, warm_safe.total_typeck_fns
     );
 
-    // v2: hold domain borrow `let r = s.count^` across `yield_now()`!
-    // Syntax signature AND `may_suspend == true` are BOTH unchanged — ONLY `domain_borrow_deps` changed!
-    fs::write(
-        dir.join("core.zil"),
-        r#"
-pub struct State {
-    pub count: i64,
-}
+    // 3. GPT-6 counterexample: `let r = s.count^; return pause() + r.*`
+    fs::write(dir.join("core.zil"), core_v2_expr_borrow_across_call).expect("write core v2");
 
-pub fn touch<@w>(s: State@w) -> i64 with @w^ {
-    let r = s.count^
-    yield_now()
-    return r.*
-}
-"#,
-    )
-    .expect("write core v2 borrow across yield");
-
-    // Verify at Stage::Types that consumer + main are NOT falsely reused!
     let types_only = CompileOptions {
         stop_after: Stage::Types,
         semantic_cache: opts.semantic_cache.clone(),
         ..Default::default()
     };
-    let warm_types = zil_driver::compile_path(&main_path, &types_only);
+    let warm_types_v2 = zil_driver::compile_path(&main_path, &types_only);
     assert_eq!(
-        warm_types.reused_typeck_fns, 0,
-        "domain_borrow_deps change MUST invalidate downstream consumer & main (got {} reused)",
-        warm_types.reused_typeck_fns
+        warm_types_v2.reused_typeck_fns, 0,
+        "GPT-6 `return pause() + r.*` edit MUST invalidate downstream consumer & main at Stage::Types (got {} reused)",
+        warm_types_v2.reused_typeck_fns
     );
 
-    // Full verify MUST reject the serialized domain borrow across suspension!
-    let warm_reject = zil_driver::compile_path(&main_path, &opts);
+    let warm_reject_v2 = zil_driver::compile_path(&main_path, &opts);
+    let cold_opts = CompileOptions {
+        stop_after: Stage::Verify,
+        semantic_cache: None,
+        ..Default::default()
+    };
+    let cold_reject_v2 = zil_driver::compile_path(&main_path, &cold_opts);
     assert_eq!(
-        warm_reject.status,
+        cold_reject_v2.status,
         ResultCategory::SafeReject,
-        "holding domain borrow across yield_now() MUST be rejected inside serial @w"
+        "cold build of `return pause() + r.*` must SafeReject"
     );
-    let combined = warm_reject
+    assert_eq!(
+        warm_reject_v2.status, cold_reject_v2.status,
+        "warm build of `return pause() + r.*` must match cold build SafeReject"
+    );
+    assert_eq!(
+        warm_reject_v2.phase, cold_reject_v2.phase,
+        "warm build rejection phase must match cold build"
+    );
+    let warm_codes: Vec<&str> = warm_reject_v2
         .diagnostics
         .iter()
-        .map(|d| format!("{}: {}", d.code, d.message))
-        .collect::<Vec<_>>()
-        .join("\n")
-        .to_lowercase();
-    assert!(
-        combined.contains("serial") || combined.contains("borrow") || combined.contains("suspend"),
-        "expected serialized domain borrow diagnostic, got:\n{combined}"
+        .map(|d| d.code.as_str())
+        .collect();
+    let cold_codes: Vec<&str> = cold_reject_v2
+        .diagnostics
+        .iter()
+        .map(|d| d.code.as_str())
+        .collect();
+    assert_eq!(
+        warm_codes, cold_codes,
+        "warm build diagnostic codes must exactly match cold build"
     );
+
+    // 4. Restore v1 to repopulate valid cache, then test statement-level `yield_now()` borrow.
+    fs::write(dir.join("core.zil"), core_v1_safe).expect("restore core v1");
+    let repop = zil_driver::compile_path(&main_path, &opts);
+    assert_eq!(repop.status, ResultCategory::Success);
+
+    fs::write(dir.join("core.zil"), core_v3_stmt_borrow_across_yield).expect("write core v3");
+    let warm_types_v3 = zil_driver::compile_path(&main_path, &types_only);
+    assert_eq!(
+        warm_types_v3.reused_typeck_fns, 0,
+        "borrow across yield_now() MUST invalidate downstream consumer & main (got {} reused)",
+        warm_types_v3.reused_typeck_fns
+    );
+    let warm_reject_v3 = zil_driver::compile_path(&main_path, &opts);
+    let cold_reject_v3 = zil_driver::compile_path(&main_path, &cold_opts);
+    assert_eq!(warm_reject_v3.status, ResultCategory::SafeReject);
+    assert_eq!(warm_reject_v3.status, cold_reject_v3.status);
+    assert_eq!(warm_reject_v3.phase, cold_reject_v3.phase);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -784,8 +877,9 @@ pub fn make_target(x: i64) -> Target {
 }
 
 /// 6. Soundness INVALIDATE (exported generic function body edit):
-///    Editing a `pub fn generic<T>(...)` body in `core` MUST invalidate downstream
-///    `consumer` instantiating it and pick up the new runtime behavior!
+///    Editing a `pub fn generic<T>(...)` body in `core` — with 100% IDENTICAL
+///    signature AND parameter names — MUST invalidate downstream `consumer`
+///    instantiating it and pick up the new runtime behavior!
 #[test]
 fn soundness_invalidate_exported_generic_body_edit_updates_instantiation() {
     let dir = temp_dir("generic-body-inval");
@@ -796,7 +890,7 @@ fn soundness_invalidate_exported_generic_body_edit_updates_instantiation() {
     fs::write(
         dir.join("core.zil"),
         r#"
-pub fn pick<T>(first: T, _second: T) -> T {
+pub fn pick<T>(first: T, second: T) -> T {
     return first
 }
 "#,
@@ -839,11 +933,11 @@ fn main() -> i32 {
     );
     assert_eq!(run_exit_code(&exe), 19);
 
-    // Edit exported generic body: return `second` instead of `first`!
+    // Edit ONLY the exported generic body (signature & parameter names are 100% identical!):
     fs::write(
         dir.join("core.zil"),
         r#"
-pub fn pick<T>(_first: T, second: T) -> T {
+pub fn pick<T>(first: T, second: T) -> T {
     return second
 }
 "#,
@@ -867,13 +961,106 @@ pub fn pick<T>(_first: T, second: T) -> T {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// 7. Warm Incremental Benchmark / Telemetry Test:
+/// 7. Linear-time termination regression (20-deep nested loops inside a suspending fn):
+///    Proves incremental fingerprinting and compilation are strictly linear O(AST),
+///    never 2^d on deeply nested `while` / `loop` blocks!
+#[test]
+fn linear_time_20_deep_nested_loops_suspending_incremental() {
+    let dir = temp_dir("nested-20-loops");
+    let sem_cache = dir.join("sem-cache");
+
+    let make_deep_core = |delta: i64| -> String {
+        let mut src = format!(
+            "pub struct State {{ pub count: i64 }}\n\
+             fn priv_delta() -> i64 {{ return {delta} }}\n\
+             pub fn pure_val() -> i64 {{ return priv_delta() }}\n\
+             pub fn deep<@w>(s: State@w, n: i64) -> i64 with @w^ {{\n\
+                 var acc: i64 = s.count\n"
+        );
+        for d in 0..20 {
+            if d % 2 == 0 {
+                src.push_str(&format!("while n > {d} {{\n"));
+            } else {
+                src.push_str("loop {\n");
+            }
+        }
+        src.push_str("yield_now()\nacc += 1\nbreak\n");
+        for _ in 0..20 {
+            src.push_str("break\n}\n");
+        }
+        src.push_str("return acc\n}\n");
+        src
+    };
+
+    fs::write(dir.join("core.zil"), make_deep_core(1)).expect("write deep core v1");
+    let main_path = dir.join("main.zil");
+    fs::write(
+        &main_path,
+        r#"
+import core
+
+fn main() -> i32 {
+    var out: i64 = core.pure_val()
+    w: {
+        let s = core.State { count: 10 }@w
+        out += core.deep(s, 30)
+    }
+    return i32(out)
+}
+"#,
+    )
+    .expect("write main");
+
+    let opts = CompileOptions {
+        stop_after: Stage::Verify,
+        semantic_cache: Some(sem_cache),
+        ..Default::default()
+    };
+
+    let t0 = Instant::now();
+    let cold = zil_driver::compile_path(&main_path, &opts);
+    let cold_elapsed = t0.elapsed();
+    assert_eq!(
+        cold.status,
+        ResultCategory::Success,
+        "20-deep nested loop cold verify must pass: {:?}",
+        cold.diagnostics
+    );
+    assert!(
+        cold_elapsed < std::time::Duration::from_secs(5),
+        "20-deep nested loop cold verify must finish fast (linear), took {cold_elapsed:?}"
+    );
+
+    fs::write(dir.join("core.zil"), make_deep_core(2)).expect("write deep core v2");
+    let t1 = Instant::now();
+    let warm = zil_driver::compile_path(&main_path, &opts);
+    let warm_elapsed = t1.elapsed();
+    assert_eq!(
+        warm.status,
+        ResultCategory::Success,
+        "20-deep nested loop warm verify must pass: {:?}",
+        warm.diagnostics
+    );
+    assert!(
+        warm_elapsed < std::time::Duration::from_secs(5),
+        "20-deep nested loop warm verify must finish fast (linear), took {warm_elapsed:?}"
+    );
+    assert_eq!(
+        warm.reused_typeck_fns, 1,
+        "unrelated private edit must still reuse main (got {}/{})",
+        warm.reused_typeck_fns, warm.total_typeck_fns
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 8. Warm Incremental Benchmark / Telemetry Test:
 ///    12 downstream modules (`m0..m11`) + `main` depending on a shared `core` module.
 ///    Measures and prints cold build vs warm incremental rebuild after:
 ///    (a) editing a private helper body in `core`, and
 ///    (b) adding/modifying `impl UnrelatedTrait for UnrelatedType` in `core`,
-///    verifying >= 12/12 downstream modules (>= 36/40 functions) hit cache with
-///    measurable warm incremental speedup!
+///    verifying 12/12 downstream modules (49/49 downstream functions) hit cache
+///    and exact native exit codes (8 -> 74 -> 74) match!
 #[test]
 fn warm_incremental_benchmark_12_downstream_modules_hit_cache_with_speedup() {
     let dir = temp_dir("bench-12-mods");
@@ -1003,6 +1190,7 @@ impl UnrelatedItem {{
     assert_eq!(cold.verification_runs, 1);
     assert_eq!(cold.reused_typeck_fns, 0);
     let code_v1 = run_exit_code(&exe);
+    assert_eq!(code_v1, 8, "cold build must compute exact exit code 8");
 
     // 2. Warm rebuild A: private helper body edit in `core`
     fs::write(dir.join("core.zil"), make_core(5, None)).expect("write core priv edit");
@@ -1017,16 +1205,19 @@ impl UnrelatedItem {{
     );
     assert_eq!(warm_priv.verification_runs, 1);
     let code_v2 = run_exit_code(&exe);
-    // 12 downstream modules * 4 fns/module + main (1 fn) = 49 downstream root fns!
-    assert!(
-        warm_priv.reused_typeck_fns >= 40,
-        "expected >= 40/49 downstream fns (>=10/12 modules) reused on private body edit, got {}/{}",
-        warm_priv.reused_typeck_fns,
-        warm_priv.total_typeck_fns
+    assert_eq!(
+        code_v2, 74,
+        "private body edit must update native binary exit code from 8 to 74"
+    );
+    // 12 downstream modules * 4 fns/module + main (1 fn) = 49 downstream root fns (12/12 downstream modules)!
+    assert_eq!(
+        warm_priv.reused_typeck_fns, 49,
+        "expected exact 49/49 downstream fns (12/12 modules + main) reused on private body edit, got {}/{}",
+        warm_priv.reused_typeck_fns, warm_priv.total_typeck_fns
     );
     assert!(
-        warm_priv.reused_cert_fns >= 40,
-        "expected >= 40 downstream certs reused on private body edit, got {}",
+        warm_priv.reused_cert_fns >= 49,
+        "expected >= 49 downstream certs reused on private body edit, got {}",
         warm_priv.reused_cert_fns
     );
 
@@ -1042,16 +1233,19 @@ impl UnrelatedItem {{
         warm_unrel.diagnostics
     );
     assert_eq!(warm_unrel.verification_runs, 1);
-    assert_eq!(run_exit_code(&exe), code_v2);
-    assert!(
-        warm_unrel.reused_typeck_fns >= 40,
-        "expected >= 40/49 downstream fns (>=10/12 modules) reused on unrelated impl add, got {}/{}",
-        warm_unrel.reused_typeck_fns,
-        warm_unrel.total_typeck_fns
+    let code_v3 = run_exit_code(&exe);
+    assert_eq!(
+        code_v3, 74,
+        "unrelated impl addition must preserve exact exit code 74"
+    );
+    assert_eq!(
+        warm_unrel.reused_typeck_fns, 49,
+        "expected exact 49/49 downstream fns (12/12 modules + main) reused on unrelated impl add, got {}/{}",
+        warm_unrel.reused_typeck_fns, warm_unrel.total_typeck_fns
     );
     assert!(
-        warm_unrel.reused_cert_fns >= 40,
-        "expected >= 40 downstream certs reused on unrelated impl add, got {}",
+        warm_unrel.reused_cert_fns >= 49,
+        "expected >= 49 downstream certs reused on unrelated impl add, got {}",
         warm_unrel.reused_cert_fns
     );
 
@@ -1073,7 +1267,7 @@ impl UnrelatedItem {{
         "[G10.9 BENCH] 12 downstream mods + core + main:\n  \
          cold:          {cold_ms:7.2} ms | typeck_reused={}/{} | cert_reused={} | obj_hits={}/{actual_units} | exit={code_v1}\n  \
          priv_edit:     {priv_ms:7.2} ms ({:.2}x) | typeck_reused={}/{} | cert_reused={} | obj_hits={}/{actual_units} | exit={code_v2}\n  \
-         unrelated_imp: {unrel_ms:7.2} ms ({:.2}x) | typeck_reused={}/{} | cert_reused={} | obj_hits={}/{actual_units} | exit={code_v2}",
+         unrelated_imp: {unrel_ms:7.2} ms ({:.2}x) | typeck_reused={}/{} | cert_reused={} | obj_hits={}/{actual_units} | exit={code_v3}",
         cold.reused_typeck_fns,
         cold.total_typeck_fns,
         cold.reused_cert_fns,

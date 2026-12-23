@@ -3,10 +3,11 @@
 //! ## Soundness & Invariants
 //! 1. `export_sig_fp(M)` hashes every externally visible declaration of `M`
 //!    without depending on byte offsets (`Span`s), so adding/removing lines inside
-//!    a private function or non-generic `pub fn` body does NOT perturb `export_sig_fp(M)`,
-//!    while derived body effects (`may_suspend`, polymorphic suspend conditions,
-//!    `enters_serial`, `domain_borrow_deps`, `placing_scope_params`, `task_scope_params`)
-//!    are always included.
+//!    a private function or non-generic, non-scoped, non-suspending `pub fn` body
+//!    does NOT perturb `export_sig_fp(M)`, while derived body effects (`may_suspend`,
+//!    polymorphic suspend conditions, `enters_serial`) are always included, and
+//!    scoped or borrow-pinning/borrow-returning exported functions conservatively
+//!    hash their own body plus same-module reachable callees (strictly linear `O(AST)`).
 //! 2. `CoherenceIndex` partitions all `impl` blocks across the program into fine-grained
 //!    per-trait, per-type, and blanket-member coherence buckets so adding/editing an
 //!    unrelated trait or inherent `impl` does NOT invalidate modules that do not reach
@@ -23,9 +24,7 @@
 
 use crate::ModuleInput;
 use crate::build::Mono;
-use crate::incremental_coherence::{
-    AstDomainBorrowDep, CoherenceIndex, ProgramBodyEffects, compute_program_body_effects,
-};
+use crate::incremental_coherence::{CoherenceIndex, is_primitive_scalar_name};
 use crate::items::FnRoleSpec;
 use crate::suspend_summary::{
     ModuleSuspendSummary, compute_module_suspend_summary, compute_program_suspend_summaries,
@@ -77,7 +76,10 @@ pub fn compute_module_dep_records(
 ) -> Vec<ModuleDepRecord> {
     let n = modules.len();
     let suspend_summaries = compute_program_suspend_summaries(modules);
-    let body_effects = compute_program_body_effects(modules, &suspend_summaries);
+    let priv_callees: Vec<ModulePrivateCallees<'_>> = modules
+        .iter()
+        .map(|m| ModulePrivateCallees::build(m.ast))
+        .collect();
     let mut export_fps = Vec::with_capacity(n);
     let mut decl_export_fps = Vec::with_capacity(n);
     let mut has_comptimes = Vec::with_capacity(n);
@@ -89,7 +91,7 @@ pub fn compute_module_dep_records(
             m.ast,
             src,
             &suspend_summaries[i],
-            &body_effects,
+            &priv_callees[i],
             true,
         ));
         decl_export_fps.push(module_export_signature_fp_inner(
@@ -97,13 +99,13 @@ pub fn compute_module_dep_records(
             m.ast,
             src,
             &suspend_summaries[i],
-            &body_effects,
+            &priv_callees[i],
             false,
         ));
         has_comptimes.push(module_has_comptime(m.ast));
     }
 
-    let coherence = CoherenceIndex::build(modules, source_texts, &suspend_summaries, &body_effects);
+    let coherence = CoherenceIndex::build(modules, source_texts, &suspend_summaries, &priv_callees);
 
     // 1. Iterative Tarjan's SCC algorithm: stack-safe on 10k+ deep chains, O(V + E).
     //    Tarjan emits SCCs in reverse topological order (sink SCCs first).
@@ -810,10 +812,504 @@ fn has_type_or_const_generics(gs: &[ast::GenericParam]) -> bool {
         .any(|g| !matches!(g.kind, ast::GenericParamKind::Scope))
 }
 
+fn has_scope_generics(gs: &[ast::GenericParam]) -> bool {
+    gs.iter()
+        .any(|g| matches!(g.kind, ast::GenericParamKind::Scope))
+}
+
 fn attrs_has_inline(attrs: &[ast::Attribute]) -> bool {
     attrs
         .iter()
         .any(|a| a.path.last().map(String::as_str) == Some("inline"))
+}
+
+fn contract_has_scope_clause(c: &ast::Contract) -> bool {
+    c.items.iter().any(|item| match item {
+        ast::ContractItem::Sync(_) => false,
+        ast::ContractItem::Access(acc) => match acc.scope {
+            ast::AccessTarget::Scope(_) => true,
+            ast::AccessTarget::SelfReceiver => false,
+        },
+    })
+}
+
+fn generic_arg_mentions_scope(arg: &ast::GenericArg) -> bool {
+    match arg {
+        ast::GenericArg::Scope(_) => true,
+        ast::GenericArg::Type(t) => type_ref_mentions_scope(t),
+        ast::GenericArg::Const(_) => false,
+        ast::GenericArg::AssociatedBinding(b) => match &b.kind {
+            ast::DynBindingKind::Type { value, .. } => type_ref_mentions_scope(value),
+            ast::DynBindingKind::Constant { ty, .. } => type_ref_mentions_scope(ty),
+            ast::DynBindingKind::Method { arguments, .. } => {
+                arguments.iter().any(generic_arg_mentions_scope)
+            }
+        },
+    }
+}
+
+fn type_ref_mentions_scope(ty: &ast::TypeRef) -> bool {
+    match &ty.kind {
+        ast::TypeKind::ScopePtr { .. } | ast::TypeKind::ForScope { .. } => true,
+        ast::TypeKind::Named { args, .. } | ast::TypeKind::Dyn { args, .. } => {
+            args.iter().any(generic_arg_mentions_scope)
+        }
+        ast::TypeKind::Ref {
+            ty: inner, source, ..
+        } => source.is_some() || type_ref_mentions_scope(inner),
+        ast::TypeKind::RawPtr { ty: inner, .. }
+        | ast::TypeKind::Group(inner)
+        | ast::TypeKind::Relaxed(inner)
+        | ast::TypeKind::Array { element: inner, .. }
+        | ast::TypeKind::Optional { ty: inner } => type_ref_mentions_scope(inner),
+        ast::TypeKind::Tuple(ts) | ast::TypeKind::Union(ts) | ast::TypeKind::AnonymousBound(ts) => {
+            ts.iter().any(type_ref_mentions_scope)
+        }
+        ast::TypeKind::Function {
+            params,
+            result,
+            contract,
+        } => {
+            params.iter().any(type_ref_mentions_scope)
+                || type_ref_mentions_scope(result)
+                || contract.as_ref().is_some_and(contract_has_scope_clause)
+        }
+        ast::TypeKind::ForeignFunction { params, result, .. }
+        | ast::TypeKind::Callable { params, result, .. } => {
+            params.iter().any(type_ref_mentions_scope) || type_ref_mentions_scope(result)
+        }
+        ast::TypeKind::ErrorUnion { ok, err } => {
+            type_ref_mentions_scope(ok) || type_ref_mentions_scope(err)
+        }
+        ast::TypeKind::Wildcard => false,
+        ast::TypeKind::MetaEval(_) | ast::TypeKind::MetaSplice(_) | ast::TypeKind::MetaBlock(_) => {
+            true
+        }
+    }
+}
+
+fn type_ref_is_primitive_scalar(ty: &ast::TypeRef) -> bool {
+    match &ty.kind {
+        ast::TypeKind::Named { path, args } => {
+            args.is_empty() && path.len() == 1 && is_primitive_scalar_name(path[0].as_str())
+        }
+        ast::TypeKind::Group(inner) | ast::TypeKind::Relaxed(inner) => {
+            type_ref_is_primitive_scalar(inner)
+        }
+        ast::TypeKind::Tuple(ts) => ts.is_empty(),
+        ast::TypeKind::Ref { .. }
+        | ast::TypeKind::ScopePtr { .. }
+        | ast::TypeKind::RawPtr { .. }
+        | ast::TypeKind::Array { .. }
+        | ast::TypeKind::Function { .. }
+        | ast::TypeKind::ForeignFunction { .. }
+        | ast::TypeKind::Optional { .. }
+        | ast::TypeKind::ErrorUnion { .. }
+        | ast::TypeKind::Union(_)
+        | ast::TypeKind::Dyn { .. }
+        | ast::TypeKind::ForScope { .. }
+        | ast::TypeKind::AnonymousBound(_)
+        | ast::TypeKind::Callable { .. }
+        | ast::TypeKind::Wildcard
+        | ast::TypeKind::MetaEval(_)
+        | ast::TypeKind::MetaSplice(_)
+        | ast::TypeKind::MetaBlock(_) => false,
+    }
+}
+
+fn generic_arg_may_carry_borrow(arg: &ast::GenericArg) -> bool {
+    match arg {
+        ast::GenericArg::Scope(_) => true,
+        ast::GenericArg::Type(t) => type_ref_may_carry_borrow(t),
+        ast::GenericArg::Const(_) => false,
+        ast::GenericArg::AssociatedBinding(b) => match &b.kind {
+            ast::DynBindingKind::Type { value, .. } => type_ref_may_carry_borrow(value),
+            ast::DynBindingKind::Constant { ty, .. } => type_ref_may_carry_borrow(ty),
+            ast::DynBindingKind::Method { arguments, .. } => {
+                arguments.iter().any(generic_arg_may_carry_borrow)
+            }
+        },
+    }
+}
+
+fn type_ref_may_carry_borrow(ty: &ast::TypeRef) -> bool {
+    match &ty.kind {
+        ast::TypeKind::Ref { .. }
+        | ast::TypeKind::ScopePtr { .. }
+        | ast::TypeKind::Dyn { .. }
+        | ast::TypeKind::Callable { .. }
+        | ast::TypeKind::Function { .. }
+        | ast::TypeKind::ForScope { .. }
+        | ast::TypeKind::AnonymousBound(_)
+        | ast::TypeKind::MetaEval(_)
+        | ast::TypeKind::MetaSplice(_)
+        | ast::TypeKind::MetaBlock(_) => true,
+        ast::TypeKind::Named { args, .. } => args.iter().any(generic_arg_may_carry_borrow),
+        ast::TypeKind::RawPtr { ty: inner, .. }
+        | ast::TypeKind::Group(inner)
+        | ast::TypeKind::Relaxed(inner)
+        | ast::TypeKind::Array { element: inner, .. }
+        | ast::TypeKind::Optional { ty: inner } => type_ref_may_carry_borrow(inner),
+        ast::TypeKind::Tuple(ts) | ast::TypeKind::Union(ts) => {
+            ts.iter().any(type_ref_may_carry_borrow)
+        }
+        ast::TypeKind::ErrorUnion { ok, err } => {
+            type_ref_may_carry_borrow(ok) || type_ref_may_carry_borrow(err)
+        }
+        ast::TypeKind::ForeignFunction { .. } | ast::TypeKind::Wildcard => false,
+    }
+}
+
+/// Strictly linear `O(AST)` intra-module call graph index used to hash same-module
+/// reachable helper bodies when an exported function conservatively includes its body
+/// for scope/borrow-liveness soundness (`domain_borrow_deps`, `placing_scope_params`,
+/// `task_scope_params`).
+#[derive(Default)]
+pub(crate) struct ModulePrivateCallees<'a> {
+    fns: Vec<&'a ast::Function>,
+    ptr_to_idx: HashMap<usize, usize>,
+    direct_callees: Vec<Vec<usize>>,
+}
+
+impl<'a> ModulePrivateCallees<'a> {
+    pub(crate) fn build(ast_mod: &'a ast::Module) -> Self {
+        let mut fns: Vec<&'a ast::Function> = Vec::new();
+        let mut ptr_to_idx: HashMap<usize, usize> = HashMap::new();
+        let mut name_to_idxs: HashMap<&'a str, Vec<usize>> = HashMap::new();
+
+        let mut push_fn = |f: &'a ast::Function| {
+            let idx = fns.len();
+            fns.push(f);
+            ptr_to_idx.insert((f as *const ast::Function) as usize, idx);
+            name_to_idxs.entry(f.name.as_str()).or_default().push(idx);
+        };
+
+        for item in &ast_mod.items {
+            match &item.kind {
+                ast::ItemKind::Function(f) => push_fn(f),
+                ast::ItemKind::Aggregate(agg) => {
+                    for m in &agg.methods {
+                        if let ast::ItemKind::Function(f) = &m.kind {
+                            push_fn(f);
+                        }
+                    }
+                }
+                ast::ItemKind::Impl(imp) => {
+                    for m in &imp.members {
+                        if let ast::ItemKind::Function(f) = &m.kind {
+                            push_fn(f);
+                        }
+                    }
+                }
+                ast::ItemKind::Trait(tr) => {
+                    for m in &tr.members {
+                        if let ast::ItemKind::Function(f) = &m.kind {
+                            push_fn(f);
+                        }
+                    }
+                }
+                ast::ItemKind::Import(_)
+                | ast::ItemKind::Enum(_)
+                | ast::ItemKind::TypeAlias(_)
+                | ast::ItemKind::Const(_)
+                | ast::ItemKind::Extern { .. }
+                | ast::ItemKind::Meta(_) => {}
+            }
+        }
+
+        let mut direct_callees = Vec::with_capacity(fns.len());
+        let mut names_buf: Vec<&'a str> = Vec::new();
+        for f in &fns {
+            names_buf.clear();
+            collect_fn_referenced_names(&f.body, &mut names_buf);
+            let mut edges: Vec<usize> = Vec::new();
+            for name in &names_buf {
+                if let Some(targets) = name_to_idxs.get(name) {
+                    edges.extend_from_slice(targets);
+                }
+            }
+            edges.sort_unstable();
+            edges.dedup();
+            direct_callees.push(edges);
+        }
+
+        Self {
+            fns,
+            ptr_to_idx,
+            direct_callees,
+        }
+    }
+
+    fn hash_reachable_callees(&self, root: &ast::Function, src: &str, h: &mut FingerprintBuilder) {
+        let Some(&root_idx) = self
+            .ptr_to_idx
+            .get(&((root as *const ast::Function) as usize))
+        else {
+            h.update(b"RC0");
+            return;
+        };
+        let mut visited = vec![false; self.fns.len()];
+        visited[root_idx] = true;
+        let mut stack: Vec<usize> = Vec::new();
+        let mut reached: Vec<usize> = Vec::new();
+        for &next in &self.direct_callees[root_idx] {
+            if !visited[next] {
+                visited[next] = true;
+                stack.push(next);
+            }
+        }
+        while let Some(cur) = stack.pop() {
+            reached.push(cur);
+            for &next in &self.direct_callees[cur] {
+                if !visited[next] {
+                    visited[next] = true;
+                    stack.push(next);
+                }
+            }
+        }
+        reached.sort_unstable();
+        h.update(b"RC1");
+        h.update(&(reached.len() as u64).to_le_bytes());
+        for idx in reached {
+            hash_span_slice(h, src, self.fns[idx].span);
+        }
+    }
+}
+
+fn collect_fn_referenced_names<'a>(body: &'a ast::FunctionBody, out: &mut Vec<&'a str>) {
+    match body {
+        ast::FunctionBody::Block(b) => collect_block_referenced_names(b, out),
+        ast::FunctionBody::Expression(e) => collect_expr_referenced_names(e, out),
+        ast::FunctionBody::Declaration => {}
+    }
+}
+
+fn collect_block_referenced_names<'a>(block: &'a ast::Block, out: &mut Vec<&'a str>) {
+    for stmt in &block.statements {
+        collect_stmt_referenced_names(stmt, out);
+    }
+}
+
+fn collect_stmt_referenced_names<'a>(stmt: &'a ast::Stmt, out: &mut Vec<&'a str>) {
+    match &stmt.kind {
+        ast::StmtKind::Binding { value, .. }
+        | ast::StmtKind::Yield(value)
+        | ast::StmtKind::Expression(value) => collect_expr_referenced_names(value, out),
+        ast::StmtKind::Return(opt) => {
+            if let Some(e) = opt {
+                collect_expr_referenced_names(e, out);
+            }
+        }
+        ast::StmtKind::Defer(b)
+        | ast::StmtKind::Loop { body: b, .. }
+        | ast::StmtKind::Unsafe(b) => collect_block_referenced_names(b, out),
+        ast::StmtKind::If {
+            condition,
+            then_body,
+            else_body,
+        } => {
+            collect_cond_referenced_names(condition, out);
+            collect_block_referenced_names(then_body, out);
+            if let Some(eb) = else_body {
+                match eb {
+                    ast::ElseBranch::Block(b) => collect_block_referenced_names(b, out),
+                    ast::ElseBranch::If(s) => collect_stmt_referenced_names(s, out),
+                }
+            }
+        }
+        ast::StmtKind::While {
+            condition, body, ..
+        } => {
+            collect_cond_referenced_names(condition, out);
+            collect_block_referenced_names(body, out);
+        }
+        ast::StmtKind::For { iterable, body, .. } => {
+            collect_expr_referenced_names(iterable, out);
+            collect_block_referenced_names(body, out);
+        }
+        ast::StmtKind::Assign { target, value, .. }
+        | ast::StmtKind::XorAssign { target, value }
+        | ast::StmtKind::CoalesceAssign { target, value } => {
+            collect_expr_referenced_names(target, out);
+            collect_expr_referenced_names(value, out);
+        }
+        ast::StmtKind::Break(_) | ast::StmtKind::Continue(_) | ast::StmtKind::Meta(_) => {}
+    }
+}
+
+fn collect_cond_referenced_names<'a>(cond: &'a ast::Condition, out: &mut Vec<&'a str>) {
+    match cond {
+        ast::Condition::Expression(e) | ast::Condition::Let { value: e, .. } => {
+            collect_expr_referenced_names(e, out);
+        }
+    }
+}
+
+fn collect_arrow_referenced_names<'a>(body: &'a ast::ArrowBody, out: &mut Vec<&'a str>) {
+    match body {
+        ast::ArrowBody::Expression(e) => collect_expr_referenced_names(e, out),
+        ast::ArrowBody::Block(b) => collect_block_referenced_names(b, out),
+        ast::ArrowBody::ValueBlock { block, tail, .. } => {
+            collect_block_referenced_names(block, out);
+            collect_expr_referenced_names(tail, out);
+        }
+    }
+}
+
+fn collect_expr_referenced_names<'a>(e: &'a ast::Expr, out: &mut Vec<&'a str>) {
+    match &e.kind {
+        ast::ExprKind::Name(n) | ast::ExprKind::ReceiverMember(n) => out.push(n.as_str()),
+        ast::ExprKind::Member { object, member } => {
+            match member {
+                ast::MemberName::Name(s) | ast::MemberName::Constrained { name: s, .. } => {
+                    out.push(s.as_str());
+                }
+                ast::MemberName::TupleIndex(_) => {}
+            }
+            collect_expr_referenced_names(object, out);
+        }
+        ast::ExprKind::OptionalChain { expr, postfix } => {
+            collect_expr_referenced_names(expr, out);
+            for step in postfix {
+                match step {
+                    ast::ChainStep::Member { member, .. } => match member {
+                        ast::MemberName::Name(s) | ast::MemberName::Constrained { name: s, .. } => {
+                            out.push(s.as_str());
+                        }
+                        ast::MemberName::TupleIndex(_) => {}
+                    },
+                    ast::ChainStep::Index { index, .. } => {
+                        collect_expr_referenced_names(index, out);
+                    }
+                    ast::ChainStep::Slice { start, end, .. } => {
+                        if let Some(s) = start {
+                            collect_expr_referenced_names(s, out);
+                        }
+                        if let Some(en) = end {
+                            collect_expr_referenced_names(en, out);
+                        }
+                    }
+                    ast::ChainStep::Call { arguments, .. } => {
+                        for a in arguments {
+                            collect_expr_referenced_names(&a.value, out);
+                        }
+                    }
+                    ast::ChainStep::TypeApply { .. }
+                    | ast::ChainStep::Propagate { .. }
+                    | ast::ChainStep::Deref { .. }
+                    | ast::ChainStep::Borrow { .. }
+                    | ast::ChainStep::AddrOf { .. }
+                    | ast::ChainStep::Place { .. } => {}
+                }
+            }
+        }
+        ast::ExprKind::Group(x)
+        | ast::ExprKind::Not { expr: x }
+        | ast::ExprKind::Neg { expr: x }
+        | ast::ExprKind::Borrow { expr: x, .. }
+        | ast::ExprKind::Deref { expr: x }
+        | ast::ExprKind::Place { expr: x, .. }
+        | ast::ExprKind::AddrOf { expr: x, .. }
+        | ast::ExprKind::Propagate { expr: x }
+        | ast::ExprKind::Ascribed { value: x, .. }
+        | ast::ExprKind::TypeApply { callee: x, .. } => collect_expr_referenced_names(x, out),
+        ast::ExprKind::Binary { left, right, .. }
+        | ast::ExprKind::Xor { left, right }
+        | ast::ExprKind::Coalesce {
+            expr: left,
+            else_expr: right,
+        }
+        | ast::ExprKind::Pipeline {
+            input: left,
+            target: right,
+        }
+        | ast::ExprKind::Index {
+            object: left,
+            index: right,
+        } => {
+            collect_expr_referenced_names(left, out);
+            collect_expr_referenced_names(right, out);
+        }
+        ast::ExprKind::Slice { object, start, end } => {
+            collect_expr_referenced_names(object, out);
+            if let Some(s) = start {
+                collect_expr_referenced_names(s, out);
+            }
+            if let Some(en) = end {
+                collect_expr_referenced_names(en, out);
+            }
+        }
+        ast::ExprKind::Call { callee, arguments } => {
+            collect_expr_referenced_names(callee, out);
+            for a in arguments {
+                collect_expr_referenced_names(&a.value, out);
+            }
+        }
+        ast::ExprKind::Tuple(es) | ast::ExprKind::Array(es) => {
+            for x in es {
+                collect_expr_referenced_names(x, out);
+            }
+        }
+        ast::ExprKind::Record { ty, base, fields } => {
+            if let Some(t) = ty {
+                collect_expr_referenced_names(t, out);
+            }
+            if let Some(b) = base {
+                collect_expr_referenced_names(b, out);
+            }
+            for f in fields {
+                if let Some(v) = &f.value {
+                    collect_expr_referenced_names(v, out);
+                }
+            }
+        }
+        ast::ExprKind::Closure { body, .. } => collect_arrow_referenced_names(body, out),
+        ast::ExprKind::If {
+            condition,
+            then_value,
+            else_value,
+        } => {
+            collect_expr_referenced_names(condition, out);
+            collect_expr_referenced_names(then_value, out);
+            collect_expr_referenced_names(else_value, out);
+        }
+        ast::ExprKind::Match { value, arms } => {
+            collect_expr_referenced_names(value, out);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    collect_expr_referenced_names(g, out);
+                }
+                collect_arrow_referenced_names(&a.body, out);
+            }
+        }
+        ast::ExprKind::Merge { body, .. }
+        | ast::ExprKind::SyncBlock { block: body }
+        | ast::ExprKind::SerialBlock { body, .. }
+        | ast::ExprKind::Block { block: body, .. }
+        | ast::ExprKind::MetaBlock(body) => collect_block_referenced_names(body, out),
+        ast::ExprKind::Go { body, .. } => match body {
+            ast::GoBody::Expr(ex) => collect_expr_referenced_names(ex, out),
+            ast::GoBody::Block(b) => collect_block_referenced_names(b, out),
+        },
+        ast::ExprKind::Select { arms } => {
+            for a in arms {
+                collect_expr_referenced_names(&a.candidate, out);
+                collect_arrow_referenced_names(&a.handler, out);
+            }
+        }
+        ast::ExprKind::Return(opt) => {
+            if let Some(x) = opt {
+                collect_expr_referenced_names(x, out);
+            }
+        }
+        ast::ExprKind::Literal(_)
+        | ast::ExprKind::Break(_)
+        | ast::ExprKind::Continue(_)
+        | ast::ExprKind::MetaEval(_)
+        | ast::ExprKind::MetaSplice(_)
+        | ast::ExprKind::Quote { .. }
+        | ast::ExprKind::SyntaxExt { .. } => {}
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -825,8 +1321,9 @@ fn hash_fn_signature(
     src: &str,
     include_body: bool,
     enclosing_type_params: &[&str],
+    encl_has_scope_generic: bool,
     susp: &ModuleSuspendSummary,
-    effects: &ProgramBodyEffects,
+    priv_callees: &ModulePrivateCallees<'_>,
 ) {
     h.update(b"FN");
     h.update(&[u8::from(public)]);
@@ -873,6 +1370,7 @@ fn hash_fn_signature(
         .copied()
         .filter(|&pi| param_is_poly(pi))
         .collect();
+    let has_inv_params = !inv_params.is_empty();
     h.update(&(inv_params.len() as u64).to_le_bytes());
     for pi in inv_params {
         h.update(&(pi as u64).to_le_bytes());
@@ -883,45 +1381,40 @@ fn hash_fn_signature(
         .filter(|(pi, _)| param_is_poly(*pi))
         .map(|(pi, mname)| (*pi, mname.as_str()))
         .collect();
+    let has_inv_methods = !inv_methods.is_empty();
     h.update(&(inv_methods.len() as u64).to_le_bytes());
     for (pi, mname) in inv_methods {
         h.update(&(pi as u64).to_le_bytes());
         hash_str(h, mname);
     }
-    // Hash body-derived `domain_borrow_deps`, `placing_scope_params`, and `task_scope_params`
-    // so changing borrow-across-yield or scope-placement/task-spawn behavior without changing
-    // syntax signature always invalidates downstream callers!
-    if let Some(eff) = effects.for_fn(f) {
-        h.update(b"EFF1");
-        h.update(&(eff.domain_borrow_deps.len() as u64).to_le_bytes());
-        for dep in &eff.domain_borrow_deps {
-            match *dep {
-                AstDomainBorrowDep::DomainParam(r) => {
-                    h.update(&[0]);
-                    h.update(&r.to_le_bytes());
-                }
-                AstDomainBorrowDep::ParamAcrossSuspend(pi) => {
-                    h.update(&[1]);
-                    h.update(&(pi as u64).to_le_bytes());
-                }
-                AstDomainBorrowDep::ReturnFlow(pi) => {
-                    h.update(&[2]);
-                    h.update(&(pi as u64).to_le_bytes());
-                }
-            }
-        }
-        h.update(&(eff.placing_scope_params.len() as u64).to_le_bytes());
-        for &r in &eff.placing_scope_params {
-            h.update(&r.to_le_bytes());
-        }
-        h.update(&(eff.task_scope_params.len() as u64).to_le_bytes());
-        for &r in &eff.task_scope_params {
-            h.update(&r.to_le_bytes());
-        }
-    } else {
-        h.update(b"EFF0");
-    }
-    if include_body {
+    // Fail-closed soundness for `domain_borrow_deps`, `placing_scope_params`, and
+    // `task_scope_params` WITHOUT duplicating THIR `domain_borrow_deps.rs`:
+    // if an exported function touches scopes, suspends with non-scalar params, or can
+    // return a borrowed payload from its params, conservatively hash its own body AND
+    // all same-module reachable callees (linear O(AST)) so downstream callers always
+    // re-run the authoritative THIR + `zil-semantics` + `zil-check` verification.
+    let has_scope_effects = encl_has_scope_generic
+        || has_scope_generics(&f.generics)
+        || f.params.iter().any(|p| type_ref_mentions_scope(&p.ty))
+        || f.return_type.as_ref().is_some_and(type_ref_mentions_scope)
+        || f.with_contract
+            .as_ref()
+            .is_some_and(contract_has_scope_clause);
+    let has_non_scalar_param = f
+        .params
+        .iter()
+        .any(|p| !type_ref_is_primitive_scalar(&p.ty));
+    let may_pin_across_suspend =
+        (body_has_suspend || has_inv_params || has_inv_methods) && has_non_scalar_param;
+    let may_return_borrowed_payload = f.return_type.as_ref().is_some_and(|rt| {
+        !type_ref_is_primitive_scalar(rt)
+            && (type_ref_may_carry_borrow(rt)
+                || f.params.iter().any(|p| type_ref_may_carry_borrow(&p.ty)))
+    });
+    let needs_body_for_effects =
+        has_scope_effects || may_pin_across_suspend || may_return_borrowed_payload;
+    h.update(&[u8::from(needs_body_for_effects)]);
+    if include_body || needs_body_for_effects {
         match &f.body {
             ast::FunctionBody::Block(b) => {
                 h.update(b"BB");
@@ -933,6 +1426,9 @@ fn hash_fn_signature(
             }
             ast::FunctionBody::Declaration => h.update(b"BD"),
         }
+    }
+    if needs_body_for_effects {
+        priv_callees.hash_reachable_callees(f, src, h);
     }
 }
 
@@ -956,7 +1452,7 @@ fn hash_aggregate(
     attrs: &[ast::Attribute],
     src: &str,
     susp: &ModuleSuspendSummary,
-    effects: &ProgramBodyEffects,
+    priv_callees: &ModulePrivateCallees<'_>,
 ) {
     h.update(b"AGG");
     h.update(&[
@@ -978,8 +1474,9 @@ fn hash_aggregate(
         encl.push("Self");
     }
     let encl_generic = has_type_or_const_generics(&agg.generics);
+    let encl_scope = has_scope_generics(&agg.generics);
     // Isolate purely private inline methods: external modules cannot invoke them, and any
-    // transitive suspend / domain-borrow / scope-param effects are folded into public methods.
+    // transitive suspend / scope-effect dependencies are folded into public methods.
     let pub_methods: Vec<&ast::Item> = agg.methods.iter().filter(|m| m.public).collect();
     h.update(&(pub_methods.len() as u64).to_le_bytes());
     for m in pub_methods {
@@ -997,8 +1494,9 @@ fn hash_aggregate(
                 src,
                 inc_body,
                 &encl,
+                encl_scope,
                 susp,
-                effects,
+                priv_callees,
             );
         }
     }
@@ -1047,7 +1545,7 @@ fn hash_trait(
     attrs: &[ast::Attribute],
     src: &str,
     susp: &ModuleSuspendSummary,
-    effects: &ProgramBodyEffects,
+    priv_callees: &ModulePrivateCallees<'_>,
 ) {
     h.update(b"TR");
     h.update(&[u8::from(public)]);
@@ -1060,6 +1558,7 @@ fn hash_trait(
     }
     let mut encl = vec!["Self"];
     collect_type_param_names(&tr.generics, &mut encl);
+    let encl_scope = has_scope_generics(&tr.generics);
     h.update(&(tr.members.len() as u64).to_le_bytes());
     for m in &tr.members {
         match &m.kind {
@@ -1073,8 +1572,9 @@ fn hash_trait(
                     src,
                     true,
                     &encl,
+                    encl_scope,
                     susp,
-                    effects,
+                    priv_callees,
                 );
             }
             ast::ItemKind::TypeAlias(ta) => {
@@ -1114,13 +1614,13 @@ fn hash_trait(
     }
 }
 
-pub(crate) fn hash_impl_with_effects(
+pub(crate) fn hash_impl_entry(
     h: &mut FingerprintBuilder,
     imp: &ast::ImplBlock,
     attrs: &[ast::Attribute],
     src: &str,
     susp: &ModuleSuspendSummary,
-    effects: &ProgramBodyEffects,
+    priv_callees: &ModulePrivateCallees<'_>,
 ) {
     h.update(b"IMP");
     h.update(&[u8::from(imp.negative)]);
@@ -1147,9 +1647,12 @@ pub(crate) fn hash_impl_with_effects(
         encl.push("Self");
     }
     let encl_generic = has_type_or_const_generics(&imp.generics);
+    let encl_scope = has_scope_generics(&imp.generics)
+        || type_ref_mentions_scope(&imp.target)
+        || imp.trait_type.as_ref().is_some_and(type_ref_mentions_scope);
     let is_trait_impl = imp.trait_type.is_some();
     // For inherent `impl` blocks, skip purely private methods (external callers cannot invoke
-    // them and their transitive suspend / domain-borrow / scope effects fold into public methods).
+    // them and their transitive suspend / scope-effect dependencies fold into public methods).
     // For trait `impl` blocks (including `Drop` / `Linear`), include all members.
     let visible_members: Vec<&ast::Item> = imp
         .members
@@ -1173,8 +1676,9 @@ pub(crate) fn hash_impl_with_effects(
                     src,
                     inc_body,
                     &encl,
+                    encl_scope,
                     susp,
-                    effects,
+                    priv_callees,
                 );
             }
             ast::ItemKind::TypeAlias(ta) => {
@@ -1214,13 +1718,8 @@ pub fn module_export_signature_fp(
     src: &str,
 ) -> Fingerprint {
     let susp = compute_module_suspend_summary(ast_mod, src);
-    let single = [ModuleInput {
-        path: logical_path.to_string(),
-        ast: ast_mod,
-    }];
-    let susp_slice = [susp];
-    let effects = compute_program_body_effects(&single, &susp_slice);
-    module_export_signature_fp_inner(logical_path, ast_mod, src, &susp_slice[0], &effects, true)
+    let priv_callees = ModulePrivateCallees::build(ast_mod);
+    module_export_signature_fp_inner(logical_path, ast_mod, src, &susp, &priv_callees, true)
 }
 
 fn module_export_signature_fp_inner(
@@ -1228,14 +1727,14 @@ fn module_export_signature_fp_inner(
     ast_mod: &ast::Module,
     src: &str,
     susp: &ModuleSuspendSummary,
-    effects: &ProgramBodyEffects,
+    priv_callees: &ModulePrivateCallees<'_>,
     include_impls: bool,
 ) -> Fingerprint {
     let mut h = FingerprintBuilder::new();
     if include_impls {
-        h.update(b"zil-mod-export-v3\0");
+        h.update(b"zil-mod-export-v4\0");
     } else {
-        h.update(b"zil-mod-decl-export-v3\0");
+        h.update(b"zil-mod-decl-export-v4\0");
     }
     hash_str(&mut h, logical_path);
 
@@ -1255,8 +1754,8 @@ fn module_export_signature_fp_inner(
             ast::ItemKind::Function(f) => {
                 if !item.public {
                     // Private non-exported function: its body does NOT affect other modules'
-                    // exports directly; any transitive suspend / domain-borrow / scope effects
-                    // are already reflected in exported callers via `susp` and `effects`.
+                    // exports directly; any transitive suspend / scope-effect dependencies
+                    // are folded into exported callers via `susp` and `priv_callees`.
                     continue;
                 }
                 let inc_body = has_type_or_const_generics(&f.generics)
@@ -1271,8 +1770,9 @@ fn module_export_signature_fp_inner(
                     src,
                     inc_body,
                     &[],
+                    false,
                     susp,
-                    effects,
+                    priv_callees,
                 );
             }
             ast::ItemKind::Aggregate(agg) => {
@@ -1284,7 +1784,7 @@ fn module_export_signature_fp_inner(
                     &item.attributes,
                     src,
                     susp,
-                    effects,
+                    priv_callees,
                 );
             }
             ast::ItemKind::Enum(en) => {
@@ -1298,12 +1798,12 @@ fn module_export_signature_fp_inner(
                     &item.attributes,
                     src,
                     susp,
-                    effects,
+                    priv_callees,
                 );
             }
             ast::ItemKind::Impl(imp) => {
                 if include_impls {
-                    hash_impl_with_effects(&mut h, imp, &item.attributes, src, susp, effects);
+                    hash_impl_entry(&mut h, imp, &item.attributes, src, susp, priv_callees);
                 }
             }
             ast::ItemKind::TypeAlias(ta) => {
@@ -1353,8 +1853,9 @@ fn module_export_signature_fp_inner(
                     src,
                     false,
                     &[],
+                    false,
                     susp,
-                    effects,
+                    priv_callees,
                 );
             }
             ast::ItemKind::Meta(_) => {
@@ -3037,42 +3538,118 @@ pub fn compute(x: i64) -> i64 {
 pub struct State {
     pub count: i64,
 }
-pub fn touch<@w>(s: State@w) -> i64 with @w^ {
-    let v = s.count + 1
+fn unrelated_priv(x: i64) -> i64 {
+    return x + 1
+}
+pub fn pure_api(x: i64) -> i64 {
+    return unrelated_priv(x)
+}
+fn pause() -> i64 {
     yield_now()
-    return v
+    return 10
+}
+fn priv_touch<@w>(s: State@w) -> i64 with @w^ {
+    let v = s.count
+    return pause() + v
+}
+pub fn touch<@w>(s: State@w) -> i64 with @w^ {
+    return priv_touch(s)
 }
 "#;
-        let lib_safe_v2 = r#"
+        // Editing an unrelated private helper reachable only from pure non-scoped `pure_api`
+        // must STILL preserve `export_sig_fp` and downstream `dep_iface_fp`!
+        let lib_unrelated_priv_edit = r#"
 pub struct State {
     pub count: i64,
 }
-pub fn touch<@w>(s: State@w) -> i64 with @w^ {
-    let v = s.count + 2
+fn unrelated_priv(x: i64) -> i64 {
+    return x * 3 + 7
+}
+pub fn pure_api(x: i64) -> i64 {
+    return unrelated_priv(x)
+}
+fn pause() -> i64 {
     yield_now()
-    return v
+    return 10
+}
+fn priv_touch<@w>(s: State@w) -> i64 with @w^ {
+    let v = s.count
+    return pause() + v
+}
+pub fn touch<@w>(s: State@w) -> i64 with @w^ {
+    return priv_touch(s)
+}
+"#;
+        // GPT-6 counterexample: `let r = s.count^; return pause() + r.*` inside a private helper
+        // (left operand `pause()` suspends while `r` is live across the call for the right operand).
+        let lib_unsafe_expr_borrow_across_call = r#"
+pub struct State {
+    pub count: i64,
+}
+fn unrelated_priv(x: i64) -> i64 {
+    return x + 1
+}
+pub fn pure_api(x: i64) -> i64 {
+    return unrelated_priv(x)
+}
+fn pause() -> i64 {
+    yield_now()
+    return 10
+}
+fn priv_touch<@w>(s: State@w) -> i64 with @w^ {
+    let r = s.count^
+    return pause() + r.*
+}
+pub fn touch<@w>(s: State@w) -> i64 with @w^ {
+    return priv_touch(s)
 }
 "#;
         let lib_unsafe_borrow_across_yield = r#"
 pub struct State {
     pub count: i64,
 }
-pub fn touch<@w>(s: State@w) -> i64 with @w^ {
+fn unrelated_priv(x: i64) -> i64 {
+    return x + 1
+}
+pub fn pure_api(x: i64) -> i64 {
+    return unrelated_priv(x)
+}
+fn pause() -> i64 {
+    yield_now()
+    return 10
+}
+fn priv_touch<@w>(s: State@w) -> i64 with @w^ {
     let r = s.count^
     yield_now()
     return r.*
+}
+pub fn touch<@w>(s: State@w) -> i64 with @w^ {
+    return priv_touch(s)
 }
 "#;
         let lib_enters_serial = r#"
 pub struct State {
     pub count: i64,
 }
-pub fn touch<@w>(s: State@w) -> i64 with @w^ {
+fn unrelated_priv(x: i64) -> i64 {
+    return x + 1
+}
+pub fn pure_api(x: i64) -> i64 {
+    return unrelated_priv(x)
+}
+fn pause() -> i64 {
+    yield_now()
+    return 10
+}
+fn priv_touch<@w>(s: State@w) -> i64 with @w^ {
     let v = s.count + 1
     serial @w {
         yield_now()
     }
     return v
+}
+pub fn touch<@w>(s: State@w) -> i64 with @w^ {
+    return priv_touch(s)
 }
 "#;
         let caller_src = r#"
@@ -3106,17 +3683,26 @@ pub fn run<@w>(s: lib.State@w) -> i64 with @w^ {
         };
 
         let r_v1 = run(lib_safe_v1);
-        let r_v2 = run(lib_safe_v2);
+        let r_unrel = run(lib_unrelated_priv_edit);
+        let r_expr_borrow = run(lib_unsafe_expr_borrow_across_call);
         let r_borrow = run(lib_unsafe_borrow_across_yield);
         let r_serial = run(lib_enters_serial);
 
         assert_eq!(
-            r_v1[1].export_sig_fp, r_v2[1].export_sig_fp,
-            "scalar edit across yield_now must preserve export_sig_fp"
+            r_v1[1].export_sig_fp, r_unrel[1].export_sig_fp,
+            "editing unrelated private helper must preserve export_sig_fp"
         );
         assert_eq!(
-            r_v1[0].dep_iface_fp, r_v2[0].dep_iface_fp,
-            "scalar edit across yield_now must preserve caller dep_iface_fp"
+            r_v1[0].dep_iface_fp, r_unrel[0].dep_iface_fp,
+            "editing unrelated private helper must preserve caller dep_iface_fp"
+        );
+        assert_ne!(
+            r_v1[1].export_sig_fp, r_expr_borrow[1].export_sig_fp,
+            "holding domain borrow across `return pause() + r.*` via private helper must invalidate export_sig_fp"
+        );
+        assert_ne!(
+            r_v1[0].dep_iface_fp, r_expr_borrow[0].dep_iface_fp,
+            "holding domain borrow across `return pause() + r.*` via private helper must invalidate downstream caller dep_iface_fp"
         );
         assert_ne!(
             r_v1[1].export_sig_fp, r_borrow[1].export_sig_fp,
@@ -3133,6 +3719,48 @@ pub fn run<@w>(s: lib.State@w) -> i64 with @w^ {
         assert_ne!(
             r_v1[0].dep_iface_fp, r_serial[0].dep_iface_fp,
             "entering serial @w inside body must invalidate downstream caller dep_iface_fp"
+        );
+    }
+
+    #[test]
+    fn deeply_nested_20_loops_suspending_fn_hashes_linearly() {
+        // Regression test: 20-deep nested `while` / `loop` blocks inside a suspending
+        // function MUST be fingerprinted in strictly linear O(AST) time (never 2^20).
+        let mut src = String::from(
+            "pub struct State { pub count: i64 }\n\
+             pub fn deep<@w>(s: State@w, n: i64) -> i64 with @w^ {\n\
+                 var acc: i64 = s.count\n",
+        );
+        for d in 0..20 {
+            if d % 2 == 0 {
+                src.push_str(&format!("while n > {d} {{\n"));
+            } else {
+                src.push_str("loop {\n");
+            }
+        }
+        src.push_str("yield_now()\nacc += 1\nbreak\n");
+        for _ in 0..20 {
+            src.push_str("break\n}\n");
+        }
+        src.push_str("return acc\n}\n");
+
+        let ast_mod = parse_mod(&src);
+        let inputs = [ModuleInput {
+            path: "deep".into(),
+            ast: &ast_mod,
+        }];
+        let file_ids = [0u32];
+        let text_fps = [Fingerprint::of(src.as_bytes())];
+        let texts = [src.as_str()];
+        let import_edges = [Vec::new()];
+
+        let t0 = std::time::Instant::now();
+        let recs = compute_module_dep_records(&inputs, &file_ids, &text_fps, &texts, &import_edges);
+        let elapsed = t0.elapsed();
+        assert_eq!(recs.len(), 1);
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "20-deep nested loop suspending fn must hash linearly (< 1s), took {elapsed:?}"
         );
     }
 
