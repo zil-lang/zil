@@ -46,7 +46,8 @@ pub fn check_fidelity_with_modules(
     let ast_trait_defaults = collect_ast_trait_default_methods(sources);
     let ast_adt_index = collect_ast_adt_index(sources);
     let ast_trait_slot_contracts = collect_ast_trait_slot_contracts(sources, &ast_adt_index);
-    let ast_fn_scope_contracts = collect_ast_fn_scope_contracts(sources, &ast_adt_index);
+    let ast_fn_scope_contracts =
+        collect_ast_fn_scope_contracts(sources, &ast_adt_index, &ast_trait_slot_contracts);
     let has_module_paths = sources.iter().any(|(p, _)| !p.is_empty());
     let mut seen_fns = HashSet::with_capacity(source_map.functions.len());
     for fn_map in &source_map.functions {
@@ -1682,13 +1683,24 @@ fn collect_ast_trait_slot_contracts<'a>(
                                 .iter()
                                 .any(|it| matches!(it, ast::ContractItem::Sync(_)))
                         });
-                        let scope_contracts = extract_ast_scope_contracts(
+                        let mut scope_contracts = extract_ast_scope_contracts(
                             f.with_contract.as_ref(),
                             &full_lifetimes,
                             mod_path,
                             &imports,
                             adt_index,
                         );
+                        if matches!(f.body, ast::FunctionBody::Declaration) {
+                            for ridx in 0..full_lifetimes.len() {
+                                let r = ridx as u32;
+                                if !scope_contracts.iter().any(|sc| sc.scope_region == r) {
+                                    scope_contracts
+                                        .push(zil_ir::body::ScopeAccessContract::none(r));
+                                }
+                            }
+                        }
+                        scope_contracts.sort();
+                        scope_contracts.dedup();
                         out.push((
                             qual.clone(),
                             tr.name.as_str(),
@@ -1713,33 +1725,45 @@ struct AstFnScopeContract {
 fn collect_ast_fn_scope_contracts(
     sources: &[(&str, &ast::Module)],
     adt_index: &AstAdtIndex,
+    trait_slots: &[AstTraitSlotContract<'_>],
 ) -> Vec<AstFnScopeContract> {
+    let has_module_paths = sources.iter().any(|(p, _)| !p.is_empty());
     let mut out = Vec::new();
     for &(mod_path, m) in sources {
         let imports = collect_module_imports(m);
-        let mut push_fn = |f: &ast::Function, outer_lifetimes: &[&str]| {
-            let mut lifetimes = outer_lifetimes.to_vec();
-            for gp in &f.generics {
-                if matches!(gp.kind, ast::GenericParamKind::Scope) {
-                    lifetimes.push(gp.name.as_str());
+        let mut push_fn =
+            |f: &ast::Function,
+             outer_lifetimes: &[&str],
+             inherited: &[zil_ir::body::ScopeAccessContract]| {
+                let mut lifetimes = outer_lifetimes.to_vec();
+                for gp in &f.generics {
+                    if matches!(gp.kind, ast::GenericParamKind::Scope) {
+                        lifetimes.push(gp.name.as_str());
+                    }
                 }
-            }
-            let scope_contracts = extract_ast_scope_contracts(
-                f.with_contract.as_ref(),
-                &lifetimes,
-                mod_path,
-                &imports,
-                adt_index,
-            );
-            out.push(AstFnScopeContract {
-                file: f.span.file,
-                start: u32::try_from(f.span.start).unwrap_or(u32::MAX),
-                scope_contracts,
-            });
-        };
+                let mut scope_contracts = extract_ast_scope_contracts(
+                    f.with_contract.as_ref(),
+                    &lifetimes,
+                    mod_path,
+                    &imports,
+                    adt_index,
+                );
+                for sc in inherited {
+                    if !scope_contracts.contains(sc) {
+                        scope_contracts.push(sc.clone());
+                    }
+                }
+                scope_contracts.sort();
+                scope_contracts.dedup();
+                out.push(AstFnScopeContract {
+                    file: f.span.file,
+                    start: u32::try_from(f.span.start).unwrap_or(u32::MAX),
+                    scope_contracts,
+                });
+            };
         for item in &m.items {
             match &item.kind {
-                ast::ItemKind::Function(f) => push_fn(f, &[]),
+                ast::ItemKind::Function(f) => push_fn(f, &[], &[]),
                 ast::ItemKind::Impl(imp) => {
                     let impl_lifetimes: Vec<&str> = imp
                         .generics
@@ -1747,9 +1771,65 @@ fn collect_ast_fn_scope_contracts(
                         .filter(|gp| matches!(gp.kind, ast::GenericParamKind::Scope))
                         .map(|gp| gp.name.as_str())
                         .collect();
+                    let trait_lookup = imp.trait_type.as_ref().and_then(|tt| {
+                        if let ast::TypeKind::Named { path, args } = &tt.kind {
+                            let bare = path.last()?.as_str();
+                            let qual = if path.len() == 1 {
+                                imports.get(bare).cloned().unwrap_or_else(|| {
+                                    if mod_path.is_empty() {
+                                        bare.to_string()
+                                    } else {
+                                        format!("{mod_path}.{bare}")
+                                    }
+                                })
+                            } else if let Some(imp_mod) = imports.get(path[0].as_str()) {
+                                format!("{imp_mod}.{}", path[1..].join("."))
+                            } else {
+                                path.join(".")
+                            };
+                            let mut region_args: Vec<Option<u32>> = Vec::new();
+                            for a in args {
+                                if let ast::GenericArg::Scope(sr) = a {
+                                    let idx = sr
+                                        .as_single_name()
+                                        .and_then(|n| impl_lifetimes.iter().rposition(|&l| l == n))
+                                        .map(|i| i as u32);
+                                    region_args.push(idx);
+                                }
+                            }
+                            Some((qual, bare, region_args))
+                        } else {
+                            None
+                        }
+                    });
                     for member in &imp.members {
                         if let ast::ItemKind::Function(f) = &member.kind {
-                            push_fn(f, &impl_lifetimes);
+                            let mut inherited = Vec::new();
+                            if let Some((ref qual, bare, ref region_args)) = trait_lookup {
+                                let matched = trait_slots.iter().find(|(tq, tb, mname, _, _)| {
+                                    *mname == f.name.as_str()
+                                        && (tq == qual || (!has_module_paths && *tb == bare))
+                                });
+                                if let Some((_, _, _, _, t_contracts)) = matched {
+                                    let tr_rcount = region_args.len();
+                                    for sc in t_contracts {
+                                        let mapped_r = if (sc.scope_region as usize) < tr_rcount {
+                                            region_args[sc.scope_region as usize]
+                                        } else {
+                                            Some(
+                                                impl_lifetimes.len() as u32
+                                                    + (sc.scope_region - tr_rcount as u32),
+                                            )
+                                        };
+                                        if let Some(r) = mapped_r {
+                                            let mut mapped = sc.clone();
+                                            mapped.scope_region = r;
+                                            inherited.push(mapped);
+                                        }
+                                    }
+                                }
+                            }
+                            push_fn(f, &impl_lifetimes, &inherited);
                         }
                     }
                 }
@@ -1762,7 +1842,7 @@ fn collect_ast_fn_scope_contracts(
                         .collect();
                     for member in &a.methods {
                         if let ast::ItemKind::Function(f) = &member.kind {
-                            push_fn(f, &agg_lifetimes);
+                            push_fn(f, &agg_lifetimes, &[]);
                         }
                     }
                 }

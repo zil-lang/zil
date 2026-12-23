@@ -1785,12 +1785,16 @@ pub fn verify_scope_access_contracts(
             .state_contracts
             .iter()
             .any(|c| matches!(c, StateContractClause::ScopeAccess(_)))
-    }) || module
-        .tys
-        .raw_parts()
-        .dyns
-        .iter()
-        .any(|d| d.slots.iter().any(|s| !s.scope_contracts.is_empty()));
+    }) || module.tys.raw_parts().dyns.iter().any(|d| {
+        !matches!(d.name.as_str(), "Fn^" | "Fn~" | "Fn")
+            && d.slots.iter().any(|s| {
+                !s.scope_contracts.is_empty()
+                    || s.params
+                        .iter()
+                        .any(|&p| !module.tys.regions_in(p).is_empty())
+                    || !module.tys.regions_in(s.result).is_empty()
+            })
+    });
     if !has_any_scope_contract {
         return Ok(());
     }
@@ -2799,13 +2803,37 @@ pub fn verify_scope_access_contracts(
         }
     }
     // Check every `DynSlotSig.scope_contracts` against every bound `DynImpl` method.
+    // Defense-in-depth (`spec/scope.md §7.3 L366`): on non-builtin interfaces, any scope
+    // region parameter referenced in a slot signature without an explicit contract defaults
+    // to zero permission (`ScopeAccessContract::none`), even if forged IR strips `scope_contracts`.
     for dimpl in &module.dyn_impls {
         let Some(def) = module.tys.get_dyn(dimpl.dyn_id) else {
             continue;
         };
+        let is_builtin_callable = matches!(def.name.as_str(), "Fn^" | "Fn~" | "Fn");
         for (slot_sig, &fn_id) in def.slots.iter().zip(&dimpl.methods) {
             let fi = fn_id.index();
-            if fi >= n || slot_sig.scope_contracts.is_empty() {
+            if fi >= n {
+                continue;
+            }
+            let mut effective_contracts = slot_sig.scope_contracts.clone();
+            if !is_builtin_callable {
+                let mut slot_regions = BTreeSet::new();
+                for &pty in &slot_sig.params {
+                    for r in module.tys.regions_in(pty) {
+                        slot_regions.insert(r);
+                    }
+                }
+                for r in module.tys.regions_in(slot_sig.result) {
+                    slot_regions.insert(r);
+                }
+                for r in slot_regions {
+                    if !effective_contracts.iter().any(|sc| sc.scope_region == r) {
+                        effective_contracts.push(zil_ir::body::ScopeAccessContract::none(r));
+                    }
+                }
+            }
+            if effective_contracts.is_empty() {
                 continue;
             }
             let impl_fn = &module.functions[fi];
@@ -2833,7 +2861,7 @@ pub fn verify_scope_access_contracts(
                 &[],
                 0,
             );
-            for sc in &slot_sig.scope_contracts {
+            for sc in &effective_contracts {
                 if let Some(mapped) =
                     slot_to_impl_regions.get(&ScopeEffectKey::Param(sc.scope_region))
                 {

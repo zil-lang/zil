@@ -2007,6 +2007,16 @@ pub(super) fn collect_trait<'a>(
                         }
                     }
                 }
+                if matches!(f.body, ast::FunctionBody::Declaration) {
+                    for ridx in 0..full_lifetimes.len() {
+                        let r = ridx as u32;
+                        if !scope_contracts.iter().any(|sc| sc.scope_region == r) {
+                            scope_contracts.push(zil_ir::body::ScopeAccessContract::none(r));
+                        }
+                    }
+                }
+                scope_contracts.sort();
+                scope_contracts.dedup();
                 methods.push(TraitMethodDecl {
                     name: f.name.clone(),
                     generics: m_generics,
