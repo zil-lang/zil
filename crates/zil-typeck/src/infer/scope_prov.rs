@@ -1,21 +1,20 @@
-//! Whole-function monotonic scope-provenance reconciliation on finalized THIR.
+//! Whole-function conservative alias provenance + flow-sensitive use-point addressing
+//! reconciliation on finalized THIR.
 //!
-//! Computes a sound least-fixed-point scope provenance (`Unassigned < Known(rs) < Unknown`)
-//! for every local variable across initialization, copies, wrapper construction, field
-//! mutations, reassignments, `swap`/`replace`, mutable borrows (`~`, `~&`), `if`/`match`
-//! branches, and loop back-edges, then reconciles `ExprKind::Call.scope_args` and
-//! `ExprKind::ScopeDeref.arena` before MIR lowering.
-//!
-//! Soundness invariant:
-//! - A local retains `Known((target, addr))` if and only if its initializer AND every
-//!   possible write to the local (or its fields, for non-scope structs) agree on the
-//!   exact same `(target, addr)` and the local is never mutably borrowed (`~`/`~&`).
-//! - Any conflicting write, unknown source, or mutable borrow poisons the local to
-//!   `Unknown`, and the fixpoint propagates `Unknown` to all immutable copies (`let q = mp`),
-//!   wrappers (`Wrapper { node: mp }`), and loop-carried bindings (`while { let q = p; p = n2 }`).
-//! - Removing `Unknown` entries from `Call.scope_args` guarantees MIR lowering treats
-//!   those scope arguments as `CallScopeOrigin::Unknown` (Conservative-on-Unknown -> `$seq_...`)
-//!   and never feeds stale provenance into hidden arena-base lookups.
+//! Enforces three explicit soundness invariants:
+//! 1. **Full Convergence**: The height-2 monotonic lattice (`Unassigned < Known(rs) < Unknown`)
+//!    runs to complete fixed-point convergence with NO artificial iteration cap (guaranteed
+//!    to terminate in `<= 2 * locals.len() + 1` iterations).
+//! 2. **Conservative Aliasing (`Call.scope_alias_unknown`)**: Whole-function alias provenance
+//!    marks any scope parameter uncertain whenever conflicting writes, field mutations, mutable
+//!    borrows (`~`/`~&`), or loop-carried reassignments could affect the argument — forcing
+//!    conservative `$seq_...` aliasing without stripping valid earlier addressing bases.
+//! 3. **Exact Use-Point Compact Addressing Base (`Call.scope_args`, `ScopeDeref.arena`)**:
+//!    A forward flow-sensitive reaching-definitions pass (with uncapped loop-header fixpoint)
+//!    sets the exact addressing base valid at each use point: a LATER mutable borrow or write
+//!    never retroactively strips an EARLIER read's compact arena base, while genuinely
+//!    invalidated/conflicting use-point bases (e.g., cross-arena `if`/`match`/loop joins or
+//!    reads after a mutable borrow) are cleared and never restored to a stale base.
 
 use super::*;
 
@@ -48,6 +47,16 @@ fn update_prov(slot: &mut ScopeProv, incoming: ScopeProv) -> bool {
     }
 }
 
+fn join_state_into(dst: &mut [ScopeProv], src: &[ScopeProv], fixed: &[bool]) -> bool {
+    let mut changed = false;
+    for i in 0..dst.len().min(src.len()) {
+        if !fixed[i] {
+            changed |= update_prov(&mut dst[i], src[i]);
+        }
+    }
+    changed
+}
+
 pub(super) fn reconcile_thir_scope_provenance<'a>(
     items: &Items<'a>,
     types: &Types,
@@ -59,7 +68,8 @@ pub(super) fn reconcile_thir_scope_provenance<'a>(
         types,
         locals: &thir.locals,
         capture_tys: &[],
-        prov: Vec::new(),
+        initial_prov: Vec::new(),
+        alias_prov: Vec::new(),
         fixed: Vec::new(),
     };
     ctx.init_locals(&thir.params, explicit_scope_overrides);
@@ -72,7 +82,8 @@ pub(super) fn reconcile_thir_scope_provenance<'a>(
             types,
             locals: &cl.locals,
             capture_tys: &cl.capture_tys,
-            prov: Vec::new(),
+            initial_prov: Vec::new(),
+            alias_prov: Vec::new(),
             fixed: Vec::new(),
         };
         cctx.init_locals(&cl.params, &empty);
@@ -85,7 +96,8 @@ struct ScopeProvCx<'c, 'a> {
     types: &'c Types,
     locals: &'c [LocalInfo],
     capture_tys: &'c [Ty],
-    prov: Vec<ScopeProv>,
+    initial_prov: Vec<ScopeProv>,
+    alias_prov: Vec<ScopeProv>,
     fixed: Vec<bool>,
 }
 
@@ -95,18 +107,18 @@ impl ScopeProvCx<'_, '_> {
         params: &[LocalId],
         explicit_scope_overrides: &HashMap<LocalId, ResolvedScope>,
     ) {
-        self.prov = vec![ScopeProv::Unassigned; self.locals.len()];
+        self.initial_prov = vec![ScopeProv::Unassigned; self.locals.len()];
         self.fixed = vec![false; self.locals.len()];
         for (idx, info) in self.locals.iter().enumerate() {
             let lid = LocalId(idx as u32);
             let ty = self.types.shallow(info.ty);
             if let Some(rs) = self.scope_struct_for_local(lid, ty) {
-                self.prov[idx] = ScopeProv::Known(rs);
+                self.initial_prov[idx] = ScopeProv::Known(rs);
                 self.fixed[idx] = true;
                 continue;
             }
             if let Some(rs) = self.scope_from_static_ty(ty) {
-                self.prov[idx] = ScopeProv::Known(rs);
+                self.initial_prov[idx] = ScopeProv::Known(rs);
                 // A parameter or local whose static type carries `Param(r)` is pinned
                 // by the type system to caller scope parameter `r`.
                 if matches!(rs.target, ScopeTarget::ParamArena(_)) {
@@ -115,26 +127,32 @@ impl ScopeProvCx<'_, '_> {
                 continue;
             }
             if params.contains(&lid) && self.ty_may_carry_scope(ty) {
-                self.prov[idx] = ScopeProv::Unknown;
+                self.initial_prov[idx] = ScopeProv::Unknown;
                 continue;
             }
             if let Some(&rs) = explicit_scope_overrides.get(&lid) {
-                self.prov[idx] = ScopeProv::Known(rs);
+                self.initial_prov[idx] = ScopeProv::Known(rs);
             }
         }
+        self.alias_prov = self.initial_prov.clone();
     }
 
     fn solve_and_rewrite(&mut self, body: &mut Expr) {
+        // Phase 1: Whole-function conservative alias fixpoint.
         // Monotonic lattice has height 2 per local (`Unassigned -> Known -> Unknown`),
-        // so convergence is guaranteed in at most `2 * locals.len() + 1` iterations
-        // (in practice 2-3 iterations).
-        let max_iters = (self.locals.len() * 2 + 4).min(256);
-        for _ in 0..max_iters {
-            if !self.step_expr(body) {
+        // so iterating strictly until convergence is guaranteed to terminate in
+        // `<= 2 * locals.len() + 1` steps with zero truncation risk.
+        loop {
+            if !self.step_alias_expr(body) {
                 break;
             }
         }
-        self.rewrite_expr(body);
+
+        // Phase 2: Forward flow-sensitive use-point addressing pass.
+        // Populates exact reaching `Call.scope_args` / `ScopeDeref.arena` at each use
+        // point AND attaches conservative `Call.scope_alias_unknown` from Phase 1.
+        let mut flow_state = self.initial_prov.clone();
+        self.flow_rewrite_expr(body, &mut flow_state);
     }
 
     fn scope_struct_for_local(&self, lid: LocalId, ty: Ty) -> Option<ResolvedScope> {
@@ -298,33 +316,61 @@ impl ScopeProvCx<'_, '_> {
         }
     }
 
-    fn join_local(&mut self, lid: LocalId, incoming: ScopeProv) -> bool {
+    fn join_local_in(
+        state: &mut [ScopeProv],
+        fixed: &[bool],
+        lid: LocalId,
+        incoming: ScopeProv,
+    ) -> bool {
         let idx = lid.0 as usize;
-        if idx >= self.prov.len() || self.fixed[idx] {
+        if idx >= state.len() || fixed[idx] {
             return false;
         }
-        update_prov(&mut self.prov[idx], incoming)
+        update_prov(&mut state[idx], incoming)
     }
 
-    fn poison_place(&mut self, place: &Expr) -> bool {
+    fn set_local_in(state: &mut [ScopeProv], fixed: &[bool], lid: LocalId, incoming: ScopeProv) {
+        let idx = lid.0 as usize;
+        if idx >= state.len() || fixed[idx] {
+            return;
+        }
+        if incoming != ScopeProv::Unassigned {
+            state[idx] = incoming;
+        }
+    }
+
+    fn poison_place_in(state: &mut [ScopeProv], fixed: &[bool], place: &Expr) -> bool {
         if let Some(lid) = Self::root_direct_local(place) {
-            return self.join_local(lid, ScopeProv::Unknown);
+            return Self::join_local_in(state, fixed, lid, ScopeProv::Unknown);
         }
         false
     }
 
-    fn bind_pat_prov(&mut self, pat: &Pat, incoming: ScopeProv) -> bool {
+    fn bind_pat_prov_in(
+        &self,
+        state: &mut [ScopeProv],
+        pat: &Pat,
+        incoming: ScopeProv,
+        strong_set: bool,
+    ) -> bool {
         match &pat.kind {
             PatKind::Wild | PatKind::Lit(_) => false,
             PatKind::Binding(lid) | PatKind::RefBinding { local: lid, .. } => {
-                self.join_local(*lid, incoming)
+                if strong_set {
+                    Self::set_local_in(state, &self.fixed, *lid, incoming);
+                    false
+                } else {
+                    Self::join_local_in(state, &self.fixed, *lid, incoming)
+                }
             }
             PatKind::Deref(inner)
-            | PatKind::ErrorArm {
-                ok: true, inner, ..
+            | PatKind::ErrorArm { ok: true, inner }
+            | PatKind::UnionArm { inner, .. } => {
+                self.bind_pat_prov_in(state, inner, incoming, strong_set)
             }
-            | PatKind::UnionArm { inner, .. } => self.bind_pat_prov(inner, incoming),
-            PatKind::ErrorArm { ok: false, inner } => self.bind_pat_prov(inner, ScopeProv::Unknown),
+            PatKind::ErrorArm { ok: false, inner } => {
+                self.bind_pat_prov_in(state, inner, ScopeProv::Unknown, strong_set)
+            }
             PatKind::Adt {
                 adt: AdtRef(0),
                 variant: 1,
@@ -332,14 +378,14 @@ impl ScopeProvCx<'_, '_> {
                 ..
             } => fields
                 .first()
-                .is_some_and(|inner| self.bind_pat_prov(inner, incoming)),
+                .is_some_and(|inner| self.bind_pat_prov_in(state, inner, incoming, strong_set)),
             PatKind::Adt { adt, fields, .. }
                 if *adt != AdtRef(0) && self.items.adt(*adt).region_params == 1 =>
             {
                 let mut changed = false;
                 for f in fields {
                     if self.ty_may_carry_scope(f.ty) {
-                        changed |= self.bind_pat_prov(f, incoming);
+                        changed |= self.bind_pat_prov_in(state, f, incoming, strong_set);
                     }
                 }
                 changed
@@ -348,7 +394,7 @@ impl ScopeProvCx<'_, '_> {
                 let mut changed = false;
                 for f in fields {
                     if self.ty_may_carry_scope(f.ty) {
-                        changed |= self.bind_pat_prov(f, ScopeProv::Unknown);
+                        changed |= self.bind_pat_prov_in(state, f, ScopeProv::Unknown, strong_set);
                     }
                 }
                 changed
@@ -358,6 +404,7 @@ impl ScopeProvCx<'_, '_> {
 
     fn eval_call_region_prov(
         &self,
+        state: &[ScopeProv],
         callee: FnRef,
         scope_args: &[(u32, ScopeTarget, bool)],
         scope_addrs: &[ScopeAddrSpec],
@@ -370,7 +417,7 @@ impl ScopeProvCx<'_, '_> {
         for (p, arg) in decl.params.iter().zip(args.iter()) {
             if self.param_scope_region(p.ty) == Some(r_idx) {
                 saw_param = true;
-                joined = join_prov(joined, self.eval_expr_prov(arg));
+                joined = join_prov(joined, self.eval_expr_prov(state, arg));
             }
         }
         if saw_param && joined != ScopeProv::Unassigned {
@@ -398,7 +445,7 @@ impl ScopeProvCx<'_, '_> {
         }
     }
 
-    fn eval_expr_prov(&self, e: &Expr) -> ScopeProv {
+    fn eval_expr_prov(&self, state: &[ScopeProv], e: &Expr) -> ScopeProv {
         match &e.kind {
             ExprKind::ScopePlace { target, addr, .. }
             | ExprKind::ScopeTryPlace { target, addr, .. } => {
@@ -412,8 +459,7 @@ impl ScopeProvCx<'_, '_> {
                     addr: *addr,
                 })
             }
-            ExprKind::Local(lid) => self
-                .prov
+            ExprKind::Local(lid) => state
                 .get(lid.0 as usize)
                 .copied()
                 .unwrap_or(ScopeProv::Unknown),
@@ -455,22 +501,22 @@ impl ScopeProvCx<'_, '_> {
                         });
                     }
                 }
-                self.eval_expr_prov(base)
+                self.eval_expr_prov(state, base)
             }
-            ExprKind::ScopeDeref { ptr, .. } => self.eval_expr_prov(ptr),
+            ExprKind::ScopeDeref { ptr, .. } => self.eval_expr_prov(state, ptr),
             ExprKind::Try(inner)
             | ExprKind::Deref(inner)
             | ExprKind::UnsizeDyn { expr: inner, .. }
             | ExprKind::UnsafeBlock(inner)
             | ExprKind::SyncBlock(inner)
-            | ExprKind::SerialBlock { body: inner, .. } => self.eval_expr_prov(inner),
+            | ExprKind::SerialBlock { body: inner, .. } => self.eval_expr_prov(state, inner),
             ExprKind::ScopeMerge {
                 target,
                 lane_local,
                 addr,
                 body,
             } => {
-                let inner = self.eval_expr_prov(body);
+                let inner = self.eval_expr_prov(state, body);
                 if let ScopeProv::Known(rs) = inner
                     && rs.target == ScopeTarget::LocalArena(*lane_local)
                 {
@@ -495,7 +541,7 @@ impl ScopeProvCx<'_, '_> {
                 ..
             } => {
                 if let Some(r_idx) = self.items.func(*callee).result_scope_param {
-                    self.eval_call_region_prov(*callee, scope_args, scope_addrs, args, r_idx)
+                    self.eval_call_region_prov(state, *callee, scope_args, scope_addrs, args, r_idx)
                 } else if self.ty_may_carry_scope(e.ty) {
                     ScopeProv::Unknown
                 } else {
@@ -514,21 +560,21 @@ impl ScopeProvCx<'_, '_> {
                 ..
             } => fields
                 .first()
-                .map_or(ScopeProv::Unassigned, |f| self.eval_expr_prov(f)),
+                .map_or(ScopeProv::Unassigned, |f| self.eval_expr_prov(state, f)),
             ExprKind::Adt { adt, fields, .. }
                 if *adt != AdtRef(0) && self.items.adt(*adt).region_params == 1 =>
             {
                 let mut acc = ScopeProv::Unassigned;
                 for f in fields {
                     if self.ty_may_carry_scope(f.ty) {
-                        acc = join_prov(acc, self.eval_expr_prov(f));
+                        acc = join_prov(acc, self.eval_expr_prov(state, f));
                     }
                 }
                 acc
             }
             ExprKind::Block(stmts) => stmts.last().map_or(ScopeProv::Unassigned, |s| {
                 if let Stmt::Expr(inner) = s {
-                    self.eval_expr_prov(inner)
+                    self.eval_expr_prov(state, inner)
                 } else {
                     ScopeProv::Unassigned
                 }
@@ -538,12 +584,12 @@ impl ScopeProvCx<'_, '_> {
             } => {
                 let mut acc = ScopeProv::Unassigned;
                 if !self.types.is_never(then.ty) {
-                    acc = join_prov(acc, self.eval_expr_prov(then));
+                    acc = join_prov(acc, self.eval_expr_prov(state, then));
                 }
                 if let Some(o) = otherwise
                     && !self.types.is_never(o.ty)
                 {
-                    acc = join_prov(acc, self.eval_expr_prov(o));
+                    acc = join_prov(acc, self.eval_expr_prov(state, o));
                 }
                 acc
             }
@@ -551,7 +597,7 @@ impl ScopeProvCx<'_, '_> {
                 let mut acc = ScopeProv::Unassigned;
                 for a in arms {
                     if !self.types.is_never(a.body.ty) {
-                        acc = join_prov(acc, self.eval_expr_prov(&a.body));
+                        acc = join_prov(acc, self.eval_expr_prov(state, &a.body));
                     }
                 }
                 acc
@@ -624,22 +670,28 @@ impl ScopeProvCx<'_, '_> {
         }
     }
 
-    fn step_stmt(&mut self, s: &Stmt) -> bool {
+    // ------------------------------------------------------------------------
+    // Phase 1: Whole-function monotonic conservative alias fixpoint
+    // ------------------------------------------------------------------------
+
+    fn step_alias_stmt(&mut self, s: &Stmt) -> bool {
         match s {
             Stmt::Let { pattern, init } => {
-                let mut changed = self.step_expr(init);
+                let mut changed = self.step_alias_expr(init);
                 if Self::pat_has_mut_ref_binding(pattern) {
-                    changed |= self.poison_place(init);
+                    changed |= Self::poison_place_in(&mut self.alias_prov, &self.fixed, init);
                 }
-                let p = self.eval_expr_prov(init);
-                changed |= self.bind_pat_prov(pattern, p);
+                let p = self.eval_expr_prov(&self.alias_prov, init);
+                let mut state = std::mem::take(&mut self.alias_prov);
+                changed |= self.bind_pat_prov_in(&mut state, pattern, p, false);
+                self.alias_prov = state;
                 changed
             }
-            Stmt::Expr(e) | Stmt::Defer(e) => self.step_expr(e),
+            Stmt::Expr(e) | Stmt::Defer(e) => self.step_alias_expr(e),
         }
     }
 
-    fn step_expr(&mut self, e: &Expr) -> bool {
+    fn step_alias_expr(&mut self, e: &Expr) -> bool {
         match &e.kind {
             ExprKind::Lit(_)
             | ExprKind::ConstGeneric(_)
@@ -682,10 +734,10 @@ impl ScopeProvCx<'_, '_> {
             | ExprKind::UnionInject { value: x }
             | ExprKind::Try(x)
             | ExprKind::CtEval(x)
-            | ExprKind::Loop(x) => self.step_expr(x),
+            | ExprKind::Loop(x) => self.step_alias_expr(x),
 
             ExprKind::TaskTryReserve { group: opt, .. } | ExprKind::Return(opt) => {
-                opt.as_deref().is_some_and(|x| self.step_expr(x))
+                opt.as_deref().is_some_and(|x| self.step_alias_expr(x))
             }
 
             ExprKind::Index { base: a, index: b }
@@ -699,19 +751,21 @@ impl ScopeProvCx<'_, '_> {
             | ExprKind::PtrAdd { ptr: a, count: b }
             | ExprKind::Binary { lhs: a, rhs: b, .. }
             | ExprKind::Logical { lhs: a, rhs: b, .. }
-            | ExprKind::While { cond: a, body: b } => self.step_expr(a) | self.step_expr(b),
+            | ExprKind::While { cond: a, body: b } => {
+                self.step_alias_expr(a) | self.step_alias_expr(b)
+            }
 
             ExprKind::Borrow { mutable, place } => {
-                let mut changed = self.step_expr(place);
+                let mut changed = self.step_alias_expr(place);
                 if *mutable {
-                    changed |= self.poison_place(place);
+                    changed |= Self::poison_place_in(&mut self.alias_prov, &self.fixed, place);
                 }
                 changed
             }
             ExprKind::AddrOf { write, place } => {
-                let mut changed = self.step_expr(place);
+                let mut changed = self.step_alias_expr(place);
                 if *write {
-                    changed |= self.poison_place(place);
+                    changed |= Self::poison_place_in(&mut self.alias_prov, &self.fixed, place);
                 }
                 changed
             }
@@ -721,35 +775,35 @@ impl ScopeProvCx<'_, '_> {
                 start,
                 end,
             } => {
-                let mut changed = self.step_expr(place);
+                let mut changed = self.step_alias_expr(place);
                 if let Some(s) = start {
-                    changed |= self.step_expr(s);
+                    changed |= self.step_alias_expr(s);
                 }
                 if let Some(en) = end {
-                    changed |= self.step_expr(en);
+                    changed |= self.step_alias_expr(en);
                 }
                 if *mutable {
-                    changed |= self.poison_place(place);
+                    changed |= Self::poison_place_in(&mut self.alias_prov, &self.fixed, place);
                 }
                 changed
             }
             ExprKind::Assign { place, value, .. } | ExprKind::Replace { place, value } => {
-                let mut changed = self.step_expr(place) | self.step_expr(value);
+                let mut changed = self.step_alias_expr(place) | self.step_alias_expr(value);
                 if let Some(lid) = Self::root_direct_local(place) {
-                    let vp = self.eval_expr_prov(value);
-                    changed |= self.join_local(lid, vp);
+                    let vp = self.eval_expr_prov(&self.alias_prov, value);
+                    changed |= Self::join_local_in(&mut self.alias_prov, &self.fixed, lid, vp);
                 }
                 changed
             }
             ExprKind::Swap { left, right } => {
-                let mut changed = self.step_expr(left) | self.step_expr(right);
-                let lp = self.eval_expr_prov(left);
-                let rp = self.eval_expr_prov(right);
+                let mut changed = self.step_alias_expr(left) | self.step_alias_expr(right);
+                let lp = self.eval_expr_prov(&self.alias_prov, left);
+                let rp = self.eval_expr_prov(&self.alias_prov, right);
                 if let Some(lid) = Self::root_direct_local(left) {
-                    changed |= self.join_local(lid, rp);
+                    changed |= Self::join_local_in(&mut self.alias_prov, &self.fixed, lid, rp);
                 }
                 if let Some(rid) = Self::root_direct_local(right) {
-                    changed |= self.join_local(rid, lp);
+                    changed |= Self::join_local_in(&mut self.alias_prov, &self.fixed, rid, lp);
                 }
                 changed
             }
@@ -766,7 +820,7 @@ impl ScopeProvCx<'_, '_> {
             | ExprKind::Array(captures) => {
                 let mut changed = false;
                 for x in captures {
-                    changed |= self.step_expr(x);
+                    changed |= self.step_alias_expr(x);
                 }
                 changed
             }
@@ -789,9 +843,9 @@ impl ScopeProvCx<'_, '_> {
                 args: list,
                 ..
             } => {
-                let mut changed = self.step_expr(head);
+                let mut changed = self.step_alias_expr(head);
                 for x in list {
-                    changed |= self.step_expr(x);
+                    changed |= self.step_alias_expr(x);
                 }
                 changed
             }
@@ -799,9 +853,9 @@ impl ScopeProvCx<'_, '_> {
                 let mut changed = false;
                 for arm in arms {
                     for c in &arm.captures {
-                        changed |= self.step_expr(c);
+                        changed |= self.step_alias_expr(c);
                     }
-                    changed |= self.step_expr(&arm.handler);
+                    changed |= self.step_alias_expr(&arm.handler);
                 }
                 changed
             }
@@ -810,79 +864,388 @@ impl ScopeProvCx<'_, '_> {
                 then,
                 otherwise,
             } => {
-                let mut changed = self.step_expr(cond) | self.step_expr(then);
+                let mut changed = self.step_alias_expr(cond) | self.step_alias_expr(then);
                 if let Some(o) = otherwise {
-                    changed |= self.step_expr(o);
+                    changed |= self.step_alias_expr(o);
                 }
                 changed
             }
             ExprKind::Match { scrutinee, arms } => {
-                let mut changed = self.step_expr(scrutinee);
-                let sp = self.eval_expr_prov(scrutinee);
+                let mut changed = self.step_alias_expr(scrutinee);
+                let sp = self.eval_expr_prov(&self.alias_prov, scrutinee);
                 for arm in arms {
                     if Self::pat_has_mut_ref_binding(&arm.pattern) {
-                        changed |= self.poison_place(scrutinee);
+                        changed |=
+                            Self::poison_place_in(&mut self.alias_prov, &self.fixed, scrutinee);
                     }
-                    changed |= self.bind_pat_prov(&arm.pattern, sp);
+                    let mut state = std::mem::take(&mut self.alias_prov);
+                    changed |= self.bind_pat_prov_in(&mut state, &arm.pattern, sp, false);
                     for &(orig, gref) in &arm.guard_refs {
-                        let op = self
-                            .prov
+                        let op = state
                             .get(orig.0 as usize)
                             .copied()
                             .unwrap_or(ScopeProv::Unknown);
-                        changed |= self.join_local(gref, op);
+                        changed |= Self::join_local_in(&mut state, &self.fixed, gref, op);
                     }
+                    self.alias_prov = state;
                     if let Some(g) = &arm.guard {
-                        changed |= self.step_expr(g);
+                        changed |= self.step_alias_expr(g);
                     }
-                    changed |= self.step_expr(&arm.body);
+                    changed |= self.step_alias_expr(&arm.body);
                 }
                 changed
             }
             ExprKind::Block(stmts) => {
                 let mut changed = false;
                 for s in stmts {
-                    changed |= self.step_stmt(s);
+                    changed |= self.step_alias_stmt(s);
                 }
                 changed
             }
         }
     }
 
-    fn rewrite_stmt(&self, s: &mut Stmt) {
-        match s {
-            Stmt::Let { init, .. } => self.rewrite_expr(init),
-            Stmt::Expr(e) | Stmt::Defer(e) => self.rewrite_expr(e),
+    // ------------------------------------------------------------------------
+    // Phase 2: Forward flow-sensitive use-point addressing pass
+    // ------------------------------------------------------------------------
+
+    fn flow_assign_update(&self, state: &mut [ScopeProv], place: &Expr, vp: ScopeProv) {
+        let Some(lid) = Self::root_direct_local(place) else {
+            return;
+        };
+        if matches!(place.kind, ExprKind::Local(_)) {
+            // Direct local assignment replaces the previous reaching definition
+            // (preserving `state[lid]` if assigning `Option.None` = `Unassigned`).
+            Self::set_local_in(state, &self.fixed, lid, vp);
+        } else {
+            // Field/element mutation weakly joins into the enclosing aggregate local.
+            Self::join_local_in(state, &self.fixed, lid, vp);
         }
     }
 
-    fn rewrite_expr(&self, e: &mut Expr) {
+    fn flow_simulate_stmt(&self, s: &Stmt, state: &mut Vec<ScopeProv>) {
+        match s {
+            Stmt::Let { pattern, init } => {
+                self.flow_simulate_expr(init, state);
+                if Self::pat_has_mut_ref_binding(pattern) {
+                    Self::poison_place_in(state, &self.fixed, init);
+                }
+                let p = self.eval_expr_prov(state, init);
+                self.bind_pat_prov_in(state, pattern, p, true);
+            }
+            Stmt::Expr(e) | Stmt::Defer(e) => self.flow_simulate_expr(e, state),
+        }
+    }
+
+    fn flow_simulate_expr(&self, e: &Expr, state: &mut Vec<ScopeProv>) {
+        match &e.kind {
+            ExprKind::Lit(_)
+            | ExprKind::ConstGeneric(_)
+            | ExprKind::StaticUtf(_)
+            | ExprKind::Local(_)
+            | ExprKind::Capture(_)
+            | ExprKind::ScopeArenaNew { .. }
+            | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::PoolNew
+            | ExprKind::TaskScopeNew
+            | ExprKind::FnRef { .. }
+            | ExprKind::ForeignRef(_)
+            | ExprKind::ClosureFnRef(_)
+            | ExprKind::Break(_)
+            | ExprKind::Continue(_)
+            | ExprKind::Trap => {}
+
+            ExprKind::Field { base: x, .. }
+            | ExprKind::TupleField { base: x, .. }
+            | ExprKind::Deref(x)
+            | ExprKind::ScopeDeref { ptr: x, .. }
+            | ExprKind::ScopePlace { value: x, .. }
+            | ExprKind::ScopeTryPlace { value: x, .. }
+            | ExprKind::UnsizeDyn { expr: x, .. }
+            | ExprKind::PoolLen { pool: x }
+            | ExprKind::ScopeMerge { body: x, .. }
+            | ExprKind::ForClose { body: x, .. }
+            | ExprKind::CellNew { value: x }
+            | ExprKind::CellGet { cell: x }
+            | ExprKind::PtrCast { operand: x }
+            | ExprKind::UnsafeBlock(x)
+            | ExprKind::SyncBlock(x)
+            | ExprKind::SerialBlock { body: x, .. }
+            | ExprKind::TaskWait(x)
+            | ExprKind::TaskCancel(x)
+            | ExprKind::Len(x)
+            | ExprKind::Unary { operand: x, .. }
+            | ExprKind::Convert { operand: x }
+            | ExprKind::ErrorInject { value: x, .. }
+            | ExprKind::UnionInject { value: x }
+            | ExprKind::Try(x)
+            | ExprKind::CtEval(x) => self.flow_simulate_expr(x, state),
+
+            ExprKind::TaskTryReserve { group: opt, .. } | ExprKind::Return(opt) => {
+                if let Some(x) = opt {
+                    self.flow_simulate_expr(x, state);
+                }
+            }
+
+            ExprKind::Index { base: a, index: b }
+            | ExprKind::PoolPut { pool: a, value: b }
+            | ExprKind::PoolGet {
+                pool: a, key: b, ..
+            }
+            | ExprKind::PoolRemove { pool: a, key: b }
+            | ExprKind::CellSet { cell: a, value: b }
+            | ExprKind::CellReplace { cell: a, value: b }
+            | ExprKind::PtrAdd { ptr: a, count: b }
+            | ExprKind::Binary { lhs: a, rhs: b, .. } => {
+                self.flow_simulate_expr(a, state);
+                self.flow_simulate_expr(b, state);
+            }
+            ExprKind::Logical { lhs, rhs, .. } => {
+                self.flow_simulate_expr(lhs, state);
+                let mut rhs_state = state.clone();
+                self.flow_simulate_expr(rhs, &mut rhs_state);
+                join_state_into(state, &rhs_state, &self.fixed);
+            }
+            ExprKind::Borrow { mutable, place } => {
+                self.flow_simulate_expr(place, state);
+                if *mutable {
+                    Self::poison_place_in(state, &self.fixed, place);
+                }
+            }
+            ExprKind::AddrOf { write, place } => {
+                self.flow_simulate_expr(place, state);
+                if *write {
+                    Self::poison_place_in(state, &self.fixed, place);
+                }
+            }
+            ExprKind::SliceBorrow {
+                mutable,
+                place,
+                start,
+                end,
+            } => {
+                self.flow_simulate_expr(place, state);
+                if let Some(s) = start {
+                    self.flow_simulate_expr(s, state);
+                }
+                if let Some(en) = end {
+                    self.flow_simulate_expr(en, state);
+                }
+                if *mutable {
+                    Self::poison_place_in(state, &self.fixed, place);
+                }
+            }
+            ExprKind::Assign { place, value, .. } | ExprKind::Replace { place, value } => {
+                self.flow_simulate_expr(place, state);
+                self.flow_simulate_expr(value, state);
+                let vp = self.eval_expr_prov(state, value);
+                self.flow_assign_update(state, place, vp);
+            }
+            ExprKind::Swap { left, right } => {
+                self.flow_simulate_expr(left, state);
+                self.flow_simulate_expr(right, state);
+                let lp = self.eval_expr_prov(state, left);
+                let rp = self.eval_expr_prov(state, right);
+                self.flow_assign_update(state, left, rp);
+                self.flow_assign_update(state, right, lp);
+            }
+            ExprKind::Go { captures, .. }
+            | ExprKind::Closure { captures, .. }
+            | ExprKind::Call { args: captures, .. }
+            | ExprKind::TraitCall { args: captures, .. }
+            | ExprKind::ForeignCall { args: captures, .. }
+            | ExprKind::Intrinsic { args: captures, .. }
+            | ExprKind::Adt {
+                fields: captures, ..
+            }
+            | ExprKind::Tuple(captures)
+            | ExprKind::Array(captures) => {
+                for x in captures {
+                    self.flow_simulate_expr(x, state);
+                }
+            }
+            ExprKind::TaskReserveStart {
+                reservation: head,
+                captures: list,
+                ..
+            }
+            | ExprKind::IndirectCall {
+                callee: head,
+                args: list,
+            }
+            | ExprKind::ClosureCall {
+                closure: head,
+                args: list,
+                ..
+            }
+            | ExprKind::DynCall {
+                object: head,
+                args: list,
+                ..
+            } => {
+                self.flow_simulate_expr(head, state);
+                for x in list {
+                    self.flow_simulate_expr(x, state);
+                }
+            }
+            ExprKind::Select { arms } => {
+                for arm in arms {
+                    for c in &arm.captures {
+                        self.flow_simulate_expr(c, state);
+                    }
+                }
+                let mut merged: Option<Vec<ScopeProv>> = None;
+                for arm in arms {
+                    let mut arm_state = state.clone();
+                    self.flow_simulate_expr(&arm.handler, &mut arm_state);
+                    match &mut merged {
+                        None => merged = Some(arm_state),
+                        Some(m) => {
+                            join_state_into(m, &arm_state, &self.fixed);
+                        }
+                    }
+                }
+                if let Some(m) = merged {
+                    *state = m;
+                }
+            }
+            ExprKind::If {
+                cond,
+                then,
+                otherwise,
+            } => {
+                self.flow_simulate_expr(cond, state);
+                let mut then_state = state.clone();
+                let mut else_state = state.clone();
+                self.flow_simulate_expr(then, &mut then_state);
+                if let Some(o) = otherwise {
+                    self.flow_simulate_expr(o, &mut else_state);
+                }
+                join_state_into(&mut then_state, &else_state, &self.fixed);
+                *state = then_state;
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.flow_simulate_expr(scrutinee, state);
+                let sp = self.eval_expr_prov(state, scrutinee);
+                let mut merged: Option<Vec<ScopeProv>> = None;
+                for arm in arms {
+                    let mut arm_state = state.clone();
+                    if Self::pat_has_mut_ref_binding(&arm.pattern) {
+                        Self::poison_place_in(&mut arm_state, &self.fixed, scrutinee);
+                    }
+                    self.bind_pat_prov_in(&mut arm_state, &arm.pattern, sp, true);
+                    for &(orig, gref) in &arm.guard_refs {
+                        let op = arm_state
+                            .get(orig.0 as usize)
+                            .copied()
+                            .unwrap_or(ScopeProv::Unknown);
+                        Self::set_local_in(&mut arm_state, &self.fixed, gref, op);
+                    }
+                    if let Some(g) = &arm.guard {
+                        self.flow_simulate_expr(g, &mut arm_state);
+                    }
+                    self.flow_simulate_expr(&arm.body, &mut arm_state);
+                    match &mut merged {
+                        None => merged = Some(arm_state),
+                        Some(m) => {
+                            join_state_into(m, &arm_state, &self.fixed);
+                        }
+                    }
+                }
+                if let Some(m) = merged {
+                    *state = m;
+                }
+            }
+            ExprKind::While { cond, body } => {
+                let mut header = state.clone();
+                loop {
+                    let mut iter_state = header.clone();
+                    self.flow_simulate_expr(cond, &mut iter_state);
+                    self.flow_simulate_expr(body, &mut iter_state);
+                    if !join_state_into(&mut header, &iter_state, &self.fixed) {
+                        break;
+                    }
+                }
+                self.flow_simulate_expr(cond, &mut header);
+                *state = header;
+            }
+            ExprKind::Loop(body) => {
+                let mut header = state.clone();
+                loop {
+                    let mut iter_state = header.clone();
+                    self.flow_simulate_expr(body, &mut iter_state);
+                    if !join_state_into(&mut header, &iter_state, &self.fixed) {
+                        break;
+                    }
+                }
+                *state = header;
+            }
+            ExprKind::Block(stmts) => {
+                for s in stmts {
+                    self.flow_simulate_stmt(s, state);
+                }
+            }
+        }
+    }
+
+    fn flow_rewrite_stmt(&self, s: &mut Stmt, state: &mut Vec<ScopeProv>) {
+        match s {
+            Stmt::Let { pattern, init } => {
+                self.flow_rewrite_expr(init, state);
+                if Self::pat_has_mut_ref_binding(pattern) {
+                    Self::poison_place_in(state, &self.fixed, init);
+                }
+                let p = self.eval_expr_prov(state, init);
+                self.bind_pat_prov_in(state, pattern, p, true);
+            }
+            Stmt::Expr(e) | Stmt::Defer(e) => self.flow_rewrite_expr(e, state),
+        }
+    }
+
+    fn flow_rewrite_expr(&self, e: &mut Expr, state: &mut Vec<ScopeProv>) {
         match &mut e.kind {
             ExprKind::Call {
                 callee,
                 scope_args,
+                scope_alias_unknown,
                 scope_addrs,
                 args,
                 ..
             } => {
+                let mut arg_flow_provs = Vec::with_capacity(args.len());
                 for a in args.iter_mut() {
-                    self.rewrite_expr(a);
+                    self.flow_rewrite_expr(a, state);
+                    arg_flow_provs.push(self.eval_expr_prov(state, a));
                 }
                 let decl = self.items.func(*callee);
                 let region_count = decl.region_params.len() as u32;
+                scope_alias_unknown.clear();
                 for r_idx in 0..region_count {
                     let mut saw_param = false;
-                    let mut joined = ScopeProv::Unassigned;
-                    for (p, arg) in decl.params.iter().zip(args.iter()) {
+                    let mut flow_joined = ScopeProv::Unassigned;
+                    let mut alias_joined = ScopeProv::Unassigned;
+                    for ((p, arg), &arg_flow) in decl
+                        .params
+                        .iter()
+                        .zip(args.iter())
+                        .zip(arg_flow_provs.iter())
+                    {
                         if self.param_scope_region(p.ty) == Some(r_idx) {
                             saw_param = true;
-                            joined = join_prov(joined, self.eval_expr_prov(arg));
+                            flow_joined = join_prov(flow_joined, arg_flow);
+                            alias_joined =
+                                join_prov(alias_joined, self.eval_expr_prov(&self.alias_prov, arg));
                         }
                     }
                     if !saw_param {
                         continue;
                     }
-                    match joined {
+                    // Invariant 2: whole-function conservative alias provenance.
+                    if alias_joined == ScopeProv::Unknown {
+                        scope_alias_unknown.push(r_idx);
+                    }
+                    // Invariant 3: flow-sensitive use-point addressing base.
+                    match flow_joined {
                         ScopeProv::Known(rs) => {
                             if let Some(entry) = scope_args.iter_mut().find(|(r, _, _)| *r == r_idx)
                             {
@@ -893,9 +1256,7 @@ impl ScopeProvCx<'_, '_> {
                             }
                         }
                         ScopeProv::Unknown => {
-                            // Never retain stale or unverified scope provenance on a call:
-                            // removing it ensures conservative aliasing (`$seq_...`) and
-                            // prevents stale compact arena-base lookups.
+                            // Never retain a stale use-point addressing base.
                             let _ = scope_addrs;
                             scope_args.retain(|(r, _, _)| *r != r_idx);
                         }
@@ -904,8 +1265,8 @@ impl ScopeProvCx<'_, '_> {
                 }
             }
             ExprKind::ScopeDeref { ptr, arena, .. } => {
-                self.rewrite_expr(ptr);
-                match self.eval_expr_prov(ptr) {
+                self.flow_rewrite_expr(ptr, state);
+                match self.eval_expr_prov(state, ptr) {
                     ScopeProv::Known(rs) => {
                         *arena = Some(rs.target);
                     }
@@ -948,8 +1309,6 @@ impl ScopeProvCx<'_, '_> {
             | ExprKind::ForClose { body: x, .. }
             | ExprKind::CellNew { value: x }
             | ExprKind::CellGet { cell: x }
-            | ExprKind::Borrow { place: x, .. }
-            | ExprKind::AddrOf { place: x, .. }
             | ExprKind::PtrCast { operand: x }
             | ExprKind::UnsafeBlock(x)
             | ExprKind::SyncBlock(x)
@@ -962,12 +1321,11 @@ impl ScopeProvCx<'_, '_> {
             | ExprKind::ErrorInject { value: x, .. }
             | ExprKind::UnionInject { value: x }
             | ExprKind::Try(x)
-            | ExprKind::CtEval(x)
-            | ExprKind::Loop(x) => self.rewrite_expr(x),
+            | ExprKind::CtEval(x) => self.flow_rewrite_expr(x, state),
 
             ExprKind::TaskTryReserve { group: opt, .. } | ExprKind::Return(opt) => {
                 if let Some(x) = opt {
-                    self.rewrite_expr(x);
+                    self.flow_rewrite_expr(x, state);
                 }
             }
 
@@ -980,28 +1338,58 @@ impl ScopeProvCx<'_, '_> {
             | ExprKind::CellSet { cell: a, value: b }
             | ExprKind::CellReplace { cell: a, value: b }
             | ExprKind::PtrAdd { ptr: a, count: b }
-            | ExprKind::Binary { lhs: a, rhs: b, .. }
-            | ExprKind::Logical { lhs: a, rhs: b, .. }
-            | ExprKind::While { cond: a, body: b }
-            | ExprKind::Assign {
-                place: a, value: b, ..
+            | ExprKind::Binary { lhs: a, rhs: b, .. } => {
+                self.flow_rewrite_expr(a, state);
+                self.flow_rewrite_expr(b, state);
             }
-            | ExprKind::Swap { left: a, right: b }
-            | ExprKind::Replace { place: a, value: b } => {
-                self.rewrite_expr(a);
-                self.rewrite_expr(b);
+            ExprKind::Logical { lhs, rhs, .. } => {
+                self.flow_rewrite_expr(lhs, state);
+                let mut rhs_state = state.clone();
+                self.flow_rewrite_expr(rhs, &mut rhs_state);
+                join_state_into(state, &rhs_state, &self.fixed);
             }
-
+            ExprKind::Borrow { mutable, place } => {
+                self.flow_rewrite_expr(place, state);
+                if *mutable {
+                    Self::poison_place_in(state, &self.fixed, place);
+                }
+            }
+            ExprKind::AddrOf { write, place } => {
+                self.flow_rewrite_expr(place, state);
+                if *write {
+                    Self::poison_place_in(state, &self.fixed, place);
+                }
+            }
             ExprKind::SliceBorrow {
-                place, start, end, ..
+                mutable,
+                place,
+                start,
+                end,
             } => {
-                self.rewrite_expr(place);
+                self.flow_rewrite_expr(place, state);
                 if let Some(s) = start {
-                    self.rewrite_expr(s);
+                    self.flow_rewrite_expr(s, state);
                 }
                 if let Some(en) = end {
-                    self.rewrite_expr(en);
+                    self.flow_rewrite_expr(en, state);
                 }
+                if *mutable {
+                    Self::poison_place_in(state, &self.fixed, place);
+                }
+            }
+            ExprKind::Assign { place, value, .. } | ExprKind::Replace { place, value } => {
+                self.flow_rewrite_expr(place, state);
+                self.flow_rewrite_expr(value, state);
+                let vp = self.eval_expr_prov(state, value);
+                self.flow_assign_update(state, place, vp);
+            }
+            ExprKind::Swap { left, right } => {
+                self.flow_rewrite_expr(left, state);
+                self.flow_rewrite_expr(right, state);
+                let lp = self.eval_expr_prov(state, left);
+                let rp = self.eval_expr_prov(state, right);
+                self.flow_assign_update(state, left, rp);
+                self.flow_assign_update(state, right, lp);
             }
 
             ExprKind::Go { captures, .. }
@@ -1015,7 +1403,7 @@ impl ScopeProvCx<'_, '_> {
             | ExprKind::Tuple(captures)
             | ExprKind::Array(captures) => {
                 for x in captures {
-                    self.rewrite_expr(x);
+                    self.flow_rewrite_expr(x, state);
                 }
             }
 
@@ -1038,18 +1426,31 @@ impl ScopeProvCx<'_, '_> {
                 args: list,
                 ..
             } => {
-                self.rewrite_expr(head);
+                self.flow_rewrite_expr(head, state);
                 for x in list {
-                    self.rewrite_expr(x);
+                    self.flow_rewrite_expr(x, state);
                 }
             }
 
             ExprKind::Select { arms } => {
-                for arm in arms {
+                for arm in arms.iter_mut() {
                     for c in &mut arm.captures {
-                        self.rewrite_expr(c);
+                        self.flow_rewrite_expr(c, state);
                     }
-                    self.rewrite_expr(&mut arm.handler);
+                }
+                let mut merged: Option<Vec<ScopeProv>> = None;
+                for arm in arms.iter_mut() {
+                    let mut arm_state = state.clone();
+                    self.flow_rewrite_expr(&mut arm.handler, &mut arm_state);
+                    match &mut merged {
+                        None => merged = Some(arm_state),
+                        Some(m) => {
+                            join_state_into(m, &arm_state, &self.fixed);
+                        }
+                    }
+                }
+                if let Some(m) = merged {
+                    *state = m;
                 }
             }
 
@@ -1058,26 +1459,87 @@ impl ScopeProvCx<'_, '_> {
                 then,
                 otherwise,
             } => {
-                self.rewrite_expr(cond);
-                self.rewrite_expr(then);
+                self.flow_rewrite_expr(cond, state);
+                let mut then_state = state.clone();
+                let mut else_state = state.clone();
+                self.flow_rewrite_expr(then, &mut then_state);
                 if let Some(o) = otherwise {
-                    self.rewrite_expr(o);
+                    self.flow_rewrite_expr(o, &mut else_state);
                 }
+                join_state_into(&mut then_state, &else_state, &self.fixed);
+                *state = then_state;
             }
 
             ExprKind::Match { scrutinee, arms } => {
-                self.rewrite_expr(scrutinee);
-                for arm in arms {
-                    if let Some(g) = &mut arm.guard {
-                        self.rewrite_expr(g);
+                self.flow_rewrite_expr(scrutinee, state);
+                let sp = self.eval_expr_prov(state, scrutinee);
+                let mut merged: Option<Vec<ScopeProv>> = None;
+                for arm in arms.iter_mut() {
+                    let mut arm_state = state.clone();
+                    if Self::pat_has_mut_ref_binding(&arm.pattern) {
+                        Self::poison_place_in(&mut arm_state, &self.fixed, scrutinee);
                     }
-                    self.rewrite_expr(&mut arm.body);
+                    self.bind_pat_prov_in(&mut arm_state, &arm.pattern, sp, true);
+                    for &(orig, gref) in &arm.guard_refs {
+                        let op = arm_state
+                            .get(orig.0 as usize)
+                            .copied()
+                            .unwrap_or(ScopeProv::Unknown);
+                        Self::set_local_in(&mut arm_state, &self.fixed, gref, op);
+                    }
+                    if let Some(g) = &mut arm.guard {
+                        self.flow_rewrite_expr(g, &mut arm_state);
+                    }
+                    self.flow_rewrite_expr(&mut arm.body, &mut arm_state);
+                    match &mut merged {
+                        None => merged = Some(arm_state),
+                        Some(m) => {
+                            join_state_into(m, &arm_state, &self.fixed);
+                        }
+                    }
                 }
+                if let Some(m) = merged {
+                    *state = m;
+                }
+            }
+
+            ExprKind::While { cond, body } => {
+                // Uncapped monotonic loop-header fixpoint so loop-carried writes
+                // (even across 257+ variable chains!) converge completely before
+                // rewriting uses inside the loop.
+                let mut header = state.clone();
+                loop {
+                    let mut iter_state = header.clone();
+                    self.flow_simulate_expr(cond, &mut iter_state);
+                    self.flow_simulate_expr(body, &mut iter_state);
+                    if !join_state_into(&mut header, &iter_state, &self.fixed) {
+                        break;
+                    }
+                }
+                let mut cond_state = header.clone();
+                self.flow_rewrite_expr(cond, &mut cond_state);
+                let mut body_state = cond_state.clone();
+                self.flow_rewrite_expr(body, &mut body_state);
+                *state = cond_state;
+            }
+
+            ExprKind::Loop(body) => {
+                let mut header = state.clone();
+                loop {
+                    let mut iter_state = header.clone();
+                    self.flow_simulate_expr(body, &mut iter_state);
+                    if !join_state_into(&mut header, &iter_state, &self.fixed) {
+                        break;
+                    }
+                }
+                let mut body_state = header.clone();
+                self.flow_rewrite_expr(body, &mut body_state);
+                *state = header;
             }
 
             ExprKind::Block(stmts) => {
                 for s in stmts {
-                    self.rewrite_stmt(s);
+                    self.flow_rewrite_stmt(s, state);
                 }
             }
         }

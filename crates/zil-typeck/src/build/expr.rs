@@ -48,6 +48,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 type_args,
                 scope_addrs,
                 scope_args,
+                scope_alias_unknown,
                 task_scope_args,
                 args,
             } => {
@@ -133,7 +134,12 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                             .get(r_idx as usize)
                             .copied()
                             .unwrap_or(ScopeAddr::Native);
-                        let origin = if let Some(&(_, target, _)) =
+                        let origin = if scope_alias_unknown.contains(&r_idx) {
+                            // Whole-function conservative alias analysis marked this scope
+                            // parameter uncertain: force conservative `$seq_...` aliasing
+                            // without disturbing the flow-sensitive compact arena base above.
+                            CallScopeOrigin::Unknown
+                        } else if let Some(&(_, target, _)) =
                             scope_args.iter().find(|(r, _, _)| *r == r_idx)
                         {
                             match target {

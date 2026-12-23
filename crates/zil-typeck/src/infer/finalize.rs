@@ -960,6 +960,7 @@ impl Finalizer<'_, '_> {
                 type_args,
                 scope_addrs,
                 scope_args: _,
+                scope_alias_unknown: _,
                 task_scope_args: _,
                 args,
             } => {

@@ -270,6 +270,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 type_args,
                 scope_addrs,
                 scope_args,
+                scope_alias_unknown: _,
                 task_scope_args,
                 args,
             } => {
@@ -297,6 +298,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         type_args,
                         scope_addrs,
                         scope_args: Vec::new(),
+                        scope_alias_unknown: Vec::new(),
                         task_scope_args: Vec::new(),
                         args: body_args,
                     },
@@ -1156,6 +1158,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 type_args,
                 scope_addrs: Vec::new(),
                 scope_args: Vec::new(),
+                scope_alias_unknown: Vec::new(),
                 task_scope_args: Vec::new(),
                 args: checked_args,
             },

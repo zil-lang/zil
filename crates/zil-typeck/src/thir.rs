@@ -322,8 +322,12 @@ pub enum ExprKind {
         type_args: Vec<Ty>,
         /// Per-region `ScopeAddrSpec` specialization for callee's `region_params` (empty = all `Native`).
         scope_addrs: Vec<ScopeAddrSpec>,
-        /// Hidden arena arguments `(callee_region_idx, target, mutable)` for placing / compact scope params.
+        /// Hidden arena arguments `(callee_region_idx, target, mutable)` for placing / compact scope params
+        /// determined by flow-sensitive use-point reaching provenance.
         scope_args: Vec<(u32, ScopeTarget, bool)>,
+        /// Callee scope parameter indices whose conservative whole-function alias provenance is `Unknown`
+        /// (must collapse to aliased `$seq_...` even when a valid use-point compact arena base exists).
+        scope_alias_unknown: Vec<u32>,
         /// Hidden `&mut AsyncTaskScope` arguments `(callee_region_idx, target)` for cross-function `go@s`.
         task_scope_args: Vec<(u32, TaskScopeTarget)>,
         args: Vec<Expr>,

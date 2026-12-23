@@ -2094,6 +2094,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 type_args,
                 scope_addrs,
                 scope_args,
+                scope_alias_unknown: Vec::new(),
                 task_scope_args,
                 args,
             },

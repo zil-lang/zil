@@ -1478,3 +1478,232 @@ fn main() -> i32 {
 
     run_dual_native(&dir, "closure_through_generic", src, 42);
 }
+
+// ============================================================================
+// 11. Regression test: Compact (: u32 and : u16) read before later mutable
+//     borrow (`cp~`) preserves exact use-point compact arena base while still
+//     enforcing conservative `$seq_0_0` aliasing
+// ============================================================================
+
+#[test]
+fn compact_read_before_mut_borrow_preserves_base_and_conservative_alias_dual_native() {
+    let dir = temp_dir("compact_read_before_mut_borrow");
+    let src = r#"
+struct Node {
+    val: i64,
+}
+
+struct @C32A: u32 { m: i64 }
+struct @C32B: u32 { m: i64 }
+struct @C16A: u16 { m: i64 }
+struct @C16B: u16 { m: i64 }
+
+fn overwrite_ptr<T>(slot: T~, val: T) {
+    slot.* = val
+}
+
+fn read_compact_node<@w>(n: Node@w) -> i64 {
+    return n.val
+}
+
+fn pair_compact_before_borrow<@a, @b>(p1: Node@a, p2: Node@b, delta: i64) -> i64 {
+    let before: i64 = p1.val
+    p2.val = before + delta
+    return p1.val
+}
+
+fn main() -> i32 {
+    // Compact : u32 — exact counterexample (read + direct deref + 2-arg call BEFORE `cp32~`)
+    var c32a = C32A { m: 0 }
+    var c32b = C32B { m: 0 }
+    let n32_a = Node { val: 5 }@c32a
+    let n32_b = Node { val: 7 }@c32a
+    let n32_other = Node { val: 9 }@c32b
+
+    var cp32 = n32_a
+    let before32 = read_compact_node(cp32)                      // 5
+    let before32_val = cp32.val                                 // 5
+    let before32_same = pair_compact_before_borrow(cp32, n32_a, 2)  // n32_a.val = 7, returns 7
+    let before32_diff = pair_compact_before_borrow(cp32, n32_other, 1) // n32_other.val = 8, returns 7
+    overwrite_ptr(cp32~, n32_b)
+
+    // Compact : u16 — exact counterexample (read + direct deref + 2-arg call BEFORE `cp16~`)
+    var c16a = C16A { m: 0 }
+    var c16b = C16B { m: 0 }
+    let n16_a = Node { val: 3 }@c16a
+    let n16_b = Node { val: 4 }@c16a
+    let n16_other = Node { val: 6 }@c16b
+
+    var cp16 = n16_a
+    let before16 = read_compact_node(cp16)                      // 3
+    let before16_val = cp16.val                                 // 3
+    let before16_same = pair_compact_before_borrow(cp16, n16_a, 3)  // n16_a.val = 6, returns 6
+    let before16_diff = pair_compact_before_borrow(cp16, n16_other, 1) // n16_other.val = 7, returns 6
+    overwrite_ptr(cp16~, n16_b)
+
+    // (5 + 5 + 7 + 7) + (3 + 3 + 6 + 6) = 24 + 18 = 42
+    return i32(before32 + before32_val + before32_same + before32_diff + before16 + before16_val + before16_same + before16_diff)
+}
+"#;
+
+    let (_lowered, ir) = lower_verify_and_emit_ir(
+        "compact_read_before_mut_borrow",
+        src,
+        zil_typeck::Limits::default(),
+    );
+
+    // `read_compact_node` must emit 2 valid compact definitions (`sa_u32` and `sa_u16`).
+    let read_defs: Vec<&str> = ir
+        .lines()
+        .filter(|l| l.starts_with("define ") && l.contains("read_compact_node"))
+        .collect();
+    assert_eq!(
+        read_defs.len(),
+        2,
+        "expected 2 read_compact_node defs (sa_u32 + sa_u16), got:\n{}",
+        read_defs.join("\n")
+    );
+    assert!(
+        read_defs.iter().any(|l| l.contains("sa_u32"))
+            && read_defs.iter().any(|l| l.contains("sa_u16")),
+        "expected both sa_u32 and sa_u16 read_compact_node defs, got:\n{}",
+        read_defs.join("\n")
+    );
+
+    // `pair_compact_before_borrow` is called with `cp32`/`cp16` (which are later mutably borrowed
+    // via `cp32~`/`cp16~`), so even the `(cp32, n32_other)` and `(cp16, n16_other)` calls MUST
+    // collapse conservatively to `sa_u32_u32$seq_0_0` and `sa_u16_u16$seq_0_0` (2 defs total,
+    // ZERO non-seq_0_0 defs!), while keeping valid compact arena bases at the earlier read point!
+    let pair_defs: Vec<&str> = ir
+        .lines()
+        .filter(|l| l.starts_with("define ") && l.contains("pair_compact_before_borrow"))
+        .collect();
+    assert_eq!(
+        pair_defs.len(),
+        2,
+        "expected ONLY 2 conservative seq_0_0 defs (sa_u32_u32$seq_0_0 + sa_u16_u16$seq_0_0), got:\n{}",
+        pair_defs.join("\n")
+    );
+    assert!(
+        pair_defs
+            .iter()
+            .any(|l| l.contains("sa_u32_u32") && l.contains("seq_0_0"))
+            && pair_defs
+                .iter()
+                .any(|l| l.contains("sa_u16_u16") && l.contains("seq_0_0")),
+        "both compact pair_compact_before_borrow defs MUST carry seq_0_0, got:\n{}",
+        pair_defs.join("\n")
+    );
+
+    run_dual_native(&dir, "compact_read_before_mut_borrow", src, 42);
+}
+
+// ============================================================================
+// 12. Regression test: Uncapped fixpoint convergence on a 260-variable
+//     reverse propagation chain (`p0 = p1; ...; p258 = p259; p259 = n2`)
+// ============================================================================
+
+#[test]
+fn reverse_chain_beyond_previous_cap_converges_to_conservative_alias_dual_native() {
+    let dir = temp_dir("reverse_chain_uncapped");
+    let chain_len = 260usize;
+
+    let mut src = String::from(
+        r#"
+struct Node {
+    val: i64,
+}
+
+struct @S1 { m: i64 }
+struct @S2 { m: i64 }
+
+fn pair_reverse_chain_straight<@a, @b>(p1: Node@a, p2: Node@b, delta: i64) -> i64 {
+    let before: i64 = p1.val
+    p2.val = before + delta
+    return p1.val
+}
+
+fn pair_reverse_chain_loop<@a, @b>(p1: Node@a, p2: Node@b, delta: i64) -> i64 {
+    let before: i64 = p1.val
+    p2.val = before + delta
+    return p1.val
+}
+
+fn run_straight() -> i64 {
+    var s1 = S1 { m: 1 }
+    var s2 = S2 { m: 2 }
+    let n1 = Node { val: 15 }@s1
+    let n2 = Node { val: 20 }@s2
+"#,
+    );
+    for i in 0..chain_len {
+        src.push_str(&format!("    var p{i} = n1\n"));
+    }
+    for i in 0..(chain_len - 1) {
+        src.push_str(&format!("    p{i} = p{}\n", i + 1));
+    }
+    src.push_str(&format!("    p{} = n2\n", chain_len - 1));
+    src.push_str(
+        r#"    return pair_reverse_chain_straight(p0, n2, 3)
+}
+
+fn run_looped() -> i64 {
+    var s1 = S1 { m: 1 }
+    var s2 = S2 { m: 2 }
+    let n1 = Node { val: 10 }@s1
+    let n2 = Node { val: 20 }@s2
+"#,
+    );
+    for i in 0..chain_len {
+        src.push_str(&format!("    var q{i} = n1\n"));
+    }
+    src.push_str(&format!(
+        "    var step: i64 = 0\n    while step < {chain_len} {{\n"
+    ));
+    for i in 0..(chain_len - 1) {
+        src.push_str(&format!("        q{i} = q{}\n", i + 1));
+    }
+    src.push_str(&format!("        q{} = n2\n", chain_len - 1));
+    src.push_str(
+        r#"        step = step + 1
+    }
+    // After 260 loop iterations, `q0` genuinely aliases `n2` at runtime!
+    // `n2.val` starts at 20 -> becomes 27 -> returns 27 (even under `-O2` TBAA!).
+    return pair_reverse_chain_loop(q0, n2, 7)
+}
+
+fn main() -> i32 {
+    // run_straight: p0 is n1(15), returns 15
+    // run_looped:   q0 is n2(20), mutates n2.val to 27, returns 27
+    // 15 + 27 = 42
+    return i32(run_straight() + run_looped())
+}
+"#,
+    );
+
+    let (_lowered, ir) = lower_verify_and_emit_ir(
+        "reverse_chain_uncapped",
+        &src,
+        zil_typeck::Limits::default(),
+    );
+
+    for stem in ["pair_reverse_chain_straight", "pair_reverse_chain_loop"] {
+        let defs: Vec<&str> = ir
+            .lines()
+            .filter(|l| l.starts_with("define ") && l.contains(stem))
+            .collect();
+        assert_eq!(
+            defs.len(),
+            1,
+            "expected ONLY 1 conservative seq_0_0 def for `{stem}` after 260-var reverse chain, got:\n{}",
+            defs.join("\n")
+        );
+        assert!(
+            defs[0].contains("seq_0_0"),
+            "`{stem}` MUST converge to Unknown and select seq_0_0, got: {}",
+            defs[0]
+        );
+    }
+
+    run_dual_native(&dir, "reverse_chain_uncapped", &src, 42);
+}
