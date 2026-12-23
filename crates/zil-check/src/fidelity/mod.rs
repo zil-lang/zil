@@ -44,7 +44,10 @@ pub fn check_fidelity_with_modules(
     let ast_impl_methods = collect_ast_impl_methods(sources);
     let ast_impl_blocks = collect_ast_impl_blocks(sources);
     let ast_trait_defaults = collect_ast_trait_default_methods(sources);
-    let ast_trait_slot_sync = collect_ast_trait_slot_sync(sources);
+    let ast_adt_index = collect_ast_adt_index(sources);
+    let ast_trait_slot_contracts = collect_ast_trait_slot_contracts(sources, &ast_adt_index);
+    let ast_fn_scope_contracts =
+        collect_ast_fn_scope_contracts(sources, &ast_adt_index, &ast_trait_slot_contracts);
     let has_module_paths = sources.iter().any(|(p, _)| !p.is_empty());
     let mut seen_fns = HashSet::with_capacity(source_map.functions.len());
     for fn_map in &source_map.functions {
@@ -78,6 +81,48 @@ pub fn check_fidelity_with_modules(
             let Some(slot_def) = dyn_def.slots.get(slot as usize) else {
                 return Err(fail("dyn slot impl references out-of-range slot"));
             };
+            // Built-in callable dyn vtables (`dyn Fn^`, `dyn Fn~`, `dyn Fn`):
+            // verify slot shape and concrete Closure/FnPtr compatibility directly.
+            if matches!(dyn_def.name.as_str(), "Fn^" | "Fn~" | "Fn") {
+                let expected_recv = match dyn_def.name.as_str() {
+                    "Fn^" => Some(zil_ir::body::Mutability::Shared),
+                    "Fn~" => Some(zil_ir::body::Mutability::Exclusive),
+                    "Fn" => None,
+                    _ => unreachable!(),
+                };
+                if slot != 0
+                    || dyn_def.slots.len() != 1
+                    || slot_def.name != "call"
+                    || slot_def.receiver != expected_recv
+                    || slot_def.sync_only
+                    || !slot_def.scope_contracts.is_empty()
+                {
+                    return Err(fail(
+                        "builtin callable dyn slot impl has malformed slot contract",
+                    ));
+                }
+                let concrete_ok = match module.tys.get(concrete_ty) {
+                    Some(zil_ir::body::TyKind::Closure { def, .. }) => {
+                        module.tys.closure(*def).is_some_and(|c| {
+                            use zil_ir::body::ClosureKind;
+                            matches!(
+                                (c.kind, dyn_def.name.as_str()),
+                                (ClosureKind::Fn, _)
+                                    | (ClosureKind::FnMut, "Fn~" | "Fn")
+                                    | (ClosureKind::FnOnce, "Fn")
+                            )
+                        })
+                    }
+                    Some(zil_ir::body::TyKind::FnPtr { .. }) => true,
+                    _ => false,
+                };
+                if !concrete_ok {
+                    return Err(fail(
+                        "builtin callable dyn slot impl concrete target does not satisfy callable mode",
+                    ));
+                }
+                return Ok(());
+            }
             let Some(_expected_concrete) = concrete_ty_name(&module.tys, concrete_ty) else {
                 return Err(fail(
                     "dyn slot impl concrete target type has no nominal AST identity",
@@ -184,34 +229,40 @@ pub fn check_fidelity_with_modules(
                     "dyn slot impl function does not originate from matching AST impl Trait for Concrete method",
                 ));
             };
-            // Verify DynSlotSig.sync_only matches the exact module-qualified AST trait declaration's
-            // `with sync` contract so neither cross-module same-named traits nor forged wire modules
-            // can flip a resumable trait slot into `sync_only: true`.
-            let exact_matches: Vec<bool> = ast_trait_slot_sync
-                .iter()
-                .filter(|(qual, _, m_name, _)| qual == &dyn_def.name && *m_name == expected_method)
-                .map(|(_, _, _, s)| *s)
-                .collect();
-            let resolved_ast_sync = if exact_matches.len() == 1 {
+            // Verify DynSlotSig.sync_only and DynSlotSig.scope_contracts match the exact
+            // module-qualified AST trait declaration's `with` contract so forged wire modules
+            // cannot flip a resumable trait slot into `sync_only: true` or strip `with @a^`.
+            let exact_matches: Vec<(bool, &[zil_ir::body::ScopeAccessContract])> =
+                ast_trait_slot_contracts
+                    .iter()
+                    .filter(|(qual, _, m_name, _, _)| {
+                        qual == &dyn_def.name && *m_name == expected_method
+                    })
+                    .map(|(_, _, _, s, sc)| (*s, sc.as_slice()))
+                    .collect();
+            let resolved_ast_contract = if exact_matches.len() == 1 {
                 Some(exact_matches[0])
             } else if exact_matches.len() > 1 {
-                if exact_matches.iter().all(|&s| s == exact_matches[0]) {
+                if exact_matches.iter().all(|&c| c == exact_matches[0]) {
                     Some(exact_matches[0])
                 } else {
                     return Err(fail(
-                        "ambiguous duplicate AST trait declarations with conflicting `with sync` contracts",
+                        "ambiguous duplicate AST trait declarations with conflicting `with` contracts",
                     ));
                 }
             } else if !has_module_paths {
                 let tail = dyn_def.name.rsplit('.').next().unwrap_or(&dyn_def.name);
-                let bare_matches: Vec<bool> = ast_trait_slot_sync
-                    .iter()
-                    .filter(|(_, bare, m_name, _)| *bare == tail && *m_name == expected_method)
-                    .map(|(_, _, _, s)| *s)
-                    .collect();
+                let bare_matches: Vec<(bool, &[zil_ir::body::ScopeAccessContract])> =
+                    ast_trait_slot_contracts
+                        .iter()
+                        .filter(|(_, bare, m_name, _, _)| {
+                            *bare == tail && *m_name == expected_method
+                        })
+                        .map(|(_, _, _, s, sc)| (*s, sc.as_slice()))
+                        .collect();
                 if bare_matches.is_empty() {
                     None
-                } else if bare_matches.iter().all(|&s| s == bare_matches[0]) {
+                } else if bare_matches.iter().all(|&c| c == bare_matches[0]) {
                     Some(bare_matches[0])
                 } else {
                     return Err(fail(
@@ -223,12 +274,21 @@ pub fn check_fidelity_with_modules(
                     "dyn slot trait has no matching module-qualified AST trait declaration",
                 ));
             };
-            if let Some(ast_sync) = resolved_ast_sync
-                && slot_def.sync_only != ast_sync
-            {
-                return Err(fail(
-                    "dyn slot `sync_only` flag disagrees with AST trait method `with sync` contract",
-                ));
+            if let Some((ast_sync, ast_scope_contracts)) = resolved_ast_contract {
+                if slot_def.sync_only != ast_sync {
+                    return Err(fail(
+                        "dyn slot `sync_only` flag disagrees with AST trait method `with sync` contract",
+                    ));
+                }
+                if !scope_contracts_match(
+                    &slot_def.scope_contracts,
+                    ast_scope_contracts,
+                    has_module_paths,
+                ) {
+                    return Err(fail(
+                        "dyn slot `scope_contracts` disagrees with AST trait method `with @...` contract",
+                    ));
+                }
             }
             // Prevent SourceMap.declaration spoofing: every non-empty instruction/terminator
             // span of the DynSlotImpl function must lie within the AST method's source range.
@@ -241,6 +301,48 @@ pub fn check_fidelity_with_modules(
                             "dyn slot impl spans lie outside the claimed AST trait impl method",
                         ));
                     }
+                }
+            }
+        } else if !sources.is_empty()
+            && matches!(func.sig.role, FnRole::Normal | FnRole::Drop(_))
+            && func.body.closure.is_none()
+            && !func.name.contains("$dyn_callable_thunk")
+            && !func.name.contains("::$")
+        {
+            // Independently verify ordinary/Drop function `with @...` scope contracts
+            // (`StateContractClause::ScopeAccess`) against the original AST declaration
+            // so forged Raw/Wire modules cannot strip or weaken field-level contracts.
+            let decl_start = fn_map.declaration.0;
+            let fn_file = fn_map.spans.first().map(|(_, sp)| sp.file);
+            let matching_ast_fns: Vec<&AstFnScopeContract> = ast_fn_scope_contracts
+                .iter()
+                .filter(|af| af.start == decl_start && fn_file.is_none_or(|f| f == af.file))
+                .collect();
+            if let Some(af) = matching_ast_fns.first()
+                && matching_ast_fns
+                    .iter()
+                    .all(|other| other.scope_contracts == af.scope_contracts)
+            {
+                let ir_scope_contracts: Vec<zil_ir::body::ScopeAccessContract> = func
+                    .sig
+                    .state_contracts
+                    .iter()
+                    .filter_map(|c| {
+                        if let zil_ir::body::StateContractClause::ScopeAccess(sc) = c {
+                            Some((**sc).clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if !scope_contracts_match(
+                    &ir_scope_contracts,
+                    &af.scope_contracts,
+                    has_module_paths,
+                ) {
+                    return Err(fail(
+                        "function `StateContractClause::ScopeAccess` disagrees with AST `with @...` contract",
+                    ));
                 }
             }
         }
@@ -1274,11 +1376,287 @@ fn collect_ast_trait_default_methods<'a>(
     out
 }
 
-fn collect_ast_trait_slot_sync<'a>(
+struct AstAdtIndex {
+    /// Set of module-qualified ADT names (`"mod.Type"`, or `"Type"` when module path is empty).
+    adts: HashSet<String>,
+    /// Type aliases `(mod_path, alias_name) -> (mod_path, target_named_path)` for resolving
+    /// aliased struct names in `with @p{Alias.field~}`.
+    aliases: HashMap<(String, String), (String, Vec<String>)>,
+}
+
+fn collect_ast_adt_index(sources: &[(&str, &ast::Module)]) -> AstAdtIndex {
+    let mut adts = HashSet::new();
+    let mut aliases = HashMap::new();
+    for &(mod_path, m) in sources {
+        for item in &m.items {
+            match &item.kind {
+                ast::ItemKind::Aggregate(a) => {
+                    let q = if mod_path.is_empty() {
+                        a.name.clone()
+                    } else {
+                        format!("{mod_path}.{}", a.name)
+                    };
+                    adts.insert(q);
+                }
+                ast::ItemKind::Enum(e) => {
+                    let q = if mod_path.is_empty() {
+                        e.name.clone()
+                    } else {
+                        format!("{mod_path}.{}", e.name)
+                    };
+                    adts.insert(q);
+                }
+                ast::ItemKind::TypeAlias(ta) => {
+                    if let Some(tref) = &ta.value
+                        && let ast::TypeKind::Named { path, .. } = &tref.kind
+                    {
+                        aliases.insert(
+                            (mod_path.to_string(), ta.name.clone()),
+                            (mod_path.to_string(), path.clone()),
+                        );
+                    }
+                }
+                ast::ItemKind::Function(_)
+                | ast::ItemKind::Extern { .. }
+                | ast::ItemKind::Impl(_)
+                | ast::ItemKind::Trait(_)
+                | ast::ItemKind::Const(_)
+                | ast::ItemKind::Import(_)
+                | ast::ItemKind::Meta(_) => {}
+            }
+        }
+    }
+    AstAdtIndex { adts, aliases }
+}
+
+fn resolve_ast_adt_name(
+    index: &AstAdtIndex,
+    mod_path: &str,
+    imports: &HashMap<&str, String>,
+    prefix: &[String],
+    depth: usize,
+) -> Option<String> {
+    if prefix.is_empty() || depth > 8 {
+        return None;
+    }
+    if prefix.len() == 1 {
+        let cand = if mod_path.is_empty() {
+            prefix[0].clone()
+        } else {
+            format!("{mod_path}.{}", prefix[0])
+        };
+        if index.adts.contains(&cand) {
+            return Some(cand);
+        }
+        if let Some((am, target)) = index
+            .aliases
+            .get(&(mod_path.to_string(), prefix[0].clone()))
+        {
+            return resolve_ast_adt_name(index, am, imports, target, depth + 1);
+        }
+        if let Some(imported) = imports.get(prefix[0].as_str()) {
+            if index.adts.contains(imported) {
+                return Some(imported.clone());
+            }
+            if let Some((im, iname)) = imported.rsplit_once('.')
+                && let Some((am, target)) = index.aliases.get(&(im.to_string(), iname.to_string()))
+            {
+                return resolve_ast_adt_name(index, am, &HashMap::new(), target, depth + 1);
+            }
+        }
+        None
+    } else {
+        if let Some(imp_mod) = imports.get(prefix[0].as_str()) {
+            let cand = format!("{imp_mod}.{}", prefix[1..].join("."));
+            if index.adts.contains(&cand) {
+                return Some(cand);
+            }
+        }
+        let direct = prefix.join(".");
+        if index.adts.contains(&direct) {
+            return Some(direct);
+        }
+        None
+    }
+}
+
+fn extract_ast_scope_contracts(
+    contract: Option<&ast::Contract>,
+    lifetimes: &[&str],
+    mod_path: &str,
+    imports: &HashMap<&str, String>,
+    adt_index: &AstAdtIndex,
+) -> Vec<zil_ir::body::ScopeAccessContract> {
+    let Some(c) = contract else {
+        return Vec::new();
+    };
+    let canonicalize_path = |path: &[String]| -> Vec<String> {
+        if path.len() >= 2 {
+            for k in (1..path.len()).rev() {
+                if let Some(canon_adt) =
+                    resolve_ast_adt_name(adt_index, mod_path, imports, &path[..k], 0)
+                {
+                    let mut out = Vec::with_capacity(1 + (path.len() - k));
+                    out.push(canon_adt);
+                    out.extend(path[k..].iter().cloned());
+                    return out;
+                }
+            }
+        }
+        path.to_vec()
+    };
+    let mut out = Vec::new();
+    for it in &c.items {
+        if let ast::ContractItem::Access(access) = it
+            && let ast::AccessTarget::Scope(scope_ref) = &access.scope
+            && let Some(sname) = scope_ref.as_single_name()
+            && let Some(ridx) = lifetimes.iter().rposition(|&r| r == sname)
+        {
+            let sc = match &access.mode {
+                ast::AccessMode::Read => zil_ir::body::ScopeAccessContract::read_only(ridx as u32),
+                ast::AccessMode::Write => {
+                    zil_ir::body::ScopeAccessContract::full_write(ridx as u32)
+                }
+                ast::AccessMode::Fields(fas) => {
+                    let write_all = fas.iter().any(|fa| {
+                        matches!(
+                            fa,
+                            ast::FieldAccess::Field {
+                                wildcard: true,
+                                unique: true,
+                                ..
+                            }
+                        )
+                    });
+                    let read_all = write_all
+                        || fas.iter().any(|fa| {
+                            matches!(
+                                fa,
+                                ast::FieldAccess::Field {
+                                    wildcard: true,
+                                    unique: false,
+                                    ..
+                                }
+                            )
+                        });
+                    let place = fas
+                        .iter()
+                        .any(|fa| matches!(fa, ast::FieldAccess::Place(_)));
+                    let mut write_fields: Vec<Vec<String>> = if write_all {
+                        Vec::new()
+                    } else {
+                        fas.iter()
+                            .filter_map(|fa| match fa {
+                                ast::FieldAccess::Field {
+                                    path,
+                                    wildcard: false,
+                                    unique: true,
+                                    ..
+                                } if !path.is_empty() => Some(canonicalize_path(path)),
+                                ast::FieldAccess::Place(_) | ast::FieldAccess::Field { .. } => None,
+                            })
+                            .collect()
+                    };
+                    write_fields.sort();
+                    write_fields.dedup();
+                    let mut read_fields: Vec<Vec<String>> = if read_all {
+                        Vec::new()
+                    } else {
+                        fas.iter()
+                            .filter_map(|fa| match fa {
+                                ast::FieldAccess::Field {
+                                    path,
+                                    wildcard: false,
+                                    unique: false,
+                                    ..
+                                } if !path.is_empty() => Some(canonicalize_path(path)),
+                                ast::FieldAccess::Place(_) | ast::FieldAccess::Field { .. } => None,
+                            })
+                            .filter(|p| !write_fields.contains(p))
+                            .collect()
+                    };
+                    read_fields.sort();
+                    read_fields.dedup();
+                    zil_ir::body::ScopeAccessContract {
+                        scope_region: ridx as u32,
+                        read_all,
+                        write_all,
+                        place,
+                        read_fields,
+                        write_fields,
+                    }
+                }
+            };
+            out.push(sc);
+        }
+    }
+    out
+}
+
+fn scope_field_paths_match(
+    ir_paths: &[Vec<String>],
+    ast_paths: &[Vec<String>],
+    has_module_paths: bool,
+) -> bool {
+    if has_module_paths {
+        return ir_paths == ast_paths;
+    }
+    if ir_paths.len() != ast_paths.len() {
+        return false;
+    }
+    let strip_head = |p: &Vec<String>| -> Vec<String> {
+        let mut v = p.clone();
+        if let Some(first) = v.first_mut()
+            && let Some(tail) = first.rsplit('.').next()
+        {
+            *first = tail.to_string();
+        }
+        v
+    };
+    let mut ir_norm: Vec<Vec<String>> = ir_paths.iter().map(strip_head).collect();
+    let mut ast_norm: Vec<Vec<String>> = ast_paths.iter().map(strip_head).collect();
+    ir_norm.sort();
+    ast_norm.sort();
+    ir_norm == ast_norm
+}
+
+fn scope_contracts_match(
+    ir_contracts: &[zil_ir::body::ScopeAccessContract],
+    ast_contracts: &[zil_ir::body::ScopeAccessContract],
+    has_module_paths: bool,
+) -> bool {
+    if ir_contracts.len() != ast_contracts.len() {
+        return false;
+    }
+    let mut ir_sorted = ir_contracts.to_vec();
+    let mut ast_sorted = ast_contracts.to_vec();
+    ir_sorted.sort();
+    ast_sorted.sort();
+    ir_sorted.iter().zip(&ast_sorted).all(|(a, b)| {
+        a.scope_region == b.scope_region
+            && a.read_all == b.read_all
+            && a.write_all == b.write_all
+            && a.place == b.place
+            && scope_field_paths_match(&a.read_fields, &b.read_fields, has_module_paths)
+            && scope_field_paths_match(&a.write_fields, &b.write_fields, has_module_paths)
+    })
+}
+
+type AstTraitSlotContract<'a> = (
+    String,
+    &'a str,
+    &'a str,
+    bool,
+    Vec<zil_ir::body::ScopeAccessContract>,
+);
+
+fn collect_ast_trait_slot_contracts<'a>(
     sources: &[(&str, &'a ast::Module)],
-) -> Vec<(String, &'a str, &'a str, bool)> {
+    adt_index: &AstAdtIndex,
+) -> Vec<AstTraitSlotContract<'a>> {
     let mut out = Vec::new();
     for &(mod_path, m) in sources {
+        let imports = collect_module_imports(m);
         for item in &m.items {
             if let ast::ItemKind::Trait(tr) = &item.kind {
                 let qual = if mod_path.is_empty() {
@@ -1286,16 +1664,195 @@ fn collect_ast_trait_slot_sync<'a>(
                 } else {
                     format!("{mod_path}.{}", tr.name)
                 };
+                let tr_lifetimes: Vec<&str> = tr
+                    .generics
+                    .iter()
+                    .filter(|gp| matches!(gp.kind, ast::GenericParamKind::Scope))
+                    .map(|gp| gp.name.as_str())
+                    .collect();
                 for member in &tr.members {
                     if let ast::ItemKind::Function(f) = &member.kind {
+                        let mut full_lifetimes = tr_lifetimes.clone();
+                        for gp in &f.generics {
+                            if matches!(gp.kind, ast::GenericParamKind::Scope) {
+                                full_lifetimes.push(gp.name.as_str());
+                            }
+                        }
                         let sync_only = f.with_contract.as_ref().is_some_and(|c| {
                             c.items
                                 .iter()
                                 .any(|it| matches!(it, ast::ContractItem::Sync(_)))
                         });
-                        out.push((qual.clone(), tr.name.as_str(), f.name.as_str(), sync_only));
+                        let mut scope_contracts = extract_ast_scope_contracts(
+                            f.with_contract.as_ref(),
+                            &full_lifetimes,
+                            mod_path,
+                            &imports,
+                            adt_index,
+                        );
+                        if matches!(f.body, ast::FunctionBody::Declaration) {
+                            for ridx in 0..full_lifetimes.len() {
+                                let r = ridx as u32;
+                                if !scope_contracts.iter().any(|sc| sc.scope_region == r) {
+                                    scope_contracts
+                                        .push(zil_ir::body::ScopeAccessContract::none(r));
+                                }
+                            }
+                        }
+                        scope_contracts.sort();
+                        scope_contracts.dedup();
+                        out.push((
+                            qual.clone(),
+                            tr.name.as_str(),
+                            f.name.as_str(),
+                            sync_only,
+                            scope_contracts,
+                        ));
                     }
                 }
+            }
+        }
+    }
+    out
+}
+
+struct AstFnScopeContract {
+    file: zil_base::FileId,
+    start: u32,
+    scope_contracts: Vec<zil_ir::body::ScopeAccessContract>,
+}
+
+fn collect_ast_fn_scope_contracts(
+    sources: &[(&str, &ast::Module)],
+    adt_index: &AstAdtIndex,
+    trait_slots: &[AstTraitSlotContract<'_>],
+) -> Vec<AstFnScopeContract> {
+    let has_module_paths = sources.iter().any(|(p, _)| !p.is_empty());
+    let mut out = Vec::new();
+    for &(mod_path, m) in sources {
+        let imports = collect_module_imports(m);
+        let mut push_fn =
+            |f: &ast::Function,
+             outer_lifetimes: &[&str],
+             inherited: &[zil_ir::body::ScopeAccessContract]| {
+                let mut lifetimes = outer_lifetimes.to_vec();
+                for gp in &f.generics {
+                    if matches!(gp.kind, ast::GenericParamKind::Scope) {
+                        lifetimes.push(gp.name.as_str());
+                    }
+                }
+                let mut scope_contracts = extract_ast_scope_contracts(
+                    f.with_contract.as_ref(),
+                    &lifetimes,
+                    mod_path,
+                    &imports,
+                    adt_index,
+                );
+                for sc in inherited {
+                    if !scope_contracts.contains(sc) {
+                        scope_contracts.push(sc.clone());
+                    }
+                }
+                scope_contracts.sort();
+                scope_contracts.dedup();
+                out.push(AstFnScopeContract {
+                    file: f.span.file,
+                    start: u32::try_from(f.span.start).unwrap_or(u32::MAX),
+                    scope_contracts,
+                });
+            };
+        for item in &m.items {
+            match &item.kind {
+                ast::ItemKind::Function(f) => push_fn(f, &[], &[]),
+                ast::ItemKind::Impl(imp) => {
+                    let impl_lifetimes: Vec<&str> = imp
+                        .generics
+                        .iter()
+                        .filter(|gp| matches!(gp.kind, ast::GenericParamKind::Scope))
+                        .map(|gp| gp.name.as_str())
+                        .collect();
+                    let trait_lookup = imp.trait_type.as_ref().and_then(|tt| {
+                        if let ast::TypeKind::Named { path, args } = &tt.kind {
+                            let bare = path.last()?.as_str();
+                            let qual = if path.len() == 1 {
+                                imports.get(bare).cloned().unwrap_or_else(|| {
+                                    if mod_path.is_empty() {
+                                        bare.to_string()
+                                    } else {
+                                        format!("{mod_path}.{bare}")
+                                    }
+                                })
+                            } else if let Some(imp_mod) = imports.get(path[0].as_str()) {
+                                format!("{imp_mod}.{}", path[1..].join("."))
+                            } else {
+                                path.join(".")
+                            };
+                            let mut region_args: Vec<Option<u32>> = Vec::new();
+                            for a in args {
+                                if let ast::GenericArg::Scope(sr) = a {
+                                    let idx = sr
+                                        .as_single_name()
+                                        .and_then(|n| impl_lifetimes.iter().rposition(|&l| l == n))
+                                        .map(|i| i as u32);
+                                    region_args.push(idx);
+                                }
+                            }
+                            Some((qual, bare, region_args))
+                        } else {
+                            None
+                        }
+                    });
+                    for member in &imp.members {
+                        if let ast::ItemKind::Function(f) = &member.kind {
+                            let mut inherited = Vec::new();
+                            if let Some((ref qual, bare, ref region_args)) = trait_lookup {
+                                let matched = trait_slots.iter().find(|(tq, tb, mname, _, _)| {
+                                    *mname == f.name.as_str()
+                                        && (tq == qual || (!has_module_paths && *tb == bare))
+                                });
+                                if let Some((_, _, _, _, t_contracts)) = matched {
+                                    let tr_rcount = region_args.len();
+                                    for sc in t_contracts {
+                                        let mapped_r = if (sc.scope_region as usize) < tr_rcount {
+                                            region_args[sc.scope_region as usize]
+                                        } else {
+                                            Some(
+                                                impl_lifetimes.len() as u32
+                                                    + (sc.scope_region - tr_rcount as u32),
+                                            )
+                                        };
+                                        if let Some(r) = mapped_r {
+                                            let mut mapped = sc.clone();
+                                            mapped.scope_region = r;
+                                            inherited.push(mapped);
+                                        }
+                                    }
+                                }
+                            }
+                            push_fn(f, &impl_lifetimes, &inherited);
+                        }
+                    }
+                }
+                ast::ItemKind::Aggregate(a) => {
+                    let agg_lifetimes: Vec<&str> = a
+                        .generics
+                        .iter()
+                        .filter(|gp| matches!(gp.kind, ast::GenericParamKind::Scope))
+                        .map(|gp| gp.name.as_str())
+                        .collect();
+                    for member in &a.methods {
+                        if let ast::ItemKind::Function(f) = &member.kind {
+                            push_fn(f, &agg_lifetimes, &[]);
+                        }
+                    }
+                }
+                ast::ItemKind::Enum(_)
+                | ast::ItemKind::Extern { .. }
+                | ast::ItemKind::Trait(_)
+                | ast::ItemKind::TypeAlias(_)
+                | ast::ItemKind::Const(_)
+                | ast::ItemKind::Import(_)
+                | ast::ItemKind::Meta(_) => {}
             }
         }
     }

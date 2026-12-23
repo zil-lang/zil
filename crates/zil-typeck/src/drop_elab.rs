@@ -1853,6 +1853,7 @@ fn rewrite_failure_linear_abandons(body: &mut Body, tys: &TyTable) {
                                     | Rvalue::AddrOf { .. }
                                     | Rvalue::PtrCast { .. }
                                     | Rvalue::PtrAdd { .. }
+                                    | Rvalue::UnsizeDyn { .. }
                                     | Rvalue::Aggregate { .. }
                                     | Rvalue::ErrorUnion { .. }
                                     | Rvalue::Unary { .. }

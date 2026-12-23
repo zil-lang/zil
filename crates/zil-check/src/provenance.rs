@@ -156,6 +156,7 @@ fn compute_task_ops_only_refs(body: &zil_ir::body::Body) -> Vec<bool> {
                         | Rvalue::Unary { operand: op, .. }
                         | Rvalue::Convert { operand: op, .. }
                         | Rvalue::PtrCast { operand: op, .. }
+                        | Rvalue::UnsizeDyn { operand: op, .. }
                         | Rvalue::ErrorUnion { value: op, .. } => {
                             disqualify_op(op, &mut eligible);
                         }
@@ -328,6 +329,7 @@ fn step_provenance_inst(
                 | Rvalue::AddrOf { .. }
                 | Rvalue::PtrCast { .. }
                 | Rvalue::PtrAdd { .. }
+                | Rvalue::UnsizeDyn { .. }
                 | Rvalue::Aggregate { .. }
                 | Rvalue::Unary { .. }
                 | Rvalue::Binary { .. }

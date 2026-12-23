@@ -207,6 +207,12 @@ impl Finalizer<'_, '_> {
                 | OpaqueKind::Mutex(e)
                 | OpaqueKind::MutexGuard(e),
             ) => self.check_adt_linear_args(e, span, depth + 1),
+            TyData::DynCallable { params, result, .. } => {
+                for p in params {
+                    self.check_adt_linear_args(p, span, depth + 1);
+                }
+                self.check_adt_linear_args(result, span, depth + 1);
+            }
             TyData::Dyn {
                 trait_ref,
                 trait_args,
@@ -399,6 +405,7 @@ impl Finalizer<'_, '_> {
             | TyData::ImplCallable { .. }
             | TyData::OpaqueReturn { .. }
             | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
             | TyData::BoxDyn { .. }
             | TyData::Opaque(_)
             | TyData::SelfParam
@@ -441,6 +448,7 @@ impl Finalizer<'_, '_> {
             | TyData::ScopePtr { .. }
             | TyData::FnPtr { .. }
             | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
             | TyData::BoxDyn { .. }
             | TyData::Opaque(_)
             | TyData::SelfParam
@@ -688,15 +696,25 @@ impl Finalizer<'_, '_> {
             | TyData::RawPtr { .. }
             | TyData::FnPtr { .. }
             | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
             | TyData::BoxDyn { .. }
             | TyData::Opaque(_) => 8,
-            TyData::ScopePtr { addr, .. } => match self.types.zonk_scope_addr(addr) {
-                ScopeAddrSpec::Concrete(ScopeAddr::U16) => 2,
-                ScopeAddrSpec::Concrete(ScopeAddr::U32) => 4,
-                ScopeAddrSpec::Concrete(ScopeAddr::Native)
-                | ScopeAddrSpec::Param(_)
-                | ScopeAddrSpec::Var(_) => 8,
-            },
+            TyData::ScopePtr { addr, pointee, .. } => {
+                if matches!(
+                    self.types.data(self.types.shallow(pointee)),
+                    TyData::Dyn { .. } | TyData::DynCallable { .. }
+                ) {
+                    8
+                } else {
+                    match self.types.zonk_scope_addr(addr) {
+                        ScopeAddrSpec::Concrete(ScopeAddr::U16) => 2,
+                        ScopeAddrSpec::Concrete(ScopeAddr::U32) => 4,
+                        ScopeAddrSpec::Concrete(ScopeAddr::Native)
+                        | ScopeAddrSpec::Param(_)
+                        | ScopeAddrSpec::Var(_) => 8,
+                    }
+                }
+            }
             TyData::ErrorUnion { ok, err } => self
                 .type_min_align(ok, depth + 1)
                 .max(self.type_min_align(err, depth + 1)),
@@ -871,6 +889,10 @@ impl Finalizer<'_, '_> {
                 if let Some(en) = end {
                     self.expr(en);
                 }
+            }
+            ExprKind::UnsizeDyn { expr, concrete_ty } => {
+                self.expr(expr);
+                *concrete_ty = self.zonk(*concrete_ty, span);
             }
             ExprKind::Deref(inner)
             | ExprKind::Borrow { place: inner, .. }
@@ -1149,6 +1171,7 @@ pub(super) fn expr_contains_suspend(e: &Expr) -> bool {
         | ExprKind::Borrow { place: base, .. }
         | ExprKind::AddrOf { place: base, .. }
         | ExprKind::PtrCast { operand: base }
+        | ExprKind::UnsizeDyn { expr: base, .. }
         | ExprKind::UnsafeBlock(base)
         | ExprKind::SyncBlock(base)
         | ExprKind::Unary { operand: base, .. }
@@ -1291,6 +1314,7 @@ pub(super) fn unwrap_local_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::Borrow { .. }
         | ExprKind::AddrOf { .. }
         | ExprKind::PtrCast { .. }
+        | ExprKind::UnsizeDyn { .. }
         | ExprKind::PtrAdd { .. }
         | ExprKind::UnsafeBlock(_)
         | ExprKind::SyncBlock(_)
@@ -1374,6 +1398,7 @@ pub(super) fn unwrap_local_or_borrow_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::CellReplace { .. }
         | ExprKind::AddrOf { .. }
         | ExprKind::PtrCast { .. }
+        | ExprKind::UnsizeDyn { .. }
         | ExprKind::PtrAdd { .. }
         | ExprKind::UnsafeBlock(_)
         | ExprKind::SyncBlock(_)
@@ -1489,6 +1514,7 @@ pub(super) fn expr_any(e: &Expr, pred: &mut impl FnMut(&Expr) -> bool) -> bool {
         | ExprKind::Borrow { place: base, .. }
         | ExprKind::AddrOf { place: base, .. }
         | ExprKind::PtrCast { operand: base }
+        | ExprKind::UnsizeDyn { expr: base, .. }
         | ExprKind::UnsafeBlock(base)
         | ExprKind::SyncBlock(base)
         | ExprKind::TaskWait(base)
@@ -1736,6 +1762,7 @@ pub(super) fn propagate_tainted_locals(
             | ExprKind::Borrow { .. }
             | ExprKind::AddrOf { .. }
             | ExprKind::PtrCast { .. }
+            | ExprKind::UnsizeDyn { .. }
             | ExprKind::PtrAdd { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Len(_)
@@ -1814,6 +1841,7 @@ pub(super) fn local_is_called(e: &Expr, target: LocalId) -> bool {
         | ExprKind::Borrow { .. }
         | ExprKind::AddrOf { .. }
         | ExprKind::PtrCast { .. }
+        | ExprKind::UnsizeDyn { .. }
         | ExprKind::PtrAdd { .. }
         | ExprKind::UnsafeBlock(_)
         | ExprKind::SyncBlock(_)
@@ -1889,6 +1917,7 @@ pub(super) fn unwrap_capture_ref(e: &Expr) -> Option<u32> {
         | ExprKind::Borrow { .. }
         | ExprKind::AddrOf { .. }
         | ExprKind::PtrCast { .. }
+        | ExprKind::UnsizeDyn { .. }
         | ExprKind::PtrAdd { .. }
         | ExprKind::UnsafeBlock(_)
         | ExprKind::SyncBlock(_)
@@ -2023,6 +2052,7 @@ pub(super) fn expr_declares_local(e: &Expr, target: LocalId) -> bool {
         | ExprKind::Unary { operand: inner, .. }
         | ExprKind::Convert { operand: inner }
         | ExprKind::PtrCast { operand: inner }
+        | ExprKind::UnsizeDyn { expr: inner, .. }
         | ExprKind::Field { base: inner, .. }
         | ExprKind::TupleField { base: inner, .. }
         | ExprKind::Return(Some(inner)) => expr_declares_local(inner, target),
@@ -2318,6 +2348,7 @@ pub(super) fn value_is_consumed(
             | ExprKind::Unary { operand: inner, .. }
             | ExprKind::Convert { operand: inner }
             | ExprKind::PtrCast { operand: inner }
+            | ExprKind::UnsizeDyn { expr: inner, .. }
             | ExprKind::Field { base: inner, .. }
             | ExprKind::TupleField { base: inner, .. } => {
                 walk(inner, aliases, root_local, root_cap)
@@ -2403,6 +2434,7 @@ pub(crate) fn resolve_closure_for_suspend(types: &Types, mut ty: Ty) -> Option<(
             | TyData::ImplCallable { .. }
             | TyData::OpaqueReturn { .. }
             | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
             | TyData::BoxDyn { .. }
             | TyData::Param(_)
             | TyData::SelfParam
@@ -2422,7 +2454,7 @@ fn dyn_call_is_sync_only(items: &Items<'_>, types: &Types, object_ty: Ty, slot: 
     let mut cur = types.shallow(object_ty);
     for _ in 0..4 {
         let data = types.data(cur);
-        if let TyData::Ref { pointee, .. } = data {
+        if let TyData::Ref { pointee, .. } | TyData::ScopePtr { pointee, .. } = data {
             cur = types.shallow(*pointee);
         } else if let TyData::Dyn {
             trait_ref,
@@ -2457,6 +2489,17 @@ pub(super) fn expr_suspends(
     fn_susp: &[bool],
     cl_susp: &[Vec<bool>],
 ) -> bool {
+    expr_suspends_inner(e, items, types, fn_susp, cl_susp, true)
+}
+
+fn expr_suspends_inner(
+    e: &Expr,
+    items: &Items<'_>,
+    types: &Types,
+    fn_susp: &[bool],
+    cl_susp: &[Vec<bool>],
+    include_trait_impls: bool,
+) -> bool {
     match &e.kind {
         ExprKind::Intrinsic { op, args } => {
             matches!(
@@ -2469,9 +2512,9 @@ pub(super) fn expr_suspends(
                     | IntrinsicOp::AsyncWaitTaskScope
                     | IntrinsicOp::AsyncIoWait
                     | IntrinsicOp::TryJoin
-            ) || args
-                .iter()
-                .any(|a| expr_suspends(a, items, types, fn_susp, cl_susp))
+            ) || args.iter().any(|a| {
+                expr_suspends_inner(a, items, types, fn_susp, cl_susp, include_trait_impls)
+            })
         }
         ExprKind::TaskScopeNew
         | ExprKind::TaskWait(_)
@@ -2479,25 +2522,31 @@ pub(super) fn expr_suspends(
         | ExprKind::Select { .. } => true,
         ExprKind::Go { captures, .. } => captures
             .iter()
-            .any(|c| expr_suspends(c, items, types, fn_susp, cl_susp)),
-        ExprKind::TaskTryReserve { group, .. } => group
-            .as_deref()
-            .is_some_and(|g| expr_suspends(g, items, types, fn_susp, cl_susp)),
+            .any(|c| expr_suspends_inner(c, items, types, fn_susp, cl_susp, include_trait_impls)),
+        ExprKind::TaskTryReserve { group, .. } => group.as_deref().is_some_and(|g| {
+            expr_suspends_inner(g, items, types, fn_susp, cl_susp, include_trait_impls)
+        }),
         ExprKind::TaskReserveStart {
             reservation,
             captures,
             ..
         } => {
-            expr_suspends(reservation, items, types, fn_susp, cl_susp)
-                || captures
-                    .iter()
-                    .any(|c| expr_suspends(c, items, types, fn_susp, cl_susp))
+            expr_suspends_inner(
+                reservation,
+                items,
+                types,
+                fn_susp,
+                cl_susp,
+                include_trait_impls,
+            ) || captures.iter().any(|c| {
+                expr_suspends_inner(c, items, types, fn_susp, cl_susp, include_trait_impls)
+            })
         }
         ExprKind::Call { callee, args, .. } => {
             fn_susp.get(callee.0 as usize).copied().unwrap_or(false)
-                || args
-                    .iter()
-                    .any(|a| expr_suspends(a, items, types, fn_susp, cl_susp))
+                || args.iter().any(|a| {
+                    expr_suspends_inner(a, items, types, fn_susp, cl_susp, include_trait_impls)
+                })
         }
         ExprKind::TraitCall {
             trait_ref,
@@ -2505,16 +2554,18 @@ pub(super) fn expr_suspends(
             args,
             ..
         } => {
-            let trait_may_suspend = items.trait_impls.iter().any(|imp| {
-                imp.trait_ref == *trait_ref
-                    && imp.methods.iter().any(|(name, fn_ref)| {
-                        name == method && fn_susp.get(fn_ref.0 as usize).copied().unwrap_or(false)
-                    })
-            });
+            let trait_may_suspend = include_trait_impls
+                && items.trait_impls.iter().any(|imp| {
+                    imp.trait_ref == *trait_ref
+                        && imp.methods.iter().any(|(name, fn_ref)| {
+                            name == method
+                                && fn_susp.get(fn_ref.0 as usize).copied().unwrap_or(false)
+                        })
+                });
             trait_may_suspend
-                || args
-                    .iter()
-                    .any(|a| expr_suspends(a, items, types, fn_susp, cl_susp))
+                || args.iter().any(|a| {
+                    expr_suspends_inner(a, items, types, fn_susp, cl_susp, include_trait_impls)
+                })
         }
         ExprKind::ClosureCall { closure, args, .. } => {
             let target_susp = match resolve_closure_for_suspend(types, closure.ty) {
@@ -2526,23 +2577,23 @@ pub(super) fn expr_suspends(
                 None => false,
             };
             target_susp
-                || expr_suspends(closure, items, types, fn_susp, cl_susp)
-                || args
-                    .iter()
-                    .any(|a| expr_suspends(a, items, types, fn_susp, cl_susp))
+                || expr_suspends_inner(closure, items, types, fn_susp, cl_susp, include_trait_impls)
+                || args.iter().any(|a| {
+                    expr_suspends_inner(a, items, types, fn_susp, cl_susp, include_trait_impls)
+                })
         }
         ExprKind::IndirectCall { callee, args } => {
-            expr_suspends(callee, items, types, fn_susp, cl_susp)
-                || args
-                    .iter()
-                    .any(|a| expr_suspends(a, items, types, fn_susp, cl_susp))
+            expr_suspends_inner(callee, items, types, fn_susp, cl_susp, include_trait_impls)
+                || args.iter().any(|a| {
+                    expr_suspends_inner(a, items, types, fn_susp, cl_susp, include_trait_impls)
+                })
         }
         ExprKind::DynCall { object, slot, args } => {
             !dyn_call_is_sync_only(items, types, object.ty, *slot)
-                || expr_suspends(object, items, types, fn_susp, cl_susp)
-                || args
-                    .iter()
-                    .any(|a| expr_suspends(a, items, types, fn_susp, cl_susp))
+                || expr_suspends_inner(object, items, types, fn_susp, cl_susp, include_trait_impls)
+                || args.iter().any(|a| {
+                    expr_suspends_inner(a, items, types, fn_susp, cl_susp, include_trait_impls)
+                })
         }
         ExprKind::ForeignCall { args, .. }
         | ExprKind::Adt { fields: args, .. }
@@ -2550,10 +2601,10 @@ pub(super) fn expr_suspends(
         | ExprKind::Array(args)
         | ExprKind::Closure { captures: args, .. } => args
             .iter()
-            .any(|a| expr_suspends(a, items, types, fn_susp, cl_susp)),
+            .any(|a| expr_suspends_inner(a, items, types, fn_susp, cl_susp, include_trait_impls)),
         ExprKind::ForClose { close_fn, body, .. } => {
             close_fn.is_some_and(|cf| fn_susp.get(cf.0 as usize).copied().unwrap_or(false))
-                || expr_suspends(body, items, types, fn_susp, cl_susp)
+                || expr_suspends_inner(body, items, types, fn_susp, cl_susp, include_trait_impls)
         }
         ExprKind::Field { base: x, .. }
         | ExprKind::TupleField { base: x, .. }
@@ -2568,6 +2619,7 @@ pub(super) fn expr_suspends(
         | ExprKind::Borrow { place: x, .. }
         | ExprKind::AddrOf { place: x, .. }
         | ExprKind::PtrCast { operand: x }
+        | ExprKind::UnsizeDyn { expr: x, .. }
         | ExprKind::UnsafeBlock(x)
         | ExprKind::SyncBlock(x)
         | ExprKind::Len(x)
@@ -2577,17 +2629,19 @@ pub(super) fn expr_suspends(
         | ExprKind::UnionInject { value: x }
         | ExprKind::Try(x)
         | ExprKind::CtEval(x)
-        | ExprKind::Loop(x) => expr_suspends(x, items, types, fn_susp, cl_susp),
+        | ExprKind::Loop(x) => {
+            expr_suspends_inner(x, items, types, fn_susp, cl_susp, include_trait_impls)
+        }
         ExprKind::SliceBorrow {
             place, start, end, ..
         } => {
-            expr_suspends(place, items, types, fn_susp, cl_susp)
-                || start
-                    .as_deref()
-                    .is_some_and(|s| expr_suspends(s, items, types, fn_susp, cl_susp))
-                || end
-                    .as_deref()
-                    .is_some_and(|s| expr_suspends(s, items, types, fn_susp, cl_susp))
+            expr_suspends_inner(place, items, types, fn_susp, cl_susp, include_trait_impls)
+                || start.as_deref().is_some_and(|s| {
+                    expr_suspends_inner(s, items, types, fn_susp, cl_susp, include_trait_impls)
+                })
+                || end.as_deref().is_some_and(|s| {
+                    expr_suspends_inner(s, items, types, fn_susp, cl_susp, include_trait_impls)
+                })
         }
         ExprKind::Index { base: a, index: b }
         | ExprKind::PtrAdd { ptr: a, count: b }
@@ -2606,36 +2660,52 @@ pub(super) fn expr_suspends(
         }
         | ExprKind::Swap { left: a, right: b }
         | ExprKind::Replace { place: a, value: b } => {
-            expr_suspends(a, items, types, fn_susp, cl_susp)
-                || expr_suspends(b, items, types, fn_susp, cl_susp)
+            expr_suspends_inner(a, items, types, fn_susp, cl_susp, include_trait_impls)
+                || expr_suspends_inner(b, items, types, fn_susp, cl_susp, include_trait_impls)
         }
         ExprKind::If {
             cond,
             then,
             otherwise,
         } => {
-            expr_suspends(cond, items, types, fn_susp, cl_susp)
-                || expr_suspends(then, items, types, fn_susp, cl_susp)
-                || otherwise
-                    .as_deref()
-                    .is_some_and(|o| expr_suspends(o, items, types, fn_susp, cl_susp))
-        }
-        ExprKind::Match { scrutinee, arms } => {
-            expr_suspends(scrutinee, items, types, fn_susp, cl_susp)
-                || arms.iter().any(|arm| {
-                    arm.guard
-                        .as_deref()
-                        .is_some_and(|g| expr_suspends(g, items, types, fn_susp, cl_susp))
-                        || expr_suspends(&arm.body, items, types, fn_susp, cl_susp)
+            expr_suspends_inner(cond, items, types, fn_susp, cl_susp, include_trait_impls)
+                || expr_suspends_inner(then, items, types, fn_susp, cl_susp, include_trait_impls)
+                || otherwise.as_deref().is_some_and(|o| {
+                    expr_suspends_inner(o, items, types, fn_susp, cl_susp, include_trait_impls)
                 })
         }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_suspends_inner(
+                scrutinee,
+                items,
+                types,
+                fn_susp,
+                cl_susp,
+                include_trait_impls,
+            ) || arms.iter().any(|arm| {
+                arm.guard.as_deref().is_some_and(|g| {
+                    expr_suspends_inner(g, items, types, fn_susp, cl_susp, include_trait_impls)
+                }) || expr_suspends_inner(
+                    &arm.body,
+                    items,
+                    types,
+                    fn_susp,
+                    cl_susp,
+                    include_trait_impls,
+                )
+            })
+        }
         ExprKind::Block(stmts) => stmts.iter().any(|s| match s {
-            Stmt::Let { init, .. } => expr_suspends(init, items, types, fn_susp, cl_susp),
-            Stmt::Expr(x) | Stmt::Defer(x) => expr_suspends(x, items, types, fn_susp, cl_susp),
+            Stmt::Let { init, .. } => {
+                expr_suspends_inner(init, items, types, fn_susp, cl_susp, include_trait_impls)
+            }
+            Stmt::Expr(x) | Stmt::Defer(x) => {
+                expr_suspends_inner(x, items, types, fn_susp, cl_susp, include_trait_impls)
+            }
         }),
-        ExprKind::Return(opt) => opt
-            .as_deref()
-            .is_some_and(|x| expr_suspends(x, items, types, fn_susp, cl_susp)),
+        ExprKind::Return(opt) => opt.as_deref().is_some_and(|x| {
+            expr_suspends_inner(x, items, types, fn_susp, cl_susp, include_trait_impls)
+        }),
         ExprKind::Lit(_)
         | ExprKind::ConstGeneric(_)
         | ExprKind::StaticUtf(_)
@@ -2651,6 +2721,44 @@ pub(super) fn expr_suspends(
         | ExprKind::Continue(_)
         | ExprKind::Trap => false,
     }
+}
+
+/// Computes unconditional suspension flags directly from type-inferred THIR
+/// (covering inferred dynamic callable invocations like `handlers = Vec.new();
+/// handlers.push(cb); handlers[0](1)` and `handlers.pop() match { Option.Some(f) => f(1) }`),
+/// without treating generic `TraitCall` / generic `ClosureCall` as unconditionally suspending.
+pub(crate) fn compute_thir_unconditional_dyn_suspend(
+    items: &Items<'_>,
+    types: &Types,
+    thir: &[Option<ThirFn>],
+) -> Vec<bool> {
+    let mut fn_susp = vec![false; thir.len()];
+    let mut cl_susp: Vec<Vec<bool>> = thir
+        .iter()
+        .map(|f| vec![false; f.as_ref().map_or(0, |t| t.closures.len())])
+        .collect();
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (i, tf_opt) in thir.iter().enumerate() {
+            let Some(tf) = tf_opt else { continue };
+            for (ci, cl) in tf.closures.iter().enumerate() {
+                if !cl_susp[i][ci]
+                    && expr_suspends_inner(&cl.body, items, types, &fn_susp, &cl_susp, false)
+                {
+                    cl_susp[i][ci] = true;
+                    changed = true;
+                }
+            }
+            if !fn_susp[i] && expr_suspends_inner(&tf.body, items, types, &fn_susp, &cl_susp, false)
+            {
+                fn_susp[i] = true;
+                changed = true;
+            }
+        }
+    }
+    fn_susp
 }
 
 pub(crate) fn compute_suspend_flags_with_seeds(
@@ -2818,6 +2926,7 @@ pub(crate) fn compute_may_suspend_for_cancel_with_seeds(
             | ExprKind::Borrow { place: x, .. }
             | ExprKind::AddrOf { place: x, .. }
             | ExprKind::PtrCast { operand: x }
+            | ExprKind::UnsizeDyn { expr: x, .. }
             | ExprKind::UnsafeBlock(x)
             | ExprKind::SyncBlock(x)
             | ExprKind::Len(x)
@@ -3154,6 +3263,7 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             | ExprKind::Borrow { place: x, .. }
             | ExprKind::AddrOf { place: x, .. }
             | ExprKind::PtrCast { operand: x }
+            | ExprKind::UnsizeDyn { expr: x, .. }
             | ExprKind::UnsafeBlock(x)
             | ExprKind::SyncBlock(x)
             | ExprKind::Len(x)
@@ -3343,6 +3453,7 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             | ExprKind::Borrow { .. }
             | ExprKind::AddrOf { .. }
             | ExprKind::PtrCast { .. }
+            | ExprKind::UnsizeDyn { .. }
             | ExprKind::PtrAdd { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Len(_)

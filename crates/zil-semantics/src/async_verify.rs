@@ -875,6 +875,7 @@ pub fn verify_stackless_async_contracts(
                             | Rvalue::AddrOf { .. }
                             | Rvalue::PtrCast { .. }
                             | Rvalue::PtrAdd { .. }
+                            | Rvalue::UnsizeDyn { .. }
                             | Rvalue::Aggregate { .. }
                             | Rvalue::ErrorUnion { .. }
                             | Rvalue::Unary { .. }

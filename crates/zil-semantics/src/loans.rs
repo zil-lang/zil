@@ -302,6 +302,7 @@ impl LoanTable {
                     | Rvalue::AddrOf { .. }
                     | Rvalue::PtrCast { .. }
                     | Rvalue::PtrAdd { .. }
+                    | Rvalue::UnsizeDyn { .. }
                     | Rvalue::Aggregate { .. }
                     | Rvalue::ErrorUnion { .. }
                     | Rvalue::Unary { .. }

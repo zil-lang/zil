@@ -363,6 +363,10 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
         }
         if let Some(def) = self.plan.module.tys.get_dyn(did) {
             self.str(&def.name);
+            self.u64(def.trait_args.len() as u64);
+            for &ta in &def.trait_args {
+                self.hash_ty(ta);
+            }
             self.u64(def.slots.len() as u64);
             for slot in &def.slots {
                 self.str(&slot.name);
@@ -379,6 +383,29 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                 }
                 self.hash_ty(slot.result);
                 self.tag(if slot.sync_only { b"S" } else { b"A" });
+                self.u64(slot.scope_contracts.len() as u64);
+                for sc in &slot.scope_contracts {
+                    self.u32(sc.scope_region);
+                    self.tag(&[
+                        u8::from(sc.read_all),
+                        u8::from(sc.write_all),
+                        u8::from(sc.place),
+                    ]);
+                    self.u64(sc.read_fields.len() as u64);
+                    for path in &sc.read_fields {
+                        self.u64(path.len() as u64);
+                        for seg in path {
+                            self.str(seg);
+                        }
+                    }
+                    self.u64(sc.write_fields.len() as u64);
+                    for path in &sc.write_fields {
+                        self.u64(path.len() as u64);
+                        for seg in path {
+                            self.str(seg);
+                        }
+                    }
+                }
             }
         }
         self.seen_dyns.remove(&did);
@@ -739,6 +766,19 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                 self.tag(b"VPA");
                 self.hash_operand(ptr);
                 self.hash_operand(count);
+            }
+            Rvalue::UnsizeDyn { operand, to } => {
+                self.tag(b"VUD");
+                self.hash_operand(operand);
+                self.hash_ty(*to);
+                // UnsizeDyn embeds `@__zil_vtable_{vt_idx}` by numeric index; hash table order.
+                self.u64(self.plan.module.dyn_impls.len() as u64);
+                for (i, d) in self.plan.module.dyn_impls.iter().enumerate() {
+                    self.u64(i as u64);
+                    self.hash_dyn_def(d.dyn_id);
+                    self.hash_ty(d.concrete_ty);
+                    self.u64(d.methods.len() as u64);
+                }
             }
             Rvalue::Aggregate { kind, operands } => {
                 self.tag(b"VA");

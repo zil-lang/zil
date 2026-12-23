@@ -551,6 +551,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ExprKind::ScopeArenaReset { .. }
             | ExprKind::ScopePlace { .. }
             | ExprKind::ScopeTryPlace { .. }
+            | ExprKind::UnsizeDyn { .. }
             | ExprKind::PoolNew
             | ExprKind::PoolPut { .. }
             | ExprKind::PoolGet { .. }

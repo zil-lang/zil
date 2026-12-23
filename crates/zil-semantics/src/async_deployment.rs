@@ -320,11 +320,17 @@ fn ty_size_align(
                 Ok((8, 8))
             }
         }
-        Some(TyKind::ScopePtr { addr, .. }) => match addr {
-            ScopeAddr::Native => Ok((8, 8)),
-            ScopeAddr::U32 => Ok((4, 4)),
-            ScopeAddr::U16 => Ok((2, 2)),
-        },
+        Some(TyKind::ScopePtr { addr, pointee, .. }) => {
+            if matches!(tys.get(*pointee), Some(TyKind::Dyn { .. })) {
+                Ok((16, 8))
+            } else {
+                match addr {
+                    ScopeAddr::Native => Ok((8, 8)),
+                    ScopeAddr::U32 => Ok((4, 4)),
+                    ScopeAddr::U16 => Ok((2, 2)),
+                }
+            }
+        }
         Some(TyKind::RawPtr { .. } | TyKind::FnPtr { .. } | TyKind::Param(_)) => Ok((8, 8)),
         Some(TyKind::Opaque(op)) => match op {
             // `{ ptr, i64, i64 }` in `body_emit::llvm_ty`
@@ -1024,6 +1030,7 @@ fn compute_local_group_parent_peak(module: &Module, body: &zil_ir::body::Body) -
                     | Rvalue::SliceRef { .. }
                     | Rvalue::PtrCast { .. }
                     | Rvalue::PtrAdd { .. }
+                    | Rvalue::UnsizeDyn { .. }
                     | Rvalue::Unary { .. }
                     | Rvalue::Binary { .. }
                     | Rvalue::Convert { .. }

@@ -505,7 +505,13 @@ impl<'a> PreparedBodyUnits<'a> {
                     if !self.reach.dyn_impls[i] {
                         continue;
                     }
-                    let n = module.dyn_impls[i].methods.len() + 1;
+                    let dimpl = &module.dyn_impls[i];
+                    let n = module
+                        .tys
+                        .get_dyn(dimpl.dyn_id)
+                        .map_or(dimpl.methods.len() + 1, |def| {
+                            vtable_slot_offset(def, def.slots.len())
+                        });
                     let _ = writeln!(out, "@__zil_vtable_{i} = external constant [{n} x ptr]");
                     wrote_decl = true;
                 }
@@ -685,19 +691,24 @@ fn niche_zero_option(
     let ga = tys.get_args(args)?;
     let &inner = ga.tys.first()?;
     match tys.get(inner) {
-        Some(TyKind::RawPtr { .. })
-        | Some(TyKind::ScopePtr {
+        Some(TyKind::RawPtr { .. }) => Some((inner, "ptr", "null")),
+        Some(TyKind::ScopePtr {
             addr: ScopeAddr::Native,
+            pointee,
             ..
-        }) => Some((inner, "ptr", "null")),
+        }) if !matches!(tys.get(*pointee), Some(TyKind::Dyn { .. })) => {
+            Some((inner, "ptr", "null"))
+        }
         Some(TyKind::ScopePtr {
             addr: ScopeAddr::U32,
+            pointee,
             ..
-        }) => Some((inner, "i32", "0")),
+        }) if !matches!(tys.get(*pointee), Some(TyKind::Dyn { .. })) => Some((inner, "i32", "0")),
         Some(TyKind::ScopePtr {
             addr: ScopeAddr::U16,
+            pointee,
             ..
-        }) => Some((inner, "i16", "0")),
+        }) if !matches!(tys.get(*pointee), Some(TyKind::Dyn { .. })) => Some((inner, "i16", "0")),
         _ => None,
     }
 }
@@ -712,18 +723,26 @@ fn llvm_ty(tys: &TyTable, id: TyId) -> Result<String, BodyEmitError> {
         TyKind::Int(i) => llvm_int_ty(*i).into(),
         TyKind::Float(FloatTy::F32) => "float".into(),
         TyKind::Float(FloatTy::F64) => "double".into(),
-        TyKind::Ref { pointee, .. } => {
-            if matches!(tys.get(*pointee), Some(TyKind::Slice(_))) {
-                "{ ptr, i64 }".into()
+        TyKind::Ref { pointee, .. } => match tys.get(*pointee) {
+            Some(TyKind::Slice(_)) => "{ ptr, i64 }".into(),
+            Some(TyKind::Dyn { .. }) => "{ ptr, ptr }".into(),
+            _ => "ptr".into(),
+        },
+        TyKind::ScopePtr { addr, pointee, .. } => {
+            if matches!(tys.get(*pointee), Some(TyKind::Dyn { .. })) {
+                match addr {
+                    ScopeAddr::Native => "{ ptr, ptr }".into(),
+                    ScopeAddr::U32 => "{ i32, ptr }".into(),
+                    ScopeAddr::U16 => "{ i16, ptr }".into(),
+                }
             } else {
-                "ptr".into()
+                match addr {
+                    ScopeAddr::Native => "ptr".into(),
+                    ScopeAddr::U32 => "i32".into(),
+                    ScopeAddr::U16 => "i16".into(),
+                }
             }
         }
-        TyKind::ScopePtr { addr, .. } => match addr {
-            ScopeAddr::Native => "ptr".into(),
-            ScopeAddr::U32 => "i32".into(),
-            ScopeAddr::U16 => "i16".into(),
-        },
         TyKind::RawPtr { .. } => "ptr".into(),
         TyKind::Dyn { .. } | TyKind::BoxDyn { .. } => "{ ptr, ptr }".into(),
         TyKind::Opaque(OpaqueTy::SyncCell(_) | OpaqueTy::PoolKey { .. }) => "i64".into(),
@@ -1536,7 +1555,9 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                             Rvalue::ErrorUnion { ty, .. } => {
                                 enqueue_ty(*ty, &mut visited_tys, &mut ty_queue);
                             }
-                            Rvalue::Convert { to, .. } | Rvalue::PtrCast { to, .. } => {
+                            Rvalue::Convert { to, .. }
+                            | Rvalue::PtrCast { to, .. }
+                            | Rvalue::UnsizeDyn { to, .. } => {
                                 enqueue_ty(*to, &mut visited_tys, &mut ty_queue);
                             }
                             Rvalue::Aggregate { kind, .. } => match kind {

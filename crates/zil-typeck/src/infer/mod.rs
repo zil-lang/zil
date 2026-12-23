@@ -29,7 +29,7 @@ mod call;
 mod capture;
 mod chain;
 mod expr;
-mod finalize;
+pub(crate) mod finalize;
 mod stmt;
 
 use async_go::TaskScopeFrame;
@@ -730,6 +730,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     /// Best-effort deduction of the backing scope target for an expression of type `ScopePtr`
     /// (or `Option<ScopePtr>`), used for `x@h` and compact `ScopeDeref`.
     fn infer_expr_scope(&self, e: &Expr) -> Option<ResolvedScope> {
+        if let ExprKind::UnsizeDyn { expr, .. } = &e.kind {
+            return self.infer_expr_scope(expr);
+        }
         if let ExprKind::ScopePlace { target, addr, .. }
         | ExprKind::ScopeTryPlace { target, addr, .. }
         | ExprKind::ScopeMerge { target, addr, .. } = &e.kind
@@ -1130,6 +1133,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::ImplCallable { .. }
             | TyData::OpaqueReturn { .. }
             | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
             | TyData::BoxDyn { .. }
             | TyData::Param(_)
             | TyData::SelfParam
@@ -1646,6 +1650,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::ErrorUnion { .. }
             | TyData::OpaqueReturn { .. }
             | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
             | TyData::BoxDyn { .. }
             | TyData::SelfParam
             | TyData::Assoc { .. }
@@ -1826,6 +1831,211 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 ty: expected,
                 span: vspan,
             };
+        }
+
+        // 0c. First-class `dyn Trait@p` / `dyn Trait^`/`~` and `(dyn Fn^/Fn~)@p` unsizing coercion
+        //     (`spec/traits.md §5–§6`): infallible, zero-allocation fat-pointer construction.
+        let check_dyn_satisfaction = |this: &mut Self,
+                                      concrete: Ty,
+                                      target_dyn: &TyData,
+                                      err_span: Span|
+         -> bool {
+            let concrete = this.normalize(concrete);
+            if this.types.is_error(concrete)
+                || matches!(
+                    this.types.data(concrete),
+                    TyData::Dyn { .. } | TyData::DynCallable { .. } | TyData::Slice(_)
+                )
+            {
+                return false;
+            }
+            if let TyData::Dyn {
+                trait_ref: tr,
+                trait_args,
+                assoc_bindings,
+                ..
+            } = target_dyn
+            {
+                if let Err(msg) =
+                    this.items
+                        .check_dyn_object_safe(*tr, trait_args, assoc_bindings, this.types)
+                {
+                    this.error(diag::GENERIC_BOUND, err_span, msg);
+                    return false;
+                }
+                let bound = crate::items::TraitBound {
+                    trait_ref: *tr,
+                    trait_args: trait_args.clone(),
+                    assoc_bindings: assoc_bindings.clone(),
+                };
+                if !this.items.satisfies_trait_bound(
+                    concrete,
+                    &bound,
+                    &this.decl.generics,
+                    this.types,
+                ) {
+                    let trait_name = this.items.trait_decl(*tr).name.clone();
+                    this.error(
+                            diag::GENERIC_BOUND,
+                            err_span,
+                            format!("value does not satisfy trait `{trait_name}` required by `dyn {trait_name}`"),
+                        );
+                    return false;
+                }
+                true
+            } else if let TyData::DynCallable {
+                kind: want_k,
+                params: wp,
+                result: wr,
+            } = target_dyn
+            {
+                if !this.items.satisfies_callable_bound(
+                    concrete,
+                    *want_k,
+                    wp,
+                    *wr,
+                    &[],
+                    &this.decl.generics,
+                    this.types,
+                ) {
+                    let label = match want_k {
+                        ClosureKind::Fn => "Fn^",
+                        ClosureKind::FnMut => "Fn~",
+                        ClosureKind::FnOnce => "Fn",
+                    };
+                    this.error(
+                        diag::GENERIC_BOUND,
+                        err_span,
+                        format!("callable does not satisfy `dyn {label}` protocol"),
+                    );
+                    return false;
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if let (
+            TyData::ScopePtr {
+                scope: want_scope,
+                addr: want_addr,
+                pointee: want_pt,
+            },
+            TyData::ScopePtr {
+                scope: got_scope,
+                addr: got_addr,
+                pointee: got_pt,
+            },
+        ) = (&ed, &vd)
+        {
+            let want_pt_norm = self.normalize(*want_pt);
+            let want_pt_data = self.types.data(want_pt_norm).clone();
+            let got_pt_norm = self.normalize(*got_pt);
+            if matches!(
+                want_pt_data,
+                TyData::Dyn { .. } | TyData::DynCallable { .. }
+            ) && !matches!(
+                self.types.data(got_pt_norm),
+                TyData::Dyn { .. } | TyData::DynCallable { .. } | TyData::Var(_)
+            ) {
+                if let (Some(a), Some(b)) = (*got_scope, *want_scope)
+                    && a != b
+                {
+                    self.error(
+                        diag::TYPE_MISMATCH,
+                        span,
+                        "cannot coerce scope pointer across distinct scope parameters",
+                    );
+                    return value;
+                }
+                if self.types.unify_scope_addr(*got_addr, *want_addr).is_err() {
+                    self.error(
+                        diag::TYPE_MISMATCH,
+                        span,
+                        "cannot coerce `dyn Trait@p` across incompatible scope addressing modes",
+                    );
+                    return value;
+                }
+                if check_dyn_satisfaction(self, got_pt_norm, &want_pt_data, span) {
+                    let vspan = value.span;
+                    return Expr {
+                        kind: ExprKind::UnsizeDyn {
+                            expr: Box::new(value),
+                            concrete_ty: got_pt_norm,
+                        },
+                        ty: expected,
+                        span: vspan,
+                    };
+                }
+                return value;
+            }
+        }
+        if let (
+            TyData::Ref {
+                mutable: want_mut,
+                pointee: want_pt,
+                ..
+            },
+            TyData::Ref {
+                mutable: got_mut,
+                pointee: got_pt,
+                ..
+            },
+        ) = (&ed, &vd)
+        {
+            let want_pt_norm = self.normalize(*want_pt);
+            let want_pt_data = self.types.data(want_pt_norm).clone();
+            let got_pt_norm = self.normalize(*got_pt);
+            if matches!(
+                want_pt_data,
+                TyData::Dyn { .. } | TyData::DynCallable { .. }
+            ) && !matches!(
+                self.types.data(got_pt_norm),
+                TyData::Dyn { .. } | TyData::DynCallable { .. } | TyData::Var(_)
+            ) {
+                if *want_mut && !*got_mut {
+                    self.error(
+                        diag::TYPE_MISMATCH,
+                        span,
+                        "cannot coerce shared reference `^` into exclusive `dyn Trait~`",
+                    );
+                    return value;
+                }
+                if check_dyn_satisfaction(self, got_pt_norm, &want_pt_data, span) {
+                    let vspan = value.span;
+                    let base = if *got_mut && (!*want_mut || is_place(&value.kind)) {
+                        let target = Expr {
+                            kind: ExprKind::Deref(Box::new(value)),
+                            ty: got_pt_norm,
+                            span: vspan,
+                        };
+                        let reborrow_ty = self.types.intern(TyData::Ref {
+                            region: None,
+                            mutable: *want_mut,
+                            pointee: got_pt_norm,
+                        });
+                        Expr {
+                            kind: ExprKind::Borrow {
+                                mutable: *want_mut,
+                                place: Box::new(target),
+                            },
+                            ty: reborrow_ty,
+                            span: vspan,
+                        }
+                    } else {
+                        value
+                    };
+                    return Expr {
+                        kind: ExprKind::UnsizeDyn {
+                            expr: Box::new(base),
+                            concrete_ty: got_pt_norm,
+                        },
+                        ty: expected,
+                        span: vspan,
+                    };
+                }
+                return value;
+            }
         }
 
         // 1. Reborrow `&mut T` -> `&mut T` / `&T`.
@@ -2502,6 +2712,12 @@ pub(crate) fn check_opaque_return_cycles(
                 collect_opaque_deps(*result, types, visited, out);
             }
             TyData::Opaque(OpaqueKind::ForeignCallback { params, result }) => {
+                for &p in params {
+                    collect_opaque_deps(p, types, visited, out);
+                }
+                collect_opaque_deps(*result, types, visited, out);
+            }
+            TyData::DynCallable { params, result, .. } => {
                 for &p in params {
                     collect_opaque_deps(p, types, visited, out);
                 }

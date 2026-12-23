@@ -410,6 +410,9 @@ pub(super) fn collect_adt_methods<'a>(
                 resolve_with_contract(
                     f.with_contract.as_ref(),
                     member.public,
+                    mid,
+                    &items.modules,
+                    &items.mod_by_path,
                     &params,
                     &combined_lifetimes,
                     &items.adts,
@@ -514,6 +517,7 @@ pub(crate) fn is_stable_addr(ty: Ty, types: &Types, adts: &[AdtDecl]) -> bool {
         | TyData::ImplCallable { .. }
         | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
+        | TyData::DynCallable { .. }
         | TyData::Param(_)
         | TyData::SelfParam
         | TyData::Assoc { .. }
@@ -642,12 +646,110 @@ pub(super) fn validate_sibling_field_borrows(
     }
 }
 
-/// Resolves ZIL 2.0 `with ...` contracts (`zil_scope.md §7.3–§7.4`, `§12 L518–519, L551`)
+/// Canonicalizes a `with @p...` scope access mode into a unified [`zil_ir::body::ScopeAccessContract`]
+/// shared across ordinary functions, trait methods, `dyn` dispatch, and cross-package effective signatures.
+pub(crate) fn lower_scope_access_contract(
+    scope_region: u32,
+    mode: &ast::AccessMode,
+    resolve_adt: &impl Fn(&[String]) -> Option<String>,
+) -> zil_ir::body::ScopeAccessContract {
+    let canonicalize_path = |path: &[String]| -> Vec<String> {
+        if path.len() >= 2 {
+            for k in (1..path.len()).rev() {
+                if let Some(canon_adt) = resolve_adt(&path[..k]) {
+                    let mut out = Vec::with_capacity(1 + (path.len() - k));
+                    out.push(canon_adt);
+                    out.extend(path[k..].iter().cloned());
+                    return out;
+                }
+            }
+        }
+        path.to_vec()
+    };
+    match mode {
+        ast::AccessMode::Read => zil_ir::body::ScopeAccessContract::read_only(scope_region),
+        ast::AccessMode::Write => zil_ir::body::ScopeAccessContract::full_write(scope_region),
+        ast::AccessMode::Fields(fas) => {
+            let write_all = fas.iter().any(|fa| {
+                matches!(
+                    fa,
+                    ast::FieldAccess::Field {
+                        wildcard: true,
+                        unique: true,
+                        ..
+                    }
+                )
+            });
+            let read_all = write_all
+                || fas.iter().any(|fa| {
+                    matches!(
+                        fa,
+                        ast::FieldAccess::Field {
+                            wildcard: true,
+                            unique: false,
+                            ..
+                        }
+                    )
+                });
+            let place = fas
+                .iter()
+                .any(|fa| matches!(fa, ast::FieldAccess::Place(_)));
+            let mut write_fields: Vec<Vec<String>> = if write_all {
+                Vec::new()
+            } else {
+                fas.iter()
+                    .filter_map(|fa| match fa {
+                        ast::FieldAccess::Field {
+                            path,
+                            wildcard: false,
+                            unique: true,
+                            ..
+                        } if !path.is_empty() => Some(canonicalize_path(path)),
+                        ast::FieldAccess::Place(_) | ast::FieldAccess::Field { .. } => None,
+                    })
+                    .collect()
+            };
+            write_fields.sort();
+            write_fields.dedup();
+            let mut read_fields: Vec<Vec<String>> = if read_all {
+                Vec::new()
+            } else {
+                fas.iter()
+                    .filter_map(|fa| match fa {
+                        ast::FieldAccess::Field {
+                            path,
+                            wildcard: false,
+                            unique: false,
+                            ..
+                        } if !path.is_empty() => Some(canonicalize_path(path)),
+                        ast::FieldAccess::Place(_) | ast::FieldAccess::Field { .. } => None,
+                    })
+                    .filter(|p| !write_fields.contains(p))
+                    .collect()
+            };
+            read_fields.sort();
+            read_fields.dedup();
+            zil_ir::body::ScopeAccessContract {
+                scope_region,
+                read_all,
+                write_all,
+                place,
+                read_fields,
+                write_fields,
+            }
+        }
+    }
+}
+
+/// Resolves ZIL 2.0 `with ...` contracts (`spec/scope.md §7.3–§7.4`)
 /// into IR `StateContractClause` entries verified independently by `zil-solve` and `zil-check`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_with_contract(
     with_contract: Option<&ast::Contract>,
     is_pub: bool,
+    mid: ModIdx,
+    modules: &[ModuleScope],
+    mod_by_path: &HashMap<String, ModIdx>,
     params: &[ParamInfo],
     region_params: &[String],
     adts: &[AdtDecl],
@@ -673,6 +775,22 @@ pub(super) fn resolve_with_contract(
                 None
             }
         });
+
+    let resolve_adt = |prefix: &[String]| -> Option<String> {
+        match lookup_item_in(modules, mod_by_path, mid, prefix) {
+            Some(ItemRef::Adt(r)) => adts.get(r.0 as usize).map(|a| a.name.clone()),
+            Some(ItemRef::TypeAlias(tm, ti)) => {
+                let (_, target) = modules[tm.0 as usize].type_aliases[ti as usize];
+                if let TyData::Adt { adt, .. } = types.data(target) {
+                    adts.get(adt.0 as usize).map(|a| a.name.clone())
+                } else {
+                    None
+                }
+            }
+            Some(ItemRef::Fn(_) | ItemRef::Foreign(_) | ItemRef::Trait(_) | ItemRef::Const(_))
+            | None => None,
+        }
+    };
 
     let mut saw_self_contract = false;
     if let Some(contract) = with_contract {
@@ -803,22 +921,12 @@ pub(super) fn resolve_with_contract(
                         if let Some(sname) = scope_ref.as_single_name()
                             && let Some(ridx) = region_params.iter().rposition(|r| r == sname)
                         {
-                            let (write, place) = match &access.mode {
-                                ast::AccessMode::Read => (false, false),
-                                ast::AccessMode::Write => (true, true),
-                                ast::AccessMode::Fields(fas) => (
-                                    fas.iter().any(|fa| {
-                                        matches!(fa, ast::FieldAccess::Field { unique: true, .. })
-                                    }),
-                                    fas.iter()
-                                        .any(|fa| matches!(fa, ast::FieldAccess::Place(_))),
-                                ),
-                            };
-                            state_contracts.push(StateContractClause::ScopeAccess {
-                                scope_region: ridx as u32,
-                                write,
-                                place,
-                            });
+                            let sc = lower_scope_access_contract(
+                                ridx as u32,
+                                &access.mode,
+                                &resolve_adt,
+                            );
+                            state_contracts.push(StateContractClause::ScopeAccess(Box::new(sc)));
                         }
                     }
                 },
@@ -929,6 +1037,9 @@ pub(super) fn collect_fn<'a>(
     resolve_with_contract(
         f.with_contract.as_ref(),
         is_pub,
+        mid,
+        modules,
+        mod_by_path,
         &params,
         &region_params,
         adts,

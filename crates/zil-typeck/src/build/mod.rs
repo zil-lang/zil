@@ -226,6 +226,7 @@ pub struct Mono<'c, 'a, 'e> {
     unions: HashMap<Vec<TyId>, AdtId>,
     select_outcomes: HashMap<Vec<TyId>, AdtId>,
     dyns: HashMap<DynKey, DynId>,
+    dyn_callables: HashMap<(zil_ir::body::ClosureKind, Vec<TyId>, TyId), DynId>,
     closures: HashMap<(FnRef, Vec<Ty>, ClosureRef), ClosureId>,
     closure_queue: VecDeque<(FnRef, Vec<Ty>, ClosureRef, ClosureId)>,
     closure_fns: HashMap<(FnRef, Vec<Ty>, ClosureRef), FnId>,
@@ -282,6 +283,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             unions: HashMap::new(),
             select_outcomes: HashMap::new(),
             dyns: HashMap::new(),
+            dyn_callables: HashMap::new(),
             closures: HashMap::new(),
             closure_queue: VecDeque::new(),
             closure_fns: HashMap::new(),
@@ -339,6 +341,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             unions: HashMap::new(),
             select_outcomes: HashMap::new(),
             dyns: HashMap::new(),
+            dyn_callables: HashMap::new(),
             closures: HashMap::new(),
             closure_queue: VecDeque::new(),
             closure_fns: HashMap::new(),
@@ -1377,6 +1380,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 params,
                 result,
                 sync_only: m.sync_only,
+                scope_contracts: m.scope_contracts,
             });
         }
         let mut ir_trait_args = Vec::with_capacity(norm_args.len());
@@ -1390,6 +1394,245 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
         });
         self.dyns.insert(key, id);
         Some(id)
+    }
+
+    fn dyn_callable_id(
+        &mut self,
+        kind: zil_ir::body::ClosureKind,
+        params: &[Ty],
+        result: Ty,
+        span: Span,
+    ) -> Option<DynId> {
+        let mut ir_params = Vec::with_capacity(params.len());
+        for &p in params {
+            let erased_p = self.types.erase_regions(p);
+            ir_params.push(self.lower_ty(erased_p, span)?);
+        }
+        let erased_result = self.types.erase_regions(result);
+        let ir_result = self.lower_ty(erased_result, span)?;
+        let key = (kind, ir_params.clone(), ir_result);
+        if let Some(&id) = self.dyn_callables.get(&key) {
+            return Some(id);
+        }
+        let (name, receiver) = match kind {
+            zil_ir::body::ClosureKind::Fn => ("Fn^".to_owned(), Some(Mutability::Shared)),
+            zil_ir::body::ClosureKind::FnMut => ("Fn~".to_owned(), Some(Mutability::Exclusive)),
+            zil_ir::body::ClosureKind::FnOnce => ("Fn".to_owned(), None),
+        };
+        let tuple_ty = self.module.tys.intern(TyKind::Tuple(ir_params.clone()));
+        let id = self.module.tys.add_dyn(DynDef {
+            name,
+            trait_args: vec![tuple_ty, ir_result],
+            slots: vec![DynSlotSig {
+                name: "call".to_owned(),
+                receiver,
+                params: ir_params,
+                result: ir_result,
+                sync_only: false,
+                scope_contracts: Vec::new(),
+            }],
+        });
+        self.dyn_callables.insert(key, id);
+        Some(id)
+    }
+
+    fn ensure_dyn_callable_impl(
+        &mut self,
+        kind: zil_ir::body::ClosureKind,
+        params: &[Ty],
+        result: Ty,
+        concrete: Ty,
+        span: Span,
+    ) {
+        let Some(dyn_id) = self.dyn_callable_id(kind, params, result, span) else {
+            return;
+        };
+        let Some(concrete_ty) = self.lower_ty(concrete, span) else {
+            return;
+        };
+        if self
+            .module
+            .dyn_impls
+            .iter()
+            .any(|d| d.dyn_id == dyn_id && d.concrete_ty == concrete_ty)
+        {
+            return;
+        }
+        let slot_sig = self.module.tys.dyn_def(dyn_id).slots[0].clone();
+        let recv_ty = match slot_sig.receiver {
+            Some(mutability) => self.module.tys.intern(TyKind::Ref {
+                region: Region::Static,
+                mutability,
+                pointee: concrete_ty,
+            }),
+            None => concrete_ty,
+        };
+        let mut sig_params = Vec::with_capacity(1 + slot_sig.params.len());
+        sig_params.push(recv_ty);
+        sig_params.extend_from_slice(&slot_sig.params);
+        let region_params = max_region_param_count(&self.module.tys, &sig_params, slot_sig.result);
+
+        let mut locals = Vec::with_capacity(sig_params.len() + 1);
+        locals.push(LocalDecl {
+            ty: recv_ty,
+            name: Some("self".to_owned()),
+        });
+        for (i, &pt) in slot_sig.params.iter().enumerate() {
+            locals.push(LocalDecl {
+                ty: pt,
+                name: Some(format!("arg{i}")),
+            });
+        }
+        let ret_local = Local(locals.len() as u32);
+        locals.push(LocalDecl {
+            ty: slot_sig.result,
+            name: None,
+        });
+
+        let env = ParamEnv::default();
+        let call_args: Vec<Operand> = (0..slot_sig.params.len())
+            .map(|i| {
+                let l = Local((i + 1) as u32);
+                let pt = slot_sig.params[i];
+                if self.module.tys.class(pt, &env) == zil_ir::body::ValueClass::Copy {
+                    Operand::Copy(Place::local(l))
+                } else {
+                    Operand::Move(Place::local(l))
+                }
+            })
+            .collect();
+
+        let (callee, needs_cancel) = match self.module.tys.get(concrete_ty).cloned() {
+            Some(TyKind::Closure { def, .. }) => {
+                let place = if slot_sig.receiver.is_some() {
+                    Place::local(Local(0)).deref()
+                } else {
+                    Place::local(Local(0))
+                };
+                let cl_kind = self
+                    .module
+                    .tys
+                    .closure(def)
+                    .map(|c| c.kind)
+                    .unwrap_or(zil_ir::body::ClosureKind::FnOnce);
+                let mode = match (slot_sig.receiver, cl_kind) {
+                    (Some(Mutability::Shared), _) | (_, zil_ir::body::ClosureKind::Fn) => {
+                        zil_ir::body::ClosureCallMode::Shared
+                    }
+                    (Some(Mutability::Exclusive), _) => zil_ir::body::ClosureCallMode::Mut,
+                    (None, zil_ir::body::ClosureKind::FnMut) => zil_ir::body::ClosureCallMode::Mut,
+                    (None, zil_ir::body::ClosureKind::FnOnce) => {
+                        zil_ir::body::ClosureCallMode::Once
+                    }
+                };
+                let cl_suspends = if let TyData::Closure { owner, id, .. } =
+                    self.types.data(self.types.shallow(concrete))
+                {
+                    self.cl_susp
+                        .get(owner.0 as usize)
+                        .and_then(|v| v.get(id.0 as usize))
+                        .copied()
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                (
+                    Callee::Closure {
+                        closure: place,
+                        mode,
+                    },
+                    cl_suspends,
+                )
+            }
+            Some(TyKind::FnPtr { .. }) => {
+                let place = if slot_sig.receiver.is_some() {
+                    Place::local(Local(0)).deref()
+                } else {
+                    Place::local(Local(0))
+                };
+                (Callee::Indirect(Operand::Copy(place)), false)
+            }
+            _ => return,
+        };
+
+        let mut blocks = vec![
+            Block {
+                instructions: vec![Instruction {
+                    kind: InstructionKind::StorageLive(ret_local),
+                    span,
+                }],
+                terminator: Terminator::Call {
+                    callee,
+                    args: call_args,
+                    dest: Place::local(ret_local),
+                    target: BlockId(1),
+                    cancel: needs_cancel.then_some(BlockId(2)),
+                },
+                terminator_span: span,
+            },
+            Block {
+                instructions: Vec::new(),
+                terminator: Terminator::Return {
+                    value: if self.module.tys.class(slot_sig.result, &env)
+                        == zil_ir::body::ValueClass::Copy
+                    {
+                        Operand::Copy(Place::local(ret_local))
+                    } else {
+                        Operand::Move(Place::local(ret_local))
+                    },
+                },
+                terminator_span: span,
+            },
+        ];
+        if needs_cancel {
+            blocks.push(Block {
+                instructions: Vec::new(),
+                terminator: Terminator::Trap(zil_ir::body::TrapKind::Cancel),
+                terminator_span: span,
+            });
+        }
+
+        let fn_id = FnId::from_index(self.module.functions.len());
+        let fn_name = format!("__dyn_callable_{}_{}", dyn_id.0, concrete_ty.0);
+        let sig = FnSig {
+            type_params: 0,
+            region_params,
+            params: sig_params,
+            result: slot_sig.result,
+            role: FnRole::DynSlotImpl {
+                dyn_id,
+                concrete_ty,
+                slot: 0,
+            },
+            resume_mode: ResumeMode::Local,
+            state_contracts: Vec::new(),
+        };
+        let body = Body {
+            param_count: (1 + slot_sig.params.len()) as u32,
+            locals,
+            captures: Vec::new(),
+            closure: None,
+            result: slot_sig.result,
+            param_env: env,
+            drop_flags: Vec::new(),
+            blocks,
+        };
+        self.module.functions.push(Function {
+            name: fn_name,
+            sig,
+            body,
+        });
+        self.source_map.functions.push(FunctionSourceMap {
+            function: fn_id,
+            declaration: NodeId(span.start as u32),
+            spans: Vec::new(),
+            relations: Vec::new(),
+        });
+        self.module.dyn_impls.push(DynImpl {
+            dyn_id,
+            concrete_ty,
+            methods: vec![fn_id],
+        });
     }
 
     fn ensure_dyn_impl(
@@ -1640,6 +1883,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
             | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
             | TyData::BoxDyn { .. }
             | TyData::Param(_)
             | TyData::SelfParam
@@ -1847,6 +2091,33 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                     .into_iter()
                     .map(|r| r.map_or(Region::Static, Region::Param))
                     .collect();
+                TyKind::Dyn { def, regions }
+            }
+            TyData::DynCallable {
+                kind,
+                params,
+                result,
+            } => {
+                let def = self.dyn_callable_id(kind, &params, result, span)?;
+                let mut regions = Vec::new();
+                for &p in &params {
+                    if let Some(ir_p) = self.lower_ty(p, span) {
+                        for r in self.module.tys.regions_in(ir_p) {
+                            let rp = Region::Param(r);
+                            if !regions.contains(&rp) {
+                                regions.push(rp);
+                            }
+                        }
+                    }
+                }
+                if let Some(ir_r) = self.lower_ty(result, span) {
+                    for r in self.module.tys.regions_in(ir_r) {
+                        let rp = Region::Param(r);
+                        if !regions.contains(&rp) {
+                            regions.push(rp);
+                        }
+                    }
+                }
                 TyKind::Dyn { def, regions }
             }
             TyData::BoxDyn {

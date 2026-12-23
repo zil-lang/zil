@@ -193,6 +193,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::ImplCallable { .. }
             | TyData::OpaqueReturn { .. }
             | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
             | TyData::BoxDyn { .. }
             | TyData::Param(_)
             | TyData::SelfParam
@@ -1197,6 +1198,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     | TyData::ImplCallable { .. }
                     | TyData::OpaqueReturn { .. }
                     | TyData::Dyn { .. }
+                    | TyData::DynCallable { .. }
                     | TyData::BoxDyn { .. }
                     | TyData::Param(_)
                     | TyData::SelfParam

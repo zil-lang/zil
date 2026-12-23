@@ -360,6 +360,34 @@ fn collect_implied_bounds_from_ty(
                 changed = true;
             }
         }
+        TyData::DynCallable { params, result, .. } => {
+            for t in params {
+                if collect_implied_bounds_from_ty(
+                    t,
+                    adts,
+                    generics,
+                    types,
+                    span,
+                    diags,
+                    reported_conflicts,
+                    depth + 1,
+                ) {
+                    changed = true;
+                }
+            }
+            if collect_implied_bounds_from_ty(
+                result,
+                adts,
+                generics,
+                types,
+                span,
+                diags,
+                reported_conflicts,
+                depth + 1,
+            ) {
+                changed = true;
+            }
+        }
         TyData::Dyn {
             trait_args,
             assoc_bindings,
@@ -1757,6 +1785,7 @@ pub(super) fn collect_trait<'a>(
     modules: &[ModuleScope],
     mod_by_path: &HashMap<String, ModIdx>,
     adt_kinds: &[AdtKind],
+    adt_names: &[String],
     types: &mut Types,
     diags: &mut Vec<Diagnostic>,
 ) -> TraitDecl<'a> {
@@ -1942,6 +1971,52 @@ pub(super) fn collect_trait<'a>(
                         .iter()
                         .any(|it| matches!(it, ast::ContractItem::Sync(_)))
                 });
+                let mut scope_contracts = Vec::new();
+                if let Some(c) = &f.with_contract {
+                    let resolve_adt = |prefix: &[String]| -> Option<String> {
+                        match lookup_item_in(modules, mod_by_path, mid, prefix) {
+                            Some(ItemRef::Adt(r)) => adt_names.get(r.0 as usize).cloned(),
+                            Some(ItemRef::TypeAlias(tm, ti)) => {
+                                let (_, target) = modules[tm.0 as usize].type_aliases[ti as usize];
+                                if let TyData::Adt { adt, .. } = types.data(target) {
+                                    adt_names.get(adt.0 as usize).cloned()
+                                } else {
+                                    None
+                                }
+                            }
+                            Some(
+                                ItemRef::Fn(_)
+                                | ItemRef::Foreign(_)
+                                | ItemRef::Trait(_)
+                                | ItemRef::Const(_),
+                            )
+                            | None => None,
+                        }
+                    };
+                    for it in &c.items {
+                        if let ast::ContractItem::Access(access) = it
+                            && let ast::AccessTarget::Scope(scope_ref) = &access.scope
+                            && let Some(sname) = scope_ref.as_single_name()
+                            && let Some(ridx) = full_lifetimes.iter().rposition(|r| r == sname)
+                        {
+                            scope_contracts.push(decls::lower_scope_access_contract(
+                                ridx as u32,
+                                &access.mode,
+                                &resolve_adt,
+                            ));
+                        }
+                    }
+                }
+                if matches!(f.body, ast::FunctionBody::Declaration) {
+                    for ridx in 0..full_lifetimes.len() {
+                        let r = ridx as u32;
+                        if !scope_contracts.iter().any(|sc| sc.scope_region == r) {
+                            scope_contracts.push(zil_ir::body::ScopeAccessContract::none(r));
+                        }
+                    }
+                }
+                scope_contracts.sort();
+                scope_contracts.dedup();
                 methods.push(TraitMethodDecl {
                     name: f.name.clone(),
                     generics: m_generics,
@@ -1949,6 +2024,7 @@ pub(super) fn collect_trait<'a>(
                     params,
                     result,
                     sync_only,
+                    scope_contracts,
                     default_ast: if matches!(f.body, ast::FunctionBody::Declaration) {
                         None
                     } else {

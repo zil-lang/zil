@@ -1287,11 +1287,9 @@ fn main() -> i32 {
         if matches!(f.sig.role, FnRole::Drop(_)) && f.name.contains("Outer") {
             f.sig
                 .state_contracts
-                .push(StateContractClause::ScopeAccess {
-                    scope_region: 0,
-                    write: false,
-                    place: false,
-                });
+                .push(StateContractClause::ScopeAccess(Box::new(
+                    zil_ir::body::ScopeAccessContract::read_only(0),
+                )));
             patched = true;
         }
     }
@@ -1308,7 +1306,7 @@ fn main() -> i32 {
 #[test]
 fn forged_fn_with_read_only_scope_contract_writing_scope_ptr_is_rejected_by_checker() {
     // Lower a valid function writing through `Node@p` with no contract, then
-    // forge `StateContractClause::ScopeAccess { scope_region: 0, write: false, place: false }`
+    // forge `StateContractClause::ScopeAccess(ScopeAccessContract::read_only(0))`
     // onto its signature and hand the original certificate directly to `zil-check`.
     let src = r#"
 struct @Node {
@@ -1333,11 +1331,9 @@ fn main() -> i32 {
         if f.name.contains("mutate_node") {
             f.sig
                 .state_contracts
-                .push(StateContractClause::ScopeAccess {
-                    scope_region: 0,
-                    write: false,
-                    place: false,
-                });
+                .push(StateContractClause::ScopeAccess(Box::new(
+                    zil_ir::body::ScopeAccessContract::read_only(0),
+                )));
             patched = true;
         }
     }

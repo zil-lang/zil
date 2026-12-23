@@ -351,6 +351,9 @@ pub(super) fn collect_impl<'a>(
     resolve_with_contract(
         f.with_contract.as_ref(),
         false,
+        mid,
+        &items.modules,
+        &items.mod_by_path,
         &drop_params,
         &impl_region_params,
         &items.adts,
@@ -599,6 +602,7 @@ pub(super) fn inherent_target_adt(ty: Ty, types: &Types) -> Option<AdtRef> {
         | TyData::ImplCallable { .. }
         | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
+        | TyData::DynCallable { .. }
         | TyData::BoxDyn { .. }
         | TyData::Param(_)
         | TyData::SelfParam
@@ -637,6 +641,7 @@ pub(super) fn inherent_targets_overlap(a: Ty, b: Ty, types: &Types) -> bool {
         | TyData::ImplCallable { .. }
         | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
+        | TyData::DynCallable { .. }
         | TyData::BoxDyn { .. }
         | TyData::Param(_)
         | TyData::SelfParam
@@ -669,6 +674,7 @@ pub(super) fn inherent_targets_overlap(a: Ty, b: Ty, types: &Types) -> bool {
         | TyData::ImplCallable { .. }
         | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
+        | TyData::DynCallable { .. }
         | TyData::BoxDyn { .. }
         | TyData::Param(_)
         | TyData::SelfParam
@@ -728,6 +734,7 @@ pub(super) fn inherent_target_label(ty: Ty, items: &Items<'_>, types: &Types) ->
         | TyData::ImplCallable { .. }
         | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
+        | TyData::DynCallable { .. }
         | TyData::BoxDyn { .. }
         | TyData::Param(_)
         | TyData::SelfParam
@@ -913,6 +920,7 @@ pub(super) fn collect_inherent_impl<'a>(
         | TyData::ImplCallable { .. }
         | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
+        | TyData::DynCallable { .. }
         | TyData::BoxDyn { .. }
         | TyData::Param(_)
         | TyData::SelfParam
@@ -1140,6 +1148,9 @@ pub(super) fn collect_inherent_impl<'a>(
                 resolve_with_contract(
                     f.with_contract.as_ref(),
                     m.public,
+                    mid,
+                    &items.modules,
+                    &items.mod_by_path,
                     &params,
                     &combined_lifetimes,
                     &items.adts,
@@ -1249,6 +1260,7 @@ pub(super) fn collect_trait_impl<'a>(
         Vec::new()
     };
     let mut trait_args = Vec::new();
+    let mut trait_region_args = Vec::new();
     for a in args {
         match a {
             ast::GenericArg::Type(t) => {
@@ -1271,7 +1283,13 @@ pub(super) fn collect_trait_impl<'a>(
                     }),
                 );
             }
-            ast::GenericArg::Scope(_) => {}
+            ast::GenericArg::Scope(sr) => {
+                let idx = sr
+                    .as_single_name()
+                    .and_then(|n| impl_lifetimes.iter().rposition(|l| l == n))
+                    .map(|i| i as u32);
+                trait_region_args.push(idx);
+            }
             ast::GenericArg::Const(_) | ast::GenericArg::AssociatedBinding(_) => {
                 diags.push(diag::unsupported("non-type trait arguments", trait_ty.span));
             }
@@ -1465,6 +1483,9 @@ pub(super) fn collect_trait_impl<'a>(
                 resolve_with_contract(
                     f.with_contract.as_ref(),
                     true,
+                    mid,
+                    &items.modules,
+                    &items.mod_by_path,
                     &params,
                     &fn_lifetimes,
                     &items.adts,
@@ -1472,15 +1493,34 @@ pub(super) fn collect_trait_impl<'a>(
                     &mut state_contracts,
                     diags,
                 );
-                let trait_method_sync = items
-                    .traits
-                    .get(trait_ref.0 as usize)
-                    .and_then(|tr| tr.methods.iter().find(|m| m.name == f.name))
-                    .is_some_and(|m| m.sync_only);
-                if trait_method_sync
-                    && !state_contracts.contains(&zil_ir::body::StateContractClause::SyncOnly)
+                if let Some(tr) = items.traits.get(trait_ref.0 as usize)
+                    && let Some(tm) = tr.methods.iter().find(|m| m.name == f.name)
                 {
-                    state_contracts.push(zil_ir::body::StateContractClause::SyncOnly);
+                    if tm.sync_only
+                        && !state_contracts.contains(&zil_ir::body::StateContractClause::SyncOnly)
+                    {
+                        state_contracts.push(zil_ir::body::StateContractClause::SyncOnly);
+                    }
+                    let tr_rcount = tr.region_params.len();
+                    for sc in &tm.scope_contracts {
+                        let mapped_r = if (sc.scope_region as usize) < tr_rcount {
+                            trait_region_args
+                                .get(sc.scope_region as usize)
+                                .copied()
+                                .flatten()
+                        } else {
+                            Some(impl_lifetimes.len() as u32 + (sc.scope_region - tr_rcount as u32))
+                        };
+                        if let Some(r) = mapped_r {
+                            let mut mapped = sc.clone();
+                            mapped.scope_region = r;
+                            let clause =
+                                zil_ir::body::StateContractClause::ScopeAccess(Box::new(mapped));
+                            if !state_contracts.contains(&clause) {
+                                state_contracts.push(clause);
+                            }
+                        }
+                    }
                 }
                 items.fns.push(FnDecl {
                     module: mid,
@@ -1567,6 +1607,9 @@ pub(super) fn collect_trait_impl<'a>(
         resolve_with_contract(
             default_f.with_contract.as_ref(),
             true,
+            trait_module,
+            &items.modules,
+            &items.mod_by_path,
             &params,
             &fn_regions,
             &items.adts,

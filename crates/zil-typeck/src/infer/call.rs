@@ -7,6 +7,16 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         arguments: &[ast::Argument],
         span: Span,
     ) -> Expr {
+        self.call_with_expected(callee, arguments, None, span)
+    }
+
+    pub(super) fn call_with_expected(
+        &mut self,
+        callee: &ast::Expr,
+        arguments: &[ast::Argument],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Expr {
         if let Some(a) = arguments.iter().find(|a| a.spread) {
             self.unsupported("spread arguments", a.span);
             return self.err_expr(span);
@@ -516,11 +526,24 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         );
                         return self.err_expr(span);
                     }
-                    let args = self.fresh_args(adt);
+                    let mut args = self.fresh_args(adt);
+                    if let Some(exp) = expected {
+                        let exp_norm = self.normalize(exp);
+                        if let TyData::Adt {
+                            adt: exp_adt,
+                            args: exp_args,
+                            ..
+                        } = self.types.data(exp_norm).clone()
+                            && exp_adt == adt
+                            && exp_args.len() == args.len()
+                        {
+                            args = exp_args;
+                        }
+                    }
                     let mut fields = Vec::new();
                     for (i, a) in arguments.iter().enumerate() {
-                        let value = self.infer(&a.value);
                         let ft = self.field_ty(adt, v_idx, i as u32, &args);
+                        let value = self.infer_expected(&a.value, ft);
                         let value = self.coerce_value(value, ft, a.span);
                         fields.push(value);
                     }
@@ -647,6 +670,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             | TyData::ImplCallable { .. }
                             | TyData::OpaqueReturn { .. }
                             | TyData::Dyn { .. }
+                            | TyData::DynCallable { .. }
                             | TyData::BoxDyn { .. }
                             | TyData::Param(_)
                             | TyData::SelfParam
@@ -746,6 +770,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 | TyData::ImplCallable { .. }
                                 | TyData::OpaqueReturn { .. }
                                 | TyData::Dyn { .. }
+                                | TyData::DynCallable { .. }
                                 | TyData::BoxDyn { .. }
                                 | TyData::Param(_)
                                 | TyData::SelfParam
@@ -2833,16 +2858,63 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     // (e.g. elided or erased), keep length == tr_region_count so
                     // method-local lifetimes (`>= tr_region_count`) still erase to `None`.
                     method_region_map.resize(tr_region_count, None);
+                    let method_addr_map: Vec<ScopeAddrSpec> = (0..tr_region_count)
+                        .map(|i| match trait_regions.get(i).copied().flatten() {
+                            Some(r) if (r as usize) < self.decl.region_params.len() => {
+                                ScopeAddrSpec::Param(r)
+                            }
+                            _ => ScopeAddrSpec::NATIVE,
+                        })
+                        .collect();
                     let rec_expr = if let TyData::Ref { mutable, .. } =
                         *self.types.data(self.types.shallow(m_params[0]))
                     {
-                        if let TyData::Ref { .. } = *self.types.data(rec_ty) {
+                        if let TyData::Ref {
+                            mutable: rec_mut, ..
+                        } = *self.types.data(rec_ty)
+                        {
+                            if mutable && !rec_mut {
+                                self.error(
+                                    diag::TYPE_MISMATCH,
+                                    object.span,
+                                    format!(
+                                        "cannot call `self~` method `{mname}` through shared `dyn` reference"
+                                    ),
+                                );
+                                return self.err_expr(span);
+                            }
                             let want_ref = self.types.intern(TyData::Ref {
                                 region: None,
                                 mutable,
                                 pointee: self_ty,
                             });
                             self.coerce_arg(receiver, want_ref, object.span)
+                        } else if let TyData::ScopePtr { scope, addr, .. } =
+                            *self.types.data(rec_ty)
+                        {
+                            let arena = self.resolve_scope_deref_arena(&receiver, scope, addr);
+                            let deref_expr = Expr {
+                                kind: ExprKind::ScopeDeref {
+                                    ptr: Box::new(receiver),
+                                    arena,
+                                    addr,
+                                },
+                                ty: self_ty,
+                                span: object.span,
+                            };
+                            let borrow_ty = self.types.intern(TyData::Ref {
+                                region: None,
+                                mutable,
+                                pointee: self_ty,
+                            });
+                            Expr {
+                                kind: ExprKind::Borrow {
+                                    mutable,
+                                    place: Box::new(deref_expr),
+                                },
+                                ty: borrow_ty,
+                                span: object.span,
+                            }
                         } else {
                             if mutable {
                                 self.check_mutable_place(&receiver, "exclusively borrowed");
@@ -2862,6 +2934,26 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             }
                         }
                     } else {
+                        if matches!(self.types.data(rec_ty), TyData::ScopePtr { .. }) {
+                            self.error(
+                                diag::TYPE_MISMATCH,
+                                span,
+                                format!(
+                                    "cannot call consuming `self` method `{mname}` on copyable `dyn Trait@p` scope pointer"
+                                ),
+                            );
+                            return self.err_expr(span);
+                        }
+                        if matches!(self.types.data(rec_ty), TyData::Ref { .. }) {
+                            self.error(
+                                diag::TYPE_MISMATCH,
+                                span,
+                                format!(
+                                    "cannot call consuming `self` method `{mname}` through borrowed `dyn` reference"
+                                ),
+                            );
+                            return self.err_expr(span);
+                        }
                         receiver
                     };
                     let mut args = Vec::with_capacity(arguments.len());
@@ -2871,6 +2963,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             self.types
                                 .subst_self_assoc(expected, self_ty, tr, &assoc_bindings);
                         let expected = self.types.subst_regions(expected, &method_region_map);
+                        let expected = self.types.subst_scope_addrs(expected, &method_addr_map);
                         let expected = self.normalize(expected);
                         let v = self.infer_expected(&a.value, expected);
                         args.push(self.coerce_arg(v, expected, a.span));
@@ -2880,6 +2973,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         .types
                         .subst_self_assoc(ret, self_ty, tr, &assoc_bindings);
                     let ret = self.types.subst_regions(ret, &method_region_map);
+                    let ret = self.types.subst_scope_addrs(ret, &method_addr_map);
                     let ret = self.normalize(ret);
                     return Expr {
                         kind: ExprKind::DynCall {
@@ -2926,6 +3020,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 | TyData::Closure { .. }
                 | TyData::ImplCallable { .. }
                 | TyData::Dyn { .. }
+                | TyData::DynCallable { .. }
                 | TyData::BoxDyn { .. }
                 | TyData::SelfParam
                 | TyData::Assoc { .. }
@@ -3112,6 +3207,145 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             );
         }
         let callee_expr = fallback_callee.unwrap_or_else(|| self.infer(callee));
+        let raw_ct = self.normalize(callee_expr.ty);
+        if let TyData::ScopePtr {
+            scope,
+            addr,
+            pointee,
+        } = *self.types.data(raw_ct)
+        {
+            let pt_norm = self.normalize(pointee);
+            if let TyData::DynCallable {
+                kind,
+                params,
+                result,
+            } = self.types.data(pt_norm).clone()
+            {
+                if kind == ClosureKind::FnOnce {
+                    self.error(
+                        diag::TYPE_MISMATCH,
+                        span,
+                        "cannot invoke consuming `dyn Fn(...)@p` through copyable scope pointer; use `dyn Fn^(...)@p` or `dyn Fn~(...)@p`",
+                    );
+                    return self.err_expr(span);
+                }
+                if arguments.len() != params.len() {
+                    self.error(
+                        diag::CALL_ARITY,
+                        span,
+                        format!(
+                            "dynamic callable expects {} argument(s), found {}",
+                            params.len(),
+                            arguments.len()
+                        ),
+                    );
+                    return self.err_expr(span);
+                }
+                let mutable = kind == ClosureKind::FnMut;
+                let arena = self.resolve_scope_deref_arena(&callee_expr, scope, addr);
+                let cspan = callee_expr.span;
+                let deref_expr = Expr {
+                    kind: ExprKind::ScopeDeref {
+                        ptr: Box::new(callee_expr),
+                        arena,
+                        addr,
+                    },
+                    ty: pt_norm,
+                    span: cspan,
+                };
+                let borrow_ty = self.types.intern(TyData::Ref {
+                    region: None,
+                    mutable,
+                    pointee: pt_norm,
+                });
+                let obj_expr = Expr {
+                    kind: ExprKind::Borrow {
+                        mutable,
+                        place: Box::new(deref_expr),
+                    },
+                    ty: borrow_ty,
+                    span: cspan,
+                };
+                let mut args = Vec::with_capacity(arguments.len());
+                for (a, p) in arguments.iter().zip(&params) {
+                    let v = self.infer_expected(&a.value, *p);
+                    args.push(self.coerce_arg(v, *p, a.span));
+                }
+                return Expr {
+                    kind: ExprKind::DynCall {
+                        object: Box::new(obj_expr),
+                        slot: 0,
+                        args,
+                    },
+                    ty: result,
+                    span,
+                };
+            }
+        }
+        if let TyData::Ref {
+            mutable: rec_mut,
+            pointee,
+            ..
+        } = *self.types.data(raw_ct)
+        {
+            let pt_norm = self.normalize(pointee);
+            if let TyData::DynCallable {
+                kind,
+                params,
+                result,
+            } = self.types.data(pt_norm).clone()
+            {
+                if kind == ClosureKind::FnOnce {
+                    self.error(
+                        diag::TYPE_MISMATCH,
+                        span,
+                        "cannot invoke consuming `dyn Fn(...)` through borrowed reference",
+                    );
+                    return self.err_expr(span);
+                }
+                if kind == ClosureKind::FnMut && !rec_mut {
+                    self.error(
+                        diag::TYPE_MISMATCH,
+                        span,
+                        "cannot invoke `dyn Fn~(...)` through shared reference",
+                    );
+                    return self.err_expr(span);
+                }
+                if arguments.len() != params.len() {
+                    self.error(
+                        diag::CALL_ARITY,
+                        span,
+                        format!(
+                            "dynamic callable expects {} argument(s), found {}",
+                            params.len(),
+                            arguments.len()
+                        ),
+                    );
+                    return self.err_expr(span);
+                }
+                let want_ref = self.types.intern(TyData::Ref {
+                    region: None,
+                    mutable: kind == ClosureKind::FnMut,
+                    pointee: pt_norm,
+                });
+                let cspan = callee_expr.span;
+                let obj_expr = self.coerce_arg(callee_expr, want_ref, cspan);
+                let mut args = Vec::with_capacity(arguments.len());
+                for (a, p) in arguments.iter().zip(&params) {
+                    let v = self.infer_expected(&a.value, *p);
+                    args.push(self.coerce_arg(v, *p, a.span));
+                }
+                return Expr {
+                    kind: ExprKind::DynCall {
+                        object: Box::new(obj_expr),
+                        slot: 0,
+                        args,
+                    },
+                    ty: result,
+                    span,
+                };
+            }
+        }
         let callee_expr = self.auto_deref(callee_expr);
         let ct = self.types.shallow(callee_expr.ty);
         if let TyData::FnPtr { params, result } = self.types.data(ct).clone() {

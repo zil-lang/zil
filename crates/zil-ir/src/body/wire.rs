@@ -23,8 +23,8 @@ use super::place::{FieldRef, Place, PlaceRoot, Projection};
 use super::source_map::{FunctionSourceMap, OpLocation, SourceMap, SourceRelation};
 use super::ty::{
     AdtDef, AdtKind, ClosureDef, ClosureKind, DynDef, DynSlotSig, FieldDef, FloatTy, GenericArgs,
-    IntTy, Mutability, OpaqueTy, ParamEnv, Region, ScopeAddr, SyncCellKind, TyKind, TyTable,
-    VariantDef,
+    IntTy, Mutability, OpaqueTy, ParamEnv, Region, ScopeAccessContract, ScopeAddr, SyncCellKind,
+    TyKind, TyTable, VariantDef,
 };
 use zil_base::{FileId, Fingerprint, NodeId, Span};
 
@@ -32,7 +32,7 @@ const MODULE_MAGIC: &[u8; 4] = b"ZIRB";
 const CERT_MAGIC: &[u8; 4] = b"ZIRC";
 const SEM_MAGIC: &[u8; 4] = b"ZSEM";
 const FN_CERT_MAGIC: &[u8; 4] = b"ZIFC";
-pub const WIRE_VERSION: u32 = 4;
+pub const WIRE_VERSION: u32 = 6;
 const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SEQ_LEN: usize = 65_536;
 const MAX_STRING_BYTES: usize = 1024 * 1024;
@@ -785,6 +785,29 @@ fn decode_closure_def(r: &mut Reader<'_>) -> Result<ClosureDef, WireError> {
     })
 }
 
+fn encode_scope_access_contract(w: &mut Writer, c: &ScopeAccessContract) {
+    w.u32(c.scope_region);
+    w.bool(c.read_all);
+    w.bool(c.write_all);
+    w.bool(c.place);
+    w.vec(&c.read_fields, |w, path| {
+        w.vec(path, |w, seg| w.str(seg));
+    });
+    w.vec(&c.write_fields, |w, path| {
+        w.vec(path, |w, seg| w.str(seg));
+    });
+}
+fn decode_scope_access_contract(r: &mut Reader<'_>) -> Result<ScopeAccessContract, WireError> {
+    Ok(ScopeAccessContract {
+        scope_region: r.u32()?,
+        read_all: r.bool()?,
+        write_all: r.bool()?,
+        place: r.bool()?,
+        read_fields: r.vec(|r| r.vec(|r| r.string()))?,
+        write_fields: r.vec(|r| r.vec(|r| r.string()))?,
+    })
+}
+
 fn encode_dyn_def(w: &mut Writer, d: &DynDef) {
     w.str(&d.name);
     w.vec(&d.trait_args, |w, t| w.u32(t.0));
@@ -794,6 +817,7 @@ fn encode_dyn_def(w: &mut Writer, d: &DynDef) {
         w.vec(&s.params, |w, t| w.u32(t.0));
         w.u32(s.result.0);
         w.bool(s.sync_only);
+        w.vec(&s.scope_contracts, encode_scope_access_contract);
     });
 }
 fn decode_dyn_def(r: &mut Reader<'_>) -> Result<DynDef, WireError> {
@@ -806,6 +830,7 @@ fn decode_dyn_def(r: &mut Reader<'_>) -> Result<DynDef, WireError> {
             params: r.vec(|r| Ok(TyId(r.u32()?)))?,
             result: TyId(r.u32()?),
             sync_only: r.bool()?,
+            scope_contracts: r.vec(decode_scope_access_contract)?,
         })
     })?;
     Ok(DynDef {
@@ -1099,6 +1124,11 @@ fn encode_rvalue(w: &mut Writer, rv: &Rvalue) {
             encode_operand(w, ptr);
             encode_operand(w, count);
         }
+        Rvalue::UnsizeDyn { operand, to } => {
+            w.u8(18);
+            encode_operand(w, operand);
+            w.u32(to.0);
+        }
     }
 }
 fn decode_rvalue(r: &mut Reader<'_>) -> Result<Rvalue, WireError> {
@@ -1204,6 +1234,10 @@ fn decode_rvalue(r: &mut Reader<'_>) -> Result<Rvalue, WireError> {
         17 => Ok(Rvalue::PtrAdd {
             ptr: decode_operand(r)?,
             count: decode_operand(r)?,
+        }),
+        18 => Ok(Rvalue::UnsizeDyn {
+            operand: decode_operand(r)?,
+            to: TyId(r.u32()?),
         }),
         t => Err(WireError::InvalidTag("Rvalue", t)),
     }
@@ -1865,11 +1899,9 @@ fn decode_function(r: &mut Reader<'_>) -> Result<Function, WireError> {
             write: r.bool()?,
         }),
         13 => Ok(StateContractClause::ExportedReceiverWhole),
-        14 => Ok(StateContractClause::ScopeAccess {
-            scope_region: r.u32()?,
-            write: r.bool()?,
-            place: r.bool()?,
-        }),
+        14 => Ok(StateContractClause::ScopeAccess(Box::new(
+            decode_scope_access_contract(r)?,
+        ))),
         15 => Ok(StateContractClause::SyncOnly),
         t => Err(WireError::InvalidTag("StateContractClause", t)),
     })?;
@@ -2395,15 +2427,9 @@ fn encode_state_contract_clause(w: &mut Writer, c: &StateContractClause) {
         StateContractClause::ExportedReceiverWhole => {
             w.u8(13);
         }
-        StateContractClause::ScopeAccess {
-            scope_region,
-            write,
-            place,
-        } => {
+        StateContractClause::ScopeAccess(ref sc) => {
             w.u8(14);
-            w.u32(scope_region);
-            w.bool(write);
-            w.bool(place);
+            encode_scope_access_contract(w, sc.as_ref());
         }
         StateContractClause::SyncOnly => {
             w.u8(15);

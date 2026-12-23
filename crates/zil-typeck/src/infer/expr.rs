@@ -159,6 +159,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     | TyData::ImplCallable { .. }
                     | TyData::OpaqueReturn { .. }
                     | TyData::Dyn { .. }
+                    | TyData::DynCallable { .. }
                     | TyData::BoxDyn { .. }
                     | TyData::Param(_)
                     | TyData::SelfParam
@@ -805,6 +806,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         | TyData::ImplCallable { .. }
                         | TyData::OpaqueReturn { .. }
                         | TyData::Dyn { .. }
+                        | TyData::DynCallable { .. }
                         | TyData::BoxDyn { .. }
                         | TyData::Opaque(_)
                         | TyData::Param(_)
@@ -877,6 +879,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             | TyData::ImplCallable { .. }
                             | TyData::OpaqueReturn { .. }
                             | TyData::Dyn { .. }
+                            | TyData::DynCallable { .. }
                             | TyData::BoxDyn { .. }
                             | TyData::Param(_)
                             | TyData::SelfParam
@@ -1011,6 +1014,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 ..
             } => {
                 let exp = if let TyData::ImplCallable {
+                    params: ep,
+                    result: er,
+                    ..
+                }
+                | TyData::DynCallable {
                     params: ep,
                     result: er,
                     ..
@@ -1176,6 +1184,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     span: expr.span,
                 }
             }
+            ast::ExprKind::Call { callee, arguments } => {
+                self.call_with_expected(callee, arguments, Some(expected), expr.span)
+            }
             ast::ExprKind::Place { expr: inner, scope } => {
                 let et = self.types.shallow(expected);
                 let exp_pointee = if let TyData::ScopePtr { pointee, .. } = *self.types.data(et) {
@@ -1205,7 +1216,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ast::ExprKind::Pipeline { .. }
             | ast::ExprKind::Member { .. }
             | ast::ExprKind::TypeApply { .. }
-            | ast::ExprKind::Call { .. }
             | ast::ExprKind::Index { .. }
             | ast::ExprKind::Slice { .. }
             | ast::ExprKind::Record { .. }
@@ -1337,8 +1347,19 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         };
         let value = match expected_pointee {
             Some(exp) => {
-                let v = self.infer_expected(inner, exp);
-                self.coerce_value(v, exp, inner.span)
+                let exp_norm = self.normalize(exp);
+                if matches!(self.types.data(exp_norm), TyData::Dyn { .. }) {
+                    self.infer(inner)
+                } else if matches!(self.types.data(exp_norm), TyData::DynCallable { .. }) {
+                    if matches!(inner.kind, ast::ExprKind::Closure { .. }) {
+                        self.infer_expected(inner, exp_norm)
+                    } else {
+                        self.infer(inner)
+                    }
+                } else {
+                    let v = self.infer_expected(inner, exp);
+                    self.coerce_value(v, exp, inner.span)
+                }
             }
             None => self.infer(inner),
         };
@@ -1697,6 +1718,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::ImplCallable { .. }
             | TyData::OpaqueReturn { .. }
             | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
             | TyData::BoxDyn { .. }
             | TyData::Param(_)
             | TyData::SelfParam
@@ -1792,6 +1814,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::ImplCallable { .. }
             | TyData::OpaqueReturn { .. }
             | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
             | TyData::BoxDyn { .. }
             | TyData::Param(_)
             | TyData::SelfParam
@@ -1889,6 +1912,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     | TyData::ImplCallable { .. }
                     | TyData::OpaqueReturn { .. }
                     | TyData::Dyn { .. }
+                    | TyData::DynCallable { .. }
                     | TyData::BoxDyn { .. }
                     | TyData::Param(_)
                     | TyData::SelfParam
