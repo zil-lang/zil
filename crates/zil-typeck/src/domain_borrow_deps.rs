@@ -1135,6 +1135,29 @@ struct PlaceInfo {
     is_direct_local: bool,
 }
 
+#[derive(Clone)]
+enum MiniCleanup<'a> {
+    Defer(&'a Expr),
+    ForClose {
+        iter_local: MiniSlot,
+        iter_ty: Ty,
+        close_fn: Option<FnRef>,
+    },
+}
+
+#[derive(Clone, Default)]
+struct MiniScopeFrame<'a> {
+    has_task_scope: bool,
+    cleanups: Vec<MiniCleanup<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct MiniLoopFrame {
+    continue_bb: usize,
+    break_bb: usize,
+    frame_depth: usize,
+}
+
 struct MiniCfgBuilder<'a> {
     owner_fn: usize,
     items: &'a Items<'a>,
@@ -1147,9 +1170,9 @@ struct MiniCfgBuilder<'a> {
     next_slot: usize,
     blocks: Vec<MiniBlock>,
     cur_bb: Option<usize>,
-    loop_stack: Vec<(usize, usize)>,
-    defer_scopes: Vec<Vec<&'a Expr>>,
-    task_scope_depths: Vec<bool>,
+    loop_stack: Vec<MiniLoopFrame>,
+    frames: Vec<MiniScopeFrame<'a>>,
+    in_defer_unwind: bool,
 }
 
 impl<'a> MiniCfgBuilder<'a> {
@@ -1178,13 +1201,16 @@ impl<'a> MiniCfgBuilder<'a> {
             blocks: vec![MiniBlock::default()],
             cur_bb: Some(0),
             loop_stack: Vec::new(),
-            defer_scopes: Vec::new(),
-            task_scope_depths: Vec::new(),
+            frames: Vec::new(),
+            in_defer_unwind: false,
         };
         let tail = b.lower_expr(body);
         if b.cur_bb.is_some() {
-            b.emit(MiniOp::Return(tail));
-            b.cur_bb = None;
+            b.unwind_frames_to(0);
+            if b.cur_bb.is_some() {
+                b.emit(MiniOp::Return(tail));
+                b.cur_bb = None;
+            }
         }
         let mut cfg = MiniCfg {
             num_slots: b.next_slot,
@@ -1227,34 +1253,91 @@ impl<'a> MiniCfgBuilder<'a> {
         }
     }
 
-    fn emit_active_defers_from(&mut self, start_depth: usize) {
-        let scopes_to_run: Vec<Vec<&'a Expr>> = self.defer_scopes[start_depth..]
-            .iter()
-            .rev()
-            .cloned()
-            .collect();
-        for scope_defers in scopes_to_run {
-            for d in scope_defers.into_iter().rev() {
-                if self.cur_bb.is_none() {
-                    return;
-                }
-                let _ = self.lower_expr(d);
+    fn emit_for_close_cleanup(
+        &mut self,
+        iter_local: MiniSlot,
+        iter_ty: Ty,
+        close_fn: Option<FnRef>,
+    ) {
+        let close_susp = match close_fn {
+            Some(cf) => self
+                .fn_uncond_susp
+                .get(cf.0 as usize)
+                .copied()
+                .unwrap_or(false),
+            None => {
+                let ity = self.types.shallow(iter_ty);
+                matches!(self.types.data(ity), TyData::Param(_))
             }
-        }
-    }
-
-    fn emit_task_scope_drain_from(&mut self, start_depth: usize) {
-        if self.task_scope_depths[start_depth..].iter().any(|&has| has) && self.cur_bb.is_some() {
+        };
+        if close_susp {
             let dst = self.fresh_slot();
+            let kind = match close_fn {
+                Some(cf) => MiniCallKind::Direct {
+                    callee: cf,
+                    invoked_closure_args: Vec::new(),
+                },
+                None => MiniCallKind::SuspendOp,
+            };
             self.emit(MiniOp::Call {
-                kind: MiniCallKind::SuspendOp,
-                args: Vec::new(),
+                kind,
+                args: vec![iter_local],
                 writable_args: Vec::new(),
                 dst,
                 dst_carry_ptr: false,
                 dst_carry_borrow: false,
                 may_suspend: true,
             });
+        } else {
+            self.emit(MiniOp::Use(iter_local));
+        }
+    }
+
+    /// Unwinds active scope frames from innermost down to `start_depth` in the
+    /// exact order used by IR lowering (`build/builder.rs::unwind_to_range`):
+    /// for each frame from innermost to outermost, drain any active task scope
+    /// first, then run registered cleanups (`defer`, `ForClose`) in LIFO order.
+    fn unwind_frames_to(&mut self, start_depth: usize) {
+        let start_depth = start_depth.min(self.frames.len());
+        let frames_to_run: Vec<MiniScopeFrame<'a>> =
+            self.frames[start_depth..].iter().rev().cloned().collect();
+        for frame in frames_to_run {
+            if self.cur_bb.is_none() {
+                return;
+            }
+            if frame.has_task_scope {
+                let dst = self.fresh_slot();
+                self.emit(MiniOp::Call {
+                    kind: MiniCallKind::SuspendOp,
+                    args: Vec::new(),
+                    writable_args: Vec::new(),
+                    dst,
+                    dst_carry_ptr: false,
+                    dst_carry_borrow: false,
+                    may_suspend: true,
+                });
+            }
+            for cleanup in frame.cleanups.into_iter().rev() {
+                if self.cur_bb.is_none() {
+                    return;
+                }
+                match cleanup {
+                    MiniCleanup::Defer(d) => {
+                        if !self.in_defer_unwind {
+                            self.in_defer_unwind = true;
+                            let _ = self.lower_expr(d);
+                            self.in_defer_unwind = false;
+                        }
+                    }
+                    MiniCleanup::ForClose {
+                        iter_local,
+                        iter_ty,
+                        close_fn,
+                    } => {
+                        self.emit_for_close_cleanup(iter_local, iter_ty, close_fn);
+                    }
+                }
+            }
         }
     }
 
@@ -1472,8 +1555,19 @@ impl<'a> MiniCfgBuilder<'a> {
             | ExprKind::ClosureFnRef(_)
             | ExprKind::ScopeArenaNew { .. }
             | ExprKind::ScopeArenaReset { .. }
-            | ExprKind::PoolNew
-            | ExprKind::TaskScopeNew => {
+            | ExprKind::PoolNew => {
+                let dst = self.fresh_slot();
+                self.emit(MiniOp::Assign {
+                    dst,
+                    rhs: MiniRhs::Clear,
+                    strong: true,
+                });
+                dst
+            }
+            ExprKind::TaskScopeNew => {
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.has_task_scope = true;
+                }
                 let dst = self.fresh_slot();
                 self.emit(MiniOp::Assign {
                     dst,
@@ -1867,40 +1961,20 @@ impl<'a> MiniCfgBuilder<'a> {
                 body,
                 ..
             } => {
+                let frame_depth = self.frames.len();
+                self.frames.push(MiniScopeFrame {
+                    has_task_scope: false,
+                    cleanups: vec![MiniCleanup::ForClose {
+                        iter_local: iter_local.0 as usize,
+                        iter_ty: *iter_ty,
+                        close_fn: *close_fn,
+                    }],
+                });
                 let res = self.lower_expr(body);
-                let iloc = iter_local.0 as usize;
-                let close_susp = match *close_fn {
-                    Some(cf) => self
-                        .fn_uncond_susp
-                        .get(cf.0 as usize)
-                        .copied()
-                        .unwrap_or(false),
-                    None => {
-                        let ity = self.types.shallow(*iter_ty);
-                        matches!(self.types.data(ity), TyData::Param(_))
-                    }
-                };
-                if close_susp {
-                    let dst = self.fresh_slot();
-                    let kind = match *close_fn {
-                        Some(cf) => MiniCallKind::Direct {
-                            callee: cf,
-                            invoked_closure_args: Vec::new(),
-                        },
-                        None => MiniCallKind::SuspendOp,
-                    };
-                    self.emit(MiniOp::Call {
-                        kind,
-                        args: vec![iloc],
-                        writable_args: Vec::new(),
-                        dst,
-                        dst_carry_ptr: false,
-                        dst_carry_borrow: false,
-                        may_suspend: true,
-                    });
-                } else {
-                    self.emit(MiniOp::Use(iloc));
+                if self.cur_bb.is_some() {
+                    self.unwind_frames_to(frame_depth);
                 }
+                self.frames.pop();
                 res
             }
             ExprKind::Go {
@@ -2475,9 +2549,11 @@ impl<'a> MiniCfgBuilder<'a> {
                 self.link(entry_bb, ok_bb);
 
                 self.cur_bb = Some(err_bb);
-                self.emit_active_defers_from(0);
-                self.emit_task_scope_drain_from(0);
-                self.emit(MiniOp::Return(islot));
+                self.unwind_frames_to(0);
+                if self.cur_bb.is_some() {
+                    self.emit(MiniOp::Return(islot));
+                    self.cur_bb = None;
+                }
 
                 self.cur_bb = Some(ok_bb);
                 let dst = self.fresh_slot();
@@ -2624,21 +2700,8 @@ impl<'a> MiniCfgBuilder<'a> {
                 res_slot
             }
             ExprKind::Block(stmts) => {
-                let has_task_scope = stmts.iter().any(|s| {
-                    matches!(
-                        s,
-                        Stmt::Let {
-                            init: Expr {
-                                kind: ExprKind::TaskScopeNew,
-                                ..
-                            },
-                            ..
-                        }
-                    )
-                });
-                let scope_depth = self.defer_scopes.len();
-                self.defer_scopes.push(Vec::new());
-                self.task_scope_depths.push(has_task_scope);
+                let scope_depth = self.frames.len();
+                self.frames.push(MiniScopeFrame::default());
 
                 let mut last = None;
                 let len = stmts.len();
@@ -2668,8 +2731,8 @@ impl<'a> MiniCfgBuilder<'a> {
                             }
                         }
                         Stmt::Defer(d) => {
-                            if let Some(top) = self.defer_scopes.last_mut() {
-                                top.push(d);
+                            if let Some(top) = self.frames.last_mut() {
+                                top.cleanups.push(MiniCleanup::Defer(d));
                             }
                             last = None;
                         }
@@ -2689,13 +2752,9 @@ impl<'a> MiniCfgBuilder<'a> {
                     }
                 };
                 if self.cur_bb.is_some() {
-                    self.emit_active_defers_from(scope_depth);
-                    if has_task_scope {
-                        self.emit_task_scope_drain_from(scope_depth);
-                    }
+                    self.unwind_frames_to(scope_depth);
                 }
-                self.defer_scopes.pop();
-                self.task_scope_depths.pop();
+                self.frames.pop();
                 res
             }
             ExprKind::Loop(body) => {
@@ -2705,9 +2764,19 @@ impl<'a> MiniCfgBuilder<'a> {
                 let hdr_bb = self.new_block();
                 let exit_bb = self.new_block();
                 self.link(entry_bb, hdr_bb);
-                self.loop_stack.push((hdr_bb, exit_bb));
+                let frame_depth = self.frames.len();
+                self.loop_stack.push(MiniLoopFrame {
+                    continue_bb: hdr_bb,
+                    break_bb: exit_bb,
+                    frame_depth,
+                });
+                self.frames.push(MiniScopeFrame::default());
                 self.cur_bb = Some(hdr_bb);
                 let _ = self.lower_expr(body);
+                if self.cur_bb.is_some() {
+                    self.unwind_frames_to(frame_depth);
+                }
+                self.frames.pop();
                 if let Some(end_body) = self.cur_bb {
                     self.link(end_body, hdr_bb);
                 }
@@ -2738,9 +2807,19 @@ impl<'a> MiniCfgBuilder<'a> {
                     self.link(after_cond, exit_bb);
                 }
 
-                self.loop_stack.push((hdr_bb, exit_bb));
+                let frame_depth = self.frames.len();
+                self.loop_stack.push(MiniLoopFrame {
+                    continue_bb: hdr_bb,
+                    break_bb: exit_bb,
+                    frame_depth,
+                });
+                self.frames.push(MiniScopeFrame::default());
                 self.cur_bb = Some(body_bb);
                 let _ = self.lower_expr(body);
+                if self.cur_bb.is_some() {
+                    self.unwind_frames_to(frame_depth);
+                }
+                self.frames.pop();
                 if let Some(end_body) = self.cur_bb {
                     self.link(end_body, hdr_bb);
                 }
@@ -2756,28 +2835,36 @@ impl<'a> MiniCfgBuilder<'a> {
                 dst
             }
             ExprKind::Break(depth) => {
-                if let Some(from) = self.cur_bb {
-                    if let Some(&(_, break_bb)) = self
+                if self.cur_bb.is_some() {
+                    if let Some(lf) = self
                         .loop_stack
                         .len()
                         .checked_sub(1 + *depth)
                         .and_then(|i| self.loop_stack.get(i))
+                        .copied()
                     {
-                        self.link(from, break_bb);
+                        self.unwind_frames_to(lf.frame_depth);
+                        if let Some(from) = self.cur_bb {
+                            self.link(from, lf.break_bb);
+                        }
                     }
                     self.cur_bb = None;
                 }
                 self.fresh_slot()
             }
             ExprKind::Continue(depth) => {
-                if let Some(from) = self.cur_bb {
-                    if let Some(&(cont_bb, _)) = self
+                if self.cur_bb.is_some() {
+                    if let Some(lf) = self
                         .loop_stack
                         .len()
                         .checked_sub(1 + *depth)
                         .and_then(|i| self.loop_stack.get(i))
+                        .copied()
                     {
-                        self.link(from, cont_bb);
+                        self.unwind_frames_to(lf.frame_depth);
+                        if let Some(from) = self.cur_bb {
+                            self.link(from, lf.continue_bb);
+                        }
                     }
                     self.cur_bb = None;
                 }
@@ -2796,10 +2883,11 @@ impl<'a> MiniCfgBuilder<'a> {
                     s
                 };
                 if self.cur_bb.is_some() {
-                    self.emit_active_defers_from(0);
-                    self.emit_task_scope_drain_from(0);
-                    self.emit(MiniOp::Return(rslot));
-                    self.cur_bb = None;
+                    self.unwind_frames_to(0);
+                    if self.cur_bb.is_some() {
+                        self.emit(MiniOp::Return(rslot));
+                        self.cur_bb = None;
+                    }
                 }
                 self.fresh_slot()
             }

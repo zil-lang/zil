@@ -2522,3 +2522,343 @@ fn serial_verify_unbounded_65_params_and_65_captures_solve_and_check() {
     let neg_65_cap_src = build_65_cap_src(true);
     verify_both_reject("neg_65_caps", &neg_65_cap_src);
 }
+
+/// Regression for cleanup unwind fidelity in `domain_borrow_deps.rs` (natural exit,
+/// `break`, `continue`, error propagation `!`, and same-frame `TaskScope` drain
+/// ordered BEFORE `defer`, matching `build/builder.rs::unwind_to_range`).
+/// Verifies `EffectiveFnSig.domain_borrow_deps`, fingerprint + compat break,
+/// dual-backend native execution of scalar controls, AND rejection by driver,
+/// `zil-solve`, and `zil-check` for all borrow-crossing variants.
+#[test]
+fn effective_fn_sig_and_serial_verify_unwind_defer_break_continue_try_task_scope() {
+    use zil_typeck::{
+        EffectiveDomainBorrowDep, EffectiveSigBreak, check_effective_sig_compat,
+        extract_effective_signature,
+    };
+
+    let dir = temp_dir("unwind-defer-paths");
+
+    let extract_deps = |src: &str, fn_name: &str| {
+        let su = SourceUnit::new(FileId(0), ModuleId(0), "mod_u", src);
+        let parsed = zil_syntax::parse(&su);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "parse failed for {fn_name}: {:?}",
+            parsed.diagnostics
+        );
+        let sig = extract_effective_signature(
+            &[zil_typeck::ModuleInput {
+                path: "mod_u".into(),
+                ast: &parsed.module,
+            }],
+            0,
+            src,
+        )
+        .unwrap_or_else(|e| panic!("extract_effective_signature failed for {fn_name}: {e:?}"));
+        let f = sig
+            .functions
+            .get(fn_name)
+            .unwrap_or_else(|| panic!("missing effective sig for {fn_name}"));
+        let deps = f.domain_borrow_deps.clone();
+        (sig, deps)
+    };
+
+    let verify_both_reject = |label: &str, src: &str| {
+        check_rejected(
+            &dir,
+            label,
+            src,
+            &["cannot hold borrow of serialized scope domain"],
+        );
+        let su = SourceUnit::new(FileId(0), ModuleId(0), "main", src);
+        let parsed = zil_syntax::parse(&su);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "{label} parse failed: {:?}",
+            parsed.diagnostics
+        );
+        let lowered = zil_typeck::lower_program(
+            &[zil_typeck::ModuleInput {
+                path: "main".into(),
+                ast: &parsed.module,
+            }],
+            zil_typeck::Limits::default(),
+            None,
+        )
+        .unwrap_or_else(|d| panic!("{label} lowering unexpectedly failed: {d:?}"));
+        let wire = encode_module(&lowered.module);
+        let decoded = decode_module(&wire).expect("decode wire");
+        let solve_err = zil_solve::solve_module(&decoded, Budget { steps: 500_000 })
+            .expect_err(&format!("{label} MUST be rejected by zil-solve"));
+        let dummy_cert = zil_ir::body::Certificate {
+            functions: decoded
+                .functions
+                .iter()
+                .enumerate()
+                .map(|(i, _)| zil_ir::body::FunctionCertificate {
+                    function: zil_ir::body::FnId(i as u32),
+                    invariants: Vec::new(),
+                })
+                .collect(),
+        };
+        let check_err = check_module(decoded, &dummy_cert, CheckBudget { steps: 500_000 })
+            .expect_err(&format!("{label} MUST be rejected by zil-check"));
+        let msg_s = format!("{solve_err:?}");
+        let msg_c = format!("{check_err:?}");
+        assert!(
+            msg_s.contains("cannot hold borrow of serialized scope domain"),
+            "{label}: expected serial borrow barrier from zil-solve, got: {solve_err:?}"
+        );
+        assert!(
+            msg_c.contains("cannot hold borrow of serialized scope domain"),
+            "{label}: expected serial borrow barrier from zil-check, got: {check_err:?}"
+        );
+    };
+
+    // 1. All 5 exit paths (natural, break, continue, error `!`, and TaskScope-before-defer)
+    //    checked together in one library module for exact `EffectiveFnSig::domain_borrow_deps`.
+    let lib_src = r#"
+pub struct State { pub count: i64, }
+pub struct Err {}
+
+fn pause_ok() -> i64!Err {
+    yield_now()
+    return 1i64
+}
+
+pub fn natural_borrow<@w>(s: State@w) -> i64 with @w^ {
+    var result: i64 = 0
+    if true {
+        let r = s.count^
+        defer { result = r.* }
+        yield_now()
+    }
+    return result
+}
+
+pub fn natural_scalar<@w>(s: State@w) -> i64 with @w^ {
+    var result: i64 = 0
+    if true {
+        let v = s.count
+        defer { result = v }
+        yield_now()
+    }
+    return result
+}
+
+pub fn break_borrow<@w>(s: State@w) -> i64 with @w^ {
+    var result: i64 = 0
+    loop {
+        let r = s.count^
+        defer { result = r.* }
+        yield_now()
+        break
+    }
+    return result
+}
+
+pub fn break_scalar<@w>(s: State@w) -> i64 with @w^ {
+    var result: i64 = 0
+    loop {
+        let v = s.count
+        defer { result = v }
+        yield_now()
+        break
+    }
+    return result
+}
+
+pub fn continue_borrow<@w>(s: State@w) -> i64 with @w^ {
+    var result: i64 = 0
+    var i: i64 = 0
+    while i < 1 {
+        i += 1
+        let r = s.count^
+        defer { result = r.* }
+        yield_now()
+        continue
+    }
+    return result
+}
+
+pub fn continue_scalar<@w>(s: State@w) -> i64 with @w^ {
+    var result: i64 = 0
+    var i: i64 = 0
+    while i < 1 {
+        i += 1
+        let v = s.count
+        defer { result = v }
+        yield_now()
+        continue
+    }
+    return result
+}
+
+pub fn try_borrow<@w>(s: State@w) -> i64!Err with @w^ {
+    var result: i64 = 0
+    if true {
+        let r = s.count^
+        defer { result = r.* }
+        let _ = pause_ok()!
+    }
+    return result
+}
+
+pub fn try_scalar<@w>(s: State@w) -> i64!Err with @w^ {
+    var result: i64 = 0
+    if true {
+        let v = s.count
+        defer { result = v }
+        let _ = pause_ok()!
+    }
+    return result
+}
+
+pub fn task_scope_then_defer_borrow<@w>(s: State@w) -> i64 with @w^ {
+    var result: i64 = 0
+    ts: {
+        let r = s.count^
+        defer { result = r.* }
+        let _ = go@ts () => { yield_now() }
+    }
+    return result
+}
+
+pub fn task_scope_then_defer_scalar<@w>(s: State@w) -> i64 with @w^ {
+    var result: i64 = 0
+    ts: {
+        let v = s.count
+        defer { result = v }
+        let _ = go@ts () => { yield_now() }
+    }
+    return result
+}
+"#;
+    let (_, d_nat_b) = extract_deps(lib_src, "natural_borrow");
+    let (_, d_nat_s) = extract_deps(lib_src, "natural_scalar");
+    let (_, d_brk_b) = extract_deps(lib_src, "break_borrow");
+    let (_, d_brk_s) = extract_deps(lib_src, "break_scalar");
+    let (_, d_cnt_b) = extract_deps(lib_src, "continue_borrow");
+    let (_, d_cnt_s) = extract_deps(lib_src, "continue_scalar");
+    let (_, d_try_b) = extract_deps(lib_src, "try_borrow");
+    let (_, d_try_s) = extract_deps(lib_src, "try_scalar");
+    let (_, d_ts_b) = extract_deps(lib_src, "task_scope_then_defer_borrow");
+    let (_, d_ts_s) = extract_deps(lib_src, "task_scope_then_defer_scalar");
+
+    let expected_dep = vec![EffectiveDomainBorrowDep::DomainParam { region: 0 }];
+    assert_eq!(d_nat_b, expected_dep, "natural exit + defer must record @w");
+    assert!(
+        d_nat_s.is_empty(),
+        "natural exit scalar defer must be empty"
+    );
+    assert_eq!(d_brk_b, expected_dep, "break + defer must record @w");
+    assert!(d_brk_s.is_empty(), "break scalar defer must be empty");
+    assert_eq!(d_cnt_b, expected_dep, "continue + defer must record @w");
+    assert!(d_cnt_s.is_empty(), "continue scalar defer must be empty");
+    assert_eq!(d_try_b, expected_dep, "try `!` + defer must record @w");
+    assert!(d_try_s.is_empty(), "try `!` scalar defer must be empty");
+    assert_eq!(
+        d_ts_b, expected_dep,
+        "same-frame TaskScope drain before defer must record @w"
+    );
+    assert!(
+        d_ts_s.is_empty(),
+        "same-frame TaskScope drain with scalar defer must be empty"
+    );
+
+    // 2. Fingerprint + `EffectiveSigBreak::GainedDomainBorrowDep` for break and continue upgrades.
+    for (tag, scalar_body, borrow_body) in [
+        (
+            "break",
+            "loop { let v = s.count; defer { result = v }; yield_now(); break }",
+            "loop { let r = s.count^; defer { result = r.* }; yield_now(); break }",
+        ),
+        (
+            "continue",
+            "var i: i64 = 0; while i < 1 { i += 1; let v = s.count; defer { result = v }; yield_now(); continue }",
+            "var i: i64 = 0; while i < 1 { i += 1; let r = s.count^; defer { result = r.* }; yield_now(); continue }",
+        ),
+    ] {
+        let v1 = format!(
+            "pub struct State {{ pub count: i64, }}\n\
+             pub fn touch<@w>(s: State@w) -> i64 with @w^ {{ var result: i64 = 0; {scalar_body}; return result }}\n"
+        );
+        let v2 = format!(
+            "pub struct State {{ pub count: i64, }}\n\
+             pub fn touch<@w>(s: State@w) -> i64 with @w^ {{ var result: i64 = 0; {borrow_body}; return result }}\n"
+        );
+        let (sig1, deps1) = extract_deps(&v1, "touch");
+        let (sig2, deps2) = extract_deps(&v2, "touch");
+        assert!(deps1.is_empty(), "{tag} v1 scalar must have empty deps");
+        assert_eq!(deps2, expected_dep, "{tag} v2 borrow must record @w");
+        assert_ne!(
+            sig1.fingerprint(),
+            sig2.fingerprint(),
+            "{tag} defer-unwind upgrade must change EffectiveModuleSignature fingerprint"
+        );
+        let breaks = check_effective_sig_compat(&sig1, &sig2);
+        assert!(
+            breaks.iter().any(|b| matches!(
+                b,
+                EffectiveSigBreak::GainedDomainBorrowDep {
+                    item,
+                    dep: EffectiveDomainBorrowDep::DomainParam { region: 0 }
+                } if item == "touch"
+            )),
+            "{tag}: expected GainedDomainBorrowDep break, got: {breaks:?}"
+        );
+        assert!(
+            check_effective_sig_compat(&sig2, &sig1).is_empty(),
+            "{tag}: downgrading borrow -> scalar must remain compatible"
+        );
+    }
+
+    // 3. End-to-end scalar positive controls (dual-backend native execution inside `serial @w {}`).
+    let pos_all_src = format!(
+        "{lib_src}\n\
+        fn main() -> i32 {{\n\
+            w: {{\n\
+                let st = State {{ count: 10 }}@w\n\
+                var sum: i64 = 0\n\
+                serial @w {{\n\
+                    sum += natural_scalar(st)\n\
+                    sum += break_scalar(st)\n\
+                    sum += continue_scalar(st)\n\
+                    sum += try_scalar(st) ?? 0\n\
+                    sum += task_scope_then_defer_scalar(st)\n\
+                }}\n\
+                if sum == 50 {{ return 50 }}\n\
+                return 1\n\
+            }}\n\
+        }}\n"
+    );
+    let pos_entry = write_source(&dir, "pos_unwind_defer_all.zil", &pos_all_src);
+    assert_eq!(build_and_run_dual(&dir, &pos_entry), 50);
+
+    // 4. End-to-end borrow negative controls: EVERY path MUST be rejected by driver,
+    //    `zil-solve`, AND `zil-check`!
+    for (label, call_stmt) in [
+        ("neg_natural_defer", "let _ = natural_borrow(st)"),
+        ("neg_break_defer", "let _ = break_borrow(st)"),
+        ("neg_continue_defer", "let _ = continue_borrow(st)"),
+        ("neg_try_defer", "let _ = try_borrow(st)"),
+        (
+            "neg_task_scope_before_defer",
+            "let _ = task_scope_then_defer_borrow(st)",
+        ),
+    ] {
+        let neg_src = format!(
+            "{lib_src}\n\
+            fn main() -> i32 {{\n\
+                w: {{\n\
+                    let st = State {{ count: 10 }}@w\n\
+                    serial @w {{\n\
+                        {call_stmt}\n\
+                    }}\n\
+                    return 0\n\
+                }}\n\
+            }}\n"
+        );
+        verify_both_reject(label, &neg_src);
+    }
+}
