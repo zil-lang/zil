@@ -77,10 +77,7 @@ fn from_trusted_utf8(source: [u8]^, byte_limit: i64) -> String!Error {
         if !data.reserve(source.len()) { return Error.Allocation }
         var at: i64 = 0
         while at < source.len() {
-            data.try_push(source[at]) match {
-                .ok(_) => {},
-                .err(_) => { return Error.Internal }
-            }
+            data.push(source[at])
             at += 1
         }
     }
@@ -312,10 +309,7 @@ fn append_bytes_bounded(out: Vec<u8>~, slice: [u8]^, byte_limit: i64) -> void!Er
     }
     var at: i64 = 0
     while at < slice.len() {
-        out.try_push(slice[at]) match {
-            .ok(_) => {},
-            .err(_) => { return Error.Internal }
-        }
+        out.push(slice[at])
         at += 1
     }
     return ()

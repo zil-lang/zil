@@ -318,3 +318,228 @@ pub fn main() -> i32 {
 "#;
     check_rejected(&dir, "linear_vec.zil", src, ResultCategory::SafeReject, "");
 }
+
+#[test]
+fn vec_ir_emits_exact_nonneg_i64_range_and_checked_overflow_intrinsics() {
+    let dir = temp_dir("owned-vec-range-ir");
+    let src = r#"
+fn sum_vec(v: Vec<i64>^) -> i64 {
+    let s: [i64]^ = v.as_slice()
+    var i: i64 = 0
+    var acc: i64 = 0
+    while i < s.len() {
+        acc = acc + s[i]
+        i = i + 1
+    }
+    return acc
+}
+
+pub fn main() -> i32 {
+    var xs: Vec<i64> = Vec.new()
+    if !xs.reserve(4) { return 1 }
+    xs.push(10)
+    xs.push(20)
+    xs.push(12)
+    if xs.len() != 3 || xs.capacity() < 4 { return 2 }
+    if sum_vec(xs^) != 42 { return 3 }
+    return 0
+}
+"#;
+    let entry = write_source(&dir, "main.zil", src);
+
+    let lowered = zil_typeck::lower_source("vec_range_ir.zil", src)
+        .unwrap_or_else(|d| panic!("lower_source failed: {d:?}"));
+    let cert = zil_solve::solve_module(&lowered.module, zil_solve::Budget { steps: 300_000 })
+        .unwrap_or_else(|e| panic!("solve failed: {e:?}"));
+    let verified = zil_check::check_module(
+        lowered.module,
+        &cert,
+        zil_check::CheckBudget { steps: 300_000 },
+    )
+    .unwrap_or_else(|e| panic!("check failed: {e:?}"));
+    let ir = zil_backend_llvm::emit_verified_body(&verified, true)
+        .unwrap_or_else(|e| panic!("emit_verified_body failed: {e:?}"));
+    zil_backend_llvm::build_structured_module(
+        &ir,
+        &zil_base::TargetProfile::host_llvm().triple,
+        "vec-range-ir-fp",
+    )
+    .unwrap_or_else(|e| panic!("build_structured_module failed: {e:?}"));
+
+    assert!(
+        ir.contains("!{i64 0, i64 -9223372036854775808}"),
+        "expected proven non-negative i64 !range metadata [0, i64::MIN) in IR"
+    );
+    assert!(
+        !ir.contains("4611686018427387904"),
+        "unproven 2^62 !range upper bound must not appear in IR"
+    );
+    assert!(
+        ir.contains("@llvm.smul.with.overflow.i64"),
+        "expected checked multiplication intrinsic in Vec realloc helper"
+    );
+    assert!(
+        ir.contains("@llvm.sadd.with.overflow.i64"),
+        "expected checked addition intrinsic in VecPush capacity doubling"
+    );
+
+    // Verify both Clang and LLVM-C API backends accept, optimize, and execute cleanly.
+    build_and_run_dual_with_c(&dir, &entry, &[]);
+}
+
+#[test]
+fn vec_reserve_rejects_negative_and_byte_overflow_and_handles_zst_natively() {
+    let dir = temp_dir("owned-vec-overflow-and-zst");
+    let src = r#"
+pub fn main() -> i32 {
+    // 1. Populated Vec<i64> (elem_sz = 8): negative & byte-size overflowing reserves
+    // must fail cleanly (`false`) while preserving original header and elements.
+    var xs: Vec<i64> = Vec.new()
+    xs.push(11)
+    xs.push(22)
+    xs.push(33)
+    let orig_cap = xs.capacity()
+    if xs.reserve(-1) { return 1 }
+    if xs.reserve(-9223372036854775807 - 1) { return 2 }
+    // (1 << 61) + 1 = 2305843009213693953: `need * 8` wraps to 8 bytes mod 2^64!
+    // Unchecked multiply would allocate 8 bytes and return `true` with fake cap.
+    if xs.reserve(2305843009213693953) { return 3 }
+    // i64::MAX also overflows `need * 8`.
+    if xs.reserve(9223372036854775807) { return 4 }
+    if xs.len() != 3 || xs.capacity() != orig_cap { return 5 }
+    if xs[0] != 11 || xs[1] != 22 || xs[2] != 33 { return 6 }
+    if !xs.reserve(0) { return 7 }
+    if xs.capacity() != orig_cap { return 8 }
+
+    // 2. Empty Vec<i64>: reserve(0) succeeds without alloc; negative & overflow fail.
+    var empty: Vec<i64> = Vec.new()
+    if !empty.reserve(0) { return 9 }
+    if empty.capacity() != 0 { return 10 }
+    if empty.reserve(-1) { return 11 }
+    if empty.reserve(2305843009213693953) { return 12 }
+    if empty.capacity() != 0 { return 13 }
+
+    // 3. Zero-sized element type `[i64; 0]` (`elem_sz == 0`): no div-by-zero,
+    // no `realloc(p, 0)` failure, clean growth & drop.
+    var zs: Vec<[i64; 0]> = Vec.new()
+    if zs.reserve(-1) { return 14 }
+    if !zs.reserve(4) { return 15 }
+    if zs.capacity() < 4 { return 16 }
+    var i: i64 = 0
+    while i < 12 {
+        zs.push([])
+        i = i + 1
+    }
+    if zs.len() != 12 || zs.capacity() < 12 { return 17 }
+    zs.pop() match {
+        Option.Some(_) => {}
+        Option.None() => { return 18 }
+    }
+    if zs.len() != 11 { return 19 }
+    return 0
+}
+"#;
+    let entry = write_source(&dir, "main.zil", src);
+    build_and_run_dual_with_c(&dir, &entry, &[]);
+}
+
+#[test]
+fn vec_push_aborts_cleanly_on_capacity_doubling_and_byte_size_overflow() {
+    use std::process::{Command, Stdio};
+    use zil_driver::{
+        CodegenOptions, CompilationSession, CompileOptions, NativeBackend, Optimization, Stage,
+    };
+
+    let dir = temp_dir("owned-vec-push-abort");
+    // Three overflow cases for `Vec<i64>::push` when `len == cap`:
+    //   case 1: cap = 2^61        -> doubled = 2^62, 2^62 * 8 overflows i64 -> abort
+    //   case 2: cap = 2^62        -> old `shl cap, 1` wrapped to i64::MIN; checked sadd caps at i64::MAX -> smul overflows -> abort
+    //   case 3: cap = i64::MAX    -> `at_max` guard aborts immediately before doubling
+    let cases: [(&str, i64); 3] = [
+        ("byte_mul_overflow", 2305843009213693952_i64),
+        ("cap_double_overflow", 4611686018427387904_i64),
+        ("cap_at_i64_max", 9223372036854775807_i64),
+    ];
+
+    let c_helper = write_source(
+        &dir,
+        "set_vec_hdr.c",
+        r#"
+#include <stdint.h>
+void zil_test_set_vec_hdr(void *hdr, int64_t val) {
+    int64_t *fields = (int64_t *)hdr;
+    fields[1] = val;
+    fields[2] = val;
+}
+"#,
+    );
+
+    let mut backends = vec![NativeBackend::Clang];
+    #[cfg(feature = "llvm-api")]
+    backends.push(NativeBackend::LlvmApi);
+
+    for (name, cap_val) in cases {
+        let src = format!(
+            r#"
+extern "C" fn zil_test_set_vec_hdr(hdr: c_void~&, val: i64);
+
+pub fn main() -> i32 {{
+    var v: Vec<i64> = Vec.new()
+    unsafe {{
+        // Set `len = cap = {cap_val}` on a null-data Vec header to test the
+        // grow-path overflow guards without requiring exabytes of RAM.
+        let hdr: c_void~& = v.~&
+        zil_test_set_vec_hdr(hdr, {cap_val})
+    }}
+    v.push(42)
+    return 0
+}}
+"#
+        );
+        let entry = write_source(&dir, &format!("{name}.zil"), &src);
+        for &backend in &backends {
+            let exe = dir.join(format!(
+                "{name}_{backend:?}{}",
+                std::env::consts::EXE_SUFFIX
+            ));
+            let mut session = CompilationSession::new();
+            let opts = CompileOptions {
+                stop_after: Stage::Build,
+                optimization: Optimization::O2,
+                backend,
+                output: Some(exe.clone()),
+                extra_c_sources: vec![c_helper.clone()],
+                codegen: CodegenOptions { units: 1, jobs: 1 },
+                ..CompileOptions::default()
+            };
+            let report = session.compile_path(&entry, &opts);
+            assert_eq!(
+                report.status,
+                ResultCategory::Success,
+                "build failed for {name} ({backend:?}): {:?}",
+                report.diagnostics
+            );
+            let out = Command::new(&exe)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .unwrap_or_else(|e| panic!("failed to run {}: {e}", exe.display()));
+            assert!(
+                !out.status.success(),
+                "{name} ({backend:?}): expected SIGABRT on Vec.push overflow, but exited cleanly with {:?}",
+                out.status
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                assert_eq!(
+                    out.status.signal(),
+                    Some(6),
+                    "{name} ({backend:?}): expected SIGABRT(6), got {:?}",
+                    out.status
+                );
+            }
+        }
+    }
+}

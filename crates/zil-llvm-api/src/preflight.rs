@@ -241,7 +241,16 @@ fn attrs(a: &[Attr], ty: Option<&Ty>) -> Result<()> {
         match (x, ty) {
             (Attr::ZeroExt | Attr::SignExt, Some(Ty::Int(1 | 8 | 16 | 32 | 64))) => {}
             (Attr::NoAlias, Some(Ty::Ptr)) => {}
-            (Attr::NonLazyBind | Attr::NoInline | Attr::NoBuiltin | Attr::NoReturn, None) => {}
+            (
+                Attr::NonLazyBind
+                | Attr::NoInline
+                | Attr::NoBuiltin
+                | Attr::NoReturn
+                | Attr::Cold
+                | Attr::NoUnwind
+                | Attr::WillReturn,
+                None,
+            ) => {}
             _ => return fail("attribute is invalid for its machine ABI position"),
         }
     }
@@ -735,8 +744,15 @@ impl<'a> World<'a> {
                         return fail("calling a global that is not a function");
                     };
                     let sig = &f.signature;
+                    let result_abi_match = sig
+                        .result_attrs
+                        .iter()
+                        .filter(|attr| !matches!(attr, Attr::NoAlias))
+                        .eq(result_attrs
+                            .iter()
+                            .filter(|attr| !matches!(attr, Attr::NoAlias)));
                     if !self.meter.same_type(&sig.result, result)?
-                        || sig.result_attrs != *result_attrs
+                        || !result_abi_match
                         || args.len() < sig.params.len()
                         || (!sig.variadic && args.len() != sig.params.len())
                     {
@@ -1455,12 +1471,20 @@ fn validate_metered<const COLLECT_SCHEDULE: bool>(
                 if let Some(blocks) = &f.blocks {
                     for b in blocks {
                         for inst in &b.instructions {
-                            if let Some(tid) = inst.tbaa {
+                            if let Some(tid) = inst.tbaa() {
                                 if !matches!(inst.op, Op::Load { .. } | Op::Store { .. }) {
                                     return fail("TBAA metadata only valid on Load/Store");
                                 }
                                 if !tbaa_ids.contains(&tid) {
                                     return fail(format!("unknown TBAA metadata node !{tid}"));
+                                }
+                            }
+                            if let Some(rid) = inst.range() {
+                                if !matches!(inst.op, Op::Load { ty: Ty::Int(_), .. }) {
+                                    return fail("range metadata only valid on integer Load");
+                                }
+                                if !tbaa_ids.contains(&rid) {
+                                    return fail(format!("unknown range metadata node !{rid}"));
                                 }
                             }
                         }

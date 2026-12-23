@@ -481,6 +481,7 @@ impl<@c> Viewport<@c> {
 
         var old_visible = replace(self.visible, Vec.new())
         var kept: Vec<VisibleSlot<@self.pool>> = Vec.new()
+        let _ = kept.reserve(old_visible.len())
         loop {
             old_visible.pop() match {
                 Option.None() => { break }
@@ -532,6 +533,7 @@ impl<@c> Viewport<@c> {
             let item_idx = window_items.at(offset).*
             var found_existing = false
             var rest: Vec<VisibleSlot<@self.pool>> = Vec.new()
+            let _ = rest.reserve(kept.len())
             loop {
                 kept.pop() match {
                     Option.None() => { break }
