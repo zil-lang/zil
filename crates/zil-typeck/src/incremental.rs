@@ -76,9 +76,13 @@ pub fn compute_module_dep_records(
 ) -> Vec<ModuleDepRecord> {
     let n = modules.len();
     let suspend_summaries = compute_program_suspend_summaries(modules);
-    let priv_callees: Vec<ModulePrivateCallees<'_>> = modules
+    let priv_callees: Vec<ModulePrivateCallees> = modules
         .iter()
-        .map(|m| ModulePrivateCallees::build(m.ast))
+        .enumerate()
+        .map(|(i, m)| {
+            let src = source_texts.get(i).copied().unwrap_or("");
+            ModulePrivateCallees::build(m.ast, src)
+        })
         .collect();
     let mut export_fps = Vec::with_capacity(n);
     let mut decl_export_fps = Vec::with_capacity(n);
@@ -963,19 +967,21 @@ fn type_ref_may_carry_borrow(ty: &ast::TypeRef) -> bool {
     }
 }
 
-/// Strictly linear `O(AST)` intra-module call graph index used to hash same-module
-/// reachable helper bodies when an exported function conservatively includes its body
-/// for scope/borrow-liveness soundness (`domain_borrow_deps`, `placing_scope_params`,
-/// `task_scope_params`).
+/// Strictly linear `O(AST + V + E)` intra-module call graph digest index.
+///
+/// Each function's span-independent text is hashed ONCE into a 32-byte digest,
+/// cycles are condensed via iterative Tarjan SCC, and each SCC's transitive
+/// callee digest is memoized bottom-up in reverse topological order. Lookups
+/// from `hash_fn_signature` are `O(1)` (writing one 32-byte digest).
 #[derive(Default)]
-pub(crate) struct ModulePrivateCallees<'a> {
-    fns: Vec<&'a ast::Function>,
+pub(crate) struct ModulePrivateCallees {
     ptr_to_idx: HashMap<usize, usize>,
-    direct_callees: Vec<Vec<usize>>,
+    scc_of: Vec<usize>,
+    scc_digest: Vec<Fingerprint>,
 }
 
-impl<'a> ModulePrivateCallees<'a> {
-    pub(crate) fn build(ast_mod: &'a ast::Module) -> Self {
+impl ModulePrivateCallees {
+    pub(crate) fn build<'a>(ast_mod: &'a ast::Module, src: &str) -> Self {
         let mut fns: Vec<&'a ast::Function> = Vec::new();
         let mut ptr_to_idx: HashMap<usize, usize> = HashMap::new();
         let mut name_to_idxs: HashMap<&'a str, Vec<usize>> = HashMap::new();
@@ -1020,9 +1026,16 @@ impl<'a> ModulePrivateCallees<'a> {
             }
         }
 
-        let mut direct_callees = Vec::with_capacity(fns.len());
-        let mut names_buf: Vec<&'a str> = Vec::new();
+        let n = fns.len();
+        let mut own_fn_digest = Vec::with_capacity(n);
+        let mut direct_callees = Vec::with_capacity(n);
+        let mut names_buf: Vec<&str> = Vec::new();
         for f in &fns {
+            let mut hf = FingerprintBuilder::new();
+            hf.update(b"zil-mod-fn-v1\0");
+            hash_span_slice(&mut hf, src, f.span);
+            own_fn_digest.push(hf.digest());
+
             names_buf.clear();
             collect_fn_referenced_names(&f.body, &mut names_buf);
             let mut edges: Vec<usize> = Vec::new();
@@ -1036,14 +1049,117 @@ impl<'a> ModulePrivateCallees<'a> {
             direct_callees.push(edges);
         }
 
+        // Iterative Tarjan SCC in O(V + E), emitting SCCs in reverse topological order
+        // (sink SCCs first so every outgoing child SCC has a smaller id).
+        struct TarjanFrame {
+            v: usize,
+            edge_idx: usize,
+        }
+        let mut index_counter = 0usize;
+        let mut indices = vec![usize::MAX; n];
+        let mut lowlink = vec![0usize; n];
+        let mut on_stack = vec![false; n];
+        let mut tarjan_stack = Vec::with_capacity(n);
+        let mut call_stack: Vec<TarjanFrame> = Vec::new();
+        let mut sccs: Vec<Vec<usize>> = Vec::new();
+        let mut scc_of = vec![0usize; n];
+
+        for start in 0..n {
+            if indices[start] != usize::MAX {
+                continue;
+            }
+            indices[start] = index_counter;
+            lowlink[start] = index_counter;
+            index_counter += 1;
+            tarjan_stack.push(start);
+            on_stack[start] = true;
+            call_stack.push(TarjanFrame {
+                v: start,
+                edge_idx: 0,
+            });
+
+            while let Some(frame) = call_stack.last_mut() {
+                let v = frame.v;
+                let edges = direct_callees[v].as_slice();
+                if frame.edge_idx < edges.len() {
+                    let w = edges[frame.edge_idx];
+                    frame.edge_idx += 1;
+                    if indices[w] == usize::MAX {
+                        indices[w] = index_counter;
+                        lowlink[w] = index_counter;
+                        index_counter += 1;
+                        tarjan_stack.push(w);
+                        on_stack[w] = true;
+                        call_stack.push(TarjanFrame { v: w, edge_idx: 0 });
+                    } else if on_stack[w] {
+                        lowlink[v] = lowlink[v].min(indices[w]);
+                    }
+                } else {
+                    call_stack.pop();
+                    if let Some(parent) = call_stack.last() {
+                        lowlink[parent.v] = lowlink[parent.v].min(lowlink[v]);
+                    }
+                    if lowlink[v] == indices[v] {
+                        let scc_id = sccs.len();
+                        let mut members = Vec::new();
+                        while let Some(w) = tarjan_stack.pop() {
+                            on_stack[w] = false;
+                            scc_of[w] = scc_id;
+                            members.push(w);
+                            if w == v {
+                                break;
+                            }
+                        }
+                        sccs.push(members);
+                    }
+                }
+            }
+        }
+
+        // Bottom-up 32-byte memoized SCC digest computation in O(V + E).
+        let num_sccs = sccs.len();
+        let mut scc_min_node = vec![usize::MAX; num_sccs];
+        let mut scc_digest = vec![Fingerprint::ZERO; num_sccs];
+        let mut child_sccs: Vec<usize> = Vec::new();
+
+        for scc_id in 0..num_sccs {
+            sccs[scc_id].sort_unstable();
+            if let Some(&first) = sccs[scc_id].first() {
+                scc_min_node[scc_id] = first;
+            }
+            child_sccs.clear();
+            for &u in &sccs[scc_id] {
+                for &w in &direct_callees[u] {
+                    let child = scc_of[w];
+                    if child != scc_id {
+                        child_sccs.push(child);
+                    }
+                }
+            }
+            child_sccs.sort_unstable_by_key(|&c| scc_min_node[c]);
+            child_sccs.dedup();
+
+            let mut hs = FingerprintBuilder::new();
+            hs.update(b"zil-callee-scc-v1\0");
+            hs.update(&(sccs[scc_id].len() as u64).to_le_bytes());
+            for &u in &sccs[scc_id] {
+                hs.update(&own_fn_digest[u].0);
+            }
+            hs.update(&(child_sccs.len() as u64).to_le_bytes());
+            for &c in &child_sccs {
+                hs.update(&scc_digest[c].0);
+            }
+            scc_digest[scc_id] = hs.digest();
+        }
+
         Self {
-            fns,
             ptr_to_idx,
-            direct_callees,
+            scc_of,
+            scc_digest,
         }
     }
 
-    fn hash_reachable_callees(&self, root: &ast::Function, src: &str, h: &mut FingerprintBuilder) {
+    fn hash_reachable_callees(&self, root: &ast::Function, h: &mut FingerprintBuilder) {
         let Some(&root_idx) = self
             .ptr_to_idx
             .get(&((root as *const ast::Function) as usize))
@@ -1051,31 +1167,8 @@ impl<'a> ModulePrivateCallees<'a> {
             h.update(b"RC0");
             return;
         };
-        let mut visited = vec![false; self.fns.len()];
-        visited[root_idx] = true;
-        let mut stack: Vec<usize> = Vec::new();
-        let mut reached: Vec<usize> = Vec::new();
-        for &next in &self.direct_callees[root_idx] {
-            if !visited[next] {
-                visited[next] = true;
-                stack.push(next);
-            }
-        }
-        while let Some(cur) = stack.pop() {
-            reached.push(cur);
-            for &next in &self.direct_callees[cur] {
-                if !visited[next] {
-                    visited[next] = true;
-                    stack.push(next);
-                }
-            }
-        }
-        reached.sort_unstable();
-        h.update(b"RC1");
-        h.update(&(reached.len() as u64).to_le_bytes());
-        for idx in reached {
-            hash_span_slice(h, src, self.fns[idx].span);
-        }
+        h.update(b"RC2");
+        h.update(&self.scc_digest[self.scc_of[root_idx]].0);
     }
 }
 
@@ -1326,7 +1419,7 @@ fn hash_fn_signature(
     enclosing_type_params: &[&str],
     encl_has_scope_generic: bool,
     susp: &ModuleSuspendSummary,
-    priv_callees: &ModulePrivateCallees<'_>,
+    priv_callees: &ModulePrivateCallees,
 ) {
     h.update(b"FN");
     h.update(&[u8::from(public)]);
@@ -1394,8 +1487,8 @@ fn hash_fn_signature(
     // `task_scope_params` WITHOUT duplicating THIR `domain_borrow_deps.rs`:
     // if an exported function touches scopes, suspends with non-scalar params, or can
     // return a borrowed payload from its params, conservatively hash its own body AND
-    // all same-module reachable callees (linear O(AST)) so downstream callers always
-    // re-run the authoritative THIR + `zil-semantics` + `zil-check` verification.
+    // the O(1) SCC digest of all same-module reachable callees so downstream callers
+    // always re-run the authoritative THIR + `zil-semantics` + `zil-check` verification.
     let has_scope_effects = encl_has_scope_generic
         || has_scope_generics(&f.generics)
         || f.params.iter().any(|p| type_ref_mentions_scope(&p.ty))
@@ -1431,8 +1524,24 @@ fn hash_fn_signature(
         }
     }
     if needs_body_for_effects {
-        priv_callees.hash_reachable_callees(f, src, h);
+        priv_callees.hash_reachable_callees(f, h);
     }
+}
+
+fn fn_has_self_param(f: &ast::Function) -> bool {
+    f.params.first().is_some_and(|p| p.name == "self")
+}
+
+/// Hashes ONLY the candidate-selection header (name, visibility, and `has_self`) of a
+/// private inherent/inline method. Because `infer/call.rs` resolves inherent methods
+/// before checking visibility (`E-VISIBILITY`), adding, removing, renaming, or changing
+/// visibility / receiver-ness of a private inherent method can shadow a trait method in
+/// external callers — while editing ONLY its body preserves external resolution (any
+/// transitive suspend/scope effects fold into public callers via `susp`/`priv_callees`).
+fn hash_private_method_shadow_header(h: &mut FingerprintBuilder, f: &ast::Function, public: bool) {
+    h.update(b"PRIVM");
+    hash_str(h, &f.name);
+    h.update(&[u8::from(public), u8::from(fn_has_self_param(f))]);
 }
 
 fn hash_field(h: &mut FingerprintBuilder, f: &ast::Field, src: &str) {
@@ -1455,7 +1564,7 @@ fn hash_aggregate(
     attrs: &[ast::Attribute],
     src: &str,
     susp: &ModuleSuspendSummary,
-    priv_callees: &ModulePrivateCallees<'_>,
+    priv_callees: &ModulePrivateCallees,
 ) {
     h.update(b"AGG");
     h.update(&[
@@ -1478,12 +1587,15 @@ fn hash_aggregate(
     }
     let encl_generic = has_type_or_const_generics(&agg.generics);
     let encl_scope = has_scope_generics(&agg.generics);
-    // Isolate purely private inline methods: external modules cannot invoke them, and any
-    // transitive suspend / scope-effect dependencies are folded into public methods.
-    let pub_methods: Vec<&ast::Item> = agg.methods.iter().filter(|m| m.public).collect();
-    h.update(&(pub_methods.len() as u64).to_le_bytes());
-    for m in pub_methods {
+    // Include candidate-selection headers for private inline methods (shadowing affects
+    // external method lookup -> `E-VISIBILITY`) while keeping their bodies isolated.
+    h.update(&(agg.methods.len() as u64).to_le_bytes());
+    for m in &agg.methods {
         if let ast::ItemKind::Function(f) = &m.kind {
+            if !m.public {
+                hash_private_method_shadow_header(h, f, m.public);
+                continue;
+            }
             let inc_body = encl_generic
                 || has_type_or_const_generics(&f.generics)
                 || fn_is_ct_type_ast(f)
@@ -1548,7 +1660,7 @@ fn hash_trait(
     attrs: &[ast::Attribute],
     src: &str,
     susp: &ModuleSuspendSummary,
-    priv_callees: &ModulePrivateCallees<'_>,
+    priv_callees: &ModulePrivateCallees,
 ) {
     h.update(b"TR");
     h.update(&[u8::from(public)]);
@@ -1623,7 +1735,7 @@ pub(crate) fn hash_impl_entry(
     attrs: &[ast::Attribute],
     src: &str,
     susp: &ModuleSuspendSummary,
-    priv_callees: &ModulePrivateCallees<'_>,
+    priv_callees: &ModulePrivateCallees,
 ) {
     h.update(b"IMP");
     h.update(&[u8::from(imp.negative)]);
@@ -1654,18 +1766,17 @@ pub(crate) fn hash_impl_entry(
         || type_ref_mentions_scope(&imp.target)
         || imp.trait_type.as_ref().is_some_and(type_ref_mentions_scope);
     let is_trait_impl = imp.trait_type.is_some();
-    // For inherent `impl` blocks, skip purely private methods (external callers cannot invoke
-    // them and their transitive suspend / scope-effect dependencies fold into public methods).
-    // For trait `impl` blocks (including `Drop` / `Linear`), include all members.
-    let visible_members: Vec<&ast::Item> = imp
-        .members
-        .iter()
-        .filter(|m| is_trait_impl || !matches!(&m.kind, ast::ItemKind::Function(_)) || m.public)
-        .collect();
-    h.update(&(visible_members.len() as u64).to_le_bytes());
-    for m in visible_members {
+    // For inherent `impl` blocks, hash candidate-selection headers of private methods
+    // (inherent methods shadow trait methods before visibility checks -> `E-VISIBILITY`)
+    // while keeping their bodies isolated. For trait `impl` blocks, include all members.
+    h.update(&(imp.members.len() as u64).to_le_bytes());
+    for m in &imp.members {
         match &m.kind {
             ast::ItemKind::Function(f) => {
+                if !is_trait_impl && !m.public {
+                    hash_private_method_shadow_header(h, f, m.public);
+                    continue;
+                }
                 let inc_body = encl_generic
                     || has_type_or_const_generics(&f.generics)
                     || fn_is_ct_type_ast(f)
@@ -1721,7 +1832,7 @@ pub fn module_export_signature_fp(
     src: &str,
 ) -> Fingerprint {
     let susp = compute_module_suspend_summary(ast_mod, src);
-    let priv_callees = ModulePrivateCallees::build(ast_mod);
+    let priv_callees = ModulePrivateCallees::build(ast_mod, src);
     module_export_signature_fp_inner(logical_path, ast_mod, src, &susp, &priv_callees, true)
 }
 
@@ -1730,14 +1841,14 @@ fn module_export_signature_fp_inner(
     ast_mod: &ast::Module,
     src: &str,
     susp: &ModuleSuspendSummary,
-    priv_callees: &ModulePrivateCallees<'_>,
+    priv_callees: &ModulePrivateCallees,
     include_impls: bool,
 ) -> Fingerprint {
     let mut h = FingerprintBuilder::new();
     if include_impls {
-        h.update(b"zil-mod-export-v4\0");
+        h.update(b"zil-mod-export-v5\0");
     } else {
-        h.update(b"zil-mod-decl-export-v4\0");
+        h.update(b"zil-mod-decl-export-v5\0");
     }
     hash_str(&mut h, logical_path);
 
@@ -3848,6 +3959,364 @@ pub fn flip(b: bool) -> bool {
         assert_eq!(
             r1[1].dep_iface_fp, r2[1].dep_iface_fp,
             "removing impl StrExt for str must NOT invalidate unrelated bool_peer"
+        );
+    }
+
+    #[test]
+    fn private_method_shadowing_invalidates_while_private_method_body_edit_reuses() {
+        let core_base = r#"
+pub trait Show {
+    fn tag(self^) -> i64 with sync;
+}
+pub struct Target {
+    pub x: i64,
+    fn existing_priv(self^) -> i64 {
+        return self.x + 1
+    }
+}
+impl Target {
+    fn existing_impl_priv(self^) -> i64 {
+        return self.x + 2
+    }
+}
+impl Show for Target {
+    fn tag(self^) -> i64 with sync {
+        return self.x
+    }
+}
+pub fn make_target(v: i64) -> Target {
+    return Target { x: v }
+}
+"#;
+        // Positive control: editing ONLY the body of existing non-shadowing private inline &
+        // private inherent impl methods must preserve downstream `dep_iface_fp`.
+        let core_priv_body_edit = r#"
+pub trait Show {
+    fn tag(self^) -> i64 with sync;
+}
+pub struct Target {
+    pub x: i64,
+    fn existing_priv(self^) -> i64 {
+        return self.x * 10 + 3
+    }
+}
+impl Target {
+    fn existing_impl_priv(self^) -> i64 {
+        return self.x * 20 + 4
+    }
+}
+impl Show for Target {
+    fn tag(self^) -> i64 with sync {
+        return self.x
+    }
+}
+pub fn make_target(v: i64) -> Target {
+    return Target { x: v }
+}
+"#;
+        // Shadowing via inline private method `fn tag(self^)` inside `struct Target`
+        let core_add_inline_shadow = r#"
+pub trait Show {
+    fn tag(self^) -> i64 with sync;
+}
+pub struct Target {
+    pub x: i64,
+    fn existing_priv(self^) -> i64 {
+        return self.x + 1
+    }
+    fn tag(self^) -> i64 {
+        return 99
+    }
+}
+impl Target {
+    fn existing_impl_priv(self^) -> i64 {
+        return self.x + 2
+    }
+}
+impl Show for Target {
+    fn tag(self^) -> i64 with sync {
+        return self.x
+    }
+}
+pub fn make_target(v: i64) -> Target {
+    return Target { x: v }
+}
+"#;
+        // Shadowing via separate inherent `impl Target` private method `fn tag(self^)`
+        let core_add_impl_shadow = r#"
+pub trait Show {
+    fn tag(self^) -> i64 with sync;
+}
+pub struct Target {
+    pub x: i64,
+    fn existing_priv(self^) -> i64 {
+        return self.x + 1
+    }
+}
+impl Target {
+    fn existing_impl_priv(self^) -> i64 {
+        return self.x + 2
+    }
+    fn tag(self^) -> i64 {
+        return 99
+    }
+}
+impl Show for Target {
+    fn tag(self^) -> i64 with sync {
+        return self.x
+    }
+}
+pub fn make_target(v: i64) -> Target {
+    return Target { x: v }
+}
+"#;
+        let consumer_src = r#"
+import core
+pub fn read(v: i64) -> i64 {
+    let t = core.make_target(v)
+    return t.tag()
+}
+"#;
+        let ast_consumer = parse_mod(consumer_src);
+        let file_ids = [0u32, 1];
+        let import_edges = vec![vec![1usize], vec![]];
+
+        let run = |core_src: &str| {
+            let ast_core = parse_mod(core_src);
+            let inputs = vec![
+                ModuleInput {
+                    path: "consumer".into(),
+                    ast: &ast_consumer,
+                },
+                ModuleInput {
+                    path: "core".into(),
+                    ast: &ast_core,
+                },
+            ];
+            let text_fps = vec![
+                Fingerprint::of(consumer_src.as_bytes()),
+                Fingerprint::of(core_src.as_bytes()),
+            ];
+            let texts = [consumer_src, core_src];
+            compute_module_dep_records(&inputs, &file_ids, &text_fps, &texts, &import_edges)
+        };
+
+        let r_base = run(core_base);
+        let r_body = run(core_priv_body_edit);
+        let r_inline = run(core_add_inline_shadow);
+        let r_impl = run(core_add_impl_shadow);
+
+        assert_eq!(
+            r_base[0].dep_iface_fp, r_body[0].dep_iface_fp,
+            "editing bodies of existing non-shadowing private methods must preserve consumer dep_iface_fp"
+        );
+        assert_ne!(
+            r_base[0].dep_iface_fp, r_inline[0].dep_iface_fp,
+            "adding private inline method `tag` on Target must invalidate consumer dep_iface_fp"
+        );
+        assert_ne!(
+            r_base[0].dep_iface_fp, r_impl[0].dep_iface_fp,
+            "adding private inherent impl method `tag` on Target must invalidate consumer dep_iface_fp"
+        );
+    }
+
+    #[test]
+    fn explicit_numeric_literal_suffix_u8_tracks_builtin_coherence() {
+        let core_v1 = r#"
+pub trait Show {
+    fn tag(self^) -> i64 with sync;
+}
+impl Show for u8 {
+    fn tag(self^) -> i64 with sync {
+        return 11
+    }
+}
+"#;
+        let core_add_unrelated_u16 = r#"
+pub trait Show {
+    fn tag(self^) -> i64 with sync;
+}
+impl Show for u8 {
+    fn tag(self^) -> i64 with sync {
+        return 11
+    }
+}
+impl Show for u16 {
+    fn tag(self^) -> i64 with sync {
+        return 22
+    }
+}
+"#;
+        let core_remove_u8 = r#"
+pub trait Show {
+    fn tag(self^) -> i64 with sync;
+}
+"#;
+        // Consumer never names `u8` or `Show` — ONLY uses the suffixed literal `7u8` and `.tag()`.
+        let consumer_src = r#"
+import core
+pub fn read_u8() -> i64 {
+    let x = 7u8
+    return x.tag()
+}
+"#;
+        let ast_consumer = parse_mod(consumer_src);
+        let file_ids = [0u32, 1];
+        let import_edges = vec![vec![1usize], vec![]];
+
+        let run = |core_src: &str| {
+            let ast_core = parse_mod(core_src);
+            let inputs = vec![
+                ModuleInput {
+                    path: "consumer".into(),
+                    ast: &ast_consumer,
+                },
+                ModuleInput {
+                    path: "core".into(),
+                    ast: &ast_core,
+                },
+            ];
+            let text_fps = vec![
+                Fingerprint::of(consumer_src.as_bytes()),
+                Fingerprint::of(core_src.as_bytes()),
+            ];
+            let texts = [consumer_src, core_src];
+            compute_module_dep_records(&inputs, &file_ids, &text_fps, &texts, &import_edges)
+        };
+
+        let r_v1 = run(core_v1);
+        let r_u16 = run(core_add_unrelated_u16);
+        let r_rm = run(core_remove_u8);
+
+        assert_ne!(
+            r_v1[0].dep_iface_fp, r_rm[0].dep_iface_fp,
+            "removing `impl Show for u8` must invalidate consumer that only wrote `7u8`"
+        );
+        // Note: `consumer` references `Show` via `u8 -> Show::tag`, so `impl Show for u16`
+        // lands in `trait_buckets[Show]` (sound!). Check an unrelated trait on `u16` hits cache:
+        let core_add_unrelated_trait_u16 = r#"
+pub trait Show {
+    fn tag(self^) -> i64 with sync;
+}
+pub trait Other {
+    fn other(self^) -> i64 with sync;
+}
+impl Show for u8 {
+    fn tag(self^) -> i64 with sync {
+        return 11
+    }
+}
+impl Other for u16 {
+    fn other(self^) -> i64 with sync {
+        return 33
+    }
+}
+"#;
+        let core_base_with_other = r#"
+pub trait Show {
+    fn tag(self^) -> i64 with sync;
+}
+pub trait Other {
+    fn other(self^) -> i64 with sync;
+}
+impl Show for u8 {
+    fn tag(self^) -> i64 with sync {
+        return 11
+    }
+}
+"#;
+        let r_other_base = run(core_base_with_other);
+        let r_other_u16 = run(core_add_unrelated_trait_u16);
+        assert_eq!(
+            r_other_base[0].dep_iface_fp, r_other_u16[0].dep_iface_fp,
+            "adding `impl Other for u16` must NOT invalidate consumer that only wrote `7u8`"
+        );
+        let _ = r_u16;
+    }
+
+    #[test]
+    fn five_hundred_chained_scope_generic_fns_hash_linearly_and_track_tail_edits() {
+        // Regression test for P2: 500 chained scope-generic public functions `f_0 -> f_1 -> ... -> f_499`
+        // must be fingerprinted in strictly O(AST + V + E) time (via Tarjan SCC + 32-byte memoized
+        // digests, never O(N^2) body re-hashing) AND editing `f_499` must invalidate `f_0`.
+        let make_chain = |tail_delta: i64, unrelated_delta: i64| -> String {
+            let mut src = format!(
+                "pub struct State {{ pub count: i64 }}\n\
+                 fn unrelated_priv(x: i64) -> i64 {{ return x + {unrelated_delta} }}\n\
+                 pub fn unrelated_api(x: i64) -> i64 {{ return unrelated_priv(x) }}\n"
+            );
+            for i in 0..499 {
+                src.push_str(&format!(
+                    "pub fn f_{i}<@w>(s: State@w) -> i64 with @w^ {{ return f_{}(s) }}\n",
+                    i + 1
+                ));
+            }
+            src.push_str(&format!(
+                "pub fn f_499<@w>(s: State@w) -> i64 with @w^ {{ return s.count + {tail_delta} }}\n"
+            ));
+            src
+        };
+
+        let src_v1 = make_chain(1, 10);
+        let src_v1_unrel = make_chain(1, 20);
+        let src_v2_tail = make_chain(2, 10);
+
+        let ast_v1 = parse_mod(&src_v1);
+        let ast_v1_unrel = parse_mod(&src_v1_unrel);
+        let ast_v2_tail = parse_mod(&src_v2_tail);
+
+        let hash_one = |ast_mod: &ast::Module, src: &str| {
+            let inputs = [ModuleInput {
+                path: "chain".into(),
+                ast: ast_mod,
+            }];
+            let file_ids = [0u32];
+            let text_fps = [Fingerprint::of(src.as_bytes())];
+            let texts = [src];
+            let import_edges = [Vec::new()];
+            compute_module_dep_records(&inputs, &file_ids, &text_fps, &texts, &import_edges)
+        };
+
+        let t0 = std::time::Instant::now();
+        let r_v1 = hash_one(&ast_v1, &src_v1);
+        let elapsed = t0.elapsed();
+        let r_unrel = hash_one(&ast_v1_unrel, &src_v1_unrel);
+        let r_tail = hash_one(&ast_v2_tail, &src_v2_tail);
+
+        eprintln!(
+            "[G10.9 P2] 500-fn scope-generic chain compute_module_dep_records: {:.2} ms",
+            elapsed.as_secs_f64() * 1000.0
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "500-fn scope-generic chain must hash linearly (< 500ms), took {elapsed:?}"
+        );
+        assert_eq!(
+            r_v1[0].export_sig_fp, r_unrel[0].export_sig_fp,
+            "editing unrelated private fn must preserve chain export_sig_fp"
+        );
+        assert_ne!(
+            r_v1[0].export_sig_fp, r_tail[0].export_sig_fp,
+            "editing tail `f_499` body must invalidate chain export_sig_fp"
+        );
+
+        // Also directly check that `f_0`'s own SCC digest in `ModulePrivateCallees` changed when `f_499` changed!
+        let ast::ItemKind::Function(f0_v1) = &ast_v1.items[3].kind else {
+            panic!("expected f_0 function item");
+        };
+        let ast::ItemKind::Function(f0_v2) = &ast_v2_tail.items[3].kind else {
+            panic!("expected f_0 function item");
+        };
+        let pc_v1 = ModulePrivateCallees::build(&ast_v1, &src_v1);
+        let pc_v2 = ModulePrivateCallees::build(&ast_v2_tail, &src_v2_tail);
+        let mut h1 = FingerprintBuilder::new();
+        let mut h2 = FingerprintBuilder::new();
+        pc_v1.hash_reachable_callees(f0_v1, &mut h1);
+        pc_v2.hash_reachable_callees(f0_v2, &mut h2);
+        assert_ne!(
+            h1.digest(),
+            h2.digest(),
+            "editing `f_499` body must transitively change `f_0`'s memoized SCC callee digest"
         );
     }
 }

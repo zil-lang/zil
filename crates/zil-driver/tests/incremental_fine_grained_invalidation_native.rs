@@ -1292,3 +1292,467 @@ impl UnrelatedItem {{
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// 9. Soundness INVALIDATE (P1-A: private inherent / inline method shadowing):
+///    In ZIL, inherent methods are searched BEFORE checking visibility, so adding a
+///    private `fn tag(self^)` inside `struct Target` OR inside `impl Target` shadows
+///    `impl Show for Target::tag` in downstream `consumer` and MUST reject with
+///    `E-VISIBILITY` (matching a cold build), while editing the body of an existing
+///    non-shadowing private helper method on `Target` STILL reuses `consumer`!
+#[test]
+fn soundness_invalidate_private_method_shadowing_rejects_with_e_visibility() {
+    let dir = temp_dir("priv-method-shadow");
+    let sem_cache = dir.join("sem-cache");
+    let obj_cache = dir.join("obj-cache");
+    let exe = dir.join(format!("app{}", std::env::consts::EXE_SUFFIX));
+
+    let core_base = r#"
+pub trait Show {
+    fn tag(self^) -> i64 with sync;
+}
+
+pub struct Target {
+    pub x: i64,
+    fn existing_inline_priv(self^) -> i64 {
+        return self.x + 1
+    }
+}
+
+impl Target {
+    fn existing_impl_priv(self^) -> i64 {
+        return self.x + 2
+    }
+}
+
+impl Show for Target {
+    fn tag(self^) -> i64 with sync {
+        return self.x
+    }
+}
+
+pub fn make_target(v: i64) -> Target {
+    return Target { x: v }
+}
+"#;
+
+    let core_priv_body_only = r#"
+pub trait Show {
+    fn tag(self^) -> i64 with sync;
+}
+
+pub struct Target {
+    pub x: i64,
+    fn existing_inline_priv(self^) -> i64 {
+        return self.x * 5 + 3
+    }
+}
+
+impl Target {
+    fn existing_impl_priv(self^) -> i64 {
+        return self.x * 7 + 4
+    }
+}
+
+impl Show for Target {
+    fn tag(self^) -> i64 with sync {
+        return self.x
+    }
+}
+
+pub fn make_target(v: i64) -> Target {
+    return Target { x: v }
+}
+"#;
+
+    let core_inline_shadow = r#"
+pub trait Show {
+    fn tag(self^) -> i64 with sync;
+}
+
+pub struct Target {
+    pub x: i64,
+    fn existing_inline_priv(self^) -> i64 {
+        return self.x + 1
+    }
+    fn tag(self^) -> i64 {
+        return 99
+    }
+}
+
+impl Target {
+    fn existing_impl_priv(self^) -> i64 {
+        return self.x + 2
+    }
+}
+
+impl Show for Target {
+    fn tag(self^) -> i64 with sync {
+        return self.x
+    }
+}
+
+pub fn make_target(v: i64) -> Target {
+    return Target { x: v }
+}
+"#;
+
+    let core_impl_shadow = r#"
+pub trait Show {
+    fn tag(self^) -> i64 with sync;
+}
+
+pub struct Target {
+    pub x: i64,
+    fn existing_inline_priv(self^) -> i64 {
+        return self.x + 1
+    }
+}
+
+impl Target {
+    fn existing_impl_priv(self^) -> i64 {
+        return self.x + 2
+    }
+    fn tag(self^) -> i64 {
+        return 99
+    }
+}
+
+impl Show for Target {
+    fn tag(self^) -> i64 with sync {
+        return self.x
+    }
+}
+
+pub fn make_target(v: i64) -> Target {
+    return Target { x: v }
+}
+"#;
+
+    fs::write(dir.join("core.zil"), core_base).expect("write core base");
+    fs::write(
+        dir.join("consumer.zil"),
+        r#"
+import core
+
+pub fn read_tag() -> i64 {
+    let t = core.make_target(7)
+    return t.tag()
+}
+"#,
+    )
+    .expect("write consumer");
+
+    let main_path = dir.join("main.zil");
+    fs::write(
+        &main_path,
+        r#"
+import consumer
+
+fn main() -> i32 {
+    return i32(consumer.read_tag())
+}
+"#,
+    )
+    .expect("write main");
+
+    let opts = build_opts(&exe, &sem_cache, &obj_cache, 4);
+    let types_only = CompileOptions {
+        stop_after: Stage::Types,
+        semantic_cache: Some(sem_cache.clone()),
+        ..Default::default()
+    };
+    let cold_verify = CompileOptions {
+        stop_after: Stage::Verify,
+        semantic_cache: None,
+        ..Default::default()
+    };
+
+    // 1. Cold build succeeds with exit 7.
+    let cold = zil_driver::compile_path(&main_path, &opts);
+    assert_eq!(
+        cold.status,
+        ResultCategory::Success,
+        "cold: {:?}",
+        cold.diagnostics
+    );
+    assert_eq!(run_exit_code(&exe), 7);
+
+    // 2. Positive control: editing ONLY bodies of existing non-shadowing private methods on Target
+    //    MUST reuse consumer + main (2/2 downstream fns)!
+    fs::write(dir.join("core.zil"), core_priv_body_only).expect("write core priv body edit");
+    let warm_ok = zil_driver::compile_path(&main_path, &opts);
+    assert_eq!(
+        warm_ok.status,
+        ResultCategory::Success,
+        "warm priv body edit: {:?}",
+        warm_ok.diagnostics
+    );
+    assert_eq!(
+        warm_ok.reused_typeck_fns, 2,
+        "editing bodies of existing non-shadowing private methods must reuse consumer + main (got {}/{})",
+        warm_ok.reused_typeck_fns, warm_ok.total_typeck_fns
+    );
+    assert_eq!(run_exit_code(&exe), 7);
+
+    // 3. Shadowing via inline private method inside `struct Target` -> MUST invalidate and E-VISIBILITY!
+    fs::write(dir.join("core.zil"), core_inline_shadow).expect("write core inline shadow");
+    let warm_inline_types = zil_driver::compile_path(&main_path, &types_only);
+    assert_eq!(
+        warm_inline_types.reused_typeck_fns, 0,
+        "adding inline private method `tag` on Target must invalidate consumer (got {} reused)",
+        warm_inline_types.reused_typeck_fns
+    );
+    let warm_inline = zil_driver::compile_path(&main_path, &opts);
+    let cold_inline = zil_driver::compile_path(&main_path, &cold_verify);
+    assert_eq!(warm_inline.status, ResultCategory::SafeReject);
+    assert_eq!(warm_inline.status, cold_inline.status);
+    assert_eq!(warm_inline.phase, cold_inline.phase);
+    assert!(
+        warm_inline
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E-VISIBILITY"),
+        "expected E-VISIBILITY on inline private shadowing, got: {:?}",
+        warm_inline.diagnostics
+    );
+
+    // 4. Restore valid baseline, then test shadowing via separate inherent `impl Target`!
+    fs::write(dir.join("core.zil"), core_base).expect("restore core base");
+    let restored = zil_driver::compile_path(&main_path, &opts);
+    assert_eq!(restored.status, ResultCategory::Success);
+    assert_eq!(run_exit_code(&exe), 7);
+
+    fs::write(dir.join("core.zil"), core_impl_shadow).expect("write core impl shadow");
+    let warm_impl_types = zil_driver::compile_path(&main_path, &types_only);
+    assert_eq!(
+        warm_impl_types.reused_typeck_fns, 0,
+        "adding inherent impl private method `tag` on Target must invalidate consumer (got {} reused)",
+        warm_impl_types.reused_typeck_fns
+    );
+    let warm_impl = zil_driver::compile_path(&main_path, &opts);
+    let cold_impl = zil_driver::compile_path(&main_path, &cold_verify);
+    assert_eq!(warm_impl.status, ResultCategory::SafeReject);
+    assert_eq!(warm_impl.status, cold_impl.status);
+    assert_eq!(warm_impl.phase, cold_impl.phase);
+    assert!(
+        warm_impl
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E-VISIBILITY"),
+        "expected E-VISIBILITY on inherent impl private shadowing, got: {:?}",
+        warm_impl.diagnostics
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 10. Soundness INVALIDATE (P1-B: explicit numeric literal suffix `7u8`):
+///     When `consumer` never names `u8` or `Show` anywhere except via the suffixed
+///     literal `let x = 7u8; return x.tag()`, modifying or removing `impl Show for u8`
+///     (or adding a shadowing inherent `impl u8`) MUST invalidate `consumer` and match
+///     a cold build, while adding an unrelated `impl Other for u16` STILL hits cache!
+#[test]
+fn soundness_invalidate_explicit_numeric_literal_suffix_u8_impl_change() {
+    let dir = temp_dir("literal-suffix-u8");
+    let sem_cache = dir.join("sem-cache");
+    let obj_cache = dir.join("obj-cache");
+    let exe = dir.join(format!("app{}", std::env::consts::EXE_SUFFIX));
+
+    let core_v1 = r#"
+pub trait Show {
+    fn tag(self^) -> i64 with sync;
+}
+
+pub trait Other {
+    fn other(self^) -> i64 with sync;
+}
+
+impl Show for u8 {
+    fn tag(self^) -> i64 with sync {
+        return 23
+    }
+}
+"#;
+
+    let core_v1b_unrelated_u16 = format!(
+        "{core_v1}\n\
+impl Other for u16 {{\n\
+    fn other(self^) -> i64 with sync {{\n\
+        return 44\n\
+    }}\n\
+}}\n"
+    );
+
+    let core_v2_remove_u8 = r#"
+pub trait Show {
+    fn tag(self^) -> i64 with sync;
+}
+
+pub trait Other {
+    fn other(self^) -> i64 with sync;
+}
+"#;
+
+    let core_v3_suspending_u8 = r#"
+pub trait Show {
+    fn tag(self^) -> i64;
+}
+
+pub trait Other {
+    fn other(self^) -> i64 with sync;
+}
+
+impl Show for u8 {
+    fn tag(self^) -> i64 {
+        yield_now()
+        return 23
+    }
+}
+"#;
+
+    let core_v4_sync_then_inherent_u8 = r#"
+pub trait Show {
+    fn tag(self^) -> i64 with sync;
+}
+
+pub trait Other {
+    fn other(self^) -> i64 with sync;
+}
+
+impl Show for u8 {
+    fn tag(self^) -> i64 with sync {
+        return 23
+    }
+}
+
+impl u8 {
+    pub fn tag(self^) -> i64 {
+        return 55
+    }
+}
+"#;
+
+    fs::write(dir.join("core.zil"), core_v1).expect("write core v1");
+    // Notice `consumer` NEVER writes `u8` or `Show` as a type/trait name — ONLY `7u8`!
+    fs::write(
+        dir.join("consumer.zil"),
+        r#"
+import core
+
+pub fn read_u8() -> i64 {
+    return sync {
+        let x = 7u8
+        x.tag()
+    }
+}
+"#,
+    )
+    .expect("write consumer");
+
+    let main_path = dir.join("main.zil");
+    fs::write(
+        &main_path,
+        r#"
+import consumer
+
+fn main() -> i32 {
+    return i32(consumer.read_u8())
+}
+"#,
+    )
+    .expect("write main");
+
+    let opts = build_opts(&exe, &sem_cache, &obj_cache, 4);
+    let types_only = CompileOptions {
+        stop_after: Stage::Types,
+        semantic_cache: Some(sem_cache.clone()),
+        ..Default::default()
+    };
+    let cold_verify = CompileOptions {
+        stop_after: Stage::Verify,
+        semantic_cache: None,
+        ..Default::default()
+    };
+
+    // 1. Cold build succeeds with exit 23.
+    let cold = zil_driver::compile_path(&main_path, &opts);
+    assert_eq!(
+        cold.status,
+        ResultCategory::Success,
+        "cold 7u8: {:?}",
+        cold.diagnostics
+    );
+    assert_eq!(run_exit_code(&exe), 23);
+
+    // 2. Positive control: adding `impl Other for u16` MUST reuse consumer + main (2/2 fns)!
+    fs::write(dir.join("core.zil"), &core_v1b_unrelated_u16).expect("write core unrelated u16");
+    let warm_hit = zil_driver::compile_path(&main_path, &opts);
+    assert_eq!(
+        warm_hit.status,
+        ResultCategory::Success,
+        "warm unrelated u16: {:?}",
+        warm_hit.diagnostics
+    );
+    assert_eq!(
+        warm_hit.reused_typeck_fns, 2,
+        "adding unrelated `impl Other for u16` must reuse consumer + main (got {}/{})",
+        warm_hit.reused_typeck_fns, warm_hit.total_typeck_fns
+    );
+    assert_eq!(run_exit_code(&exe), 23);
+
+    // 3. Removing `impl Show for u8` MUST invalidate consumer (0 reused) and match cold SafeReject!
+    fs::write(dir.join("core.zil"), core_v2_remove_u8).expect("write core remove u8");
+    let warm_rm_types = zil_driver::compile_path(&main_path, &types_only);
+    assert_eq!(
+        warm_rm_types.reused_typeck_fns, 0,
+        "removing `impl Show for u8` must invalidate consumer that only wrote `7u8` (got {} reused)",
+        warm_rm_types.reused_typeck_fns
+    );
+    let warm_rm = zil_driver::compile_path(&main_path, &opts);
+    let cold_rm = zil_driver::compile_path(&main_path, &cold_verify);
+    assert_eq!(warm_rm.status, ResultCategory::SafeReject);
+    assert_eq!(warm_rm.status, cold_rm.status);
+    assert_eq!(warm_rm.phase, cold_rm.phase);
+
+    // 4. Restore v1, then make `impl Show for u8` suspend -> MUST reject inside `sync {}`!
+    fs::write(dir.join("core.zil"), core_v1).expect("restore core v1");
+    assert_eq!(
+        zil_driver::compile_path(&main_path, &opts).status,
+        ResultCategory::Success
+    );
+
+    fs::write(dir.join("core.zil"), core_v3_suspending_u8).expect("write core suspending u8");
+    let warm_susp = zil_driver::compile_path(&main_path, &opts);
+    let cold_susp = zil_driver::compile_path(&main_path, &cold_verify);
+    assert_eq!(warm_susp.status, ResultCategory::SafeReject);
+    assert_eq!(warm_susp.status, cold_susp.status);
+    assert_eq!(warm_susp.phase, cold_susp.phase);
+
+    // 5. Restore v1 (exit 23), then add inherent `impl u8 { pub fn tag -> 55 }` -> MUST invalidate
+    //    consumer and switch native binary output from 23 to 55!
+    fs::write(dir.join("core.zil"), core_v1).expect("restore core v1 again");
+    assert_eq!(
+        zil_driver::compile_path(&main_path, &opts).status,
+        ResultCategory::Success
+    );
+    assert_eq!(run_exit_code(&exe), 23);
+
+    fs::write(dir.join("core.zil"), core_v4_sync_then_inherent_u8).expect("write core inherent u8");
+    let warm_inh = zil_driver::compile_path(&main_path, &opts);
+    assert_eq!(
+        warm_inh.status,
+        ResultCategory::Success,
+        "warm inherent u8: {:?}",
+        warm_inh.diagnostics
+    );
+    // Out of `consumer::read_u8` + `main`, `consumer` MUST invalidate (at most `main` can reuse).
+    assert!(
+        warm_inh.reused_typeck_fns <= 1,
+        "adding inherent `impl u8 {{ pub fn tag }}` must invalidate consumer (got {}/{} reused)",
+        warm_inh.reused_typeck_fns,
+        warm_inh.total_typeck_fns
+    );
+    assert_eq!(run_exit_code(&exe), 55);
+
+    let _ = fs::remove_dir_all(&dir);
+}

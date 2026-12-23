@@ -161,7 +161,7 @@ impl CoherenceIndex {
         modules: &[ModuleInput<'_>],
         source_texts: &[&str],
         suspend_summaries: &[ModuleSuspendSummary],
-        priv_callees: &[ModulePrivateCallees<'_>],
+        priv_callees: &[ModulePrivateCallees],
     ) -> Self {
         let mod_count = modules.len();
         let mut path_to_mod: HashMap<&str, usize> = HashMap::with_capacity(mod_count);
@@ -1247,9 +1247,55 @@ impl RefScanner<'_, '_> {
                     self.pattern(p);
                 }
             }
-            ast::PatternKind::Name(_)
-            | ast::PatternKind::Wildcard
-            | ast::PatternKind::Literal(_) => {}
+            ast::PatternKind::Literal(lit) => self.record_literal(lit),
+            ast::PatternKind::Name(_) | ast::PatternKind::Wildcard => {}
+        }
+    }
+
+    fn record_literal(&mut self, lit: &ast::Literal) {
+        match lit {
+            ast::Literal::Integer(text) => {
+                const INT_SUFFIXES: [&str; 12] = [
+                    "isize", "usize", "i128", "u128", "i64", "u64", "i32", "u32", "i16", "u16",
+                    "i8", "u8",
+                ];
+                if let Some(&suf) = INT_SUFFIXES.iter().find(|&&s| text.ends_with(s)) {
+                    self.out_targets.push(ItemTarget::Builtin(suf.to_string()));
+                } else {
+                    self.out_targets
+                        .push(ItemTarget::Builtin("i32".to_string()));
+                    self.out_targets
+                        .push(ItemTarget::Builtin("i64".to_string()));
+                    self.out_targets
+                        .push(ItemTarget::Builtin("usize".to_string()));
+                }
+            }
+            ast::Literal::Float(text) => {
+                if text.ends_with("f32") {
+                    self.out_targets
+                        .push(ItemTarget::Builtin("f32".to_string()));
+                } else if text.ends_with("f64") {
+                    self.out_targets
+                        .push(ItemTarget::Builtin("f64".to_string()));
+                } else {
+                    self.out_targets
+                        .push(ItemTarget::Builtin("f64".to_string()));
+                    self.out_targets
+                        .push(ItemTarget::Builtin("f32".to_string()));
+                }
+            }
+            ast::Literal::String(_) => {
+                self.out_targets
+                    .push(ItemTarget::Builtin("str".to_string()));
+            }
+            ast::Literal::Char(_) => {
+                self.out_targets
+                    .push(ItemTarget::Builtin("char".to_string()));
+            }
+            ast::Literal::Bool(_) => {
+                self.out_targets
+                    .push(ItemTarget::Builtin("bool".to_string()));
+            }
         }
     }
 
@@ -1266,34 +1312,7 @@ impl RefScanner<'_, '_> {
 
     fn expr(&mut self, e: &ast::Expr) {
         match &e.kind {
-            ast::ExprKind::Literal(lit) => match lit {
-                ast::Literal::Integer(_) => {
-                    self.out_targets
-                        .push(ItemTarget::Builtin("i32".to_string()));
-                    self.out_targets
-                        .push(ItemTarget::Builtin("i64".to_string()));
-                    self.out_targets
-                        .push(ItemTarget::Builtin("usize".to_string()));
-                }
-                ast::Literal::Float(_) => {
-                    self.out_targets
-                        .push(ItemTarget::Builtin("f64".to_string()));
-                    self.out_targets
-                        .push(ItemTarget::Builtin("f32".to_string()));
-                }
-                ast::Literal::String(_) => {
-                    self.out_targets
-                        .push(ItemTarget::Builtin("str".to_string()));
-                }
-                ast::Literal::Char(_) => {
-                    self.out_targets
-                        .push(ItemTarget::Builtin("char".to_string()));
-                }
-                ast::Literal::Bool(_) => {
-                    self.out_targets
-                        .push(ItemTarget::Builtin("bool".to_string()));
-                }
-            },
+            ast::ExprKind::Literal(lit) => self.record_literal(lit),
             ast::ExprKind::Name(n) => {
                 if self.mod_infos[self.mod_idx]
                     .defined_types
