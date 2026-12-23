@@ -604,8 +604,8 @@ impl Printer {
     fn ty(&mut self, ty: &TypeRef) {
         match &ty.kind {
             TypeKind::Named { path, args } => {
-                let callable =
-                    path.len() == 1 && matches!(path[0].as_str(), "Fn" | "FnMut" | "FnOnce");
+                let callable = path.len() == 1
+                    && matches!(path[0].as_str(), "Fn" | "Fn^" | "Fn~" | "FnMut" | "FnOnce");
                 if callable && args.len() == 2 {
                     self.push(&path[0]);
                     self.push("(");
@@ -788,8 +788,8 @@ impl Printer {
                 bindings,
             } => {
                 self.push("dyn ");
-                let callable =
-                    path.len() == 1 && matches!(path[0].as_str(), "Fn" | "FnMut" | "FnOnce");
+                let callable = path.len() == 1
+                    && matches!(path[0].as_str(), "Fn" | "Fn^" | "Fn~" | "FnMut" | "FnOnce");
                 if callable && args.len() == 2 {
                     self.push(&path[0]);
                     self.push("(");
