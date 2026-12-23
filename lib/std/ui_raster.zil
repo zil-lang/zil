@@ -595,4 +595,10 @@ pub fn rasterize_dirty(
     )
 }
 
+pub fn rasterize_paint_list_no_checksum(surface: Surface~, list: PaintList^) -> i64!Error {
+    let full = surface.bounds()
+    return rasterize_dirty(surface, list.commands(), full)
+}
+
+
 
