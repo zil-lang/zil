@@ -7,6 +7,7 @@
 // message-pump smoke testing when `ZIL_ZUI_WIN32_SMOKE=1` is set in the environment.
 
 import std.env
+import std.io
 import std.string
 import std.task
 import std.ui_layout
@@ -304,6 +305,10 @@ fn main() -> i32 {
     var rows_created: i64 = 0
     var rows_destroyed: i64 = 0
     var stale_ok: bool = true
+    var pre_close_cancelled: i64 = 0
+    var final_search_gen: u64 = 0u64
+    var saw_final_gen_batch_in_flight: bool = false
+    var close_posted: bool = false
 
     app: {
         let counters = model.RowCounters.new()@app
@@ -511,6 +516,9 @@ fn main() -> i32 {
                             search_chan.try_recv() match {
                                 Option.None() => { break }
                                 Option.Some(upd) => {
+                                    if smoke_mode && smoke_stage == 8 && final_search_gen > 0u64 && upd.gen == final_search_gen && !upd.done && ctrl.searching {
+                                        saw_final_gen_batch_in_flight = true
+                                    }
                                     let _ = ctrl.apply_search_update(upd, counters)
                                     got_updates = true
                                 }
@@ -608,18 +616,35 @@ fn main() -> i32 {
                                     smoke_stage = 7
                                 }
                             } else if smoke_stage == 7 {
-                                if sel_log.clicks.get() >= 1 {
+                                if sel_log.clicks.get() >= 1 && metrics.started() == metrics.finished() {
                                     if sel_log.last_match_pos.get() != 1 || sel_log.last_item_id.get() != 420 {
                                         exit_code = 37
                                         should_close = true
                                     } else {
-                                        // Trigger an in-flight search (`"429"`) and immediately post `WM_CLOSE`!
+                                        // Trigger an in-flight search (`"429"`) and wait in stage 8 until
+                                        // a non-final SearchBatch proves this generation is actively
+                                        // running before posting `WM_CLOSE`.
+                                        pre_close_cancelled = metrics.cancelled()
+                                        final_search_gen = ctrl.query_gen + 1u64
+                                        saw_final_gen_batch_in_flight = false
+                                        close_posted = false
                                         unsafe {
                                             let _ = PostMessageW(window.raw, 258, 57, 0)
-                                            let _ = PostMessageW(window.raw, 16, 0, 0)
                                         }
                                         smoke_stage = 8
                                     }
+                                }
+                            } else if smoke_stage == 8 {
+                                if saw_final_gen_batch_in_flight && ctrl.searching && ctrl.query_gen == final_search_gen && model.string_eq_bytes(ctrl.query^, "429") {
+                                    close_posted = true
+                                    unsafe {
+                                        let _ = PostMessageW(window.raw, 16, 0, 0)
+                                    }
+                                    smoke_stage = 9
+                                } else if ctrl.query_gen >= final_search_gen && !ctrl.searching {
+                                    // Final generation completed before WM_CLOSE could cancel it in-flight.
+                                    exit_code = 38
+                                    should_close = true
                                 }
                             }
                         }
@@ -630,7 +655,7 @@ fn main() -> i32 {
                     pending_event match {
                         Option.None() => {}
                         Option.Some(ev) => {
-                            let delay_ms: u64 = if smoke_mode && smoke_stage >= 7 { 5u64 } else { 0u64 }
+                            let delay_ms: u64 = if smoke_mode && smoke_stage >= 8 { 25u64 } else { 0u64 }
                             let outcome = ctrl.dispatch(ev, counters, delay_ms)
                             event_loop.notify_selection_if_hit(outcome, on_row_select)
                             let _ = event_loop.sync_chrome(ctrl.chrome_summary(), search_bar_w, status_bar_w, chrome^) + ctrl.render_rows_pass()
@@ -710,6 +735,23 @@ fn main() -> i32 {
     }
     if !stale_ok { return 81 }
     if rows_created != rows_destroyed { return 82 }
-    if metrics.started() != metrics.finished() { return 83 }
+    let started = metrics.started()
+    let finished = metrics.finished()
+    let cancelled = metrics.cancelled()
+    if started != finished { return 83 }
+    if smoke_mode {
+        if !saw_final_gen_batch_in_flight { return 84 }
+        if !close_posted { return 85 }
+        if cancelled <= pre_close_cancelled { return 86 }
+        if started < 5 { return 87 }
+        let _ = io.print("ZUI_WIN32_SMOKE_OK final_in_flight=1 cancelled=")
+        let _ = io.print_i64(cancelled)
+        let _ = io.print(" started=")
+        let _ = io.print_i64(started)
+        let _ = io.print(" finished=")
+        let _ = io.print_i64(finished)
+        let _ = io.print(" rows=")
+        let _ = io.println_i64(rows_created)
+    }
     return 0
 }

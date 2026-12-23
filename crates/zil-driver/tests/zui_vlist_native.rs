@@ -131,6 +131,109 @@ fn zui_vlist_win32_host_verifies_cleanly() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn zui_vlist_win32_host_cross_compiles_win64_coff_obj() {
+    let dir = temp_dir("win32-host-coff");
+    let entry = repo_root().join("examples/mainline/zui-vlist/win32_host.zil");
+    let out_exe = dir.join("zui-vlist-win32.exe");
+
+    let mut session = CompilationSession::new();
+    let report = session.compile_path(
+        &entry,
+        &CompileOptions {
+            stop_after: Stage::Build,
+            target: zil_base::TargetProfile::windows_x64_llvm(),
+            optimization: Optimization::O2,
+            backend: NativeBackend::Clang,
+            clang: Some(PathBuf::from("/bin/true")),
+            output: Some(out_exe.clone()),
+            codegen: CodegenOptions { units: 1, jobs: 1 },
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        report.status,
+        ResultCategory::Success,
+        "Win64 IR emit failed for {}: {:?}",
+        entry.display(),
+        report.diagnostics
+    );
+    assert_eq!(
+        report.verification_runs, 1,
+        "expected independent verify run for Win64 win32_host.zil"
+    );
+
+    let win_ll = PathBuf::from(format!("{}.ll", out_exe.display()));
+    let win_ir = std::fs::read_to_string(&win_ll)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", win_ll.display()));
+    assert!(
+        win_ir.contains("target triple = \"x86_64-pc-windows-msvc\""),
+        "expected Win64 target triple in emitted IR"
+    );
+    for expected in [
+        "@CreateWindowExW",
+        "@PostMessageW",
+        "@SetTimer",
+        "@_write",
+        "@GetEnvironmentVariableW",
+    ] {
+        assert!(
+            win_ir.contains(expected),
+            "Win64 win32_host IR missing expected symbol {expected}"
+        );
+    }
+
+    zil_backend_llvm::preflight_structured_ir(
+        &win_ir,
+        "x86_64-pc-windows-msvc",
+        "zui-vlist-win32-host",
+    )
+    .expect("Win64 win32_host IR must pass structured LLVM-API preflight");
+
+    let clang = std::env::var("ZIL_CLANG").unwrap_or_else(|_| "clang".to_string());
+    let obj = dir.join("zui-vlist-win32.obj");
+    let check = Command::new(&clang)
+        .args([
+            "-x",
+            "ir",
+            "--target=x86_64-pc-windows-msvc",
+            "-O2",
+            "-c",
+            "-Wno-override-module",
+        ])
+        .arg(&win_ll)
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run {clang} for Win64 COFF compile: {e}"));
+    assert!(
+        check.status.success(),
+        "Win64 COFF compile of win32_host.zil failed:\n{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let obj_bytes = std::fs::read(&obj)
+        .unwrap_or_else(|e| panic!("failed to read emitted COFF {}: {e}", obj.display()));
+    assert!(
+        obj_bytes.len() >= 20 && obj_bytes[0] == 0x64 && obj_bytes[1] == 0x86,
+        "expected valid x86_64 COFF header (0x8664) in {}",
+        obj.display()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+fn parse_smoke_metric(stdout: &str, key: &str) -> i64 {
+    let prefix = format!("{key}=");
+    stdout
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("missing `{key}=` in win32 smoke stdout: {stdout:?}"))
+        .parse::<i64>()
+        .unwrap_or_else(|e| panic!("invalid integer for `{key}=` in {stdout:?}: {e}"))
+}
+
 #[cfg(windows)]
 #[test]
 fn zui_vlist_win32_host_builds_links_and_runs_smoke_dual_backend() {
@@ -178,12 +281,37 @@ fn zui_vlist_win32_host_builds_links_and_runs_smoke_dual_backend() {
             "unexpected stderr from win32_host smoke ({label}): {}",
             String::from_utf8_lossy(&out.stderr)
         );
+        let stdout = String::from_utf8_lossy(&out.stdout);
         assert_eq!(
             out.status.code(),
             Some(0),
             "win32_host automated smoke failed ({label}): exit={:?} stdout={}",
             out.status.code(),
-            String::from_utf8_lossy(&out.stdout)
+            stdout
+        );
+        assert!(
+            stdout.contains("ZUI_WIN32_SMOKE_OK "),
+            "expected ZUI_WIN32_SMOKE_OK summary marker ({label}), got: {stdout:?}"
+        );
+        assert!(
+            stdout.contains("final_in_flight=1"),
+            "expected final_in_flight=1 in win32 smoke output ({label}), got: {stdout:?}"
+        );
+        let cancelled = parse_smoke_metric(&stdout, "cancelled");
+        let started = parse_smoke_metric(&stdout, "started");
+        let finished = parse_smoke_metric(&stdout, "finished");
+        let rows = parse_smoke_metric(&stdout, "rows");
+        assert!(
+            cancelled >= 1,
+            "expected final in-flight search cancellation >= 1 ({label}), got stdout={stdout:?}"
+        );
+        assert!(
+            started >= 5 && started == finished,
+            "expected started >= 5 and quiescence started==finished ({label}), got stdout={stdout:?}"
+        );
+        assert!(
+            rows > 0,
+            "expected materialized rows > 0 ({label}), got stdout={stdout:?}"
         );
     }
 
