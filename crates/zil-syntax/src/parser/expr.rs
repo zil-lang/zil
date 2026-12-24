@@ -1550,9 +1550,16 @@ impl Parser<'_> {
                     expr: Box::new(object),
                 }
             } else if self.at(Symbol::Question) {
-                let hint = migration_hint(NodeForm::Propagate)
-                    .unwrap_or("propagation `x?` has been replaced by `x!`");
-                return self.fail("E-PARSE-LEGACY-TRY", hint);
+                if self.legacy_09_compat {
+                    self.bump();
+                    ExprKind::Propagate {
+                        expr: Box::new(object),
+                    }
+                } else {
+                    let hint = migration_hint(NodeForm::Propagate)
+                        .unwrap_or("propagation `x?` has been replaced by `x!`");
+                    return self.fail("E-PARSE-LEGACY-TRY", hint);
+                }
             } else if record && self.at(Symbol::LBrace) && value_type_path(&object) {
                 object = self.record(Some(object))?;
                 continue;

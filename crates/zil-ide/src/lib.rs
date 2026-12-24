@@ -62,13 +62,16 @@ mod tests {
     #[test]
     fn editor_and_command_line_driver_return_identical_semantic_diagnostics() {
         let cases = [
-            "fn main() -> i32 { return 0 }",
-            "fn main() -> bool => true",
-            "fn main() -> i32 { return true }",
-            "fn main() -> i32 { return missing }",
-            "fn main() -> i32 { return 0 }\nfn main() -> i32 { return 1 }",
-            "let x = 1",
-            "fn check() -> i64 { return #(1 / 0) }",
+            "fn main() -> i32 { return 0; }",
+            "fn main() -> bool => true;",
+            "fn main() -> i32 { return true; }",
+            "fn main() -> i32 { return missing; }",
+            "fn main() -> i32 { return 0; }\nfn main() -> i32 { return 1; }",
+            "let x = 1;",
+            "fn check() -> i64 { return #(1 / 0); }",
+            "fn id<T>(x: T) -> T { x } pub #spec ok { id } #proof p { id } fn main() -> i32 { let a: i64 = id.<i32>(42):>i64; a:>i32 }",
+            "fn bad_legacy() -> i32 { unsafe { 1 } }",
+            "fn bad_turbo<T>(x: T) -> T { x } fn main() -> i32 { bad_turbo::<i32>(1) }",
         ];
         let mut editor = EditorSession::default();
         for text in cases {

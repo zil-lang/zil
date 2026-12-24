@@ -261,7 +261,7 @@ ZIL 同时支持零开销静态分发闭包与显式 `dyn Trait` 动态派发：
 
 - **闭包写法**：`(x: i64) -> i64 => expr` 或带块体 `() -> i64 => { ... }`；加 `move` 按值捕获外部状态（如 `move (v: i64) -> i64 => v + base`）。
 - **高阶函数约束**：统一协议 `Fn^`（共享调用）/ `Fn~`（独占可变调用）/ `Fn`（消费调用），配合前缀 `#Trait` 匿名静态泛型、局部 `var` 形参与借用转发。
-- **动态派发（`Box<dyn Trait>`）**：ZIL 不做隐式堆装箱；需要运行时多态对象时，显式调用 `box_new::<dyn Trait>(value)`（若实现包含借入上下文则显式标注 `Context<@a>`），返回可失败的 `Box<dyn Trait>!DynCreateError`，并在离开作用域时自动执行具体类型的析构与堆释放。
+- **动态派发（`Box<dyn Trait>`）**：ZIL 不做隐式堆装箱；需要运行时多态对象时，显式调用 `box_new.<dyn Trait>(value)`（若实现包含借入上下文则显式标注 `Context<@a>`），返回可失败的 `Box<dyn Trait>!DynCreateError`，并在离开作用域时自动执行具体类型的析构与堆释放。
 
 ```zil
 trait Metric {

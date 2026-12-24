@@ -550,3 +550,76 @@ fn demo(obj: Box?, flag: bool) {
         "canonical print roundtrip mismatch:\n{printed}"
     );
 }
+
+#[test]
+fn final_syntax_fix_preserves_optional_call_and_roundtrips_all_forms() {
+    let valid_010 = r#"trust extern "C" fn safe_c(x: i32) -> i32;
+
+pub #spec assume c_contract { safe_c }
+#proof local_proof { safe_c }
+
+fn factory() -> (fn() -> i32 with trust) {
+    return raw_reader;
+}
+
+fn raw_reader() -> i32 with sync, trust {
+    var arr = [b'A'; 4];
+    let slice = arr[0..=2]^;
+    let first = slice[0] :> i64;
+    trust { first:>i32 }
+}
+
+fn opt_call_and_chain(cb: (fn(i32) -> i32)?, pair: (i32, i32)?) -> i32 {
+    let a = cb?(41) ?? 0;
+    let b = pair?.0 ?? 0;
+    let c = Some(b'\x01') match {
+        Some(v) => v:>i32,
+        None => 0,
+    };
+    a + b + c
+}
+"#;
+    // 1. Default `zil fix` must NOT alter valid 0.10 source (including `cb?(41)` and tail expressions).
+    let fixed_default = migrate_15_to_20(&source_unit(valid_010)).expect("default fix");
+    assert_eq!(
+        fixed_default, valid_010,
+        "default fix altered valid 0.10 source"
+    );
+    assert!(fixed_default.contains("cb?(41)"));
+
+    // 2. Canonical print roundtrip preserves span-stripped AST across all finalized 0.10 forms.
+    let parsed1 = parse(&source_unit(valid_010));
+    assert!(parsed1.is_ok(), "{:?}", parsed1.diagnostics);
+    let printed = print_module(&parsed1.module);
+    let parsed2 = parse(&source_unit(&printed));
+    assert!(parsed2.is_ok(), "{:?}\n{printed}", parsed2.diagnostics);
+    let mut a1 = parsed1.module;
+    let mut a2 = parsed2.module;
+    strip_spans(&mut a1);
+    strip_spans(&mut a2);
+    assert_eq!(a1, a2, "roundtrip mismatch:\n{printed}");
+
+    // 3. Legacy `unsafe` + `::<T>` + old `?` propagation + `cb?(x)` migrates cleanly and is idempotent.
+    let legacy = r#"fn f<T>(x: i32?, cb: (fn(i32) -> i32)?) -> i32? {
+    // keep unsafe { } and ::<T> in comment
+    let s = "keep unsafe { } and ::<T> in string"
+    let v = x?
+    let w = id::<i32>(v)
+    let u = cb?(w) ?? 0
+    return unsafe { Some(u) }
+}
+"#;
+    let m1 = zil_syntax::fix::migrate_from_zero_nine(&source_unit(legacy))
+        .expect("--from-09 legacy migrate");
+    assert!(m1.contains("let v = x!;"), "{m1}");
+    assert!(m1.contains("id.<i32>(v);"), "{m1}");
+    assert!(m1.contains("cb?(w) ?? 0;"), "{m1}");
+    assert!(m1.contains("return trust { Some(u) };"), "{m1}");
+    assert!(m1.contains("// keep unsafe { } and ::<T> in comment"));
+    assert!(m1.contains("\"keep unsafe { } and ::<T> in string\""));
+    let m2 = migrate_15_to_20(&source_unit(&m1)).expect("idempotent default pass");
+    assert_eq!(m1, m2, "default fix after migration not idempotent");
+    let m3 = zil_syntax::fix::migrate_from_zero_nine(&source_unit(&m1))
+        .expect("idempotent --from-09 pass");
+    assert_eq!(m1, m3, "--from-09 migration not idempotent");
+}

@@ -147,7 +147,7 @@ ZIL 不引入 `Sized` / `?Sized` / DST 类型系统维度；泛型形参 `T` 始
 
 ### 7.2 显式拥有动态存储（`Box<dyn Trait>`）
 
-- `Box<dyn Trait>`（可选带显式 `Context<@a>`）为非 `Copy` 仿射双指针拥有者 `{payload_ptr, immutable_vtable_ptr}`，通过 `box_new::<dyn Trait>(val)` 显式可失败堆分配构造（返回 `Box<dyn Trait>!DynCreateError`）。分配失败时先同步清理已移入的源值恰一次，绝不发布半初始化对。
+- `Box<dyn Trait>`（可选带显式 `Context<@a>`）为非 `Copy` 仿射双指针拥有者 `{payload_ptr, immutable_vtable_ptr}`，通过 `box_new.<dyn Trait>(val)` 显式可失败堆分配构造（返回 `Box<dyn Trait>!DynCreateError`）。分配失败时先同步清理已移入的源值恰一次，绝不发布半初始化对。
 - 拥有虚表在普通方法槽之后附带唯一的编译器派生具体类型清理入口；`Drop` 清除存活标志后先按真实具体类型（含嵌套 `Vec<T>` 已初始化前缀 `[0, len)`、拥有字段与用户 `impl Drop`，且完整清理必须满足 `with sync`）析构 payload，再经同一 `Heap` 路由释放内存。
 - `Box<dyn Trait>` 可按值移入闭包环境：`Fn` 消费入口可转出该拥有字段并按局部义务清理；`Fn^`/`Fn~` 入口在环境存活期间按只读或独占借用访问，不得从 `Fn^` 升级独占借用。活动借用方法结果或切片视图存续期间阻止对 `Box<dyn Trait>` 的移动、替换或析构。
 

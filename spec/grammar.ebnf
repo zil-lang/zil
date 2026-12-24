@@ -27,7 +27,7 @@ Associated = "type", IDENT, [Generics], [":", Bounds], ["=", Type], ";"
 Method = {Attribute}, ["pub"], Function ;
 Function = "fn", IDENT, [Generics], "(", [Parameters], ")", ["->", ReturnType], [Where], [Contract], FunctionBody ;
 FunctionBody = Block | "=>", Expr, ";" | ";" ;
-ExternDecl = "extern", STRING, Function ;
+ExternDecl = ["trust"], "extern", STRING, Function ;
 Parameters = Parameter, {",", Parameter}, [","] ;
 Parameter = {Attribute}, (["var"], IDENT, ":", Type | "self", ["^" | "~" | "@", IDENT]) ;
 Generics = "<", GenericParameter, {",", GenericParameter}, [","], ">" ;
@@ -38,9 +38,11 @@ Bounds = ["?"], BoundAtom, {"+", ["?"], BoundAtom} ;
 BoundAtom = CallableType | Qualified, [TypeArgs] ;
 TypeList = Type, {",", Type}, [","] ;
 ReturnType = Type ;
+(* Note: trailing `with` after a function header return type attaches to the enclosing function;
+   a returned function pointer with its own contract must be parenthesized: `-> (fn() -> i32 with trust)`. *)
 Type = ForeignFunctionType | FunctionType | ErrorType ;
 ForeignFunctionType = "extern", STRING, "fn", "(", [TypeList], ")", "->", Type ;
-FunctionType = "fn", "(", [TypeList], ")", "->", Type ;
+FunctionType = "fn", "(", [TypeList], ")", "->", Type, [Contract] ;
 ErrorType = UnionType, ["!", Type] ;
 UnionType = PostfixType, {"|", PostfixType} ;
 PostfixType = TypePrimary, { ("^&") | ("~&") | ("^", [SourceRef]) | ("~", [SourceRef]) | ("@", [ScopeRef]) | "?" } ;
@@ -61,9 +63,10 @@ TypeArgs = "<", GenericArg, {",", GenericArg}, [","], ">" ;
 GenericArg = ("@", (Qualified | "_")) | (IDENT, "=", Type) | Type | ["-"], NUMBER | "true" | "false" ;
 TypeAlias = "type", IDENT, [Generics], "=", Type, ";" ;
 ConstDecl = "const", IDENT, [":", Type], "=", Expr, ";" ;
-Contract = "with", WithContract ;
-WithContract = "sync" | AccessClause, {",", AccessClause} ;
-AccessClause = "@", IDENT, ("^" | "~" | "{", {IDENT, [","]}, "}") | "self", "{", {IDENT, [","]}, "}" ;
+Contract = "with", ContractItem, {",", ContractItem} ;
+ContractItem = "sync" | "trust" | AccessClause ;
+AccessClause = "@", ScopeRef, ("^" | "~" | "{", {FieldAccess, [","]}, "}") | "self", "{", {FieldAccess, [","]}, "}" ;
+FieldAccess = "@" | (Qualified | "_"), ("^" | "~") ;
 (* Single unified BlockExpr: statements followed by an optional semicolon-less tail expression.
    In block position, ReturnExpr / BreakExpr / ContinueExpr require a trailing `;`. *)
 Block = "{", {Statement | MetaStatement}, [Expr], "}" ;
@@ -76,22 +79,25 @@ Statement = ";"
 Binding = ("let" | "var"), Pattern, [":", Type], "=", Expr, ";" ;
 Discard = "_", "=", Expr, ";" ;
 Pattern = PatternAtom, {"^" | "~" | "?"} ;
-PatternAtom = IDENT | Literal | "_" | ".", ("ok" | "err"), "(", Pattern, ")" | "(", [PatternList], ")" | Qualified, "(", [PatternList], ")" | Qualified, "{", [RecordPatternFields], "}" ;
+PatternAtom = IDENT | Literal | "_" | ".", ("ok" | "err"), "(", Pattern, ")" | "(", [PatternList], ")" | Qualified, ["(", [PatternList], ")"] | Qualified, "{", [RecordPatternFields], "}" ;
 RecordPatternFields = IDENT, [":", Pattern], {",", IDENT, [":", Pattern]}, [","], [".."] ;
 PatternList = Pattern, {",", Pattern}, [","] ;
 Defer = "defer", Block ;
 Condition = Expr | "let", Pattern, "=", Expr ;
-BlockExprStmt = IfExpr | WhileExpr | ForExpr | LoopExpr | UnsafeExpr | LabeledBlock | MergeBlock | SyncBlock | SerialBlock | MetaBlock | SelectExpr ;
+BlockExprStmt = IfExpr | WhileExpr | ForExpr | LoopExpr | TrustExpr | LabeledBlock | MergeBlock | SyncBlock | SerialBlock | MetaBlock | SelectExpr ;
 IfExpr = "if", Condition, Block, ["else", (Block | IfExpr)] ;
 WhileExpr = [IDENT, ":"], "while", Condition, Block ;
 ForExpr = [IDENT, ":"], "for", Pattern, "in", Expr, Block ;
 LoopExpr = [IDENT, ":"], "loop", Block ;
-UnsafeExpr = "unsafe", Block ;
+TrustExpr = "trust", Block ;
 LabeledBlock = [IDENT, ":"], Block ;
-MatchBody = "{", {Pattern, ["if", Expr], "=>", Expr, [","]}, "}" ;
-(* Non-block match/select arms require a trailing comma unless immediately before `}`. *)
+MatchBody = "{", {Pattern, ["if", ExprNoClosure], "=>", Expr, [","]}, "}" ;
+(* Non-block match/select arms require a trailing comma unless immediately before `}`.
+   Top-level `=>` inside match guards and select candidates terminates the guard/candidate;
+   closures inside nested parens/calls remain allowed. *)
 AssignOp = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "|^=" | "??=" ;
 Expr = Closure | Pipeline ;
+ExprNoClosure = Pipeline ;
 Closure = ["move"], (IDENT | "(", [ClosureParams], ")"), ["->", Type], "=>", Expr ;
 ClosureParams = IDENT, [":", Type], {",", IDENT, [":", Type]}, [","] ;
 Pipeline = Or, { ("|>", Or) | ("match", MatchBody, {PostfixOp}) } ;
@@ -108,27 +114,29 @@ Add = Multiply, {("+" | "-" | "+%" | "-%"), Multiply} ;
 Multiply = Prefix, {("*" | "/" | "%" | "*%"), Prefix} ;
 Prefix = ("!" | "-"), Prefix | Postfix ;
 Postfix = Primary, { PostfixOp } ;
-(* Adjacent postfix sigils `^`, `~`, `!`, `@` require zero preceding whitespace. *)
-PostfixOp = (".", Member) | (".*") | (".^&") | (".~&") | ("?.", Member) | ("?[", SliceIndex, "]") | ("::", TypeArgs) | ("(", [Arguments], ")") | ("[", SliceIndex, "]") | "^" | "~" | ("@", [ScopeRef]) | "!" ;
+(* Adjacent postfix sigils `^`, `~`, `!`, `@` require zero preceding whitespace.
+   In chains, `@` consumes at most a single adjacent placement IDENT (`v@g.x` == `(v@g).x`, `v@.x` == `(v@).x`). *)
+PostfixOp = (".", Member) | (".*") | (".^&") | (".~&") | ("?.", Member) | ("?[", SliceIndex, "]") | ("?(", [Arguments], ")") | (".", TypeArgs) | (":>", IDENT) | ("(", [Arguments], ")") | ("[", SliceIndex, "]") | "^" | "~" | ("@", [IDENT]) | "!" ;
 Member = IDENT | TUPLEINDEX ;
-SliceIndex = BitOr, [(".." | "..="), [BitOr]] | (".." | "..="), [BitOr] ;
+SliceIndex = Expr, [(".." | "..="), [Expr]] | (".." | "..="), [Expr] ;
+(* Inclusive slices (`..=`) require an explicit upper bound expression. *)
 Arguments = Argument, {",", Argument}, [","] ;
 Argument = ["..."], Expr ;
-Primary = Literal | IDENT | GroupOrTuple | ArrayValue | Construct | ContextRecord | ReceiverMember | ErrorCtor | LabeledBlock | IfExpr | WhileExpr | ForExpr | LoopExpr | UnsafeExpr | MergeBlock | GoExpr | SelectExpr | SyncBlock | SerialBlock | MetaEval | MetaBlock | MetaSplice | Quote | SyntaxExt | ReturnExpr | BreakExpr | ContinueExpr ;
+Primary = Literal | IDENT | GroupOrTuple | ArrayValue | Construct | ContextRecord | ReceiverMember | ErrorCtor | LabeledBlock | IfExpr | WhileExpr | ForExpr | LoopExpr | TrustExpr | MergeBlock | GoExpr | SelectExpr | SyncBlock | SerialBlock | MetaEval | MetaBlock | MetaSplice | Quote | SyntaxExt | ReturnExpr | BreakExpr | ContinueExpr ;
 ErrorCtor = ".", ("ok" | "err"), "(", Expr, ")" ;
 MergeBlock = [IDENT, ":"], "@", ScopeRef, Block ;
 GoExpr = "go", ["@", ScopeRef], (Block | Expr) ;
-SelectExpr = "select", "{", {Pattern, "=", Expr, "=>", Expr, [","]}, "}" ;
+SelectExpr = "select", "{", {Pattern, "=", ExprNoClosure, "=>", Expr, [","]}, "}" ;
 SyncBlock = "sync", Block ;
 SerialBlock = "serial", "@", ScopeRef, Block ;
 ReturnExpr = "return", [Expr] ;
 BreakExpr = "break", [":", IDENT], [Expr] ;
 ContinueExpr = "continue", [":", IDENT] ;
-Literal = NUMBER | STRING | CHAR | "true" | "false" ;
+Literal = NUMBER | STRING | CHAR | BYTECHAR | "true" | "false" ;
 GroupOrTuple = "(", ")" | "(", Expr, ")" | "(", Expr, ",", [ExprList], ")" ;
 ExprList = Expr, {",", Expr}, [","] ;
-ArrayValue = "[", [ExprList], "]" ;
-ValueTypePath = IDENT, {(".", IDENT) | ("::", TypeArgs)} ;
+ArrayValue = "[", [Expr, ";", Expr | ExprList], "]" ;
+ValueTypePath = IDENT, {(".", IDENT) | (".", TypeArgs)} ;
 Construct = ValueTypePath, RecordBody ;
 ContextRecord = ".", RecordBody ;
 RecordBody = "{", [RecordFields], "}" ;
@@ -145,8 +153,10 @@ SyntaxCategory = "Expr" | "Type" | "StmtList" | "ItemList" ;
 QuoteBody = (* the selected ordinary category with typed QuoteHole slots; nested quotes own their holes *) ;
 QuoteHole = "$", "(", Expr, ")" ;
 MetaBlock = [IDENT, ":"], "#", Block ;
-MetaItem = MetaIfItems | MetaForItems | MetaEmit ;
+MetaItem = MetaIfItems | MetaForItems | MetaEmit | FormalSpec | FormalProof ;
 MetaStatement = MetaIfStatements | MetaForStatements | MetaEmit ;
+FormalSpec = ["pub"], "#", "spec", ["assume"], [IDENT], TokenTree ;
+FormalProof = "#", "proof", [IDENT], TokenTree ;
 MetaIfItems = "#", "if", "(", Expr, ")", "{", {Item | MetaItem | ";"}, "}", ["else", "{", {Item | MetaItem | ";"}, "}"] ;
 MetaIfStatements = "#", "if", "(", Expr, ")", Block, ["else", Block] ;
 MetaForItems = "#", "for", "(", IDENT, "in", Expr, ")", "{", {Item | MetaItem | ";"}, "}" ;
@@ -163,4 +173,5 @@ BeforeClose = (* zero-width boundary immediately before '}' *) ;
    TUPLEINDEX        = unsigned decimal integer token immediately following "." ;
    STRING            = UTF-8 double-quoted string literal with escapes ;
    CHAR              = UTF-8 single-quoted scalar character literal ;
+   BYTECHAR          = ASCII / single-byte escaped u8 literal `b'...'` ;
    NonDelimiterToken = any single lexical token other than "(", ")", "[", "]", "{", "}" . *)
