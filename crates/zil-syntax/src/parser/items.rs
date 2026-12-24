@@ -46,7 +46,10 @@ impl Parser<'_> {
                     if public || !attributes.is_empty() { return p.fail("E-PARSE-IMPORT-MODIFIER", "import does not accept item attributes or pub"); }
                     ItemKind::Import(p.import()?)
                 } else if p.at(Symbol::Hash) {
-                    if public || !attributes.is_empty() { return p.fail("E-PARSE-META-MODIFIER", "compile-time declaration does not accept item attributes or pub"); }
+                    let is_formal = p.formal_item_kind_ahead().is_some();
+                    if !is_formal && (public || !attributes.is_empty()) {
+                        return p.fail("E-PARSE-META-MODIFIER", "compile-time declaration does not accept item attributes or pub");
+                    }
                     ItemKind::Meta(p.meta_item()?)
                 } else if !attributes.is_empty() {
                     return p.fail("E-PARSE-ATTRIBUTE-ATTACHMENT", "attributes require a following declaration, field, variant, or parameter");
@@ -354,6 +357,15 @@ impl Parser<'_> {
                 "`give` has been removed; owned values move implicitly (`self` for consuming receivers)",
             );
         }
+        let ghost = self.at_word("ghost")
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|next| next.kind == TokenKind::Identifier);
+        if ghost {
+            self.bump();
+            self.has_formal_or_ghost = true;
+        }
         let mutable = self.eat_word("var");
         let name = self.ident_kind(QuoteNameNamespace::Value, QuoteNameRole::Binding)?;
         if mutable && name == "self" {
@@ -419,10 +431,72 @@ impl Parser<'_> {
             }
         } else {
             self.expect(Symbol::Colon)?;
-            self.ty()?
+            if ghost
+                && self.at_word("Proof")
+                && self
+                    .tokens
+                    .get(self.pos + 1)
+                    .is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::Lt))
+            {
+                let p_start = self.bump().span;
+                self.expect(Symbol::Lt)?;
+                let inner_start = self.peek().span.start;
+                let mut inner_end = inner_start;
+                let mut paren = 0usize;
+                let mut bracket = 0usize;
+                let mut angle = 1usize;
+                while angle > 0 && self.peek().kind != TokenKind::Eof {
+                    match self.peek().kind {
+                        TokenKind::Symbol(Symbol::LParen) => paren += 1,
+                        TokenKind::Symbol(Symbol::RParen) => paren = paren.saturating_sub(1),
+                        TokenKind::Symbol(Symbol::LBracket) => bracket += 1,
+                        TokenKind::Symbol(Symbol::RBracket) => bracket = bracket.saturating_sub(1),
+                        TokenKind::Symbol(Symbol::Lt) if paren == 0 && bracket == 0 => angle += 1,
+                        TokenKind::Symbol(Symbol::Gt) if paren == 0 && bracket == 0 => {
+                            let closes_param = self.tokens.get(self.pos + 1).is_some_and(|n| {
+                                matches!(
+                                    n.kind,
+                                    TokenKind::Symbol(Symbol::Comma | Symbol::RParen)
+                                        | TokenKind::Newline
+                                        | TokenKind::Eof
+                                )
+                            });
+                            if angle > 1 || closes_param {
+                                angle -= 1;
+                                if angle == 0 {
+                                    self.bump();
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    let tok = self.bump();
+                    inner_end = tok.span.end;
+                }
+                let prop_text = if inner_end >= inner_start && inner_end <= self.source.text.len() {
+                    self.source.text[inner_start..inner_end].trim().to_owned()
+                } else {
+                    String::new()
+                };
+                TypeRef {
+                    kind: TypeKind::Named {
+                        path: vec!["Proof".to_owned()],
+                        args: vec![GenericArg::Const(Expr {
+                            kind: ExprKind::Literal(Literal::String(prop_text)),
+                            span: self.span_from(p_start),
+                            semantic: Default::default(),
+                        })],
+                    },
+                    span: self.span_from(p_start),
+                }
+            } else {
+                self.ty()?
+            }
         };
         Ok(Param {
             mutable,
+            ghost,
             name,
             ty,
             attributes,
@@ -475,6 +549,14 @@ impl Parser<'_> {
                         public,
                         span: p.span_from(start),
                     });
+                } else if p.formal_item_kind_ahead().is_some() {
+                    let meta = p.meta_item()?;
+                    methods.push(Item {
+                        kind: ItemKind::Meta(meta),
+                        attributes,
+                        public,
+                        span: p.span_from(start),
+                    });
                 } else {
                     if p.at_word("manages") {
                         return p.fail(
@@ -503,6 +585,15 @@ impl Parser<'_> {
         attributes: Vec<Attribute>,
         public: bool,
     ) -> P<Field> {
+        let ghost = self.at_word("ghost")
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|next| next.kind == TokenKind::Identifier);
+        if ghost {
+            self.bump();
+            self.has_formal_or_ghost = true;
+        }
         let name = self.ident_kind(QuoteNameNamespace::Member, QuoteNameRole::Binding)?;
         self.expect(Symbol::Colon)?;
         let ty = self.ty()?;
@@ -518,6 +609,7 @@ impl Parser<'_> {
             ty,
             default,
             public,
+            ghost,
             attributes,
             span: self.span_from(start),
         })
@@ -673,7 +765,13 @@ impl Parser<'_> {
             while !p.at(Symbol::RBrace) {
                 let before = p.pos;
                 let item = p.item(true)?;
-                if !matches!(item.kind, ItemKind::Function(_) | ItemKind::TypeAlias(_) | ItemKind::Const(_)) {
+                if !matches!(
+                    item.kind,
+                    ItemKind::Function(_)
+                        | ItemKind::TypeAlias(_)
+                        | ItemKind::Const(_)
+                        | ItemKind::Meta(MetaItem::Formal(_))
+                ) {
                     p.pos = before;
                     return p.fail("E-PARSE-IMPL-MEMBER", "trait and impl bodies contain methods, associated types, or associated constants");
                 }
@@ -793,8 +891,134 @@ impl Parser<'_> {
         self.end()?;
         Ok(ConstDecl { name, ty, value })
     }
+    pub(super) fn formal_item_kind_ahead(&mut self) -> Option<FormalItemKind> {
+        if !self.at(Symbol::Hash) {
+            return None;
+        }
+        let next = self.tokens.get(self.pos + 1)?;
+        if next.kind != TokenKind::Identifier {
+            return None;
+        }
+        Self::formal_item_kind_word(next.text(&self.source.text))
+    }
+    fn formal_item_kind_word(word: &str) -> Option<FormalItemKind> {
+        match word {
+            "spec" => Some(FormalItemKind::Spec),
+            "inv" => Some(FormalItemKind::Inv),
+            "model" => Some(FormalItemKind::Model),
+            "lemma" => Some(FormalItemKind::Lemma),
+            "law" => Some(FormalItemKind::Law),
+            "protocol" => Some(FormalItemKind::Protocol),
+            "proof" => Some(FormalItemKind::Proof),
+            "axiom" => Some(FormalItemKind::Axiom),
+            "ghost" => Some(FormalItemKind::GhostStruct),
+            _ => None,
+        }
+    }
+    pub(super) fn scan_formal_raw(&mut self, allow_line_form: bool) -> P<(String, Span)> {
+        let raw_start = self.peek().span.start;
+        let mut raw_end = raw_start;
+        let mut end_span = self.last;
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
+        let mut brace = 0usize;
+        let mut seen_brace = false;
+        while self.peek().kind != TokenKind::Eof {
+            if paren == 0 && bracket == 0 && brace == 0 {
+                if seen_brace {
+                    break;
+                }
+                if self.at(Symbol::Semicolon) {
+                    let t = self.bump();
+                    raw_end = t.span.start;
+                    end_span = t.span;
+                    break;
+                }
+                if self.at(Symbol::RBrace) {
+                    break;
+                }
+                if allow_line_form && self.peek().kind == TokenKind::Newline {
+                    let mut look = self.pos + 1;
+                    while self
+                        .tokens
+                        .get(look)
+                        .is_some_and(|t| t.kind == TokenKind::Newline)
+                    {
+                        look += 1;
+                    }
+                    let next_is_lbrace = self
+                        .tokens
+                        .get(look)
+                        .is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::LBrace));
+                    if !next_is_lbrace {
+                        break;
+                    }
+                }
+            }
+            match self.peek().kind {
+                TokenKind::Symbol(Symbol::LParen) => paren += 1,
+                TokenKind::Symbol(Symbol::RParen) => paren = paren.saturating_sub(1),
+                TokenKind::Symbol(Symbol::LBracket) => bracket += 1,
+                TokenKind::Symbol(Symbol::RBracket) => bracket = bracket.saturating_sub(1),
+                TokenKind::Symbol(Symbol::LBrace) => {
+                    brace += 1;
+                    seen_brace = true;
+                }
+                TokenKind::Symbol(Symbol::RBrace) => {
+                    if brace == 0 {
+                        break;
+                    }
+                    brace -= 1;
+                    let t = self.bump();
+                    raw_end = t.span.end;
+                    end_span = t.span;
+                    if brace == 0 && paren == 0 && bracket == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let t = self.bump();
+            if t.kind != TokenKind::Newline {
+                raw_end = t.span.end;
+                end_span = t.span;
+            }
+        }
+        if paren != 0 || bracket != 0 || brace != 0 {
+            return self.fail(
+                "E-PARSE-FORMAL-UNCLOSED",
+                "unclosed delimiter in formal declaration",
+            );
+        }
+        let raw = if raw_end >= raw_start && raw_end <= self.source.text.len() {
+            self.source.text[raw_start..raw_end].trim().to_owned()
+        } else {
+            String::new()
+        };
+        Ok((raw, end_span))
+    }
     fn meta_item(&mut self) -> P<MetaItem> {
-        self.expect(Symbol::Hash)?;
+        let hash_span = self.expect(Symbol::Hash)?.span;
+        if let Some(kind) = self
+            .tokens
+            .get(self.pos)
+            .filter(|t| t.kind == TokenKind::Identifier)
+            .and_then(|t| Self::formal_item_kind_word(t.text(&self.source.text)))
+        {
+            self.bump();
+            self.has_formal_or_ghost = true;
+            let allow_line = matches!(
+                kind,
+                FormalItemKind::Model | FormalItemKind::Law | FormalItemKind::Axiom
+            );
+            let (raw, end_span) = self.scan_formal_raw(allow_line)?;
+            return Ok(MetaItem::Formal(FormalItem {
+                kind,
+                raw,
+                span: Span::new(hash_span.file, hash_span.start, end_span.end),
+            }));
+        }
         if self.eat_word("if") {
             let condition = self.meta_condition()?;
             self.newlines();

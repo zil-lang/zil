@@ -5,6 +5,7 @@
 pub mod ast;
 pub mod attributes;
 pub mod fix;
+pub mod formal;
 pub mod format;
 pub mod lexer;
 mod parser;
@@ -12,6 +13,8 @@ pub mod print;
 pub mod syntax_table;
 pub mod token;
 pub mod unicode;
+
+pub use formal::strip_formal_and_ghost;
 
 use zil_base::{CompileResult, Diagnostic, Limits, SourceUnit, Span};
 

@@ -138,6 +138,7 @@ fn collect_item_islands(item: &Item, out: &mut Vec<Span>) {
                 }
             }
             MetaItem::Emit(e) => collect_expr_islands(e, out),
+            MetaItem::Formal(_) => {}
         },
         ItemKind::Import(_) | ItemKind::Enum(_) | ItemKind::TypeAlias(_) => {}
     }
@@ -214,6 +215,7 @@ fn collect_stmt_islands(s: &Stmt, out: &mut Vec<Span>) {
                 collect_block_islands(body, out);
             }
             MetaStatement::Emit(e) => collect_expr_islands(e, out),
+            MetaStatement::Formal(_) => {}
         },
     }
 }

@@ -220,6 +220,7 @@ impl<'a> Migrator<'a> {
                     }
                 }
                 MetaItem::Emit(e) => self.collect_expr(e, edits),
+                MetaItem::Formal(_) => {}
             },
         }
     }
@@ -727,6 +728,7 @@ impl<'a> Migrator<'a> {
                     self.collect_block(body, edits);
                 }
                 MetaStatement::Emit(e) => self.collect_expr(e, edits),
+                MetaStatement::Formal(_) => {}
             },
         }
     }

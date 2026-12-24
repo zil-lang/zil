@@ -223,6 +223,7 @@ impl Checker<'_, '_, '_> {
                     )?;
                     Ok(false)
                 }
+                s::MetaStatement::Formal(_) => Ok(false),
             },
             s::StmtKind::Defer(_) | s::StmtKind::CoalesceAssign { .. } | s::StmtKind::Unsafe(_) => {
                 Err(bad(

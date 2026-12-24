@@ -220,12 +220,31 @@ impl Printer {
 
     fn param(&mut self, p: &Param) {
         self.attributes(&p.attributes, true);
+        if p.ghost {
+            self.push("ghost ");
+        }
         if p.mutable {
             self.push("var ");
         }
         self.push(&p.name);
         self.push(": ");
-        self.ty(&p.ty);
+        if p.ghost
+            && let TypeKind::Named { path, args } = &p.ty.kind
+            && path.len() == 1
+            && path[0] == "Proof"
+            && let [
+                GenericArg::Const(Expr {
+                    kind: ExprKind::Literal(Literal::String(prop)),
+                    ..
+                }),
+            ] = args.as_slice()
+        {
+            self.push("Proof<");
+            self.push(prop);
+            self.push(">");
+        } else {
+            self.ty(&p.ty);
+        }
     }
 
     fn generics(&mut self, params: &[GenericParam]) {
@@ -333,6 +352,9 @@ impl Printer {
         self.push_indent();
         if f.public {
             self.push("pub ");
+        }
+        if f.ghost {
+            self.push("ghost ");
         }
         self.push(&f.name);
         self.push(": ");
@@ -512,6 +534,14 @@ impl Printer {
             MetaItem::Emit(e) => {
                 self.push("#emit ");
                 self.expr(e);
+            }
+            MetaItem::Formal(f) => {
+                self.push("#");
+                self.push(f.kind.keyword());
+                if !f.raw.is_empty() {
+                    self.push(" ");
+                    self.push(&f.raw);
+                }
             }
         }
     }
@@ -1098,6 +1128,14 @@ impl Printer {
                 self.push("#emit ");
                 self.expr(e);
             }
+            MetaStatement::Formal(f) => {
+                self.push("#");
+                self.push(f.kind.keyword());
+                if !f.raw.is_empty() {
+                    self.push(" ");
+                    self.push(&f.raw);
+                }
+            }
         }
     }
 
@@ -1676,6 +1714,9 @@ impl Printer {
             if i > 0 {
                 self.push(", ");
             }
+            if a.ghost {
+                self.push("ghost ");
+            }
             if a.spread {
                 self.push("...");
             }
@@ -1859,6 +1900,7 @@ fn strip_item(item: &mut Item, z: Span) {
                 }
             }
             MetaItem::Emit(e) => strip_expr(e, z),
+            MetaItem::Formal(f) => f.span = z,
         },
     }
 }
@@ -2132,6 +2174,7 @@ fn strip_stmt(s: &mut Stmt, z: Span) {
                 strip_block(body, z);
             }
             MetaStatement::Emit(e) => strip_expr(e, z),
+            MetaStatement::Formal(f) => f.span = z,
         },
     }
 }
