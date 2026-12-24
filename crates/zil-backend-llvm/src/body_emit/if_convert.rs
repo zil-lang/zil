@@ -318,7 +318,7 @@ fn operand_is_pure_plain(op: &Operand) -> bool {
     }
 }
 
-fn const_int_to_i128(ty: zil_ir::body::IntTy, bits: u128) -> i128 {
+fn decode_const_int(ty: zil_ir::body::IntTy, bits: u128) -> i128 {
     match ty {
         zil_ir::body::IntTy::I8 => (bits as i8) as i128,
         zil_ir::body::IntTy::I16 => (bits as i16) as i128,
@@ -361,7 +361,7 @@ fn convert_is_statically_infallible(
     };
     match operand {
         Operand::Const(ConstValue::Int { ty, bits }) => {
-            int_const_fits_target(const_int_to_i128(*ty, *bits), *b)
+            int_const_fits_target(decode_const_int(*ty, *bits), *b)
         }
         Operand::Copy(p) | Operand::Move(p) => {
             if let PlaceRoot::Local(loc) = p.root
