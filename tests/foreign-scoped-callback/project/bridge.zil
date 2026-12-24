@@ -22,6 +22,6 @@ pub fn hit(label:i32){trust{driver_hit(label);}}
 pub fn dropped(label:i32){trust{driver_drop(label);}}
 pub fn factory(label:i32){trust{driver_factory(label);}}
 pub fn zero()->i32{trust{return driver_zero();}}
-pub fn run<F:Fn~(i32)->i32,B:Fn^()->i32>(f:F~,body:B)->(bool,i32){
+pub fn run<F:Fn~(i32)->i32,B:Fn()->i32>(f:F~,body:B)->(bool,i32){
     trust{return c_with_callback(scope_register,scope_close,f,body);}
 }

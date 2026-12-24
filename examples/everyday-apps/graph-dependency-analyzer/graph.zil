@@ -52,7 +52,7 @@ pub fn queue_pop<T>(q: Queue<T>~) -> Option<T> {
                     push_vec_growing.<T>(q.outbox~, moved) match {
                         .ok(_) => {},
                         .err(_) => { return Option.<T>.None(); }
-                    };
+                    }
                 }
             };
         }
@@ -148,15 +148,15 @@ fn ensure_node(g: DepGraph~, name: [u8]^) -> i64!GraphError {
                             string_map.insert(g.name_to_id~, key_copy, next_id) match {
                                 .err(_) => { return .err(GraphError.Allocation); },
                                 .ok(_) => {}
-                            };
+                            }
                         }
                     };
                     push_vec_growing.<string.String>(g.names~, key) match {
                         .err(_) => { return .err(GraphError.Allocation); },
                         .ok(_) => { return next_id; }
-                    };
+                    }
                 }
-            };
+            }
         }
     };
 }

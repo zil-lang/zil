@@ -14,7 +14,7 @@ fn main()->i32 {
         let next:Vec<i64>=Vec.new();
         if next.reserve(1) {
             next.push(22);
-            replace(target,next);
+            replace(target,next)
         }
     };
     forward(action~);

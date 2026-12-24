@@ -394,9 +394,9 @@ fn main() -> i32 {
     var race_clear_before: i64 = 0;
     var race_toggle_before: i64 = 0;
     var win32_coalesced_input_to_endpaint = if smoke_mode {
-        app.LatencyHistogram.new();
+        app.LatencyHistogram.new()
     } else {
-        app.LatencyHistogram.disabled();
+        app.LatencyHistogram.disabled()
     };
 
     let ui_chan = task.Chan.<UiCommand>.new(64i64);
@@ -577,7 +577,7 @@ fn main() -> i32 {
                                                     };
                                                     active_search = Option.Some(t);
                                                 }
-                                                publish_win32_frame(ctrl, bridge, false, ts_ns);
+                                                publish_win32_frame(ctrl, bridge, false, ts_ns)
                                             }
                                             UiCommand.ClientPointer(ptr_ev, ts_ns) => {
                                                 var delay_ms: u64 = 0u64;
@@ -598,7 +598,7 @@ fn main() -> i32 {
                                                     };
                                                     active_search = Option.Some(t);
                                                 }
-                                                publish_win32_frame(ctrl, bridge, false, ts_ns);
+                                                publish_win32_frame(ctrl, bridge, false, ts_ns)
                                             }
                                             UiCommand.WheelScroll(delta_y, ts_ns) => {
                                                 let (lx, ly) = ctrl.list_view_center();
@@ -607,22 +607,22 @@ fn main() -> i32 {
                                                     input.InputEvent.Wheel(lx, ly, delta_y),
                                                     0u64,
                                                 );
-                                                publish_win32_frame(ctrl, bridge, false, ts_ns);
+                                                publish_win32_frame(ctrl, bridge, false, ts_ns)
                                             }
                                             UiCommand.Resize(rw, rh, ts_ns) => {
                                                 let _ = app.resize_and_paint(ctrl, rw, rh);
-                                                publish_win32_frame(ctrl, bridge, false, ts_ns);
+                                                publish_win32_frame(ctrl, bridge, false, ts_ns)
                                             }
                                             UiCommand.CloseWindow() => {
                                                 app.begin_close(ctrl);
                                                 app.cancel_active_search(active_search~);
                                                 break;
                                             }
-                                        };
+                                        }
                                     }
                                 };
                             }
-                            app.cancel_active_search(active_search~);
+                            app.cancel_active_search(active_search~)
                         }
                     }
 

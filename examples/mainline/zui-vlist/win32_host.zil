@@ -573,7 +573,7 @@ fn main() -> i32 {
                                     }
                                 };
                             }
-                            event_loop.cancel_active_search(active_search~);
+                            event_loop.cancel_active_search(active_search~)
                         }
                     }
 

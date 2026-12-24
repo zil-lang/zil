@@ -87,7 +87,7 @@ pub fn get(name: [u8]^) -> Option<Vec<u8>> {
             copy_c_str(ptr) match {
                 .err(_) => { return Option.<Vec<u8>>.None(); },
                 .ok(out) => { return Option.<Vec<u8>>.Some(out); }
-            };
+            }
         }
     };
 }

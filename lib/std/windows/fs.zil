@@ -406,7 +406,7 @@ pub fn read_dir(path: [u8]^) -> Vec<Vec<u8>>!io.Error {
         extract_find_name(find_buf^)! match {
             Option.None() => {},
             Option.Some(item) => {
-                push_entry_growing(entries~, item)!;
+                push_entry_growing(entries~, item)!
             }
         };
         let has_next = find_next_into(dir.h, find_buf~);

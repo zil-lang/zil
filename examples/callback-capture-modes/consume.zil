@@ -7,7 +7,7 @@ fn main()->i32 {
     let second=Token{code:66};
     let once=move (take:bool)=>{
         if take {consume(first);}
-        second.code;
+        second.code
     };
     if once(false)!=66 {return 1;}
     let third=Token{code:67};

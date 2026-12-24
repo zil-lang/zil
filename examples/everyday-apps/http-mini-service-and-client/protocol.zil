@@ -333,7 +333,7 @@ pub fn parse_response(raw: [u8]^) -> HttpResponse!ProtocolError {
                         return .err(ProtocolError.MalformedResponse);
                     }
                 }
-            };
+            }
         }
     };
 

@@ -7,7 +7,7 @@ impl Drop for Token {
     fn drop(self~) { trust { putchar(self.mark); } }
 }
 fn consume(token: Token) -> i32 { return token.value; }
-fn make(mark: i32) -> #Fn^() -> i32 {
+fn make(mark: i32) -> #Fn() -> i32 {
     let token = Token { mark: mark, value: 42 };
     return move () => {
         trust { putchar(67); }

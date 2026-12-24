@@ -310,7 +310,7 @@ pub fn read_dir(path: [u8]^) -> Vec<Vec<u8>>!io.Error {
         extract_dirent(scratch^, reclen)! match {
             Option.None() => {},
             Option.Some(item) => {
-                push_entry_growing(entries~, item)!;
+                push_entry_growing(entries~, item)!
             }
         };
     }

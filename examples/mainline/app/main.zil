@@ -31,7 +31,7 @@ pub fn result() -> i64 {
         } else {
             stats.rejected += 1;
         }
-        stats;
+        stats
     };
 
     var index: i64 = 0;

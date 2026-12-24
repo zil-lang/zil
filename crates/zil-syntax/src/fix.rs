@@ -45,7 +45,8 @@ fn verify_migrated_source(
 fn migrate_with_09_parser(
     source: &SourceUnit,
     limits: &Limits,
-    rewrite_break_labels: bool,
+    migrate_09: bool,
+    explicit_from_09: bool,
 ) -> CompileResult<String> {
     let parsed = crate::parse_for_09_migrate(source, limits);
     if !parsed.is_ok() {
@@ -55,8 +56,8 @@ fn migrate_with_09_parser(
     let migrator = Migrator::new(
         &source.text,
         lex_code_tokens(source, limits),
-        true,
-        rewrite_break_labels,
+        migrate_09,
+        explicit_from_09,
     );
     migrator.collect_module(&parsed.module, &mut edits);
     let out = apply_edits(&source.text, 0, source.text.len(), &edits);
@@ -75,7 +76,13 @@ pub fn migrate_15_to_20_with_limits(source: &SourceUnit, limits: &Limits) -> Com
         }
         return verify_migrated_source(source, out, limits);
     }
-    match migrate_with_09_parser(source, limits, false) {
+    // First attempt unambiguous legacy upgrades (`unsafe` -> `trust`, `::<T>` -> `.<T>`,
+    // `x?` -> `x!`, `FnMut`/`FnOnce`, prefix `match`, etc.) without mutating valid 0.10
+    // block tail expressions or `Fn(...)` consuming callables.
+    if let Ok(out) = migrate_with_09_parser(source, limits, false, false) {
+        return Ok(out);
+    }
+    match migrate_with_09_parser(source, limits, true, false) {
         Ok(out) => Ok(out),
         Err(_) => Err(parsed.diagnostics),
     }
@@ -94,7 +101,7 @@ pub fn migrate_from_zero_nine_with_limits(
     source: &SourceUnit,
     limits: &Limits,
 ) -> CompileResult<String> {
-    migrate_with_09_parser(source, limits, true)
+    migrate_with_09_parser(source, limits, true, true)
 }
 
 #[derive(Clone, Debug)]
@@ -778,31 +785,30 @@ impl<'a> Migrator<'a> {
                 params,
                 result,
             } => {
-                if self.migrate_09 {
-                    let raw = self.slice(ty.span);
-                    if raw.starts_with("FnMut") {
-                        edits.push(Edit {
-                            start: ty.span.start,
-                            end: ty.span.start + 5,
-                            replacement: surface(NodeForm::CallableExclusive).to_owned(),
-                        });
-                    } else if raw.starts_with("FnOnce") {
-                        edits.push(Edit {
-                            start: ty.span.start,
-                            end: ty.span.start + 6,
-                            replacement: surface(NodeForm::CallableOnce).to_owned(),
-                        });
-                    } else if *mode == CallableMode::Shared
-                        && raw.starts_with("Fn")
-                        && !raw[2..].starts_with('^')
-                        && !raw[2..].starts_with('~')
-                    {
-                        edits.push(Edit {
-                            start: ty.span.start,
-                            end: ty.span.start + 2,
-                            replacement: surface(NodeForm::CallableShared).to_owned(),
-                        });
-                    }
+                let raw = self.slice(ty.span);
+                if raw.starts_with("FnMut") {
+                    edits.push(Edit {
+                        start: ty.span.start,
+                        end: ty.span.start + 5,
+                        replacement: surface(NodeForm::CallableExclusive).to_owned(),
+                    });
+                } else if raw.starts_with("FnOnce") {
+                    edits.push(Edit {
+                        start: ty.span.start,
+                        end: ty.span.start + 6,
+                        replacement: surface(NodeForm::CallableOnce).to_owned(),
+                    });
+                } else if self.rewrite_break_labels
+                    && *mode == CallableMode::Shared
+                    && raw.starts_with("Fn")
+                    && !raw[2..].starts_with('^')
+                    && !raw[2..].starts_with('~')
+                {
+                    edits.push(Edit {
+                        start: ty.span.start,
+                        end: ty.span.start + 2,
+                        replacement: surface(NodeForm::CallableShared).to_owned(),
+                    });
                 }
                 for p in params {
                     self.collect_ty(p, edits);

@@ -132,7 +132,7 @@ pub fn add(graph: Graph~, value: i64) -> NodeKey!Error {
             failed.reason match {
                 AddFailure.Capacity() => { return .err(Error.Capacity); },
                 AddFailure.Allocation() => { return .err(Error.Allocation); }
-            };
+            }
         },
         .ok(key) => { return key; }
     };
@@ -196,7 +196,7 @@ pub fn collect(graph: Graph~) -> i64!Error {
                 graph.nodes.try_push(node) match {
                     .err(_) => { return .err(Error.Invalid); },
                     .ok(_) => {}
-                };
+                }
             }
         };
     }

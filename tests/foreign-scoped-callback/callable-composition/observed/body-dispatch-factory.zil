@@ -16,7 +16,7 @@ fn render(reply:Reply)->i32{
     trust{composition_body(value);}
     return value;
 }
-fn dispatch<H:Fn^(Event)->Reply>(handler:H,event:Event)->Reply{return handler(event);}
+fn dispatch<H:Fn(Event)->Reply>(handler:H,event:Event)->Reply{return handler(event);}
 fn prepare()->Event!Fault{
     let mark=Mark{n:3};
     let bytes=Vec.new();
@@ -24,7 +24,7 @@ fn prepare()->Event!Fault{
     bytes.push(86u8);
     return Event{mark:mark,bytes:bytes};
 }
-fn make_body(event:Event)->#Fn^()->i32{
+fn make_body(event:Event)->#Fn()->i32{
     let tail=Mark{n:7};
     return move ()->i32=>{
         let handler=(event:Event)->Reply=>reply(event);

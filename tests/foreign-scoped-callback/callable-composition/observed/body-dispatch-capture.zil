@@ -16,7 +16,7 @@ fn render(reply:Reply)->i32{
     trust{composition_body(value);}
     return value;
 }
-fn dispatch<H:Fn^(Event)->Reply>(handler:H,event:Event)->Reply{return handler(event);}
+fn dispatch<H:Fn(Event)->Reply>(handler:H,event:Event)->Reply{return handler(event);}
 fn prepare()->Event!Fault{
     let mark=Mark{n:3};
     let bytes=Vec.new();

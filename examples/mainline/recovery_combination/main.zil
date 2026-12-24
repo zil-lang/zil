@@ -19,7 +19,7 @@ fn value()->i64{
   s match {
    model.Flag.N(on)=>{if on{return model.pack(model.unpack(n)+2);}return n;},
    model.Flag.Off()=>{return n;}
-  };
+  }
  };
  let answer=api.apply(callback^,seed,model.on());
  return model.unpack(answer)+i64(view[0])+old.len()-2;

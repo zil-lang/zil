@@ -176,7 +176,7 @@ pub fn build_default_sinks() -> Vec<Box<dyn EventSink>>!SchedulerError {
             sinks.try_push(counter) match {
                 .err(_) => { return .err(SchedulerError.Allocation); },
                 .ok(()) => {}
-            };
+            }
         }
     };
     var buf: Vec<u8> = Vec.new();
@@ -189,7 +189,7 @@ pub fn build_default_sinks() -> Vec<Box<dyn EventSink>>!SchedulerError {
             sinks.try_push(audit) match {
                 .err(_) => { return .err(SchedulerError.Allocation); },
                 .ok(()) => {}
-            };
+            }
         }
     };
     return sinks;
@@ -259,7 +259,7 @@ pub fn parse_manifest_line(line: [u8]^, default_id: i32) -> Option<JobSpec>!Sche
                 fields.try_push(val) match {
                     .err(_) => { return .err(SchedulerError.Allocation); },
                     .ok(()) => {}
-                };
+                }
             }
         };
     }

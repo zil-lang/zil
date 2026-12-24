@@ -130,7 +130,7 @@ fn extract_cycle_from_dfs(g: graph.DepGraph^) -> Vec<i64>!graph.GraphError {
                                 rev.pop() match {
                                     Option.None() => { return .err(graph.GraphError.Allocation); },
                                     Option.Some(node_id) => {
-                                        push_i64(cycle~, node_id)!;
+                                        push_i64(cycle~, node_id)!
                                     }
                                 };
                             }
@@ -358,7 +358,7 @@ pub fn shortest_path(g: graph.DepGraph^, from: i64, to: i64) -> Vec<i64>!graph.G
         rev.pop() match {
             Option.None() => { return .err(graph.GraphError.Allocation); },
             Option.Some(node_id) => {
-                push_i64(path~, node_id)!;
+                push_i64(path~, node_id)!
             }
         };
     }

@@ -29,7 +29,7 @@ fn main() -> i32 {
             moved.next() match {
                 Option.Some(item) => { total += item.value; }
                 Option.None() => { return 5; }
-            };
+            }
         }
         Option.None() => { return 6; }
     };

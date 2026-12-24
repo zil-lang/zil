@@ -11,7 +11,7 @@ fn pack(flag:bool)->Envelope<Number> {
 fn score(x:Envelope<Number>)->i32 {
     x match {
         Envelope.Data(scale,value)=>{
-            value match {f64(n)=>{return i32(n+scale);},u64(n)=>{return i32(n);}};
+            value match {f64(n)=>{return i32(n+scale);},u64(n)=>{return i32(n);}}
         }
         Envelope.Fixed(value)=>{return 0;}
         Envelope.Empty()=>{return 0;}

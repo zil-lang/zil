@@ -14,6 +14,6 @@ pub fn dropped(code:i32) { trust { component_drop(code); } }
 pub fn mode()->i32 { trust { return component_mode(); } }
 pub fn after() { trust { component_after(); } }
 pub fn pump(value:i32)->i32 { trust { return component_pump(value); } }
-pub fn run<F:Fn~(i32)->i32,B:Fn^()->i32>(callback:F~,body:B)->(bool,i32) {
+pub fn run<F:Fn~(i32)->i32,B:Fn()->i32>(callback:F~,body:B)->(bool,i32) {
     trust { return c_with_callback(component_register,component_close,callback,body); }
 }

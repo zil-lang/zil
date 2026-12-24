@@ -1,6 +1,6 @@
 struct Holder<@b>{pointer:i32^b,}
 fn hold<@b>(pointer:i32^b)->Holder<@b>{return Holder.<@b>{pointer:pointer};}
-fn make<@a,@b>(holder:Holder<@b>~a,other:i32^b)->#Fn^()->Holder<@b>~a{
+fn make<@a,@b>(holder:Holder<@b>~a,other:i32^b)->#Fn()->Holder<@b>~a{
  return move()=>{
   let pointer=holder;
   pointer.pointer=other;

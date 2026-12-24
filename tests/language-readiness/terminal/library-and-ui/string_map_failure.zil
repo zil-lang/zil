@@ -33,7 +33,7 @@ fn main()->i32 {
             string_map.insert(map~,returned,108) match {
                 .err(_)=>{return 8;},
                 .ok(result)=>{if result.replaced {return 9;}}
-            };
+            }
         }
     };
     if string_map.len(map^)!=9 {return 10;}

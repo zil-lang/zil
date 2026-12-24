@@ -483,7 +483,7 @@ impl<T> Chan<T> {
                                 async_wait_i32(self.send_epoch^, ep);
                             }
                         }
-                    };
+                    }
                 }
                 Option.None() => {
                     let _ = self.unreg_send_waiter();
@@ -702,7 +702,7 @@ impl<@s, T> TaskSet<@s, T> {
 // Races `f()` against a relative deadline in nanoseconds (`spec/async.md §9`).
 // The timer arm is listed first so expiration wins deterministically; returns `None`
 // on timeout after cancelling and draining `f()`.
-pub fn timeout_ns<T, F: Fn^() -> T>(ns: u64, f: F) -> Option<T> {
+pub fn timeout_ns<T, F: Fn() -> T>(ns: u64, f: F) -> Option<T> {
     let deadline = time.monotonic_ns() + ns;
     return select {
         _ = sleep_until_ns(deadline) => Option.None(),
@@ -711,12 +711,12 @@ pub fn timeout_ns<T, F: Fn^() -> T>(ns: u64, f: F) -> Option<T> {
 }
 
 // Races `f()` against a relative deadline in milliseconds (`spec/async.md §9`).
-pub fn timeout_ms<T, F: Fn^() -> T>(ms: u64, f: F) -> Option<T> {
+pub fn timeout_ms<T, F: Fn() -> T>(ms: u64, f: F) -> Option<T> {
     return timeout_ns(ms * 1000000u64, f);
 }
 
 // Alias for `timeout_ms`.
-pub fn timeout<T, F: Fn^() -> T>(ms: u64, f: F) -> Option<T> {
+pub fn timeout<T, F: Fn() -> T>(ms: u64, f: F) -> Option<T> {
     return timeout_ms(ms, f);
 }
 
@@ -724,7 +724,7 @@ pub fn timeout<T, F: Fn^() -> T>(ms: u64, f: F) -> Option<T> {
 // Keeps an earlier success alive until the sibling finishes; on the first observed
 // error, cancels the sibling and waits for its cleanup before returning the error.
 // Spawns no child tasks (`go`) and imposes no `Send` bound on captures.
-pub fn try_join<A, B, E, FA: Fn^() -> A!E, FB: Fn^() -> B!E>(fa: FA, fb: FB) -> (A, B)!E {
+pub fn try_join<A, B, E, FA: Fn() -> A!E, FB: Fn() -> B!E>(fa: FA, fb: FB) -> (A, B)!E {
     return async_try_join(fa, fb);
 }
 

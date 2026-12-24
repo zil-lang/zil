@@ -107,7 +107,7 @@ pub fn replace_existing<K: KeyEq, V>(map: OwningMap<K, V>~, entry: owning_entrie
             map.items.try_push(entry) match {
                 .err(original) => { _ = map.items.try_push(old); return original; },
                 .ok(_) => { replaced.* = true; return old; }
-            };
+            }
         }
     };
 }

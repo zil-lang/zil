@@ -19,7 +19,7 @@ fn main()->i32 {
                         buffered_io.finish(original) match {.err(_)=>{return 8;},.ok(done)=>{}};
                     }
                 }
-            };
+            }
         }
     };
     io.stdin() match {

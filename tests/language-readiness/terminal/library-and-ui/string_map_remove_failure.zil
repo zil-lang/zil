@@ -12,7 +12,7 @@ fn main()->i32 {
         .ok(key)=>{
             string_map.insert(map~,key,2) match {
                 .err(_)=>{return 3;},.ok(_)=>{}
-            };
+            }
         }
     };
     let query=string.empty();
@@ -32,7 +32,7 @@ fn main()->i32 {
             old match {
                 Option.None()=>{return 9;},
                 Option.Some(value)=>{if value!=1 {return 10;}}
-            };
+            }
         }
     };
     if string_map.len(map^)!=1 {return 11;}

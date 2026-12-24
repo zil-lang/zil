@@ -32,7 +32,7 @@ pub fn replace_first<T: Copy, F: Fn~(i32) -> i32>(
     return replace(state, replacement, cancel);
 }
 
-pub fn consume_replace<T: Copy, F: Fn^(i32) -> i32>(
+pub fn consume_replace<T: Copy, F: Fn(i32) -> i32>(
     state: State<T,F>, replacement: F
 ) -> State<T,F> {
     var next = state;

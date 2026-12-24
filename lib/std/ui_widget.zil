@@ -311,7 +311,7 @@ impl<@w> UiWidget<@w> for ButtonWidget<@w> {
                     _ => {
                         return EventOutcome.ignored();
                     }
-                };
+                }
             }
             _ => {
                 return EventOutcome.ignored();
@@ -432,9 +432,9 @@ impl<@w> UiWidget<@w> for CheckboxWidget<@w> {
             height: box_size,
         };
         let bg = if self.hovered {
-            raster.Color.rgb(235u8, 240u8, 248u8);
+            raster.Color.rgb(235u8, 240u8, 248u8)
         } else {
-            raster.Color.rgb(250u8, 250u8, 252u8);
+            raster.Color.rgb(250u8, 250u8, 252u8)
         };
         list.fill_rect(box_rect, bg, false);
         list.stroke_rect(box_rect, raster.Color.rgb(60u8, 72u8, 92u8), 1, false);
@@ -493,7 +493,7 @@ impl<@w> UiWidget<@w> for CheckboxWidget<@w> {
                     _ => {
                         return EventOutcome.ignored();
                     }
-                };
+                }
             }
             _ => {
                 return EventOutcome.ignored();
@@ -737,9 +737,9 @@ impl<@w> UiWidget<@w> for TextInputWidget<@w> {
         let is_foc = focused || self.focused;
         list.fill_rect(self.bounds, raster.Color.rgb(255u8, 255u8, 255u8), false);
         let border = if is_foc {
-            raster.Color.rgb(44u8, 120u8, 224u8);
+            raster.Color.rgb(44u8, 120u8, 224u8)
         } else {
-            raster.Color.rgb(140u8, 150u8, 165u8);
+            raster.Color.rgb(140u8, 150u8, 165u8)
         };
         list.stroke_rect(self.bounds, border, if is_foc { 2 } else { 1 }, false);
         let inner = inset_or_self(self.bounds, layout.Insets.symmetric(6, 5));
@@ -822,7 +822,7 @@ impl<@w> UiWidget<@w> for TextInputWidget<@w> {
                     _ => {
                         return EventOutcome.ignored();
                     }
-                };
+                }
             }
             _ => {
                 return EventOutcome.ignored();
@@ -1119,7 +1119,7 @@ impl<@w> UiWidget<@w> for ListViewWidget<@w> {
             list.fill_rect(track, raster.Color.rgb(225u8, 230u8, 238u8), false);
             layout.compute_scrollbar_thumb(track, self.bounds.height, self.content_height(), self.scroll_y, 16) match {
                 .ok(thumb) => {
-                    list.fill_rect(thumb, raster.Color.rgb(120u8, 134u8, 154u8), false);
+                    list.fill_rect(thumb, raster.Color.rgb(120u8, 134u8, 154u8), false)
                 }
                 .err(_) => {}
             };
@@ -1182,7 +1182,7 @@ impl<@w> UiWidget<@w> for ListViewWidget<@w> {
                     _ => {
                         return EventOutcome.ignored();
                     }
-                };
+                }
             }
             _ => {
                 return EventOutcome.ignored();
@@ -1582,7 +1582,7 @@ impl<@w> WidgetHost<@w> {
                             }
                         }
                         Option.None() => { break; }
-                    };
+                    }
                 }
                 Option.None() => { break; }
             };
@@ -1716,9 +1716,9 @@ impl<@w> WidgetHost<@w> {
         while i < self.widgets.len() {
             let w = self.widgets.at(i).*;
             let enabled = if i < self.widget_meta.len() {
-                self.widget_meta.at(i).*.enabled;
+                self.widget_meta.at(i).*.enabled
             } else {
-                true;
+                true
             };
             if enabled && w.is_focusable() {
                 let _ = self.focus.register(w.widget_id());
@@ -1730,9 +1730,9 @@ impl<@w> WidgetHost<@w> {
                 let idx = self.find_widget_index(fid);
                 if idx >= 0 {
                     let enabled = if idx < self.widget_meta.len() {
-                        self.widget_meta.at(idx).*.enabled;
+                        self.widget_meta.at(idx).*.enabled
                     } else {
-                        true;
+                        true
                     };
                     if enabled {
                         let _ = self.focus.set_focus(fid);
@@ -2066,7 +2066,7 @@ impl<@w> WidgetHost<@w> {
                         }
                     }
                 };
-                self.mark_focus_transition_dirty(prev_focus);
+                self.mark_focus_transition_dirty(prev_focus)
             }
             input.InputEvent.PointerMove(x, y) => {
                 let hit_id = input.hit_test(self.hit_regions.as_slice(), x, y) match {
@@ -2122,9 +2122,9 @@ impl<@w> WidgetHost<@w> {
                         let w = self.widgets.at(idx).*;
                         let is_foc = self.focus.is_focused(cap_id);
                         let up_ev = if self.is_point_inside_widget_hit_region(idx, x, y) {
-                            input.InputEvent.PointerUp(x, y, button);
+                            input.InputEvent.PointerUp(x, y, button)
                         } else {
-                            input.InputEvent.PointerUp(offscreen_coord(), offscreen_coord(), button);
+                            input.InputEvent.PointerUp(offscreen_coord(), offscreen_coord(), button)
                         };
                         let out = w.handle_event(up_ev, is_foc);
                         if out.handled {
@@ -2180,7 +2180,7 @@ impl<@w> WidgetHost<@w> {
                         }
                     }
                 }
-                self.mark_focus_transition_dirty(prev_focus);
+                self.mark_focus_transition_dirty(prev_focus)
             }
             input.InputEvent.Wheel(x, y, delta_y) => {
                 var target = input.hit_test(self.hit_regions.as_slice(), x, y);
@@ -2206,13 +2206,13 @@ impl<@w> WidgetHost<@w> {
                         }
                     }
                     Option.None() => {}
-                };
+                }
             }
         };
 
         pending_cb match {
             Option.Some(cb) => {
-                cb();
+                cb()
             }
             Option.None() => {}
         };
@@ -2348,7 +2348,7 @@ impl<@w> WidgetHost<@w> {
                                 host.captured_id = -1;
                                 host.hovered_id = -1;
                             }
-                        };
+                        }
                     }
                     Option.None() => {
                         if host.focus.blur() {
@@ -2358,7 +2358,7 @@ impl<@w> WidgetHost<@w> {
                         }
                     }
                 };
-                host.mark_focus_transition_dirty(prev_focus);
+                host.mark_focus_transition_dirty(prev_focus)
             }
             input.InputEvent.PointerMove(x, y) => {
                 let hit_id = input.hit_test(host.hit_regions.as_slice(), x, y) match {
@@ -2420,9 +2420,9 @@ impl<@w> WidgetHost<@w> {
                         Option.Some(w) => {
                             let is_foc = host.focus.is_focused(cap_id);
                             let up_ev = if host.is_point_inside_widget_hit_region(idx, x, y) {
-                                input.InputEvent.PointerUp(x, y, button);
+                                input.InputEvent.PointerUp(x, y, button)
                             } else {
-                                input.InputEvent.PointerUp(offscreen_coord(), offscreen_coord(), button);
+                                input.InputEvent.PointerUp(offscreen_coord(), offscreen_coord(), button)
                             };
                             let out = w.handle_event(up_ev, is_foc);
                             if out.handled {
@@ -2488,7 +2488,7 @@ impl<@w> WidgetHost<@w> {
                         };
                     }
                 }
-                host.mark_focus_transition_dirty(prev_focus);
+                host.mark_focus_transition_dirty(prev_focus)
             }
             input.InputEvent.Wheel(x, y, delta_y) => {
                 var target = input.hit_test(host.hit_regions.as_slice(), x, y);
@@ -2519,7 +2519,7 @@ impl<@w> WidgetHost<@w> {
                         }
                     }
                     Option.None() => {}
-                };
+                }
             }
         };
 

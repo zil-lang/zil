@@ -321,7 +321,7 @@ impl<@c> Viewport<@c> {
                                     rw.selected = is_sel;
                                 }
                                 Option.None() => {}
-                            };
+                            }
                         }
                         kept.push(slot);
                         reused += 1;
@@ -332,14 +332,14 @@ impl<@c> Viewport<@c> {
                                     removed += 1;
                                 }
                                 Option.None() => {}
-                            };
+                            }
                         }
                         // Verify generational invalidation immediately after remove.
                         chk: {
                             self.pool.get(slot.key) match {
                                 Option.Some(_) => { stale_ok = false; }
                                 Option.None() => {}
-                            };
+                            }
                         };
                     }
                 }
@@ -410,7 +410,7 @@ impl<@c> Viewport<@c> {
                         checksum += rw.render(bounds);
                     }
                     Option.None() => {}
-                };
+                }
             }
             i += 1;
         }
@@ -439,7 +439,7 @@ impl<@c> Viewport<@c> {
                         hit = rw.hit_test(bounds, x, y);
                     }
                     Option.None() => {}
-                };
+                }
             }
             if hit {
                 return (slot.match_pos, slot.item_index);
@@ -465,9 +465,9 @@ impl<@c> Viewport<@c> {
                     Option.Some(rw) => {
                         let bounds = layout.row_rect(frame^, rw.match_pos);
                         let label = if rw.item_index >= 0 && rw.item_index < items.len() {
-                            clone_string(items.at(rw.item_index).label^);
+                            clone_string(items.at(rw.item_index).label^)
                         } else {
-                            make_string("<invalid>");
+                            make_string("<invalid>")
                         };
                         out.push(VisibleRowDisplay {
                             match_pos: rw.match_pos,
@@ -475,10 +475,10 @@ impl<@c> Viewport<@c> {
                             selected: rw.selected,
                             bounds: bounds,
                             label: label,
-                        });
+                        })
                     }
                     Option.None() => {}
-                };
+                }
             }
             i += 1;
         }

@@ -622,4 +622,26 @@ fn opt_call_and_chain(cb: (fn(i32) -> i32)?, pair: (i32, i32)?) -> i32 {
     let m3 = zil_syntax::fix::migrate_from_zero_nine(&source_unit(&m1))
         .expect("idempotent --from-09 pass");
     assert_eq!(m1, m3, "--from-09 migration not idempotent");
+
+    // 4. Default `zil fix` upgrading `unsafe` / `::<T>` on a 0.10 file must NEVER turn
+    // consuming `Fn()` into `Fn^()` or append `;` to a closure block tail expression.
+    let v010_with_unsafe_and_turbo = r#"fn make<F: Fn() -> i32>(f: F) -> #Fn() -> i32 {
+    let g = move () => {
+        let v = id::<i32>(f());
+        unsafe { v }
+    };
+    return move () => {
+        let out = g();
+        out
+    };
+}
+"#;
+    let upgraded = migrate_15_to_20(&source_unit(v010_with_unsafe_and_turbo))
+        .expect("default fix safe 0.10 upgrade");
+    assert!(upgraded.contains("F: Fn() -> i32"), "{upgraded}");
+    assert!(upgraded.contains("-> #Fn() -> i32"), "{upgraded}");
+    assert!(!upgraded.contains("Fn^"), "{upgraded}");
+    assert!(upgraded.contains("id.<i32>(f());"), "{upgraded}");
+    assert!(upgraded.contains("trust { v }"), "{upgraded}");
+    assert!(upgraded.contains("\n        out\n    };"), "{upgraded}");
 }

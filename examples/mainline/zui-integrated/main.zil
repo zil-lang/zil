@@ -660,7 +660,7 @@ fn run_headless_scenario() -> HeadlessReport {
                         app.begin_close(ctrl);
                         break;
                     }
-                    app.cancel_active_search(active_search~);
+                    app.cancel_active_search(active_search~)
                 }
             }
 

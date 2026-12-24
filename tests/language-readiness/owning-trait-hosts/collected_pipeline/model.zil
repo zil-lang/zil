@@ -109,7 +109,7 @@ pub fn run()->i32 {
                             return 50;
                         },
                         .ok(_)=>{}
-                    };
+                    }
                 }
             };
             if original.tag!=20 || byte(original)!=65u8 {return 19;}
@@ -152,7 +152,7 @@ pub fn run()->i32 {
                             return 51;
                         },
                         .ok(_)=>{}
-                    };
+                    }
                 }
             };
             if original.tag!=22 || byte(original)!=66u8 {return 29;}

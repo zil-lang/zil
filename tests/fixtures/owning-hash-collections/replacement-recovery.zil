@@ -26,7 +26,7 @@ fn main()->i32 {
             if original.key.id!=7 || original.value.id!=70 || original.value.bytes.as_slice()[0]!=70u8 {return 4;}
             if owning_hash_map.capacity.<Key,Value>(map^)!=cap || owning_hash_map.len.<Key,Value>(map^)!=2 {return 5;}
             owning_hash_map.get.<Key,Value>(map^,query^) match {Option.None()=>{return 6;},Option.Some(old)=>{if old.id!=66 || old.bytes.as_slice()[0]!=66u8{return 7;}}};
-            owning_hash_map.insert.<Key,Value>(map~,original) match {.err(_)=>{return 8;},.ok(replaced)=>{if !replaced{return 9;}}};
+            owning_hash_map.insert.<Key,Value>(map~,original) match {.err(_)=>{return 8;},.ok(replaced)=>{if !replaced{return 9;}}}
         }
     };
     owning_hash_map.take.<Key,Value>(map~,query^) match {.err(_)=>{return 10;},.ok(old)=>{if old.value.id!=70 || old.value.bytes.as_slice()[0]!=70u8{return 11;}}};

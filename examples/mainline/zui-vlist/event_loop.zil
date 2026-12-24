@@ -827,7 +827,7 @@ pub fn run_scripted_scenario() -> ScenarioReport {
                         yield_now();
                     }
                     let _ = ctrl.dispatch(UiEvent.CloseWindow(), counters, 0u64);
-                    cancel_active_search(active_search~);
+                    cancel_active_search(active_search~)
                 }
             }
 

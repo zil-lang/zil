@@ -794,7 +794,7 @@ fn make_surface(width: i64, height: i64) -> raster.Surface {
             raster.Surface.new(420, 260) match {
                 .ok(fallback) => { return fallback; }
                 .err(_) => { loop {} }
-            };
+            }
         }
     };
 }
@@ -1030,7 +1030,7 @@ fn render_unbound_list_surface(
         let _ = cmp_host.set_widget_bounds(id_list_view(), rect);
         cmp_host.paint(viewport);
         let _ = raster.rasterize_paint_list(unbound_surf~, cmp_host.paint_list^);
-        cmp_host.unmount_all();
+        cmp_host.unmount_all()
     }
     return unbound_surf;
 }
@@ -1057,9 +1057,9 @@ pub fn bound_list_differs_from_unbound<@w>(app: IntegratedApp<@w>@w) -> bool {
     let x1 = if rect.x + 140 < rect.right() { rect.x + 140 } else { rect.right() };
     let y0 = rect.y + 2;
     let y1 = if rect.y + app.list_view.row_height - 2 < rect.bottom() {
-        rect.y + app.list_view.row_height - 2;
+        rect.y + app.list_view.row_height - 2
     } else {
-        rect.bottom();
+        rect.bottom()
     };
     var diff_pixels: i64 = 0;
     var py = y0;
@@ -1077,7 +1077,7 @@ pub fn bound_list_differs_from_unbound<@w>(app: IntegratedApp<@w>@w) -> bool {
                             }
                         }
                         .err(_) => {}
-                    };
+                    }
                 }
                 .err(_) => {}
             };
@@ -1188,9 +1188,9 @@ pub fn measure_full_vs_dirty_600x360<@w>(app: IntegratedApp<@w>@w) -> FullVsDirt
     var i: i64 = 0;
     while i < 20 {
         let ev = if (i % 2) == 0 {
-            input.InputEvent.PointerMove(bx, by);
+            input.InputEvent.PointerMove(bx, by)
         } else {
-            input.InputEvent.PointerMove(2, 2);
+            input.InputEvent.PointerMove(2, 2)
         };
         let tf0 = time.monotonic_ns();
         let _ = widget.WidgetHost.<@w>.route_scoped(app.host, ev);
@@ -1209,9 +1209,9 @@ pub fn measure_full_vs_dirty_600x360<@w>(app: IntegratedApp<@w>@w) -> FullVsDirt
     i = 0;
     while i < 20 {
         let ev = if (i % 2) == 0 {
-            input.InputEvent.PointerMove(bx, by);
+            input.InputEvent.PointerMove(bx, by)
         } else {
-            input.InputEvent.PointerMove(2, 2);
+            input.InputEvent.PointerMove(2, 2)
         };
         let td0 = time.monotonic_ns();
         let _ = widget.WidgetHost.<@w>.route_scoped(app.host, ev);

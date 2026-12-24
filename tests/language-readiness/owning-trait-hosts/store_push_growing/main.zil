@@ -29,7 +29,7 @@ fn push_owned(items:Vec<Item>,expected:i32,created:i32~)->i32 {
             store.push_growing(items,returned) match {
                 .err(_)=>{return 13;},
                 .ok(_)=>{}
-            };
+            }
         },
         .ok(_)=>{}
     };
@@ -47,7 +47,7 @@ fn push_copy(items:Vec<i64>,expected:i64)->i32 {
             store.push_growing(items,returned) match {
                 .err(_)=>{return 23;},
                 .ok(_)=>{}
-            };
+            }
         },
         .ok(_)=>{}
     };

@@ -12,7 +12,7 @@ fn prepare()->Event!Fault{
     bytes.push(86u8);
     return Event{mark:mark,bytes:bytes};
 }
-fn make_body(event:Event)->#Fn^()->i32{
+fn make_body(event:Event)->#Fn()->i32{
     return move ()->i32=>consume(event);
 }
 fn run<F:Fn~(i32)->i32>(f:F~)->i32!Fault{
