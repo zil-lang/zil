@@ -62,19 +62,19 @@ fn object_cache_hits_unchanged_units_and_always_runs_fresh_verify() {
         format!(
             r#"
 fn unused_dead_helper(x: i32) -> i32 {{
-    return x + 999
+    return x + 999;
 }}
 
 fn helper_a(x: i32) -> i32 {{
-    return x + 10
+    return x + 10;
 }}
 
 fn helper_b(x: i32) -> i32 {{
-    return x + {val}
+    return x + {val};
 }}
 
 pub fn main() -> i32 {{
-    return helper_a(1) + helper_b(2)
+    return helper_a(1) + helper_b(2);
 }}
 "#
         )
@@ -1450,7 +1450,7 @@ fn generics_monomorphization_cgu_sharding_and_link_skip_self_healing() {
 
     std::fs::write(
         dir.join("core_gen.zil"),
-        "pub trait Reducer {\n\tfn reduce(self: Self^, acc: i64) -> i64;\n}\npub fn identity<T>(v: T) -> T {\n\treturn v\n}\npub fn apply_pair<A, B>(a: A, b: B) -> (B, A) {\n\treturn (b, a)\n}\n",
+        "pub trait Reducer {\n\tfn reduce(self: Self^, acc: i64) -> i64;\n}\npub fn identity<T>(v: T) -> T {\n\treturn v;\n}\npub fn apply_pair<A, B>(a: A, b: B) -> (B, A) {\n\treturn (b, a);\n}\n",
     )
     .expect("write core_gen");
 
@@ -1462,13 +1462,13 @@ fn generics_monomorphization_cgu_sharding_and_link_skip_self_healing() {
                  pub struct Rec{i} {{ a: i64, b: i64 }}\n\
                  impl core_gen.Reducer for Rec{i} {{\n\
                  \tfn reduce(self: Self^, acc: i64) -> i64 {{\n\
-                 \t\treturn acc + self.a + self.b + {}\n\
+                 \t\treturn acc + self.a + self.b + {};\n\
                  \t}}\n\
                  }}\n\
                  pub fn run(x: i64) -> i64 {{\n\
-                 \tlet r = core_gen.identity::<Rec{i}>(Rec{i} {{ a: x + {i}, b: x }})\n\
-                 \tlet (k, r2) = core_gen.apply_pair::<Rec{i}, i64>(r, x + {salt})\n\
-                 \treturn r2.reduce(k)\n\
+                 \tlet r = core_gen.identity::<Rec{i}>(Rec{i} {{ a: x + {i}, b: x }});\n\
+                 \tlet (k, r2) = core_gen.apply_pair::<Rec{i}, i64>(r, x + {salt});\n\
+                 \treturn r2.reduce(k);\n\
                  }}\n",
                 (i as i64) + 1 + salt
             ),

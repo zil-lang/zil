@@ -495,7 +495,7 @@ mod native_windows {
         let ffi_c = root.join("tests/integers/ffi.c");
         let dir = temp_dir("integers-ffi");
         let mut src = std::fs::read_to_string(&ffi_zil).expect("read ffi.zil");
-        src.push_str("\nfn main()->i32 { return result() }\n");
+        src.push_str("\nfn main()->i32 { return result(); }\n");
         let entry = dir.join("ffi_main.zil");
         std::fs::write(&entry, src).expect("write ffi_main.zil");
         let (code, _) = build_and_run_o0_o2(&dir, &entry, &[ffi_c], None);
@@ -627,7 +627,7 @@ int64_t sync_invoke(int32_t arg) {
             let dir = temp_dir(name);
             let mut src = std::fs::read_to_string(&path).expect("read fixture");
             if !src.contains("fn main(") && src.contains("fn result(") {
-                src.push_str("\nfn main()->i32 { return result() }\n");
+                src.push_str("\nfn main()->i32 { return result(); }\n");
             }
             let entry = dir.join(format!("{name}.zil"));
             std::fs::write(&entry, src).expect("write fixture");

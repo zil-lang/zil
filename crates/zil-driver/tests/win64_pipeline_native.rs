@@ -422,7 +422,7 @@ int32_t win64_obs_total(void) { return g_sum; }
     let custom_exe = dir.join("win64_custom_entry.exe");
     let custom_verified = verify_body_program(&[(
         "win64_entry.zil",
-        "fn helper() -> i64 { return 123456789 }\nfn main() -> i32 { return 0 }\n",
+        "fn helper() -> i64 { return 123456789; }\nfn main() -> i32 { return 0; }\n",
     )])
     .expect("custom entry program must verify");
     build_verified_body(
