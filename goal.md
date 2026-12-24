@@ -1,6 +1,6 @@
 # ZIL 实时任务看板与功能全景（Goal）
 
-> 当前版本：**`0.10.0`**（规范 `ZIL-0.10`） · 更新：2026-12-23
+> 当前版本：**`0.10.0`**（规范 `ZIL-0.10`） · 更新：2026-12-24
 >
 > - **规范与源码（`main`）**：[`_zil_design.md`](https://github.com/zil-lang/zil/blob/main/_zil_design.md) · [`spec/README.md`](https://github.com/zil-lang/zil/blob/main/spec/README.md) · [`docs/guide/supported-language.md`](https://github.com/zil-lang/zil/blob/main/docs/guide/supported-language.md) · [`validation/product-gates.json`](https://github.com/zil-lang/zil/blob/main/validation/product-gates.json)
 > - **工作流与协调**：[`workflow.md`](workflow.md) · [`coordination/README.md`](coordination/README.md) · [`AGENTS.md`](AGENTS.md)
@@ -14,7 +14,7 @@
 
 | 域 | 能力域 | 总态 | 已落地基线（`main` `0.10.0-dev`） | `0.10` 推进重点 | `1.0` 剩余差距 |
 | --- | --- | --- | --- | --- | --- |
-| **G1** | 基础类型、聚合、语法与模式 | 🔄 0.10 收口 | 10 整数 + `f32/f64`、后缀 `^`/`~`/`@`/`!`、`?.`/`??`/`??=`、`.ok`/`.err`、匿名 Sum、解构模式、`defer`、具名 AST、后置 `value match {}` 表达式、严格一元管道与 `zil fix --from-09`（**G1.5 已合入**） | **G1.6**：统一块表达式 `BlockExpr`、强分号与空白无关文法、`.{}` 上下文记录、`_ = expr;` 显式弃值、`()` 单位类型、显式 `.err(e)`、`:lbl` 与带值 `break` | 浮点字面量模式、或模式、元组展开 |
+| **G1** | 基础类型、聚合、语法与模式 | 🔄 0.10 收口 | 10 整数 + `f32/f64`、后缀 `^`/`~`/`@`/`!`、`?.`/`??`/`??=`、`.ok`/`.err`、匿名 Sum、解构模式、`defer`、具名 AST、后置 `value match {}` 表达式、严格一元管道与 `zil fix --from-09`（**G1.5 已合入**） | **G1.6**：统一块表达式 `BlockExpr`、强分号与空白无关文法、`.{}` 上下文记录、`_ = expr;` 显式弃值、`#[must_use]`、`()` 单位类型、显式 `.err(e)`、`:lbl` 与带值 `break` | 浮点字面量模式、或模式、元组展开 |
 | **G2** | 泛型、Trait 与闭包协议 | ✅ 已就绪 | 名义 trait/supertrait、关联项、默认/泛型方法、定义期检查、lending、高阶 `for<@a>`、`#Trait` 匿名泛型/一般不透明返回、`Fn^`/`Fn~`/`Fn` + 借用转发 + `var` 形参、`F.Output` 投影与受限跨包 Implied Bounds（**G2.5 / G2.6 已合入**） | 保持稳定 | 一般关联投影与任意 `Self` 常量求值 |
 | **G3** | 所有权、借用与域模型 | ✅ 已就绪 | 隐式移动、`Drop`、`Linear`/`?Linear`、`T@p` + `struct @S`（原生/`: u32`/`: u16`）、并入块 `@g {}`、跨包 `with` 有效签名、`Cell<T>`、TBAA、标量域安置（`0@w`）与 `Pool<T>` 异步静止配合（**G3.6 已合入**） | 保持稳定 | 更深嵌套投影与放宽 Alpha profile 静态上限 |
 | **G4** | 编译期计算与元编程 | 🟠 部分实现 | `#(expr)`、`#{ yield }`、常量泛型 `#N: Type`、`#name { ... }` 语法扩展、冻结上下文与独立 CT 核验 | 随 **G1.6** 统一 `#{}` 为 `BlockExpr`（取消 `yield`） | `#if`/`#for`/`#emit`/`#splice` 完整展开、`#[cfg]`、高级 CT 反射 |
@@ -31,7 +31,7 @@
 
 | 编号 | 事项 | 分支 / PR | 当前状态 | 退出条件 |
 | --- | --- | --- | --- | --- |
-| **G1.6** | 统一块表达式、强分号、显式 `.err(e)`、`_ = expr;` 弃值与带值 `:lbl` `break` | `feat/010-block-expr`（`91afb6c`） | 🟡 本地全量验证通过，已推送待外部评审 | 规范/语法/解析/类型/核验/双后端/全仓 `.zil` 与文档示例全链贯通，`dev-check --full` 与双平台 CI 绿灯 |
+| **G1.6** | 统一块表达式、强分号、显式 `.err(e)`、`_ = expr;` 弃值、`#[must_use]` 与带值 `:lbl` `break` | [`#271`](https://github.com/zil-lang/zil/pull/271)（`62dab11`） | 🟡 已完成外部评审返工并提交 PR，双平台 CI 运行中 | 规范/语法/解析/类型/核验/双后端/全仓 `.zil` 与文档示例全链贯通，`dev-check --full` 与双平台 CI 绿灯 |
 | **G10.8** | `v0.10.0` 里程碑联合验收与正式发版 | 待 `G1.6` 合入后切 `release/0.10.0` | ⏸️ 等待 `G1.6` 收口合入 `main` | 双平台全量联合 CI、`Alpha Acceptance`（Fixed Projects 21/21、Roam 42+24）与四组性能重采样全部实测通过，签发双平台 `v0.10.0` |
 
 ---
