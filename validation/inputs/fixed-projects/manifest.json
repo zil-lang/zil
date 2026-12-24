@@ -56,8 +56,8 @@
   "projects": [
     {
       "label": "ascii-uppercase-filter",
-      "tree": "320ea0c18f8fc8dcb0358e2301dce45626bc5902",
-      "source_sha256": "cbfd8cf336a4ad0d96554d436ef178327f66ccd3bb110257a74ce8f719b3ddb5",
+      "tree": "478fe64547e33026f11f4038d6341e302390350f",
+      "source_sha256": "dadc38efe9bc9c741ec31505032fbc3c0871b3955ed8875749c11937f2bb5147",
       "reference": {
         "path": "main.rs",
         "sha256": "e79dfe179b248af588c52a28e47f913ebc891e83bf9ffe257c486dee3c77fc8d"
@@ -90,8 +90,8 @@
     },
     {
       "label": "function-pointer-pipeline",
-      "tree": "a97143f96ca1117ef29263fa19f0921532e6a8ba",
-      "source_sha256": "02d744a1a5db7af5b74bd051db993592da1524eb6b0882fcb80180d29d26dfdd",
+      "tree": "6c5f4b92ce5640b6caeb6e3f6421b6966bbbdb71",
+      "source_sha256": "631d69f3b52bf32d07f51742220c6535ab58fc177d446f3e32d0b876c7b6270b",
       "reference": {
         "path": "reference.rs",
         "sha256": "c288226104a76a4a760da75aadfd0ccd5c83aee4bf8bb51c155a320cff0edaca"
@@ -109,8 +109,8 @@
     },
     {
       "label": "generic-alias-loop",
-      "tree": "a2b46e3ed2b737aac507189cf1e0c2dec8c0e6d0",
-      "source_sha256": "2716fc53ad88714755c4cf9ac1975a242731bf6ebd7a3d4020efba4d9ee05930",
+      "tree": "24bfcbd5b132e32e55171bf37d278dd16048038b",
+      "source_sha256": "8f33168955f1c60d6667e1303e01514116001ee2a0bdcfc9cc20a295c8488bd1",
       "reference": {
         "path": "oracle.rs",
         "sha256": "425b630680773735c31822fdf38691efa5ee3d7bd67aec7eeff7e210deac13e4"
@@ -128,8 +128,8 @@
     },
     {
       "label": "generic-module-enums",
-      "tree": "3f2581edd35ee61aeda0c3a24b4d21c51e4c2467",
-      "source_sha256": "8ceda65b6080ff17804d711212785bc1d73d2faa83ae1df4d2cee7e931691064",
+      "tree": "65f9424fea7d0150b323de2c6cb86fd04fe500e8",
+      "source_sha256": "5e452945e1017541d69bb6c02df0d1f39afdc8bb42ae0db2c29ca57a5bc2ac91",
       "reference": {
         "path": "oracle.rs",
         "sha256": "6ce5f919e77a9b9191065df7eec6e57a78db6f9991714b694b7552727331a5e5"
@@ -142,7 +142,7 @@
       },
       "control": {
         "source_commit": "candidate",
-        "tree": "3f2581edd35ee61aeda0c3a24b4d21c51e4c2467",
+        "tree": "65f9424fea7d0150b323de2c6cb86fd04fe500e8",
         "obligation": "Keep user-defined enum name distinct from reserved built-in Option family in ZIL-0.9.",
         "entry": "result",
         "cases": [
@@ -153,7 +153,7 @@
           }
         ]
       },
-      "normalized_example_tree": "3f2581edd35ee61aeda0c3a24b4d21c51e4c2467",
+      "normalized_example_tree": "65f9424fea7d0150b323de2c6cb86fd04fe500e8",
       "rejection_replacements": {
         "model.zil": {
           "edits": [
@@ -162,14 +162,14 @@
               "pub enum Option<T>"
             ]
           ],
-          "sha256": "c3c072517c694dbdeb5de90775319c6cdfc683699d91313ce97d6eaafce37698"
+          "sha256": "8ef6578978ccf5e2233e69fda12b8715f2b3e2177085f16dce678e410804e70d"
         }
       }
     },
     {
       "label": "generic-option-result",
-      "tree": "099d5c9ba31d44fc7dcfb0e22fb00bf5160823cf",
-      "source_sha256": "df16a9bdf7bc181216e36198441dcf03133a9eabaed3620710471d60a0191822",
+      "tree": "30512af3baf5fa77d4c79d9bc01723a773950f64",
+      "source_sha256": "155a99fee4b9759ea0a5b13febfe3d353633b4e7752636f1410e53b1bc9e9638",
       "reference": {
         "path": "main.rs",
         "sha256": "d2d1e13e13e8f3fa8a70fb905b1c564b101c0d3945809a765bcd283d401c4f4a"
@@ -182,7 +182,7 @@
       },
       "control": {
         "source_commit": "candidate",
-        "tree": "099d5c9ba31d44fc7dcfb0e22fb00bf5160823cf",
+        "tree": "30512af3baf5fa77d4c79d9bc01723a773950f64",
         "obligation": "Keep generic fallback payload non-linear or satisfy ?Linear constraint on generic container in ZIL-0.9.",
         "entry": "answer",
         "cases": [
@@ -193,7 +193,7 @@
           }
         ]
       },
-      "normalized_example_tree": "099d5c9ba31d44fc7dcfb0e22fb00bf5160823cf",
+      "normalized_example_tree": "30512af3baf5fa77d4c79d9bc01723a773950f64",
       "rejection_replacements": {
         "main.zil": {
           "edits": [
@@ -202,14 +202,14 @@
               "fn select<T: ?Linear>("
             ]
           ],
-          "sha256": "326dc639a7dcab9b88bda8e0a80d49b27b0d280680a4fd3857d8efa2553d48a1"
+          "sha256": "c5bf65d624ef0dce95a84938507fdc0cefa35f8f0dd9aa9e3ae1c2def75325c8"
         }
       }
     },
     {
       "label": "mainline/app",
-      "tree": "e17f43913588f1c5ad61b81a706bf3f0f2879ff8",
-      "source_sha256": "f0426dcc7638a0110fd6c07dd247dccc611d55b087577037a62a42596cefb66a",
+      "tree": "d2de51888bb5a1f895fff30dcf50cc18e642c8c4",
+      "source_sha256": "e1cc3cbf080fe548feabf8291e66d3b896c91c91826a87664c1f876d20e3ab6b",
       "reference": {
         "path": "main.rs",
         "sha256": "bb592f1996ab773892b02c3d63429977e317c1432fb32f51302cd8231d7c2e90"
@@ -243,8 +243,8 @@
     },
     {
       "label": "mainline/byte_buffer",
-      "tree": "bc0f2263f492037e80a2ecfe6971b27c8bf4faf0",
-      "source_sha256": "d60de369892cd6e1124d0d47e6e6ffdbf6999fa8dd3ef11bc197ae95ba8481e6",
+      "tree": "897e8eeb715925983237fbd14ce3992da6db5428",
+      "source_sha256": "f946396fd9c8ef86b5375004fa15bed851e7e5d08f95012d7e74ad36c3921538",
       "reference": {
         "path": "main.rs",
         "sha256": "db3aab699a4a6e40a71f83d3559858b012bfcd1873438ecf68e37e5237fcecd4"
@@ -277,8 +277,8 @@
     },
     {
       "label": "mainline/byte_buffer_owned",
-      "tree": "f0257cdc46132e96371c5f5509b8200b3c42c045",
-      "source_sha256": "f6bc3af455251f202ac3c332add80dfe7a70ee6675f59fab06a7b30a67dfb7a8",
+      "tree": "9673d81a405d6d513378273fb83425f8a3301598",
+      "source_sha256": "ee01234f4405e3d7605b04db83538ef0ab3dc4a65c28a92a555a5a2f20e72f1b",
       "reference": {
         "path": "main.rs",
         "sha256": "3483b2e4b69b09ba1804a1c2dc51537d590cfc567f54df7cd66c74f8d145ceda"
@@ -311,8 +311,8 @@
     },
     {
       "label": "mainline/byte_io",
-      "tree": "c837d6b9e0fa0e25e183b718cfba3093757a2a78",
-      "source_sha256": "cac2abe78d481152d21daaebbd8195022bf076361ac4072b4b3ebb45061c7e07",
+      "tree": "d4abca2be1edae3d1bc7ee28aa8737d50e961bb5",
+      "source_sha256": "c56bcb6bc3a73559b99079cd48dda2fd3fa0d15a7d53a28d5545c649512d0029",
       "reference": {
         "path": "main.rs",
         "sha256": "9e9b431cd9bb608162eac59d9f7816b47d2bd4ddcda286662661df12e60c2638"
@@ -345,8 +345,8 @@
     },
     {
       "label": "mainline/error_cleanup",
-      "tree": "e90bd757443323630d1374b19877c64581e4faa9",
-      "source_sha256": "2449a581a94c1bc1cf4ae7ee1957a32f22d3c10c8447bd974e21661c90314d13",
+      "tree": "c0158abe129f19a15eee4f4045e6f9ce75b33fcb",
+      "source_sha256": "87d92375a60df9dc3db186cd5dc14a3b8b6ef38bdae99e2af78af80f57b7ba55",
       "reference": {
         "path": "main.rs",
         "sha256": "e400fcf947a9c60b62915c64671af304e6900cc0268926eaccbda616101aa775"
@@ -379,8 +379,8 @@
     },
     {
       "label": "mainline/helper_ui",
-      "tree": "a8bfc15470854ac241a4dbb159a92268df91df63",
-      "source_sha256": "bd1130ed6730745ed37bdd74126b56e038054c58bf0c9b4adcb6f2b835cb937b",
+      "tree": "296b59f3294a23e3a6081c03350f12a33928e73a",
+      "source_sha256": "954c4d6e840f7912012d60d50cd79061fda369973b24499140a116755a6dd449",
       "reference": {
         "path": "main.rs",
         "sha256": "e8471e3d45b141c08087e4a2c37eca54ba3091a924a4d78e4b23b2b7e9f01827"
@@ -393,7 +393,7 @@
       },
       "control": {
         "source_commit": "candidate",
-        "tree": "a8bfc15470854ac241a4dbb159a92268df91df63",
+        "tree": "296b59f3294a23e3a6081c03350f12a33928e73a",
         "obligation": "Require exclusive receiver F~ for FnMut helper and verify deterministic Drop cleanup on uncalled FnOnce callback.",
         "entry": "main",
         "cleanup_control": true,
@@ -424,18 +424,18 @@
         "helpers.zil": {
           "edits": [
             [
-              "pub fn update_twice<F: FnMut() -> i32>(f: F~)",
-              "pub fn update_twice<F: FnMut() -> i32>(f: F^)"
+              "pub fn update_twice<F: Fn~() -> i32>(f: F~)",
+              "pub fn update_twice<F: Fn~() -> i32>(f: F^)"
             ]
           ],
-          "sha256": "a7d689fbafb74da125fa13556ca5204c6796c98351afcee5eba15f11ac5e1fdf"
+          "sha256": "a77dc86fc42e39618912b4557d59a5a84af7ca7aa17a35a65ce38f7e9147d73e"
         }
       }
     },
     {
       "label": "mainline/owned_component",
-      "tree": "a7365194fe3e3e54474641100f9465e56c1b5254",
-      "source_sha256": "41387d64979020e6e9e818caa24aeb82279e2e58db8e9dd08f9edcf3a0d5132c",
+      "tree": "ddbe4af1f2f13e4c2dbce5d45b4f68a42e6aabd4",
+      "source_sha256": "2c05141d561f399ab1b67859d74b68050c40b5d964bca053035559b0490b3a23",
       "reference": {
         "path": "main.rs",
         "sha256": "d980ea2549c86ab2a6d6139769011ae9f982489903af4b5e2c5c6f4413daef1e"
@@ -468,8 +468,8 @@
     },
     {
       "label": "mainline/package_ui",
-      "tree": "f0ebafedb3f361e8c571e76b420c0742c9ff210b",
-      "source_sha256": "bd1130ed6730745ed37bdd74126b56e038054c58bf0c9b4adcb6f2b835cb937b",
+      "tree": "1dc871d320f77633b944526893e15991478501c2",
+      "source_sha256": "954c4d6e840f7912012d60d50cd79061fda369973b24499140a116755a6dd449",
       "reference": {
         "path": "main.rs",
         "sha256": "53cf1905d34d94221a2bb7fa3269bedf5273997a1dd1c66a00c9b767c9a29cd4"
@@ -502,8 +502,8 @@
     },
     {
       "label": "mainline/resource_closures",
-      "tree": "c0c478900d98f73d235e13c65393d7ba5dbd5107",
-      "source_sha256": "ed35dde8c9ef8150d41abea9bdc6b702aa2ef0f7ecdf0c81e86d52ca0c190b42",
+      "tree": "15a0a5b16869460eb2340b59cc738029722907b5",
+      "source_sha256": "21e56c58346c00bf702d30ac53c3017555dae0588661b51dea024b1132536ff9",
       "reference": {
         "path": "main.rs",
         "sha256": "baf0c3cb98fb3c4cce8f58a081f8f890b126e66abc40116b361b1d581175dc00"
@@ -579,8 +579,8 @@
     },
     {
       "label": "mainline/resources",
-      "tree": "1004ae667b58c32e33aff56b094b12f4dae5bada",
-      "source_sha256": "20e1ceec7d6e73469a0e71b9c3e11f4e8e2e1c34c941150c613faefc530fff2c",
+      "tree": "3e8e965e4317aac70edccb3fb036a30483960137",
+      "source_sha256": "78f2cbd1a41bef619990ca30d9f8d08c8b05a1036a6f3f877a0c8a0a0fa51971",
       "reference": {
         "path": "main.rs",
         "sha256": "d61cfc5481159a4203abd558091983c6949d784955481256eed568a4498a071b"
@@ -613,8 +613,8 @@
     },
     {
       "label": "mainline/retained_ui",
-      "tree": "2eab2dab7d75b047d8d62529c6e9f917d331fe2d",
-      "source_sha256": "03b69c7794f494fafe69e235c2a7d5d72e2b0f5c65f4efac8c830bbedbf0fb11",
+      "tree": "b038d5ff769a9b2515ddb4c437db34c2e6d0e4b0",
+      "source_sha256": "8a033abbbbc6c95d1f5c1b392cc61b67edf4ec7ee7e91664a62ab57bb1fb5951",
       "reference": {
         "path": "main.rs",
         "sha256": "72d7d207f5297d6c62a032fcb13e97bfcad60383b045f033ad7edfaead33f097"
@@ -627,7 +627,7 @@
       },
       "control": {
         "source_commit": "candidate",
-        "tree": "2eab2dab7d75b047d8d62529c6e9f917d331fe2d",
+        "tree": "b038d5ff769a9b2515ddb4c437db34c2e6d0e4b0",
         "obligation": "Require exclusive receiver F~ for FnMut helper and verify deterministic Drop cleanup on uncalled FnOnce callback.",
         "entry": "main",
         "cleanup_control": true,
@@ -683,18 +683,18 @@
         "helpers.zil": {
           "edits": [
             [
-              "pub fn update_twice<F: FnMut(i32) -> i32>(f: F~)",
-              "pub fn update_twice<F: FnMut(i32) -> i32>(f: F^)"
+              "pub fn update_twice<F: Fn~(i32) -> i32>(f: F~)",
+              "pub fn update_twice<F: Fn~(i32) -> i32>(f: F^)"
             ]
           ],
-          "sha256": "2c3cf4ccc58f2f6d15ea4cf847c3f4543c594d04fca2e318d2341101bee5986c"
+          "sha256": "ca2a780e443128b5eeeecfdd201dd2a8917908d2ef97097f232051e27bddc2cb"
         }
       }
     },
     {
       "label": "mainline/slices",
-      "tree": "70d05bd9f638a528f5b01aef3aa2652732a17995",
-      "source_sha256": "3e13038c2d6f0e00bc6ab306f4d336496098395985d9ef8029ca655bd835652b",
+      "tree": "0bf902d95052aea83859af9ac19063915f4fb500",
+      "source_sha256": "67ab5ab4a014f941f1b7b7037b383039ef9fadafb1eb534841209882c8d2b805",
       "reference": {
         "path": "main.rs",
         "sha256": "82e044ce3380ef81657125101c57f593996df96c186c827781dd836a126ef064"
@@ -727,8 +727,8 @@
     },
     {
       "label": "mainline/stream",
-      "tree": "fec8ac5f5fb37b77d918685ae53de8460574a213",
-      "source_sha256": "a3c2cb97017c05273bb3ae692e65de8dd75854502b37c26f6de82d4ca2fc4ba4",
+      "tree": "3426b4b04027748ac00e74f11de388587b5e0cff",
+      "source_sha256": "1c4d4839d08d0514986ec68fdc47c566ea47dcb6904d67be9d9e3c9ce9d0ee77",
       "reference": {
         "path": "main.rs",
         "sha256": "cf1c136501b228278627c7e02164fb599b7505e89dbaa84bd51896ea73908cc9"
@@ -766,8 +766,8 @@
     },
     {
       "label": "mainline/update_ui",
-      "tree": "bdcdc66002e20fc4af30339267fd548d061b82c8",
-      "source_sha256": "9f5db4e6f27daa72602799137cd7244eb80dfa651290b32b94f14d6e91f4b203",
+      "tree": "398373601a83403943b432e92c86637a99df6138",
+      "source_sha256": "55860134032fa7f0a512567f6d81b1811ee1b93c6b1c89f039da700a6e24cc76",
       "reference": {
         "path": "main.rs",
         "sha256": "59f069d9b8aff4feeb418ed1e809a5e2919ca8ef5d9a63845559d4558cc8c512"
@@ -800,8 +800,8 @@
     },
     {
       "label": "mixed-captures",
-      "tree": "c796bad9d39f76c67af4fd46c15d07253e4a952d",
-      "source_sha256": "ff7e494beb030f461d373f83d860d7f381cad3c24572945a0983fe2ba3eb52a0",
+      "tree": "b140f1bf34232871964e3001837a8c84d20a2dce",
+      "source_sha256": "d406cc22a71cf33ac90dd89adc2e46fa120be32a4a14de0c7bf6d85399905bce",
       "reference": {
         "path": "main.rs",
         "sha256": "be4b7f6bb8313fb3f86d2853cbf8989811c3c8f79d2eb09d301808b9886f068a"
@@ -819,8 +819,8 @@
     },
     {
       "label": "owned-state-closure",
-      "tree": "b3755029761b406b89f86c70fcb132244d201694",
-      "source_sha256": "17260094c2fc009fc7b02f9e92ee92e7c8eadf75e598e80aa712c9adf87a4837",
+      "tree": "027599ecdce885a33cc9e1415f51e143aa23a53d",
+      "source_sha256": "102933dbf71847db51f4dc151ccc0376ab0fb37d0098529acb822f0f9238e704",
       "reference": {
         "path": "main.rs",
         "sha256": "d8ce81387d4a2b15c3a70d99d924bb0de8f94e5a86c30afb87beead6007e1f95"
