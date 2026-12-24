@@ -334,7 +334,7 @@ fn main() -> i32 {
             Option.None() => {}
         };
         let _ = p;
-        0;
+        0
     };
     if lim.available() != 1i64 { return 5; }
 
@@ -376,7 +376,7 @@ fn main() -> i32 {
                 Option.Some(v) => { out = v; }
                 Option.None() => { out = -1; }
             };
-            out;
+            out
         },
     };
     if winner != 100 { return 9; }
@@ -399,7 +399,7 @@ fn main() -> i32 {
                 Option.Some(v) => { out = v; }
                 Option.None() => { out = -1; }
             };
-            out;
+            out
         },
     };
     if win2 != 77 { return 12; }
@@ -437,7 +437,7 @@ fn main() -> i32 {
                 Option.None() => { break; }
             };
         }
-        total;
+        total
     };
     if sum != 60 { return 1; }
 
@@ -461,7 +461,7 @@ fn main() -> i32 {
                 Option.None() => { break; }
             };
         }
-        tot;
+        tot
     };
     if pin_sum != 7 || cell.get() != 7 { return 2; }
 

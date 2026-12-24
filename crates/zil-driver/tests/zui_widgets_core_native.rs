@@ -574,10 +574,10 @@ fn run_host_end_to_end() -> i32 {
         let toggle_counter = Cell.new(0i64)@w;
 
         let on_btn: (dyn Fn^() -> ())@w = (move () => {
-            click_counter.set(click_counter.get() + 1);
+            click_counter.set(click_counter.get() + 1)
         })@w;
         let on_chk: (dyn Fn^() -> ())@w = (move () => {
-            toggle_counter.set(toggle_counter.get() + 1);
+            toggle_counter.set(toggle_counter.get() + 1)
         })@w;
 
         let btn = widget.ButtonWidget.<@w>.with_callback(1, "Apply", on_btn)@w;
@@ -745,7 +745,7 @@ fn run_serial_scope_integration() -> i32 {
         let cb_hits = Cell.new(0i64)@w;
         let on_click: (dyn Fn^() -> ())@w = (move () => {
             yield_now();
-            cb_hits.set(cb_hits.get() + 1);
+            cb_hits.set(cb_hits.get() + 1)
         })@w;
 
         let btn = widget.ButtonWidget.<@w>.with_callback(10, "Run", on_click)@w;
@@ -798,7 +798,7 @@ fn run_serial_scope_integration() -> i32 {
                 host.rasterize(surf~) match {
                     .ok(h) => { final_sum = h; }
                     .err(_) => { return 51; }
-                };
+                }
             }
             .err(_) => { return 51; }
         };
@@ -2024,7 +2024,7 @@ fn main() -> i32!raster.Error {
             return 25;
         }
 
-        host.unmount_all();
+        host.unmount_all()
     }
     return 0;
 }
@@ -2247,9 +2247,9 @@ impl<@w> widget.UiWidget<@w> for TileWidget<@w> {
     fn layout(self~, bounds: layout.Rect) with sync { self.bounds = bounds; }
     fn paint(self^, list: raster.PaintList~, _focused: bool) with sync {
         let c = if self.active {
-            raster.Color.rgb(240u8, 190u8, 40u8);
+            raster.Color.rgb(240u8, 190u8, 40u8)
         } else {
-            raster.Color.rgb(u8(40 + (self.id % 160)), u8(60 + (self.id % 120)), 140u8);
+            raster.Color.rgb(u8(40 + (self.id % 160)), u8(60 + (self.id % 120)), 140u8)
         };
         list.fill_rect(self.bounds, c, false);
     }

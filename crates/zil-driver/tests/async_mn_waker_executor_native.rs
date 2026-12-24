@@ -546,14 +546,14 @@ fn main() -> i32 {
     };
     let t_lim_live = go {
         let _p = lim.take();
-        77;
+        77
     };
     let t_ch_canc = go {
         defer { let _ = atomic_fetch_add_ordered(cleanup_hits^, 1, MemoryOrder.AcqRel); }
         let _ = ch_empty.recv();
     };
     let t_ch_live = go {
-        unwrap_or(ch_empty.recv(), -1);
+        unwrap_or(ch_empty.recv(), -1)
     };
     let t_mu_canc = go {
         defer { let _ = atomic_fetch_add_ordered(cleanup_hits^, 1, MemoryOrder.AcqRel); }
@@ -561,7 +561,7 @@ fn main() -> i32 {
     };
     let t_mu_live = go {
         let g = mu.lock();
-        g.get().* + 88;
+        g.get().* + 88
     };
 
     // Let waiters park, then cancel the cancelled subset while releasing resources concurrently.
@@ -615,7 +615,7 @@ fn main() -> i32 {
         task.sleep_ms(1u64);
         let prev = local_cell.get();
         local_cell.set(prev + got);
-        local_cell.get();
+        local_cell.get()
     };
 
     let res = pinned.wait();
@@ -798,7 +798,7 @@ fn main() -> i32 {
                     Option.Some(v) => { got = v; }
                     Option.None() => { got = 0i64; }
                 };
-                got;
+                got
             });
             live_tasks.push(go@baton {
                 let _ = atomic_fetch_add_ordered(ready_r^, 1i64, MemoryOrder.AcqRel);
@@ -810,7 +810,7 @@ fn main() -> i32 {
                     }
                     Option.None() => { got = -1i64; }
                 };
-                got;
+                got
             });
             k += 1i64;
         }

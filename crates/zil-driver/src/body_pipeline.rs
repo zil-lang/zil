@@ -359,7 +359,7 @@ struct Guard {
 
 impl Drop for Guard {
     fn drop(self~) {
-        unsafe { obs_record_drop(self.tag); }
+        trust { obs_record_drop(self.tag); }
     }
 }
 
@@ -390,7 +390,7 @@ fn main() -> i32 {
         .err(_) => { b = 0; }
     };
     var drops: i32 = 0;
-    unsafe { drops = obs_get_drops(); }
+    trust { drops = obs_get_drops(); }
     // base=12, a=0, b=5, drops=20 (10 from early-error cleanup + 10 from normal cleanup) => 37
     return base + a + b + drops;
 }
@@ -468,7 +468,7 @@ struct Item {
 
 impl Drop for Item {
     fn drop(self~) {
-        unsafe { lifo_drop(self.tag); }
+        trust { lifo_drop(self.tag); }
     }
 }
 
@@ -504,7 +504,7 @@ fn worker(m: Mutex<i32>^) -> i32 {
 fn main() -> i32 {
     let n = fill_store_and_drop();
     var seq = 0;
-    unsafe {
+    trust {
         seq = lifo_seq();
     }
     let bsum = byte_buf_check();

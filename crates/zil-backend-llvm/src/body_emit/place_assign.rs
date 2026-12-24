@@ -1706,6 +1706,30 @@ impl<'a> FnEmitter<'a> {
                     (Some(a), _, Some(TyKind::Int(b))) => {
                         let ab = a.bits(64);
                         let bb = b.bits(64);
+                        if let Operand::Const(ConstValue::Int { ty: cty, bits }) = operand {
+                            let val: i128 = match cty {
+                                IntTy::I8 => (*bits as i8) as i128,
+                                IntTy::I16 => (*bits as i16) as i128,
+                                IntTy::I32 => (*bits as i32) as i128,
+                                IntTy::I64 | IntTy::Isize => (*bits as i64) as i128,
+                                IntTy::U8 => (*bits as u8) as i128,
+                                IntTy::U16 => (*bits as u16) as i128,
+                                IntTy::U32 => (*bits as u32) as i128,
+                                IntTy::U64 | IntTy::Usize => (*bits as u64) as i128,
+                            };
+                            let in_range = if b.signed() {
+                                let min = -(1i128 << (bb - 1));
+                                let max = (1i128 << (bb - 1)) - 1;
+                                val >= min && val <= max
+                            } else {
+                                let max = ((1u128 << bb) - 1) as i128;
+                                val >= 0 && val <= max
+                            };
+                            if in_range {
+                                let _ = writeln!(self.out, "  store {to_lt} {val}, ptr {d_ptr}");
+                                return Ok(());
+                            }
+                        }
                         if a.signed() == b.signed() && ab == bb {
                             let _ = writeln!(self.out, "  store {to_lt} {v}, ptr {d_ptr}");
                             return Ok(());
