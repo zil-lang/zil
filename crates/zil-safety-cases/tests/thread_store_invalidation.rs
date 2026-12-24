@@ -41,6 +41,7 @@ fn assert_rejected_source_raw_and_wire(name: &str, src: &str) {
             .map(|(i, _)| FunctionCertificate {
                 function: zil_ir::body::FnId::from_index(i),
                 invariants: Vec::new(),
+                arith_certs: Vec::new(),
             })
             .collect(),
     };

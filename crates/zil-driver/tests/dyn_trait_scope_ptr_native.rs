@@ -1152,6 +1152,7 @@ fn raw_wire_forged_dyn_scope_ptr_attacks_rejected_by_zil_check() {
         functions: vec![FunctionCertificate {
             function: FnId(0),
             invariants: Vec::new(),
+            arith_certs: Vec::new(),
         }],
     };
 

@@ -81,6 +81,12 @@ pub struct Loan {
     /// When this loan borrows through a `ScopePtr` (`h.f^`/`h.f~`/`h.*^`/`h.*~`),
     /// records the `(type, field_path, ptr_local)` metadata for `(scope, type, field)` conflict checks.
     pub scope_slot: Option<ScopeSlotLoan>,
+    /// When this loan is a single-use receiver borrow passed directly to
+    /// `IntrinsicOp::VecBorrow` (`v.at(i)` / `v.at_mut(i)`), records the
+    /// element index local `i` so two `VecBorrow` loans on the same `Vec`
+    /// with proven `i != j` (and unmodified indices) can coexist while still
+    /// blocking structural mutations (`push`/`reserve`/`pop`/`truncate`/move).
+    pub vec_elem_index: Option<Local>,
 }
 
 #[derive(Clone, Debug)]
@@ -189,6 +195,114 @@ fn local_used_only_as_call_arg0(
         }
     }
     target_fn
+}
+
+/// If `tmp` (created at `(block_idx, def_inst_idx)`) is used ONLY as `args[0]` of a
+/// single `IntrinsicOp::VecBorrow` call in the same block, returns the index local `i`
+/// (resolving a single unmodified same-block copy `tmp_i = Copy(i)` if present).
+fn local_used_only_as_vec_borrow_arg0(
+    body: &Body,
+    block_idx: usize,
+    def_inst_idx: usize,
+    tmp: Local,
+) -> Option<Local> {
+    let mut target_idx: Option<Local> = None;
+    for (bi, b) in body.blocks.iter().enumerate() {
+        for (ii, inst) in b.instructions.iter().enumerate() {
+            if bi == block_idx && ii == def_inst_idx {
+                continue;
+            }
+            if matches!(
+                inst.kind,
+                InstructionKind::StorageLive(l) | InstructionKind::StorageDead(l) if l == tmp
+            ) {
+                continue;
+            }
+            for acc in inst.kind.accesses() {
+                if acc.place.root == PlaceRoot::Local(tmp) {
+                    return None;
+                }
+            }
+        }
+        let mut matched_call = false;
+        if let Terminator::Call {
+            callee: Callee::Intrinsic(zil_ir::body::IntrinsicOp::VecBorrow { .. }),
+            args,
+            dest: call_dest,
+            ..
+        } = &b.terminator
+            && bi == block_idx
+            && args.len() == 2
+            && matches!(
+                args.first(),
+                Some(Operand::Copy(p) | Operand::Move(p)) if p.as_local() == Some(tmp)
+            )
+        {
+            if target_idx.is_some() || call_dest.root == PlaceRoot::Local(tmp) {
+                return None;
+            }
+            let raw_idx = match &args[1] {
+                Operand::Copy(p) | Operand::Move(p) => p.as_local()?,
+                Operand::Const(_) | Operand::Pooled(_) => return None,
+            };
+            if raw_idx == tmp {
+                return None;
+            }
+            // Check whether `raw_idx` was simply copied from an existing local `orig`
+            // between `def_inst_idx + 1` and the block end (with no writes to `orig`).
+            let mut resolved = raw_idx;
+            let mut def_of_raw: Option<usize> = None;
+            for (ii, inst) in b.instructions.iter().enumerate().skip(def_inst_idx + 1) {
+                if let InstructionKind::Assign {
+                    dest,
+                    value: Rvalue::Use(Operand::Copy(src) | Operand::Move(src)),
+                } = &inst.kind
+                    && dest.as_local() == Some(raw_idx)
+                    && let Some(orig) = src.as_local()
+                {
+                    if def_of_raw.is_some() {
+                        return None;
+                    }
+                    resolved = orig;
+                    def_of_raw = Some(ii);
+                }
+            }
+            // Reject if `resolved` is written anywhere between the Ref and the VecBorrow call.
+            for inst in b.instructions.iter().skip(def_inst_idx + 1) {
+                for acc in inst.kind.accesses() {
+                    if acc.place.root == PlaceRoot::Local(resolved)
+                        && !matches!(
+                            acc.access,
+                            PlaceAccess::Copy
+                                | PlaceAccess::InspectTag
+                                | PlaceAccess::InspectLen
+                                | PlaceAccess::Borrow(Mutability::Shared)
+                                | PlaceAccess::AddrOf { .. }
+                        )
+                    {
+                        return None;
+                    }
+                }
+            }
+            target_idx = Some(resolved);
+            matched_call = true;
+        }
+        if !matched_call {
+            for acc in b.terminator.accesses() {
+                if acc.place.root == PlaceRoot::Local(tmp) {
+                    return None;
+                }
+            }
+        }
+        for (kind, _) in b.terminator.edges() {
+            for acc in b.terminator.edge_accesses(kind) {
+                if acc.place.root == PlaceRoot::Local(tmp) {
+                    return None;
+                }
+            }
+        }
+    }
+    target_idx
 }
 
 /// Extracts `ScopeSlotLoan` metadata when `place` dereferences a `TyKind::ScopePtr`.
@@ -391,6 +505,18 @@ impl LoanTable {
                 } else {
                     None
                 };
+                let vec_elem_index = if matches!(value, Rvalue::Ref { .. })
+                    && let Some(tmp) = dest_place.as_local()
+                    && place_ty.is_some_and(|pt| {
+                        matches!(
+                            tys.get(pt),
+                            Some(TyKind::Opaque(zil_ir::body::OpaqueTy::Vec { .. }))
+                        )
+                    }) {
+                    local_used_only_as_vec_borrow_arg0(body, b, i, tmp)
+                } else {
+                    None
+                };
                 loans.push(Some(Loan {
                     origin: OpLocation {
                         block: zil_ir::body::BlockId::from_index(b),
@@ -405,6 +531,7 @@ impl LoanTable {
                     deref_region,
                     field_mask,
                     scope_slot,
+                    vec_elem_index,
                 }));
             }
         }

@@ -2332,8 +2332,8 @@ fn main() -> i32 {
         "E-GENERIC-ARGUMENT",
     );
 
-    // 2. Wire version isolation: `WIRE_VERSION == 7` and stale prior payloads are rejected cleanly.
-    assert_eq!(WIRE_VERSION, 7);
+    // 2. Wire version isolation: `WIRE_VERSION == 8` and stale prior payloads are rejected cleanly.
+    assert_eq!(WIRE_VERSION, 8);
     let su = zil_base::SourceUnit::new(zil_base::FileId(0), zil_base::ModuleId(0), "ok", ok_src);
     let parsed = zil_syntax::parse(&su);
     assert!(parsed.diagnostics.is_empty());
@@ -2347,18 +2347,18 @@ fn main() -> i32 {
     )
     .expect("lower mapper default program");
     let mut bytes = encode_module(&lowered.module);
-    decode_module(&bytes).expect("v7 wire module must decode cleanly");
-    // Rewrite version word (bytes 4..8) to old WIRE_VERSION = 6.
-    bytes[4..8].copy_from_slice(&6u32.to_le_bytes());
+    decode_module(&bytes).expect("v8 wire module must decode cleanly");
+    // Rewrite version word (bytes 4..8) to old WIRE_VERSION = 7.
+    bytes[4..8].copy_from_slice(&7u32.to_le_bytes());
     assert_eq!(
         decode_module(&bytes).err(),
-        Some(WireError::UnsupportedVersion(6)),
-        "v6 wire payload must be rejected by WIRE_VERSION=7 decoder"
+        Some(WireError::UnsupportedVersion(7)),
+        "v7 wire payload must be rejected by WIRE_VERSION=8 decoder"
     );
 
     // 3. Cross-version on-disk semantic cache isolation: verify on-disk `.zbase` records
-    //    `SEMANTIC_CACHE_ABI_VERSION == 23` and `WIRE_VERSION == 7`, and tampering a cached
-    //    `.zsem` payload's wire version back to v6 forces a clean miss+rebuild.
+    //    `SEMANTIC_CACHE_ABI_VERSION == 23` and `WIRE_VERSION == 8`, and tampering a cached
+    //    `.zsem` payload's wire version back to v7 forces a clean miss+rebuild.
     let sem_cache = dir.join("sem-cache");
     let opts = CompileOptions {
         stop_after: Stage::Verify,
@@ -2373,8 +2373,8 @@ fn main() -> i32 {
     assert_eq!(warm.status, ResultCategory::Success);
     assert!(warm.cache_hit);
 
-    // Verify `.zbase` header encodes ABI 23 + WIRE_VERSION 7, and rewrite every `.zsem` header
-    // wire version (bytes 4..8) to stale v6; next build MUST miss cache and rebuild cleanly.
+    // Verify `.zbase` header encodes ABI 23 + WIRE_VERSION 8, and rewrite every `.zsem` header
+    // wire version (bytes 4..8) to stale v7; next build MUST miss cache and rebuild cleanly.
     let mut rewrote = 0usize;
     let mut checked_zbase = 0usize;
     for entry in std::fs::read_dir(&sem_cache)
@@ -2386,9 +2386,9 @@ fn main() -> i32 {
             Some("zsem") => {
                 let mut raw = std::fs::read(&p).expect("read zsem");
                 assert!(raw.len() >= 8);
-                assert_eq!(&raw[4..8], &7u32.to_le_bytes());
-                raw[4..8].copy_from_slice(&6u32.to_le_bytes());
-                std::fs::write(&p, raw).expect("write stale v6 zsem");
+                assert_eq!(&raw[4..8], &8u32.to_le_bytes());
+                raw[4..8].copy_from_slice(&7u32.to_le_bytes());
+                std::fs::write(&p, raw).expect("write stale v7 zsem");
                 rewrote += 1;
             }
             Some("zbase") => {
@@ -2396,7 +2396,7 @@ fn main() -> i32 {
                 assert!(raw.len() >= 12);
                 assert_eq!(&raw[0..4], b"ZBAS");
                 assert_eq!(&raw[4..8], &23u32.to_le_bytes());
-                assert_eq!(&raw[8..12], &7u32.to_le_bytes());
+                assert_eq!(&raw[8..12], &8u32.to_le_bytes());
                 checked_zbase += 1;
             }
             _ => {}
@@ -2411,6 +2411,6 @@ fn main() -> i32 {
     assert_eq!(after_stale.status, ResultCategory::Success);
     assert!(
         !after_stale.cache_hit,
-        "stale v6 `.zsem` snapshot must never produce a cache hit under WIRE_VERSION=7 / ABI=23"
+        "stale v7 `.zsem` snapshot must never produce a cache hit under WIRE_VERSION=8 / ABI=23"
     );
 }

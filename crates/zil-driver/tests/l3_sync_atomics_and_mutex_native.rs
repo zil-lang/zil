@@ -480,6 +480,7 @@ fn l3_a_raw_wire_invalid_memory_order_rejected_by_checker() {
         functions: vec![FunctionCertificate {
             function: FnId(0),
             invariants: Vec::new(),
+            arith_certs: Vec::new(),
         }],
     };
     let err = zil_check::check_module(decoded, &cert, zil_check::CheckBudget { steps: 200_000 })

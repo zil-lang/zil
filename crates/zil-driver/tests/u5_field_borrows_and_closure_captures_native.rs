@@ -807,6 +807,7 @@ fn raw_wire_valid_cert_per_field_borrow_release_and_conflict() {
         functions: vec![FunctionCertificate {
             function: FnId(0),
             invariants: Vec::new(),
+            arith_certs: Vec::new(),
         }],
     };
     let check_err = check_module(neg_decoded, &valid_cert, CheckBudget { steps: 200_000 })
@@ -1212,6 +1213,7 @@ fn raw_wire_valid_cert_forged_fnmut_uninit_capture_rejected() {
         functions: vec![FunctionCertificate {
             function: FnId(0),
             invariants: Vec::new(),
+            arith_certs: Vec::new(),
         }],
     };
     let check_err = check_module(decoded, &valid_cert, CheckBudget { steps: 200_000 })
@@ -1407,6 +1409,7 @@ fn main() -> i32 {
             .map(|i| FunctionCertificate {
                 function: FnId(i as u32),
                 invariants: Vec::new(),
+                arith_certs: Vec::new(),
             })
             .collect(),
     };

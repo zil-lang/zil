@@ -1426,8 +1426,9 @@ fn hash_fn_signature(
     hash_attrs(h, attrs, src);
     hash_str(h, &f.name);
     hash_generic_params(h, &f.generics, src);
-    h.update(&(f.params.len() as u64).to_le_bytes());
-    for p in &f.params {
+    let runtime_params: Vec<&ast::Param> = f.params.iter().filter(|p| !p.ghost).collect();
+    h.update(&(runtime_params.len() as u64).to_le_bytes());
+    for p in runtime_params {
         hash_str(h, &p.name);
         hash_attrs(h, &p.attributes, src);
         hash_type_ref(h, &p.ty, src);
@@ -1576,8 +1577,9 @@ fn hash_aggregate(
     hash_attrs(h, attrs, src);
     hash_str(h, &agg.name);
     hash_generic_params(h, &agg.generics, src);
-    h.update(&(agg.fields.len() as u64).to_le_bytes());
-    for f in &agg.fields {
+    let runtime_fields: Vec<&ast::Field> = agg.fields.iter().filter(|f| !f.ghost).collect();
+    h.update(&(runtime_fields.len() as u64).to_le_bytes());
+    for f in runtime_fields {
         hash_field(h, f, src);
     }
     let mut encl = Vec::new();
@@ -1589,8 +1591,13 @@ fn hash_aggregate(
     let encl_scope = has_scope_generics(&agg.generics);
     // Include candidate-selection headers for private inline methods (shadowing affects
     // external method lookup -> `E-VISIBILITY`) while keeping their bodies isolated.
-    h.update(&(agg.methods.len() as u64).to_le_bytes());
-    for m in &agg.methods {
+    let runtime_methods: Vec<&ast::Item> = agg
+        .methods
+        .iter()
+        .filter(|m| !matches!(m.kind, ast::ItemKind::Meta(ast::MetaItem::Formal(_))))
+        .collect();
+    h.update(&(runtime_methods.len() as u64).to_le_bytes());
+    for m in runtime_methods {
         if let ast::ItemKind::Function(f) = &m.kind {
             if !m.public {
                 hash_private_method_shadow_header(h, f, m.public);
@@ -1972,6 +1979,7 @@ fn module_export_signature_fp_inner(
                     priv_callees,
                 );
             }
+            ast::ItemKind::Meta(ast::MetaItem::Formal(_)) => {}
             ast::ItemKind::Meta(_) => {
                 h.update(b"META");
                 hash_span_slice(&mut h, src, item.span);
@@ -1984,6 +1992,7 @@ fn module_export_signature_fp_inner(
 fn module_has_comptime(ast_mod: &ast::Module) -> bool {
     for item in &ast_mod.items {
         match &item.kind {
+            ast::ItemKind::Meta(ast::MetaItem::Formal(_)) => {}
             ast::ItemKind::Meta(_) => return true,
             ast::ItemKind::Function(f) => {
                 if fn_is_ct_type_ast(f) || fn_body_has_comptime(&f.body) {
@@ -2084,6 +2093,7 @@ fn stmt_has_comptime(stmt: &ast::Stmt) -> bool {
             expr_has_comptime(target) || expr_has_comptime(value)
         }
         ast::StmtKind::Expression(e) => expr_has_comptime(e),
+        ast::StmtKind::Meta(ast::MetaStatement::Formal(_)) => false,
         ast::StmtKind::Meta(_) => true,
     }
 }
@@ -3041,6 +3051,7 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                 flags,
                 loans: inv.loans.clone(),
                 neq: inv.neq.clone(),
+                lin_facts: inv.lin_facts.clone(),
                 scope_owners,
                 ptr_scopes: inv.ptr_scopes.clone(),
                 live_scopes: inv.live_scopes.clone(),
@@ -3050,6 +3061,7 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
         Some(FunctionCertificate {
             function: curr_fn_id,
             invariants,
+            arith_certs: prev_cert.arith_certs.clone(),
         })
     }
 }

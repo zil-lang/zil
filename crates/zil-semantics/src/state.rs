@@ -573,6 +573,21 @@ pub struct State {
     /// Intra-block boolean comparison facts: `cond` equals `(a != b)` if `on_true`,
     /// or `(a == b)` if `!on_true` (transient; not part of certificate claims).
     pub neq_conds: MustFacts<Local, (Local, Local, bool)>,
+    /// Canonical checked integer linear inequalities (`sum c_k x_k <= rhs`) holding on every path.
+    /// Populated strictly from checked integer comparisons and checked integer arithmetic (never wrapping ops).
+    pub lin_facts: MustFacts<crate::arith_cert::LinearIneq, ()>,
+    /// Intra-block transient boolean comparison facts for linear inequalities:
+    /// `(on_true_ineq, on_false_ineq)`.
+    pub lin_conds: MustFacts<
+        Local,
+        (
+            Option<crate::arith_cert::LinearIneq>,
+            Option<crate::arith_cert::LinearIneq>,
+        ),
+    >,
+    /// Live `VecBorrow` loan ids whose captured element index local has NOT been modified
+    /// since the loan was created (prevents stale-index soundness bug).
+    pub vec_idx_fresh: MustFacts<usize, Local>,
     /// Flow-sensitive scope ownership: `place` owns compile-time scope identity `rho` (`zil_scope.md §3.4`).
     pub scope_owners: MustFacts<Place, zil_ir::body::ScopeIdentity>,
     /// Flow-sensitive scope pointer / derived-borrow provenance: `local` depends on `rho` (`zil_scope.md §3.4, §4.2`).
@@ -596,12 +611,27 @@ impl State {
             flags: MustFacts::default(),
             neq: MustFacts::default(),
             neq_conds: MustFacts::default(),
+            lin_facts: MustFacts::default(),
+            lin_conds: MustFacts::default(),
+            vec_idx_fresh: MustFacts::default(),
             scope_owners: MustFacts::default(),
             ptr_scopes: MustFacts::default(),
             live_scopes: MustFacts::default(),
             merge_parents: MustFacts::default(),
             carries: Carries::empty(locals, loans),
         }
+    }
+    pub fn insert_lin_fact(&mut self, fact: crate::arith_cert::LinearIneq) {
+        if self.lin_facts.get(&fact).is_some() {
+            return;
+        }
+        if self.lin_facts.iter().count() < crate::arith_cert::MAX_LIN_FACTS {
+            self.lin_facts.insert(fact, ());
+        }
+    }
+    pub fn sorted_lin_facts(&self) -> Vec<crate::arith_cert::LinearIneq> {
+        // `MustFacts` is backed by a sorted vector, so iteration is already canonical.
+        self.lin_facts.iter().map(|(f, _)| f.clone()).collect()
     }
     pub fn join_with(&mut self, other: &State) {
         self.join_with_changed(other);
@@ -622,6 +652,9 @@ impl State {
         changed |= self.flags.meet_with_changed(&other.flags);
         changed |= self.neq.meet_with_changed(&other.neq);
         changed |= self.neq_conds.meet_with_changed(&other.neq_conds);
+        changed |= self.lin_facts.meet_with_changed(&other.lin_facts);
+        changed |= self.lin_conds.meet_with_changed(&other.lin_conds);
+        changed |= self.vec_idx_fresh.meet_with_changed(&other.vec_idx_fresh);
         changed |= self.scope_owners.meet_with_changed(&other.scope_owners);
         changed |= self.ptr_scopes.meet_with_changed(&other.ptr_scopes);
         changed |= self.live_scopes.meet_with_changed(&other.live_scopes);
@@ -637,6 +670,7 @@ impl State {
             && self.tags.covers(&other.tags)
             && self.flags.covers(&other.flags)
             && self.neq.covers(&other.neq)
+            && self.lin_facts.covers(&other.lin_facts)
             && self.scope_owners.covers(&other.scope_owners)
             && self.ptr_scopes.covers(&other.ptr_scopes)
             && self.live_scopes.covers(&other.live_scopes)

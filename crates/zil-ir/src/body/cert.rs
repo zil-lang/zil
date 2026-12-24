@@ -107,6 +107,55 @@ pub struct MergeParentClaim {
     pub parent: ScopeIdentity,
 }
 
+/// One term `coeff * local` in a canonical linear integer inequality (`sum coeff * local <= rhs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ArithTerm {
+    pub local: Local,
+    pub coeff: i64,
+}
+
+/// Canonical linear integer inequality `sum_k terms[k].coeff * terms[k].local <= rhs`
+/// in mathematical integers `Z`, derived strictly from checked integer comparisons
+/// and checked arithmetic operations (never wrapping ops).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LinearIneqClaim {
+    /// Strictly sorted by `local`, non-zero coefficients only.
+    pub terms: Vec<ArithTerm>,
+    pub rhs: i64,
+}
+
+/// Restricted safety-relevant arithmetic fact that `zil-check` may independently
+/// verify via linear integer refutation (`λ >= 0, λ^T A' = 0, λ^T b' < 0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ArithGoal {
+    /// `left < right` (negation: `right - left <= 0`); establishes both `left != right` and `left - right <= -1`.
+    Lt { left: Local, right: Local },
+    /// `left != right` (negation: `left - right <= 0` and `right - left <= 0`).
+    Neq { left: Local, right: Local },
+    /// `left <= right` (negation: `right - left <= -1`).
+    Le { left: Local, right: Local },
+    /// `0 <= value` (negation: `value <= -1`).
+    NonNeg { value: Local },
+    /// Current path premises are contradictory (path is unreachable).
+    Unreachable,
+}
+
+/// A self-contained, untrusted integer linear refutation witness for one block entry.
+///
+/// The checker NEVER reads premises from the certificate: it reconstructs the
+/// canonical sorted premise list `A x <= b` solely from its own verified `State::lin_facts`,
+/// appends the negation row(s) of `goal`, and checks `λ >= 0, λ^T A' = 0, λ^T b' < 0`
+/// using checked `i128` arithmetic.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BlockArithCert {
+    pub block: BlockId,
+    /// Instruction index before which this certificate is verified and applied
+    /// (`0` = block entry; `block.instructions.len()` = before terminator).
+    pub instruction: u32,
+    pub goal: ArithGoal,
+    pub weights: Vec<u32>,
+}
+
 /// Entry invariant of one block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockInvariant {
@@ -117,6 +166,7 @@ pub struct BlockInvariant {
     pub flags: Vec<FlagClaim>,
     pub loans: Vec<LoanClaim>,
     pub neq: Vec<NeqClaim>,
+    pub lin_facts: Vec<LinearIneqClaim>,
     pub scope_owners: Vec<ScopeOwnerClaim>,
     pub ptr_scopes: Vec<PtrScopeClaim>,
     pub live_scopes: Vec<ScopeIdentity>,
@@ -130,6 +180,9 @@ pub struct FunctionCertificate {
     /// Blocks without an invariant derive their state from their unique
     /// predecessor; a join block without one is a missing claim.
     pub invariants: Vec<BlockInvariant>,
+    /// Optional refutation-based arithmetic certificates checked at block entry
+    /// (empty for ordinary functions — zero overhead on the fast path).
+    pub arith_certs: Vec<BlockArithCert>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

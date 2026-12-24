@@ -324,6 +324,16 @@ impl Kernel<'_> {
         place: &Place,
         access: PlaceAccess,
     ) -> Result<(), ViolationKind> {
+        self.loan_conflict_with_vec_idx(state, place, access, None)
+    }
+
+    pub(crate) fn loan_conflict_with_vec_idx(
+        &self,
+        state: &State,
+        place: &Place,
+        access: PlaceAccess,
+        incoming_vec_elem_idx: Option<Local>,
+    ) -> Result<(), ViolationKind> {
         if state.carries.is_empty() {
             return Ok(());
         }
@@ -420,6 +430,28 @@ impl Kernel<'_> {
             // they do NOT block unrelated accesses to the `ScopePtr` local variable itself.
             if loan.scope_slot.is_some() && place.first_deref().is_none() {
                 continue;
+            }
+            // Disjoint `VecBorrow` element borrows (`v.at_mut(i)` + `v.at_mut(j)` or `v.at(j)`):
+            // valid ONLY when BOTH loans are `VecBorrow`s on the exact same `Vec` place,
+            // the earlier loan's index local has NOT been modified since loan creation
+            // (`state.vec_idx_fresh`), and `state.neq` proves `idx_old != idx_new`
+            // (via direct branch guard or verified Layer-1 `ArithCert`).
+            // Structural mutations (`push`/`reserve`/`pop`/`truncate`/move/slice) have
+            // `incoming_vec_elem_idx == None` and remain strictly blocked.
+            if let (Some(idx_new), Some(idx_old)) = (incoming_vec_elem_idx, loan.vec_elem_index)
+                && matches!(access, PlaceAccess::Borrow(_))
+                && loan.place == *place
+                && idx_new != idx_old
+                && state.vec_idx_fresh.get(&id) == Some(&idx_old)
+            {
+                let pair = if idx_new <= idx_old {
+                    (idx_new, idx_old)
+                } else {
+                    (idx_old, idx_new)
+                };
+                if state.neq.get(&pair).is_some() {
+                    continue;
+                }
             }
             if let Some(fields) = &loan.field_mask {
                 for (fref, fkind) in fields {

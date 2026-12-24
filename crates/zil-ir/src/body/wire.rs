@@ -5,9 +5,9 @@
 //! trailing-byte inputs without panicking (`SafeReject`).
 
 use super::cert::{
-    BlockInvariant, Certificate, FlagClaim, FunctionCertificate, InitClaim, LoanClaim, LoanOrigin,
-    MergeParentClaim, NeqClaim, PlaceInit, PtrScopeClaim, ScopeIdentity, ScopeOwnerClaim, TagClaim,
-    VariantClaim,
+    ArithGoal, ArithTerm, BlockArithCert, BlockInvariant, Certificate, FlagClaim,
+    FunctionCertificate, InitClaim, LinearIneqClaim, LoanClaim, LoanOrigin, MergeParentClaim,
+    NeqClaim, PlaceInit, PtrScopeClaim, ScopeIdentity, ScopeOwnerClaim, TagClaim, VariantClaim,
 };
 use super::ids::{
     AdtId, ArgsId, BlockId, ClosureId, ConstId, DynId, FieldIdx, FnId, ForeignId, Local, RegionVid,
@@ -32,7 +32,7 @@ const MODULE_MAGIC: &[u8; 4] = b"ZIRB";
 const CERT_MAGIC: &[u8; 4] = b"ZIRC";
 const SEM_MAGIC: &[u8; 4] = b"ZSEM";
 const FN_CERT_MAGIC: &[u8; 4] = b"ZIFC";
-pub const WIRE_VERSION: u32 = 7;
+pub const WIRE_VERSION: u32 = 8;
 const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SEQ_LEN: usize = 65_536;
 const MAX_STRING_BYTES: usize = 1024 * 1024;
@@ -2101,6 +2101,13 @@ fn encode_fn_cert(w: &mut Writer, c: &FunctionCertificate) {
             w.u32(n.left.0);
             w.u32(n.right.0);
         });
+        w.vec(&inv.lin_facts, |w, lf| {
+            w.vec(&lf.terms, |w, t| {
+                w.u32(t.local.0);
+                w.u64(t.coeff as u64);
+            });
+            w.u64(lf.rhs as u64);
+        });
         w.vec(&inv.scope_owners, |w, o| {
             encode_place(w, &o.place);
             encode_scope_identity(w, &o.identity);
@@ -2114,6 +2121,33 @@ fn encode_fn_cert(w: &mut Writer, c: &FunctionCertificate) {
             encode_scope_identity(w, &m.lane);
             encode_scope_identity(w, &m.parent);
         });
+    });
+    w.vec(&c.arith_certs, |w, ac| {
+        w.u32(ac.block.0);
+        w.u32(ac.instruction);
+        match ac.goal {
+            ArithGoal::Lt { left, right } => {
+                w.u8(0);
+                w.u32(left.0);
+                w.u32(right.0);
+            }
+            ArithGoal::Neq { left, right } => {
+                w.u8(1);
+                w.u32(left.0);
+                w.u32(right.0);
+            }
+            ArithGoal::Le { left, right } => {
+                w.u8(2);
+                w.u32(left.0);
+                w.u32(right.0);
+            }
+            ArithGoal::NonNeg { value } => {
+                w.u8(3);
+                w.u32(value.0);
+            }
+            ArithGoal::Unreachable => w.u8(4),
+        }
+        w.vec(&ac.weights, |w, &wt| w.u32(wt));
     });
 }
 fn decode_fn_cert(r: &mut Reader<'_>) -> Result<FunctionCertificate, WireError> {
@@ -2167,6 +2201,16 @@ fn decode_fn_cert(r: &mut Reader<'_>) -> Result<FunctionCertificate, WireError> 
                 right: Local(r.u32()?),
             })
         })?;
+        let lin_facts = r.vec(|r| {
+            let terms = r.vec(|r| {
+                Ok(ArithTerm {
+                    local: Local(r.u32()?),
+                    coeff: r.u64()? as i64,
+                })
+            })?;
+            let rhs = r.u64()? as i64;
+            Ok(LinearIneqClaim { terms, rhs })
+        })?;
         let scope_owners = r.vec(|r| {
             Ok(ScopeOwnerClaim {
                 place: decode_place(r)?,
@@ -2194,15 +2238,47 @@ fn decode_fn_cert(r: &mut Reader<'_>) -> Result<FunctionCertificate, WireError> 
             flags,
             loans,
             neq,
+            lin_facts,
             scope_owners,
             ptr_scopes,
             live_scopes,
             merge_parents,
         })
     })?;
+    let arith_certs = r.vec(|r| {
+        let block = BlockId(r.u32()?);
+        let instruction = r.u32()?;
+        let goal = match r.u8()? {
+            0 => ArithGoal::Lt {
+                left: Local(r.u32()?),
+                right: Local(r.u32()?),
+            },
+            1 => ArithGoal::Neq {
+                left: Local(r.u32()?),
+                right: Local(r.u32()?),
+            },
+            2 => ArithGoal::Le {
+                left: Local(r.u32()?),
+                right: Local(r.u32()?),
+            },
+            3 => ArithGoal::NonNeg {
+                value: Local(r.u32()?),
+            },
+            4 => ArithGoal::Unreachable,
+            t => return Err(WireError::InvalidTag("ArithGoal", t)),
+        };
+        let weights = r.vec(Reader::u32)?;
+        Ok(BlockArithCert {
+            block,
+            instruction,
+            goal,
+            weights,
+        })
+    })?;
     Ok(FunctionCertificate {
         function,
         invariants,
+        arith_certs,
     })
 }
 

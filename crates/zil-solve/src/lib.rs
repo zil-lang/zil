@@ -421,27 +421,43 @@ pub fn solve_function(
     if !rpo_blocks.is_empty() {
         queued_rpo.insert(0);
     }
+    let mut block_arith_certs: Vec<Vec<zil_ir::body::BlockArithCert>> =
+        vec![Vec::new(); body.blocks.len()];
     while let Some(rank) = queued_rpo.first_set() {
         queued_rpo.remove(rank);
         let b = rpo_blocks[rank];
         let Some(mut state) = entry[b.index()].clone() else {
             continue;
         };
+        block_arith_certs[b.index()].clear();
         let block = &body.blocks[b.index()];
         for (i, inst) in block.instructions.iter().enumerate() {
             *remaining = remaining
                 .checked_sub(1)
                 .ok_or(SolveError::ResourceLimit { function: id })?;
-            kernel
-                .instruction(
-                    &mut state,
-                    &inst.kind,
-                    OpLocation {
-                        block: b,
-                        instruction: Some(i as u32),
-                    },
-                )
-                .map_err(violation)?;
+            let loc = OpLocation {
+                block: b,
+                instruction: Some(i as u32),
+            };
+            if let Err(v) = kernel.instruction(&mut state, &inst.kind, loc) {
+                if matches!(v.kind, zil_semantics::ViolationKind::LoanConflict { .. })
+                    && state.lin_facts.iter().next().is_some()
+                    && try_synthesize_disjointness_certs(
+                        kernel,
+                        &mut state,
+                        b,
+                        i as u32,
+                        &mut block_arith_certs[b.index()],
+                        remaining,
+                    )
+                {
+                    kernel
+                        .instruction(&mut state, &inst.kind, loc)
+                        .map_err(violation)?;
+                } else {
+                    return Err(violation(v));
+                }
+            }
         }
         *remaining = remaining
             .checked_sub(1)
@@ -487,10 +503,79 @@ pub fn solve_function(
             )
         })
         .collect();
+    let mut arith_certs = Vec::new();
+    for certs in block_arith_certs {
+        arith_certs.extend(certs);
+    }
     Ok(FunctionCertificate {
         function: id,
         invariants,
+        arith_certs,
     })
+}
+
+/// Lazily synthesizes `BlockArithCert` refutation witnesses for distinct integer
+/// index pairs when a `LoanConflict` occurs and checked linear facts are in scope.
+/// Never runs on ordinary functions that already pass borrow checking.
+fn try_synthesize_disjointness_certs(
+    kernel: &Kernel<'_>,
+    state: &mut State,
+    block: BlockId,
+    instruction: u32,
+    out_certs: &mut Vec<zil_ir::body::BlockArithCert>,
+    remaining: &mut u64,
+) -> bool {
+    use zil_ir::body::{ArithGoal, BlockArithCert};
+    let mut locals: Vec<Local> = Vec::new();
+    for (lf, _) in state.lin_facts.iter() {
+        for t in &lf.terms {
+            if !locals.contains(&t.local) {
+                locals.push(t.local);
+            }
+        }
+    }
+    locals.sort();
+    let mut derived_any = false;
+    let mut added_here = 0usize;
+    for ai in 0..locals.len() {
+        for bi in (ai + 1)..locals.len() {
+            if added_here >= 8 || out_certs.len() >= 32 {
+                return derived_any;
+            }
+            let a = locals[ai];
+            let b = locals[bi];
+            if state.neq.get(&(a, b)).is_some() {
+                continue;
+            }
+            let Some(next_rem) = remaining.checked_sub(1) else {
+                return derived_any;
+            };
+            *remaining = next_rem;
+            let premises = state.sorted_lin_facts();
+            let candidates = [
+                ArithGoal::Lt { left: a, right: b },
+                ArithGoal::Lt { left: b, right: a },
+                ArithGoal::Neq { left: a, right: b },
+            ];
+            for goal in candidates {
+                if let Some(weights) = zil_semantics::synthesize_refutation(&premises, goal) {
+                    let cert = BlockArithCert {
+                        block,
+                        instruction,
+                        goal,
+                        weights,
+                    };
+                    if kernel.apply_arith_cert(state, &cert).is_ok() {
+                        out_certs.push(cert);
+                        derived_any = true;
+                        added_here += 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    derived_any
 }
 
 /// Renders a kernel state as claims over IR places. `Maybe` is the default
@@ -552,6 +637,7 @@ pub fn invariant(kernel: &Kernel<'_>, block: BlockId, state: &State) -> BlockInv
                 right: *right,
             })
             .collect(),
+        lin_facts: state.lin_facts.iter().map(|(f, _)| f.to_claim()).collect(),
         scope_owners: state
             .scope_owners
             .iter()

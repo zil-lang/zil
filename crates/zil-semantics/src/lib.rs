@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::wildcard_enum_match_arm)]
 
+pub mod arith_cert;
 mod async_deployment;
 mod async_verify;
 mod borrow;
@@ -18,6 +19,10 @@ mod serial_verify;
 mod state;
 mod transfer;
 
+pub use arith_cert::{
+    LinearIneq, MAX_CERT_ROWS, MAX_CERT_VARS, MAX_CERT_WEIGHT, MAX_LIN_FACTS, MAX_TERMS_PER_ROW,
+    goal_negation_rows, synthesize_refutation, verify_refutation,
+};
 pub use async_deployment::{
     ASYNC_GROUP_BYTES, ASYNC_IO_REACTOR_TABLES_BYTES, ASYNC_PARK_BUCKET_BYTES,
     ASYNC_PARK_BUCKETS_COUNT, ASYNC_RUNTIME_GLOBAL_TABLES_BYTES, ASYNC_RUNTIME_MISC_GLOBALS_BYTES,
