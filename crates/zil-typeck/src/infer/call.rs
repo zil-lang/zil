@@ -2640,6 +2640,19 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             if let Some((adt, adt_args)) = inherent_adt
                 && let Some(method) = self.items.adt(adt).method_named(mname).cloned()
             {
+                if self.items.adt(adt).kind == AdtKind::Enum
+                    && self.items.adt(adt).variant_named(mname).is_some()
+                {
+                    let adt_name = self.items.adt(adt).name.clone();
+                    self.error(
+                        diag::UNKNOWN_FIELD,
+                        span,
+                        format!(
+                            "ambiguous member `.{mname}` on enum `{adt_name}`: both a variant and a method share this name"
+                        ),
+                    );
+                    return self.err_expr(span);
+                }
                 if !method.public && self.decl.module != self.items.adt(adt).module {
                     self.error(
                         "E-VISIBILITY",
@@ -2747,6 +2760,20 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     .map(|m| (m, impl_args, false))
             });
             if let Some((method, impl_args, _is_managed)) = found_inherent_method {
+                if let TyData::Adt { adt, .. } = *self.types.data(self_ty)
+                    && self.items.adt(adt).kind == AdtKind::Enum
+                    && self.items.adt(adt).variant_named(mname).is_some()
+                {
+                    let adt_name = self.items.adt(adt).name.clone();
+                    self.error(
+                        diag::UNKNOWN_FIELD,
+                        span,
+                        format!(
+                            "ambiguous member `.{mname}` on enum `{adt_name}`: both a variant and a method share this name"
+                        ),
+                    );
+                    return self.err_expr(span);
+                }
                 if !method.public && self.decl.module != method.module {
                     self.error("E-VISIBILITY", span, format!("method `{mname}` is private"));
                     return self.err_expr(span);

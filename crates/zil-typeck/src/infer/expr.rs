@@ -2364,29 +2364,43 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     | ItemRef::TypeAlias(_, _) => {}
                 }
             }
-            if let Some((adt, variant)) = self.resolve_variant_path(&path, span) {
-                if self.items.adt(adt).variants[variant as usize].shape != VariantShape::Unit {
-                    self.error(
-                        diag::ENUM_ARITY,
+            let prefix = &path[..path.len() - 1];
+            let prefix_is_enum = (prefix == ["Self"]
+                && self.decl.self_ty.is_some_and(|st| {
+                    matches!(
+                        self.types.data(self.types.shallow(st)),
+                        TyData::Adt { adt, .. } if self.items.adt(*adt).kind == AdtKind::Enum
+                    )
+                }))
+                || self
+                    .items
+                    .resolve_adt_of(self.decl.module, prefix, self.types)
+                    .is_some_and(|adt| self.items.adt(adt).kind == AdtKind::Enum);
+            if prefix_is_enum {
+                if let Some((adt, variant)) = self.resolve_variant_path(&path, span) {
+                    if self.items.adt(adt).variants[variant as usize].shape != VariantShape::Unit {
+                        self.error(
+                            diag::ENUM_ARITY,
+                            span,
+                            "this variant has fields and must be constructed with them",
+                        );
+                        return self.err_expr(span);
+                    }
+                    let args = self.fresh_args(adt);
+                    let ty = self.adt_ty(adt, &args);
+                    return Expr {
+                        kind: ExprKind::Adt {
+                            adt,
+                            variant,
+                            args,
+                            fields: Vec::new(),
+                        },
+                        ty,
                         span,
-                        "this variant has fields and must be constructed with them",
-                    );
-                    return self.err_expr(span);
+                    };
                 }
-                let args = self.fresh_args(adt);
-                let ty = self.adt_ty(adt, &args);
-                return Expr {
-                    kind: ExprKind::Adt {
-                        adt,
-                        variant,
-                        args,
-                        fields: Vec::new(),
-                    },
-                    ty,
-                    span,
-                };
+                return self.err_expr(span);
             }
-            return self.err_expr(span);
         }
         let base = self.infer(object);
         self.member_on_kind(base, member, span)
@@ -2402,6 +2416,53 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         member: &ast::MemberName,
         span: Span,
     ) -> Expr {
+        // Postfix variant projection (`command.Open`, `command^.Open`, `command~.Open`, Section 5.6):
+        // intercept enum value or `&Enum` / `&mut Enum` before `auto_deref` strips borrow mode.
+        if let ast::MemberName::Name(name) = member {
+            let raw_bt = self.types.shallow(base.ty);
+            let enum_proj = if let TyData::Adt {
+                adt,
+                args,
+                regions,
+                scope_addrs,
+            } = self.types.data(raw_bt).clone()
+                && self.items.adt(adt).kind == AdtKind::Enum
+            {
+                Some((adt, args, regions, scope_addrs, None, raw_bt))
+            } else if let TyData::Ref {
+                mutable, pointee, ..
+            } = self.types.data(raw_bt).clone()
+            {
+                let pt = self.types.shallow(pointee);
+                if let TyData::Adt {
+                    adt,
+                    args,
+                    regions,
+                    scope_addrs,
+                } = self.types.data(pt).clone()
+                    && self.items.adt(adt).kind == AdtKind::Enum
+                {
+                    Some((adt, args, regions, scope_addrs, Some(mutable), pt))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((adt, args, regions, scope_addrs, ref_mode, enum_ty)) = enum_proj {
+                return self.infer_variant_projection(
+                    base,
+                    adt,
+                    args,
+                    regions,
+                    scope_addrs,
+                    ref_mode,
+                    enum_ty,
+                    name,
+                    span,
+                );
+            }
+        }
         let base = self.auto_deref(base);
         let bt = self.types.shallow(base.ty);
         match (member, self.types.data(bt).clone()) {
@@ -2433,7 +2494,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     self.error(
                         diag::UNKNOWN_FIELD,
                         span,
-                        "fields of an enum are reached through a pattern",
+                        "fields of an enum are reached through a pattern or variant projection",
                     );
                     return self.err_expr(span);
                 }
@@ -2484,6 +2545,197 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 self.error(diag::UNKNOWN_FIELD, span, "this type has no such member");
                 self.err_expr(span)
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn infer_variant_projection(
+        &mut self,
+        base: Expr,
+        adt: AdtRef,
+        args: Vec<Ty>,
+        regions: Vec<Option<u32>>,
+        scope_addrs: Vec<ScopeAddrSpec>,
+        ref_mode: Option<bool>,
+        enum_ty: Ty,
+        name: &str,
+        span: Span,
+    ) -> Expr {
+        let decl = self.items.adt(adt);
+        let adt_name = decl.name.clone();
+        let variant_count = decl.variants.len();
+        let has_inline_method = decl.method_named(name).is_some();
+        let Some(v_idx) = decl.variant_named(name) else {
+            self.error(
+                diag::UNKNOWN_FIELD,
+                span,
+                format!("enum `{adt_name}` has no variant `{name}`"),
+            );
+            return self.err_expr(span);
+        };
+        let has_impl_method = self.items.inherent_impls.iter().any(|imp| {
+            self.items
+                .match_inherent_impl(imp, enum_ty, self.types)
+                .is_some()
+                && imp.methods.iter().any(|m| m.name == name)
+        });
+        if has_inline_method || has_impl_method {
+            self.error(
+                diag::UNKNOWN_FIELD,
+                span,
+                format!(
+                    "ambiguous projection `.{name}` on enum `{adt_name}`: both a variant and a member share this name; use `match`"
+                ),
+            );
+            return self.err_expr(span);
+        }
+        let v_decl = &decl.variants[v_idx as usize];
+        if v_decl.shape == VariantShape::Record {
+            self.error(
+                diag::UNKNOWN_FIELD,
+                span,
+                format!(
+                    "record variant `{adt_name}.{name}` cannot use postfix variant projection; use `match` to destructure its named fields"
+                ),
+            );
+            return self.err_expr(span);
+        }
+        let field_count = v_decl.fields.len();
+        let mut field_pats = Vec::with_capacity(field_count);
+        let mut bind_exprs = Vec::with_capacity(field_count);
+        let mut bind_tys = Vec::with_capacity(field_count);
+        for i in 0..field_count {
+            let ft = self.field_ty_full(adt, v_idx, i as u32, &args, &regions, &scope_addrs);
+            let (bind_ty, pat_kind) = match ref_mode {
+                Some(is_mut) => {
+                    let rt = self.types.intern(TyData::Ref {
+                        region: None,
+                        mutable: is_mut,
+                        pointee: ft,
+                    });
+                    let lid = self.declare_hidden("__vproj", rt, false, span);
+                    (
+                        rt,
+                        PatKind::RefBinding {
+                            local: lid,
+                            mutable: is_mut,
+                        },
+                    )
+                }
+                None => {
+                    let lid = self.declare_hidden("__vproj", ft, false, span);
+                    (ft, PatKind::Binding(lid))
+                }
+            };
+            let lid = match pat_kind {
+                PatKind::Binding(l) | PatKind::RefBinding { local: l, .. } => l,
+                PatKind::Wild
+                | PatKind::Lit(_)
+                | PatKind::Tuple(_)
+                | PatKind::Adt { .. }
+                | PatKind::Deref(_)
+                | PatKind::ErrorArm { .. }
+                | PatKind::UnionArm { .. } => unreachable!(),
+            };
+            field_pats.push(Pat {
+                kind: pat_kind,
+                ty: ft,
+                span,
+            });
+            bind_tys.push(bind_ty);
+            bind_exprs.push(Expr {
+                kind: ExprKind::Local(lid),
+                ty: bind_ty,
+                span,
+            });
+        }
+        let (payload_ty, payload_expr) = match bind_tys.len() {
+            0 => {
+                let unit = self.types.unit();
+                (
+                    unit,
+                    Expr {
+                        kind: ExprKind::Lit(Lit::Unit),
+                        ty: unit,
+                        span,
+                    },
+                )
+            }
+            1 => (bind_tys[0], bind_exprs.into_iter().next().expect("1 field")),
+            _ => {
+                let tup_ty = self.types.intern(TyData::Tuple(bind_tys));
+                (
+                    tup_ty,
+                    Expr {
+                        kind: ExprKind::Tuple(bind_exprs),
+                        ty: tup_ty,
+                        span,
+                    },
+                )
+            }
+        };
+        let opt_ty = self.adt_ty(AdtRef(0), &[payload_ty]);
+        let hit_body = Expr {
+            kind: ExprKind::Adt {
+                adt: AdtRef(0),
+                variant: 1,
+                args: vec![payload_ty],
+                fields: vec![payload_expr],
+            },
+            ty: opt_ty,
+            span,
+        };
+        let miss_body = Expr {
+            kind: ExprKind::Adt {
+                adt: AdtRef(0),
+                variant: 0,
+                args: vec![payload_ty],
+                fields: Vec::new(),
+            },
+            ty: opt_ty,
+            span,
+        };
+        let scrutinee = if ref_mode.is_some() {
+            Expr {
+                kind: ExprKind::Deref(Box::new(base)),
+                ty: enum_ty,
+                span,
+            }
+        } else {
+            base
+        };
+        let mut arms = vec![Arm {
+            pattern: Pat {
+                kind: PatKind::Adt {
+                    adt,
+                    variant: v_idx,
+                    args,
+                    fields: field_pats,
+                },
+                ty: enum_ty,
+                span,
+            },
+            guard: None,
+            guard_refs: Vec::new(),
+            body: hit_body,
+            span,
+        }];
+        if variant_count > 1 {
+            arms.push(Arm {
+                pattern: self.wild(enum_ty, span),
+                guard: None,
+                guard_refs: Vec::new(),
+                body: miss_body,
+                span,
+            });
+        }
+        Expr {
+            kind: ExprKind::Match {
+                scrutinee: Box::new(scrutinee),
+                arms,
+            },
+            ty: opt_ty,
+            span,
         }
     }
 
