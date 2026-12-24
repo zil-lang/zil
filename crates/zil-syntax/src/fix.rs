@@ -1210,6 +1210,7 @@ impl<'a> Migrator<'a> {
                             self.collect_generic_args(arguments, edits);
                         }
                         ChainStep::Member { .. }
+                        | ChainStep::NumericCast { .. }
                         | ChainStep::Propagate { .. }
                         | ChainStep::Deref { .. }
                         | ChainStep::Borrow { .. }
@@ -1313,6 +1314,7 @@ impl<'a> Migrator<'a> {
                 }
             }
             ExprKind::Member { object, .. } => self.collect_expr_in(object, true, edits),
+            ExprKind::NumericCast { expr, .. } => self.collect_expr_in(expr, true, edits),
             ExprKind::TypeApply { callee, arguments } => {
                 self.collect_expr_in(callee, true, edits);
                 self.rewrite_legacy_turbofish(callee.span.end, e.span.end, edits);

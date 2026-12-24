@@ -1254,6 +1254,7 @@ fn collect_expr_referenced_names<'a>(e: &'a ast::Expr, out: &mut Vec<&'a str>) {
                         }
                     }
                     ast::ChainStep::TypeApply { .. }
+                    | ast::ChainStep::NumericCast { .. }
                     | ast::ChainStep::Propagate { .. }
                     | ast::ChainStep::Deref { .. }
                     | ast::ChainStep::Borrow { .. }
@@ -1271,7 +1272,8 @@ fn collect_expr_referenced_names<'a>(e: &'a ast::Expr, out: &mut Vec<&'a str>) {
         | ast::ExprKind::AddrOf { expr: x, .. }
         | ast::ExprKind::Propagate { expr: x }
         | ast::ExprKind::Ascribed { value: x, .. }
-        | ast::ExprKind::TypeApply { callee: x, .. } => collect_expr_referenced_names(x, out),
+        | ast::ExprKind::TypeApply { callee: x, .. }
+        | ast::ExprKind::NumericCast { expr: x, .. } => collect_expr_referenced_names(x, out),
         ast::ExprKind::Binary { left, right, .. }
         | ast::ExprKind::Xor { left, right }
         | ast::ExprKind::Coalesce {
@@ -2055,6 +2057,7 @@ fn cond_has_comptime(c: &ast::Condition) -> bool {
 fn chain_step_has_comptime(step: &ast::ChainStep) -> bool {
     match step {
         ast::ChainStep::Member { .. }
+        | ast::ChainStep::NumericCast { .. }
         | ast::ChainStep::Propagate { .. }
         | ast::ChainStep::Deref { .. }
         | ast::ChainStep::Borrow { .. }
@@ -2095,6 +2098,7 @@ fn expr_has_comptime(e: &ast::Expr) -> bool {
         | ast::ExprKind::Neg { expr: inner }
         | ast::ExprKind::Borrow { expr: inner, .. }
         | ast::ExprKind::Deref { expr: inner }
+        | ast::ExprKind::NumericCast { expr: inner, .. }
         | ast::ExprKind::Place { expr: inner, .. }
         | ast::ExprKind::AddrOf { expr: inner, .. }
         | ast::ExprKind::Propagate { expr: inner }

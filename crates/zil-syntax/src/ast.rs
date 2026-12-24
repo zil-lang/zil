@@ -647,9 +647,15 @@ pub enum ChainStep {
         arguments: Vec<Argument>,
         span: Span,
     },
-    /// `::<>` type application inside a chain.
+    /// `.<>` type application inside a chain.
     TypeApply {
         arguments: Vec<GenericArg>,
+        span: Span,
+    },
+    /// `:>` checked numeric cast inside a chain (`a?.n:>u8`).
+    NumericCast {
+        target: String,
+        target_span: Span,
         span: Span,
     },
     /// `!` propagate inside a chain (`a?.b()!.c`).
@@ -761,6 +767,12 @@ pub enum ExprKind {
     TypeApply {
         callee: Box<Expr>,
         arguments: Vec<GenericArg>,
+    },
+    /// Checked numeric conversion postfix (`x:>i64`, `a?.n:>u8`).
+    NumericCast {
+        expr: Box<Expr>,
+        target: String,
+        target_span: Span,
     },
     Call {
         callee: Box<Expr>,

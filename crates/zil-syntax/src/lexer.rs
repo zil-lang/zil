@@ -392,6 +392,7 @@ const SYMBOLS: &[(&str, Symbol)] = &[
     ("?[", Symbol::QuestionLBracket),
     ("|^", Symbol::BarCaret),
     ("::", Symbol::ColonColon),
+    (":>", Symbol::ColonGt),
     ("->", Symbol::Arrow),
     ("=>", Symbol::FatArrow),
     ("|>", Symbol::Pipe),

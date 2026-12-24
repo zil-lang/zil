@@ -1159,6 +1159,7 @@ impl<'a> CallWalker<'a, '_> {
             ast::ExprKind::Group(inner)
             | ast::ExprKind::Borrow { expr: inner, .. }
             | ast::ExprKind::Deref { expr: inner }
+            | ast::ExprKind::NumericCast { expr: inner, .. }
             | ast::ExprKind::Place { expr: inner, .. } => self.expr_dyn_shape(inner),
             ast::ExprKind::Propagate { expr: inner }
             | ast::ExprKind::Index { object: inner, .. } => {
@@ -1475,6 +1476,7 @@ impl<'a> CallWalker<'a, '_> {
             ast::ExprKind::Group(x)
             | ast::ExprKind::Borrow { expr: x, .. }
             | ast::ExprKind::Deref { expr: x }
+            | ast::ExprKind::NumericCast { expr: x, .. }
             | ast::ExprKind::Ascribed { value: x, .. } => self.base_param_indices(x),
             ast::ExprKind::If {
                 then_body,
@@ -1596,6 +1598,7 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::Neg { .. }
             | ast::ExprKind::Borrow { .. }
             | ast::ExprKind::Deref { .. }
+            | ast::ExprKind::NumericCast { .. }
             | ast::ExprKind::Place { .. }
             | ast::ExprKind::AddrOf { .. }
             | ast::ExprKind::Propagate { .. }
@@ -1643,6 +1646,7 @@ impl<'a> CallWalker<'a, '_> {
             ast::ExprKind::Group(x)
             | ast::ExprKind::Borrow { expr: x, .. }
             | ast::ExprKind::Deref { expr: x }
+            | ast::ExprKind::NumericCast { expr: x, .. }
             | ast::ExprKind::Place { expr: x, .. }
             | ast::ExprKind::Propagate { expr: x } => self.expr_origin(x),
             ast::ExprKind::Ascribed { ty, .. } => {
@@ -1718,6 +1722,7 @@ impl<'a> CallWalker<'a, '_> {
                     | ast::ExprKind::Neg { .. }
                     | ast::ExprKind::Borrow { .. }
                     | ast::ExprKind::Deref { .. }
+                    | ast::ExprKind::NumericCast { .. }
                     | ast::ExprKind::Place { .. }
                     | ast::ExprKind::AddrOf { .. }
                     | ast::ExprKind::Propagate { .. }
@@ -2026,6 +2031,7 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::Not { .. }
             | ast::ExprKind::Neg { .. }
             | ast::ExprKind::Deref { .. }
+            | ast::ExprKind::NumericCast { .. }
             | ast::ExprKind::Place { .. }
             | ast::ExprKind::AddrOf { .. }
             | ast::ExprKind::Propagate { .. }
@@ -2087,6 +2093,7 @@ impl<'a> CallWalker<'a, '_> {
             ast::ExprKind::Group(x)
             | ast::ExprKind::Borrow { expr: x, .. }
             | ast::ExprKind::Deref { expr: x }
+            | ast::ExprKind::NumericCast { expr: x, .. }
             | ast::ExprKind::Ascribed { value: x, .. } => self.resolve_closure_nodes(x),
             ast::ExprKind::If {
                 then_body,
@@ -2243,6 +2250,7 @@ impl<'a> CallWalker<'a, '_> {
                 let mut base = object.as_ref();
                 while let ast::ExprKind::Borrow { expr: inner, .. }
                 | ast::ExprKind::Deref { expr: inner }
+                | ast::ExprKind::NumericCast { expr: inner, .. }
                 | ast::ExprKind::Group(inner) = &base.kind
                 {
                     base = inner.as_ref();
@@ -2356,6 +2364,7 @@ impl<'a> CallWalker<'a, '_> {
                     let mut base = object.as_ref();
                     while let ast::ExprKind::Borrow { expr: inner, .. }
                     | ast::ExprKind::Deref { expr: inner }
+                    | ast::ExprKind::NumericCast { expr: inner, .. }
                     | ast::ExprKind::Group(inner) = &base.kind
                     {
                         base = inner.as_ref();
@@ -2445,6 +2454,7 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::Neg { expr: x }
             | ast::ExprKind::Borrow { expr: x, .. }
             | ast::ExprKind::Deref { expr: x }
+            | ast::ExprKind::NumericCast { expr: x, .. }
             | ast::ExprKind::Place { expr: x, .. }
             | ast::ExprKind::AddrOf { expr: x, .. }
             | ast::ExprKind::Propagate { expr: x }
@@ -2545,6 +2555,7 @@ impl<'a> CallWalker<'a, '_> {
                         | ast::ChainStep::TypeApply { .. }
                         | ast::ChainStep::Propagate { .. }
                         | ast::ChainStep::Deref { .. }
+                        | ast::ChainStep::NumericCast { .. }
                         | ast::ChainStep::Borrow { .. }
                         | ast::ChainStep::AddrOf { .. }
                         | ast::ChainStep::Place { .. } => {

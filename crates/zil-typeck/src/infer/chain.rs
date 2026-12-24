@@ -268,6 +268,18 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     },
                     *span,
                 ),
+                ast::ChainStep::NumericCast {
+                    target,
+                    target_span,
+                    span,
+                } => mk(
+                    ast::ExprKind::NumericCast {
+                        expr: Box::new(cur),
+                        target: target.clone(),
+                        target_span: *target_span,
+                    },
+                    *span,
+                ),
                 ast::ChainStep::Deref { span } => mk(
                     ast::ExprKind::Deref {
                         expr: Box::new(cur),

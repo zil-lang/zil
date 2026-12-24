@@ -1358,6 +1358,7 @@ fn ast_array_len_matches(
         | ast::ExprKind::Match { .. }
         | ast::ExprKind::Member { .. }
         | ast::ExprKind::TypeApply { .. }
+        | ast::ExprKind::NumericCast { .. }
         | ast::ExprKind::Call { .. }
         | ast::ExprKind::Index { .. }
         | ast::ExprKind::Slice { .. }

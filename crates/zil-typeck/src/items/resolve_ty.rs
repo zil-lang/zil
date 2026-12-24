@@ -1643,6 +1643,7 @@ fn collect_go_scope_targets_expr(e: &ast::Expr, out: &mut Vec<String>) {
         | ast::ExprKind::Neg { expr: inner }
         | ast::ExprKind::Borrow { expr: inner, .. }
         | ast::ExprKind::Deref { expr: inner }
+        | ast::ExprKind::NumericCast { expr: inner, .. }
         | ast::ExprKind::AddrOf { expr: inner, .. }
         | ast::ExprKind::Propagate { expr: inner }
         | ast::ExprKind::Place { expr: inner, .. }
@@ -1685,6 +1686,7 @@ fn collect_go_scope_targets_expr(e: &ast::Expr, out: &mut Vec<String>) {
                     | ast::ChainStep::TypeApply { .. }
                     | ast::ChainStep::Propagate { .. }
                     | ast::ChainStep::Deref { .. }
+                    | ast::ChainStep::NumericCast { .. }
                     | ast::ChainStep::Borrow { .. }
                     | ast::ChainStep::AddrOf { .. }
                     | ast::ChainStep::Place { .. } => {}
@@ -1803,6 +1805,7 @@ pub(super) fn collect_place_targets_expr(e: &ast::Expr, out: &mut Vec<Option<Str
                     | ast::ChainStep::TypeApply { .. }
                     | ast::ChainStep::Propagate { .. }
                     | ast::ChainStep::Deref { .. }
+                    | ast::ChainStep::NumericCast { .. }
                     | ast::ChainStep::Borrow { .. }
                     | ast::ChainStep::AddrOf { .. } => {}
                 }
@@ -1846,6 +1849,7 @@ pub(super) fn collect_place_targets_expr(e: &ast::Expr, out: &mut Vec<Option<Str
         | ast::ExprKind::Neg { expr: inner }
         | ast::ExprKind::Borrow { expr: inner, .. }
         | ast::ExprKind::Deref { expr: inner }
+        | ast::ExprKind::NumericCast { expr: inner, .. }
         | ast::ExprKind::AddrOf { expr: inner, .. }
         | ast::ExprKind::Propagate { expr: inner }
         | ast::ExprKind::Member { object: inner, .. }
@@ -2029,6 +2033,7 @@ pub(super) fn collect_calls_expr(e: &ast::Expr, out: &mut Vec<(String, Vec<Strin
         | ast::ExprKind::Propagate { expr: inner }
         | ast::ExprKind::Borrow { expr: inner, .. }
         | ast::ExprKind::Deref { expr: inner }
+        | ast::ExprKind::NumericCast { expr: inner, .. }
         | ast::ExprKind::Not { expr: inner }
         | ast::ExprKind::Neg { expr: inner }
         | ast::ExprKind::Member { object: inner, .. }

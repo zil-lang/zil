@@ -204,6 +204,28 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             ast::ExprKind::Neg { expr } => self.infer_neg(expr, span),
             ast::ExprKind::Borrow { expr, unique } => self.infer_borrow(expr, *unique, span),
             ast::ExprKind::Deref { expr } => self.infer_deref(expr, span),
+            ast::ExprKind::NumericCast { expr, target, .. } => {
+                let target_ty =
+                    if let Some(td @ (TyData::Int(_) | TyData::Float(_))) = scalar_type(target) {
+                        self.types.intern(td)
+                    } else {
+                        self.error(
+                            diag::NUMERIC_CONVERSION,
+                            span,
+                            "checked numeric cast `:>` requires a built-in numeric target type",
+                        );
+                        return self.err_expr(span);
+                    };
+                let operand = self.infer(expr);
+                let operand = self.scalar_read(operand);
+                Expr {
+                    kind: ExprKind::Convert {
+                        operand: Box::new(operand),
+                    },
+                    ty: target_ty,
+                    span,
+                }
+            }
             ast::ExprKind::Xor { left, right } => self.infer_xor(left, right, span),
             ast::ExprKind::Binary { op, left, right } => self.binary(*op, left, right, span),
             ast::ExprKind::Member { object, member } => self.member(e, object, member, span),
@@ -1349,6 +1371,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ast::ExprKind::Neg { .. }
             | ast::ExprKind::Borrow { .. }
             | ast::ExprKind::Deref { .. }
+            | ast::ExprKind::NumericCast { .. }
             | ast::ExprKind::AddrOf { .. }
             | ast::ExprKind::Propagate { .. }
             | ast::ExprKind::OptionalChain { .. }

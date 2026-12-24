@@ -1117,6 +1117,7 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
             | ast::ExprKind::Neg { .. }
             | ast::ExprKind::Borrow { .. }
             | ast::ExprKind::Deref { .. }
+            | ast::ExprKind::NumericCast { .. }
             | ast::ExprKind::Place { .. }
             | ast::ExprKind::AddrOf { .. }
             | ast::ExprKind::Propagate { .. }
@@ -1192,6 +1193,7 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
             | ast::ExprKind::Neg { .. }
             | ast::ExprKind::Borrow { .. }
             | ast::ExprKind::Deref { .. }
+            | ast::ExprKind::NumericCast { .. }
             | ast::ExprKind::Place { .. }
             | ast::ExprKind::AddrOf { .. }
             | ast::ExprKind::Propagate { .. }
@@ -1244,6 +1246,7 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
                 | ast::ExprKind::Neg { .. }
                 | ast::ExprKind::Borrow { .. }
                 | ast::ExprKind::Deref { .. }
+                | ast::ExprKind::NumericCast { .. }
                 | ast::ExprKind::Place { .. }
                 | ast::ExprKind::AddrOf { .. }
                 | ast::ExprKind::Propagate { .. }
@@ -1361,6 +1364,7 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
             | ast::ExprKind::Neg { .. }
             | ast::ExprKind::Borrow { .. }
             | ast::ExprKind::Deref { .. }
+            | ast::ExprKind::NumericCast { .. }
             | ast::ExprKind::Place { .. }
             | ast::ExprKind::AddrOf { .. }
             | ast::ExprKind::Propagate { .. }
@@ -1459,7 +1463,8 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
             }
             ast::ExprKind::Not { expr: operand }
             | ast::ExprKind::Neg { expr: operand }
-            | ast::ExprKind::Deref { expr: operand } => {
+            | ast::ExprKind::Deref { expr: operand }
+            | ast::ExprKind::NumericCast { expr: operand, .. } => {
                 scan_expr(operand, false, force_move, bound, out);
             }
             ast::ExprKind::Binary { left, right, .. } | ast::ExprKind::Xor { left, right } => {
@@ -1477,6 +1482,7 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
                         ast::ChainStep::Member { .. }
                         | ast::ChainStep::Propagate { .. }
                         | ast::ChainStep::Deref { .. }
+                        | ast::ChainStep::NumericCast { .. }
                         | ast::ChainStep::Borrow { .. }
                         | ast::ChainStep::AddrOf { .. }
                         | ast::ChainStep::Place { .. }
@@ -1544,6 +1550,7 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
                             | ast::ExprKind::Neg { .. }
                             | ast::ExprKind::Borrow { .. }
                             | ast::ExprKind::Deref { .. }
+                            | ast::ExprKind::NumericCast { .. }
                             | ast::ExprKind::Place { .. }
                             | ast::ExprKind::AddrOf { .. }
                             | ast::ExprKind::Propagate { .. }

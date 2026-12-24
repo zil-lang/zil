@@ -1343,6 +1343,7 @@ impl RefScanner<'_, '_> {
                             }
                         }
                         ast::ChainStep::Propagate { .. }
+                        | ast::ChainStep::NumericCast { .. }
                         | ast::ChainStep::Deref { .. }
                         | ast::ChainStep::Borrow { .. }
                         | ast::ChainStep::AddrOf { .. }
@@ -1357,7 +1358,8 @@ impl RefScanner<'_, '_> {
             | ast::ExprKind::Deref { expr: x }
             | ast::ExprKind::Place { expr: x, .. }
             | ast::ExprKind::AddrOf { expr: x, .. }
-            | ast::ExprKind::Propagate { expr: x } => self.expr(x),
+            | ast::ExprKind::Propagate { expr: x }
+            | ast::ExprKind::NumericCast { expr: x, .. } => self.expr(x),
             ast::ExprKind::Binary { left, right, .. }
             | ast::ExprKind::Xor { left, right }
             | ast::ExprKind::Coalesce {

@@ -214,6 +214,7 @@ fn collect_expr_islands(e: &Expr, out: &mut Vec<Span>) {
         | ExprKind::Propagate { expr: inner }
         | ExprKind::Member { object: inner, .. }
         | ExprKind::TypeApply { callee: inner, .. }
+        | ExprKind::NumericCast { expr: inner, .. }
         | ExprKind::MetaEval(inner)
         | ExprKind::MetaSplice(inner) => collect_expr_islands(inner, out),
         ExprKind::Return(Some(inner))

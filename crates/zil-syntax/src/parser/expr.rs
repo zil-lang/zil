@@ -524,6 +524,7 @@ impl Parser<'_> {
                 | Symbol::QuestionDot
                 | Symbol::QuestionLBracket
                 | Symbol::DotLt
+                | Symbol::ColonGt
                 | Symbol::DotStar
                 | Symbol::DotCaretAmp
                 | Symbol::DotTildeAmp,
@@ -1200,6 +1201,13 @@ impl Parser<'_> {
                         "explicit generic application `::<T>` has been replaced by `.<T>` (run `zil fix` to migrate)",
                     );
                 }
+            } else if self.eat(Symbol::ColonGt) {
+                let (target, target_span) = self.parse_numeric_cast_target()?;
+                ChainStep::NumericCast {
+                    target,
+                    target_span,
+                    span: self.span_from(step_start),
+                }
             } else if self.peek().kind == TokenKind::Symbol(Symbol::Bang)
                 && self.peek().span.start == prev_end
             {
@@ -1261,6 +1269,34 @@ impl Parser<'_> {
             },
             span: self.span_from(start),
         })
+    }
+    fn parse_numeric_cast_target(&mut self) -> P<(String, Span)> {
+        let tok = self.peek().clone();
+        if tok.kind == TokenKind::Identifier {
+            let name = self.text(&tok);
+            if matches!(
+                name,
+                "i8" | "i16"
+                    | "i32"
+                    | "i64"
+                    | "isize"
+                    | "u8"
+                    | "u16"
+                    | "u32"
+                    | "u64"
+                    | "usize"
+                    | "f32"
+                    | "f64"
+            ) {
+                let owned = name.to_owned();
+                self.bump();
+                return Ok((owned, tok.span));
+            }
+        }
+        self.fail(
+            "E-PARSE-NUMERIC-CAST",
+            "checked numeric cast `:>` target must be a single built-in numeric type name (i8..isize, u8..usize, f32, f64)",
+        )
     }
     pub(super) fn postfix(&mut self, mut object: Expr, record: bool) -> P<Expr> {
         let mut chain_depth = 0usize;
@@ -1345,6 +1381,13 @@ impl Parser<'_> {
                         "E-PARSE-LEGACY-TURBOFISH",
                         "explicit generic application `::<T>` has been replaced by `.<T>` (run `zil fix` to migrate)",
                     );
+                }
+            } else if self.eat(Symbol::ColonGt) {
+                let (target, target_span) = self.parse_numeric_cast_target()?;
+                ExprKind::NumericCast {
+                    expr: Box::new(object),
+                    target,
+                    target_span,
                 }
             } else if self.eat(Symbol::LParen) {
                 let arguments = self.parse_call_args()?;

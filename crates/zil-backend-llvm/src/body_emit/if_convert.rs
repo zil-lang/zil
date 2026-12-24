@@ -332,7 +332,7 @@ fn rvalue_is_pure_non_trapping(rv: &Rvalue) -> bool {
             | BinOp::Ge => operand_is_pure_plain(lhs) && operand_is_pure_plain(rhs),
             BinOp::Div | BinOp::Rem | BinOp::Shl | BinOp::Shr => false,
         },
-        Rvalue::Convert { operand, .. } => operand_is_pure_plain(operand),
+        Rvalue::Convert { .. } => false,
         Rvalue::Ref { .. }
         | Rvalue::SliceRef { .. }
         | Rvalue::Aggregate { .. }

@@ -1270,6 +1270,10 @@ impl Printer {
                             self.push(".");
                             self.generic_args(arguments);
                         }
+                        ChainStep::NumericCast { target, .. } => {
+                            self.push(":>");
+                            self.push(target);
+                        }
                         ChainStep::Propagate { .. } => {
                             self.push(surface(NodeForm::Propagate));
                         }
@@ -1357,6 +1361,11 @@ impl Printer {
                 self.expr_with_postfix_base(callee);
                 self.push(".");
                 self.generic_args(arguments);
+            }
+            ExprKind::NumericCast { expr, target, .. } => {
+                self.expr_with_postfix_base(expr);
+                self.push(":>");
+                self.push(target);
             }
             ExprKind::Call { callee, arguments } => {
                 self.expr_with_postfix_base(callee);
@@ -2152,6 +2161,12 @@ fn strip_expr(e: &mut Expr, z: Span) {
                             strip_generic_arg(a, z);
                         }
                     }
+                    ChainStep::NumericCast {
+                        target_span, span, ..
+                    } => {
+                        *target_span = z;
+                        *span = z;
+                    }
                     ChainStep::Propagate { span }
                     | ChainStep::Deref { span }
                     | ChainStep::Borrow { span, .. }
@@ -2194,6 +2209,12 @@ fn strip_expr(e: &mut Expr, z: Span) {
             for a in arguments {
                 strip_generic_arg(a, z);
             }
+        }
+        ExprKind::NumericCast {
+            expr, target_span, ..
+        } => {
+            *target_span = z;
+            strip_expr(expr, z);
         }
         ExprKind::Call { callee, arguments } => {
             strip_expr(callee, z);
