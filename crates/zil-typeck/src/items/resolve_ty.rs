@@ -1653,7 +1653,9 @@ fn collect_go_scope_targets_expr(e: &ast::Expr, out: &mut Vec<String>) {
         | ast::ExprKind::Break {
             value: Some(inner), ..
         } => collect_go_scope_targets_expr(inner, out),
-        ast::ExprKind::Slice { object, start, end } => {
+        ast::ExprKind::Slice {
+            object, start, end, ..
+        } => {
             collect_go_scope_targets_expr(object, out);
             if let Some(s) = start {
                 collect_go_scope_targets_expr(s, out);
@@ -1697,6 +1699,10 @@ fn collect_go_scope_targets_expr(e: &ast::Expr, out: &mut Vec<String>) {
             for x in xs {
                 collect_go_scope_targets_expr(x, out);
             }
+        }
+        ast::ExprKind::ArrayRepeat { value, length } => {
+            collect_go_scope_targets_expr(value, out);
+            collect_go_scope_targets_expr(length, out);
         }
         ast::ExprKind::Record { fields, .. } => {
             for f in fields {
@@ -1875,7 +1881,9 @@ pub(super) fn collect_place_targets_expr(e: &ast::Expr, out: &mut Vec<Option<Str
             collect_place_targets_expr(left, out);
             collect_place_targets_expr(right, out);
         }
-        ast::ExprKind::Slice { object, start, end } => {
+        ast::ExprKind::Slice {
+            object, start, end, ..
+        } => {
             collect_place_targets_expr(object, out);
             if let Some(s) = start {
                 collect_place_targets_expr(s, out);
@@ -1888,6 +1896,10 @@ pub(super) fn collect_place_targets_expr(e: &ast::Expr, out: &mut Vec<Option<Str
             for x in xs {
                 collect_place_targets_expr(x, out);
             }
+        }
+        ast::ExprKind::ArrayRepeat { value, length } => {
+            collect_place_targets_expr(value, out);
+            collect_place_targets_expr(length, out);
         }
         ast::ExprKind::Record { base, fields, .. } => {
             if let Some(b) = base {
@@ -2060,6 +2072,10 @@ pub(super) fn collect_calls_expr(e: &ast::Expr, out: &mut Vec<(String, Vec<Strin
             for x in xs {
                 collect_calls_expr(x, out);
             }
+        }
+        ast::ExprKind::ArrayRepeat { value, length } => {
+            collect_calls_expr(value, out);
+            collect_calls_expr(length, out);
         }
         ast::ExprKind::Match { value, arms } => {
             collect_calls_expr(value, out);

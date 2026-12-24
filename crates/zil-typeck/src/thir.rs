@@ -285,12 +285,13 @@ pub enum ExprKind {
     Select {
         arms: Vec<ThirSelectArm>,
     },
-    /// `&place[start..end]` / `&mut place[start..end]`.
+    /// `&place[start..end]` / `&mut place[start..end]` (or inclusive `..=`).
     SliceBorrow {
         mutable: bool,
         place: Box<Expr>,
         start: Option<Box<Expr>>,
         end: Option<Box<Expr>>,
+        inclusive: bool,
     },
     /// `seq.len() -> i64`.
     Len(Box<Expr>),

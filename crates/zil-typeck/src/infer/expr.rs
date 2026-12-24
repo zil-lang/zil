@@ -222,6 +222,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 let ty = self.types.intern(TyData::Array { element, length });
                 mk(ExprKind::Array(items), ty)
             }
+            ast::ExprKind::ArrayRepeat { value, length } => {
+                self.infer_array_repeat(value, length, None, span)
+            }
             ast::ExprKind::Not { expr } => self.infer_not(expr, span),
             ast::ExprKind::Neg { expr } => self.infer_neg(expr, span),
             ast::ExprKind::Borrow { expr, unique } => self.infer_borrow(expr, *unique, span),
@@ -522,9 +525,19 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 self.unsupported("explicit type arguments outside a call", span);
                 self.err_expr(span)
             }
-            ast::ExprKind::Slice { object, start, end } => {
-                self.infer_slice_borrow(object, start.as_deref(), end.as_deref(), false, span)
-            }
+            ast::ExprKind::Slice {
+                object,
+                start,
+                end,
+                inclusive,
+            } => self.infer_slice_borrow(
+                object,
+                start.as_deref(),
+                end.as_deref(),
+                *inclusive,
+                false,
+                span,
+            ),
             ast::ExprKind::Propagate { expr: inner } => {
                 if self.in_select_candidate {
                     self.error(
@@ -1309,6 +1322,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     };
                 }
                 self.infer(expr)
+            }
+            ast::ExprKind::ArrayRepeat { value, length } => {
+                let elem_exp = if let TyData::Array { element, .. } = ed {
+                    Some(element)
+                } else {
+                    None
+                };
+                self.infer_array_repeat(value, length, elem_exp, expr.span)
             }
             ast::ExprKind::Record {
                 ty: None,
@@ -2189,19 +2210,34 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
 
     pub(super) fn infer_borrow(&mut self, operand: &ast::Expr, mutable: bool, span: Span) -> Expr {
         let mk = |kind, ty| Expr { kind, ty, span };
-        if let ast::ExprKind::Slice { object, start, end } = &operand.kind {
+        if let ast::ExprKind::Slice {
+            object,
+            start,
+            end,
+            inclusive,
+        } = &operand.kind
+        {
             let base = self.infer(object);
             let base = self.auto_deref(base);
             if mutable && is_place(&base.kind) {
                 self.check_mutable_place(&base, "borrowed exclusively");
             }
+            let usize_ty = self.types.int(IntTy::Usize);
             let start = start.as_ref().map(|e| {
                 let v = self.infer(e);
-                Box::new(self.scalar_read(v))
+                let v = self.scalar_read(v);
+                if let TyData::Var(_) = self.types.data(self.types.shallow(v.ty)) {
+                    let _ = self.types.unify(v.ty, usize_ty);
+                }
+                Box::new(v)
             });
             let end = end.as_ref().map(|e| {
                 let v = self.infer(e);
-                Box::new(self.scalar_read(v))
+                let v = self.scalar_read(v);
+                if let TyData::Var(_) = self.types.data(self.types.shallow(v.ty)) {
+                    let _ = self.types.unify(v.ty, usize_ty);
+                }
+                Box::new(v)
             });
             let bt = self.types.shallow(base.ty);
             let elem = if let TyData::Array { element, .. }
@@ -2234,6 +2270,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     place: Box::new(base),
                     start,
                     end,
+                    inclusive: *inclusive,
                 },
                 ty,
             );
@@ -2255,6 +2292,75 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             },
             ty,
         )
+    }
+
+    pub(super) fn infer_array_repeat(
+        &mut self,
+        value: &ast::Expr,
+        length: &ast::Expr,
+        expected_elem: Option<Ty>,
+        span: Span,
+    ) -> Expr {
+        const MAX_REPEAT_LEN: u32 = 65_536;
+        let Some(len) = self.items.eval_const_u32(length, self.current_module) else {
+            self.error(
+                diag::ARRAY_LENGTH,
+                length.span,
+                "array repeat length `[v; N]` must be a non-negative compile-time integer",
+            );
+            let _ = self.infer(value);
+            return self.err_expr(span);
+        };
+        if len > MAX_REPEAT_LEN {
+            self.error(
+                diag::ARRAY_LENGTH,
+                length.span,
+                format!("array repeat length {len} exceeds maximum capacity {MAX_REPEAT_LEN}"),
+            );
+            let _ = self.infer(value);
+            return self.err_expr(span);
+        }
+        let val = match expected_elem {
+            Some(el) => {
+                let v = self.infer_expected(value, el);
+                self.coerce_value(v, el, value.span)
+            }
+            None => self.infer(value),
+        };
+        let elem_ty = val.ty;
+        self.array_repeat_copy_checks.push((elem_ty, value.span));
+        let arr_ty = self.types.intern(TyData::Array {
+            element: elem_ty,
+            length: len,
+        });
+        // Bind `v` strictly once even when `len == 0` so side effects execute exactly once.
+        let tmp = self.declare_hidden("__arr_rep", elem_ty, false, value.span);
+        let items = (0..len)
+            .map(|_| Expr {
+                kind: ExprKind::Local(tmp),
+                ty: elem_ty,
+                span: value.span,
+            })
+            .collect();
+        Expr {
+            kind: ExprKind::Block(vec![
+                Stmt::Let {
+                    pattern: Pat {
+                        kind: PatKind::Binding(tmp),
+                        ty: elem_ty,
+                        span: value.span,
+                    },
+                    init: val,
+                },
+                Stmt::Expr(Expr {
+                    kind: ExprKind::Array(items),
+                    ty: arr_ty,
+                    span,
+                }),
+            ]),
+            ty: arr_ty,
+            span,
+        }
     }
 
     pub(super) fn infer_xor(&mut self, left: &ast::Expr, right: &ast::Expr, span: Span) -> Expr {

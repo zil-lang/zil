@@ -1291,7 +1291,9 @@ fn collect_expr_referenced_names<'a>(e: &'a ast::Expr, out: &mut Vec<&'a str>) {
             collect_expr_referenced_names(left, out);
             collect_expr_referenced_names(right, out);
         }
-        ast::ExprKind::Slice { object, start, end } => {
+        ast::ExprKind::Slice {
+            object, start, end, ..
+        } => {
             collect_expr_referenced_names(object, out);
             if let Some(s) = start {
                 collect_expr_referenced_names(s, out);
@@ -1310,6 +1312,10 @@ fn collect_expr_referenced_names<'a>(e: &'a ast::Expr, out: &mut Vec<&'a str>) {
             for x in es {
                 collect_expr_referenced_names(x, out);
             }
+        }
+        ast::ExprKind::ArrayRepeat { value, length } => {
+            collect_expr_referenced_names(value, out);
+            collect_expr_referenced_names(length, out);
         }
         ast::ExprKind::Record { ty, base, fields } => {
             if let Some(t) = ty {
@@ -2110,6 +2116,9 @@ fn expr_has_comptime(e: &ast::Expr) -> bool {
             type_ref_mentions_ct_type(ty) || expr_has_comptime(value)
         }
         ast::ExprKind::Tuple(es) | ast::ExprKind::Array(es) => es.iter().any(expr_has_comptime),
+        ast::ExprKind::ArrayRepeat { value, length } => {
+            expr_has_comptime(value) || expr_has_comptime(length)
+        }
         ast::ExprKind::Binary { left, right, .. }
         | ast::ExprKind::Xor { left, right }
         | ast::ExprKind::Coalesce {
@@ -2124,7 +2133,9 @@ fn expr_has_comptime(e: &ast::Expr) -> bool {
             object: left,
             index: right,
         } => expr_has_comptime(left) || expr_has_comptime(right),
-        ast::ExprKind::Slice { object, start, end } => {
+        ast::ExprKind::Slice {
+            object, start, end, ..
+        } => {
             expr_has_comptime(object)
                 || start.as_ref().is_some_and(|x| expr_has_comptime(x))
                 || end.as_ref().is_some_and(|x| expr_has_comptime(x))

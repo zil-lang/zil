@@ -112,6 +112,41 @@ pub fn parse_char(text: &str) -> Option<u32> {
     Some(ch as u32)
 }
 
+pub fn parse_byte_char(text: &str) -> Option<u8> {
+    let inner = text.strip_prefix("b'")?.strip_suffix('\'')?;
+    let mut chars = inner.chars();
+    let byte = match chars.next()? {
+        '\\' => match chars.next()? {
+            'n' => b'\n',
+            'r' => b'\r',
+            't' => b'\t',
+            '0' => 0,
+            '\\' => b'\\',
+            '\'' => b'\'',
+            '"' => b'"',
+            'x' => {
+                let d1 = chars.next()?;
+                let d2 = chars.next()?;
+                if !d1.is_ascii_hexdigit() || !d2.is_ascii_hexdigit() {
+                    return None;
+                }
+                let mut hex = [0u8; 2];
+                hex[0] = d1 as u8;
+                hex[1] = d2 as u8;
+                let s = std::str::from_utf8(&hex).ok()?;
+                u8::from_str_radix(s, 16).ok()?
+            }
+            _ => return None,
+        },
+        c if c.is_ascii() => c as u8,
+        _ => return None,
+    };
+    if chars.next().is_some() {
+        return None;
+    }
+    Some(byte)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -159,6 +159,9 @@ pub struct FnCx<'c, 'a, 'e> {
     /// Compiler-internal hidden pipeline LHS locals keyed by unparseable NUL-prefixed tokens
     /// so pipeline lowering never enters `self.scopes` or shadows user identifiers.
     hidden_pipe_locals: HashMap<String, LocalId>,
+    /// Deferred `Copy` checks for `[v; N]` array repeat element types (checked after unification,
+    /// including when `N == 0` or `N == 1`).
+    array_repeat_copy_checks: Vec<(Ty, Span)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,6 +270,7 @@ pub fn infer_fn<'a>(
         task_scope_frames: Vec::new(),
         in_select_candidate: false,
         hidden_pipe_locals: HashMap::new(),
+        array_repeat_copy_checks: Vec::new(),
     };
     let mut params = Vec::new();
     for p in &decl.params {
@@ -347,6 +351,20 @@ pub fn infer_fn<'a>(
             return None;
         }
     };
+    for (elem_ty, sp) in std::mem::take(&mut cx.array_repeat_copy_checks) {
+        let resolved = cx.types.shallow(elem_ty);
+        if !matches!(cx.types.data(resolved), TyData::Error)
+            && !cx
+                .items
+                .is_copy_in_env(resolved, &cx.decl.generics, cx.types)
+        {
+            cx.error(
+                diag::TYPE_MISMATCH,
+                sp,
+                "array repeat literal `[v; N]` requires a `Copy` element type",
+            );
+        }
+    }
     body = cx.pop_and_wrap_task_scope(body);
     if let Some(root) = cx.scope_frames.pop()
         && let Some(arena_local) = root.lazy_arena_local
@@ -1239,6 +1257,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         object: &ast::Expr,
         start: Option<&ast::Expr>,
         end: Option<&ast::Expr>,
+        inclusive: bool,
         mutable: bool,
         span: Span,
     ) -> Expr {
@@ -1250,6 +1269,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let usize_ty = self.types.int(IntTy::Usize);
         let start = start.map(|e| {
             let idx = self.infer(e);
+            let idx = self.scalar_read(idx);
             let it = self.types.shallow(idx.ty);
             if let TyData::Var(_) = self.types.data(it) {
                 let _ = self.types.unify(idx.ty, usize_ty);
@@ -1260,6 +1280,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         });
         let end = end.map(|e| {
             let idx = self.infer(e);
+            let idx = self.scalar_read(idx);
             let it = self.types.shallow(idx.ty);
             if let TyData::Var(_) = self.types.data(it) {
                 let _ = self.types.unify(idx.ty, usize_ty);
@@ -1269,19 +1290,21 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             Box::new(idx)
         });
         let bt = self.types.shallow(base.ty);
-        let elem =
-            if let TyData::Array { element, .. } | TyData::Slice(element) = *self.types.data(bt) {
-                element
-            } else if matches!(self.types.data(bt), TyData::Error) {
-                self.types.error()
-            } else {
-                self.error(
-                    diag::OPERATOR_TYPE,
-                    span,
-                    "only arrays and slices can be sliced",
-                );
-                self.types.error()
-            };
+        let elem = if let TyData::Array { element, .. }
+        | TyData::ArrayConst { element, .. }
+        | TyData::Slice(element) = *self.types.data(bt)
+        {
+            element
+        } else if matches!(self.types.data(bt), TyData::Error) {
+            self.types.error()
+        } else {
+            self.error(
+                diag::OPERATOR_TYPE,
+                span,
+                "only arrays and slices can be sliced",
+            );
+            self.types.error()
+        };
         let slice_ty = self.types.intern(TyData::Slice(elem));
         let ty = self.types.intern(TyData::Ref {
             region: None,
@@ -1294,6 +1317,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 place: Box::new(base),
                 start,
                 end,
+                inclusive,
             },
             ty,
             span,

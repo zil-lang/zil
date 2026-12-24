@@ -637,10 +637,12 @@ pub enum ChainStep {
         optional: bool,
         span: Span,
     },
-    /// `[start..end]` slice inside a chain.
+    /// `[start..end]`, `[start..=end]`, `?[start..end]`, `?[start..=end]` slice inside a chain.
     Slice {
         start: Option<Box<Expr>>,
         end: Option<Box<Expr>>,
+        inclusive: bool,
+        optional: bool,
         span: Span,
     },
     /// `(args)` or `?(args)` call inside a chain (`optional = true` for `?(`).
@@ -788,6 +790,12 @@ pub enum ExprKind {
         object: Box<Expr>,
         start: Option<Box<Expr>>,
         end: Option<Box<Expr>>,
+        inclusive: bool,
+    },
+    /// Repeat array literal `[value; length]`.
+    ArrayRepeat {
+        value: Box<Expr>,
+        length: Box<Expr>,
     },
     Record {
         ty: Option<Box<Expr>>,
@@ -967,6 +975,7 @@ pub enum Literal {
     Float(String),
     String(String),
     Char(String),
+    ByteChar(String),
     Bool(bool),
 }
 

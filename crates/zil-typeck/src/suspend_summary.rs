@@ -1270,6 +1270,13 @@ impl<'a> CallWalker<'a, '_> {
                     DynCallableShape::None
                 }
             }
+            ast::ExprKind::ArrayRepeat { value, .. } => {
+                if self.expr_dyn_shape(value) != DynCallableShape::None {
+                    DynCallableShape::Container
+                } else {
+                    DynCallableShape::None
+                }
+            }
             ast::ExprKind::Record { fields, .. } => {
                 if fields.iter().any(|f| {
                     f.value
@@ -1531,6 +1538,7 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::Closure { .. }
             | ast::ExprKind::Tuple(_)
             | ast::ExprKind::Array(_)
+            | ast::ExprKind::ArrayRepeat { .. }
             | ast::ExprKind::Record { .. }
             | ast::ExprKind::Merge { .. }
             | ast::ExprKind::SyncBlock { .. }
@@ -1621,6 +1629,7 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::Closure { .. }
             | ast::ExprKind::Tuple(_)
             | ast::ExprKind::Array(_)
+            | ast::ExprKind::ArrayRepeat { .. }
             | ast::ExprKind::Record { .. }
             | ast::ExprKind::Merge { .. }
             | ast::ExprKind::SyncBlock { .. }
@@ -1745,6 +1754,7 @@ impl<'a> CallWalker<'a, '_> {
                     | ast::ExprKind::Closure { .. }
                     | ast::ExprKind::Tuple(_)
                     | ast::ExprKind::Array(_)
+                    | ast::ExprKind::ArrayRepeat { .. }
                     | ast::ExprKind::Record { .. }
                     | ast::ExprKind::Merge { .. }
                     | ast::ExprKind::SyncBlock { .. }
@@ -1784,6 +1794,7 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::Closure { .. }
             | ast::ExprKind::Tuple(_)
             | ast::ExprKind::Array(_)
+            | ast::ExprKind::ArrayRepeat { .. }
             | ast::ExprKind::Record { ty: None, .. }
             | ast::ExprKind::Merge { .. }
             | ast::ExprKind::SyncBlock { .. }
@@ -2054,6 +2065,7 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::Closure { .. }
             | ast::ExprKind::Tuple(_)
             | ast::ExprKind::Array(_)
+            | ast::ExprKind::ArrayRepeat { .. }
             | ast::ExprKind::Record { .. }
             | ast::ExprKind::Merge { .. }
             | ast::ExprKind::SyncBlock { .. }
@@ -2147,6 +2159,7 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::Go { .. }
             | ast::ExprKind::Tuple(_)
             | ast::ExprKind::Array(_)
+            | ast::ExprKind::ArrayRepeat { .. }
             | ast::ExprKind::Record { .. }
             | ast::ExprKind::Merge { .. }
             | ast::ExprKind::SyncBlock { .. }
@@ -2494,7 +2507,9 @@ impl<'a> CallWalker<'a, '_> {
                 self.walk_expr(left);
                 self.walk_expr(right);
             }
-            ast::ExprKind::Slice { object, start, end } => {
+            ast::ExprKind::Slice {
+                object, start, end, ..
+            } => {
                 self.walk_expr(object);
                 if let Some(s) = start {
                     self.walk_expr(s);
@@ -2661,6 +2676,10 @@ impl<'a> CallWalker<'a, '_> {
                 for x in xs {
                     self.walk_expr(x);
                 }
+            }
+            ast::ExprKind::ArrayRepeat { value, length } => {
+                self.walk_expr(value);
+                self.walk_expr(length);
             }
             ast::ExprKind::Record {
                 ty, base, fields, ..

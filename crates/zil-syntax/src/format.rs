@@ -280,7 +280,9 @@ fn collect_expr_islands(e: &Expr, out: &mut Vec<Span>) {
                 collect_expr_islands(&a.value, out);
             }
         }
-        ExprKind::Slice { object, start, end } => {
+        ExprKind::Slice {
+            object, start, end, ..
+        } => {
             collect_expr_islands(object, out);
             if let Some(s) = start {
                 collect_expr_islands(s, out);
@@ -288,6 +290,10 @@ fn collect_expr_islands(e: &Expr, out: &mut Vec<Span>) {
             if let Some(en) = end {
                 collect_expr_islands(en, out);
             }
+        }
+        ExprKind::ArrayRepeat { value, length } => {
+            collect_expr_islands(value, out);
+            collect_expr_islands(length, out);
         }
         ExprKind::Record { ty, base, fields } => {
             if let Some(t) = ty {

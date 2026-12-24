@@ -1117,6 +1117,7 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
             | ast::ExprKind::ReceiverMember(_)
             | ast::ExprKind::Tuple(_)
             | ast::ExprKind::Array(_)
+            | ast::ExprKind::ArrayRepeat { .. }
             | ast::ExprKind::Not { .. }
             | ast::ExprKind::Neg { .. }
             | ast::ExprKind::Borrow { .. }
@@ -1180,7 +1181,9 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
                 scan_place(object, force_move, bound, out);
                 scan_expr(index, true, force_move, bound, out);
             }
-            ast::ExprKind::Slice { object, start, end } => {
+            ast::ExprKind::Slice {
+                object, start, end, ..
+            } => {
                 scan_place(object, force_move, bound, out);
                 if let Some(s) = start {
                     scan_expr(s, true, force_move, bound, out);
@@ -1193,6 +1196,7 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
             | ast::ExprKind::ReceiverMember(_)
             | ast::ExprKind::Tuple(_)
             | ast::ExprKind::Array(_)
+            | ast::ExprKind::ArrayRepeat { .. }
             | ast::ExprKind::Not { .. }
             | ast::ExprKind::Neg { .. }
             | ast::ExprKind::Borrow { .. }
@@ -1246,6 +1250,7 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
                 | ast::ExprKind::ReceiverMember(_)
                 | ast::ExprKind::Tuple(_)
                 | ast::ExprKind::Array(_)
+                | ast::ExprKind::ArrayRepeat { .. }
                 | ast::ExprKind::Not { .. }
                 | ast::ExprKind::Neg { .. }
                 | ast::ExprKind::Borrow { .. }
@@ -1364,6 +1369,7 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
             | ast::ExprKind::Ascribed { .. }
             | ast::ExprKind::Tuple(_)
             | ast::ExprKind::Array(_)
+            | ast::ExprKind::ArrayRepeat { .. }
             | ast::ExprKind::Not { .. }
             | ast::ExprKind::Neg { .. }
             | ast::ExprKind::Borrow { .. }
@@ -1550,6 +1556,7 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
                             | ast::ExprKind::ReceiverMember(_)
                             | ast::ExprKind::Tuple(_)
                             | ast::ExprKind::Array(_)
+                            | ast::ExprKind::ArrayRepeat { .. }
                             | ast::ExprKind::Not { .. }
                             | ast::ExprKind::Neg { .. }
                             | ast::ExprKind::Borrow { .. }
@@ -1606,7 +1613,9 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
                 scan_place(object, force_move, bound, out);
                 scan_expr(index, true, force_move, bound, out);
             }
-            ast::ExprKind::Slice { object, start, end } => {
+            ast::ExprKind::Slice {
+                object, start, end, ..
+            } => {
                 scan_place(object, force_move, bound, out);
                 if let Some(s) = start {
                     scan_expr(s, true, force_move, bound, out);
@@ -1629,6 +1638,10 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
                 for it in items {
                     scan_expr(it, true, force_move, bound, out);
                 }
+            }
+            ast::ExprKind::ArrayRepeat { value, length } => {
+                scan_expr(value, true, force_move, bound, out);
+                scan_expr(length, true, force_move, bound, out);
             }
             ast::ExprKind::Record { ty, base, fields } => {
                 if let Some(t) = ty {

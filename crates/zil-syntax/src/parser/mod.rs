@@ -106,6 +106,7 @@ fn make_parser<'a>(
         type_const_expression: false,
         allow_binding_qq_eq_split: false,
         consumed_binding_qq_eq: false,
+        allow_range_infix: true,
         legacy_09_compat,
     }
 }
@@ -131,6 +132,9 @@ struct Parser<'a> {
     /// Permits splitting `let x:i32??=None;` into `i32??` + `=` while keeping expression `??=` longest-match.
     allow_binding_qq_eq_split: bool,
     consumed_binding_qq_eq: bool,
+    /// False only for the top-level start expression inside `[...]` / `?[...]` so
+    /// `a[i ?? 0]` and `a[lo..=hi]` share one unified bracket parser.
+    allow_range_infix: bool,
     /// Internal-only flag for `zil fix` AST migration from 0.9 surface syntax.
     legacy_09_compat: bool,
 }
@@ -247,11 +251,14 @@ impl Parser<'_> {
     fn scoped<T>(&mut self, soft: bool, f: impl FnOnce(&mut Self) -> P<T>) -> P<T> {
         let saved = self.soft_newlines;
         let saved_qq = self.allow_binding_qq_eq_split;
+        let saved_range = self.allow_range_infix;
         self.soft_newlines = if self.legacy_09_compat { soft } else { true };
         self.allow_binding_qq_eq_split = false;
+        self.allow_range_infix = true;
         let result = f(self);
         self.soft_newlines = saved;
         self.allow_binding_qq_eq_split = saved_qq;
+        self.allow_range_infix = saved_range;
         result
     }
     fn synthetic_nodes(&mut self, count: usize, span: Span) -> P<()> {
@@ -377,6 +384,7 @@ impl Parser<'_> {
             TokenKind::Float => Literal::Float(text),
             TokenKind::String => Literal::String(text),
             TokenKind::Char => Literal::Char(text),
+            TokenKind::ByteChar => Literal::ByteChar(text),
             TokenKind::Identifier if text == "true" => Literal::Bool(true),
             TokenKind::Identifier if text == "false" => Literal::Bool(false),
             _ => return None,
@@ -746,10 +754,10 @@ mod tests {
     #[test]
     fn control_heads_slices_and_type_arrows_have_one_parse() {
         ok(
-            "fn f(a: [i32], p: Point) { if (Point { x: 1 }).x > 0 { return; }\n let b = a[(1 < 2)..];\n let c = a[..];\n let d = a[1 | 2]; }\ntype A = fn() -> i32?;\ntype B = (fn() -> i32)?;\ntype C = (fn() -> i32!E)^;",
+            "fn f(a: [i32], b: [i32]?, i: usize?, p: Point) { if (Point { x: 1 }).x > 0 { return; }\n let s0 = a[(1 < 2)..];\n let s1 = a[..];\n let s2 = a[1 | 2];\n let s3 = a[i ?? 0];\n let s4 = b?[i ?? 0];\n let s5 = a[0..=2]^;\n let s6 = b?[0..2]^;\n let s7 = b?[0..=2]^; }\ntype A = fn() -> i32?;\ntype B = (fn() -> i32)?;\ntype C = (fn() -> i32!E)^;",
         );
         rejected("fn f(a: [i32]) { let x = a[]; }", "E-PARSE-EXPRESSION");
-        rejected("fn f(a: [i32]) { let x = a[1 < 2]; }", "E-PARSE-EXPECTED");
+        rejected("fn f(a: [i32]) { let x = a[0..=]; }", "E-PARSE-SLICE");
         rejected("type F = &fn() -> i32;", "E-PARSE-LEGACY-REF-TYPE");
         rejected("fn f() { let mut = 1; }", "E-PARSE-IDENTIFIER");
         rejected("fn f() { let x = 1 := 2; }", "E-PARSE-TERMINATOR");

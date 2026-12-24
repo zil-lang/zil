@@ -1114,6 +1114,7 @@ impl<'c, 'a, 't> CfgBuilder<'c, 'a, 't> {
                 place,
                 start,
                 end,
+                ..
             } => {
                 let _ = self.lower_expr(place);
                 if let Some(s) = start {

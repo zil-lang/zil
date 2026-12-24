@@ -26,6 +26,7 @@ pub enum TokenKind {
     Float,
     String,
     Char,
+    ByteChar,
     TupleIndex,
     Whitespace,
     Newline,

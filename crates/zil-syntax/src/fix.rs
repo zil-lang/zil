@@ -1356,7 +1356,9 @@ impl<'a> Migrator<'a> {
                 self.collect_expr_in(object, true, edits);
                 self.collect_expr(index, edits);
             }
-            ExprKind::Slice { object, start, end } => {
+            ExprKind::Slice {
+                object, start, end, ..
+            } => {
                 self.collect_expr_in(object, true, edits);
                 if let Some(s) = start {
                     self.collect_expr(s, edits);
@@ -1364,6 +1366,10 @@ impl<'a> Migrator<'a> {
                 if let Some(en) = end {
                     self.collect_expr(en, edits);
                 }
+            }
+            ExprKind::ArrayRepeat { value, length } => {
+                self.collect_expr(value, edits);
+                self.collect_expr(length, edits);
             }
             ExprKind::Record { ty, base, fields } => {
                 if ty.is_none() && self.migrate_09 && self.slice(e.span).starts_with('{') {

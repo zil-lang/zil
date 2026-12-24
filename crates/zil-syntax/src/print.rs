@@ -1194,6 +1194,13 @@ impl Printer {
                 }
                 self.push("]");
             }
+            ExprKind::ArrayRepeat { value, length } => {
+                self.push("[");
+                self.expr(value);
+                self.push("; ");
+                self.expr(length);
+                self.push("]");
+            }
             ExprKind::Not { expr } => {
                 self.push(surface(NodeForm::Not));
                 self.expr_with_postfix_base(expr);
@@ -1258,12 +1265,22 @@ impl Printer {
                             self.expr(index);
                             self.push("]");
                         }
-                        ChainStep::Slice { start, end, .. } => {
-                            self.push("[");
+                        ChainStep::Slice {
+                            start,
+                            end,
+                            inclusive,
+                            optional,
+                            ..
+                        } => {
+                            if *optional {
+                                self.push(surface(NodeForm::OptionalChainIndex));
+                            } else {
+                                self.push("[");
+                            }
                             if let Some(s) = start {
                                 self.expr(s);
                             }
-                            self.push("..");
+                            self.push(if *inclusive { "..=" } else { ".." });
                             if let Some(e) = end {
                                 self.expr(e);
                             }
@@ -1390,13 +1407,18 @@ impl Printer {
                 self.expr(index);
                 self.push("]");
             }
-            ExprKind::Slice { object, start, end } => {
+            ExprKind::Slice {
+                object,
+                start,
+                end,
+                inclusive,
+            } => {
                 self.expr_with_postfix_base(object);
                 self.push("[");
                 if let Some(s) = start {
                     self.expr(s);
                 }
-                self.push("..");
+                self.push(if *inclusive { "..=" } else { ".." });
                 if let Some(en) = end {
                     self.expr(en);
                 }
@@ -1659,9 +1681,11 @@ impl Printer {
 
     fn literal(&mut self, l: &Literal) {
         match l {
-            Literal::Integer(s) | Literal::Float(s) | Literal::String(s) | Literal::Char(s) => {
-                self.push(s)
-            }
+            Literal::Integer(s)
+            | Literal::Float(s)
+            | Literal::String(s)
+            | Literal::Char(s)
+            | Literal::ByteChar(s) => self.push(s),
             Literal::Bool(b) => self.push(if *b { "true" } else { "false" }),
         }
     }
@@ -2152,7 +2176,9 @@ fn strip_expr(e: &mut Expr, z: Span) {
                         *span = z;
                         strip_expr(index, z);
                     }
-                    ChainStep::Slice { start, end, span } => {
+                    ChainStep::Slice {
+                        start, end, span, ..
+                    } => {
                         *span = z;
                         if let Some(s) = start {
                             strip_expr(s, z);
@@ -2242,7 +2268,9 @@ fn strip_expr(e: &mut Expr, z: Span) {
             strip_expr(object, z);
             strip_expr(index, z);
         }
-        ExprKind::Slice { object, start, end } => {
+        ExprKind::Slice {
+            object, start, end, ..
+        } => {
             strip_expr(object, z);
             if let Some(s) = start {
                 strip_expr(s, z);
@@ -2250,6 +2278,10 @@ fn strip_expr(e: &mut Expr, z: Span) {
             if let Some(e) = end {
                 strip_expr(e, z);
             }
+        }
+        ExprKind::ArrayRepeat { value, length } => {
+            strip_expr(value, z);
+            strip_expr(length, z);
         }
         ExprKind::Record { ty, base, fields } => {
             if let Some(t) = ty {

@@ -1536,14 +1536,63 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 place,
                 start,
                 end,
+                inclusive,
             } => {
                 let place = self.place(place);
                 let start = start
                     .as_ref()
                     .map(|s| Operand::Copy(Place::local(self.index_local(s))));
-                let end = end
-                    .as_ref()
-                    .map(|e| Operand::Copy(Place::local(self.index_local(e))));
+                let end = if *inclusive {
+                    if let Some(hi_expr) = end.as_ref() {
+                        // Inclusive slice `a[lo..=hi]`: verify `hi < len` BEFORE adding 1
+                        // so `hi == usize::MAX` always traps on bounds and never overflows.
+                        let usize_ty = self.mono.module.tys.intern(TyKind::Int(IntTy::Usize));
+                        let bool_ty = self.mono.module.tys.intern(TyKind::Bool);
+                        let hi_local = self.index_local(hi_expr);
+                        let len_local = self.temp(usize_ty);
+                        self.assign(Place::local(len_local), Rvalue::Len(place.clone()), e.span);
+                        let ok_local = self.temp(bool_ty);
+                        self.assign(
+                            Place::local(ok_local),
+                            Rvalue::Binary {
+                                op: zil_ir::body::BinOp::Lt,
+                                lhs: Operand::Copy(Place::local(hi_local)),
+                                rhs: Operand::Copy(Place::local(len_local)),
+                            },
+                            e.span,
+                        );
+                        let ok_bb = self.new_block(e.span);
+                        self.terminate(
+                            Terminator::Assert {
+                                cond: Operand::Copy(Place::local(ok_local)),
+                                expected: true,
+                                target: ok_bb,
+                                trap: zil_ir::body::TrapKind::Bounds,
+                            },
+                            e.span,
+                        );
+                        self.cur = ok_bb;
+                        let end_excl = self.temp(usize_ty);
+                        self.assign(
+                            Place::local(end_excl),
+                            Rvalue::Binary {
+                                op: zil_ir::body::BinOp::WrappingAdd,
+                                lhs: Operand::Copy(Place::local(hi_local)),
+                                rhs: Operand::Const(ConstValue::Int {
+                                    ty: IntTy::Usize,
+                                    bits: 1,
+                                }),
+                            },
+                            e.span,
+                        );
+                        Some(Operand::Copy(Place::local(end_excl)))
+                    } else {
+                        None
+                    }
+                } else {
+                    end.as_ref()
+                        .map(|e| Operand::Copy(Place::local(self.index_local(e))))
+                };
                 Rvalue::SliceRef {
                     region: Region::Static,
                     mutability: if *mutable {

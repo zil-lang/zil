@@ -240,11 +240,18 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     },
                     *span,
                 ),
-                ast::ChainStep::Slice { start, end, span } => mk(
+                ast::ChainStep::Slice {
+                    start,
+                    end,
+                    inclusive,
+                    span,
+                    ..
+                } => mk(
                     ast::ExprKind::Slice {
                         object: Box::new(cur),
                         start: start.clone(),
                         end: end.clone(),
+                        inclusive: *inclusive,
                     },
                     *span,
                 ),
@@ -323,6 +330,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 step,
                 ast::ChainStep::Member { optional: true, .. }
                     | ast::ChainStep::Index { optional: true, .. }
+                    | ast::ChainStep::Slice { optional: true, .. }
                     | ast::ChainStep::Call { optional: true, .. }
             );
             if is_opt || segments.is_empty() {

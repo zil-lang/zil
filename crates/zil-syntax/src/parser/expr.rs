@@ -1,7 +1,14 @@
 use super::*;
 use crate::syntax_table::{Fixity, InfixKind, NodeForm, entry, infix_form, migration_hint};
 
-type BracketSlice = (Option<Box<Expr>>, Option<Box<Expr>>, bool);
+enum BracketSpec {
+    Index(Box<Expr>),
+    Slice {
+        start: Option<Box<Expr>>,
+        end: Option<Box<Expr>>,
+        inclusive: bool,
+    },
+}
 
 impl Parser<'_> {
     pub(super) fn expr(&mut self, record: bool) -> P<Expr> {
@@ -291,6 +298,14 @@ impl Parser<'_> {
                 && matches!(
                     token.kind,
                     TokenKind::Symbol(Symbol::Gt | Symbol::GtEq | Symbol::Shr)
+                )
+            {
+                break;
+            }
+            if !self.allow_range_infix
+                && matches!(
+                    token.kind,
+                    TokenKind::Symbol(Symbol::DotDot | Symbol::DotDotEq)
                 )
             {
                 break;
@@ -820,18 +835,29 @@ impl Parser<'_> {
         let kind = if self.eat(Symbol::LParen) {
             return self.parenthesized(start);
         } else if self.eat(Symbol::LBracket) {
-            let values = self.scoped(true, |p| {
-                let mut values = Vec::new();
-                while !p.at(Symbol::RBracket) {
-                    values.push(p.expr(true)?);
-                    if !p.eat(Symbol::Comma) {
+            self.scoped(true, |p| {
+                if p.eat(Symbol::RBracket) {
+                    return Ok(ExprKind::Array(Vec::new()));
+                }
+                let first = p.expr(true)?;
+                if p.eat(Symbol::Semicolon) {
+                    let length = p.expr(true)?;
+                    p.expect(Symbol::RBracket)?;
+                    return Ok(ExprKind::ArrayRepeat {
+                        value: Box::new(first),
+                        length: Box::new(length),
+                    });
+                }
+                let mut values = vec![first];
+                while p.eat(Symbol::Comma) {
+                    if p.at(Symbol::RBracket) {
                         break;
                     }
+                    values.push(p.expr(true)?);
                 }
                 p.expect(Symbol::RBracket)?;
-                Ok(values)
-            })?;
-            ExprKind::Array(values)
+                Ok(ExprKind::Array(values))
+            })?
         } else if self.at(Symbol::LBrace) && record {
             if self.legacy_09_compat && self.looks_like_legacy_context_record() {
                 return self.record(None);
@@ -1110,22 +1136,71 @@ impl Parser<'_> {
             Ok(values)
         })
     }
-    fn parse_bracket_index_or_slice(&mut self) -> P<BracketSlice> {
-        let above_range = entry(NodeForm::Range).precedence + 1;
+    fn parse_bracket_index_or_slice(&mut self) -> P<BracketSpec> {
         self.scoped(true, |p| {
-            let first = if p.at(Symbol::DotDot) {
-                None
-            } else {
-                Some(Box::new(p.pratt(above_range, true)?))
-            };
-            let slice = p.eat(Symbol::DotDot);
-            let second = if slice && !p.at(Symbol::RBracket) {
-                Some(Box::new(p.pratt(above_range, true)?))
-            } else {
-                None
-            };
+            if p.eat(Symbol::DotDot) {
+                let end = if !p.at(Symbol::RBracket) {
+                    Some(Box::new(p.expr(true)?))
+                } else {
+                    None
+                };
+                p.expect(Symbol::RBracket)?;
+                return Ok(BracketSpec::Slice {
+                    start: None,
+                    end,
+                    inclusive: false,
+                });
+            }
+            if p.eat(Symbol::DotDotEq) {
+                if p.at(Symbol::RBracket) {
+                    return p.fail(
+                        "E-PARSE-SLICE",
+                        "inclusive slice range `..=` requires an upper bound",
+                    );
+                }
+                let end = Some(Box::new(p.expr(true)?));
+                p.expect(Symbol::RBracket)?;
+                return Ok(BracketSpec::Slice {
+                    start: None,
+                    end,
+                    inclusive: true,
+                });
+            }
+            let saved_range = p.allow_range_infix;
+            p.allow_range_infix = false;
+            let first = p.expr(true);
+            p.allow_range_infix = saved_range;
+            let first = first?;
+            if p.eat(Symbol::DotDot) {
+                let end = if !p.at(Symbol::RBracket) {
+                    Some(Box::new(p.expr(true)?))
+                } else {
+                    None
+                };
+                p.expect(Symbol::RBracket)?;
+                return Ok(BracketSpec::Slice {
+                    start: Some(Box::new(first)),
+                    end,
+                    inclusive: false,
+                });
+            }
+            if p.eat(Symbol::DotDotEq) {
+                if p.at(Symbol::RBracket) {
+                    return p.fail(
+                        "E-PARSE-SLICE",
+                        "inclusive slice range `..=` requires an upper bound",
+                    );
+                }
+                let end = Some(Box::new(p.expr(true)?));
+                p.expect(Symbol::RBracket)?;
+                return Ok(BracketSpec::Slice {
+                    start: Some(Box::new(first)),
+                    end,
+                    inclusive: true,
+                });
+            }
             p.expect(Symbol::RBracket)?;
-            Ok((first, second, slice))
+            Ok(BracketSpec::Index(Box::new(first)))
         })
     }
     fn optional_chain(&mut self, base: Expr) -> P<Expr> {
@@ -1161,30 +1236,42 @@ impl Parser<'_> {
                     span: self.span_from(step_start),
                 }
             } else if self.eat(Symbol::QuestionLBracket) {
-                let index = self.scoped(true, |p| {
-                    let idx = p.expr(true)?;
-                    p.expect(Symbol::RBracket)?;
-                    Ok(idx)
-                })?;
-                ChainStep::Index {
-                    index: Box::new(index),
-                    optional: true,
-                    span: self.span_from(step_start),
+                match self.parse_bracket_index_or_slice()? {
+                    BracketSpec::Index(index) => ChainStep::Index {
+                        index,
+                        optional: true,
+                        span: self.span_from(step_start),
+                    },
+                    BracketSpec::Slice {
+                        start,
+                        end,
+                        inclusive,
+                    } => ChainStep::Slice {
+                        start,
+                        end,
+                        inclusive,
+                        optional: true,
+                        span: self.span_from(step_start),
+                    },
                 }
             } else if self.eat(Symbol::LBracket) {
-                let (first, second, slice) = self.parse_bracket_index_or_slice()?;
-                if slice {
-                    ChainStep::Slice {
-                        start: first,
-                        end: second,
-                        span: self.span_from(step_start),
-                    }
-                } else {
-                    ChainStep::Index {
-                        index: first.expect("non-slice index"),
+                match self.parse_bracket_index_or_slice()? {
+                    BracketSpec::Index(index) => ChainStep::Index {
+                        index,
                         optional: false,
                         span: self.span_from(step_start),
-                    }
+                    },
+                    BracketSpec::Slice {
+                        start,
+                        end,
+                        inclusive,
+                    } => ChainStep::Slice {
+                        start,
+                        end,
+                        inclusive,
+                        optional: false,
+                        span: self.span_from(step_start),
+                    },
                 }
             } else if self.eat(Symbol::QuestionLParen) {
                 let arguments = self.parse_call_args()?;
@@ -1418,18 +1505,21 @@ impl Parser<'_> {
                     arguments,
                 }
             } else if self.eat(Symbol::LBracket) {
-                let (first, second, slice) = self.parse_bracket_index_or_slice()?;
-                if slice {
-                    ExprKind::Slice {
+                match self.parse_bracket_index_or_slice()? {
+                    BracketSpec::Slice {
+                        start,
+                        end,
+                        inclusive,
+                    } => ExprKind::Slice {
                         object: Box::new(object),
-                        start: first,
-                        end: second,
-                    }
-                } else {
-                    ExprKind::Index {
+                        start,
+                        end,
+                        inclusive,
+                    },
+                    BracketSpec::Index(index) => ExprKind::Index {
                         object: Box::new(object),
-                        index: first.expect("non-slice index is parsed"),
-                    }
+                        index,
+                    },
                 }
             } else if self.peek().kind == TokenKind::Symbol(Symbol::Bang)
                 && self.peek().span.start == obj_end

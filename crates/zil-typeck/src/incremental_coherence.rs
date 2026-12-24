@@ -1248,7 +1248,7 @@ impl RefScanner<'_, '_> {
                 self.out_targets
                     .push(ItemTarget::Builtin("str".to_string()));
             }
-            ast::Literal::Char(_) => {
+            ast::Literal::Char(_) | ast::Literal::ByteChar(_) => {
                 self.out_targets
                     .push(ItemTarget::Builtin("char".to_string()));
             }
@@ -1379,7 +1379,9 @@ impl RefScanner<'_, '_> {
                 self.expr(left);
                 self.expr(right);
             }
-            ast::ExprKind::Slice { object, start, end } => {
+            ast::ExprKind::Slice {
+                object, start, end, ..
+            } => {
                 self.expr(object);
                 if let Some(s) = start {
                     self.expr(s);
@@ -1387,6 +1389,10 @@ impl RefScanner<'_, '_> {
                 if let Some(e) = end {
                     self.expr(e);
                 }
+            }
+            ast::ExprKind::ArrayRepeat { value, length } => {
+                self.expr(value);
+                self.expr(length);
             }
             ast::ExprKind::Call { callee, arguments } => {
                 self.expr(callee);

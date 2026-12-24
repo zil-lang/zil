@@ -2092,6 +2092,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 let ty = self.types.int(IntTy::U32);
                 Some((Lit::Int(v as i128), ty))
             }
+            ast::Literal::ByteChar(raw) => {
+                let Some(v) = literal::parse_byte_char(raw) else {
+                    self.error("E-CHAR-LITERAL", span, "malformed byte character literal");
+                    return None;
+                };
+                let ty = self.types.int(IntTy::U8);
+                Some((Lit::Int(v as i128), ty))
+            }
         }
     }
 

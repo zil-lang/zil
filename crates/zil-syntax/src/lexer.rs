@@ -122,6 +122,8 @@ impl Lexer<'_> {
             self.push(TokenKind::LineComment, start);
         } else if self.remaining().starts_with("/*") {
             self.block_comment(start);
+        } else if c == 'b' && self.source.text[start + 1..].starts_with('\'') {
+            self.byte_char(start);
         } else if is_xid_start(c) {
             self.bump();
             self.consume_while(is_xid_continue);
@@ -340,6 +342,65 @@ impl Lexer<'_> {
             );
         }
         self.push(kind, start);
+    }
+    fn byte_char(&mut self, start: usize) {
+        self.bump(); // 'b'
+        self.bump(); // '\''
+        let mut units = 0usize;
+        let mut closed = false;
+        while let Some(c) = self.peek() {
+            if c == '\'' {
+                self.bump();
+                closed = true;
+                break;
+            }
+            if c == '\n' || c == '\r' {
+                break;
+            }
+            self.bump();
+            if c == '\\' {
+                match self.bump() {
+                    Some('n' | 'r' | 't' | '0' | '\\' | '\'' | '"') => {}
+                    Some('x') => {
+                        let d1 = self.bump();
+                        let d2 = self.bump();
+                        if !d1.is_some_and(|h| h.is_ascii_hexdigit())
+                            || !d2.is_some_and(|h| h.is_ascii_hexdigit())
+                        {
+                            self.error(
+                                "E-LEX-ESCAPE",
+                                start,
+                                "byte literal hex escape `\\xHH` requires exactly two hex digits",
+                            );
+                        }
+                    }
+                    _ => {
+                        self.error(
+                            "E-LEX-ESCAPE",
+                            start,
+                            "invalid escape sequence in byte character literal (expected \\n, \\r, \\t, \\0, \\\\, \\', \\\", or \\xHH)",
+                        );
+                    }
+                }
+            } else if !c.is_ascii() {
+                self.error(
+                    "E-LEX-CHAR",
+                    start,
+                    "byte character literal must be ASCII or a single-byte escape (`\\xHH`)",
+                );
+            }
+            units += 1;
+        }
+        if !closed {
+            self.error("E-LEX-STRING", start, "unterminated byte character literal");
+        } else if units != 1 {
+            self.error(
+                "E-LEX-CHAR",
+                start,
+                "byte character literal must represent exactly one byte",
+            );
+        }
+        self.push(TokenKind::ByteChar, start);
     }
     fn escape(&mut self, literal_start: usize) {
         match self.bump() {

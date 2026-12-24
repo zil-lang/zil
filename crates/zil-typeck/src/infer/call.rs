@@ -1321,6 +1321,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         | "clear"
                         | "at"
                         | "at_mut"
+                        | "get"
+                        | "get_mut"
                         | "as_slice"
                         | "as_mut_slice"
                 )
@@ -1337,6 +1339,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             | "truncate"
                             | "clear"
                             | "at_mut"
+                            | "get_mut"
                             | "as_mut_slice"
                     );
                     let vec_ref = if let TyData::Ref {
@@ -1579,6 +1582,182 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                     args: vec![vec_ref, idx],
                                 },
                                 ty: ref_ty,
+                                span,
+                            };
+                        }
+                        "get" | "get_mut" => {
+                            let [i_arg] = arguments else {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    format!("`Vec.{mname}` expects 1 argument"),
+                                );
+                                return self.err_expr(span);
+                            };
+                            let idx = self.infer_expected(&i_arg.value, i64_ty);
+                            let idx = self.scalar_read(idx);
+                            let idx = self.coerce_value(idx, i64_ty, i_arg.span);
+                            let is_mut = mname == "get_mut";
+                            let ref_ty = self.types.intern(TyData::Ref {
+                                region: None,
+                                mutable: is_mut,
+                                pointee: elem_ty,
+                            });
+                            let opt_ty = self.adt_ty(AdtRef(0), &[ref_ty]);
+                            let bool_ty = self.types.bool();
+                            let v_ty = vec_ref.ty;
+                            let v_local = self.declare_hidden("__vec_get_v", v_ty, false, span);
+                            let i_local = self.declare_hidden("__vec_get_i", i64_ty, false, span);
+                            let v_for_len = if is_mut {
+                                let shared_v_ty = self.types.intern(TyData::Ref {
+                                    region: None,
+                                    mutable: false,
+                                    pointee: bt,
+                                });
+                                Expr {
+                                    kind: ExprKind::Borrow {
+                                        mutable: false,
+                                        place: Box::new(Expr {
+                                            kind: ExprKind::Deref(Box::new(Expr {
+                                                kind: ExprKind::Local(v_local),
+                                                ty: v_ty,
+                                                span,
+                                            })),
+                                            ty: bt,
+                                            span,
+                                        }),
+                                    },
+                                    ty: shared_v_ty,
+                                    span,
+                                }
+                            } else {
+                                Expr {
+                                    kind: ExprKind::Local(v_local),
+                                    ty: v_ty,
+                                    span,
+                                }
+                            };
+                            let len_expr = Expr {
+                                kind: ExprKind::Intrinsic {
+                                    op: IntrinsicOp::VecLen,
+                                    args: vec![v_for_len],
+                                },
+                                ty: i64_ty,
+                                span,
+                            };
+                            let ge_zero = Expr {
+                                kind: ExprKind::Binary {
+                                    op: BinOp::Ge,
+                                    lhs: Box::new(Expr {
+                                        kind: ExprKind::Local(i_local),
+                                        ty: i64_ty,
+                                        span,
+                                    }),
+                                    rhs: Box::new(Expr {
+                                        kind: ExprKind::Lit(Lit::Int(0)),
+                                        ty: i64_ty,
+                                        span,
+                                    }),
+                                },
+                                ty: bool_ty,
+                                span,
+                            };
+                            let lt_len = Expr {
+                                kind: ExprKind::Binary {
+                                    op: BinOp::Lt,
+                                    lhs: Box::new(Expr {
+                                        kind: ExprKind::Local(i_local),
+                                        ty: i64_ty,
+                                        span,
+                                    }),
+                                    rhs: Box::new(len_expr),
+                                },
+                                ty: bool_ty,
+                                span,
+                            };
+                            let cond = Expr {
+                                kind: ExprKind::Logical {
+                                    and: true,
+                                    lhs: Box::new(ge_zero),
+                                    rhs: Box::new(lt_len),
+                                },
+                                ty: bool_ty,
+                                span,
+                            };
+                            let elem_ref = Expr {
+                                kind: ExprKind::Intrinsic {
+                                    op: IntrinsicOp::VecBorrow {
+                                        mutability: if is_mut {
+                                            Mutability::Exclusive
+                                        } else {
+                                            Mutability::Shared
+                                        },
+                                    },
+                                    args: vec![
+                                        Expr {
+                                            kind: ExprKind::Local(v_local),
+                                            ty: v_ty,
+                                            span,
+                                        },
+                                        Expr {
+                                            kind: ExprKind::Local(i_local),
+                                            ty: i64_ty,
+                                            span,
+                                        },
+                                    ],
+                                },
+                                ty: ref_ty,
+                                span,
+                            };
+                            let some_e = Expr {
+                                kind: ExprKind::Adt {
+                                    adt: AdtRef(0),
+                                    variant: 1,
+                                    args: vec![ref_ty],
+                                    fields: vec![elem_ref],
+                                },
+                                ty: opt_ty,
+                                span,
+                            };
+                            let none_e = Expr {
+                                kind: ExprKind::Adt {
+                                    adt: AdtRef(0),
+                                    variant: 0,
+                                    args: vec![ref_ty],
+                                    fields: Vec::new(),
+                                },
+                                ty: opt_ty,
+                                span,
+                            };
+                            return Expr {
+                                kind: ExprKind::Block(vec![
+                                    Stmt::Let {
+                                        pattern: Pat {
+                                            kind: PatKind::Binding(v_local),
+                                            ty: v_ty,
+                                            span,
+                                        },
+                                        init: vec_ref,
+                                    },
+                                    Stmt::Let {
+                                        pattern: Pat {
+                                            kind: PatKind::Binding(i_local),
+                                            ty: i64_ty,
+                                            span,
+                                        },
+                                        init: idx,
+                                    },
+                                    Stmt::Expr(Expr {
+                                        kind: ExprKind::If {
+                                            cond: Box::new(cond),
+                                            then: Box::new(some_e),
+                                            otherwise: Some(Box::new(none_e)),
+                                        },
+                                        ty: opt_ty,
+                                        span,
+                                    }),
+                                ]),
+                                ty: opt_ty,
                                 span,
                             };
                         }
@@ -2009,6 +2188,186 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     return Expr {
                         kind: ExprKind::Len(Box::new(derefed)),
                         ty: i64_ty,
+                        span,
+                    };
+                }
+            }
+            if explicit.is_none() && matches!(mname.as_str(), "get" | "get_mut") {
+                let is_mut = mname == "get_mut";
+                let derefed = self.auto_deref(receiver.clone());
+                let bt = self.types.shallow(derefed.ty);
+                if let TyData::Array {
+                    element: elem_ty, ..
+                }
+                | TyData::ArrayConst {
+                    element: elem_ty, ..
+                }
+                | TyData::Slice(elem_ty) = *self.types.data(bt)
+                {
+                    let [i_arg] = arguments else {
+                        self.error(
+                            diag::CALL_ARITY,
+                            span,
+                            format!("`{mname}` expects 1 index argument"),
+                        );
+                        return self.err_expr(span);
+                    };
+                    if is_mut {
+                        if let TyData::Ref { mutable: false, .. } = *self.types.data(rec_ty) {
+                            self.error(
+                                diag::ASSIGN_IMMUTABLE,
+                                span,
+                                "`get_mut` requires an exclusive reference `~`",
+                            );
+                        } else if is_place(&derefed.kind) {
+                            self.check_mutable_place(&derefed, "borrowed exclusively");
+                        }
+                    }
+                    let usize_ty = self.types.int(IntTy::Usize);
+                    let idx_raw = self.infer_expected(&i_arg.value, usize_ty);
+                    let idx_raw = self.scalar_read(idx_raw);
+                    let idx = if matches!(
+                        self.types.data(self.types.shallow(idx_raw.ty)),
+                        TyData::Var(_)
+                    ) {
+                        self.unify(idx_raw.ty, usize_ty, i_arg.span);
+                        idx_raw
+                    } else {
+                        self.coerce_value(idx_raw, usize_ty, i_arg.span)
+                    };
+                    let seq_ref_ty = self.types.intern(TyData::Ref {
+                        region: None,
+                        mutable: is_mut,
+                        pointee: bt,
+                    });
+                    let seq_ref = Expr {
+                        kind: ExprKind::Borrow {
+                            mutable: is_mut,
+                            place: Box::new(derefed),
+                        },
+                        ty: seq_ref_ty,
+                        span,
+                    };
+                    let seq_local = self.declare_hidden("__seq_get_base", seq_ref_ty, false, span);
+                    let idx_local = self.declare_hidden("__seq_get_idx", usize_ty, false, span);
+                    let i64_ty = self.types.int(IntTy::I64);
+                    let bool_ty = self.types.bool();
+                    let len_i64 = Expr {
+                        kind: ExprKind::Len(Box::new(Expr {
+                            kind: ExprKind::Deref(Box::new(Expr {
+                                kind: ExprKind::Local(seq_local),
+                                ty: seq_ref_ty,
+                                span,
+                            })),
+                            ty: bt,
+                            span,
+                        })),
+                        ty: i64_ty,
+                        span,
+                    };
+                    let len_usize = Expr {
+                        kind: ExprKind::Convert {
+                            operand: Box::new(len_i64),
+                        },
+                        ty: usize_ty,
+                        span,
+                    };
+                    let in_bounds = Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::Lt,
+                            lhs: Box::new(Expr {
+                                kind: ExprKind::Local(idx_local),
+                                ty: usize_ty,
+                                span,
+                            }),
+                            rhs: Box::new(len_usize),
+                        },
+                        ty: bool_ty,
+                        span,
+                    };
+                    let elem_ref_ty = self.types.intern(TyData::Ref {
+                        region: None,
+                        mutable: is_mut,
+                        pointee: elem_ty,
+                    });
+                    let opt_ty = self.adt_ty(AdtRef(0), &[elem_ref_ty]);
+                    let elem_place = Expr {
+                        kind: ExprKind::Index {
+                            base: Box::new(Expr {
+                                kind: ExprKind::Deref(Box::new(Expr {
+                                    kind: ExprKind::Local(seq_local),
+                                    ty: seq_ref_ty,
+                                    span,
+                                })),
+                                ty: bt,
+                                span,
+                            }),
+                            index: Box::new(Expr {
+                                kind: ExprKind::Local(idx_local),
+                                ty: usize_ty,
+                                span,
+                            }),
+                        },
+                        ty: elem_ty,
+                        span,
+                    };
+                    let elem_ref = Expr {
+                        kind: ExprKind::Borrow {
+                            mutable: is_mut,
+                            place: Box::new(elem_place),
+                        },
+                        ty: elem_ref_ty,
+                        span,
+                    };
+                    let some_e = Expr {
+                        kind: ExprKind::Adt {
+                            adt: AdtRef(0),
+                            variant: 1,
+                            args: vec![elem_ref_ty],
+                            fields: vec![elem_ref],
+                        },
+                        ty: opt_ty,
+                        span,
+                    };
+                    let none_e = Expr {
+                        kind: ExprKind::Adt {
+                            adt: AdtRef(0),
+                            variant: 0,
+                            args: vec![elem_ref_ty],
+                            fields: Vec::new(),
+                        },
+                        ty: opt_ty,
+                        span,
+                    };
+                    return Expr {
+                        kind: ExprKind::Block(vec![
+                            Stmt::Let {
+                                pattern: Pat {
+                                    kind: PatKind::Binding(seq_local),
+                                    ty: seq_ref_ty,
+                                    span,
+                                },
+                                init: seq_ref,
+                            },
+                            Stmt::Let {
+                                pattern: Pat {
+                                    kind: PatKind::Binding(idx_local),
+                                    ty: usize_ty,
+                                    span,
+                                },
+                                init: idx,
+                            },
+                            Stmt::Expr(Expr {
+                                kind: ExprKind::If {
+                                    cond: Box::new(in_bounds),
+                                    then: Box::new(some_e),
+                                    otherwise: Some(Box::new(none_e)),
+                                },
+                                ty: opt_ty,
+                                span,
+                            }),
+                        ]),
+                        ty: opt_ty,
                         span,
                     };
                 }
