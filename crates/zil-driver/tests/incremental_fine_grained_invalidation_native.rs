@@ -229,12 +229,12 @@ pub fn make_target(v: i64) -> Target {
         "{core_v1}\n\
 impl UnrelatedTrait for UnrelatedType {{\n\
     fn noise(self^) -> i64 with sync {{\n\
-        return self.z * 7 + 1\n\
+        return self.z * 7 + 1;\n\
     }}\n\
 }}\n\
 impl UnrelatedType {{\n\
     pub fn helper(self^) -> i64 {{\n\
-        return self.z + 11\n\
+        return self.z + 11;\n\
     }}\n\
 }}\n"
     );
@@ -243,15 +243,15 @@ impl UnrelatedType {{\n\
         "{core_v1}\n\
 impl UnrelatedTrait for UnrelatedType {{\n\
     fn noise(self^) -> i64 with sync {{\n\
-        return self.z * 13 + 9\n\
+        return self.z * 13 + 9;\n\
     }}\n\
 }}\n\
 impl UnrelatedType {{\n\
     pub fn helper(self^) -> i64 {{\n\
-        return self.z + 29\n\
+        return self.z + 29;\n\
     }}\n\
     pub fn extra(self^) -> i64 {{\n\
-        return self.z * 2\n\
+        return self.z * 2;\n\
     }}\n\
 }}\n"
     );
@@ -1578,7 +1578,7 @@ impl Show for u8 {
         "{core_v1}\n\
 impl Other for u16 {{\n\
     fn other(self^) -> i64 with sync {{\n\
-        return 44\n\
+        return 44;\n\
     }}\n\
 }}\n"
     );

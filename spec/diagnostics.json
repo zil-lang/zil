@@ -831,6 +831,16 @@
       ]
     },
     {
+      "code": "E-MUST-USE",
+      "phases": [
+        "types"
+      ],
+      "requirements": [
+        "ZIL-ATTRIBUTE",
+        "ZIL-SYNTAX"
+      ]
+    },
+    {
       "code": "E-NAME-DUPLICATE",
       "phases": [
         "expand",

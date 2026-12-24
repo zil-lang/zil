@@ -3118,7 +3118,8 @@ impl<'a, 'c> MiniCfgBuilder<'a, 'c> {
                     self.link(end_body, exit_bb);
                 }
                 self.loop_stack.pop();
-                self.cur_bb = Some(exit_bb);
+                let exit_reachable = self.blocks.iter().any(|b| b.succs.contains(&exit_bb));
+                self.cur_bb = if exit_reachable { Some(exit_bb) } else { None };
                 dst
             }
             ExprKind::Loop(body) => {

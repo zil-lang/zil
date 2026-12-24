@@ -3887,21 +3887,21 @@ fn main() -> i32 {
     //    depth 16 (`main -> d1 -> ... -> d16`, 16 nested suspending frames) accepted & runs;
     //    depth 17 (`main -> d1 -> ... -> d17`, 17 nested suspending frames) rejected.
     let gen_chain = |depth: usize| -> String {
-        let mut s = String::from("fn d_leaf() -> i32 { yield_now(); return 0 }\n");
+        let mut s = String::from("fn d_leaf() -> i32 { yield_now(); return 0; }\n");
         for i in (1..depth).rev() {
             let next = if i + 1 == depth {
                 "d_leaf".to_string()
             } else {
                 format!("d_{}", i + 1)
             };
-            s.push_str(&format!("fn d_{i}() -> i32 {{ return {next}() }}\n"));
+            s.push_str(&format!("fn d_{i}() -> i32 {{ return {next}(); }}\n"));
         }
         let first = if depth == 1 {
             "d_leaf".to_string()
         } else {
             "d_1".to_string()
         };
-        s.push_str(&format!("fn main() -> i32 {{ return {first}() }}\n"));
+        s.push_str(&format!("fn main() -> i32 {{ return {first}(); }}\n"));
         s
     };
 

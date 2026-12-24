@@ -525,12 +525,24 @@ impl Parser<'_> {
                 | Symbol::QuestionLBracket
                 | Symbol::DotStar
                 | Symbol::DotCaretAmp
-                | Symbol::DotTildeAmp,
+                | Symbol::DotTildeAmp
+                | Symbol::ColonColon,
             ) => true,
             TokenKind::Identifier if self.text(&tok) == "match" => true,
-            TokenKind::Symbol(Symbol::Caret | Symbol::Tilde | Symbol::Bang | Symbol::At) => {
-                tok.span.start == block_end
+            TokenKind::Symbol(Symbol::Dot) => {
+                let next = self.tokens.get(self.pos + 1).map(|t| t.kind);
+                next != Some(TokenKind::Symbol(Symbol::LBrace))
+                    && (next == Some(TokenKind::TupleIndex) || tok.span.start == block_end)
             }
+            TokenKind::Symbol(
+                Symbol::Caret
+                | Symbol::Tilde
+                | Symbol::Bang
+                | Symbol::At
+                | Symbol::LParen
+                | Symbol::LBracket,
+            ) => tok.span.start == block_end,
+            TokenKind::Symbol(sym) if sym != Symbol::Minus && infix_form(sym).is_some() => true,
             _ => false,
         }
     }

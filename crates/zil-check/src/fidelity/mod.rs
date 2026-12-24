@@ -40,7 +40,8 @@ pub fn check_fidelity_with_modules(
 ) -> Result<(), FidelityError> {
     let ast_only: Vec<&ast::Module> = sources.iter().map(|(_, m)| *m).collect();
     let ast_fields = collect_ast_field_indices(&ast_only);
-    let (ast_selects, ast_serial_blocks, ast_labeled_blocks) = collect_ast_field_selects(&ast_only);
+    let (ast_selects, ast_serial_blocks, ast_labeled_blocks, ast_jump_targets) =
+        collect_ast_field_selects(&ast_only);
     let ast_impl_methods = collect_ast_impl_methods(sources);
     let ast_impl_blocks = collect_ast_impl_blocks(sources);
     let ast_trait_defaults = collect_ast_trait_default_methods(sources);
@@ -771,6 +772,103 @@ pub fn check_fidelity_with_modules(
                     return Err(fail(
                         "IR SerialExecNew does not correspond to any AST `serial @scope { ... }` block",
                     ));
+                }
+            }
+        }
+        if !sources.is_empty() && !ast_jump_targets.is_empty() && !body.blocks.is_empty() {
+            let mut reachable = vec![false; body.blocks.len()];
+            let mut work = vec![BlockId::from_index(0)];
+            reachable[0] = true;
+            while let Some(bid) = work.pop() {
+                if let Some(blk) = body.blocks.get(bid.index()) {
+                    for (_, succ) in blk.terminator.edges() {
+                        if let Some(slot) = reachable.get_mut(succ.index())
+                            && !*slot
+                        {
+                            *slot = true;
+                            work.push(succ);
+                        }
+                    }
+                }
+            }
+            for (bi, block) in body.blocks.iter().enumerate() {
+                if !reachable[bi] {
+                    continue;
+                }
+                let Terminator::Goto { target } = block.terminator else {
+                    continue;
+                };
+                let sp = block.terminator_span;
+                let (Ok(sp_s), Ok(sp_e)) = (u32::try_from(sp.start), u32::try_from(sp.end)) else {
+                    continue;
+                };
+                let Some(jt) = ast_jump_targets.get(&(sp.file, sp_s, sp_e)) else {
+                    continue;
+                };
+                let mut cur_target = target;
+                let mut steps = 0usize;
+                let land = loop {
+                    let Some(blk) = body.blocks.get(cur_target.index()) else {
+                        return Err(fail("IR break/continue targets invalid basic block"));
+                    };
+                    if blk.instructions.is_empty()
+                        && matches!(blk.terminator, Terminator::Unreachable)
+                    {
+                        break None;
+                    }
+                    let blk_span = blk
+                        .instructions
+                        .first()
+                        .map(|ins| ins.span)
+                        .unwrap_or(blk.terminator_span);
+                    if blk_span == sp {
+                        steps += 1;
+                        if steps > body.blocks.len() {
+                            return Err(fail("IR break/continue target cycles within jump unwind"));
+                        }
+                        match blk.terminator {
+                            Terminator::Goto { target: next }
+                            | Terminator::Call { target: next, .. } => {
+                                cur_target = next;
+                                continue;
+                            }
+                            Terminator::Switch { .. }
+                            | Terminator::Return { .. }
+                            | Terminator::Assert { .. }
+                            | Terminator::Unreachable
+                            | Terminator::Trap(_) => break None,
+                        }
+                    }
+                    break Some((blk, blk_span));
+                };
+                let Some((_land, land_span)) = land else {
+                    continue;
+                };
+                if land_span.file != sp.file {
+                    continue;
+                }
+                let (Ok(ls), Ok(le)) =
+                    (u32::try_from(land_span.start), u32::try_from(land_span.end))
+                else {
+                    continue;
+                };
+                if jt.is_continue {
+                    if ls < jt.target_start || le > jt.target_end {
+                        return Err(fail("IR continue target escapes AST target loop"));
+                    }
+                } else {
+                    if ls > jt.target_start && le < jt.target_end {
+                        return Err(fail(
+                            "IR break target stays strictly inside AST target body",
+                        ));
+                    }
+                    if let (Some(es), Some(ee)) = (jt.enclosing_start, jt.enclosing_end)
+                        && (ls < es || le > ee)
+                    {
+                        return Err(fail(
+                            "IR break target escapes enclosing AST loop or labeled block",
+                        ));
+                    }
                 }
             }
         }
@@ -2153,10 +2251,65 @@ type FileFieldSelects<'a> = HashMap<zil_base::FileId, Vec<(u32, u32, &'a str)>>;
 type FileSerialBlocks = HashMap<zil_base::FileId, Vec<(u32, u32, String)>>;
 type FileLabeledBlocks<'a> = HashMap<zil_base::FileId, Vec<(u32, u32, &'a str)>>;
 
+#[derive(Clone, Copy, Debug)]
+struct AstCfTarget<'a> {
+    label: Option<&'a str>,
+    is_loop: bool,
+    start: u32,
+    end: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AstJumpTarget {
+    is_continue: bool,
+    target_start: u32,
+    target_end: u32,
+    enclosing_start: Option<u32>,
+    enclosing_end: Option<u32>,
+}
+
+type FileJumpTargets = HashMap<(zil_base::FileId, u32, u32), AstJumpTarget>;
+
 struct AstExprCollect<'a> {
     selects: FileFieldSelects<'a>,
     serial_blocks: FileSerialBlocks,
     labeled_blocks: FileLabeledBlocks<'a>,
+    cf_stack: Vec<AstCfTarget<'a>>,
+    jump_targets: FileJumpTargets,
+}
+
+fn record_ast_jump<'a>(
+    map: &mut AstExprCollect<'a>,
+    span: zil_base::Span,
+    label: Option<&'a str>,
+    is_continue: bool,
+) {
+    let (Ok(js), Ok(je)) = (u32::try_from(span.start), u32::try_from(span.end)) else {
+        return;
+    };
+    let target_idx = match label {
+        None => map.cf_stack.iter().rposition(|t| t.is_loop),
+        Some(lbl) => map.cf_stack.iter().rposition(|t| t.label == Some(lbl)),
+    };
+    let Some(idx) = target_idx else {
+        return;
+    };
+    let target = map.cf_stack[idx];
+    let enclosing = map.cf_stack[..idx]
+        .iter()
+        .rev()
+        .find(|t| t.start <= target.start && t.end >= target.end)
+        .copied();
+    map.jump_targets.insert(
+        (span.file, js, je),
+        AstJumpTarget {
+            is_continue,
+            target_start: target.start,
+            target_end: target.end,
+            enclosing_start: enclosing.map(|e| e.start),
+            enclosing_end: enclosing.map(|e| e.end),
+        },
+    );
 }
 
 fn push_labeled_span<'a>(
@@ -2178,18 +2331,26 @@ fn collect_ast_field_selects<'a>(
     FileFieldSelects<'a>,
     FileSerialBlocks,
     FileLabeledBlocks<'a>,
+    FileJumpTargets,
 ) {
     let mut map = AstExprCollect {
         selects: HashMap::new(),
         serial_blocks: HashMap::new(),
         labeled_blocks: HashMap::new(),
+        cf_stack: Vec::new(),
+        jump_targets: HashMap::new(),
     };
     for m in sources {
         for item in &m.items {
             collect_item_selects(item, &mut map);
         }
     }
-    (map.selects, map.serial_blocks, map.labeled_blocks)
+    (
+        map.selects,
+        map.serial_blocks,
+        map.labeled_blocks,
+        map.jump_targets,
+    )
 }
 
 fn collect_item_selects<'a>(item: &'a ast::Item, map: &mut AstExprCollect<'a>) {
@@ -2212,7 +2373,9 @@ fn collect_item_selects<'a>(item: &'a ast::Item, map: &mut AstExprCollect<'a>) {
         }
         ast::ItemKind::Const(c) => {
             if let Some(v) = &c.value {
+                let saved = std::mem::take(&mut map.cf_stack);
                 collect_expr_selects(v, map);
+                map.cf_stack = saved;
             }
         }
         ast::ItemKind::Enum(_)
@@ -2224,11 +2387,13 @@ fn collect_item_selects<'a>(item: &'a ast::Item, map: &mut AstExprCollect<'a>) {
 }
 
 fn collect_fn_selects<'a>(f: &'a ast::Function, map: &mut AstExprCollect<'a>) {
+    let saved = std::mem::take(&mut map.cf_stack);
     match &f.body {
         ast::FunctionBody::Block(b) => collect_block_selects(b, map),
         ast::FunctionBody::Expression(e) => collect_expr_selects(e, map),
         ast::FunctionBody::Declaration => {}
     }
+    map.cf_stack = saved;
 }
 
 #[allow(clippy::wildcard_enum_match_arm)]
@@ -2249,7 +2414,9 @@ fn collect_block_selects<'a>(b: &'a ast::Block, map: &mut AstExprCollect<'a>) {
                 collect_expr_selects(e, map);
             }
             ast::StmtKind::Defer(body) => {
+                let saved = std::mem::take(&mut map.cf_stack);
                 collect_block_selects(body, map);
+                map.cf_stack = saved;
             }
             _ => {}
         }
@@ -2431,7 +2598,22 @@ fn collect_expr_selects<'a>(e: &'a ast::Expr, map: &mut AstExprCollect<'a>) {
                 push_labeled_span(&mut map.labeled_blocks, body.span, lbl.as_str());
             }
             collect_cond_selects(condition, map);
+            let pushed =
+                if let (Ok(s), Ok(en)) = (u32::try_from(e.span.start), u32::try_from(e.span.end)) {
+                    map.cf_stack.push(AstCfTarget {
+                        label: label.as_deref(),
+                        is_loop: true,
+                        start: s,
+                        end: en,
+                    });
+                    true
+                } else {
+                    false
+                };
             collect_block_selects(body, map);
+            if pushed {
+                map.cf_stack.pop();
+            }
         }
         ast::ExprKind::For {
             label,
@@ -2445,17 +2627,51 @@ fn collect_expr_selects<'a>(e: &'a ast::Expr, map: &mut AstExprCollect<'a>) {
             }
             collect_pattern_selects(pattern, map);
             collect_expr_selects(iterable, map);
+            let pushed =
+                if let (Ok(s), Ok(en)) = (u32::try_from(e.span.start), u32::try_from(e.span.end)) {
+                    map.cf_stack.push(AstCfTarget {
+                        label: label.as_deref(),
+                        is_loop: true,
+                        start: s,
+                        end: en,
+                    });
+                    true
+                } else {
+                    false
+                };
             collect_block_selects(body, map);
+            if pushed {
+                map.cf_stack.pop();
+            }
         }
         ast::ExprKind::Loop { label, body } => {
             if let Some(lbl) = label {
                 push_labeled_span(&mut map.labeled_blocks, e.span, lbl.as_str());
                 push_labeled_span(&mut map.labeled_blocks, body.span, lbl.as_str());
             }
+            let pushed =
+                if let (Ok(s), Ok(en)) = (u32::try_from(e.span.start), u32::try_from(e.span.end)) {
+                    map.cf_stack.push(AstCfTarget {
+                        label: label.as_deref(),
+                        is_loop: true,
+                        start: s,
+                        end: en,
+                    });
+                    true
+                } else {
+                    false
+                };
             collect_block_selects(body, map);
+            if pushed {
+                map.cf_stack.pop();
+            }
         }
         ast::ExprKind::Unsafe(body) => collect_block_selects(body, map),
-        ast::ExprKind::Closure { body, .. } => collect_expr_selects(body, map),
+        ast::ExprKind::Closure { body, .. } => {
+            let saved = std::mem::take(&mut map.cf_stack);
+            collect_expr_selects(body, map);
+            map.cf_stack = saved;
+        }
         ast::ExprKind::SerialBlock { scope, body } => {
             if let (Ok(start), Ok(end)) = (u32::try_from(e.span.start), u32::try_from(e.span.end)) {
                 map.serial_blocks.entry(e.span.file).or_default().push((
@@ -2473,29 +2689,64 @@ fn collect_expr_selects<'a>(e: &'a ast::Expr, map: &mut AstExprCollect<'a>) {
             }
             collect_block_selects(body, map);
         }
-        ast::ExprKind::Block { label, block } | ast::ExprKind::MetaBlock { label, block } => {
+        ast::ExprKind::Block { label, block } => {
+            let pushed = if let Some(lbl) = label {
+                push_labeled_span(&mut map.labeled_blocks, e.span, lbl.as_str());
+                push_labeled_span(&mut map.labeled_blocks, block.span, lbl.as_str());
+                if let (Ok(s), Ok(en)) = (u32::try_from(e.span.start), u32::try_from(e.span.end)) {
+                    map.cf_stack.push(AstCfTarget {
+                        label: Some(lbl.as_str()),
+                        is_loop: false,
+                        start: s,
+                        end: en,
+                    });
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            collect_block_selects(block, map);
+            if pushed {
+                map.cf_stack.pop();
+            }
+        }
+        ast::ExprKind::MetaBlock { label, block } => {
             if let Some(lbl) = label {
                 push_labeled_span(&mut map.labeled_blocks, e.span, lbl.as_str());
                 push_labeled_span(&mut map.labeled_blocks, block.span, lbl.as_str());
             }
+            let saved = std::mem::take(&mut map.cf_stack);
             collect_block_selects(block, map);
+            map.cf_stack = saved;
         }
         ast::ExprKind::SyncBlock { block: body } => collect_block_selects(body, map),
-        ast::ExprKind::Go { body, .. } => match body {
-            ast::GoBody::Expr(ex) => collect_expr_selects(ex, map),
-            ast::GoBody::Block(b) => collect_block_selects(b, map),
-        },
+        ast::ExprKind::Go { body, .. } => {
+            let saved = std::mem::take(&mut map.cf_stack);
+            match body {
+                ast::GoBody::Expr(ex) => collect_expr_selects(ex, map),
+                ast::GoBody::Block(b) => collect_block_selects(b, map),
+            }
+            map.cf_stack = saved;
+        }
         ast::ExprKind::Select { arms } => {
             for arm in arms {
                 collect_expr_selects(&arm.candidate, map);
                 collect_expr_selects(&arm.handler, map);
             }
         }
-        ast::ExprKind::Return(Some(ex))
-        | ast::ExprKind::Break {
-            value: Some(ex), ..
-        } => {
+        ast::ExprKind::Return(Some(ex)) => {
             collect_expr_selects(ex, map);
+        }
+        ast::ExprKind::Break { label, value } => {
+            if let Some(ex) = value {
+                collect_expr_selects(ex, map);
+            }
+            record_ast_jump(map, e.span, label.as_deref(), false);
+        }
+        ast::ExprKind::Continue(label) => {
+            record_ast_jump(map, e.span, label.as_deref(), true);
         }
         ast::ExprKind::Tuple(xs) | ast::ExprKind::Array(xs) => {
             for x in xs {

@@ -200,6 +200,16 @@ impl Parser<'_> {
             }
         } else if self.eat(Symbol::Semicolon) {
             FunctionBody::Declaration
+        } else if self.legacy_09_compat
+            && matches!(
+                self.peek().kind,
+                TokenKind::Newline | TokenKind::Symbol(Symbol::RBrace) | TokenKind::Eof
+            )
+        {
+            if self.peek().kind == TokenKind::Newline {
+                self.bump();
+            }
+            FunctionBody::Declaration
         } else {
             return self.fail(
                 "E-PARSE-FUNCTION-BODY",

@@ -2017,6 +2017,7 @@ pub(super) fn collect_trait<'a>(
                 }
                 scope_contracts.sort();
                 scope_contracts.dedup();
+                let must_use = decls::parse_must_use_attr(&m.attributes, diags);
                 methods.push(TraitMethodDecl {
                     name: f.name.clone(),
                     generics: m_generics,
@@ -2025,6 +2026,7 @@ pub(super) fn collect_trait<'a>(
                     result,
                     sync_only,
                     scope_contracts,
+                    must_use,
                     default_ast: if matches!(f.body, ast::FunctionBody::Declaration) {
                         None
                     } else {

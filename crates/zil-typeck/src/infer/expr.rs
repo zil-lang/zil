@@ -664,17 +664,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             {
                 inner = self.wrap_with_arena_init(aid, frame.addr, inner);
             }
-            let mut expr = if target.has_break {
-                Expr {
-                    kind: ExprKind::LabeledBlock(Box::new(inner)),
-                    ty: final_ty,
-                    span,
-                }
-            } else {
-                inner
-            };
-            expr.span = span;
-            expr
+            Expr {
+                kind: ExprKind::LabeledBlock(Box::new(inner)),
+                ty: final_ty,
+                span,
+            }
         } else {
             let mut expr = self.block_value(block, expected);
             expr.span = span;

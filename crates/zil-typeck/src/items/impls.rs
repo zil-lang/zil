@@ -379,6 +379,7 @@ pub(super) fn collect_impl<'a>(
         result_scope_param: None,
         placing_scope_params: Vec::new(),
         task_scope_params: Vec::new(),
+        must_use: None,
         ast: f,
     });
 }
@@ -572,6 +573,7 @@ pub(super) fn collect_linear_impl<'a>(
         result_scope_param: None,
         placing_scope_params: Vec::new(),
         task_scope_params: Vec::new(),
+        must_use: None,
         ast: f,
     });
 }
@@ -1176,6 +1178,7 @@ pub(super) fn collect_inherent_impl<'a>(
                     result_scope_param,
                     placing_scope_params: Vec::new(),
                     task_scope_params: Vec::new(),
+                    must_use: decls::parse_must_use_attr(&m.attributes, diags),
                     ast: f,
                 });
                 methods.push(InherentMethodDecl {
@@ -1493,9 +1496,11 @@ pub(super) fn collect_trait_impl<'a>(
                     &mut state_contracts,
                     diags,
                 );
+                let mut tm_must_use = None;
                 if let Some(tr) = items.traits.get(trait_ref.0 as usize)
                     && let Some(tm) = tr.methods.iter().find(|m| m.name == f.name)
                 {
+                    tm_must_use = tm.must_use.clone();
                     if tm.sync_only
                         && !state_contracts.contains(&zil_ir::body::StateContractClause::SyncOnly)
                     {
@@ -1522,6 +1527,7 @@ pub(super) fn collect_trait_impl<'a>(
                         }
                     }
                 }
+                let must_use = decls::parse_must_use_attr(&m.attributes, diags).or(tm_must_use);
                 items.fns.push(FnDecl {
                     module: mid,
                     name: format!("{impl_target_label}::{trait_name}::{}", f.name),
@@ -1538,6 +1544,7 @@ pub(super) fn collect_trait_impl<'a>(
                     result_scope_param: None,
                     placing_scope_params: Vec::new(),
                     task_scope_params: Vec::new(),
+                    must_use,
                     ast: f,
                 });
                 methods.push((f.name.clone(), fn_ref));
@@ -1574,6 +1581,7 @@ pub(super) fn collect_trait_impl<'a>(
         let tm_params = tm.params;
         let tm_result = tm.result;
         let tm_sync_only = tm.sync_only;
+        let tm_must_use = tm.must_use;
         let mut subst_vec = trait_args.clone();
         for j in 0..tm_generics.len() {
             subst_vec.push(types.intern(TyData::Param((impl_generics.len() + j) as u32)));
@@ -1637,6 +1645,7 @@ pub(super) fn collect_trait_impl<'a>(
             result_scope_param: None,
             placing_scope_params: Vec::new(),
             task_scope_params: Vec::new(),
+            must_use: tm_must_use,
             ast: default_f,
         });
         methods.push((mname, fn_ref));

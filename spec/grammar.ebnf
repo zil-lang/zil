@@ -64,7 +64,8 @@ ConstDecl = "const", IDENT, [":", Type], "=", Expr, ";" ;
 Contract = "with", WithContract ;
 WithContract = "sync" | AccessClause, {",", AccessClause} ;
 AccessClause = "@", IDENT, ("^" | "~" | "{", {IDENT, [","]}, "}") | "self", "{", {IDENT, [","]}, "}" ;
-(* Single unified BlockExpr: statements followed by an optional semicolon-less tail expression. *)
+(* Single unified BlockExpr: statements followed by an optional semicolon-less tail expression.
+   In block position, ReturnExpr / BreakExpr / ContinueExpr require a trailing `;`. *)
 Block = "{", {Statement | MetaStatement}, [Expr], "}" ;
 Statement = ";"
           | Binding

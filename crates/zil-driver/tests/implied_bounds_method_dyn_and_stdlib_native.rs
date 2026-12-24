@@ -663,7 +663,7 @@ impl Animal for Dog {
         &neg,
         "dyn_call_clone",
         &format!(
-            "{shared_trait}\nfn bad(a: dyn Animal^) -> i32 {{ let _ = a.clone_self(); return 0 }}\nfn main() -> i32 {{ return 0 }}\n"
+            "{shared_trait}\nfn bad(a: dyn Animal^) -> i32 {{ let _ = a.clone_self(); return 0; }}\nfn main() -> i32 {{ return 0; }}\n"
         ),
         "E-GENERIC-ARGUMENT",
     );
@@ -673,7 +673,7 @@ impl Animal for Dog {
         &neg,
         "dyn_call_generic",
         &format!(
-            "{shared_trait}\nfn bad(a: dyn Animal^) -> i32 {{ return a.visit(x => x) }}\nfn main() -> i32 {{ return 0 }}\n"
+            "{shared_trait}\nfn bad(a: dyn Animal^) -> i32 {{ return a.visit(x => x); }}\nfn main() -> i32 {{ return 0; }}\n"
         ),
         "E-GENERIC-ARGUMENT",
     );
@@ -683,7 +683,7 @@ impl Animal for Dog {
         &neg,
         "dyn_call_static",
         &format!(
-            "{shared_trait}\nfn bad(a: dyn Animal^) -> i32 {{ return a.tag() }}\nfn main() -> i32 {{ return 0 }}\n"
+            "{shared_trait}\nfn bad(a: dyn Animal^) -> i32 {{ return a.tag(); }}\nfn main() -> i32 {{ return 0; }}\n"
         ),
         "E-GENERIC-ARGUMENT",
     );
@@ -693,7 +693,7 @@ impl Animal for Dog {
         &neg,
         "dyn_shared_calls_mut",
         &format!(
-            "{shared_trait}\nfn bad(a: dyn Animal^) -> i32 {{ return a.feed(1) }}\nfn main() -> i32 {{ return 0 }}\n"
+            "{shared_trait}\nfn bad(a: dyn Animal^) -> i32 {{ return a.feed(1); }}\nfn main() -> i32 {{ return 0; }}\n"
         ),
         "E-TYPE-MISMATCH",
     );
@@ -703,7 +703,7 @@ impl Animal for Dog {
         &neg,
         "dyn_non_sync_in_sync_block",
         &format!(
-            "{shared_trait}\nfn bad(a: dyn Animal~) -> i32 {{ return sync {{ a.feed(1) }} }}\nfn main() -> i32 {{ return 0 }}\n"
+            "{shared_trait}\nfn bad(a: dyn Animal~) -> i32 {{ return sync {{ a.feed(1) }}; }}\nfn main() -> i32 {{ return 0; }}\n"
         ),
         "E-SAFETY-SOLVE",
     );
@@ -713,7 +713,7 @@ impl Animal for Dog {
         &neg,
         "no_dyn_to_static_open",
         &format!(
-            "{shared_trait}\nfn render(x: #Animal^) -> i32 {{ return x.sound() }}\nfn bad(a: dyn Animal^) -> i32 {{ return render(a) }}\nfn main() -> i32 {{ return 0 }}\n"
+            "{shared_trait}\nfn render(x: #Animal^) -> i32 {{ return x.sound(); }}\nfn bad(a: dyn Animal^) -> i32 {{ return render(a); }}\nfn main() -> i32 {{ return 0; }}\n"
         ),
         "E-GENERIC-ARGUMENT",
     );

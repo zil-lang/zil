@@ -240,7 +240,7 @@ pub fn run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     fs::write(dep_dir.join("lib.zil"), dep_v1).unwrap();
     fs::write(
         app_dir.join("peer.zil"),
-        "pub fn helper_a(x: i64) -> i64 { return x * 3 }\npub fn helper_b(x: i64) -> i64 { return helper_a(x) + 7 }\n",
+        "pub fn helper_a(x: i64) -> i64 { return x * 3; }\npub fn helper_b(x: i64) -> i64 { return helper_a(x) + 7; }\n",
     )
     .unwrap();
     fs::write(

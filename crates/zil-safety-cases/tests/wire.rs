@@ -50,7 +50,7 @@ fn main() -> i32 {
 
 #[test]
 fn wire_adversarial_inputs_safe_reject() {
-    let src = "fn main() -> i32 { return 7 }";
+    let src = "fn main() -> i32 { return 7; }";
     let lowered = zil_typeck::lower_source("wire_adv.zil", src).expect("lowers");
     let cert = solve_module(&lowered.module, Budget { steps: 100_000 }).expect("solves");
     let mod_bytes = encode_module(&lowered.module);

@@ -2346,6 +2346,15 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::StaticUtf(_)
             | ExprKind::Local(_)
             | ExprKind::Capture(_) => {}
+            ExprKind::Field { .. }
+            | ExprKind::TupleField { .. }
+            | ExprKind::Index { .. }
+            | ExprKind::Deref(_)
+            | ExprKind::ScopeDeref { .. }
+                if self.is_existing_place(e) =>
+            {
+                let _ = self.place(e);
+            }
             ExprKind::Call { .. }
             | ExprKind::Replace { .. }
             | ExprKind::IndirectCall { .. }
@@ -2419,7 +2428,98 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         }
     }
 
+    fn is_existing_place(&mut self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Local(_) | ExprKind::Capture(_) => true,
+            ExprKind::Field { base, .. }
+            | ExprKind::TupleField { base, .. }
+            | ExprKind::Index { base, .. } => self.is_existing_place(base),
+            ExprKind::Deref(base) | ExprKind::ScopeDeref { ptr: base, .. } => {
+                if self.is_existing_place(base) {
+                    true
+                } else {
+                    let bty = self.ty(base.ty, base.span);
+                    !self.needs_cleanup(bty)
+                }
+            }
+            ExprKind::Lit(_)
+            | ExprKind::ConstGeneric(_)
+            | ExprKind::StaticUtf(_)
+            | ExprKind::ScopeArenaNew { .. }
+            | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::ScopePlace { .. }
+            | ExprKind::ScopeTryPlace { .. }
+            | ExprKind::UnsizeDyn { .. }
+            | ExprKind::PoolNew
+            | ExprKind::PoolPut { .. }
+            | ExprKind::PoolGet { .. }
+            | ExprKind::PoolRemove { .. }
+            | ExprKind::PoolLen { .. }
+            | ExprKind::ScopeMerge { .. }
+            | ExprKind::ForClose { .. }
+            | ExprKind::CellNew { .. }
+            | ExprKind::CellGet { .. }
+            | ExprKind::CellSet { .. }
+            | ExprKind::CellReplace { .. }
+            | ExprKind::Borrow { .. }
+            | ExprKind::AddrOf { .. }
+            | ExprKind::PtrCast { .. }
+            | ExprKind::PtrAdd { .. }
+            | ExprKind::UnsafeBlock(_)
+            | ExprKind::SyncBlock(_)
+            | ExprKind::SerialBlock { .. }
+            | ExprKind::TaskScopeNew
+            | ExprKind::Go { .. }
+            | ExprKind::TaskWait(_)
+            | ExprKind::TaskCancel(_)
+            | ExprKind::TaskTryReserve { .. }
+            | ExprKind::TaskReserveStart { .. }
+            | ExprKind::Select { .. }
+            | ExprKind::SliceBorrow { .. }
+            | ExprKind::Len(_)
+            | ExprKind::Unary { .. }
+            | ExprKind::Binary { .. }
+            | ExprKind::Logical { .. }
+            | ExprKind::Convert { .. }
+            | ExprKind::FnRef { .. }
+            | ExprKind::ForeignRef(_)
+            | ExprKind::Call { .. }
+            | ExprKind::IndirectCall { .. }
+            | ExprKind::Closure { .. }
+            | ExprKind::ClosureFnRef(_)
+            | ExprKind::ClosureCall { .. }
+            | ExprKind::TraitCall { .. }
+            | ExprKind::DynCall { .. }
+            | ExprKind::ForeignCall { .. }
+            | ExprKind::Intrinsic { .. }
+            | ExprKind::Adt { .. }
+            | ExprKind::ErrorInject { .. }
+            | ExprKind::UnionInject { .. }
+            | ExprKind::Try(_)
+            | ExprKind::CtEval(_)
+            | ExprKind::Tuple(_)
+            | ExprKind::Array(_)
+            | ExprKind::If { .. }
+            | ExprKind::Match { .. }
+            | ExprKind::Block(_)
+            | ExprKind::LabeledBlock(_)
+            | ExprKind::Loop(_)
+            | ExprKind::While { .. }
+            | ExprKind::Break(..)
+            | ExprKind::Continue(_)
+            | ExprKind::Return(_)
+            | ExprKind::Assign { .. }
+            | ExprKind::Swap { .. }
+            | ExprKind::Replace { .. }
+            | ExprKind::Trap => false,
+        }
+    }
+
     pub(super) fn discard_expr(&mut self, e: &Expr) {
+        if self.is_existing_place(e) {
+            let _ = self.place(e);
+            return;
+        }
         let span = e.span;
         let ty = self.ty(e.ty, span);
         if self.needs_cleanup(ty) {

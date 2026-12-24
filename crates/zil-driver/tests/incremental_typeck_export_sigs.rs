@@ -1211,7 +1211,7 @@ impl Counter {
     fs::write(dir.join("lib.zil"), lib_v1).expect("write lib v1");
     fs::write(
         dir.join("peer.zil"),
-        "pub fn p1(x: i64) -> i64 { return x + 1 }\npub fn p2(x: i64) -> i64 { return p1(x) * 2 }\n",
+        "pub fn p1(x: i64) -> i64 { return x + 1; }\npub fn p2(x: i64) -> i64 { return p1(x) * 2; }\n",
     )
     .expect("write peer");
     let main_path = dir.join("main.zil");

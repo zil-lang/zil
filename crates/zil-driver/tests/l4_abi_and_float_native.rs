@@ -128,7 +128,7 @@ fn l4_c_abi_pod_refs_and_c_callback_native() {
     let dir = temp_dir("integers_ffi");
     // `tests/integers/ffi.zil` defines `fn result() -> i32`; append `fn main() -> i32 { return result() }`.
     let mut src = std::fs::read_to_string(&ffi_zil).expect("read ffi.zil");
-    src.push_str("\nfn main()->i32 { return result() }\n");
+    src.push_str("\nfn main()->i32 { return result(); }\n");
     let entry = dir.join("ffi_main.zil");
     std::fs::write(&entry, src).expect("write ffi_main.zil");
     assert_eq!(build_and_run_dual(&dir, &entry, &[ffi_c], &[], ""), 0);
@@ -185,7 +185,7 @@ fn l4_float_roundtrip_status_and_integer_domains_native() {
         let dir = temp_dir(name);
         let mut src = std::fs::read_to_string(&zil_path).expect("read fixture");
         if !src.contains("fn main(") && src.contains("fn result(") {
-            src.push_str("\nfn main()->i32 { return result() }\n");
+            src.push_str("\nfn main()->i32 { return result(); }\n");
         }
         let entry = dir.join(format!("{name}.zil"));
         std::fs::write(&entry, src).expect("write fixture");

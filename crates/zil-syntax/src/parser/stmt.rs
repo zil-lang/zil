@@ -23,6 +23,9 @@ impl Parser<'_> {
                         Ok(BlockItem::Stmt(stmt)) => statements.push(stmt),
                         Ok(BlockItem::Tail(expr)) => {
                             tail = Some(Box::new(expr));
+                            if p.legacy_09_compat {
+                                p.newlines();
+                            }
                             break;
                         }
                         Err(()) => p.recover(before, true),
@@ -303,6 +306,17 @@ impl Parser<'_> {
             }));
         }
         if in_block && self.at(Symbol::RBrace) {
+            if !self.legacy_09_compat
+                && matches!(
+                    target.kind,
+                    ExprKind::Return(_) | ExprKind::Break { .. } | ExprKind::Continue(_)
+                )
+            {
+                return self.fail(
+                    "E-PARSE-TERMINATOR",
+                    "`return`, `break`, and `continue` statements require a trailing `;`",
+                );
+            }
             return Ok(BlockItem::Tail(target));
         }
         if self.legacy_09_compat {

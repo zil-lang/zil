@@ -793,3 +793,598 @@ fn main() -> i32 {
         "E-",
     );
 }
+
+#[test]
+fn labeled_block_jump_depth_matrix_and_forged_wire_fidelity() {
+    use zil_base::{FileId, ModuleId, SourceUnit};
+    use zil_ir::body::{Terminator, decode_module, encode_module};
+
+    let dir = temp_dir("labeled-jump-depth");
+
+    // 1. Cross-labeled-block `break` (exact GPT-6 P0 repro: must exit inner loop, NOT outer loop).
+    let break_repro = r#"
+fn main() -> i32 {
+    var x = 0;
+    loop {
+        loop {
+            mid: { break; }
+        }
+        x = 42;
+        break;
+    }
+    return x;
+}
+"#;
+    let (code, warnings) = build_and_run_dual(&dir, "cross_labeled_break", break_repro);
+    assert_eq!(code, 42);
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    // 2. Cross-labeled-block `continue` (must continue inner loop, NOT outer loop).
+    let continue_repro = r#"
+fn main() -> i32 {
+    var outer_n = 0;
+    var inner_n = 0;
+    loop {
+        outer_n += 1;
+        loop {
+            inner_n += 1;
+            if inner_n < 3 {
+                mid: { continue; }
+            }
+            break;
+        }
+        if outer_n == 1 {
+            break;
+        }
+    }
+    if outer_n == 1 && inner_n == 3 {
+        42
+    } else {
+        outer_n * 10 + inner_n
+    }
+}
+"#;
+    let (code, warnings) = build_and_run_dual(&dir, "cross_labeled_continue", continue_repro);
+    assert_eq!(code, 42);
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    // 3. Cross-labeled-block jump + drop/defer order (`C` -> `B` -> post-inner -> `A`, never skipping `B`).
+    let drop_order_repro = r#"
+struct Log { code: i64, }
+struct Mark<@s> { log: Log@s, digit: i64, }
+impl<@s> Drop for Mark<@s> {
+    fn drop(self: Self~) {
+        self.log.code = self.log.code * 10 + self.digit;
+    }
+}
+fn main() -> i32 {
+    s: {
+        let log = Log { code: 0 }@s;
+        loop {
+            let a = Mark { log: log, digit: 3 };
+            loop {
+                let b = Mark { log: log, digit: 2 };
+                mid: {
+                    let c = Mark { log: log, digit: 1 };
+                    let _ = c.digit;
+                    break;
+                }
+                let _ = b.digit;
+            }
+            // Must reach here after inner loop exits (before `a` drops!).
+            log.code = log.code * 10 + 9;
+            let _ = a.digit;
+            break;
+        }
+        // Order: c(1) -> b(2) -> after_inner(9) -> a(3) == 1293
+        if log.code == 1293 { 42 } else { 1 }
+    }
+}
+"#;
+    let (code, warnings) = build_and_run_dual(&dir, "cross_labeled_drop_order", drop_order_repro);
+    assert_eq!(code, 42);
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    // 4. Nested labeled blocks mixing scope allocation and outer `break :outer value;`.
+    let nested_scope_repro = r#"
+struct Node { v: i32, }
+fn main() -> i32 {
+    outer: {
+        mid: {
+            loop {
+                inner_lbl: {
+                    let p = Node { v: 10 }@mid;
+                    if p.v == 10 {
+                        break;
+                    }
+                }
+            }
+            break :outer 42;
+        }
+        0
+    }
+}
+"#;
+    let (code, warnings) = build_and_run_dual(&dir, "nested_labeled_scope", nested_scope_repro);
+    assert_eq!(code, 42);
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    // 5. Independent `zil-check` Wire v7 forged-LIR negative: tamper inner `break;` to jump directly
+    //    to the outer loop's exit block (`return x;`), keeping identical SourceMap spans.
+    let su = SourceUnit::new(FileId(0), ModuleId(0), "forged_break.zil", break_repro);
+    let parsed = zil_syntax::parse(&su);
+    assert!(parsed.is_ok(), "{:?}", parsed.diagnostics);
+    let lowered = zil_typeck::lower_program(
+        &[zil_typeck::ModuleInput {
+            path: "main".into(),
+            ast: &parsed.module,
+        }],
+        zil_typeck::Limits::default(),
+        None,
+    )
+    .expect("lower break repro");
+    zil_check::check_fidelity_with_modules(
+        &lowered.module,
+        &lowered.source_map,
+        &[("main", &parsed.module)],
+    )
+    .expect("honest lowered IR must pass fidelity");
+
+    let mut forged = lowered.module.clone();
+    let main_fn = forged
+        .functions
+        .iter_mut()
+        .find(|f| f.name == "main" || f.name.ends_with(".main"))
+        .expect("main fn");
+    let ret_bid = main_fn
+        .body
+        .blocks
+        .iter()
+        .enumerate()
+        .find_map(|(i, b)| {
+            matches!(b.terminator, Terminator::Return { .. })
+                .then_some(zil_ir::body::BlockId::from_index(i))
+        })
+        .expect("return block");
+    let first_break_pos = break_repro.find("break;").expect("inner break;");
+    let mut tampered = false;
+    for blk in &mut main_fn.body.blocks {
+        if blk.terminator_span.start == first_break_pos
+            && let Terminator::Goto { target } = &mut blk.terminator
+        {
+            *target = ret_bid;
+            tampered = true;
+        }
+    }
+    assert!(tampered, "expected to locate inner break Goto terminator");
+    let wire = encode_module(&forged);
+    let decoded = decode_module(&wire).expect("decode forged wire v7");
+    let err = zil_check::check_fidelity_with_modules(
+        &decoded,
+        &lowered.source_map,
+        &[("main", &parsed.module)],
+    )
+    .expect_err("forged over-jumping break in Wire v7 MUST be rejected by zil-check");
+    assert!(
+        err.reason.contains("break target escapes"),
+        "expected break-escape fidelity error, got: {err:?}"
+    );
+}
+
+#[test]
+fn must_use_attribute_enforcement_and_cross_package_effective_sig() {
+    use zil_base::{FileId, ModuleId, SourceUnit};
+    use zil_typeck::{
+        EffectiveSigBreak, ModuleInput, check_effective_sig_compat, extract_effective_signature,
+    };
+
+    let dir = temp_dir("must-use");
+
+    // Positive: used return values and explicit `_ =` / `let _ =` discards all succeed natively.
+    let pos_src = r#"
+#[must_use]
+fn compute_fn() -> i32 { 10 }
+
+#[must_use("handle must be inspected")]
+struct Handle { v: i32, }
+
+#[must_use = "status must be checked"]
+enum Status { Ok(i32), Err }
+
+trait Scorer {
+    #[must_use("score must be consumed")]
+    fn score(self^) -> i32;
+}
+
+struct Item { n: i32, }
+
+impl Item {
+    #[must_use]
+    fn doubled(self^) -> i32 => self.n * 2;
+}
+
+impl Scorer for Item {
+    fn score(self^) -> i32 => self.n + 5;
+}
+
+fn make_handle(v: i32) -> Handle => Handle { v: v };
+fn make_status(v: i32) -> Status => Status.Ok(v);
+
+fn eval_dyn(s: dyn Scorer^) -> i32 {
+    _ = s.score();
+    let _ = s.score();
+    s.score()
+}
+
+fn main() -> i32 {
+    _ = compute_fn();
+    let _ = compute_fn();
+    _ = make_handle(1);
+    let _ = make_status(2);
+
+    let it = Item { n: 6 };
+    _ = it.doubled();
+    let _ = it.score();
+
+    let a = compute_fn();
+    let h = make_handle(9);
+    let st = make_status(12) match {
+        Status.Ok(v) => v,
+        Status.Err() => 0,
+    };
+    let d: dyn Scorer^ = it^;
+    // a(10) + h.v(9) + st(12) + eval_dyn(11) = 42
+    a + h.v + st + eval_dyn(d)
+}
+"#;
+    let (code, warnings) = build_and_run_dual(&dir, "pos_must_use", pos_src);
+    assert_eq!(code, 42);
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    // Negatives: silent discard of `#[must_use]` fn, method, struct, enum, trait, dyn, extern.
+    let neg_cases: &[(&str, &str, &str)] = &[
+        (
+            "neg_must_use_fn",
+            "#[must_use]\nfn a() -> i32 { 42 }\nfn main() -> i32 { a(); 0 }\n",
+            "E-MUST-USE",
+        ),
+        (
+            "neg_must_use_method",
+            "struct S { x: i32, }\nimpl S { #[must_use(\"use val\")] fn get(self^) -> i32 => self.x; }\nfn main() -> i32 { let s = S { x: 1 }; s.get(); 0 }\n",
+            "use val",
+        ),
+        (
+            "neg_must_use_struct",
+            "#[must_use(\"keep handle\")]\nstruct Handle { v: i32, }\nfn make() -> Handle => Handle { v: 1 };\nfn main() -> i32 { make(); 0 }\n",
+            "keep handle",
+        ),
+        (
+            "neg_must_use_enum",
+            "#[must_use = \"check status\"]\nenum Status { Ok, Err }\nfn make() -> Status => Status.Ok();\nfn main() -> i32 { make(); 0 }\n",
+            "check status",
+        ),
+        (
+            "neg_must_use_trait_generic",
+            "trait T { #[must_use] fn f(self^) -> i32; }\nstruct S {}\nimpl T for S { fn f(self^) -> i32 => 1; }\nfn call<X: T>(x: X^) -> i32 { x.f(); 0 }\nfn main() -> i32 { let s = S {}; call(s^) }\n",
+            "E-MUST-USE",
+        ),
+        (
+            "neg_must_use_dyn_trait",
+            "trait T { #[must_use] fn f(self^) -> i32; }\nstruct S {}\nimpl T for S { fn f(self^) -> i32 => 1; }\nfn call(d: dyn T^) -> i32 { d.f(); 0 }\nfn main() -> i32 { let s = S {}; call(s^) }\n",
+            "E-MUST-USE",
+        ),
+        (
+            "neg_must_use_extern",
+            "#[must_use]\nextern \"C\" fn abs(x: i32) -> i32;\nfn main() -> i32 { unsafe { abs(-1); } 0 }\n",
+            "E-MUST-USE",
+        ),
+    ];
+    for &(tag, src, expected_substr) in neg_cases {
+        assert_rejected(&dir, tag, src, Some(Phase::Types), "E-MUST-USE");
+        assert_rejected(&dir, tag, src, Some(Phase::Types), expected_substr);
+    }
+
+    // Cross-module propagation: `main.zil` importing `lib.zil` enforces `lib`'s `#[must_use]`.
+    let mod_dir = dir.join("cross_mod");
+    write_source(
+        &mod_dir,
+        "lib.zil",
+        "#[must_use(\"from lib\")]\npub fn make_num() -> i32 => 42;\n#[must_use]\npub struct Token { pub id: i32, }\npub fn make_tok() -> Token => Token { id: 1 };\n",
+    );
+    let main_bad_fn = write_source(
+        &mod_dir,
+        "main_fn.zil",
+        "import lib;\nfn main() -> i32 { lib.make_num(); 0 }\n",
+    );
+    let mut session = CompilationSession::new();
+    let rep = session.compile_path(
+        &main_bad_fn,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(rep.status, ResultCategory::SafeReject);
+    assert!(
+        rep.diagnostics
+            .iter()
+            .any(|d| d.code == "E-MUST-USE" && d.message.contains("from lib")),
+        "{:?}",
+        rep.diagnostics
+    );
+
+    let main_bad_ty = write_source(
+        &mod_dir,
+        "main_ty.zil",
+        "import lib;\nfn main() -> i32 { lib.make_tok(); 0 }\n",
+    );
+    let rep2 = session.compile_path(
+        &main_bad_ty,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(rep2.status, ResultCategory::SafeReject);
+    assert!(
+        rep2.diagnostics.iter().any(|d| d.code == "E-MUST-USE"),
+        "{:?}",
+        rep2.diagnostics
+    );
+
+    // Cross-package EffectiveModuleSignature fingerprint & compat checks.
+    let extract = |src: &str| {
+        let su = SourceUnit::new(FileId(0), ModuleId(0), "pkg.zil", src);
+        let p = zil_syntax::parse(&su);
+        assert!(p.is_ok(), "{:?}", p.diagnostics);
+        extract_effective_signature(
+            &[ModuleInput {
+                path: "pkg".into(),
+                ast: &p.module,
+            }],
+            0,
+            src,
+        )
+        .expect("extract sig")
+    };
+    let sig_plain = extract(
+        "pub struct Handle { pub x: i32, }\npub fn make() -> i32 => 1;\npub trait Work { fn run(self^) -> i32; }\n",
+    );
+    let sig_must_use = extract(
+        "#[must_use]\npub struct Handle { pub x: i32, }\n#[must_use]\npub fn make() -> i32 => 1;\npub trait Work { #[must_use] fn run(self^) -> i32; }\n",
+    );
+    assert_ne!(sig_plain.fingerprint(), sig_must_use.fingerprint());
+    let breaks = check_effective_sig_compat(&sig_plain, &sig_must_use);
+    assert!(
+        breaks.contains(&EffectiveSigBreak::GainedObligation {
+            item: "Handle".into(),
+            obligation: "#[must_use]",
+        }),
+        "missing ADT #[must_use] break: {breaks:?}"
+    );
+    assert!(
+        breaks.contains(&EffectiveSigBreak::GainedObligation {
+            item: "make".into(),
+            obligation: "#[must_use]",
+        }),
+        "missing fn #[must_use] break: {breaks:?}"
+    );
+    assert!(
+        breaks.contains(&EffectiveSigBreak::GainedObligation {
+            item: "Work.run".into(),
+            obligation: "#[must_use]",
+        }),
+        "missing trait method #[must_use] break: {breaks:?}"
+    );
+    // Removing `#[must_use]` is non-breaking for callers.
+    assert!(
+        check_effective_sig_compat(&sig_must_use, &sig_plain).is_empty(),
+        "removing #[must_use] must be compatible"
+    );
+}
+
+#[test]
+fn discard_preserves_existing_place_ownership_and_drops_temporaries() {
+    let dir = temp_dir("discard-place-ownership");
+
+    // Positive: `g;`, `_ = g;`, `let _ = g;`, `h.g;`, `_ = h.g;`, `let _ = h.g;` ALL keep
+    // existing owned objects alive until scope exit, while temporaries drop immediately!
+    let pos_src = r#"
+struct Log { code: i64, }
+struct Guard<@s> { log: Log@s, digit: i64, }
+impl<@s> Drop for Guard<@s> {
+    fn drop(self: Self~) {
+        self.log.code = self.log.code * 10 + self.digit;
+    }
+}
+struct Holder<@s> { g: Guard<@s>, }
+
+fn make_guard<@s>(log: Log@s, digit: i64) -> Guard<@s> => Guard { log: log, digit: digit };
+fn inspect<@s>(g: Guard<@s>^) -> i64 => g.digit;
+fn bump_idx<@s>(log: Log@s) -> usize {
+    log.code = log.code * 10 + 1;
+    0usize
+}
+
+fn main() -> i32 {
+    s: {
+        let log = Log { code: 0 }@s;
+        var sum: i64 = 0;
+        {
+            let g = make_guard(log, 9);
+            let h = Holder { g: make_guard(log, 8) };
+            let arr = [make_guard(log, 6)];
+            defer {
+                log.code = log.code * 10 + 5;
+            }
+            // Existing places must NOT move or drop early!
+            g;
+            _ = g;
+            let _ = g;
+            h.g;
+            _ = h.g;
+            let _ = h.g;
+            // Index subexpression evaluates (logs 1), while element stays owned in `arr`.
+            _ = arr[bump_idx(log)];
+
+            // Temporaries drop immediately in order 2 -> 3 -> 4 (strictly before defer 5 & locals 6, 8, 9).
+            make_guard(log, 2);
+            _ = make_guard(log, 3);
+            let _ = make_guard(log, 4);
+
+            // Existing places are still alive and readable!
+            sum = inspect(g^) + inspect(h.g^) + inspect(arr[0usize]^);
+        }
+        // Expected order: idx(1) -> temp(2) -> temp(3) -> temp(4) -> defer(5) -> arr(6) -> h(8) -> g(9)
+        if sum == 23 && log.code == 12345689 {
+            42
+        } else {
+            1
+        }
+    }
+}
+"#;
+    let (code, warnings) = build_and_run_dual(&dir, "pos_place_ownership", pos_src);
+    assert_eq!(code, 42);
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    // Positive Linear: `_ = t;` preserves existing `Linear` local `t`, which is then explicitly consumed.
+    let pos_lin_src = r#"
+struct Ticket { id: i32, }
+impl Linear for Ticket {
+    fn abandon(self: Self) {}
+}
+impl Ticket {
+    fn close(self: Self) -> i32 {
+        self.id
+    }
+}
+fn main() -> i32 {
+    let t = Ticket { id: 42 };
+    _ = t;
+    let _ = t;
+    t.close()
+}
+"#;
+    let (code, warnings) = build_and_run_dual(&dir, "pos_linear_place_then_consume", pos_lin_src);
+    assert_eq!(code, 42);
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    // Negative Linear: `_ = t;` / `let _ = t;` without later consuming `t` is rejected!
+    for (tag, stmt) in [
+        ("neg_linear_local_discard", "_ = t;"),
+        ("neg_linear_local_let_wild", "let _ = t;"),
+    ] {
+        let src = format!(
+            r#"
+struct Ticket {{ id: i32, }}
+impl Linear for Ticket {{
+    fn abandon(self: Self) {{}}
+}}
+fn main() -> i32 {{
+    let t = Ticket {{ id: 1 }};
+    {stmt}
+    0
+}}
+"#
+        );
+        assert_rejected(&dir, tag, &src, None, "E-");
+    }
+}
+
+#[test]
+fn control_transfer_semicolons_and_unified_block_continuations() {
+    let dir = temp_dir("ctrl-semi-continuations");
+
+    // Positive: unified block continuations (`.0`, adjacent `.field`, infix `+`, match arm `{ 1 } + 2`)
+    // plus unambiguous separation before spaced `.err(...)` and `-1`.
+    let pos_src = r#"
+struct Pair { a: i32, b: i32, }
+struct Err {}
+
+fn tail_tuple() -> i32 {
+    unsafe { (20, 0) }.0
+}
+
+fn tail_field() -> i32 {
+    unsafe { Pair { a: 10, b: 1 } }.a
+}
+
+fn tail_infix() -> i32 {
+    { 5 } + 3
+}
+
+fn match_arm_infix(x: i32) -> i32 {
+    x match {
+        0 => { 2 } + 2,
+        _ => 0,
+    }
+}
+
+fn match_arm_ctrl_and_coalesce(opt: Option<i32>) -> i32 {
+    var acc = 0;
+    loop {
+        acc match {
+            0 => break,
+            _ => continue,
+        }
+    }
+    let v = opt ?? return 0;
+    v
+}
+
+fn separated_err(flag: bool) -> i32!Err {
+    if flag {
+        let _ = 1;
+    }
+    .err(Err {})
+}
+
+fn separated_neg(flag: bool) -> i32 {
+    if flag {
+        let _ = 1;
+    }
+    -1
+}
+
+fn main() -> i32 {
+    let e_ok = separated_err(true) match {
+        .ok(_) => { 99 }
+        .err(_) => 0,
+    };
+    let n = separated_neg(true);
+    let c = match_arm_ctrl_and_coalesce(Option.Some(1));
+    // 20 + 10 + 8 + 4 + 0 + (-1) + 1 = 42
+    tail_tuple() + tail_field() + tail_infix() + match_arm_infix(0) + e_ok + n + c
+}
+"#;
+    let (code, warnings) = build_and_run_dual(&dir, "pos_unified_continuations", pos_src);
+    assert_eq!(code, 42);
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    // Negatives: block-position `return`, `break`, `continue` without trailing `;` are rejected!
+    for (tag, src) in [
+        (
+            "neg_return_no_semi",
+            "fn f() -> i32 { return 42 }\nfn main() -> i32 => f();\n",
+        ),
+        (
+            "neg_return_unit_no_semi",
+            "fn f() { return }\nfn main() -> i32 { f(); 0 }\n",
+        ),
+        (
+            "neg_break_val_no_semi",
+            "fn main() -> i32 { loop { break 42 } }\n",
+        ),
+        (
+            "neg_break_unit_no_semi",
+            "fn main() -> i32 { loop { break } 0 }\n",
+        ),
+        (
+            "neg_continue_no_semi",
+            "fn main() -> i32 { loop { continue } 0 }\n",
+        ),
+    ] {
+        assert_rejected(&dir, tag, src, Some(Phase::Parse), "E-PARSE-TERMINATOR");
+    }
+}

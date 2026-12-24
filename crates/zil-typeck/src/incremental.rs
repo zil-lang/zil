@@ -3276,8 +3276,8 @@ pub fn forward_drive<S: lib.Puller>(s: S~) -> i64 {
     #[test]
     fn tarjan_scc_dep_records_handles_deep_chain_and_cycles_linearly() {
         let n = 5_000usize;
-        let base_src = "pub fn f(x: i64) -> i64 { return x + 1 }\n";
-        let edited_sig_src = "pub fn f(x: i64, y: i64) -> i64 { return x + y }\n";
+        let base_src = "pub fn f(x: i64) -> i64 { return x + 1; }\n";
+        let edited_sig_src = "pub fn f(x: i64, y: i64) -> i64 { return x + y; }\n";
         let base_ast = parse_mod(base_src);
         let edited_ast = parse_mod(edited_sig_src);
 
@@ -3494,16 +3494,16 @@ pub fn make_target(x: i64) -> Target {
         let core_add_unrelated_impl = format!(
             "{core_base}\n\
 impl UnrelatedTrait for UnrelatedType {{\n\
-    fn other_val(self^) -> i64 with sync {{ return self.y * 3 }}\n\
+    fn other_val(self^) -> i64 with sync {{ return self.y * 3; }}\n\
 }}\n\
 impl UnrelatedType {{\n\
-    pub fn bonus(self^) -> i64 {{ return self.y + 7 }}\n\
+    pub fn bonus(self^) -> i64 {{ return self.y + 7; }}\n\
 }}\n"
         );
         let core_add_unrelated_blanket = format!(
             "{core_base}\n\
 impl<U> UnrelatedTrait for U {{\n\
-    fn other_val(self^) -> i64 with sync {{ return 99 }}\n\
+    fn other_val(self^) -> i64 with sync {{ return 99; }}\n\
 }}\n"
         );
         let core_remove_used_impl = r#"
@@ -3526,7 +3526,7 @@ pub fn make_target(x: i64) -> Target {
         let core_add_used_blanket = format!(
             "{core_remove_used_impl}\n\
 impl<U> UsedTrait for U {{\n\
-    fn used_val(self^) -> i64 with sync {{ return 42 }}\n\
+    fn used_val(self^) -> i64 with sync {{ return 42; }}\n\
 }}\n"
         );
         // Consumer B imports `core` and calls `make_target` + `.used_val()` (never naming `Target` or `UsedTrait`!).
@@ -3538,7 +3538,7 @@ pub fn compute(x: i64) -> i64 {
 }
 "#;
         // Peer C does not even import `core`.
-        let peer_src = "pub fn pure_peer(x: i64) -> i64 { return x + 10 }\n";
+        let peer_src = "pub fn pure_peer(x: i64) -> i64 { return x + 10; }\n";
         let ast_consumer = parse_mod(consumer_src);
         let ast_peer = parse_mod(peer_src);
         let file_ids = [0u32, 1, 2];
@@ -4197,17 +4197,17 @@ impl Show for u8 {
         let make_chain = |tail_delta: i64, unrelated_delta: i64| -> String {
             let mut src = format!(
                 "pub struct State {{ pub count: i64 }}\n\
-                 fn unrelated_priv(x: i64) -> i64 {{ return x + {unrelated_delta} }}\n\
-                 pub fn unrelated_api(x: i64) -> i64 {{ return unrelated_priv(x) }}\n"
+                 fn unrelated_priv(x: i64) -> i64 {{ return x + {unrelated_delta}; }}\n\
+                 pub fn unrelated_api(x: i64) -> i64 {{ return unrelated_priv(x); }}\n"
             );
             for i in 0..499 {
                 src.push_str(&format!(
-                    "pub fn f_{i}<@w>(s: State@w) -> i64 with @w^ {{ return f_{}(s) }}\n",
+                    "pub fn f_{i}<@w>(s: State@w) -> i64 with @w^ {{ return f_{}(s); }}\n",
                     i + 1
                 ));
             }
             src.push_str(&format!(
-                "pub fn f_499<@w>(s: State@w) -> i64 with @w^ {{ return s.count + {tail_delta} }}\n"
+                "pub fn f_499<@w>(s: State@w) -> i64 with @w^ {{ return s.count + {tail_delta}; }}\n"
             ));
             src
         };

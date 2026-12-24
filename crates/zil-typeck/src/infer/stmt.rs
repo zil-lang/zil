@@ -420,6 +420,20 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             span,
                             "error union value must be used; handle with `!`, `match`, `??`, or explicitly discard with `_ = ...;`",
                         );
+                    } else if !self.types.is_never(norm)
+                        && !self.types.is_error(norm)
+                        && norm != unit
+                        && let Some((kind_label, reason)) = self.must_use_policy(&expr, norm)
+                    {
+                        let msg = match reason.filter(|r| !r.is_empty()) {
+                            Some(r) => format!(
+                                "unused {kind_label} marked `#[must_use]`: {r}; use the value or explicitly discard with `_ = ...;`"
+                            ),
+                            None => format!(
+                                "unused {kind_label} marked `#[must_use]`; use the value or explicitly discard with `_ = ...;`"
+                            ),
+                        };
+                        self.error(diag::MUST_USE, span, msg);
                     }
                 } else if !self.types.is_never(expr.ty) && !self.types.is_error(expr.ty) {
                     self.coerce(&expr, unit, span);
@@ -456,6 +470,195 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 self.unsupported("meta statements", span);
                 None
             }
+        }
+    }
+
+    fn must_use_policy(
+        &mut self,
+        expr: &Expr,
+        norm_ty: Ty,
+    ) -> Option<(&'static str, Option<String>)> {
+        self.callee_must_use(expr)
+            .or_else(|| self.type_must_use(norm_ty))
+    }
+
+    fn callee_must_use(&mut self, expr: &Expr) -> Option<(&'static str, Option<String>)> {
+        match &expr.kind {
+            ExprKind::Call { callee, .. } => self
+                .items
+                .func(*callee)
+                .must_use
+                .clone()
+                .map(|r| ("return value of function", r)),
+            ExprKind::ForeignCall { callee, .. } => self
+                .items
+                .foreign(*callee)
+                .must_use
+                .clone()
+                .map(|r| ("return value of extern function", r)),
+            ExprKind::TraitCall {
+                trait_ref, method, ..
+            } => self
+                .items
+                .trait_decl(*trait_ref)
+                .methods
+                .iter()
+                .find(|m| m.name == *method)
+                .and_then(|m| m.must_use.clone())
+                .map(|r| ("return value of trait method", r)),
+            ExprKind::DynCall { object, slot, .. } => {
+                let mut obj_ty = self.normalize(object.ty);
+                while let TyData::Ref { pointee, .. } | TyData::ScopePtr { pointee, .. } =
+                    *self.types.data(obj_ty)
+                {
+                    obj_ty = self.normalize(pointee);
+                }
+                if let TyData::Dyn {
+                    trait_ref,
+                    trait_args,
+                    assoc_bindings,
+                    ..
+                }
+                | TyData::BoxDyn {
+                    trait_ref,
+                    trait_args,
+                    assoc_bindings,
+                    ..
+                } = self.types.data(obj_ty).clone()
+                {
+                    let dispatchable = self.items.dyn_dispatchable_methods(
+                        trait_ref,
+                        &trait_args,
+                        &assoc_bindings,
+                        self.types,
+                    );
+                    if let Some(&raw_idx) = dispatchable.get(*slot as usize)
+                        && let Some(m) = self.items.trait_decl(trait_ref).methods.get(raw_idx)
+                        && let Some(reason) = &m.must_use
+                    {
+                        return Some(("return value of trait method", reason.clone()));
+                    }
+                }
+                None
+            }
+            ExprKind::UnsafeBlock(inner)
+            | ExprKind::SyncBlock(inner)
+            | ExprKind::LabeledBlock(inner) => self.callee_must_use(inner),
+            ExprKind::Block(stmts) => stmts.last().and_then(|s| match s {
+                Stmt::Expr(tail) => self.callee_must_use(tail),
+                Stmt::Let { .. } | Stmt::Defer(_) => None,
+            }),
+            ExprKind::Lit(_)
+            | ExprKind::ConstGeneric(_)
+            | ExprKind::StaticUtf(_)
+            | ExprKind::Local(_)
+            | ExprKind::Capture(_)
+            | ExprKind::Field { .. }
+            | ExprKind::TupleField { .. }
+            | ExprKind::Index { .. }
+            | ExprKind::Deref(_)
+            | ExprKind::ScopeDeref { .. }
+            | ExprKind::ScopeArenaNew { .. }
+            | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::ScopePlace { .. }
+            | ExprKind::ScopeTryPlace { .. }
+            | ExprKind::UnsizeDyn { .. }
+            | ExprKind::PoolNew
+            | ExprKind::PoolPut { .. }
+            | ExprKind::PoolGet { .. }
+            | ExprKind::PoolRemove { .. }
+            | ExprKind::PoolLen { .. }
+            | ExprKind::ScopeMerge { .. }
+            | ExprKind::ForClose { .. }
+            | ExprKind::CellNew { .. }
+            | ExprKind::CellGet { .. }
+            | ExprKind::CellSet { .. }
+            | ExprKind::CellReplace { .. }
+            | ExprKind::Borrow { .. }
+            | ExprKind::AddrOf { .. }
+            | ExprKind::PtrCast { .. }
+            | ExprKind::PtrAdd { .. }
+            | ExprKind::SerialBlock { .. }
+            | ExprKind::TaskScopeNew
+            | ExprKind::Go { .. }
+            | ExprKind::TaskWait(_)
+            | ExprKind::TaskCancel(_)
+            | ExprKind::TaskTryReserve { .. }
+            | ExprKind::TaskReserveStart { .. }
+            | ExprKind::Select { .. }
+            | ExprKind::SliceBorrow { .. }
+            | ExprKind::Len(_)
+            | ExprKind::Unary { .. }
+            | ExprKind::Binary { .. }
+            | ExprKind::Logical { .. }
+            | ExprKind::Convert { .. }
+            | ExprKind::FnRef { .. }
+            | ExprKind::ForeignRef(_)
+            | ExprKind::IndirectCall { .. }
+            | ExprKind::Closure { .. }
+            | ExprKind::ClosureFnRef(_)
+            | ExprKind::ClosureCall { .. }
+            | ExprKind::Intrinsic { .. }
+            | ExprKind::Adt { .. }
+            | ExprKind::ErrorInject { .. }
+            | ExprKind::UnionInject { .. }
+            | ExprKind::Try(_)
+            | ExprKind::CtEval(_)
+            | ExprKind::Tuple(_)
+            | ExprKind::Array(_)
+            | ExprKind::If { .. }
+            | ExprKind::Match { .. }
+            | ExprKind::Loop(_)
+            | ExprKind::While { .. }
+            | ExprKind::Break(..)
+            | ExprKind::Continue(_)
+            | ExprKind::Return(_)
+            | ExprKind::Assign { .. }
+            | ExprKind::Swap { .. }
+            | ExprKind::Replace { .. }
+            | ExprKind::Trap => None,
+        }
+    }
+
+    fn type_must_use(&mut self, ty: Ty) -> Option<(&'static str, Option<String>)> {
+        let norm = self.normalize(ty);
+        match *self.types.data(norm) {
+            TyData::Adt { adt, .. } => self
+                .items
+                .adt(adt)
+                .must_use
+                .clone()
+                .map(|r| ("value of type", r)),
+            TyData::ScopePtr { pointee, .. } => self.type_must_use(pointee),
+            TyData::Unit
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Tuple(_)
+            | TyData::Union(_)
+            | TyData::Array { .. }
+            | TyData::Slice(_)
+            | TyData::Ref { .. }
+            | TyData::RawPtr { .. }
+            | TyData::Opaque(_)
+            | TyData::ErrorUnion { .. }
+            | TyData::FnPtr { .. }
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
+            | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
+            | TyData::BoxDyn { .. }
+            | TyData::Param(_)
+            | TyData::SelfParam
+            | TyData::Assoc { .. }
+            | TyData::ArrayConst { .. }
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Type
+            | TyData::Var(_)
+            | TyData::Error => None,
         }
     }
 
