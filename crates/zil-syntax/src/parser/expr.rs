@@ -16,6 +16,16 @@ impl Parser<'_> {
             result
         })
     }
+    /// Parse an expression where a top-level `=>` belongs to an enclosing arm
+    /// (`match` guard or `select` candidate), while nested closures inside calls/parens still parse normally.
+    pub(super) fn expr_no_closure(&mut self, record: bool) -> P<Expr> {
+        self.nested(|p| {
+            let outer = std::mem::replace(&mut p.type_const_expression, false);
+            let result = p.pratt(0, record);
+            p.type_const_expression = outer;
+            result
+        })
+    }
     pub(super) fn associated_const_expression(&mut self) -> P<Expr> {
         let outer = std::mem::replace(&mut self.type_const_expression, true);
         let result = self.pratt(0, true);
@@ -168,7 +178,7 @@ impl Parser<'_> {
                 let start = p.peek().span;
                 let pattern = p.pattern()?;
                 let guard = if p.eat_word("if") {
-                    Some(p.expr(false)?)
+                    Some(p.expr_no_closure(false)?)
                 } else {
                     None
                 };
@@ -760,7 +770,7 @@ impl Parser<'_> {
                 let pattern = p.pattern()?;
                 p.expect(Symbol::Eq)?;
                 p.newlines();
-                let candidate = p.expr(false)?;
+                let candidate = p.expr_no_closure(false)?;
                 p.expect(Symbol::FatArrow)?;
                 p.newlines();
                 let handler = p.parse_arm_expr()?;
@@ -1250,7 +1260,7 @@ impl Parser<'_> {
             {
                 self.bump();
                 let sigil_end = self.last.end;
-                let scope = self.adjacent_scope_ref(sigil_end)?;
+                let scope = self.adjacent_single_scope_ref(sigil_end)?;
                 ChainStep::Place {
                     scope,
                     span: self.span_from(step_start),
@@ -1357,7 +1367,7 @@ impl Parser<'_> {
             {
                 self.bump();
                 let sigil_end = self.last.end;
-                let scope = self.adjacent_scope_ref(sigil_end)?;
+                let scope = self.adjacent_single_scope_ref(sigil_end)?;
                 ExprKind::Place {
                     expr: Box::new(object),
                     scope,

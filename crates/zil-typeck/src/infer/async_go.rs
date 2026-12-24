@@ -245,7 +245,28 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     /// before the task is created.
     fn infer_go_expr(&mut self, expr: &ast::Expr, span: Span) -> (ClosureRef, Vec<Expr>, Ty) {
         if matches!(expr.kind, ast::ExprKind::Call { .. }) {
+            let is_wait_call = matches!(
+                &expr.kind,
+                ast::ExprKind::Call { callee, .. }
+                    if matches!(
+                        &callee.kind,
+                        ast::ExprKind::Member {
+                            member: ast::MemberName::Name(m),
+                            ..
+                        } if m == "wait"
+                    )
+            );
+            let diag_start = self.diags.len();
             let inferred = self.infer(expr);
+            if is_wait_call {
+                for d in &mut self.diags[diag_start..] {
+                    if d.code == diag::UNKNOWN_FIELD || d.code == "E-UNSUPPORTED" {
+                        d.notes.push(
+                            "prefix `go` covers the entire following expression (`go (f().wait())`); write `(go f()).wait()` to spawn `f()` and wait on the task handle".to_string(),
+                        );
+                    }
+                }
+            }
             let res_ty = inferred.ty;
             if let Some((closure_id, captures)) = self.lift_call_to_go_closure(inferred, span) {
                 return (closure_id, captures, res_ty);

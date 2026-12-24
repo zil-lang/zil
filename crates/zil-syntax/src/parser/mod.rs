@@ -104,6 +104,8 @@ fn make_parser<'a>(
         quote_frames: Vec::new(),
         type_meta_candidate: false,
         type_const_expression: false,
+        allow_binding_qq_eq_split: false,
+        consumed_binding_qq_eq: false,
         legacy_09_compat,
     }
 }
@@ -125,6 +127,10 @@ struct Parser<'a> {
     /// The outermost typed associated-constant RHS stops at a type closer.
     /// Parenthesized/subexpression parsing restores ordinary value operators.
     type_const_expression: bool,
+    /// Only true at the outermost type annotation immediately preceding a binding `=`.
+    /// Permits splitting `let x:i32??=None;` into `i32??` + `=` while keeping expression `??=` longest-match.
+    allow_binding_qq_eq_split: bool,
+    consumed_binding_qq_eq: bool,
     /// Internal-only flag for `zil fix` AST migration from 0.9 surface syntax.
     legacy_09_compat: bool,
 }
@@ -240,9 +246,12 @@ impl Parser<'_> {
     }
     fn scoped<T>(&mut self, soft: bool, f: impl FnOnce(&mut Self) -> P<T>) -> P<T> {
         let saved = self.soft_newlines;
+        let saved_qq = self.allow_binding_qq_eq_split;
         self.soft_newlines = if self.legacy_09_compat { soft } else { true };
+        self.allow_binding_qq_eq_split = false;
         let result = f(self);
         self.soft_newlines = saved;
+        self.allow_binding_qq_eq_split = saved_qq;
         result
     }
     fn synthetic_nodes(&mut self, count: usize, span: Span) -> P<()> {

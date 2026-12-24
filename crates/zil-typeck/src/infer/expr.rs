@@ -363,8 +363,37 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 // and never auto-insert `input` into a RHS call's argument list.
                 // Use `declare_hidden` + `hidden_pipe_locals` (keyed by an unparseable NUL-prefixed
                 // token) so the temporary NEVER enters `self.scopes` and cannot shadow user locals.
-                let input_expr = self.infer(input);
-                let inferred_scope = self.infer_expr_scope(&input_expr);
+                let raw_input = self.infer(input);
+                let inferred_scope = self.infer_expr_scope(&raw_input);
+                // Reborrow an exclusive borrow place (`p: T~`) into `__pipe_in` instead of moving `p`,
+                // so `p |> read` / `p |> i64` matches `read(p)` / `i64(p)` while preserving escape and loan checks.
+                let input_expr = if is_place(&raw_input.kind)
+                    && let TyData::Ref {
+                        region,
+                        mutable: true,
+                        pointee,
+                    } = *self.types.data(self.types.shallow(raw_input.ty))
+                {
+                    let reborrow_ty = self.types.intern(TyData::Ref {
+                        region,
+                        mutable: true,
+                        pointee,
+                    });
+                    Expr {
+                        kind: ExprKind::Borrow {
+                            mutable: true,
+                            place: Box::new(Expr {
+                                kind: ExprKind::Deref(Box::new(raw_input)),
+                                ty: pointee,
+                                span: input.span,
+                            }),
+                        },
+                        ty: reborrow_ty,
+                        span: input.span,
+                    }
+                } else {
+                    raw_input
+                };
                 let pipe_local = self.declare_hidden("__pipe_in", input_expr.ty, false, input.span);
                 let pattern = Pat {
                     kind: PatKind::Binding(pipe_local),
@@ -394,9 +423,15 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 } else {
                     self.hidden_pipe_locals.remove(&synth_key);
                 }
+                let target_is_propagate = matches!(target.kind, ast::ExprKind::Propagate { .. });
                 for d in &mut self.diags[diag_start..] {
                     if d.code == diag::CALL_ARITY && d.span == Some(span) {
                         d.code = diag::PIPE_NOT_UNARY.to_string();
+                    }
+                    if target_is_propagate && d.code == diag::TRY_NOT_ERROR {
+                        d.notes.push(
+                            "postfix `!` binds tighter than `|>`; to propagate the pipeline result, parenthesize it as `(expr |> target)!`".to_string(),
+                        );
                     }
                 }
                 let ty = call_expr.ty;

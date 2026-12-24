@@ -801,8 +801,11 @@ impl Parser<'_> {
     fn const_decl(&mut self, associated: bool) -> P<ConstDecl> {
         self.expect_word("const")?;
         let name = self.ident_kind(QuoteNameNamespace::Value, QuoteNameRole::Binding)?;
+        let mut consumed_eq = false;
         let ty = if self.eat(Symbol::Colon) {
-            Some(self.ty()?)
+            let (t, eq) = self.ty_before_binding_eq()?;
+            consumed_eq = eq;
+            Some(t)
         } else if associated {
             return self.fail(
                 "E-PARSE-ASSOCIATED-CONST",
@@ -811,7 +814,7 @@ impl Parser<'_> {
         } else {
             None
         };
-        let value = if self.eat(Symbol::Eq) {
+        let value = if consumed_eq || self.eat(Symbol::Eq) {
             self.newlines();
             Some(self.expr(true)?)
         } else if associated {

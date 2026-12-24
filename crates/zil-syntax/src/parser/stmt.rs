@@ -94,12 +94,17 @@ impl Parser<'_> {
                 self.expect_word("let")?;
             }
             let pattern = self.pattern()?;
+            let mut consumed_eq = false;
             let ty = if self.eat(Symbol::Colon) {
-                Some(self.ty()?)
+                let (t, eq) = self.ty_before_binding_eq()?;
+                consumed_eq = eq;
+                Some(t)
             } else {
                 None
             };
-            self.expect(Symbol::Eq)?;
+            if !consumed_eq {
+                self.expect(Symbol::Eq)?;
+            }
             self.newlines();
             let value = self.expr(true)?;
             self.end()?;
