@@ -1093,16 +1093,22 @@ impl Printer {
                 }
                 self.push(")");
             }
-            PatternKind::Constructor { path, arguments } => {
+            PatternKind::Constructor {
+                path,
+                arguments,
+                has_parens,
+            } => {
                 self.push(&path.join("."));
-                self.push("(");
-                for (i, a) in arguments.iter().enumerate() {
-                    if i > 0 {
-                        self.push(", ");
+                if *has_parens || !arguments.is_empty() {
+                    self.push("(");
+                    for (i, a) in arguments.iter().enumerate() {
+                        if i > 0 {
+                            self.push(", ");
+                        }
+                        self.pattern(a);
                     }
-                    self.pattern(a);
+                    self.push(")");
                 }
-                self.push(")");
             }
             PatternKind::RecordConstructor { path, fields, rest } => {
                 self.push(&path.join("."));

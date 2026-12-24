@@ -3151,7 +3151,15 @@ pub fn collect_program<'a>(
                     continue;
                 }
             };
-            if items.modules[m_i].names.insert(name.clone(), r).is_some() {
+            if name == "Some" || name == "None" {
+                diags.push(diag::error(
+                    diag::NAME_DUPLICATE,
+                    item.span,
+                    format!(
+                        "cannot declare `{name}`; `Some` and `None` are pre-imported `Option` constructors (use a different name, or qualify enum variants as `E.{name}`)"
+                    ),
+                ));
+            } else if items.modules[m_i].names.insert(name.clone(), r).is_some() {
                 diags.push(diag::error(
                     diag::NAME_DUPLICATE,
                     item.span,

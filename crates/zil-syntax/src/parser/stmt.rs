@@ -402,6 +402,7 @@ impl Parser<'_> {
                     PatternKind::Constructor {
                         path,
                         arguments: p.pattern_list()?,
+                        has_parens: true,
                     }
                 } else if p.eat(Symbol::LBrace) {
                     let (fields, rest) = p.scoped(true, |p| {
@@ -445,10 +446,11 @@ impl Parser<'_> {
                 } else if path.len() == 1 {
                     PatternKind::Name(path.into_iter().next().expect("nonempty path"))
                 } else {
-                    return p.fail(
-                        "E-PARSE-PATTERN",
-                        "qualified patterns require a constructor argument list",
-                    );
+                    PatternKind::Constructor {
+                        path,
+                        arguments: Vec::new(),
+                        has_parens: false,
+                    }
                 }
             };
             let mut pat = Pattern {

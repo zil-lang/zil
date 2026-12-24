@@ -546,6 +546,7 @@ pub enum PatternKind {
     Constructor {
         path: Vec<String>,
         arguments: Vec<Pattern>,
+        has_parens: bool,
     },
     RecordConstructor {
         path: Vec<String>,

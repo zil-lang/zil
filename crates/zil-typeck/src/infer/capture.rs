@@ -1077,7 +1077,11 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
 
     pub(super) fn bind_pattern(pat: &ast::Pattern, scope: &mut Vec<String>) {
         match &pat.kind {
-            ast::PatternKind::Name(n) => scope.push(n.clone()),
+            ast::PatternKind::Name(n) => {
+                if n != "None" && n != "Some" {
+                    scope.push(n.clone());
+                }
+            }
             ast::PatternKind::BindRef { pattern, .. }
             | ast::PatternKind::BindSome { pattern }
             | ast::PatternKind::Deref { pattern, .. }

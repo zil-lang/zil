@@ -148,6 +148,28 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         self.err_expr(span)
                     }
                     None => {
+                        if n == "None" {
+                            let args = self.fresh_args(AdtRef(0));
+                            let ty = self.adt_ty(AdtRef(0), &args);
+                            return Expr {
+                                kind: ExprKind::Adt {
+                                    adt: AdtRef(0),
+                                    variant: 0,
+                                    args,
+                                    fields: Vec::new(),
+                                },
+                                ty,
+                                span,
+                            };
+                        }
+                        if n == "Some" {
+                            self.error(
+                                diag::ENUM_ARITY,
+                                span,
+                                "`Some` is a pre-imported `Option` constructor and requires an argument: `Some(value)`",
+                            );
+                            return self.err_expr(span);
+                        }
                         if n != "Type"
                             && let Some(scalar) = scalar_type(n)
                         {

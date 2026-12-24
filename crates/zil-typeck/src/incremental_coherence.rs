@@ -1156,7 +1156,9 @@ impl RefScanner<'_, '_> {
 
     fn pattern(&mut self, pat: &ast::Pattern) {
         match &pat.kind {
-            ast::PatternKind::Constructor { path, arguments } => {
+            ast::PatternKind::Constructor {
+                path, arguments, ..
+            } => {
                 if let Some(t) =
                     resolve_path_to_target(self.mod_idx, path, self.path_to_mod, self.mod_infos)
                 {

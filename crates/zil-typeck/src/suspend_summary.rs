@@ -1040,14 +1040,16 @@ impl<'a> CallWalker<'a, '_> {
     ) {
         match &pat.kind {
             ast::PatternKind::Name(n) => {
-                self.bind_local_name(
-                    n.as_str(),
-                    None,
-                    false,
-                    scrutinee_params.to_vec(),
-                    scrutinee_cls.to_vec(),
-                    scrutinee_dyn,
-                );
+                if n != "None" && n != "Some" {
+                    self.bind_local_name(
+                        n.as_str(),
+                        None,
+                        false,
+                        scrutinee_params.to_vec(),
+                        scrutinee_cls.to_vec(),
+                        scrutinee_dyn,
+                    );
+                }
             }
             ast::PatternKind::Wildcard | ast::PatternKind::Literal(_) => {}
             ast::PatternKind::BindRef { pattern, .. } | ast::PatternKind::Deref { pattern, .. } => {

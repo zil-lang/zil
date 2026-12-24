@@ -416,6 +416,15 @@ pub fn infer_fn<'a>(
 
 impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     fn declare(&mut self, name: &str, ty: Ty, mutable: bool, span: Span) -> LocalId {
+        if name == "Some" || name == "None" {
+            self.error(
+                diag::NAME_DUPLICATE,
+                span,
+                format!(
+                    "cannot bind variable named `{name}`; `Some` and `None` are pre-imported `Option` constructors (rename the binding)"
+                ),
+            );
+        }
         let id = LocalId(self.locals.len() as u32);
         self.locals.push(LocalInfo {
             name: name.to_string(),
@@ -2804,6 +2813,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
 
     /// `Enum.Variant`, `Record`, `mod.Record`, or `mod.Enum.Variant`.
     fn resolve_variant_path(&mut self, path: &[String], span: Span) -> Option<(AdtRef, u32)> {
+        if path.len() == 1 {
+            if path[0] == "Some" {
+                return Some((AdtRef(0), 1));
+            }
+            if path[0] == "None" {
+                return Some((AdtRef(0), 0));
+            }
+        }
         if path.len() == 1
             && path[0] == "Self"
             && let Some(self_ty) = self.decl.self_ty

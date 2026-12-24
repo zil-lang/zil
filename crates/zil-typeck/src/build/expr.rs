@@ -2884,9 +2884,25 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     Rvalue::Discriminant(test_place.clone()),
                     span,
                 );
+                let mut mentioned = vec![false; count as usize];
+                for row in &rows {
+                    for (p, pat) in &row.cols {
+                        if *p == test_place
+                            && let PatKind::Adt { variant, .. } = &pat.kind
+                            && (*variant as usize) < mentioned.len()
+                        {
+                            mentioned[*variant as usize] = true;
+                        }
+                    }
+                }
+                let unmentioned_count = mentioned.iter().filter(|&&m| !m).count();
+                let use_otherwise = unmentioned_count >= 2;
                 let mut targets = Vec::new();
                 let mut specialized = Vec::new();
                 for v in 0..count {
+                    if use_otherwise && !mentioned[v as usize] {
+                        continue;
+                    }
                     let mut sub_rows = Vec::new();
                     for row in &rows {
                         let mut row = row.clone();
@@ -2923,18 +2939,27 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     targets.push((u128::from(v), bb));
                     specialized.push((bb, sub_rows));
                 }
-                let unreachable = self.new_block(span);
+                let otherwise = self.new_block(span);
                 self.terminate(
                     Terminator::Switch {
                         discr: Operand::Copy(Place::local(tag)),
                         arms: targets,
-                        otherwise: unreachable,
+                        otherwise,
                     },
                     span,
                 );
                 for (bb, sub_rows) in specialized {
                     self.cur = bb;
                     self.decide(sub_rows, match_arms, arm_blocks, arm_bindings, span);
+                }
+                if use_otherwise {
+                    let default_rows: Vec<Row<'t>> = rows
+                        .iter()
+                        .filter(|r| !r.cols.iter().any(|(p, _)| *p == test_place))
+                        .cloned()
+                        .collect();
+                    self.cur = otherwise;
+                    self.decide(default_rows, match_arms, arm_blocks, arm_bindings, span);
                 }
             }
             PatKind::Lit(_) => {

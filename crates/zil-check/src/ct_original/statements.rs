@@ -601,7 +601,9 @@ impl Checker<'_, '_, '_> {
                 }
                 Ok(())
             }
-            s::PatternKind::Constructor { path, arguments } => {
+            s::PatternKind::Constructor {
+                path, arguments, ..
+            } => {
                 if let Ty::Sum(members) = &value.ty {
                     let member = self.named_type(env, path, &[], false, span, depth + 1)?;
                     if members.iter().filter(|ty| **ty == member).count() != 1

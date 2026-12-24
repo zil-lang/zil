@@ -1528,20 +1528,34 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     ) -> Pat {
         let span = p.span;
         let kind = match &p.kind {
-            ast::PatternKind::Name(n) => match ref_mode {
-                Some(is_mut) => {
-                    let ref_ty = self.types.intern(TyData::Ref {
-                        region: None,
-                        mutable: is_mut,
-                        pointee: expected,
-                    });
-                    PatKind::RefBinding {
-                        local: self.declare(n, ref_ty, mutable, span),
-                        mutable: is_mut,
+            ast::PatternKind::Name(n) => {
+                if n == "None" {
+                    let args = self.fresh_args(AdtRef(0));
+                    let t = self.adt_ty(AdtRef(0), &args);
+                    self.unify(t, expected, span);
+                    PatKind::Adt {
+                        adt: AdtRef(0),
+                        variant: 0,
+                        args,
+                        fields: Vec::new(),
+                    }
+                } else {
+                    match ref_mode {
+                        Some(is_mut) => {
+                            let ref_ty = self.types.intern(TyData::Ref {
+                                region: None,
+                                mutable: is_mut,
+                                pointee: expected,
+                            });
+                            PatKind::RefBinding {
+                                local: self.declare(n, ref_ty, mutable, span),
+                                mutable: is_mut,
+                            }
+                        }
+                        None => PatKind::Binding(self.declare(n, expected, mutable, span)),
                     }
                 }
-                None => PatKind::Binding(self.declare(n, expected, mutable, span)),
-            },
+            }
             ast::PatternKind::Wildcard => PatKind::Wild,
             ast::PatternKind::Literal(l) => match self.literal(l, span) {
                 Some((lit, ty)) => {
@@ -1578,7 +1592,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     )
                 }
             }
-            ast::PatternKind::Constructor { path, arguments } => {
+            ast::PatternKind::Constructor {
+                path,
+                arguments,
+                has_parens,
+            } => {
                 let et = self.types.shallow(expected);
                 let et_norm = self.items.normalize_ty(et, self.types);
                 if let TyData::Union(members) = self.types.data(et_norm).clone() {
@@ -1630,12 +1648,18 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     let decl = &self.items.adt(adt).variants[variant as usize];
                     let shape = decl.shape;
                     let n = decl.fields.len();
-                    if shape == VariantShape::Record || n != arguments.len() {
-                        self.error(
-                            diag::MATCH_ARITY,
-                            span,
-                            "the pattern does not match the variant's fields",
-                        );
+                    let missing_zero_tuple_parens =
+                        shape == VariantShape::Tuple && n == 0 && !*has_parens;
+                    if shape == VariantShape::Record
+                        || n != arguments.len()
+                        || missing_zero_tuple_parens
+                    {
+                        let msg = if missing_zero_tuple_parens {
+                            "zero-field tuple variant pattern requires explicit `()`"
+                        } else {
+                            "the pattern does not match the variant's fields"
+                        };
+                        self.error(diag::MATCH_ARITY, span, msg);
                         return self.wild(expected, span);
                     }
                     let args = self.fresh_args(adt);
@@ -1778,13 +1802,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             } => {
                 let et = self.types.shallow(expected);
                 if !matches!(
-                    inner.kind,
-                    ast::PatternKind::Name(_) | ast::PatternKind::Wildcard
-                ) && let TyData::Ref {
-                    mutable: ty_mut,
-                    pointee,
-                    ..
-                } = self.types.data(et).clone()
+                    &inner.kind,
+                    ast::PatternKind::Name(n) if n != "None" && n != "Some"
+                ) && !matches!(inner.kind, ast::PatternKind::Wildcard)
+                    && let TyData::Ref {
+                        mutable: ty_mut,
+                        pointee,
+                        ..
+                    } = self.types.data(et).clone()
                 {
                     if *is_mut && !ty_mut {
                         self.error(

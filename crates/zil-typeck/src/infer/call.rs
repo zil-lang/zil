@@ -500,6 +500,73 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     }
                 }
             }
+            // Pre-imported `Some(v)` / `Some.<T>(v)` / `None()` Option constructors.
+            if path.len() == 1 && (path[0] == "Some" || path[0] == "None") {
+                let v_idx = if path[0] == "Some" { 1u32 } else { 0u32 };
+                let expected_arity = if v_idx == 1 { 1usize } else { 0usize };
+                if arguments.len() != expected_arity {
+                    self.error(
+                        diag::ENUM_ARITY,
+                        span,
+                        "the arguments do not match the variant's fields",
+                    );
+                    return self.err_expr(span);
+                }
+                let mut args = if let Some(exp_g) = explicit {
+                    if exp_g.len() != 1 {
+                        self.error(
+                            diag::TYPE_ARGUMENT,
+                            span,
+                            "`Option` constructor expects 1 type argument",
+                        );
+                        self.fresh_args(AdtRef(0))
+                    } else {
+                        match &exp_g[0] {
+                            ast::GenericArg::Type(t) => vec![self.resolve_written(t)],
+                            ast::GenericArg::Scope(_)
+                            | ast::GenericArg::Const(_)
+                            | ast::GenericArg::AssociatedBinding(_) => {
+                                self.unsupported("non-type generic arguments", span);
+                                vec![self.types.error()]
+                            }
+                        }
+                    }
+                } else {
+                    self.fresh_args(AdtRef(0))
+                };
+                if explicit.is_none()
+                    && let Some(exp) = expected
+                {
+                    let exp_norm = self.normalize(exp);
+                    if let TyData::Adt {
+                        adt: AdtRef(0),
+                        args: exp_args,
+                        ..
+                    } = self.types.data(exp_norm).clone()
+                        && exp_args.len() == 1
+                    {
+                        args = exp_args;
+                    }
+                }
+                let mut fields = Vec::with_capacity(arguments.len());
+                for (i, a) in arguments.iter().enumerate() {
+                    let ft = self.field_ty(AdtRef(0), v_idx, i as u32, &args);
+                    let value = self.infer_expected(&a.value, ft);
+                    let value = self.coerce_value(value, ft, a.span);
+                    fields.push(value);
+                }
+                let ty = self.adt_ty(AdtRef(0), &args);
+                return Expr {
+                    kind: ExprKind::Adt {
+                        adt: AdtRef(0),
+                        variant: v_idx,
+                        args,
+                        fields,
+                    },
+                    ty,
+                    span,
+                };
+            }
             if path.len() >= 2 && explicit.is_none() {
                 let (enum_path, variant) = (&path[..path.len() - 1], &path[path.len() - 1]);
                 let resolved_enum = if enum_path == ["Self"]
