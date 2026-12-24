@@ -68,6 +68,13 @@
       "zil-base"
     ],
     "zil-runtime": [],
+    "zil-prove": [
+      "zil-base",
+      "zil-syntax",
+      "zil-ir",
+      "zil-semantics",
+      "zil-check"
+    ],
     "zil-driver": [
       "zil-base",
       "zil-syntax",
@@ -76,6 +83,7 @@
       "zil-solve",
       "zil-check",
       "zil-interp",
+      "zil-prove",
       "zil-db",
       "zil-backend-c",
       "zil-backend-llvm",

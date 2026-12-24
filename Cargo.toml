@@ -13,6 +13,7 @@ members = [
   "crates/zil-llvm-api",
   "crates/zil-db",
   "crates/zil-interp",
+  "crates/zil-prove",
   "crates/zil-driver",
   "crates/zil-cli",
   "crates/zil-ide",
@@ -37,6 +38,7 @@ zil-backend-llvm = { path = "crates/zil-backend-llvm" }
 zil-llvm-api = { path = "crates/zil-llvm-api" }
 zil-db = { path = "crates/zil-db" }
 zil-interp = { path = "crates/zil-interp" }
+zil-prove = { path = "crates/zil-prove" }
 zil-driver = { path = "crates/zil-driver" }
 
 [workspace.lints.rust]

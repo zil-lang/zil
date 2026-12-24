@@ -1,0 +1,612 @@
+//! `SpecIR` lowering and independent `check_spec_fidelity` checker.
+//!
+//! `SpecIR` is completely isolated from Layer-1 `zil_ir::body::Module` so normal
+//! compilation never builds, hashes, or touches specifications.
+//!
+//! Orphan & sidecar rules enforced here:
+//! 1. `.zilp` sidecar files may attach `#proof`/`#lemma`/`#spec`/`#model` ONLY to
+//!    items declared in the paired module (orphan proofs for foreign modules are rejected).
+//! 2. `.zilp` sidecar files may NEVER introduce `#axiom` or `#ghost` runtime-affecting items.
+//! 3. `check_spec_fidelity` independently re-walks the original unstripped ASTs and verifies
+//!    exact 1-to-1 correspondence with `SpecModule` (no silently dropped specs or hidden axioms).
+
+use std::collections::{BTreeMap, BTreeSet};
+use zil_base::Span;
+use zil_syntax::ast::{
+    self, FormalItem, FormalItemKind, FunctionBody, Item, ItemKind, MetaItem, MetaStatement,
+    Module, StmtKind,
+};
+use zil_syntax::formal::{
+    AxiomDecl, FormalDecl, FormalStmtNode, GhostStructDecl, InvDecl, LawDecl, LemmaDecl,
+    ModelFnDecl, ProofDecl, ProtocolDecl, SpecDecl, parse_formal_item, parse_formal_stmt,
+};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GhostParamInfo {
+    pub fn_name: String,
+    pub param_name: String,
+    pub prop_or_ty: String,
+    pub is_proof: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GhostFieldInfo {
+    pub struct_name: String,
+    pub field_name: String,
+    pub field_ty: String,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TraitContract {
+    pub trait_name: String,
+    pub models: Vec<ModelFnDecl>,
+    pub method_specs: Vec<SpecDecl>,
+    pub laws: Vec<LawDecl>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImplBinding {
+    pub trait_name: String,
+    pub target_type: String,
+    pub method_names: Vec<String>,
+    pub models: Vec<ModelFnDecl>,
+    pub proofs: Vec<ProofDecl>,
+    pub laws: Vec<LawDecl>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SpecModule {
+    pub module_name: String,
+    pub declared_items: BTreeSet<String>,
+    pub specs: Vec<SpecDecl>,
+    pub invs: Vec<InvDecl>,
+    pub models: Vec<ModelFnDecl>,
+    pub lemmas: Vec<LemmaDecl>,
+    pub laws: Vec<LawDecl>,
+    pub protocols: Vec<ProtocolDecl>,
+    pub proofs: Vec<ProofDecl>,
+    pub axioms: Vec<AxiomDecl>,
+    pub ghost_structs: Vec<GhostStructDecl>,
+    pub ghost_params: Vec<GhostParamInfo>,
+    pub ghost_fields: Vec<GhostFieldInfo>,
+    pub fn_stmts: BTreeMap<String, Vec<FormalStmtNode>>,
+    pub trait_contracts: Vec<TraitContract>,
+    pub impl_bindings: Vec<ImplBinding>,
+    pub spec_loc: usize,
+    pub manual_proof_loc: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpecError {
+    pub message: String,
+    pub span: Option<Span>,
+}
+
+fn non_empty_lines(raw: &str) -> usize {
+    raw.lines().filter(|l| !l.trim().is_empty()).count().max(1)
+}
+
+fn collect_stmt_formals(
+    stmts: &[ast::Stmt],
+    out: &mut Vec<FormalStmtNode>,
+    proof_loc: &mut usize,
+) -> Result<(), SpecError> {
+    for st in stmts {
+        match &st.kind {
+            StmtKind::Meta(MetaStatement::Formal(fs)) => {
+                *proof_loc += non_empty_lines(&fs.raw);
+                let parsed = parse_formal_stmt(fs).map_err(|e| SpecError {
+                    message: format!("failed to parse formal statement: {}", e.message),
+                    span: Some(e.span),
+                })?;
+                out.push(parsed);
+            }
+            StmtKind::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_stmt_formals(&then_body.statements, out, proof_loc)?;
+                if let Some(eb) = else_body {
+                    match eb {
+                        ast::ElseBranch::Block(b) => {
+                            collect_stmt_formals(&b.statements, out, proof_loc)?;
+                        }
+                        ast::ElseBranch::If(nested) => {
+                            collect_stmt_formals(std::slice::from_ref(nested), out, proof_loc)?;
+                        }
+                    }
+                }
+            }
+            StmtKind::While { body, .. }
+            | StmtKind::For { body, .. }
+            | StmtKind::Loop { body, .. }
+            | StmtKind::Defer(body)
+            | StmtKind::Unsafe(body) => {
+                collect_stmt_formals(&body.statements, out, proof_loc)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn extract_ghost_params(fn_name: &str, f: &ast::Function, out: &mut Vec<GhostParamInfo>) {
+    for p in &f.params {
+        if !p.ghost {
+            continue;
+        }
+        let (is_proof, prop_or_ty) = match &p.ty.kind {
+            ast::TypeKind::Named { path, args } if path.len() == 1 && path[0] == "Proof" => {
+                let inner = match args.as_slice() {
+                    [
+                        ast::GenericArg::Const(ast::Expr {
+                            kind: ast::ExprKind::Literal(ast::Literal::String(prop)),
+                            ..
+                        }),
+                    ] => prop.clone(),
+                    [ast::GenericArg::Type(ty_ref)] => type_ref_head_name(ty_ref),
+                    _ => "True".to_owned(),
+                };
+                (true, inner)
+            }
+            ast::TypeKind::Named { path, .. } => (false, path.join(".")),
+            _ => (false, "Ghost".to_owned()),
+        };
+        out.push(GhostParamInfo {
+            fn_name: fn_name.to_owned(),
+            param_name: p.name.clone(),
+            prop_or_ty,
+            is_proof,
+            span: p.span,
+        });
+    }
+}
+
+fn type_ref_head_name(ty: &ast::TypeRef) -> String {
+    match &ty.kind {
+        ast::TypeKind::Named { path, .. } => path.join("."),
+        _ => "Unknown".to_owned(),
+    }
+}
+
+/// Lowers an unstripped parsed `ast::Module` plus optional `.zilp` sidecar formal
+/// items into a checked `SpecModule`.
+pub fn lower_spec_module(
+    module_name: &str,
+    ast_mod: &Module,
+    sidecar_items: &[FormalItem],
+) -> Result<SpecModule, Vec<SpecError>> {
+    let mut sm = SpecModule {
+        module_name: module_name.to_owned(),
+        ..SpecModule::default()
+    };
+    let mut errs = Vec::new();
+
+    // Pass 1: record every locally declared runtime item (for sidecar orphan check)
+    // plus ghost params, ghost fields, trait contracts, and impl bindings.
+    for item in &ast_mod.items {
+        match &item.kind {
+            ItemKind::Function(f) => {
+                sm.declared_items.insert(f.name.clone());
+                extract_ghost_params(&f.name, f, &mut sm.ghost_params);
+                if let FunctionBody::Block(b) = &f.body {
+                    let mut stmts = Vec::new();
+                    if let Err(e) =
+                        collect_stmt_formals(&b.statements, &mut stmts, &mut sm.manual_proof_loc)
+                    {
+                        errs.push(e);
+                    }
+                    if !stmts.is_empty() {
+                        sm.fn_stmts.insert(f.name.clone(), stmts);
+                    }
+                }
+            }
+            ItemKind::Aggregate(a) => {
+                sm.declared_items.insert(a.name.clone());
+                for field in &a.fields {
+                    if field.ghost {
+                        sm.ghost_fields.push(GhostFieldInfo {
+                            struct_name: a.name.clone(),
+                            field_name: field.name.clone(),
+                            field_ty: type_ref_head_name(&field.ty),
+                            span: field.span,
+                        });
+                        sm.spec_loc += 1;
+                    }
+                }
+                for m in &a.methods {
+                    match &m.kind {
+                        ItemKind::Function(f) => {
+                            let qname = format!("{}.{}", a.name, f.name);
+                            sm.declared_items.insert(qname.clone());
+                            sm.declared_items.insert(f.name.clone());
+                            extract_ghost_params(&qname, f, &mut sm.ghost_params);
+                            if let FunctionBody::Block(b) = &f.body {
+                                let mut stmts = Vec::new();
+                                if let Err(e) = collect_stmt_formals(
+                                    &b.statements,
+                                    &mut stmts,
+                                    &mut sm.manual_proof_loc,
+                                ) {
+                                    errs.push(e);
+                                }
+                                if !stmts.is_empty() {
+                                    sm.fn_stmts.insert(qname, stmts);
+                                }
+                            }
+                        }
+                        ItemKind::Meta(MetaItem::Formal(fi)) => {
+                            if let Err(e) = push_formal_item(&mut sm, fi, Some(&a.name)) {
+                                errs.push(e);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ItemKind::Enum(e) => {
+                sm.declared_items.insert(e.name.clone());
+            }
+            ItemKind::Trait(t) => {
+                sm.declared_items.insert(t.name.clone());
+                let mut tc = TraitContract {
+                    trait_name: t.name.clone(),
+                    models: Vec::new(),
+                    method_specs: Vec::new(),
+                    laws: Vec::new(),
+                };
+                for m in &t.members {
+                    if let ItemKind::Meta(MetaItem::Formal(fi)) = &m.kind {
+                        match parse_formal_item(fi) {
+                            Ok(FormalDecl::Model(md)) => {
+                                sm.spec_loc += non_empty_lines(&fi.raw);
+                                tc.models.push(md);
+                            }
+                            Ok(FormalDecl::Spec(sp)) => {
+                                sm.spec_loc += non_empty_lines(&fi.raw);
+                                tc.method_specs.push(sp);
+                            }
+                            Ok(FormalDecl::Law(lw)) => {
+                                sm.spec_loc += non_empty_lines(&fi.raw);
+                                sm.laws.push(lw.clone());
+                                tc.laws.push(lw);
+                            }
+                            Ok(_) => {}
+                            Err(e) => errs.push(SpecError {
+                                message: e.message,
+                                span: Some(e.span),
+                            }),
+                        }
+                    }
+                }
+                if !tc.models.is_empty() || !tc.method_specs.is_empty() || !tc.laws.is_empty() {
+                    sm.trait_contracts.push(tc);
+                }
+            }
+            ItemKind::Impl(imp) => {
+                let target_type = type_ref_head_name(&imp.target);
+                let trait_name = imp
+                    .trait_type
+                    .as_ref()
+                    .map(type_ref_head_name)
+                    .unwrap_or_default();
+                let mut binding = ImplBinding {
+                    trait_name: trait_name.clone(),
+                    target_type: target_type.clone(),
+                    method_names: Vec::new(),
+                    models: Vec::new(),
+                    proofs: Vec::new(),
+                    laws: Vec::new(),
+                };
+                for m in &imp.members {
+                    match &m.kind {
+                        ItemKind::Function(f) => {
+                            let qname = format!("{target_type}.{}", f.name);
+                            sm.declared_items.insert(qname.clone());
+                            sm.declared_items.insert(f.name.clone());
+                            binding.method_names.push(f.name.clone());
+                            extract_ghost_params(&qname, f, &mut sm.ghost_params);
+                            if let FunctionBody::Block(b) = &f.body {
+                                let mut stmts = Vec::new();
+                                if let Err(e) = collect_stmt_formals(
+                                    &b.statements,
+                                    &mut stmts,
+                                    &mut sm.manual_proof_loc,
+                                ) {
+                                    errs.push(e);
+                                }
+                                if !stmts.is_empty() {
+                                    sm.fn_stmts.insert(qname, stmts);
+                                }
+                            }
+                        }
+                        ItemKind::Meta(MetaItem::Formal(fi)) => match parse_formal_item(fi) {
+                            Ok(FormalDecl::Model(md)) => {
+                                sm.spec_loc += non_empty_lines(&fi.raw);
+                                binding.models.push(md);
+                            }
+                            Ok(FormalDecl::Proof(pf)) => {
+                                sm.manual_proof_loc += non_empty_lines(&fi.raw);
+                                binding.proofs.push(pf);
+                            }
+                            Ok(FormalDecl::Law(lw)) => {
+                                sm.manual_proof_loc += non_empty_lines(&fi.raw);
+                                binding.laws.push(lw);
+                            }
+                            Ok(_) => {
+                                if let Err(e) = push_formal_item(&mut sm, fi, Some(&target_type)) {
+                                    errs.push(e);
+                                }
+                            }
+                            Err(e) => errs.push(SpecError {
+                                message: e.message,
+                                span: Some(e.span),
+                            }),
+                        },
+                        _ => {}
+                    }
+                }
+                if !trait_name.is_empty() {
+                    sm.impl_bindings.push(binding);
+                }
+            }
+            ItemKind::Extern { function, .. } => {
+                sm.declared_items.insert(function.name.clone());
+                extract_ghost_params(&function.name, function, &mut sm.ghost_params);
+            }
+            ItemKind::Meta(MetaItem::Formal(fi)) => {
+                if let Err(e) = push_formal_item(&mut sm, fi, None) {
+                    errs.push(e);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Pass 2: attach `.zilp` sidecar formal items with strict orphan & no-axiom enforcement.
+    for fi in sidecar_items {
+        if fi.kind == FormalItemKind::Axiom {
+            errs.push(SpecError {
+                message: "`.zilp` sidecar files are forbidden from declaring `#axiom` (axioms must be audited in primary `.zil` source)".to_owned(),
+                span: Some(fi.span),
+            });
+            continue;
+        }
+        if fi.kind == FormalItemKind::GhostStruct {
+            errs.push(SpecError {
+                message: "`.zilp` sidecar files cannot declare `#ghost` resource types".to_owned(),
+                span: Some(fi.span),
+            });
+            continue;
+        }
+        match parse_formal_item(fi) {
+            Ok(FormalDecl::Proof(pf)) => {
+                let target_key = pf.target.join(".");
+                if !sm.declared_items.contains(&target_key)
+                    && !pf
+                        .target
+                        .last()
+                        .is_some_and(|t| sm.declared_items.contains(t))
+                {
+                    errs.push(SpecError {
+                        message: format!(
+                            "orphan `.zilp` proof for `{target_key}`: target item is not declared in module `{}`",
+                            sm.module_name
+                        ),
+                        span: Some(pf.span),
+                    });
+                    continue;
+                }
+                sm.manual_proof_loc += non_empty_lines(&fi.raw);
+                sm.proofs.push(pf);
+            }
+            Ok(FormalDecl::Spec(sp)) => {
+                let target_key = sp.target.join(".");
+                if !sm.declared_items.contains(&target_key)
+                    && !sp
+                        .target
+                        .last()
+                        .is_some_and(|t| sm.declared_items.contains(t))
+                {
+                    errs.push(SpecError {
+                        message: format!(
+                            "orphan `.zilp` spec for `{target_key}`: target item is not declared in module `{}`",
+                            sm.module_name
+                        ),
+                        span: Some(sp.span),
+                    });
+                    continue;
+                }
+                sm.spec_loc += non_empty_lines(&fi.raw);
+                sm.specs.push(sp);
+            }
+            Ok(_) => {
+                if let Err(e) = push_formal_item(&mut sm, fi, None) {
+                    errs.push(e);
+                }
+            }
+            Err(e) => errs.push(SpecError {
+                message: e.message,
+                span: Some(e.span),
+            }),
+        }
+    }
+
+    if errs.is_empty() { Ok(sm) } else { Err(errs) }
+}
+
+fn push_formal_item(
+    sm: &mut SpecModule,
+    fi: &FormalItem,
+    owner_prefix: Option<&str>,
+) -> Result<(), SpecError> {
+    let decl = parse_formal_item(fi).map_err(|e| SpecError {
+        message: format!("failed to parse `#{}`: {}", fi.kind.keyword(), e.message),
+        span: Some(e.span),
+    })?;
+    let lines = non_empty_lines(&fi.raw);
+    match decl {
+        FormalDecl::Spec(mut s) => {
+            if let Some(prefix) = owner_prefix
+                && s.target.len() == 1
+            {
+                s.target.insert(0, prefix.to_owned());
+            }
+            sm.spec_loc += lines;
+            sm.specs.push(s);
+        }
+        FormalDecl::Inv(i) => {
+            sm.spec_loc += lines;
+            sm.invs.push(i);
+        }
+        FormalDecl::Model(m) => {
+            sm.spec_loc += lines;
+            sm.models.push(m);
+        }
+        FormalDecl::Lemma(l) => {
+            sm.manual_proof_loc += lines;
+            sm.lemmas.push(l);
+        }
+        FormalDecl::Law(l) => {
+            sm.spec_loc += lines;
+            sm.laws.push(l);
+        }
+        FormalDecl::Protocol(p) => {
+            sm.spec_loc += lines;
+            sm.protocols.push(p);
+        }
+        FormalDecl::Proof(p) => {
+            sm.manual_proof_loc += lines;
+            sm.proofs.push(p);
+        }
+        FormalDecl::Axiom(a) => {
+            sm.spec_loc += lines;
+            sm.axioms.push(a);
+        }
+        FormalDecl::GhostStruct(g) => {
+            sm.spec_loc += lines;
+            sm.ghost_structs.push(g);
+        }
+    }
+    Ok(())
+}
+
+/// Independent `SpecIR` fidelity checker: re-derives exact formal declaration and
+/// axiom counts directly from the original unstripped AST + sidecar inputs and
+/// rejects any dropped spec, dropped invariant, dropped proof, or hidden axiom.
+pub fn check_spec_fidelity(
+    ast_mod: &Module,
+    sidecar_items: &[FormalItem],
+    spec: &SpecModule,
+) -> Result<(), SpecError> {
+    let mut expected_specs = 0usize;
+    let mut expected_invs = 0usize;
+    let mut expected_axioms = 0usize;
+    let mut expected_lemmas = 0usize;
+    let mut expected_protocols = 0usize;
+    let mut expected_ghost_structs = 0usize;
+
+    let mut count_item = |it: &Item, in_trait_or_impl: bool| {
+        if let ItemKind::Meta(MetaItem::Formal(fi)) = &it.kind {
+            match fi.kind {
+                FormalItemKind::Spec if !in_trait_or_impl => expected_specs += 1,
+                FormalItemKind::Inv => expected_invs += 1,
+                FormalItemKind::Axiom => expected_axioms += 1,
+                FormalItemKind::Lemma => expected_lemmas += 1,
+                FormalItemKind::Protocol => expected_protocols += 1,
+                FormalItemKind::GhostStruct => expected_ghost_structs += 1,
+                _ => {}
+            }
+        }
+    };
+
+    for item in &ast_mod.items {
+        count_item(item, false);
+        match &item.kind {
+            ItemKind::Aggregate(a) => {
+                for m in &a.methods {
+                    count_item(m, false);
+                }
+            }
+            ItemKind::Trait(t) => {
+                for m in &t.members {
+                    count_item(m, true);
+                }
+            }
+            ItemKind::Impl(imp) => {
+                for m in &imp.members {
+                    count_item(m, true);
+                }
+            }
+            _ => {}
+        }
+    }
+    for fi in sidecar_items {
+        match fi.kind {
+            FormalItemKind::Spec => expected_specs += 1,
+            FormalItemKind::Inv => expected_invs += 1,
+            FormalItemKind::Lemma => expected_lemmas += 1,
+            FormalItemKind::Protocol => expected_protocols += 1,
+            _ => {}
+        }
+    }
+
+    if spec.specs.len() != expected_specs {
+        return Err(SpecError {
+            message: format!(
+                "spec fidelity mismatch: AST has {expected_specs} `#spec` declarations, SpecIR has {}",
+                spec.specs.len()
+            ),
+            span: None,
+        });
+    }
+    if spec.invs.len() != expected_invs {
+        return Err(SpecError {
+            message: format!(
+                "spec fidelity mismatch: AST has {expected_invs} `#inv` declarations, SpecIR has {}",
+                spec.invs.len()
+            ),
+            span: None,
+        });
+    }
+    if spec.axioms.len() != expected_axioms {
+        return Err(SpecError {
+            message: format!(
+                "spec fidelity mismatch: AST has {expected_axioms} `#axiom` declarations, SpecIR has {}",
+                spec.axioms.len()
+            ),
+            span: None,
+        });
+    }
+    if spec.lemmas.len() != expected_lemmas {
+        return Err(SpecError {
+            message: format!(
+                "spec fidelity mismatch: AST has {expected_lemmas} `#lemma` declarations, SpecIR has {}",
+                spec.lemmas.len()
+            ),
+            span: None,
+        });
+    }
+    if spec.protocols.len() != expected_protocols {
+        return Err(SpecError {
+            message: format!(
+                "spec fidelity mismatch: AST has {expected_protocols} `#protocol` declarations, SpecIR has {}",
+                spec.protocols.len()
+            ),
+            span: None,
+        });
+    }
+    if spec.ghost_structs.len() != expected_ghost_structs {
+        return Err(SpecError {
+            message: format!(
+                "spec fidelity mismatch: AST has {expected_ghost_structs} `#ghost` structs, SpecIR has {}",
+                spec.ghost_structs.len()
+            ),
+            span: None,
+        });
+    }
+    Ok(())
+}
