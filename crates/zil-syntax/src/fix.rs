@@ -389,6 +389,7 @@ impl<'a> Migrator<'a> {
                         self.ensure_semi(item.span, edits);
                     }
                 }
+                MetaItem::Spec { .. } | MetaItem::Proof { .. } => {}
             },
         }
     }

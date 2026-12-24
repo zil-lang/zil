@@ -538,6 +538,29 @@ impl Printer {
                 self.expr(e);
                 self.push(";");
             }
+            MetaItem::Spec {
+                name, assume, body, ..
+            } => {
+                self.push("#spec");
+                if *assume {
+                    self.push(" assume");
+                }
+                if let Some(n) = name {
+                    self.push(" ");
+                    self.push(n);
+                }
+                self.push(" ");
+                self.token_tree(body);
+            }
+            MetaItem::Proof { name, body, .. } => {
+                self.push("#proof");
+                if let Some(n) = name {
+                    self.push(" ");
+                    self.push(n);
+                }
+                self.push(" ");
+                self.token_tree(body);
+            }
         }
     }
 
@@ -1876,6 +1899,10 @@ fn strip_item(item: &mut Item, z: Span) {
                 }
             }
             MetaItem::Emit(e) => strip_expr(e, z),
+            MetaItem::Spec { body, span, .. } | MetaItem::Proof { body, span, .. } => {
+                *span = z;
+                strip_token_tree(body, z);
+            }
         },
     }
 }

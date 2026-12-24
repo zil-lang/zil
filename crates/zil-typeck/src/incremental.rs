@@ -1961,7 +1961,22 @@ fn module_export_signature_fp_inner(
                     priv_callees,
                 );
             }
-            ast::ItemKind::Meta(_) => {
+            ast::ItemKind::Meta(ast::MetaItem::Proof { .. }) => {
+                // Private `#proof` anchors never alter runtime ABI or public export signatures.
+            }
+            ast::ItemKind::Meta(ast::MetaItem::Spec { name, assume, .. }) => {
+                if item.public || *assume {
+                    h.update(b"SPEC");
+                    h.update(&[u8::from(item.public), u8::from(*assume)]);
+                    if let Some(n) = name {
+                        hash_str(&mut h, n);
+                    }
+                    hash_span_slice(&mut h, src, item.span);
+                }
+            }
+            ast::ItemKind::Meta(
+                ast::MetaItem::If { .. } | ast::MetaItem::For { .. } | ast::MetaItem::Emit(_),
+            ) => {
                 h.update(b"META");
                 hash_span_slice(&mut h, src, item.span);
             }
@@ -1973,7 +1988,10 @@ fn module_export_signature_fp_inner(
 fn module_has_comptime(ast_mod: &ast::Module) -> bool {
     for item in &ast_mod.items {
         match &item.kind {
-            ast::ItemKind::Meta(_) => return true,
+            ast::ItemKind::Meta(ast::MetaItem::Spec { .. } | ast::MetaItem::Proof { .. }) => {}
+            ast::ItemKind::Meta(
+                ast::MetaItem::If { .. } | ast::MetaItem::For { .. } | ast::MetaItem::Emit(_),
+            ) => return true,
             ast::ItemKind::Function(f) => {
                 if fn_is_ct_type_ast(f) || fn_body_has_comptime(&f.body) {
                     return true;

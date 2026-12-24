@@ -23,11 +23,19 @@ mod thir;
 mod ty;
 
 pub use build::Limits;
+pub mod formal_interface;
 pub use effective_sig::{
     EffectiveAdtSig, EffectiveCallableBound, EffectiveCallableKind, EffectiveCallbackBound,
     EffectiveDomainBorrowDep, EffectiveFnSig, EffectiveGenericBound, EffectiveModuleSignature,
     EffectiveReceiverContract, EffectiveScopePerm, EffectiveSigBreak, EffectiveSuspendCondition,
     EffectiveTraitSig, Variance, check_effective_sig_compat, extract_effective_signature,
+};
+pub use formal_interface::{
+    ExternalAssumption, ExternalAssumptionKind, FormalFnSummary, FormalModuleInterface,
+    FormalProofBackend, FormalProofEntry, FormalSpecEntry, FormalVerificationReport,
+    FormalVerifyMode, ModifiableRange, ObligationOutcome, ProofStatus, TrustObligation,
+    TrustObligationKind, UnavailableProofBackend, UnverifiedReason, extract_formal_interface,
+    verify_formal_interface,
 };
 pub use incremental::{
     IncrementalBaseline, ModuleDepRecord, compute_module_dep_records, compute_reusable_modules,

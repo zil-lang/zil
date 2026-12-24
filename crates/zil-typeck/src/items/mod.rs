@@ -3186,7 +3186,12 @@ pub fn collect_program<'a>(
                     const_asts.push((mid, cid, c, item.span));
                     (&c.name, ItemRef::Const(cid))
                 }
-                ast::ItemKind::Meta(_) => {
+                ast::ItemKind::Meta(ast::MetaItem::Spec { .. } | ast::MetaItem::Proof { .. }) => {
+                    continue;
+                }
+                ast::ItemKind::Meta(
+                    ast::MetaItem::If { .. } | ast::MetaItem::For { .. } | ast::MetaItem::Emit(_),
+                ) => {
                     diags.push(diag::unsupported("meta items", item.span));
                     continue;
                 }

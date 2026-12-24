@@ -59,8 +59,12 @@ impl Parser<'_> {
                     if public || !attributes.is_empty() { return p.fail("E-PARSE-IMPORT-MODIFIER", "import does not accept item attributes or pub"); }
                     ItemKind::Import(p.import()?)
                 } else if p.at(Symbol::Hash) {
-                    if public || !attributes.is_empty() { return p.fail("E-PARSE-META-MODIFIER", "compile-time declaration does not accept item attributes or pub"); }
-                    ItemKind::Meta(p.meta_item()?)
+                    if !attributes.is_empty() { return p.fail("E-PARSE-META-MODIFIER", "compile-time declaration does not accept item attributes"); }
+                    let meta = p.meta_item()?;
+                    if public && !matches!(meta, MetaItem::Spec { .. }) {
+                        return p.fail("E-PARSE-META-MODIFIER", "only `#spec` may be declared `pub`; `#proof` and compile-time `#if`/`#for` declarations cannot be `pub`");
+                    }
+                    ItemKind::Meta(meta)
                 } else if !attributes.is_empty() {
                     return p.fail("E-PARSE-ATTRIBUTE-ATTACHMENT", "attributes require a following declaration, field, variant, or parameter");
                 } else { return p.fail("E-PARSE-MODULE-STATEMENT", "module scope requires a declaration; executable statements belong inside a function"); };
@@ -886,10 +890,48 @@ impl Parser<'_> {
             let value = self.expr(true)?;
             self.end()?;
             Ok(MetaItem::Emit(value))
+        } else if self.eat_word("spec") {
+            let start = self.last;
+            let assume = self.eat_word("assume");
+            let name = if self.peek().kind == TokenKind::Identifier {
+                let tok = self.bump();
+                Some(self.text(&tok).to_owned())
+            } else {
+                None
+            };
+            self.newlines();
+            if !self.at(Symbol::LBrace) {
+                return self.fail("E-PARSE-EXPECTED", "`#spec` requires a `{ ... }` body");
+            }
+            let body = self.token_tree()?;
+            Ok(MetaItem::Spec {
+                name,
+                assume,
+                body,
+                span: self.span_from(start),
+            })
+        } else if self.eat_word("proof") {
+            let start = self.last;
+            let name = if self.peek().kind == TokenKind::Identifier {
+                let tok = self.bump();
+                Some(self.text(&tok).to_owned())
+            } else {
+                None
+            };
+            self.newlines();
+            if !self.at(Symbol::LBrace) {
+                return self.fail("E-PARSE-EXPECTED", "`#proof` requires a `{ ... }` body");
+            }
+            let body = self.token_tree()?;
+            Ok(MetaItem::Proof {
+                name,
+                body,
+                span: self.span_from(start),
+            })
         } else {
             self.fail(
                 "E-PARSE-HASH-DISPATCH",
-                "declaration `#` requires if, for, or emit on the same logical line",
+                "declaration `#` requires if, for, emit, spec, or proof on the same logical line",
             )
         }
     }

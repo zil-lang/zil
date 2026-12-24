@@ -1,0 +1,783 @@
+//! Formal verification interface anchors (`ZIL-0.10 §7.4`).
+//!
+//! Shares canonical names, types, control-flow/CFG item anchors, and source spans
+//! between the compiler front-end and external proof backends (full Lean backend
+//! is deferred beyond 0.10):
+//! - `with` expresses permissions and effects (`sync`, `trust`, scope/field modifiable ranges).
+//! - `#spec` carries formal properties (and `#spec assume` declares named external assumptions).
+//! - `#proof` carries private proofs that never alter runtime ABI or public interface hashes.
+//! - `trust` is NEVER automatically an axiom or proof: strict verification reports every
+//!   unproved `trust` site, missing proof, unknown result, timeout, or unavailable backend
+//!   explicitly as `ProofStatus::Unverified(...)` and never marks it verified.
+
+use std::collections::BTreeMap;
+
+use zil_base::{Fingerprint, FingerprintBuilder, Span};
+use zil_syntax::ast;
+
+use crate::effective_sig::EffectiveModuleSignature;
+
+/// A single modifiable storage range declared on a public function via `with` contracts
+/// or exclusive borrow parameters (`T~`, `with @g~`, `with @g{...}`, `with self{...}`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ModifiableRange {
+    pub target: String,
+    pub detail: String,
+}
+
+/// Public formal interface summary for a single function, sharing canonical names,
+/// types, `with` contracts, modifiable ranges, and source span with the compiler.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormalFnSummary {
+    pub name: String,
+    pub param_types: Vec<String>,
+    pub result_type: String,
+    pub requires_trust: bool,
+    pub sync_only: bool,
+    pub modifiable_ranges: Vec<ModifiableRange>,
+    pub span: Span,
+}
+
+/// A `#spec` property anchor (`[pub] #spec [name] { ... }`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormalSpecEntry {
+    pub name: String,
+    pub public: bool,
+    pub body_text: String,
+    pub span: Span,
+}
+
+/// A private `#proof` anchor (`#proof [name] { ... }`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormalProofEntry {
+    pub name: String,
+    pub body_text: String,
+    pub span: Span,
+}
+
+/// A named external assumption (`#spec assume <name> { ... }` or `trust extern "C" fn <name>`),
+/// listed separately from verified obligations and never auto-discharged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalAssumption {
+    pub name: String,
+    pub kind: ExternalAssumptionKind,
+    pub detail: String,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalAssumptionKind {
+    SpecAssume,
+    TrustExtern,
+}
+
+/// A `trust` boundary (`trust { ... }` block or `with trust` function) that requires
+/// verification in strict mode (`trust` is never auto-axiomatized).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustObligation {
+    pub owner: String,
+    pub kind: TrustObligationKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrustObligationKind {
+    TrustBlock,
+    WithTrustDecl,
+}
+
+/// Fixed 0.10 formal verification interface summary for a module.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormalModuleInterface {
+    pub module_path: String,
+    pub public_functions: BTreeMap<String, FormalFnSummary>,
+    pub public_specs: Vec<FormalSpecEntry>,
+    pub private_specs: Vec<FormalSpecEntry>,
+    pub private_proofs: Vec<FormalProofEntry>,
+    pub named_external_assumptions: Vec<ExternalAssumption>,
+    pub trust_obligations: Vec<TrustObligation>,
+}
+
+impl FormalModuleInterface {
+    /// Deterministic fingerprint of the public formal interface:
+    /// covers public functions, `with` contracts, modifiable ranges, `pub #spec`
+    /// declarations, and named external assumptions.
+    ///
+    /// Private `#proof` blocks and private `#spec` blocks are intentionally excluded so
+    /// editing private proofs never invalidates downstream caches or changes runtime ABI.
+    pub fn public_interface_fingerprint(&self) -> Fingerprint {
+        let mut h = FingerprintBuilder::new();
+        h.update(b"ZIL-FORMAL-IFACE-V1");
+        hash_str(&mut h, &self.module_path);
+
+        h.update(&(self.public_functions.len() as u64).to_le_bytes());
+        for f in self.public_functions.values() {
+            h.update(b"FN");
+            hash_str(&mut h, &f.name);
+            h.update(&(f.param_types.len() as u64).to_le_bytes());
+            for pt in &f.param_types {
+                hash_str(&mut h, pt);
+            }
+            hash_str(&mut h, &f.result_type);
+            h.update(&[u8::from(f.requires_trust), u8::from(f.sync_only)]);
+            h.update(&(f.modifiable_ranges.len() as u64).to_le_bytes());
+            for mr in &f.modifiable_ranges {
+                hash_str(&mut h, &mr.target);
+                hash_str(&mut h, &mr.detail);
+            }
+        }
+
+        h.update(&(self.public_specs.len() as u64).to_le_bytes());
+        for sp in &self.public_specs {
+            h.update(b"PUBSPEC");
+            hash_str(&mut h, &sp.name);
+            hash_str(&mut h, &sp.body_text);
+        }
+
+        h.update(&(self.named_external_assumptions.len() as u64).to_le_bytes());
+        for a in &self.named_external_assumptions {
+            h.update(b"ASSUME");
+            h.update(&[match a.kind {
+                ExternalAssumptionKind::SpecAssume => 1,
+                ExternalAssumptionKind::TrustExtern => 2,
+            }]);
+            hash_str(&mut h, &a.name);
+            hash_str(&mut h, &a.detail);
+        }
+
+        h.digest()
+    }
+}
+
+/// Verification mode for formal proof obligations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormalVerifyMode {
+    /// Report unverified obligations without requiring `trust` axioms to be discharged.
+    Standard,
+    /// Strict verification: `trust` is never an axiom and every `#spec` and `trust`
+    /// obligation must be explicitly discharged by a proof backend.
+    Strict,
+}
+
+/// Explicit reason why a formal obligation was not verified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnverifiedReason {
+    MissingProof,
+    Unknown,
+    Timeout,
+    BackendUnavailable,
+    TrustNotAxiom,
+}
+
+/// Outcome of checking a single formal obligation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProofStatus {
+    Verified,
+    Unverified(UnverifiedReason),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObligationOutcome {
+    pub name: String,
+    pub span: Span,
+    pub status: ProofStatus,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormalVerificationReport {
+    pub module_path: String,
+    pub mode: FormalVerifyMode,
+    pub outcomes: Vec<ObligationOutcome>,
+    /// Named external assumptions kept strictly separate from verified obligations.
+    pub assumptions: Vec<ExternalAssumption>,
+}
+
+impl FormalVerificationReport {
+    /// True only if every obligation was explicitly `ProofStatus::Verified`.
+    /// Missing proofs, timeouts, unknown outcomes, unavailable backends, or unproved
+    /// `trust` obligations always return `false`.
+    pub fn all_verified(&self) -> bool {
+        self.outcomes
+            .iter()
+            .all(|o| o.status == ProofStatus::Verified)
+    }
+
+    pub fn unverified(&self) -> Vec<&ObligationOutcome> {
+        self.outcomes
+            .iter()
+            .filter(|o| o.status != ProofStatus::Verified)
+            .collect()
+    }
+}
+
+/// Hook for external proof backends (full Lean backend implemented separately).
+pub trait FormalProofBackend {
+    fn check_spec(
+        &self,
+        spec: &FormalSpecEntry,
+        proof: &FormalProofEntry,
+        iface: &FormalModuleInterface,
+    ) -> ProofStatus;
+
+    fn check_trust(
+        &self,
+        obligation: &TrustObligation,
+        iface: &FormalModuleInterface,
+    ) -> ProofStatus;
+}
+
+/// Default 0.10 backend placeholder: always reports `Unverified(BackendUnavailable)`
+/// rather than silently passing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UnavailableProofBackend;
+
+impl FormalProofBackend for UnavailableProofBackend {
+    fn check_spec(
+        &self,
+        _spec: &FormalSpecEntry,
+        _proof: &FormalProofEntry,
+        _iface: &FormalModuleInterface,
+    ) -> ProofStatus {
+        ProofStatus::Unverified(UnverifiedReason::BackendUnavailable)
+    }
+
+    fn check_trust(
+        &self,
+        _obligation: &TrustObligation,
+        _iface: &FormalModuleInterface,
+    ) -> ProofStatus {
+        ProofStatus::Unverified(UnverifiedReason::TrustNotAxiom)
+    }
+}
+
+/// Extract the 0.10 formal verification interface from a parsed module, its source text,
+/// and its computed `EffectiveModuleSignature`.
+pub fn extract_formal_interface(
+    module_path: &str,
+    ast_mod: &ast::Module,
+    source_text: &str,
+    eff_sig: &EffectiveModuleSignature,
+) -> FormalModuleInterface {
+    let mut public_functions = BTreeMap::new();
+    let mut public_specs = Vec::new();
+    let mut private_specs = Vec::new();
+    let mut private_proofs = Vec::new();
+    let mut named_external_assumptions = Vec::new();
+    let mut trust_obligations = Vec::new();
+
+    for item in &ast_mod.items {
+        match &item.kind {
+            ast::ItemKind::Function(f) => {
+                if item.public
+                    && let Some(ef) = eff_sig.functions.get(&f.name)
+                {
+                    let mut modifiable_ranges = collect_modifiable_ranges(f, ef);
+                    modifiable_ranges.sort();
+                    modifiable_ranges.dedup();
+                    public_functions.insert(
+                        f.name.clone(),
+                        FormalFnSummary {
+                            name: f.name.clone(),
+                            param_types: ef.param_types.clone(),
+                            result_type: ef.result_type.clone(),
+                            requires_trust: ef.requires_trust,
+                            sync_only: f.with_contract.as_ref().is_some_and(|c| {
+                                c.items
+                                    .iter()
+                                    .any(|it| matches!(it, ast::ContractItem::Sync(_)))
+                            }),
+                            modifiable_ranges,
+                            span: f.span,
+                        },
+                    );
+                }
+                if f.with_contract.as_ref().is_some_and(|c| {
+                    c.items
+                        .iter()
+                        .any(|it| matches!(it, ast::ContractItem::Trust(_)))
+                }) {
+                    trust_obligations.push(TrustObligation {
+                        owner: f.name.clone(),
+                        kind: TrustObligationKind::WithTrustDecl,
+                        span: f.span,
+                    });
+                }
+                collect_fn_trust_blocks(&f.name, &f.body, &mut trust_obligations);
+            }
+            ast::ItemKind::Extern {
+                abi,
+                trusted,
+                function,
+            } => {
+                if *trusted {
+                    named_external_assumptions.push(ExternalAssumption {
+                        name: function.name.clone(),
+                        kind: ExternalAssumptionKind::TrustExtern,
+                        detail: format!("trust extern {abi} fn {}", function.name),
+                        span: item.span,
+                    });
+                }
+            }
+            ast::ItemKind::Meta(ast::MetaItem::Spec {
+                name,
+                assume,
+                body,
+                span,
+            }) => {
+                let body_text = slice_span(source_text, body.span);
+                let label = name
+                    .clone()
+                    .unwrap_or_else(|| format!("spec@{}", span.start));
+                if *assume {
+                    named_external_assumptions.push(ExternalAssumption {
+                        name: label,
+                        kind: ExternalAssumptionKind::SpecAssume,
+                        detail: body_text,
+                        span: *span,
+                    });
+                } else {
+                    let entry = FormalSpecEntry {
+                        name: label,
+                        public: item.public,
+                        body_text,
+                        span: *span,
+                    };
+                    if item.public {
+                        public_specs.push(entry);
+                    } else {
+                        private_specs.push(entry);
+                    }
+                }
+            }
+            ast::ItemKind::Meta(ast::MetaItem::Proof { name, body, span }) => {
+                let body_text = slice_span(source_text, body.span);
+                let label = name
+                    .clone()
+                    .unwrap_or_else(|| format!("proof@{}", span.start));
+                private_proofs.push(FormalProofEntry {
+                    name: label,
+                    body_text,
+                    span: *span,
+                });
+            }
+            ast::ItemKind::Aggregate(a) => {
+                for m in &a.methods {
+                    if let ast::ItemKind::Function(f) = &m.kind {
+                        let owner = format!("{}.{}", a.name, f.name);
+                        if f.with_contract.as_ref().is_some_and(|c| {
+                            c.items
+                                .iter()
+                                .any(|it| matches!(it, ast::ContractItem::Trust(_)))
+                        }) {
+                            trust_obligations.push(TrustObligation {
+                                owner: owner.clone(),
+                                kind: TrustObligationKind::WithTrustDecl,
+                                span: f.span,
+                            });
+                        }
+                        collect_fn_trust_blocks(&owner, &f.body, &mut trust_obligations);
+                    }
+                }
+            }
+            ast::ItemKind::Impl(imp) => {
+                for m in &imp.members {
+                    if let ast::ItemKind::Function(f) = &m.kind {
+                        let owner = format!("impl::{}", f.name);
+                        if f.with_contract.as_ref().is_some_and(|c| {
+                            c.items
+                                .iter()
+                                .any(|it| matches!(it, ast::ContractItem::Trust(_)))
+                        }) {
+                            trust_obligations.push(TrustObligation {
+                                owner: owner.clone(),
+                                kind: TrustObligationKind::WithTrustDecl,
+                                span: f.span,
+                            });
+                        }
+                        collect_fn_trust_blocks(&owner, &f.body, &mut trust_obligations);
+                    }
+                }
+            }
+            ast::ItemKind::Import(_)
+            | ast::ItemKind::Enum(_)
+            | ast::ItemKind::Trait(_)
+            | ast::ItemKind::TypeAlias(_)
+            | ast::ItemKind::Const(_)
+            | ast::ItemKind::Meta(
+                ast::MetaItem::If { .. } | ast::MetaItem::For { .. } | ast::MetaItem::Emit(_),
+            ) => {}
+        }
+    }
+
+    FormalModuleInterface {
+        module_path: module_path.to_string(),
+        public_functions,
+        public_specs,
+        private_specs,
+        private_proofs,
+        named_external_assumptions,
+        trust_obligations,
+    }
+}
+
+/// Evaluate all formal obligations in `iface` using `backend` under `mode`.
+pub fn verify_formal_interface(
+    iface: &FormalModuleInterface,
+    mode: FormalVerifyMode,
+    backend: &dyn FormalProofBackend,
+) -> FormalVerificationReport {
+    let mut outcomes = Vec::new();
+    let all_specs = iface.public_specs.iter().chain(iface.private_specs.iter());
+
+    for spec in all_specs {
+        let matched = iface.private_proofs.iter().find(|p| p.name == spec.name);
+        let (status, detail) = match matched {
+            None => (
+                ProofStatus::Unverified(UnverifiedReason::MissingProof),
+                format!(
+                    "no matching `#proof {}` found for `#spec {}`",
+                    spec.name, spec.name
+                ),
+            ),
+            Some(proof) => {
+                let st = backend.check_spec(spec, proof, iface);
+                let msg = match st {
+                    ProofStatus::Verified => format!("spec `{}` verified", spec.name),
+                    ProofStatus::Unverified(reason) => {
+                        format!("spec `{}` unverified ({reason:?})", spec.name)
+                    }
+                };
+                (st, msg)
+            }
+        };
+        outcomes.push(ObligationOutcome {
+            name: spec.name.clone(),
+            span: spec.span,
+            status,
+            detail,
+        });
+    }
+
+    if mode == FormalVerifyMode::Strict {
+        for ob in &iface.trust_obligations {
+            let st = backend.check_trust(ob, iface);
+            let detail = match st {
+                ProofStatus::Verified => format!("trust obligation `{}` verified", ob.owner),
+                ProofStatus::Unverified(reason) => format!(
+                    "trust obligation `{}` ({:?}) is not an axiom and remains unverified ({reason:?})",
+                    ob.owner, ob.kind
+                ),
+            };
+            outcomes.push(ObligationOutcome {
+                name: ob.owner.clone(),
+                span: ob.span,
+                status: st,
+                detail,
+            });
+        }
+    }
+
+    FormalVerificationReport {
+        module_path: iface.module_path.clone(),
+        mode,
+        outcomes,
+        assumptions: iface.named_external_assumptions.clone(),
+    }
+}
+
+fn collect_modifiable_ranges(
+    f: &ast::Function,
+    ef: &crate::effective_sig::EffectiveFnSig,
+) -> Vec<ModifiableRange> {
+    let mut out = Vec::new();
+    for (p, pty) in f.params.iter().zip(ef.param_types.iter()) {
+        if matches!(p.ty.kind, ast::TypeKind::Ref { unique: true, .. }) {
+            out.push(ModifiableRange {
+                target: format!("param:{}", p.name),
+                detail: pty.clone(),
+            });
+        }
+    }
+    if let Some(c) = &f.with_contract {
+        for item in &c.items {
+            if let ast::ContractItem::Access(acc) = item {
+                let target = match &acc.scope {
+                    ast::AccessTarget::Scope(sr) => format!("@{}", sr.path.join(".")),
+                    ast::AccessTarget::SelfReceiver => "self".to_string(),
+                };
+                match &acc.mode {
+                    ast::AccessMode::Read => {}
+                    ast::AccessMode::Write => out.push(ModifiableRange {
+                        target,
+                        detail: "write_all".to_string(),
+                    }),
+                    ast::AccessMode::Fields(fields) => {
+                        for fa in fields {
+                            match fa {
+                                ast::FieldAccess::Place(_) => out.push(ModifiableRange {
+                                    target: target.clone(),
+                                    detail: "place".to_string(),
+                                }),
+                                ast::FieldAccess::Field {
+                                    path,
+                                    wildcard,
+                                    unique: true,
+                                    ..
+                                } => out.push(ModifiableRange {
+                                    target: target.clone(),
+                                    detail: if *wildcard {
+                                        "write:*".to_string()
+                                    } else {
+                                        format!("write:{}", path.join("."))
+                                    },
+                                }),
+                                ast::FieldAccess::Field { unique: false, .. } => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_fn_trust_blocks(owner: &str, body: &ast::FunctionBody, out: &mut Vec<TrustObligation>) {
+    match body {
+        ast::FunctionBody::Block(b) => collect_block_trust_blocks(owner, b, out),
+        ast::FunctionBody::Expression(e) => collect_expr_trust_blocks(owner, e, out),
+        ast::FunctionBody::Declaration => {}
+    }
+}
+
+fn collect_block_trust_blocks(owner: &str, b: &ast::Block, out: &mut Vec<TrustObligation>) {
+    for stmt in &b.statements {
+        match &stmt.kind {
+            ast::StmtKind::Binding { value, .. } => collect_expr_trust_blocks(owner, value, out),
+            ast::StmtKind::Assign { target, value, .. }
+            | ast::StmtKind::CoalesceAssign { target, value }
+            | ast::StmtKind::XorAssign { target, value } => {
+                collect_expr_trust_blocks(owner, target, out);
+                collect_expr_trust_blocks(owner, value, out);
+            }
+            ast::StmtKind::Expression { expr, .. } | ast::StmtKind::Discard(expr) => {
+                collect_expr_trust_blocks(owner, expr, out);
+            }
+            ast::StmtKind::Defer(body) => collect_block_trust_blocks(owner, body, out),
+            ast::StmtKind::Empty => {}
+            ast::StmtKind::Meta(ms) => match ms {
+                ast::MetaStatement::If {
+                    condition,
+                    then_body,
+                    else_body,
+                } => {
+                    collect_expr_trust_blocks(owner, condition, out);
+                    collect_block_trust_blocks(owner, then_body, out);
+                    if let Some(eb) = else_body {
+                        collect_block_trust_blocks(owner, eb, out);
+                    }
+                }
+                ast::MetaStatement::For { iterable, body, .. } => {
+                    collect_expr_trust_blocks(owner, iterable, out);
+                    collect_block_trust_blocks(owner, body, out);
+                }
+                ast::MetaStatement::Emit(e) => collect_expr_trust_blocks(owner, e, out),
+            },
+        }
+    }
+    if let Some(tail) = &b.tail {
+        collect_expr_trust_blocks(owner, tail, out);
+    }
+}
+
+fn collect_expr_trust_blocks(owner: &str, e: &ast::Expr, out: &mut Vec<TrustObligation>) {
+    match &e.kind {
+        ast::ExprKind::Unsafe(b) => {
+            out.push(TrustObligation {
+                owner: owner.to_string(),
+                kind: TrustObligationKind::TrustBlock,
+                span: e.span,
+            });
+            collect_block_trust_blocks(owner, b, out);
+        }
+        ast::ExprKind::Block { block, .. }
+        | ast::ExprKind::Loop { body: block, .. }
+        | ast::ExprKind::Merge { body: block, .. }
+        | ast::ExprKind::SyncBlock { block }
+        | ast::ExprKind::SerialBlock { body: block, .. }
+        | ast::ExprKind::MetaBlock { block, .. } => {
+            collect_block_trust_blocks(owner, block, out);
+        }
+        ast::ExprKind::If {
+            condition,
+            then_body,
+            else_body,
+        } => {
+            match condition.as_ref() {
+                ast::Condition::Expression(c) => collect_expr_trust_blocks(owner, c, out),
+                ast::Condition::Let { value, .. } => collect_expr_trust_blocks(owner, value, out),
+            }
+            collect_block_trust_blocks(owner, then_body, out);
+            if let Some(eb) = else_body {
+                collect_expr_trust_blocks(owner, eb, out);
+            }
+        }
+        ast::ExprKind::While {
+            condition, body, ..
+        } => {
+            match condition.as_ref() {
+                ast::Condition::Expression(c) => collect_expr_trust_blocks(owner, c, out),
+                ast::Condition::Let { value, .. } => collect_expr_trust_blocks(owner, value, out),
+            }
+            collect_block_trust_blocks(owner, body, out);
+        }
+        ast::ExprKind::For { iterable, body, .. } => {
+            collect_expr_trust_blocks(owner, iterable, out);
+            collect_block_trust_blocks(owner, body, out);
+        }
+        ast::ExprKind::Match { value, arms } => {
+            collect_expr_trust_blocks(owner, value, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_expr_trust_blocks(owner, g, out);
+                }
+                collect_expr_trust_blocks(owner, &arm.body, out);
+            }
+        }
+        ast::ExprKind::Select { arms } => {
+            for arm in arms {
+                collect_expr_trust_blocks(owner, &arm.candidate, out);
+                collect_expr_trust_blocks(owner, &arm.handler, out);
+            }
+        }
+        ast::ExprKind::Closure { body, .. } => collect_expr_trust_blocks(owner, body, out),
+        ast::ExprKind::Go { body, .. } => match body {
+            ast::GoBody::Block(b) => collect_block_trust_blocks(owner, b, out),
+            ast::GoBody::Expr(inner) => collect_expr_trust_blocks(owner, inner, out),
+        },
+        ast::ExprKind::Call {
+            callee, arguments, ..
+        } => {
+            collect_expr_trust_blocks(owner, callee, out);
+            for a in arguments {
+                collect_expr_trust_blocks(owner, &a.value, out);
+            }
+        }
+        ast::ExprKind::Binary { left, right, .. }
+        | ast::ExprKind::Coalesce {
+            expr: left,
+            else_expr: right,
+        }
+        | ast::ExprKind::Xor { left, right }
+        | ast::ExprKind::Pipeline {
+            input: left,
+            target: right,
+        } => {
+            collect_expr_trust_blocks(owner, left, out);
+            collect_expr_trust_blocks(owner, right, out);
+        }
+        ast::ExprKind::Group(inner)
+        | ast::ExprKind::Ascribed { value: inner, .. }
+        | ast::ExprKind::Not { expr: inner }
+        | ast::ExprKind::Neg { expr: inner }
+        | ast::ExprKind::Borrow { expr: inner, .. }
+        | ast::ExprKind::Deref { expr: inner }
+        | ast::ExprKind::Place { expr: inner, .. }
+        | ast::ExprKind::AddrOf { expr: inner, .. }
+        | ast::ExprKind::Propagate { expr: inner }
+        | ast::ExprKind::Member { object: inner, .. }
+        | ast::ExprKind::TypeApply { callee: inner, .. }
+        | ast::ExprKind::NumericCast { expr: inner, .. }
+        | ast::ExprKind::MetaEval(inner)
+        | ast::ExprKind::MetaSplice(inner) => collect_expr_trust_blocks(owner, inner, out),
+        ast::ExprKind::Return(opt) | ast::ExprKind::Break { value: opt, .. } => {
+            if let Some(v) = opt {
+                collect_expr_trust_blocks(owner, v, out);
+            }
+        }
+        ast::ExprKind::Tuple(xs) | ast::ExprKind::Array(xs) => {
+            for x in xs {
+                collect_expr_trust_blocks(owner, x, out);
+            }
+        }
+        ast::ExprKind::ArrayRepeat { value, length } => {
+            collect_expr_trust_blocks(owner, value, out);
+            collect_expr_trust_blocks(owner, length, out);
+        }
+        ast::ExprKind::Index { object, index } => {
+            collect_expr_trust_blocks(owner, object, out);
+            collect_expr_trust_blocks(owner, index, out);
+        }
+        ast::ExprKind::Slice {
+            object, start, end, ..
+        } => {
+            collect_expr_trust_blocks(owner, object, out);
+            if let Some(s) = start {
+                collect_expr_trust_blocks(owner, s, out);
+            }
+            if let Some(en) = end {
+                collect_expr_trust_blocks(owner, en, out);
+            }
+        }
+        ast::ExprKind::Record { ty, base, fields } => {
+            if let Some(t) = ty {
+                collect_expr_trust_blocks(owner, t, out);
+            }
+            if let Some(b) = base {
+                collect_expr_trust_blocks(owner, b, out);
+            }
+            for f in fields {
+                if let Some(v) = &f.value {
+                    collect_expr_trust_blocks(owner, v, out);
+                }
+            }
+        }
+        ast::ExprKind::OptionalChain { expr, postfix } => {
+            collect_expr_trust_blocks(owner, expr, out);
+            for step in postfix {
+                match step {
+                    ast::ChainStep::Call { arguments, .. } => {
+                        for a in arguments {
+                            collect_expr_trust_blocks(owner, &a.value, out);
+                        }
+                    }
+                    ast::ChainStep::Index { index, .. } => {
+                        collect_expr_trust_blocks(owner, index.as_ref(), out);
+                    }
+                    ast::ChainStep::Slice { start, end, .. } => {
+                        if let Some(s) = start {
+                            collect_expr_trust_blocks(owner, s.as_ref(), out);
+                        }
+                        if let Some(en) = end {
+                            collect_expr_trust_blocks(owner, en.as_ref(), out);
+                        }
+                    }
+                    ast::ChainStep::Member { .. }
+                    | ast::ChainStep::TypeApply { .. }
+                    | ast::ChainStep::NumericCast { .. }
+                    | ast::ChainStep::Deref { .. }
+                    | ast::ChainStep::Borrow { .. }
+                    | ast::ChainStep::AddrOf { .. }
+                    | ast::ChainStep::Place { .. }
+                    | ast::ChainStep::Propagate { .. } => {}
+                }
+            }
+        }
+        ast::ExprKind::Literal(_)
+        | ast::ExprKind::Name(_)
+        | ast::ExprKind::ReceiverMember(_)
+        | ast::ExprKind::Continue(_)
+        | ast::ExprKind::Quote { .. }
+        | ast::ExprKind::SyntaxExt { .. } => {}
+    }
+}
+
+fn slice_span(src: &str, span: Span) -> String {
+    src.get(span.start..span.end).unwrap_or("").to_string()
+}
+
+fn hash_str(h: &mut FingerprintBuilder, s: &str) {
+    h.update(&(s.len() as u64).to_le_bytes());
+    h.update(s.as_bytes());
+}

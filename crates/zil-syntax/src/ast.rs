@@ -1077,6 +1077,19 @@ pub enum MetaItem {
         items: Vec<Item>,
     },
     Emit(Expr),
+    /// Formal specification anchor (`[pub] #spec [assume] [name] { ... }`).
+    Spec {
+        name: Option<String>,
+        assume: bool,
+        body: TokenTree,
+        span: Span,
+    },
+    /// Private formal proof anchor (`#proof [name] { ... }`); never alters runtime ABI.
+    Proof {
+        name: Option<String>,
+        body: TokenTree,
+        span: Span,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]

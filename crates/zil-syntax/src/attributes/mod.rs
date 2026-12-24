@@ -260,7 +260,7 @@ impl Validator<'_> {
                             self.defer_generated(item);
                         }
                     }
-                    MetaItem::Emit(_) => {}
+                    MetaItem::Emit(_) | MetaItem::Spec { .. } | MetaItem::Proof { .. } => {}
                 },
                 _ => {}
             }

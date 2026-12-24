@@ -1,0 +1,301 @@
+//! Tests for ZIL-0.10 Section 7.4 formal verification interface anchors:
+//! - `#spec` / `pub #spec` / `#spec assume` / `#proof` parsing, roundtrip, and zero-runtime-ABI compilation
+//! - Public contract & modifiable-range summary + incremental cache invalidation vs private `#proof` invariance
+//! - `trust` is never auto-axiomatized; strict verification reports missing/unknown/timeout/unavailable/trust explicitly as unverified
+//! - Named external assumptions listed separately from verified outcomes
+
+use std::path::PathBuf;
+use std::process::Command;
+
+use zil_base::{FileId, ModuleId, ResultCategory, SourceUnit};
+use zil_driver::{
+    CodegenOptions, CompilationSession, CompileOptions, NativeBackend, Optimization, Stage,
+};
+use zil_typeck::{
+    ExternalAssumptionKind, FormalModuleInterface, FormalProofBackend, FormalProofEntry,
+    FormalSpecEntry, FormalVerifyMode, ProofStatus, TrustObligation, UnavailableProofBackend,
+    UnverifiedReason, extract_effective_signature, extract_formal_interface,
+    module_export_signature_fp, verify_formal_interface,
+};
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("zil-final-formal-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn dual_configs() -> Vec<(&'static str, NativeBackend, Optimization)> {
+    let mut configs = vec![
+        ("clang-o0", NativeBackend::Clang, Optimization::O0),
+        ("clang-o2", NativeBackend::Clang, Optimization::O2),
+    ];
+    if cfg!(feature = "llvm-api") {
+        configs.push(("llvmapi-o0", NativeBackend::LlvmApi, Optimization::O0));
+        configs.push(("llvmapi-o2", NativeBackend::LlvmApi, Optimization::O2));
+    }
+    configs
+}
+
+#[test]
+fn formal_spec_proof_interface_abi_invariance_and_strict_unverified_reporting() {
+    let src_v1 = r#"
+trust extern "C" fn abs(x: i32) -> i32;
+
+pub #spec inc_post { ensures result == x + 1 }
+#spec assume c_abs_total { forall x: i32, x != i32.MIN => abs(x) >= 0 }
+#spec missing_proof_prop { forall n: i32, n + 0 == n }
+
+#proof inc_post {
+    by omega;
+}
+
+pub fn inc(x: i32) -> i32 with sync => x + 1;
+
+pub fn bump(v: i32~) with sync {
+    v += 1;
+}
+
+pub fn read_raw(p: i32^&) -> i32 with trust {
+    trust { p.* }
+}
+
+fn main() -> i32 {
+    var x = 40;
+    bump(x~);
+    let r = x.^&;
+    let y = trust { read_raw(r) };
+    inc(y) + abs(-3) // 42 + 3 = 45
+}
+"#;
+
+    // v2 modifies ONLY the private `#proof` body: public formal interface fingerprint,
+    // effective module signature fingerprint, and incremental export signature MUST stay identical.
+    let src_v2_private_proof_edit = src_v1.replace("by omega;", "by simp; linarith;");
+
+    // v3 modifies `pub #spec inc_post`: MUST invalidate both formal interface & incremental export fingerprint.
+    let src_v3_public_spec_edit = src_v1.replace("ensures result == x + 1", "ensures result > x");
+
+    // 1. Roundtrip parse & print
+    let u1 = SourceUnit::new(FileId(0), ModuleId(0), "formal.zil", src_v1);
+    let p1 = zil_syntax::parse(&u1);
+    assert!(p1.is_ok(), "{:?}", p1.diagnostics);
+    let printed = zil_syntax::print::print_module(&p1.module);
+    let u1_rt = SourceUnit::new(FileId(0), ModuleId(0), "formal.zil", printed.clone());
+    let p1_rt = zil_syntax::parse(&u1_rt);
+    assert!(
+        p1_rt.is_ok(),
+        "roundtrip failed:\n{printed}\n{:?}",
+        p1_rt.diagnostics
+    );
+
+    // 2. `pub #proof` is rejected
+    let bad_pub_proof = SourceUnit::new(
+        FileId(0),
+        ModuleId(0),
+        "bad.zil",
+        "pub #proof p { by trivial; } fn main() -> i32 { 0 }",
+    );
+    let bad_res = zil_syntax::parse(&bad_pub_proof);
+    assert!(
+        bad_res
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E-PARSE-META-MODIFIER"),
+        "expected E-PARSE-META-MODIFIER for `pub #proof`, got: {:?}",
+        bad_res.diagnostics
+    );
+
+    // 3. Extract formal interface + effective signatures + incremental export fingerprints
+    let u2 = SourceUnit::new(
+        FileId(0),
+        ModuleId(0),
+        "formal.zil",
+        src_v2_private_proof_edit.clone(),
+    );
+    let p2 = zil_syntax::parse(&u2);
+    assert!(p2.is_ok());
+
+    let u3 = SourceUnit::new(
+        FileId(0),
+        ModuleId(0),
+        "formal.zil",
+        src_v3_public_spec_edit.clone(),
+    );
+    let p3 = zil_syntax::parse(&u3);
+    assert!(p3.is_ok());
+
+    let eff1 = extract_effective_signature(
+        &[zil_typeck::ModuleInput {
+            path: "formal".into(),
+            ast: &p1.module,
+        }],
+        0,
+        src_v1,
+    )
+    .expect("eff1");
+    let eff2 = extract_effective_signature(
+        &[zil_typeck::ModuleInput {
+            path: "formal".into(),
+            ast: &p2.module,
+        }],
+        0,
+        &src_v2_private_proof_edit,
+    )
+    .expect("eff2");
+    let eff3 = extract_effective_signature(
+        &[zil_typeck::ModuleInput {
+            path: "formal".into(),
+            ast: &p3.module,
+        }],
+        0,
+        &src_v3_public_spec_edit,
+    )
+    .expect("eff3");
+
+    let iface1 = extract_formal_interface("formal", &p1.module, src_v1, &eff1);
+    let iface2 = extract_formal_interface("formal", &p2.module, &src_v2_private_proof_edit, &eff2);
+    let iface3 = extract_formal_interface("formal", &p3.module, &src_v3_public_spec_edit, &eff3);
+
+    // Private proof edit preserves runtime ABI, effective sig, formal interface fp, and export fp
+    assert_eq!(eff1.fingerprint(), eff2.fingerprint());
+    assert_eq!(
+        iface1.public_interface_fingerprint(),
+        iface2.public_interface_fingerprint()
+    );
+    assert_eq!(
+        module_export_signature_fp("mod_a", &p1.module, src_v1),
+        module_export_signature_fp("mod_a", &p2.module, &src_v2_private_proof_edit)
+    );
+
+    // Public `#spec` edit invalidates formal interface fp and incremental export fp
+    assert_ne!(
+        iface1.public_interface_fingerprint(),
+        iface3.public_interface_fingerprint()
+    );
+    assert_ne!(
+        module_export_signature_fp("mod_a", &p1.module, src_v1),
+        module_export_signature_fp("mod_a", &p3.module, &src_v3_public_spec_edit)
+    );
+
+    // Modifiable ranges extracted on `bump(v: i32~)`
+    let bump_sum = iface1
+        .public_functions
+        .get("bump")
+        .expect("bump public summary");
+    assert!(
+        bump_sum
+            .modifiable_ranges
+            .iter()
+            .any(|m| m.target == "param:v"),
+        "expected param:v modifiable range, got: {:?}",
+        bump_sum.modifiable_ranges
+    );
+
+    // Named external assumptions listed separately (`#spec assume` + `trust extern`)
+    assert_eq!(iface1.named_external_assumptions.len(), 2);
+    assert!(
+        iface1
+            .named_external_assumptions
+            .iter()
+            .any(|a| a.name == "c_abs_total" && a.kind == ExternalAssumptionKind::SpecAssume)
+    );
+    assert!(
+        iface1
+            .named_external_assumptions
+            .iter()
+            .any(|a| a.name == "abs" && a.kind == ExternalAssumptionKind::TrustExtern)
+    );
+
+    // Strict mode with UnavailableProofBackend: NEVER marks anything Verified!
+    let report =
+        verify_formal_interface(&iface1, FormalVerifyMode::Strict, &UnavailableProofBackend);
+    assert!(!report.all_verified());
+    assert!(report.outcomes.iter().any(|o| {
+        o.name == "inc_post"
+            && o.status == ProofStatus::Unverified(UnverifiedReason::BackendUnavailable)
+    }));
+    assert!(report.outcomes.iter().any(|o| {
+        o.name == "missing_proof_prop"
+            && o.status == ProofStatus::Unverified(UnverifiedReason::MissingProof)
+    }));
+    // Both `with trust` decl (`read_raw`) and `trust { ... }` blocks are flagged TrustNotAxiom
+    assert!(
+        report
+            .outcomes
+            .iter()
+            .filter(|o| o.status == ProofStatus::Unverified(UnverifiedReason::TrustNotAxiom))
+            .count()
+            >= 2,
+        "expected trust obligations reported as TrustNotAxiom, got: {:#?}",
+        report.outcomes
+    );
+    assert_eq!(report.assumptions.len(), 2);
+
+    // Custom backend reporting Unknown / Timeout also NEVER marks Verified!
+    struct TimeoutUnknownBackend;
+    impl FormalProofBackend for TimeoutUnknownBackend {
+        fn check_spec(
+            &self,
+            _spec: &FormalSpecEntry,
+            _proof: &FormalProofEntry,
+            _iface: &FormalModuleInterface,
+        ) -> ProofStatus {
+            ProofStatus::Unverified(UnverifiedReason::Timeout)
+        }
+        fn check_trust(
+            &self,
+            _obligation: &TrustObligation,
+            _iface: &FormalModuleInterface,
+        ) -> ProofStatus {
+            ProofStatus::Unverified(UnverifiedReason::Unknown)
+        }
+    }
+    let rep_tu = verify_formal_interface(&iface1, FormalVerifyMode::Strict, &TimeoutUnknownBackend);
+    assert!(!rep_tu.all_verified());
+    assert!(
+        rep_tu
+            .outcomes
+            .iter()
+            .any(|o| o.status == ProofStatus::Unverified(UnverifiedReason::Timeout))
+    );
+    assert!(
+        rep_tu
+            .outcomes
+            .iter()
+            .any(|o| o.status == ProofStatus::Unverified(UnverifiedReason::Unknown))
+    );
+
+    // 4. Native dual-backend compilation & execution with `#spec` and `#proof` present
+    let dir = temp_dir("native");
+    let entry = dir.join("formal.zil");
+    std::fs::write(&entry, src_v1).expect("write formal.zil");
+    for (label, backend, opt) in dual_configs() {
+        let out = dir.join(format!("formal_{label}{}", std::env::consts::EXE_SUFFIX));
+        let mut session = CompilationSession::new();
+        let report = session.compile_path(
+            &entry,
+            &CompileOptions {
+                stop_after: Stage::Build,
+                output: Some(out.clone()),
+                backend,
+                optimization: opt,
+                codegen: CodegenOptions { units: 1, jobs: 1 },
+                ..CompileOptions::default()
+            },
+        );
+        assert_eq!(
+            report.status,
+            ResultCategory::Success,
+            "[{label}] compile failed: {:#?}",
+            report.diagnostics
+        );
+        let run = Command::new(&out).output().expect("run formal binary");
+        assert_eq!(
+            run.status.code(),
+            Some(45),
+            "[{label}] unexpected exit code"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
