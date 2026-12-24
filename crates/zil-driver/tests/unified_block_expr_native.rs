@@ -1979,3 +1979,148 @@ fn main() -> i32 => run(true);
         assert_rejected(&dir, tag, src, Some(Phase::Types), "E-MUST-USE");
     }
 }
+
+#[test]
+fn generic_callable_forwarding_nominal_error_and_controls() {
+    let dir = temp_dir("callable-nominal-error");
+
+    let build_src = |shape: &str, err_ty: &str, exit_code: i32| -> String {
+        let slot = if shape.contains('p') {
+            "struct SlotTag { marker: i32, }\nstruct Slot<F> { marker: SlotTag, callback: F, }\nimpl Drop for SlotTag { fn drop(self: Self~) {} }\nfn hold<F>(callback: F) -> Slot<F> { return Slot::<F> { marker: SlotTag { marker: 0 }, callback: callback }; }\n"
+        } else {
+            ""
+        };
+        let mut helpers = Vec::new();
+        fn inv(
+            shape: &str,
+            place: &str,
+            receiver: &str,
+            input: &str,
+            helpers: &mut Vec<String>,
+        ) -> String {
+            match shape.as_bytes().split_first() {
+                Some((b'p', rest)) => {
+                    let rest = std::str::from_utf8(rest).unwrap();
+                    let recv = if receiver.is_empty() && rest.starts_with('h') {
+                        "~"
+                    } else {
+                        receiver
+                    };
+                    inv(rest, &format!("{place}.callback"), recv, input, helpers)
+                }
+                Some((b'h', rest)) => {
+                    let rest = std::str::from_utf8(rest).unwrap();
+                    let name = format!("relay{}", shape.len());
+                    let projs = rest.bytes().filter(|&b| b == b'p').count();
+                    let param = (0..projs).fold("F".to_owned(), |t, _| format!("Slot<{t}>"));
+                    let nested = inv(rest, "root", "", "input", helpers);
+                    helpers.push(format!(
+                        "fn {name}<F: Fn~(i32) -> i32!Fault>(root: {param}~, input: i32) -> i32!Fault {{ return {nested}; }}"
+                    ));
+                    format!("{name}({place}{receiver}, {input})")
+                }
+                None => format!("({place}{receiver})({input})"),
+                _ => unreachable!(),
+            }
+        }
+        let call = inv(shape, "selected", "~", &exit_code.to_string(), &mut helpers);
+        let mut factory = "make()".to_string();
+        for _ in shape.bytes().filter(|&b| b == b'p') {
+            factory = format!("hold({factory})");
+        }
+        let helpers_str = helpers.join("\n");
+        format!(
+            r#"
+enum Fault {{ Decode, Prepare, }}
+enum OtherFault {{ Decode, Prepare, }}
+enum OtherResource {{ Decode, Prepare, }}
+struct Token {{ code: i32, }}
+struct State {{ token: Token, }}
+impl Drop for Token {{ fn drop(self: Self~) {{}} }}
+{slot}
+fn decode(n: i32) -> i32!{err_ty} {{ if n == 2 {{ return .err({err_ty}.Decode); }} return n; }}
+fn prepare(n: i32) -> i32!{err_ty} {{ if n == 3 {{ return .err({err_ty}.Prepare); }} return 66; }}
+fn make() -> #Fn~(i32) -> i32!{err_ty} {{
+    var state = State {{ token: Token {{ code: 65 }} }};
+    return move (n) => {{
+        if n == 0 {{ return state.token.code; }}
+        let command = decode(n)!;
+        state.token = Token {{ code: prepare(command)! }};
+        return state.token.code;
+    }};
+}}
+{helpers_str}
+fn main() -> i32 {{
+    var selected = {factory};
+    let result: i32!Fault = {call};
+    result match {{
+        .ok(value) => value - 23,
+        .err(error) => error match {{
+            Fault.Decode() => 2,
+            Fault.Prepare() => 3,
+        }},
+    }}
+}}
+"#
+        )
+    };
+
+    for shape in ["h", "hh", "hp", "ph"] {
+        // 1. Isomorphic valid control (`Fault` matches `Fault`): builds and returns 65 - 23 = 42.
+        let valid_src = build_src(shape, "Fault", 0);
+        let (code, warnings) = build_and_run_dual(&dir, &format!("pos_{shape}_fault"), &valid_src);
+        assert_eq!(code, 42, "valid control failed for shape {shape}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // 2. Nominal error mismatch negative (`OtherFault` vs `Fault`): primary diagnostic
+        //    locates the failing call expression and names both nominal error declarations.
+        let neg_src = build_src(shape, "OtherFault", 0);
+        let neg_path = write_source(&dir, &format!("neg_{shape}_other_fault.zil"), &neg_src);
+        let mut sess = CompilationSession::new();
+        let verify_opts = CompileOptions {
+            stop_after: Stage::Verify,
+            ..CompileOptions::default()
+        };
+        let report = sess.compile_path(&neg_path, &verify_opts);
+        assert_eq!(
+            report.status,
+            ResultCategory::SafeReject,
+            "expected SafeReject for {shape}"
+        );
+        assert_eq!(report.phase, Phase::Types);
+        let first = report.diagnostics.first().expect("primary diagnostic");
+        assert_eq!(first.code, "E-TYPE-MISMATCH");
+        assert_eq!(first.message, "different concrete aggregate types");
+        let span = first.span.expect("call-site span");
+        let snippet = &neg_src[span.start as usize..span.end as usize];
+        assert!(
+            snippet.starts_with("relay"),
+            "primary diagnostic for {shape} must locate failing relay call, got `{snippet}`"
+        );
+        assert!(
+            first.notes.iter().any(|n| n.ends_with("_Fault"))
+                && first.notes.iter().any(|n| n.ends_with("_OtherFault")),
+            "primary diagnostic for {shape} must report expected Fault and actual OtherFault: {:?}",
+            first.notes
+        );
+
+        // 3. Unrelated error control (`OtherResource` vs `Fault`): primary diagnostic reports
+        //    `OtherResource` (not `OtherFault`), confirming exact nominal error attribution.
+        let unrel_src = build_src(shape, "OtherResource", 0);
+        let unrel_path = write_source(&dir, &format!("neg_{shape}_other_resource.zil"), &unrel_src);
+        let mut usess = CompilationSession::new();
+        let urep = usess.compile_path(&unrel_path, &verify_opts);
+        assert_eq!(urep.status, ResultCategory::SafeReject);
+        assert_eq!(urep.phase, Phase::Types);
+        let ufirst = urep.diagnostics.first().expect("primary diagnostic");
+        assert_eq!(ufirst.code, "E-TYPE-MISMATCH");
+        assert_eq!(ufirst.message, "different concrete aggregate types");
+        assert!(
+            ufirst.notes.iter().any(|n| n.ends_with("_Fault"))
+                && ufirst.notes.iter().any(|n| n.ends_with("_OtherResource"))
+                && !ufirst.notes.iter().any(|n| n.contains("OtherFault")),
+            "unrelated error control for {shape} must name OtherResource, not OtherFault: {:?}",
+            ufirst.notes
+        );
+    }
+}

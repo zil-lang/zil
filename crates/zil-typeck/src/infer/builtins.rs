@@ -2007,7 +2007,64 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         let wr_sub = self.types.subst(*wr, &type_args);
                         let wr_sub = self.types.erase_regions(wr_sub);
                         let wr_sub = self.normalize(wr_sub);
-                        self.unify(gr, wr_sub, span);
+                        let gr_norm = self.normalize(gr);
+                        let mut reported_nominal_err = false;
+                        if let (
+                            TyData::ErrorUnion {
+                                ok: g_ok,
+                                err: g_err,
+                            },
+                            TyData::ErrorUnion {
+                                ok: w_ok,
+                                err: w_err,
+                            },
+                        ) = (
+                            self.types.data(gr_norm).clone(),
+                            self.types.data(wr_sub).clone(),
+                        ) {
+                            let g_err = self.normalize(g_err);
+                            let w_err = self.normalize(w_err);
+                            if self.types.can_unify(g_ok, w_ok)
+                                && !self.types.can_unify(g_err, w_err)
+                                && let (
+                                    TyData::Adt { adt: g_adt, .. },
+                                    TyData::Adt { adt: w_adt, .. },
+                                ) = (
+                                    self.types.data(g_err).clone(),
+                                    self.types.data(w_err).clone(),
+                                )
+                                && g_adt != w_adt
+                            {
+                                let _ = self.types.unify(g_ok, w_ok);
+                                let w_decl = self.items.adt(w_adt);
+                                let g_decl = self.items.adt(g_adt);
+                                let w_sym = format!(
+                                    "@module{}:$module{}_{}",
+                                    w_decl.module.0, w_decl.module.0, w_decl.name
+                                );
+                                let g_sym = format!(
+                                    "@module{}:$module{}_{}",
+                                    g_decl.module.0, g_decl.module.0, g_decl.name
+                                );
+                                self.diags.push(
+                                    diag::error(
+                                        diag::TYPE_MISMATCH,
+                                        span,
+                                        "different concrete aggregate types",
+                                    )
+                                    .with_note(format!("first constrained declaration = {w_sym}"))
+                                    .with_note(format!("second constrained declaration = {g_sym}"))
+                                    .with_note(format!(
+                                        "callable bound expected nominal error type `{}` but got `{}`",
+                                        w_decl.name, g_decl.name
+                                    )),
+                                );
+                                reported_nominal_err = true;
+                            }
+                        }
+                        if !reported_nominal_err {
+                            self.unify(gr, wr_sub, span);
+                        }
                     }
                 } else {
                     self.error(
