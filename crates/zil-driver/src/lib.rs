@@ -10,16 +10,21 @@
 pub mod body_pipeline;
 #[allow(dead_code)]
 mod project_manifest;
+pub mod prove;
 mod semantic_cache;
 
 pub use body_pipeline::{BodyCompileError, build_body_source_native, verify_body_program};
 pub use project_manifest::ProjectManifest;
+pub use prove::{ProveCliOptions, ProveReport, prove_path, prove_source};
 pub use zil_backend_llvm::{
     CodegenOptions, CodegenSummary, FunctionMerging, NativeBackend, Optimization,
     WindowsLinkOptions,
 };
 pub use zil_base::{AsyncCapacityReport, AsyncDeploymentPolicy, AsyncEntryLayout};
 pub use zil_db::CancellationToken;
+pub use zil_prove::{
+    ProveMetrics, ProveOptions, ProvedModule, SmtSolver, TrustLedger, VerificationLevel,
+};
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File};

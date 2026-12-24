@@ -18,6 +18,7 @@ zil-solve.workspace = true
 zil-check.workspace = true
 zil-db.workspace = true
 zil-backend-llvm.workspace = true
+zil-prove.workspace = true
 
 [features]
 default = []
