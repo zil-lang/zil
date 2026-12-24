@@ -2541,20 +2541,21 @@ fn collect_fn_selects<'a>(f: &'a ast::Function, map: &mut AstExprCollect<'a>) {
 
 #[allow(clippy::wildcard_enum_match_arm)]
 fn collect_block_selects<'a>(b: &'a ast::Block, map: &mut AstExprCollect<'a>) {
-    let stmts = &b.statements;
-    for (i, stmt) in stmts.iter().enumerate() {
-        let saved_len = map.following_stack.len();
-        for next in &stmts[i + 1..] {
-            if let (Ok(ss), Ok(se)) = (u32::try_from(next.span.start), u32::try_from(next.span.end))
-            {
-                map.following_stack.push((ss, se));
-            }
-        }
-        if let Some(tail) = &b.tail
-            && let (Ok(ss), Ok(se)) = (u32::try_from(tail.span.start), u32::try_from(tail.span.end))
+    // Only immediate statements participate in the source-order check. Targets filter by end offset.
+    let saved_len = map.following_stack.len();
+    for stmt in &b.statements {
+        if !matches!(stmt.kind, ast::StmtKind::Defer(_))
+            && let (Ok(ss), Ok(se)) = (u32::try_from(stmt.span.start), u32::try_from(stmt.span.end))
         {
             map.following_stack.push((ss, se));
         }
+    }
+    if let Some(tail) = &b.tail
+        && let (Ok(ss), Ok(se)) = (u32::try_from(tail.span.start), u32::try_from(tail.span.end))
+    {
+        map.following_stack.push((ss, se));
+    }
+    for stmt in &b.statements {
         match &stmt.kind {
             ast::StmtKind::Binding { pattern, value, .. } => {
                 collect_pattern_selects(pattern, map);
@@ -2578,8 +2579,8 @@ fn collect_block_selects<'a>(b: &'a ast::Block, map: &mut AstExprCollect<'a>) {
             }
             _ => {}
         }
-        map.following_stack.truncate(saved_len);
     }
+    map.following_stack.truncate(saved_len);
     if let Some(tail) = &b.tail {
         collect_expr_selects(tail, map);
     }

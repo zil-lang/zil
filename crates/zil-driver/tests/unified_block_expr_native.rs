@@ -1671,6 +1671,70 @@ fn main() -> i32 {
             "unexpected fidelity reason: {err:?}"
         );
     }
+    // 5. Valid `break` immediately followed by `defer { ... }` across `loop`, `while`, `for`,
+    //    labeled blocks, and nested inner-`defer` + outer-`defer` MUST verify and run cleanly
+    //    with exact cleanup order (`A` inner defer -> `B` following stmt -> `C` outer defer).
+    let defer_after_break_src = r#"
+struct Log { code: i64, }
+fn mark<@s>(log: Log@s, d: i64) {
+    log.code = log.code * 10 + d;
+}
+
+fn f_plain_loop() -> i32 {
+    loop { break; }
+    defer { let _ = 1; }
+    42
+}
+
+fn f_loop_with_inner_and_outer_defer() -> i64 {
+    s: {
+        let log = Log { code: 0 }@s;
+        {
+            loop {
+                defer { mark(log, 1); }
+                break;
+            }
+            defer { mark(log, 3); }
+            mark(log, 2);
+        }
+        log.code
+    }
+}
+
+fn f_labeled_block_and_while_and_for_before_defer() -> i64 {
+    s: {
+        let log = Log { code: 0 }@s;
+        {
+            blk: {
+                defer { mark(log, 1); }
+                break :blk;
+            }
+            defer { mark(log, 5); }
+            while true {
+                defer { mark(log, 2); }
+                break;
+            }
+            defer { mark(log, 4); }
+            for _i in 0..3 {
+                defer { mark(log, 3); }
+                break;
+            }
+        }
+        log.code
+    }
+}
+
+fn main() -> i32 {
+    if f_plain_loop() != 42 { return 1; }
+    if f_loop_with_inner_and_outer_defer() != 123 { return 2; }
+    if f_labeled_block_and_while_and_for_before_defer() != 12345 { return 3; }
+    42
+}
+"#;
+    let (code, warnings) =
+        build_and_run_dual(&dir, "pos_break_followed_by_defer", defer_after_break_src);
+    assert_eq!(code, 42);
+    assert!(warnings.is_empty(), "{warnings:?}");
 }
 
 #[test]
@@ -1826,7 +1890,8 @@ fn main() -> i32 {{
 fn must_use_control_flow_propagation_and_fn_value_boundary() {
     let dir = temp_dir("must-use-cf");
 
-    // Positive: explicit discard on control-flow expressions & indirect fn-value call boundary.
+    // Positive: explicit discard on control-flow expressions, consumed inner-loop results,
+    // arithmetic consumption (`a() + 1`), and indirect fn-value call boundary.
     let pos_src = r#"
 #[must_use]
 fn a() -> i32 { 42 }
@@ -1838,6 +1903,9 @@ fn run(flag: bool) -> i32 {
         false => a(),
     };
     _ = loop { break a(); };
+    _ = loop { break if flag { break a(); } else { 0 }; };
+    loop { break if flag { break a() + 1; } else { 0 }; };
+    loop { break { let x = loop { break a(); }; x + 1 }; };
     _ = blk: {
         if flag { break :blk a(); }
         0
@@ -1855,7 +1923,8 @@ fn main() -> i32 => run(true);
     assert_eq!(code, 42);
     assert!(warnings.is_empty(), "{warnings:?}");
 
-    // Negatives: control-flow forwarding of `#[must_use]` fn & type-level `#[must_use]` via fn value.
+    // Negatives: control-flow forwarding of `#[must_use]` fn (including nested value-bearing
+    // `break` inside `break`'s value expression) & type-level `#[must_use]` via fn value.
     let neg_cases: &[(&str, &str)] = &[
         (
             "neg_must_use_block",
@@ -1876,6 +1945,26 @@ fn main() -> i32 => run(true);
         (
             "neg_must_use_loop_break",
             "#[must_use] fn a() -> i32 { 42 }\nfn main() -> i32 { loop { break a(); }; 0 }\n",
+        ),
+        (
+            "neg_must_use_nested_break_in_if",
+            "#[must_use] fn a() -> i32 { 42 }\nfn f(flag: bool) -> i32 { loop { break if flag { break a(); } else { 0 }; }; 0 }\nfn main() -> i32 => f(true);\n",
+        ),
+        (
+            "neg_must_use_nested_break_in_labeled_block",
+            "#[must_use] fn a() -> i32 { 42 }\nfn f(flag: bool) -> i32 { out: { break :out if flag { break :out a(); } else { 0 }; }; 0 }\nfn main() -> i32 => f(true);\n",
+        ),
+        (
+            "neg_must_use_nested_break_in_block_stmt",
+            "#[must_use] fn a() -> i32 { 42 }\nfn f(flag: bool) -> i32 { loop { break { if flag { break a(); } 0 }; }; 0 }\nfn main() -> i32 => f(true);\n",
+        ),
+        (
+            "neg_must_use_nested_break_tail",
+            "#[must_use] fn a() -> i32 { 42 }\nfn f(flag: bool) -> i32 { loop { break { if flag { break 0; } a() }; }; 0 }\nfn main() -> i32 => f(true);\n",
+        ),
+        (
+            "neg_must_use_double_nested_break",
+            "#[must_use] fn a() -> i32 { 42 }\nfn f(flag: bool) -> i32 { loop { break if flag { break if flag { break a(); } else { 0 }; } else { 0 }; }; 0 }\nfn main() -> i32 => f(true);\n",
         ),
         (
             "neg_must_use_labeled_block_break",

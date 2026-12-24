@@ -637,12 +637,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     ) -> Option<(&'static str, Option<String>)> {
         match &expr.kind {
             ExprKind::Break(up, val) => {
-                if *up == target_depth {
-                    val.as_deref().and_then(|v| self.callee_must_use(v))
-                } else {
-                    val.as_deref()
-                        .and_then(|v| self.find_break_must_use(v, target_depth))
+                let value = val.as_deref()?;
+                if *up == target_depth
+                    && let Some(obligation) = self.callee_must_use(value)
+                {
+                    return Some(obligation);
                 }
+                self.find_break_must_use(value, target_depth)
             }
             ExprKind::Loop(inner) | ExprKind::LabeledBlock(inner) => {
                 self.find_break_must_use(inner, target_depth + 1)
