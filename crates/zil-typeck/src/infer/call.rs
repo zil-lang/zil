@@ -2373,6 +2373,17 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
             }
             if explicit.is_none()
+                && let Some(comb_expr) = self.try_option_or_error_combinator(
+                    &receiver,
+                    mname.as_str(),
+                    arguments,
+                    expected,
+                    span,
+                )
+            {
+                return comb_expr;
+            }
+            if explicit.is_none()
                 && matches!(
                     mname.as_str(),
                     "is_some"

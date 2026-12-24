@@ -28,6 +28,7 @@ mod builtins;
 mod call;
 mod capture;
 mod chain;
+mod combinators;
 mod expr;
 pub(crate) mod finalize;
 mod scope_prov;
@@ -2940,7 +2941,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     /// Whether `path` starts with a local binding (and so is a value).
     fn path_is_value(&self, path: &[String]) -> bool {
         path.first().is_some_and(|n| {
-            self.lookup_local(n).is_some()
+            self.hidden_pipe_locals.contains_key(n.as_str())
+                || self.lookup_local(n).is_some()
                 || self
                     .capture_stack
                     .iter()
