@@ -172,7 +172,7 @@ jobs:
           extern "C" fn putchar(c: i32) -> i32;
 
           fn main() -> i32 {
-              unsafe {
+              trust {
                   _ = putchar(87);
                   _ = putchar(73);
                   _ = putchar(78);
