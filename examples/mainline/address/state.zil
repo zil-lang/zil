@@ -3,7 +3,7 @@ import helpers;
 pub struct State<F> { observed: Vec<u8>, callback: F, next: i32, count: i64, }
 
 pub fn make<F: Fn~(i32~) -> i32>(callback: F, next: i32) -> State<F> {
-    return State::<F> { observed: Vec.new(), callback: callback, next: next, count: 0 };
+    return State.<F> { observed: Vec.new(), callback: callback, next: next, count: 0 };
 }
 
 pub fn run<F: Fn~(i32~) -> i32>(state: State<F>, count: i64) -> i32 {

@@ -11,7 +11,7 @@ pub struct State<T,F> {
 }
 
 pub fn pack<T: Copy, F: Fn~(i32) -> i32>(a: F, b: F, tag: T) -> State<T,F> {
-    return State::<T,F> { marker: Mark { code: 83 }, a: a, b: b, tag: tag };
+    return State.<T,F> { marker: Mark { code: 83 }, a: a, b: b, tag: tag };
 }
 
 pub fn replace<T: Copy, F: Fn~(i32) -> i32>(
@@ -32,7 +32,7 @@ pub fn replace_first<T: Copy, F: Fn~(i32) -> i32>(
     return replace(state, replacement, cancel);
 }
 
-pub fn consume_replace<T: Copy, F: Fn(i32) -> i32>(
+pub fn consume_replace<T: Copy, F: Fn^(i32) -> i32>(
     state: State<T,F>, replacement: F
 ) -> State<T,F> {
     var next = state;

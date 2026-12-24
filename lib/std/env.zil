@@ -78,16 +78,16 @@ fn getcwd_into(dst: Vec<u8>~, size: usize) -> bool {
 // if present, or Option.None() if unset, empty name, or containing embedded NUL.
 pub fn get(name: [u8]^) -> Option<Vec<u8>> {
     c_name(name) match {
-        .err(_) => { return Option::<Vec<u8>>.None(); },
+        .err(_) => { return Option.<Vec<u8>>.None(); },
         .ok(encoded) => {
             let view = encoded.as_slice();
             var ptr = c_null();
             unsafe { ptr = getenv(view[0]^); }
-            if ptr == c_null() { return Option::<Vec<u8>>.None(); }
+            if ptr == c_null() { return Option.<Vec<u8>>.None(); }
             copy_c_str(ptr) match {
-                .err(_) => { return Option::<Vec<u8>>.None(); },
-                .ok(out) => { return Option::<Vec<u8>>.Some(out); }
-            }
+                .err(_) => { return Option.<Vec<u8>>.None(); },
+                .ok(out) => { return Option.<Vec<u8>>.Some(out); }
+            };
         }
     };
 }
@@ -105,10 +105,10 @@ pub fn arg_count() -> i64 {
 pub fn arg(index: i64) -> Option<Vec<u8>> {
     var ptr = c_null();
     unsafe { ptr = zil_process_arg_ptr(index); }
-    if ptr == c_null() { return Option::<Vec<u8>>.None(); }
+    if ptr == c_null() { return Option.<Vec<u8>>.None(); }
     copy_c_str(ptr) match {
-        .err(_) => { return Option::<Vec<u8>>.None(); },
-        .ok(out) => { return Option::<Vec<u8>>.Some(out); }
+        .err(_) => { return Option.<Vec<u8>>.None(); },
+        .ok(out) => { return Option.<Vec<u8>>.Some(out); }
     };
 }
 

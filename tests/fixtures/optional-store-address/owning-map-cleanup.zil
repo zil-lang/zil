@@ -18,15 +18,15 @@ fn inspect<@s>(found: Option<Value^s>) -> i64 {
 }
 
 fn result() -> i64 {
-    var map = owning_map.new::<Key, Value>();
+    var map = owning_map.new.<Key, Value>();
     let key = Key { ticket: Ticket { code: 65 }, id: 7 };
     let value = Value { ticket: Ticket { code: 66 }, number: 42 };
-    owning_map.insert_or_replace::<Key, Value>(map~, owning_entries.Entry::<Key, Value> { key: key, value: value }) match {
+    owning_map.insert_or_replace.<Key, Value>(map~, owning_entries.Entry.<Key, Value> { key: key, value: value }) match {
         .ok(_) => {}
         .err(_) => { return 1; }
     };
     let query = Key { ticket: Ticket { code: 67 }, id: 7 };
-    let found = owning_map.get::<Key, Value>(map^, query^);
+    let found = owning_map.get.<Key, Value>(map^, query^);
     let observed = inspect(found);
     return observed;
 }

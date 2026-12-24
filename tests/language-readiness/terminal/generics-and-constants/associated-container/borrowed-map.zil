@@ -13,8 +13,8 @@ fn main()->i32 {
     values.reserve(1);
     keys.push(Key{n:7});
     values.push(Value{n:8});
-    var map=Map::<Key,Value>{keys:keys,values:values};
-    let before=first::<Key,Value>(map^).n;
-    update::<Key,Value>(map~,Key{n:11});
-    return before+first::<Key,Value>(map^).n-18;
+    var map=Map.<Key,Value>{keys:keys,values:values};
+    let before=first.<Key,Value>(map^).n;
+    update.<Key,Value>(map~,Key{n:11});
+    return before+first.<Key,Value>(map^).n-18;
 }

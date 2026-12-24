@@ -10,8 +10,8 @@ impl Change for B{
     fn read(self:Self^)->i32{return self.extra;}
 }
 fn select(which:bool)->Box<dyn Change>!DynCreateError{
-    if which{return box_new::<dyn Change>(A{data:Vec.new(),n:1});}
-    return box_new::<dyn Change>(B{data:Vec.new(),n:2,extra:3});
+    if which{return box_new.<dyn Change>(A{data:Vec.new(),n:1});}
+    return box_new.<dyn Change>(B{data:Vec.new(),n:2,extra:3});
 }
 fn run(which:bool,value:i32)->i32!DynCreateError{
     var owned=select(which)!;

@@ -1,6 +1,6 @@
 struct View<@a> { p: i64^a, }
 fn make<@a>(p: i64^a) -> View<@a> {
-    return View::<@a> { p: p };
+    return View.<@a> { p: p };
 }
 fn read<@a>(v: View<@a>^) -> i64^a { return v.p; }
 fn main() -> i32 {

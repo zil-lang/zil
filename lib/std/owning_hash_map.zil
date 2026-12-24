@@ -39,7 +39,7 @@ fn vec_remove_at<T>(items: Vec<T>~, index: i64) -> T!() {
 }
 
 pub fn new<K: owning_map.KeyEq + KeyHash, V>() -> OwningHashMap<K, V> {
-    return OwningHashMap::<K, V> { entries: Vec.new(), buckets: Vec.new(), limit: 0 };
+    return OwningHashMap.<K, V> { entries: Vec.new(), buckets: Vec.new(), limit: 0 };
 }
 
 pub fn len<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>^) -> i64 { return map.entries.len(); }
@@ -72,21 +72,21 @@ fn locate<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>^, key: K^) 
 }
 
 pub fn contains<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>^, key: K^) -> bool {
-    let found = locate::<K, V>(map, key);
+    let found = locate.<K, V>(map, key);
     return found.entry >= 0;
 }
 
 pub fn get<@s, K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>^s, key: K^) -> Option<V^s> {
-    let found = locate::<K, V>(map, key);
-    if found.entry < 0 { return Option::<V^s>.None(); }
+    let found = locate.<K, V>(map, key);
+    if found.entry < 0 { return Option.<V^s>.None(); }
     let entry = map.entries.at(found.entry);
-    return Option::<V^s>.Some(entry.value^);
+    return Option.<V^s>.Some(entry.value^);
 }
 
 pub fn key_at<@s, K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>^s, index: i64) -> Option<K^s> {
-    if index < 0 || index >= map.entries.len() { return Option::<K^s>.None(); }
+    if index < 0 || index >= map.entries.len() { return Option.<K^s>.None(); }
     let entry = map.entries.at(index);
-    return Option::<K^s>.Some(entry.key^);
+    return Option.<K^s>.Some(entry.key^);
 }
 
 // Prepare every fallible bucket operation first. The entries reserve is the
@@ -132,22 +132,22 @@ fn reindex_removed<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>~, 
 }
 
 pub fn take<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>~, key: K^) -> owning_entries.Entry<K, V>!() {
-    let found = locate::<K, V>(map, key);
+    let found = locate.<K, V>(map, key);
     if found.entry < 0 { return .err(()); }
-    let old = vec_remove_at::<owning_entries.Entry<K, V>>(map.entries~, found.entry)!;
-    reindex_removed::<K, V>(map, found.entry);
+    let old = vec_remove_at.<owning_entries.Entry<K, V>>(map.entries~, found.entry)!;
+    reindex_removed.<K, V>(map, found.entry);
     return old;
 }
 
 // Error returns the complete incoming key and value. New keys grow
 // geometrically; replacing an existing key does not grow or rehash.
 pub fn insert<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>~, entry: owning_entries.Entry<K, V>) -> bool!owning_entries.Entry<K, V> {
-    let found = locate::<K, V>(map, entry.key^);
+    let found = locate.<K, V>(map, entry.key^);
     if found.entry >= 0 {
-        vec_remove_at::<owning_entries.Entry<K, V>>(map.entries~, found.entry) match {
+        vec_remove_at.<owning_entries.Entry<K, V>>(map.entries~, found.entry) match {
             .err(_) => { return .err(entry); },
             .ok(old) => {
-                reindex_removed::<K, V>(map, found.entry);
+                reindex_removed.<K, V>(map, found.entry);
                 let index = map.entries.len();
                 map.entries.try_push(entry) match { .err(original) => { return .err(original); }, .ok(_) => {} };
                 let place = map.buckets.at_mut(found.bucket);
@@ -161,9 +161,9 @@ pub fn insert<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>~, entry
         var next: i64 = 1;
         if map.limit > 2305843009213693951 { next = 4611686018427387903; }
         else { if map.limit > 0 { next = map.limit * 2; } }
-        reserve::<K, V>(map, next) match { .err(_) => { return .err(entry); }, .ok(_) => {} };
+        reserve.<K, V>(map, next) match { .err(_) => { return .err(entry); }, .ok(_) => {} };
     }
-    let prepared = locate::<K, V>(map, entry.key^);
+    let prepared = locate.<K, V>(map, entry.key^);
     if prepared.bucket < 0 { return .err(entry); }
     let index = map.entries.len();
     map.entries.try_push(entry) match { .err(original) => { return .err(original); }, .ok(_) => {} };

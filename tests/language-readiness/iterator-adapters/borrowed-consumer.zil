@@ -7,10 +7,10 @@ struct Cursor {values:Vec<Item>, index:i64,}
 impl iter.LendingIterator for Cursor {
     type Item=Item;
     fn next<@a>(self:Self~a)->Option<Item^a> {
-        if self.index>=self.values.len(){return Option::<Item^a>.None();}
+        if self.index>=self.values.len(){return Option.<Item^a>.None();}
         let index=self.index;
         self.index+=1;
-        return Option::<Item^a>.Some(self.values.at(index));
+        return Option.<Item^a>.Some(self.values.at(index));
     }
 }
 fn main()->i32 {

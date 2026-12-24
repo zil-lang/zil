@@ -11,7 +11,7 @@ fn main()->i32 {
     var original:Vec<i64>=Vec.new();
     if !original.reserve(1) {return 1;}
     original.push(11);
-    var holder=Holder::<i64>{items:original};
+    var holder=Holder.<i64>{items:original};
     let observe=()=>0;
     if !refill(holder~,22,observe^) {return 2;}
     return i32(holder.items.at(0).*)-22;

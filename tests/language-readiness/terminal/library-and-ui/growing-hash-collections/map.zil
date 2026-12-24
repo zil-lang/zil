@@ -4,7 +4,7 @@ struct Value { payload:i64, marked:bool, }
 fn records()->i32!pod_hash_map.Error {
     let equal=(a:Key,b:Key)=>a.id==b.id && a.domain==b.domain;
     let hash=(key:Key)=>key.id-key.id-5;
-    let created=pod_hash_map.with_capacity::<Key,Value>(1)!;
+    let created=pod_hash_map.with_capacity.<Key,Value>(1)!;
     var map:pod_hash_map.PodHashMap<Key,Value>=created;
     pod_hash_map.insert(map~,Key{id:0,domain:0},Value{payload:7,marked:true},equal^,hash^) match {.err(_)=>{return 1;},.ok(_)=>{}};
     pod_hash_map.insert_growing(map~,Key{id:0,domain:0},Value{payload:9,marked:false},equal^,hash^) match {
@@ -66,7 +66,7 @@ fn records()->i32!pod_hash_map.Error {
 fn scalar()->i32!pod_hash_map.Error {
     let equal=(a:i64,b:i64)=>a==b;
     let hash=(key:i64)=>key-key-1;
-    let created=pod_hash_map.with_capacity::<i64,bool>(0)!;
+    let created=pod_hash_map.with_capacity.<i64,bool>(0)!;
     var map:pod_hash_map.PodHashMap<i64,bool>=created;
     pod_hash_map.insert(map~,1,true,equal^,hash^) match {.ok(_)=>{return 41;},.err(error)=>{error match {pod_hash_map.Error.Capacity()=>{},_=>{return 42;}}}};
     if pod_hash_map.len(map^)!=0 || pod_hash_map.capacity(map^)!=0 {return 43;}

@@ -800,7 +800,7 @@ fn bad<@a, @b>(m: Mix<@a, @b>) -> i32^a {
 fn main() -> i32 {
     let x = 1;
     let y = 2;
-    let p = bad(Mix::<@_, @_>.Other(y^));
+    let p = bad(Mix.<@_, @_>.Other(y^));
     return p.* + x - 3;
 }
 "#,
@@ -835,7 +835,7 @@ fn main() -> i32 {
         r#"
 enum Choice<@a, @b> { Left(i32^a), Right(i32^b), }
 fn select_right<@a, @b>(left: i32^a, right: i32^b) -> Choice<@a, @b> {
-    return Choice::<@a, @b>.Right(right);
+    return Choice.<@a, @b>.Right(right);
 }
 fn read<@a, @b>(c: Choice<@a, @b>) -> i32 {
     c match {
@@ -1146,12 +1146,12 @@ fn main() -> i32 {
     // Const generic function with inferred N and explicit N
     let a4: [i32; 4] = [1, 2, 3, 4];
     let a2: [i32; 2] = [10, 20];
-    if sum_arr::<4>(a4^) != 10 { return 3; }
+    if sum_arr.<4>(a4^) != 10 { return 3; }
     if sum_arr(a2^) != 30 { return 4; }
 
     // Const generic struct with distinct N instantiations
-    let b3 = FixedBuf::<i32, 3> { data: [5, 10, 15] };
-    let b2 = FixedBuf::<i32, 2> { data: [7, 8] };
+    let b3 = FixedBuf.<i32, 3> { data: [5, 10, 15] };
+    let b2 = FixedBuf.<i32, 2> { data: [7, 8] };
     if buf_first_plus_last(b3^) != 20 { return 5; }
     if buf_first_plus_last(b2^) != 15 { return 6; }
 
@@ -1431,9 +1431,9 @@ fn call_other(x: Box<dyn Other>) -> i32 {
 fn run() -> i32!DynCreateError {
     let a0 = A { v: 1 };
     let _ = spoof(a0^);
-    let ra = box_new::<dyn Read>(A { v: 1 })!;
-    let rb = box_new::<dyn Read>(B { v: 2 })!;
-    let oa = box_new::<dyn Other>(A { v: 3 })!;
+    let ra = box_new.<dyn Read>(A { v: 1 })!;
+    let rb = box_new.<dyn Read>(B { v: 2 })!;
+    let oa = box_new.<dyn Other>(A { v: 3 })!;
     return call_read(ra) + call_read(rb) + call_other(oa) - 36;
 }
 

@@ -235,7 +235,7 @@ fn main() -> i32 {
     let s2 = Status.make(7);
     let s_sum = s1.weight() + s2.weight();
 
-    let p = Pair::<Weight>.new(Weight { w: 2 }, Weight { w: 5 });
+    let p = Pair.<Weight>.new(Weight { w: 2 }, Weight { w: 5 });
     let p_score = p.total_score();
 
     let n: i64 = 4;
@@ -298,7 +298,7 @@ fn main() -> i32 {
     let a = i32.default_val();
     let b = Seed.default_val();
     let c = Choice.default_val();
-    let d = read_default::<Seed>();
+    let d = read_default.<Seed>();
     // 11 + 19 + 13 + 19 = 62
     return a + b + c + d;
 }

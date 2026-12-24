@@ -9,7 +9,7 @@ struct Stats { accepted: i64, rejected: i64, total: i64, }
 
 fn next(values: [i64; 8]^, index: i64) -> LegacyOption<Row<i64>> {
     if index >= 8 { return LegacyOption.None; }
-    return LegacyOption.Some(Row::<i64> { index: index, value: ops.at(values, index).* });
+    return LegacyOption.Some(Row.<i64> { index: index, value: ops.at(values, index).* });
 }
 
 fn validate(row: Row<i64>) -> Result<i64, Row<i64>> {
@@ -31,7 +31,7 @@ pub fn result() -> i64 {
         } else {
             stats.rejected += 1;
         }
-        stats
+        stats;
     };
 
     var index: i64 = 0;

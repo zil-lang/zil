@@ -48,6 +48,7 @@ pub enum Symbol {
     Semicolon,
     Colon,
     Dot,
+    DotLt,
     DotStar,
     DotCaretAmp,
     DotTildeAmp,

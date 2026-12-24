@@ -7,7 +7,7 @@ fn make<@a>(pointer:i32~a)->Outer<@a>{
     var bytes=Vec.new();
     bytes.reserve(1);
     bytes.push(65u8);
-    return Outer::<@a>{child:Child::<@a>{bytes:bytes,mark:Mark{code:77},pointer:pointer}};
+    return Outer.<@a>{child:Child.<@a>{bytes:bytes,mark:Mark{code:77},pointer:pointer}};
 }
 fn swap<@a>(child:Child<@a>~,next:i32~a)->i32~a{
  let previous=move_out(child.pointer);

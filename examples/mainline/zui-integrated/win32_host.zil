@@ -394,12 +394,12 @@ fn main() -> i32 {
     var race_clear_before: i64 = 0;
     var race_toggle_before: i64 = 0;
     var win32_coalesced_input_to_endpaint = if smoke_mode {
-        app.LatencyHistogram.new()
+        app.LatencyHistogram.new();
     } else {
-        app.LatencyHistogram.disabled()
+        app.LatencyHistogram.disabled();
     };
 
-    let ui_chan = task.Chan::<UiCommand>.new(64i64);
+    let ui_chan = task.Chan.<UiCommand>.new(64i64);
 
     app_scope: {
         let class_name = encode_utf16_ascii("ZIL.ZUI.Integrated.Host");
@@ -460,7 +460,7 @@ fn main() -> i32 {
             items: app.build_catalog(app.dataset_size()),
         }@app_scope;
         let bridge = Win32Bridge {
-            snap_chan: task.Chan::<Win32FramePacket>.new(64i64),
+            snap_chan: task.Chan.<Win32FramePacket>.new(64i64),
             window_raw: window.raw,
         }@app_scope;
 
@@ -495,27 +495,27 @@ fn main() -> i32 {
                         actions.badge_callbacks += 1;
                     })@w;
 
-                    let search_input = widget.TextInputWidget::<@w>.new(app.id_search_input(), "", 64)@w;
-                    let io_filter = widget.CheckboxWidget::<@w>.with_callback(
+                    let search_input = widget.TextInputWidget.<@w>.new(app.id_search_input(), "", 64)@w;
+                    let io_filter = widget.CheckboxWidget.<@w>.with_callback(
                         app.id_io_filter(),
                         "Only [io]",
                         false,
                         on_toggle_io,
                     )@w;
-                    let clear_button = widget.ButtonWidget::<@w>.with_callback(
+                    let clear_button = widget.ButtonWidget.<@w>.with_callback(
                         app.id_clear_button(),
                         "Clear",
                         on_clear,
                     )@w;
-                    let list_view = widget.ListViewWidget::<@w>.new(app.id_list_view(), app.dataset_size(), 24)@w;
-                    let status_badge = app.StatusBadgeWidget::<@w>.with_callback(
+                    let list_view = widget.ListViewWidget.<@w>.new(app.id_list_view(), app.dataset_size(), 24)@w;
+                    let status_badge = app.StatusBadgeWidget.<@w>.with_callback(
                         app.id_status_badge(),
                         "10000 items",
                         on_badge_click,
                     )@w;
-                    let host = widget.WidgetHost::<@w>.new()@w;
+                    let host = widget.WidgetHost.<@w>.new()@w;
 
-                    let ctrl = app.IntegratedApp::<@w>.new(
+                    let ctrl = app.IntegratedApp.<@w>.new(
                         catalog.items^,
                         host,
                         search_input,
@@ -577,7 +577,7 @@ fn main() -> i32 {
                                                     };
                                                     active_search = Option.Some(t);
                                                 }
-                                                publish_win32_frame(ctrl, bridge, false, ts_ns)
+                                                publish_win32_frame(ctrl, bridge, false, ts_ns);
                                             }
                                             UiCommand.ClientPointer(ptr_ev, ts_ns) => {
                                                 var delay_ms: u64 = 0u64;
@@ -598,7 +598,7 @@ fn main() -> i32 {
                                                     };
                                                     active_search = Option.Some(t);
                                                 }
-                                                publish_win32_frame(ctrl, bridge, false, ts_ns)
+                                                publish_win32_frame(ctrl, bridge, false, ts_ns);
                                             }
                                             UiCommand.WheelScroll(delta_y, ts_ns) => {
                                                 let (lx, ly) = ctrl.list_view_center();
@@ -607,22 +607,22 @@ fn main() -> i32 {
                                                     input.InputEvent.Wheel(lx, ly, delta_y),
                                                     0u64,
                                                 );
-                                                publish_win32_frame(ctrl, bridge, false, ts_ns)
+                                                publish_win32_frame(ctrl, bridge, false, ts_ns);
                                             }
                                             UiCommand.Resize(rw, rh, ts_ns) => {
                                                 let _ = app.resize_and_paint(ctrl, rw, rh);
-                                                publish_win32_frame(ctrl, bridge, false, ts_ns)
+                                                publish_win32_frame(ctrl, bridge, false, ts_ns);
                                             }
                                             UiCommand.CloseWindow() => {
                                                 app.begin_close(ctrl);
                                                 app.cancel_active_search(active_search~);
                                                 break;
                                             }
-                                        }
+                                        };
                                     }
                                 };
                             }
-                            app.cancel_active_search(active_search~)
+                            app.cancel_active_search(active_search~);
                         }
                     }
 

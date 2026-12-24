@@ -93,14 +93,14 @@ pub fn byte_len(value: String^) -> i64 { return value.data.len(); }
 pub fn scalar_len(value: String^) -> i64 { return count_scalars_trusted(value.data.as_slice()); }
 pub fn capacity(value: String^) -> i64 { return value.data.capacity(); }
 pub fn as_bytes(value: String^) -> [u8]^ { return value.data.as_slice(); }
-pub fn as_str<@a>(value: String^a) -> Str<@a> { return Str::<@a> { bytes: value.data.as_slice() }; }
+pub fn as_str<@a>(value: String^a) -> Str<@a> { return Str.<@a> { bytes: value.data.as_slice() }; }
 pub fn into_bytes(value: String) -> Vec<u8> { return value.data; }
 pub fn clone(value: String^, byte_limit: i64) -> String!Error { return from_trusted_utf8(value.data.as_slice(), byte_limit); }
 
 // Validate UTF-8 once and return a zero-copy borrowed text view.
 pub fn str_from_utf8<@a>(source: [u8]^a) -> Str<@a>!Error {
     if !utf8.is_valid(source) { return .err(Error.InvalidUtf8); }
-    return Str::<@a> { bytes: source };
+    return Str.<@a> { bytes: source };
 }
 
 pub fn str_as_bytes<@a>(view: Str<@a>) -> [u8]^a { return view.bytes; }
@@ -363,13 +363,13 @@ pub fn str_find<@a, @b>(view: Str<@a>, needle: Str<@b>) -> i64 {
 pub fn str_trim_start<@a>(view: Str<@a>) -> Str<@a> {
     var begin: i64 = 0;
     while begin < view.bytes.len() && is_ascii_whitespace(view.bytes[begin]) { begin += 1; }
-    return Str::<@a> { bytes: view.bytes[begin..view.bytes.len()]^ };
+    return Str.<@a> { bytes: view.bytes[begin..view.bytes.len()]^ };
 }
 
 pub fn str_trim_end<@a>(view: Str<@a>) -> Str<@a> {
     var end = view.bytes.len();
     while end > 0 && is_ascii_whitespace(view.bytes[end - 1]) { end -= 1; }
-    return Str::<@a> { bytes: view.bytes[0..end]^ };
+    return Str.<@a> { bytes: view.bytes[0..end]^ };
 }
 
 pub fn str_trim<@a>(view: Str<@a>) -> Str<@a> {
@@ -377,35 +377,35 @@ pub fn str_trim<@a>(view: Str<@a>) -> Str<@a> {
     while begin < view.bytes.len() && is_ascii_whitespace(view.bytes[begin]) { begin += 1; }
     var end = view.bytes.len();
     while end > begin && is_ascii_whitespace(view.bytes[end - 1]) { end -= 1; }
-    return Str::<@a> { bytes: view.bytes[begin..end]^ };
+    return Str.<@a> { bytes: view.bytes[begin..end]^ };
 }
 
 pub fn str_strip_prefix<@a, @b>(view: Str<@a>, prefix: Str<@b>) -> Option<Str<@a>> {
     if !bytes_match_at(view.bytes, 0, prefix.bytes) {
-        return Option::<Str<@a>>.None();
+        return Option.<Str<@a>>.None();
     }
-    return Option::<Str<@a>>.Some(Str::<@a> { bytes: view.bytes[prefix.bytes.len()..view.bytes.len()]^ });
+    return Option.<Str<@a>>.Some(Str.<@a> { bytes: view.bytes[prefix.bytes.len()..view.bytes.len()]^ });
 }
 
 pub fn str_strip_suffix<@a, @b>(view: Str<@a>, suffix: Str<@b>) -> Option<Str<@a>> {
     if suffix.bytes.len() > view.bytes.len() {
-        return Option::<Str<@a>>.None();
+        return Option.<Str<@a>>.None();
     }
     let split = view.bytes.len() - suffix.bytes.len();
     if !bytes_match_at(view.bytes, split, suffix.bytes) {
-        return Option::<Str<@a>>.None();
+        return Option.<Str<@a>>.None();
     }
-    return Option::<Str<@a>>.Some(Str::<@a> { bytes: view.bytes[0..split]^ });
+    return Option.<Str<@a>>.Some(Str.<@a> { bytes: view.bytes[0..split]^ });
 }
 
 pub fn str_split_once<@a, @b>(view: Str<@a>, sep: Str<@b>) -> Option<(Str<@a>, Str<@a>)> {
     let at = find_bytes_from(view.bytes, 0, sep.bytes);
     if at < 0 {
-        return Option::<(Str<@a>, Str<@a>)>.None();
+        return Option.<(Str<@a>, Str<@a>)>.None();
     }
-    let left = Str::<@a> { bytes: view.bytes[0..at]^ };
-    let right = Str::<@a> { bytes: view.bytes[at + sep.bytes.len()..view.bytes.len()]^ };
-    return Option::<(Str<@a>, Str<@a>)>.Some((left, right));
+    let left = Str.<@a> { bytes: view.bytes[0..at]^ };
+    let right = Str.<@a> { bytes: view.bytes[at + sep.bytes.len()..view.bytes.len()]^ };
+    return Option.<(Str<@a>, Str<@a>)>.Some((left, right));
 }
 
 pub fn str_slice_bytes<@a>(view: Str<@a>, begin: i64, end: i64) -> Str<@a>!Error {
@@ -413,31 +413,31 @@ pub fn str_slice_bytes<@a>(view: Str<@a>, begin: i64, end: i64) -> Str<@a>!Error
     if !is_char_boundary_trusted(view.bytes, begin) || !is_char_boundary_trusted(view.bytes, end) {
         return .err(Error.Range);
     }
-    return Str::<@a> { bytes: view.bytes[begin..end]^ };
+    return Str.<@a> { bytes: view.bytes[begin..end]^ };
 }
 
 pub fn str_substring<@a>(view: Str<@a>, begin: i64, end: i64) -> Str<@a>!Error {
     let bounds = locate_trusted(view.bytes, begin, end);
     if begin < 0 || end < begin || bounds.first < 0 || bounds.last < 0 { return .err(Error.Range); }
-    return Str::<@a> { bytes: view.bytes[bounds.first..bounds.last]^ };
+    return Str.<@a> { bytes: view.bytes[bounds.first..bounds.last]^ };
 }
 
 // Zero-allocation lazy line iterator yielding borrowed `Str<@a>` views.
 pub struct Lines<@a> { bytes: [u8]^a, pos: i64, }
 
 pub fn str_lines<@a>(view: Str<@a>) -> Lines<@a> {
-    return Lines::<@a> { bytes: view.bytes, pos: 0 };
+    return Lines.<@a> { bytes: view.bytes, pos: 0 };
 }
 
 pub fn lines_iter<@a>(value: String^a) -> Lines<@a> {
-    return Lines::<@a> { bytes: value.data.as_slice(), pos: 0 };
+    return Lines.<@a> { bytes: value.data.as_slice(), pos: 0 };
 }
 
 impl<@a> iter.Iterator for Lines<@a> {
     type Item = Str<@a>;
     fn next(self: Self~) -> Option<Str<@a>> {
         if self.pos >= self.bytes.len() {
-            return Option::<Str<@a>>.None();
+            return Option.<Str<@a>>.None();
         }
         let start = self.pos;
         var at = start;
@@ -451,7 +451,7 @@ impl<@a> iter.Iterator for Lines<@a> {
         } else {
             self.pos = self.bytes.len();
         }
-        return Option::<Str<@a>>.Some(Str::<@a> { bytes: self.bytes[start..line_end]^ });
+        return Option.<Str<@a>>.Some(Str.<@a> { bytes: self.bytes[start..line_end]^ });
     }
 }
 
@@ -465,48 +465,48 @@ pub struct Split<@a, @p> {
 }
 
 pub fn str_split<@a, @p>(view: Str<@a>, sep: Str<@p>) -> Split<@a, @p> {
-    return Split::<@a, @p> { bytes: view.bytes, sep: sep.bytes, pos: 0, done: false, empty_stage: 0 };
+    return Split.<@a, @p> { bytes: view.bytes, sep: sep.bytes, pos: 0, done: false, empty_stage: 0 };
 }
 
 pub fn str_split_bytes<@a, @p>(view: Str<@a>, sep: [u8]^p) -> Split<@a, @p>!Error {
     if !utf8.is_valid(sep) { return .err(Error.InvalidUtf8); }
-    return Split::<@a, @p> { bytes: view.bytes, sep: sep, pos: 0, done: false, empty_stage: 0 };
+    return Split.<@a, @p> { bytes: view.bytes, sep: sep, pos: 0, done: false, empty_stage: 0 };
 }
 
 pub fn split_iter<@a, @p>(value: String^a, sep: Str<@p>) -> Split<@a, @p> {
-    return Split::<@a, @p> { bytes: value.data.as_slice(), sep: sep.bytes, pos: 0, done: false, empty_stage: 0 };
+    return Split.<@a, @p> { bytes: value.data.as_slice(), sep: sep.bytes, pos: 0, done: false, empty_stage: 0 };
 }
 
 impl<@a, @p> iter.Iterator for Split<@a, @p> {
     type Item = Str<@a>;
     fn next(self: Self~) -> Option<Str<@a>> {
         if self.done {
-            return Option::<Str<@a>>.None();
+            return Option.<Str<@a>>.None();
         }
         if self.sep.len() == 0 {
             if self.empty_stage == 0 {
                 self.empty_stage = 1;
-                return Option::<Str<@a>>.Some(Str::<@a> { bytes: self.bytes[0..0]^ });
+                return Option.<Str<@a>>.Some(Str.<@a> { bytes: self.bytes[0..0]^ });
             }
             if self.pos < self.bytes.len() {
                 let start = self.pos;
                 let next_pos = next_trusted(self.bytes, start);
                 self.pos = next_pos;
-                return Option::<Str<@a>>.Some(Str::<@a> { bytes: self.bytes[start..next_pos]^ });
+                return Option.<Str<@a>>.Some(Str.<@a> { bytes: self.bytes[start..next_pos]^ });
             }
             self.done = true;
-            return Option::<Str<@a>>.Some(Str::<@a> { bytes: self.bytes[self.pos..self.pos]^ });
+            return Option.<Str<@a>>.Some(Str.<@a> { bytes: self.bytes[self.pos..self.pos]^ });
         }
         let found = find_bytes_from(self.bytes, self.pos, self.sep);
         if found >= 0 {
             let start = self.pos;
             self.pos = found + self.sep.len();
-            return Option::<Str<@a>>.Some(Str::<@a> { bytes: self.bytes[start..found]^ });
+            return Option.<Str<@a>>.Some(Str.<@a> { bytes: self.bytes[start..found]^ });
         }
         let start = self.pos;
         self.pos = self.bytes.len();
         self.done = true;
-        return Option::<Str<@a>>.Some(Str::<@a> { bytes: self.bytes[start..self.bytes.len()]^ });
+        return Option.<Str<@a>>.Some(Str.<@a> { bytes: self.bytes[start..self.bytes.len()]^ });
     }
 }
 
@@ -514,26 +514,26 @@ impl<@a, @p> iter.Iterator for Split<@a, @p> {
 pub struct Scalars<@a> { bytes: [u8]^a, pos: i64, }
 
 pub fn str_scalars<@a>(view: Str<@a>) -> Scalars<@a> {
-    return Scalars::<@a> { bytes: view.bytes, pos: 0 };
+    return Scalars.<@a> { bytes: view.bytes, pos: 0 };
 }
 
 pub fn scalars<@a>(value: String^a) -> Scalars<@a> {
-    return Scalars::<@a> { bytes: value.data.as_slice(), pos: 0 };
+    return Scalars.<@a> { bytes: value.data.as_slice(), pos: 0 };
 }
 
 impl<@a> iter.Iterator for Scalars<@a> {
     type Item = i32;
     fn next(self: Self~) -> Option<i32> {
         if self.pos >= self.bytes.len() {
-            return Option::<i32>.None();
+            return Option.<i32>.None();
         }
         let decoded = utf8.decode(self.bytes, self.pos);
         if decoded.status != 1 {
             self.pos = self.bytes.len();
-            return Option::<i32>.None();
+            return Option.<i32>.None();
         }
         self.pos = decoded.next;
-        return Option::<i32>.Some(decoded.value);
+        return Option.<i32>.Some(decoded.value);
     }
 }
 

@@ -558,7 +558,7 @@ impl Printer {
             DynBindingKind::Method { member, arguments } => {
                 self.push("fn ");
                 self.push(&member.join("."));
-                self.push("::");
+                self.push(".");
                 self.generic_args(arguments);
             }
         }
@@ -843,11 +843,11 @@ impl Printer {
                             DynBindingKind::Method { member, arguments } => {
                                 self.push("fn ");
                                 self.push(&member.join("."));
-                                self.push("::");
+                                self.push(".");
                                 self.generic_args(arguments);
                             }
                         }
-                        self.push("\n");
+                        self.push(";\n");
                     }
                     self.indent -= 1;
                     self.push_indent();
@@ -1267,7 +1267,7 @@ impl Printer {
                             self.call_args(arguments);
                         }
                         ChainStep::TypeApply { arguments, .. } => {
-                            self.push("::");
+                            self.push(".");
                             self.generic_args(arguments);
                         }
                         ChainStep::Propagate { .. } => {
@@ -1355,7 +1355,7 @@ impl Printer {
             }
             ExprKind::TypeApply { callee, arguments } => {
                 self.expr_with_postfix_base(callee);
-                self.push("::");
+                self.push(".");
                 self.generic_args(arguments);
             }
             ExprKind::Call { callee, arguments } => {

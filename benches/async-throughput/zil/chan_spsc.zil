@@ -4,7 +4,7 @@ import std.task;
 import std.time;
 
 fn current_os_threads() -> i64 {
-    match fs.read_to_bytes("/proc/self/status") {
+    fs.read_to_bytes("/proc/self/status") match {
         .ok(bytes) => {
             let n = bytes.len();
             var i: i64 = 0i64;
@@ -26,7 +26,7 @@ fn current_os_threads() -> i64 {
             return -1i64;
         }
         .err(_) => { return -2i64; }
-    }
+    };
 }
 
 fn producer(ch: task.Chan<i64>^, count: i64) -> i64 {
@@ -44,10 +44,10 @@ fn consumer(ch: task.Chan<i64>^, count: i64) -> i64 {
     var i: i64 = 0i64;
     var sum: i64 = 0i64;
     while i < count {
-        match ch.recv() {
+        ch.recv() match {
             Option.Some(v) => { sum += v; }
             Option.None() => { return -1i64; }
-        }
+        };
         i += 1i64;
     }
     return sum;
@@ -55,7 +55,7 @@ fn consumer(ch: task.Chan<i64>^, count: i64) -> i64 {
 
 fn main() -> i32 {
     let total_msgs: i64 = 1000000i64;
-    let ch = task.Chan::<i64>.new(256i64);
+    let ch = task.Chan.<i64>.new(256i64);
     let t0 = time.monotonic_ns();
     var checksum: i64 = 0i64;
     var max_threads: i64 = 1i64;

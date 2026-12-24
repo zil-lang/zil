@@ -1,7 +1,7 @@
 struct Holder<@a> { pointer: i32^a, }
 
 fn read_copy<@a>(condition: bool, pointer: i32^a) -> i32 {
-    var current = Holder::<@a> { pointer: pointer };
+    var current = Holder.<@a> { pointer: pointer };
     if condition {
         let previous = move_out(current.pointer);
     }

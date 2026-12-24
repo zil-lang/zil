@@ -2,7 +2,7 @@ extern "C" fn putchar(value:i32)->i32;
 struct R{code:i32,}
 impl Drop for R{fn drop(self~) {unsafe{putchar(self.code);}}}
 struct Mixed<@a>{owned:R,pointer:i32^a,}
-fn wrap<@a>(pointer:i32^a)->Mixed<@a>{return Mixed::<@a>{owned:R{code:65},pointer:pointer};}
+fn wrap<@a>(pointer:i32^a)->Mixed<@a>{return Mixed.<@a>{owned:R{code:65},pointer:pointer};}
 fn make<@a>(input:Mixed<@a>,other:i32^a)->#Fn~()->i32{
  var holder=input;
  var inner=move()=>{let old=holder.pointer;holder.pointer=other;return old.*;};

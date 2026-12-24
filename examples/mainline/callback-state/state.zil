@@ -11,7 +11,7 @@ pub fn pack<T: Copy, F: Fn~([u8]~) -> i32>(
 ) -> State<T,F> {
     let storage = Vec.new();
     let ready = storage.reserve(1);
-    return State::<T,F> {
+    return State.<T,F> {
         storage: storage, first: first, second: second, tag: tag, ready: ready
     };
 }

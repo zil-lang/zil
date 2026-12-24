@@ -3,7 +3,7 @@ extern "C" fn putchar(x:i32)->i32;
 struct Ticket{code:i32,}
 impl Drop for Ticket{fn drop(self~) {unsafe{putchar(self.code);}}}
 struct State<F>{ticket:Ticket,callback:F,hits:i32,}
-fn pack<F:Fn~()->i32>(callback:F, code:i32)->State<F>{return State::<F>{ticket:Ticket{code:code},callback:callback,hits:0};}
+fn pack<F:Fn~()->i32>(callback:F, code:i32)->State<F>{return State.<F>{ticket:Ticket{code:code},callback:callback,hits:0};}
 fn tick<G:Fn~()->i32>(state:State<G>)->State<G>{var next=state;let cb=next.callback~;next.hits=cb();return next;}
 fn make(n:i32)->#Fn~()->i32{var value=n;return move ()=>{value+=1;return value;};}
 

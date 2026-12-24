@@ -523,11 +523,12 @@ impl Parser<'_> {
                 Symbol::Pipe
                 | Symbol::QuestionDot
                 | Symbol::QuestionLBracket
+                | Symbol::DotLt
                 | Symbol::DotStar
                 | Symbol::DotCaretAmp
-                | Symbol::DotTildeAmp
-                | Symbol::ColonColon,
+                | Symbol::DotTildeAmp,
             ) => true,
+            TokenKind::Symbol(Symbol::ColonColon) if self.legacy_09_compat => true,
             TokenKind::Identifier if self.text(&tok) == "match" => true,
             TokenKind::Symbol(Symbol::Dot) => {
                 let next = self.tokens.get(self.pos + 1).map(|t| t.kind);
@@ -1179,11 +1180,25 @@ impl Parser<'_> {
                     arguments,
                     span: self.span_from(step_start),
                 }
-            } else if self.eat(Symbol::ColonColon) {
-                let arguments = self.type_args()?;
+            } else if self.eat(Symbol::DotLt) {
+                let arguments = self.type_args_after_lt()?;
                 ChainStep::TypeApply {
                     arguments,
                     span: self.span_from(step_start),
+                }
+            } else if self.at(Symbol::ColonColon) {
+                if self.legacy_09_compat {
+                    self.bump();
+                    let arguments = self.type_args()?;
+                    ChainStep::TypeApply {
+                        arguments,
+                        span: self.span_from(step_start),
+                    }
+                } else {
+                    return self.fail(
+                        "E-PARSE-LEGACY-TURBOFISH",
+                        "explicit generic application `::<T>` has been replaced by `.<T>` (run `zil fix` to migrate)",
+                    );
                 }
             } else if self.peek().kind == TokenKind::Symbol(Symbol::Bang)
                 && self.peek().span.start == prev_end
@@ -1311,11 +1326,25 @@ impl Parser<'_> {
                     expr: Box::new(object),
                     scope,
                 }
-            } else if self.eat(Symbol::ColonColon) {
-                let arguments = self.type_args()?;
+            } else if self.eat(Symbol::DotLt) {
+                let arguments = self.type_args_after_lt()?;
                 ExprKind::TypeApply {
                     callee: Box::new(object),
                     arguments,
+                }
+            } else if self.at(Symbol::ColonColon) {
+                if self.legacy_09_compat {
+                    self.bump();
+                    let arguments = self.type_args()?;
+                    ExprKind::TypeApply {
+                        callee: Box::new(object),
+                        arguments,
+                    }
+                } else {
+                    return self.fail(
+                        "E-PARSE-LEGACY-TURBOFISH",
+                        "explicit generic application `::<T>` has been replaced by `.<T>` (run `zil fix` to migrate)",
+                    );
                 }
             } else if self.eat(Symbol::LParen) {
                 let arguments = self.parse_call_args()?;

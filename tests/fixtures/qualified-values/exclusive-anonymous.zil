@@ -1,6 +1,6 @@
 fn identity<T>(value:T)->T{return value;}
 fn edit<@a,@b>(first:i32~a,second:i32~b){
- let pair=identity::<(i32~a,i32~b)>((first,second));
+ let pair=identity.<(i32~a,i32~b)>((first,second));
  var (left,right)=pair;
  left.*+=1;
  right.*+=2;

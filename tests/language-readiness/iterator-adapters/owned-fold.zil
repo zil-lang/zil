@@ -9,7 +9,7 @@ fn main()->i32 {
     if !values.reserve(2){return 1;}
     values.push(Item{mark:Mark{code:65},value:10});
     values.push(Item{mark:Mark{code:66},value:32});
-    let cursor=iter.drain::<Item>(values);
+    let cursor=iter.drain.<Item>(values);
     var calls:i32=0;
     var add=(previous:Total,item:Item)->Total=>{
         var next=previous;

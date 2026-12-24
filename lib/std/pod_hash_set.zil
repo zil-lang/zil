@@ -6,17 +6,17 @@ import std.pod_hash_map;
 pub struct PodHashSet<K: Copy> { state: pod_hash_map.PodHashMap<K, bool>, }
 
 pub fn with_capacity<K>(capacity: i64) -> PodHashSet<K>!pod_hash_map.Error {
-    let state = pod_hash_map.with_capacity::<K, bool>(capacity)!;
-    return PodHashSet::<K> { state: state };
+    let state = pod_hash_map.with_capacity.<K, bool>(capacity)!;
+    return PodHashSet.<K> { state: state };
 }
 
-pub fn len<K>(set: PodHashSet<K>^) -> i64 { return pod_hash_map.len::<K, bool>(set.state^); }
-pub fn capacity<K>(set: PodHashSet<K>^) -> i64 { return pod_hash_map.capacity::<K, bool>(set.state^); }
+pub fn len<K>(set: PodHashSet<K>^) -> i64 { return pod_hash_map.len.<K, bool>(set.state^); }
+pub fn capacity<K>(set: PodHashSet<K>^) -> i64 { return pod_hash_map.capacity.<K, bool>(set.state^); }
 
 pub fn key_at<K>(set: PodHashSet<K>^, index: i64) -> Option<K> {
-    pod_hash_map.at::<K, bool>(set.state^, index) match {
-        Option.None() => { return Option::<K>.None(); },
-        Option.Some(pair) => { return Option::<K>.Some(pair.key); }
+    pod_hash_map.at.<K, bool>(set.state^, index) match {
+        Option.None() => { return Option.<K>.None(); },
+        Option.Some(pair) => { return Option.<K>.Some(pair.key); }
     };
 }
 
@@ -91,4 +91,4 @@ pub fn remove_eq<K: cmp.Eq + cmp.Hash>(set: PodHashSet<K>~, key: K) -> bool!pod_
     };
 }
 
-pub fn clear<K>(set: PodHashSet<K>~) -> i64 { return pod_hash_map.clear::<K, bool>(set.state~); }
+pub fn clear<K>(set: PodHashSet<K>~) -> i64 { return pod_hash_map.clear.<K, bool>(set.state~); }

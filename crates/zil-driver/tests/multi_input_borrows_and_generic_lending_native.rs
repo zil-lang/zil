@@ -108,7 +108,7 @@ fn make_holder<@a>(tag: i32^a, byte: u8) -> Holder<@a> {
     var b: Vec<u8> = Vec.new();
     let _ = b.reserve(4);
     b.push(byte);
-    return Holder::<@a> { buf: b, tag: tag };
+    return Holder.<@a> { buf: b, tag: tag };
 }
 
 fn select_shared<@a>(a: i32^a, b: i32^a, take_a: bool) -> i32^a {
@@ -226,7 +226,7 @@ fn select_mut<@a>(a: i32~a, b: i32~a, take_a: bool) -> i32~a {
 }
 
 fn swap_pair<@a, @b>(p: Pair<@a, @b>) -> Pair<@b, @a> {
-    return Pair::<@b, @a> { first: p.second, second: p.first };
+    return Pair.<@b, @a> { first: p.second, second: p.first };
 }
 
 fn main() -> i32 {
@@ -238,7 +238,7 @@ fn main() -> i32 {
 
     var x: i32 = 5;
     var y: i32 = 9;
-    let p = Pair::<@_, @_> { first: x^, second: y^ };
+    let p = Pair.<@_, @_> { first: x^, second: y^ };
     let swapped = swap_pair(p);
     let first_only = swapped.first;
     // `first_only` borrows from `y` ('b), so `x` ('a) can be mutated once `swapped.second` is unused.
@@ -283,13 +283,13 @@ struct Pair<@a, @b> {
 }
 
 fn swap_pair<@a, @b>(p: Pair<@a, @b>) -> Pair<@b, @a> {
-    return Pair::<@b, @a> { first: p.second, second: p.first };
+    return Pair.<@b, @a> { first: p.second, second: p.first };
 }
 
 fn main() -> i32 {
     let x: i32 = 5;
     var y: i32 = 9;
-    let p = Pair::<@_, @_> { first: x^, second: y^ };
+    let p = Pair.<@_, @_> { first: x^, second: y^ };
     let swapped = swap_pair(p);
     y = 99;
     return swapped.first.*;
@@ -314,15 +314,15 @@ enum PickErr {
 }
 
 fn find_positive<@a>(a: i32^a, b: i32^a) -> Option<i32^a> {
-    if a.* > 0 { return Option::<i32^a>.Some(a); }
-    if b.* > 0 { return Option::<i32^a>.Some(b); }
-    return Option::<i32^a>.None();
+    if a.* > 0 { return Option.<i32^a>.Some(a); }
+    if b.* > 0 { return Option.<i32^a>.Some(b); }
+    return Option.<i32^a>.None();
 }
 
 fn lookup_pair<@a>(a: [u8]^a, b: [u8]^a, which: i32) -> Lookup<@a> {
-    if which == 1 { return Lookup::<@a>.Hit(a); }
-    if which == 2 { return Lookup::<@a>.Hit(b); }
-    return Lookup::<@a>.Miss();
+    if which == 1 { return Lookup.<@a>.Hit(a); }
+    if which == 2 { return Lookup.<@a>.Hit(b); }
+    return Lookup.<@a>.Miss();
 }
 
 fn pick_nonempty<@a>(a: [u8]^a, b: [u8]^a) -> [u8]^a!PickErr {
@@ -364,9 +364,9 @@ fn main() -> i32 {
         "neg_mutate_while_borrowed_option_live",
         r#"
 fn find_positive<@a>(a: i32^a, b: i32^a) -> Option<i32^a> {
-    if a.* > 0 { return Option::<i32^a>.Some(a); }
-    if b.* > 0 { return Option::<i32^a>.Some(b); }
-    return Option::<i32^a>.None();
+    if a.* > 0 { return Option.<i32^a>.Some(a); }
+    if b.* > 0 { return Option.<i32^a>.Some(b); }
+    return Option.<i32^a>.None();
 }
 
 fn main() -> i32 {
@@ -438,7 +438,7 @@ fn pick_store_elem<T>(items: Vec<T>^, first: i64, second: i64, use_first: bool) 
 
 fn main() -> i32 {
     let doc = make_doc("zil-generic");
-    let slice = SliceView::<@_> { data: "short" };
+    let slice = SliceView.<@_> { data: "short" };
     let longer = pick_longer(doc^, slice^);
     let len1 = i32(longer.len());
 
@@ -508,7 +508,7 @@ impl<@a> ByteView for SliceView<@a> {
 
 fn dangling_view() -> [u8]^ {
     let local = [1u8, 2u8, 3u8];
-    let sv = SliceView::<@_> { data: local[..]^ };
+    let sv = SliceView.<@_> { data: local[..]^ };
     return sv.view_bytes();
 }
 
@@ -539,7 +539,7 @@ impl<@a> ByteView for SliceView<@a> {
 
 fn main() -> i32 {
     var buf = [1u8, 2u8, 3u8];
-    let sv = SliceView::<@_> { data: buf[..]^ };
+    let sv = SliceView.<@_> { data: buf[..]^ };
     let view = sv.view_bytes();
     buf[0] = 9u8;
     return i32(view[0]);
@@ -604,7 +604,7 @@ fn pick_longer<@a, A: ByteView, B: ByteView>(a: A^a, b: B^a) -> [u8]^a {
 fn main() -> i32 {
     let doc = OwnedDoc { buf: Vec.new() };
     var raw = [65u8, 66u8, 67u8];
-    let sv = SliceView::<@_> { data: raw[..]^ };
+    let sv = SliceView.<@_> { data: raw[..]^ };
     let picked = pick_longer(doc^, sv^);
     raw[0] = 90u8;
     return i32(picked[0]);
@@ -627,7 +627,7 @@ fn bad_outer<@a>(sv: SliceView<@a>^) -> SliceView<@a>^a {
 
 fn main() -> i32 {
     let data = [1u8, 2u8];
-    let sv = SliceView::<@_> { data: data[..]^ };
+    let sv = SliceView.<@_> { data: data[..]^ };
     let r = bad_outer(sv^);
     return i32(r.data[0]);
 }

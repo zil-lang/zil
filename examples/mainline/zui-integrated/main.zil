@@ -146,27 +146,27 @@ fn run_headless_scenario() -> HeadlessReport {
                 actions.badge_callbacks += 1;
             })@w;
 
-            let search_input = widget.TextInputWidget::<@w>.new(app.id_search_input(), "", 64)@w;
-            let io_filter = widget.CheckboxWidget::<@w>.with_callback(
+            let search_input = widget.TextInputWidget.<@w>.new(app.id_search_input(), "", 64)@w;
+            let io_filter = widget.CheckboxWidget.<@w>.with_callback(
                 app.id_io_filter(),
                 "Only [io]",
                 false,
                 on_toggle_io,
             )@w;
-            let clear_button = widget.ButtonWidget::<@w>.with_callback(
+            let clear_button = widget.ButtonWidget.<@w>.with_callback(
                 app.id_clear_button(),
                 "Clear",
                 on_clear,
             )@w;
-            let list_view = widget.ListViewWidget::<@w>.new(app.id_list_view(), app.dataset_size(), 24)@w;
-            let status_badge = app.StatusBadgeWidget::<@w>.with_callback(
+            let list_view = widget.ListViewWidget.<@w>.new(app.id_list_view(), app.dataset_size(), 24)@w;
+            let status_badge = app.StatusBadgeWidget.<@w>.with_callback(
                 app.id_status_badge(),
                 "10000 items",
                 on_badge_click,
             )@w;
-            let host = widget.WidgetHost::<@w>.new()@w;
+            let host = widget.WidgetHost.<@w>.new()@w;
 
-            let ctrl = app.IntegratedApp::<@w>.new(
+            let ctrl = app.IntegratedApp.<@w>.new(
                 catalog.items^,
                 host,
                 search_input,
@@ -660,7 +660,7 @@ fn run_headless_scenario() -> HeadlessReport {
                         app.begin_close(ctrl);
                         break;
                     }
-                    app.cancel_active_search(active_search~)
+                    app.cancel_active_search(active_search~);
                 }
             }
 

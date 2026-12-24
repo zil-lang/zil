@@ -190,7 +190,7 @@ impl<@a> Change for Provider<@a> {
 }
 
 fn run<@a>(value: i32~a) -> i32 {
-    box_new::<dyn Change, Context<@a>>(Provider::<@a> { pointer: value, token: Token { code: 68 } }) match {
+    box_new.<dyn Change, Context<@a>>(Provider.<@a> { pointer: value, token: Token { code: 68 } }) match {
         .err(_) => { return 99; },
         .ok(owner) => {
             var handle = owner;
@@ -264,7 +264,7 @@ impl<@a> Change for Provider<@a> {
 }
 fn escape<@a>(_unused: i32~a) -> Box<dyn Change, Context<@a>>!DynCreateError {
     var local = 7;
-    return box_new::<dyn Change, Context<@a>>(Provider::<@a> { pointer: local~ });
+    return box_new.<dyn Change, Context<@a>>(Provider.<@a> { pointer: local~ });
 }
 fn main() -> i32 {
     var x = 1;
@@ -287,7 +287,7 @@ impl<@a> Change for Provider<@a> {
 }
 fn main() -> i32 {
     var x = 10;
-    box_new::<dyn Change, Context<@a>>(Provider { pointer: x~ }) match {
+    box_new.<dyn Change, Context<@a>>(Provider { pointer: x~ }) match {
         .err(_) => { return 1; }
         .ok(owner) => {
             var h = owner;
@@ -316,7 +316,7 @@ impl<@p> Set<@p> for Pointer<@p> {
     fn read(self: Self^) -> i32 { return self.value.*; }
 }
 fn create<@a>(initial: i32^a) -> Box<dyn Set<@a>, Context<@a>>!DynCreateError {
-    return box_new::<dyn Set<@a>, Context<@a>>(Pointer::<@a> { value: initial });
+    return box_new.<dyn Set<@a>, Context<@a>>(Pointer.<@a> { value: initial });
 }
 fn update<@a>(owner: Box<dyn Set<@a>, Context<@a>>~, next: i32^a) {
     owner.set(next);
@@ -351,7 +351,7 @@ impl<@a> Change for Provider<@a> {
     fn step(self: Self~) -> i32 { self.pointer.* += 1; return self.pointer.*; }
 }
 fn bad<@a>(value: i32~a) -> Box<dyn Change>!DynCreateError {
-    return box_new::<dyn Change>(Provider::<@a> { pointer: value });
+    return box_new.<dyn Change>(Provider.<@a> { pointer: value });
 }
 fn main() -> i32 {
     var x = 1;
@@ -373,7 +373,7 @@ impl<@a, @b> Read for Provider<@a, @b> {
     fn read(self: Self^) -> i32 { return self.first.* + self.second.*; }
 }
 fn bad<@a, @b>(x: i32^a, y: i32^b) -> Box<dyn Read, Context<@a>>!DynCreateError {
-    return box_new::<dyn Read, Context<@a>>(Provider::<@a, @b> { first: x, second: y });
+    return box_new.<dyn Read, Context<@a>>(Provider.<@a, @b> { first: x, second: y });
 }
 fn main() -> i32 {
     let a = 1;
@@ -400,7 +400,7 @@ fn take<@a>(h: Box<dyn Change, Context<@a>>) -> i32 {
     return owned.step();
 }
 fn run<@a>(value: i32~a) -> i32 {
-    box_new::<dyn Change, Context<@a>>(Provider::<@a> { pointer: value }) match {
+    box_new.<dyn Change, Context<@a>>(Provider.<@a> { pointer: value }) match {
         .err(_) => { return 0; }
         .ok(owner) => {
             let a = take(owner);
@@ -424,7 +424,7 @@ struct Plain { value: i32, }
 trait Read { fn read(self: Self^) -> i32; }
 impl Read for Plain { fn read(self: Self^) -> i32 { return self.value; } }
 fn bad<@a>(_unused: i32^a) -> Box<dyn Read, Context<@a>>!DynCreateError {
-    return box_new::<dyn Read>(Plain { value: 1 });
+    return box_new.<dyn Read>(Plain { value: 1 });
 }
 fn main() -> i32 {
     let x = 1;
@@ -704,7 +704,7 @@ impl<@a> Read for Provider<@a> {
 fn run<@a>(x: i32^a, y: i32^a) -> i32 {
     var items: Vec<Box<dyn Read, Context<@a>>> = Vec.new();
     if !items.reserve(2) { return 90; }
-    box_new::<dyn Read, Context<@a>>(Provider::<@a> {
+    box_new.<dyn Read, Context<@a>>(Provider.<@a> {
         tag: DropTag { code: 65 },
         pointer: x,
     }) match {
@@ -716,7 +716,7 @@ fn run<@a>(x: i32^a, y: i32^a) -> i32 {
             items.pop() match {
                 Option.None() => { return 93; }
                 Option.Some(popped) => {
-                    box_new::<dyn Read, Context<@a>>(Provider::<@a> {
+                    box_new.<dyn Read, Context<@a>>(Provider.<@a> {
                         tag: DropTag { code: 66 },
                         pointer: y,
                     }) match {
@@ -727,9 +727,9 @@ fn run<@a>(x: i32^a, y: i32^a) -> i32 {
                             let again = popped.read();
                             return (first + second + again) - (10 + 32 + 10);
                         }
-                    }
+                    };
                 }
-            }
+            };
         }
     };
 }
@@ -765,7 +765,7 @@ fn main() -> i32 {
     var data: i32 = 42;
     var items: Vec<Box<dyn Read, Context<@_>>> = Vec.new();
     if !items.reserve(1) { return 1; }
-    box_new::<dyn Read, Context<@_>>(Provider::<@_> { pointer: data^ }) match {
+    box_new.<dyn Read, Context<@_>>(Provider.<@_> { pointer: data^ }) match {
         .err(_) => { return 2; }
         .ok(owner) => {
             items.push(owner);
@@ -794,7 +794,7 @@ fn main() -> i32 {
     var data: i32 = 42;
     var items: Vec<Box<dyn Read, Context<@_>>> = Vec.new();
     if !items.reserve(1) { return 1; }
-    box_new::<dyn Read, Context<@_>>(Provider::<@_> { pointer: data^ }) match {
+    box_new.<dyn Read, Context<@_>>(Provider.<@_> { pointer: data^ }) match {
         .err(_) => { return 2; }
         .ok(owner) => {
             items.push(owner);
@@ -804,7 +804,7 @@ fn main() -> i32 {
                     data = 99;
                     return popped.read();
                 }
-            }
+            };
         }
     };
 }
@@ -828,7 +828,7 @@ impl<@a> Bump for MutProvider<@a> {
     }
 }
 fn bad<@a>(x: i32~a) -> i32 {
-    box_new::<dyn Bump, SharedCtx<@a>>(MutProvider::<@a> { pointer: x }) match {
+    box_new.<dyn Bump, SharedCtx<@a>>(MutProvider.<@a> { pointer: x }) match {
         .ok(owner) => {
             var current = owner;
             return current.bump();
@@ -1132,12 +1132,12 @@ fn make_provider<@a>(
     right: [u8]^a,
 ) -> Box<dyn Text<@a>, Context<@a>>!DynCreateError {
     if pick_left {
-        return box_new::<dyn Text<@a>, Context<@a>>(LeftProvider::<@a> {
+        return box_new.<dyn Text<@a>, Context<@a>>(LeftProvider.<@a> {
             text: left,
             tag: DropTag { code: 76 },
         });
     }
-    return box_new::<dyn Text<@a>, Context<@a>>(RightProvider::<@a> {
+    return box_new.<dyn Text<@a>, Context<@a>>(RightProvider.<@a> {
         prefix: 7,
         text: right,
         tag: DropTag { code: 82 },
@@ -1215,7 +1215,7 @@ impl LocalView for Provider {
     fn view(self: Self^) -> i32^ { return self.local^; }
 }
 fn bad<@a>(seed: [u8]^a) -> i32^a {
-    box_new::<dyn LocalView, Context<@a>>(Provider { local: 42 }) match {
+    box_new.<dyn LocalView, Context<@a>>(Provider { local: 42 }) match {
         .err(_) => { return bad(seed); },
         .ok(owner) => {
             let p: i32^a = owner.view();
@@ -1240,7 +1240,7 @@ impl<@a> Bad<@a> for Provider<@a> {
     fn get_local(self: Self^) -> i32^a { return self.local^; }
 }
 fn bad<@a>(seed: [u8]^a) -> i32^a {
-    box_new::<dyn Bad<@a>, Context<@a>>(Provider::<@a> { text: seed, local: 42 }) match {
+    box_new.<dyn Bad<@a>, Context<@a>>(Provider.<@a> { text: seed, local: 42 }) match {
         .err(_) => { return bad(seed); },
         .ok(owner) => { return owner.get_local(); }
     };
@@ -1263,7 +1263,7 @@ impl<@a> Text<@a> for Provider<@a> {
     fn text(self: Self^) -> [u8]^a { return self.text; }
 }
 fn bad<@a, @b>(first: [u8]^a, second: [u8]^b) -> [u8]^a {
-    box_new::<dyn Text<@b>, Context<@b>>(Provider::<@b> { text: second }) match {
+    box_new.<dyn Text<@b>, Context<@b>>(Provider.<@b> { text: second }) match {
         .err(_) => { return first; },
         .ok(owner) => { return owner.text(); }
     };
@@ -1300,7 +1300,7 @@ impl<@a> View<@a> for Provider<@a> {
     fn view(self: Self^) -> i32^a { return self.val; }
 }
 fn create<@a>(v: i32^a) -> Box<dyn View<@a>, Context<@a>>!DynCreateError {
-    return box_new::<dyn View<@a>, Context<@a>>(Provider::<@a> { val: v });
+    return box_new.<dyn View<@a>, Context<@a>>(Provider.<@a> { val: v });
 }
 fn extract<@a>(v: i32^a) -> i32^a {
     create(v) match {
@@ -1330,7 +1330,7 @@ impl<@a> View<@a> for Provider<@a> {
     fn view(self: Self^) -> i32^a { return self.val; }
 }
 fn create<@a>(v: i32^a) -> Box<dyn View<@a>, Context<@a>>!DynCreateError {
-    return box_new::<dyn View<@a>, Context<@a>>(Provider::<@a> { val: v });
+    return box_new.<dyn View<@a>, Context<@a>>(Provider.<@a> { val: v });
 }
 fn escape() -> i32^ {
     let local: i32 = 42;

@@ -7,7 +7,7 @@ fn main()->i32 {
     let original:Vec<Leaf>=Vec.new();
     if !original.reserve(1) {return 1;}
     original.push(Leaf{n:11});
-    var holder=Holder::<Leaf>{items:original};
+    var holder=Holder.<Leaf>{items:original};
     let replacement:Vec<Leaf>=Vec.new();
     if !replacement.reserve(3) {return 2;}
     replacement.push(Leaf{n:22});

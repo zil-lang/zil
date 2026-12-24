@@ -10,10 +10,10 @@ pub struct State<T,F,G> {
     tag: T,
 }
 
-pub fn pack<T: Copy, F: Fn~([u8]~) -> i32, G: Fn() -> i32>(
+pub fn pack<T: Copy, F: Fn~([u8]~) -> i32, G: Fn^() -> i32>(
     active: F, once: G, tag: T, marker: i32
 ) -> State<T,F,G> {
-    return State::<T,F,G> {
+    return State.<T,F,G> {
         marker: Mark { code: marker }, active: active, once: once, tag: tag
     };
 }
@@ -27,7 +27,7 @@ pub fn invoke<F: Fn~([u8]~) -> i32>(
     return 0;
 }
 
-pub fn finish<T: Copy, F: Fn~([u8]~) -> i32, G: Fn() -> i32>(
+pub fn finish<T: Copy, F: Fn~([u8]~) -> i32, G: Fn^() -> i32>(
     state: State<T,F,G>, values: [u8]~, expected: i32
 ) -> (i32, T) {
     let tag = state.tag;

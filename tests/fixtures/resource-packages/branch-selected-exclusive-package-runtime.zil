@@ -4,7 +4,7 @@ fn make<@a>(pointer:i32~a)->Outer<@a>{
     var bytes=Vec.new();
     bytes.reserve(1);
     bytes.push(65u8);
-    return Outer::<@a>{child:Child::<@a>{bytes:bytes,pointer:pointer}};
+    return Outer.<@a>{child:Child.<@a>{bytes:bytes,pointer:pointer}};
 }
 fn choose<@a,@b>(flag:bool,left:Outer<@a>~b,right:Outer<@a>~b)->Outer<@a>~b{
     if flag{return left;}
@@ -13,8 +13,8 @@ fn choose<@a,@b>(flag:bool,left:Outer<@a>~b,right:Outer<@a>~b)->Outer<@a>~b{
 fn exercise<@a>(flag:bool,p1:i32~a,p2:i32~a){
     var b1=Vec.new();
     var b2=Vec.new();
-    var x=Outer::<@a>{child:Child::<@a>{bytes:b1,pointer:p1}};
-    var y=Outer::<@a>{child:Child::<@a>{bytes:b2,pointer:p2}};
+    var x=Outer.<@a>{child:Child.<@a>{bytes:b1,pointer:p1}};
+    var y=Outer.<@a>{child:Child.<@a>{bytes:b2,pointer:p2}};
     let selected=choose(flag,x~,y~);
     let pointer=selected.child.pointer;
     pointer.*=pointer.*+1;

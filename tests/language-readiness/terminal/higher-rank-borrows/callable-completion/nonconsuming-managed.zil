@@ -25,5 +25,5 @@ fn lending<@s>(left:Tag<@s>^)->i32{
     let b=peek_mut(f~,left);
     return old+b.*;
 }
-fn setup<@s>(x:i64^s)->i32{let tag:Tag<@s>=Tag::<@s>{p:x};return shared(tag^)+exclusive(tag^)+lending(tag^);}
+fn setup<@s>(x:i64^s)->i32{let tag:Tag<@s>=Tag.<@s>{p:x};return shared(tag^)+exclusive(tag^)+lending(tag^);}
 fn main()->i32{let x:i64=21;let n=setup(x^);unsafe{putchar(48+n/10);putchar(48+n%10);putchar(10);}return 0;}

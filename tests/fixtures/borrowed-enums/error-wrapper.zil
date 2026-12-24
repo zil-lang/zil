@@ -2,8 +2,8 @@ enum Problem{Missing,}
 enum Choice<@a>{Empty,Value(i32^a),}
 fn make<@a>(pointer:i32^a,tag:i32)->Choice<@a>!Problem{
  if tag<0{return .err(Problem.Missing());}
- if tag==0{return Choice::<@a>.Empty();}
- return Choice::<@a>.Value(pointer);
+ if tag==0{return Choice.<@a>.Empty();}
+ return Choice.<@a>.Value(pointer);
 }
 fn relay<@a>(value:Choice<@a>!Problem)->Choice<@a>!Problem{return value;}
 fn empty_error<@a>(pointer:i32^a)->Choice<@a>!Problem{return .err(Problem.Missing());}

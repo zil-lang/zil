@@ -402,7 +402,7 @@ fn main() -> i32 {
     var saw_final_gen_batch_in_flight: bool = false;
     var close_posted: bool = false;
 
-    let ui_chan = task.Chan::<event_loop.UiEvent>.new(64i64);
+    let ui_chan = task.Chan.<event_loop.UiEvent>.new(64i64);
 
     app: {
         let counters = model.RowCounters.new()@app;
@@ -465,7 +465,7 @@ fn main() -> i32 {
             items: model.build_catalog(model.dataset_size()),
         }@app;
         let bridge = Win32Bridge {
-            snap_chan: task.Chan::<Win32FrameUpdate>.new(64i64),
+            snap_chan: task.Chan.<Win32FrameUpdate>.new(64i64),
             window_raw: window.raw,
         }@app;
 
@@ -486,7 +486,7 @@ fn main() -> i32 {
                     tasks_cancelled: 0,
                 };
                 w: {
-                    let ctrl = event_loop.AppController::<@app>.new(catalog.items^, init_w, init_h)@w;
+                    let ctrl = event_loop.AppController.<@app>.new(catalog.items^, init_w, init_h)@w;
                     ctrl.init_viewport(counters);
                     let metrics = search.SearchMetrics.new()@w;
 
@@ -502,7 +502,7 @@ fn main() -> i32 {
                         selected_item: -1,
                         query_gen: 0u64,
                     }@w;
-                    var chrome_widgets = Vec::<dyn model.Widget@w>.new();
+                    var chrome_widgets = Vec.<dyn model.Widget@w>.new();
                     chrome_widgets.push(search_bar_w);
                     chrome_widgets.push(status_bar_w);
                     let chrome = event_loop.ChromeStrip {
@@ -573,7 +573,7 @@ fn main() -> i32 {
                                     }
                                 };
                             }
-                            event_loop.cancel_active_search(active_search~)
+                            event_loop.cancel_active_search(active_search~);
                         }
                     }
 

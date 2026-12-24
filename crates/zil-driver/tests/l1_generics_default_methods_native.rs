@@ -112,13 +112,13 @@ fn swap_pair<A, B>(pair: (A, B)) -> (B, A) {
 }
 
 fn combine<@a, @b>(first: i32^a, second: i32^b) -> i32 {
-    let pair = identity::<(i32^a, i32^b)>((first, second));
-    let (right, left) = swap_pair::<i32^a, i32^b>(pair);
+    let pair = identity.<(i32^a, i32^b)>((first, second));
+    let (right, left) = swap_pair.<i32^a, i32^b>(pair);
     return left.* + right.*;
 }
 
 fn bump<@a>(slot: i32~a) -> i32 {
-    let r = identity::<i32~a>(slot);
+    let r = identity.<i32~a>(slot);
     r.* += 7;
     return r.*;
 }
@@ -147,7 +147,7 @@ fn identity<T>(value: T) -> T {
 
 fn bad<@a>() -> i32^a {
     let local: i32 = 9;
-    return identity::<i32^a>(local^);
+    return identity.<i32^a>(local^);
 }
 
 fn main() -> i32 {
@@ -169,7 +169,7 @@ fn identity<T>(value: T) -> T {
 fn main() -> i32 {
     var x: i32 = 10;
     var y: i32 = 20;
-    let pair = identity::<(i32^_, i32^_)>((x^, y^));
+    let pair = identity.<(i32^_, i32^_)>((x^, y^));
     x = 99;
     let (left, right) = pair;
     return left.* + right.*;

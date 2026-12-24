@@ -8,8 +8,8 @@ fn expression<T:Copy,P:Copy>(x:Config<T,P>)->Syntax<Expr>{
     return quote<Expr>{$(syntax.literal(x.n))};
 }
 fn main()->i32{
-    let wide:#(field_type(Config::<i64,bool>{value:7,n:7}))=3000000000;
-    let config:#splice(type_syntax(Config::<i32,bool>{value:7,n:7}))=Config::<i32,bool>{value:7,n:7};
-    let number:#(value_type(7))=#splice(expression(Config::<i32,bool>{value:7,n:7}));
+    let wide:#(field_type(Config.<i64,bool>{value:7,n:7}))=3000000000;
+    let config:#splice(type_syntax(Config.<i32,bool>{value:7,n:7}))=Config.<i32,bool>{value:7,n:7};
+    let number:#(value_type(7))=#splice(expression(Config.<i32,bool>{value:7,n:7}));
     return number+config.value-14+i32(wide-3000000000);
 }

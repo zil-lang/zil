@@ -11,6 +11,6 @@ fn feedback<@a>(seed:[u8]^a,flag:bool)->[u8]^a{
 fn create<@a>(seed:[u8]^a,flag:bool)->Box<dyn Text<@a>,Context<@a>>!DynCreateError{
     let cb=(pick:bool)=>{if pick{return "abc";};return "abc";};
     let text=cb(flag);
-    return box_new::<dyn Text<@a>,Context<@a>>(Provider::<@a>{text:text});
+    return box_new.<dyn Text<@a>,Context<@a>>(Provider.<@a>{text:text});
 }
 fn main()->i32{let text=feedback("xyz",true);return i32(text[0])-97;}

@@ -194,17 +194,17 @@ impl iter.Iterator for FallibleStream {
         self.step += 1;
         if s == 0 {
             let v: i64!i32 = .ok(10);
-            return Option::<i64!i32>.Some(v);
+            return Option.<i64!i32>.Some(v);
         }
         if s == 1 {
             let v: i64!i32 = .err(7);
-            return Option::<i64!i32>.Some(v);
+            return Option.<i64!i32>.Some(v);
         }
         if s == 2 {
             let v: i64!i32 = .ok(20);
-            return Option::<i64!i32>.Some(v);
+            return Option.<i64!i32>.Some(v);
         }
-        return Option::<i64!i32>.None();
+        return Option.<i64!i32>.None();
     }
 }
 
@@ -219,15 +219,15 @@ impl iter.Iterator for NullableStream {
         let s = self.step;
         self.step += 1;
         if s == 0 {
-            return Option::<Option<i64>>.Some(Option::<i64>.Some(3));
+            return Option.<Option<i64>>.Some(Option.<i64>.Some(3));
         }
         if s == 1 {
-            return Option::<Option<i64>>.Some(Option::<i64>.None());
+            return Option.<Option<i64>>.Some(Option.<i64>.None());
         }
         if s == 2 {
-            return Option::<Option<i64>>.Some(Option::<i64>.Some(9));
+            return Option.<Option<i64>>.Some(Option.<i64>.Some(9));
         }
-        return Option::<Option<i64>>.None();
+        return Option.<Option<i64>>.None();
     }
 }
 
@@ -249,7 +249,7 @@ fn main() -> i32 {
         task.sleep_ms(5);
         sig_a.fire();
         task.sleep_ms(5);
-        sig_b.fire()
+        sig_b.fire();
     };
     var step_idx: i32 = 0;
     var f_susp = (x: i64) => {
@@ -263,13 +263,13 @@ fn main() -> i32 {
     if mem_susp_sum != 20 { return 2; }
 
     // Case 3: Real suspending channel source + sync consumer.
-    let ch1 = task.Chan::<i64>.new(1);
+    let ch1 = task.Chan.<i64>.new(1);
     let prod1 = go {
         task.sleep_ms(4);
         let _ = ch1.send(10);
         task.sleep_ms(4);
         let _ = ch1.send(20);
-        ch1.close()
+        ch1.close();
     };
     var f_sync2 = (x: i64) => x + 1;
     let ch_sync_sum = sum_with_transform(ChanIter { ch: ch1^ }, f_sync2~);
@@ -277,7 +277,7 @@ fn main() -> i32 {
     if ch_sync_sum != 32 { return 3; }
 
     // Case 4: Real suspending channel source + real suspending consumer.
-    let ch2 = task.Chan::<i64>.new(1);
+    let ch2 = task.Chan.<i64>.new(1);
     let gate = task.Signal.new();
     let prod2 = go {
         task.sleep_ms(4);
@@ -285,7 +285,7 @@ fn main() -> i32 {
         task.sleep_ms(4);
         gate.fire();
         let _ = ch2.send(7);
-        ch2.close()
+        ch2.close();
     };
     var seen_first = false;
     var f_susp2 = (x: i64) => {
@@ -303,7 +303,7 @@ fn main() -> i32 {
     let gate_b = task.Signal.new();
     let waker_b = go {
         task.sleep_ms(5);
-        gate_b.fire()
+        gate_b.fire();
     };
     var parked = false;
     var cb_b = (v: i64) => {
@@ -348,7 +348,7 @@ fn main() -> i32 {
     let lazy_gate = task.Signal.new();
     let lazy_waker = go {
         task.sleep_ms(5);
-        lazy_gate.fire()
+        lazy_gate.fire();
     };
     var lazy_pipeline = iter.map(
         iter.filter(
@@ -855,11 +855,11 @@ struct TrackedIter<@t> {
 impl<@t> TrackedIter<@t> {
     fn next(self: Self~) -> Option<i32> {
         if self.cur >= self.limit {
-            return Option::<i32>.None();
+            return Option.<i32>.None();
         }
         let v = self.cur;
         self.cur += 1;
-        return Option::<i32>.Some(v);
+        return Option.<i32>.Some(v);
     }
 }
 
@@ -884,7 +884,7 @@ fn check_same_and_cross_loop_continue<@t>(tr: Tracker^t) -> i32 {
     var outer_i: i32 = 0;
     outer: while outer_i < 3 {
         outer_i += 1;
-        let it = TrackedIter::<@t> { tracker: tr, cur: 0, limit: 5, slow_close: false };
+        let it = TrackedIter.<@t> { tracker: tr, cur: 0, limit: 5, slow_close: false };
         for x in it {
             if x == 0 {
                 // Same-loop continue must NOT close `it` early.
@@ -901,7 +901,7 @@ fn check_same_and_cross_loop_continue<@t>(tr: Tracker^t) -> i32 {
 }
 
 fn check_try_propagation<@t>(tr: Tracker^t) -> i32!i64 {
-    let it = TrackedIter::<@t> { tracker: tr, cur: 0, limit: 5, slow_close: false };
+    let it = TrackedIter.<@t> { tracker: tr, cur: 0, limit: 5, slow_close: false };
     for x in it {
         if x == 1 {
             let err_val: i32!i64 = .err(99);
@@ -912,7 +912,7 @@ fn check_try_propagation<@t>(tr: Tracker^t) -> i32!i64 {
 }
 
 fn check_early_return<@t>(tr: Tracker^t) -> i32 {
-    let it = TrackedIter::<@t> { tracker: tr, cur: 0, limit: 5, slow_close: false };
+    let it = TrackedIter.<@t> { tracker: tr, cur: 0, limit: 5, slow_close: false };
     for x in it {
         if x == 1 {
             return 42;
@@ -1118,7 +1118,7 @@ impl iter.Iterator for SuspIter {
 }
 
 fn main() -> i32 {
-    let ch = task.Chan::<i64>.new(1);
+    let ch = task.Chan.<i64>.new(1);
     mutex_create(1i64) match {
         .ok(m) => {
             var g = mutex_lock(m^);
@@ -1416,7 +1416,7 @@ pub struct Lazy<F: Fn~(i64) -> i64> {
 
 // Lazy constructor: stores callback without invoking it -> NO suspend condition.
 pub fn make_lazy<F: Fn~(i64) -> i64>(cb: F) -> Lazy<F> {
-    return Lazy::<F> { cb: cb };
+    return Lazy.<F> { cb: cb };
 }
 
 // Actually invokes `cb` -> records `CallableParam(0)`.
@@ -1481,7 +1481,7 @@ pub struct Lazy<F: Fn~(i64) -> i64> {
 }
 
 pub fn make_lazy<F: Fn~(i64) -> i64>(cb: F) -> Lazy<F> {
-    return Lazy::<F> { cb: cb };
+    return Lazy.<F> { cb: cb };
 }
 
 pub fn run_cb<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {

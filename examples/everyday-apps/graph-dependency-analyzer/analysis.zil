@@ -130,7 +130,7 @@ fn extract_cycle_from_dfs(g: graph.DepGraph^) -> Vec<i64>!graph.GraphError {
                                 rev.pop() match {
                                     Option.None() => { return .err(graph.GraphError.Allocation); },
                                     Option.Some(node_id) => {
-                                        push_i64(cycle~, node_id)!
+                                        push_i64(cycle~, node_id)!;
                                     }
                                 };
                             }
@@ -244,15 +244,15 @@ pub fn transitive_deps(g: graph.DepGraph^, start: i64) -> Vec<i64>!graph.GraphEr
     let v_start = visited.at_mut(start);
     v_start.* = 1;
 
-    var q = graph.queue_new::<i64>();
-    graph.queue_push::<i64>(q~, start) match {
+    var q = graph.queue_new.<i64>();
+    graph.queue_push.<i64>(q~, start) match {
         .err(_) => { return .err(graph.GraphError.Allocation); },
         .ok(_) => {}
     };
 
     var deps: Vec<i64> = Vec.new();
-    while !graph.queue_is_empty::<i64>(q^) {
-        graph.queue_pop::<i64>(q~) match {
+    while !graph.queue_is_empty.<i64>(q^) {
+        graph.queue_pop.<i64>(q~) match {
             Option.None() => { break; },
             Option.Some(u) => {
                 var ei: i64 = 0;
@@ -264,7 +264,7 @@ pub fn transitive_deps(g: graph.DepGraph^, start: i64) -> Vec<i64>!graph.GraphEr
                             let v_slot = visited.at_mut(v);
                             v_slot.* = 1;
                             push_i64(deps~, v)!;
-                            graph.queue_push::<i64>(q~, v) match {
+                            graph.queue_push.<i64>(q~, v) match {
                                 .err(_) => { return .err(graph.GraphError.Allocation); },
                                 .ok(_) => {}
                             };
@@ -299,15 +299,15 @@ pub fn shortest_path(g: graph.DepGraph^, from: i64, to: i64) -> Vec<i64>!graph.G
     let v_from = visited.at_mut(from);
     v_from.* = 1;
 
-    var q = graph.queue_new::<i64>();
-    graph.queue_push::<i64>(q~, from) match {
+    var q = graph.queue_new.<i64>();
+    graph.queue_push.<i64>(q~, from) match {
         .err(_) => { return .err(graph.GraphError.Allocation); },
         .ok(_) => {}
     };
 
     var found = false;
-    while !graph.queue_is_empty::<i64>(q^) && !found {
-        graph.queue_pop::<i64>(q~) match {
+    while !graph.queue_is_empty.<i64>(q^) && !found {
+        graph.queue_pop.<i64>(q~) match {
             Option.None() => { break; },
             Option.Some(u) => {
                 // Collect outgoing neighbors in lexicographic name order for deterministic BFS paths.
@@ -333,7 +333,7 @@ pub fn shortest_path(g: graph.DepGraph^, from: i64, to: i64) -> Vec<i64>!graph.G
                             found = true;
                             break;
                         }
-                        graph.queue_push::<i64>(q~, v) match {
+                        graph.queue_push.<i64>(q~, v) match {
                             .err(_) => { return .err(graph.GraphError.Allocation); },
                             .ok(_) => {}
                         };
@@ -358,7 +358,7 @@ pub fn shortest_path(g: graph.DepGraph^, from: i64, to: i64) -> Vec<i64>!graph.G
         rev.pop() match {
             Option.None() => { return .err(graph.GraphError.Allocation); },
             Option.Some(node_id) => {
-                push_i64(path~, node_id)!
+                push_i64(path~, node_id)!;
             }
         };
     }

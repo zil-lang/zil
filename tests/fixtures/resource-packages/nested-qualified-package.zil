@@ -7,7 +7,7 @@ fn make<@a>(pointer:i32~a)->Outer<@a>{
     var bytes=Vec.new();
     bytes.reserve(1);
     bytes.push(65u8);
-    return Outer::<@a>{child:Child::<@a>{bytes:bytes,mark:Mark{code:88},pointer:pointer}};
+    return Outer.<@a>{child:Child.<@a>{bytes:bytes,mark:Mark{code:88},pointer:pointer}};
 }
 fn bump<@a>(outer:Outer<@a>~){
     let pointer=outer.child.pointer;

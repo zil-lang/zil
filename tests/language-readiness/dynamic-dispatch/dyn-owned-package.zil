@@ -7,8 +7,8 @@ struct B{data:Vec<u8>,inner:Inner,spare:Vec<u8>,meta:Meta,tag:Tag,pair:(i32,i32)
 impl Read for A{fn read(self:Self^)->i32{return self.n;}}
 impl Read for B{fn read(self:Self^)->i32{return self.extra;}}
 fn select(which:bool)->Box<dyn Read>!DynCreateError{
-    if which{return box_new::<dyn Read>(A{data:Vec.new(),n:11});}
-    return box_new::<dyn Read>(B{data:Vec.new(),inner:Inner{data:Vec.new(),x:5},spare:Vec.new(),meta:Meta{a:1,b:2},tag:Tag.Value(4),pair:(3,4),codes:[1,2],n:17,extra:19});
+    if which{return box_new.<dyn Read>(A{data:Vec.new(),n:11});}
+    return box_new.<dyn Read>(B{data:Vec.new(),inner:Inner{data:Vec.new(),x:5},spare:Vec.new(),meta:Meta{a:1,b:2},tag:Tag.Value(4),pair:(3,4),codes:[1,2],n:17,extra:19});
 }
 fn read_one(which:bool)->i32!DynCreateError{
     let owned=select(which)!;

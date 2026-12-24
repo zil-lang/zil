@@ -8,7 +8,7 @@ fn main()->i32 {
     if !values.reserve(2){return 1;}
     values.push(Item{mark:Mark{code:65},value:10});
     values.push(Item{mark:Mark{code:66},value:32});
-    var cursor=iter.drain::<Item>(values);
+    var cursor=iter.drain.<Item>(values);
     var total:i32=0;
     var visit=(item:Item)=>{total+=item.value;};
     iter.for_each_owned(cursor~,visit~);

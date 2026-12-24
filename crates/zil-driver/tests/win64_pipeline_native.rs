@@ -56,7 +56,7 @@ fn maybe_compute(fail: bool) -> i32!ErrKind {
 
 fn main() -> i32 {
     var s: i32 = 0;
-    box_new::<dyn Scorer>(Counter { base: 7 }) match {
+    box_new.<dyn Scorer>(Counter { base: 7 }) match {
         .ok(obj) => { s = eval_dyn(obj^); }
         .err(_) => { s = 0; }
     };
@@ -145,7 +145,7 @@ fn scoped_cleanup(should_fail: bool) -> i32!Fail {
 
 fn main() -> i32 {
     var d: i32 = 0;
-    box_new::<dyn Value>(Boxed { n: 10 }) match {
+    box_new.<dyn Value>(Boxed { n: 10 }) match {
         .ok(obj) => { d = read_dyn(obj^); }
         .err(_) => { d = 0; }
     };

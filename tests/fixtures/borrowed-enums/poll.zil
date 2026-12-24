@@ -1,6 +1,6 @@
 enum Poll<T> { Pending(), Ready(T), }
-fn ready<@a>(pointer:i32^a)->Poll<i32^a>{return Poll::<i32^a>.Ready(pointer);}
-fn pending<@a>(pointer:i32^a)->Poll<i32^a>{return Poll::<i32^a>.Pending();}
+fn ready<@a>(pointer:i32^a)->Poll<i32^a>{return Poll.<i32^a>.Ready(pointer);}
+fn pending<@a>(pointer:i32^a)->Poll<i32^a>{return Poll.<i32^a>.Pending();}
 fn select<@a>(first:i32^a,second:i32^a)->Poll<i32^a>{return ready(first);}
 fn relay<@a>(value:Poll<i32^a>)->Poll<i32^a>{return value;}
 fn read<@a>(value:Poll<i32^a>)->i32{

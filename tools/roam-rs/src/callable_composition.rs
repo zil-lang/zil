@@ -154,7 +154,7 @@ pub fn source(program: &Value, fault: bool) -> Result<String, String> {
         factory = format!("hold({factory})");
     }
     let slot = if p.shape.contains('p') {
-        "struct SlotTag{marker:i32,}\nstruct Slot<F>{marker:SlotTag,callback:F,}\nimpl Drop for SlotTag{fn drop(self:Self~){}}\nfn hold<F>(callback:F)->Slot<F>{return Slot::<F>{marker:SlotTag{marker:0},callback:callback};}"
+        "struct SlotTag{marker:i32,}\nstruct Slot<F>{marker:SlotTag,callback:F,}\nimpl Drop for SlotTag{fn drop(self:Self~){}}\nfn hold<F>(callback:F)->Slot<F>{return Slot.<F>{marker:SlotTag{marker:0},callback:callback};}"
     } else {
         ""
     };

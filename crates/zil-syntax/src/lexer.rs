@@ -385,6 +385,7 @@ const SYMBOLS: &[(&str, Symbol)] = &[
     ("??=", Symbol::QuestionQuestionEq),
     ("|^=", Symbol::BarCaretEq),
     ("..", Symbol::DotDot),
+    (".<", Symbol::DotLt),
     (".*", Symbol::DotStar),
     ("??", Symbol::QuestionQuestion),
     ("?.", Symbol::QuestionDot),

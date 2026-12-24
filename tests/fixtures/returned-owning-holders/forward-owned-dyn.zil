@@ -8,7 +8,7 @@ fn make(owner:Box<dyn Read>,pointer:i32^)->#Fn^()->i32{return move()=>owner.read
 fn keep<F:Fn^()->i32>(input:F)->F{return input;}
 fn main()->i32 {
     let number=22;
-    box_new::<dyn Read>(Object{ticket:Ticket{code:65},value:20}) match {
+    box_new.<dyn Read>(Object{ticket:Ticket{code:65},value:20}) match {
         .err(_)=>{return 1;},
         .ok(owner)=>{let callback=keep(make(owner,number^));return callback()-42;}
     };

@@ -14,7 +14,7 @@ impl<T: Copy> Read<bool> for Box<T> {
 fn number<T: Read<i32>>(value: T^) -> T.Item { return value.read(); }
 fn flag<T: Read<bool>>(value: T^) -> T.Item { return value.read(); }
 fn main() -> i32 {
-    let value = Box::<i32> { value: 7 };
-    if flag::<Box<i32>>(value^) { return number::<Box<i32>>(value^) - 7; }
+    let value = Box.<i32> { value: 7 };
+    if flag.<Box<i32>>(value^) { return number.<Box<i32>>(value^) - 7; }
     return 1;
 }

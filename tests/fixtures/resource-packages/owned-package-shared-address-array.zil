@@ -1,7 +1,7 @@
 struct Job<@b>{bytes:Vec<u8>,items:[i32^b;2],}
 fn make<@b>(first:i32^b,second:i32^b)->Job<@b>{
     var bytes=Vec.new();
-    return Job::<@b>{bytes:bytes,items:[first,second]};
+    return Job.<@b>{bytes:bytes,items:[first,second]};
 }
 fn identity<@a,@b>(input:Job<@b>^a)->Job<@b>^a{return input;}
 fn relay<@b>(job:Job<@b>)->Job<@b>{return job;}

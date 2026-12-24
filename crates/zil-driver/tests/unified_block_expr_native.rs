@@ -1986,7 +1986,7 @@ fn generic_callable_forwarding_nominal_error_and_controls() {
 
     let build_src = |shape: &str, err_ty: &str, exit_code: i32| -> String {
         let slot = if shape.contains('p') {
-            "struct SlotTag { marker: i32, }\nstruct Slot<F> { marker: SlotTag, callback: F, }\nimpl Drop for SlotTag { fn drop(self: Self~) {} }\nfn hold<F>(callback: F) -> Slot<F> { return Slot::<F> { marker: SlotTag { marker: 0 }, callback: callback }; }\n"
+            "struct SlotTag { marker: i32, }\nstruct Slot<F> { marker: SlotTag, callback: F, }\nimpl Drop for SlotTag { fn drop(self: Self~) {} }\nfn hold<F>(callback: F) -> Slot<F> { return Slot.<F> { marker: SlotTag { marker: 0 }, callback: callback }; }\n"
         } else {
             ""
         };

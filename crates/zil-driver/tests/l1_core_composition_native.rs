@@ -116,12 +116,12 @@ fn read_view<@a>(v: View<@a>) -> i32 {
 }
 
 fn make_pair<@a>(r: i32^a, bonus: i32) -> PairView<@a, i32> {
-    return PairView::<@a, i32> { first: r, bonus: bonus };
+    return PairView.<@a, i32> { first: r, bonus: bonus };
 }
 
 fn main() -> i32 {
     let base: i32 = 19;
-    let v = View::<@_> { x: base^ };
+    let v = View.<@_> { x: base^ };
     let p = make_pair(base^, 23);
     return read_view(v) + p.first.* + p.bonus;
 }
@@ -141,7 +141,7 @@ struct View<@a> {
 
 fn bad<@a>() -> View<@a> {
     let local: i32 = 7;
-    return View::<@a> { x: local^ };
+    return View.<@a> { x: local^ };
 }
 
 fn main() -> i32 {
@@ -162,7 +162,7 @@ struct View<@a> {
 
 fn main() -> i32 {
     var base: i32 = 10;
-    let v = View::<@_> { x: base^ };
+    let v = View.<@_> { x: base^ };
     base = 20;
     return v.x.*;
 }
@@ -182,7 +182,7 @@ struct PairView<@a, T> {
 
 fn main() -> i32 {
     let base: i32 = 1;
-    let _p = PairView::<@_, i32, i32> { first: base^, bonus: 2 };
+    let _p = PairView.<@_, i32, i32> { first: base^, bonus: 2 };
     return 0;
 }
 "#,

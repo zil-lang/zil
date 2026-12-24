@@ -16,7 +16,7 @@ fn make(input:Root)->#Fn^()->i32{
     return move()=>input.tag;
 }
 fn pack<F:Fn^()->i32>(callback:F)->State<F>{
-    return State::<F>{bytes:Vec.new(),callback:callback};
+    return State.<F>{bytes:Vec.new(),callback:callback};
 }
 fn seed<T>(first:T,second:T)->Vec<T>{
     let items:Vec<T>=Vec.new();

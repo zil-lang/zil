@@ -1049,7 +1049,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 self.error(
                                     diag::CALL_ARITY,
                                     span,
-                                    "raw pointer `.cast::<U>()` takes 0 arguments",
+                                    "raw pointer `.cast.<U>()` takes 0 arguments",
                                 );
                                 return self.err_expr(span);
                             }
@@ -1058,7 +1058,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 self.error(
                                     diag::TYPE_ARGUMENT,
                                     span,
-                                    "raw pointer `.cast::<U>()` requires 1 type argument",
+                                    "raw pointer `.cast.<U>()` requires 1 type argument",
                                 );
                                 return self.err_expr(span);
                             };
@@ -1080,7 +1080,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 self.error(
                                     "E-UNSAFE-REQUIRED",
                                     span,
-                                    "raw pointer `.cast::<U>()` requires an `unsafe` block",
+                                    "raw pointer `.cast.<U>()` requires an `unsafe` block",
                                 );
                             }
                             let dst = self.types.intern(TyData::RawPtr {

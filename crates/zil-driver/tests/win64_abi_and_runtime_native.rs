@@ -256,7 +256,7 @@ fn run_workload() -> i64 {
 
     var dyn_val: i64 = 0;
     let third = Item { weight: 7 };
-    box_new::<dyn Worker>(DynItem { item: third }) match {
+    box_new.<dyn Worker>(DynItem { item: third }) match {
         .ok(obj) => { dyn_val = obj.work(); }
         .err(_) => { return 0; }
     };

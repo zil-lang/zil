@@ -29,7 +29,7 @@ pub struct Queue<T> {
 }
 
 pub fn queue_new<T>() -> Queue<T> {
-    return Queue::<T> {
+    return Queue.<T> {
         inbox: Vec.new(),
         outbox: Vec.new()
     };
@@ -40,7 +40,7 @@ pub fn queue_is_empty<T>(q: Queue<T>^) -> bool {
 }
 
 pub fn queue_push<T>(q: Queue<T>~, item: T) -> ()!T {
-    return push_vec_growing::<T>(q.inbox~, item);
+    return push_vec_growing.<T>(q.inbox~, item);
 }
 
 pub fn queue_pop<T>(q: Queue<T>~) -> Option<T> {
@@ -49,10 +49,10 @@ pub fn queue_pop<T>(q: Queue<T>~) -> Option<T> {
             q.inbox.pop() match {
                 Option.None() => { break; },
                 Option.Some(moved) => {
-                    push_vec_growing::<T>(q.outbox~, moved) match {
+                    push_vec_growing.<T>(q.outbox~, moved) match {
                         .ok(_) => {},
-                        .err(_) => { return Option::<T>.None(); }
-                    }
+                        .err(_) => { return Option.<T>.None(); }
+                    };
                 }
             };
         }
@@ -120,7 +120,7 @@ pub fn edge_at(g: DepGraph^, index: i64) -> DepEdge {
 
 pub fn find_node(g: DepGraph^, name: [u8]^) -> Option<i64> {
     string.from_utf8(name, 4096) match {
-        .err(_) => { return Option::<i64>.None(); },
+        .err(_) => { return Option.<i64>.None(); },
         .ok(key) => { return string_map.get(g.name_to_id^, key^); }
     };
 }
@@ -148,15 +148,15 @@ fn ensure_node(g: DepGraph~, name: [u8]^) -> i64!GraphError {
                             string_map.insert(g.name_to_id~, key_copy, next_id) match {
                                 .err(_) => { return .err(GraphError.Allocation); },
                                 .ok(_) => {}
-                            }
+                            };
                         }
                     };
-                    push_vec_growing::<string.String>(g.names~, key) match {
+                    push_vec_growing.<string.String>(g.names~, key) match {
                         .err(_) => { return .err(GraphError.Allocation); },
                         .ok(_) => { return next_id; }
-                    }
+                    };
                 }
-            }
+            };
         }
     };
 }
@@ -177,7 +177,7 @@ fn add_edge(g: DepGraph~, dependent: i64, prerequisite: i64) -> ()!GraphError {
     if has_edge(g, dependent, prerequisite) {
         return ();
     }
-    push_vec_growing::<DepEdge>(g.edges~, DepEdge {
+    push_vec_growing.<DepEdge>(g.edges~, DepEdge {
         dependent: dependent,
         prerequisite: prerequisite
     }) match {

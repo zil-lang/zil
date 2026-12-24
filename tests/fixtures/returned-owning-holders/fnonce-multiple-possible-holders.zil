@@ -1,10 +1,10 @@
 struct Holder<@b>{pointer:i32^b,}
-fn hold<@b>(pointer:i32^b)->Holder<@b>{return Holder::<@b>{pointer:pointer};}
+fn hold<@b>(pointer:i32^b)->Holder<@b>{return Holder.<@b>{pointer:pointer};}
 fn select<@h,@b>(left:Holder<@b>~h,right:Holder<@b>~h,choose:bool)->Holder<@b>~h{
  if choose{return left;}
  return right;
 }
-fn make<@h,@b>(left:Holder<@b>~h,right:Holder<@b>~h,replacement:i32^b,choose:bool)->#Fn()->i32{
+fn make<@h,@b>(left:Holder<@b>~h,right:Holder<@b>~h,replacement:i32^b,choose:bool)->#Fn^()->i32{
  let target=select(left,right,choose);
  return move()=>{let selected=target;selected.pointer=replacement;return 0;};
 }

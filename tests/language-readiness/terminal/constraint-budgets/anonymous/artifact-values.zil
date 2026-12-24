@@ -4,10 +4,10 @@ type Boolean=Phantom<bool,bool>;
 type Choice=Boolean|Integer;
 fn select(t:Type,flag:bool)->Choice {
     if t==i32 {
-        if flag{return Phantom::<i32,bool>{value:20};}
-        return Phantom::<bool,bool>{value:22};
+        if flag{return Phantom.<i32,bool>{value:20};}
+        return Phantom.<bool,bool>{value:22};
     }
-    return Phantom::<i32,bool>{value:0};
+    return Phantom.<i32,bool>{value:0};
 }
 fn score(value:Integer|Boolean)->i32 {
     value match {Integer(left)=>{return left.value;},Boolean(right)=>{return right.value;}};

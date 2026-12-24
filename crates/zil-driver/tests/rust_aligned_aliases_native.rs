@@ -81,7 +81,7 @@ pub fn call_box(b: Box<dyn Adder>) -> i64 {
 }
 
 pub fn main() -> i32 {
-    box_new::<dyn Adder>(PlusTen { bias: 10 }) match {
+    box_new.<dyn Adder>(PlusTen { bias: 10 }) match {
         .ok(b) => {
             let v = call_box(b);
             if v == 42 { return 0; }

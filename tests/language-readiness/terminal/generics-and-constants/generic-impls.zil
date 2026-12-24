@@ -10,7 +10,7 @@ impl<T: Copy> Read for Box<T> where T: Base {
 }
 fn consume<T: Read>(p: T^) -> i32 { return p.read(); }
 fn main() -> i32 {
-    let p = Box::<P> { value: P { n: 7 } };
-    let q = Box::<Q> { value: Q { n: 8 } };
+    let p = Box.<P> { value: P { n: 7 } };
+    let q = Box.<Q> { value: Q { n: 8 } };
     return consume(p^) + q.read() - 15;
 }

@@ -244,9 +244,9 @@ fn boxes_ordered<T>(a: ordered.SortedBox<T>^, b: ordered.SortedBox<T>^) -> bool 
 // Return-position implied bound across modules (no `T: cmp.Ord` repeated!).
 fn make_checked_box<T>(x: T) -> ordered.SortedBox<T> {
     if !x.eq(x^) {
-        return ordered.SortedBox::<T> { item: x };
+        return ordered.SortedBox.<T> { item: x };
     }
-    return ordered.SortedBox::<T> { item: x };
+    return ordered.SortedBox.<T> { item: x };
 }
 
 // Swapped type parameter order in `iter.Map<B, A>` verifies positional substitution.
@@ -601,11 +601,11 @@ fn main() -> i32 {
     let st = static_use(dog^); // 20 + (100 + 11) = 131
     if st != 131 { return 1; }
 
-    var bdog = box_new::<dyn Animal>(Dog { energy: 10 }) match {
+    var bdog = box_new.<dyn Animal>(Dog { energy: 10 }) match {
         .ok(b) => b,
         .err(_) => { return 10; }
     };
-    var bcat = box_new::<dyn Animal>(Cat { energy: 5 }) match {
+    var bcat = box_new.<dyn Animal>(Cat { energy: 5 }) match {
         .ok(b) => b,
         .err(_) => { return 11; }
     };
@@ -621,7 +621,7 @@ fn main() -> i32 {
     if e1 != 129 || e2 != 224 { return 3; }
 
     // Direct `Box<dyn Animal>` dispatch + clean Drop.
-    let boxed_res = box_new::<dyn Animal>(Dog { energy: 20 });
+    let boxed_res = box_new.<dyn Animal>(Dog { energy: 20 });
     boxed_res match {
         .ok(b_in) => {
             var b = b_in;
@@ -822,7 +822,7 @@ fn main() -> i32 {
     if keys[2].hi != 2 || keys[2].lo != 1 { return 9; }
 
     // 3. Protocol-driven `PodHashMap` (zero callback arguments!).
-    var map = pod_hash_map.with_capacity::<Key, i64>(2) match {
+    var map = pod_hash_map.with_capacity.<Key, i64>(2) match {
         .ok(m) => m,
         .err(_) => { return 10; }
     };
@@ -845,7 +845,7 @@ fn main() -> i32 {
     if rem != 100i64 || pod_hash_map.len(map^) != 2 { return 18; }
 
     // 4. Protocol-driven `PodHashSet` (zero callback arguments!).
-    var set = pod_hash_set.with_capacity::<i64>(2) match {
+    var set = pod_hash_set.with_capacity.<i64>(2) match {
         .ok(s) => s,
         .err(_) => { return 19; }
     };
@@ -1096,11 +1096,11 @@ fn call_b(x: Box<dyn mod_b.Op>^) -> i32 {
 }
 
 fn main() -> i32 {
-    let ba = box_new::<dyn mod_a.Op>(mod_a.Item { v: 41 }) match {
+    let ba = box_new.<dyn mod_a.Op>(mod_a.Item { v: 41 }) match {
         .ok(b) => b,
         .err(_) => { return 10; },
     };
-    let bb = box_new::<dyn mod_b.Op>(mod_b.Item { v: 7 }) match {
+    let bb = box_new.<dyn mod_b.Op>(mod_b.Item { v: 7 }) match {
         .ok(b) => b,
         .err(_) => { return 11; },
     };
@@ -1544,15 +1544,15 @@ fn call_op(x: Box<dyn Op>^) -> i32 {
 }
 
 fn main() -> i32 {
-    let b_bool = box_new::<dyn Op>(Item::<bool> { value: true }) match {
+    let b_bool = box_new.<dyn Op>(Item.<bool> { value: true }) match {
         .ok(b) => b,
         .err(_) => { return 10; },
     };
-    let b_i32 = box_new::<dyn Op>(Item::<i32> { value: 41 }) match {
+    let b_i32 = box_new.<dyn Op>(Item.<i32> { value: 41 }) match {
         .ok(b) => b,
         .err(_) => { return 11; },
     };
-    let b_i64 = box_new::<dyn Op>(Item::<i64> { value: 7i64 }) match {
+    let b_i64 = box_new.<dyn Op>(Item.<i64> { value: 7i64 }) match {
         .ok(b) => b,
         .err(_) => { return 12; },
     };
@@ -1949,7 +1949,7 @@ impl<T> Runner for Holder<T> {
 }
 
 fn main() -> i32 {
-    box_new::<dyn Runner>(Holder { value: 9i32 }) match {
+    box_new.<dyn Runner>(Holder { value: 9i32 }) match {
         .ok(b) => { return b.call_extra(); },
         .err(_) => { return 1; },
     };
@@ -2033,7 +2033,7 @@ fn main() -> i32 {
     if h.call_extra() != 42 { return 2; }
     if run_generic(h^) != 42 { return 3; }
 
-    let bd = box_new::<dyn Runner>(Holder { value: inc }) match {
+    let bd = box_new.<dyn Runner>(Holder { value: inc }) match {
         .ok(b) => b,
         .err(_) => { return 4; },
     };
@@ -2077,11 +2077,11 @@ fn call_op(x: Box<dyn Op>^) -> i32 {
 }
 
 fn main() -> i32 {
-    let b2 = box_new::<dyn Op>(Item::<[i32; 2]> { value: [1i32, 2i32] }) match {
+    let b2 = box_new.<dyn Op>(Item.<[i32; 2]> { value: [1i32, 2i32] }) match {
         .ok(b) => b,
         .err(_) => { return 10; },
     };
-    let b3 = box_new::<dyn Op>(Item::<[i32; 3]> { value: [10i32, 12i32, 20i32] }) match {
+    let b3 = box_new.<dyn Op>(Item.<[i32; 3]> { value: [10i32, 12i32, 20i32] }) match {
         .ok(b) => b,
         .err(_) => { return 11; },
     };
@@ -2192,11 +2192,11 @@ fn call_i32(x: Box<dyn Op<i32>>^) -> i32 {
 }
 
 fn main() -> i32 {
-    let bb = box_new::<dyn Op<bool>>(Item { v: 7 }) match {
+    let bb = box_new.<dyn Op<bool>>(Item { v: 7 }) match {
         .ok(b) => b,
         .err(_) => { return 10; },
     };
-    let bi = box_new::<dyn Op<i32>>(Item { v: 41 }) match {
+    let bi = box_new.<dyn Op<i32>>(Item { v: 41 }) match {
         .ok(b) => b,
         .err(_) => { return 11; },
     };

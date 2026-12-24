@@ -17,10 +17,10 @@ pub fn replace<K:Copy,V:Copy>(basket:Basket<K,V>~,value:K){
     window.*=[value,value];
 }
 pub fn pop_pair<K:Copy,V:Copy>(basket:Basket<K,V>~)->Option<(K,V)>{
-    basket.pairs.pop() match {.ok(pair)=>{return Option::<(K,V)>.Some(pair);},.err(_)=>{return Option::<(K,V)>.None();}};
+    basket.pairs.pop() match {.ok(pair)=>{return Option.<(K,V)>.Some(pair);},.err(_)=>{return Option.<(K,V)>.None();}};
 }
 pub fn build<K:Copy,V:Copy>(pairs:Vec<(K,V)>,copies:Vec<[K;2]>)->Basket<K,V>{
-    return Basket::<K,V>{pairs:pairs,copies:copies};
+    return Basket.<K,V>{pairs:pairs,copies:copies};
 }
 pub fn copy_at<K:Copy,V:Copy>(basket:Basket<K,V>^)->K{
     return (basket.copies.at(0).*)[0];

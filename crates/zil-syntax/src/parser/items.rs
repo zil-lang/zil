@@ -765,8 +765,21 @@ impl Parser<'_> {
                         }
                     } else if p.eat_word("fn") {
                         let member = p.qualified_kind(QuoteNameNamespace::Value)?;
-                        p.expect(Symbol::ColonColon)?;
-                        let arguments = p.type_args()?;
+                        let arguments = if p.eat(Symbol::DotLt) {
+                            p.type_args_after_lt()?
+                        } else if p.legacy_09_compat && p.eat(Symbol::ColonColon) {
+                            p.type_args()?
+                        } else if p.at(Symbol::ColonColon) {
+                            return p.fail(
+                                "E-PARSE-LEGACY-TURBOFISH",
+                                "explicit generic application `::<T>` has been replaced by `.<T>` (run `zil fix` to migrate)",
+                            );
+                        } else {
+                            return p.fail(
+                                "E-PARSE-DYN-BINDING",
+                                "dyn method specialization requires explicit type arguments `.<T>`",
+                            );
+                        };
                         DynBindingKind::Method { member, arguments }
                     } else {
                         return p.fail(

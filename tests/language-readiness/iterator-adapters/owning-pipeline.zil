@@ -10,7 +10,7 @@ fn run()->i32!() {
     values.push(Item{mark:Mark{code:65},value:1});
     values.push(Item{mark:Mark{code:66},value:2});
     values.push(Item{mark:Mark{code:67},value:3});
-    let input=iter.into_iter::<Item>(values);
+    let input=iter.into_iter.<Item>(values);
     let even_mark=Mark{code:80};
     let wrap_mark=Mark{code:87};
     let selected=iter.filter(input,move(value:Item^)=>{let _=even_mark.code; return value.value%2==0;});

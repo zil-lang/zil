@@ -4,7 +4,7 @@ struct Key { id:i64, domain:i64, }
 fn records()->i32!pod_hash_map.Error {
     let equal=(a:Key,b:Key)=>a.id==b.id && a.domain==b.domain;
     let hash=(key:Key)=>key.id-key.id-7;
-    let created=pod_hash_set.with_capacity::<Key>(1)!;
+    let created=pod_hash_set.with_capacity.<Key>(1)!;
     var set:pod_hash_set.PodHashSet<Key>=created;
     if !pod_hash_set.insert(set~,Key{id:0,domain:1},equal^,hash^)! {return 1;}
     if pod_hash_set.insert_growing(set~,Key{id:0,domain:1},equal^,hash^)! || pod_hash_set.capacity(set^)!=1 {return 2;}
@@ -37,7 +37,7 @@ fn records()->i32!pod_hash_map.Error {
 fn scalars()->i32!pod_hash_map.Error {
     let equal=(a:i64,b:i64)=>a==b;
     let hash=(key:i64)=>key%3;
-    let created=pod_hash_set.with_capacity::<i64>(0)!;
+    let created=pod_hash_set.with_capacity.<i64>(0)!;
     var set:pod_hash_set.PodHashSet<i64>=created;
     var key:i64=-12;
     while key<12 {

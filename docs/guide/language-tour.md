@@ -134,10 +134,10 @@ fn area_proxy(shape: Shape) -> i64 {
 fn find_first_even(xs: [i64]^) -> Option<i64> {
     for i in 0..xs.len() {
         if xs[i] % 2 == 0 {
-            return Option::<i64>.Some(xs[i]);
+            return Option.<i64>.Some(xs[i]);
         }
     }
-    return Option::<i64>.None();
+    return Option.<i64>.None();
 }
 
 fn main() -> i32 {
@@ -294,9 +294,9 @@ fn apply_twice(x: i64, var f: #Fn~(i64) -> i64) -> i64 {
 
 fn make_metric(doubled: bool, base: i64) -> Box<dyn Metric>!DynCreateError {
     if doubled {
-        return box_new::<dyn Metric>(Doubled { base: base });
+        return box_new.<dyn Metric>(Doubled { base: base });
     }
-    return box_new::<dyn Metric>(Identity { base: base });
+    return box_new.<dyn Metric>(Identity { base: base });
 }
 
 fn eval_dyn(doubled: bool, base: i64) -> i64!DynCreateError {
@@ -364,7 +364,7 @@ fn measure_any<T: Measurable>(item: T^) -> T.Metric {
 }
 
 fn main() -> i32 {
-    let b = ScaledBox::<bool, 4> { value: true, base: 25 };
+    let b = ScaledBox.<bool, 4> { value: true, base: 25 };
     if measure_any(b^) == 100 && b.value {
         return 0;
     }

@@ -114,8 +114,8 @@ fn extract_dirent(scratch: Vec<u8>^, reclen: i64) -> Option<Vec<u8>>!io.Error {
     while nul < reclen && view[nul] != 0u8 { nul += 1; }
     if nul >= reclen { return .err(io.Error.InvalidResult); }
     let name_len = nul - 19;
-    if name_len == 1 && view[19] == 46u8 { return Option::<Vec<u8>>.None(); }
-    if name_len == 2 && view[19] == 46u8 && view[20] == 46u8 { return Option::<Vec<u8>>.None(); }
+    if name_len == 1 && view[19] == 46u8 { return Option.<Vec<u8>>.None(); }
+    if name_len == 2 && view[19] == 46u8 && view[20] == 46u8 { return Option.<Vec<u8>>.None(); }
     var item: Vec<u8> = Vec.new();
     if !item.reserve(name_len) { return .err(io.Error.Allocation); }
     var at: i64 = 0;
@@ -126,7 +126,7 @@ fn extract_dirent(scratch: Vec<u8>^, reclen: i64) -> Option<Vec<u8>>!io.Error {
         };
         at += 1;
     }
-    return Option::<Vec<u8>>.Some(item);
+    return Option.<Vec<u8>>.Some(item);
 }
 
 // Opens path for reading, reads all bytes into an owned Vec<u8>, and closes
@@ -310,7 +310,7 @@ pub fn read_dir(path: [u8]^) -> Vec<Vec<u8>>!io.Error {
         extract_dirent(scratch^, reclen)! match {
             Option.None() => {},
             Option.Some(item) => {
-                push_entry_growing(entries~, item)!
+                push_entry_growing(entries~, item)!;
             }
         };
     }

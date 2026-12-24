@@ -579,6 +579,9 @@ impl Parser<'_> {
     }
     pub(super) fn type_args(&mut self) -> P<Vec<GenericArg>> {
         self.expect(Symbol::Lt)?;
+        self.type_args_after_lt()
+    }
+    pub(super) fn type_args_after_lt(&mut self) -> P<Vec<GenericArg>> {
         self.scoped(true, |p| {
             let mut args = Vec::new();
             loop {

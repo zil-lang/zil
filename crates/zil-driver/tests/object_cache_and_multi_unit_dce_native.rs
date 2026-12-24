@@ -1466,8 +1466,8 @@ fn generics_monomorphization_cgu_sharding_and_link_skip_self_healing() {
                  \t}}\n\
                  }}\n\
                  pub fn run(x: i64) -> i64 {{\n\
-                 \tlet r = core_gen.identity::<Rec{i}>(Rec{i} {{ a: x + {i}, b: x }});\n\
-                 \tlet (k, r2) = core_gen.apply_pair::<Rec{i}, i64>(r, x + {salt});\n\
+                 \tlet r = core_gen.identity.<Rec{i}>(Rec{i} {{ a: x + {i}, b: x }});\n\
+                 \tlet (k, r2) = core_gen.apply_pair.<Rec{i}, i64>(r, x + {salt});\n\
                  \treturn r2.reduce(k);\n\
                  }}\n",
                 (i as i64) + 1 + salt

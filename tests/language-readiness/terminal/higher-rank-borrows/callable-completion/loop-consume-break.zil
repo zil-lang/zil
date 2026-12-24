@@ -2,7 +2,7 @@ extern "C" fn putchar(code:i32)->i32;
 struct Tag<@s>{p:i64^s,}
 struct Mark{code:i32,}
 impl Drop for Mark{fn drop(self~) {unsafe{putchar(self.code);}}}
-fn helper<@s,F:Fn(Tag<@s>^)->i32>(f:F,x:Tag<@s>^,count:i32)->i32{
+fn helper<@s,F:Fn^(Tag<@s>^)->i32>(f:F,x:Tag<@s>^,count:i32)->i32{
     var n=0;
     var result=0;
     while n<count{
@@ -16,5 +16,5 @@ fn apply<@s>(left:Tag<@s>^,count:i32,code:i32)->i32{
     let f=move(p:Tag<@s>^)->i32=>{let taken=mark;let value=i32(p.p.*+left.p.*);taken.code;return value;};
     return helper(f,left,count);
 }
-fn setup<@s>(x:i64^s)->i32{let tag:Tag<@s>=Tag::<@s>{p:x};return apply(tag^,3,65)+apply(tag^,0,66);}
+fn setup<@s>(x:i64^s)->i32{let tag:Tag<@s>=Tag.<@s>{p:x};return apply(tag^,3,65)+apply(tag^,0,66);}
 fn main()->i32{let x:i64=21;let n=setup(x^);unsafe{putchar(48+n/10);putchar(48+n%10);putchar(10);}return 0;}

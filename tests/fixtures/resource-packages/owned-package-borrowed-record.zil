@@ -9,7 +9,7 @@ fn make<@a>(pointer:i32^a)->Job<@a>{
     var bytes=Vec.new();
     bytes.reserve(1);
     bytes.push(65u8);
-    return Job::<@a>{bytes:bytes,mark:Mark{code:82},refs:Refs::<@a>{pointer:pointer}};
+    return Job.<@a>{bytes:bytes,mark:Mark{code:82},refs:Refs.<@a>{pointer:pointer}};
 }
 fn main()->i32{
     var value=7;

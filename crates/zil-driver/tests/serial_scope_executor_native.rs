@@ -164,7 +164,7 @@ fn main() -> i32 {
             count: 0,
             loading: false,
             interleaved_hits: 0,
-            items: Vec::<i32>.new(),
+            items: Vec.<i32>.new(),
         }@w;
         let scalar = 0@w;
 
@@ -485,7 +485,7 @@ struct State {
 
 fn main() -> i32 {
     w: {
-        let state = State { items: Vec::<i32>.new() }@w;
+        let state = State { items: Vec.<i32>.new() }@w;
         state.items.push(1);
         serial @w {
             let r = state.items[0]~;
@@ -539,10 +539,10 @@ fn process<T>(x: T) {
 
 fn main() -> i32 {
     w: {
-        let state = State { items: Vec::<i32>.new() }@w;
+        let state = State { items: Vec.<i32>.new() }@w;
         state.items.push(42);
         serial @w {
-            process(state.items[0]^)
+            process(state.items[0]^);
         }
     }
     return 0;
@@ -1110,13 +1110,13 @@ struct Shared {
 }
 
 fn main() -> i32 {
-    let ch = task.Chan::<i64>.new(8);
+    let ch = task.Chan.<i64>.new(8);
     w: {
         let shared = Shared {
             total: 0,
             ticks: 0,
             next_id: 0,
-            log: Vec::<i64>.new(),
+            log: Vec.<i64>.new(),
         }@w;
         let zero: i64 = 0;
         let scalar = zero@w;
@@ -1131,7 +1131,7 @@ fn main() -> i32 {
                 let _ = ch.send(k);
                 k += 1;
             }
-            ch.close()
+            ch.close();
         };
 
         // Round 1: 16 serial tasks contending on `shared` and `scalar` across
@@ -1169,7 +1169,7 @@ fn main() -> i32 {
                                 shared.total += v;
                                 shared.ticks += 1;
                                 shared.log.push(v);
-                                yield_now()
+                                yield_now();
                             }
                             Option.None() => break,
                         };

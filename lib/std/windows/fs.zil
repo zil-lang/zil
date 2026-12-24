@@ -194,10 +194,10 @@ fn extract_find_name(buf: Vec<u8>^) -> Option<Vec<u8>>!io.Error {
     }
     if units >= 260 { return .err(io.Error.InvalidResult); }
     if units == 1 && read_u16_le(view, 44) == 46 {
-        return Option::<Vec<u8>>.None();
+        return Option.<Vec<u8>>.None();
     }
     if units == 2 && read_u16_le(view, 44) == 46 && read_u16_le(view, 46) == 46 {
-        return Option::<Vec<u8>>.None();
+        return Option.<Vec<u8>>.None();
     }
     var item: Vec<u8> = Vec.new();
     if !item.reserve(units * 3) { return .err(io.Error.Allocation); }
@@ -228,7 +228,7 @@ fn extract_find_name(buf: Vec<u8>^) -> Option<Vec<u8>>!io.Error {
             k += 1;
         }
     }
-    return Option::<Vec<u8>>.Some(item);
+    return Option.<Vec<u8>>.Some(item);
 }
 
 // Opens path for reading, reads all bytes into an owned Vec<u8>, and closes
@@ -406,7 +406,7 @@ pub fn read_dir(path: [u8]^) -> Vec<Vec<u8>>!io.Error {
         extract_find_name(find_buf^)! match {
             Option.None() => {},
             Option.Some(item) => {
-                push_entry_growing(entries~, item)!
+                push_entry_growing(entries~, item)!;
             }
         };
         let has_next = find_next_into(dir.h, find_buf~);

@@ -10,5 +10,5 @@ impl<T:Copy+api.Marker<T>> api.Read<i32> for Box<T>{
     fn read()->Self.Item{return .value;}
 }
 
-pub fn make(value:i32)->Box<Number>{return Box::<Number>{value:Number{value:value}};}
+pub fn make(value:i32)->Box<Number>{return Box.<Number>{value:Number{value:value}};}
 pub fn number(value:Number)->i32{return value.value;}

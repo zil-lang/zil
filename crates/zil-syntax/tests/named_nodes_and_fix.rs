@@ -407,3 +407,146 @@ fn printer_round_trips_zil_corpus_modules() {
     }
     assert!(checked >= 1800, "only round-tripped {checked} files");
 }
+
+#[test]
+fn explicit_dot_lt_type_apply_disambiguation_migration_and_roundtrip() {
+    // 1. `g(f<a, b>(x))` remains TWO comparison arguments, whereas `g(f.<a, b>(x))` is ONE generic call arg.
+    let cmp_parsed = parse(&source_unit("fn test() { g(f<a, b>(x)); }"));
+    assert!(cmp_parsed.is_ok(), "{:?}", cmp_parsed.diagnostics);
+    let ItemKind::Function(cmp_fn) = &cmp_parsed.module.items[0].kind else {
+        panic!("expected fn");
+    };
+    let FunctionBody::Block(cmp_blk) = &cmp_fn.body else {
+        panic!("expected block");
+    };
+    let StmtKind::Expression { expr: cmp_call, .. } = &cmp_blk.statements[0].kind else {
+        panic!("expected expr stmt");
+    };
+    let ExprKind::Call {
+        arguments: cmp_args,
+        ..
+    } = &cmp_call.kind
+    else {
+        panic!("expected call");
+    };
+    assert_eq!(
+        cmp_args.len(),
+        2,
+        "g(f<a,b>(x)) must parse as two comparison args"
+    );
+    assert!(matches!(
+        cmp_args[0].value.kind,
+        ExprKind::Binary {
+            op: BinaryOp::Less,
+            ..
+        }
+    ));
+    assert!(matches!(
+        cmp_args[1].value.kind,
+        ExprKind::Binary {
+            op: BinaryOp::Greater,
+            ..
+        }
+    ));
+
+    let gen_parsed = parse(&source_unit("fn test() { g(f.<A, B>(x)); }"));
+    assert!(gen_parsed.is_ok(), "{:?}", gen_parsed.diagnostics);
+    let ItemKind::Function(gen_fn) = &gen_parsed.module.items[0].kind else {
+        panic!("expected fn");
+    };
+    let FunctionBody::Block(gen_blk) = &gen_fn.body else {
+        panic!("expected block");
+    };
+    let StmtKind::Expression { expr: gen_call, .. } = &gen_blk.statements[0].kind else {
+        panic!("expected expr stmt");
+    };
+    let ExprKind::Call {
+        arguments: gen_args,
+        ..
+    } = &gen_call.kind
+    else {
+        panic!("expected call");
+    };
+    assert_eq!(
+        gen_args.len(),
+        1,
+        "g(f.<A,B>(x)) must parse as one generic call arg"
+    );
+    assert!(matches!(
+        gen_args[0].value.kind,
+        ExprKind::Call { ref callee, .. } if matches!(callee.kind, ExprKind::TypeApply { .. })
+    ));
+
+    // 2. Full `.<T>` matrix: calls, methods, optional chains, static constructors,
+    //    records, generic fn values, dyn specialized slots, nested `>>`, block/match continuations.
+    let legacy_src = r#"// Keep comment ::<i32> untouched!
+type R = dyn Read { fn pick::<i32>; fn pick::<Vec<Vec<u8>>>; };
+fn demo(obj: Box?, flag: bool) {
+    let note = "keep string ::<u8> untouched";
+    let a = f::<A, B>(x);
+    let b = obj.m::<T>();
+    let c = obj?.m::<Vec<i32>>();
+    let d = Vec::<u8>.new();
+    let e = S::<T> { x: 1 };
+    let fv = f::<i32>;
+    let blk = { f }::<i32>(1);
+    let mt = (flag match { true => f, false => f, })::<i32>(1);
+}
+"#;
+    // Strict parser must reject legacy `::<T>` with `E-PARSE-LEGACY-TURBOFISH`.
+    let strict_err = parse(&source_unit(legacy_src));
+    assert!(!strict_err.is_ok());
+    assert!(
+        strict_err
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E-PARSE-LEGACY-TURBOFISH"),
+        "expected E-PARSE-LEGACY-TURBOFISH, got {:?}",
+        strict_err.diagnostics
+    );
+
+    // Parse legacy AST, migrate with `migrate_15_to_20`, verify span-stripped AST equivalence
+    // AND comment/string preservation AND canonical print roundtrip!
+    let legacy_parsed =
+        zil_syntax::parse_for_09_migrate(&source_unit(legacy_src), &zil_base::Limits::default());
+    assert!(legacy_parsed.is_ok(), "{:?}", legacy_parsed.diagnostics);
+    let migrated = migrate_15_to_20(&source_unit(legacy_src)).expect("migration succeeds");
+    assert!(migrated.contains("// Keep comment ::<i32> untouched!"));
+    assert!(migrated.contains("\"keep string ::<u8> untouched\""));
+    assert!(migrated.contains("fn pick.<i32>;"));
+    assert!(migrated.contains("f.<A, B>(x)"));
+    assert!(migrated.contains("obj?.m.<Vec<i32>>()"));
+    assert!(migrated.contains("Vec.<u8>.new()"));
+    assert!(migrated.contains("S.<T> { x: 1 }"));
+
+    // Idempotent second run!
+    let migrated2 = migrate_15_to_20(&source_unit(&migrated)).expect("second migration");
+    assert_eq!(migrated, migrated2);
+
+    // Span-stripped AST equivalence between legacy AST and migrated AST!
+    let migrated_parsed = parse(&source_unit(&migrated));
+    assert!(
+        migrated_parsed.is_ok(),
+        "{:?}\n{migrated}",
+        migrated_parsed.diagnostics
+    );
+    let mut ast_old = legacy_parsed.module;
+    let mut ast_new = migrated_parsed.module.clone();
+    strip_spans(&mut ast_old);
+    strip_spans(&mut ast_new);
+    assert_eq!(
+        ast_old, ast_new,
+        "span-stripped AST mismatch after ::<T> -> .<T> migration"
+    );
+
+    // Canonical print roundtrip!
+    let printed = print_module(&migrated_parsed.module);
+    let reparsed = parse(&source_unit(&printed));
+    assert!(reparsed.is_ok(), "{:?}\n{printed}", reparsed.diagnostics);
+    let mut ast_printed = reparsed.module;
+    strip_spans(&mut ast_printed);
+    assert_eq!(
+        ast_new, ast_printed,
+        "canonical print roundtrip mismatch:\n{printed}"
+    );
+}

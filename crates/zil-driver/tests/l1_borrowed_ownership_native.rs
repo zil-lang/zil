@@ -112,9 +112,9 @@ fn identity<T>(value: T) -> T {
 }
 
 fn update<@a, @b>(first: i32~a, second: i32~b) {
-    let pair = identity::<(View<@a>, View<@b>)>((
-        View::<@a> { value: first },
-        View::<@b> { value: second },
+    let pair = identity.<(View<@a>, View<@b>)>((
+        View.<@a> { value: first },
+        View.<@b> { value: second },
     ));
     var (left, right) = pair;
     left.value.* += 3;
@@ -148,7 +148,7 @@ fn take<@a>(v: View<@a>) -> i32 {
 
 fn main() -> i32 {
     var x: i32 = 10;
-    let v = View::<@_> { value: x~ };
+    let v = View.<@_> { value: x~ };
     let a = take(v);
     let b = take(v);
     return a + b;
@@ -187,7 +187,7 @@ fn make_session<@a>(pointer: i32~a) -> Session<@a> {
     var bytes: Vec<u8> = Vec.new();
     let _ = bytes.reserve(2);
     bytes.push(65u8);
-    return Session::<@a> { bytes: bytes, pointer: pointer };
+    return Session.<@a> { bytes: bytes, pointer: pointer };
 }
 
 fn main() -> i32 {
@@ -293,7 +293,7 @@ struct Holder<@a> {
 }
 
 fn hold<@a>(pointer: i32~a) -> Holder<@a> {
-    return Holder::<@a> { pointer: pointer };
+    return Holder.<@a> { pointer: pointer };
 }
 
 fn make<@a>(holder: Holder<@a>~, other: i32~a) -> #Fn~() -> i32 {

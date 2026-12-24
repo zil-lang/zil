@@ -9,9 +9,9 @@ pub fn make()->TokenCursor{
 impl api.LendingIterator for TokenCursor{
     type Item=Token;
     fn next<@q>(self:Self~q)->Option<Token^q>{
-        if self.index>=2usize{return Option::<Token^q>.None();}
+        if self.index>=2usize{return Option.<Token^q>.None();}
         let i=self.index;
         self.index+=1usize;
-        return Option::<Token^q>.Some(self.values[i]^);
+        return Option.<Token^q>.Some(self.values[i]^);
     }
 }

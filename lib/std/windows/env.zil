@@ -152,10 +152,10 @@ fn get_env_utf8(name: [u8]^) -> Option<Vec<u8>>!io.Error {
     }
     if needed == 0u32 {
         // ERROR_ENVVAR_NOT_FOUND = 203
-        if err == 203u32 { return Option::<Vec<u8>>.None(); }
+        if err == 203u32 { return Option.<Vec<u8>>.None(); }
         if err == 0u32 {
             let empty: Vec<u8> = Vec.new();
-            return Option::<Vec<u8>>.Some(empty);
+            return Option.<Vec<u8>>.Some(empty);
         }
         return .err(io.Error.Read);
     }
@@ -168,16 +168,16 @@ fn get_env_utf8(name: [u8]^) -> Option<Vec<u8>>!io.Error {
         if written == 0u32 {
             var err2: u32 = 0u32;
             unsafe { err2 = GetLastError(); }
-            if err2 == 203u32 { return Option::<Vec<u8>>.None(); }
+            if err2 == 203u32 { return Option.<Vec<u8>>.None(); }
             if err2 == 0u32 {
                 let empty: Vec<u8> = Vec.new();
-                return Option::<Vec<u8>>.Some(empty);
+                return Option.<Vec<u8>>.Some(empty);
             }
             return .err(io.Error.Read);
         }
         if written < cap {
             let decoded = utf16le_to_utf8(wbuf.as_slice(), i64(written))!;
-            return Option::<Vec<u8>>.Some(decoded);
+            return Option.<Vec<u8>>.Some(decoded);
         }
         cap = written;
         attempts += 1;
@@ -190,7 +190,7 @@ fn get_env_utf8(name: [u8]^) -> Option<Vec<u8>>!io.Error {
 // empty name, containing embedded NUL, or invalid UTF-8.
 pub fn get(name: [u8]^) -> Option<Vec<u8>> {
     get_env_utf8(name) match {
-        .err(_) => { return Option::<Vec<u8>>.None(); },
+        .err(_) => { return Option.<Vec<u8>>.None(); },
         .ok(opt) => { return opt; }
     };
 }
@@ -344,25 +344,25 @@ pub fn arg_count() -> i64 {
 
 // Returns an owned UTF-8 Vec<u8> copy of argv[index], or Option.None() if out of range.
 pub fn arg(index: i64) -> Option<Vec<u8>> {
-    if index < 0 { return Option::<Vec<u8>>.None(); }
+    if index < 0 { return Option.<Vec<u8>>.None(); }
     args() match {
-        .err(_) => { return Option::<Vec<u8>>.None(); },
+        .err(_) => { return Option.<Vec<u8>>.None(); },
         .ok(items) => {
-            if index >= items.len() { return Option::<Vec<u8>>.None(); }
+            if index >= items.len() { return Option.<Vec<u8>>.None(); }
             let src = items.at(index).as_slice();
             var out: Vec<u8> = Vec.new();
             if src.len() > 0 {
-                if !out.reserve(src.len()) { return Option::<Vec<u8>>.None(); }
+                if !out.reserve(src.len()) { return Option.<Vec<u8>>.None(); }
                 var i: i64 = 0;
                 while i < src.len() {
                     out.try_push(src[i]) match {
                         .ok(_) => {},
-                        .err(_) => { return Option::<Vec<u8>>.None(); }
+                        .err(_) => { return Option.<Vec<u8>>.None(); }
                     };
                     i += 1;
                 }
             }
-            return Option::<Vec<u8>>.Some(out);
+            return Option.<Vec<u8>>.Some(out);
         }
     };
 }

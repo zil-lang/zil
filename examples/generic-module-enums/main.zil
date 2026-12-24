@@ -2,7 +2,7 @@ import model;
 import process;
 
 pub fn result() -> i64 {
-    let row = model.Row::<i64> { value: 5000000000, weight: 40 };
+    let row = model.Row.<i64> { value: 5000000000, weight: 40 };
     let value: model.MaybeRow = model.some(row);
     let score = process.convert(value);
     let unused: model.LegacyOption<i64> = model.empty();

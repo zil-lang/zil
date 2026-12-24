@@ -606,7 +606,7 @@ mod tests {
     #[test]
     fn dyn_alias_bindings_are_explicit_and_do_not_consume_function_bodies() {
         let result = parse_text(
-            "type Reader = dyn Read<bool> { type Item = i32; const COUNT:usize = 3; fn pick::<i32>; fn pick::<bool>; };\nfn read_it(x:dyn Read^)->dyn Read^ { return x; }",
+            "type Reader = dyn Read<bool> { type Item = i32; const COUNT:usize = 3; fn pick.<i32>; fn pick.<bool>; };\nfn read_it(x:dyn Read^)->dyn Read^ { return x; }",
         );
         assert!(result.is_ok(), "{:?}", result.diagnostics);
         let ItemKind::TypeAlias(alias) = &result.module.items[0].kind else {
@@ -624,8 +624,12 @@ mod tests {
         };
         assert!(matches!(function.body, FunctionBody::Block(_)));
         rejected(
-            "type Reader=dyn Read { fn pick::<i32> {} };",
+            "type Reader=dyn Read { fn pick.<i32> {} };",
             "E-PARSE-TERMINATOR",
+        );
+        rejected(
+            "type Reader=dyn Read { fn pick::<i32>; };",
+            "E-PARSE-LEGACY-TURBOFISH",
         );
         rejected("type Reader=dyn Read { let x=3; };", "E-PARSE-DYN-BINDING");
     }

@@ -65,9 +65,9 @@ pub fn at(map: I64HashMap^, index: i64) -> Option<Pair> {
 
 pub fn get(map: I64HashMap^, key: i64) -> Option<i64> {
     let found = locate(map, key);
-    if !found.found { return Option::<i64>.None(); }
+    if !found.found { return Option.<i64>.None(); }
     let entry = map.entries.at(found.entry).*;
-    return Option::<i64>.Some(entry.value);
+    return Option.<i64>.Some(entry.value);
 }
 
 pub fn insert(map: I64HashMap~, key: i64, value: i64) -> Option<i64>!Error {
@@ -75,7 +75,7 @@ pub fn insert(map: I64HashMap~, key: i64, value: i64) -> Option<i64>!Error {
     if found.found {
         let previous = value_at(map, found.entry);
         set_entry(map, found.entry, Entry { key: key, value: value });
-        return Option::<i64>.Some(previous);
+        return Option.<i64>.Some(previous);
     }
     if map.entries.len() >= map.limit || found.bucket < 0 { return .err(Error.Capacity); }
     let at = map.entries.len();
@@ -84,12 +84,12 @@ pub fn insert(map: I64HashMap~, key: i64, value: i64) -> Option<i64>!Error {
         .ok(_) => {}
     };
     set_bucket(map, found.bucket, at + 1);
-    return Option::<i64>.None();
+    return Option.<i64>.None();
 }
 
 pub fn remove(map: I64HashMap~, key: i64) -> Option<i64>!Error {
     let found = locate(map, key);
-    if !found.found { return Option::<i64>.None(); }
+    if !found.found { return Option.<i64>.None(); }
     let length = map.entries.len();
     let old = value_at(map, found.entry);
     map.entries.pop() match {
@@ -108,7 +108,7 @@ pub fn remove(map: I64HashMap~, key: i64) -> Option<i64>!Error {
                 }
                 if at == map.buckets.len() { return .err(Error.Internal); }
             }
-            return Option::<i64>.Some(old);
+            return Option.<i64>.Some(old);
         }
     };
 }

@@ -524,7 +524,7 @@ fn main() -> i32 {
   let cp: Counter~& = cnt.~&;
   var out: i64 = 0;
   inner: {
-    var pool = Pool::<Entry>.new();
+    var pool = Pool.<Entry>.new();
     let k1 = pool.put(Entry { v: 10, c: cp });
     let k2 = pool.put(Entry { v: 20, c: cp });
     if pool.len() != 2 {
@@ -788,8 +788,8 @@ fn reject_pool_cross_instance_key() {
     let dir = temp_dir("reject_pool_cross_key");
     let src = r#"
 fn main() -> i32 {
-  var p1 = Pool::<i64>.new();
-  var p2 = Pool::<i64>.new();
+  var p1 = Pool.<i64>.new();
+  var p2 = Pool.<i64>.new();
   let k1 = p1.put(10);
   p2.get(k1) match {
     Option.Some(v) => { return i32(v.*); }
@@ -851,9 +851,9 @@ fn main() -> i32 {
   let cp: Counter~& = cnt.~&;
   var expected_sum: i64 = 0;
   inner: {
-    var pool = Pool::<Item>.new();
-    var keys = Vec::<Key<@pool>>.new();
-    var stale = Vec::<Key<@pool>>.new();
+    var pool = Pool.<Item>.new();
+    var keys = Vec.<Key<@pool>>.new();
+    var stale = Vec.<Key<@pool>>.new();
     var i: i64 = 0;
     while i < 4096 {
       let v = i + 1;
@@ -874,7 +874,7 @@ fn main() -> i32 {
           if item.v != r + 1 {
             return 2;
           }
-          stale.push(k)
+          stale.push(k);
         }
         Option.None() => { return 3; }
       };

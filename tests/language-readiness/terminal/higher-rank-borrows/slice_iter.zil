@@ -1,11 +1,11 @@
 struct SliceIter<@s,T:Copy>{slice:[T]^s,index:i64,}
-fn iter<@s,T:Copy>(slice:[T]^s)->SliceIter<@s, T>{return SliceIter::<@s, T>{slice:slice,index:0};}
+fn iter<@s,T:Copy>(slice:[T]^s)->SliceIter<@s, T>{return SliceIter.<@s, T>{slice:slice,index:0};}
 impl<@s,T:Copy> SliceIter<@s, T>{
     fn next(self:Self~)->Option<T^s>{
-        if self.index==self.slice.len(){return Option::<T^s>.None();}
+        if self.index==self.slice.len(){return Option.<T^s>.None();}
         let index=self.index;
         self.index+=1;
-        return Option::<T^s>.Some(self.slice[index]^);
+        return Option.<T^s>.Some(self.slice[index]^);
     }
 }
 fn result()->i64{

@@ -19,7 +19,7 @@ struct Item<T,F> {
 pub fn pack<T: Copy, F: Fn~([u8]~) -> i32>(
     first: F, second: F, tag: T
 ) -> Pair<T,F> {
-    return Pair::<T,F> {
+    return Pair.<T,F> {
         marker: Mark { code: 90 }, first: first, second: second, tag: tag
     };
 }
@@ -39,10 +39,10 @@ pub fn drive<T: Copy, G: Fn~([u8]~) -> i32>(
     let tag = pair.tag;
     let items: Vec<Item<T,G>> = Vec.new();
     if !items.reserve(2) { return (1, tag); }
-    items.push(Item::<T, G> {
+    items.push(Item.<T, G> {
         marker: Mark { code: 49 }, callback: pair.first, tag: tag
     });
-    items.push(Item::<T, G> {
+    items.push(Item.<T, G> {
         marker: Mark { code: 50 }, callback: pair.second, tag: tag
     });
     var at = 0;

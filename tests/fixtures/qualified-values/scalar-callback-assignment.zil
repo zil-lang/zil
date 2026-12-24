@@ -4,7 +4,7 @@ fn id(n:i32)->i32{return n;}
 fn plus(n:i32)->i32{return n+1;}
 fn identity<T>(value:T)->T{return value;}
 fn edit<@a,@b>(first:i32~a,second:i32~b,select:bool){
- let pair=identity::<(i32~a,i32~b)>((first,second));
+ let pair=identity.<(i32~a,i32~b)>((first,second));
  var (left,right)=pair;
  var f:fn(i32)->i32=id;
  if select{f=plus;}

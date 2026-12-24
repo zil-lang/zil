@@ -92,8 +92,8 @@ pub trait LendingIterator {
 // Copy the yielded item before releasing the receiver loan.
 pub fn next_copy<I: LendingIterator>(cursor: I~) -> Option<I.Item> where I.Item: Copy {
     cursor.next() match {
-        Option.Some(value) => { return Option::<I.Item>.Some(value.*); },
-        Option.None() => { return Option::<I.Item>.None(); }
+        Option.Some(value) => { return Option.<I.Item>.Some(value.*); },
+        Option.None() => { return Option.<I.Item>.None(); }
     };
 }
 
@@ -120,18 +120,18 @@ pub struct SliceIter<@a, T: Copy> {
 }
 
 pub fn slice_iter<@a, T>(values: [T]^a) -> SliceIter<@a, T> {
-    return SliceIter::<@a, T> { values: values, index: 0 };
+    return SliceIter.<@a, T> { values: values, index: 0 };
 }
 
 impl<@a, T> Iterator for SliceIter<@a, T> {
     type Item = T;
     fn next(self: Self~) -> Option<T> {
         if self.index >= self.values.len() {
-            return Option::<T>.None();
+            return Option.<T>.None();
         }
         let value = self.values[self.index];
         self.index += 1;
-        return Option::<T>.Some(value);
+        return Option.<T>.Some(value);
     }
 }
 
@@ -139,7 +139,7 @@ impl<@a, T> Iterator for SliceIter<@a, T> {
 pub struct Drain<T> { items: Vec<T>, }
 
 pub fn drain<T>(items: Vec<T>) -> Drain<T> {
-    return Drain::<T> { items: items };
+    return Drain.<T> { items: items };
 }
 
 impl<T> Iterator for Drain<T> {
@@ -156,7 +156,7 @@ impl<T> Iterator for Drain<T> {
 pub struct IntoIter<T> { inner: VecIntoIter<T>, }
 
 pub fn into_iter<T>(items: Vec<T>) -> IntoIter<T> {
-    return IntoIter::<T> { inner: items.into_iter() };
+    return IntoIter.<T> { inner: items.into_iter() };
 }
 
 pub fn into_iter_len<T>(cursor: IntoIter<T>^) -> i64 {
@@ -177,7 +177,7 @@ impl<T> Iterator for IntoIter<T> {
 pub struct Map<I: Iterator, F: Fn~(I.Item) -> _> { input: I, callback: F, }
 
 pub fn map<I, F>(input: I, callback: F) -> Map<I, F> {
-    return Map::<I, F> { input: input, callback: callback };
+    return Map.<I, F> { input: input, callback: callback };
 }
 
 impl<I, F> Iterator for Map<I, F> {
@@ -186,9 +186,9 @@ impl<I, F> Iterator for Map<I, F> {
         self.input.next() match {
             Option.Some(value) => {
                 let cb = self.callback~;
-                return Option::<F.Output>.Some(cb(value));
+                return Option.<F.Output>.Some(cb(value));
             },
-            Option.None() => { return Option::<F.Output>.None(); }
+            Option.None() => { return Option.<F.Output>.None(); }
         };
     }
 }
@@ -202,7 +202,7 @@ impl<I, F> Close for Map<I, F> where I: Close {
 pub struct Filter<I: Iterator, F: Fn~(I.Item^) -> bool> { input: I, predicate: F, }
 
 pub fn filter<I, F>(input: I, predicate: F) -> Filter<I, F> {
-    return Filter::<I, F> { input: input, predicate: predicate };
+    return Filter.<I, F> { input: input, predicate: predicate };
 }
 
 impl<I, F> Iterator for Filter<I, F> {
@@ -213,10 +213,10 @@ impl<I, F> Iterator for Filter<I, F> {
                 Option.Some(value) => {
                     let pred = self.predicate~;
                     if pred(value^) {
-                        return Option::<I.Item>.Some(value);
+                        return Option.<I.Item>.Some(value);
                     }
                 },
-                Option.None() => { return Option::<I.Item>.None(); }
+                Option.None() => { return Option.<I.Item>.None(); }
             };
         }
     }
@@ -250,7 +250,7 @@ pub fn collect<I: Iterator>(input: I) -> Collected<I.Item>!() {
             .err(_) => { return .err(()); }
         };
     }
-    return Collected::<I.Item> { items: items };
+    return Collected.<I.Item> { items: items };
 }
 
 pub fn for_each_owned<I: Iterator, F: Fn~(I.Item) -> ()>(cursor: I~, callback: F~) {

@@ -9,7 +9,7 @@ fn stop<@a>(pointer:i32^a)->i32!Fault{
     var bytes=Vec.new();
     bytes.reserve(1);
     bytes.push(65u8);
-    let job=Job::<@a>{bytes:bytes,mark:Mark{code:70},refs:Refs::<@a>{pointer:pointer}};
+    let job=Job.<@a>{bytes:bytes,mark:Mark{code:70},refs:Refs.<@a>{pointer:pointer}};
     let moved=relay(job);
     if moved.refs.pointer.*!=7{return 3;}
     return Fault.Stopped;

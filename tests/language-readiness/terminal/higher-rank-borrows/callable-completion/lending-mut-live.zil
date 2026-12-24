@@ -7,5 +7,5 @@ fn counter<@s>(left:Tag<@s>^)->i32{
     let b=peek(f~,left);
     return a.*+b.*;
 }
-fn setup<@s>(x:i64^s)->i32{let tag:Tag<@s>=Tag::<@s>{p:x};return counter(tag^);}
+fn setup<@s>(x:i64^s)->i32{let tag:Tag<@s>=Tag.<@s>{p:x};return counter(tag^);}
 fn main()->i32{let x:i64=21;return setup(x^)-9;}

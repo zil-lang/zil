@@ -548,7 +548,35 @@ impl<'a> Migrator<'a> {
                 self.collect_expr(value, edits);
             }
             DynBindingKind::Method { arguments, .. } => {
+                self.rewrite_legacy_turbofish(b.span.start, b.span.end, edits);
                 self.collect_generic_args(arguments, edits);
+            }
+        }
+    }
+
+    fn rewrite_legacy_turbofish(&self, start: usize, end: usize, edits: &mut Vec<Edit>) {
+        let idx = self.tokens.partition_point(|t| t.span.start < start);
+        for tok in &self.tokens[idx..] {
+            if tok.span.start >= end {
+                break;
+            }
+            if tok.kind == TokenKind::Symbol(Symbol::ColonColon) {
+                // Only rewrite `::<` (or `:: <`), never unrelated tokens.
+                let next_idx = self.tokens.partition_point(|t| t.span.start < tok.span.end);
+                if let Some(next) = self.tokens.get(next_idx)
+                    && next.kind == TokenKind::Symbol(Symbol::Lt)
+                {
+                    // Collapse any space between `::` and `<` so `.` and `<` form `.<`.
+                    edits.push(Edit {
+                        start: tok.span.start,
+                        end: next.span.start,
+                        replacement: ".".to_owned(),
+                    });
+                }
+                break;
+            }
+            if tok.kind == TokenKind::Symbol(Symbol::DotLt) {
+                break;
             }
         }
     }
@@ -1177,7 +1205,8 @@ impl<'a> Migrator<'a> {
                                 self.collect_expr(&a.value, edits);
                             }
                         }
-                        ChainStep::TypeApply { arguments, .. } => {
+                        ChainStep::TypeApply { arguments, span } => {
+                            self.rewrite_legacy_turbofish(span.start, span.end, edits);
                             self.collect_generic_args(arguments, edits);
                         }
                         ChainStep::Member { .. }
@@ -1286,6 +1315,7 @@ impl<'a> Migrator<'a> {
             ExprKind::Member { object, .. } => self.collect_expr_in(object, true, edits),
             ExprKind::TypeApply { callee, arguments } => {
                 self.collect_expr_in(callee, true, edits);
+                self.rewrite_legacy_turbofish(callee.span.end, e.span.end, edits);
                 if !arguments.is_empty() {
                     self.rewrite_generic_arg_list(e.span, arguments, edits);
                 }

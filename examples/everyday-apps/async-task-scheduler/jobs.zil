@@ -170,26 +170,26 @@ pub fn build_default_sinks() -> Vec<Box<dyn EventSink>>!SchedulerError {
     if !sinks.reserve(2) {
         return .err(SchedulerError.Allocation);
     }
-    box_new::<dyn EventSink>(CounterSink { completed: 0, cancelled: 0, checksum: 0 }) match {
+    box_new.<dyn EventSink>(CounterSink { completed: 0, cancelled: 0, checksum: 0 }) match {
         .err(_) => { return .err(SchedulerError.Allocation); },
         .ok(counter) => {
             sinks.try_push(counter) match {
                 .err(_) => { return .err(SchedulerError.Allocation); },
                 .ok(()) => {}
-            }
+            };
         }
     };
     var buf: Vec<u8> = Vec.new();
     if !buf.reserve(128) {
         return .err(SchedulerError.Allocation);
     }
-    box_new::<dyn EventSink>(AuditLogSink { log: buf, events: 0 }) match {
+    box_new.<dyn EventSink>(AuditLogSink { log: buf, events: 0 }) match {
         .err(_) => { return .err(SchedulerError.Allocation); },
         .ok(audit) => {
             sinks.try_push(audit) match {
                 .err(_) => { return .err(SchedulerError.Allocation); },
                 .ok(()) => {}
-            }
+            };
         }
     };
     return sinks;
@@ -259,7 +259,7 @@ pub fn parse_manifest_line(line: [u8]^, default_id: i32) -> Option<JobSpec>!Sche
                 fields.try_push(val) match {
                     .err(_) => { return .err(SchedulerError.Allocation); },
                     .ok(()) => {}
-                }
+                };
             }
         };
     }
