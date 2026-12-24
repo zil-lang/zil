@@ -208,8 +208,8 @@
     },
     {
       "label": "mainline/app",
-      "tree": "7e0006cb5fc5fa95c851eff23376e718c2258e15",
-      "source_sha256": "21cbaac8736606665fdde48b07d4facccec81a009fd1822ebbcdf5346a1fcda1",
+      "tree": "f10c8a0dba8310b9f90ed03894dff7ae796ae193",
+      "source_sha256": "0a68f87ddac093c3b57d5e81f5ff3d6e05459c6d7a2343cc18e66964bf369a73",
       "reference": {
         "path": "main.rs",
         "sha256": "bb592f1996ab773892b02c3d63429977e317c1432fb32f51302cd8231d7c2e90"
