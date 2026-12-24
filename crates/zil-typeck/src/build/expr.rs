@@ -1645,7 +1645,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         Stmt::Expr(x) if i == last_idx && !is_unit && !is_never => {
                             self.into(dest.clone(), x)
                         }
-                        Stmt::Expr(x) => self.effect(x),
+                        Stmt::Expr(x) => self.discard_expr(x),
                         Stmt::Defer(x) => {
                             if let Some(f) = self.frames.last_mut() {
                                 f.cleanups.push(FrameCleanup::Defer(x.clone()));
@@ -2128,7 +2128,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 for s in stmts {
                     match s {
                         Stmt::Let { pattern, init } => self.let_stmt(pattern, init),
-                        Stmt::Expr(x) => self.effect(x),
+                        Stmt::Expr(x) => self.discard_expr(x),
                         Stmt::Defer(x) => {
                             if let Some(f) = self.frames.last_mut() {
                                 f.cleanups.push(FrameCleanup::Defer(x.clone()));
@@ -2242,7 +2242,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 let frame = self.loops[idx].clone();
                 match (val_opt.as_deref(), frame.dest) {
                     (Some(val), Some(dest)) => self.into(dest, val),
-                    (Some(val), None) => self.effect(val),
+                    (Some(val), None) => self.discard_expr(val),
                     (None, Some(dest)) => {
                         self.assign(dest, Rvalue::Use(Operand::Const(ConstValue::Unit)), span);
                     }
@@ -2270,7 +2270,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     if let Some(r) = self.ret {
                         self.into(Place::local(r), v);
                     } else {
-                        self.effect(v);
+                        self.discard_expr(v);
                     }
                 }
                 if is_failure {
@@ -2516,24 +2516,22 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
     }
 
     pub(super) fn discard_expr(&mut self, e: &Expr) {
+        let span = e.span;
+        self.enter_frame();
         if self.is_existing_place(e) {
             let _ = self.place(e);
-            return;
-        }
-        let span = e.span;
-        let ty = self.ty(e.ty, span);
-        if self.needs_cleanup(ty) {
-            let t = self.temp(ty);
-            self.into(Place::local(t), e);
-            self.push(
-                InstructionKind::Drop {
-                    place: Place::local(t),
-                },
-                span,
-            );
         } else {
-            self.effect(e);
+            let ty = self.ty(e.ty, span);
+            if !matches!(self.tys().kind(ty), TyKind::Unit | TyKind::Never) {
+                let t = Local::from_index(self.locals.len());
+                self.locals.push(LocalDecl { ty, name: None });
+                self.into(Place::local(t), e);
+                self.push_auto_drop(t, span);
+            } else {
+                self.effect(e);
+            }
         }
+        self.exit_frame(span);
     }
 
     pub(super) fn let_stmt(&mut self, pattern: &Pat, init: &Expr) {

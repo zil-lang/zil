@@ -884,7 +884,21 @@ impl Parser<'_> {
                 Some(self.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Reference)?)
             } else if self.legacy_09_compat {
                 let next = self.peek();
-                if next.kind == TokenKind::Identifier && !keyword(self.text(&next)) {
+                let after = self
+                    .tokens
+                    .get(self.pos + 1)
+                    .map(|t| t.kind)
+                    .unwrap_or(TokenKind::Eof);
+                let ends_after_ident = matches!(
+                    after,
+                    TokenKind::Symbol(Symbol::Semicolon | Symbol::RBrace | Symbol::Comma)
+                        | TokenKind::Newline
+                        | TokenKind::Eof
+                );
+                if next.kind == TokenKind::Identifier
+                    && !keyword(self.text(&next))
+                    && ends_after_ident
+                {
                     Some(self.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Reference)?)
                 } else {
                     None

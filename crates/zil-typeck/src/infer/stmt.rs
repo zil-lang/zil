@@ -543,7 +543,23 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             }
             ExprKind::UnsafeBlock(inner)
             | ExprKind::SyncBlock(inner)
-            | ExprKind::LabeledBlock(inner) => self.callee_must_use(inner),
+            | ExprKind::ScopeMerge { body: inner, .. }
+            | ExprKind::SerialBlock { body: inner, .. } => self.callee_must_use(inner),
+            ExprKind::LabeledBlock(inner) => self
+                .callee_must_use(inner)
+                .or_else(|| self.find_break_must_use(inner, 0)),
+            ExprKind::Loop(body) => self.find_break_must_use(body, 0),
+            ExprKind::If {
+                then, otherwise, ..
+            } => self
+                .callee_must_use(then)
+                .or_else(|| otherwise.as_deref().and_then(|o| self.callee_must_use(o))),
+            ExprKind::Match { arms, .. } => {
+                arms.iter().find_map(|arm| self.callee_must_use(&arm.body))
+            }
+            ExprKind::Select { arms } => arms
+                .iter()
+                .find_map(|arm| self.callee_must_use(&arm.handler)),
             ExprKind::Block(stmts) => stmts.last().and_then(|s| match s {
                 Stmt::Expr(tail) => self.callee_must_use(tail),
                 Stmt::Let { .. } | Stmt::Defer(_) => None,
@@ -568,7 +584,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ExprKind::PoolGet { .. }
             | ExprKind::PoolRemove { .. }
             | ExprKind::PoolLen { .. }
-            | ExprKind::ScopeMerge { .. }
             | ExprKind::ForClose { .. }
             | ExprKind::CellNew { .. }
             | ExprKind::CellGet { .. }
@@ -578,14 +593,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ExprKind::AddrOf { .. }
             | ExprKind::PtrCast { .. }
             | ExprKind::PtrAdd { .. }
-            | ExprKind::SerialBlock { .. }
             | ExprKind::TaskScopeNew
             | ExprKind::Go { .. }
             | ExprKind::TaskWait(_)
             | ExprKind::TaskCancel(_)
             | ExprKind::TaskTryReserve { .. }
             | ExprKind::TaskReserveStart { .. }
-            | ExprKind::Select { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Len(_)
             | ExprKind::Unary { .. }
@@ -606,9 +619,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ExprKind::CtEval(_)
             | ExprKind::Tuple(_)
             | ExprKind::Array(_)
-            | ExprKind::If { .. }
-            | ExprKind::Match { .. }
-            | ExprKind::Loop(_)
             | ExprKind::While { .. }
             | ExprKind::Break(..)
             | ExprKind::Continue(_)
@@ -616,6 +626,159 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ExprKind::Assign { .. }
             | ExprKind::Swap { .. }
             | ExprKind::Replace { .. }
+            | ExprKind::Trap => None,
+        }
+    }
+
+    fn find_break_must_use(
+        &mut self,
+        expr: &Expr,
+        target_depth: usize,
+    ) -> Option<(&'static str, Option<String>)> {
+        match &expr.kind {
+            ExprKind::Break(up, val) => {
+                if *up == target_depth {
+                    val.as_deref().and_then(|v| self.callee_must_use(v))
+                } else {
+                    val.as_deref()
+                        .and_then(|v| self.find_break_must_use(v, target_depth))
+                }
+            }
+            ExprKind::Loop(inner) | ExprKind::LabeledBlock(inner) => {
+                self.find_break_must_use(inner, target_depth + 1)
+            }
+            ExprKind::While { cond, body } => self
+                .find_break_must_use(cond, target_depth)
+                .or_else(|| self.find_break_must_use(body, target_depth + 1)),
+            ExprKind::Block(stmts) => stmts.iter().find_map(|s| match s {
+                Stmt::Let { init, .. } => self.find_break_must_use(init, target_depth),
+                Stmt::Expr(e) => self.find_break_must_use(e, target_depth),
+                Stmt::Defer(_) => None,
+            }),
+            ExprKind::If {
+                cond,
+                then,
+                otherwise,
+            } => self
+                .find_break_must_use(cond, target_depth)
+                .or_else(|| self.find_break_must_use(then, target_depth))
+                .or_else(|| {
+                    otherwise
+                        .as_deref()
+                        .and_then(|o| self.find_break_must_use(o, target_depth))
+                }),
+            ExprKind::Match { scrutinee, arms } => self
+                .find_break_must_use(scrutinee, target_depth)
+                .or_else(|| {
+                    arms.iter().find_map(|arm| {
+                        arm.guard
+                            .as_ref()
+                            .and_then(|g| self.find_break_must_use(g, target_depth))
+                            .or_else(|| self.find_break_must_use(&arm.body, target_depth))
+                    })
+                }),
+            ExprKind::Select { arms } => arms
+                .iter()
+                .find_map(|arm| self.find_break_must_use(&arm.handler, target_depth)),
+            ExprKind::UnsafeBlock(inner)
+            | ExprKind::SyncBlock(inner)
+            | ExprKind::ScopeMerge { body: inner, .. }
+            | ExprKind::SerialBlock { body: inner, .. }
+            | ExprKind::ForClose { body: inner, .. }
+            | ExprKind::Try(inner)
+            | ExprKind::Unary { operand: inner, .. }
+            | ExprKind::Convert { operand: inner, .. }
+            | ExprKind::Field { base: inner, .. }
+            | ExprKind::TupleField { base: inner, .. }
+            | ExprKind::Deref(inner)
+            | ExprKind::ScopeDeref { ptr: inner, .. }
+            | ExprKind::ScopePlace { value: inner, .. }
+            | ExprKind::ScopeTryPlace { value: inner, .. }
+            | ExprKind::UnsizeDyn { expr: inner, .. }
+            | ExprKind::Borrow { place: inner, .. }
+            | ExprKind::AddrOf { place: inner, .. }
+            | ExprKind::PtrCast { operand: inner, .. }
+            | ExprKind::Len(inner)
+            | ExprKind::ErrorInject { value: inner, .. }
+            | ExprKind::UnionInject { value: inner, .. }
+            | ExprKind::CellNew { value: inner }
+            | ExprKind::CellGet { cell: inner }
+            | ExprKind::PoolLen { pool: inner }
+            | ExprKind::TaskWait(inner)
+            | ExprKind::TaskCancel(inner)
+            | ExprKind::CtEval(inner) => self.find_break_must_use(inner, target_depth),
+            ExprKind::Return(opt) => opt
+                .as_deref()
+                .and_then(|v| self.find_break_must_use(v, target_depth)),
+            ExprKind::Binary { lhs: a, rhs: b, .. }
+            | ExprKind::Logical { lhs: a, rhs: b, .. }
+            | ExprKind::Index { base: a, index: b }
+            | ExprKind::PtrAdd { ptr: a, count: b }
+            | ExprKind::Assign {
+                place: a, value: b, ..
+            }
+            | ExprKind::Swap { left: a, right: b }
+            | ExprKind::Replace { place: a, value: b }
+            | ExprKind::PoolPut { pool: a, value: b }
+            | ExprKind::PoolGet {
+                pool: a, key: b, ..
+            }
+            | ExprKind::PoolRemove { pool: a, key: b }
+            | ExprKind::CellSet { cell: a, value: b }
+            | ExprKind::CellReplace { cell: a, value: b } => self
+                .find_break_must_use(a, target_depth)
+                .or_else(|| self.find_break_must_use(b, target_depth)),
+            ExprKind::SliceBorrow {
+                place, start, end, ..
+            } => self
+                .find_break_must_use(place, target_depth)
+                .or_else(|| {
+                    start
+                        .as_deref()
+                        .and_then(|s| self.find_break_must_use(s, target_depth))
+                })
+                .or_else(|| {
+                    end.as_deref()
+                        .and_then(|e| self.find_break_must_use(e, target_depth))
+                }),
+            ExprKind::Call { args, .. }
+            | ExprKind::TraitCall { args, .. }
+            | ExprKind::ForeignCall { args, .. }
+            | ExprKind::Intrinsic { args, .. }
+            | ExprKind::Adt { fields: args, .. }
+            | ExprKind::Tuple(args)
+            | ExprKind::Array(args) => args
+                .iter()
+                .find_map(|a| self.find_break_must_use(a, target_depth)),
+            ExprKind::IndirectCall { callee: base, args }
+            | ExprKind::ClosureCall {
+                closure: base,
+                args,
+                ..
+            }
+            | ExprKind::DynCall {
+                object: base, args, ..
+            } => self.find_break_must_use(base, target_depth).or_else(|| {
+                args.iter()
+                    .find_map(|a| self.find_break_must_use(a, target_depth))
+            }),
+            ExprKind::Lit(_)
+            | ExprKind::ConstGeneric(_)
+            | ExprKind::StaticUtf(_)
+            | ExprKind::Local(_)
+            | ExprKind::Capture(_)
+            | ExprKind::ScopeArenaNew { .. }
+            | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::PoolNew
+            | ExprKind::TaskScopeNew
+            | ExprKind::Go { .. }
+            | ExprKind::TaskTryReserve { .. }
+            | ExprKind::TaskReserveStart { .. }
+            | ExprKind::FnRef { .. }
+            | ExprKind::ForeignRef(_)
+            | ExprKind::Closure { .. }
+            | ExprKind::ClosureFnRef(_)
+            | ExprKind::Continue(_)
             | ExprKind::Trap => None,
         }
     }

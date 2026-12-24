@@ -1388,3 +1388,505 @@ fn main() -> i32 {
         assert_rejected(&dir, tag, src, Some(Phase::Parse), "E-PARSE-TERMINATOR");
     }
 }
+
+#[test]
+fn jump_fidelity_tight_continue_loops_and_forged_cfg_controls() {
+    use zil_base::{FileId, ModuleId, SourceUnit};
+    use zil_ir::body::{Terminator, decode_module, encode_module};
+
+    let dir = temp_dir("jump-fidelity-cfg");
+
+    // 1. All four valid tight-loop `continue` programs must pass full `Stage::Verify`
+    //    (including independent `zil-check` dominator & header fidelity).
+    let valid_verify_cases: &[(&str, &str)] = &[
+        ("loop_continue", "fn main() -> i32 { loop { continue; } }\n"),
+        (
+            "outer_loop_continue",
+            "fn main() -> i32 { outer: loop { continue :outer; } }\n",
+        ),
+        (
+            "while_true_continue",
+            "fn main() -> i32 { while true { continue; } }\n",
+        ),
+        (
+            "loop_defer_continue",
+            "fn main() -> i32 { loop { defer {} continue; } }\n",
+        ),
+    ];
+    for &(tag, src) in valid_verify_cases {
+        let entry = write_source(&dir, &format!("{tag}.zil"), src);
+        let mut session = CompilationSession::new();
+        let rep = session.compile_path(
+            &entry,
+            &CompileOptions {
+                stop_after: Stage::Verify,
+                ..CompileOptions::default()
+            },
+        );
+        assert_eq!(
+            rep.status,
+            ResultCategory::Success,
+            "{tag}: valid loop continue must verify cleanly, got: {:?}",
+            rep.diagnostics
+        );
+        assert_eq!(rep.verification_runs, 1);
+    }
+
+    // 2. Forged Wire v7 #1: tamper `continue;` to jump forward to `break;` inside the SAME loop.
+    {
+        let src = r#"
+fn main() -> i32 {
+    var i = 0;
+    loop {
+        i += 1;
+        if i < 3 {
+            continue;
+        }
+        break;
+    }
+    i
+}
+"#;
+        let su = SourceUnit::new(FileId(0), ModuleId(0), "forged_cont_to_break.zil", src);
+        let parsed = zil_syntax::parse(&su);
+        assert!(parsed.is_ok(), "{:?}", parsed.diagnostics);
+        let lowered = zil_typeck::lower_program(
+            &[zil_typeck::ModuleInput {
+                path: "main".into(),
+                ast: &parsed.module,
+            }],
+            zil_typeck::Limits::default(),
+            None,
+        )
+        .expect("lower continue-to-break");
+        zil_check::check_fidelity_with_modules(
+            &lowered.module,
+            &lowered.source_map,
+            &[("main", &parsed.module)],
+        )
+        .expect("honest IR must pass");
+
+        let mut forged = lowered.module.clone();
+        let main_fn = forged
+            .functions
+            .iter_mut()
+            .find(|f| f.name == "main" || f.name.ends_with(".main"))
+            .expect("main fn");
+        let cont_pos = src.find("continue;").expect("continue;");
+        let brk_pos = src.find("break;").expect("break;");
+        let brk_bid = main_fn
+            .body
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(i, b)| {
+                (b.terminator_span.start == brk_pos).then_some(zil_ir::body::BlockId::from_index(i))
+            })
+            .expect("break block");
+        let mut tampered = false;
+        for blk in &mut main_fn.body.blocks {
+            if blk.terminator_span.start == cont_pos
+                && let Terminator::Goto { target } = &mut blk.terminator
+            {
+                *target = brk_bid;
+                tampered = true;
+            }
+        }
+        assert!(tampered, "expected to tamper continue Goto");
+        let decoded = decode_module(&encode_module(&forged)).expect("decode forged");
+        let err = zil_check::check_fidelity_with_modules(
+            &decoded,
+            &lowered.source_map,
+            &[("main", &parsed.module)],
+        )
+        .expect_err("forged continue jumping to break in same loop MUST be rejected");
+        assert!(
+            err.reason.contains("dominating loop header"),
+            "unexpected fidelity reason: {err:?}"
+        );
+    }
+
+    // 3. Forged Wire v7 #2: tamper inner `break;` to skip `x = 42;` and jump straight to outer `break;`.
+    {
+        let src = r#"
+fn main() -> i32 {
+    var x = 0;
+    loop {
+        loop {
+            break;
+        }
+        x = 42;
+        break;
+    }
+    return x;
+}
+"#;
+        let su = SourceUnit::new(FileId(0), ModuleId(0), "forged_skip_assign.zil", src);
+        let parsed = zil_syntax::parse(&su);
+        assert!(parsed.is_ok(), "{:?}", parsed.diagnostics);
+        let lowered = zil_typeck::lower_program(
+            &[zil_typeck::ModuleInput {
+                path: "main".into(),
+                ast: &parsed.module,
+            }],
+            zil_typeck::Limits::default(),
+            None,
+        )
+        .expect("lower skip-assign");
+        zil_check::check_fidelity_with_modules(
+            &lowered.module,
+            &lowered.source_map,
+            &[("main", &parsed.module)],
+        )
+        .expect("honest IR must pass");
+
+        let mut forged = lowered.module.clone();
+        let main_fn = forged
+            .functions
+            .iter_mut()
+            .find(|f| f.name == "main" || f.name.ends_with(".main"))
+            .expect("main fn");
+        let first_brk = src.find("break;").expect("inner break;");
+        let second_brk = src.rfind("break;").expect("outer break;");
+        // Create an isolated block starting directly at the outer `break;` span and redirect inner `break;` to it.
+        let outer_brk_span = zil_base::Span::new(FileId(0), second_brk, second_brk + 5);
+        let outer_exit = main_fn
+            .body
+            .blocks
+            .iter()
+            .find_map(|b| {
+                if b.terminator_span.start == second_brk
+                    && let Terminator::Goto { target } = b.terminator
+                {
+                    Some(target)
+                } else {
+                    None
+                }
+            })
+            .expect("outer break target");
+        let fake_outer_brk_bid = zil_ir::body::BlockId::from_index(main_fn.body.blocks.len());
+        main_fn.body.blocks.push(zil_ir::body::Block {
+            instructions: Vec::new(),
+            terminator: Terminator::Goto { target: outer_exit },
+            terminator_span: outer_brk_span,
+        });
+        let mut tampered = false;
+        for blk in &mut main_fn.body.blocks {
+            if blk.terminator_span.start == first_brk
+                && let Terminator::Goto { target } = &mut blk.terminator
+            {
+                *target = fake_outer_brk_bid;
+                tampered = true;
+            }
+        }
+        assert!(tampered, "expected to tamper inner break Goto");
+        let decoded = decode_module(&encode_module(&forged)).expect("decode forged");
+        let err = zil_check::check_fidelity_with_modules(
+            &decoded,
+            &lowered.source_map,
+            &[("main", &parsed.module)],
+        )
+        .expect_err("forged inner break skipping x = 42; to outer break MUST be rejected");
+        assert!(
+            err.reason.contains("skips following statement"),
+            "unexpected fidelity reason: {err:?}"
+        );
+    }
+
+    // 4. Forged Wire v7 #3: tamper inner `continue;` to jump to OUTER loop header.
+    {
+        let src = r#"
+fn main() -> i32 {
+    var a = 0;
+    loop {
+        a += 1;
+        var b = 0;
+        loop {
+            b += 1;
+            if b < 2 {
+                continue;
+            }
+            break;
+        }
+        if a >= 2 {
+            break;
+        }
+    }
+    a
+}
+"#;
+        let su = SourceUnit::new(FileId(0), ModuleId(0), "forged_cont_outer.zil", src);
+        let parsed = zil_syntax::parse(&su);
+        assert!(parsed.is_ok(), "{:?}", parsed.diagnostics);
+        let lowered = zil_typeck::lower_program(
+            &[zil_typeck::ModuleInput {
+                path: "main".into(),
+                ast: &parsed.module,
+            }],
+            zil_typeck::Limits::default(),
+            None,
+        )
+        .expect("lower cont-outer");
+        let mut forged = lowered.module.clone();
+        let main_fn = forged
+            .functions
+            .iter_mut()
+            .find(|f| f.name == "main" || f.name.ends_with(".main"))
+            .expect("main fn");
+        let outer_loop_pos = src.find("loop {").expect("outer loop");
+        let cont_pos = src.find("continue;").expect("continue;");
+        let outer_head = main_fn
+            .body
+            .blocks
+            .iter()
+            .find_map(|b| {
+                if b.terminator_span.start == outer_loop_pos
+                    && let Terminator::Goto { target } = b.terminator
+                {
+                    Some(target)
+                } else {
+                    None
+                }
+            })
+            .expect("outer loop header");
+        let mut tampered = false;
+        for blk in &mut main_fn.body.blocks {
+            if blk.terminator_span.start == cont_pos
+                && let Terminator::Goto { target } = &mut blk.terminator
+            {
+                *target = outer_head;
+                tampered = true;
+            }
+        }
+        assert!(tampered, "expected to tamper inner continue");
+        let decoded = decode_module(&encode_module(&forged)).expect("decode forged");
+        let err = zil_check::check_fidelity_with_modules(
+            &decoded,
+            &lowered.source_map,
+            &[("main", &parsed.module)],
+        )
+        .expect_err("forged inner continue targeting outer loop header MUST be rejected");
+        assert!(
+            err.reason.contains("entry header of AST target loop"),
+            "unexpected fidelity reason: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn unified_discard_forms_cleanup_order_and_temp_field_boundary() {
+    let dir = temp_dir("unified-discard-cab-and-temp-fields");
+
+    // 1. All three discard forms on `{ defer { mark(C); } make() }` MUST produce exact `CAB`
+    //    (digit 3=C, 1=A, 2=B -> 312), and all three discard forms on temporary struct field
+    //    projection `make_pair().a` / `make_copy_pair().n` MUST drop ALL remaining fields
+    //    BEFORE the next statement!
+    let pos_src = r#"
+struct Log { code: i64, }
+struct Guard<@s> { log: Log@s, digit: i64, }
+impl<@s> Drop for Guard<@s> {
+    fn drop(self: Self~) {
+        self.log.code = self.log.code * 10 + self.digit;
+    }
+}
+struct Pair<@s> { a: Guard<@s>, b: Guard<@s>, }
+struct Mixed<@s> { n: i32, g: Guard<@s>, }
+
+fn mark<@s>(log: Log@s, d: i64) {
+    log.code = log.code * 10 + d;
+}
+fn make<@s>(log: Log@s) -> Guard<@s> => Guard { log: log, digit: 1 };
+fn make_pair<@s>(log: Log@s) -> Pair<@s> => Pair {
+    a: Guard { log: log, digit: 4 },
+    b: Guard { log: log, digit: 5 },
+};
+fn make_mixed<@s>(log: Log@s) -> Mixed<@s> => Mixed {
+    n: 99,
+    g: Guard { log: log, digit: 7 },
+};
+
+fn test_bare_block() -> i64 {
+    s: {
+        let log = Log { code: 0 }@s;
+        { defer { mark(log, 3); } make(log) };
+        mark(log, 2);
+        log.code
+    }
+}
+
+fn test_canonical_block() -> i64 {
+    s: {
+        let log = Log { code: 0 }@s;
+        _ = { defer { mark(log, 3); } make(log) };
+        mark(log, 2);
+        log.code
+    }
+}
+
+fn test_let_wild_block() -> i64 {
+    s: {
+        let log = Log { code: 0 }@s;
+        let _ = { defer { mark(log, 3); } make(log) };
+        mark(log, 2);
+        log.code
+    }
+}
+
+fn test_temp_field_bare() -> i64 {
+    s: {
+        let log = Log { code: 0 }@s;
+        make_pair(log).a;
+        mark(log, 6);
+        make_mixed(log).n;
+        mark(log, 8);
+        log.code
+    }
+}
+
+fn test_temp_field_canonical() -> i64 {
+    s: {
+        let log = Log { code: 0 }@s;
+        _ = make_pair(log).a;
+        mark(log, 6);
+        _ = make_mixed(log).n;
+        mark(log, 8);
+        log.code
+    }
+}
+
+fn test_temp_field_let_wild() -> i64 {
+    s: {
+        let log = Log { code: 0 }@s;
+        let _ = make_pair(log).a;
+        mark(log, 6);
+        let _ = make_mixed(log).n;
+        mark(log, 8);
+        log.code
+    }
+}
+
+fn main() -> i32 {
+    if test_bare_block() != 312 { return 1; }
+    if test_canonical_block() != 312 { return 2; }
+    if test_let_wild_block() != 312 { return 3; }
+    if test_temp_field_bare() != 45678 { return 4; }
+    if test_temp_field_canonical() != 45678 { return 5; }
+    if test_temp_field_let_wild() != 45678 { return 6; }
+    42
+}
+"#;
+    let (code, warnings) = build_and_run_dual(&dir, "pos_unified_cab_and_fields", pos_src);
+    assert_eq!(code, 42);
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    // 2. All three discard forms on value block `{ g }` MUST consistently move non-Copy values
+    //    (rejecting subsequent use of `g`), both for types with custom `Drop` and composite
+    //    owned types (e.g. holding `Vec<i32>` without a custom `Drop` impl).
+    for (kind_tag, type_decl, init_expr, use_expr) in [
+        (
+            "with_drop",
+            "struct G { x: i32, }\nimpl Drop for G { fn drop(self: Self~) {} }\nfn inspect(g: G^) -> i32 => g.x;",
+            "G { x: 1 }",
+            "inspect(g^)",
+        ),
+        (
+            "owned_composite",
+            "struct G { xs: Vec<i32>, }\nfn inspect(g: G^) -> i32 => i32(g.xs.len());",
+            "G { xs: Vec.new() }",
+            "inspect(g^)",
+        ),
+    ] {
+        for (form_tag, stmt) in [
+            ("bare", "{ g };"),
+            ("canonical", "_ = { g };"),
+            ("let_wild", "let _ = { g };"),
+        ] {
+            let src = format!(
+                r#"
+{type_decl}
+fn main() -> i32 {{
+    let g = {init_expr};
+    {stmt}
+    {use_expr}
+}}
+"#
+            );
+            assert_rejected(
+                &dir,
+                &format!("neg_block_move_{kind_tag}_{form_tag}"),
+                &src,
+                None,
+                "E-",
+            );
+        }
+    }
+}
+
+#[test]
+fn must_use_control_flow_propagation_and_fn_value_boundary() {
+    let dir = temp_dir("must-use-cf");
+
+    // Positive: explicit discard on control-flow expressions & indirect fn-value call boundary.
+    let pos_src = r#"
+#[must_use]
+fn a() -> i32 { 42 }
+
+fn run(flag: bool) -> i32 {
+    _ = if flag { a() } else { a() };
+    let _ = flag match {
+        true => a(),
+        false => a(),
+    };
+    _ = loop { break a(); };
+    _ = blk: {
+        if flag { break :blk a(); }
+        0
+    };
+    // Function-level `#[must_use]` applies to direct/known call targets; indirect fn values
+    // do not encode function-level `#[must_use]` in `fn() -> i32`.
+    let f = a;
+    f();
+    if flag { a() } else { 0 }
+}
+
+fn main() -> i32 => run(true);
+"#;
+    let (code, warnings) = build_and_run_dual(&dir, "pos_must_use_cf", pos_src);
+    assert_eq!(code, 42);
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    // Negatives: control-flow forwarding of `#[must_use]` fn & type-level `#[must_use]` via fn value.
+    let neg_cases: &[(&str, &str)] = &[
+        (
+            "neg_must_use_block",
+            "#[must_use] fn a() -> i32 { 42 }\nfn main() -> i32 { { a() }; 0 }\n",
+        ),
+        (
+            "neg_must_use_if_both",
+            "#[must_use] fn a() -> i32 { 42 }\nfn f(flag: bool) -> i32 { if flag { a() } else { a() }; 0 }\nfn main() -> i32 => f(true);\n",
+        ),
+        (
+            "neg_must_use_if_else_only",
+            "#[must_use] fn a() -> i32 { 42 }\nfn f(flag: bool) -> i32 { if flag { 0 } else { a() }; 0 }\nfn main() -> i32 => f(true);\n",
+        ),
+        (
+            "neg_must_use_match",
+            "#[must_use] fn a() -> i32 { 42 }\nfn f(flag: bool) -> i32 { flag match { true => a(), false => 0, }; 0 }\nfn main() -> i32 => f(true);\n",
+        ),
+        (
+            "neg_must_use_loop_break",
+            "#[must_use] fn a() -> i32 { 42 }\nfn main() -> i32 { loop { break a(); }; 0 }\n",
+        ),
+        (
+            "neg_must_use_labeled_block_break",
+            "#[must_use] fn a() -> i32 { 42 }\nfn f(flag: bool) -> i32 { blk: { if flag { break :blk a(); } 0 }; 0 }\nfn main() -> i32 => f(true);\n",
+        ),
+        (
+            "neg_must_use_type_through_fn_value",
+            "#[must_use]\nstruct Handle { v: i32, }\nfn make() -> Handle => Handle { v: 1 };\nfn main() -> i32 { let f = make; f(); 0 }\n",
+        ),
+    ];
+    for &(tag, src) in neg_cases {
+        assert_rejected(&dir, tag, src, Some(Phase::Types), "E-MUST-USE");
+    }
+}

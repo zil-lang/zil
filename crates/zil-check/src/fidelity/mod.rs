@@ -776,7 +776,8 @@ pub fn check_fidelity_with_modules(
             }
         }
         if !sources.is_empty() && !ast_jump_targets.is_empty() && !body.blocks.is_empty() {
-            let mut reachable = vec![false; body.blocks.len()];
+            let nblocks = body.blocks.len();
+            let mut reachable = vec![false; nblocks];
             let mut work = vec![BlockId::from_index(0)];
             reachable[0] = true;
             while let Some(bid) = work.pop() {
@@ -791,6 +792,69 @@ pub fn check_fidelity_with_modules(
                     }
                 }
             }
+            let mut preds: Vec<Vec<usize>> = vec![Vec::new(); nblocks];
+            for (bi, blk) in body.blocks.iter().enumerate() {
+                if !reachable[bi] {
+                    continue;
+                }
+                for (_, succ) in blk.terminator.edges() {
+                    let si = succ.index();
+                    if si < nblocks && reachable[si] {
+                        preds[si].push(bi);
+                    }
+                }
+            }
+            // Compute exact dominator bitsets over reachable blocks.
+            let words = nblocks.div_ceil(64).max(1);
+            let mut all_reach = vec![0u64; words];
+            for (bi, &is_r) in reachable.iter().enumerate() {
+                if is_r {
+                    all_reach[bi / 64] |= 1u64 << (bi % 64);
+                }
+            }
+            let mut dom: Vec<Vec<u64>> = vec![vec![0u64; words]; nblocks];
+            dom[0][0] = 1u64;
+            for bi in 1..nblocks {
+                if reachable[bi] {
+                    dom[bi].clone_from(&all_reach);
+                }
+            }
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for bi in 1..nblocks {
+                    if !reachable[bi] || preds[bi].is_empty() {
+                        continue;
+                    }
+                    let mut next = dom[preds[bi][0]].clone();
+                    for &p in &preds[bi][1..] {
+                        for (w, &pw) in next.iter_mut().zip(&dom[p]) {
+                            *w &= pw;
+                        }
+                    }
+                    next[bi / 64] |= 1u64 << (bi % 64);
+                    if next != dom[bi] {
+                        dom[bi] = next;
+                        changed = true;
+                    }
+                }
+            }
+            let dominates = |a: usize, b: usize| -> bool {
+                a < nblocks && b < nblocks && (dom[b][a / 64] & (1u64 << (a % 64))) != 0
+            };
+            let body_has_span_in = |file: zil_base::FileId, ss: u32, se: u32| -> bool {
+                body.blocks.iter().any(|blk| {
+                    blk.instructions.iter().any(|ins| {
+                        ins.span.file == file
+                            && u32::try_from(ins.span.start).is_ok_and(|s| s >= ss)
+                            && u32::try_from(ins.span.end).is_ok_and(|e| e <= se)
+                    }) || (!matches!(blk.terminator, Terminator::Unreachable)
+                        && blk.terminator_span.file == file
+                        && u32::try_from(blk.terminator_span.start).is_ok_and(|s| s >= ss)
+                        && u32::try_from(blk.terminator_span.end).is_ok_and(|e| e <= se))
+                })
+            };
+
             for (bi, block) in body.blocks.iter().enumerate() {
                 if !reachable[bi] {
                     continue;
@@ -805,58 +869,122 @@ pub fn check_fidelity_with_modules(
                 let Some(jt) = ast_jump_targets.get(&(sp.file, sp_s, sp_e)) else {
                     continue;
                 };
-                let mut cur_target = target;
-                let mut steps = 0usize;
-                let land = loop {
-                    let Some(blk) = body.blocks.get(cur_target.index()) else {
-                        return Err(fail("IR break/continue targets invalid basic block"));
-                    };
-                    if blk.instructions.is_empty()
-                        && matches!(blk.terminator, Terminator::Unreachable)
-                    {
-                        break None;
-                    }
-                    let blk_span = blk
-                        .instructions
-                        .first()
-                        .map(|ins| ins.span)
-                        .unwrap_or(blk.terminator_span);
-                    if blk_span == sp {
-                        steps += 1;
-                        if steps > body.blocks.len() {
-                            return Err(fail("IR break/continue target cycles within jump unwind"));
-                        }
-                        match blk.terminator {
-                            Terminator::Goto { target: next }
-                            | Terminator::Call { target: next, .. } => {
-                                cur_target = next;
-                                continue;
-                            }
-                            Terminator::Switch { .. }
-                            | Terminator::Return { .. }
-                            | Terminator::Assert { .. }
-                            | Terminator::Unreachable
-                            | Terminator::Trap(_) => break None,
-                        }
-                    }
-                    break Some((blk, blk_span));
-                };
-                let Some((_land, land_span)) = land else {
-                    continue;
-                };
-                if land_span.file != sp.file {
-                    continue;
-                }
-                let (Ok(ls), Ok(le)) =
-                    (u32::try_from(land_span.start), u32::try_from(land_span.end))
-                else {
-                    continue;
-                };
+
                 if jt.is_continue {
-                    if ls < jt.target_start || le > jt.target_end {
-                        return Err(fail("IR continue target escapes AST target loop"));
+                    // Follow only non-dominating unwind blocks belonging to this jump (`blk_span == sp`).
+                    // Reaching a block that dominates `bi` (including `bi` itself in `loop { continue; }`)
+                    // is a valid loop back-edge; revisiting a non-dominating unwind block is a cleanup cycle.
+                    let mut cur = target.index();
+                    let mut visited_unwind: HashSet<usize> = HashSet::new();
+                    let land_idx = loop {
+                        let Some(blk) = body.blocks.get(cur) else {
+                            return Err(fail("IR break/continue targets invalid basic block"));
+                        };
+                        if dominates(cur, bi) {
+                            break Some(cur);
+                        }
+                        if blk.instructions.is_empty()
+                            && matches!(blk.terminator, Terminator::Unreachable)
+                        {
+                            break None;
+                        }
+                        let blk_span = blk
+                            .instructions
+                            .first()
+                            .map(|ins| ins.span)
+                            .unwrap_or(blk.terminator_span);
+                        if blk_span == sp {
+                            if !visited_unwind.insert(cur) {
+                                return Err(fail(
+                                    "IR break/continue target cycles within jump unwind",
+                                ));
+                            }
+                            match blk.terminator {
+                                Terminator::Goto { target: next }
+                                | Terminator::Call { target: next, .. } => {
+                                    cur = next.index();
+                                    continue;
+                                }
+                                Terminator::Switch { .. }
+                                | Terminator::Return { .. }
+                                | Terminator::Assert { .. }
+                                | Terminator::Unreachable
+                                | Terminator::Trap(_) => break None,
+                            }
+                        }
+                        break Some(cur);
+                    };
+                    let Some(h) = land_idx else {
+                        continue;
+                    };
+                    if !dominates(h, bi) {
+                        return Err(fail("IR continue target is not a dominating loop header"));
+                    }
+                    let has_matching_entry = preds[h].iter().any(|&p| {
+                        !dominates(h, p)
+                            && body.blocks.get(p).is_some_and(|pb| {
+                                pb.terminator_span.file == sp.file
+                                    && pb.terminator_span.start == jt.target_start as usize
+                                    && pb.terminator_span.end == jt.target_end as usize
+                            })
+                    });
+                    if !has_matching_entry {
+                        return Err(fail(
+                            "IR continue target does not match entry header of AST target loop",
+                        ));
                     }
                 } else {
+                    let mut cur = target.index();
+                    let mut visited_unwind: HashSet<usize> = HashSet::new();
+                    let land = loop {
+                        let Some(blk) = body.blocks.get(cur) else {
+                            return Err(fail("IR break/continue targets invalid basic block"));
+                        };
+                        if blk.instructions.is_empty()
+                            && matches!(blk.terminator, Terminator::Unreachable)
+                        {
+                            break None;
+                        }
+                        let blk_span = blk
+                            .instructions
+                            .first()
+                            .map(|ins| ins.span)
+                            .unwrap_or(blk.terminator_span);
+                        if blk_span == sp {
+                            if !visited_unwind.insert(cur) {
+                                return Err(fail(
+                                    "IR break/continue target cycles within jump unwind",
+                                ));
+                            }
+                            match blk.terminator {
+                                Terminator::Goto { target: next }
+                                | Terminator::Call { target: next, .. } => {
+                                    cur = next.index();
+                                    continue;
+                                }
+                                Terminator::Switch { .. }
+                                | Terminator::Return { .. }
+                                | Terminator::Assert { .. }
+                                | Terminator::Unreachable
+                                | Terminator::Trap(_) => break None,
+                            }
+                        }
+                        break Some((cur, blk_span));
+                    };
+                    let Some((land_idx, land_span)) = land else {
+                        continue;
+                    };
+                    if dominates(land_idx, bi) {
+                        return Err(fail("IR break target dominates break site"));
+                    }
+                    if land_span.file != sp.file {
+                        continue;
+                    }
+                    let (Ok(ls), Ok(le)) =
+                        (u32::try_from(land_span.start), u32::try_from(land_span.end))
+                    else {
+                        continue;
+                    };
                     if ls > jt.target_start && le < jt.target_end {
                         return Err(fail(
                             "IR break target stays strictly inside AST target body",
@@ -868,6 +996,13 @@ pub fn check_fidelity_with_modules(
                         return Err(fail(
                             "IR break target escapes enclosing AST loop or labeled block",
                         ));
+                    }
+                    for &(ss, se) in &jt.following_siblings {
+                        if se <= ls && body_has_span_in(sp.file, ss, se) {
+                            return Err(fail(
+                                "IR break target skips following statement in enclosing block",
+                            ));
+                        }
                     }
                 }
             }
@@ -2251,21 +2386,23 @@ type FileFieldSelects<'a> = HashMap<zil_base::FileId, Vec<(u32, u32, &'a str)>>;
 type FileSerialBlocks = HashMap<zil_base::FileId, Vec<(u32, u32, String)>>;
 type FileLabeledBlocks<'a> = HashMap<zil_base::FileId, Vec<(u32, u32, &'a str)>>;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct AstCfTarget<'a> {
     label: Option<&'a str>,
     is_loop: bool,
     start: u32,
     end: u32,
+    following_siblings: Vec<(u32, u32)>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct AstJumpTarget {
     is_continue: bool,
     target_start: u32,
     target_end: u32,
     enclosing_start: Option<u32>,
     enclosing_end: Option<u32>,
+    following_siblings: Vec<(u32, u32)>,
 }
 
 type FileJumpTargets = HashMap<(zil_base::FileId, u32, u32), AstJumpTarget>;
@@ -2275,6 +2412,7 @@ struct AstExprCollect<'a> {
     serial_blocks: FileSerialBlocks,
     labeled_blocks: FileLabeledBlocks<'a>,
     cf_stack: Vec<AstCfTarget<'a>>,
+    following_stack: Vec<(u32, u32)>,
     jump_targets: FileJumpTargets,
 }
 
@@ -2294,12 +2432,11 @@ fn record_ast_jump<'a>(
     let Some(idx) = target_idx else {
         return;
     };
-    let target = map.cf_stack[idx];
+    let target = &map.cf_stack[idx];
     let enclosing = map.cf_stack[..idx]
         .iter()
         .rev()
-        .find(|t| t.start <= target.start && t.end >= target.end)
-        .copied();
+        .find(|t| t.start <= target.start && t.end >= target.end);
     map.jump_targets.insert(
         (span.file, js, je),
         AstJumpTarget {
@@ -2308,6 +2445,7 @@ fn record_ast_jump<'a>(
             target_end: target.end,
             enclosing_start: enclosing.map(|e| e.start),
             enclosing_end: enclosing.map(|e| e.end),
+            following_siblings: target.following_siblings.clone(),
         },
     );
 }
@@ -2338,6 +2476,7 @@ fn collect_ast_field_selects<'a>(
         serial_blocks: HashMap::new(),
         labeled_blocks: HashMap::new(),
         cf_stack: Vec::new(),
+        following_stack: Vec::new(),
         jump_targets: HashMap::new(),
     };
     for m in sources {
@@ -2373,9 +2512,11 @@ fn collect_item_selects<'a>(item: &'a ast::Item, map: &mut AstExprCollect<'a>) {
         }
         ast::ItemKind::Const(c) => {
             if let Some(v) = &c.value {
-                let saved = std::mem::take(&mut map.cf_stack);
+                let saved_cf = std::mem::take(&mut map.cf_stack);
+                let saved_follow = std::mem::take(&mut map.following_stack);
                 collect_expr_selects(v, map);
-                map.cf_stack = saved;
+                map.cf_stack = saved_cf;
+                map.following_stack = saved_follow;
             }
         }
         ast::ItemKind::Enum(_)
@@ -2387,18 +2528,33 @@ fn collect_item_selects<'a>(item: &'a ast::Item, map: &mut AstExprCollect<'a>) {
 }
 
 fn collect_fn_selects<'a>(f: &'a ast::Function, map: &mut AstExprCollect<'a>) {
-    let saved = std::mem::take(&mut map.cf_stack);
+    let saved_cf = std::mem::take(&mut map.cf_stack);
+    let saved_follow = std::mem::take(&mut map.following_stack);
     match &f.body {
         ast::FunctionBody::Block(b) => collect_block_selects(b, map),
         ast::FunctionBody::Expression(e) => collect_expr_selects(e, map),
         ast::FunctionBody::Declaration => {}
     }
-    map.cf_stack = saved;
+    map.cf_stack = saved_cf;
+    map.following_stack = saved_follow;
 }
 
 #[allow(clippy::wildcard_enum_match_arm)]
 fn collect_block_selects<'a>(b: &'a ast::Block, map: &mut AstExprCollect<'a>) {
-    for stmt in &b.statements {
+    let stmts = &b.statements;
+    for (i, stmt) in stmts.iter().enumerate() {
+        let saved_len = map.following_stack.len();
+        for next in &stmts[i + 1..] {
+            if let (Ok(ss), Ok(se)) = (u32::try_from(next.span.start), u32::try_from(next.span.end))
+            {
+                map.following_stack.push((ss, se));
+            }
+        }
+        if let Some(tail) = &b.tail
+            && let (Ok(ss), Ok(se)) = (u32::try_from(tail.span.start), u32::try_from(tail.span.end))
+        {
+            map.following_stack.push((ss, se));
+        }
         match &stmt.kind {
             ast::StmtKind::Binding { pattern, value, .. } => {
                 collect_pattern_selects(pattern, map);
@@ -2414,12 +2570,15 @@ fn collect_block_selects<'a>(b: &'a ast::Block, map: &mut AstExprCollect<'a>) {
                 collect_expr_selects(e, map);
             }
             ast::StmtKind::Defer(body) => {
-                let saved = std::mem::take(&mut map.cf_stack);
+                let saved_cf = std::mem::take(&mut map.cf_stack);
+                let saved_follow = std::mem::take(&mut map.following_stack);
                 collect_block_selects(body, map);
-                map.cf_stack = saved;
+                map.cf_stack = saved_cf;
+                map.following_stack = saved_follow;
             }
             _ => {}
         }
+        map.following_stack.truncate(saved_len);
     }
     if let Some(tail) = &b.tail {
         collect_expr_selects(tail, map);
@@ -2600,17 +2759,26 @@ fn collect_expr_selects<'a>(e: &'a ast::Expr, map: &mut AstExprCollect<'a>) {
             collect_cond_selects(condition, map);
             let pushed =
                 if let (Ok(s), Ok(en)) = (u32::try_from(e.span.start), u32::try_from(e.span.end)) {
+                    let following_siblings = map
+                        .following_stack
+                        .iter()
+                        .copied()
+                        .filter(|&(ss, _)| ss >= en)
+                        .collect();
                     map.cf_stack.push(AstCfTarget {
                         label: label.as_deref(),
                         is_loop: true,
                         start: s,
                         end: en,
+                        following_siblings,
                     });
                     true
                 } else {
                     false
                 };
+            let saved_follow = std::mem::take(&mut map.following_stack);
             collect_block_selects(body, map);
+            map.following_stack = saved_follow;
             if pushed {
                 map.cf_stack.pop();
             }
@@ -2629,17 +2797,26 @@ fn collect_expr_selects<'a>(e: &'a ast::Expr, map: &mut AstExprCollect<'a>) {
             collect_expr_selects(iterable, map);
             let pushed =
                 if let (Ok(s), Ok(en)) = (u32::try_from(e.span.start), u32::try_from(e.span.end)) {
+                    let following_siblings = map
+                        .following_stack
+                        .iter()
+                        .copied()
+                        .filter(|&(ss, _)| ss >= en)
+                        .collect();
                     map.cf_stack.push(AstCfTarget {
                         label: label.as_deref(),
                         is_loop: true,
                         start: s,
                         end: en,
+                        following_siblings,
                     });
                     true
                 } else {
                     false
                 };
+            let saved_follow = std::mem::take(&mut map.following_stack);
             collect_block_selects(body, map);
+            map.following_stack = saved_follow;
             if pushed {
                 map.cf_stack.pop();
             }
@@ -2651,26 +2828,37 @@ fn collect_expr_selects<'a>(e: &'a ast::Expr, map: &mut AstExprCollect<'a>) {
             }
             let pushed =
                 if let (Ok(s), Ok(en)) = (u32::try_from(e.span.start), u32::try_from(e.span.end)) {
+                    let following_siblings = map
+                        .following_stack
+                        .iter()
+                        .copied()
+                        .filter(|&(ss, _)| ss >= en)
+                        .collect();
                     map.cf_stack.push(AstCfTarget {
                         label: label.as_deref(),
                         is_loop: true,
                         start: s,
                         end: en,
+                        following_siblings,
                     });
                     true
                 } else {
                     false
                 };
+            let saved_follow = std::mem::take(&mut map.following_stack);
             collect_block_selects(body, map);
+            map.following_stack = saved_follow;
             if pushed {
                 map.cf_stack.pop();
             }
         }
         ast::ExprKind::Unsafe(body) => collect_block_selects(body, map),
         ast::ExprKind::Closure { body, .. } => {
-            let saved = std::mem::take(&mut map.cf_stack);
+            let saved_cf = std::mem::take(&mut map.cf_stack);
+            let saved_follow = std::mem::take(&mut map.following_stack);
             collect_expr_selects(body, map);
-            map.cf_stack = saved;
+            map.cf_stack = saved_cf;
+            map.following_stack = saved_follow;
         }
         ast::ExprKind::SerialBlock { scope, body } => {
             if let (Ok(start), Ok(end)) = (u32::try_from(e.span.start), u32::try_from(e.span.end)) {
@@ -2694,11 +2882,18 @@ fn collect_expr_selects<'a>(e: &'a ast::Expr, map: &mut AstExprCollect<'a>) {
                 push_labeled_span(&mut map.labeled_blocks, e.span, lbl.as_str());
                 push_labeled_span(&mut map.labeled_blocks, block.span, lbl.as_str());
                 if let (Ok(s), Ok(en)) = (u32::try_from(e.span.start), u32::try_from(e.span.end)) {
+                    let following_siblings = map
+                        .following_stack
+                        .iter()
+                        .copied()
+                        .filter(|&(ss, _)| ss >= en)
+                        .collect();
                     map.cf_stack.push(AstCfTarget {
                         label: Some(lbl.as_str()),
                         is_loop: false,
                         start: s,
                         end: en,
+                        following_siblings,
                     });
                     true
                 } else {
@@ -2717,18 +2912,22 @@ fn collect_expr_selects<'a>(e: &'a ast::Expr, map: &mut AstExprCollect<'a>) {
                 push_labeled_span(&mut map.labeled_blocks, e.span, lbl.as_str());
                 push_labeled_span(&mut map.labeled_blocks, block.span, lbl.as_str());
             }
-            let saved = std::mem::take(&mut map.cf_stack);
+            let saved_cf = std::mem::take(&mut map.cf_stack);
+            let saved_follow = std::mem::take(&mut map.following_stack);
             collect_block_selects(block, map);
-            map.cf_stack = saved;
+            map.cf_stack = saved_cf;
+            map.following_stack = saved_follow;
         }
         ast::ExprKind::SyncBlock { block: body } => collect_block_selects(body, map),
         ast::ExprKind::Go { body, .. } => {
-            let saved = std::mem::take(&mut map.cf_stack);
+            let saved_cf = std::mem::take(&mut map.cf_stack);
+            let saved_follow = std::mem::take(&mut map.following_stack);
             match body {
                 ast::GoBody::Expr(ex) => collect_expr_selects(ex, map),
                 ast::GoBody::Block(b) => collect_block_selects(b, map),
             }
-            map.cf_stack = saved;
+            map.cf_stack = saved_cf;
+            map.following_stack = saved_follow;
         }
         ast::ExprKind::Select { arms } => {
             for arm in arms {

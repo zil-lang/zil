@@ -80,7 +80,18 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             let meta_ty = self.types.meta_type();
                             return mk(ExprKind::Lit(Lit::Int(val_ty.0 as i128)), meta_ty);
                         }
-                        self.error(diag::NAME_UNRESOLVED, span, format!("unknown name `{n}`"));
+                        let msg = if self
+                            .break_targets
+                            .iter()
+                            .any(|t| t.label.as_deref() == Some(n.as_str()))
+                        {
+                            format!(
+                                "unknown name `{n}`; label `{n}` is in scope — label references require a leading colon (e.g. `break :{n};`, or migrate ZIL 0.9 syntax with `zil fix --from-09`)"
+                            )
+                        } else {
+                            format!("unknown name `{n}`")
+                        };
+                        self.error(diag::NAME_UNRESOLVED, span, msg);
                         self.err_expr(span)
                     }
                 }
