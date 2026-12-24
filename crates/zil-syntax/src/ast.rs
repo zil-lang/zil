@@ -642,9 +642,10 @@ pub enum ChainStep {
         end: Option<Box<Expr>>,
         span: Span,
     },
-    /// `(args)` call inside a chain.
+    /// `(args)` or `?(args)` call inside a chain (`optional = true` for `?(`).
     Call {
         arguments: Vec<Argument>,
+        optional: bool,
         span: Span,
     },
     /// `.<>` type application inside a chain.

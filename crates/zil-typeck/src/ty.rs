@@ -921,6 +921,30 @@ impl Types {
         self.intern(TyData::Union(flat))
     }
 
+    /// Canonicalizes error types collected along an optional/error chain:
+    /// flattens nested unions, sorts by complete nominal/structural type identity,
+    /// deduplicates identical members, returns `None` for 0, `Some(E)` for 1,
+    /// and `Some(Union(flat))` for >= 2. Written `E | E` still goes through
+    /// `make_union` and stays rejected.
+    pub fn canonicalize_chain_errors(&mut self, members: Vec<Ty>) -> Option<Ty> {
+        let mut flat = self.flatten_union_members(members);
+        flat.sort_by(|&a, &b| self.cmp_ty(a, b));
+        let mut deduped: Vec<Ty> = Vec::with_capacity(flat.len());
+        for ty in flat {
+            if deduped
+                .last()
+                .is_none_or(|&prev| self.cmp_ty(prev, ty) != std::cmp::Ordering::Equal)
+            {
+                deduped.push(ty);
+            }
+        }
+        match deduped.len() {
+            0 => None,
+            1 => Some(deduped[0]),
+            _ => Some(self.intern(TyData::Union(deduped))),
+        }
+    }
+
     pub fn is_never(&self, ty: Ty) -> bool {
         matches!(self.data(self.shallow(ty)), TyData::Never)
     }

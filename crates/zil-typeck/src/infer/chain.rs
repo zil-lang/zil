@@ -248,7 +248,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     },
                     *span,
                 ),
-                ast::ChainStep::Call { arguments, span } => mk(
+                ast::ChainStep::Call {
+                    arguments, span, ..
+                } => mk(
                     ast::ExprKind::Call {
                         callee: Box::new(cur),
                         arguments: arguments.clone(),
@@ -321,6 +323,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 step,
                 ast::ChainStep::Member { optional: true, .. }
                     | ast::ChainStep::Index { optional: true, .. }
+                    | ast::ChainStep::Call { optional: true, .. }
             );
             if is_opt || segments.is_empty() {
                 segments.push(vec![step]);
@@ -453,6 +456,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             },
         }
 
+        let borrow_chain_mode: Option<bool> = match postfix.last() {
+            Some(ast::ChainStep::Borrow { unique, .. }) => Some(*unique),
+            Some(ast::ChainStep::AddrOf { write, .. }) => Some(*write),
+            _ => None,
+        };
         let mut frames: Vec<ChainFrame> = Vec::with_capacity(segments.len());
         let mut saw_opt = false;
         let mut err_tys: Vec<Ty> = Vec::new();
@@ -479,6 +487,35 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     };
                     scrut_ty = pt_s;
                     ref_mut = Some(mutable);
+                }
+            }
+            // When the chain projects a borrow/raw-addr (`a?.x^`, `a?.x~`), borrow real storage
+            // from place scrutinees instead of moving into a temporary copy.
+            if ref_mut.is_none()
+                && let Some(want_mut) = borrow_chain_mode
+                && is_place(&scrut.kind)
+                && matches!(
+                    self.types.data(scrut_ty),
+                    TyData::Adt { adt: AdtRef(0), .. } | TyData::ErrorUnion { .. }
+                )
+            {
+                let inner_is_ref = if let TyData::Adt { args, .. } = self.types.data(scrut_ty)
+                    && args.len() == 1
+                {
+                    matches!(
+                        self.types.data(self.types.shallow(args[0])),
+                        TyData::Ref { .. }
+                    )
+                } else if let TyData::ErrorUnion { ok, .. } = self.types.data(scrut_ty) {
+                    matches!(self.types.data(self.types.shallow(*ok)), TyData::Ref { .. })
+                } else {
+                    false
+                };
+                if !inner_is_ref {
+                    if want_mut {
+                        self.check_mutable_place(&scrut, "borrowed exclusively");
+                    }
+                    ref_mut = Some(want_mut);
                 }
             }
             let bind_name = format!("__chain_v_{seg_idx}");
@@ -671,20 +708,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             (LeafKind::Plain, leaf_ty)
         };
 
-        let final_err_ty = if err_tys.is_empty() {
-            None
-        } else {
-            let mut flat = Vec::new();
-            for et in err_tys {
-                let s = self.types.shallow(et);
-                if let TyData::Union(ms) = self.types.data(s).clone() {
-                    flat.extend(ms);
-                } else {
-                    flat.push(s);
-                }
-            }
-            Some(self.types.canonicalize_union_raw(flat))
-        };
+        let final_err_ty = self.types.canonicalize_chain_errors(err_tys);
 
         let final_opt_ty = if saw_opt {
             Some(self.types.intern(TyData::Adt {

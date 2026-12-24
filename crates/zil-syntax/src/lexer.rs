@@ -168,7 +168,10 @@ impl Lexer<'_> {
         self.push(TokenKind::BlockComment, start);
     }
     fn number(&mut self, start: usize) {
-        if self.previous == Some(TokenKind::Symbol(Symbol::Dot)) {
+        if matches!(
+            self.previous,
+            Some(TokenKind::Symbol(Symbol::Dot | Symbol::QuestionDot))
+        ) {
             self.consume_while(|c| c.is_ascii_digit() || c == '_');
             if !digit_group(&self.source.text[start..self.offset], 10) {
                 self.error("E-LEX-NUMBER", start, "invalid decimal tuple index");
@@ -390,6 +393,7 @@ const SYMBOLS: &[(&str, Symbol)] = &[
     ("??", Symbol::QuestionQuestion),
     ("?.", Symbol::QuestionDot),
     ("?[", Symbol::QuestionLBracket),
+    ("?(", Symbol::QuestionLParen),
     ("|^", Symbol::BarCaret),
     ("::", Symbol::ColonColon),
     (":>", Symbol::ColonGt),

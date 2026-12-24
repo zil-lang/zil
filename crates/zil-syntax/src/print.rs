@@ -1263,7 +1263,14 @@ impl Printer {
                             }
                             self.push("]");
                         }
-                        ChainStep::Call { arguments, .. } => {
+                        ChainStep::Call {
+                            arguments,
+                            optional,
+                            ..
+                        } => {
+                            if *optional {
+                                self.push("?");
+                            }
                             self.call_args(arguments);
                         }
                         ChainStep::TypeApply { arguments, .. } => {
@@ -2148,7 +2155,9 @@ fn strip_expr(e: &mut Expr, z: Span) {
                             strip_expr(e, z);
                         }
                     }
-                    ChainStep::Call { arguments, span } => {
+                    ChainStep::Call {
+                        arguments, span, ..
+                    } => {
                         *span = z;
                         for a in arguments {
                             a.span = z;

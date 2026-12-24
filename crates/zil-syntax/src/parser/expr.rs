@@ -533,6 +533,7 @@ impl Parser<'_> {
                 Symbol::Pipe
                 | Symbol::QuestionDot
                 | Symbol::QuestionLBracket
+                | Symbol::QuestionLParen
                 | Symbol::DotLt
                 | Symbol::ColonGt
                 | Symbol::DotStar
@@ -1185,10 +1186,18 @@ impl Parser<'_> {
                         span: self.span_from(step_start),
                     }
                 }
+            } else if self.eat(Symbol::QuestionLParen) {
+                let arguments = self.parse_call_args()?;
+                ChainStep::Call {
+                    arguments,
+                    optional: true,
+                    span: self.span_from(step_start),
+                }
             } else if self.eat(Symbol::LParen) {
                 let arguments = self.parse_call_args()?;
                 ChainStep::Call {
                     arguments,
+                    optional: false,
                     span: self.span_from(step_start),
                 }
             } else if self.eat(Symbol::DotLt) {
@@ -1320,7 +1329,10 @@ impl Parser<'_> {
                 ));
                 return Err(());
             }
-            if self.at(Symbol::QuestionDot) || self.at(Symbol::QuestionLBracket) {
+            if self.at(Symbol::QuestionDot)
+                || self.at(Symbol::QuestionLBracket)
+                || self.at(Symbol::QuestionLParen)
+            {
                 return self.optional_chain(object);
             }
             let start = object.span;

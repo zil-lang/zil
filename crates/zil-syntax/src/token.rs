@@ -63,6 +63,7 @@ pub enum Symbol {
     Question,
     QuestionDot,
     QuestionLBracket,
+    QuestionLParen,
     QuestionQuestion,
     QuestionQuestionEq,
     Arrow,
