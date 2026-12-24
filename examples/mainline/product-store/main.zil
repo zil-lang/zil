@@ -4,7 +4,7 @@ extern "C" fn getchar()->i32;
 
 fn main()->i32!() {
     var mode:i32=0;
-    unsafe { mode=getchar()-48; }
+    trust { mode=getchar()-48; }
     if mode<0 || mode>3 { return 9; }
     let items=storage.empty();
     if !items.reserve(2) { return .err(()); }

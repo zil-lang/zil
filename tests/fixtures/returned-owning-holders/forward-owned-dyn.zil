@@ -1,7 +1,7 @@
 extern "C" fn putchar(value:i32)->i32;
 trait Read {fn read(self:Self^)->i32;}
 struct Ticket {code:i32,}
-impl Drop for Ticket {fn drop(self~) {unsafe{putchar(self.code);}}}
+impl Drop for Ticket {fn drop(self~) {trust{putchar(self.code);}}}
 struct Object {ticket:Ticket, value:i32,}
 impl Read for Object {fn read(self:Self^)->i32{return self.value;}}
 fn make(owner:Box<dyn Read>,pointer:i32^)->#Fn^()->i32{return move()=>owner.read()+pointer.*;}

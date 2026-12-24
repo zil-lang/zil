@@ -73,37 +73,37 @@ extern "C" fn fflush(stream: c_handle) -> i32;
 
 fn digits(value: i64) {
     if value >= 10 { digits(value / 10); }
-    unsafe { putchar(48 + i32(value % 10)); }
+    trust { putchar(48 + i32(value % 10)); }
 }
 fn trace(event: i32, value: i64) {
-    unsafe { putchar(event); putchar(58); }
-    if value < 0 { unsafe { putchar(45); }; digits(-value); }
+    trust { putchar(event); putchar(58); }
+    if value < 0 { trust { putchar(45); }; digits(-value); }
     else { digits(value); }
-    unsafe { putchar(10); fflush(c_null()); }
+    trust { putchar(10); fflush(c_null()); }
 }
 
 struct RegisteredClass { instance: c_handle, name: c_wstr, }
 impl Drop for RegisteredClass {
-    fn drop(self~) { unsafe { trace(85, i64(UnregisterClassW(self.name, self.instance))); } }
+    fn drop(self~) { trust { trace(85, i64(UnregisterClassW(self.name, self.instance))); } }
 }
 struct OwnedWindow { raw: c_handle, }
 impl Drop for OwnedWindow {
-    fn drop(self~) { unsafe { trace(87, i64(DestroyWindow(self.raw))); } }
+    fn drop(self~) { trust { trace(87, i64(DestroyWindow(self.raw))); } }
 }
 struct Brush { raw: c_handle, }
 impl Drop for Brush {
-    fn drop(self~) { unsafe { trace(66, i64(DeleteObject(self.raw))); } }
+    fn drop(self~) { trust { trace(66, i64(DeleteObject(self.raw))); } }
 }
 struct Font { raw: c_handle, }
 impl Drop for Font {
-    fn drop(self~) { unsafe { trace(84, i64(DeleteObject(self.raw))); } }
+    fn drop(self~) { trust { trace(84, i64(DeleteObject(self.raw))); } }
 }
 
 fn paint_window(window: c_handle) {
     var paint = Paint { dc: c_null(), erase: 0,
         area: Rect { left: 0, top: 0, right: 0, bottom: 0 }, restore: 0, update: 0,
         reserved: [0u8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0] };
-    unsafe {
+    trust {
         let dc = BeginPaint(window, paint~);
         if dc == c_null() { trace(70, 21); PostQuitMessage(21); return; }
         let state = GetWindowLongPtrW(window, 0);
@@ -144,7 +144,7 @@ fn paint_window(window: c_handle) {
 }
 
 fn update(window: c_handle) {
-    unsafe {
+    trust {
         let state = GetWindowLongPtrW(window, 0);
         let next = if state < 999 { state + 1 } else { 0 };
         SetWindowLongPtrW(window, 0, next);
@@ -157,7 +157,7 @@ fn update(window: c_handle) {
 }
 
 fn window_proc(window: c_handle, message: i32, wparam: i64, lparam: i64) -> i64 {
-    unsafe {
+    trust {
         if message == 1 { SetWindowLongPtrW(window, 0, 0); return 0; }
         if message == 15 { paint_window(window); return 0; }
         if message == 256 {
@@ -179,7 +179,7 @@ fn window_proc(window: c_handle, message: i32, wparam: i64, lparam: i64) -> i64 
 
 // mode 0: interactive; mode 1: fail creation; mode 2: duplicate registration.
 pub fn run(mode: i32) -> i32 {
-    unsafe {
+    trust {
         let instance = GetModuleHandleW(c_wstr_null());
         if instance == c_null() { trace(70, 10); return 10; }
         let class_name = c_wstr("ZIL.ZUI.Draft18.首窗");

@@ -456,7 +456,7 @@ fn cancel_or_zero<@s>(t: Task<@s, i64>) -> i64 {
 }
 
 fn main() -> i32 {
-    unsafe { Sleep(0u32); }
+    trust { Sleep(0u32); }
     let t1 = start_one(10);
     let t2 = go worker(20);
     let r: i64 = select {

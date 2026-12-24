@@ -478,7 +478,7 @@ impl Parser<'_> {
         }
         if tok.kind == TokenKind::Identifier {
             let word = self.text(&tok);
-            if matches!(word, "if" | "while" | "for" | "loop" | "unsafe") {
+            if matches!(word, "if" | "while" | "for" | "loop" | "trust" | "unsafe") {
                 return true;
             }
             if word == "sync"
@@ -678,7 +678,16 @@ impl Parser<'_> {
                 label: None,
                 body: self.block()?,
             }
+        } else if self.eat_word("trust") {
+            self.newlines();
+            ExprKind::Unsafe(self.block()?)
         } else if self.eat_word("unsafe") {
+            if !self.legacy_09_compat {
+                return self.fail(
+                    "E-PARSE-LEGACY-UNSAFE",
+                    "`unsafe { ... }` has been replaced by `trust { ... }` (run `zil fix` to migrate)",
+                );
+            }
             self.newlines();
             ExprKind::Unsafe(self.block()?)
         } else if self.eat(Symbol::At) {
@@ -878,6 +887,7 @@ impl Parser<'_> {
             || self.at_word("while")
             || self.at_word("for")
             || self.at_word("loop")
+            || self.at_word("trust")
             || self.at_word("unsafe")
         {
             return self.parse_block_primary();

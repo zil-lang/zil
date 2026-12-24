@@ -7,7 +7,7 @@ extern "C" fn getchar() -> i32;
 fn main() -> i32!model.Fault {
     var count: i32 = 0;
     var index: i32 = 0;
-    unsafe { count = getchar() - 48; index = getchar() - 48; }
+    trust { count = getchar() - 48; index = getchar() - 48; }
     if count < 0 || count > 4 || index < 0 || index >= count {
         if count == 0 && index == 0 { model.emit(45); return 0; }
         return 9;

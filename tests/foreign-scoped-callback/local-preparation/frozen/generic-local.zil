@@ -12,6 +12,6 @@ fn run<F:Fn~(i32)->i32>(f:F~)->i32!Fault{
     bytes.push(86u8);
     let event=Event{mark:mark,bytes:bytes};
     let body=move ()->i32=>consume(event);
-    unsafe{let result=c_with_callback(reg,close,f,body);return result.1;}
+    trust{let result=c_with_callback(reg,close,f,body);return result.1;}
 }
 fn main()->i32{var f=(x:i32)->i32=>x+1;_ = run(f~);return 0;}

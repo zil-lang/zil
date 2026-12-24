@@ -11,13 +11,13 @@ extern "C" fn zil_glibc_errno_exchange(next: i32) -> i32;
 pub enum Error { Duplicate, Open, InvalidPath, Capacity, Allocation, Read, Write, NoProgress, InvalidResult, }
 pub struct ReadResult { pub count: i64, pub eof: bool, }
 pub struct File { fd: i32, }
-impl Drop for File { fn drop(self: Self~) { unsafe { close(self.fd); } } }
+impl Drop for File { fn drop(self: Self~) { trust { close(self.fd); } } }
 
 // The returned duplicate has independent ownership. Dropping it closes only
 // that descriptor; the caller still owns the original fd.
 pub fn duplicate(fd: i32) -> File!Error {
     var owned: i32 = -1;
-    unsafe { owned = dup(fd); }
+    trust { owned = dup(fd); }
     if owned < 0 { return .err(Error.Duplicate); }
     return File { fd: owned };
 }
@@ -56,7 +56,7 @@ pub fn open_read(path: [u8]^) -> File!Error {
     let name = c_path(path)!;
     let view = name.as_slice();
     var fd: i32 = -1;
-    unsafe { fd = open(view[0]^, 0); }
+    trust { fd = open(view[0]^, 0); }
     if fd < 0 { return .err(Error.Open); }
     return File { fd: fd };
 }
@@ -64,7 +64,7 @@ pub fn create_write(path: [u8]^, mode: i32) -> File!Error {
     let name = c_path(path)!;
     let view = name.as_slice();
     var fd: i32 = -1;
-    unsafe { fd = creat(view[0]^, mode); }
+    trust { fd = creat(view[0]^, mode); }
     if fd < 0 { return .err(Error.Open); }
     return File { fd: fd };
 }
@@ -86,13 +86,13 @@ pub fn empty_buffer() -> [u8; 64] {
 pub fn read_chunk(file: File^, buffer: [u8; 64]~) -> ReadResult!Error {
     var count: i64 = 0;
     loop {
-        unsafe {
+        trust {
             zil_glibc_errno_exchange(0);
             count = read(file.fd, buffer, 64);
         }
         if count < 0 {
             var err: i32 = 0;
-            unsafe { err = zil_glibc_errno_exchange(0); }
+            trust { err = zil_glibc_errno_exchange(0); }
             if err == 4 { continue; }
             return .err(Error.Read);
         }
@@ -152,13 +152,13 @@ fn write_fd(fd: i32, source: [u8]^) -> ()!Error {
         var remaining = length;
         while remaining > 0 {
             var written: i64 = 0;
-            unsafe {
+            trust {
                 zil_glibc_errno_exchange(0);
                 written = write(fd, block^, remaining);
             }
             if written < 0 {
                 var err: i32 = 0;
-                unsafe { err = zil_glibc_errno_exchange(0); }
+                trust { err = zil_glibc_errno_exchange(0); }
                 if err == 4 { continue; }
                 return .err(Error.Write);
             }
@@ -229,13 +229,13 @@ pub fn write_chunk(file: File^, buffer: [u8; 64]^, count: i64) -> i64!Error {
     if count == 0 { return i64(0); }
     var written: i64 = 0;
     loop {
-        unsafe {
+        trust {
             zil_glibc_errno_exchange(0);
             written = write(file.fd, buffer, count);
         }
         if written < 0 {
             var err: i32 = 0;
-            unsafe { err = zil_glibc_errno_exchange(0); }
+            trust { err = zil_glibc_errno_exchange(0); }
             if err == 4 { continue; }
             return .err(Error.Write);
         }

@@ -5,7 +5,7 @@ fn main()->i32 {
     var left=a.Meter{n:1};
     var right=b.Meter{n:2};
     var input:i32=0;
-    unsafe{input=getchar();}
+    trust{input=getchar();}
     if input==49 {
         a.run(left~);
         let before=left.n;

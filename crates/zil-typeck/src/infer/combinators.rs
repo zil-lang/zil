@@ -259,6 +259,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let fn_hint = self.types.intern(TyData::FnPtr {
             params: arg_tys,
             result: ret_hint,
+            requires_trust: false,
+            sync_only: false,
         });
 
         let (pre_stmt, call_expr) = if Self::unwrap_paren_closure(cb_arg).is_some() {

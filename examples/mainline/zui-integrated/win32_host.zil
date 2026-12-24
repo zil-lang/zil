@@ -121,7 +121,7 @@ fn encode_utf16_ascii(text: [u8]^) -> Vec<u8> {
 fn set_window_title(window: c_handle, title: string.String^) {
     let wide = encode_utf16_ascii(string.as_bytes(title));
     let view = wide.as_slice();
-    unsafe {
+    trust {
         let _ = SetWindowTextW(window, view[0]^);
     }
 }
@@ -147,7 +147,7 @@ fn unpack_signed_i16(raw: i64) -> i64 {
 
 fn query_client_size(window: c_handle, fallback_w: i64, fallback_h: i64) -> (i64, i64) {
     var client = WinRect { left: 0, top: 0, right: i32(fallback_w), bottom: i32(fallback_h) };
-    unsafe {
+    trust {
         let _ = GetClientRect(window, client~);
     }
     let cw = if client.right > client.left { i64(client.right - client.left) } else { fallback_w };
@@ -160,14 +160,14 @@ impl Drop for RegisteredClass {
     fn drop(self~) {
         let view = self.class_utf16.as_slice();
         if view.len() >= 2 {
-            unsafe { let _ = UnregisterClassW(view[0]^, self.instance); }
+            trust { let _ = UnregisterClassW(view[0]^, self.instance); }
         }
     }
 }
 
 struct OwnedWindow { raw: c_handle, }
 impl Drop for OwnedWindow {
-    fn drop(self~) { unsafe { let _ = DestroyWindow(self.raw); } }
+    fn drop(self~) { trust { let _ = DestroyWindow(self.raw); } }
 }
 
 enum UiCommand {
@@ -283,7 +283,7 @@ fn publish_win32_frame<@a, @w>(
             let _ = bridge.snap_chan.try_send(returned);
         }
     };
-    unsafe {
+    trust {
         let _ = PostMessageW(bridge.window_raw, 32771, 0, 0);
     }
 }
@@ -296,7 +296,7 @@ fn paint_dib_frame(window: c_handle, frame: Win32FramePacket^) -> bool {
         reserved: [0u8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
     };
     var blitted = false;
-    unsafe {
+    trust {
         let dc = BeginPaint(window, paint~);
         if dc == c_null() {
             PostQuitMessage(21);
@@ -347,7 +347,7 @@ fn paint_dib_frame(window: c_handle, frame: Win32FramePacket^) -> bool {
 }
 
 fn integrated_wnd_proc(window: c_handle, message: i32, wparam: i64, lparam: i64) -> i64 {
-    unsafe {
+    trust {
         if message == 5 {
             let new_w = lparam & 65535;
             let new_h = (lparam >> 16) & 65535;
@@ -408,7 +408,7 @@ fn main() -> i32 {
         var raw_instance = c_null();
         var raw_window = c_null();
         var class_ok = false;
-        unsafe {
+        trust {
             raw_instance = GetModuleHandleW(c_null());
             if raw_instance != c_null() {
                 let class_view = class_name.as_slice();
@@ -662,7 +662,7 @@ fn main() -> i32 {
             var smoke_ticks: i32 = 0;
             var saw_gen1_in_flight = false;
 
-            unsafe {
+            trust {
                 let show_cmd = if smoke_mode { 4 } else { 5 };
                 let _ = ShowWindow(window.raw, show_cmd);
                 let _ = InvalidateRect(window.raw, c_null(), 0);
@@ -679,7 +679,7 @@ fn main() -> i32 {
 
             loop {
                 var available: i32 = 0;
-                unsafe {
+                trust {
                     available = GetMessageW(message~, c_null(), 0, 0);
                 }
                 if available == -1 {
@@ -868,7 +868,7 @@ fn main() -> i32 {
                     if got_updates {
                         frame_painted = false;
                         set_window_title(window.raw, latest_frame.title_text^);
-                        unsafe { let _ = InvalidateRect(window.raw, c_null(), 0); }
+                        trust { let _ = InvalidateRect(window.raw, c_null(), 0); }
                     }
 
                     if smoke_mode {
@@ -898,7 +898,7 @@ fn main() -> i32 {
                                         latest_frame.height,
                                     );
                                     let slp = pack_lparam(scx, scy);
-                                    unsafe {
+                                    trust {
                                         let _ = PostMessageW(window.raw, 513, 0, slp);
                                         let _ = PostMessageW(window.raw, 514, 0, slp);
                                         let _ = PostMessageW(window.raw, 258, 52, 0);
@@ -909,7 +909,7 @@ fn main() -> i32 {
                         } else if smoke_stage == 1 {
                             if saw_gen1_in_flight && latest_frame.searching && latest_frame.query_gen == 1u64 {
                                 // Interleave WM_MOUSEWHEEL and superseding WM_CHAR('2') while gen=1 is actively running!
-                                unsafe {
+                                trust {
                                     let _ = PostMessageW(window.raw, 522, 65416 << 16, 0);
                                     let _ = PostMessageW(window.raw, 258, 50, 0);
                                 }
@@ -932,7 +932,7 @@ fn main() -> i32 {
                                         latest_frame.height,
                                     );
                                     let rlp = pack_lparam(rcx, rcy);
-                                    unsafe {
+                                    trust {
                                         let _ = PostMessageW(window.raw, 513, 0, rlp);
                                         let _ = PostMessageW(window.raw, 514, 0, rlp);
                                     }
@@ -943,7 +943,7 @@ fn main() -> i32 {
                             if frame_painted && latest_frame.selected_item_id == 42 {
                                 smoke_selected_item_id = latest_frame.selected_item_id;
                                 // Clicking row 0 focused ListViewWidget; Tab x2 -> TextInput -> CheckboxWidget, Space -> toggle "Only [io]" (gen=3).
-                                unsafe {
+                                trust {
                                     let _ = PostMessageW(window.raw, 256, 9, 0);
                                     let _ = PostMessageW(window.raw, 256, 9, 0);
                                     let _ = PostMessageW(window.raw, 256, 32, 0);
@@ -959,7 +959,7 @@ fn main() -> i32 {
                                     // First settle at 420x260 so `latest_frame` is guaranteed 420x260 before testing
                                     // the live async `WM_SIZE(600, 360)` + immediate `Clear` click race.
                                     let shrink_lp = pack_lparam(420, 260);
-                                    unsafe {
+                                    trust {
                                         let _ = PostMessageW(window.raw, 5, 0, shrink_lp);
                                     }
                                     smoke_stage = 30;
@@ -976,7 +976,7 @@ fn main() -> i32 {
                                 // UI-task-side conversion must hit "Clear" (gen=4) and must NOT toggle "[io]"!
                                 let resize_lp = pack_lparam(600, 360);
                                 let clear_lp = pack_lparam(547, 28);
-                                unsafe {
+                                trust {
                                     let _ = PostMessageW(window.raw, 5, 0, resize_lp);
                                     let _ = PostMessageW(window.raw, 512, 0, clear_lp);
                                     let _ = PostMessageW(window.raw, 513, 0, clear_lp);
@@ -993,7 +993,7 @@ fn main() -> i32 {
                                 } else {
                                     smoke_resize_race_ok = true;
                                     // Scroll the 10,000-item ListViewWidget with WM_MOUSEWHEEL.
-                                    unsafe {
+                                    trust {
                                         let _ = PostMessageW(window.raw, 522, 65416 << 16, 0);
                                     }
                                     smoke_stage = 5;
@@ -1015,7 +1015,7 @@ fn main() -> i32 {
                                     latest_frame.height,
                                 );
                                 let slp = pack_lparam(scx, scy);
-                                unsafe {
+                                trust {
                                     let _ = PostMessageW(window.raw, 513, 0, slp);
                                     let _ = PostMessageW(window.raw, 514, 0, slp);
                                     let _ = PostMessageW(window.raw, 258, 57, 0);
@@ -1025,7 +1025,7 @@ fn main() -> i32 {
                         } else if smoke_stage == 6 {
                             if saw_final_gen_batch_in_flight && latest_frame.searching && latest_frame.query_gen == final_search_gen && app.string_eq_bytes(latest_frame.query^, "9") {
                                 close_posted = true;
-                                unsafe {
+                                trust {
                                     let _ = PostMessageW(window.raw, 16, 0, 0);
                                 }
                                 smoke_stage = 7;
@@ -1047,7 +1047,7 @@ fn main() -> i32 {
                 };
 
                 if forward_default {
-                    unsafe {
+                    trust {
                         let _ = TranslateMessage(message^);
                         let _ = DispatchMessageW(message^);
                     }
@@ -1055,7 +1055,7 @@ fn main() -> i32 {
 
                 if should_close {
                     if timer_active {
-                        unsafe { let _ = KillTimer(window.raw, 1usize); }
+                        trust { let _ = KillTimer(window.raw, 1usize); }
                         timer_active = false;
                     }
                     let _ = ui_chan.send(UiCommand.CloseWindow());

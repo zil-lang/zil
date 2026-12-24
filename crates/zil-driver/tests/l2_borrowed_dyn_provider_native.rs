@@ -171,7 +171,7 @@ extern "C" fn putchar(code: i32) -> i32;
 struct Token { code: i32, }
 impl Drop for Token {
     fn drop(self~) {
-        unsafe { putchar(self.code); }
+        trust { putchar(self.code); }
     }
 }
 
@@ -209,7 +209,7 @@ fn main() -> i32 {
     }
     value += 100;
     if sum == 23 && value == 112 {
-        unsafe { putchar(79); }
+        trust { putchar(79); }
         return 0;
     }
     return 1;
@@ -680,7 +680,7 @@ extern "C" fn putchar(code: i32) -> i32;
 struct DropTag { code: i32, }
 impl Drop for DropTag {
     fn drop(self~) {
-        unsafe { putchar(self.code); }
+        trust { putchar(self.code); }
     }
 }
 
@@ -1106,7 +1106,7 @@ extern "C" fn putchar(code: i32) -> i32;
 struct DropTag { code: i32, }
 impl Drop for DropTag {
     fn drop(self~) {
-        unsafe { putchar(self.code); }
+        trust { putchar(self.code); }
     }
 }
 
@@ -1179,7 +1179,7 @@ fn main() -> i32 {
         }
     };
     if a[0] == 97u8 && b[0] == 111u8 && c[0] == 122u8 && d_byte == 98 {
-        unsafe { putchar(79); }
+        trust { putchar(79); }
         return 0;
     }
     return 1;

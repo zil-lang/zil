@@ -1,7 +1,7 @@
 import std.iter;
 extern "C" fn putchar(value:i32)->i32;
 struct Mark {code:i32,}
-impl Drop for Mark {fn drop(self~){unsafe{putchar(self.code);}}}
+impl Drop for Mark {fn drop(self~){trust{putchar(self.code);}}}
 struct Item {mark:Mark, value:i32,}
 struct Total {mark:Mark, value:i32,}
 fn main()->i32 {

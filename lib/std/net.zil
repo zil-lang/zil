@@ -109,7 +109,7 @@ fn empty_chunk() -> [u8; 256] {
 fn enable_tcp_nodelay(fd: i32) {
     let one: i32 = 1;
     // IPPROTO_TCP = 6, TCP_NODELAY = 1 on Linux x86_64
-    unsafe { setsockopt(fd, 6, 1, one^, 4u32); }
+    trust { setsockopt(fd, 6, 1, one^, 4u32); }
 }
 
 pub struct TcpStream {
@@ -122,7 +122,7 @@ impl Drop for TcpStream {
             let fd = self.fd;
             self.fd = -1;
             async_io_close(i64(fd));
-            unsafe { close(fd); }
+            trust { close(fd); }
         }
     }
 }
@@ -137,12 +137,12 @@ fn read_fd(fd: i32, buf: [u8]~) -> i64!io.Error {
     }
     var count: i64 = 0;
     loop {
-        unsafe {
+        trust {
             count = recv(fd, buf[0]~, usize(len), 0);
         }
         if count < 0 {
             var err: i32 = 0;
-            unsafe { err = zil_glibc_errno_exchange(0); }
+            trust { err = zil_glibc_errno_exchange(0); }
             // EINTR = 4 on Linux x86_64
             if err == 4 {
                 continue;
@@ -175,13 +175,13 @@ fn write_fd(fd: i32, data: [u8]^) -> i64!io.Error {
     }
     var written: i64 = 0;
     loop {
-        unsafe {
+        trust {
             // MSG_NOSIGNAL = 0x4000 (16384) on Linux x86_64 prevents SIGPIPE.
             written = send(fd, data[0]^, usize(len), 16384);
         }
         if written < 0 {
             var err: i32 = 0;
-            unsafe { err = zil_glibc_errno_exchange(0); }
+            trust { err = zil_glibc_errno_exchange(0); }
             // EINTR = 4 on Linux x86_64
             if err == 4 {
                 continue;
@@ -214,7 +214,7 @@ impl TcpStream {
         }
         var fd: i32 = -1;
         // AF_INET = 2, SOCK_STREAM(1) | SOCK_NONBLOCK(2048) | SOCK_CLOEXEC(524288) = 526337
-        unsafe { fd = socket(2, 526337, 0); }
+        trust { fd = socket(2, 526337, 0); }
         if fd < 0 {
             return .err(io.Error.Open);
         }
@@ -224,12 +224,12 @@ impl TcpStream {
         let stream = TcpStream { fd: fd };
         let sa = make_sockaddr_in(addr, port);
         var status: i32 = -1;
-        unsafe {
+        trust {
             status = connect(fd, sa^, 16u32);
         }
         if status < 0 {
             var err: i32 = 0;
-            unsafe { err = zil_glibc_errno_exchange(0); }
+            trust { err = zil_glibc_errno_exchange(0); }
             // EINPROGRESS = 115, EAGAIN = 11, EINTR = 4
             if err != 115 && err != 11 && err != 4 {
                 return .err(io.Error.Open);
@@ -242,7 +242,7 @@ impl TcpStream {
             var so_len: u32 = 4u32;
             var grc: i32 = -1;
             // SOL_SOCKET = 1, SO_ERROR = 4
-            unsafe { grc = getsockopt(fd, 1, 4, so_err~, so_len~); }
+            trust { grc = getsockopt(fd, 1, 4, so_err~, so_len~); }
             if grc < 0 || so_err != 0 {
                 return .err(io.Error.Open);
             }
@@ -258,7 +258,7 @@ impl TcpStream {
         self.fd = -1;
         async_io_close(i64(fd));
         var status: i32 = -1;
-        unsafe { status = close(fd); }
+        trust { status = close(fd); }
         if status < 0 {
             return .err(io.Error.Write);
         }
@@ -355,7 +355,7 @@ impl TcpStream {
             val = 1;
         }
         var rc: i32 = -1;
-        unsafe { rc = setsockopt(self.fd, 6, 1, val^, 4u32); }
+        trust { rc = setsockopt(self.fd, 6, 1, val^, 4u32); }
         if rc < 0 {
             return .err(io.Error.Write);
         }
@@ -368,7 +368,7 @@ impl TcpStream {
         }
         var status: i32 = -1;
         // SHUT_WR = 1 on Linux x86_64
-        unsafe { status = shutdown(self.fd, 1); }
+        trust { status = shutdown(self.fd, 1); }
         if status < 0 {
             return .err(io.Error.Write);
         }
@@ -386,7 +386,7 @@ impl Drop for TcpListener {
             let fd = self.fd;
             self.fd = -1;
             async_io_close(i64(fd));
-            unsafe { close(fd); }
+            trust { close(fd); }
         }
     }
 }
@@ -398,29 +398,29 @@ impl TcpListener {
         }
         var fd: i32 = -1;
         // AF_INET = 2, SOCK_STREAM(1) | SOCK_NONBLOCK(2048) | SOCK_CLOEXEC(524288) = 526337
-        unsafe { fd = socket(2, 526337, 0); }
+        trust { fd = socket(2, 526337, 0); }
         if fd < 0 {
             return .err(io.Error.Open);
         }
         let reuse: i32 = 1;
         var opt_status: i32 = -1;
         // SOL_SOCKET = 1, SO_REUSEADDR = 2 on Linux x86_64
-        unsafe { opt_status = setsockopt(fd, 1, 2, reuse^, 4u32); }
+        trust { opt_status = setsockopt(fd, 1, 2, reuse^, 4u32); }
         if opt_status < 0 {
-            unsafe { close(fd); }
+            trust { close(fd); }
             return .err(io.Error.Open);
         }
         let sa = make_sockaddr_in(addr, port);
         var bind_status: i32 = -1;
-        unsafe { bind_status = bind(fd, sa^, 16u32); }
+        trust { bind_status = bind(fd, sa^, 16u32); }
         if bind_status < 0 {
-            unsafe { close(fd); }
+            trust { close(fd); }
             return .err(io.Error.Open);
         }
         var listen_status: i32 = -1;
-        unsafe { listen_status = listen(fd, 4096); }
+        trust { listen_status = listen(fd, 4096); }
         if listen_status < 0 {
-            unsafe { close(fd); }
+            trust { close(fd); }
             return .err(io.Error.Open);
         }
         return TcpListener { fd: fd };
@@ -433,7 +433,7 @@ impl TcpListener {
         var sa = zero_sockaddr_in();
         var len: u32 = 16u32;
         var status: i32 = -1;
-        unsafe { status = getsockname(self.fd, sa~, len~); }
+        trust { status = getsockname(self.fd, sa~, len~); }
         if status < 0 || len < 4u32 {
             return .err(io.Error.Read);
         }
@@ -446,13 +446,13 @@ impl TcpListener {
         }
         var client_fd: i32 = -1;
         loop {
-            unsafe {
+            trust {
                 // SOCK_NONBLOCK(2048) | SOCK_CLOEXEC(524288) = 526336
                 client_fd = accept4(self.fd, c_null(), c_null(), 526336);
             }
             if client_fd < 0 {
                 var err: i32 = 0;
-                unsafe { err = zil_glibc_errno_exchange(0); }
+                trust { err = zil_glibc_errno_exchange(0); }
                 // EINTR = 4 on Linux x86_64
                 if err == 4 {
                     continue;
@@ -481,7 +481,7 @@ impl TcpListener {
         self.fd = -1;
         async_io_close(i64(fd));
         var status: i32 = -1;
-        unsafe { status = close(fd); }
+        trust { status = close(fd); }
         if status < 0 {
             return .err(io.Error.Write);
         }
@@ -499,7 +499,7 @@ impl Drop for UdpSocket {
             let fd = self.fd;
             self.fd = -1;
             async_io_close(i64(fd));
-            unsafe { close(fd); }
+            trust { close(fd); }
         }
     }
 }
@@ -511,15 +511,15 @@ impl UdpSocket {
         }
         var fd: i32 = -1;
         // AF_INET = 2, SOCK_DGRAM(2) | SOCK_NONBLOCK(2048) | SOCK_CLOEXEC(524288) = 526338
-        unsafe { fd = socket(2, 526338, 0); }
+        trust { fd = socket(2, 526338, 0); }
         if fd < 0 {
             return .err(io.Error.Open);
         }
         let sa = make_sockaddr_in(addr, port);
         var bind_status: i32 = -1;
-        unsafe { bind_status = bind(fd, sa^, 16u32); }
+        trust { bind_status = bind(fd, sa^, 16u32); }
         if bind_status < 0 {
-            unsafe { close(fd); }
+            trust { close(fd); }
             return .err(io.Error.Open);
         }
         return UdpSocket { fd: fd };
@@ -532,7 +532,7 @@ impl UdpSocket {
         var sa = zero_sockaddr_in();
         var len: u32 = 16u32;
         var status: i32 = -1;
-        unsafe { status = getsockname(self.fd, sa~, len~); }
+        trust { status = getsockname(self.fd, sa~, len~); }
         if status < 0 || len < 4u32 {
             return .err(io.Error.Read);
         }
@@ -553,12 +553,12 @@ impl UdpSocket {
         let sa = make_sockaddr_in(addr, port);
         var written: i64 = 0;
         loop {
-            unsafe {
+            trust {
                 written = sendto(self.fd, data[0]^, usize(len), 16384, sa^, 16u32);
             }
             if written < 0 {
                 var err: i32 = 0;
-                unsafe { err = zil_glibc_errno_exchange(0); }
+                trust { err = zil_glibc_errno_exchange(0); }
                 if err == 4 {
                     continue;
                 }
@@ -589,12 +589,12 @@ impl UdpSocket {
         var count: i64 = 0;
         loop {
             salen = 16u32;
-            unsafe {
+            trust {
                 count = recvfrom(self.fd, buf[0]~, usize(len), 0, sa~, salen~);
             }
             if count < 0 {
                 var err: i32 = 0;
-                unsafe { err = zil_glibc_errno_exchange(0); }
+                trust { err = zil_glibc_errno_exchange(0); }
                 if err == 4 {
                     continue;
                 }
@@ -622,7 +622,7 @@ impl UdpSocket {
         self.fd = -1;
         async_io_close(i64(fd));
         var status: i32 = -1;
-        unsafe { status = close(fd); }
+        trust { status = close(fd); }
         if status < 0 {
             return .err(io.Error.Write);
         }

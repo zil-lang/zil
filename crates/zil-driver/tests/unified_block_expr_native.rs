@@ -293,8 +293,8 @@ fn main() -> i32 {
         sum_pair(p)
     };
 
-    // Unified `unsafe {}` as a value-producing expression
-    let y = unsafe {
+    // Unified `trust {}` as a value-producing expression
+    let y = trust {
         let base = 10;
         base + 5
     };
@@ -1075,7 +1075,7 @@ fn main() -> i32 {
         ),
         (
             "neg_must_use_extern",
-            "#[must_use]\nextern \"C\" fn abs(x: i32) -> i32;\nfn main() -> i32 { unsafe { abs(-1); } 0 }\n",
+            "#[must_use]\nextern \"C\" fn abs(x: i32) -> i32;\nfn main() -> i32 { trust { abs(-1); } 0 }\n",
             "E-MUST-USE",
         ),
     ];
@@ -1303,11 +1303,11 @@ struct Pair { a: i32, b: i32, }
 struct Err {}
 
 fn tail_tuple() -> i32 {
-    unsafe { (20, 0) }.0
+    trust { (20, 0) }.0
 }
 
 fn tail_field() -> i32 {
-    unsafe { Pair { a: 10, b: 1 } }.a
+    trust { Pair { a: 10, b: 1 } }.a
 }
 
 fn tail_infix() -> i32 {

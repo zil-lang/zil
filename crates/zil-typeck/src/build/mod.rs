@@ -2415,7 +2415,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 ok: self.lower_ty(ok, span)?,
                 err: self.lower_ty(err, span)?,
             },
-            TyData::FnPtr { params, result } => {
+            TyData::FnPtr { params, result, .. } => {
                 let mut ps = Vec::with_capacity(params.len());
                 for p in params {
                     ps.push(self.lower_ty(p, span)?);

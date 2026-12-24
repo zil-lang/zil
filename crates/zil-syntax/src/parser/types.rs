@@ -50,7 +50,11 @@ impl Parser<'_> {
             self.expect(Symbol::Arrow)?;
             self.newlines();
             let result = Box::new(self.ty()?);
-            let contract = self.with_contract()?;
+            let contract = if self.allow_fn_type_with_contract {
+                self.with_contract()?
+            } else {
+                None
+            };
             return Ok(TypeRef {
                 kind: TypeKind::Function {
                     params,
@@ -600,7 +604,11 @@ impl Parser<'_> {
                 span: self.span_from(start),
             })
         } else {
-            self.ty()
+            let saved = self.allow_fn_type_with_contract;
+            self.allow_fn_type_with_contract = false;
+            let res = self.ty();
+            self.allow_fn_type_with_contract = saved;
+            res
         }
     }
     pub(super) fn type_list(&mut self, close: Symbol) -> P<Vec<TypeRef>> {

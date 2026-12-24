@@ -1438,9 +1438,18 @@ impl<'a> Migrator<'a> {
             | ExprKind::Merge { body, .. }
             | ExprKind::Block { block: body, .. }
             | ExprKind::MetaBlock { block: body, .. }
-            | ExprKind::Unsafe(body)
             | ExprKind::SyncBlock { block: body }
             | ExprKind::SerialBlock { body, .. } => self.collect_block(body, edits),
+            ExprKind::Unsafe(body) => {
+                if self.slice(e.span).starts_with("unsafe") {
+                    edits.push(Edit {
+                        start: e.span.start,
+                        end: e.span.start + "unsafe".len(),
+                        replacement: "trust".to_owned(),
+                    });
+                }
+                self.collect_block(body, edits);
+            }
             ExprKind::Go { body, .. } => match body {
                 GoBody::Expr(inner) => self.collect_expr(inner, edits),
                 GoBody::Block(b) => self.collect_block(b, edits),

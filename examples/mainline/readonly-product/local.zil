@@ -1,6 +1,6 @@
 extern "C" fn putchar(code: i32) -> i32;
 struct Ticket { code: i32, }
-impl Drop for Ticket { fn drop(self~) { unsafe { putchar(self.code); } } }
+impl Drop for Ticket { fn drop(self~) { trust { putchar(self.code); } } }
 struct Leaf { ticket: Ticket, value: i32, }
 struct Item { child: Leaf, tag: i32, }
 fn main() -> i32 {

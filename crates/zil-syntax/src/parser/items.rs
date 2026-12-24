@@ -38,11 +38,23 @@ impl Parser<'_> {
                 else if p.at_word("impl") { ItemKind::Impl(p.impl_block()?) }
                 else if p.at_word("type") { ItemKind::TypeAlias(p.type_alias(associated)?) }
                 else if p.at_word("const") { ItemKind::Const(p.const_decl(associated)?) }
+                else if p.eat_word("trust") {
+                    if p.eat_word("extern") {
+                        if p.peek().kind != TokenKind::String { return p.fail("E-PARSE-EXTERN-ABI", "extern requires a string ABI"); }
+                        let token = p.bump();
+                        let abi = p.text(&token).to_owned();
+                        ItemKind::Extern { abi, trusted: true, function: p.function()? }
+                    } else if p.at_word("impl") {
+                        return p.fail("E-PARSE-TRUST-IMPL-UNSUPPORTED", "`trust impl` is not supported in ZIL 0.10");
+                    } else {
+                        return p.fail("E-PARSE-EXPECTED", "`trust` at item level is only allowed before `extern`");
+                    }
+                }
                 else if p.eat_word("extern") {
                     if p.peek().kind != TokenKind::String { return p.fail("E-PARSE-EXTERN-ABI", "extern requires a string ABI"); }
                     let token = p.bump();
                     let abi = p.text(&token).to_owned();
-                    ItemKind::Extern { abi, function: p.function()? }
+                    ItemKind::Extern { abi, trusted: false, function: p.function()? }
                 } else if p.at_word("import") || p.at_word("syntax") {
                     if public || !attributes.is_empty() { return p.fail("E-PARSE-IMPORT-MODIFIER", "import does not accept item attributes or pub"); }
                     ItemKind::Import(p.import()?)
@@ -238,6 +250,8 @@ impl Parser<'_> {
             let item_start = self.peek().span;
             if self.eat_word("sync") {
                 items.push(ContractItem::Sync(self.span_from(item_start)));
+            } else if self.eat_word("trust") {
+                items.push(ContractItem::Trust(self.span_from(item_start)));
             } else if self.eat(Symbol::At) {
                 let path = self.dotted_scope_path()?;
                 let scope = AccessTarget::Scope(ScopeRef { path });
@@ -269,7 +283,7 @@ impl Parser<'_> {
             } else {
                 return self.fail(
                     "E-PARSE-CONTRACT",
-                    "expected `sync`, `@scope^`/`@scope~`/`@scope{...}`, or `self{...}` after `with`",
+                    "expected `sync`, `trust`, `@scope^`/`@scope~`/`@scope{...}`, or `self{...}` after `with`",
                 );
             }
             if !self.at(Symbol::Comma) {
@@ -287,6 +301,7 @@ impl Parser<'_> {
                 t.kind == TokenKind::Symbol(Symbol::At)
                     || (t.kind == TokenKind::Identifier
                         && (self.text(t) == "sync"
+                            || self.text(t) == "trust"
                             || (self.text(t) == "self"
                                 && self
                                     .tokens

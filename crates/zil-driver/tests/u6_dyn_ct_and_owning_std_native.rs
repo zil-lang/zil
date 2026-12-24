@@ -147,7 +147,7 @@ struct DropToken {
 
 impl Drop for DropToken {
     fn drop(self~) {
-        unsafe { putchar(self.tag); }
+        trust { putchar(self.tag); }
     }
 }
 
@@ -593,7 +593,7 @@ extern "C" fn putchar(value: i32) -> i32;
 struct Ticket { code: i32, }
 impl Drop for Ticket {
     fn drop(self~) {
-        unsafe { putchar(self.code); }
+        trust { putchar(self.code); }
     }
 }
 
@@ -952,7 +952,7 @@ struct DropToken {
 
 impl Drop for DropToken {
     fn drop(self~) {
-        unsafe { putchar(self.tag); }
+        trust { putchar(self.tag); }
     }
 }
 

@@ -361,6 +361,14 @@ pub(super) fn collect_impl<'a>(
         &mut state_contracts,
         diags,
     );
+    if decls::contract_has_trust(f.with_contract.as_ref()) {
+        diags.push(diag::error(
+            diag::TYPE_MISMATCH,
+            f.span,
+            "`Drop.drop` cannot declare `with trust` because destructors run implicitly",
+        ));
+    }
+    let sync_only = decls::contract_has_sync(f.with_contract.as_ref());
     items.adts[target_adt.0 as usize].user_drop = true;
     let drop_name = format!("{}.$drop", items.adts[target_adt.0 as usize].name);
     items.fns.push(FnDecl {
@@ -376,6 +384,8 @@ pub(super) fn collect_impl<'a>(
         role: FnRoleSpec::Drop(target_adt),
         resume_mode: zil_ir::body::ResumeMode::Local,
         state_contracts,
+        requires_trust: false,
+        sync_only,
         result_scope_param: None,
         placing_scope_params: Vec::new(),
         task_scope_params: Vec::new(),
@@ -570,6 +580,8 @@ pub(super) fn collect_linear_impl<'a>(
         role: FnRoleSpec::Abandon(target_adt),
         resume_mode: zil_ir::body::ResumeMode::Local,
         state_contracts: Vec::new(),
+        requires_trust: false,
+        sync_only: false,
         result_scope_param: None,
         placing_scope_params: Vec::new(),
         task_scope_params: Vec::new(),
@@ -1162,6 +1174,8 @@ pub(super) fn collect_inherent_impl<'a>(
                 );
                 let result_scope_param =
                     detect_result_scope_param(&params, result, implicit_result_scope, types);
+                let requires_trust = decls::contract_has_trust(f.with_contract.as_ref());
+                let sync_only = decls::contract_has_sync(f.with_contract.as_ref());
                 items.fns.push(FnDecl {
                     module: mid,
                     name: format!("{target_label}::{}", f.name),
@@ -1175,6 +1189,8 @@ pub(super) fn collect_inherent_impl<'a>(
                     role: FnRoleSpec::Normal,
                     resume_mode: zil_ir::body::ResumeMode::Local,
                     state_contracts,
+                    requires_trust,
+                    sync_only,
                     result_scope_param,
                     placing_scope_params: Vec::new(),
                     task_scope_params: Vec::new(),
@@ -1496,15 +1512,30 @@ pub(super) fn collect_trait_impl<'a>(
                     &mut state_contracts,
                     diags,
                 );
+                let impl_requires_trust = decls::contract_has_trust(f.with_contract.as_ref());
+                let mut impl_sync_only = decls::contract_has_sync(f.with_contract.as_ref());
                 let mut tm_must_use = None;
+                let mut tm_requires_trust = false;
                 if let Some(tr) = items.traits.get(trait_ref.0 as usize)
                     && let Some(tm) = tr.methods.iter().find(|m| m.name == f.name)
                 {
                     tm_must_use = tm.must_use.clone();
-                    if tm.sync_only
-                        && !state_contracts.contains(&zil_ir::body::StateContractClause::SyncOnly)
-                    {
-                        state_contracts.push(zil_ir::body::StateContractClause::SyncOnly);
+                    tm_requires_trust = tm.requires_trust;
+                    if impl_requires_trust && !tm.requires_trust {
+                        diags.push(diag::error(
+                            diag::TYPE_MISMATCH,
+                            f.span,
+                            format!(
+                                "impl method `{}` declares `with trust`, but trait `{}` method `{}` does not declare `with trust`",
+                                f.name, trait_name, tm.name
+                            ),
+                        ));
+                    }
+                    if tm.sync_only {
+                        impl_sync_only = true;
+                        if !state_contracts.contains(&zil_ir::body::StateContractClause::SyncOnly) {
+                            state_contracts.push(zil_ir::body::StateContractClause::SyncOnly);
+                        }
                     }
                     let tr_rcount = tr.region_params.len();
                     for sc in &tm.scope_contracts {
@@ -1541,6 +1572,8 @@ pub(super) fn collect_trait_impl<'a>(
                     role: FnRoleSpec::Normal,
                     resume_mode: zil_ir::body::ResumeMode::Local,
                     state_contracts,
+                    requires_trust: impl_requires_trust || tm_requires_trust,
+                    sync_only: impl_sync_only,
                     result_scope_param: None,
                     placing_scope_params: Vec::new(),
                     task_scope_params: Vec::new(),
@@ -1581,6 +1614,7 @@ pub(super) fn collect_trait_impl<'a>(
         let tm_params = tm.params;
         let tm_result = tm.result;
         let tm_sync_only = tm.sync_only;
+        let tm_requires_trust = tm.requires_trust;
         let tm_must_use = tm.must_use;
         let mut subst_vec = trait_args.clone();
         for j in 0..tm_generics.len() {
@@ -1642,6 +1676,8 @@ pub(super) fn collect_trait_impl<'a>(
             role: FnRoleSpec::Normal,
             resume_mode: zil_ir::body::ResumeMode::Local,
             state_contracts,
+            requires_trust: tm_requires_trust,
+            sync_only: tm_sync_only,
             result_scope_param: None,
             placing_scope_params: Vec::new(),
             task_scope_params: Vec::new(),

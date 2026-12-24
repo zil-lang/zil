@@ -1,6 +1,6 @@
 extern "C" fn putchar(value:i32)->i32;
 struct Mark {code:i32,}
-impl Drop for Mark {fn drop(self~) {unsafe{putchar(self.code);}}}
+impl Drop for Mark {fn drop(self~) {trust{putchar(self.code);}}}
 struct Item {mark:Mark, value:i32,}
 trait Iterator {type Item;fn next(self:Self~)->Self.Item!();}
 struct Drain<T>{items:Vec<T>,}

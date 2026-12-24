@@ -95,7 +95,7 @@ fn encode_utf16_ascii(text: [u8]^) -> Vec<u8> {
 fn draw_ascii(dc: c_handle, x: i32, y: i32, text: [u8]^) {
     let wide = encode_utf16_ascii(text);
     let view = wide.as_slice();
-    unsafe {
+    trust {
         let _ = TextOutW(dc, x, y, view[0]^, i32(text.len()));
     }
 }
@@ -103,7 +103,7 @@ fn draw_ascii(dc: c_handle, x: i32, y: i32, text: [u8]^) {
 fn set_window_title(window: c_handle, title: string.String^) {
     let wide = encode_utf16_ascii(string.as_bytes(title));
     let view = wide.as_slice();
-    unsafe {
+    trust {
         let _ = SetWindowTextW(window, view[0]^);
     }
 }
@@ -132,19 +132,19 @@ impl Drop for RegisteredClass {
     fn drop(self~) {
         let view = self.class_utf16.as_slice();
         if view.len() >= 2 {
-            unsafe { let _ = UnregisterClassW(view[0]^, self.instance); }
+            trust { let _ = UnregisterClassW(view[0]^, self.instance); }
         }
     }
 }
 
 struct OwnedWindow { raw: c_handle, }
 impl Drop for OwnedWindow {
-    fn drop(self~) { unsafe { let _ = DestroyWindow(self.raw); } }
+    fn drop(self~) { trust { let _ = DestroyWindow(self.raw); } }
 }
 
 struct GdiObject { raw: c_handle, }
 impl Drop for GdiObject {
-    fn drop(self~) { unsafe { let _ = DeleteObject(self.raw); } }
+    fn drop(self~) { trust { let _ = DeleteObject(self.raw); } }
 }
 
 // Immutable frame snapshot published from the `serial @w {}` controller to the
@@ -225,7 +225,7 @@ fn publish_win32_frame<@a, @w>(
             let _ = bridge.snap_chan.try_send(returned);
         }
     };
-    unsafe {
+    trust {
         let _ = PostMessageW(bridge.window_raw, 32771, 0, 0);
     }
 }
@@ -242,7 +242,7 @@ fn paint_from_snapshot(window: c_handle, snap: event_loop.RenderSnapshot^) {
         restore: 0, update: 0,
         reserved: [0u8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
     };
-    unsafe {
+    trust {
         let dc = BeginPaint(window, paint~);
         if dc == c_null() { PostQuitMessage(21); return; }
 
@@ -360,7 +360,7 @@ fn paint_from_snapshot(window: c_handle, snap: event_loop.RenderSnapshot^) {
 // (`WM_SIZE`, `WM_CLOSE`, `WM_ERASEBKGND`) into the main event loop's queue.
 // Contains zero application state or business logic.
 fn vlist_wnd_proc(window: c_handle, message: i32, wparam: i64, lparam: i64) -> i64 {
-    unsafe {
+    trust {
         if message == 5 {
             // WM_SIZE -> WM_APP_RESIZED (32769)
             let new_w = lparam & 65535;
@@ -413,7 +413,7 @@ fn main() -> i32 {
         var raw_instance = c_null();
         var raw_window = c_null();
         var class_ok = false;
-        unsafe {
+        trust {
             raw_instance = GetModuleHandleW(c_null());
             if raw_instance != c_null() {
                 let class_view = class_name.as_slice();
@@ -470,7 +470,7 @@ fn main() -> i32 {
         }@app;
 
         var client = WinRect { left: 0, top: 0, right: 800, bottom: 560 };
-        unsafe { let _ = GetClientRect(window.raw, client~); }
+        trust { let _ = GetClientRect(window.raw, client~); }
         let init_w = if client.right > client.left { i64(client.right - client.left) } else { 800 };
         let init_h = if client.bottom > client.top { i64(client.bottom - client.top) } else { 560 };
 
@@ -604,7 +604,7 @@ fn main() -> i32 {
             var smoke_stage: i32 = 0;
             var smoke_ticks: i32 = 0;
 
-            unsafe {
+            trust {
                 let show_cmd = if smoke_mode { 4 } else { 5 };
                 let _ = ShowWindow(window.raw, show_cmd);
                 let _ = InvalidateRect(window.raw, c_null(), 0);
@@ -622,7 +622,7 @@ fn main() -> i32 {
 
             loop {
                 var available: i32 = 0;
-                unsafe {
+                trust {
                     available = GetMessageW(message~, c_null(), 0, 0);
                 }
                 if available == -1 {
@@ -708,7 +708,7 @@ fn main() -> i32 {
                     }
                     if got_updates {
                         set_window_title(window.raw, latest_frame.snap.title_text^);
-                        unsafe { let _ = InvalidateRect(window.raw, c_null(), 0); }
+                        trust { let _ = InvalidateRect(window.raw, c_null(), 0); }
                     }
 
                     // Automated Win32 message-pump smoke scenario (`ZIL_ZUI_WIN32_SMOKE=1`).
@@ -728,7 +728,7 @@ fn main() -> i32 {
                                 should_close = true;
                             } else {
                                 // Type `'4'` -> real async search for `"4"` (1,111 matches).
-                                unsafe { let _ = PostMessageW(window.raw, 258, 52, 0); }
+                                trust { let _ = PostMessageW(window.raw, 258, 52, 0); }
                                 smoke_stage = 1;
                             }
                         } else if smoke_stage == 1 {
@@ -738,7 +738,7 @@ fn main() -> i32 {
                                     should_close = true;
                                 } else {
                                     // Type `'2'` -> `"42"` (exact 111 matches `[42, 420, ..., 4299]`).
-                                    unsafe { let _ = PostMessageW(window.raw, 258, 50, 0); }
+                                    trust { let _ = PostMessageW(window.raw, 258, 50, 0); }
                                     smoke_stage = 2;
                                 }
                             }
@@ -753,7 +753,7 @@ fn main() -> i32 {
                                     should_close = true;
                                 } else {
                                     // Press Backspace -> restores `"4"` (1,111 matches).
-                                    unsafe { let _ = PostMessageW(window.raw, 258, 8, 0); }
+                                    trust { let _ = PostMessageW(window.raw, 258, 8, 0); }
                                     smoke_stage = 3;
                                 }
                             }
@@ -764,7 +764,7 @@ fn main() -> i32 {
                                     should_close = true;
                                 } else {
                                     // Type `'2'` again -> `"42"` (111 matches).
-                                    unsafe { let _ = PostMessageW(window.raw, 258, 50, 0); }
+                                    trust { let _ = PostMessageW(window.raw, 258, 50, 0); }
                                     smoke_stage = 4;
                                 }
                             }
@@ -775,21 +775,21 @@ fn main() -> i32 {
                                     should_close = true;
                                 } else {
                                     // Wheel scroll down (-120 -> 65416 << 16).
-                                    unsafe { let _ = PostMessageW(window.raw, 522, 65416 << 16, 0); }
+                                    trust { let _ = PostMessageW(window.raw, 522, 65416 << 16, 0); }
                                     smoke_stage = 5;
                                 }
                             }
                         } else if smoke_stage == 5 {
                             if latest_frame.scroll_y > 0 {
                                 // Wheel scroll back to top (+120 << 16).
-                                unsafe { let _ = PostMessageW(window.raw, 522, 120 << 16, 0); }
+                                trust { let _ = PostMessageW(window.raw, 522, 120 << 16, 0); }
                                 smoke_stage = 6;
                             }
                         } else if smoke_stage == 6 {
                             if latest_frame.scroll_y == 0 {
                                 // Click visible row 1 (`item_420`) using real layout coordinates.
                                 let lp = (latest_frame.row1_click_y << 16) | (latest_frame.row1_click_x & 65535);
-                                unsafe { let _ = PostMessageW(window.raw, 514, 0, lp); }
+                                trust { let _ = PostMessageW(window.raw, 514, 0, lp); }
                                 smoke_stage = 7;
                             }
                         } else if smoke_stage == 7 {
@@ -805,7 +805,7 @@ fn main() -> i32 {
                                     final_search_gen = latest_frame.snap.query_gen + 1u64;
                                     saw_final_gen_batch_in_flight = false;
                                     close_posted = false;
-                                    unsafe {
+                                    trust {
                                         let _ = PostMessageW(window.raw, 258, 57, 0);
                                     }
                                     smoke_stage = 8;
@@ -814,7 +814,7 @@ fn main() -> i32 {
                         } else if smoke_stage == 8 {
                             if saw_final_gen_batch_in_flight && latest_frame.snap.searching && latest_frame.snap.query_gen == final_search_gen && model.string_eq_bytes(latest_frame.snap.query^, "429") {
                                 close_posted = true;
-                                unsafe {
+                                trust {
                                     let _ = PostMessageW(window.raw, 16, 0, 0);
                                 }
                                 smoke_stage = 9;
@@ -837,7 +837,7 @@ fn main() -> i32 {
                 };
 
                 if forward_default {
-                    unsafe {
+                    trust {
                         let _ = TranslateMessage(message^);
                         let _ = DispatchMessageW(message^);
                     }
@@ -845,7 +845,7 @@ fn main() -> i32 {
 
                 if should_close {
                     if timer_active {
-                        unsafe { let _ = KillTimer(window.raw, 1usize); }
+                        trust { let _ = KillTimer(window.raw, 1usize); }
                         timer_active = false;
                     }
                     let _ = ui_chan.send(event_loop.UiEvent.CloseWindow());

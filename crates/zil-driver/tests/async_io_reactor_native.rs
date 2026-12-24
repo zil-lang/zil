@@ -58,25 +58,25 @@ const O_NONBLOCK: i32 = 2048;
 
 fn set_nonblock(fd: i32) -> bool {
     var flags: i32 = -1;
-    unsafe { flags = fcntl(fd, F_GETFL, 0); }
+    trust { flags = fcntl(fd, F_GETFL, 0); }
     if flags < 0 {
         return false;
     }
     var rc: i32 = -1;
-    unsafe { rc = fcntl(fd, F_SETFL, flags | O_NONBLOCK); }
+    trust { rc = fcntl(fd, F_SETFL, flags | O_NONBLOCK); }
     return rc == 0;
 }
 
 fn close_fd(fd: i32) {
     async_io_close(i64(fd));
-    unsafe { close(fd); }
+    trust { close(fd); }
 }
 
 fn read_one_async(fd: i32) -> i32 {
     var b: [u8; 1] = [0u8];
     loop {
         var n: i64 = -1i64;
-        unsafe { n = read(fd, b[0].~&, 1usize); }
+        trust { n = read(fd, b[0].~&, 1usize); }
         if n == 1i64 {
             return i32(b[0]);
         }
@@ -104,7 +104,7 @@ fn write_all_async(fd: i32, total: i64) -> i64 {
             rem = 4096i64;
         }
         var n: i64 = -1i64;
-        unsafe { n = write(fd, chunk[0].^&, usize(rem)); }
+        trust { n = write(fd, chunk[0].^&, usize(rem)); }
         if n > 0i64 {
             sent += n;
         } else {
@@ -127,7 +127,7 @@ fn drain_all_async(fd: i32, total: i64) -> i64 {
     var got: i64 = 0i64;
     while got < total {
         var n: i64 = -1i64;
-        unsafe { n = read(fd, buf[0].~&, 4096usize); }
+        trust { n = read(fd, buf[0].~&, 4096usize); }
         if n > 0i64 {
             got += n;
         } else if n == 0i64 {
@@ -145,7 +145,7 @@ fn drain_all_async(fd: i32, total: i64) -> i64 {
 fn pipe_writer_task(wfd: i32, val: u8) {
     task.sleep_ms(3u64);
     var wb: [u8; 1] = [val];
-    unsafe { write(wfd, wb[0].^&, 1usize); }
+    trust { write(wfd, wb[0].^&, 1usize); }
     close_fd(wfd);
 }
 
@@ -165,7 +165,7 @@ fn test_concurrent_pipe_reads() -> bool {
         while i < 32 {
             var fds: [i32; 2] = [-1, -1];
             var prc: i32 = -1;
-            unsafe { prc = pipe(fds[0].~&); }
+            trust { prc = pipe(fds[0].~&); }
             if prc != 0 {
                 return false;
             }
@@ -218,7 +218,7 @@ fn bp_reader_task(rfd: i32, total: i64) -> i64 {
 fn test_pipe_write_backpressure() -> bool {
     var fds: [i32; 2] = [-1, -1];
     var prc: i32 = -1;
-    unsafe { prc = pipe(fds[0].~&); }
+    trust { prc = pipe(fds[0].~&); }
     if prc != 0 {
         return false;
     }
@@ -246,7 +246,7 @@ fn test_pipe_write_backpressure() -> bool {
 fn test_select_timeout_disarm() -> bool {
     var fds: [i32; 2] = [-1, -1];
     var prc: i32 = -1;
-    unsafe { prc = pipe(fds[0].~&); }
+    trust { prc = pipe(fds[0].~&); }
     if prc != 0 {
         return false;
     }
@@ -269,7 +269,7 @@ fn test_select_timeout_disarm() -> bool {
     // After select timeout disarmed the reactor waiter, writing to the pipe must
     // not touch any freed select frame or crash, and subsequent read works.
     var wb: [u8; 1] = [77u8];
-    unsafe { write(wfd, wb[0].^&, 1usize); }
+    trust { write(wfd, wb[0].^&, 1usize); }
     let got = read_one_async(rfd);
     close_fd(rfd);
     close_fd(wfd);
@@ -287,7 +287,7 @@ fn cancel_reader_task(rfd: i32, cleaned: AtomicI64^) -> i32 {
 fn test_explicit_cancel_quiescence() -> bool {
     var fds: [i32; 2] = [-1, -1];
     var prc: i32 = -1;
-    unsafe { prc = pipe(fds[0].~&); }
+    trust { prc = pipe(fds[0].~&); }
     if prc != 0 {
         return false;
     }
@@ -310,7 +310,7 @@ fn test_explicit_cancel_quiescence() -> bool {
     }
     // Write after cancel to ensure no dangling frame pointer in reactor.
     var wb: [u8; 1] = [9u8];
-    unsafe { write(wfd, wb[0].^&, 1usize); }
+    trust { write(wfd, wb[0].^&, 1usize); }
     close_fd(rfd);
     close_fd(wfd);
     return cancelled_none && atomic_load_ordered(cleaned^, MemoryOrder.Acquire) == 1i64;
@@ -322,7 +322,7 @@ fn test_close_generation_and_fd_reuse() -> bool {
     while iter < 16 {
         var fds1: [i32; 2] = [-1, -1];
         var prc1: i32 = -1;
-        unsafe { prc1 = pipe(fds1[0].~&); }
+        trust { prc1 = pipe(fds1[0].~&); }
         if prc1 != 0 {
             return false;
         }
@@ -335,9 +335,9 @@ fn test_close_generation_and_fd_reuse() -> bool {
         }
         // Register r1 in epoll and make it readable, then immediately close.
         var b1: [u8; 1] = [1u8];
-        unsafe { write(w1, b1[0].^&, 1usize); }
+        trust { write(w1, b1[0].^&, 1usize); }
         let _ = read_one_async(r1);
-        unsafe { write(w1, b1[0].^&, 1usize); }
+        trust { write(w1, b1[0].^&, 1usize); }
         // Close r1 BEFORE draining the newly written byte (so epoll edge may be in flight).
         close_fd(r1);
         close_fd(w1);
@@ -345,7 +345,7 @@ fn test_close_generation_and_fd_reuse() -> bool {
         // Immediately open a fresh pipe (OS typically reuses r1's fd integer).
         var fds2: [i32; 2] = [-1, -1];
         var prc2: i32 = -1;
-        unsafe { prc2 = pipe(fds2[0].~&); }
+        trust { prc2 = pipe(fds2[0].~&); }
         if prc2 != 0 {
             return false;
         }
@@ -972,13 +972,13 @@ fn raise_nofile_if_possible(target: i64) -> i64 {
     // RLIMIT_NOFILE = 7 on Linux x86_64: struct rlimit { rlim_cur: u64, rlim_max: u64 }
     var rlim: [i64; 2] = [0i64, 0i64];
     var rc: i32 = -1;
-    unsafe { rc = getrlimit(7, rlim[0].~&); }
+    trust { rc = getrlimit(7, rlim[0].~&); }
     if rc != 0 { return 1024i64; }
     var desired = target;
     if desired > rlim[1] { desired = rlim[1]; }
     if desired > rlim[0] {
         rlim[0] = desired;
-        unsafe { rc = setrlimit(7, rlim[0].^&); }
+        trust { rc = setrlimit(7, rlim[0].^&); }
         if rc == 0 { return desired; }
     }
     return rlim[0];
@@ -996,13 +996,13 @@ fn test_multichunk_high_fd(nofile_lim: i64) -> i32 {
     var fds: [i32; 2] = [-1, -1];
     var rc: i32 = -1;
     // O_NONBLOCK(2048) | O_CLOEXEC(524288) = 526336
-    unsafe { rc = pipe2(fds[0].~&, 526336); }
+    trust { rc = pipe2(fds[0].~&, 526336); }
     if rc != 0 { return 2; }
     var hi_r: i32 = -1;
-    unsafe { hi_r = dup2(fds[0], target_fd); }
-    unsafe { close(fds[0]); }
+    trust { hi_r = dup2(fds[0], target_fd); }
+    trust { close(fds[0]); }
     if hi_r != target_fd {
-        unsafe { close(fds[1]); }
+        trust { close(fds[1]); }
         return 3;
     }
     let wfd = fds[1];
@@ -1011,23 +1011,23 @@ fn test_multichunk_high_fd(nofile_lim: i64) -> i32 {
         let writer = go@s {
             task.sleep_ms(2u64);
             var b: [u8; 1] = [99u8];
-            unsafe { write(wfd, b[0].^&, 1usize); }
+            trust { write(wfd, b[0].^&, 1usize); }
         };
         let ev = async_io_wait(i64(hi_r), 1);
         if ev <= 0 {
             writer.wait();
             async_io_close(i64(hi_r));
-            unsafe { close(hi_r); close(wfd); }
+            trust { close(hi_r); close(wfd); }
             return 4;
         }
         var out: [u8; 1] = [0u8];
         var n: i64 = -1i64;
-        unsafe { n = read(hi_r, out[0].~&, 1usize); }
+        trust { n = read(hi_r, out[0].~&, 1usize); }
         if n == 1i64 { got_byte = out[0]; }
         writer.wait()
     }
     async_io_close(i64(hi_r));
-    unsafe { close(hi_r); close(wfd); }
+    trust { close(hi_r); close(wfd); }
     if got_byte != 99u8 { return 5; }
     return 0;
 }
@@ -1037,23 +1037,23 @@ fn test_multichunk_high_fd(nofile_lim: i64) -> i32 {
 fn test_20k_io_cycles() -> i32 {
     var probe0: [i32; 2] = [-1, -1];
     var rc0: i32 = -1;
-    unsafe { rc0 = pipe2(probe0[0].~&, 526336); }
+    trust { rc0 = pipe2(probe0[0].~&, 526336); }
     if rc0 != 0 { return 10; }
     let base_fd = probe0[0];
-    unsafe { close(probe0[0]); close(probe0[1]); }
+    trust { close(probe0[0]); close(probe0[1]); }
 
     var round: i32 = 0;
     while round < 20000 {
         var p: [i32; 2] = [-1, -1];
         var r: i32 = -1;
-        unsafe { r = pipe2(p[0].~&, 526336); }
+        trust { r = pipe2(p[0].~&, 526336); }
         if r != 0 { return 11; }
         var msg: [u8; 1] = [u8(round & 255)];
-        unsafe { write(p[1], msg[0].^&, 1usize); }
+        trust { write(p[1], msg[0].^&, 1usize); }
         // Register + close every cycle; every 500th cycle also parks on empty pipe.
         if (round % 500) == 0 {
             var tmp: [u8; 1] = [0u8];
-            unsafe { read(p[0], tmp[0].~&, 1usize); }
+            trust { read(p[0], tmp[0].~&, 1usize); }
             let rfd = p[0];
             let wfd = p[1];
             let ch: task.Chan<i32> = task.Chan.new(1i64);
@@ -1061,33 +1061,33 @@ fn test_20k_io_cycles() -> i32 {
                 let t = go@w {
                     let _ = ch.recv();
                     var b: [u8; 1] = [77u8];
-                    unsafe { write(wfd, b[0].^&, 1usize); }
+                    trust { write(wfd, b[0].^&, 1usize); }
                 };
                 let _ = ch.send(1);
                 let ev = async_io_wait(i64(rfd), 1);
                 if ev <= 0 {
                     t.wait();
                     async_io_close(i64(rfd));
-                    unsafe { close(rfd); close(wfd); }
+                    trust { close(rfd); close(wfd); }
                     return 12;
                 }
                 var out: [u8; 1] = [0u8];
                 var n: i64 = -1i64;
-                unsafe { n = read(rfd, out[0].~&, 1usize); }
+                trust { n = read(rfd, out[0].~&, 1usize); }
                 t.wait();
                 if n != 1i64 || out[0] != 77u8 {
                     async_io_close(i64(rfd));
-                    unsafe { close(rfd); close(wfd); }
+                    trust { close(rfd); close(wfd); }
                     return 13;
                 }
             }
             async_io_close(i64(rfd));
-            unsafe { close(rfd); close(wfd); }
+            trust { close(rfd); close(wfd); }
         } else {
             // Fast immediate-ready epoll registration + close cycle (>16,384 unique cycles).
             let ev = async_io_wait(i64(p[0]), 1);
             async_io_close(i64(p[0]));
-            unsafe { close(p[0]); close(p[1]); }
+            trust { close(p[0]); close(p[1]); }
             if ev <= 0 { return 14; }
         }
         round += 1;
@@ -1095,10 +1095,10 @@ fn test_20k_io_cycles() -> i32 {
 
     var probe1: [i32; 2] = [-1, -1];
     var rc1: i32 = -1;
-    unsafe { rc1 = pipe2(probe1[0].~&, 526336); }
+    trust { rc1 = pipe2(probe1[0].~&, 526336); }
     if rc1 != 0 { return 15; }
     let end_fd = probe1[0];
-    unsafe { close(probe1[0]); close(probe1[1]); }
+    trust { close(probe1[0]); close(probe1[1]); }
     if end_fd != base_fd { return 16; }
     return 0;
 }

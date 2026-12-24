@@ -9,7 +9,7 @@ fn value()->i64 {
     let data=Vec.new();
     var input:i32=0;
     while true{
-        unsafe{input=getchar();}
+        trust{input=getchar();}
         if input<0{break;}
         if data.len()>=1024{return -2000;}
         if !buffer.append(data,u8(input)){return -2001;}

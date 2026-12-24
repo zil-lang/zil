@@ -15,16 +15,16 @@ extern "C" fn zil_glibc_errno_exchange(next: i32) -> i32;
 pub enum Error { Duplicate, Open, InvalidPath, Capacity, Allocation, Read, Write, NoProgress, InvalidResult, }
 pub struct ReadResult { pub count: i64, pub eof: bool, }
 pub struct File { fd: i32, }
-impl Drop for File { fn drop(self: Self~) { unsafe { _close(self.fd); } } }
+impl Drop for File { fn drop(self: Self~) { trust { _close(self.fd); } } }
 
 // The returned duplicate has independent ownership. Dropping it closes only
 // that descriptor; the caller still owns the original fd.
 pub fn duplicate(fd: i32) -> File!Error {
     var owned: i32 = -1;
-    unsafe { owned = _dup(fd); }
+    trust { owned = _dup(fd); }
     if owned < 0 { return .err(Error.Duplicate); }
     // _O_BINARY = 0x8000 (32768)
-    unsafe { let _ = _setmode(owned, 32768); }
+    trust { let _ = _setmode(owned, 32768); }
     return File { fd: owned };
 }
 pub fn stdin() -> File!Error { return duplicate(0); }
@@ -73,7 +73,7 @@ pub fn open_read(path: [u8]^) -> File!Error {
     var fd: i32 = -1;
     var rc: i32 = -1;
     // _O_RDONLY (0) | _O_BINARY (0x8000 = 32768), _SH_DENYNO = 0x40 (64)
-    unsafe { rc = _wsopen_s(fd~, view[0]^, 32768, 64, 0); }
+    trust { rc = _wsopen_s(fd~, view[0]^, 32768, 64, 0); }
     if rc != 0 || fd < 0 { return .err(Error.Open); }
     return File { fd: fd };
 }
@@ -86,7 +86,7 @@ pub fn create_write(path: [u8]^, _mode: i32) -> File!Error {
     var rc: i32 = -1;
     // _O_WRONLY (1) | _O_CREAT (0x0100) | _O_TRUNC (0x0200) | _O_BINARY (0x8000) = 33537
     // _SH_DENYNO = 0x40 (64), _S_IREAD (0x0100) | _S_IWRITE (0x0080) = 384
-    unsafe { rc = _wsopen_s(fd~, view[0]^, 33537, 64, 384); }
+    trust { rc = _wsopen_s(fd~, view[0]^, 33537, 64, 384); }
     if rc != 0 || fd < 0 { return .err(Error.Open); }
     return File { fd: fd };
 }
@@ -107,13 +107,13 @@ pub fn empty_buffer() -> [u8; 64] {
 pub fn read_chunk(file: File^, buffer: [u8; 64]~) -> ReadResult!Error {
     var count: i32 = 0;
     loop {
-        unsafe {
+        trust {
             zil_glibc_errno_exchange(0);
             count = _read(file.fd, buffer, 64u32);
         }
         if count < 0 {
             var err: i32 = 0;
-            unsafe { err = zil_glibc_errno_exchange(0); }
+            trust { err = zil_glibc_errno_exchange(0); }
             if err == 4 { continue; }
             return .err(Error.Read);
         }
@@ -160,7 +160,7 @@ pub fn read_to_end(file: File^, byte_limit: i64) -> Vec<u8>!Error {
 fn write_fd(fd: i32, source: [u8]^) -> ()!Error {
     if fd == 1 || fd == 2 {
         // Ensure standard output/error preserve raw LF bytes on Windows.
-        unsafe { let _ = _setmode(fd, 32768); }
+        trust { let _ = _setmode(fd, 32768); }
     }
     var block = empty_buffer();
     var at: i64 = 0;
@@ -172,13 +172,13 @@ fn write_fd(fd: i32, source: [u8]^) -> ()!Error {
         var remaining = length;
         while remaining > 0 {
             var written: i32 = 0;
-            unsafe {
+            trust {
                 zil_glibc_errno_exchange(0);
                 written = _write(fd, block^, u32(remaining));
             }
             if written < 0 {
                 var err: i32 = 0;
-                unsafe { err = zil_glibc_errno_exchange(0); }
+                trust { err = zil_glibc_errno_exchange(0); }
                 if err == 4 { continue; }
                 return .err(Error.Write);
             }
@@ -247,13 +247,13 @@ pub fn write_chunk(file: File^, buffer: [u8; 64]^, count: i64) -> i64!Error {
     if count == 0 { return i64(0); }
     var written: i32 = 0;
     loop {
-        unsafe {
+        trust {
             zil_glibc_errno_exchange(0);
             written = _write(file.fd, buffer, u32(count));
         }
         if written < 0 {
             var err: i32 = 0;
-            unsafe { err = zil_glibc_errno_exchange(0); }
+            trust { err = zil_glibc_errno_exchange(0); }
             if err == 4 { continue; }
             return .err(Error.Write);
         }

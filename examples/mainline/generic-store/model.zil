@@ -1,7 +1,7 @@
 extern "C" fn putchar(value: i32) -> i32;
 
 pub struct Ticket { pub code: i32, }
-impl Drop for Ticket { fn drop(self~) { unsafe { putchar(self.code); } } }
+impl Drop for Ticket { fn drop(self~) { trust { putchar(self.code); } } }
 
 pub struct Item { ticket: Ticket, pub value: i32, }
 pub struct Other { ticket: Ticket, bytes: Vec<u8>, pub value: i64, }

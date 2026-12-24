@@ -22,7 +22,7 @@ fn main()->i32 {
     }
     if string_map.len(map^)!=8 {return 3;}
     let incoming=key(8);
-    unsafe{probe_fail_next();}
+    trust{probe_fail_next();}
     string_map.insert(map~,incoming,108) match {
         .ok(_)=>{return 4;},
         .err(failed)=>{
@@ -33,7 +33,7 @@ fn main()->i32 {
             string_map.insert(map~,returned,108) match {
                 .err(_)=>{return 8;},
                 .ok(result)=>{if result.replaced {return 9;}}
-            }
+            };
         }
     };
     if string_map.len(map^)!=9 {return 10;}

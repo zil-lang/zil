@@ -5,7 +5,7 @@ extern "C" fn getchar() -> i32;
 
 fn main() -> i32 {
     var input = 0;
-    unsafe { input = getchar(); }
+    trust { input = getchar(); }
     if input < 48 || input > 55 { return 9; }
     var value = 65;
     var callback = factory.make();

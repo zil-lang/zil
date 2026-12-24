@@ -120,7 +120,14 @@ impl Printer {
             ItemKind::Impl(i) => self.impl_block(i),
             ItemKind::TypeAlias(ta) => self.type_alias(ta),
             ItemKind::Const(c) => self.const_decl(c),
-            ItemKind::Extern { abi, function } => {
+            ItemKind::Extern {
+                abi,
+                trusted,
+                function,
+            } => {
+                if *trusted {
+                    self.push("trust ");
+                }
                 self.push("extern ");
                 self.push(abi);
                 self.push(" ");
@@ -144,7 +151,19 @@ impl Printer {
         self.push(")");
         if let Some(ret) = &f.return_type {
             self.push(" -> ");
-            self.ty(ret);
+            if matches!(
+                ret.kind,
+                TypeKind::Function {
+                    contract: Some(_),
+                    ..
+                }
+            ) {
+                self.push("(");
+                self.ty(ret);
+                self.push(")");
+            } else {
+                self.ty(ret);
+            }
         }
         self.where_clause(&f.where_clause);
         if let Some(contract) = &f.with_contract {
@@ -174,6 +193,7 @@ impl Printer {
             }
             match item {
                 ContractItem::Sync(_) => self.push("sync"),
+                ContractItem::Trust(_) => self.push("trust"),
                 ContractItem::Access(a) => {
                     match &a.scope {
                         AccessTarget::Scope(s) => {
@@ -1534,7 +1554,7 @@ impl Printer {
                 self.block(body);
             }
             ExprKind::Unsafe(b) => {
-                self.push("unsafe ");
+                self.push("trust ");
                 self.block(b);
             }
             ExprKind::Merge { label, scope, body } => {
@@ -1895,7 +1915,7 @@ fn strip_with_contract(c: &mut Contract, z: Span) {
     c.span = z;
     for item in &mut c.items {
         match item {
-            ContractItem::Sync(s) => *s = z,
+            ContractItem::Sync(s) | ContractItem::Trust(s) => *s = z,
             ContractItem::Access(a) => {
                 a.span = z;
                 if let AccessMode::Fields(fs) = &mut a.mode {

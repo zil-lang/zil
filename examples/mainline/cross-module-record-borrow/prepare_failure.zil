@@ -1,7 +1,7 @@
 
 extern "C" fn putchar(x:i32)->i32;
 struct R{code:i32,n:i32,}
-impl Drop for R{fn drop(self~) {unsafe{putchar(self.code);}}}
+impl Drop for R{fn drop(self~) {trust{putchar(self.code);}}}
 impl R{fn peek(self:Self^)->i32=>.n;fn consume(self:Self)->i32=>.n;}
 fn read(r:R^)->i32=>r.n;
 fn write(r:R,n:i32){r.n=n;}

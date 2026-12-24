@@ -17,7 +17,7 @@ pub enum RemoveError { InvalidPath, Allocation, InvalidResult, Remove, }
 pub struct Metadata { pub size: i64, pub is_dir: bool, pub is_file: bool, }
 
 struct DirStream { ptr: c_handle, }
-impl Drop for DirStream { fn drop(self: Self~) { unsafe { closedir(self.ptr); } } }
+impl Drop for DirStream { fn drop(self: Self~) { trust { closedir(self.ptr); } } }
 
 fn c_path(path: [u8]^) -> Vec<u8>!RemoveError {
     if path.len() == 0 || path.len() == 9223372036854775807 { return .err(RemoveError.InvalidPath); }
@@ -68,7 +68,7 @@ fn io_c_path(path: [u8]^) -> Vec<u8>!io.Error {
 }
 
 fn copy_slice_from_c(dst: [u8]~, src: c_handle, n: usize) {
-    unsafe { memcpy(dst[0]~, src, n); }
+    trust { memcpy(dst[0]~, src, n); }
 }
 
 fn copy_from_c(dst: Vec<u8>~, src: c_handle, n: usize) {
@@ -149,7 +149,7 @@ pub fn exists(path: [u8]^) -> bool {
         .ok(name) => {
             let view = name.as_slice();
             var status: i32 = -1;
-            unsafe { status = access(view[0]^, 0); }
+            trust { status = access(view[0]^, 0); }
             return status == 0;
         }
     };
@@ -160,7 +160,7 @@ pub fn remove_file(path: [u8]^) -> ()!RemoveError {
     let name = c_path(path)!;
     let view = name.as_slice();
     var status: i32 = -1;
-    unsafe { status = unlink(view[0]^); }
+    trust { status = unlink(view[0]^); }
     if status != 0 { return .err(RemoveError.Remove); }
     return ();
 }
@@ -174,7 +174,7 @@ pub fn metadata(path: [u8]^) -> Metadata!io.Error {
                0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
                0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
     var status: i32 = -1;
-    unsafe { status = stat(view[0]^, raw~); }
+    trust { status = stat(view[0]^, raw~); }
     if status != 0 { return .err(io.Error.Read); }
     let mode = u32(raw[3] % 4294967296u64);
     // S_IFMT = 0o170000 (bits 12..15); S_IFDIR = 0o040000 (4); S_IFREG = 0o100000 (8).
@@ -212,7 +212,7 @@ pub fn mkdir(path: [u8]^) -> ()!io.Error {
     let view = name.as_slice();
     var status: i32 = -1;
     // AT_FDCWD = -100, mode 0o755 = 493 on Linux x86_64.
-    unsafe { status = mkdirat(-100, view[0]^, 493u32); }
+    trust { status = mkdirat(-100, view[0]^, 493u32); }
     if status != 0 { return .err(io.Error.Write); }
     return ();
 }
@@ -236,7 +236,7 @@ pub fn mkdir_all(path: [u8]^) -> ()!io.Error {
                     let view = name.as_slice();
                     var status: i32 = -1;
                     var err: i32 = 0;
-                    unsafe {
+                    trust {
                         zil_glibc_errno_exchange(0);
                         status = mkdirat(-100, view[0]^, 493u32);
                         err = zil_glibc_errno_exchange(0);
@@ -259,7 +259,7 @@ pub fn remove_dir(path: [u8]^) -> ()!io.Error {
     let name = io_c_path(path)!;
     let view = name.as_slice();
     var status: i32 = -1;
-    unsafe { status = rmdir(view[0]^); }
+    trust { status = rmdir(view[0]^); }
     if status != 0 { return .err(io.Error.Write); }
     return ();
 }
@@ -271,7 +271,7 @@ pub fn rename(from: [u8]^, to: [u8]^) -> ()!io.Error {
     let from_view = c_from.as_slice();
     let to_view = c_to.as_slice();
     var status: i32 = -1;
-    unsafe { status = renameat(-100, from_view[0]^, -100, to_view[0]^); }
+    trust { status = renameat(-100, from_view[0]^, -100, to_view[0]^); }
     if status != 0 { return .err(io.Error.Write); }
     return ();
 }
@@ -282,7 +282,7 @@ pub fn read_dir(path: [u8]^) -> Vec<Vec<u8>>!io.Error {
     let name = io_c_path(path)!;
     let view = name.as_slice();
     var ptr = c_null();
-    unsafe { ptr = opendir(view[0]^); }
+    trust { ptr = opendir(view[0]^); }
     if ptr == c_null() { return .err(io.Error.Open); }
     let dir = DirStream { ptr: ptr };
     var entries: Vec<Vec<u8>> = Vec.new();
@@ -290,7 +290,7 @@ pub fn read_dir(path: [u8]^) -> Vec<Vec<u8>>!io.Error {
     loop {
         var entry = c_null();
         var err: i32 = 0;
-        unsafe {
+        trust {
             zil_glibc_errno_exchange(0);
             entry = readdir(dir.ptr);
             err = zil_glibc_errno_exchange(0);
@@ -302,7 +302,7 @@ pub fn read_dir(path: [u8]^) -> Vec<Vec<u8>>!io.Error {
         // Linux x86_64 struct dirent: d_ino(8) + d_off(8) + d_reclen(2) + d_type(1) = 19 bytes.
         var hdr = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
                    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
-        unsafe { memcpy(hdr[0]~, entry, 19usize); }
+        trust { memcpy(hdr[0]~, entry, 19usize); }
         let reclen: i64 = i64(hdr[16]) + i64(hdr[17]) * 256;
         if reclen <= 19 { return .err(io.Error.InvalidResult); }
         if !ensure_scratch_len(scratch~, reclen) { return .err(io.Error.Allocation); }

@@ -1,7 +1,7 @@
 
 extern "C" fn putchar(n:i32)->i32;
 struct R{code:i32,}
-impl Drop for R{fn drop(self~) {unsafe{putchar(self.code);}}}
+impl Drop for R{fn drop(self~) {trust{putchar(self.code);}}}
 struct Point{x:i32,y:i32,}
 struct Cell{owner:R,samples:[i32;3],point:Point,tag:i32,}
 fn cell(n:i32)->Cell=>Cell{owner:R{code:n},samples:[1,2,3],point:Point{x:4,y:5},tag:n};

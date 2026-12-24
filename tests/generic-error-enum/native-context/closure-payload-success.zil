@@ -1,6 +1,6 @@
 enum Fault { Bad, }
 struct Token { code:i32, }
-impl Drop for Token { fn drop(self~) { unsafe { putchar(self.code); } } }
+impl Drop for Token { fn drop(self~) { trust { putchar(self.code); } } }
 extern "C" fn putchar(code:i32)->i32;
 fn next(p:i32~)->i32 { p.*+=1;return 7; }
 fn main()->i32!Fault {

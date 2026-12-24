@@ -3,7 +3,7 @@ import std.io;
 extern "C" fn test_mode()->i32;
 fn main()->i32 {
     var mode:i32=0;
-    unsafe{mode=test_mode();}
+    trust{mode=test_mode();}
     io.stdout() match {
         .err(_)=>{return 1;},
         .ok(file)=>{
@@ -19,7 +19,7 @@ fn main()->i32 {
                         buffered_io.finish(original) match {.err(_)=>{return 8;},.ok(done)=>{}};
                     }
                 }
-            }
+            };
         }
     };
     io.stdin() match {

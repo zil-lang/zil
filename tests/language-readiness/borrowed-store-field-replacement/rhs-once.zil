@@ -1,5 +1,5 @@
 extern "C" fn putchar(value:i32)->i32;
-fn tick(){unsafe{putchar(88);}}
+fn tick(){trust{putchar(88);}}
 struct Holder<T> { items:Vec<T>, }
 fn forward<T>(value:Vec<T>)->Vec<T> {
     tick();

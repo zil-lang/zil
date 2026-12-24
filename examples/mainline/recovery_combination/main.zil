@@ -2,7 +2,7 @@ import model;
 import api;
 extern "C" fn putchar(n:i32)->i32;
 struct Token{code:i32,}
-impl Drop for Token{fn drop(self~) {unsafe{putchar(self.code);}}}
+impl Drop for Token{fn drop(self~) {trust{putchar(self.code);}}}
 struct Buffers{b:Vec<u8>,c:Vec<u8>,}
 fn value()->i64{
  let token=Token{code:84};
@@ -19,7 +19,7 @@ fn value()->i64{
   s match {
    model.Flag.N(on)=>{if on{return model.pack(model.unpack(n)+2);}return n;},
    model.Flag.Off()=>{return n;}
-  }
+  };
  };
  let answer=api.apply(callback^,seed,model.on());
  return model.unpack(answer)+i64(view[0])+old.len()-2;

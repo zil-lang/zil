@@ -1,6 +1,6 @@
 extern "C" fn putchar(code:i32)->i32;
 struct R{code:i32,}
-impl Drop for R{fn drop(self~) {unsafe{putchar(self.code);}}}
+impl Drop for R{fn drop(self~) {trust{putchar(self.code);}}}
 enum E{Left(R,R,i32),Right(i32,R,R),Empty,}
 enum F{Bad,}
 fn fail()->i32!F{return .err(F.Bad());}
@@ -17,4 +17,4 @@ fn work()->i32{
         }}
     };
 }
-fn main()->i32{let n=work();unsafe{putchar(48+n/10);putchar(48+n%10);putchar(10);}return 0;}
+fn main()->i32{let n=work();trust{putchar(48+n/10);putchar(48+n%10);putchar(10);}return 0;}

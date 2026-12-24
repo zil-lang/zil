@@ -829,7 +829,7 @@ fn attrs_has_inline(attrs: &[ast::Attribute]) -> bool {
 
 fn contract_has_scope_clause(c: &ast::Contract) -> bool {
     c.items.iter().any(|item| match item {
-        ast::ContractItem::Sync(_) => false,
+        ast::ContractItem::Sync(_) | ast::ContractItem::Trust(_) => false,
         ast::ContractItem::Access(acc) => match acc.scope {
             ast::AccessTarget::Scope(_) => true,
             ast::AccessTarget::SelfReceiver => false,
@@ -1940,8 +1940,13 @@ fn module_export_signature_fp_inner(
                     h.update(b"0");
                 }
             }
-            ast::ItemKind::Extern { abi, function } => {
+            ast::ItemKind::Extern {
+                abi,
+                trusted,
+                function,
+            } => {
                 h.update(b"EXT");
+                h.update(&[u8::from(*trusted)]);
                 hash_str(&mut h, abi);
                 hash_fn_signature(
                     &mut h,

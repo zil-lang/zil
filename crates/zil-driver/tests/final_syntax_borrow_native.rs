@@ -436,7 +436,7 @@ fn main() -> i32 {
         // Raw pointer does not auto-read
         (
             "neg_raw_ptr_arith",
-            "fn main() -> i32 { let x = 10; let r = x.^&; unsafe { r + 1 } }\n",
+            "fn main() -> i32 { let x = 10; let r = x.^&; trust { r + 1 } }\n",
             Some(Phase::Types),
             "E-",
         ),

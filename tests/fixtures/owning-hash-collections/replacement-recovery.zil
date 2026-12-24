@@ -19,7 +19,7 @@ fn main()->i32 {
     let query=key(7);
     let cap=owning_hash_map.capacity.<Key,Value>(map^);
     let incoming=owning_entries.Entry.<Key,Value>{key:key(7),value:value(70)};
-    unsafe{probe_fail_next();}
+    trust{probe_fail_next();}
     owning_hash_map.insert.<Key,Value>(map~,incoming) match {
         .ok(_)=>{return 3;},
         .err(original)=>{

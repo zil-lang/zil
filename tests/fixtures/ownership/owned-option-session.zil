@@ -1,7 +1,7 @@
 extern "C" fn getchar() -> i32;
 extern "C" fn putchar(code: i32) -> i32;
-fn read() -> i32 { unsafe { return getchar(); } }
-fn emit(code: i32) { unsafe { putchar(code); } }
+fn read() -> i32 { trust { return getchar(); } }
+fn emit(code: i32) { trust { putchar(code); } }
 
 struct Mark { code: i32, }
 impl Drop for Mark { fn drop(self~) { emit(self.code); } }

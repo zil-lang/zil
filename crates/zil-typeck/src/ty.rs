@@ -158,10 +158,12 @@ pub enum TyData {
         ok: Ty,
         err: Ty,
     },
-    /// `fn(P...) -> R`: non-capturing function pointer.
+    /// `fn(P...) -> R [with sync, trust]`: non-capturing function pointer.
     FnPtr {
         params: Vec<Ty>,
         result: Ty,
+        requires_trust: bool,
+        sync_only: bool,
     },
     /// A unique closure expression inside `owner`.
     Closure {
@@ -693,14 +695,20 @@ impl Types {
                 TyData::FnPtr {
                     params: p1,
                     result: r1,
+                    requires_trust: t1,
+                    sync_only: s1,
                 },
                 TyData::FnPtr {
                     params: p2,
                     result: r2,
+                    requires_trust: t2,
+                    sync_only: s2,
                 },
             ) => self
                 .cmp_ty_slice(p1, p2, depth)
-                .then_with(|| self.cmp_ty_depth(*r1, *r2, depth + 1)),
+                .then_with(|| self.cmp_ty_depth(*r1, *r2, depth + 1))
+                .then_with(|| t1.cmp(t2))
+                .then_with(|| s1.cmp(s2)),
             (
                 TyData::Closure {
                     owner: o1,
@@ -1004,7 +1012,7 @@ impl Types {
                 | OpaqueKind::AsyncTaskGroup,
             ) => false,
             TyData::ErrorUnion { ok, err } => self.occurs(v, *ok) || self.occurs(v, *err),
-            TyData::FnPtr { params, result } => {
+            TyData::FnPtr { params, result, .. } => {
                 params.iter().any(|t| self.occurs(v, *t)) || self.occurs(v, *result)
             }
             TyData::Closure {
@@ -1391,12 +1399,19 @@ impl Types {
                 TyData::FnPtr {
                     params: p1,
                     result: r1,
+                    requires_trust: t1,
+                    sync_only: s1,
                 },
                 TyData::FnPtr {
                     params: p2,
                     result: r2,
+                    requires_trust: t2,
+                    sync_only: s2,
                 },
             ) => {
+                if t1 != t2 || s1 != s2 {
+                    return Err(Mismatch);
+                }
                 self.unify_all(&p1, &p2)?;
                 self.unify(r1, r2)
             }
@@ -1620,13 +1635,23 @@ impl Types {
                 let err = self.zonk(err)?;
                 self.intern(TyData::ErrorUnion { ok, err })
             }
-            TyData::FnPtr { params, result } => {
+            TyData::FnPtr {
+                params,
+                result,
+                requires_trust,
+                sync_only,
+            } => {
                 let params = params
                     .iter()
                     .map(|t| self.zonk(*t))
                     .collect::<Option<Vec<_>>>()?;
                 let result = self.zonk(result)?;
-                self.intern(TyData::FnPtr { params, result })
+                self.intern(TyData::FnPtr {
+                    params,
+                    result,
+                    requires_trust,
+                    sync_only,
+                })
             }
             TyData::Closure {
                 owner,
@@ -1942,13 +1967,23 @@ impl Types {
                 let err = self.subst_with_self(err, args, self_ty);
                 self.intern(TyData::ErrorUnion { ok, err })
             }
-            TyData::FnPtr { params, result } => {
+            TyData::FnPtr {
+                params,
+                result,
+                requires_trust,
+                sync_only,
+            } => {
                 let params = params
                     .iter()
                     .map(|t| self.subst_with_self(*t, args, self_ty))
                     .collect();
                 let result = self.subst_with_self(result, args, self_ty);
-                self.intern(TyData::FnPtr { params, result })
+                self.intern(TyData::FnPtr {
+                    params,
+                    result,
+                    requires_trust,
+                    sync_only,
+                })
             }
             TyData::Closure {
                 owner,
@@ -2240,10 +2275,20 @@ impl Types {
                 let err = self.subst(err, args);
                 self.intern(TyData::ErrorUnion { ok, err })
             }
-            TyData::FnPtr { params, result } => {
+            TyData::FnPtr {
+                params,
+                result,
+                requires_trust,
+                sync_only,
+            } => {
                 let params = params.iter().map(|t| self.subst(*t, args)).collect();
                 let result = self.subst(result, args);
-                self.intern(TyData::FnPtr { params, result })
+                self.intern(TyData::FnPtr {
+                    params,
+                    result,
+                    requires_trust,
+                    sync_only,
+                })
             }
             TyData::Closure {
                 owner,
@@ -2526,13 +2571,23 @@ impl Types {
                 let err = self.subst_regions(err, region_map);
                 self.intern(TyData::ErrorUnion { ok, err })
             }
-            TyData::FnPtr { params, result } => {
+            TyData::FnPtr {
+                params,
+                result,
+                requires_trust,
+                sync_only,
+            } => {
                 let params = params
                     .iter()
                     .map(|t| self.subst_regions(*t, region_map))
                     .collect();
                 let result = self.subst_regions(result, region_map);
-                self.intern(TyData::FnPtr { params, result })
+                self.intern(TyData::FnPtr {
+                    params,
+                    result,
+                    requires_trust,
+                    sync_only,
+                })
             }
             TyData::Closure {
                 owner,
@@ -3047,7 +3102,12 @@ impl Types {
                 );
                 self.intern(TyData::ErrorUnion { ok, err })
             }
-            TyData::FnPtr { params, result } => {
+            TyData::FnPtr {
+                params,
+                result,
+                requires_trust,
+                sync_only,
+            } => {
                 let params = params
                     .iter()
                     .map(|t| {
@@ -3065,7 +3125,12 @@ impl Types {
                     remap,
                     next_region,
                 );
-                self.intern(TyData::FnPtr { params, result })
+                self.intern(TyData::FnPtr {
+                    params,
+                    result,
+                    requires_trust,
+                    sync_only,
+                })
             }
             TyData::Closure {
                 owner,
@@ -3467,13 +3532,23 @@ impl Types {
                 let err = self.subst_scope_addrs(err, addr_map);
                 self.intern(TyData::ErrorUnion { ok, err })
             }
-            TyData::FnPtr { params, result } => {
+            TyData::FnPtr {
+                params,
+                result,
+                requires_trust,
+                sync_only,
+            } => {
                 let params = params
                     .iter()
                     .map(|t| self.subst_scope_addrs(*t, addr_map))
                     .collect();
                 let result = self.subst_scope_addrs(result, addr_map);
-                self.intern(TyData::FnPtr { params, result })
+                self.intern(TyData::FnPtr {
+                    params,
+                    result,
+                    requires_trust,
+                    sync_only,
+                })
             }
             TyData::Closure {
                 owner,
@@ -3892,7 +3967,7 @@ impl Types {
                         || self.contains_self_param(*result)
                 }
             },
-            TyData::FnPtr { params, result } => {
+            TyData::FnPtr { params, result, .. } => {
                 params.iter().any(|p| self.contains_self_param(*p))
                     || self.contains_self_param(*result)
             }
@@ -4056,13 +4131,23 @@ impl Types {
                 let err = self.subst_self_assoc(err, target_self, trait_ref, assoc_bindings);
                 self.intern(TyData::ErrorUnion { ok, err })
             }
-            TyData::FnPtr { params, result } => {
+            TyData::FnPtr {
+                params,
+                result,
+                requires_trust,
+                sync_only,
+            } => {
                 let params = params
                     .into_iter()
                     .map(|t| self.subst_self_assoc(t, target_self, trait_ref, assoc_bindings))
                     .collect();
                 let result = self.subst_self_assoc(result, target_self, trait_ref, assoc_bindings);
-                self.intern(TyData::FnPtr { params, result })
+                self.intern(TyData::FnPtr {
+                    params,
+                    result,
+                    requires_trust,
+                    sync_only,
+                })
             }
             TyData::Dyn {
                 trait_ref: tr,
@@ -4390,7 +4475,12 @@ impl Types {
                     .collect();
                 self.intern(TyData::Union(members))
             }
-            TyData::FnPtr { params, result } => {
+            TyData::FnPtr {
+                params,
+                result,
+                requires_trust,
+                sync_only,
+            } => {
                 let params = params
                     .into_iter()
                     .map(|t| {
@@ -4403,7 +4493,12 @@ impl Types {
                     canon_addrs,
                     canon_eq,
                 );
-                self.intern(TyData::FnPtr { params, result })
+                self.intern(TyData::FnPtr {
+                    params,
+                    result,
+                    requires_trust,
+                    sync_only,
+                })
             }
             TyData::OpaqueReturn { owner, owner_args } => {
                 let owner_args = owner_args

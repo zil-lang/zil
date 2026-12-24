@@ -203,13 +203,23 @@ pub(super) fn qualify_self_assoc(
             let err = qualify_self_assoc(err, self_ty, trait_ref, local_assoc_types, types);
             types.intern(TyData::ErrorUnion { ok, err })
         }
-        TyData::FnPtr { params, result } => {
+        TyData::FnPtr {
+            params,
+            result,
+            requires_trust,
+            sync_only,
+        } => {
             let params = params
                 .into_iter()
                 .map(|a| qualify_self_assoc(a, self_ty, trait_ref, local_assoc_types, types))
                 .collect();
             let result = qualify_self_assoc(result, self_ty, trait_ref, local_assoc_types, types);
-            types.intern(TyData::FnPtr { params, result })
+            types.intern(TyData::FnPtr {
+                params,
+                result,
+                requires_trust,
+                sync_only,
+            })
         }
         TyData::Union(items) => {
             let items = items
@@ -826,20 +836,26 @@ pub(super) fn resolve_type_full_ext(
             result,
             contract,
         } => {
+            let mut requires_trust = false;
+            let mut sync_only = false;
             if let Some(c) = contract {
                 for item in &c.items {
-                    if let ast::ContractItem::Access(access) = item
-                        && let ast::AccessTarget::Scope(sr) = &access.scope
-                    {
-                        let valid = sr
-                            .as_single_name()
-                            .is_some_and(|n| lifetimes.iter().any(|r| r == n));
-                        if !valid {
-                            return Err(diag::error(
-                                diag::NAME_UNRESOLVED,
-                                access.span,
-                                "unknown scope parameter in function type `with` contract",
-                            ));
+                    match item {
+                        ast::ContractItem::Trust(_) => requires_trust = true,
+                        ast::ContractItem::Sync(_) => sync_only = true,
+                        ast::ContractItem::Access(access) => {
+                            if let ast::AccessTarget::Scope(sr) = &access.scope {
+                                let valid = sr
+                                    .as_single_name()
+                                    .is_some_and(|n| lifetimes.iter().any(|r| r == n));
+                                if !valid {
+                                    return Err(diag::error(
+                                        diag::NAME_UNRESOLVED,
+                                        access.span,
+                                        "unknown scope parameter in function type `with` contract",
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -852,6 +868,8 @@ pub(super) fn resolve_type_full_ext(
             Ok(types.intern(TyData::FnPtr {
                 params: ps,
                 result: r,
+                requires_trust,
+                sync_only,
             }))
         }
         ast::TypeKind::ErrorUnion { ok, err } => {

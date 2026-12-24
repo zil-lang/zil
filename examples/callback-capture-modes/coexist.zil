@@ -1,6 +1,6 @@
 extern "C" fn putchar(code:i32)->i32;
 struct Token { code:i32, }
-impl Drop for Token { fn drop(self~) { unsafe { putchar(self.code); } } }
+impl Drop for Token { fn drop(self~) { trust { putchar(self.code); } } }
 fn make(code:i32)->Token { return Token{code}; }
 fn consume(token:Token) {}
 fn forward(token:Token)->Token {

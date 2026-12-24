@@ -398,7 +398,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     );
                 }
                 if explicit.is_none()
-                    && let Some((tr_ref, tr_args, m_params, m_result)) =
+                    && let Some((tr_ref, tr_args, m_params, m_result, m_requires_trust)) =
                         self.items.trait_impls.iter().find_map(|imp| {
                             let impl_args = self.items.match_impl(imp, host_ty, self.types)?;
                             let tr = self.items.trait_decl(imp.trait_ref);
@@ -408,10 +408,25 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                     .iter()
                                     .map(|t| self.types.subst(*t, &impl_args))
                                     .collect();
-                                (imp.trait_ref, resolved_targs, m.params.clone(), m.result)
+                                (
+                                    imp.trait_ref,
+                                    resolved_targs,
+                                    m.params.clone(),
+                                    m.result,
+                                    m.requires_trust,
+                                )
                             })
                         })
                 {
+                    if m_requires_trust && self.in_unsafe == 0 {
+                        self.error(
+                            diag::TRUST_REQUIRED,
+                            span,
+                            format!(
+                                "calling `with trust` trait method `{mname}` requires a `trust {{ ... }}` block"
+                            ),
+                        );
+                    }
                     if arguments.len() != m_params.len() {
                         self.error(
                             diag::CALL_ARITY,
@@ -3291,6 +3306,16 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     };
                     let m_params = m.params.clone();
                     let m_result = m.result;
+                    let m_requires_trust = m.requires_trust;
+                    if m_requires_trust && self.in_unsafe == 0 {
+                        self.error(
+                            diag::TRUST_REQUIRED,
+                            span,
+                            format!(
+                                "calling `with trust` dyn trait method `{mname}` requires a `trust {{ ... }}` block"
+                            ),
+                        );
+                    }
                     if arguments.len() + 1 != m_params.len() {
                         self.error(
                             diag::CALL_ARITY,
@@ -3515,6 +3540,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 m.generics.len(),
                                 m.params.clone(),
                                 m.result,
+                                m.requires_trust,
                             ));
                             break 'search_bounds;
                         }
@@ -3543,6 +3569,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                     m.generics.len(),
                                     m.params.clone(),
                                     m.result,
+                                    m.requires_trust,
                                 )
                             })
                     });
@@ -3571,6 +3598,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                     m.generics.len(),
                                     m.params.clone(),
                                     m.result,
+                                    m.requires_trust,
                                 )
                             })
                     })
@@ -3578,7 +3606,18 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 try_lookup(self_ty, self.types)
             };
             let self_ty = resolved_self_ty;
-            if let Some((tr_ref, tr_args, m_generics_len, m_params, m_result)) = found_trait {
+            if let Some((tr_ref, tr_args, m_generics_len, m_params, m_result, m_requires_trust)) =
+                found_trait
+            {
+                if m_requires_trust && self.in_unsafe == 0 {
+                    self.error(
+                        diag::TRUST_REQUIRED,
+                        span,
+                        format!(
+                            "calling `with trust` trait method `{mname}` requires a `trust {{ ... }}` block"
+                        ),
+                    );
+                }
                 if arguments.len() + 1 != m_params.len() {
                     self.error(
                         diag::CALL_ARITY,
@@ -3813,7 +3852,20 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
         let callee_expr = self.auto_deref(callee_expr);
         let ct = self.types.shallow(callee_expr.ty);
-        if let TyData::FnPtr { params, result } = self.types.data(ct).clone() {
+        if let TyData::FnPtr {
+            params,
+            result,
+            requires_trust,
+            ..
+        } = self.types.data(ct).clone()
+        {
+            if requires_trust && self.in_unsafe == 0 {
+                self.error(
+                    diag::TRUST_REQUIRED,
+                    span,
+                    "calling a `with trust` function pointer requires a `trust { ... }` block",
+                );
+            }
             if arguments.len() != params.len() {
                 self.error(
                     diag::CALL_ARITY,
@@ -3851,6 +3903,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             let fn_ptr = self.types.intern(TyData::FnPtr {
                 params: param_tys,
                 result,
+                requires_trust: false,
+                sync_only: false,
             });
             self.unify(ct, fn_ptr, span);
             Expr {

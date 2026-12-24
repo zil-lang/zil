@@ -136,7 +136,7 @@ fn alloc_zero_bytes(n: i64) -> Vec<u8>!io.Error {
 fn query_env_into(wname: [u8]^, dst: Vec<u8>~, cap_units: u32) -> u32 {
     let view = dst.as_mut_slice();
     var written: u32 = 0u32;
-    unsafe { written = GetEnvironmentVariableW(wname[0]^, view[0]~, cap_units); }
+    trust { written = GetEnvironmentVariableW(wname[0]^, view[0]~, cap_units); }
     return written;
 }
 
@@ -146,7 +146,7 @@ fn get_env_utf8(name: [u8]^) -> Option<Vec<u8>>!io.Error {
     var probe: [u8; 2] = [0u8, 0u8];
     var needed: u32 = 0u32;
     var err: u32 = 0u32;
-    unsafe {
+    trust {
         needed = GetEnvironmentVariableW(wname_view[0]^, probe[0]~, 0u32);
         if needed == 0u32 { err = GetLastError(); }
     }
@@ -167,7 +167,7 @@ fn get_env_utf8(name: [u8]^) -> Option<Vec<u8>>!io.Error {
         let written = query_env_into(wname_view, wbuf~, cap);
         if written == 0u32 {
             var err2: u32 = 0u32;
-            unsafe { err2 = GetLastError(); }
+            trust { err2 = GetLastError(); }
             if err2 == 203u32 { return Option.<Vec<u8>>.None(); }
             if err2 == 0u32 {
                 let empty: Vec<u8> = Vec.new();
@@ -198,7 +198,7 @@ pub fn get(name: [u8]^) -> Option<Vec<u8>> {
 fn query_cwd_into(dst: Vec<u8>~, cap_units: u32) -> u32 {
     let view = dst.as_mut_slice();
     var written: u32 = 0u32;
-    unsafe { written = GetCurrentDirectoryW(cap_units, view[0]~); }
+    trust { written = GetCurrentDirectoryW(cap_units, view[0]~); }
     return written;
 }
 
@@ -206,7 +206,7 @@ fn query_cwd_into(dst: Vec<u8>~, cap_units: u32) -> u32 {
 pub fn current_dir() -> Vec<u8>!io.Error {
     var probe: [u8; 2] = [0u8, 0u8];
     var needed: u32 = 0u32;
-    unsafe { needed = GetCurrentDirectoryW(0u32, probe[0]~); }
+    trust { needed = GetCurrentDirectoryW(0u32, probe[0]~); }
     if needed == 0u32 { return .err(io.Error.Read); }
     var cap = needed;
     var attempts: i32 = 0;
@@ -225,18 +225,18 @@ pub fn current_dir() -> Vec<u8>!io.Error {
 
 fn copy_wide_from_c(dst: Vec<u8>~, src: c_handle, n_bytes: usize) {
     let view = dst.as_mut_slice();
-    unsafe { memcpy(view[0]~, src, n_bytes); }
+    trust { memcpy(view[0]~, src, n_bytes); }
 }
 
 fn get_cmdline_utf8() -> Vec<u8>!io.Error {
     var ptr = c_null();
-    unsafe { ptr = GetCommandLineW(); }
+    trust { ptr = GetCommandLineW(); }
     if ptr == c_null() {
         let empty: Vec<u8> = Vec.new();
         return empty;
     }
     var units_u: usize = 0usize;
-    unsafe { units_u = wcslen(ptr); }
+    trust { units_u = wcslen(ptr); }
     if u64(units_u) > 4611686018427387900u64 { return .err(io.Error.Capacity); }
     let units = i64(units_u);
     if units == 0 {
@@ -369,5 +369,5 @@ pub fn arg(index: i64) -> Option<Vec<u8>> {
 
 // Terminates the current process immediately with the given exit code.
 pub fn exit(code: i32) {
-    unsafe { _exit(code); }
+    trust { _exit(code); }
 }

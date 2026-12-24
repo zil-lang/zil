@@ -978,7 +978,7 @@ struct Token {
 }
 impl Drop for Token {
     fn drop(self~) {
-        unsafe { putchar(self.tag); }
+        trust { putchar(self.tag); }
     }
 }
 struct Holder {
@@ -1503,7 +1503,7 @@ struct Token {
 }
 impl Drop for Token {
     fn drop(self~) {
-        unsafe { putchar(self.tag); }
+        trust { putchar(self.tag); }
     }
 }
 struct Holder {
@@ -1554,7 +1554,7 @@ struct Token {
 }
 impl Drop for Token {
     fn drop(self~) {
-        unsafe { putchar(self.tag); }
+        trust { putchar(self.tag); }
     }
 }
 enum Slot {
@@ -1606,7 +1606,7 @@ struct Token {
 }
 impl Drop for Token {
     fn drop(self~) {
-        unsafe { putchar(self.tag); }
+        trust { putchar(self.tag); }
     }
 }
 struct Holder {
@@ -1755,7 +1755,7 @@ struct Token {
 }
 impl Drop for Token {
     fn drop(self~) {
-        unsafe { putchar(self.tag); }
+        trust { putchar(self.tag); }
     }
 }
 struct Holder {

@@ -1,7 +1,7 @@
 
 extern "C" fn putchar(x:i32)->i32;
 pub struct Ticket{code:i32,}
-impl Drop for Ticket{fn drop(self~) {unsafe{putchar(self.code);}}}
+impl Drop for Ticket{fn drop(self~) {trust{putchar(self.code);}}}
 pub struct State<F>{ticket:Ticket,pub callback:F,pub hits:i32,}
 pub fn pack<F:Fn~()->i32>(callback:F, code:i32)->State<F>{return State.<F>{ticket:Ticket{code:code},callback:callback,hits:0};}
 pub fn tick<G:Fn~()->i32>(state:State<G>)->State<G>{var next=state;let cb=next.callback~;next.hits=cb();return next;}

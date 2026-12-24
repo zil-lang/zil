@@ -7,7 +7,7 @@ fn no_memory()->i32!Fault{return .err(Fault.NoMemory);}
 fn consume(event:Event)->i32{return event.mark.n+i32(event.bytes.len());}
 fn run<F:Fn~(i32)->i32>(f:F~,event:Event)->i32{
     let body=move ()->i32=>consume(event);
-    unsafe{let result=c_with_callback(reg,close,f,body);return result.1;}
+    trust{let result=c_with_callback(reg,close,f,body);return result.1;}
 }
 fn prepare_and_run()->i32!Fault{
     let mark=Mark{n:3};

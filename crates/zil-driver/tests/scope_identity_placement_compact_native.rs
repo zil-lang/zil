@@ -454,7 +454,7 @@ struct Item {
 
 impl Drop for Item {
   fn drop(self~) {
-    unsafe {
+    trust {
       self.log.*.acc = self.log.*.acc * 10 + self.id;
     }
   }
@@ -467,7 +467,7 @@ struct @Bag {
 
 impl Drop for Bag {
   fn drop(self~) {
-    unsafe {
+    trust {
       self.log.*.acc = self.log.*.acc * 10 + 9;
     }
   }
@@ -513,7 +513,7 @@ struct Entry {
 
 impl Drop for Entry {
   fn drop(self~) {
-    unsafe {
+    trust {
       self.c.*.sum = self.c.*.sum + self.v;
     }
   }
@@ -839,7 +839,7 @@ struct Item {
 
 impl Drop for Item {
   fn drop(self~) {
-    unsafe {
+    trust {
       self.c.*.drops = self.c.*.drops + 1;
       self.c.*.sum = self.c.*.sum + self.v;
     }

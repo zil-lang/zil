@@ -367,7 +367,7 @@ fn main() -> i32 {
     x = 2;
     let mut_p: i32~& = x.~&;
     var read_back: i32 = 0;
-    unsafe {
+    trust {
         read_back = p_ro.*;
         mut_p.* = 42;
     }
@@ -386,7 +386,7 @@ fn main() -> i32 {
     var arr: [i32; 4] = [10, 20, 30, 40];
     let base: i32~& = arr[0].~&;
     var sum: i32 = 0;
-    unsafe {
+    trust {
         let p2: i32~& = base.add(2);
         p2.* = 35;
         let p3_ro: i32^& = base.cast_const().add(3);
@@ -401,7 +401,7 @@ fn main() -> i32 {
     let some_ptr: i32^&? = Option.<i32^&>.Some(x.^&);
     if none_ptr.is_some() || !some_ptr.is_some() { return 5; }
     var niche_val: i32 = 0;
-    unsafe {
+    trust {
         niche_val = some_ptr.unwrap().*;
     }
     if niche_val != 42 { return 6; }
@@ -449,7 +449,7 @@ fn main() -> i32 {
     var null_flag: i32 = 0;
     var nonnull_flag: i32 = 0;
     var roundtrip_ok: bool = false;
-    unsafe {
+    trust {
         res = c_read_and_bump(a.^&, b.~&);
         null_flag = c_is_null_ptr(Option.<i32^&>.None());
         nonnull_flag = c_is_null_ptr(Option.<i32^&>.Some(a.^&));
@@ -479,7 +479,7 @@ fn chaining_raw_ptr_and_reserved_trait_negatives_rejected() {
 fn main() -> i32 {
     var x: i32 = 1;
     let p: i32^& = x.^&;
-    unsafe { p.* = 2; }
+    trust { p.* = 2; }
     return x;
 }
 "#,
@@ -579,7 +579,7 @@ fn main() -> i32 { return 0; }
         r#"
 enum E { Fail, }
 fn bad() -> i32!E {
-    return .ok(1);
+    return error_ok(1);
 }
 fn main() -> i32 { return 0; }
 "#,

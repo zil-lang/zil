@@ -2037,9 +2037,17 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 result,
                 ..
             } => Some((kind, params, result, CallableSource::Direct)),
-            TyData::FnPtr { params, result } => {
-                Some((ClosureKind::Fn, params, result, CallableSource::FnPtr))
-            }
+            TyData::FnPtr {
+                params,
+                result,
+                requires_trust,
+                ..
+            } => (!requires_trust).then_some((
+                ClosureKind::Fn,
+                params,
+                result,
+                CallableSource::FnPtr,
+            )),
             TyData::Param(idx) => self
                 .decl
                 .generics
@@ -2241,11 +2249,60 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             return value;
         }
 
-        // 0b. Non-capturing closure -> function pointer coercion.
+        // 0b. Function pointer contract subtyping:
+        // - `with trust` is a caller obligation and may NEVER be erased (`true -> false` rejected).
+        // - `with sync` is a callee guarantee and may NEVER be fabricated (`false -> true` rejected).
+        // - Widening a safe fn ptr to `with trust` or dropping `with sync` is sound.
         if let (
             TyData::FnPtr {
                 params: wp,
                 result: wr,
+                requires_trust: w_trust,
+                sync_only: w_sync,
+            },
+            TyData::FnPtr {
+                params: gp,
+                result: gr,
+                requires_trust: g_trust,
+                sync_only: g_sync,
+            },
+        ) = (&ed, &vd)
+            && (*w_trust != *g_trust || *w_sync != *g_sync)
+        {
+            if *g_trust && !*w_trust {
+                self.error(
+                    diag::TYPE_MISMATCH,
+                    span,
+                    "cannot erase `with trust` contract from function pointer",
+                );
+                return value;
+            }
+            if !*g_sync && *w_sync {
+                self.error(
+                    diag::TYPE_MISMATCH,
+                    span,
+                    "cannot pass non-`with sync` function where `with sync` function pointer is required",
+                );
+                return value;
+            }
+            if gp.len() == wp.len() {
+                for (g, w) in gp.iter().zip(wp) {
+                    self.unify(*g, *w, span);
+                }
+                self.unify(*gr, *wr, span);
+                let mut coerced = value;
+                coerced.ty = expected;
+                return coerced;
+            }
+        }
+
+        // 0b'. Non-capturing closure -> function pointer coercion.
+        if let (
+            TyData::FnPtr {
+                params: wp,
+                result: wr,
+                sync_only: w_sync,
+                ..
             },
             TyData::Closure {
                 id,
@@ -2257,6 +2314,17 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             && matches!(&value.kind, ExprKind::Closure { captures, .. } if captures.is_empty())
             && gp.len() == wp.len()
         {
+            if *w_sync
+                && let Some(cdef) = self.closures.get(id.0 as usize)
+                && finalize::expr_contains_suspend(&cdef.body)
+            {
+                self.error(
+                    diag::TYPE_MISMATCH,
+                    span,
+                    "closure that may suspend cannot coerce to `with sync` function pointer",
+                );
+                return value;
+            }
             for (g, w) in gp.iter().zip(wp) {
                 self.unify(*g, *w, span);
             }
@@ -2901,6 +2969,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
 
     fn fn_value(&mut self, f: FnRef, span: Span) -> Expr {
         let decl = self.items.func(f);
+        let requires_trust = decl.requires_trust;
+        let sync_only = decl.sync_only;
         let type_args: Vec<Ty> = (0..decl.generics.len())
             .map(|_| self.types.fresh(VarKind::General))
             .collect();
@@ -2910,7 +2980,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             .map(|p| self.types.subst(p.ty, &type_args))
             .collect();
         let result = self.types.subst(decl.result, &type_args);
-        let ty = self.types.intern(TyData::FnPtr { params, result });
+        let ty = self.types.intern(TyData::FnPtr {
+            params,
+            result,
+            requires_trust,
+            sync_only,
+        });
         Expr {
             kind: ExprKind::FnRef { func: f, type_args },
             ty,
@@ -3100,7 +3175,7 @@ pub(crate) fn check_opaque_return_cycles(
                     collect_opaque_deps(a, types, visited, out);
                 }
             }
-            TyData::FnPtr { params, result } => {
+            TyData::FnPtr { params, result, .. } => {
                 for &p in params {
                     collect_opaque_deps(p, types, visited, out);
                 }

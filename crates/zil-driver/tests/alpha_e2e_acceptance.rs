@@ -373,7 +373,7 @@ extern "C" fn putchar(value: i32) -> i32;
 struct Guard { tag: i32, }
 impl Drop for Guard {
     fn drop(self~) {
-        unsafe { putchar(self.tag); }
+        trust { putchar(self.tag); }
     }
 }
 
@@ -435,7 +435,7 @@ extern "C" fn putchar(value: i32) -> i32;
 struct Tag { ch: i32, }
 impl Drop for Tag {
     fn drop(self~) {
-        unsafe { putchar(self.ch); }
+        trust { putchar(self.ch); }
     }
 }
 
@@ -651,7 +651,7 @@ const LEN: usize = BASE * 2 + 1;
 const BONUS: i32 = 10;
 
 struct Tag { code: i32, }
-impl Drop for Tag { fn drop(self~) { unsafe { putchar(self.code); } } }
+impl Drop for Tag { fn drop(self~) { trust { putchar(self.code); } } }
 
 struct Counter { cur: i32, limit: i32, }
 trait Next { fn next(self: Self~) -> Option<i32>; }
@@ -668,13 +668,13 @@ impl Next for Counter {
 
 fn test_defer(early: bool) -> i32 {
     let t1 = Tag { code: 65 }; // 'A'
-    defer { unsafe { putchar(66); } } // 'B'
+    defer { trust { putchar(66); } } // 'B'
     let t2 = Tag { code: 67 }; // 'C'
-    defer { unsafe { putchar(68); } } // 'D'
+    defer { trust { putchar(68); } } // 'D'
     if early {
         return t1.code + t2.code;
     }
-    unsafe { putchar(69); } // 'E'
+    trust { putchar(69); } // 'E'
     return 0;
 }
 
@@ -887,7 +887,7 @@ fn nested_closures_generic_impl_fn_and_higher_order_task_transport() {
 extern "C" fn putchar(value: i32) -> i32;
 
 struct Token { tag: i32, }
-impl Drop for Token { fn drop(self~) { unsafe { putchar(self.tag); } } }
+impl Drop for Token { fn drop(self~) { trust { putchar(self.tag); } } }
 
 fn make_box<T>(value: T) -> #Fn() -> T {
     return move () -> T => value;
@@ -1357,9 +1357,9 @@ fn work() -> i32 {
             return sum + 57;
         };
         // 8 + 57 = 65 ('A')
-        unsafe { putchar(f()); }
+        trust { putchar(f()); }
     }
-    unsafe { putchar(66); }
+    trust { putchar(66); }
     return 0;
 }
 

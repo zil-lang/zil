@@ -332,7 +332,7 @@ fn collect_implied_bounds_from_ty(
                 changed = true;
             }
         }
-        TyData::FnPtr { params, result } | TyData::ImplCallable { params, result, .. } => {
+        TyData::FnPtr { params, result, .. } | TyData::ImplCallable { params, result, .. } => {
             for p in params {
                 if collect_implied_bounds_from_ty(
                     p,
@@ -1971,6 +1971,11 @@ pub(super) fn collect_trait<'a>(
                         .iter()
                         .any(|it| matches!(it, ast::ContractItem::Sync(_)))
                 });
+                let requires_trust = f.with_contract.as_ref().is_some_and(|c| {
+                    c.items
+                        .iter()
+                        .any(|it| matches!(it, ast::ContractItem::Trust(_)))
+                });
                 let mut scope_contracts = Vec::new();
                 if let Some(c) = &f.with_contract {
                     let resolve_adt = |prefix: &[String]| -> Option<String> {
@@ -2025,6 +2030,7 @@ pub(super) fn collect_trait<'a>(
                     params,
                     result,
                     sync_only,
+                    requires_trust,
                     scope_contracts,
                     must_use,
                     default_ast: if matches!(f.body, ast::FunctionBody::Declaration) {

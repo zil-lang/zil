@@ -100,6 +100,7 @@ pub struct EffectiveCallbackBound {
     pub param_index: usize,
     pub scope_perms: Vec<EffectiveScopePerm>,
     pub sync_only: bool,
+    pub requires_trust: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,6 +211,7 @@ pub struct EffectiveFnSig {
     pub scope_contracts: Vec<EffectiveScopePerm>,
     pub callback_bounds: Vec<EffectiveCallbackBound>,
     pub may_suspend: bool,
+    pub requires_trust: bool,
     /// Conditional suspension dependencies on generic parameters (`spec/async.md §3.2`).
     pub suspend_conditions: Vec<EffectiveSuspendCondition>,
     /// Explicit and conditional domain-borrow dependencies across suspension/return boundaries
@@ -224,6 +226,8 @@ pub struct EffectiveTraitSig {
     pub name: String,
     /// Map from trait method name to `sync_only` (`with sync`) contract bit.
     pub method_sync_only: BTreeMap<String, bool>,
+    /// Map from trait method name to `requires_trust` (`with trust`) contract bit.
+    pub method_requires_trust: BTreeMap<String, bool>,
     /// Map from trait method name to declared `with @...` scope contracts.
     pub method_scope_contracts: BTreeMap<String, Vec<EffectiveScopePerm>>,
     /// Map from trait method name to optional `#[must_use]` policy.
@@ -453,13 +457,13 @@ impl EffectiveModuleSignature {
             h.update(&(func.callback_bounds.len() as u64).to_le_bytes());
             for cb in &func.callback_bounds {
                 h.update(&(cb.param_index as u64).to_le_bytes());
-                h.update(&[u8::from(cb.sync_only)]);
+                h.update(&[u8::from(cb.sync_only), u8::from(cb.requires_trust)]);
                 h.update(&(cb.scope_perms.len() as u64).to_le_bytes());
                 for sp in &cb.scope_perms {
                     hash_scope_perm(&mut h, sp);
                 }
             }
-            h.update(&[u8::from(func.may_suspend)]);
+            h.update(&[u8::from(func.may_suspend), u8::from(func.requires_trust)]);
             h.update(&(func.suspend_conditions.len() as u64).to_le_bytes());
             for cond in &func.suspend_conditions {
                 match cond {
@@ -536,6 +540,11 @@ impl EffectiveModuleSignature {
             for (mname, &sync_only) in &tr.method_sync_only {
                 hash_str(&mut h, mname);
                 h.update(&[u8::from(sync_only)]);
+            }
+            h.update(&(tr.method_requires_trust.len() as u64).to_le_bytes());
+            for (mname, &requires_trust) in &tr.method_requires_trust {
+                hash_str(&mut h, mname);
+                h.update(&[u8::from(requires_trust)]);
             }
             h.update(&(tr.method_scope_contracts.len() as u64).to_le_bytes());
             for (mname, perms) in &tr.method_scope_contracts {
@@ -965,6 +974,7 @@ pub fn extract_effective_signature(
                 scope_contracts,
                 callback_bounds,
                 may_suspend,
+                requires_trust: fdecl.requires_trust,
                 suspend_conditions,
                 domain_borrow_deps,
                 must_use: fdecl.must_use.clone(),
@@ -984,6 +994,7 @@ pub fn extract_effective_signature(
                 .map(|gp| gp.name.as_str())
                 .collect();
             let mut method_sync_only = BTreeMap::new();
+            let mut method_requires_trust = BTreeMap::new();
             let mut method_scope_contracts = BTreeMap::new();
             let mut method_must_use = BTreeMap::new();
             for member in &tr.members {
@@ -993,7 +1004,13 @@ pub fn extract_effective_signature(
                             .iter()
                             .any(|it| matches!(it, ast::ContractItem::Sync(_)))
                     });
+                    let is_trust = f.with_contract.as_ref().is_some_and(|c| {
+                        c.items
+                            .iter()
+                            .any(|it| matches!(it, ast::ContractItem::Trust(_)))
+                    });
                     method_sync_only.insert(f.name.clone(), is_sync);
+                    method_requires_trust.insert(f.name.clone(), is_trust);
                     let mut dummy_diags = Vec::new();
                     method_must_use.insert(
                         f.name.clone(),
@@ -1038,6 +1055,7 @@ pub fn extract_effective_signature(
                 EffectiveTraitSig {
                     name: tr.name.clone(),
                     method_sync_only,
+                    method_requires_trust,
                     method_scope_contracts,
                     method_must_use,
                 },
@@ -1197,6 +1215,12 @@ pub fn check_effective_sig_compat(
             breaks.push(EffectiveSigBreak::GainedObligation {
                 item: name.clone(),
                 obligation: "#[must_use]",
+            });
+        }
+        if !old_fn.requires_trust && new_fn.requires_trust {
+            breaks.push(EffectiveSigBreak::GainedObligation {
+                item: name.clone(),
+                obligation: "with trust",
             });
         }
         // Contravariant generic parameter bounds (covers named `<T: ...>` and anonymous `#Trait`):
@@ -1466,6 +1490,22 @@ pub fn check_effective_sig_compat(
                         .to_string(),
                 });
             }
+            let old_trust = old_tr
+                .method_requires_trust
+                .get(mname)
+                .copied()
+                .unwrap_or(false);
+            let new_trust = new_tr
+                .method_requires_trust
+                .get(mname)
+                .copied()
+                .unwrap_or(false);
+            if !old_trust && new_trust {
+                breaks.push(EffectiveSigBreak::GainedObligation {
+                    item: item.clone(),
+                    obligation: "with trust",
+                });
+            }
             let old_mu = old_tr.method_must_use.get(mname).and_then(|o| o.as_ref());
             let new_mu = new_tr.method_must_use.get(mname).and_then(|o| o.as_ref());
             if old_mu.is_none() && new_mu.is_some() {
@@ -1684,9 +1724,11 @@ fn extract_callback_bounds(
         if let Some(contract) = find_fn_type_with_contract(&p.ty) {
             let mut scope_perms = Vec::new();
             let mut sync_only = false;
+            let mut requires_trust = false;
             for item in &contract.items {
                 match item {
                     ast::ContractItem::Sync(_) => sync_only = true,
+                    ast::ContractItem::Trust(_) => requires_trust = true,
                     ast::ContractItem::Access(access) => {
                         if let ast::AccessTarget::Scope(sr) = &access.scope {
                             let ridx = sr
@@ -1710,6 +1752,7 @@ fn extract_callback_bounds(
                 param_index: idx,
                 scope_perms,
                 sync_only,
+                requires_trust,
             });
         }
     }
@@ -1921,7 +1964,7 @@ fn accumulate_variances(
                 }
             }
         }
-        TyData::FnPtr { params, result } => {
+        TyData::FnPtr { params, result, .. } => {
             for p in params {
                 accumulate_variances(*p, pos.invert(), types, ty_vars, reg_vars);
             }
@@ -2168,16 +2211,34 @@ fn format_ty_canonical(ty: Ty, items: &Items<'_>, types: &Types) -> String {
             }
         }
         TyData::Opaque(k) => format!("Opaque({k:?})"),
-        TyData::FnPtr { params, result } => {
+        TyData::FnPtr {
+            params,
+            result,
+            requires_trust,
+            sync_only,
+        } => {
             let ps: Vec<String> = params
                 .iter()
                 .map(|p| format_ty_canonical(*p, items, types))
                 .collect();
-            format!(
+            let mut s = format!(
                 "fn({})->{}",
                 ps.join(","),
                 format_ty_canonical(*result, items, types)
-            )
+            );
+            if *sync_only || *requires_trust {
+                s.push_str(" with ");
+                if *sync_only {
+                    s.push_str("sync");
+                    if *requires_trust {
+                        s.push(',');
+                    }
+                }
+                if *requires_trust {
+                    s.push_str("trust");
+                }
+            }
+            s
         }
         TyData::OpaqueReturn { .. } => "#opaque".to_string(),
         TyData::ImplCallable { .. } => "#opaque_callable".to_string(),

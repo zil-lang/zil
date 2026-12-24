@@ -9,7 +9,7 @@ pub fn monotonic_ns() -> u64 {
     var freq: i64 = 0;
     var ok_c: i32 = 0;
     var ok_f: i32 = 0;
-    unsafe {
+    trust {
         ok_c = QueryPerformanceCounter(counter~);
         ok_f = QueryPerformanceFrequency(freq~);
     }
@@ -32,7 +32,7 @@ pub fn sleep_ms(ms: u64) {
         if step > max_chunk {
             step = max_chunk;
         }
-        unsafe { Sleep(u32(step)); }
+        trust { Sleep(u32(step)); }
         remaining -= step;
     }
 }

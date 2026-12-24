@@ -12,7 +12,7 @@ fn main()->i32 {
         key+=1;
     }
     let capacity=collections.map_capacity(map^);
-    unsafe{probe_fail_next();}
+    trust{probe_fail_next();}
     collections.map_insert(map~,8,108) match {
         .ok(_)=>{return 2;},
         .err(_)=>{}

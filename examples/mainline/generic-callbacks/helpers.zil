@@ -21,4 +21,4 @@ pub fn stamp<T: Copy, F: Fn~([u8]~) -> i32>(
 pub fn duplicate<T: Copy>(value: T) -> (T, T) { return (value, value); }
 
 extern "C" fn putchar(value: i32) -> i32;
-pub fn emit(value: i32) { unsafe { putchar(value); } }
+pub fn emit(value: i32) { trust { putchar(value); } }

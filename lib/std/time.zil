@@ -11,7 +11,7 @@ extern "C" fn nanosleep(req:Timespec^&,rem:Timespec~&)->i32;
 pub fn monotonic_ns()->u64 {
     var ts=Timespec{tv_sec:0,tv_nsec:0};
     var status:i32=-1;
-    unsafe{status=clock_gettime(1,ts~);}
+    trust{status=clock_gettime(1,ts~);}
     if status!=0 || ts.tv_sec<0 || ts.tv_nsec<0 {return 0u64;}
     return u64(ts.tv_sec)*1000000000u64+u64(ts.tv_nsec);
 }
@@ -22,7 +22,7 @@ pub fn sleep_ms(ms:u64) {
     var rem=Timespec{tv_sec:0,tv_nsec:0};
     loop {
         var status:i32=0;
-        unsafe{status=nanosleep(req^,rem~);}
+        trust{status=nanosleep(req^,rem~);}
         if status==0 {break;}
         if rem.tv_sec<0 || rem.tv_nsec<0 || (rem.tv_sec==0 && rem.tv_nsec==0) {break;}
         req=rem;

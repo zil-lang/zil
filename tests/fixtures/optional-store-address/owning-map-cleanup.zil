@@ -3,7 +3,7 @@ import std.owning_entries;
 extern "C" fn putchar(value: i32) -> i32;
 
 struct Ticket { code: i32, }
-impl Drop for Ticket { fn drop(self~) { unsafe { putchar(self.code); } } }
+impl Drop for Ticket { fn drop(self~) { trust { putchar(self.code); } } }
 
 struct Key { ticket: Ticket, id: i64, }
 impl owning_map.KeyEq for Key { fn same(self: Self^, other: Self^) -> bool { return self.id == other.id; } }

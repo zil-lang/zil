@@ -1,6 +1,6 @@
 extern "C" fn putchar(value:i32)->i32;
 struct Mark {code:i32,}
-impl Drop for Mark {fn drop(self~) {unsafe{putchar(self.code);}}}
+impl Drop for Mark {fn drop(self~) {trust{putchar(self.code);}}}
 pub trait Eq {fn same(self:Self^,other:Self^)->bool;}
 pub trait Hash {fn hash(self:Self^)->i32;}
 struct Item {mark:Mark, value:i32,}

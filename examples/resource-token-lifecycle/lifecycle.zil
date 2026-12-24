@@ -1,7 +1,7 @@
 extern "C" fn putchar(value: i32) -> i32;
 struct Token { code: i32, }
 impl Drop for Token {
-    fn drop(self~) { unsafe { putchar(self.code); } }
+    fn drop(self~) { trust { putchar(self.code); } }
 }
 fn make(code: i32) -> Token {
     return Token { code };

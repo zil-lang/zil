@@ -121,7 +121,7 @@ pub fn source(program: &Value, mutation: bool) -> Result<String, String> {
     Ok(format!(
         r#"
 extern "C" fn putchar(c:i32)->i32;
-fn emit(c:i32){{unsafe{{putchar(c);}}}}
+fn emit(c:i32){{trust{{putchar(c);}}}}
 fn digit(v:i64){{if v<10 {{emit(i32(v+48));}}else{{emit(i32(v+55));}}}}
 fn hex(v:i64){{digit(v/16);digit(v%16);}}
 fn dump(b:ByteBuffer,ok:bool){{

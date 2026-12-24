@@ -1,6 +1,6 @@
 extern "C" fn putchar(value:i32)->i32;
 struct Ticket{code:i32,}
-impl Drop for Ticket{fn drop(self~) {unsafe{putchar(self.code);}}}
+impl Drop for Ticket{fn drop(self~) {trust{putchar(self.code);}}}
 struct View<@a>{value:i32^a,}
 fn identity<T>(value:T)->T{return value;}
 fn sum<@a>(input:i32^a)->i32{

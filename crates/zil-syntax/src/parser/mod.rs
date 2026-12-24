@@ -107,6 +107,7 @@ fn make_parser<'a>(
         allow_binding_qq_eq_split: false,
         consumed_binding_qq_eq: false,
         allow_range_infix: true,
+        allow_fn_type_with_contract: true,
         legacy_09_compat,
     }
 }
@@ -135,6 +136,9 @@ struct Parser<'a> {
     /// False only for the top-level start expression inside `[...]` / `?[...]` so
     /// `a[i ?? 0]` and `a[lo..=hi]` share one unified bracket parser.
     allow_range_infix: bool,
+    /// False directly in unparenthesized function return position (`fn f() -> fn() -> i32 with trust`)
+    /// so trailing `with ...` attaches to the outer declaration; parentheses restore `true`.
+    allow_fn_type_with_contract: bool,
     /// Internal-only flag for `zil fix` AST migration from 0.9 surface syntax.
     legacy_09_compat: bool,
 }
@@ -252,13 +256,16 @@ impl Parser<'_> {
         let saved = self.soft_newlines;
         let saved_qq = self.allow_binding_qq_eq_split;
         let saved_range = self.allow_range_infix;
+        let saved_fn_contract = self.allow_fn_type_with_contract;
         self.soft_newlines = if self.legacy_09_compat { soft } else { true };
         self.allow_binding_qq_eq_split = false;
         self.allow_range_infix = true;
+        self.allow_fn_type_with_contract = true;
         let result = f(self);
         self.soft_newlines = saved;
         self.allow_binding_qq_eq_split = saved_qq;
         self.allow_range_infix = saved_range;
+        self.allow_fn_type_with_contract = saved_fn_contract;
         result
     }
     fn synthetic_nodes(&mut self, count: usize, span: Span) -> P<()> {
@@ -409,6 +416,7 @@ fn keyword(text: &str) -> bool {
             | "loop"
             | "match"
             | "with"
+            | "trust"
             | "unsafe"
             | "break"
             | "continue"
@@ -445,6 +453,7 @@ fn item_keyword(text: &str) -> bool {
         "fn" | "pub"
             | "import"
             | "syntax"
+            | "trust"
             | "extern"
             | "struct"
             | "resource"
@@ -775,7 +784,7 @@ mod tests {
                     }\n\
                     20\n\
                 };\n\
-                let b = unsafe { x + 1 };\n\
+                let b = trust { x + 1 };\n\
                 let c = x match { 0 => 1, _ => { let t = a + b; t } } |> inc;\n\
                 c\n\
             }",

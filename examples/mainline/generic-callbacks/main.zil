@@ -7,7 +7,7 @@ fn main() -> i32 {
     let checked = portable.check();
     if checked != 0 { return checked; }
     var input = 0;
-    unsafe { input = getchar(); }
+    trust { input = getchar(); }
     if input < 48 || input > 55 { return 9; }
     var values = [65u8, 97u8];
     var callback = factory.make();

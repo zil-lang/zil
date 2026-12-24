@@ -509,13 +509,20 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         return self.err_expr(span);
                     };
                     let decl = self.items.func(f);
+                    let requires_trust = decl.requires_trust;
+                    let sync_only = decl.sync_only;
                     let params: Vec<Ty> = decl
                         .params
                         .iter()
                         .map(|p| self.types.subst(p.ty, &type_args))
                         .collect();
                     let result = self.types.subst(decl.result, &type_args);
-                    let ty = self.types.intern(TyData::FnPtr { params, result });
+                    let ty = self.types.intern(TyData::FnPtr {
+                        params,
+                        result,
+                        requires_trust,
+                        sync_only,
+                    });
                     return Expr {
                         kind: ExprKind::FnRef { func: f, type_args },
                         ty,
@@ -1250,6 +1257,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 | TyData::FnPtr {
                     params: ep,
                     result: er,
+                    ..
                 } = &ed
                     && ep.len() == params.len()
                 {
@@ -2004,9 +2012,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             TyData::RawPtr { pointee, .. } => {
                 if self.in_unsafe == 0 {
                     self.error(
-                        "E-UNSAFE-REQUIRED",
+                        diag::TRUST_REQUIRED,
                         span,
-                        "dereferencing a raw pointer requires an `unsafe` block",
+                        "dereferencing a raw pointer requires a `trust { ... }` block",
                     );
                 }
                 if matches!(

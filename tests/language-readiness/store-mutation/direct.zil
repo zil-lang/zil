@@ -17,6 +17,6 @@ fn main()->i32 {
     if !left.reserve(4) { return 4; }
     let reread=left.at(0);
     if reread.value!=46 || reread.other!=7 { return 5; }
-    unsafe { putchar(77);putchar(85);putchar(84);putchar(10); }
+    trust { putchar(77);putchar(85);putchar(84);putchar(10); }
     return 0;
 }

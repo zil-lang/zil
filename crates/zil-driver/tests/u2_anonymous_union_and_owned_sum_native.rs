@@ -229,7 +229,7 @@ fn u2_anonymous_union_owning_drop_trace_native() {
 extern "C" fn putchar(code: i32) -> i32;
 
 fn emit(code: i32) {
-    unsafe { putchar(code); }
+    trust { putchar(code); }
 }
 
 struct ResA {

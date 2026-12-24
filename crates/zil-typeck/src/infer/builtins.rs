@@ -7,14 +7,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         arguments: &[ast::Argument],
         span: Span,
     ) -> Expr {
-        if self.in_unsafe == 0 {
+        let decl: ForeignDeclInfo = self.items.foreign(f).clone();
+        if (!decl.trusted || decl.requires_trust) && self.in_unsafe == 0 {
             self.error(
                 diag::FFI_UNSAFE,
                 span,
-                "calling an `extern \"C\"` function requires an `unsafe` block",
+                "calling an `extern \"C\"` function requires a `trust { ... }` block",
             );
         }
-        let decl: ForeignDeclInfo = self.items.foreign(f).clone();
         if matches!(
             decl.callback_role,
             Some(
@@ -1181,7 +1181,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 let f_ty = self.types.shallow(f_expr.ty);
                 let ret_ty = match self.types.data(f_ty).clone() {
                     TyData::Closure { params, result, .. } if params.is_empty() => result,
-                    TyData::FnPtr { params, result } if params.is_empty() => result,
+                    TyData::FnPtr {
+                        params,
+                        result,
+                        requires_trust: false,
+                        ..
+                    } if params.is_empty() => result,
                     TyData::Unit
                     | TyData::Bool
                     | TyData::Never
@@ -1576,7 +1581,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 };
                 let fn_expr = self.infer(&fn_arg.value);
                 let fn_ty = self.normalize(fn_expr.ty);
-                let TyData::FnPtr { params, result } = self.types.data(fn_ty).clone() else {
+                let TyData::FnPtr {
+                    params,
+                    result,
+                    requires_trust,
+                    ..
+                } = self.types.data(fn_ty).clone()
+                else {
                     self.error(
                         diag::FFI_DECLARATION,
                         fn_arg.span,
@@ -1584,6 +1595,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     );
                     return Some(self.err_expr(span));
                 };
+                if requires_trust {
+                    self.error(
+                        diag::FFI_DECLARATION,
+                        fn_arg.span,
+                        "`c_callback` cannot accept a `with trust` function; wrap it in a safe trampoline with an explicit `trust { ... }` block",
+                    );
+                    return Some(self.err_expr(span));
+                }
                 let is_c_scalar = |this: &mut Self, t: Ty| {
                     let nt = this.normalize(t);
                     matches!(
@@ -1868,11 +1887,22 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         span: Span,
     ) -> Expr {
         let decl = self.items.func(f);
+        let decl_name = decl.name.clone();
+        let decl_requires_trust = decl.requires_trust;
         let param_tys: Vec<Ty> = decl.params.iter().map(|p| p.ty).collect();
         let result = decl.result;
         let region_count = decl.region_params.len();
         let result_scope_param = decl.result_scope_param;
         let placing_scope_params = decl.placing_scope_params.clone();
+        if decl_requires_trust && self.in_unsafe == 0 {
+            self.error(
+                diag::TRUST_REQUIRED,
+                span,
+                format!(
+                    "calling `with trust` function `{decl_name}` requires a `trust {{ ... }}` block"
+                ),
+            );
+        }
         let rec_n = usize::from(receiver.is_some());
         if param_tys.len() != arguments.len() + rec_n {
             self.error(
@@ -1963,6 +1993,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     self.types.intern(TyData::FnPtr {
                         params: exp_params,
                         result: exp_ret,
+                        requires_trust: false,
+                        sync_only: false,
                     })
                 } else {
                     expected

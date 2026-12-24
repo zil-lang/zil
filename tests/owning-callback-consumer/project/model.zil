@@ -1,7 +1,7 @@
 extern "C" fn getchar()->i32;
 extern "C" fn putchar(n:i32)->i32;
-pub fn read()->i32{unsafe{return getchar();}}
-pub fn emit(n:i32){unsafe{putchar(n);}}
+pub fn read()->i32{trust{return getchar();}}
+pub fn emit(n:i32){trust{putchar(n);}}
 pub struct Mark{pub code:i32,}
 impl Drop for Mark{fn drop(self~) {emit(self.code);}}
 pub enum Fault{NoMemory,Cancelled,}

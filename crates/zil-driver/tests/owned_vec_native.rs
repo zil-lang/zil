@@ -116,7 +116,7 @@ pub struct Tracker {
 
 impl Drop for Tracker {
     fn drop(self: Self~) {
-        unsafe {
+        trust {
             self.counter.* = self.counter.* + self.weight;
         }
     }
@@ -486,7 +486,7 @@ extern "C" fn zil_test_set_vec_hdr(hdr: c_void~&, val: i64);
 
 pub fn main() -> i32 {{
     var v: Vec<i64> = Vec.new();
-    unsafe {{
+    trust {{
         // Set `len = cap = {cap_val}` on a null-data Vec header to test the
         // grow-path overflow guards without requiring exabytes of RAM.
         let hdr: c_void~& = v.~&;

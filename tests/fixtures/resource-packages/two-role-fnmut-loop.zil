@@ -18,4 +18,4 @@ fn apply<@s>(left:Tag<@s>^)->i32{
     return dispatch(f~,g~,left,3);
 }
 fn setup<@s>(x:i64^s)->i32{let tag:Tag<@s>=Tag.<@s>{p:x};return apply(tag^);}
-fn main()->i32{let x:i64=21;let n=setup(x^);unsafe{putchar(48+n/10);putchar(48+n%10);putchar(10);}return 0;}
+fn main()->i32{let x:i64=21;let n=setup(x^);trust{putchar(48+n/10);putchar(48+n%10);putchar(10);}return 0;}

@@ -14,22 +14,22 @@ import std.io;
 pub enum Error { Empty, Invalid, Range, Allocation, Locale, Format, }
 pub struct Decimal { pub bytes: [u8; 64], pub len: i64, }
 struct Errno { saved: i32, }
-impl Drop for Errno { fn drop(self: Self~) { unsafe { zil_glibc_errno_exchange(self.saved); } } }
+impl Drop for Errno { fn drop(self: Self~) { trust { zil_glibc_errno_exchange(self.saved); } } }
 fn errno() -> Errno {
     var saved: i32 = 0;
-    unsafe { saved = zil_glibc_errno_exchange(0); }
+    trust { saved = zil_glibc_errno_exchange(0); }
     return Errno { saved: saved };
 }
 struct Locale { handle: c_handle, previous: c_handle, }
-impl Drop for Locale { fn drop(self: Self~) { unsafe { uselocale(self.previous); freelocale(self.handle); } } }
+impl Drop for Locale { fn drop(self: Self~) { trust { uselocale(self.previous); freelocale(self.handle); } } }
 fn locale() -> Locale!Error {
     let name = [67u8, 0u8];
     var handle = c_null();
     var previous = c_null();
-    unsafe { handle = newlocale(2, name[0]^, c_null()); }
+    trust { handle = newlocale(2, name[0]^, c_null()); }
     if handle == c_null() { return .err(Error.Locale); }
-    unsafe { previous = uselocale(handle); }
-    if previous == c_null() { unsafe { freelocale(handle); }; return .err(Error.Locale); }
+    trust { previous = uselocale(handle); }
+    if previous == c_null() { trust { freelocale(handle); }; return .err(Error.Locale); }
     return Locale { handle: handle, previous: previous };
 }
 // The complete syntax is checked before calling a converter with null endptr.
@@ -99,7 +99,7 @@ pub fn parse_f64(source: [u8]^) -> f64!Error {
     let scope = locale()!;
     var value: f64 = 0.0;
     var status: i32 = 0;
-    unsafe { zil_glibc_errno_exchange(0); value = strtod_l(view[0]^, c_null(), scope.handle); status = zil_glibc_errno_exchange(0); }
+    trust { zil_glibc_errno_exchange(0); value = strtod_l(view[0]^, c_null(), scope.handle); status = zil_glibc_errno_exchange(0); }
     if value > 1.7976931348623157e308 || value < -1.7976931348623157e308 || (nonzero && value == 0.0) || (status == 34 && (value == 1.7976931348623157e308 || value == -1.7976931348623157e308)) { return .err(Error.Range); }
     return value;
 }
@@ -116,7 +116,7 @@ pub fn parse_f32(source: [u8]^) -> f32!Error {
     let scope = locale()!;
     var value: f32 = 0.0f32;
     var status: i32 = 0;
-    unsafe { zil_glibc_errno_exchange(0); value = strtof_l(view[0]^, c_null(), scope.handle); status = zil_glibc_errno_exchange(0); }
+    trust { zil_glibc_errno_exchange(0); value = strtof_l(view[0]^, c_null(), scope.handle); status = zil_glibc_errno_exchange(0); }
     if value > 3.4028234663852886e38f32 || value < -3.4028234663852886e38f32 || (nonzero && value == 0.0f32) || (status == 34 && (value == 3.4028234663852886e38f32 || value == -3.4028234663852886e38f32)) { return .err(Error.Range); }
     return value;
 }
@@ -128,7 +128,7 @@ pub fn format_f64(value: f64) -> Decimal!Error {
     let format = [37u8, 46u8, 49u8, 55u8, 103u8, 0u8];
     var bytes = io.empty_buffer();
     var count: i32 = 0;
-    unsafe { count = strfromd(bytes~, 64, format[0]^, value); }
+    trust { count = strfromd(bytes~, 64, format[0]^, value); }
     if count < 0 || count >= 64 { return .err(Error.Format); }
     return Decimal { bytes: bytes, len: i64(count) };
 }
@@ -138,7 +138,7 @@ pub fn format_f32(value: f32) -> Decimal!Error {
     let format = [37u8, 46u8, 57u8, 103u8, 0u8];
     var bytes = io.empty_buffer();
     var count: i32 = 0;
-    unsafe { count = strfromf(bytes~, 64, format[0]^, value); }
+    trust { count = strfromf(bytes~, 64, format[0]^, value); }
     if count < 0 || count >= 64 { return .err(Error.Format); }
     return Decimal { bytes: bytes, len: i64(count) };
 }

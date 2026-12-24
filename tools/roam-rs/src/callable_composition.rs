@@ -161,7 +161,7 @@ pub fn source(program: &Value, fault: bool) -> Result<String, String> {
     Ok(format!(
         r#"
 extern "C" fn putchar(code:i32)->i32;
-fn emit(code:i32){{unsafe{{putchar(code);}}}}
+fn emit(code:i32){{trust{{putchar(code);}}}}
 enum Fault{{Decode,Prepare,}}
 enum OtherFault{{Decode,Prepare,}}
 struct Token{{code:i32,}}

@@ -31,7 +31,11 @@ pub enum ItemKind {
     Impl(ImplBlock),
     TypeAlias(TypeAlias),
     Const(ConstDecl),
-    Extern { abi: String, function: Function },
+    Extern {
+        abi: String,
+        trusted: bool,
+        function: Function,
+    },
     Meta(MetaItem),
 }
 
@@ -158,6 +162,8 @@ pub struct Contract {
 pub enum ContractItem {
     /// `with sync` (`Contract{sync}`).
     Sync(Span),
+    /// `with trust` (`Contract{trust}`).
+    Trust(Span),
     /// `with @p^`, `with @p~`, `with @p{T.f~, T.g^, @}`, `with self{stats~, _^}`.
     Access(Access),
 }

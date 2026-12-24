@@ -31,7 +31,7 @@ pub enum RemoveError { InvalidPath, Allocation, InvalidResult, Remove, }
 pub struct Metadata { pub size: i64, pub is_dir: bool, pub is_file: bool, }
 
 struct FindHandle { h: i64, }
-impl Drop for FindHandle { fn drop(self: Self~) { if self.h != -1 { unsafe { FindClose(self.h); } } } }
+impl Drop for FindHandle { fn drop(self: Self~) { if self.h != -1 { trust { FindClose(self.h); } } } }
 
 fn is_sep(b: u8) -> bool {
     return b == 47u8 || b == 92u8;
@@ -154,14 +154,14 @@ fn alloc_find_buf() -> Vec<u8>!io.Error {
 fn find_first_into(pattern: [u8]^, buf: Vec<u8>~) -> i64 {
     let dst = buf.as_mut_slice();
     var h: i64 = -1;
-    unsafe { h = FindFirstFileW(pattern[0]^, dst[0]~); }
+    trust { h = FindFirstFileW(pattern[0]^, dst[0]~); }
     return h;
 }
 
 fn find_next_into(handle: i64, buf: Vec<u8>~) -> i32 {
     let dst = buf.as_mut_slice();
     var ok: i32 = 0;
-    unsafe { ok = FindNextFileW(handle, dst[0]~); }
+    trust { ok = FindNextFileW(handle, dst[0]~); }
     return ok;
 }
 
@@ -251,7 +251,7 @@ pub fn exists(path: [u8]^) -> bool {
         .ok(wpath) => {
             let view = wpath.as_slice();
             var attrs: u32 = 4294967295u32;
-            unsafe { attrs = GetFileAttributesW(view[0]^); }
+            trust { attrs = GetFileAttributesW(view[0]^); }
             // INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF (4294967295)
             return attrs != 4294967295u32;
         }
@@ -263,7 +263,7 @@ pub fn remove_file(path: [u8]^) -> ()!RemoveError {
     let wpath = remove_wpath(path)!;
     let view = wpath.as_slice();
     var ok: i32 = 0;
-    unsafe { ok = DeleteFileW(view[0]^); }
+    trust { ok = DeleteFileW(view[0]^); }
     if ok == 0 { return .err(RemoveError.Remove); }
     return ();
 }
@@ -284,7 +284,7 @@ pub fn metadata(path: [u8]^) -> Metadata!io.Error {
         n_file_size_low: 0u32,
     };
     var ok: i32 = 0;
-    unsafe { ok = GetFileAttributesExW(view[0]^, 0, info~); }
+    trust { ok = GetFileAttributesExW(view[0]^, 0, info~); }
     if ok == 0 { return .err(io.Error.Read); }
     // FILE_ATTRIBUTE_DIRECTORY = 0x10 (16)
     let is_dir_flag = ((info.dw_file_attributes / 16u32) % 2u32) != 0u32;
@@ -321,7 +321,7 @@ pub fn mkdir(path: [u8]^) -> ()!io.Error {
     let wpath = io_wpath(path)!;
     let view = wpath.as_slice();
     var ok: i32 = 0;
-    unsafe { ok = CreateDirectoryW(view[0]^, c_null()); }
+    trust { ok = CreateDirectoryW(view[0]^, c_null()); }
     if ok == 0 { return .err(io.Error.Write); }
     return ();
 }
@@ -345,7 +345,7 @@ pub fn mkdir_all(path: [u8]^) -> ()!io.Error {
                     let view = wprefix.as_slice();
                     var ok: i32 = 0;
                     var err: u32 = 0u32;
-                    unsafe {
+                    trust {
                         ok = CreateDirectoryW(view[0]^, c_null());
                         if ok == 0 { err = GetLastError(); }
                     }
@@ -367,7 +367,7 @@ pub fn remove_dir(path: [u8]^) -> ()!io.Error {
     let wpath = io_wpath(path)!;
     let view = wpath.as_slice();
     var ok: i32 = 0;
-    unsafe { ok = RemoveDirectoryW(view[0]^); }
+    trust { ok = RemoveDirectoryW(view[0]^); }
     if ok == 0 { return .err(io.Error.Write); }
     return ();
 }
@@ -379,7 +379,7 @@ pub fn rename(from: [u8]^, to: [u8]^) -> ()!io.Error {
     let from_view = wfrom.as_slice();
     let to_view = wto.as_slice();
     var ok: i32 = 0;
-    unsafe { ok = MoveFileExW(from_view[0]^, to_view[0]^, 1u32); }
+    trust { ok = MoveFileExW(from_view[0]^, to_view[0]^, 1u32); }
     if ok == 0 { return .err(io.Error.Write); }
     return ();
 }
@@ -394,7 +394,7 @@ pub fn read_dir(path: [u8]^) -> Vec<Vec<u8>>!io.Error {
     var entries: Vec<Vec<u8>> = Vec.new();
     if raw_h == -1 {
         var err: u32 = 0u32;
-        unsafe { err = GetLastError(); }
+        trust { err = GetLastError(); }
         // ERROR_FILE_NOT_FOUND = 2, ERROR_NO_MORE_FILES = 18
         if err == 2u32 || err == 18u32 {
             return entries;
@@ -412,7 +412,7 @@ pub fn read_dir(path: [u8]^) -> Vec<Vec<u8>>!io.Error {
         let has_next = find_next_into(dir.h, find_buf~);
         if has_next == 0 {
             var err: u32 = 0u32;
-            unsafe { err = GetLastError(); }
+            trust { err = GetLastError(); }
             if err != 18u32 { return .err(io.Error.Read); }
             break;
         }

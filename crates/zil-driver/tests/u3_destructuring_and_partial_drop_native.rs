@@ -252,7 +252,7 @@ struct Probe {
 
 impl Drop for Probe {
     fn drop(self~) {
-        unsafe { putchar(self.code); }
+        trust { putchar(self.code); }
     }
 }
 
@@ -285,7 +285,7 @@ fn pkg_cond_move(cond: bool) {
         let moved = p.a;
         // `moved` ('A') drops here; at function exit only `p.b` ('B') drops.
     }
-    unsafe { putchar(124); }
+    trust { putchar(124); }
 }
 
 // 2. Struct conditional partial move + conditional refill (all 4 combinations).
@@ -300,7 +300,7 @@ fn pkg_cond_move_cond_refill(do_move: bool, do_refill: bool) {
     if do_refill {
         p.a = Probe { code: 67 };
     }
-    unsafe { putchar(124); }
+    trust { putchar(124); }
 }
 
 // 3. Struct conditional partial move + UNCONDITIONAL refill.
@@ -313,7 +313,7 @@ fn pkg_cond_move_uncond_refill(do_move: bool) -> i32 {
         let moved = p.a;
     }
     p.a = Probe { code: 67 };
-    unsafe { putchar(124); }
+    trust { putchar(124); }
     return p.a.code + p.b.code;
 }
 
@@ -329,7 +329,7 @@ fn rec_cond_move(do_move: bool, do_refill: bool) {
     if do_refill {
         r.a = Single { p: Probe { code: 90 } };
     }
-    unsafe { putchar(124); }
+    trust { putchar(124); }
 }
 
 // 5. Tuple conditional partial move + refill.
@@ -344,7 +344,7 @@ fn tup_cond_move(do_move: bool, do_refill: bool) {
     if do_refill {
         t.0 = Single { p: Probe { code: 51 } };
     }
-    unsafe { putchar(124); }
+    trust { putchar(124); }
 }
 
 // 6. Nested product conditional partial move (`o.inner.a`).
@@ -359,7 +359,7 @@ fn nested_cond_move(do_move: bool) {
     if do_move {
         let moved = o.inner.a;
     }
-    unsafe { putchar(124); }
+    trust { putchar(124); }
 }
 
 // 7. Vec conditional partial move + refill (real heap owners).
@@ -392,7 +392,7 @@ fn main() -> i32 {
     //    false => |AB
     pkg_cond_move(true);
     pkg_cond_move(false);
-    unsafe { putchar(59); }
+    trust { putchar(59); }
 
     // 2. pkg_cond_move_cond_refill:
     //    (true,  false) => A|B
@@ -403,28 +403,28 @@ fn main() -> i32 {
     pkg_cond_move_cond_refill(false, false);
     pkg_cond_move_cond_refill(true, true);
     pkg_cond_move_cond_refill(false, true);
-    unsafe { putchar(59); }
+    trust { putchar(59); }
 
     // 3. pkg_cond_move_uncond_refill:
     //    true  => A|CB
     //    false => A|CB
     let r1 = pkg_cond_move_uncond_refill(true);
     let r2 = pkg_cond_move_uncond_refill(false);
-    unsafe { putchar(59); }
+    trust { putchar(59); }
 
     // 4. rec_cond_move:
     //    (true,  false) => X|Y
     //    (false, true)  => X|ZY
     rec_cond_move(true, false);
     rec_cond_move(false, true);
-    unsafe { putchar(59); }
+    trust { putchar(59); }
 
     // 5. tup_cond_move:
     //    (true,  false) => 1|2
     //    (false, true)  => 1|32
     tup_cond_move(true, false);
     tup_cond_move(false, true);
-    unsafe { putchar(59); }
+    trust { putchar(59); }
 
     // 6. nested_cond_move:
     //    true  => a|bc
@@ -463,7 +463,7 @@ struct Probe {
 
 impl Drop for Probe {
     fn drop(self~) {
-        unsafe { putchar(self.code); }
+        trust { putchar(self.code); }
     }
 }
 
@@ -498,7 +498,7 @@ fn partial_ok_destructure(is_ok: bool) {
             // `r.err` ('E') drops at function exit.
         }
     };
-    unsafe { putchar(124); }
+    trust { putchar(124); }
 }
 
 struct OkOwner {
@@ -523,7 +523,7 @@ fn move_ok_only(is_ok: bool) {
             // `r.err` ('E') drops at function exit.
         }
     };
-    unsafe { putchar(124); }
+    trust { putchar(124); }
 }
 
 // 3. Move both `.ok(v)` and `.err(e)` owning payloads.
@@ -537,7 +537,7 @@ fn move_both_arms(is_ok: bool) {
             // `e` ('E') drops at end of arm.
         }
     };
-    unsafe { putchar(124); }
+    trust { putchar(124); }
 }
 
 fn main() -> i32 {
@@ -546,14 +546,14 @@ fn main() -> i32 {
     //    false => |E
     partial_ok_destructure(true);
     partial_ok_destructure(false);
-    unsafe { putchar(59); }
+    trust { putchar(59); }
 
     // 2. move_ok_only:
     //    true  => O|
     //    false => |E
     move_ok_only(true);
     move_ok_only(false);
-    unsafe { putchar(59); }
+    trust { putchar(59); }
 
     // 3. move_both_arms:
     //    true  => O|

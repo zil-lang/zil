@@ -3187,15 +3187,25 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
                 }
             }
             ExprKind::IndirectCall { callee, args } => {
-                diags.push(Diagnostic {
-                    phase: zil_base::Phase::Types,
-                    category: zil_base::ResultCategory::SafeReject,
-                    code: diag::LOOP_CONTROL.to_string(),
-                    message: "cannot perform unknown indirect call inside a `defer` block".into(),
-                    span: Some(e.span),
-                    notes: Vec::new(),
-                    related: Vec::new(),
-                });
+                let is_sync_fn_ptr = matches!(
+                    types.data(types.shallow(callee.ty)),
+                    TyData::FnPtr {
+                        sync_only: true,
+                        ..
+                    }
+                );
+                if !is_sync_fn_ptr {
+                    diags.push(Diagnostic {
+                        phase: zil_base::Phase::Types,
+                        category: zil_base::ResultCategory::SafeReject,
+                        code: diag::LOOP_CONTROL.to_string(),
+                        message: "cannot perform unknown indirect call inside a `defer` block"
+                            .into(),
+                        span: Some(e.span),
+                        notes: Vec::new(),
+                        related: Vec::new(),
+                    });
+                }
                 check_defer_expr(callee, items, types, fn_susp, cl_susp, diags);
                 for a in args {
                     check_defer_expr(a, items, types, fn_susp, cl_susp, diags);

@@ -3,7 +3,7 @@ import callbacks;
 import collection;
 
 extern "C" fn getchar() -> i32;
-fn input() -> i32 { unsafe { return getchar() - 48; } }
+fn input() -> i32 { trust { return getchar() - 48; } }
 
 struct Batch { items: Vec<model.Item>, bytes: Vec<u8>, }
 struct State<F> {

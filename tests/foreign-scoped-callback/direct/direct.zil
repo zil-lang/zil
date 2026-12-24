@@ -3,7 +3,7 @@ extern "C" fn close(token:c_handle);
 fn main()->i32 {
     var f=(value:i32)->i32=>value+1;
     let body=()->i32=>42;
-    unsafe {
+    trust {
         let result=c_with_callback(reg,close,f~,body);
         if !result.0 || result.1 != 42 { return 1; }
     }

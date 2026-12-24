@@ -28,6 +28,6 @@ fn main() -> i32 {
     let mutable = ordinary~;
     mutable.value = 3;
     if ordinary.value != 3 { return 10; }
-    unsafe { putchar(86); putchar(73); putchar(69); putchar(87); putchar(10); }
+    trust { putchar(86); putchar(73); putchar(69); putchar(87); putchar(10); }
     return 0;
 }

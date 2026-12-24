@@ -12,4 +12,4 @@ pub fn repeat<F: Fn~([u8]~, i32~) -> i32>(callback: F~, window: [u8]~, counter: 
     return 0;
 }
 extern "C" fn putchar(value: i32) -> i32;
-pub fn emit(value: i32) { unsafe { putchar(value); } }
+pub fn emit(value: i32) { trust { putchar(value); } }

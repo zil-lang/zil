@@ -4,7 +4,7 @@ extern "C" fn getchar() -> i32;
 
 fn main() -> i32!() {
     var count: i32 = 0;
-    unsafe { count = getchar() - 48; }
+    trust { count = getchar() - 48; }
     if count < 0 || count > 9 { return .err(()); }
     let value = storage.empty();
     _ = work.fill(value, count);
