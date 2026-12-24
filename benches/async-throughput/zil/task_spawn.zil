@@ -4,7 +4,7 @@ import std.task;
 import std.time;
 
 fn current_os_threads() -> i64 {
-    match fs.read_to_bytes("/proc/self/status") {
+    fs.read_to_bytes("/proc/self/status") match {
         .ok(bytes) => {
             let n = bytes.len();
             var i: i64 = 0i64;
@@ -26,7 +26,7 @@ fn current_os_threads() -> i64 {
             return -1i64;
         }
         .err(_) => { return -2i64; }
-    }
+    };
 }
 
 fn worker(id: i64) -> i64 {
@@ -56,12 +56,12 @@ fn main() -> i32 {
                 max_threads = th;
             }
             loop {
-                match tasks.pop() {
+                tasks.pop() match {
                     Option.Some(t) => {
                         checksum += t.wait();
                     }
                     Option.None() => { break; }
-                }
+                };
             }
         }
         base += wave_size;

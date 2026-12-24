@@ -74,24 +74,24 @@ fn commit_shard_into<@s>(specs: Vec<ShardSpec>, per_shard: i64) -> ShardEnds@s? 
         if i == per_shard / 2i64 { mid = cur; }
         if i >= 5i64 {
             let t5 = f5;
-            match t5 {
+            t5 match {
                 Option.Some(n) => { f5 = n.next; }
                 Option.None() => {}
-            }
+            };
         }
         if i >= 17i64 {
             let t17 = f17;
-            match t17 {
+            t17 match {
                 Option.Some(n) => { f17 = n.next; }
                 Option.None() => {}
-            }
+            };
         }
         if i >= 61i64 {
             let t61 = f61;
-            match t61 {
+            t61 match {
                 Option.Some(n) => { f61 = n.next; }
                 Option.None() => {}
-            }
+            };
         }
         prev = cur;
         i += 1i64;
@@ -100,27 +100,27 @@ fn commit_shard_into<@s>(specs: Vec<ShardSpec>, per_shard: i64) -> ShardEnds@s? 
 }
 
 fn link_next<@g>(from_opt: Node@g?, to_opt: Node@g?) {
-    match from_opt {
+    from_opt match {
         Option.Some(f) => { f.next = to_opt; }
         Option.None() => {}
-    }
+    };
 }
 
 fn link_cross<@g>(from_opt: Node@g?, to_opt: Node@g?) {
-    match from_opt {
+    from_opt match {
         Option.Some(f) => { f.cross = to_opt; }
         Option.None() => {}
-    }
+    };
 }
 
 fn link_shards<@g>(h0: ShardEnds@g?, h1: ShardEnds@g?, h2: ShardEnds@g?, h3: ShardEnds@g?) -> Node@g? {
-    match h0 {
+    h0 match {
         Option.Some(s0) => {
-            match h1 {
+            h1 match {
                 Option.Some(s1) => {
-                    match h2 {
+                    h2 match {
                         Option.Some(s2) => {
-                            match h3 {
+                            h3 match {
                                 Option.Some(s3) => {
                                     link_next(s0.last, s1.first);
                                     link_next(s1.last, s2.first);
@@ -133,22 +133,22 @@ fn link_shards<@g>(h0: ShardEnds@g?, h1: ShardEnds@g?, h2: ShardEnds@g?, h3: Sha
                                     return s0.first;
                                 }
                                 Option.None() => { return Option.None; }
-                            }
+                            };
                         }
                         Option.None() => { return Option.None; }
-                    }
+                    };
                 }
                 Option.None() => { return Option.None; }
-            }
+            };
         }
         Option.None() => { return Option.None; }
-    }
+    };
 }
 
 fn run_bfs<@g>(root: Node@g?) -> (i64, i64) {
     var q_head: Node@g? = Option.None;
     var q_tail: Node@g? = Option.None;
-    match root {
+    root match {
         Option.Some(r) => {
             r.vis = 1u8;
             r.bfs_next = Option.None;
@@ -156,71 +156,71 @@ fn run_bfs<@g>(root: Node@g?) -> (i64, i64) {
             q_tail = Option.Some(r);
         }
         Option.None() => {}
-    }
+    };
 
     var bfs_sum: i64 = 0i64;
     var bfs_count: i64 = 0i64;
     loop {
         let cur_opt = q_head;
-        match cur_opt {
+        cur_opt match {
             Option.Some(cur) => {
                 q_head = cur.bfs_next;
                 let nxt_opt = q_head;
-                match nxt_opt {
+                nxt_opt match {
                     Option.Some(_) => {}
                     Option.None() => { q_tail = Option.None; }
-                }
+                };
                 bfs_count += 1i64;
                 bfs_sum = (bfs_sum + cur.weight * (bfs_count % 31i64 + 1i64)) % 1000000007i64;
 
                 let nb0 = cur.next;
-                match nb0 {
+                nb0 match {
                     Option.Some(nb) => {
                         if nb.vis == 0u8 {
                             nb.vis = 1u8;
                             nb.bfs_next = Option.None;
                             let to = q_tail;
-                            match to {
+                            to match {
                                 Option.Some(t) => { t.bfs_next = Option.Some(nb); q_tail = Option.Some(nb); }
                                 Option.None() => { q_head = Option.Some(nb); q_tail = Option.Some(nb); }
-                            }
+                            };
                         }
                     }
                     Option.None() => {}
-                }
+                };
                 let nb1 = cur.skip;
-                match nb1 {
+                nb1 match {
                     Option.Some(nb) => {
                         if nb.vis == 0u8 {
                             nb.vis = 1u8;
                             nb.bfs_next = Option.None;
                             let to = q_tail;
-                            match to {
+                            to match {
                                 Option.Some(t) => { t.bfs_next = Option.Some(nb); q_tail = Option.Some(nb); }
                                 Option.None() => { q_head = Option.Some(nb); q_tail = Option.Some(nb); }
-                            }
+                            };
                         }
                     }
                     Option.None() => {}
-                }
+                };
                 let nb2 = cur.cross;
-                match nb2 {
+                nb2 match {
                     Option.Some(nb) => {
                         if nb.vis == 0u8 {
                             nb.vis = 1u8;
                             nb.bfs_next = Option.None;
                             let to = q_tail;
-                            match to {
+                            to match {
                                 Option.Some(t) => { t.bfs_next = Option.Some(nb); q_tail = Option.Some(nb); }
                                 Option.None() => { q_head = Option.Some(nb); q_tail = Option.Some(nb); }
-                            }
+                            };
                         }
                     }
                     Option.None() => {}
-                }
+                };
             }
             Option.None() => { break; }
-        }
+        };
     }
     return (bfs_sum, bfs_count);
 }

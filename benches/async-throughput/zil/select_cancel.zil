@@ -4,7 +4,7 @@ import std.task;
 import std.time;
 
 fn current_os_threads() -> i64 {
-    match fs.read_to_bytes("/proc/self/status") {
+    fs.read_to_bytes("/proc/self/status") match {
         .ok(bytes) => {
             let n = bytes.len();
             var i: i64 = 0i64;
@@ -26,7 +26,7 @@ fn current_os_threads() -> i64 {
             return -1i64;
         }
         .err(_) => { return -2i64; }
-    }
+    };
 }
 
 fn select_racer(sig: task.Signal^, ready: AtomicI64^, fire_ts: AtomicI64^) -> i64 {
@@ -112,7 +112,7 @@ fn main() -> i32 {
         atomic_store_ordered(fire_ts^, i64(time.monotonic_ns()), MemoryOrder.Release);
         sig.fire();
         loop {
-            match tasks.pop() {
+            tasks.pop() match {
                 Option.Some(t) => {
                     let lat = t.wait();
                     if lat >= 0i64 {
@@ -121,7 +121,7 @@ fn main() -> i32 {
                     }
                 }
                 Option.None() => { break; }
-            }
+            };
         }
     }
 
@@ -156,12 +156,12 @@ fn main() -> i32 {
         }
         let t_cancel = time.monotonic_ns();
         loop {
-            match ctasks.pop() {
+            ctasks.pop() match {
                 Option.Some(t) => {
                     let _ = t.cancel();
                 }
                 Option.None() => { break; }
-            }
+            };
         }
         quiesce_ns = time.monotonic_ns() - t_cancel;
     }
