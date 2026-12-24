@@ -134,12 +134,12 @@ pub struct FnCx<'c, 'a, 'e> {
     scopes: Vec<Vec<(String, LocalId)>>,
     closures: Vec<ThirClosure>,
     capture_stack: Vec<CaptureEnv>,
-    loop_stack: Vec<Option<String>>,
+    break_targets: Vec<BreakTarget>,
     defer_depth: u32,
     in_unsafe: u32,
     in_sync_depth: u32,
     in_serial_depth: u32,
-    meta_yield_stack: Vec<MetaYieldState>,
+    in_meta_block_depth: u32,
     /// Stack of active default scopes (`§6.2`): function scope, loop iterations, closures, `struct @S` literals.
     scope_frames: Vec<ScopeFrame>,
     /// Stack of active labeled block scopes (`blk: { ... }`), which do not override the default scope.
@@ -161,9 +161,64 @@ pub struct FnCx<'c, 'a, 'e> {
     hidden_pipe_locals: HashMap<String, LocalId>,
 }
 
-struct MetaYieldState {
-    yield_ty: Option<Ty>,
-    has_yield: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BreakTargetKind {
+    Loop,
+    WhileOrFor,
+    Block,
+    MetaBlock,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct BreakTarget {
+    pub(super) label: Option<String>,
+    pub(super) kind: BreakTargetKind,
+    pub(super) expected: Option<Ty>,
+    pub(super) break_ty: Option<Ty>,
+    pub(super) has_break: bool,
+}
+
+impl BreakTarget {
+    pub(super) fn loop_target(label: Option<String>, expected: Option<Ty>) -> Self {
+        Self {
+            label,
+            kind: BreakTargetKind::Loop,
+            expected,
+            break_ty: None,
+            has_break: false,
+        }
+    }
+    pub(super) fn while_or_for(label: Option<String>, unit: Ty) -> Self {
+        Self {
+            label,
+            kind: BreakTargetKind::WhileOrFor,
+            expected: None,
+            break_ty: Some(unit),
+            has_break: false,
+        }
+    }
+    pub(super) fn labeled_block(label: String, expected: Option<Ty>, is_meta: bool) -> Self {
+        Self {
+            label: Some(label),
+            kind: if is_meta {
+                BreakTargetKind::MetaBlock
+            } else {
+                BreakTargetKind::Block
+            },
+            expected,
+            break_ty: None,
+            has_break: false,
+        }
+    }
+    pub(super) fn allows_value(&self) -> bool {
+        !matches!(self.kind, BreakTargetKind::WhileOrFor)
+    }
+    pub(super) fn allows_continue(&self) -> bool {
+        matches!(
+            self.kind,
+            BreakTargetKind::Loop | BreakTargetKind::WhileOrFor
+        )
+    }
 }
 
 /// Infers one function body against its declared signature.
@@ -198,12 +253,12 @@ pub fn infer_fn<'a>(
         scopes: vec![Vec::new()],
         closures: Vec::new(),
         capture_stack: Vec::new(),
-        loop_stack: Vec::new(),
+        break_targets: Vec::new(),
         defer_depth: 0,
         in_unsafe: 0,
         in_sync_depth: 0,
         in_serial_depth: 0,
-        meta_yield_stack: Vec::new(),
+        in_meta_block_depth: 0,
         scope_frames: Vec::new(),
         named_block_scopes: Vec::new(),
         local_ptr_scopes: HashMap::new(),
@@ -265,7 +320,7 @@ pub fn infer_fn<'a>(
     cx.push_default_task_scope(None);
 
     let mut body = match &decl.ast.body {
-        ast::FunctionBody::Block(b) => cx.block(b),
+        ast::FunctionBody::Block(b) => cx.fn_block(b, decl.result, true),
         ast::FunctionBody::Expression(e) => {
             let saved_override = cx.override_target_scope;
             if let Some(r_idx) = decl.result_scope_param {
@@ -1236,41 +1291,155 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
     }
 
-    pub(super) fn resolve_loop_target(
-        &mut self,
-        label: Option<&str>,
-        is_break: bool,
-        span: Span,
-    ) -> usize {
-        let kw = if is_break { "break" } else { "continue" };
-        if self.loop_stack.is_empty() {
-            self.error(diag::LOOP_CONTROL, span, format!("`{kw}` outside a loop"));
+    pub(super) fn resolve_continue_target(&mut self, label: Option<&str>, span: Span) -> usize {
+        if self.break_targets.is_empty() {
+            self.error(diag::LOOP_CONTROL, span, "`continue` outside a loop");
             return 0;
         }
         let Some(name) = label else {
+            for (up, slot) in self.break_targets.iter().rev().enumerate() {
+                if slot.allows_continue() {
+                    return up;
+                }
+            }
+            self.error(diag::LOOP_CONTROL, span, "`continue` outside a loop");
             return 0;
         };
-        for (up, slot) in self.loop_stack.iter().rev().enumerate() {
-            if slot.as_deref() == Some(name) {
+        for (up, slot) in self.break_targets.iter().rev().enumerate() {
+            if slot.label.as_deref() == Some(name) {
+                if !slot.allows_continue() {
+                    self.error(
+                        diag::LOOP_CONTROL,
+                        span,
+                        format!("cannot `continue` labeled block `{name}`; `continue` only targets loops"),
+                    );
+                }
                 return up;
             }
         }
         self.error(
             diag::LOOP_CONTROL,
             span,
-            format!("unknown loop label `{name}` for `{kw}`"),
+            format!("unknown loop label `{name}` for `continue`"),
         );
         0
     }
 
-    fn infer_collection_for(
+    pub(super) fn infer_break(
+        &mut self,
+        label: Option<&str>,
+        value: Option<&ast::Expr>,
+        span: Span,
+    ) -> Expr {
+        let never = self.types.never();
+        let unit = self.types.unit();
+        let found = match label {
+            None => self
+                .break_targets
+                .iter()
+                .rev()
+                .enumerate()
+                .find(|(_, slot)| slot.allows_continue())
+                .map(|(up, _)| (up, self.break_targets.len() - 1 - up)),
+            Some(name) => self
+                .break_targets
+                .iter()
+                .rev()
+                .enumerate()
+                .find(|(_, slot)| slot.label.as_deref() == Some(name))
+                .map(|(up, _)| (up, self.break_targets.len() - 1 - up)),
+        };
+        let Some((up, idx)) = found else {
+            match label {
+                None => self.error(diag::LOOP_CONTROL, span, "`break` outside a loop"),
+                Some(name) => self.error(
+                    diag::LOOP_CONTROL,
+                    span,
+                    format!("unknown label `{name}` for `break`"),
+                ),
+            }
+            if let Some(v) = value {
+                let _ = self.infer(v);
+            }
+            return self.err_expr(span);
+        };
+        let allows_value = self.break_targets[idx].allows_value();
+        if value.is_some() && !allows_value {
+            self.error(
+                diag::LOOP_CONTROL,
+                span,
+                "cannot `break` with a value from `while` or `for`; use `loop` or a labeled block `label: { ... }`",
+            );
+            if let Some(v) = value {
+                let _ = self.infer(v);
+            }
+            self.break_targets[idx].has_break = true;
+            return Expr {
+                kind: ExprKind::Break(up, None),
+                ty: never,
+                span,
+            };
+        }
+        let target_expected = self.break_targets[idx]
+            .expected
+            .or(self.break_targets[idx].break_ty);
+        let (val_opt, val_ty) = match value {
+            Some(v) => {
+                let mut e = match target_expected {
+                    Some(exp) => {
+                        let x = self.infer_expected(v, exp);
+                        self.coerce_value(x, exp, v.span)
+                    }
+                    None => self.infer(v),
+                };
+                if let Some(prev) = self.break_targets[idx].break_ty
+                    && !self.types.is_never(e.ty)
+                {
+                    e = self.coerce_value(e, prev, v.span);
+                    self.unify(e.ty, prev, v.span);
+                }
+                let ty = e.ty;
+                (Some(Box::new(e)), ty)
+            }
+            None => {
+                if allows_value && let Some(exp) = target_expected {
+                    let u = Expr {
+                        kind: ExprKind::Lit(Lit::Unit),
+                        ty: unit,
+                        span,
+                    };
+                    let coerced = self.coerce_value(u, exp, span);
+                    let ty = coerced.ty;
+                    let opt = if matches!(coerced.kind, ExprKind::Lit(Lit::Unit)) {
+                        None
+                    } else {
+                        Some(Box::new(coerced))
+                    };
+                    (opt, ty)
+                } else {
+                    (None, unit)
+                }
+            }
+        };
+        self.break_targets[idx].has_break = true;
+        if self.break_targets[idx].break_ty.is_none() && !self.types.is_never(val_ty) {
+            self.break_targets[idx].break_ty = Some(val_ty);
+        }
+        Expr {
+            kind: ExprKind::Break(up, val_opt),
+            ty: never,
+            span,
+        }
+    }
+
+    pub(super) fn infer_collection_for(
         &mut self,
         label: Option<&String>,
         pattern: &ast::Pattern,
         iterable: &ast::Expr,
         body: &ast::Block,
         span: Span,
-    ) -> Option<Stmt> {
+    ) -> Expr {
         let unit = self.types.unit();
         let never = self.types.never();
         let usize_ty = self.types.int(IntTy::Usize);
@@ -1469,7 +1638,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     cond: Box::new(cond),
                     then: Box::new(Expr {
                         kind: ExprKind::Block(vec![Stmt::Expr(Expr {
-                            kind: ExprKind::Break(0),
+                            kind: ExprKind::Break(0, None),
                             ty: never,
                             span: iterable.span,
                         })]),
@@ -1507,11 +1676,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 ty: unit,
                 span: iterable.span,
             });
-            self.loop_stack.push(label.cloned());
+            self.break_targets
+                .push(BreakTarget::while_or_for(label.cloned(), unit));
             self.push_iter_scope();
             let body_expr = self.block(body);
             let (body_expr, arena_init) = self.finish_iter_body(body_expr);
-            self.loop_stack.pop();
+            self.break_targets.pop();
             self.scopes.pop();
             let loop_expr = Expr {
                 kind: ExprKind::Loop(Box::new(Expr {
@@ -1568,7 +1738,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 ty: unit,
                 span,
             };
-            return Some(Stmt::Expr(outer_block));
+            return outer_block;
         }
 
         // Case 3: Any type with a `.next(&mut self) -> Option<T>` method (e.g. `std.iter`).
@@ -1597,11 +1767,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             let elem_ty = args[0];
             self.scopes.push(Vec::new());
             let pat = self.pattern(pattern, elem_ty, false);
-            self.loop_stack.push(label.cloned());
+            self.break_targets
+                .push(BreakTarget::while_or_for(label.cloned(), unit));
             self.push_iter_scope();
             let body_expr = self.block(body);
             let (body_expr, arena_init) = self.finish_iter_body(body_expr);
-            self.loop_stack.pop();
+            self.break_targets.pop();
             self.scopes.pop();
             let match_expr = Expr {
                 kind: ExprKind::Match {
@@ -1637,7 +1808,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             guard: None,
                             guard_refs: Vec::new(),
                             body: Expr {
-                                kind: ExprKind::Break(0),
+                                kind: ExprKind::Break(0, None),
                                 ty: never,
                                 span: iterable.span,
                             },
@@ -1720,7 +1891,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 ty: unit,
                 span,
             };
-            return Some(Stmt::Expr(outer_block));
+            return outer_block;
         }
         self.diags.truncate(diags_before);
         self.scopes.pop();
@@ -1729,7 +1900,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             span,
             "for-in requires a range, array, slice, Vec, or iterator with `next() -> Option<T>`",
         );
-        None
+        self.err_expr(span)
     }
 
     fn err_expr(&mut self, span: Span) -> Expr {
@@ -2364,82 +2535,48 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             }
         }
 
-        // 3. Implicit error-union injection: `E!T`.
+        // 3. Implicit success injection into `T!E`:
+        //    Bare success values `v: T` (including `()` fallthrough in `()!E`) implicitly wrap
+        //    in `.ok(v)`. Error values always require explicit `.err(e)`.
         if let TyData::ErrorUnion { ok, err } = ed
-            && !matches!(vd, TyData::ErrorUnion { .. } | TyData::Error)
+            && !matches!(
+                vd,
+                TyData::ErrorUnion { .. } | TyData::Error | TyData::Never
+            )
         {
-            let ok_match = self.types.can_unify(value.ty, ok);
-            let err_match = self.types.can_unify(value.ty, err);
-            match (ok_match, err_match) {
-                (true, false) => {
-                    let _ = self.types.unify(value.ty, ok);
-                    let vspan = value.span;
-                    return Expr {
-                        kind: ExprKind::ErrorInject {
-                            ok: true,
-                            value: Box::new(value),
-                        },
-                        ty: expected,
-                        span: vspan,
-                    };
-                }
-                (false, true) => {
-                    let _ = self.types.unify(value.ty, err);
-                    let vspan = value.span;
-                    return Expr {
-                        kind: ExprKind::ErrorInject {
-                            ok: false,
-                            value: Box::new(value),
-                        },
-                        ty: expected,
-                        span: vspan,
-                    };
-                }
-                (true, true) => {
-                    self.error(
-                        diag::ERROR_INJECTION_AMBIGUOUS,
-                        span,
-                        "value matches both arms of the error union",
-                    );
-                    return self.err_expr(span);
-                }
-                (false, false) => {
-                    let err_norm = self.items.normalize_ty(err, self.types);
-                    if let TyData::Union(members) = self.types.data(err_norm).clone()
-                        && !matches!(vd, TyData::Union(_) | TyData::Never)
-                    {
-                        let matched: Vec<Ty> = members
-                            .into_iter()
-                            .filter(|&m| self.types.can_unify(value.ty, m))
-                            .collect();
-                        if let [target] = matched.as_slice() {
-                            let _ = self.types.unify(value.ty, *target);
-                            let vspan = value.span;
-                            let union_val = Expr {
-                                kind: ExprKind::UnionInject {
-                                    value: Box::new(value),
-                                },
-                                ty: err,
-                                span: vspan,
-                            };
-                            return Expr {
-                                kind: ExprKind::ErrorInject {
-                                    ok: false,
-                                    value: Box::new(union_val),
-                                },
-                                ty: expected,
-                                span: vspan,
-                            };
-                        }
-                    }
-                    self.error(
-                        diag::ERROR_INJECTION,
-                        span,
-                        "value matches neither arm of the error union",
-                    );
-                    return self.err_expr(span);
-                }
+            if self.types.can_unify(value.ty, ok) {
+                let _ = self.types.unify(value.ty, ok);
+                let vspan = value.span;
+                return Expr {
+                    kind: ExprKind::ErrorInject {
+                        ok: true,
+                        value: Box::new(value),
+                    },
+                    ty: expected,
+                    span: vspan,
+                };
             }
+            let err_norm = self.items.normalize_ty(err, self.types);
+            let matches_err = self.types.can_unify(value.ty, err)
+                || matches!(
+                    self.types.data(err_norm).clone(),
+                    TyData::Union(members)
+                        if members.iter().any(|&m| self.types.can_unify(value.ty, m))
+                );
+            if matches_err {
+                self.error(
+                    diag::ERROR_INJECTION,
+                    span,
+                    "error values require explicit `.err(...)`; bare values only inject into the success arm of `T!E`",
+                );
+            } else {
+                self.error(
+                    diag::ERROR_INJECTION,
+                    span,
+                    "value does not match the success type of `T!E` (wrap error values explicitly with `.err(...)`)",
+                );
+            }
+            return self.err_expr(span);
         }
 
         // 4. Implicit anonymous-union injection: `A | B`.

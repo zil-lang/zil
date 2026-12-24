@@ -127,126 +127,126 @@ fn expect_safe_reject(dir: &Path, name: &str, src: &str, expected_tokens: &[&str
 }
 
 const COMPREHENSIVE_VEC_INTO_ITER_SRC: &str = r#"
-import std.iter
+import std.iter;
 
 struct Tracked<@a> {
-    id: i64;
-    drops: AtomicI32^a;
-    checksum: AtomicI32^a;
+    id: i64,
+    drops: AtomicI32^a,
+    checksum: AtomicI32^a,
 }
 
 impl<@a> Drop for Tracked<@a> {
     fn drop(self: Self~) {
-        let _ = atomic_fetch_add_ordered(self.drops, 1, MemoryOrder.SeqCst)
-        let _ = atomic_fetch_add_ordered(self.checksum, i32(self.id), MemoryOrder.SeqCst)
+        let _ = atomic_fetch_add_ordered(self.drops, 1, MemoryOrder.SeqCst);
+        let _ = atomic_fetch_add_ordered(self.checksum, i32(self.id), MemoryOrder.SeqCst);
     }
 }
 
 fn case_direct_method_and_forward_order() -> i32 {
-    var empty: Vec<i64> = Vec.new()
-    var empty_it = empty.into_iter()
-    if !empty_it.is_empty() || empty_it.len() != 0 { return 1 }
+    var empty: Vec<i64> = Vec.new();
+    var empty_it = empty.into_iter();
+    if !empty_it.is_empty() || empty_it.len() != 0 { return 1; }
     empty_it.next() match {
         Option.None() => {},
-        Option.Some(_) => { return 2 },
-    }
+        Option.Some(_) => { return 2; },
+    };
 
-    var nums: Vec<i64> = Vec.new()
-    nums.push(10i64)
-    nums.push(20i64)
-    nums.push(30i64)
-    nums.push(40i64)
-    var it = nums.into_iter()
-    if it.is_empty() || it.len() != 4 { return 3 }
-    var expected: i64 = 10
+    var nums: Vec<i64> = Vec.new();
+    nums.push(10i64);
+    nums.push(20i64);
+    nums.push(30i64);
+    nums.push(40i64);
+    var it = nums.into_iter();
+    if it.is_empty() || it.len() != 4 { return 3; }
+    var expected: i64 = 10;
     while true {
         it.next() match {
             Option.Some(v) => {
-                if v != expected { return 4 }
-                expected += 10
+                if v != expected { return 4; }
+                expected += 10;
             },
-            Option.None() => { break },
-        }
+            Option.None() => { break; },
+        };
     }
-    if expected != 50 || !it.is_empty() || it.len() != 0 { return 5 }
+    if expected != 50 || !it.is_empty() || it.len() != 0 { return 5; }
     it.next() match {
         Option.None() => {},
-        Option.Some(_) => { return 6 },
-    }
-    return 0
+        Option.Some(_) => { return 6; },
+    };
+    return 0;
 }
 
 fn case_zst_and_niche_option<@a>(a: i64^a, b: i64^a) -> i32 {
-    var units: Vec<void> = Vec.new()
-    units.push(())
-    units.push(())
-    units.push(())
-    var count: i64 = 0
+    var units: Vec<()> = Vec.new();
+    units.push(());
+    units.push(());
+    units.push(());
+    var count: i64 = 0;
     for _ in iter.into_iter(units) {
-        count += 1
+        count += 1;
     }
-    if count != 3 { return 7 }
+    if count != 3 { return 7; }
 
-    var refs: Vec<i64^a> = Vec.new()
-    refs.push(a)
-    refs.push(b)
-    var sum: i64 = 0
+    var refs: Vec<i64^a> = Vec.new();
+    refs.push(a);
+    refs.push(b);
+    var sum: i64 = 0;
     for r in iter.into_iter(refs) {
-        sum += r.*
+        sum += r.*;
     }
-    if sum != a.* + b.* { return 8 }
-    return 0
+    if sum != a.* + b.* { return 8; }
+    return 0;
 }
 
 struct OrderedDrop<@a> {
-    id: i32;
-    seq: Cell<i32>^a;
+    id: i32,
+    seq: Cell<i32>^a,
 }
 
 impl<@a> Drop for OrderedDrop<@a> {
     fn drop(self: Self~) {
-        self.seq.set(self.seq.get() * 10 + self.id)
+        self.seq.set(self.seq.get() * 10 + self.id);
     }
 }
 
 fn check_reverse_drop_order<@s>(seq: Cell<i32>^s) -> i32 {
-    var ord: Vec<OrderedDrop<@s>> = Vec.new()
-    ord.push(OrderedDrop { id: 1, seq: seq })
-    ord.push(OrderedDrop { id: 2, seq: seq })
-    ord.push(OrderedDrop { id: 3, seq: seq })
-    ord.push(OrderedDrop { id: 4, seq: seq })
+    var ord: Vec<OrderedDrop<@s>> = Vec.new();
+    ord.push(OrderedDrop { id: 1, seq: seq });
+    ord.push(OrderedDrop { id: 2, seq: seq });
+    ord.push(OrderedDrop { id: 3, seq: seq });
+    ord.push(OrderedDrop { id: 4, seq: seq });
     for item in iter.into_iter(ord) {
-        if item.id == 1 { break }
+        if item.id == 1 { break; }
     }
-    return 0
+    return 0;
 }
 
 fn case_early_break_drops_suffix_once<@a>(drops: AtomicI32^a, checksum: AtomicI32^a) -> i32 {
     // Explicit LIFO drop-order check: [1, 2, 3, 4], consume 1 and break -> remaining suffix
     // drops in exact reverse order 4, 3, 2 (full sequence: 1 then 4, 3, 2 => 1432).
-    let seq = Cell.new(0)
-    let _ = check_reverse_drop_order(seq^)
-    if seq.get() != 1432 { return 88 }
+    let seq = Cell.new(0);
+    let _ = check_reverse_drop_order(seq^);
+    if seq.get() != 1432 { return 88; }
 
-    var v: Vec<Tracked<@a>> = Vec.new()
-    var i: i64 = 1
+    var v: Vec<Tracked<@a>> = Vec.new();
+    var i: i64 = 1;
     while i <= 10 {
-        v.push(Tracked { id: i, drops: drops, checksum: checksum })
-        i += 1
+        v.push(Tracked { id: i, drops: drops, checksum: checksum });
+        i += 1;
     }
-    var it = iter.into_iter(v)
-    if iter.into_iter_len(it^) != 10 { return 9 }
-    var seen: i64 = 0
-    var sum_seen: i64 = 0
+    var it = iter.into_iter(v);
+    if iter.into_iter_len(it^) != 10 { return 9; }
+    var seen: i64 = 0;
+    var sum_seen: i64 = 0;
     for item in it {
-        seen += 1
-        sum_seen += item.id
-        if item.id == 3 { break }
+        seen += 1;
+        sum_seen += item.id;
+        if item.id == 3 { break; }
     }
-    if seen != 3 || sum_seen != 6 { return 10 }
-    if atomic_load_ordered(drops, MemoryOrder.SeqCst) != 10 { return 11 }
-    if atomic_load_ordered(checksum, MemoryOrder.SeqCst) != 55 { return 12 }
-    return 0
+    if seen != 3 || sum_seen != 6 { return 10; }
+    if atomic_load_ordered(drops, MemoryOrder.SeqCst) != 10 { return 11; }
+    if atomic_load_ordered(checksum, MemoryOrder.SeqCst) != 55 { return 12; }
+    return 0;
 }
 
 fn helper_early_return_and_propagate<@a>(
@@ -254,126 +254,126 @@ fn helper_early_return_and_propagate<@a>(
     checksum: AtomicI32^a,
     fail: bool,
 ) -> i64!i32 {
-    var v: Vec<Tracked<@a>> = Vec.new()
-    var i: i64 = 1
+    var v: Vec<Tracked<@a>> = Vec.new();
+    var i: i64 = 1;
     while i <= 6 {
-        v.push(Tracked { id: i * 10, drops: drops, checksum: checksum })
-        i += 1
+        v.push(Tracked { id: i * 10, drops: drops, checksum: checksum });
+        i += 1;
     }
     for item in iter.into_iter(v) {
         if item.id == 20 {
             if fail {
-                return .err(99)
+                return .err(99);
             }
-            return .ok(item.id)
+            return .ok(item.id);
         }
     }
-    return .ok(0i64)
+    return .ok(0i64);
 }
 
 fn case_early_return_propagate_and_unconsumed<@a>(
     drops: AtomicI32^a,
     checksum: AtomicI32^a,
 ) -> i32 {
-    let r1 = helper_early_return_and_propagate(drops, checksum, false)
+    let r1 = helper_early_return_and_propagate(drops, checksum, false);
     r1 match {
-        .ok(v) => { if v != 20 { return 13 } },
-        .err(_) => { return 14 },
-    }
-    if atomic_load_ordered(drops, MemoryOrder.SeqCst) != 16 { return 15 }
-    if atomic_load_ordered(checksum, MemoryOrder.SeqCst) != 55 + 210 { return 16 }
+        .ok(v) => { if v != 20 { return 13; } },
+        .err(_) => { return 14; },
+    };
+    if atomic_load_ordered(drops, MemoryOrder.SeqCst) != 16 { return 15; }
+    if atomic_load_ordered(checksum, MemoryOrder.SeqCst) != 55 + 210 { return 16; }
 
-    let r2 = helper_early_return_and_propagate(drops, checksum, true)
+    let r2 = helper_early_return_and_propagate(drops, checksum, true);
     r2 match {
-        .ok(_) => { return 17 },
-        .err(code) => { if code != 99 { return 18 } },
-    }
-    if atomic_load_ordered(drops, MemoryOrder.SeqCst) != 22 { return 19 }
-    if atomic_load_ordered(checksum, MemoryOrder.SeqCst) != 55 + 420 { return 20 }
+        .ok(_) => { return 17; },
+        .err(code) => { if code != 99 { return 18; } },
+    };
+    if atomic_load_ordered(drops, MemoryOrder.SeqCst) != 22 { return 19; }
+    if atomic_load_ordered(checksum, MemoryOrder.SeqCst) != 55 + 420 { return 20; }
 
     // Unconsumed iterator dropped immediately without calling next().
-    var v3: Vec<Tracked<@a>> = Vec.new()
-    v3.push(Tracked { id: 100, drops: drops, checksum: checksum })
-    v3.push(Tracked { id: 200, drops: drops, checksum: checksum })
-    let _unused = iter.into_iter(v3)
-    return 0
+    var v3: Vec<Tracked<@a>> = Vec.new();
+    v3.push(Tracked { id: 100, drops: drops, checksum: checksum });
+    v3.push(Tracked { id: 200, drops: drops, checksum: checksum });
+    let _unused = iter.into_iter(v3);
+    return 0;
 }
 
 fn case_nested_vecs_and_adapter_pipeline<@a>(
     drops: AtomicI32^a,
     checksum: AtomicI32^a,
 ) -> i32 {
-    var outer: Vec<Vec<Tracked<@a>>> = Vec.new()
-    var g: i64 = 0
+    var outer: Vec<Vec<Tracked<@a>>> = Vec.new();
+    var g: i64 = 0;
     while g < 4 {
-        var inner: Vec<Tracked<@a>> = Vec.new()
-        inner.push(Tracked { id: g * 2 + 1, drops: drops, checksum: checksum })
-        inner.push(Tracked { id: g * 2 + 2, drops: drops, checksum: checksum })
-        outer.push(inner)
-        g += 1
+        var inner: Vec<Tracked<@a>> = Vec.new();
+        inner.push(Tracked { id: g * 2 + 1, drops: drops, checksum: checksum });
+        inner.push(Tracked { id: g * 2 + 2, drops: drops, checksum: checksum });
+        outer.push(inner);
+        g += 1;
     }
-    var sum: i64 = 0
+    var sum: i64 = 0;
     for group in iter.into_iter(outer) {
-        let filtered = iter.filter(iter.into_iter(group), (t: Tracked<@a>^) => t.id % 2 == 0)
-        let mapped = iter.map(filtered, (t: Tracked<@a>) => t.id * 10)
+        let filtered = iter.filter(iter.into_iter(group), (t: Tracked<@a>^) => t.id % 2 == 0);
+        let mapped = iter.map(filtered, (t: Tracked<@a>) => t.id * 10);
         for v in mapped {
-            sum += v
+            sum += v;
         }
     }
     // Even ids in 1..=8 are 2, 4, 6, 8 -> sum * 10 = 200
-    if sum != 200 { return 21 }
-    if atomic_load_ordered(drops, MemoryOrder.SeqCst) != 24 + 8 { return 22 }
-    if atomic_load_ordered(checksum, MemoryOrder.SeqCst) != 55 + 420 + 300 + 36 { return 23 }
-    return 0
+    if sum != 200 { return 21; }
+    if atomic_load_ordered(drops, MemoryOrder.SeqCst) != 24 + 8 { return 22; }
+    if atomic_load_ordered(checksum, MemoryOrder.SeqCst) != 55 + 420 + 300 + 36 { return 23; }
+    return 0;
 }
 
 fn case_million_element_early_break() -> i32 {
-    var big: Vec<i64> = Vec.new()
-    if !big.reserve(1000000) { return 24 }
-    var i: i64 = 0
+    var big: Vec<i64> = Vec.new();
+    if !big.reserve(1000000) { return 24; }
+    var i: i64 = 0;
     while i < 1000000 {
-        big.push(i + 7)
-        i += 1
+        big.push(i + 7);
+        i += 1;
     }
-    var it = big.into_iter()
-    if it.len() != 1000000 { return 25 }
+    var it = big.into_iter();
+    if it.len() != 1000000 { return 25; }
     it.next() match {
         Option.Some(first) => {
-            if first != 7 { return 26 }
+            if first != 7 { return 26; }
         },
-        Option.None() => { return 27 },
-    }
-    if it.len() != 999999 { return 28 }
-    return 0
+        Option.None() => { return 27; },
+    };
+    if it.len() != 999999 { return 28; }
+    return 0;
 }
 
 fn main() -> i32 {
-    let c1 = case_direct_method_and_forward_order()
-    if c1 != 0 { return c1 }
+    let c1 = case_direct_method_and_forward_order();
+    if c1 != 0 { return c1; }
 
-    let x: i64 = 19
-    let y: i64 = 23
-    let c2 = case_zst_and_niche_option(x^, y^)
-    if c2 != 0 { return c2 }
+    let x: i64 = 19;
+    let y: i64 = 23;
+    let c2 = case_zst_and_niche_option(x^, y^);
+    if c2 != 0 { return c2; }
 
-    let drops = AtomicI32.new(0)
-    let checksum = AtomicI32.new(0)
-    let c3 = case_early_break_drops_suffix_once(drops^, checksum^)
-    if c3 != 0 { return c3 }
+    let drops = AtomicI32.new(0);
+    let checksum = AtomicI32.new(0);
+    let c3 = case_early_break_drops_suffix_once(drops^, checksum^);
+    if c3 != 0 { return c3; }
 
-    let c4 = case_early_return_propagate_and_unconsumed(drops^, checksum^)
-    if c4 != 0 { return c4 }
+    let c4 = case_early_return_propagate_and_unconsumed(drops^, checksum^);
+    if c4 != 0 { return c4; }
     // Verify `_unused` inside c4 dropped both elements (100 + 200) on scope exit.
-    if atomic_load_ordered(drops^, MemoryOrder.SeqCst) != 24 { return 29 }
-    if atomic_load_ordered(checksum^, MemoryOrder.SeqCst) != 55 + 420 + 300 { return 30 }
+    if atomic_load_ordered(drops^, MemoryOrder.SeqCst) != 24 { return 29; }
+    if atomic_load_ordered(checksum^, MemoryOrder.SeqCst) != 55 + 420 + 300 { return 30; }
 
-    let c5 = case_nested_vecs_and_adapter_pipeline(drops^, checksum^)
-    if c5 != 0 { return c5 }
+    let c5 = case_nested_vecs_and_adapter_pipeline(drops^, checksum^);
+    if c5 != 0 { return c5; }
 
-    let c6 = case_million_element_early_break()
-    if c6 != 0 { return c6 }
+    let c6 = case_million_element_early_break();
+    if c6 != 0 { return c6; }
 
-    return 0
+    return 0;
 }
 "#;
 
@@ -388,29 +388,29 @@ fn vec_into_iter_o1_cursor_drop_order_early_break_and_large_vec_native() {
 fn vec_into_iter_zero_alloc_o1_ir_audit() {
     let dir = temp_dir("zero_alloc_ir");
     let src = r#"
-import std.iter
+import std.iter;
 
 pub fn make_cursor(v: Vec<i64>) -> iter.IntoIter<i64> {
-    return iter.into_iter(v)
+    return iter.into_iter(v);
 }
 
 pub fn take_first(v: Vec<i64>) -> i64 {
     for x in iter.into_iter(v) {
-        return x
+        return x;
     }
-    return -1
+    return -1;
 }
 
 fn main() -> i32 {
-    var v: Vec<i64> = Vec.new()
-    v.push(42i64)
-    v.push(99i64)
-    if take_first(v) != 42 { return 1 }
-    var v2: Vec<i64> = Vec.new()
-    v2.push(7i64)
-    let cur = make_cursor(v2)
-    if iter.into_iter_len(cur^) != 1 { return 2 }
-    return 0
+    var v: Vec<i64> = Vec.new();
+    v.push(42i64);
+    v.push(99i64);
+    if take_first(v) != 42 { return 1; }
+    var v2: Vec<i64> = Vec.new();
+    v2.push(7i64);
+    let cur = make_cursor(v2);
+    if iter.into_iter_len(cur^) != 1 { return 2; }
+    return 0;
 }
 "#;
     let out_bin = dir.join("zero_alloc");
@@ -480,11 +480,11 @@ fn vec_into_iter_safety_negatives() {
         "neg_use_after_into_iter",
         r#"
 fn main() -> i32 {
-    var v: Vec<i64> = Vec.new()
-    v.push(1i64)
-    let _it = v.into_iter()
-    let _n = v.len()
-    return 0
+    var v: Vec<i64> = Vec.new();
+    v.push(1i64);
+    let _it = v.into_iter();
+    let _n = v.len();
+    return 0;
 }
 "#,
         &["move", "uninit", "use", "e-safety"],
@@ -496,13 +496,13 @@ fn main() -> i32 {
         "neg_ref_receiver_into_iter",
         r#"
 fn bad(v: Vec<i64>^) -> i64 {
-    let it = v.into_iter()
-    return it.len()
+    let it = v.into_iter();
+    return it.len();
 }
 fn main() -> i32 {
-    var v: Vec<i64> = Vec.new()
-    let _ = bad(v^)
-    return 0
+    var v: Vec<i64> = Vec.new();
+    let _ = bad(v^);
+    return 0;
 }
 "#,
         &["by value", "reference", "e-type-mismatch"],
@@ -514,12 +514,12 @@ fn main() -> i32 {
         "neg_move_while_borrowed",
         r#"
 fn main() -> i32 {
-    var v: Vec<i64> = Vec.new()
-    v.push(10i64)
-    let r = v.at(0)
-    let _it = v.into_iter()
-    if r.* == 10 { return 0 }
-    return 1
+    var v: Vec<i64> = Vec.new();
+    v.push(10i64);
+    let r = v.at(0);
+    let _it = v.into_iter();
+    if r.* == 10 { return 0; }
+    return 1;
 }
 "#,
         &["loan", "conflict", "borrow", "e-safety"],
@@ -531,15 +531,15 @@ fn main() -> i32 {
         "neg_escape_local_borrow_in_vec_into_iter",
         r#"
 fn bad() -> VecIntoIter<i64^> {
-    let local: i64 = 7
-    var v: Vec<i64^> = Vec.new()
-    v.push(local^)
-    return v.into_iter()
+    let local: i64 = 7;
+    var v: Vec<i64^> = Vec.new();
+    v.push(local^);
+    return v.into_iter();
 }
 fn main() -> i32 {
-    var it = bad()
-    let _ = it.next()
-    return 0
+    var it = bad();
+    let _ = it.next();
+    return 0;
 }
 "#,
         &["returnslocalborrow", "loan", "escape", "e-safety"],
@@ -550,22 +550,22 @@ fn main() -> i32 {
         &dir,
         "neg_non_send_vec_into_iter_bound",
         r#"
-import std.iter
+import std.iter;
 
-struct LocalOnly { x: i64 }
+struct LocalOnly { x: i64, }
 impl !Send for LocalOnly {}
 
 fn require_send<T: Send>(v: T) -> i64 {
-    let _ = v
-    return 0
+    let _ = v;
+    return 0;
 }
 
 fn main() -> i32 {
-    var v: Vec<LocalOnly> = Vec.new()
-    v.push(LocalOnly { x: 1 })
-    let it = iter.into_iter(v)
-    let _ = require_send(it)
-    return 0
+    var v: Vec<LocalOnly> = Vec.new();
+    v.push(LocalOnly { x: 1 });
+    let it = iter.into_iter(v);
+    let _ = require_send(it);
+    return 0;
 }
 "#,
         &["send", "e-send", "e-trait", "e-bound", "e-safety"],
@@ -578,15 +578,15 @@ fn main() -> i32 {
         r#"
 fn bad(it: VecIntoIter<i64>^) -> i64 {
     it.next() match {
-        Option.Some(v) => { return v },
-        Option.None() => { return 0 },
-    }
+        Option.Some(v) => { return v; },
+        Option.None() => { return 0; },
+    };
 }
 fn main() -> i32 {
-    var v: Vec<i64> = Vec.new()
-    let it = v.into_iter()
-    let _ = bad(it^)
-    return 0
+    var v: Vec<i64> = Vec.new();
+    let it = v.into_iter();
+    let _ = bad(it^);
+    return 0;
 }
 "#,
         &["exclusive", "immutable", "e-assign-immutable", "e-"],
@@ -599,17 +599,17 @@ fn main() -> i32 {
 fn vec_into_iter_raw_wire_tamper_rejected_by_zil_check() {
     let src = r#"
 fn main() -> i32 {
-    var v: Vec<i64> = Vec.new()
-    v.push(5i64)
-    var it = v.into_iter()
-    let rem = it.len()
+    var v: Vec<i64> = Vec.new();
+    v.push(5i64);
+    var it = v.into_iter();
+    let rem = it.len();
     it.next() match {
         Option.Some(x) => {
-            if rem == 1 && x == 5 { return 0 }
-            return 1
+            if rem == 1 && x == 5 { return 0; }
+            return 1;
         },
-        Option.None() => { return 2 },
-    }
+        Option.None() => { return 2; },
+    };
 }
 "#;
     let lowered = zil_typeck::lower_source("tamper_vec_into_iter.zil", src).expect("lowers");
@@ -761,24 +761,24 @@ fn main() -> i32 {
 #[test]
 fn vec_into_iter_win64_ir_preflight() {
     let src = r#"
-struct Item { x: i64 }
+struct Item { x: i64, }
 impl Drop for Item {
     fn drop(self: Self~) {}
 }
 
 fn main() -> i32 {
-    var v: Vec<Item> = Vec.new()
-    v.push(Item { x: 10 })
-    v.push(Item { x: 20 })
-    var it = v.into_iter()
-    let n = it.len()
+    var v: Vec<Item> = Vec.new();
+    v.push(Item { x: 10 });
+    v.push(Item { x: 20 });
+    var it = v.into_iter();
+    let n = it.len();
     it.next() match {
         Option.Some(first) => {
-            if n == 2 && first.x == 10 { return 0 }
-            return 1
+            if n == 2 && first.x == 10 { return 0; }
+            return 1;
         },
-        Option.None() => { return 2 },
-    }
+        Option.None() => { return 2; },
+    };
 }
 "#;
     let su = SourceUnit::new(FileId(0), ModuleId(0), "win64_vec_into_iter.zil", src);
@@ -896,55 +896,55 @@ fn linux_asan_lsan_and_tsan_vec_into_iter() {
 
     // 2. TSAN on multi-task `go` sending `VecIntoIter<DropItem>` across worker threads.
     let tsan_src = r#"
-import std.iter
+import std.iter;
 
 struct SendItem<@a> {
-    v: i64;
-    drops: AtomicI32^a;
+    v: i64,
+    drops: AtomicI32^a,
 }
 
 impl<@a> Drop for SendItem<@a> {
     fn drop(self: Self~) {
-        let _ = atomic_fetch_add_ordered(self.drops, 1, MemoryOrder.SeqCst)
+        let _ = atomic_fetch_add_ordered(self.drops, 1, MemoryOrder.SeqCst);
     }
 }
 
 fn worker_case<@a>(drops: AtomicI32^a) -> i32 {
-    var v1: Vec<SendItem<@a>> = Vec.new()
-    var v2: Vec<SendItem<@a>> = Vec.new()
-    var i: i64 = 0
+    var v1: Vec<SendItem<@a>> = Vec.new();
+    var v2: Vec<SendItem<@a>> = Vec.new();
+    var i: i64 = 0;
     while i < 64 {
-        v1.push(SendItem { v: i, drops: drops })
-        v2.push(SendItem { v: i + 100, drops: drops })
-        i += 1
+        v1.push(SendItem { v: i, drops: drops });
+        v2.push(SendItem { v: i + 100, drops: drops });
+        i += 1;
     }
-    let it1 = iter.into_iter(v1)
-    let it2 = iter.into_iter(v2)
+    let it1 = iter.into_iter(v1);
+    let it2 = iter.into_iter(v2);
     let t1 = go {
-        var s: i64 = 0
+        var s: i64 = 0;
         for item in it1 {
-            s += item.v
-            if item.v == 9 { break }
+            s += item.v;
+            if item.v == 9 { break; }
         }
-        return s
-    }
+        return s;
+    };
     let t2 = go {
-        var s: i64 = 0
+        var s: i64 = 0;
         for item in it2 {
-            s += item.v
+            s += item.v;
         }
-        return s
-    }
-    let s1 = t1.wait()
-    let s2 = t2.wait()
-    if s1 != 45 || s2 != 64 * 100 + 63 * 64 / 2 { return 1 }
-    if atomic_load_ordered(drops, MemoryOrder.SeqCst) != 128 { return 2 }
-    return 0
+        return s;
+    };
+    let s1 = t1.wait();
+    let s2 = t2.wait();
+    if s1 != 45 || s2 != 64 * 100 + 63 * 64 / 2 { return 1; }
+    if atomic_load_ordered(drops, MemoryOrder.SeqCst) != 128 { return 2; }
+    return 0;
 }
 
 fn main() -> i32 {
-    let drops = AtomicI32.new(0)
-    return worker_case(drops^)
+    let drops = AtomicI32.new(0);
+    return worker_case(drops^);
 }
 "#;
     let tsan_bin = dir.join("vec_into_iter_tsan_base");

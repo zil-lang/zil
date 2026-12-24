@@ -1,4 +1,4 @@
-import factory
+import factory;
 
 fn value() -> i64 {
     var first = factory.make(10);

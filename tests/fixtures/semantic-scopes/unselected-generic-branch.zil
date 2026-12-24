@@ -1,11 +1,11 @@
 fn choose<T:Copy,U:Copy>(left:T,right:U)->T {
     if true {
-        return left
+        return left;
     } else {
-        return right
+        return right;
     }
 }
 
 fn main()->i32 {
-    return choose(42,42)-42
+    return choose(42,42)-42;
 }

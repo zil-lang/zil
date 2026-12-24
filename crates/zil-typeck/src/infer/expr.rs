@@ -203,23 +203,29 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             }
             ast::ExprKind::If {
                 condition,
-                then_value,
-                else_value,
-            } => {
-                let cond = self.infer(condition);
-                let b = self.types.bool();
-                self.coerce(&cond, b, condition.span);
-                let then = self.infer(then_value);
-                let otherwise = self.infer(else_value);
-                let ty = self.join(then.ty, otherwise.ty, span);
-                mk(
-                    ExprKind::If {
-                        cond: Box::new(cond),
-                        then: Box::new(then),
-                        otherwise: Some(Box::new(otherwise)),
-                    },
-                    ty,
-                )
+                then_body,
+                else_body,
+            } => self.infer_if_expr(condition, then_body, else_body.as_deref(), None, span),
+            ast::ExprKind::While {
+                label,
+                condition,
+                body,
+            } => self.infer_while_expr(label.as_ref(), condition, body, span),
+            ast::ExprKind::For {
+                label,
+                pattern,
+                iterable,
+                body,
+            } => self.infer_for_expr(label.as_ref(), pattern, iterable, body, span),
+            ast::ExprKind::Loop { label, body } => {
+                self.infer_loop_expr(label.as_ref(), body, None, span)
+            }
+            ast::ExprKind::Unsafe(block) => {
+                self.in_unsafe += 1;
+                let inner = self.block_value(block, None);
+                self.in_unsafe -= 1;
+                let ty = inner.ty;
+                mk(ExprKind::UnsafeBlock(Box::new(inner)), ty)
             }
             ast::ExprKind::ReceiverMember(name) => {
                 let Some(local) = self.lookup_local("self") else {
@@ -515,29 +521,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 self.infer_serial_block(scope, body, None, span)
             }
             ast::ExprKind::Block { label, block } => {
-                if let Some(lbl) = label {
-                    self.named_block_scopes.push(ScopeFrame {
-                        label: Some(lbl.clone()),
-                        target: None,
-                        lazy_arena_local: None,
-                        region: None,
-                        addr: ScopeAddrSpec::NATIVE,
-                        is_loop_iter: false,
-                        is_closure_scope: false,
-                    });
-                    self.push_labeled_task_scope(lbl.clone());
-                }
-                let mut expr = self.block_value(block, None);
-                if label.is_some() {
-                    expr = self.pop_and_wrap_task_scope(expr);
-                    if let Some(frame) = self.named_block_scopes.pop()
-                        && let Some(aid) = frame.lazy_arena_local
-                    {
-                        expr = self.wrap_with_arena_init(aid, frame.addr, expr);
-                    }
-                }
-                expr.span = span;
-                expr
+                self.infer_block_expr(label.as_deref(), block, None, span)
             }
             ast::ExprKind::Return(val_opt) => {
                 if self.in_select_candidate {
@@ -545,6 +529,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         diag::LOOP_CONTROL,
                         span,
                         "cannot `return` out of a `select` candidate expression (`zil_async.md §7.2`)",
+                    );
+                    return self.err_expr(span);
+                }
+                if self.in_meta_block_depth > 0 {
+                    self.error(
+                        diag::LOOP_CONTROL,
+                        span,
+                        "cannot `return` inside a `#{ ... }` compile-time block; use a tail expression or `break :label value;`",
                     );
                     return self.err_expr(span);
                 }
@@ -573,40 +565,27 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     None => {
                         let unit = self.types.unit();
                         let u = Expr {
-                            kind: ExprKind::Block(Vec::new()),
+                            kind: ExprKind::Lit(Lit::Unit),
                             ty: unit,
                             span,
                         };
-                        self.coerce(&u, ret_ty, span);
-                        None
+                        let coerced = self.coerce_value(u, ret_ty, span);
+                        if matches!(coerced.kind, ExprKind::Lit(Lit::Unit)) {
+                            None
+                        } else {
+                            Some(Box::new(coerced))
+                        }
                     }
                 };
                 self.override_target_scope = saved_ov;
                 mk(ExprKind::Return(value), self.types.never())
             }
-            ast::ExprKind::Break(label) | ast::ExprKind::Continue(label) => {
-                let is_break = matches!(e.kind, ast::ExprKind::Break(_));
-                if self.defer_depth > 0 {
-                    self.error(
-                        diag::LOOP_CONTROL,
-                        span,
-                        if is_break {
-                            "cannot `break` out of a `defer` block"
-                        } else {
-                            "cannot `continue` out of a `defer` block"
-                        },
-                    );
-                    return self.err_expr(span);
-                }
-                let up = self.resolve_loop_target(label.as_deref(), is_break, span);
-                mk(
-                    if is_break {
-                        ExprKind::Break(up)
-                    } else {
-                        ExprKind::Continue(up)
-                    },
-                    self.types.never(),
-                )
+            ast::ExprKind::Break { label, value } => {
+                self.infer_break(label.as_deref(), value.as_deref(), span)
+            }
+            ast::ExprKind::Continue(label) => {
+                let up = self.resolve_continue_target(label.as_deref(), span);
+                mk(ExprKind::Continue(up), self.types.never())
             }
             ast::ExprKind::Closure {
                 move_capture,
@@ -631,7 +610,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 let ty = expr.ty;
                 mk(ExprKind::CtEval(Box::new(expr)), ty)
             }
-            ast::ExprKind::MetaBlock(block) => self.infer_meta_block(block, span, None),
+            ast::ExprKind::MetaBlock { label, block } => {
+                self.infer_meta_block(label.as_deref(), block, span, None)
+            }
             ast::ExprKind::MetaSplice(_)
             | ast::ExprKind::Quote { .. }
             | ast::ExprKind::SyntaxExt { .. } => {
@@ -641,8 +622,69 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
     }
 
+    pub(super) fn infer_block_expr(
+        &mut self,
+        label: Option<&str>,
+        block: &ast::Block,
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Expr {
+        let unit = self.types.unit();
+        if let Some(lbl) = label {
+            self.named_block_scopes.push(ScopeFrame {
+                label: Some(lbl.to_owned()),
+                target: None,
+                lazy_arena_local: None,
+                region: None,
+                addr: ScopeAddrSpec::NATIVE,
+                is_loop_iter: false,
+                is_closure_scope: false,
+            });
+            self.push_labeled_task_scope(lbl.to_owned());
+            self.break_targets
+                .push(BreakTarget::labeled_block(lbl.to_owned(), expected, false));
+            let mut inner = self.block_value(block, expected);
+            let target = self.break_targets.pop().expect("balanced break_targets");
+            let final_ty = if target.has_break {
+                if !self.types.is_never(inner.ty) {
+                    if let Some(bt) = target.break_ty {
+                        inner = self.coerce_value(inner, bt, block.span);
+                        self.unify(inner.ty, bt, block.span);
+                    }
+                    inner.ty
+                } else {
+                    target.break_ty.unwrap_or(unit)
+                }
+            } else {
+                inner.ty
+            };
+            inner = self.pop_and_wrap_task_scope(inner);
+            if let Some(frame) = self.named_block_scopes.pop()
+                && let Some(aid) = frame.lazy_arena_local
+            {
+                inner = self.wrap_with_arena_init(aid, frame.addr, inner);
+            }
+            let mut expr = if target.has_break {
+                Expr {
+                    kind: ExprKind::LabeledBlock(Box::new(inner)),
+                    ty: final_ty,
+                    span,
+                }
+            } else {
+                inner
+            };
+            expr.span = span;
+            expr
+        } else {
+            let mut expr = self.block_value(block, expected);
+            expr.span = span;
+            expr
+        }
+    }
+
     pub(super) fn infer_meta_block(
         &mut self,
+        label: Option<&str>,
         block: &ast::Block,
         span: Span,
         expected: Option<Ty>,
@@ -650,51 +692,52 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         // Compile-time blocks cannot observe enclosing runtime locals, loops, or defers.
         let saved_scopes = std::mem::take(&mut self.scopes);
         self.scopes.push(Vec::new());
-        let saved_loop = std::mem::take(&mut self.loop_stack);
+        let saved_targets = std::mem::take(&mut self.break_targets);
         let saved_defer = std::mem::replace(&mut self.defer_depth, 0);
+        self.in_meta_block_depth += 1;
         let seeded = expected.filter(|t| {
             !matches!(
                 *self.types.data(self.types.shallow(*t)),
                 TyData::Var(_) | TyData::Error
             )
         });
-        self.meta_yield_stack.push(MetaYieldState {
-            yield_ty: seeded,
-            has_yield: false,
-        });
-        let body = self.block(block);
-        let state = self
-            .meta_yield_stack
-            .pop()
-            .expect("balanced meta yield stack");
+        let (body, result_ty) = if let Some(lbl) = label {
+            self.break_targets
+                .push(BreakTarget::labeled_block(lbl.to_owned(), seeded, true));
+            let mut inner = self.block_value(block, seeded);
+            let target = self.break_targets.pop().expect("balanced break_targets");
+            let unit = self.types.unit();
+            let final_ty = if target.has_break {
+                if !self.types.is_never(inner.ty) {
+                    if let Some(bt) = target.break_ty {
+                        inner = self.coerce_value(inner, bt, block.span);
+                        self.unify(inner.ty, bt, block.span);
+                    }
+                    inner.ty
+                } else {
+                    target.break_ty.unwrap_or(unit)
+                }
+            } else {
+                inner.ty
+            };
+            (
+                Expr {
+                    kind: ExprKind::LabeledBlock(Box::new(inner)),
+                    ty: final_ty,
+                    span,
+                },
+                final_ty,
+            )
+        } else {
+            let inner = self.block_value(block, seeded);
+            let ty = inner.ty;
+            (inner, ty)
+        };
+        self.in_meta_block_depth -= 1;
         self.scopes = saved_scopes;
-        self.loop_stack = saved_loop;
+        self.break_targets = saved_targets;
         self.defer_depth = saved_defer;
 
-        let unit = self.types.unit();
-        let result_ty = match state.yield_ty {
-            Some(ty) => {
-                if !state.has_yield && ty != unit && !self.types.is_error(ty) {
-                    self.error(
-                        diag::MISSING_RETURN,
-                        span,
-                        "compile-time block does not yield a value",
-                    );
-                } else if state.has_yield
-                    && !self.types.is_never(body.ty)
-                    && ty != unit
-                    && !self.types.is_error(ty)
-                {
-                    self.error(
-                        diag::MISSING_RETURN,
-                        span,
-                        "compile-time block can finish without yielding a value",
-                    );
-                }
-                ty
-            }
-            None => unit,
-        };
         Expr {
             kind: ExprKind::CtEval(Box::new(body)),
             ty: result_ty,
@@ -1013,6 +1056,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let et = self.normalize(expected);
         let ed = self.types.data(et).clone();
         match &expr.kind {
+            ast::ExprKind::Group(inner) => self.infer_expected(inner, expected),
             ast::ExprKind::Closure {
                 move_capture,
                 params,
@@ -1054,48 +1098,15 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             }
             ast::ExprKind::If {
                 condition,
-                then_value,
-                else_value,
-            } => {
-                let cond = self.infer(condition);
-                let b = self.types.bool();
-                self.coerce(&cond, b, condition.span);
-                let is_own_opaque = matches!(
-                    &ed,
-                    TyData::OpaqueReturn { owner, .. } | TyData::ImplCallable { owner, .. }
-                        if *owner == self.fn_ref
-                );
-                let (then_v, else_v) = if is_own_opaque {
-                    let is_callable = matches!(&ed, TyData::ImplCallable { .. });
-                    let tv = if is_callable {
-                        self.infer_expected(then_value, expected)
-                    } else {
-                        self.infer(then_value)
-                    };
-                    let ev = if is_callable {
-                        self.infer_expected(else_value, expected)
-                    } else {
-                        self.infer(else_value)
-                    };
-                    (tv, ev)
-                } else {
-                    let tv = self.infer_expected(then_value, expected);
-                    let tv = self.coerce_value(tv, expected, then_value.span);
-                    let ev = self.infer_expected(else_value, expected);
-                    let ev = self.coerce_value(ev, expected, else_value.span);
-                    (tv, ev)
-                };
-                let ty = self.join(then_v.ty, else_v.ty, expr.span);
-                Expr {
-                    kind: ExprKind::If {
-                        cond: Box::new(cond),
-                        then: Box::new(then_v),
-                        otherwise: Some(Box::new(else_v)),
-                    },
-                    ty,
-                    span: expr.span,
-                }
-            }
+                then_body,
+                else_body,
+            } => self.infer_if_expr(
+                condition,
+                then_body,
+                else_body.as_deref(),
+                Some(expected),
+                expr.span,
+            ),
             ast::ExprKind::Tuple(items) => {
                 if let TyData::Tuple(elem_tys) = &ed
                     && elem_tys.len() == items.len()
@@ -1139,8 +1150,34 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
                 self.infer(expr)
             }
-            ast::ExprKind::MetaBlock(block) => {
-                self.infer_meta_block(block, expr.span, Some(expected))
+            ast::ExprKind::Record {
+                ty: None,
+                base,
+                fields,
+            } => {
+                let target_ty = if let TyData::Adt { adt, .. } = ed {
+                    Some((adt, expected))
+                } else if let TyData::ErrorUnion { ok, .. } = ed {
+                    let ok_s = self.types.shallow(ok);
+                    if let TyData::Adt { adt, .. } = *self.types.data(ok_s) {
+                        Some((adt, ok_s))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((adt, target_adt_ty)) = target_ty
+                    && self.items.adt(adt).kind != AdtKind::Enum
+                {
+                    let rec = self.record(adt, 0, None, base.as_deref(), fields, expr.span);
+                    self.unify(rec.ty, target_adt_ty, expr.span);
+                    return rec;
+                }
+                self.infer(expr)
+            }
+            ast::ExprKind::MetaBlock { label, block } => {
+                self.infer_meta_block(label.as_deref(), block, expr.span, Some(expected))
             }
             ast::ExprKind::Coalesce {
                 expr: lhs,
@@ -1206,10 +1243,26 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             ast::ExprKind::Merge { label, scope, body } => {
                 self.infer_merge(label.as_deref(), scope, body, Some(expected), expr.span)
             }
+            ast::ExprKind::Block { label, block } => {
+                self.infer_block_expr(label.as_deref(), block, Some(expected), expr.span)
+            }
+            ast::ExprKind::Loop { label, body } => {
+                self.infer_loop_expr(label.as_ref(), body, Some(expected), expr.span)
+            }
+            ast::ExprKind::Unsafe(block) => {
+                self.in_unsafe += 1;
+                let inner = self.block_value(block, Some(expected));
+                self.in_unsafe -= 1;
+                let ty = inner.ty;
+                Expr {
+                    kind: ExprKind::UnsafeBlock(Box::new(inner)),
+                    ty,
+                    span: expr.span,
+                }
+            }
             ast::ExprKind::Literal(_)
             | ast::ExprKind::Name(_)
             | ast::ExprKind::ReceiverMember(_)
-            | ast::ExprKind::Group(_)
             | ast::ExprKind::Ascribed { .. }
             | ast::ExprKind::Not { .. }
             | ast::ExprKind::Neg { .. }
@@ -1242,65 +1295,15 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             ast::ExprKind::SerialBlock { scope, body } => {
                 self.infer_serial_block(scope, body, Some(expected), expr.span)
             }
-            ast::ExprKind::Block { .. }
+            ast::ExprKind::While { .. }
+            | ast::ExprKind::For { .. }
             | ast::ExprKind::Return(_)
-            | ast::ExprKind::Break(_)
+            | ast::ExprKind::Break { .. }
             | ast::ExprKind::Continue(_)
             | ast::ExprKind::MetaEval(_)
             | ast::ExprKind::MetaSplice(_)
             | ast::ExprKind::Quote { .. }
             | ast::ExprKind::SyntaxExt { .. } => self.infer(expr),
-        }
-    }
-
-    pub(super) fn block_value(&mut self, b: &ast::Block, expected: Option<Ty>) -> Expr {
-        self.scopes.push(Vec::new());
-        let mut stmts = Vec::new();
-        let mut diverges = false;
-        let len = b.statements.len();
-        let mut tail_ty: Option<Ty> = None;
-        for (idx, s) in b.statements.iter().enumerate() {
-            let is_last = idx + 1 == len;
-            if is_last && let ast::StmtKind::Expression(x) = &s.kind {
-                let expr = match expected {
-                    Some(exp) => {
-                        let e = self.infer_expected(x, exp);
-                        self.coerce_value(e, exp, x.span)
-                    }
-                    None => self.infer(x),
-                };
-                if self.types.is_never(expr.ty) {
-                    diverges = true;
-                }
-                tail_ty = Some(expr.ty);
-                stmts.push(Stmt::Expr(expr));
-                continue;
-            }
-            let stmt = self.stmt(s);
-            let ty = match &stmt {
-                Some(Stmt::Expr(e)) => Some(e.ty),
-                Some(Stmt::Let { init, .. }) => Some(init.ty),
-                Some(Stmt::Defer(_)) | None => None,
-            };
-            if ty.is_some_and(|t| self.types.is_never(t)) {
-                diverges = true;
-            }
-            if let Some(stmt) = stmt {
-                stmts.push(stmt);
-            }
-        }
-        self.scopes.pop();
-        let ty = if diverges {
-            self.types.never()
-        } else if let Some(t) = tail_ty {
-            t
-        } else {
-            self.types.unit()
-        };
-        Expr {
-            kind: ExprKind::Block(stmts),
-            ty,
-            span: b.span,
         }
     }
 
@@ -1437,7 +1440,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         move_capture: bool,
         params: &[ast::ClosureParam],
         return_type: Option<&ast::TypeRef>,
-        body: &ast::ArrowBody,
+        body: &ast::Expr,
         span: Span,
         expected: Option<(&[Ty], Ty)>,
     ) -> Expr {
@@ -1457,7 +1460,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let saved_ptr_scopes = std::mem::take(&mut self.local_ptr_scopes);
         let saved_override = self.override_target_scope.take();
         let saved_ret = self.ret_ty;
-        let saved_loop = std::mem::take(&mut self.loop_stack);
+        let saved_targets = std::mem::take(&mut self.break_targets);
         let saved_defer = self.defer_depth;
         let saved_unsafe = self.in_unsafe;
         let saved_select_cand = self.in_select_candidate;
@@ -1508,26 +1511,23 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         };
         self.ret_ty = result_ty;
 
-        let mut body_expr = match body {
-            ast::ArrowBody::Block(b) => self.block(b),
-            ast::ArrowBody::ValueBlock { block, tail, span } => {
-                let val = self.value_block(block, tail, Some(result_ty), *span);
-                let val = self.coerce_value(val, result_ty, tail.span);
+        let mut body_expr = if let ast::ExprKind::Block {
+            label: None,
+            block: b,
+        } = &body.kind
+        {
+            self.fn_block(b, result_ty, false)
+        } else {
+            let val = self.infer_expected(body, result_ty);
+            if self.types.is_never(val.ty) {
+                val
+            } else {
+                let val = self.coerce_value(val, result_ty, body.span);
                 let ty = self.types.never();
                 Expr {
                     kind: ExprKind::Return(Some(Box::new(val))),
                     ty,
-                    span: *span,
-                }
-            }
-            ast::ArrowBody::Expression(e) => {
-                let val = self.infer_expected(e, result_ty);
-                let val = self.coerce_value(val, result_ty, e.span);
-                let ty = self.types.never();
-                Expr {
-                    kind: ExprKind::Return(Some(Box::new(val))),
-                    ty,
-                    span: e.span,
+                    span: body.span,
                 }
             }
         };
@@ -1562,7 +1562,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         self.local_ptr_scopes = saved_ptr_scopes;
         self.override_target_scope = saved_override;
         self.ret_ty = saved_ret;
-        self.loop_stack = saved_loop;
+        self.break_targets = saved_targets;
         self.defer_depth = saved_defer;
         self.in_unsafe = saved_unsafe;
         self.in_select_candidate = saved_select_cand;
@@ -1883,50 +1883,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
     }
 
-    pub(super) fn value_block(
-        &mut self,
-        b: &ast::Block,
-        tail: &ast::Expr,
-        expected: Option<Ty>,
-        span: Span,
-    ) -> Expr {
-        self.scopes.push(Vec::new());
-        let mut stmts = Vec::new();
-        let mut diverges = false;
-        for s in &b.statements {
-            let stmt = self.stmt(s);
-            let ty = match &stmt {
-                Some(Stmt::Expr(e)) => Some(e.ty),
-                Some(Stmt::Let { init, .. }) => Some(init.ty),
-                Some(Stmt::Defer(_)) | None => None,
-            };
-            if ty.is_some_and(|t| self.types.is_never(t)) {
-                diverges = true;
-            }
-            if let Some(stmt) = stmt {
-                stmts.push(stmt);
-            }
-        }
-        let tail_expr = if let Some(exp) = expected {
-            let v = self.infer_expected(tail, exp);
-            self.coerce_value(v, exp, tail.span)
-        } else {
-            self.infer(tail)
-        };
-        let block_ty = if diverges || self.types.is_never(tail_expr.ty) {
-            self.types.never()
-        } else {
-            tail_expr.ty
-        };
-        stmts.push(Stmt::Expr(tail_expr));
-        self.scopes.pop();
-        Expr {
-            kind: ExprKind::Block(stmts),
-            ty: block_ty,
-            span,
-        }
-    }
-
     pub(super) fn infer_match(
         &mut self,
         value: &ast::Expr,
@@ -2026,25 +1982,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 self.scopes.pop();
                 Box::new(ge)
             });
-            let mut body = match &arm.body {
-                ast::ArrowBody::Block(b) => self.block(b),
-                ast::ArrowBody::ValueBlock {
-                    block,
-                    tail,
-                    span: bspan,
-                } => self.value_block(block, tail, result_ty, *bspan),
-                ast::ArrowBody::Expression(x) => {
-                    if let Some(exp) = result_ty {
-                        let v = self.infer_expected(x, exp);
-                        self.coerce_value(v, exp, x.span)
-                    } else if is_own_impl_callable && let Some(hint) = expected {
-                        // Provide callable parameter-type hint without forcing premature coercion
-                        // into the opaque `ImplCallable` placeholder before arm unification.
-                        self.infer_expected(x, hint)
-                    } else {
-                        self.infer(x)
-                    }
-                }
+            let mut body = if let Some(exp) = result_ty {
+                let v = self.infer_expected(&arm.body, exp);
+                self.coerce_value(v, exp, arm.body.span)
+            } else if is_own_impl_callable && let Some(hint) = expected {
+                self.infer_expected(&arm.body, hint)
+            } else {
+                self.infer(&arm.body)
             };
             self.scopes.pop();
             if !self.types.is_never(body.ty) {

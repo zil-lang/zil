@@ -2752,7 +2752,6 @@ pub fn scalar_type(name: &str) -> Option<TyData> {
         "f32" => TyData::Float(FloatTy::F32),
         "f64" => TyData::Float(FloatTy::F64),
         "bool" => TyData::Bool,
-        "void" => TyData::Unit,
         "Type" => TyData::Type,
         "c_handle" => TyData::Opaque(OpaqueKind::ForeignHandle),
         "AtomicI32" => TyData::Opaque(OpaqueKind::SyncCell(zil_ir::body::SyncCellKind::I32)),

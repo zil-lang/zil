@@ -1,14 +1,14 @@
 fn main() -> i32 {
-    var enabled = true
+    var enabled = true;
     let choose = move (x) => {
         if enabled {
-            return x
+            return x;
         } else {
-            return x + 1
+            return x + 1;
         }
-    }
-    enabled = false
-    var copy = choose
-    copy = choose
-    return copy(42)
+    };
+    enabled = false;
+    var copy = choose;
+    copy = choose;
+    return copy(42);
 }

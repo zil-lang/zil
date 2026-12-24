@@ -5,24 +5,24 @@
 //   row r in 0..7 occupies bits [r*5 .. r*5 + 5),
 //   col c in 0..5 occupies bit (4 - c) within the 5-bit row mask (col 0 = leftmost).
 
-import std.utf8
+import std.utf8;
 
 pub fn glyph_width() -> i64 {
-    return 5
+    return 5;
 }
 
 pub fn glyph_height() -> i64 {
-    return 7
+    return 7;
 }
 
 pub fn glyph_advance(scale: i64) -> i64 {
-    let s = if scale > 1 { scale } else { 1 }
-    return 6 * s
+    let s = if scale > 1 { scale } else { 1 };
+    return 6 * s;
 }
 
 pub fn line_height(scale: i64) -> i64 {
-    let s = if scale > 1 { scale } else { 1 }
-    return 9 * s
+    let s = if scale > 1 { scale } else { 1 };
+    return 9 * s;
 }
 
 fn glyph_bitmap(code: u8) -> u64 {
@@ -123,78 +123,78 @@ fn glyph_bitmap(code: u8) -> u64 {
         125 => 25908285592u64, // '}'
         126 => 87296u64, // '~'
         _ => 33874953791u64, // fallback replacement box
-    }
+    };
 }
 
 pub fn glyph_row_bits(code: u8, row: i64) -> u8 {
     if row < 0 || row >= 7 {
-        return 0u8
+        return 0u8;
     }
-    let bits = glyph_bitmap(code)
-    return u8((bits >> u64(row * 5)) & 31u64)
+    let bits = glyph_bitmap(code);
+    return u8((bits >> u64(row * 5)) & 31u64);
 }
 
 pub fn glyph_pixel(code: u8, col: i64, row: i64) -> bool {
     if col < 0 || col >= 5 || row < 0 || row >= 7 {
-        return false
+        return false;
     }
-    let row_bits = glyph_row_bits(code, row)
-    return ((row_bits >> u8(4 - col)) & 1u8) != 0u8
+    let row_bits = glyph_row_bits(code, row);
+    return ((row_bits >> u8(4 - col)) & 1u8) != 0u8;
 }
 
 // Steps forward across one UTF-8 scalar starting at `start`.
 // Malformed bytes advance safely by 1 byte so callers always make forward progress.
 pub fn next_utf8_codepoint_end(bytes: [u8]^, start: i64) -> i64 {
-    let n = bytes.len()
+    let n = bytes.len();
     if start < 0 {
-        return 0
+        return 0;
     }
     if start >= n {
-        return n
+        return n;
     }
-    let sc = utf8.decode(bytes, start)
+    let sc = utf8.decode(bytes, start);
     if sc.status == 1 && sc.next > start && sc.next <= n {
-        return sc.next
+        return sc.next;
     }
-    return start + 1
+    return start + 1;
 }
 
 // Steps backward across one UTF-8 scalar ending at `end`.
 // Malformed trailing bytes step back safely by 1 byte.
 pub fn prev_utf8_codepoint_start(bytes: [u8]^, end: i64) -> i64 {
-    let n = bytes.len()
+    let n = bytes.len();
     if end <= 0 {
-        return 0
+        return 0;
     }
-    let clamped = if end > n { n } else { end }
-    var pos = clamped - 1
-    var steps: i64 = 0
+    let clamped = if end > n { n } else { end };
+    var pos = clamped - 1;
+    var steps: i64 = 0;
     while pos > 0 && steps < 3 && (bytes[pos] & 192u8) == 128u8 {
-        pos -= 1
-        steps += 1
+        pos -= 1;
+        steps += 1;
     }
-    let sc = utf8.decode(bytes, pos)
+    let sc = utf8.decode(bytes, pos);
     if sc.status == 1 && sc.next == clamped {
-        return pos
+        return pos;
     }
-    return clamped - 1
+    return clamped - 1;
 }
 
 pub fn count_codepoints(text: [u8]^) -> i64 {
-    let n = text.len()
-    var i: i64 = 0
-    var count: i64 = 0
+    let n = text.len();
+    var i: i64 = 0;
+    var count: i64 = 0;
     while i < n {
-        i = next_utf8_codepoint_end(text, i)
-        count += 1
+        i = next_utf8_codepoint_end(text, i);
+        count += 1;
     }
-    return count
+    return count;
 }
 
 pub fn measure_text_width(text: [u8]^, scale: i64) -> i64 {
-    let count = count_codepoints(text)
+    let count = count_codepoints(text);
     if count <= 0 {
-        return 0
+        return 0;
     }
-    return count * glyph_advance(scale)
+    return count * glyph_advance(scale);
 }

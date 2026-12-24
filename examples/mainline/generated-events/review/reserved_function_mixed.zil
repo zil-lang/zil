@@ -1,1 +1,1 @@
-#for(n in [1]){struct S{x:i32}fn mutex_new()->i32=>n;pub fn run()->i32=>mutex_new()}fn main()->i32=>run()-1
+#for(n in [1]){struct S{x:i32,}fn mutex_new()->i32=>n;pub fn run()->i32=>mutex_new();}fn main()->i32=>run()-1;

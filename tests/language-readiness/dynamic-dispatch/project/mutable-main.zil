@@ -10,11 +10,11 @@ fn main()->i32 {
         a.run(left~);
         let before=left.n;
         let after=a.replace_it(left~,30);
-        return before+after+left.n+right.n
+        return before+after+left.n+right.n;
     } else {
         a.run(right~);
         let before=right.n;
         let after=a.replace_it(right~,50);
-        return before+after+left.n+right.n
+        return before+after+left.n+right.n;
     }
 }

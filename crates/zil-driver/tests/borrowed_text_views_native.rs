@@ -113,238 +113,238 @@ fn expect_safe_reject(dir: &Path, name: &str, src: &str, expected_tokens: &[&str
 }
 
 const COMPREHENSIVE_TEXT_VIEWS_SRC: &str = r#"
-import std.string
-import std.string_map
-import std.iter
-import std.utf8
+import std.string;
+import std.string_map;
+import std.iter;
+import std.utf8;
 
 fn case_str_views_and_slicing() -> i32!string.Error {
-    let raw = "  hello, 世界🙂! \t\r\n"
-    let v = string.str_from_utf8(raw)!
-    if string.str_is_empty(v) { return 1 }
+    let raw = "  hello, 世界🙂! \t\r\n";
+    let v = string.str_from_utf8(raw)!;
+    if string.str_is_empty(v) { return 1; }
 
     // Reject invalid UTF-8 in str_from_utf8.
-    let bad = [255u8, 128u8]
+    let bad = [255u8, 128u8];
     string.str_from_utf8(bad[..]^) match {
-        .ok(_) => { return 2 },
+        .ok(_) => { return 2; },
         .err(e) => {
             e match {
                 string.Error.InvalidUtf8() => {},
-                _ => { return 3 },
+                _ => { return 3; },
             }
         },
-    }
+    };
 
-    let trimmed = string.str_trim(v)
-    let expected = string.str_from_utf8("hello, 世界🙂!")!
-    if !string.str_eq(trimmed, expected) { return 4 }
-    if string.str_compare(trimmed, expected) != 0 { return 5 }
-    if string.str_scalar_len(trimmed) != 11 { return 6 }
-    if string.str_byte_len(trimmed) != 7 + 6 + 4 + 1 { return 7 }
+    let trimmed = string.str_trim(v);
+    let expected = string.str_from_utf8("hello, 世界🙂!")!;
+    if !string.str_eq(trimmed, expected) { return 4; }
+    if string.str_compare(trimmed, expected) != 0 { return 5; }
+    if string.str_scalar_len(trimmed) != 11 { return 6; }
+    if string.str_byte_len(trimmed) != 7 + 6 + 4 + 1 { return 7; }
 
-    let pfx = string.str_from_utf8("hello, ")!
-    let sfx = string.str_from_utf8("!")!
-    let world = string.str_from_utf8("世界")!
-    if !string.str_starts_with(trimmed, pfx) { return 8 }
-    if !string.str_ends_with(trimmed, sfx) { return 9 }
-    if !string.str_contains(trimmed, world) { return 10 }
-    if string.str_find_byte(trimmed, world) != 7 { return 11 }
-    if string.str_find(trimmed, world) != 7 { return 12 }
+    let pfx = string.str_from_utf8("hello, ")!;
+    let sfx = string.str_from_utf8("!")!;
+    let world = string.str_from_utf8("世界")!;
+    if !string.str_starts_with(trimmed, pfx) { return 8; }
+    if !string.str_ends_with(trimmed, sfx) { return 9; }
+    if !string.str_contains(trimmed, world) { return 10; }
+    if string.str_find_byte(trimmed, world) != 7 { return 11; }
+    if string.str_find(trimmed, world) != 7 { return 12; }
 
-    let emoji = string.str_from_utf8("🙂")!
-    if string.str_find_byte(trimmed, emoji) != 13 { return 13 }
-    if string.str_find(trimmed, emoji) != 9 { return 14 }
+    let emoji = string.str_from_utf8("🙂")!;
+    if string.str_find_byte(trimmed, emoji) != 13 { return 13; }
+    if string.str_find(trimmed, emoji) != 9 { return 14; }
 
     string.str_strip_prefix(trimmed, pfx) match {
         Option.Some(rest) => {
             string.str_strip_suffix(rest, sfx) match {
                 Option.Some(core) => {
-                    let expect_core = string.str_from_utf8("世界🙂")!
-                    if !string.str_eq(core, expect_core) { return 15 }
+                    let expect_core = string.str_from_utf8("世界🙂")!;
+                    if !string.str_eq(core, expect_core) { return 15; }
                     // Valid UTF-8 char-boundary byte slice: bytes 0..6 == "世界"
-                    let cjk = string.str_slice_bytes(core, 0, 6)!
-                    if !string.str_eq(cjk, world) { return 16 }
+                    let cjk = string.str_slice_bytes(core, 0, 6)!;
+                    if !string.str_eq(cjk, world) { return 16; }
                     // Invalid mid-scalar byte slice (byte 1 inside 3-byte '世') MUST return Error.Range.
                     string.str_slice_bytes(core, 1, 6) match {
-                        .ok(_) => { return 17 },
+                        .ok(_) => { return 17; },
                         .err(e) => {
                             e match {
                                 string.Error.Range() => {},
-                                _ => { return 18 },
+                                _ => { return 18; },
                             }
                         },
-                    }
+                    };
                     // Scalar substring [1..3] == "界🙂"
-                    let sub = string.str_substring(core, 1, 3)!
-                    let expect_sub = string.str_from_utf8("界🙂")!
-                    if !string.str_eq(sub, expect_sub) { return 19 }
+                    let sub = string.str_substring(core, 1, 3)!;
+                    let expect_sub = string.str_from_utf8("界🙂")!;
+                    if !string.str_eq(sub, expect_sub) { return 19; }
                     // Materialize back to owned String without re-validating.
-                    let owned = string.str_to_string(sub, 64)!
-                    if !string.str_eq(string.as_str(owned^), expect_sub) { return 20 }
+                    let owned = string.str_to_string(sub, 64)!;
+                    if !string.str_eq(string.as_str(owned^), expect_sub) { return 20; }
                 },
-                Option.None() => { return 21 },
+                Option.None() => { return 21; },
             }
         },
-        Option.None() => { return 22 },
-    }
+        Option.None() => { return 22; },
+    };
 
     // str_split_once
-    let kv = string.str_from_utf8("host=example.org=extra")!
-    let eq = string.str_from_utf8("=")!
+    let kv = string.str_from_utf8("host=example.org=extra")!;
+    let eq = string.str_from_utf8("=")!;
     string.str_split_once(kv, eq) match {
         Option.Some((k, val)) => {
-            if !string.str_eq(k, string.str_from_utf8("host")!) { return 23 }
-            if !string.str_eq(val, string.str_from_utf8("example.org=extra")!) { return 24 }
+            if !string.str_eq(k, string.str_from_utf8("host")!) { return 23; }
+            if !string.str_eq(val, string.str_from_utf8("example.org=extra")!) { return 24; }
         },
-        Option.None() => { return 25 },
-    }
-    return 0
+        Option.None() => { return 25; },
+    };
+    return 0;
 }
 
 fn case_lazy_lines_split_and_scalars() -> i32!string.Error {
-    let doc = string.from_utf8("alpha=1\r\n  beta=2  \n\ngamma=3\n", 128)!
-    var non_empty_lines: i64 = 0
-    var total_key_bytes: i64 = 0
-    let eq = string.str_from_utf8("=")!
+    let doc = string.from_utf8("alpha=1\r\n  beta=2  \n\ngamma=3\n", 128)!;
+    var non_empty_lines: i64 = 0;
+    var total_key_bytes: i64 = 0;
+    let eq = string.str_from_utf8("=")!;
     for line in string.lines_iter(doc^) {
-        let t = string.str_trim(line)
+        let t = string.str_trim(line);
         if !string.str_is_empty(t) {
-            non_empty_lines += 1
+            non_empty_lines += 1;
             string.str_split_once(t, eq) match {
-                Option.Some((k, _)) => { total_key_bytes += string.str_byte_len(k) },
-                Option.None() => { return 30 },
-            }
+                Option.Some((k, _)) => { total_key_bytes += string.str_byte_len(k); },
+                Option.None() => { return 30; },
+            };
         }
     }
     // "alpha" (5) + "beta" (4) + "gamma" (5) = 14
-    if non_empty_lines != 3 || total_key_bytes != 14 { return 31 }
+    if non_empty_lines != 3 || total_key_bytes != 14 { return 31; }
 
     // Split parity including leading/trailing separators and adapter composition.
-    let csv = string.from_utf8(",a,bb,,ccc,", 64)!
-    let comma = string.str_from_utf8(",")!
-    var parts: i64 = 0
-    var non_empty_bytes: i64 = 0
+    let csv = string.from_utf8(",a,bb,,ccc,", 64)!;
+    let comma = string.str_from_utf8(",")!;
+    var parts: i64 = 0;
+    var non_empty_bytes: i64 = 0;
     for part in string.split_iter(csv^, comma) {
-        parts += 1
-        non_empty_bytes += string.str_byte_len(part)
+        parts += 1;
+        non_empty_bytes += string.str_byte_len(part);
     }
     // ["", "a", "bb", "", "ccc", ""] -> 6 parts, 6 bytes
-    if parts != 6 || non_empty_bytes != 6 { return 32 }
+    if parts != 6 || non_empty_bytes != 6 { return 32; }
 
     // Empty separator splits around each Unicode scalar (["", "a", "é", ""]).
-    let ae = string.str_from_utf8("aé")!
-    let empty_sep = string.str_from_utf8("")!
-    var emp_count: i64 = 0
-    var emp_bytes: i64 = 0
+    let ae = string.str_from_utf8("aé")!;
+    let empty_sep = string.str_from_utf8("")!;
+    var emp_count: i64 = 0;
+    var emp_bytes: i64 = 0;
     for p in string.str_split(ae, empty_sep) {
-        emp_count += 1
-        emp_bytes += string.str_byte_len(p)
+        emp_count += 1;
+        emp_bytes += string.str_byte_len(p);
     }
-    if emp_count != 4 || emp_bytes != 3 { return 33 }
+    if emp_count != 4 || emp_bytes != 3 { return 33; }
 
     // Scalars iterator over multibyte UTF-8.
-    let s = string.from_utf8("A中🙂", 32)!
-    var sc_count: i64 = 0
-    var sc_sum: i64 = 0
+    let s = string.from_utf8("A中🙂", 32)!;
+    var sc_count: i64 = 0;
+    var sc_sum: i64 = 0;
     for cp in string.scalars(s^) {
-        sc_count += 1
-        sc_sum += i64(cp)
+        sc_count += 1;
+        sc_sum += i64(cp);
     }
-    if sc_count != 3 || sc_sum != 65 + 20013 + 128578 { return 34 }
+    if sc_count != 3 || sc_sum != 65 + 20013 + 128578 { return 34; }
 
     // Invalid separator rejected by str_split_bytes.
-    let bad_sep = [128u8]
+    let bad_sep = [128u8];
     string.str_split_bytes(ae, bad_sep[..]^) match {
-        .ok(_) => { return 35 },
+        .ok(_) => { return 35; },
         .err(e) => {
             e match {
                 string.Error.InvalidUtf8() => {},
-                _ => { return 36 },
+                _ => { return 36; },
             }
         },
-    }
-    return 0
+    };
+    return 0;
 }
 
 fn case_string_map_borrowed_views() -> i32!string.Error {
-    var map = string_map.new()
-    let k1 = string.from_utf8("alpha", 32)!
-    let k2 = string.from_utf8("beta", 32)!
-    string_map.insert(map~, k1, 100i64) match { .ok(_) => {}, .err(_) => { return 40 } }
-    string_map.insert(map~, k2, 200i64) match { .ok(_) => {}, .err(_) => { return 41 } }
+    var map = string_map.new();
+    let k1 = string.from_utf8("alpha", 32)!;
+    let k2 = string.from_utf8("beta", 32)!;
+    string_map.insert(map~, k1, 100i64) match { .ok(_) => {}, .err(_) => { return 40; } };
+    string_map.insert(map~, k2, 200i64) match { .ok(_) => {}, .err(_) => { return 41; } };
 
-    let q = string.str_from_utf8("  beta  ")!
-    let qt = string.str_trim(q)
+    let q = string.str_from_utf8("  beta  ")!;
+    let qt = string.str_trim(q);
     string_map.get_str(map^, qt) match {
-        Option.Some(v) => { if v != 200 { return 42 } },
-        Option.None() => { return 43 },
-    }
+        Option.Some(v) => { if v != 200 { return 42; } },
+        Option.None() => { return 43; },
+    };
     string_map.key_at(map^, 0) match {
         Option.Some(kv) => {
-            if !string.str_eq(kv, string.str_from_utf8("alpha")!) { return 44 }
+            if !string.str_eq(kv, string.str_from_utf8("alpha")!) { return 44; }
         },
-        Option.None() => { return 45 },
-    }
+        Option.None() => { return 45; },
+    };
     string_map.key_at(map^, 9) match {
         Option.None() => {},
-        Option.Some(_) => { return 46 },
-    }
-    return 0
+        Option.Some(_) => { return 46; },
+    };
+    return 0;
 }
 
 fn case_linear_append_push_scalar_and_large_scan() -> i32!string.Error {
     // 20,000 appends + push_scalar: linear O(N) instead of prior O(N^2)!
-    var buf = string.empty()
-    let limit: i64 = 500000
-    var i: i64 = 0
+    var buf = string.empty();
+    let limit: i64 = 500000;
+    var i: i64 = 0;
     while i < 20000 {
-        string.append(buf~, "k=", limit)!
-        string.push_scalar(buf~, 65 + i32(i % 26), limit)!
-        string.append(buf~, "\n", limit)!
-        i += 1
+        string.append(buf~, "k=", limit)!;
+        string.push_scalar(buf~, 65 + i32(i % 26), limit)!;
+        string.append(buf~, "\n", limit)!;
+        i += 1;
     }
-    if string.byte_len(buf^) != 80000 { return 50 }
-    if string.scalar_len(buf^) != 80000 { return 51 }
-    if !string.contains(buf^, "k=Z\n")! { return 52 }
+    if string.byte_len(buf^) != 80000 { return 50; }
+    if string.scalar_len(buf^) != 80000 { return 51; }
+    if !string.contains(buf^, "k=Z\n")! { return 52; }
     // First "k=Z\n" occurs at i=25 -> scalar index 25 * 4 = 100.
-    if string.find(buf^, "k=Z\n")! != 100 { return 53 }
-    if string.scalar_at_index(buf^, 102)! != 90 { return 54 }
+    if string.find(buf^, "k=Z\n")! != 100 { return 53; }
+    if string.scalar_at_index(buf^, 102)! != 90 { return 54; }
 
-    var line_count: i64 = 0
-    var z_hits: i64 = 0
-    let target = string.str_from_utf8("k=Z")!
+    var line_count: i64 = 0;
+    var z_hits: i64 = 0;
+    let target = string.str_from_utf8("k=Z")!;
     for line in string.lines_iter(buf^) {
-        line_count += 1
-        if string.str_eq(line, target) { z_hits += 1 }
+        line_count += 1;
+        if string.str_eq(line, target) { z_hits += 1; }
     }
     // 20000 / 26 = 769 remainder 6 -> i = 25 + 26*k < 20000 => 769 hits
-    if line_count != 20000 || z_hits != 769 { return 55 }
+    if line_count != 20000 || z_hits != 769 { return 55; }
 
     // Verify prefix-bounded scalar substring lookup stops early and matches exact boundaries.
-    let sub = string.substring(buf^, 100, 103, 64)!
-    if !string.str_eq(string.as_str(sub^), target) { return 56 }
-    string.truncate(buf~, 4)!
-    if !string.str_eq(string.as_str(buf^), string.str_from_utf8("k=A\n")!) { return 57 }
-    return 0
+    let sub = string.substring(buf^, 100, 103, 64)!;
+    if !string.str_eq(string.as_str(sub^), target) { return 56; }
+    string.truncate(buf~, 4)!;
+    if !string.str_eq(string.as_str(buf^), string.str_from_utf8("k=A\n")!) { return 57; }
+    return 0;
 }
 
 fn run() -> i32!string.Error {
-    let r1 = case_str_views_and_slicing()!
-    if r1 != 0 { return r1 }
-    let r2 = case_lazy_lines_split_and_scalars()!
-    if r2 != 0 { return r2 }
-    let r3 = case_string_map_borrowed_views()!
-    if r3 != 0 { return r3 }
-    let r4 = case_linear_append_push_scalar_and_large_scan()!
-    if r4 != 0 { return r4 }
-    return 0
+    let r1 = case_str_views_and_slicing()!;
+    if r1 != 0 { return r1; }
+    let r2 = case_lazy_lines_split_and_scalars()!;
+    if r2 != 0 { return r2; }
+    let r3 = case_string_map_borrowed_views()!;
+    if r3 != 0 { return r3; }
+    let r4 = case_linear_append_push_scalar_and_large_scan()!;
+    if r4 != 0 { return r4; }
+    return 0;
 }
 
 fn main() -> i32 {
     run() match {
-        .ok(code) => { return code },
-        .err(_) => { return 99 },
-    }
+        .ok(code) => { return code; },
+        .err(_) => { return 99; },
+    };
 }
 "#;
 
@@ -359,36 +359,36 @@ fn borrowed_text_views_and_lazy_iterators_native() {
 fn borrowed_text_views_zero_alloc_o2_ir_audit() {
     let dir = temp_dir("zero_alloc_ir");
     let src = r##"
-import std.string
+import std.string;
 
 pub fn count_kv_payload_bytes(raw: [u8]^) -> i64!string.Error {
-    let doc = string.str_from_utf8(raw)!
-    let eq = string.str_from_utf8("=")!
-    let hash = string.str_from_utf8("#")!
-    var total: i64 = 0
+    let doc = string.str_from_utf8(raw)!;
+    let eq = string.str_from_utf8("=")!;
+    let hash = string.str_from_utf8("#")!;
+    var total: i64 = 0;
     for line in string.str_lines(doc) {
-        let t = string.str_trim(line)
-        if string.str_is_empty(t) || string.str_starts_with(t, hash) { continue }
+        let t = string.str_trim(line);
+        if string.str_is_empty(t) || string.str_starts_with(t, hash) { continue; }
         string.str_split_once(t, eq) match {
             Option.Some((k, v)) => {
-                total += string.str_byte_len(string.str_trim(k))
-                total += string.str_scalar_len(string.str_trim(v))
+                total += string.str_byte_len(string.str_trim(k));
+                total += string.str_scalar_len(string.str_trim(v));
             },
             Option.None() => {},
-        }
+        };
     }
-    return total
+    return total;
 }
 
 fn main() -> i32 {
     count_kv_payload_bytes("# comment\n  a = 12 \r\n b = 世 \n") match {
         .ok(n) => {
             // "a"(1) + "12"(2) + "b"(1) + "世"(1) = 5
-            if n == 5 { return 0 }
-            return 1
+            if n == 5 { return 0; }
+            return 1;
         },
-        .err(_) => { return 2 },
-    }
+        .err(_) => { return 2; },
+    };
 }
 "##;
     let out_bin = dir.join("zero_alloc_text");
@@ -452,17 +452,17 @@ fn borrowed_text_views_safety_negatives() {
         &dir,
         "neg_escape_local_str_view",
         r#"
-import std.string
+import std.string;
 
 fn bad<@a>() -> string.Str<@a> {
-    let s = string.empty()
-    return string.as_str(s^)
+    let s = string.empty();
+    return string.as_str(s^);
 }
 
 fn main() -> i32 {
-    let v = bad()
-    let _ = string.str_byte_len(v)
-    return 0
+    let v = bad();
+    let _ = string.str_byte_len(v);
+    return 0;
 }
 "#,
         &["returnslocalborrow", "loan", "escape", "e-safety"],
@@ -473,14 +473,14 @@ fn main() -> i32 {
         &dir,
         "neg_mutate_string_while_str_view_live",
         r#"
-import std.string
+import std.string;
 
 fn main() -> i32 {
-    var s = string.empty()
-    let v = string.as_str(s^)
-    let _ = string.append(s~, "abc", 64)
-    if string.str_byte_len(v) == 0 { return 0 }
-    return 1
+    var s = string.empty();
+    let v = string.as_str(s^);
+    let _ = string.append(s~, "abc", 64);
+    if string.str_byte_len(v) == 0 { return 0; }
+    return 1;
 }
 "#,
         &["loan", "conflict", "borrow", "e-safety"],
@@ -491,14 +491,14 @@ fn main() -> i32 {
         &dir,
         "neg_mutate_string_while_lines_live",
         r#"
-import std.string
+import std.string;
 
 fn main() -> i32 {
-    var s = string.empty()
-    var lines = string.lines_iter(s^)
-    let _ = string.append(s~, "x\n", 64)
-    let _ = lines.next()
-    return 0
+    var s = string.empty();
+    var lines = string.lines_iter(s^);
+    let _ = string.append(s~, "x\n", 64);
+    let _ = lines.next();
+    return 0;
 }
 "#,
         &["loan", "conflict", "borrow", "e-safety"],
@@ -509,13 +509,13 @@ fn main() -> i32 {
         &dir,
         "neg_private_str_bytes_field",
         r#"
-import std.string
+import std.string;
 
 fn main() -> i32 {
-    let s = string.empty()
-    let v = string.as_str(s^)
-    let _ = v.bytes
-    return 0
+    let s = string.empty();
+    let v = string.as_str(s^);
+    let _ = v.bytes;
+    return 0;
 }
 "#,
         &["private", "field", "visibility", "e-"],
@@ -526,21 +526,21 @@ fn main() -> i32 {
         &dir,
         "neg_mutate_string_map_while_key_at_live",
         r#"
-import std.string
-import std.string_map
+import std.string;
+import std.string_map;
 
 fn main() -> i32 {
-    var m = string_map.new()
-    let k = string.empty()
-    let _ = string_map.insert(m~, k, 1i64)
-    let view = string_map.key_at(m^, 0)
-    let k2 = string.empty()
-    let _ = string_map.insert(m~, k2, 2i64)
+    var m = string_map.new();
+    let k = string.empty();
+    let _ = string_map.insert(m~, k, 1i64);
+    let view = string_map.key_at(m^, 0);
+    let k2 = string.empty();
+    let _ = string_map.insert(m~, k2, 2i64);
     view match {
-        Option.Some(v) => { if string.str_byte_len(v) == 0 { return 0 } },
+        Option.Some(v) => { if string.str_byte_len(v) == 0 { return 0; } },
         Option.None() => {},
-    }
-    return 1
+    };
+    return 1;
 }
 "#,
         &["loan", "conflict", "borrow", "e-safety"],

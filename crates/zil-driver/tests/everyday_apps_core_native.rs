@@ -257,19 +257,19 @@ fn everyday_app_text_stats_and_file_search_dual_backend() {
     assert_safe_reject(
         "neg-text-stats-use-after-move",
         r#"
-import std.fs
-import std.io
+import std.fs;
+import std.io;
 
 fn consume_entries(items: Vec<Vec<u8>>) -> i64 {
-    return items.len()
+    return items.len();
 }
 
 fn main() -> i32!io.Error {
-    let entries = fs.read_dir(".")!
-    let first = consume_entries(entries)
-    let stale = entries.len()
-    if first == stale { return 0 }
-    return 1
+    let entries = fs.read_dir(".")!;
+    let first = consume_entries(entries);
+    let stale = entries.len();
+    if first == stale { return 0; }
+    return 1;
 }
 "#,
     );
@@ -462,24 +462,24 @@ fn everyday_app_csv_processor_dual_backend() {
     assert_safe_reject(
         "neg-csv-dangling-cell-ref",
         r#"
-import std.string
+import std.string;
 
 struct CsvRow {
-    fields: Vec<string.String>;
+    fields: Vec<string.String>,
 }
 
 fn dangling_cell() -> [u8]^ {
-    var row = CsvRow { fields: Vec.new() }
-    let s = string.empty()
-    row.fields.push(s)
-    let first = row.fields.at(0)
-    return string.as_bytes(first)
+    var row = CsvRow { fields: Vec.new() };
+    let s = string.empty();
+    row.fields.push(s);
+    let first = row.fields.at(0);
+    return string.as_bytes(first);
 }
 
 fn main() -> i32 {
-    let view = dangling_cell()
-    if view.len() == 0 { return 0 }
-    return 1
+    let view = dangling_cell();
+    if view.len() == 0 { return 0; }
+    return 1;
 }
 "#,
     );

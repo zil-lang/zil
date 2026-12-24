@@ -2658,9 +2658,11 @@ struct Frame {
     temps: Vec<Local>,
 }
 
+#[derive(Clone)]
 struct LoopFrame {
     break_to: BlockId,
-    continue_to: BlockId,
+    continue_to: Option<BlockId>,
+    dest: Option<Place>,
     depth: usize,
 }
 

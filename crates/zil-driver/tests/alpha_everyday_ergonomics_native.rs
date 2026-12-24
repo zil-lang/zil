@@ -134,49 +134,49 @@ enum MathErr {
 
 fn checked_div_opt(a: i64, b: i64) -> Option<i64> {
     if b == 0 {
-        return Option.None()
+        return Option.None();
     }
-    return Option.Some(a / b)
+    return Option.Some(a / b);
 }
 
 fn chain_opt(a: i64, b: i64, c: i64) -> Option<i64> {
-    let x = checked_div_opt(a, b)!
-    let y = checked_div_opt(x, c)!
-    return Option.Some(y + 1)
+    let x = checked_div_opt(a, b)!;
+    let y = checked_div_opt(x, c)!;
+    return Option.Some(y + 1);
 }
 
 fn checked_div_err(a: i64, b: i64) -> i64!MathErr {
     if b == 0 {
-        return MathErr.DivZero()
+        return .err(MathErr.DivZero());
     }
-    return a / b
+    return a / b;
 }
 
 fn main() -> i32 {
-    let some_v = chain_opt(100, 5, 2)
-    let none_v = chain_opt(100, 0, 2)
-    if !some_v.is_some() { return 1 }
-    if some_v.is_none() { return 2 }
-    if none_v.is_some() { return 3 }
-    if !none_v.is_none() { return 4 }
+    let some_v = chain_opt(100, 5, 2);
+    let none_v = chain_opt(100, 0, 2);
+    if !some_v.is_some() { return 1; }
+    if some_v.is_none() { return 2; }
+    if none_v.is_some() { return 3; }
+    if !none_v.is_none() { return 4; }
 
-    let a = some_v.unwrap()
-    if a != 11 { return 5 }
-    if some_v.unwrap_or(99) != 11 { return 6 }
-    if none_v.unwrap_or(42) != 42 { return 7 }
+    let a = some_v.unwrap();
+    if a != 11 { return 5; }
+    if some_v.unwrap_or(99) != 11 { return 6; }
+    if none_v.unwrap_or(42) != 42 { return 7; }
 
-    let ok_r = checked_div_err(84, 2)
-    let err_r = checked_div_err(84, 0)
-    if !ok_r.is_ok() { return 8 }
-    if ok_r.is_err() { return 9 }
-    if err_r.is_ok() { return 10 }
-    if !err_r.is_err() { return 11 }
+    let ok_r = checked_div_err(84, 2);
+    let err_r = checked_div_err(84, 0);
+    if !ok_r.is_ok() { return 8; }
+    if ok_r.is_err() { return 9; }
+    if err_r.is_ok() { return 10; }
+    if !err_r.is_err() { return 11; }
 
-    if ok_r.unwrap() != 42 { return 12 }
-    if ok_r.unwrap_or(0) != 42 { return 13 }
-    if err_r.unwrap_or(77) != 77 { return 14 }
+    if ok_r.unwrap() != 42 { return 12; }
+    if ok_r.unwrap_or(0) != 42 { return 13; }
+    if err_r.unwrap_or(77) != 77 { return 14; }
 
-    return 0
+    return 0;
 }
 "#;
 
@@ -195,24 +195,24 @@ fn option_and_error_union_unwrap_traps_on_none_and_err_dual_backend() {
     let dir = temp_dir("unwrap-traps");
     let opt_none_src = r#"
 fn mk_none() -> Option<i64> {
-    return Option.None()
+    return Option.None();
 }
 
 fn main() -> i32 {
-    let x = mk_none().unwrap()
-    return i32(x)
+    let x = mk_none().unwrap();
+    return i32(x);
 }
 "#;
     let err_fail_src = r#"
-enum E { Fail }
+enum E { Fail, }
 
 fn mk_err() -> i64!E {
-    return E.Fail()
+    return .err(E.Fail());
 }
 
 fn main() -> i32 {
-    let x = mk_err().unwrap()
-    return i32(x)
+    let x = mk_err().unwrap();
+    return i32(x);
 }
 "#;
 
@@ -243,33 +243,33 @@ fn match_guards_fallthrough_dual_backend_and_exhaustiveness_rejection() {
     let ok_src = r#"
 fn classify(opt: Option<i64>) -> i64 {
     opt match {
-        Option.Some(v) if v < 0 => { return 1 }
-        Option.Some(v) if v == 0 => { return 2 }
-        Option.Some(v) if v > 10 => { return 3 }
-        Option.Some(v) => { return v + 100 }
-        Option.None() => { return 0 }
-    }
+        Option.Some(v) if v < 0 => { return 1; }
+        Option.Some(v) if v == 0 => { return 2; }
+        Option.Some(v) if v > 10 => { return 3; }
+        Option.Some(v) => { return v + 100; }
+        Option.None() => { return 0; }
+    };
 }
 
 fn classify_int(n: i64) -> i64 {
     n match {
-        x if x % 2 == 0 && x > 0 => { return 10 }
-        x if x > 0 => { return 20 }
-        _ => { return 30 }
-    }
+        x if x % 2 == 0 && x > 0 => { return 10; }
+        x if x > 0 => { return 20; }
+        _ => { return 30; }
+    };
 }
 
 fn main() -> i32 {
-    if classify(Option.Some(-5)) != 1 { return 1 }
-    if classify(Option.Some(0)) != 2 { return 2 }
-    if classify(Option.Some(42)) != 3 { return 3 }
-    if classify(Option.Some(7)) != 107 { return 4 }
-    if classify(Option.None()) != 0 { return 5 }
+    if classify(Option.Some(-5)) != 1 { return 1; }
+    if classify(Option.Some(0)) != 2 { return 2; }
+    if classify(Option.Some(42)) != 3 { return 3; }
+    if classify(Option.Some(7)) != 107 { return 4; }
+    if classify(Option.None()) != 0 { return 5; }
 
-    if classify_int(4) != 10 { return 6 }
-    if classify_int(5) != 20 { return 7 }
-    if classify_int(-2) != 30 { return 8 }
-    return 0
+    if classify_int(4) != 10 { return 6; }
+    if classify_int(5) != 20 { return 7; }
+    if classify_int(-2) != 30 { return 8; }
+    return 0;
 }
 "#;
 
@@ -286,12 +286,12 @@ fn main() -> i32 {
     let non_exhaustive_src = r#"
 fn bad(n: i64) -> i64 {
     n match {
-        x if x > 0 => { return x }
-    }
+        x if x > 0 => { return x; }
+    };
 }
 
 fn main() -> i32 {
-    return i32(bad(1))
+    return i32(bad(1));
 }
 "#;
     let bad_entry = dir.join("non_exhaustive_guard.zil");
@@ -328,28 +328,28 @@ struct Point {
 }
 
 fn sum_xy(p: Point) -> i64 {
-    let Point { x, y, .. } = p
-    return x + y
+    let Point { x, y, .. } = p;
+    return x + y;
 }
 
 fn match_point(p: Point) -> i64 {
     p match {
-        Point { x, y, z } if x == y => { return x + z }
-        Point { x, .. } => { return x * 10 }
-    }
+        Point { x, y, z } if x == y => { return x + z; }
+        Point { x, .. } => { return x * 10; }
+    };
 }
 
 fn main() -> i32 {
-    let p1 = Point { x: 3, y: 4, z: 5 }
-    let Point { x, y, z } = p1
-    if x + y + z != 12 { return 1 }
-    if sum_xy(p1) != 7 { return 2 }
+    let p1 = Point { x: 3, y: 4, z: 5 };
+    let Point { x, y, z } = p1;
+    if x + y + z != 12 { return 1; }
+    if sum_xy(p1) != 7 { return 2; }
 
-    let p2 = Point { x: 6, y: 6, z: 9 }
-    if match_point(p2) != 15 { return 3 }
-    if match_point(p1) != 30 { return 4 }
+    let p2 = Point { x: 6, y: 6, z: 9 };
+    if match_point(p2) != 15 { return 3; }
+    if match_point(p1) != 30 { return 4; }
 
-    return 0
+    return 0;
 }
 "#;
 
@@ -368,37 +368,37 @@ fn inclusive_range_for_loop_dual_backend() {
     let dir = temp_dir("inclusive-range");
     let src = r#"
 fn main() -> i32 {
-    var sum: i64 = 0
+    var sum: i64 = 0;
     for i in 1..=5 {
-        sum += i
+        sum += i;
     }
-    if sum != 15 { return 1 }
+    if sum != 15 { return 1; }
 
-    var single: i64 = 0
+    var single: i64 = 0;
     for i in 7..=7 {
-        single += i
+        single += i;
     }
-    if single != 7 { return 2 }
+    if single != 7 { return 2; }
 
-    var empty: i64 = 0
+    var empty: i64 = 0;
     for i in 6..=5 {
-        empty += i
+        empty += i;
     }
-    if empty != 0 { return 3 }
+    if empty != 0 { return 3; }
 
     // Upper-bound inclusive loop reaching u8::MAX (255) without overflowing.
-    var count: i64 = 0
-    var total_u8: i64 = 0
-    let lo: u8 = 253
-    let hi: u8 = 255
+    var count: i64 = 0;
+    var total_u8: i64 = 0;
+    let lo: u8 = 253;
+    let hi: u8 = 255;
     for b in lo..=hi {
-        count += 1
-        total_u8 += i64(b)
+        count += 1;
+        total_u8 += i64(b);
     }
-    if count != 3 { return 4 }
-    if total_u8 != 762 { return 5 }
+    if count != 3 { return 4; }
+    if total_u8 != 762 { return 5; }
 
-    return 0
+    return 0;
 }
 "#;
 
@@ -418,82 +418,82 @@ fn array_and_slice_bounds_checks_dual_backend() {
 
     let in_bounds_src = r#"
 fn sum_slice(s: [i64]^) -> i64 {
-    var acc: i64 = 0
+    var acc: i64 = 0;
     for i in 0..s.len() {
-        acc += s[i]
+        acc += s[i];
     }
-    return acc
+    return acc;
 }
 
 fn main() -> i32 {
-    let arr: [i64; 4] = [10, 20, 30, 40]
-    let i: i32 = 2
-    if arr[0] != 10 { return 1 }
-    if arr[i] != 30 { return 2 }
+    let arr: [i64; 4] = [10, 20, 30, 40];
+    let i: i32 = 2;
+    if arr[0] != 10 { return 1; }
+    if arr[i] != 30 { return 2; }
 
-    let s = arr[1..4]^
-    if s.len() != 3 { return 3 }
-    if sum_slice(s) != 90 { return 4 }
+    let s = arr[1..4]^;
+    if s.len() != 3 { return 3; }
+    if sum_slice(s) != 90 { return 4; }
 
-    let sub = s[1..3]^
-    if sub.len() != 2 { return 5 }
-    if sub[0] != 30 || sub[1] != 40 { return 6 }
+    let sub = s[1..3]^;
+    if sub.len() != 2 { return 5; }
+    if sub[0] != 30 || sub[1] != 40 { return 6; }
 
-    let empty_end = s[3..3]^
-    if empty_end.len() != 0 { return 7 }
+    let empty_end = s[3..3]^;
+    if empty_end.len() != 0 { return 7; }
 
-    return 0
+    return 0;
 }
 "#;
 
     let oob_array_src = r#"
 fn read_at(idx: i64) -> i64 {
-    let arr: [i64; 4] = [10, 20, 30, 40]
-    return arr[idx]
+    let arr: [i64; 4] = [10, 20, 30, 40];
+    return arr[idx];
 }
 
 fn main() -> i32 {
-    let v = read_at(4)
-    return i32(v)
+    let v = read_at(4);
+    return i32(v);
 }
 "#;
 
     let oob_slice_index_src = r#"
 fn read_slice(s: [i64]^, idx: i64) -> i64 {
-    return s[idx]
+    return s[idx];
 }
 
 fn main() -> i32 {
-    let arr: [i64; 4] = [10, 20, 30, 40]
-    let s = arr[1..4]^
-    let v = read_slice(s, 3)
-    return i32(v)
+    let arr: [i64; 4] = [10, 20, 30, 40];
+    let s = arr[1..4]^;
+    let v = read_slice(s, 3);
+    return i32(v);
 }
 "#;
 
     let oob_subslice_start_gt_end_src = r#"
 fn bad_slice(a: i64, b: i64) -> i64 {
-    let arr: [i64; 4] = [10, 20, 30, 40]
-    let s = arr[a..b]^
-    return s.len()
+    let arr: [i64; 4] = [10, 20, 30, 40];
+    let s = arr[a..b]^;
+    return s.len();
 }
 
 fn main() -> i32 {
-    let n = bad_slice(3, 1)
-    return i32(n)
+    let n = bad_slice(3, 1);
+    return i32(n);
 }
 "#;
 
     let oob_subslice_end_gt_len_src = r#"
 fn bad_slice(a: i64, b: i64) -> i64 {
-    let arr: [i64; 4] = [10, 20, 30, 40]
-    let s = arr[a..b]^
-    return s.len()
+    let arr: [i64; 4] = [10, 20, 30, 40];
+    let s = arr[a..b]^;
+    return s.len();
 }
 
 fn main() -> i32 {
-    let n = bad_slice(0, 5)
-    return i32(n)
+    let n = bad_slice(0, 5);
+    return i32(n);
 }
 "#;
 
@@ -561,46 +561,46 @@ struct Ticket {
 
 impl Drop for Ticket {
     fn drop(self~) {
-        unsafe { putchar(.tag) }
+        unsafe { putchar(.tag); }
     }
 }
 
 struct Token {
-    ticket: Ticket;
+    ticket: Ticket,
     code: i64,
 }
 
 fn inspect(opt_tok: Option<Token>) -> i64 {
     opt_tok match {
         Option.Some(t) if t.code == 99 => {
-            unsafe { putchar(49) }
-            return t.code
+            unsafe { putchar(49); }
+            return t.code;
         }
         Option.Some(t) => {
-            unsafe { putchar(50) }
-            return t.code
+            unsafe { putchar(50); }
+            return t.code;
         }
         Option.None() => {
-            unsafe { putchar(51) }
-            return 0
+            unsafe { putchar(51); }
+            return 0;
         }
-    }
+    };
 }
 
 fn main() -> i32 {
     // Guard fails: t must stay intact, move into arm 2, and Drop runs ONCE ('A').
-    let a = inspect(Option.Some(Token { ticket: Ticket { tag: 65 }, code: 42 }))
-    if a != 42 { return 1 }
+    let a = inspect(Option.Some(Token { ticket: Ticket { tag: 65 }, code: 42 }));
+    if a != 42 { return 1; }
 
     // Guard succeeds: arm 1 runs, arm 2 is skipped, and Drop runs ONCE ('B').
-    let b = inspect(Option.Some(Token { ticket: Ticket { tag: 66 }, code: 99 }))
-    if b != 99 { return 2 }
+    let b = inspect(Option.Some(Token { ticket: Ticket { tag: 66 }, code: 99 }));
+    if b != 99 { return 2; }
 
     // None arm runs cleanly with no Token drop.
-    let c = inspect(Option.None())
-    if c != 0 { return 3 }
+    let c = inspect(Option.None());
+    if c != 0 { return 3; }
 
-    return 0
+    return 0;
 }
 "#;
 
@@ -628,24 +628,24 @@ impl Drop for Ticket {
 }
 
 struct Token {
-    ticket: Ticket;
+    ticket: Ticket,
     code: i64,
 }
 
 fn consume(t: Token) -> bool {
-    return t.code == 99
+    return t.code == 99;
 }
 
 fn bad(opt_tok: Option<Token>) -> i64 {
     opt_tok match {
-        Option.Some(t) if consume(t) => { return 1 }
-        Option.Some(t) => { return t.code }
-        Option.None() => { return 0 }
-    }
+        Option.Some(t) if consume(t) => { return 1; }
+        Option.Some(t) => { return t.code; }
+        Option.None() => { return 0; }
+    };
 }
 
 fn main() -> i32 {
-    return i32(bad(Option.Some(Token { ticket: Ticket { tag: 65 }, code: 1 })))
+    return i32(bad(Option.Some(Token { ticket: Ticket { tag: 65 }, code: 1 })));
 }
 "#;
     let bad_entry = dir.join("move_in_guard.zil");
@@ -679,64 +679,64 @@ struct Ticket {
 
 impl Drop for Ticket {
     fn drop(self~) {
-        unsafe { putchar(.tag) }
+        unsafe { putchar(.tag); }
     }
 }
 
 struct Token {
-    ticket: Ticket;
+    ticket: Ticket,
     code: i64,
 }
 
 fn default_with_tag(tag: i32, val: i64) -> i64 {
-    unsafe { putchar(tag) }
-    return val
+    unsafe { putchar(tag); }
+    return val;
 }
 
 fn mk_some() -> Option<i64> {
-    return Option.Some(10)
+    return Option.Some(10);
 }
 
 fn mk_none() -> Option<i64> {
-    return Option.None()
+    return Option.None();
 }
 
 fn mk_ok() -> i64!E {
-    return 20
+    return 20;
 }
 
 fn mk_err() -> i64!E {
-    return E.Fail()
+    return .err(E.Fail());
 }
 
 fn mk_token(tag: i32, code: i64) -> Token {
-    return Token { ticket: Ticket { tag: tag }, code: code }
+    return Token { ticket: Ticket { tag: tag }, code: code };
 }
 
 fn check_owned_unwrap_or() -> i64 {
-    let t = Option.Some(mk_token(69, 11)).unwrap_or(mk_token(70, 22))
-    return t.code
+    let t = Option.Some(mk_token(69, 11)).unwrap_or(mk_token(70, 22));
+    return t.code;
 }
 
 fn main() -> i32 {
     // Eager evaluation: default_with_tag must run even on Some and ok!
-    let a = mk_some().unwrap_or(default_with_tag(65, 99))
-    if a != 10 { return 1 }
+    let a = mk_some().unwrap_or(default_with_tag(65, 99));
+    if a != 10 { return 1; }
 
-    let b = mk_none().unwrap_or(default_with_tag(66, 77))
-    if b != 77 { return 2 }
+    let b = mk_none().unwrap_or(default_with_tag(66, 77));
+    if b != 77 { return 2; }
 
-    let c = mk_ok().unwrap_or(default_with_tag(67, 88))
-    if c != 20 { return 3 }
+    let c = mk_ok().unwrap_or(default_with_tag(67, 88));
+    if c != 20 { return 3; }
 
-    let d = mk_err().unwrap_or(default_with_tag(68, 55))
-    if d != 55 { return 4 }
+    let d = mk_err().unwrap_or(default_with_tag(68, 55));
+    if d != 55 { return 4; }
 
     // Owned resource default: on Some('E'), default('F') is eagerly constructed and
     // dropped immediately when unwrap_or returns; 'E' drops at helper return.
-    if check_owned_unwrap_or() != 11 { return 5 }
+    if check_owned_unwrap_or() != 11 { return 5; }
 
-    return 0
+    return 0;
 }
 "#;
 
@@ -760,38 +760,38 @@ fn negative_array_index_and_slice_bound_traps_dual_backend() {
 
     let neg_array_index_src = r#"
 fn main() -> i32 {
-    let arr: [i64; 4] = [10, 20, 30, 40]
-    var idx: i64 = -1
-    let v = arr[idx]
-    return i32(v)
+    let arr: [i64; 4] = [10, 20, 30, 40];
+    var idx: i64 = -1;
+    let v = arr[idx];
+    return i32(v);
 }
 "#;
 
     let neg_slice_index_src = r#"
 fn main() -> i32 {
-    let arr: [i64; 4] = [10, 20, 30, 40]
-    let s = arr[0..4]^
-    var idx: i64 = -1
-    let v = s[idx]
-    return i32(v)
+    let arr: [i64; 4] = [10, 20, 30, 40];
+    let s = arr[0..4]^;
+    var idx: i64 = -1;
+    let v = s[idx];
+    return i32(v);
 }
 "#;
 
     let neg_slice_start_src = r#"
 fn main() -> i32 {
-    let arr: [i64; 4] = [10, 20, 30, 40]
-    var start: i64 = -1
-    let s = arr[start..2]^
-    return i32(s.len())
+    let arr: [i64; 4] = [10, 20, 30, 40];
+    var start: i64 = -1;
+    let s = arr[start..2]^;
+    return i32(s.len());
 }
 "#;
 
     let neg_slice_end_src = r#"
 fn main() -> i32 {
-    let arr: [i64; 4] = [10, 20, 30, 40]
-    var end: i64 = -1
-    let s = arr[0..end]^
-    return i32(s.len())
+    let arr: [i64; 4] = [10, 20, 30, 40];
+    var end: i64 = -1;
+    let s = arr[0..end]^;
+    return i32(s.len());
 }
 "#;
 

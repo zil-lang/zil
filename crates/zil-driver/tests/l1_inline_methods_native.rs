@@ -108,93 +108,93 @@ fn inline_struct_and_package_methods_native_dual_backend() {
     let dir = temp_dir("struct-package-methods");
     let pos_src = r#"
 struct Counter {
-    val: i32
+    val: i32,
 
     fn new(start: i32) -> Self {
-        return Self { val: start }
+        return Self { val: start };
     }
 
     fn get(self: Self^) -> i32 {
-        return self.val
+        return self.val;
     }
 
     fn add(self: Self~, delta: i32) {
-        self.val += delta
+        self.val += delta;
     }
 
     fn into_doubled(self: Self) -> i32 {
-        return self.val * 2
+        return self.val * 2;
     }
 }
 
 struct GenericHost<T: Copy, #N: i32, @a> {
-    item: T
+    item: T,
 
     fn identity<T: Copy, #N: i32, @a>(value: T) -> T {
-        return value
+        return value;
     }
 
     fn number<T: Copy, #N: i32, @a>() -> i32 {
-        return N
+        return N;
     }
 
     fn read(self: Self^) -> T {
-        return self.item
+        return self.item;
     }
 }
 
 struct BufHolder {
-    data: Vec<u8>
-    tag: i32
+    data: Vec<u8>,
+    tag: i32,
 
     fn create(tag: i32) -> Self {
-        return Self { data: Vec.new(), tag: tag }
+        return Self { data: Vec.new(), tag: tag };
     }
 
     fn push_byte(self: Self~, b: u8) {
-        self.data.push(b)
+        self.data.push(b);
     }
 
     fn check_len(self: Self^, expected: i64) -> i32 {
         if self.data.len() == expected {
-            return self.tag
+            return self.tag;
         }
-        return 0
+        return 0;
     }
 
     fn consume_and_tag(self: Self) -> i32 {
         if self.data.len() == 2 {
-            return self.tag + 1
+            return self.tag + 1;
         }
-        return 0
+        return 0;
     }
 }
 
 fn main() -> i32 {
     // 1. Struct static + &self + &mut self + by-value self
-    var c = Counter.new(10)
-    c.add(5)
-    let g = c.get()
-    let d = c.into_doubled()
+    var c = Counter.new(10);
+    c.add(5);
+    let g = c.get();
+    let d = c.into_doubled();
 
     // 2. Generic host + method generic/const/life shadowing
-    let flag: bool = GenericHost::<i32, 7, @_>.identity::<bool, 11, @_>(true)
-    let shadowed_n: i32 = GenericHost::<i32, 7, @_>.number::<bool, 11, @_>()
-    let h = GenericHost::<i32, 7, @_> { item: 3 }
-    let host_item = h.read()
+    let flag: bool = GenericHost::<i32, 7, @_>.identity::<bool, 11, @_>(true);
+    let shadowed_n: i32 = GenericHost::<i32, 7, @_>.number::<bool, 11, @_>();
+    let h = GenericHost::<i32, 7, @_> { item: 3 };
+    let host_item = h.read();
 
     // 3. Managed package inline methods + deterministic cleanup
-    var holder = BufHolder.create(4)
-    holder.push_byte(1)
-    holder.push_byte(2)
-    let t1 = holder.check_len(2)
-    let t2 = holder.consume_and_tag()
+    var holder = BufHolder.create(4);
+    holder.push_byte(1);
+    holder.push_byte(2);
+    let t1 = holder.check_len(2);
+    let t2 = holder.consume_and_tag();
 
     if !flag {
-        return 1
+        return 1;
     }
     // g=15, d=30, shadowed_n=11, host_item=3, t1=4, t2=5 => 68
-    return g + d + shadowed_n + host_item + t1 + t2
+    return g + d + shadowed_n + host_item + t1 + t2;
 }
 "#;
     let entry = write_source(&dir, "pos.zil", pos_src);
@@ -210,22 +210,22 @@ fn inline_methods_cross_module_visibility_native_and_reject() {
         "helper.zil",
         r#"
 pub struct Vault {
-    v: i32
+    v: i32,
 
     pub fn open(v: i32) -> Self {
-        return Self { v: v }
+        return Self { v: v };
     }
 
     pub fn read(self: Self^) -> i32 {
-        return self.v
+        return self.v;
     }
 
     fn secret(self: Self^) -> i32 {
-        return self.v + 100
+        return self.v + 100;
     }
 
     fn secret_static() -> i32 {
-        return 99
+        return 99;
     }
 }
 "#,
@@ -237,8 +237,8 @@ pub struct Vault {
 import helper as helper;
 
 fn main() -> i32 {
-    let v = helper.Vault.open(42)
-    return v.read()
+    let v = helper.Vault.open(42);
+    return v.read();
 }
 "#,
     );
@@ -252,8 +252,8 @@ fn main() -> i32 {
 import helper as helper;
 
 fn main() -> i32 {
-    let v = helper.Vault.open(10)
-    return v.secret()
+    let v = helper.Vault.open(10);
+    return v.secret();
 }
 "#,
     );
@@ -266,7 +266,7 @@ fn main() -> i32 {
 import helper as helper;
 
 fn main() -> i32 {
-    return helper.Vault.secret_static()
+    return helper.Vault.secret_static();
 }
 "#,
     );
@@ -283,16 +283,16 @@ fn inline_methods_safety_and_receiver_rejections() {
         "neg_mut_on_immut",
         r#"
 struct Counter {
-    v: i32
+    v: i32,
     fn inc(self: Self~) {
-        self.v += 1
+        self.v += 1;
     }
 }
 
 fn main() -> i32 {
-    let c = Counter { v: 1 }
-    c.inc()
-    return c.v
+    let c = Counter { v: 1 };
+    c.inc();
+    return c.v;
 }
 "#,
         "E-ASSIGN-IMMUTABLE",
@@ -304,17 +304,17 @@ fn main() -> i32 {
         "neg_mut_alias",
         r#"
 struct Counter {
-    v: i32
+    v: i32,
     fn inc(self: Self~) {
-        self.v += 1
+        self.v += 1;
     }
 }
 
 fn main() -> i32 {
-    var c = Counter { v: 1 }
-    let r = c.v^
-    c.inc()
-    return r.*
+    var c = Counter { v: 1 };
+    let r = c.v^;
+    c.inc();
+    return r.*;
 }
 "#,
         "E-SAFETY",
@@ -326,17 +326,17 @@ fn main() -> i32 {
         "neg_use_after_move_self",
         r#"
 struct Holder {
-    data: Vec<u8>
+    data: Vec<u8>,
     fn consume(self: Self) -> i64 {
-        return self.data.len()
+        return self.data.len();
     }
 }
 
 fn main() -> i32 {
-    let h = Holder { data: Vec.new() }
-    let _a = h.consume()
-    let _b = h.consume()
-    return 0
+    let h = Holder { data: Vec.new() };
+    let _a = h.consume();
+    let _b = h.consume();
+    return 0;
 }
 "#,
         "E-SAFETY",
@@ -349,15 +349,15 @@ fn main() -> i32 {
         r#"
 struct S {
     fn bad<@a>(self: Self^) -> i32^a {
-        let local: i32 = 7
-        return local^
+        let local: i32 = 7;
+        return local^;
     }
 }
 
 fn main() -> i32 {
-    let s = S {}
-    let r = s.bad()
-    return r.*
+    let s = S {};
+    let r = s.bad();
+    return r.*;
 }
 "#,
         "E-SAFETY",
@@ -370,14 +370,14 @@ fn main() -> i32 {
         r#"
 struct S {
     fn make() -> Self {
-        return Self {}
+        return Self {};
     }
 }
 
 fn main() -> i32 {
-    let s = S {}
-    let _ = s.make()
-    return 0
+    let s = S {};
+    let _ = s.make();
+    return 0;
 }
 "#,
         "E-CALL-ARITY",
@@ -389,12 +389,12 @@ fn main() -> i32 {
         "neg_duplicate_method",
         r#"
 struct S {
-    fn dup(self: Self^) -> i32 { return 1 }
-    fn dup(self: Self^) -> i32 { return 2 }
+    fn dup(self: Self^) -> i32 { return 1; }
+    fn dup(self: Self^) -> i32 { return 2; }
 }
 
 fn main() -> i32 {
-    return 0
+    return 0;
 }
 "#,
         "E-NAME-DUPLICATE",

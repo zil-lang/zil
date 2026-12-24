@@ -112,71 +112,71 @@ fn inherent_impl_struct_package_enum_generic_primitive_native_dual_backend() {
     let dir = temp_dir("inherent-impl-all");
     let src = r#"
 struct Counter {
-    val: i64
+    val: i64,
 }
 
 impl Counter {
     pub fn zero() -> Self {
-        return Self { val: 0 }
+        return Self { val: 0 };
     }
 
     pub fn from_val(v: i64) -> Self {
-        return Self { val: Self.zero().val + v }
+        return Self { val: Self.zero().val + v };
     }
 
     pub fn get(self: Self^) -> i64 {
-        return self.val
+        return self.val;
     }
 
     pub fn add(self: Self~, delta: i64) {
-        self.val = self.val + delta
+        self.val = self.val + delta;
     }
 
     pub fn consume(self: Self) -> i64 {
-        return self.val
+        return self.val;
     }
 }
 
 struct Packet {
-    buf: Vec<u8>
-    tag: i64
+    buf: Vec<u8>,
+    tag: i64,
 }
 
 impl Packet {
     pub fn make(tag: i64) -> Self {
-        var b: Vec<u8> = Vec.new()
-        b.push(10u8)
-        b.push(20u8)
-        return Self { buf: b, tag: tag }
+        var b: Vec<u8> = Vec.new();
+        b.push(10u8);
+        b.push(20u8);
+        return Self { buf: b, tag: tag };
     }
 
     pub fn score(self: Self^) -> i64 {
-        return self.tag + self.buf.len()
+        return self.tag + self.buf.len();
     }
 
     pub fn push_byte(self: Self~, v: u8) {
-        self.buf.push(v)
+        self.buf.push(v);
     }
 }
 
 enum Status {
-    Idle
-    Active(i64)
+    Idle,
+    Active(i64),
 }
 
 impl Status {
     pub fn make(v: i64) -> Self {
         if v <= 0 {
-            return Self.Idle
+            return Self.Idle;
         }
-        return Self.Active(v)
+        return Self.Active(v);
     }
 
     pub fn weight(self: Self^) -> i64 {
         self.* match {
-            Status.Idle() => { return 1 }
-            Status.Active(n) => { return n }
-        }
+            Status.Idle() => { return 1; }
+            Status.Active(n) => { return n; }
+        };
     }
 }
 
@@ -185,65 +185,65 @@ trait Scorable {
 }
 
 struct Weight {
-    w: i64
+    w: i64,
 }
 
 impl Scorable for Weight {
     fn score(self: Self^) -> i64 {
-        return self.w
+        return self.w;
     }
 }
 
 struct Pair<T> {
-    first: T
-    second: T
+    first: T,
+    second: T,
 }
 
 impl<T> Pair<T> {
     pub fn new(a: T, b: T) -> Self {
-        return Self { first: a, second: b }
+        return Self { first: a, second: b };
     }
 }
 
 impl<T: Scorable> Pair<T> {
     pub fn total_score(self: Self^) -> i64 {
-        return self.first.score() + self.second.score()
+        return self.first.score() + self.second.score();
     }
 }
 
 impl i64 {
     pub fn base_offset() -> Self {
-        return 3
+        return 3;
     }
 
     pub fn double_plus_base(self: Self) -> Self {
-        return self * 2 + Self.base_offset()
+        return self * 2 + Self.base_offset();
     }
 }
 
 fn main() -> i32 {
-    var c = Counter.from_val(10)
-    c.add(5)
-    let c_val = c.get()
-    let c_done = c.consume()
+    var c = Counter.from_val(10);
+    c.add(5);
+    let c_val = c.get();
+    let c_done = c.consume();
 
-    var pkt = Packet.make(4)
-    pkt.push_byte(30u8)
-    let pkt_score = pkt.score()
+    var pkt = Packet.make(4);
+    pkt.push_byte(30u8);
+    let pkt_score = pkt.score();
 
-    let s1 = Status.make(0)
-    let s2 = Status.make(7)
-    let s_sum = s1.weight() + s2.weight()
+    let s1 = Status.make(0);
+    let s2 = Status.make(7);
+    let s_sum = s1.weight() + s2.weight();
 
-    let p = Pair::<Weight>.new(Weight { w: 2 }, Weight { w: 5 })
-    let p_score = p.total_score()
+    let p = Pair::<Weight>.new(Weight { w: 2 }, Weight { w: 5 });
+    let p_score = p.total_score();
 
-    let n: i64 = 4
-    let prim = n.double_plus_base() + i64.base_offset()
+    let n: i64 = 4;
+    let prim = n.double_plus_base() + i64.base_offset();
 
     // c_val=15, c_done=15, pkt_score=7, s_sum=8, p_score=7, prim=14
     // total = 15 + 15 + 7 + 8 + 7 + 14 = 66
-    return i32(c_val + c_done + pkt_score + s_sum + p_score + prim)
+    return i32(c_val + c_done + pkt_score + s_sum + p_score + prim);
 }
 "#;
     let entry = write_source(&dir, "main.zil", src);
@@ -256,51 +256,51 @@ fn static_trait_assoc_dispatch_concrete_and_generic_native_dual_backend() {
     let dir = temp_dir("static-trait-assoc");
     let src = r#"
 trait DefaultVal {
-    type Output
+    type Output;
     fn default_val() -> Self.Output;
 }
 
 impl DefaultVal for i32 {
-    type Output = i32
+    type Output = i32;
     fn default_val() -> i32 {
-        return 11
+        return 11;
     }
 }
 
 struct Seed {
-    x: i32
+    x: i32,
 }
 
 impl DefaultVal for Seed {
-    type Output = i32
+    type Output = i32;
     fn default_val() -> i32 {
-        return 19
+        return 19;
     }
 }
 
 enum Choice {
-    A
-    B(i32)
+    A,
+    B(i32),
 }
 
 impl DefaultVal for Choice {
-    type Output = i32
+    type Output = i32;
     fn default_val() -> i32 {
-        return 13
+        return 13;
     }
 }
 
 fn read_default<T: DefaultVal>() -> T.Output {
-    return T.default_val()
+    return T.default_val();
 }
 
 fn main() -> i32 {
-    let a = i32.default_val()
-    let b = Seed.default_val()
-    let c = Choice.default_val()
-    let d = read_default::<Seed>()
+    let a = i32.default_val();
+    let b = Seed.default_val();
+    let c = Choice.default_val();
+    let d = read_default::<Seed>();
     // 11 + 19 + 13 + 19 = 62
-    return a + b + c + d
+    return a + b + c + d;
 }
 "#;
     let entry = write_source(&dir, "main.zil", src);
@@ -316,25 +316,25 @@ fn inherent_impl_visibility_and_duplicate_rejections() {
         "vault.zil",
         r#"
 pub struct Vault {
-    pub count: i32
-    secret: i32
+    pub count: i32,
+    secret: i32,
 }
 
 impl Vault {
     pub fn open(v: i32) -> Self {
-        return Self { count: v, secret: v * 2 }
+        return Self { count: v, secret: v * 2 };
     }
 
     fn hidden_new() -> Self {
-        return Self { count: 0, secret: 0 }
+        return Self { count: 0, secret: 0 };
     }
 
     pub fn read_secret(self: Self^) -> i32 {
-        return self.secret
+        return self.secret;
     }
 
     fn private_peek(self: Self^) -> i32 {
-        return self.secret
+        return self.secret;
     }
 }
 "#,
@@ -344,11 +344,11 @@ impl Vault {
         &dir,
         "main_ok.zil",
         r#"
-import vault
+import vault;
 
 fn main() -> i32 {
-    let v = vault.Vault.open(21)
-    return v.read_secret()
+    let v = vault.Vault.open(21);
+    return v.read_secret();
 }
 "#,
     );
@@ -358,11 +358,11 @@ fn main() -> i32 {
         &dir,
         "main_priv_static.zil",
         r#"
-import vault
+import vault;
 
 fn main() -> i32 {
-    let v = vault.Vault.hidden_new()
-    return v.count
+    let v = vault.Vault.hidden_new();
+    return v.count;
 }
 "#,
     );
@@ -372,11 +372,11 @@ fn main() -> i32 {
         &dir,
         "main_priv_instance.zil",
         r#"
-import vault
+import vault;
 
 fn main() -> i32 {
-    let v = vault.Vault.open(5)
-    return v.private_peek()
+    let v = vault.Vault.open(5);
+    return v.private_peek();
 }
 "#,
     );
@@ -386,12 +386,12 @@ fn main() -> i32 {
         &dir,
         "dup-same-impl",
         r#"
-struct S { x: i32 }
+struct S { x: i32, }
 impl S {
-    fn f(self: Self^) -> i32 { return self.x }
-    fn f(self: Self^) -> i32 { return self.x + 1 }
+    fn f(self: Self^) -> i32 { return self.x; }
+    fn f(self: Self^) -> i32 { return self.x + 1; }
 }
-fn main() -> i32 { return 0 }
+fn main() -> i32 { return 0; }
 "#,
         "E-NAME-DUPLICATE",
     );
@@ -400,14 +400,14 @@ fn main() -> i32 { return 0 }
         &dir,
         "dup-across-impls",
         r#"
-struct S { x: i32 }
+struct S { x: i32, }
 impl S {
-    fn f(self: Self^) -> i32 { return self.x }
+    fn f(self: Self^) -> i32 { return self.x; }
 }
 impl S {
-    fn f(self: Self^) -> i32 { return self.x + 1 }
+    fn f(self: Self^) -> i32 { return self.x + 1; }
 }
-fn main() -> i32 { return 0 }
+fn main() -> i32 { return 0; }
 "#,
         "E-NAME-DUPLICATE",
     );
@@ -417,13 +417,13 @@ fn main() -> i32 { return 0 }
         "dup-inline-and-impl",
         r#"
 struct S {
-    x: i32
-    fn f(self: Self^) -> i32 { return self.x }
+    x: i32,
+    fn f(self: Self^) -> i32 { return self.x; }
 }
 impl S {
-    fn f(self: Self^) -> i32 { return self.x + 1 }
+    fn f(self: Self^) -> i32 { return self.x + 1; }
 }
-fn main() -> i32 { return 0 }
+fn main() -> i32 { return 0; }
 "#,
         "E-NAME-DUPLICATE",
     );
@@ -436,74 +436,74 @@ fn pipelines_record_update_and_char_literals_native_dual_backend() {
     let dir = temp_dir("surface-ergonomics");
     let src = r#"
 struct Point {
-    x: i32
-    y: i32
-    z: i32
+    x: i32,
+    y: i32,
+    z: i32,
 }
 
 struct OwnedBuf {
-    buf: Vec<u8>
+    buf: Vec<u8>,
 }
 
 struct Holder {
-    tag: i32
-    pkt: OwnedBuf
+    tag: i32,
+    pkt: OwnedBuf,
 }
 
 fn inc(x: i32) -> i32 {
-    return x + 1
+    return x + 1;
 }
 
 fn add_mul(x: i32, a: i32, b: i32) -> i32 {
-    return (x + a) * b
+    return (x + a) * b;
 }
 
 fn make_owned() -> OwnedBuf {
-    var b: Vec<u8> = Vec.new()
-    b.push(1u8)
-    b.push(2u8)
-    return OwnedBuf { buf: b }
+    var b: Vec<u8> = Vec.new();
+    b.push(1u8);
+    b.push(2u8);
+    return OwnedBuf { buf: b };
 }
 
 fn push_and_len(pkt: OwnedBuf, v: u8) -> i32 {
-    var p = pkt
-    p.buf.push(v)
-    return i32(p.buf.len())
+    var p = pkt;
+    p.buf.push(v);
+    return i32(p.buf.len());
 }
 
 fn classify_char(c: u32) -> i32 {
     c match {
-        'a' => { return 10 }
-        '\n' => { return 20 }
-        '\u{0041}' => { return 30 }
-        _ => { return 1 }
-    }
+        'a' => { return 10; }
+        '\n' => { return 20; }
+        '\u{0041}' => { return 30; }
+        _ => { return 1; }
+    };
 }
 
 fn main() -> i32 {
     // Pipelines: ((3 |> inc) |> ((v) => add_mul(v, 2, 3))) |> ((v) => v - 1) = ((4 + 2) * 3) - 1 = 17
-    let p_val = 3 |> inc |> ((v: i32) => add_mul(v, 2, 3)) |> ((v: i32) => v - 1)
+    let p_val = 3 |> inc |> ((v: i32) => add_mul(v, 2, 3)) |> ((v: i32) => v - 1);
     // Owning value through pipeline: len = 3
-    let owned_pipe = make_owned() |> ((pkt: OwnedBuf) => push_and_len(pkt, 9u8))
+    let owned_pipe = make_owned() |> ((pkt: OwnedBuf) => push_and_len(pkt, 9u8));
 
     // Record update (Copy struct)
-    let p1 = Point { x: 1, y: 2, z: 3 }
-    let p2 = Point { ...p1, x: 10 }
-    let pt_sum = p1.x + p2.x + p2.y + p2.z // 1 + 10 + 2 + 3 = 16
+    let p1 = Point { x: 1, y: 2, z: 3 };
+    let p2 = Point { ...p1, x: 10 };
+    let pt_sum = p1.x + p2.x + p2.y + p2.z; // 1 + 10 + 2 + 3 = 16
 
     // Record update (struct with owning field moved to updated value)
-    let h1 = Holder { tag: 5, pkt: make_owned() }
-    let h2 = Holder { ...h1, tag: 9 }
-    let h_sum = h2.tag + i32(h2.pkt.buf.len()) // 9 + 2 = 11
+    let h1 = Holder { tag: 5, pkt: make_owned() };
+    let h2 = Holder { ...h1, tag: 9 };
+    let h_sum = h2.tag + i32(h2.pkt.buf.len()); // 9 + 2 = 11
 
     // Character literals & match patterns
-    let c1 = classify_char('a')      // 10
-    let c2 = classify_char('\n')     // 20
-    let c3 = classify_char('\u{41}') // 30
-    let c4 = if 'b' == 98u32 && '\0' == 0u32 { 2 } else { 0 }
+    let c1 = classify_char('a');      // 10
+    let c2 = classify_char('\n');     // 20
+    let c3 = classify_char('\u{41}'); // 30
+    let c4 = if 'b' == 98u32 && '\0' == 0u32 { 2 } else { 0 };
 
     // 17 + 3 + 16 + 11 + 10 + 20 + 30 + 2 = 109
-    return p_val + owned_pipe + pt_sum + h_sum + c1 + c2 + c3 + c4
+    return p_val + owned_pipe + pt_sum + h_sum + c1 + c2 + c3 + c4;
 }
 "#;
     let entry = write_source(&dir, "main.zil", src);
@@ -515,13 +515,13 @@ fn main() -> i32 {
         "secret_rec.zil",
         r#"
 pub struct SecretPoint {
-    pub x: i32
-    y: i32
+    pub x: i32,
+    y: i32,
 }
 
 impl SecretPoint {
     pub fn make(x: i32, y: i32) -> Self {
-        return Self { x: x, y: y }
+        return Self { x: x, y: y };
     }
 }
 "#,
@@ -530,12 +530,12 @@ impl SecretPoint {
         &dir,
         "priv_update.zil",
         r#"
-import secret_rec
+import secret_rec;
 
 fn main() -> i32 {
-    let p = secret_rec.SecretPoint.make(1, 2)
-    let q = secret_rec.SecretPoint { ...p, x: 9 }
-    return q.x
+    let p = secret_rec.SecretPoint.make(1, 2);
+    let q = secret_rec.SecretPoint { ...p, x: 9 };
+    return q.x;
 }
 "#,
     );
@@ -547,17 +547,17 @@ fn main() -> i32 {
         "use-after-record-update-move",
         r#"
 struct OwnedBuf {
-    buf: Vec<u8>
+    buf: Vec<u8>,
 }
 struct Holder {
-    tag: i32
-    pkt: OwnedBuf
+    tag: i32,
+    pkt: OwnedBuf,
 }
 fn main() -> i32 {
-    let p = OwnedBuf { buf: Vec.new() }
-    let h1 = Holder { tag: 1, pkt: p }
-    let h2 = Holder { ...h1, tag: 2 }
-    return h1.tag + h2.tag
+    let p = OwnedBuf { buf: Vec.new() };
+    let h1 = Holder { tag: 1, pkt: p };
+    let h2 = Holder { ...h1, tag: 2 };
+    return h1.tag + h2.tag;
 }
 "#,
         "E-",

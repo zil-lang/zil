@@ -13,19 +13,19 @@ fn vec_store_view_and_store_view_mut_execute_natively() {
     let dir = temp_dir("rust-aliases-vec-store-view");
     let src = r#"
 pub fn main() -> i32 {
-    var xs: Vec<i64> = Vec.new()
-    if !xs.reserve(4) { return 1 }
-    xs.push(10)
-    xs.push(20)
-    xs.push(12)
+    var xs: Vec<i64> = Vec.new();
+    if !xs.reserve(4) { return 1; }
+    xs.push(10);
+    xs.push(20);
+    xs.push(12);
     if true {
-        let s: [i64]~ = xs.as_mut_slice()
-        s[1] = s[1] + 5
+        let s: [i64]~ = xs.as_mut_slice();
+        s[1] = s[1] + 5;
     }
-    let ro: [i64]^ = xs.as_slice()
-    let total = ro[0] + ro[1] + ro[2]
-    if total == 47 { return 0 }
-    return 2
+    let ro: [i64]^ = xs.as_slice();
+    let total = ro[0] + ro[1] + ro[2];
+    if total == 47 { return 0; }
+    return 2;
 }
 "#;
     let entry = write_source(&dir, "main.zil", src);
@@ -37,12 +37,12 @@ fn store_view_rejects_concurrent_store_mutation() {
     let dir = temp_dir("rust-aliases-store-view-conflict");
     let src = r#"
 pub fn main() -> i32 {
-    var xs: Vec<i64> = Vec.new()
-    xs.reserve(4)
-    xs.push(1)
-    let ro: [i64]^ = xs.as_slice()
-    xs.push(2)
-    return i32(ro[0])
+    var xs: Vec<i64> = Vec.new();
+    xs.reserve(4);
+    xs.push(1);
+    let ro: [i64]^ = xs.as_slice();
+    xs.push(2);
+    return i32(ro[0]);
 }
 "#;
     check_rejected(
@@ -63,32 +63,32 @@ pub trait Adder {
 }
 
 pub struct PlusTen {
-    pub bias: i64
+    pub bias: i64,
 }
 
 impl Adder for PlusTen {
     fn add(self: Self^, x: i64) -> i64 {
-        return x + self.bias
+        return x + self.bias;
     }
 }
 
 pub fn accept_send_sync<T: Send + Share>(v: T) -> T {
-    return v
+    return v;
 }
 
 pub fn call_box(b: Box<dyn Adder>) -> i64 {
-    return b.add(accept_send_sync(32))
+    return b.add(accept_send_sync(32));
 }
 
 pub fn main() -> i32 {
     box_new::<dyn Adder>(PlusTen { bias: 10 }) match {
         .ok(b) => {
-            let v = call_box(b)
-            if v == 42 { return 0 }
-            return 1
+            let v = call_box(b);
+            if v == 42 { return 0; }
+            return 1;
         }
-        .err(_) => { return 2 }
-    }
+        .err(_) => { return 2; }
+    };
 }
 "#;
     let entry = write_source(&dir, "main.zil", src);
@@ -98,13 +98,13 @@ pub fn main() -> i32 {
     let shadow_dir = temp_dir("rust-aliases-user-box-shadow");
     let shadow_src = r#"
 pub struct Box<T> {
-    pub value: T
+    pub value: T,
 }
 
 pub fn main() -> i32 {
-    let b = Box { value: 7 }
-    if b.value == 7 { return 0 }
-    return 1
+    let b = Box { value: 7 };
+    if b.value == 7 { return 0; }
+    return 1;
 }
 "#;
     let shadow_entry = write_source(&shadow_dir, "main.zil", shadow_src);
@@ -115,9 +115,9 @@ pub fn main() -> i32 {
 fn manual_impl_send_or_sync_is_rejected() {
     let dir = temp_dir("rust-aliases-manual-send-reject");
     let src = r#"
-pub struct S { pub x: i64 }
+pub struct S { pub x: i64, }
 impl Send for S {}
-pub fn main() -> i32 { return 0 }
+pub fn main() -> i32 { return 0; }
 "#;
     check_rejected(&dir, "manual_send.zil", src, ResultCategory::SafeReject, "");
 }

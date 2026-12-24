@@ -122,7 +122,7 @@ impl Parser<'_> {
                 p.expect(Symbol::RBrace)?;
                 Ok(())
             }),
-            SyntaxCategory::StmtList => self.block(false).map(|_| ()),
+            SyntaxCategory::StmtList => self.block().map(|_| ()),
             SyntaxCategory::ItemList => self.scoped(false, |p| {
                 p.expect(Symbol::LBrace)?;
                 p.item_list(true);
@@ -255,8 +255,39 @@ impl Parser<'_> {
                                 t.kind,
                                 TokenKind::Newline
                                     | TokenKind::Eof
-                                    | TokenKind::Symbol(Symbol::RBrace)
-                            )
+                                    | TokenKind::Symbol(
+                                        Symbol::Semicolon
+                                            | Symbol::RBrace
+                                            | Symbol::Dollar
+                                            | Symbol::LBrace
+                                            | Symbol::Hash
+                                    )
+                            ) || (t.kind == TokenKind::Identifier
+                                && matches!(
+                                    self.text(t),
+                                    "let"
+                                        | "var"
+                                        | "return"
+                                        | "break"
+                                        | "continue"
+                                        | "if"
+                                        | "while"
+                                        | "for"
+                                        | "loop"
+                                        | "defer"
+                                        | "unsafe"
+                                        | "pub"
+                                        | "fn"
+                                        | "struct"
+                                        | "enum"
+                                        | "trait"
+                                        | "impl"
+                                        | "type"
+                                        | "const"
+                                        | "import"
+                                        | "extern"
+                                        | "syntax"
+                                ))
                         }));
                     }
                 }

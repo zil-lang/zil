@@ -1,2 +1,2 @@
 fn ping() {}
-fn main() -> i32 { ping(); return 42 }
+fn main() -> i32 { ping(); return 42; }

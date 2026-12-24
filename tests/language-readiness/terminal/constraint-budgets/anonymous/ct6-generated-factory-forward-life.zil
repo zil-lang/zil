@@ -1,6 +1,6 @@
 import std.syntax as syntax;
-struct Phantom<@a,T:Copy,#N:i32>{n:i32}
-fn relay<T:Copy,#N:i32,@a>(marker:Type)->Phantom<@a, T, N>{return Phantom::<@a, T, N>{n:N}}
+struct Phantom<@a,T:Copy,#N:i32>{n:i32,}
+fn relay<T:Copy,#N:i32,@a>(marker:Type)->Phantom<@a, T, N>{return Phantom::<@a, T, N>{n:N};}
 #emit quote<ItemList>{
     struct $(syntax.export("Maker")) {
         fn make<T:Copy,#N:i32,@a>(marker:Type)->Phantom<@a,T,N>{return relay::<T,N,@a>(marker)}
@@ -8,6 +8,6 @@ fn relay<T:Copy,#N:i32,@a>(marker:Type)->Phantom<@a, T, N>{return Phantom::<@a, 
 };
 fn result<@s>(p:i32^s)->i32{
     let value:Phantom<@s, i32, 42>=#(Maker.make::<i32, 42, @s>(i32));
-    return value.n
+    return value.n;
 }
-fn main()->i32{let n=0;return result(n^)}
+fn main()->i32{let n=0;return result(n^);}

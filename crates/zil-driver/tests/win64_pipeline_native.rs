@@ -15,86 +15,86 @@ trait Scorer {
 }
 
 struct Counter {
-    base: i32;
+    base: i32,
 }
 
 impl Scorer for Counter {
     fn score(self: Self^) -> i32 {
-        return self.base * 2
+        return self.base * 2;
     }
 }
 
 fn eval_dyn(item: Box<dyn Scorer>^) -> i32 {
-    return item.score()
+    return item.score();
 }
 
 fn identity<T>(x: T) -> T {
-    return x
+    return x;
 }
 
 struct Token {
-    id: i32;
+    id: i32,
 }
 
 impl Drop for Token {
     fn drop(self~) {
-        let _ = self.id
+        let _ = self.id;
     }
 }
 
 enum ErrKind {
-    Bad;
+    Bad,
 }
 
 fn maybe_compute(fail: bool) -> i32!ErrKind {
-    let t = Token { id: 4 }
+    let t = Token { id: 4 };
     if fail {
-        return ErrKind.Bad
+        return .err(ErrKind.Bad);
     }
-    return t.id + 6
+    return t.id + 6;
 }
 
 fn main() -> i32 {
-    var s: i32 = 0
+    var s: i32 = 0;
     box_new::<dyn Scorer>(Counter { base: 7 }) match {
-        .ok(obj) => { s = eval_dyn(obj^) }
-        .err(_) => { s = 0 }
-    }
-    let three: i32 = 3
-    let id_val = identity(three)
+        .ok(obj) => { s = eval_dyn(obj^); }
+        .err(_) => { s = 0; }
+    };
+    let three: i32 = 3;
+    let id_val = identity(three);
 
-    var buf: Vec<u8> = Vec.new()
-    let _ = buf.reserve(8)
-    buf.push(u8(4))
-    buf.push(u8(6))
-    let view = buf.as_slice()
-    let bsum = i32(view[0]) + i32(view[1])
+    var buf: Vec<u8> = Vec.new();
+    let _ = buf.reserve(8);
+    buf.push(u8(4));
+    buf.push(u8(6));
+    let view = buf.as_slice();
+    let bsum = i32(view[0]) + i32(view[1]);
 
-    var st: Vec<Token> = Vec.new()
-    let _ = st.reserve(4)
-    st.push(Token { id: 1 })
-    st.push(Token { id: 2 })
-    let slen = i32(st.len())
+    var st: Vec<Token> = Vec.new();
+    let _ = st.reserve(4);
+    st.push(Token { id: 1 });
+    st.push(Token { id: 2 });
+    let slen = i32(st.len());
 
-    let add_one = (n: i32) -> i32 => { return n + 1 }
-    var ok_val: i32 = 0
+    let add_one = (n: i32) -> i32 => { return n + 1; };
+    var ok_val: i32 = 0;
     maybe_compute(false) match {
-        .ok(v) => { ok_val = v }
-        .err(_) => { ok_val = 0 }
-    }
-    var err_val: i32 = 0
+        .ok(v) => { ok_val = v; }
+        .err(_) => { ok_val = 0; }
+    };
+    var err_val: i32 = 0;
     maybe_compute(true) match {
-        .ok(v) => { err_val = v }
-        .err(_) => { err_val = 2 }
-    }
+        .ok(v) => { err_val = v; }
+        .err(_) => { err_val = 2; }
+    };
 
     unsafe {
-        let _ = putchar(65)
-        let _ = zil_glibc_errno_exchange(0)
+        let _ = putchar(65);
+        let _ = zil_glibc_errno_exchange(0);
     }
 
     // s=14, id_val=3, bsum=10, slen=2, add_one(0)=1, ok_val=10, err_val=2 => 42
-    return s + id_val + bsum + slen + add_one(0) + ok_val + err_val
+    return s + id_val + bsum + slen + add_one(0) + ok_val + err_val;
 }
 "#;
 
@@ -108,86 +108,86 @@ trait Value {
 }
 
 struct Boxed {
-    n: i32;
+    n: i32,
 }
 
 impl Value for Boxed {
     fn value(self: Self^) -> i32 {
-        return self.n + 5
+        return self.n + 5;
     }
 }
 
 fn read_dyn(v: Box<dyn Value>^) -> i32 {
-    return v.value()
+    return v.value();
 }
 
 struct DropTag {
-    tag: i32;
+    tag: i32,
 }
 
 impl Drop for DropTag {
     fn drop(self~) {
-        unsafe { win64_obs_drop(self.tag) }
+        unsafe { win64_obs_drop(self.tag); }
     }
 }
 
 enum Fail {
-    Boom;
+    Boom,
 }
 
 fn scoped_cleanup(should_fail: bool) -> i32!Fail {
-    let a = DropTag { tag: 7 }
+    let a = DropTag { tag: 7 };
     if should_fail {
-        return Fail.Boom
+        return .err(Fail.Boom);
     }
-    return a.tag
+    return a.tag;
 }
 
 fn main() -> i32 {
-    var d: i32 = 0
+    var d: i32 = 0;
     box_new::<dyn Value>(Boxed { n: 10 }) match {
-        .ok(obj) => { d = read_dyn(obj^) }
-        .err(_) => { d = 0 }
-    }
+        .ok(obj) => { d = read_dyn(obj^); }
+        .err(_) => { d = 0; }
+    };
 
-    var buf: Vec<u8> = Vec.new()
-    let _ = buf.reserve(4)
-    buf.push(u8(3))
-    buf.push(u8(4))
-    let view = buf.as_slice()
-    let bsum = i32(view[0]) + i32(view[1])
+    var buf: Vec<u8> = Vec.new();
+    let _ = buf.reserve(4);
+    buf.push(u8(3));
+    buf.push(u8(4));
+    let view = buf.as_slice();
+    let bsum = i32(view[0]) + i32(view[1]);
 
-    var st: Vec<DropTag> = Vec.new()
-    let _ = st.reserve(4)
-    st.push(DropTag { tag: 2 })
-    st.push(DropTag { tag: 3 })
-    st.pop()
+    var st: Vec<DropTag> = Vec.new();
+    let _ = st.reserve(4);
+    st.push(DropTag { tag: 2 });
+    st.push(DropTag { tag: 3 });
+    st.pop();
 
-    var r1: i32 = 0
+    var r1: i32 = 0;
     scoped_cleanup(true) match {
-        .ok(v) => { r1 = v }
-        .err(_) => { r1 = 1 }
-    }
-    var r2: i32 = 0
+        .ok(v) => { r1 = v; }
+        .err(_) => { r1 = 1; }
+    };
+    var r2: i32 = 0;
     scoped_cleanup(false) match {
-        .ok(v) => { r2 = v }
-        .err(_) => { r2 = 0 }
+        .ok(v) => { r2 = v; }
+        .err(_) => { r2 = 0; }
+    };
+
+    var errno_prev: i32 = 0;
+    unsafe {
+        let _ = zil_glibc_errno_exchange(11);
+        errno_prev = zil_glibc_errno_exchange(0);
     }
 
-    var errno_prev: i32 = 0
+    var drops: i32 = 0;
     unsafe {
-        let _ = zil_glibc_errno_exchange(11)
-        errno_prev = zil_glibc_errno_exchange(0)
-    }
-
-    var drops: i32 = 0
-    unsafe {
-        drops = win64_obs_total()
+        drops = win64_obs_total();
     }
 
     // d=15, bsum=7, r1=1, r2=7, errno_prev=11, drops=3(pop)+7(err)+7(ok)=17
     // Total = 15 + 7 + 1 + 7 + 11 + 17 = 58
-    return d + bsum + r1 + r2 + errno_prev + drops
+    return d + bsum + r1 + r2 + errno_prev + drops;
 }
 "#;
 
@@ -236,29 +236,29 @@ fn win64_ir_targets_msvc_and_omits_posix_symbols() {
 fn win64_concurrency_and_tasks_emit_win32_runtime_without_posix() {
     let concurrency_src = r#"
 fn worker(m: Mutex<i32>) -> i32 {
-    var g = mutex_lock(m^)
-    let p = mutex_value(g~)
-    p.* = p.* + 3
-    return p.*
+    var g = mutex_lock(m^);
+    let p = mutex_value(g~);
+    p.* = p.* + 3;
+    return p.*;
 }
 
 fn task_body(x: i32) -> i32 {
-    yield_now()
-    return x + 1
+    yield_now();
+    return x + 1;
 }
 
 fn main() -> i32 {
-    var acc: i32 = 0
+    var acc: i32 = 0;
     mutex_create(4) match {
         .ok(m) => {
-            let r1 = blocking(() => worker(m))
-            acc = r1 + 5
+            let r1 = blocking(() => worker(m));
+            acc = r1 + 5;
         }
-        .err(_) => { acc = 0 }
-    }
-    let t = go task_body(acc)
-    acc = t.wait()
-    return acc
+        .err(_) => { acc = 0; }
+    };
+    let t = go task_body(acc);
+    acc = t.wait();
+    return acc;
 }
 "#;
     let target = TargetProfile::windows_x64_llvm();
@@ -307,24 +307,24 @@ fn main() -> i32 {
 fn win64_safety_negative_rejected_before_codegen() {
     let use_after_move = r#"
 struct Handle {
-    fd: i32;
+    fd: i32,
 }
 
 impl Drop for Handle {
     fn drop(self~) {
-        let _ = self.fd
+        let _ = self.fd;
     }
 }
 
 fn consume(h: Handle) -> i32 {
-    return h.fd
+    return h.fd;
 }
 
 fn main() -> i32 {
-    let h = Handle { fd: 9 }
-    let a = consume(h)
-    let b = consume(h)
-    return a + b
+    let h = Handle { fd: 9 };
+    let a = consume(h);
+    let b = consume(h);
+    return a + b;
 }
 "#;
     let source = SourceUnit::new(FileId(1), ModuleId(1), "win64_neg.zil", use_after_move);

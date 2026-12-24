@@ -42,7 +42,7 @@ pub fn sleep_until(deadline_ns: u64) {
 // One-shot sticky signal (`spec/async.md §9`).
 // After `fire()`, all waiting and subsequent `wait()` calls complete.
 pub struct Signal {
-    fired: AtomicI32;
+    fired: AtomicI32,
 }
 
 impl Signal {
@@ -72,11 +72,11 @@ impl Signal {
 // `take()` acquires a `Permit<@l>` whose `Drop` automatically returns the slot.
 // Cancellation while waiting never leaks a permit or drops a wakeup.
 pub struct Limit {
-    avail: AtomicI64;
+    avail: AtomicI64,
 }
 
 pub struct Permit<@l> {
-    limit: Limit^l;
+    limit: Limit^l,
 }
 
 impl<@l> Drop for Permit<@l> {
@@ -133,15 +133,15 @@ impl Limit {
                 Option.None() => {
                     async_wait_i64(self.avail^, 0i64);
                 }
-            }
+            };
         }
     }
 }
 
 struct ChanSlot<T> {
-    seq: AtomicI64;
-    val: Option<T>;
-    _pad: [i64; 5];
+    seq: AtomicI64,
+    val: Option<T>,
+    _pad: [i64; 5],
 }
 
 enum SendStep<T> {
@@ -164,21 +164,21 @@ enum RecvStep<T> {
 // Direct `recv()` never removes an item before a suspension point, so losing arms in
 // `select` never steal messages (`spec/async.md §7.6`).
 pub struct Chan<T> {
-    slots: Vec<ChanSlot<T>>;
-    cap: i64;
-    mask: i64;
-    is_pow2: bool;
-    _pad0: [i64; 3];
-    enq_pos: AtomicI64;
-    _pad1: [i64; 7];
-    deq_pos: AtomicI64;
-    _pad2: [i64; 7];
-    recv_waiters: AtomicI64;
-    recv_epoch: AtomicI32;
-    _pad3: [i64; 6];
-    send_waiters: AtomicI64;
-    send_epoch: AtomicI32;
-    _pad4: [i64; 6];
+    slots: Vec<ChanSlot<T>>,
+    cap: i64,
+    mask: i64,
+    is_pow2: bool,
+    _pad0: [i64; 3],
+    enq_pos: AtomicI64,
+    _pad1: [i64; 7],
+    deq_pos: AtomicI64,
+    _pad2: [i64; 7],
+    recv_waiters: AtomicI64,
+    recv_epoch: AtomicI32,
+    _pad3: [i64; 6],
+    send_waiters: AtomicI64,
+    send_epoch: AtomicI32,
+    _pad4: [i64; 6],
 }
 
 impl<T> Chan<T> {
@@ -414,7 +414,7 @@ impl<T> Chan<T> {
                         out match {
                             Option.Some(v) => { return RecvStep.Item(v); }
                             Option.None() => { return RecvStep.Closed(); }
-                        }
+                        };
                     }
                     pos = actual;
                 } else if diff < 0i64 {
@@ -490,7 +490,7 @@ impl<T> Chan<T> {
                     waiting = false;
                     return false;
                 }
-            }
+            };
         }
     }
 
@@ -538,7 +538,7 @@ impl<T> Chan<T> {
                         async_wait_i32(self.recv_epoch^, ep);
                     }
                 }
-            }
+            };
         }
     }
 
@@ -549,7 +549,7 @@ impl<T> Chan<T> {
             SendStep.Sent() => { return Option.None(); }
             SendStep.Full(v) => { return Option.Some(v); }
             SendStep.Closed(v) => { return Option.Some(v); }
-        }
+        };
     }
 
     // Sends `val`, parking while the buffer is full.
@@ -559,7 +559,7 @@ impl<T> Chan<T> {
             SendStep.Sent() => { return true; }
             SendStep.Closed(_) => { return false; }
             SendStep.Full(back) => { return self.send_slow(back); }
-        }
+        };
     }
 
     // Attempts to dequeue an item without suspending.
@@ -568,7 +568,7 @@ impl<T> Chan<T> {
             RecvStep.Item(v) => { return Option.Some(v); }
             RecvStep.Empty() => { return Option.None(); }
             RecvStep.Closed() => { return Option.None(); }
-        }
+        };
     }
 
     // Receives the next item, parking while empty and open.
@@ -578,7 +578,7 @@ impl<T> Chan<T> {
             RecvStep.Item(v) => { return Option.Some(v); }
             RecvStep.Closed() => { return Option.None(); }
             RecvStep.Empty() => { return self.recv_slow(); }
-        }
+        };
     }
 
     // Closes the channel; pending receivers drain remaining buffered items then observe `None`.
@@ -628,7 +628,7 @@ impl<T> Chan<T> {
 // `next()` returns completed task results in completion order; dropping the set
 // drops all remaining task handles (cancelling/waiting per scope rules).
 pub struct TaskSet<@s, T> {
-    tasks: Vec<Task<@s, T>>;
+    tasks: Vec<Task<@s, T>>,
 }
 
 impl<@s, T> TaskSet<@s, T> {
@@ -668,7 +668,7 @@ impl<@s, T> TaskSet<@s, T> {
                         self.tasks.pop() match {
                             Option.Some(t) => { return Option.Some(t.wait()); }
                             Option.None() => { return Option.None(); }
-                        }
+                        };
                     } else {
                         self.tasks.pop() match {
                             Option.Some(tail) => {
@@ -677,12 +677,12 @@ impl<@s, T> TaskSet<@s, T> {
                                 return Option.Some(ready_task.wait());
                             }
                             Option.None() => { return Option.None(); }
-                        }
+                        };
                     }
                 }
                 i += 1i64;
             }
-            wait_blk: { async_wait_task_scope(self.tasks.at(0i64), ep); }
+            wait_blk: { async_wait_task_scope(self.tasks.at(0i64), ep); };
         }
     }
 
@@ -694,7 +694,7 @@ impl<@s, T> TaskSet<@s, T> {
                     let _ = t.cancel();
                 }
                 Option.None() => { break; }
-            }
+            };
         }
     }
 }
@@ -730,7 +730,7 @@ pub fn try_join<A, B, E, FA: Fn() -> A!E, FB: Fn() -> B!E>(fa: FA, fb: FB) -> (A
 
 // Non-generic RAII release token for `task.Mutex<T>`.
 struct AsyncLockRelease<@m> {
-    locked: AtomicI32^m;
+    locked: AtomicI32^m,
 }
 
 impl<@m> Drop for AsyncLockRelease<@m> {
@@ -744,13 +744,13 @@ impl<@m> Drop for AsyncLockRelease<@m> {
 // Unlike the synchronous OS `Mutex`, `task.MutexGuard<@m, T>` is NOT `SyncOnly`
 // and may be held across suspension points.
 pub struct Mutex<T> {
-    locked: AtomicI32;
-    data: T;
+    locked: AtomicI32,
+    data: T,
 }
 
 pub struct MutexGuard<@m, T> {
-    release: AsyncLockRelease<@m>;
-    data: T^m;
+    release: AsyncLockRelease<@m>,
+    data: T^m,
 }
 
 impl<@m, T> MutexGuard<@m, T> {
@@ -808,7 +808,7 @@ impl<T> Mutex<T> {
                 Option.None() => {
                     async_wait_i32(self.locked^, 1);
                 }
-            }
+            };
         }
     }
 }

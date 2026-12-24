@@ -121,17 +121,17 @@ fn scope_ptr_invariance_rejects_covariant_shortening_source_and_raw_wire() {
     // Positive control: shared reference `i64^a` CAN shorten to `i64^b` when `(i64^a)^b` is in scope.
     let pos_src = r#"
 fn shorten_ref<@a, @b>(w: (i64^a)^b) -> i64^b {
-    let inner = w.*
-    return inner.*^
+    let inner = w.*;
+    return inner.*^;
 }
 
 fn main() -> i32 {
-    let v: i64 = 42
-    let r = v^
-    let w = r^
-    let out = shorten_ref(w)
-    if out.* == 42 { return 0 }
-    return 1
+    let v: i64 = 42;
+    let r = v^;
+    let w = r^;
+    let out = shorten_ref(w);
+    if out.* == 42 { return 0; }
+    return 1;
 }
 "#;
     run_dual_native(&dir, "covariant_ref_control", pos_src, 0);
@@ -140,20 +140,20 @@ fn main() -> i32 {
     // because scope identity (`T@p`) is invariant (`spec/scope.md §4.1`).
     let neg_src = r#"
 struct Node {
-    v: i64;
+    v: i64,
 }
 
 fn bad_scope_ptr<@a, @b>(x: Node@a, _witness: (Node@a)^b) -> Node@b {
-    return x
+    return x;
 }
 
 fn main() -> i32 {
     s: {
-        let p = Node { v: 7 }@s
-        let r = p^
-        let _ = bad_scope_ptr(p, r)
+        let p = Node { v: 7 }@s;
+        let r = p^;
+        let _ = bad_scope_ptr(p, r);
     }
-    return 0
+    return 0;
 }
 "#;
     expect_safe_reject(
@@ -167,21 +167,21 @@ fn main() -> i32 {
     // then tamper the return type region to `Region(1)` (`@b`) and confirm `zil_check` rejects it.
     let valid_for_tamper = r#"
 struct Node {
-    v: i64;
+    v: i64,
 }
 
 fn id_scope_ptr<@a, @b>(x: Node@a, _witness: (Node@a)^b) -> Node@a {
-    return x
+    return x;
 }
 
 fn main() -> i32 {
     s: {
-        let p = Node { v: 7 }@s
-        let r = p^
-        let q = id_scope_ptr(p, r)
-        if q.v == 7 { return 0 }
+        let p = Node { v: 7 }@s;
+        let r = p^;
+        let q = id_scope_ptr(p, r);
+        if q.v == 7 { return 0; }
     }
-    return 1
+    return 1;
 }
 "#;
     let su = SourceUnit {
@@ -257,56 +257,56 @@ fn main() -> i32 {
 fn generic_iter_and_adapter_chains_auto_close_sync_and_suspending_native() {
     let dir = temp_dir("generic_for_close");
     let src = r#"
-import std.iter
-import std.task
+import std.iter;
+import std.task;
 
 struct ClosableRange<@a> {
-    cur: i64;
-    end: i64;
-    closes: AtomicI32^a;
+    cur: i64,
+    end: i64,
+    closes: AtomicI32^a,
 }
 
 impl<@a> iter.Iterator for ClosableRange<@a> {
     type Item = i64;
     fn next(self: Self~) -> Option<i64> {
         if self.cur >= self.end {
-            return Option.None()
+            return Option.None();
         }
-        let v = self.cur
-        self.cur += 1
-        return Option.Some(v)
+        let v = self.cur;
+        self.cur += 1;
+        return Option.Some(v);
     }
 }
 
 impl<@a> iter.Close for ClosableRange<@a> {
     fn close(self: Self) {
-        let _ = atomic_fetch_add_ordered(self.closes, 1, MemoryOrder.SeqCst)
+        let _ = atomic_fetch_add_ordered(self.closes, 1, MemoryOrder.SeqCst);
     }
 }
 
 struct SuspClosable<@a> {
-    cur: i64;
-    end: i64;
-    sig: task.Signal^a;
-    closes: AtomicI32^a;
+    cur: i64,
+    end: i64,
+    sig: task.Signal^a,
+    closes: AtomicI32^a,
 }
 
 impl<@a> iter.Iterator for SuspClosable<@a> {
     type Item = i64;
     fn next(self: Self~) -> Option<i64> {
         if self.cur >= self.end {
-            return Option.None()
+            return Option.None();
         }
-        let v = self.cur
-        self.cur += 1
-        return Option.Some(v)
+        let v = self.cur;
+        self.cur += 1;
+        return Option.Some(v);
     }
 }
 
 impl<@a> iter.Close for SuspClosable<@a> {
     fn close(self: Self) {
-        self.sig.wait()
-        let _ = atomic_fetch_add_ordered(self.closes, 1, MemoryOrder.SeqCst)
+        self.sig.wait();
+        let _ = atomic_fetch_add_ordered(self.closes, 1, MemoryOrder.SeqCst);
     }
 }
 
@@ -314,226 +314,226 @@ impl<@a> iter.Close for SuspClosable<@a> {
 // `impl iter.Close`. Even if the field is named `input` or `logger`, `for` MUST NOT guess and
 // invoke `close()` on it!
 struct CloseableLogger<@a> {
-    closes: AtomicI32^a;
+    closes: AtomicI32^a,
 }
 
 impl<@a> CloseableLogger<@a> {
     fn close(self) {
-        let _ = atomic_fetch_add_ordered(self.closes, 1, MemoryOrder.SeqCst)
+        let _ = atomic_fetch_add_ordered(self.closes, 1, MemoryOrder.SeqCst);
     }
 }
 
 struct IterWithLogger<@a> {
-    input: CloseableLogger<@a>;
-    logger: CloseableLogger<@a>;
-    cur: i64;
-    end: i64;
+    input: CloseableLogger<@a>,
+    logger: CloseableLogger<@a>,
+    cur: i64,
+    end: i64,
 }
 
 impl<@a> iter.Iterator for IterWithLogger<@a> {
     type Item = i64;
     fn next(self: Self~) -> Option<i64> {
         if self.cur >= self.end {
-            return Option.None()
+            return Option.None();
         }
-        let v = self.cur
-        self.cur += 1
-        return Option.Some(v)
+        let v = self.cur;
+        self.cur += 1;
+        return Option.Some(v);
     }
 }
 
 struct InherentOnlyClose<@a> {
-    cur: i64;
-    end: i64;
-    closes: AtomicI32^a;
+    cur: i64,
+    end: i64,
+    closes: AtomicI32^a,
 }
 
 impl<@a> iter.Iterator for InherentOnlyClose<@a> {
     type Item = i64;
     fn next(self: Self~) -> Option<i64> {
         if self.cur >= self.end {
-            return Option.None()
+            return Option.None();
         }
-        let v = self.cur
-        self.cur += 1
-        return Option.Some(v)
+        let v = self.cur;
+        self.cur += 1;
+        return Option.Some(v);
     }
 }
 
 impl<@a> InherentOnlyClose<@a> {
     fn close(self) {
-        let _ = atomic_fetch_add_ordered(self.closes, 1, MemoryOrder.SeqCst)
+        let _ = atomic_fetch_add_ordered(self.closes, 1, MemoryOrder.SeqCst);
     }
 }
 
 struct DropMark<@a> {
-    drops: AtomicI32^a;
-    bias: i64;
+    drops: AtomicI32^a,
+    bias: i64,
 }
 
 impl<@a> Drop for DropMark<@a> {
     fn drop(self: Self~) {
-        let _ = atomic_fetch_add_ordered(self.drops, 1, MemoryOrder.SeqCst)
+        let _ = atomic_fetch_add_ordered(self.drops, 1, MemoryOrder.SeqCst);
     }
 }
 
 fn take_first<I: iter.Iterator>(it: I) -> Option<I.Item> {
     for x in it {
-        return Option.Some(x)
+        return Option.Some(x);
     }
-    return Option.None()
+    return Option.None();
 }
 
 fn break_after_two<I: iter.Iterator>(it: I) -> i64 {
-    var count: i64 = 0
+    var count: i64 = 0;
     for _ in it {
-        count += 1
+        count += 1;
         if count == 2 {
-            break
+            break;
         }
     }
-    return count
+    return count;
 }
 
 fn main() -> i32 {
-    let closes = AtomicI32.new(0)
-    let logger_closes = AtomicI32.new(0)
-    let drops = AtomicI32.new(0)
+    let closes = AtomicI32.new(0);
+    let logger_closes = AtomicI32.new(0);
+    let drops = AtomicI32.new(0);
 
     // 1. Generic `iter.collect` on closable iterator.
     iter.collect(ClosableRange { cur: 1, end: 5, closes: closes^ }) match {
         .ok(c1) => {
-            let v1 = iter.into_vec(c1)
-            if v1.len() != 4 || atomic_load_ordered(closes^, MemoryOrder.SeqCst) != 1 { return 1 }
+            let v1 = iter.into_vec(c1);
+            if v1.len() != 4 || atomic_load_ordered(closes^, MemoryOrder.SeqCst) != 1 { return 1; }
         },
-        .err(_) => { return 11 },
-    }
+        .err(_) => { return 11; },
+    };
 
     // 2. Generic `iter.fold_owned` on closable iterator.
-    var add = (a: i64, b: i64) => a + b
-    let s2 = iter.fold_owned(ClosableRange { cur: 1, end: 5, closes: closes^ }, 0, add~)
-    if s2 != 10 || atomic_load_ordered(closes^, MemoryOrder.SeqCst) != 2 { return 2 }
+    var add = (a: i64, b: i64) => a + b;
+    let s2 = iter.fold_owned(ClosableRange { cur: 1, end: 5, closes: closes^ }, 0, add~);
+    if s2 != 10 || atomic_load_ordered(closes^, MemoryOrder.SeqCst) != 2 { return 2; }
 
     // 3. Custom generic early `return` inside `for`.
     take_first(ClosableRange { cur: 10, end: 20, closes: closes^ }) match {
         Option.Some(v) => {
-            if v != 10 { return 3 }
+            if v != 10 { return 3; }
         },
-        Option.None() => { return 3 },
-    }
-    if atomic_load_ordered(closes^, MemoryOrder.SeqCst) != 3 { return 4 }
+        Option.None() => { return 3; },
+    };
+    if atomic_load_ordered(closes^, MemoryOrder.SeqCst) != 3 { return 4; }
 
     // 4. Custom generic early `break` inside `for`.
-    let c4 = break_after_two(ClosableRange { cur: 0, end: 10, closes: closes^ })
-    if c4 != 2 || atomic_load_ordered(closes^, MemoryOrder.SeqCst) != 4 { return 5 }
+    let c4 = break_after_two(ClosableRange { cur: 0, end: 10, closes: closes^ });
+    if c4 != 2 || atomic_load_ordered(closes^, MemoryOrder.SeqCst) != 4 { return 5; }
 
     // 5. Direct `for` with `break` over `iter.map(ClosableRange, move-closure owning DropMark)`.
-    var sum5: i64 = 0
-    let m5 = DropMark { drops: drops^, bias: 100 }
+    var sum5: i64 = 0;
+    let m5 = DropMark { drops: drops^, bias: 100 };
     for x in iter.map(ClosableRange { cur: 1, end: 6, closes: closes^ }, move(v: i64) => v + m5.bias) {
-        sum5 += x
+        sum5 += x;
         if x == 102 {
-            break
+            break;
         }
     }
     if sum5 != 203 || atomic_load_ordered(closes^, MemoryOrder.SeqCst) != 5 || atomic_load_ordered(drops^, MemoryOrder.SeqCst) != 1 {
-        return 6
+        return 6;
     }
 
     // 6. Nested `iter.map(iter.filter(ClosableRange, pred_with_DropMark), cb_with_DropMark)`
     // passed into generic `iter.collect`!
-    let mf = DropMark { drops: drops^, bias: 2 }
-    let mm = DropMark { drops: drops^, bias: 10 }
+    let mf = DropMark { drops: drops^, bias: 2 };
+    let mm = DropMark { drops: drops^, bias: 10 };
     let nested = iter.map(
         iter.filter(
             ClosableRange { cur: 1, end: 7, closes: closes^ },
             move(v: i64^) => v.* % mf.bias == 0,
         ),
         move(v: i64) => v * mm.bias,
-    )
+    );
     iter.collect(nested) match {
         .ok(c6) => {
-            let v6 = iter.into_vec(c6)
+            let v6 = iter.into_vec(c6);
             // Evens in 1..7 are [2, 4, 6] -> [20, 40, 60]
-            if v6.len() != 3 || v6.at(0).* != 20 || v6.at(2).* != 60 { return 7 }
+            if v6.len() != 3 || v6.at(0).* != 20 || v6.at(2).* != 60 { return 7; }
         },
-        .err(_) => { return 12 },
-    }
-    if atomic_load_ordered(closes^, MemoryOrder.SeqCst) != 6 { return 8 }
-    if atomic_load_ordered(drops^, MemoryOrder.SeqCst) != 3 { return 9 }
+        .err(_) => { return 12; },
+    };
+    if atomic_load_ordered(closes^, MemoryOrder.SeqCst) != 6 { return 8; }
+    if atomic_load_ordered(drops^, MemoryOrder.SeqCst) != 3 { return 9; }
 
     // 7. Suspending `close(self)` wrapped inside `iter.map` and consumed by generic `iter.fold_owned`.
-    let sig = task.Signal.new()
+    let sig = task.Signal.new();
     let waker = go {
-        task.sleep_ms(5)
+        task.sleep_ms(5);
         sig.fire()
-    }
+    };
     let susp_pipe = iter.map(
         SuspClosable { cur: 1, end: 4, sig: sig^, closes: closes^ },
         (v: i64) => v * 3,
-    )
-    var add2 = (a: i64, b: i64) => a + b
-    let s7 = iter.fold_owned(susp_pipe, 0, add2~)
-    waker.wait()
+    );
+    var add2 = (a: i64, b: i64) => a + b;
+    let s7 = iter.fold_owned(susp_pipe, 0, add2~);
+    waker.wait();
     // [1, 2, 3] * 3 = [3, 6, 9] -> 18; suspending close ran once -> closes == 7
-    if s7 != 18 || atomic_load_ordered(closes^, MemoryOrder.SeqCst) != 7 { return 10 }
+    if s7 != 18 || atomic_load_ordered(closes^, MemoryOrder.SeqCst) != 7 { return 10; }
 
     // 8. Iterator with closeable `input`/`logger` fields that does NOT implement `close`/`Close`:
     //    `for` MUST NOT guess and close those unrelated fields!
-    var sum8: i64 = 0
+    var sum8: i64 = 0;
     let logger_it = IterWithLogger {
         input: CloseableLogger { closes: logger_closes^ },
         logger: CloseableLogger { closes: logger_closes^ },
         cur: 1,
         end: 4,
-    }
+    };
     for x in logger_it {
-        sum8 += x
+        sum8 += x;
     }
-    if sum8 != 6 || atomic_load_ordered(logger_closes^, MemoryOrder.SeqCst) != 0 { return 13 }
+    if sum8 != 6 || atomic_load_ordered(logger_closes^, MemoryOrder.SeqCst) != 0 { return 13; }
 
     // 9. Deeply nested adapter chain (18 layers > old 16-depth heuristic): explicit `Close`
     //    forwarding still closes the upstream `ClosableRange` exactly once!
-    let d0 = ClosableRange { cur: 1, end: 3, closes: closes^ }
-    let d1 = iter.map(d0, (v: i64) => v + 1)
-    let d2 = iter.map(d1, (v: i64) => v + 1)
-    let d3 = iter.map(d2, (v: i64) => v + 1)
-    let d4 = iter.map(d3, (v: i64) => v + 1)
-    let d5 = iter.map(d4, (v: i64) => v + 1)
-    let d6 = iter.map(d5, (v: i64) => v + 1)
-    let d7 = iter.map(d6, (v: i64) => v + 1)
-    let d8 = iter.map(d7, (v: i64) => v + 1)
-    let d9 = iter.map(d8, (v: i64) => v + 1)
-    let d10 = iter.map(d9, (v: i64) => v + 1)
-    let d11 = iter.map(d10, (v: i64) => v + 1)
-    let d12 = iter.map(d11, (v: i64) => v + 1)
-    let d13 = iter.map(d12, (v: i64) => v + 1)
-    let d14 = iter.map(d13, (v: i64) => v + 1)
-    let d15 = iter.map(d14, (v: i64) => v + 1)
-    let d16 = iter.map(d15, (v: i64) => v + 1)
-    let d17 = iter.map(d16, (v: i64) => v + 1)
-    let d18 = iter.map(d17, (v: i64) => v + 1)
-    var sum9: i64 = 0
+    let d0 = ClosableRange { cur: 1, end: 3, closes: closes^ };
+    let d1 = iter.map(d0, (v: i64) => v + 1);
+    let d2 = iter.map(d1, (v: i64) => v + 1);
+    let d3 = iter.map(d2, (v: i64) => v + 1);
+    let d4 = iter.map(d3, (v: i64) => v + 1);
+    let d5 = iter.map(d4, (v: i64) => v + 1);
+    let d6 = iter.map(d5, (v: i64) => v + 1);
+    let d7 = iter.map(d6, (v: i64) => v + 1);
+    let d8 = iter.map(d7, (v: i64) => v + 1);
+    let d9 = iter.map(d8, (v: i64) => v + 1);
+    let d10 = iter.map(d9, (v: i64) => v + 1);
+    let d11 = iter.map(d10, (v: i64) => v + 1);
+    let d12 = iter.map(d11, (v: i64) => v + 1);
+    let d13 = iter.map(d12, (v: i64) => v + 1);
+    let d14 = iter.map(d13, (v: i64) => v + 1);
+    let d15 = iter.map(d14, (v: i64) => v + 1);
+    let d16 = iter.map(d15, (v: i64) => v + 1);
+    let d17 = iter.map(d16, (v: i64) => v + 1);
+    let d18 = iter.map(d17, (v: i64) => v + 1);
+    var sum9: i64 = 0;
     for x in d18 {
-        sum9 += x
+        sum9 += x;
     }
     // (1 + 18) + (2 + 18) = 19 + 20 = 39; closes == 8
-    if sum9 != 39 || atomic_load_ordered(closes^, MemoryOrder.SeqCst) != 8 { return 14 }
+    if sum9 != 39 || atomic_load_ordered(closes^, MemoryOrder.SeqCst) != 8 { return 14; }
 
     // 10. Uniform contract: an iterator with ONLY an inherent `fn close(self)` (without
     //     `impl iter.Close`) is NOT auto-closed in EITHER direct `for` OR wrapped `iter.map`.
-    let inh_closes = AtomicI32.new(0)
-    var sum10: i64 = 0
-    let inh_it = InherentOnlyClose { cur: 1, end: 4, closes: inh_closes^ }
+    let inh_closes = AtomicI32.new(0);
+    var sum10: i64 = 0;
+    let inh_it = InherentOnlyClose { cur: 1, end: 4, closes: inh_closes^ };
     for x in inh_it {
-        sum10 += x
+        sum10 += x;
     }
     for x in iter.map(InherentOnlyClose { cur: 1, end: 4, closes: inh_closes^ }, (v: i64) => v * 2) {
-        sum10 += x
+        sum10 += x;
     }
-    if sum10 != 18 || atomic_load_ordered(inh_closes^, MemoryOrder.SeqCst) != 0 { return 15 }
+    if sum10 != 18 || atomic_load_ordered(inh_closes^, MemoryOrder.SeqCst) != 0 { return 15; }
 
-    return 0
+    return 0;
 }
 "#;
     run_dual_native(&dir, "generic_for_close", src, 0);
@@ -541,36 +541,36 @@ fn main() -> i32 {
     // Negative: suspending upstream `close(self)` wrapped inside `iter.map` MUST be rejected
     // inside `sync { ... }` (proving explicit `Close` forwarding + `async_verify` close the loop).
     let neg_sync_src = r#"
-import std.iter
-import std.task
+import std.iter;
+import std.task;
 
 struct SuspClosable<@a> {
-    cur: i64;
-    sig: task.Signal^a;
+    cur: i64,
+    sig: task.Signal^a,
 }
 
 impl<@a> iter.Iterator for SuspClosable<@a> {
     type Item = i64;
     fn next(self: Self~) -> Option<i64> {
-        if self.cur >= 1 { return Option.None() }
-        self.cur += 1
-        return Option.Some(1)
+        if self.cur >= 1 { return Option.None(); }
+        self.cur += 1;
+        return Option.Some(1);
     }
 }
 
 impl<@a> iter.Close for SuspClosable<@a> {
     fn close(self: Self) {
-        self.sig.wait()
+        self.sig.wait();
     }
 }
 
 fn main() -> i32 {
-    let sig = task.Signal.new()
+    let sig = task.Signal.new();
     sync {
-        let p = iter.map(SuspClosable { cur: 0, sig: sig^ }, (x: i64) => x + 1)
-        let _ = iter.collect(p)
+        let p = iter.map(SuspClosable { cur: 0, sig: sig^ }, (x: i64) => x + 1);
+        let _ = iter.collect(p);
     }
-    return 0
+    return 0;
 }
 "#;
     expect_safe_reject(
@@ -597,12 +597,12 @@ pub trait Op {
 }
 
 pub struct SyncA {
-    pub v: i64;
+    pub v: i64,
 }
 
 impl Op for SyncA {
     fn run(self: Self^) -> i64 with sync {
-        return self.v
+        return self.v;
     }
 }
 "#;
@@ -612,49 +612,49 @@ pub trait Op {
 }
 
 pub struct AsyncB {
-    pub v: i64;
+    pub v: i64,
 }
 
 impl Op for AsyncB {
     fn run(self: Self^) -> i64 {
-        yield_now()
-        return self.v
+        yield_now();
+        return self.v;
     }
 }
 "#;
     let main_src = r#"
-import mod_a
-import mod_b
+import mod_a;
+import mod_b;
 
 fn call_a(o: Box<dyn mod_a.Op>^) -> i64 with sync {
-    return o.run()
+    return o.run();
 }
 
 fn call_b(o: Box<dyn mod_b.Op>^) -> i64 {
-    return o.run()
+    return o.run();
 }
 
 fn main() -> i32 {
-    let a = box_new::<dyn mod_a.Op>(mod_a.SyncA { v: 19 })
-    let b = box_new::<dyn mod_b.Op>(mod_b.AsyncB { v: 23 })
-    var ra: i64 = 0
-    var rb: i64 = 0
+    let a = box_new::<dyn mod_a.Op>(mod_a.SyncA { v: 19 });
+    let b = box_new::<dyn mod_b.Op>(mod_b.AsyncB { v: 23 });
+    var ra: i64 = 0;
+    var rb: i64 = 0;
     a match {
         .ok(ba) => {
             sync {
-                ra = call_a(ba^)
+                ra = call_a(ba^);
             }
         },
-        .err(_) => { return 2 },
-    }
+        .err(_) => { return 2; },
+    };
     b match {
         .ok(bb) => {
-            rb = call_b(bb^)
+            rb = call_b(bb^);
         },
-        .err(_) => { return 3 },
-    }
-    if ra + rb == 42 { return 0 }
-    return 1
+        .err(_) => { return 3; },
+    };
+    if ra + rb == 42 { return 0; }
+    return 1;
 }
 "#;
 
@@ -786,32 +786,32 @@ fn ast_suspend_summary_disambiguates_methods_and_tracks_generic_forwarding() {
 
     let src = r#"
 pub struct SyncS {
-    v: i64;
+    v: i64,
 }
 
 impl SyncS {
     pub fn run(self: Self^) -> i64 {
-        return self.v
+        return self.v;
     }
 }
 
 pub struct AsyncS {
-    v: i64;
+    v: i64,
 }
 
 impl AsyncS {
     pub fn run(self: Self^) -> i64 {
-        yield_now()
-        return self.v
+        yield_now();
+        return self.v;
     }
 }
 
 pub fn call_sync(s: SyncS^) -> i64 {
-    return s.run()
+    return s.run();
 }
 
 pub fn call_async(a: AsyncS^) -> i64 {
-    return a.run()
+    return a.run();
 }
 
 pub trait Work {
@@ -820,125 +820,125 @@ pub trait Work {
 }
 
 fn helper_trait<T: Work>(x: T^) -> i64 {
-    return x.step()
+    return x.step();
 }
 
 pub fn fwd_trait<T: Work>(x: T^) -> i64 {
-    return helper_trait(x)
+    return helper_trait(x);
 }
 
 fn helper_peek<T: Work>(x: T^) -> i64 {
-    return x.peek()
+    return x.peek();
 }
 
 pub fn fwd_peek<T: Work>(x: T^) -> i64 {
-    return helper_peek(x)
+    return helper_peek(x);
 }
 
 fn helper_cb<F: Fn^() -> i64>(f: F) -> i64 {
-    return f()
+    return f();
 }
 
 pub fn fwd_cb<F: Fn^() -> i64>(f: F) -> i64 {
-    return helper_cb(f)
+    return helper_cb(f);
 }
 
 pub fn call_cb_with_susp_closure() -> i64 {
     return helper_cb(() => {
-        yield_now()
-        return 3
-    })
+        yield_now();
+        return 3;
+    });
 }
 
 pub fn call_cb_with_sync_closure() -> i64 {
-    return helper_cb(() => 4)
+    return helper_cb(() => 4);
 }
 
 // User-defined synchronous methods named `wait`, `cancel`, `sleep`, `sleep_ms`, `suspend`
 // MUST NEVER be misclassified as suspending by name heuristics!
 pub struct Counter {
-    n: i64;
+    n: i64,
 }
 
 impl Counter {
     pub fn wait(self: Self~) -> i64 {
-        self.n += 1
-        return self.n
+        self.n += 1;
+        return self.n;
     }
 
     pub fn cancel(self: Self~) -> i64 {
-        self.n = 0
-        return self.n
+        self.n = 0;
+        return self.n;
     }
 
     pub fn sleep(self: Self~) -> i64 {
-        return self.n
+        return self.n;
     }
 
     pub fn sleep_ms(self: Self~, ms: i64) -> i64 {
-        return self.n + ms
+        return self.n + ms;
     }
 
     pub fn suspend(self: Self~) -> i64 {
-        return self.n
+        return self.n;
     }
 }
 
 pub struct CounterHolder {
-    counter: Counter;
+    counter: Counter,
 }
 
 impl CounterHolder {
     pub fn tick(self: Self~) -> i64 {
-        return self.counter.wait() + self.counter.sleep()
+        return self.counter.wait() + self.counter.sleep();
     }
 }
 
 fn make_counter() -> Counter {
-    return Counter { n: 1 }
+    return Counter { n: 1 };
 }
 
 pub fn call_counter_methods(c: Counter~) -> i64 {
-    var local = make_counter()
-    return c.wait() + c.cancel() + c.sleep() + c.sleep_ms(5) + c.suspend() + local.wait()
+    var local = make_counter();
+    return c.wait() + c.cancel() + c.sleep() + c.sleep_ms(5) + c.suspend() + local.wait();
 }
 
 pub fn call_holder_tick(h: CounterHolder~) -> i64 {
-    return h.tick()
+    return h.tick();
 }
 
 pub fn call_task_wait<@s>(t: Task<@s, i64>) -> i64 {
-    return t.wait()
+    return t.wait();
 }
 
 pub fn call_task_cancel<@s>(t: Task<@s, i64>) {
-    t.cancel()
+    t.cancel();
 }
 
 pub fn call_task_is_ready<@s>(t: Task<@s, i64>^) -> bool {
-    return t.is_ready()
+    return t.is_ready();
 }
 "#;
 
     let helper_src = r#"
 pub fn sync_wait(x: i64) -> i64 {
-    return x + 1
+    return x + 1;
 }
 
 pub fn async_wait(x: i64) -> i64 {
-    yield_now()
-    return x + 1
+    yield_now();
+    return x + 1;
 }
 "#;
     let cross_src = r#"
-import helper
+import helper;
 
 pub fn via_sync_helper(x: i64) -> i64 {
-    return helper.sync_wait(x)
+    return helper.sync_wait(x);
 }
 
 pub fn via_async_helper(x: i64) -> i64 {
-    return helper.async_wait(x)
+    return helper.async_wait(x);
 }
 "#;
 
@@ -1075,28 +1075,28 @@ trait Worker {
 }
 
 struct W {
-    v: i64;
+    v: i64,
 }
 
 impl Worker for W {
     fn work(self: Self^) -> i64 {
-        yield_now()
-        return self.v
+        yield_now();
+        return self.v;
     }
 }
 
 fn dispatch(w: Box<dyn Worker>^) -> i64 {
-    return w.work()
+    return w.work();
 }
 
 fn main() -> i32 {
     box_new::<dyn Worker>(W { v: 1 }) match {
         .ok(bw) => {
-            if dispatch(bw^) == 1 { return 0 }
-            return 1
+            if dispatch(bw^) == 1 { return 0; }
+            return 1;
         },
-        .err(_) => { return 2 },
-    }
+        .err(_) => { return 2; },
+    };
 }
 "#;
     let rep_reject = compile_source(
@@ -1130,27 +1130,27 @@ trait SyncWorker {
 }
 
 struct SW {
-    v: i64;
+    v: i64,
 }
 
 impl SyncWorker for SW {
     fn work(self: Self^) -> i64 with sync {
-        return self.v
+        return self.v;
     }
 }
 
 fn dispatch(w: Box<dyn SyncWorker>^) -> i64 with sync {
-    return w.work()
+    return w.work();
 }
 
 fn main() -> i32 {
     box_new::<dyn SyncWorker>(SW { v: 1 }) match {
         .ok(bw) => {
-            if dispatch(bw^) == 1 { return 0 }
-            return 1
+            if dispatch(bw^) == 1 { return 0; }
+            return 1;
         },
-        .err(_) => { return 2 },
-    }
+        .err(_) => { return 2; },
+    };
 }
 "#;
     let rep_ok = compile_source(
@@ -1185,18 +1185,18 @@ fn close_trait_solver_depth_overflow_fails_closed_with_resource_limit() {
         let mut s = String::new();
         s.push_str(
             r#"
-import std.iter
+import std.iter;
 
 struct BaseIter {
-    done: bool;
+    done: bool,
 }
 
 impl iter.Iterator for BaseIter {
     type Item = i64;
     fn next(self: Self~) -> Option<i64> {
-        if self.done { return Option.None() }
-        self.done = true
-        return Option.Some(1)
+        if self.done { return Option.None(); }
+        self.done = true;
+        return Option.Some(1);
     }
 }
 
@@ -1205,32 +1205,32 @@ impl iter.Close for BaseIter {
 }
 
 struct Wrap<I> {
-    inner: I;
+    inner: I,
 }
 
 impl<I> Wrap<I> {
     fn next(self: Self~) -> Option<i64> {
-        return Option.None()
+        return Option.None();
     }
 }
 
 impl<I: iter.Close> iter.Close for Wrap<I> {
     fn close(self: Self) {
-        self.inner.close()
+        self.inner.close();
     }
 }
 
 fn main() -> i32 {
-    let w0 = BaseIter { done: false }
+    let w0 = BaseIter { done: false };
 "#,
         );
         for i in 1..=depth {
             let prev = i - 1;
-            let _ = writeln!(s, "    let w{i} = Wrap {{ inner: w{prev} }}");
+            let _ = writeln!(s, "    let w{i} = Wrap {{ inner: w{prev} }};");
         }
-        let _ = writeln!(s, "    var total: i64 = 0");
-        let _ = writeln!(s, "    for x in w{depth} {{ total += x }}");
-        let _ = writeln!(s, "    return i32(total)");
+        let _ = writeln!(s, "    var total: i64 = 0;");
+        let _ = writeln!(s, "    for x in w{depth} {{ total += x; }}");
+        let _ = writeln!(s, "    return i32(total);");
         let _ = writeln!(s, "}}");
         s
     };
@@ -1287,92 +1287,92 @@ fn effective_sig_for_close_and_nested_closures_match_execution_semantics() {
 
     let std_iter_src = "pub trait Close {\n    fn close(self: Self);\n}\n";
     let src = r#"
-import std.iter
+import std.iter;
 
 fn helper<F: Fn^() -> i64>(f: F) -> i64 {
-    return f()
+    return f();
 }
 
 fn wrap_nested<F: Fn^() -> i64>(cb: F) -> i64 {
     let g = () => {
-        return cb()
-    }
-    return helper(g)
+        return cb();
+    };
+    return helper(g);
 }
 
 pub struct InherentCloseOnly {
-    cur: i64;
+    cur: i64,
 }
 
 impl InherentCloseOnly {
     pub fn next(self: Self~) -> Option<i64> {
-        return Option.None()
+        return Option.None();
     }
     pub fn close(self: Self) {
-        yield_now()
+        yield_now();
     }
 }
 
 pub struct TraitCloseImpl {
-    cur: i64;
+    cur: i64,
 }
 
 impl TraitCloseImpl {
     pub fn next(self: Self~) -> Option<i64> {
-        return Option.None()
+        return Option.None();
     }
 }
 
 impl iter.Close for TraitCloseImpl {
     pub fn close(self: Self) {
-        yield_now()
+        yield_now();
     }
 }
 
 pub fn owned_inherent_only_for() -> i64 {
-    let it = InherentCloseOnly { cur: 0 }
+    let it = InherentCloseOnly { cur: 0 };
     for x in it {
-        return x
+        return x;
     }
-    return 0
+    return 0;
 }
 
 pub fn owned_trait_close_for() -> i64 {
-    let it = TraitCloseImpl { cur: 0 }
+    let it = TraitCloseImpl { cur: 0 };
     for x in it {
-        return x
+        return x;
     }
-    return 0
+    return 0;
 }
 
 pub fn borrowed_trait_close_for() -> i64 {
-    var it = TraitCloseImpl { cur: 0 }
+    var it = TraitCloseImpl { cur: 0 };
     for x in it~ {
-        return x
+        return x;
     }
-    return 0
+    return 0;
 }
 
 pub fn nested_closure_susp() -> i64 {
     let inner = () => {
-        yield_now()
-        return 1
-    }
+        yield_now();
+        return 1;
+    };
     let outer = () => {
-        return inner()
-    }
-    return helper(outer)
+        return inner();
+    };
+    return helper(outer);
 }
 
 pub fn nested_generic_cb_susp() -> i64 {
     return wrap_nested(() => {
-        yield_now()
-        return 1
-    })
+        yield_now();
+        return 1;
+    });
 }
 
 pub fn nested_generic_cb_sync() -> i64 {
-    return wrap_nested(() => 1)
+    return wrap_nested(() => 1);
 }
 "#;
     let iter_unit = SourceUnit::new(FileId(0), ModuleId(0), "std/iter.zil", std_iter_src);
@@ -1433,18 +1433,18 @@ fn cell_borrow_safety_decoupled_from_unrelated_closures() {
         "cell_ext_no_closure",
         r#"
 fn helper(c: Cell<i32^>^, x: i32^) -> i32 {
-    return c.get().* + x.*
+    return c.get().* + x.*;
 }
 
 fn bad(c: Cell<i32^>^) -> i32 {
-    let local_x: i32 = 42
-    return helper(c, local_x^)
+    let local_x: i32 = 42;
+    return helper(c, local_x^);
 }
 
 fn main() -> i32 {
-    let z: i32 = 1
-    let c = Cell.new(z^)
-    return bad(c^)
+    let z: i32 = 1;
+    let c = Cell.new(z^);
+    return bad(c^);
 }
 "#,
         &["escape", "borrow", "loan"],
@@ -1456,18 +1456,18 @@ fn main() -> i32 {
         "cell_ext_with_unrelated_closure",
         r#"
 fn helper_cb<F: Fn^() -> i32>(c: Cell<i32^>^, x: i32^, cb: F) -> i32 {
-    return c.get().* + x.* + cb()
+    return c.get().* + x.* + cb();
 }
 
 fn bad(c: Cell<i32^>^) -> i32 {
-    let local_x: i32 = 42
-    return helper_cb(c, local_x^, () => 0)
+    let local_x: i32 = 42;
+    return helper_cb(c, local_x^, () => 0);
 }
 
 fn main() -> i32 {
-    let z: i32 = 1
-    let c = Cell.new(z^)
-    return bad(c^)
+    let z: i32 = 1;
+    let c = Cell.new(z^);
+    return bad(c^);
 }
 "#,
         &["escape", "borrow", "loan"],
@@ -1479,16 +1479,16 @@ fn main() -> i32 {
         "cell_local_no_closure",
         r#"
 fn touch(c: Cell<i32^>^, x: i32^) -> i32 {
-    return c.get().* + x.*
+    return c.get().* + x.*;
 }
 
 fn main() -> i32 {
-    let z: i32 = 1
-    let c = Cell.new(z^)
-    var x: i32 = 10
-    let _ = touch(c^, x^)
-    x = 20
-    return c.get().*
+    let z: i32 = 1;
+    let c = Cell.new(z^);
+    var x: i32 = 10;
+    let _ = touch(c^, x^);
+    x = 20;
+    return c.get().*;
 }
 "#,
         &["loan", "conflict", "borrow"],
@@ -1500,16 +1500,16 @@ fn main() -> i32 {
         "cell_local_with_unrelated_closure",
         r#"
 fn touch_cb<F: Fn^() -> i32>(c: Cell<i32^>^, x: i32^, cb: F) -> i32 {
-    return c.get().* + x.* + cb()
+    return c.get().* + x.* + cb();
 }
 
 fn main() -> i32 {
-    let z: i32 = 1
-    let c = Cell.new(z^)
-    var x: i32 = 10
-    let _ = touch_cb(c^, x^, () => 0)
-    x = 20
-    return c.get().*
+    let z: i32 = 1;
+    let c = Cell.new(z^);
+    var x: i32 = 10;
+    let _ = touch_cb(c^, x^, () => 0);
+    x = 20;
+    return c.get().*;
 }
 "#,
         &["loan", "conflict", "borrow"],
@@ -1520,23 +1520,23 @@ fn main() -> i32 {
         &dir,
         "cell_storing_closure_rejected",
         r#"
-fn pass_cell<F: Fn^(Cell<i32^>^) -> void>(c: Cell<i32^>^, cb: F) {
-    cb(c)
+fn pass_cell<F: Fn^(Cell<i32^>^) -> ()>(c: Cell<i32^>^, cb: F) {
+    cb(c);
 }
 
 fn bad(c: Cell<i32^>^) {
-    let local_x: i32 = 7
-    let r = local_x^
+    let local_x: i32 = 7;
+    let r = local_x^;
     pass_cell(c, (cell: Cell<i32^>^) => {
         cell.set(r)
-    })
+    });
 }
 
 fn main() -> i32 {
-    let z: i32 = 1
-    let c = Cell.new(z^)
-    bad(c^)
-    return c.get().*
+    let z: i32 = 1;
+    let c = Cell.new(z^);
+    bad(c^);
+    return c.get().*;
 }
 "#,
         &["escape", "borrow", "loan"],
@@ -1545,25 +1545,25 @@ fn main() -> i32 {
     // 4. Positive control: non-storing helper passing `Cell<i32^>^` alongside a closure
     //    capturing only a local counter (`i64~`) passes and runs natively.
     let pos_src = r#"
-fn read_and_count<F: Fn~() -> void>(c: Cell<i32^>^, cb: F~) -> i32 {
-    cb()
-    return c.get().*
+fn read_and_count<F: Fn~() -> ()>(c: Cell<i32^>^, cb: F~) -> i32 {
+    cb();
+    return c.get().*;
 }
 
 fn run_ok(c: Cell<i32^>^) -> i32 {
-    var hits: i32 = 0
+    var hits: i32 = 0;
     var cb = () => {
-        hits += 5
-    }
-    let v = read_and_count(c, cb~)
-    return v + hits
+        hits += 5;
+    };
+    let v = read_and_count(c, cb~);
+    return v + hits;
 }
 
 fn main() -> i32 {
-    let z: i32 = 37
-    let c = Cell.new(z^)
-    if run_ok(c^) != 42 { return 1 }
-    return 0
+    let z: i32 = 37;
+    let c = Cell.new(z^);
+    if run_ok(c^) != 42 { return 1; }
+    return 0;
 }
 "#;
     run_dual_native(&dir, "cell_non_storing_cb_ok", pos_src, 0);
@@ -1586,17 +1586,17 @@ fn sync_only_guard_container_closure_and_combinator_completeness() {
 fn main() -> i32 {
     mutex_create(1i64) match {
         .ok(m) => {
-            var guards = Vec.new()
-            guards.push(mutex_lock(m^))
-            yield_now()
+            var guards = Vec.new();
+            guards.push(mutex_lock(m^));
+            yield_now();
             guards.pop() match {
                 Option.Some(g) => { mutex_unlock(g) },
                 Option.None() => {},
-            }
-            return 0
+            };
+            return 0;
         },
-        .err(_) => { return 1 },
-    }
+        .err(_) => { return 1; },
+    };
 }
 "#,
         &["synconly", "suspend"],
@@ -1610,16 +1610,16 @@ fn main() -> i32 {
 fn main() -> i32 {
     mutex_create(1i64) match {
         .ok(m) => {
-            let opt = Option.Some(mutex_lock(m^))
-            yield_now()
+            let opt = Option.Some(mutex_lock(m^));
+            yield_now();
             opt match {
                 Option.Some(g) => { mutex_unlock(g) },
                 Option.None() => {},
-            }
-            return 0
+            };
+            return 0;
         },
-        .err(_) => { return 1 },
-    }
+        .err(_) => { return 1; },
+    };
 }
 "#,
         &["synconly", "suspend"],
@@ -1633,16 +1633,16 @@ fn main() -> i32 {
 fn main() -> i32 {
     mutex_create(1i64) match {
         .ok(m) => {
-            let cell = Cell.new(Option.Some(mutex_lock(m^)))
-            yield_now()
+            let cell = Cell.new(Option.Some(mutex_lock(m^)));
+            yield_now();
             cell.replace(Option.None()) match {
                 Option.Some(g) => { mutex_unlock(g) },
                 Option.None() => {},
-            }
-            return 0
+            };
+            return 0;
         },
-        .err(_) => { return 1 },
-    }
+        .err(_) => { return 1; },
+    };
 }
 "#,
         &["synconly", "suspend"],
@@ -1654,19 +1654,19 @@ fn main() -> i32 {
         "synconly_in_struct",
         r#"
 struct WrapGuard<T> {
-    inner: T;
+    inner: T,
 }
 
 fn main() -> i32 {
     mutex_create(1i64) match {
         .ok(m) => {
-            let w = WrapGuard { inner: mutex_lock(m^) }
-            yield_now()
-            mutex_unlock(w.inner)
-            return 0
+            let w = WrapGuard { inner: mutex_lock(m^) };
+            yield_now();
+            mutex_unlock(w.inner);
+            return 0;
         },
-        .err(_) => { return 1 },
-    }
+        .err(_) => { return 1; },
+    };
 }
 "#,
         &["synconly", "suspend"],
@@ -1677,22 +1677,22 @@ fn main() -> i32 {
         &dir,
         "synconly_in_closure_capture_susp",
         r#"
-fn call_once<F: Fn() -> void>(f: F) {
-    f()
+fn call_once<F: Fn() -> ()>(f: F) {
+    f();
 }
 
 fn main() -> i32 {
     mutex_create(1i64) match {
         .ok(m) => {
-            let g = mutex_lock(m^)
+            let g = mutex_lock(m^);
             call_once(() => {
-                yield_now()
+                yield_now();
                 mutex_unlock(g)
-            })
-            return 0
+            });
+            return 0;
         },
-        .err(_) => { return 1 },
-    }
+        .err(_) => { return 1; },
+    };
 }
 "#,
         &["synconly", "suspend"],
@@ -1703,27 +1703,27 @@ fn main() -> i32 {
         &dir,
         "synconly_in_try_join_arm",
         r#"
-import std.task
+import std.task;
 
 fn main() -> i32 {
     mutex_create(1i64) match {
         .ok(m) => {
-            let g = mutex_lock(m^)
+            let g = mutex_lock(m^);
             let _ = task.try_join(
                 () -> i64!i64 => {
-                    yield_now()
-                    mutex_unlock(g)
-                    return .ok(1)
+                    yield_now();
+                    mutex_unlock(g);
+                    return .ok(1);
                 },
                 () -> i64!i64 => {
-                    yield_now()
-                    return .ok(2)
+                    yield_now();
+                    return .ok(2);
                 },
-            )
-            return 0
+            );
+            return 0;
         },
-        .err(_) => { return 1 },
-    }
+        .err(_) => { return 1; },
+    };
 }
 "#,
         &["synconly", "suspend", "try_join", "send"],
@@ -1734,12 +1734,12 @@ fn main() -> i32 {
         &dir,
         "synconly_in_select_arm",
         r#"
-import std.task
+import std.task;
 
 fn main() -> i32 {
     mutex_create(1i64) match {
         .ok(m) => {
-            let g = mutex_lock(m^)
+            let g = mutex_lock(m^);
             select {
                 _ = task.sleep_ms(1) => {
                     mutex_unlock(g)
@@ -1748,10 +1748,10 @@ fn main() -> i32 {
                     mutex_unlock(g)
                 },
             }
-            return 0
+            return 0;
         },
-        .err(_) => { return 1 },
-    }
+        .err(_) => { return 1; },
+    };
 }
 "#,
         &["synconly", "suspend", "select", "send"],
@@ -1765,15 +1765,15 @@ fn main() -> i32 {
 fn main() -> i32 {
     mutex_create(1i64) match {
         .ok(m) => {
-            let g = mutex_lock(m^)
+            let g = mutex_lock(m^);
             let t = go {
-                mutex_unlock(g)
-                return 0
-            }
-            return t.wait()
+                mutex_unlock(g);
+                return 0;
+            };
+            return t.wait();
         },
-        .err(_) => { return 1 },
-    }
+        .err(_) => { return 1; },
+    };
 }
 "#,
         &["synconly", "send", "suspend"],
@@ -1787,22 +1787,22 @@ fn main() -> i32 {
 fn main() -> i32 {
     mutex_create(7i64) match {
         .ok(m) => {
-            var guards = Vec.new()
-            guards.push(mutex_lock(m^))
+            var guards = Vec.new();
+            guards.push(mutex_lock(m^));
             guards.pop() match {
                 Option.Some(g) => {
-                    var opt = Option.Some(g)
+                    var opt = Option.Some(g);
                     opt match {
                         Option.Some(g2) => { mutex_unlock(g2) },
                         Option.None() => {},
                     }
                 },
                 Option.None() => {},
-            }
-            return 0
+            };
+            return 0;
         },
-        .err(_) => { return 1 },
-    }
+        .err(_) => { return 1; },
+    };
 }
 "#,
         &CompileOptions {
@@ -1841,22 +1841,22 @@ pub trait Close {
 }
 "#;
     let mod_src = r#"
-import std.iter
+import std.iter;
 
 pub fn sum_all<I: iter.Iterator>(it: I) -> i64 {
-    var n: i64 = 0
+    var n: i64 = 0;
     for _ in it {
-        n += 1
+        n += 1;
     }
-    return n
+    return n;
 }
 
 pub fn pick<F: Fn^() -> i64>(flag: bool, a: F, b: F) -> i64 {
-    var f = a
+    var f = a;
     if flag {
-        f = b
+        f = b;
     }
-    return f()
+    return f();
 }
 "#;
     let iter_unit = SourceUnit::new(FileId(0), ModuleId(0), "std/iter.zil", std_iter_src);
@@ -1907,44 +1907,44 @@ pub fn pick<F: Fn^() -> i64>(flag: bool, a: F, b: F) -> i64 {
     // 2. End-to-end compile/verify agreement:
     //    2a. `sync { sum_all(SyncNoCloseIter) }` succeeds and runs natively.
     let sync_ok_src = r#"
-import std.iter
+import std.iter;
 
-struct SyncIter { cur: i64; limit: i64 }
+struct SyncIter { cur: i64, limit: i64, }
 impl iter.Iterator for SyncIter {
     type Item = i64;
     fn next(self: Self~) -> Option<i64> with sync {
-        if self.cur >= self.limit { return Option.None() }
-        let v = self.cur
-        self.cur += 1
-        return Option.Some(v)
+        if self.cur >= self.limit { return Option.None(); }
+        let v = self.cur;
+        self.cur += 1;
+        return Option.Some(v);
     }
 }
 
 fn sum_all<I: iter.Iterator>(it: I) -> i64 {
-    var s: i64 = 0
+    var s: i64 = 0;
     for _ in it {
-        s += 1
+        s += 1;
     }
-    return s
+    return s;
 }
 
 fn pick<F: Fn^() -> i64>(flag: bool, a: F, b: F) -> i64 {
-    var f = a
+    var f = a;
     if flag {
-        f = b
+        f = b;
     }
-    return f()
+    return f();
 }
 
 fn main() -> i32 {
     let n = sync {
-        let a = sum_all(SyncIter { cur: 0, limit: 4 })
-        let c = () => 38
-        let b = pick(true, c, c)
+        let a = sum_all(SyncIter { cur: 0, limit: 4 });
+        let c = () => 38;
+        let b = pick(true, c, c);
         a + b
-    }
-    if n != 42 { return 1 }
-    return 0
+    };
+    if n != 42 { return 1; }
+    return 0;
 }
 "#;
     run_dual_native(&dir, "cond_close_and_alias_sync_ok", sync_ok_src, 0);
@@ -1954,36 +1954,36 @@ fn main() -> i32 {
         &dir,
         "cond_close_suspending_in_sync_rejected",
         r#"
-import std.iter
+import std.iter;
 
-struct SuspCloseIter { cur: i64 }
+struct SuspCloseIter { cur: i64, }
 impl iter.Iterator for SuspCloseIter {
     type Item = i64;
     fn next(self: Self~) -> Option<i64> with sync {
-        if self.cur > 0 { return Option.None() }
-        self.cur = 1
-        return Option.Some(1)
+        if self.cur > 0 { return Option.None(); }
+        self.cur = 1;
+        return Option.Some(1);
     }
 }
 impl iter.Close for SuspCloseIter {
     fn close(self: Self) {
-        yield_now()
+        yield_now();
     }
 }
 
 fn sum_all<I: iter.Iterator>(it: I) -> i64 {
-    var s: i64 = 0
+    var s: i64 = 0;
     for _ in it {
-        s += 1
+        s += 1;
     }
-    return s
+    return s;
 }
 
 fn main() -> i32 {
     let n = sync {
         sum_all(SuspCloseIter { cur: 0 })
-    }
-    return i32(n)
+    };
+    return i32(n);
 }
 "#,
         &["sync", "suspend"],
@@ -1995,22 +1995,22 @@ fn main() -> i32 {
         "alias_reassigned_suspending_in_sync_rejected",
         r#"
 fn pick<F: Fn^() -> i64>(flag: bool, a: F, b: F) -> i64 {
-    var f = a
+    var f = a;
     if flag {
-        f = b
+        f = b;
     }
-    return f()
+    return f();
 }
 
 fn main() -> i32 {
     let c = () => {
-        yield_now()
-        return 2
-    }
+        yield_now();
+        return 2;
+    };
     let n = sync {
         pick(true, c, c)
-    }
-    return i32(n)
+    };
+    return i32(n);
 }
 "#,
         &["sync", "suspend"],
@@ -2033,30 +2033,30 @@ fn sync_only_pending_delivery_results_in_combinators_and_tasks() {
         &dir,
         "try_join_ok_synconly_payload",
         r#"
-import std.task
+import std.task;
 
 fn main() -> i32 {
     mutex_create(10i64) match {
         .ok(m) => {
             task.try_join(
                 () -> MutexGuard<i64>!i64 => {
-                    let g = mutex_lock(m^)
-                    return .ok(g)
+                    let g = mutex_lock(m^);
+                    return .ok(g);
                 },
                 () -> i64!i64 => {
-                    yield_now()
-                    return .ok(2)
+                    yield_now();
+                    return .ok(2);
                 },
             ) match {
                 .ok(pair) => {
-                    mutex_unlock(pair.0)
-                    return i32(pair.1)
+                    mutex_unlock(pair.0);
+                    return i32(pair.1);
                 },
-                .err(_) => { return 1 },
+                .err(_) => { return 1; },
             }
         },
-        .err(_) => { return 2 },
-    }
+        .err(_) => { return 2; },
+    };
 }
 "#,
         &["synconly"],
@@ -2067,30 +2067,30 @@ fn main() -> i32 {
         &dir,
         "try_join_err_synconly_payload",
         r#"
-import std.task
+import std.task;
 
 fn main() -> i32 {
     mutex_create(10i64) match {
         .ok(m) => {
             task.try_join(
                 () -> i64!MutexGuard<i64> => {
-                    let g = mutex_lock(m^)
-                    return .err(g)
+                    let g = mutex_lock(m^);
+                    return .err(g);
                 },
                 () -> i64!MutexGuard<i64> => {
-                    yield_now()
-                    return .ok(2)
+                    yield_now();
+                    return .ok(2);
                 },
             ) match {
-                .ok(_) => { return 0 },
+                .ok(_) => { return 0; },
                 .err(g) => {
-                    mutex_unlock(g)
-                    return 1
+                    mutex_unlock(g);
+                    return 1;
                 },
             }
         },
-        .err(_) => { return 2 },
-    }
+        .err(_) => { return 2; },
+    };
 }
 "#,
         &["synconly"],
@@ -2101,10 +2101,10 @@ fn main() -> i32 {
         &dir,
         "select_winner_synconly_payload",
         r#"
-import std.task
+import std.task;
 
 fn take_lock<@a>(m: Mutex<i64>^a) -> MutexGuard<i64> {
-    return mutex_lock(m)
+    return mutex_lock(m);
 }
 
 fn main() -> i32 {
@@ -2116,10 +2116,10 @@ fn main() -> i32 {
                 },
                 _ = task.sleep_ms(5) => {},
             }
-            return 0
+            return 0;
         },
-        .err(_) => { return 1 },
-    }
+        .err(_) => { return 1; },
+    };
 }
 "#,
         &["synconly"],
@@ -2132,19 +2132,19 @@ fn main() -> i32 {
         "pinned_go_task_pending_synconly_result",
         r#"
 fn main() -> i32 {
-    let c = Cell.new(1i64)
+    let c = Cell.new(1i64);
     mutex_create(10i64) match {
         .ok(m) => {
             let t = go {
-                let _ = c.get()
-                return mutex_lock(m^)
-            }
-            let g = t.wait()
-            mutex_unlock(g)
-            return 0
+                let _ = c.get();
+                return mutex_lock(m^);
+            };
+            let g = t.wait();
+            mutex_unlock(g);
+            return 0;
         },
-        .err(_) => { return 1 },
-    }
+        .err(_) => { return 1; },
+    };
 }
 "#,
         &["synconly"],
@@ -2159,16 +2159,16 @@ fn main() -> i32 {
     mutex_create(10i64) match {
         .ok(m) => {
             let t = go {
-                return Option.Some(mutex_lock(m^))
-            }
+                return Option.Some(mutex_lock(m^));
+            };
             t.wait() match {
                 Option.Some(g) => { mutex_unlock(g) },
                 Option.None() => {},
-            }
-            return 0
+            };
+            return 0;
         },
-        .err(_) => { return 1 },
-    }
+        .err(_) => { return 1; },
+    };
 }
 "#,
         &["synconly"],
@@ -2179,25 +2179,25 @@ fn main() -> i32 {
         &dir,
         "group_reserve_start_pending_synconly_result",
         r#"
-import std.task
+import std.task;
 
 fn lock_fn(m: Mutex<i64>^) -> MutexGuard<i64> {
-    return mutex_lock(m)
+    return mutex_lock(m);
 }
 
 fn main() -> i32 {
-    let grp = TaskGroup.new(1)
+    let grp = TaskGroup.new(1);
     mutex_create(10i64) match {
         .ok(m) => {
             if let Option.Some(s) = grp.try_reserve(lock_fn) {
-                let t = s(m^)
-                let g = t.wait()
-                mutex_unlock(g)
+                let t = s(m^);
+                let g = t.wait();
+                mutex_unlock(g);
             }
-            return 0
+            return 0;
         },
-        .err(_) => { return 1 },
-    }
+        .err(_) => { return 1; },
+    };
 }
 "#,
         &["synconly"],
@@ -2206,59 +2206,59 @@ fn main() -> i32 {
     // 5. Positive control: acquiring AND releasing `MutexGuard` inside `try_join` arm,
     //    `select` candidate, and pinned `go` task (returning plain `i64`) MUST pass and execute.
     let pos_src = r#"
-import std.task
+import std.task;
 
 fn lock_read_unlock(m: Mutex<i64>^) -> i64 {
-    var g = mutex_lock(m)
-    let v = mutex_value(g~).*
-    mutex_unlock(g)
-    return v
+    var g = mutex_lock(m);
+    let v = mutex_value(g~).*;
+    mutex_unlock(g);
+    return v;
 }
 
 fn main() -> i32 {
-    let cell = Cell.new(5i64)
+    let cell = Cell.new(5i64);
     mutex_create(10i64) match {
         .ok(m) => {
             // a) try_join: arm A locks+unlocks returning .ok(10), arm B yields returning .ok(12)
-            var tj_sum: i64 = 0
+            var tj_sum: i64 = 0;
             task.try_join(
                 () -> i64!i64 => {
-                    let v = lock_read_unlock(m^)
-                    return .ok(v)
+                    let v = lock_read_unlock(m^);
+                    return .ok(v);
                 },
                 () -> i64!i64 => {
-                    yield_now()
-                    return .ok(12)
+                    yield_now();
+                    return .ok(12);
                 },
             ) match {
-                .ok(pair) => { tj_sum = pair.0 + pair.1 },
-                .err(_) => { tj_sum = 0 },
-            }
-            if tj_sum != 22 { return 1 }
+                .ok(pair) => { tj_sum = pair.0 + pair.1; },
+                .err(_) => { tj_sum = 0; },
+            };
+            if tj_sum != 22 { return 1; }
 
             // b) select: candidate A locks+unlocks returning i64, candidate B sleeps
-            var sel_val: i64 = 0
+            var sel_val: i64 = 0;
             select {
                 v = lock_read_unlock(m^) => {
-                    sel_val = v
+                    sel_val = v;
                 },
                 _ = task.sleep_ms(20) => {
-                    sel_val = -1
+                    sel_val = -1;
                 },
             }
-            if sel_val != 10 { return 2 }
+            if sel_val != 10 { return 2; }
 
             // c) pinned `!Send` go task locks+unlocks returning i64
             let t = go {
-                let c = cell.get()
-                return c + lock_read_unlock(m^)
-            }
-            if t.wait() != 15 { return 3 }
+                let c = cell.get();
+                return c + lock_read_unlock(m^);
+            };
+            if t.wait() != 15 { return 3; }
 
-            return 0
+            return 0;
         },
-        .err(_) => { return 9 },
-    }
+        .err(_) => { return 9; },
+    };
 }
 "#;
     run_dual_native(

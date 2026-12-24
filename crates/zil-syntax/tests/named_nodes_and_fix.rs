@@ -221,7 +221,7 @@ fn demo<@a, @b, T: Send + Share>(
         .ok(val) => {},
         .err(e) => {},
         _ => {},
-    }
+    };
     return .ok(v);
 }
 "#;

@@ -32,7 +32,7 @@
         "release": "after last use of read"
       },
       "status": "NotRun",
-      "source_sha256": "0334d8c1813a49e5501ed91359ba9d6b89d00031891457b023d6746bf0c8f45e"
+      "source_sha256": "58315d7868f82280a1c28a01c9662cde08f9ef8e356349e37908bf28793e3fbb"
     },
     {
       "id": "CL02",
@@ -55,7 +55,7 @@
         "reason": "read 的共享捕获在后续调用仍需 value；当前写入冲突。"
       },
       "status": "NotRun",
-      "source_sha256": "d728af7ed25e57b9b773bee9cfda6154485a35c5f70e33d47cb19735adcd9e91"
+      "source_sha256": "8246cc558d6a469380abbc188416242d695ee34da770e3adbcb009535dfef071"
     },
     {
       "id": "CL03",
@@ -80,7 +80,7 @@
         "call_kind": "Fn"
       },
       "status": "NotRun",
-      "source_sha256": "1dd1d4eee40f15a36de50db905063f1de3ad2b0b1e4fffec66a3624b91f3364f"
+      "source_sha256": "16fc63edf7a43107d64852aa993a2cac25993f9b6315c2ddec93d56f0aa61cf3"
     },
     {
       "id": "CL04",
@@ -106,7 +106,7 @@
         "noncopy_reason": "Token contains an exclusive Address"
       },
       "status": "NotRun",
-      "source_sha256": "434891dc9d15bea0b107cddfb5ed943a224de6d741fdc329013951e02c876f28"
+      "source_sha256": "77a276a05fef13c1259e09a63306f86ada8fdc4e449febbe7a6c3412edf77cf6"
     },
     {
       "id": "CL05",
@@ -129,7 +129,7 @@
         "reason": "token 已在 consume 环境创建时移动。"
       },
       "status": "NotRun",
-      "source_sha256": "2b63e3b38086b4a9a3cd57286d91c4d1ee8721fda2e16a48a1b0e29aec8e25ed"
+      "source_sha256": "da82c7c8a6a5703940150db085507eb5264afbb3788bf4658e23098a0449a178"
     },
     {
       "id": "CL06",
@@ -155,7 +155,7 @@
         "address_lifetime": "bounded by counter; no escape"
       },
       "status": "NotRun",
-      "source_sha256": "af41d4661f08c96683c0fdfc0d8b84e412ebed00191946418104923015539871"
+      "source_sha256": "12c8a1c081a800be6e06d2df4011719a2617595f06bc6996cb80ca54102274b7"
     },
     {
       "id": "CL07",
@@ -178,7 +178,7 @@
         "reason": "第一次调用已消费 consume 环境中的 token。"
       },
       "status": "NotRun",
-      "source_sha256": "6c86e1ac00a2a9f9625bb2c2db5824db2bc7fcdc3929743a5c0babd96e8b8672"
+      "source_sha256": "b82d10b708bcb010c02763faf9540f99abbf0a0f2dca7f512741b93a8086f212"
     },
     {
       "id": "CL08",
@@ -202,7 +202,7 @@
         "call_kind": "FnMut"
       },
       "status": "NotRun",
-      "source_sha256": "067c868b5cb351c536bab7aed914cd321ecdc633e5f2024cd51da2429bf14cfa"
+      "source_sha256": "fad3f511d344ad57a73ebddcc213deb6d21f4c2d6febb628c8492dac063f1f48"
     },
     {
       "id": "CL09",
@@ -224,7 +224,7 @@
         "reason": "next 的调用需要可写环境绑定；应声明 var next。"
       },
       "status": "NotRun",
-      "source_sha256": "2f7a5a611d1d259cb3038f79350e54e8092437f9228d6a5b01277d0bdb7eaf98"
+      "source_sha256": "4db6ebef2f7688f890570d18eab5e92dbc827e8ebcde8f636d94b0b41f4adbbb"
     },
     {
       "id": "CL10",
@@ -251,7 +251,7 @@
         ]
       },
       "status": "NotRun",
-      "source_sha256": "4b00b6d232b3e0fef45a6936ed35f255ae803c15bfcf6ce264f753384c2c8459"
+      "source_sha256": "7104b3245d1ecc65069645dad0359306f5ea69825efca223af28e5a55534cc08"
     },
     {
       "id": "CL11",
@@ -274,7 +274,7 @@
         "reason": "read 尚需 pair.left 的共享窗口。"
       },
       "status": "NotRun",
-      "source_sha256": "1622f329e44d3283db70f124193fd9e179bd8dd255721330c1e6c493ecf01f4f"
+      "source_sha256": "13123b8ce5ca8259d04517b57fe76948c80e251048961436039e3a4a96e991bd"
     },
     {
       "id": "CL12",
@@ -304,7 +304,7 @@
         "hold_address_window": false
       },
       "status": "NotRun",
-      "source_sha256": "e95b0d87da9d2556c4febb1b6b82265afa6234da9722c3830dc0e6627e46f843"
+      "source_sha256": "ac8a47b7f2dd40d60af02756983e069455df5a2633b2746d1686afb7e2c2ef56"
     },
     {
       "id": "CL13",
@@ -328,7 +328,7 @@
         "representation": "function_pointer_without_environment"
       },
       "status": "NotRun",
-      "source_sha256": "6272358151e6641b78ef217ee17e25ed8170eb682d1d6909e14a362f32bf131c"
+      "source_sha256": "6836d0a9fed53e87dd8203ccb9eb4122e5b7033d760dc517165ca9e65034ac73"
     },
     {
       "id": "CL14",
@@ -351,7 +351,7 @@
         "reason": "add 捕获 offset；禁止丢弃环境或自动装箱适配。"
       },
       "status": "NotRun",
-      "source_sha256": "265164b7446fb067ed4a08f2fa5e1d0e4e57e1ab8765a9cd59897aa2849e0ab8"
+      "source_sha256": "b016f7dbe98b6a367ae22d9f44a5db02ef03c52d1ab20ed85747dce6758243e9"
     },
     {
       "id": "CL15",
@@ -383,7 +383,7 @@
         ]
       },
       "status": "NotRun",
-      "source_sha256": "38000baf08c6fc60952abfb60bc4e787d7dfbdf804a461f1e9ec0a664e68a172"
+      "source_sha256": "55b8f4cffb607e957a2cdcf387bb733aa6666393be62cc28cfe150e1d5ab8977"
     },
     {
       "id": "CL16",
@@ -406,7 +406,7 @@
         "reason": "返回环境借用 make 的局部 value；opaque 不擦除 Hold。"
       },
       "status": "NotRun",
-      "source_sha256": "9151fd01da0d8a4b80d5de0748cc91b739ab995afd855b905eec13a88601c06f"
+      "source_sha256": "f5e06147789db8f1b559d9c8458ac83494008acd0b489c32ea29a98476f4a564"
     },
     {
       "id": "CL17",
@@ -430,7 +430,7 @@
         "reason": "地址仍借自 make 的局部 counter。"
       },
       "status": "NotRun",
-      "source_sha256": "1333382c3162bbf151526d4db70cad4c64bb9fab78edcbe8c73d0c034159da1a"
+      "source_sha256": "0a6f43ce6c363e298277b68e1bac8063abce6a293357b43006bdeb33fa7f2832"
     },
     {
       "id": "CL18",
@@ -453,7 +453,7 @@
         "reason": "两个 return 对应两个捕获闭包具体类型；禁止隐式 sum/dyn/Box。"
       },
       "status": "NotRun",
-      "source_sha256": "035cfc555471e1d1f97ca18ca5fee84b3918bae0233b963b13a65b8fa1be9aa0"
+      "source_sha256": "5b0e38af5da5b03226e710689ae7c152d6e4521795c904c56f09c0f5e2f228eb"
     },
     {
       "id": "CL19",
@@ -479,7 +479,7 @@
         "call_kind": "FnMut"
       },
       "status": "NotRun",
-      "source_sha256": "f6f4e4ca42ae33df1c89cd60b497e4b34c2cc1d39502dcc344a4238d57d3f34f"
+      "source_sha256": "0709238fc8d91554d0a83d782aa3cd9a4d8175f872d926f62d5b1b6c861982e2"
     },
     {
       "id": "CL20",
@@ -502,7 +502,7 @@
         "reason": "next 的独占重借尚未结束，父 address 的相交访问暂停。"
       },
       "status": "NotRun",
-      "source_sha256": "9ecdfa7331e334a1c26df32997e99cda3fe929cdf3c5740c5dc436bc2c48b596"
+      "source_sha256": "4b3a49bad6cc21543f2128c3a8d40095a26321f14858eb9f613998dadd107f0c"
     },
     {
       "id": "CL21",
@@ -537,7 +537,7 @@
         "responsibility_balance": 0
       },
       "status": "NotRun",
-      "source_sha256": "225a63840b39ee62d0a5b890f1705d8de92480f02c03af96d8e8154771e2b6aa"
+      "source_sha256": "73fdd0c23bc08d46d1762117c515ec58ad1b5db00a2f03ff4f576ae20a89a440"
     },
     {
       "id": "CL22",
@@ -565,7 +565,7 @@
         "reason": "file 的责任未随返回值转交，alias 不可在 file 清理后调用。"
       },
       "status": "NotRun",
-      "source_sha256": "acf2b2b2aac4c5920717cbff33aa0294230af9b5fc1ffb396bbd9597e0978d14"
+      "source_sha256": "322c5b67288c5d65ac63bde653c0f9d107330bbe45dbd110b3ae01f92236d162"
     },
     {
       "id": "CL23",
@@ -601,7 +601,7 @@
         "responsibility_balance": 0
       },
       "status": "NotRun",
-      "source_sha256": "ae1ef710c1be15b9d8e3fe28eb6460c70f4dd12873eafbf6e71c502a7e7092f9"
+      "source_sha256": "3494a01ff8986712bcd20f80f9d4120e6ac2acba740f324c87bc0170399e597e"
     },
     {
       "id": "CL24",
@@ -626,7 +626,7 @@
         "reason": "alias 是 Desc，give 要求实际 Managed 载体。"
       },
       "status": "NotRun",
-      "source_sha256": "953d01c40d03b41bd4c819d42582b1c630273ca688e6e7d20efc314f5110fa0d"
+      "source_sha256": "9f7409c38d17a1a48175f13ef7e436c8e720389f260f5890e39e9f1fb1f79b35"
     },
     {
       "id": "CL25",
@@ -653,7 +653,7 @@
         "reason": "关闭 env.file 将履行其直接持有的清理责任并更新环境记录。"
       },
       "status": "NotRun",
-      "source_sha256": "e3c93667e919a2e9786acf8339fc0b5f6da03c27b12922fbb239023123af71a5"
+      "source_sha256": "0f5a7a9ded4034fcba9a5a03702e8c064f7d4ac3ffa06b9d9e848357b325510e"
     },
     {
       "id": "CL26",
@@ -682,7 +682,7 @@
         "reason": "第一次调用令外部资源为 Done，第二次不满足 Live 前提。"
       },
       "status": "NotRun",
-      "source_sha256": "7753a68172ed6815ee02bcb6ba8cd13cd93513f39648e1877121aabd30151950"
+      "source_sha256": "75a195f97b0f2e3b76f6b6ae3e37cb66dd04c0b2e75def9538ebfa4488e10089"
     },
     {
       "id": "CL27",
@@ -705,7 +705,7 @@
         "return_value": 42
       },
       "status": "NotRun",
-      "source_sha256": "c4627065549553cba67db2eba5ba27ce86b3d05d76d9e87c91544d7fece3ddd2"
+      "source_sha256": "c45fc01c6031082c0cc004762672fd5fbfe56a4e96e4ccda45068034183dab1d"
     },
     {
       "id": "CL28",
@@ -751,7 +751,7 @@
         "return_value": 42
       },
       "status": "NotRun",
-      "source_sha256": "02c500e7770b95c7246c604b761f8f5d2bbb24e812c8b7e476d9aac6ffb9f8f7"
+      "source_sha256": "d25309586976ce8333d762cdfe75ae5c360814d442177edcf64b3cdfa98b0aa7"
     },
     {
       "id": "CL30",
@@ -774,7 +774,7 @@
         "return_value": 7
       },
       "status": "NotRun",
-      "source_sha256": "39d1742a47681185d67f2dab9fe7bbeb0693da6f10eae6053b51cea84c5ab4e9"
+      "source_sha256": "c7ebfbf9db8afed6676ffa7b7d30312b292f6b79a1c15e3a048e54e6509b7a22"
     },
     {
       "id": "CL31",
@@ -797,7 +797,7 @@
         "reason": "No annotation, resolved expected signature, body scalar constraint or local call fixes the parameter/result type."
       },
       "status": "NotRun",
-      "source_sha256": "3ad0db2d513d54ee7bfc8883d406453bf00260d6ffa50ad6449458b924fa3dfe"
+      "source_sha256": "35976ee3744aa945e8d292b8244131c8373389a1b87931db84f2c8c14136890d"
     },
     {
       "id": "RX01",
@@ -822,7 +822,7 @@
         }
       },
       "status": "NotRun",
-      "source_sha256": "eae6b74a861609dd4571327f78253a52d53aa76fbae289359700120fa4522dfd"
+      "source_sha256": "d1cc04f3394ec3d5a813ae8f345959d57a2f9fb184a9cfca98e642288ef08f4a"
     },
     {
       "id": "RX02",
@@ -847,7 +847,7 @@
         "exercise_return_if_executed": 4
       },
       "status": "NotRun",
-      "source_sha256": "71e725b3c19c37f29095058827dfa5f793d0d8b92cd0b393bfa28352ebee6c9e"
+      "source_sha256": "fe33e9b3a0154984822acfe48faaf0c7f196fc1f665b3559c09d85bd6c8fab8b"
     },
     {
       "id": "RX03",
@@ -869,7 +869,7 @@
         "receiver_mode": "value"
       },
       "status": "NotRun",
-      "source_sha256": "443a390cb5b2653911a4fd3c2bba20c7128c6e6010b8e7675fe21ea490a9b86a"
+      "source_sha256": "d7735f285ef1b491ab214d1f3424735bc5cc7dcd5e7ac425f08a338129e3a083"
     },
     {
       "id": "RX04",
@@ -891,7 +891,7 @@
         "qualified_call": "Point.origin()"
       },
       "status": "NotRun",
-      "source_sha256": "332f620553c82fe87fe8e75ed7bcb9da4da81ace67cb50f71e5841763723f019"
+      "source_sha256": "9701e9e97eefcb4ce52d66598974dd1e0205bf4cdc119e128acac599ebd7af99"
     },
     {
       "id": "RX05",
@@ -913,7 +913,7 @@
         "must_not_infer_instance_method_from_body": true
       },
       "status": "NotRun",
-      "source_sha256": "9d078a16ab55edeb8350ef6491b790f328c9fb19f48bf25d1273d39465e9a783"
+      "source_sha256": "37df8fb7e52666208416f2a7ab4cd7fff1c7feedca3d6aaff8264eb41f67abad"
     },
     {
       "id": "RX06",
@@ -935,7 +935,7 @@
         "body_use_affects_receiver": false
       },
       "status": "NotRun",
-      "source_sha256": "6165f4b2939dbdb7d4daa0df98b69cf7a8445c11f29eea44101d94a6933ff6a2"
+      "source_sha256": "e6edfaaba1d376aae50b182c85417c4d5a9ba78be822c42a5e3b34ea0af52efa"
     },
     {
       "id": "RX07",
@@ -957,7 +957,7 @@
         "receiver_type": "&Point"
       },
       "status": "NotRun",
-      "source_sha256": "d5969ab988284021d3ccf379cf7c4a76697dc3a9308dc84855ced13093e8db20"
+      "source_sha256": "22a9c01d75c4ad843ec7610edbd2474ac8b31877bd9f6ec6dd7874ec74ae9711"
     },
     {
       "id": "RX08",
@@ -981,7 +981,7 @@
         }
       },
       "status": "NotRun",
-      "source_sha256": "e407c6b517d8ac58aa3d85ade4b8510826c6589915b24ac05fbe5ccf3d5149b7"
+      "source_sha256": "38ab534afdc862fefa334485db6949e502c19008fe86175f81e0c3f2e356ba77"
     },
     {
       "id": "RX09",
@@ -1003,7 +1003,7 @@
         "trait_receiver_mode_preserved": true
       },
       "status": "NotRun",
-      "source_sha256": "741cbe9cfda9202fa24387c8fdb88b2db9c6421e2122898cb26e3b5fa0d34760"
+      "source_sha256": "ee28b9523e45912ded46b66a3659e10675b9e91918bf895c6d80d08686857068"
     },
     {
       "id": "RX10",
@@ -1025,7 +1025,7 @@
         "trait_signature_matches": true
       },
       "status": "NotRun",
-      "source_sha256": "fe306c160bec33817af76345af609e3328ff10585b95c1d160514c919abdd3b1"
+      "source_sha256": "96a8336f42d31b09fbf78f6b101e6a8a3c5a310dd58860e464a00c59757d858f"
     },
     {
       "id": "RX11",
@@ -1048,7 +1048,7 @@
         "must_not_retry_other_impl": true
       },
       "status": "NotRun",
-      "source_sha256": "fa659c858819e5af9dcb1674f6e5c6bcb6cf7791a02a7d79e49eebfd1bf94ae7"
+      "source_sha256": "869d6a3fe1326eacfd471d13525b7fb3ea7010fd0bc87fa8ed61d59fb80aaa75"
     },
     {
       "id": "RX12",
@@ -1069,7 +1069,7 @@
         "offending_tokens": "impl Measure for Point(self: &Self)"
       },
       "status": "NotRun",
-      "source_sha256": "e071ca37a10bbe71ca098a4d1b9facca71caf7abd4938a0721b5701fa60040bf"
+      "source_sha256": "75a548e57dd752e260a8cd9408eac2146b39448ed3a290a64579ad9568d6fdfe"
     },
     {
       "id": "RX13",
@@ -1091,7 +1091,7 @@
         "receiver_source": "trait_signature"
       },
       "status": "NotRun",
-      "source_sha256": "48dd1f76e3800d8fe01c376cb1244af8f32cefc9d1eed323786f3fe0f8a2a09b"
+      "source_sha256": "a97567ff7e0c60e2b910a4cf20885eb229ca3afed29e669b6951af20a1d5bfbd"
     },
     {
       "id": "RX14",
@@ -1113,7 +1113,7 @@
         "trait_method_is_static": true
       },
       "status": "NotRun",
-      "source_sha256": "153f2974b6bcb7c7bd2a6103954393729e3a1f6817b1ab8e2e965c6c3640c4f7"
+      "source_sha256": "a1c8c8b6cbd2e2f0139521550bf28b2299cc3e66f7229caba24003b6146fad58"
     },
     {
       "id": "RX15",
@@ -1146,7 +1146,7 @@
         "receiver_rebound_at_call": false
       },
       "status": "NotRun",
-      "source_sha256": "2d97bfdcb9cbc620d1abb05d3fe909345c8555c071c1bb7d284607f2400c93fb"
+      "source_sha256": "87ba3eede658f8c83de043348750bb649ae6b255a987daaf70de208c8eba32a0"
     },
     {
       "id": "RX16",
@@ -1168,7 +1168,7 @@
         "all_nested_environment_dependencies_checked": true
       },
       "status": "NotRun",
-      "source_sha256": "7a24296036d84596d73fd9eefc045c8b43f8bf7680d2255ba52b6b8ff11ba322"
+      "source_sha256": "2d8e214e505a498d45f187a578afdfeed896742cf2cfa316898cae9a0396a98a"
     },
     {
       "id": "RX17",
@@ -1191,7 +1191,7 @@
         "distinct_bindings": true
       },
       "status": "NotRun",
-      "source_sha256": "174208aa0f2b0f392ae6c1c4525758698e931c8f29fa72ce36e470f4e8f91f0a"
+      "source_sha256": "4bfd270404f9a1c5dd47fa9f20b1d9c588d9f47ca17d3116b92641ae13bbd19c"
     },
     {
       "id": "RX18",
@@ -1212,7 +1212,7 @@
         "offending_binding": "let self = 1"
       },
       "status": "NotRun",
-      "source_sha256": "a578238bdfbe0595635fff14f37df6bd8bf38705c1195ac875952e94346088bb"
+      "source_sha256": "e7880886b696047280f2a8f4fbfcf149ec678ac03724e62ef70ec85592a2f610"
     },
     {
       "id": "RX19",
@@ -1233,7 +1233,7 @@
         "offending_binding": "closure_parameter_self"
       },
       "status": "NotRun",
-      "source_sha256": "84bfe554429315f8f5a371f2ad31e1aa9201fa118baa32ccb60ebc591e4c4507"
+      "source_sha256": "b52b244e99b7537cce476251ac1c965e1d3aaf761891bb6e8d584ecfc7d30cde"
     },
     {
       "id": "RX20",
@@ -1255,7 +1255,7 @@
         "must_not_rewrite_as_closure": true
       },
       "status": "NotRun",
-      "source_sha256": "0aa5e8f904da577c952501e8de754af6dba5e052e29b6928f878c114e782bda3"
+      "source_sha256": "6f4d22769c05201e5fd50d959918856d4c30665f80a7a32fd9d52e4b2abfe734"
     },
     {
       "id": "RX21",
@@ -1277,7 +1277,7 @@
         "bound_receiver_environment": false
       },
       "status": "NotRun",
-      "source_sha256": "de97c13fbd52b8e2ce036c3a26da75857ccb762d26e70d1c76ae2142d7a741bc"
+      "source_sha256": "1969732b12b8074dc6eeaac2247f55da36ba8da44d8c6d873d2ab614f9dd0ace"
     },
     {
       "id": "RX22",
@@ -1299,7 +1299,7 @@
         "suggestion": "() => p.read()"
       },
       "status": "NotRun",
-      "source_sha256": "de1920614fed6c39329929d8c5a7f6d4dd5c339228a0287a6c6e2764bb46cc74"
+      "source_sha256": "d51ad5241d31c2f88603699c74b25ec785825a77f2fd0d208c0f257b131fd465"
     },
     {
       "id": "RX23",
@@ -1321,7 +1321,7 @@
         "suggestion": "() => .read()"
       },
       "status": "NotRun",
-      "source_sha256": "b0a77ea85f809c0f9643813cfc1494a598c6bcfb4e61274ce288ffc9cd5d9cb5"
+      "source_sha256": "d36f3a3e49fbab3721e26b9c2270a95b12fb27a28379e2af80077c234bd73b7d"
     },
     {
       "id": "RX24",
@@ -1344,7 +1344,7 @@
         "all_environment_contracts_checked": true
       },
       "status": "NotRun",
-      "source_sha256": "3e7db4e25debf91b09a6a3cbc59a27bfee18e66443a21f153d6e414b119276b0"
+      "source_sha256": "9791780451e67b429e7484f386bea81de2c85dd96ce12b111953a2f7cc1d05d7"
     },
     {
       "id": "RX25",
@@ -1366,7 +1366,7 @@
         "enum_inference": false
       },
       "status": "NotRun",
-      "source_sha256": "b304ca2e3bca22d9939c6392f2866ad2f7fceaf313200abf1a2d8e36e0866e8d"
+      "source_sha256": "b90498dd8a0bb7256fe6a91468703349e8a2622a96b02d88505bc27ca4f59e8c"
     },
     {
       "id": "RX26",
@@ -1389,7 +1389,7 @@
         "must_not_resolve_to": "Alignment.Center"
       },
       "status": "NotRun",
-      "source_sha256": "be844c9a5a508742f0d269eda430ce64899050541cb30efd4216344fac878ba2"
+      "source_sha256": "6e171480e0286bf4f53aabacb1cdb5026644d32c4b5bf10417adbf5509696194"
     },
     {
       "id": "RX27",
@@ -1412,7 +1412,7 @@
         "exercise_return_if_executed": 6
       },
       "status": "NotRun",
-      "source_sha256": "7be47df2c530e1921623d6ea83f88fd34a24cb4add6aa0b91e9bceddae9d682b"
+      "source_sha256": "3aac1d0a974c799630d2c16a8890048e2f86d811e504db1b4d36854e991406c7"
     },
     {
       "id": "RX28",
@@ -1454,7 +1454,7 @@
         "extends_target_lifetime": false
       },
       "status": "NotRun",
-      "source_sha256": "b68c10eddd28cf52908a05984c483f0be616cf53ab901468aa0e9100ded0df51"
+      "source_sha256": "7529c42283b6e7feee25c2a8b1bcbced308d134708eac3a3098644f896a28607"
     },
     {
       "id": "RC01",
@@ -1474,7 +1474,7 @@
         "exit_code": 3
       },
       "status": "NotRun",
-      "source_sha256": "7eb3d2bf33f52da8f498aed2a236a4644a62a5d6c6e26030d62d180f68f1808d"
+      "source_sha256": "f18e5973cac67f5b4675e0ad2118e54114ea705d067f46c4d25a4cc70de55b60"
     },
     {
       "id": "RC02",
@@ -1494,7 +1494,7 @@
         "exit_code": 14
       },
       "status": "NotRun",
-      "source_sha256": "77e05dd5d8c321594b79fa8367dec37393d26c17dd9db460dd4109382ce58b74"
+      "source_sha256": "261ab6fa4d700a92696f5588f9499f54ac586d829d7a3a839e6c806e3027aea0"
     },
     {
       "id": "RC03",
@@ -1516,7 +1516,7 @@
         "hidden_clone": false
       },
       "status": "NotRun",
-      "source_sha256": "3f13180dfa810f544fc5fc127ea6a44500bc84646e351bb9e845033b7d814dd7"
+      "source_sha256": "ca9aeba685223701813b4e27982d6af5e6312bd5eece19f4dba283c3f9d38e7d"
     },
     {
       "id": "RC04",
@@ -1536,7 +1536,7 @@
         "reason": "value was moved into update temporary"
       },
       "status": "NotRun",
-      "source_sha256": "bd68a5886583bed84f26d4cb2712812ea77867acbd2588f722e86d3c455e49bb"
+      "source_sha256": "430da72dfffdd8b2c653b032dbb0ae845384cdd2c787dadb94f55e26b454e71c"
     },
     {
       "id": "RC05",
@@ -1556,7 +1556,7 @@
         "reason": "spread requires plain struct without whole teardown"
       },
       "status": "NotRun",
-      "source_sha256": "08a27dc1d1e8c236ed8da33820183593db589d3113cf79bd36309698a20f4c29"
+      "source_sha256": "3352b1c63247d1518d57bdb71b55a56e96a6ea25bf9479274a8061456d8adecb"
     },
     {
       "id": "RC06",
@@ -1576,7 +1576,7 @@
         "field": "x"
       },
       "status": "NotRun",
-      "source_sha256": "082878aafd5182db105337919094c2c45220fbf6dd00bff93b6ed04b6e994d73"
+      "source_sha256": "7995de2717b06e43ae553d672e2cfb70b54b87a0af18af4ac4ab871e03515870"
     },
     {
       "id": "RC07",
@@ -1596,7 +1596,7 @@
         "field": "z"
       },
       "status": "NotRun",
-      "source_sha256": "13a5d4e46c7287d882f6f0c3196e2ea1f314b3502dd5edabc39c61578c735eba"
+      "source_sha256": "73f385dcb6100223a4ab541d2ab4fef08b2189e687924dec6358c60d8f94fe60"
     },
     {
       "id": "RC08",
@@ -1616,7 +1616,7 @@
         "reason": "contextual record lacks a unique nominal type"
       },
       "status": "NotRun",
-      "source_sha256": "f4964858bdf2111be3e59d061b705247a41181ff891a4c4fec1db55746a89a8a"
+      "source_sha256": "9ba42da3e038bd5932bb61115be2ec6e0372c3f508571540480679d8dc3291a4"
     },
     {
       "id": "RC09",
@@ -1641,7 +1641,7 @@
         ]
       },
       "status": "NotRun",
-      "source_sha256": "9aa710441f121446ef44ec00d209778c2b920f57c28930663379959719f5a11a"
+      "source_sha256": "62208f081e440f0d9ae68c52bbc8ad82b09a73f4b02eb5c0655bc4d94e827877"
     },
     {
       "id": "RC10",
@@ -1661,14 +1661,14 @@
         "exit_code": 2
       },
       "status": "NotRun",
-      "source_sha256": "31a15cd16c3d466e33659d298d59865cab0fe6c99d2795ec36e6a60da693f743"
+      "source_sha256": "fcf26758ba492d16774d4aac155ce875d1b6619cb33ecad64989d712404ec9f4"
     },
     {
       "id": "RC11",
       "path": "conformance/cases/record/RC11.zil",
       "kind": "reject",
       "phase": "parse",
-      "diagnostic": "E-PARSE-RECORD-BLOCK",
+      "diagnostic": "E-PARSE-FN-ARROW-BLOCK",
       "requirements": [
         "ZIL-RECORD"
       ],
@@ -1676,12 +1676,12 @@
         "V11"
       ],
       "owner": "T01",
-      "description": "箭头后裸大括号始终是块",
+      "description": "箭头后裸大括号始终是块（且 fn => { ... } 已禁用，上下文记录需用 .{}）",
       "expected": {
-        "reason": "record in arrow body must be parenthesized"
+        "reason": "fn arrow shorthand rejects block body; contextual records use .{ ... }"
       },
       "status": "NotRun",
-      "source_sha256": "1385722f94db2fff435210df65abadfca5f209f7be371b4094e9090bd89d323a"
+      "source_sha256": "abbbac7834d659bfe5ae7875bb14c7dfde9d7628b96267ea07352b8ba1569a38"
     },
     {
       "id": "RC12",
@@ -1701,7 +1701,7 @@
         "reason": "spread must precede explicit fields"
       },
       "status": "NotRun",
-      "source_sha256": "46ee289ee543cc018d74f1669d8af122ad61c85e9629a5bd53a36717f52bcf62"
+      "source_sha256": "8f21b795e2ef235e21c8bca84b2f0827915188a90e610c7234408a42a4f0134b"
     },
     {
       "id": "RC13",
@@ -1721,7 +1721,7 @@
         "reason": "nominal source and target differ"
       },
       "status": "NotRun",
-      "source_sha256": "b57da198f573f9f66b7213f0877eafe319310f0e5275a8de027a323f5dc81314"
+      "source_sha256": "b4d52b01d44eebfb58b2486ce0cc395b746591b28675d3f6dbe3bc617f3715b7"
     },
     {
       "id": "RC14",
@@ -1741,7 +1741,7 @@
         "field": "y"
       },
       "status": "NotRun",
-      "source_sha256": "1c83b0a10f5b3ae8efe55a3577e360b7c8078bf856142d1cf57507b930eb3cd3"
+      "source_sha256": "fd3571b9018a4264218b497baaef50ae74a176c2737caf288cacdb962321f8c9"
     },
     {
       "id": "RC15",
@@ -1762,7 +1762,7 @@
         "return_value": 42
       },
       "status": "NotRun",
-      "source_sha256": "8e63a2b65f97617a6b9c3858599f8d4285019ac726b82d486f36ab04437a01f4"
+      "source_sha256": "95d110fb5ca9103ad3a69b3da1104c8a65d7b802a3f893853cf61867e27a36a7"
     },
     {
       "id": "PP01",
@@ -1782,7 +1782,7 @@
         "exit_code": 4
       },
       "status": "NotRun",
-      "source_sha256": "ca7653dad219f79e1958b86cfdd36e6b5cb5b51fceee85d52152624b72ce5bc6"
+      "source_sha256": "081b1f1b5700deabcda170c8691675f74f4c2b4ef4ac810c10f3c67d1882fb6a"
     },
     {
       "id": "PP02",
@@ -1804,7 +1804,7 @@
         "target_evaluations": 1
       },
       "status": "NotRun",
-      "source_sha256": "72f6a9b23e373e581ca014985db6a893e1876686ee77ecd86702c4465e91920d"
+      "source_sha256": "906ccc2cc4825d515f60009bb9f169bdc1180a6361de4e87ef26f969d2a13538"
     },
     {
       "id": "PP03",
@@ -1824,7 +1824,7 @@
         "reason": "add(2) lacks its second explicit argument"
       },
       "status": "NotRun",
-      "source_sha256": "f66d8576a039f9fe785a08cb30cc06207d9e205dccc58976f5304f05366c37ff"
+      "source_sha256": "f9c57cf023db2af9060083477ad3e578004673537553ab6c1ef30b929699b46f"
     },
     {
       "id": "PP04",
@@ -1844,7 +1844,7 @@
         "exit_code": 4
       },
       "status": "NotRun",
-      "source_sha256": "9e4a6c1dfbc553c82050e11f56e3fbee82b0ec049b12d5c0dda7d3cb46670a61"
+      "source_sha256": "e17e6508defae5ff8e0cb125b586df45da913dace1195237a61d8e14e35d3e65"
     },
     {
       "id": "PP05",
@@ -1864,7 +1864,7 @@
         "reason": "pipe supplies exactly one argument"
       },
       "status": "NotRun",
-      "source_sha256": "8c8748f2aed3c23ec298bb94beba6921abd354505c7181af453bdfd018bd4ee2"
+      "source_sha256": "e9359d91499219f13e7fe3b40257e517d0360d78d6037a0cafbc52f2045f21cf"
     },
     {
       "id": "PP06",
@@ -1884,7 +1884,7 @@
         "exit_code": 5
       },
       "status": "NotRun",
-      "source_sha256": "0db2b845c09ebc65d4deca5d32715d184063474936bfda5383fe4c357162ce19"
+      "source_sha256": "15c0e61d8872bf8aebf4d7be935dc552d5b9018e9918ac77508b3e4b0c59a9d8"
     },
     {
       "id": "PP07",
@@ -1905,7 +1905,7 @@
         "spread_evaluations": 1
       },
       "status": "NotRun",
-      "source_sha256": "3ebbd63998f71fdbbc35792c60285797394a9dd99e67daaa38d945d71a773238"
+      "source_sha256": "b81d4ca374f0995ebdf5d83ed00ea2d6c00f252c80cd15330efcc0974b5d0ee5"
     },
     {
       "id": "PP08",
@@ -1925,7 +1925,7 @@
         "reason": "only statically shaped tuples spread"
       },
       "status": "NotRun",
-      "source_sha256": "cabd681ae034ad507621fa9741720e4f4f0c2770ac4163d8cc5c8838a2113bad"
+      "source_sha256": "57b27d336d465386d508c5689a33a2ccbd324d27364f2c403a9aad967c500e3f"
     },
     {
       "id": "PP09",
@@ -1945,7 +1945,7 @@
         "exit_code": 7
       },
       "status": "NotRun",
-      "source_sha256": "980bfcbebe33c0b606c3c9447ab945a5a469674ae1ba095ac230d9ee303e20b8"
+      "source_sha256": "7c6bd496c6ae1b20d7eb3ccc1e6dc852c3f1106fec8f1a1c1eb6e27a7359251f"
     },
     {
       "id": "PP10",
@@ -1965,7 +1965,7 @@
         "reason": "parenthesize a lambda on pipe RHS"
       },
       "status": "NotRun",
-      "source_sha256": "b16c7cac5b08eedb99cbcc092e77e4e11a84b9ea7b71523e501b6a36863d2f35"
+      "source_sha256": "5b22b8d09b06c37ce949bbd3ce41cbbb7c204fab94c5023d90461e4c04718b2a"
     },
     {
       "id": "PP11",
@@ -1985,7 +1985,7 @@
         "exit_code": 6
       },
       "status": "NotRun",
-      "source_sha256": "753ba1acbac78bed08a416594bd71cebb4a8d755fe5e1ab15500ad3fd82d6661"
+      "source_sha256": "c630828cdbce20f21101b6c22266fa0cefe9fc5b90a6f144212b2208a76c1c2e"
     },
     {
       "id": "PP12",
@@ -2005,7 +2005,7 @@
         "reason": "error union is not i32"
       },
       "status": "NotRun",
-      "source_sha256": "406520bf3f091d8fe16046dde2c53d631080d2aedbf5fd9a2d7fff5cb072a193"
+      "source_sha256": "1c2a600ac8bf12ac2deca66b31a01585ba2285f1e209b5f4c01462637e2a707d"
     },
     {
       "id": "PP13",
@@ -2026,7 +2026,7 @@
         "call_count": 1
       },
       "status": "NotRun",
-      "source_sha256": "e4486d6203efef6c5a0456cfa8723f166ecae57b0cc5cdd8773501e8affbd910"
+      "source_sha256": "30165af85769340f0825eab0b997c0917f225c495563591d14b2d1f0b2341b09"
     },
     {
       "id": "PP14",
@@ -2046,7 +2046,7 @@
         "reason": "function pointer itself is not an error union"
       },
       "status": "NotRun",
-      "source_sha256": "939530d9ddddf6ead3010f2d2c8041ebd30b2bbc065dcd7d3acdd592a0677612"
+      "source_sha256": "75998ea9f1b80b3429153715ccf7cda775f206aaec944cdfeebb4839c6559f1f"
     },
     {
       "id": "SC01",
@@ -2066,7 +2066,7 @@
         "exit_code": 0
       },
       "status": "NotRun",
-      "source_sha256": "28904433794788cfefa9cb3148c9b54dff824c38fe1d219bbabdcd1633984589"
+      "source_sha256": "c53554f73fe3910c5ed769d2129f95c5228ab98058d3e771401d562b6b29eac9"
     },
     {
       "id": "SC02",
@@ -2086,7 +2086,7 @@
         "reason": "module accepts declarations only"
       },
       "status": "NotRun",
-      "source_sha256": "6e3731881c5d02be188ecc5c949ffb2d00b649ad76f9fc1451d4a683e88a0e24"
+      "source_sha256": "002ed5ceb2ae356900dd30abbfb417b1d236876a00f98a2c25278bbace8b2820"
     },
     {
       "id": "SC03",
@@ -2106,7 +2106,7 @@
         "reason": "duplicate entry declaration"
       },
       "status": "NotRun",
-      "source_sha256": "e017073811c596141bded3328267665f5ae6774feffb455235d061838706745e"
+      "source_sha256": "87504d6a57efdb5bc6ab38b6b0a7d91655097ca9854d5ddebe424f6cff0d9ce1"
     },
     {
       "id": "SC04",
@@ -2126,7 +2126,7 @@
         "reason": "entry result must be void/i32 or supported error union"
       },
       "status": "NotRun",
-      "source_sha256": "4915bcc2ef44648c15baa1c66f997f5c313ac8bc0e17d40f6d93aae0e059123f"
+      "source_sha256": "35202edd074830987bb89d3d6b2178869f607a724578f496b7b507a4d46ff1d8"
     },
     {
       "id": "SC05",
@@ -2146,7 +2146,7 @@
         "reason": "module accepts declarations only"
       },
       "status": "NotRun",
-      "source_sha256": "914b49e1bbe6a1725a5b349dadd682d63f3b389a2531fdd59a4f40b975ee989e"
+      "source_sha256": "c0a37093cd190a675d22a5947f8fe6f2735bb67ffa56339403023c7f159165bc"
     }
   ]
 }

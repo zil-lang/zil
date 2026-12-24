@@ -118,304 +118,304 @@ fn expect_safe_reject(dir: &Path, name: &str, src: &str, expected_tokens: &[&str
 }
 
 const COMPREHENSIVE_TRY_JOIN_SRC: &str = r#"
-import std.task
+import std.task;
 
 struct Payload<@a> {
-    val: i64;
-    drops: AtomicI32^a;
+    val: i64,
+    drops: AtomicI32^a,
 }
 
 impl<@a> Drop for Payload<@a> {
     fn drop(self: Self~) {
-        let _ = atomic_fetch_add_ordered(self.drops, 1, MemoryOrder.SeqCst)
+        let _ = atomic_fetch_add_ordered(self.drops, 1, MemoryOrder.SeqCst);
     }
 }
 
 struct ErrVal<@a> {
-    code: i64;
-    drops: AtomicI32^a;
+    code: i64,
+    drops: AtomicI32^a,
 }
 
 impl<@a> Drop for ErrVal<@a> {
     fn drop(self: Self~) {
-        let _ = atomic_fetch_add_ordered(self.drops, 1, MemoryOrder.SeqCst)
+        let _ = atomic_fetch_add_ordered(self.drops, 1, MemoryOrder.SeqCst);
     }
 }
 
 struct LocalOnly {
-    base: i64;
+    base: i64,
 }
 
 impl !Send for LocalOnly {}
 
 fn case_both_ok_a_first<@a>(p_drops: AtomicI32^a) -> i32 {
-    let sig_b = task.Signal.new()
+    let sig_b = task.Signal.new();
     let w = go {
-        task.sleep_ms(5)
+        task.sleep_ms(5);
         sig_b.fire()
-    }
+    };
     let res = task.try_join(
         () -> Payload<@a>!i64 => {
-            yield_now()
-            return .ok(Payload { val: 10, drops: p_drops })
+            yield_now();
+            return .ok(Payload { val: 10, drops: p_drops });
         },
         () -> Payload<@a>!i64 => {
-            sig_b.wait()
-            return .ok(Payload { val: 32, drops: p_drops })
+            sig_b.wait();
+            return .ok(Payload { val: 32, drops: p_drops });
         },
-    )
-    w.wait()
+    );
+    w.wait();
     res match {
         .ok((a, b)) => {
-            if a.val + b.val != 42 { return 1 }
-            return 0
+            if a.val + b.val != 42 { return 1; }
+            return 0;
         },
-        .err(_) => { return 2 },
-    }
+        .err(_) => { return 2; },
+    };
 }
 
 fn case_both_ok_b_first<@a>(p_drops: AtomicI32^a) -> i32 {
-    let sig_a = task.Signal.new()
+    let sig_a = task.Signal.new();
     let w = go {
-        task.sleep_ms(5)
+        task.sleep_ms(5);
         sig_a.fire()
-    }
+    };
     let res = task.try_join(
         () -> Payload<@a>!i64 => {
-            sig_a.wait()
-            return .ok(Payload { val: 17, drops: p_drops })
+            sig_a.wait();
+            return .ok(Payload { val: 17, drops: p_drops });
         },
         () -> Payload<@a>!i64 => {
-            return .ok(Payload { val: 25, drops: p_drops })
+            return .ok(Payload { val: 25, drops: p_drops });
         },
-    )
-    w.wait()
+    );
+    w.wait();
     res match {
         .ok((a, b)) => {
-            if a.val + b.val != 42 { return 4 }
-            return 0
+            if a.val + b.val != 42 { return 4; }
+            return 0;
         },
-        .err(_) => { return 5 },
-    }
+        .err(_) => { return 5; },
+    };
 }
 
 fn case_a_ok_then_b_err<@a>(p_drops: AtomicI32^a, e_drops: AtomicI32^a) -> i32 {
     let res = task.try_join(
         () -> Payload<@a>!ErrVal<@a> => {
-            return .ok(Payload { val: 99, drops: p_drops })
+            return .ok(Payload { val: 99, drops: p_drops });
         },
         () -> i64!ErrVal<@a> => {
-            task.sleep_ms(4)
-            return .err(ErrVal { code: 77, drops: e_drops })
+            task.sleep_ms(4);
+            return .err(ErrVal { code: 77, drops: e_drops });
         },
-    )
+    );
     // Earlier `.ok(Payload)` from A MUST already have been dropped inside try_join!
-    if atomic_load_ordered(p_drops, MemoryOrder.SeqCst) != 5 { return 7 }
+    if atomic_load_ordered(p_drops, MemoryOrder.SeqCst) != 5 { return 7; }
     res match {
-        .ok(_) => { return 8 },
+        .ok(_) => { return 8; },
         .err(ev) => {
-            if ev.code != 77 { return 9 }
-            return 0
+            if ev.code != 77 { return 9; }
+            return 0;
         },
-    }
+    };
 }
 
 fn case_b_err_cancels_a_to_quiescence<@a>(p_drops: AtomicI32^a, defer_hits: AtomicI32^a) -> i32 {
-    let never_sig = task.Signal.new()
+    let never_sig = task.Signal.new();
     let res = task.try_join(
         () -> i64!i64 => {
-            let held = Payload { val: 5, drops: p_drops }
+            let held = Payload { val: 5, drops: p_drops };
             defer {
-                let _ = atomic_fetch_add_ordered(defer_hits, 1, MemoryOrder.SeqCst)
+                let _ = atomic_fetch_add_ordered(defer_hits, 1, MemoryOrder.SeqCst);
             }
-            never_sig.wait()
-            return .ok(held.val)
+            never_sig.wait();
+            return .ok(held.val);
         },
         () -> i64!i64 => {
-            task.sleep_ms(4)
-            return .err(88i64)
+            task.sleep_ms(4);
+            return .err(88i64);
         },
-    )
-    if atomic_load_ordered(defer_hits, MemoryOrder.SeqCst) != 1 { return 11 }
-    if atomic_load_ordered(p_drops, MemoryOrder.SeqCst) != 6 { return 12 }
+    );
+    if atomic_load_ordered(defer_hits, MemoryOrder.SeqCst) != 1 { return 11; }
+    if atomic_load_ordered(p_drops, MemoryOrder.SeqCst) != 6 { return 12; }
     res match {
-        .ok(_) => { return 13 },
+        .ok(_) => { return 13; },
         .err(c) => {
-            if c != 88 { return 14 }
-            return 0
+            if c != 88 { return 14; }
+            return 0;
         },
-    }
+    };
 }
 
 fn case_a_direct_err_drops_unstarted_b_closure<@a>(p_drops: AtomicI32^a) -> i32 {
-    let unstarted = Payload { val: 123, drops: p_drops }
-    let b_ran = AtomicI32.new(0)
-    let b_ran_ref = b_ran^
+    let unstarted = Payload { val: 123, drops: p_drops };
+    let b_ran = AtomicI32.new(0);
+    let b_ran_ref = b_ran^;
     let res = task.try_join(
-        () -> i64!i64 => { return .err(9i64) },
+        () -> i64!i64 => { return .err(9i64); },
         move() -> i64!i64 => {
-            let _ = atomic_fetch_add_ordered(b_ran_ref, 1, MemoryOrder.SeqCst)
-            return .ok(unstarted.val)
+            let _ = atomic_fetch_add_ordered(b_ran_ref, 1, MemoryOrder.SeqCst);
+            return .ok(unstarted.val);
         },
-    )
-    if atomic_load_ordered(b_ran^, MemoryOrder.SeqCst) != 0 { return 15 }
-    if atomic_load_ordered(p_drops, MemoryOrder.SeqCst) != 7 { return 16 }
+    );
+    if atomic_load_ordered(b_ran^, MemoryOrder.SeqCst) != 0 { return 15; }
+    if atomic_load_ordered(p_drops, MemoryOrder.SeqCst) != 7 { return 16; }
     res match {
-        .ok(_) => { return 17 },
+        .ok(_) => { return 17; },
         .err(c) => {
-            if c != 9 { return 18 }
-            return 0
+            if c != 9 { return 18; }
+            return 0;
         },
-    }
+    };
 }
 
 fn case_parent_cancel_drops_ready_ok_and_drains_sibling<@a>(
     p_drops: AtomicI32^a,
     defer_hits: AtomicI32^a,
 ) -> i32 {
-    let a_ready = task.Signal.new()
-    let never_b = task.Signal.new()
+    let a_ready = task.Signal.new();
+    let never_b = task.Signal.new();
     let parent = go {
         let _ = task.try_join(
             () -> Payload<@a>!i64 => {
-                let p = Payload { val: 55, drops: p_drops }
-                a_ready.fire()
-                return .ok(p)
+                let p = Payload { val: 55, drops: p_drops };
+                a_ready.fire();
+                return .ok(p);
             },
             () -> i64!i64 => {
                 defer {
-                    let _ = atomic_fetch_add_ordered(defer_hits, 1, MemoryOrder.SeqCst)
+                    let _ = atomic_fetch_add_ordered(defer_hits, 1, MemoryOrder.SeqCst);
                 }
-                never_b.wait()
-                return .ok(1i64)
+                never_b.wait();
+                return .ok(1i64);
             },
-        )
-        return 0i64
-    }
-    a_ready.wait()
-    task.sleep_ms(3)
+        );
+        return 0i64;
+    };
+    a_ready.wait();
+    task.sleep_ms(3);
     parent.cancel() match {
         Option.None() => {},
-        Option.Some(_) => { return 19 },
-    }
-    if atomic_load_ordered(defer_hits, MemoryOrder.SeqCst) != 2 { return 20 }
-    if atomic_load_ordered(p_drops, MemoryOrder.SeqCst) != 8 { return 21 }
-    return 0
+        Option.Some(_) => { return 19; },
+    };
+    if atomic_load_ordered(defer_hits, MemoryOrder.SeqCst) != 2 { return 20; }
+    if atomic_load_ordered(p_drops, MemoryOrder.SeqCst) != 8 { return 21; }
+    return 0;
 }
 
 fn case_non_send_local_borrows_and_cell() -> i32 {
-    let local = LocalOnly { base: 100 }
-    let cell = Cell.new(0i64)
-    var out_a: i64 = 0
-    var out_b: i64 = 0
+    let local = LocalOnly { base: 100 };
+    let cell = Cell.new(0i64);
+    var out_a: i64 = 0;
+    var out_b: i64 = 0;
     let res = task.try_join(
         () -> i64!i64 => {
-            cell.set(cell.get() + 10)
-            task.sleep_ms(3)
-            out_a = local.base + cell.get()
-            return .ok(out_a)
+            cell.set(cell.get() + 10);
+            task.sleep_ms(3);
+            out_a = local.base + cell.get();
+            return .ok(out_a);
         },
         () -> i64!i64 => {
-            yield_now()
-            cell.set(cell.get() + 5)
-            out_b = local.base + 7
-            return .ok(out_b)
+            yield_now();
+            cell.set(cell.get() + 5);
+            out_b = local.base + 7;
+            return .ok(out_b);
         },
-    )
+    );
     res match {
         .ok((va, vb)) => {
             if va != out_a || vb != out_b || vb != 107 || cell.get() != 15 || va != 115 {
-                return 22
+                return 22;
             }
-            return 0
+            return 0;
         },
-        .err(_) => { return 23 },
-    }
+        .err(_) => { return 23; },
+    };
 }
 
 fn case_void_payloads_and_churn() -> i32 {
     let r_void_ok = task.try_join(
-        () -> void!i64 => { yield_now(); return .ok(()) },
-        () -> void!i64 => { return .ok(()) },
-    )
+        () -> ()!i64 => { yield_now(); return .ok(()); },
+        () -> ()!i64 => { return .ok(()); },
+    );
     r_void_ok match {
         .ok((_, _)) => {},
-        .err(_) => { return 24 },
-    }
+        .err(_) => { return 24; },
+    };
     let r_void_err = task.try_join(
-        () -> i64!void => { return .err(()) },
-        () -> i64!void => { return .ok(2i64) },
-    )
+        () -> i64!() => { return .err(()); },
+        () -> i64!() => { return .ok(2i64); },
+    );
     r_void_err match {
-        .ok(_) => { return 25 },
+        .ok(_) => { return 25; },
         .err(_) => {},
-    }
+    };
 
-    var iter_i: i64 = 0
+    var iter_i: i64 = 0;
     while iter_i < 200 {
-        let cur = iter_i
+        let cur = iter_i;
         let r = task.try_join(
             () -> i64!i64 => {
-                yield_now()
-                if cur % 4 == 0 { return .err(cur) }
-                return .ok(cur)
+                yield_now();
+                if cur % 4 == 0 { return .err(cur); }
+                return .ok(cur);
             },
             () -> i64!i64 => {
-                yield_now()
-                if cur % 4 == 1 { return .err(cur + 1000) }
-                return .ok(cur * 2)
+                yield_now();
+                if cur % 4 == 1 { return .err(cur + 1000); }
+                return .ok(cur * 2);
             },
-        )
+        );
         r match {
             .ok((a, b)) => {
                 if cur % 4 == 0 || cur % 4 == 1 || a != cur || b != cur * 2 {
-                    return 26
+                    return 26;
                 }
             },
             .err(e) => {
-                if cur % 4 == 0 && e != cur { return 27 }
-                if cur % 4 == 1 && e != cur + 1000 { return 28 }
-                if cur % 4 >= 2 { return 29 }
+                if cur % 4 == 0 && e != cur { return 27; }
+                if cur % 4 == 1 && e != cur + 1000 { return 28; }
+                if cur % 4 >= 2 { return 29; }
             },
-        }
-        iter_i += 1
+        };
+        iter_i += 1;
     }
-    return 0
+    return 0;
 }
 
 fn main() -> i32 {
-    let p_drops = AtomicI32.new(0)
-    let e_drops = AtomicI32.new(0)
-    let defer_hits = AtomicI32.new(0)
+    let p_drops = AtomicI32.new(0);
+    let e_drops = AtomicI32.new(0);
+    let defer_hits = AtomicI32.new(0);
 
-    let c1 = case_both_ok_a_first(p_drops^)
-    if c1 != 0 { return c1 }
-    if atomic_load_ordered(p_drops^, MemoryOrder.SeqCst) != 2 { return 3 }
+    let c1 = case_both_ok_a_first(p_drops^);
+    if c1 != 0 { return c1; }
+    if atomic_load_ordered(p_drops^, MemoryOrder.SeqCst) != 2 { return 3; }
 
-    let c2 = case_both_ok_b_first(p_drops^)
-    if c2 != 0 { return c2 }
-    if atomic_load_ordered(p_drops^, MemoryOrder.SeqCst) != 4 { return 6 }
+    let c2 = case_both_ok_b_first(p_drops^);
+    if c2 != 0 { return c2; }
+    if atomic_load_ordered(p_drops^, MemoryOrder.SeqCst) != 4 { return 6; }
 
-    let c3a = case_a_ok_then_b_err(p_drops^, e_drops^)
-    if c3a != 0 { return c3a }
-    if atomic_load_ordered(e_drops^, MemoryOrder.SeqCst) != 1 { return 10 }
+    let c3a = case_a_ok_then_b_err(p_drops^, e_drops^);
+    if c3a != 0 { return c3a; }
+    if atomic_load_ordered(e_drops^, MemoryOrder.SeqCst) != 1 { return 10; }
 
-    let c3b = case_b_err_cancels_a_to_quiescence(p_drops^, defer_hits^)
-    if c3b != 0 { return c3b }
+    let c3b = case_b_err_cancels_a_to_quiescence(p_drops^, defer_hits^);
+    if c3b != 0 { return c3b; }
 
-    let c3c = case_a_direct_err_drops_unstarted_b_closure(p_drops^)
-    if c3c != 0 { return c3c }
+    let c3c = case_a_direct_err_drops_unstarted_b_closure(p_drops^);
+    if c3c != 0 { return c3c; }
 
-    let c4 = case_parent_cancel_drops_ready_ok_and_drains_sibling(p_drops^, defer_hits^)
-    if c4 != 0 { return c4 }
+    let c4 = case_parent_cancel_drops_ready_ok_and_drains_sibling(p_drops^, defer_hits^);
+    if c4 != 0 { return c4; }
 
-    let c5 = case_non_send_local_borrows_and_cell()
-    if c5 != 0 { return c5 }
+    let c5 = case_non_send_local_borrows_and_cell();
+    if c5 != 0 { return c5; }
 
-    let c6 = case_void_payloads_and_churn()
-    if c6 != 0 { return c6 }
+    let c6 = case_void_payloads_and_churn();
+    if c6 != 0 { return c6; }
 
-    return 0
+    return 0;
 }
 "#;
 
@@ -438,29 +438,29 @@ fn same_task_try_join_success_err_cancel_drop_and_non_send_borrows_native() {
 fn same_task_try_join_zero_go_spawn_and_inline_frame_ir_audit() {
     let dir = temp_dir("zero_go_ir");
     let src = r#"
-import std.task
+import std.task;
 
 fn join_two() -> (i64, i64)!i64 {
     return task.try_join(
         () -> i64!i64 => {
-            yield_now()
-            return .ok(11i64)
+            yield_now();
+            return .ok(11i64);
         },
         () -> i64!i64 => {
-            yield_now()
-            return .ok(31i64)
+            yield_now();
+            return .ok(31i64);
         },
-    )
+    );
 }
 
 fn main() -> i32 {
     join_two() match {
         .ok((a, b)) => {
-            if a + b == 42 { return 0 }
-            return 1
+            if a + b == 42 { return 0; }
+            return 1;
         },
-        .err(_) => { return 2 },
-    }
+        .err(_) => { return 2; },
+    };
 }
 "#;
     let out_bin = dir.join("ir_audit_bin");
@@ -538,90 +538,90 @@ fn main() -> i32 {
 fn same_task_try_join_no_heap_and_ram_budget_verification() {
     let dir = temp_dir("no_heap_ram_budget");
     let src = r#"
-import std.task
+import std.task;
 
 struct WordsEight {
-    a0: i64; a1: i64; a2: i64; a3: i64;
-    a4: i64; a5: i64; a6: i64; a7: i64;
+    a0: i64, a1: i64, a2: i64, a3: i64,
+    a4: i64, a5: i64, a6: i64, a7: i64,
 }
 
 struct WordsBlock {
-    p0: WordsEight; p1: WordsEight; p2: WordsEight; p3: WordsEight;
+    p0: WordsEight, p1: WordsEight, p2: WordsEight, p3: WordsEight,
 }
 
 struct BigBlock {
-    b0: WordsBlock; b1: WordsBlock; b2: WordsBlock; b3: WordsBlock;
-    b4: WordsBlock; b5: WordsBlock; b6: WordsBlock; b7: WordsBlock;
-    b8: WordsBlock; b9: WordsBlock; b10: WordsBlock; b11: WordsBlock;
-    b12: WordsBlock; b13: WordsBlock; b14: WordsBlock; b15: WordsBlock;
+    b0: WordsBlock, b1: WordsBlock, b2: WordsBlock, b3: WordsBlock,
+    b4: WordsBlock, b5: WordsBlock, b6: WordsBlock, b7: WordsBlock,
+    b8: WordsBlock, b9: WordsBlock, b10: WordsBlock, b11: WordsBlock,
+    b12: WordsBlock, b13: WordsBlock, b14: WordsBlock, b15: WordsBlock,
 }
 
 fn make_big(v: i64) -> BigBlock {
-    let p = WordsEight { a0: v, a1: v, a2: v, a3: v, a4: v, a5: v, a6: v, a7: v }
-    let w = WordsBlock { p0: p, p1: p, p2: p, p3: p }
+    let p = WordsEight { a0: v, a1: v, a2: v, a3: v, a4: v, a5: v, a6: v, a7: v };
+    let w = WordsBlock { p0: p, p1: p, p2: p, p3: p };
     return BigBlock {
         b0: w, b1: w, b2: w, b3: w,
         b4: w, b5: w, b6: w, b7: w,
         b8: w, b9: w, b10: w, b11: w,
         b12: w, b13: w, b14: w, b15: w,
-    }
+    };
 }
 
 fn main() -> i32 {
     let r = task.try_join(
         () -> i64!i64 => {
-            let a = make_big(1i64)
-            yield_now()
-            return .ok(a.b0.p0.a0)
+            let a = make_big(1i64);
+            yield_now();
+            return .ok(a.b0.p0.a0);
         },
         () -> i64!i64 => {
-            let b = make_big(2i64)
-            yield_now()
-            return .ok(b.b0.p0.a0)
+            let b = make_big(2i64);
+            yield_now();
+            return .ok(b.b0.p0.a0);
         },
-    )
+    );
     r match {
         .ok((x, y)) => {
-            if x + y == 3 { return 0 }
-            return 1
+            if x + y == 3 { return 0; }
+            return 1;
         },
-        .err(_) => { return 2 },
-    }
+        .err(_) => { return 2; },
+    };
 }
 "#;
     let one_arm_src = r#"
 struct WordsEight {
-    a0: i64; a1: i64; a2: i64; a3: i64;
-    a4: i64; a5: i64; a6: i64; a7: i64;
+    a0: i64, a1: i64, a2: i64, a3: i64,
+    a4: i64, a5: i64, a6: i64, a7: i64,
 }
 
 struct WordsBlock {
-    p0: WordsEight; p1: WordsEight; p2: WordsEight; p3: WordsEight;
+    p0: WordsEight, p1: WordsEight, p2: WordsEight, p3: WordsEight,
 }
 
 struct BigBlock {
-    b0: WordsBlock; b1: WordsBlock; b2: WordsBlock; b3: WordsBlock;
-    b4: WordsBlock; b5: WordsBlock; b6: WordsBlock; b7: WordsBlock;
-    b8: WordsBlock; b9: WordsBlock; b10: WordsBlock; b11: WordsBlock;
-    b12: WordsBlock; b13: WordsBlock; b14: WordsBlock; b15: WordsBlock;
+    b0: WordsBlock, b1: WordsBlock, b2: WordsBlock, b3: WordsBlock,
+    b4: WordsBlock, b5: WordsBlock, b6: WordsBlock, b7: WordsBlock,
+    b8: WordsBlock, b9: WordsBlock, b10: WordsBlock, b11: WordsBlock,
+    b12: WordsBlock, b13: WordsBlock, b14: WordsBlock, b15: WordsBlock,
 }
 
 fn make_big(v: i64) -> BigBlock {
-    let p = WordsEight { a0: v, a1: v, a2: v, a3: v, a4: v, a5: v, a6: v, a7: v }
-    let w = WordsBlock { p0: p, p1: p, p2: p, p3: p }
+    let p = WordsEight { a0: v, a1: v, a2: v, a3: v, a4: v, a5: v, a6: v, a7: v };
+    let w = WordsBlock { p0: p, p1: p, p2: p, p3: p };
     return BigBlock {
         b0: w, b1: w, b2: w, b3: w,
         b4: w, b5: w, b6: w, b7: w,
         b8: w, b9: w, b10: w, b11: w,
         b12: w, b13: w, b14: w, b15: w,
-    }
+    };
 }
 
 fn main() -> i32 {
-    let a = make_big(1i64)
-    yield_now()
-    if a.b0.p0.a0 == 1 { return 0 }
-    return 1
+    let a = make_big(1i64);
+    yield_now();
+    if a.b0.p0.a0 == 1 { return 0; }
+    return 1;
 }
 "#;
     let rep_one = compile_source(
@@ -778,55 +778,55 @@ fn sequential_suspending_children_ram_budget_matches_llvm_physical_frame() {
     let dir = temp_dir("seq_children_ram_budget");
     let seq_src = r#"
 struct WordsEight {
-    a0: i64; a1: i64; a2: i64; a3: i64;
-    a4: i64; a5: i64; a6: i64; a7: i64;
+    a0: i64, a1: i64, a2: i64, a3: i64,
+    a4: i64, a5: i64, a6: i64, a7: i64,
 }
 
 struct WordsBlock {
-    p0: WordsEight; p1: WordsEight; p2: WordsEight; p3: WordsEight;
+    p0: WordsEight, p1: WordsEight, p2: WordsEight, p3: WordsEight,
 }
 
 struct BigBlock {
-    b0: WordsBlock; b1: WordsBlock; b2: WordsBlock; b3: WordsBlock;
-    b4: WordsBlock; b5: WordsBlock; b6: WordsBlock; b7: WordsBlock;
-    b8: WordsBlock; b9: WordsBlock; b10: WordsBlock; b11: WordsBlock;
-    b12: WordsBlock; b13: WordsBlock; b14: WordsBlock; b15: WordsBlock;
+    b0: WordsBlock, b1: WordsBlock, b2: WordsBlock, b3: WordsBlock,
+    b4: WordsBlock, b5: WordsBlock, b6: WordsBlock, b7: WordsBlock,
+    b8: WordsBlock, b9: WordsBlock, b10: WordsBlock, b11: WordsBlock,
+    b12: WordsBlock, b13: WordsBlock, b14: WordsBlock, b15: WordsBlock,
 }
 
 fn make_big(v: i64) -> BigBlock {
-    let p = WordsEight { a0: v, a1: v, a2: v, a3: v, a4: v, a5: v, a6: v, a7: v }
-    let w = WordsBlock { p0: p, p1: p, p2: p, p3: p }
+    let p = WordsEight { a0: v, a1: v, a2: v, a3: v, a4: v, a5: v, a6: v, a7: v };
+    let w = WordsBlock { p0: p, p1: p, p2: p, p3: p };
     return BigBlock {
         b0: w, b1: w, b2: w, b3: w,
         b4: w, b5: w, b6: w, b7: w,
         b8: w, b9: w, b10: w, b11: w,
         b12: w, b13: w, b14: w, b15: w,
-    }
+    };
 }
 
 fn child_a(v: i64) -> i64 {
-    let a = make_big(v)
-    yield_now()
-    return a.b0.p0.a0 + a.b15.p3.a7
+    let a = make_big(v);
+    yield_now();
+    return a.b0.p0.a0 + a.b15.p3.a7;
 }
 
 fn child_b(v: i64) -> i64 {
-    let b = make_big(v)
-    yield_now()
-    return b.b0.p0.a0 + b.b15.p3.a7
+    let b = make_big(v);
+    yield_now();
+    return b.b0.p0.a0 + b.b15.p3.a7;
 }
 
 fn main() -> i32 {
-    let x = child_a(1i64)
-    let y = child_b(2i64)
+    let x = child_a(1i64);
+    let y = child_b(2i64);
     let cb = () -> i64 => {
-        let c = make_big(3i64)
-        yield_now()
-        return c.b0.p0.a0
-    }
-    let z = cb()
-    if x + y + z == 9 { return 0 }
-    return 1
+        let c = make_big(3i64);
+        yield_now();
+        return c.b0.p0.a0;
+    };
+    let z = cb();
+    if x + y + z == 9 { return 0; }
+    return 1;
 }
 "#;
     let rep_ok = compile_source(
@@ -992,23 +992,23 @@ fn same_task_try_join_safety_negatives() {
         &dir,
         "neg_overlapping_mut_borrows",
         r#"
-import std.task
+import std.task;
 
 fn main() -> i32 {
-    var x: i64 = 0
+    var x: i64 = 0;
     let _ = task.try_join(
         () -> i64!i64 => {
-            x += 1
-            yield_now()
-            return .ok(x)
+            x += 1;
+            yield_now();
+            return .ok(x);
         },
         () -> i64!i64 => {
-            x += 2
-            yield_now()
-            return .ok(x)
+            x += 2;
+            yield_now();
+            return .ok(x);
         },
-    )
-    return 0
+    );
+    return 0;
 }
 "#,
         &["borrow", "conflict", "exclusive", "mut", "e-"],
@@ -1019,16 +1019,16 @@ fn main() -> i32 {
         &dir,
         "neg_try_join_in_sync_block",
         r#"
-import std.task
+import std.task;
 
 fn main() -> i32 {
     sync {
         let _ = task.try_join(
-            () -> i64!i64 => { yield_now(); return .ok(1i64) },
-            () -> i64!i64 => { return .ok(2i64) },
-        )
+            () -> i64!i64 => { yield_now(); return .ok(1i64); },
+            () -> i64!i64 => { return .ok(2i64); },
+        );
     }
-    return 0
+    return 0;
 }
 "#,
         &["sync", "suspend"],
@@ -1039,18 +1039,18 @@ fn main() -> i32 {
         &dir,
         "neg_try_join_in_with_sync",
         r#"
-import std.task
+import std.task;
 
 fn bad() -> (i64, i64)!i64 with sync {
     return task.try_join(
-        () -> i64!i64 => { yield_now(); return .ok(1i64) },
-        () -> i64!i64 => { return .ok(2i64) },
-    )
+        () -> i64!i64 => { yield_now(); return .ok(1i64); },
+        () -> i64!i64 => { return .ok(2i64); },
+    );
 }
 
 fn main() -> i32 {
-    let _ = bad()
-    return 0
+    let _ = bad();
+    return 0;
 }
 "#,
         &["sync", "suspend"],
@@ -1061,16 +1061,16 @@ fn main() -> i32 {
         &dir,
         "neg_try_join_in_defer",
         r#"
-import std.task
+import std.task;
 
 fn main() -> i32 {
     defer {
         let _ = task.try_join(
-            () -> i64!i64 => { yield_now(); return .ok(1i64) },
-            () -> i64!i64 => { return .ok(2i64) },
-        )
+            () -> i64!i64 => { yield_now(); return .ok(1i64); },
+            () -> i64!i64 => { return .ok(2i64); },
+        );
     }
-    return 0
+    return 0;
 }
 "#,
         &["defer", "suspend"],
@@ -1081,23 +1081,23 @@ fn main() -> i32 {
         &dir,
         "neg_sync_only_across_try_join",
         r#"
-import std.task
+import std.task;
 
 fn main() -> i32 {
     mutex_create(1i64) match {
         .ok(m) => {
-            var g = mutex_lock(m^)
+            var g = mutex_lock(m^);
             let _ = task.try_join(
-                () -> i64!i64 => { yield_now(); return .ok(1i64) },
-                () -> i64!i64 => { return .ok(2i64) },
-            )
-            let v = mutex_value(g~).*
-            mutex_unlock(g)
-            if v == 1 { return 0 }
-            return 1
+                () -> i64!i64 => { yield_now(); return .ok(1i64); },
+                () -> i64!i64 => { return .ok(2i64); },
+            );
+            let v = mutex_value(g~).*;
+            mutex_unlock(g);
+            if v == 1 { return 0; }
+            return 1;
         },
-        .err(_) => { return 2 },
-    }
+        .err(_) => { return 2; },
+    };
 }
 "#,
         &["cannot be held live across a suspend point"],
@@ -1107,19 +1107,19 @@ fn main() -> i32 {
         &dir,
         "pos_sync_only_without_try_join",
         r#"
-import std.task
+import std.task;
 
 fn main() -> i32 {
     mutex_create(1i64) match {
         .ok(m) => {
-            var g = mutex_lock(m^)
-            let v = mutex_value(g~).*
-            mutex_unlock(g)
-            if v == 1 { return 0 }
-            return 1
+            var g = mutex_lock(m^);
+            let v = mutex_value(g~).*;
+            mutex_unlock(g);
+            if v == 1 { return 0; }
+            return 1;
         },
-        .err(_) => { return 2 },
-    }
+        .err(_) => { return 2; },
+    };
 }
 "#,
         &CompileOptions {
@@ -1139,25 +1139,25 @@ fn main() -> i32 {
         &dir,
         "neg_local_borrow_escape_through_try_join",
         r#"
-import std.task
+import std.task;
 
 fn bad<@a>(p: i64^a) -> i64^a {
-    let local: i64 = 7
+    let local: i64 = 7;
     let r = task.try_join(
-        () -> i64^a!i64 => { return .ok(local^) },
-        () -> i64^a!i64 => { return .ok(p) },
-    )
+        () -> i64^a!i64 => { return .ok(local^); },
+        () -> i64^a!i64 => { return .ok(p); },
+    );
     r match {
-        .ok((a, _)) => { return a },
-        .err(_) => { return p },
-    }
+        .ok((a, _)) => { return a; },
+        .err(_) => { return p; },
+    };
 }
 
 fn main() -> i32 {
-    let x: i64 = 1
-    let y = bad(x^)
-    if y.* == 1 { return 0 }
-    return 1
+    let x: i64 = 1;
+    let y = bad(x^);
+    if y.* == 1 { return 0; }
+    return 1;
 }
 "#,
         &["returnslocalborrow", "regionescape", "borrow", "e-safety"],
@@ -1168,25 +1168,25 @@ fn main() -> i32 {
         &dir,
         "neg_unannotated_ref_escape_through_try_join",
         r#"
-import std.task
+import std.task;
 
 fn bad<@a>(pa: i64^a, pu: i64^) -> i64^a {
     let r = task.try_join(
-        () -> i64^a!i64 => { return .ok(pu) },
-        () -> i64^a!i64 => { return .ok(pa) },
-    )
+        () -> i64^a!i64 => { return .ok(pu); },
+        () -> i64^a!i64 => { return .ok(pa); },
+    );
     r match {
-        .ok((a, _)) => { return a },
-        .err(_) => { return pa },
-    }
+        .ok((a, _)) => { return a; },
+        .err(_) => { return pa; },
+    };
 }
 
 fn main() -> i32 {
-    let x: i64 = 1
-    let y: i64 = 2
-    let z = bad(x^, y^)
-    if z.* == 1 { return 0 }
-    return 1
+    let x: i64 = 1;
+    let y: i64 = 2;
+    let z = bad(x^, y^);
+    if z.* == 1 { return 0; }
+    return 1;
 }
 "#,
         &["regionescape", "region", "e-safety", "e-type-mismatch"],
@@ -1202,16 +1202,16 @@ fn same_task_try_join_raw_wire_tamper_rejected_by_zil_check() {
     let src = r#"
 fn main() -> i32 {
     let r = async_try_join(
-        () -> i64!i64 => { yield_now(); return .ok(1i64) },
-        () -> i64!i64 => { return .ok(2i64) },
-    )
+        () -> i64!i64 => { yield_now(); return .ok(1i64); },
+        () -> i64!i64 => { return .ok(2i64); },
+    );
     r match {
         .ok((a, b)) => {
-            if a + b == 3 { return 0 }
-            return 1
+            if a + b == 3 { return 0; }
+            return 1;
         },
-        .err(_) => { return 2 },
-    }
+        .err(_) => { return 2; },
+    };
 }
 "#;
     let lowered = zil_typeck::lower_source("tamper_try_join.zil", src).expect("lowers");
@@ -1278,16 +1278,16 @@ fn same_task_try_join_win64_ir_preflight() {
     let src = r#"
 fn main() -> i32 {
     let r = async_try_join(
-        () -> i64!i64 => { yield_now(); return .ok(20i64) },
-        () -> i64!i64 => { yield_now(); return .ok(22i64) },
-    )
+        () -> i64!i64 => { yield_now(); return .ok(20i64); },
+        () -> i64!i64 => { yield_now(); return .ok(22i64); },
+    );
     r match {
         .ok((a, b)) => {
-            if a + b == 42 { return 0 }
-            return 1
+            if a + b == 42 { return 0; }
+            return 1;
         },
-        .err(_) => { return 2 },
-    }
+        .err(_) => { return 2; },
+    };
 }
 "#;
     let su = SourceUnit::new(FileId(0), ModuleId(0), "win64_tj.zil", src);
@@ -1453,16 +1453,16 @@ fn linux_asan_lsan_and_tsan_same_task_try_join() {
 fn same_task_try_join_parent_cancel_during_err_drain_native() {
     let dir = temp_dir("parent_cancel_phase1");
     let src = r#"
-import std.task
+import std.task;
 
 struct ErrToken<@a> {
-    flag: AtomicI32^a;
-    tag: i64;
+    flag: AtomicI32^a,
+    tag: i64,
 }
 
 impl<@a> Drop for ErrToken<@a> {
     fn drop(self~) {
-        let _ = atomic_fetch_add_ordered(self.flag, 1, MemoryOrder.SeqCst)
+        let _ = atomic_fetch_add_ordered(self.flag, 1, MemoryOrder.SeqCst);
     }
 }
 
@@ -1477,62 +1477,62 @@ fn run_case<@a>(
         let r = task.try_join(
             () -> i64!ErrToken<@a> => {
                 while atomic_load_ordered(sub_started, MemoryOrder.SeqCst) == 0 {
-                    yield_now()
+                    yield_now();
                 }
-                let _ = atomic_fetch_add_ordered(err_sent, 1, MemoryOrder.SeqCst)
-                return .err(ErrToken::<@a> { flag: err_drops, tag: 77i64 })
+                let _ = atomic_fetch_add_ordered(err_sent, 1, MemoryOrder.SeqCst);
+                return .err(ErrToken::<@a> { flag: err_drops, tag: 77i64 });
             },
             () -> i64!ErrToken<@a> => {
                 defer {
-                    let _ = atomic_fetch_add_ordered(arm1_cleaned, 1, MemoryOrder.SeqCst)
+                    let _ = atomic_fetch_add_ordered(arm1_cleaned, 1, MemoryOrder.SeqCst);
                 }
                 let sub = go {
-                    let _ = atomic_fetch_add_ordered(sub_started, 1, MemoryOrder.SeqCst)
+                    let _ = atomic_fetch_add_ordered(sub_started, 1, MemoryOrder.SeqCst);
                     while atomic_load_ordered(gate_open, MemoryOrder.SeqCst) == 0 {}
                     yield_now()
-                }
-                sub.wait()
-                return .ok(99i64)
+                };
+                sub.wait();
+                return .ok(99i64);
             },
-        )
+        );
         r match {
-            .ok(_) => { return 10i64 },
-            .err(_) => { return 20i64 },
+            .ok(_) => { return 10i64; },
+            .err(_) => { return 20i64; },
         }
-    }
+    };
 
     // Wait until arm1's sub-task is running (holding arm1 open during drain) AND arm0 returned .err!
     while atomic_load_ordered(sub_started, MemoryOrder.SeqCst) == 0 || atomic_load_ordered(err_sent, MemoryOrder.SeqCst) == 0 {
-        yield_now()
+        yield_now();
     }
     // Give `tj_task` a moment to suspend inside `try_join` phase == 1 (draining arm1).
-    task.sleep_ms(10)
+    task.sleep_ms(10);
 
     // Release `gate_open` shortly AFTER `tj_task.cancel()` sets parent cancel during phase == 1.
     let opener = go {
-        task.sleep_ms(15)
-        let _ = atomic_fetch_add_ordered(gate_open, 1, MemoryOrder.SeqCst)
-    }
+        task.sleep_ms(15);
+        let _ = atomic_fetch_add_ordered(gate_open, 1, MemoryOrder.SeqCst);
+    };
 
-    let outcome = tj_task.cancel()
-    opener.wait()
+    let outcome = tj_task.cancel();
+    opener.wait();
 
     outcome match {
-        Option.Some(_) => { return 1 },
+        Option.Some(_) => { return 1; },
         Option.None() => {},
-    }
-    if atomic_load_ordered(err_drops, MemoryOrder.SeqCst) != 1 { return 2 }
-    if atomic_load_ordered(arm1_cleaned, MemoryOrder.SeqCst) != 1 { return 3 }
-    return 0
+    };
+    if atomic_load_ordered(err_drops, MemoryOrder.SeqCst) != 1 { return 2; }
+    if atomic_load_ordered(arm1_cleaned, MemoryOrder.SeqCst) != 1 { return 3; }
+    return 0;
 }
 
 fn main() -> i32 {
-    let sub_started = AtomicI32.new(0)
-    let err_sent = AtomicI32.new(0)
-    let gate_open = AtomicI32.new(0)
-    let err_drops = AtomicI32.new(0)
-    let arm1_cleaned = AtomicI32.new(0)
-    return run_case(sub_started^, err_sent^, gate_open^, err_drops^, arm1_cleaned^)
+    let sub_started = AtomicI32.new(0);
+    let err_sent = AtomicI32.new(0);
+    let gate_open = AtomicI32.new(0);
+    let err_drops = AtomicI32.new(0);
+    let arm1_cleaned = AtomicI32.new(0);
+    return run_case(sub_started^, err_sent^, gate_open^, err_drops^, arm1_cleaned^);
 }
 "#;
     // Dual backend × O0/O2

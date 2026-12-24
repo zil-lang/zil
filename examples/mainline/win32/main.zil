@@ -1,2 +1,2 @@
-import platform
-fn main() -> i32 { return platform.run(0) }
+import platform;
+fn main() -> i32 { return platform.run(0); }

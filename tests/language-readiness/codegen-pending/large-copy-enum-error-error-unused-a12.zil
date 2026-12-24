@@ -1,1 +1,1 @@
-type Big=[[[[[[[[[[[[[u8;1];2];2];2];2];2];2];2];2];2];2];2];2];fn keep(e:Big!bool)->Big!bool{return e}fn main()->i32{let answer=keep(true);return 0}
+type Big=[[[[[[[[[[[[[u8;1];2];2];2];2];2];2];2];2];2];2];2];2];fn keep(e:Big!bool)->Big!bool{return e;}fn main()->i32{let answer=keep(.err(true));return 0;}

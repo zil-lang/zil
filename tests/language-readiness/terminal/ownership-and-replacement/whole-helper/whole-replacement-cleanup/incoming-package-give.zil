@@ -1,5 +1,5 @@
-struct R{code:i32}
-struct P{owner:R;n:i32}
-fn reset(target:P~,replacement:P){target.*=replacement}
-fn incoming(input:P)->R{var packet=P{owner:R{code:65},n:0};reset(packet~,input);return packet.owner}
-fn main()->i32{let owner=incoming(P{owner:R{code:66},n:42});return owner.code-24}
+struct R{code:i32,}
+struct P{owner:R,n:i32,}
+fn reset(target:P~,replacement:P){target.*=replacement;}
+fn incoming(input:P)->R{var packet=P{owner:R{code:65},n:0};reset(packet~,input);return packet.owner;}
+fn main()->i32{let owner=incoming(P{owner:R{code:66},n:42});return owner.code-24;}

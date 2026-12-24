@@ -1,23 +1,23 @@
 extern "C" fn putchar(c:i32)->i32;
-struct Mark{code:i32}
-impl Drop for Mark{fn drop(self~) {unsafe{putchar(self.code)}}}
-enum Fault{Stopped}
-struct Refs<@a>{pointer:i32^a}
-struct Job<@a>{bytes:Vec<u8>;mark:Mark;refs:Refs<@a>}
-fn relay<@a>(job:Job<@a>)->Job<@a>{return job}
+struct Mark{code:i32,}
+impl Drop for Mark{fn drop(self~) {unsafe{putchar(self.code);}}}
+enum Fault{Stopped,}
+struct Refs<@a>{pointer:i32^a,}
+struct Job<@a>{bytes:Vec<u8>,mark:Mark,refs:Refs<@a>,}
+fn relay<@a>(job:Job<@a>)->Job<@a>{return job;}
 fn stop<@a>(pointer:i32^a)->i32!Fault{
-    var bytes=Vec.new()
-    bytes.reserve(1)
-    bytes.push(65u8)
-    let job=Job::<@a>{bytes:bytes,mark:Mark{code:70},refs:Refs::<@a>{pointer:pointer}}
-    let moved=relay(job)
-    if moved.refs.pointer.*!=7{return 3}
-    return Fault.Stopped
+    var bytes=Vec.new();
+    bytes.reserve(1);
+    bytes.push(65u8);
+    let job=Job::<@a>{bytes:bytes,mark:Mark{code:70},refs:Refs::<@a>{pointer:pointer}};
+    let moved=relay(job);
+    if moved.refs.pointer.*!=7{return 3;}
+    return Fault.Stopped;
 }
 fn main()->i32{
-    var value=7
-    stop(value^) match {.ok(_)=>{return 1},.err(_)=>{}}
-    value=9
-    if value==9{return 0}
-    return 2
+    var value=7;
+    stop(value^) match {.ok(_)=>{return 1;},.err(_)=>{}};
+    value=9;
+    if value==9{return 0;}
+    return 2;
 }

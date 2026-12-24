@@ -9,11 +9,11 @@ extern "C" fn component_drop(code:i32);
 extern "C" fn component_after();
 extern "C" fn putchar(code:i32)->i32;
 
-pub fn emit(code:i32) { unsafe { putchar(code) } }
-pub fn dropped(code:i32) { unsafe { component_drop(code) } }
-pub fn mode()->i32 { unsafe { return component_mode() } }
-pub fn after() { unsafe { component_after() } }
-pub fn pump(value:i32)->i32 { unsafe { return component_pump(value) } }
+pub fn emit(code:i32) { unsafe { putchar(code); } }
+pub fn dropped(code:i32) { unsafe { component_drop(code); } }
+pub fn mode()->i32 { unsafe { return component_mode(); } }
+pub fn after() { unsafe { component_after(); } }
+pub fn pump(value:i32)->i32 { unsafe { return component_pump(value); } }
 pub fn run<F:Fn~(i32)->i32,B:Fn()->i32>(callback:F~,body:B)->(bool,i32) {
-    unsafe { return c_with_callback(component_register,component_close,callback,body) }
+    unsafe { return c_with_callback(component_register,component_close,callback,body); }
 }

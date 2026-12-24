@@ -141,35 +141,35 @@ fn yield_now_nested_3_level_chain_and_loop_native() {
     let dir = temp_dir("nested_chain");
     let src = r#"
 fn leaf(x: i64) -> i64 {
-    yield_now()
-    let y = x + 3
-    yield_now()
-    return y
+    yield_now();
+    let y = x + 3;
+    yield_now();
+    return y;
 }
 
 fn mid(n: i64) -> i64 {
-    var sum: i64 = 0
-    var i: i64 = 0
+    var sum: i64 = 0;
+    var i: i64 = 0;
     while i < n {
-        sum = sum + leaf(i)
-        yield_now()
-        i = i + 1
+        sum = sum + leaf(i);
+        yield_now();
+        i = i + 1;
     }
-    return sum
+    return sum;
 }
 
 fn outer() -> i64 {
-    let a = mid(4)
-    yield_now()
-    let b = leaf(10)
-    return a + b
+    let a = mid(4);
+    yield_now();
+    let b = leaf(10);
+    return a + b;
 }
 
 fn main() -> i32 {
-    yield_now()
-    let total = outer()
+    yield_now();
+    let total = outer();
     // mid(4) = (0+3) + (1+3) + (2+3) + (3+3) = 18; leaf(10) = 13; total = 31
-    return i32(total)
+    return i32(total);
 }
 "#;
     let ir = run_dual_native(&dir, "nested_chain", src, 31);
@@ -191,32 +191,32 @@ fn stable_frame_address_preserved_across_suspend_points_native() {
     let dir = temp_dir("stable_frame");
     let src = r#"
 fn bump_async(p: i64~) {
-    yield_now()
-    p.* = p.* + 15
-    yield_now()
+    yield_now();
+    p.* = p.* + 15;
+    yield_now();
 }
 
 fn main() -> i32 {
-    var x: i64 = 10
-    let a0 = x.^&.addr()
-    yield_now()
-    let a1 = x.^&.addr()
+    var x: i64 = 10;
+    let a0 = x.^&.addr();
+    yield_now();
+    let a1 = x.^&.addr();
     if a0 != a1 {
-        return 1
+        return 1;
     }
     if true {
-        let r: i64~ = x~
-        yield_now()
-        r.* = r.* + 7
-        yield_now()
-        bump_async(r)
+        let r: i64~ = x~;
+        yield_now();
+        r.* = r.* + 7;
+        yield_now();
+        bump_async(r);
     }
-    let a2 = x.^&.addr()
+    let a2 = x.^&.addr();
     if a0 != a2 {
-        return 2
+        return 2;
     }
     // 10 + 7 + 15 = 32
-    return i32(x)
+    return i32(x);
 }
 "#;
     run_dual_native(&dir, "stable_frame", src, 32);
@@ -228,28 +228,28 @@ fn direct_abi_zero_frame_overhead_and_sync_block_native() {
     let dir = temp_dir("direct_abi");
     let src = r#"
 fn pure_add(a: i64, b: i64) -> i64 with sync {
-    return a + b
+    return a + b;
 }
 
 fn pure_mul(a: i64, b: i64) -> i64 {
-    return a * b
+    return a * b;
 }
 
 fn async_driver(x: i64) -> i64 {
     let v1 = sync {
-        let s = pure_add(x, 4)
+        let s = pure_add(x, 4);
         pure_mul(s, 3)
-    }
-    yield_now()
+    };
+    yield_now();
     let v2 = sync {
         pure_add(v1, 5)
-    }
-    return v2
+    };
+    return v2;
 }
 
 fn main() -> i32 {
     // ((7 + 4) * 3) + 5 = 38
-    return i32(async_driver(7))
+    return i32(async_driver(7));
 }
 "#;
     let ir = run_dual_native(&dir, "direct_abi", src, 38);
@@ -279,34 +279,34 @@ fn suspending_main_returning_error_union_native() {
     let dir = temp_dir("error_union_main");
     let src_ok = r#"
 fn step(x: i32) -> i32!i32 {
-    yield_now()
+    yield_now();
     if x < 0 {
-        return .err(1)
+        return .err(1);
     }
-    yield_now()
-    return .ok(x + 20)
+    yield_now();
+    return .ok(x + 20);
 }
 
 fn main() -> i32!i32 {
-    let v = step(22)!
-    yield_now()
-    return .ok(v)
+    let v = step(22)!;
+    yield_now();
+    return .ok(v);
 }
 "#;
     run_dual_native(&dir, "eu_ok", src_ok, 42);
 
     let src_err = r#"
 fn step(x: i32) -> i32!i32 {
-    yield_now()
+    yield_now();
     if x < 0 {
-        return .err(9)
+        return .err(9);
     }
-    return .ok(x)
+    return .ok(x);
 }
 
 fn main() -> i32!i32 {
-    let v = step(-1)!
-    return .ok(v)
+    let v = step(-1)!;
+    return .ok(v);
 }
 "#;
     // ErrorUnion `.err` from main returns exit code 1.
@@ -321,19 +321,19 @@ fn sync_only_mutex_guard_unlocked_before_yield_now_accepted_native() {
 fn main() -> i32 {
     mutex_create(10) match {
         .ok(m) => {
-            var g = mutex_lock(m^)
-            let v = mutex_value(g~).*
-            mutex_unlock(g)
-            yield_now()
-            var g2 = mutex_lock(m^)
-            let p2 = mutex_value(g2~)
-            p2.* = v + 17
-            let out = p2.*
-            mutex_unlock(g2)
-            return i32(out)
+            var g = mutex_lock(m^);
+            let v = mutex_value(g~).*;
+            mutex_unlock(g);
+            yield_now();
+            var g2 = mutex_lock(m^);
+            let p2 = mutex_value(g2~);
+            p2.* = v + 17;
+            let out = p2.*;
+            mutex_unlock(g2);
+            return i32(out);
         }
         .err(_) => return 1,
-    }
+    };
 }
 "#;
     run_dual_native(&dir, "mutex_ok", src, 27);
@@ -344,21 +344,21 @@ fn main() -> i32 {
 fn effective_sig_detects_gained_may_suspend_from_yield_now() {
     let old_src = r#"
 fn helper(x: i64) -> i64 {
-    return x + 1
+    return x + 1;
 }
 
 pub fn api(x: i64) -> i64 {
-    return helper(x)
+    return helper(x);
 }
 "#;
     let new_src = r#"
 fn helper(x: i64) -> i64 {
-    yield_now()
-    return x + 1
+    yield_now();
+    return x + 1;
 }
 
 pub fn api(x: i64) -> i64 {
-    return helper(x)
+    return helper(x);
 }
 "#;
     let old_sig = extract_sig_from_source("pkg", old_src);
@@ -382,7 +382,7 @@ fn main() -> i32 {
     sync {
         yield_now()
     }
-    return 0
+    return 0;
 }
 "#;
     assert_rejected(
@@ -394,14 +394,14 @@ fn main() -> i32 {
     // Transitive call to suspending helper inside sync { ... }
     let transitive = r#"
 fn susp() {
-    yield_now()
+    yield_now();
 }
 
 fn main() -> i32 {
     sync {
         susp()
     }
-    return 0
+    return 0;
 }
 "#;
     assert_rejected(
@@ -415,28 +415,28 @@ fn main() -> i32 {
 fn with_sync_fn_suspending_rejected() {
     let direct = r#"
 fn bad() with sync {
-    yield_now()
+    yield_now();
 }
 
 fn main() -> i32 {
-    bad()
-    return 0
+    bad();
+    return 0;
 }
 "#;
     assert_rejected("with_sync_direct", direct, "with sync");
 
     let transitive = r#"
 fn susp() {
-    yield_now()
+    yield_now();
 }
 
 fn bad() with sync {
-    susp()
+    susp();
 }
 
 fn main() -> i32 {
-    bad()
-    return 0
+    bad();
+    return 0;
 }
 "#;
     assert_rejected("with_sync_transitive", transitive, "with sync");
@@ -451,27 +451,27 @@ struct Handle {
 
 impl Drop for Handle {
     fn drop(self~) {
-        yield_now()
+        yield_now();
     }
 }
 
 fn main() -> i32 {
-    let h = Handle { id: 1 }
-    return 0
+    let h = Handle { id: 1 };
+    return 0;
 }
 "#;
     assert_rejected("drop_susp", drop_susp, "Drop");
 
     let defer_susp = r#"
 fn susp() {
-    yield_now()
+    yield_now();
 }
 
 fn main() -> i32 {
     defer {
-        susp()
+        susp();
     }
-    return 0
+    return 0;
 }
 "#;
     assert_rejected("defer_susp", defer_susp, "defer");
@@ -483,34 +483,34 @@ fn sync_only_mutex_guard_held_across_yield_now_rejected() {
 fn main() -> i32 {
     mutex_create(10) match {
         .ok(m) => {
-            var g = mutex_lock(m^)
-            yield_now()
-            let v = mutex_value(g~).*
-            mutex_unlock(g)
-            return i32(v)
+            var g = mutex_lock(m^);
+            yield_now();
+            let v = mutex_value(g~).*;
+            mutex_unlock(g);
+            return i32(v);
         }
         .err(_) => return 1,
-    }
+    };
 }
 "#;
     assert_rejected("guard_across_yield_direct", direct, "SyncOnly");
 
     let wrapped = r#"
 fn helper() {
-    yield_now()
+    yield_now();
 }
 
 fn main() -> i32 {
     mutex_create(10) match {
         .ok(m) => {
-            var g = mutex_lock(m^)
-            helper()
-            let v = mutex_value(g~).*
-            mutex_unlock(g)
-            return i32(v)
+            var g = mutex_lock(m^);
+            helper();
+            let v = mutex_value(g~).*;
+            mutex_unlock(g);
+            return i32(v);
         }
         .err(_) => return 1,
-    }
+    };
 }
 "#;
     assert_rejected("guard_across_yield_transitive", wrapped, "SyncOnly");
@@ -521,38 +521,38 @@ fn inline_child_frames_and_inline_select_zero_child_alloc_native() {
     let dir = temp_dir("inline_child_select");
     let src = r#"
 fn leaf_inc(x: i64) -> i64 {
-    yield_now()
-    return x + 1
+    yield_now();
+    return x + 1;
 }
 
 fn mid_step(x: i64) -> i64 {
-    let a = leaf_inc(x)
-    return leaf_inc(a)
+    let a = leaf_inc(x);
+    return leaf_inc(a);
 }
 
 fn race_loop(n: i64) -> i64 {
-    var acc: i64 = 0
-    var i: i64 = 0
+    var acc: i64 = 0;
+    var i: i64 = 0;
     while i < n {
         let v = select {
             w = mid_step(i) => w,
             w = leaf_inc(i + 100) => w,
-        }
-        acc = acc + v
-        i = i + 1
+        };
+        acc = acc + v;
+        i = i + 1;
     }
-    return acc
+    return acc;
 }
 
 fn main() -> i32 {
-    let t = go race_loop(5)
-    let r = t.wait()
+    let t = go race_loop(5);
+    let r = t.wait();
     // Arm 0 (`mid_step`) yields twice; Arm 1 (`leaf_inc`) yields once, so Arm 1 wins
     // on poll 2 with `(i + 100) + 1` while cancelling Arm 0 mid-chain: 101+102+103+104+105 = 515.
     if r == 515 {
-        return 0
+        return 0;
     }
-    return 1
+    return 1;
 }
 "#;
     let ir = run_dual_native(&dir, "inline_child_select", src, 0);
@@ -605,35 +605,35 @@ fn recursive_and_mutually_recursive_suspending_fns_fallback_to_heap_native() {
     let src = r#"
 fn sum_down(n: i64) -> i64 {
     if n <= 0 {
-        return 0
+        return 0;
     }
-    yield_now()
-    return n + sum_down(n - 1)
+    yield_now();
+    return n + sum_down(n - 1);
 }
 
 fn ping_even(n: i64) -> i64 {
     if n <= 0 {
-        return 1
+        return 1;
     }
-    yield_now()
-    return pong_odd(n - 1) + 1
+    yield_now();
+    return pong_odd(n - 1) + 1;
 }
 
 fn pong_odd(n: i64) -> i64 {
     if n <= 0 {
-        return 0
+        return 0;
     }
-    yield_now()
-    return ping_even(n - 1) + 2
+    yield_now();
+    return ping_even(n - 1) + 2;
 }
 
 fn main() -> i32 {
-    let a = sum_down(6)   // 21
-    let b = ping_even(4)  // 4->pong(3)+1->ping(2)+3->pong(1)+4->ping(0)+6 = 7
+    let a = sum_down(6);   // 21
+    let b = ping_even(4);  // 4->pong(3)+1->ping(2)+3->pong(1)+4->ping(0)+6 = 7
     if a == 21 && b == 7 {
-        return 0
+        return 0;
     }
-    return 1
+    return 1;
 }
 "#;
     let ir = run_dual_native(&dir, "recursive_susp_fallback", src, 0);

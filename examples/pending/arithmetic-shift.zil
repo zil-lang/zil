@@ -1,1 +1,1 @@
-fn value() -> i32 { return -8 >> 2 }
+fn value() -> i32 { return -8 >> 2; }

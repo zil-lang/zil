@@ -1,4 +1,4 @@
-import model
+import model;
 
 pub type Event = model.Cell<i64>;
 

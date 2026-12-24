@@ -189,14 +189,22 @@ struct Binding {
     mutable: bool,
 }
 #[derive(Clone)]
+struct BreakTarget {
+    label: Option<String>,
+    is_loop: bool,
+    allows_value: bool,
+    value_ty: Option<Ty>,
+    broken: bool,
+}
+#[derive(Clone)]
 struct Env {
     owner: Id,
     module: usize,
     generics: Vec<(String, Actual)>,
     values: Vec<Binding>,
     result: Ty,
-    yielding: Option<Option<Ty>>,
-    loops: usize,
+    in_meta_block: bool,
+    break_targets: Vec<BreakTarget>,
 }
 impl Env {
     fn actual(&self, name: &str) -> Option<&Actual> {
@@ -245,7 +253,6 @@ fn bool_ty() -> Ty {
 }
 fn scalar(name: &str) -> Option<Scalar> {
     Some(match name {
-        "void" => Scalar::Unit,
         "bool" => Scalar::Bool,
         "i8" => Scalar::I8,
         "i16" => Scalar::I16,

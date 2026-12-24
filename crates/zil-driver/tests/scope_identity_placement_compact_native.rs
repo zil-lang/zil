@@ -141,30 +141,30 @@ struct @Graph {
 }
 
 fn make_cycle() -> Graph {
-  var g = Graph { head: Option.None }
-  let a = Node { val: 17, next: Option.None }@g
-  let b = Node { val: 25, next: Option.Some(a) }@g
-  a.next = Option.Some(b)
-  g.head = Option.Some(a)
-  return g
+  var g = Graph { head: Option.None };
+  let a = Node { val: 17, next: Option.None }@g;
+  let b = Node { val: 25, next: Option.Some(a) }@g;
+  a.next = Option.Some(b);
+  g.head = Option.Some(a);
+  return g;
 }
 
 fn main() -> i32 {
-  let g = make_cycle()
-  let h = g.head
-  let g2 = g
-  var out: i64 = 0
+  let g = make_cycle();
+  let h = g.head;
+  let g2 = g;
+  var out: i64 = 0;
   h match {
     Option.Some(a) => {
       a.next match {
-        Option.Some(b) => { out = a.val + b.val }
+        Option.Some(b) => { out = a.val + b.val; }
         Option.None() => {}
       }
     }
     Option.None() => {}
-  }
-  let _keep = g2
-  return i32(out)
+  };
+  let _keep = g2;
+  return i32(out);
 }
 "#;
     run_dual_native(&dir, "native_graph_move", src, 42);
@@ -192,34 +192,34 @@ struct @Graph16: u16 {
 }
 
 fn sum_two<@s>(first: Node@s) -> i64 {
-  var rest: i64 = 0
+  var rest: i64 = 0;
   first.next match {
-    Option.Some(n) => { rest = n.val }
+    Option.Some(n) => { rest = n.val; }
     Option.None() => {}
-  }
-  return first.val + rest
+  };
+  return first.val + rest;
 }
 
 fn main() -> i32 {
-  var gn = GraphNative { head: Option.None }
-  let n2 = Node { val: 4, next: Option.None }@gn
-  let n1 = Node { val: 6, next: Option.Some(n2) }@gn
-  gn.head = Option.Some(n1)
+  var gn = GraphNative { head: Option.None };
+  let n2 = Node { val: 4, next: Option.None }@gn;
+  let n1 = Node { val: 6, next: Option.Some(n2) }@gn;
+  gn.head = Option.Some(n1);
 
-  var g32 = Graph32 { head: Option.None }
-  let m2 = Node { val: 11, next: Option.None }@g32
-  let m1 = Node { val: 9, next: Option.Some(m2) }@g32
-  g32.head = Option.Some(m1)
+  var g32 = Graph32 { head: Option.None };
+  let m2 = Node { val: 11, next: Option.None }@g32;
+  let m1 = Node { val: 9, next: Option.Some(m2) }@g32;
+  g32.head = Option.Some(m1);
 
-  var g16 = Graph16 { head: Option.None }
-  let k2 = Node { val: 7, next: Option.None }@g16
-  let k1 = Node { val: 5, next: Option.Some(k2) }@g16
-  g16.head = Option.Some(k1)
+  var g16 = Graph16 { head: Option.None };
+  let k2 = Node { val: 7, next: Option.None }@g16;
+  let k1 = Node { val: 5, next: Option.Some(k2) }@g16;
+  g16.head = Option.Some(k1);
 
-  let s1 = sum_two(n1)
-  let s2 = sum_two(m1)
-  let s3 = sum_two(k1)
-  return i32(s1 + s2 + s3)
+  let s1 = sum_two(n1);
+  let s2 = sum_two(m1);
+  let s3 = sum_two(k1);
+  return i32(s1 + s2 + s3);
 }
 "#;
     run_dual_native(&dir, "compact_poly", src, 42);
@@ -235,34 +235,34 @@ struct Node {
 }
 
 fn build_chain<@r>(count: i64) -> Node@r? {
-  var head: Node@r? = Option.None
-  var i: i64 = 1
+  var head: Node@r? = Option.None;
+  var i: i64 = 1;
   while i <= count {
-    let n = Node { val: i, next: head }@r
-    head = Option.Some(n)
-    i = i + 1
+    let n = Node { val: i, next: head }@r;
+    head = Option.Some(n);
+    i = i + 1;
   }
-  return head
+  return head;
 }
 
 fn sum_list<@s>(start: Node@s?) -> i64 {
-  var cur = start
-  var total: i64 = 0
+  var cur = start;
+  var total: i64 = 0;
   while true {
     cur match {
       Option.Some(n) => {
-        total = total + n.val
-        cur = n.next
+        total = total + n.val;
+        cur = n.next;
       }
-      Option.None() => { break }
-    }
+      Option.None() => { break; }
+    };
   }
-  return total
+  return total;
 }
 
 fn main() -> i32 {
-  let list = build_chain(9)
-  return i32(sum_list(list))
+  let list = build_chain(9);
+  return i32(sum_list(list));
 }
 "#;
     run_dual_native(&dir, "result_factory", src, 45);
@@ -284,28 +284,28 @@ struct @List {
 impl List {
   fn push_if(self~, cond: bool, v: i64) {
     if cond {
-      let n = Node { val: v, next: self.head }@
-      self.head = Option.Some(n)
+      let n = Node { val: v, next: self.head }@;
+      self.head = Option.Some(n);
     }
   }
 }
 
 fn main() -> i32 {
-  var l = List { head: Option.None }
-  l.push_if(true, 12)
-  l.push_if(false, 99)
-  l.push_if(true, 30)
-  var out: i64 = 0
+  var l = List { head: Option.None };
+  l.push_if(true, 12);
+  l.push_if(false, 99);
+  l.push_if(true, 30);
+  var out: i64 = 0;
   l.head match {
     Option.Some(a) => {
       a.next match {
-        Option.Some(b) => { out = a.val + b.val }
+        Option.Some(b) => { out = a.val + b.val; }
         Option.None() => {}
       }
     }
     Option.None() => {}
-  }
-  return i32(out)
+  };
+  return i32(out);
 }
 "#;
     run_dual_native(&dir, "method_if_self", src, 42);
@@ -326,26 +326,26 @@ struct @Arena {
 }
 
 fn bump_if_distinct<@s>(x: Pair@s, y: Pair@s) -> i64 {
-  let ra = x.a^
-  y.b = y.b + 10
-  var extra: i64 = ra.*
+  let ra = x.a^;
+  y.b = y.b + 10;
+  var extra: i64 = ra.*;
   if x != y {
-    let xa = x.a~
-    let ya = y.a~
-    xa.* = xa.* + 1
-    ya.* = ya.* + 2
-    extra = extra + xa.* + ya.*
+    let xa = x.a~;
+    let ya = y.a~;
+    xa.* = xa.* + 1;
+    ya.* = ya.* + 2;
+    extra = extra + xa.* + ya.*;
   }
-  return extra
+  return extra;
 }
 
 fn main() -> i32 {
-  var ar = Arena { p1: Option.None, p2: Option.None }
-  let x = Pair { a: 5, b: 1 }@ar
-  let y = Pair { a: 10, b: 2 }@ar
-  let r = bump_if_distinct(x, y)
+  var ar = Arena { p1: Option.None, p2: Option.None };
+  let x = Pair { a: 5, b: 1 }@ar;
+  let y = Pair { a: 10, b: 2 }@ar;
+  let r = bump_if_distinct(x, y);
   // ra=5, xa=6, ya=12 => 5 + 6 + 12 = 23; y.b = 12 => total 35
-  return i32(r + y.b)
+  return i32(r + y.b);
 }
 "#;
     run_dual_native(&dir, "disjoint_and_neq", src, 35);
@@ -380,7 +380,7 @@ struct @Tiny: u16 {
 }
 
 fn zero_row() -> Row8 {
-  return Row8 { v: [0, 0, 0, 0, 0, 0, 0, 0] }
+  return Row8 { v: [0, 0, 0, 0, 0, 0, 0, 0] };
 }
 
 fn zero_block() -> Block64 {
@@ -389,7 +389,7 @@ fn zero_block() -> Block64 {
       zero_row(), zero_row(), zero_row(), zero_row(),
       zero_row(), zero_row(), zero_row(), zero_row(),
     ],
-  }
+  };
 }
 
 fn make_chunk(tag: i64) -> Chunk {
@@ -403,35 +403,35 @@ fn make_chunk(tag: i64) -> Chunk {
     b5: zero_block(),
     b6: zero_block(),
     b7: zero_block(),
-  }
+  };
 }
 
 fn main() -> i32 {
-  var t = Tiny { last: Option.None }
-  var placed: i64 = 0
-  var recovered: i64 = 0
-  var i: i64 = 1
+  var t = Tiny { last: Option.None };
+  var placed: i64 = 0;
+  var recovered: i64 = 0;
+  var i: i64 = 1;
   while i <= 20 {
-    let res = try_place(t, make_chunk(i))
+    let res = try_place(t, make_chunk(i));
     res match {
       .ok(h) => {
-        t.last = Option.Some(h)
-        placed = placed + 1
+        t.last = Option.Some(h);
+        placed = placed + 1;
       }
       .err(e) => {
-        let c = e.into_inner()
-        recovered = c.tag
-        break
+        let c = e.into_inner();
+        recovered = c.tag;
+        break;
       }
-    }
-    i = i + 1
+    };
+    i = i + 1;
   }
   // 65536 bytes window, cursor starts at 1, Chunk is 4104 bytes aligned to 8:
   // 15 chunks fit (8 + 15 * 4104 = 61568 <= 65536), 16th fails (61568 + 4104 > 65536) with tag 16.
   if placed == 15 && recovered == 16 {
-    return 42
+    return 42;
   }
-  return i32(placed)
+  return i32(placed);
 }
 "#;
     run_dual_native(&dir, "try_place_u16", src, 42);
@@ -455,7 +455,7 @@ struct Item {
 impl Drop for Item {
   fn drop(self~) {
     unsafe {
-      self.log.*.acc = self.log.*.acc * 10 + self.id
+      self.log.*.acc = self.log.*.acc * 10 + self.id;
     }
   }
 }
@@ -468,31 +468,31 @@ struct @Bag {
 impl Drop for Bag {
   fn drop(self~) {
     unsafe {
-      self.log.*.acc = self.log.*.acc * 10 + 9
+      self.log.*.acc = self.log.*.acc * 10 + 9;
     }
   }
 }
 
 fn main() -> i32 {
-  let e1 = Empty {}@
-  let e2 = Empty {}@
+  let e1 = Empty {}@;
+  let e2 = Empty {}@;
   if e1 == e2 {
-    return 1
+    return 1;
   }
-  var log = Log { acc: 0 }
-  let lp: Log~& = log.~&
+  var log = Log { acc: 0 };
+  let lp: Log~& = log.~&;
   scope: {
-    var bag = Bag { log: lp, first: Option.None }
-    let a = Item { id: 1, log: lp }@bag
-    let _b = Item { id: 2, log: lp }@bag
-    let _c = Item { id: 3, log: lp }@bag
-    bag.first = Option.Some(a)
+    var bag = Bag { log: lp, first: Option.None };
+    let a = Item { id: 1, log: lp }@bag;
+    let _b = Item { id: 2, log: lp }@bag;
+    let _c = Item { id: 3, log: lp }@bag;
+    bag.first = Option.Some(a);
   }
   // Bag::drop runs first (9), then slots drop in LIFO order: 3, 2, 1 => 9321.
   if log.acc == 9321 {
-    return 42
+    return 42;
   }
-  return i32(log.acc % 100)
+  return i32(log.acc % 100);
 }
 "#;
     run_dual_native(&dir, "zst_and_lifo", src, 42);
@@ -514,56 +514,56 @@ struct Entry {
 impl Drop for Entry {
   fn drop(self~) {
     unsafe {
-      self.c.*.sum = self.c.*.sum + self.v
+      self.c.*.sum = self.c.*.sum + self.v;
     }
   }
 }
 
 fn main() -> i32 {
-  var cnt = Counter { sum: 0 }
-  let cp: Counter~& = cnt.~&
-  var out: i64 = 0
+  var cnt = Counter { sum: 0 };
+  let cp: Counter~& = cnt.~&;
+  var out: i64 = 0;
   inner: {
-    var pool = Pool::<Entry>.new()
-    let k1 = pool.put(Entry { v: 10, c: cp })
-    let k2 = pool.put(Entry { v: 20, c: cp })
+    var pool = Pool::<Entry>.new();
+    let k1 = pool.put(Entry { v: 10, c: cp });
+    let k2 = pool.put(Entry { v: 20, c: cp });
     if pool.len() != 2 {
-      return 1
+      return 1;
     }
     pool.get_mut(k1) match {
-      Option.Some(r) => { r.v = 11 }
-      Option.None() => { return 2 }
-    }
+      Option.Some(r) => { r.v = 11; }
+      Option.None() => { return 2; }
+    };
     // Remove k1 once: succeeds and returns Entry(11).
     pool.remove(k1) match {
-      Option.Some(e) => { out = out + e.v }
-      Option.None() => { return 3 }
-    }
+      Option.Some(e) => { out = out + e.v; }
+      Option.None() => { return 3; }
+    };
     // Remove k1 a second time: stale key must return None (§12 L539).
     pool.remove(k1) match {
-      Option.Some(_) => { return 4 }
+      Option.Some(_) => { return 4; }
       Option.None() => {}
-    }
+    };
     // Reuse freed slot for k3; stale k1 must still return None.
-    let k3 = pool.put(Entry { v: 30, c: cp })
+    let k3 = pool.put(Entry { v: 30, c: cp });
     pool.get(k1) match {
-      Option.Some(_) => { return 5 }
+      Option.Some(_) => { return 5; }
       Option.None() => {}
-    }
+    };
     pool.get(k3) match {
-      Option.Some(r) => { out = out + r.v }
-      Option.None() => { return 6 }
-    }
+      Option.Some(r) => { out = out + r.v; }
+      Option.None() => { return 6; }
+    };
     if pool.len() != 2 {
-      return 7
+      return 7;
     }
   }
   // Drops: e (11) dropped inside remove match arm + k2 (20) + k3 (30) dropped with pool => 61.
   // out = 11 + 30 = 41.
   if cnt.sum == 61 && out == 41 {
-    return 42
+    return 42;
   }
-  return 9
+  return 9;
 }
 "#;
     run_dual_native(&dir, "pool_crud", src, 42);
@@ -578,15 +578,15 @@ struct Node {
 }
 
 fn main() -> i32 {
-  var escaped: Node@? = Option.None
+  var escaped: Node@? = Option.None;
   blk: {
-    let n = Node { val: 7 }@blk
-    escaped = Option.Some(n)
+    let n = Node { val: 7 }@blk;
+    escaped = Option.Some(n);
   }
   escaped match {
-    Option.Some(h) => { return i32(h.val) }
-    Option.None() => { return 0 }
-  }
+    Option.Some(h) => { return i32(h.val); }
+    Option.None() => { return 0; }
+  };
 }
 "#;
     expect_safe_reject(&dir, "reject_blk_escape", src, None);
@@ -607,19 +607,19 @@ struct @List {
 
 impl List {
   fn bad_loop(self~, n: i64) {
-    var i: i64 = 0
+    var i: i64 = 0;
     while i < n {
-      let node = Node { val: i, next: self.head }@
-      self.head = Option.Some(node)
-      i = i + 1
+      let node = Node { val: i, next: self.head }@;
+      self.head = Option.Some(node);
+      i = i + 1;
     }
   }
 }
 
 fn main() -> i32 {
-  var l = List { head: Option.None }
-  l.bad_loop(3)
-  return 0
+  var l = List { head: Option.None };
+  l.bad_loop(3);
+  return 0;
 }
 "#;
     expect_safe_reject(&dir, "reject_loop_bare_at", src, None);
@@ -640,17 +640,17 @@ struct @Holder {
 impl Holder {
   fn bad_closure(self~) {
     let f = () => {
-      let n = Node { val: 1 }@
-      self.item = Option.Some(n)
-    }
-    f()
+      let n = Node { val: 1 }@;
+      self.item = Option.Some(n);
+    };
+    f();
   }
 }
 
 fn main() -> i32 {
-  var h = Holder { item: Option.None }
-  h.bad_closure()
-  return 0
+  var h = Holder { item: Option.None };
+  h.bad_closure();
+  return 0;
 }
 "#;
     expect_safe_reject(&dir, "reject_closure_bare_at", src, None);
@@ -669,20 +669,20 @@ struct @Graph {
 }
 
 fn make_graph(v: i64) -> Graph {
-  var g = Graph { root: Option.None }
-  let n = Node { val: v }@g
-  g.root = Option.Some(n)
-  return g
+  var g = Graph { root: Option.None };
+  let n = Node { val: v }@g;
+  g.root = Option.Some(n);
+  return g;
 }
 
 fn main() -> i32 {
-  var g = make_graph(10)
-  let old = g.root
-  g = make_graph(20)
+  var g = make_graph(10);
+  let old = g.root;
+  g = make_graph(20);
   old match {
-    Option.Some(h) => { return i32(h.val) }
-    Option.None() => { return 0 }
-  }
+    Option.Some(h) => { return i32(h.val); }
+    Option.None() => { return 0; }
+  };
 }
 "#;
     expect_safe_reject(&dir, "reject_scope_overwrite", src, None);
@@ -697,16 +697,16 @@ struct Node {
 }
 
 fn bad_pair<@a, @b>(x: Node@a, y: Node@b) -> i64 {
-  let rx = x.val~
-  let ry = y.val~
-  rx.* = 1
-  ry.* = 2
-  return rx.* + ry.*
+  let rx = x.val~;
+  let ry = y.val~;
+  rx.* = 1;
+  ry.* = 2;
+  return rx.* + ry.*;
 }
 
 fn main() -> i32 {
-  let n = Node { val: 0 }@
-  return i32(bad_pair(n, n))
+  let n = Node { val: 0 }@;
+  return i32(bad_pair(n, n));
 }
 "#;
     expect_safe_reject(&dir, "reject_alias_params", src, None);
@@ -725,13 +725,13 @@ struct @Boxed {
 }
 
 fn main() -> i32 {
-  var b = Boxed { slot: Option.None }
+  var b = Boxed { slot: Option.None };
   inner: {
-    let x: i64 = 99
-    let h = RefHolder { r: x^ }@b
-    b.slot = Option.Some(h)
+    let x: i64 = 99;
+    let h = RefHolder { r: x^ }@b;
+    b.slot = Option.Some(h);
   }
-  return 0
+  return 0;
 }
 "#;
     expect_safe_reject(&dir, "reject_local_borrow_in_scope", src, None);
@@ -750,11 +750,11 @@ struct @Graph {
 }
 
 fn main() -> i32 {
-  var g = Graph { slot: Option.None }
-  let h = BoxG { inner: Option.None }@g
-  g.slot = Option.Some(h)
-  h.inner = Option.Some(g)
-  return 0
+  var g = Graph { slot: Option.None };
+  let h = BoxG { inner: Option.None }@g;
+  g.slot = Option.Some(h);
+  h.inner = Option.Some(g);
+  return 0;
 }
 "#;
     expect_safe_reject(&dir, "reject_owner_in_own_scope", src, None);
@@ -773,11 +773,11 @@ struct @G: u32 {
 }
 
 fn main() -> i32 {
-  var g1 = G { head: Option.None }
-  var g2 = G { head: Option.None }
-  let n1 = Node { val: 5 }@g1
-  g2.head = Option.Some(n1)
-  return 0
+  var g1 = G { head: Option.None };
+  var g2 = G { head: Option.None };
+  let n1 = Node { val: 5 }@g1;
+  g2.head = Option.Some(n1);
+  return 0;
 }
 "#;
     expect_safe_reject(&dir, "reject_cross_compact", src, None);
@@ -788,13 +788,13 @@ fn reject_pool_cross_instance_key() {
     let dir = temp_dir("reject_pool_cross_key");
     let src = r#"
 fn main() -> i32 {
-  var p1 = Pool::<i64>.new()
-  var p2 = Pool::<i64>.new()
-  let k1 = p1.put(10)
+  var p1 = Pool::<i64>.new();
+  var p2 = Pool::<i64>.new();
+  let k1 = p1.put(10);
   p2.get(k1) match {
-    Option.Some(v) => { return i32(v.*) }
-    Option.None() => { return 0 }
-  }
+    Option.Some(v) => { return i32(v.*); }
+    Option.None() => { return 0; }
+  };
 }
 "#;
     expect_safe_reject(&dir, "reject_pool_cross_key", src, None);
@@ -814,10 +814,10 @@ struct @Tiny: u16 {
 }
 
 fn main() -> i32 {
-  var t = Tiny { slot: Option.None }
-  let c = CacheWide { x: 1 }@t
-  t.slot = Option.Some(c)
-  return 0
+  var t = Tiny { slot: Option.None };
+  let c = CacheWide { x: 1 }@t;
+  t.slot = Option.Some(c);
+  return 0;
 }
 "#;
     expect_safe_reject(&dir, "reject_compact_align", src, Some("E-COMPACT-ALIGN"));
@@ -840,104 +840,104 @@ struct Item {
 impl Drop for Item {
   fn drop(self~) {
     unsafe {
-      self.c.*.drops = self.c.*.drops + 1
-      self.c.*.sum = self.c.*.sum + self.v
+      self.c.*.drops = self.c.*.drops + 1;
+      self.c.*.sum = self.c.*.sum + self.v;
     }
   }
 }
 
 fn main() -> i32 {
-  var cnt = Counter { drops: 0, sum: 0 }
-  let cp: Counter~& = cnt.~&
-  var expected_sum: i64 = 0
+  var cnt = Counter { drops: 0, sum: 0 };
+  let cp: Counter~& = cnt.~&;
+  var expected_sum: i64 = 0;
   inner: {
-    var pool = Pool::<Item>.new()
-    var keys = Vec::<Key<@pool>>.new()
-    var stale = Vec::<Key<@pool>>.new()
-    var i: i64 = 0
+    var pool = Pool::<Item>.new();
+    var keys = Vec::<Key<@pool>>.new();
+    var stale = Vec::<Key<@pool>>.new();
+    var i: i64 = 0;
     while i < 4096 {
-      let v = i + 1
-      let k = pool.put(Item { v: v, c: cp })
-      keys.push(k)
-      expected_sum = expected_sum + v
-      i = i + 1
+      let v = i + 1;
+      let k = pool.put(Item { v: v, c: cp });
+      keys.push(k);
+      expected_sum = expected_sum + v;
+      i = i + 1;
     }
     if pool.len() != 4096 {
-      return 1
+      return 1;
     }
     // Remove every even slot (2,048 items) into the intrusive free list.
-    var r: i64 = 0
+    var r: i64 = 0;
     while r < 4096 {
-      let k = keys.at(r).*
+      let k = keys.at(r).*;
       pool.remove(k) match {
         Option.Some(item) => {
           if item.v != r + 1 {
-            return 2
+            return 2;
           }
           stale.push(k)
         }
-        Option.None() => { return 3 }
-      }
+        Option.None() => { return 3; }
+      };
       // Double-remove of the same key must fail immediately.
       pool.remove(k) match {
-        Option.Some(_) => { return 4 }
+        Option.Some(_) => { return 4; }
         Option.None() => {}
-      }
-      r = r + 2
+      };
+      r = r + 2;
     }
     if pool.len() != 2048 || cnt.drops != 2048 {
-      return 5
+      return 5;
     }
     // Re-insert 2,048 items (reusing freed slots in O(1) LIFO order) plus 512 fresh appends.
-    var j: i64 = 0
+    var j: i64 = 0;
     while j < 2560 {
-      let v = 10000 + j
-      let k = pool.put(Item { v: v, c: cp })
+      let v = 10000 + j;
+      let k = pool.put(Item { v: v, c: cp });
       pool.get(k) match {
         Option.Some(it) => {
           if it.v != v {
-            return 6
+            return 6;
           }
         }
-        Option.None() => { return 7 }
-      }
-      expected_sum = expected_sum + v
-      j = j + 1
+        Option.None() => { return 7; }
+      };
+      expected_sum = expected_sum + v;
+      j = j + 1;
     }
     if pool.len() != 4608 {
-      return 8
+      return 8;
     }
     // Every stale key from the deleted slots must still fail lookup after slot reuse.
-    var s: i64 = 0
+    var s: i64 = 0;
     while s < stale.len() {
       pool.get(stale.at(s).*) match {
-        Option.Some(_) => { return 9 }
+        Option.Some(_) => { return 9; }
         Option.None() => {}
-      }
-      s = s + 1
+      };
+      s = s + 1;
     }
     // Surviving odd keys from the initial batch must still resolve to their original values.
-    var o: i64 = 1
+    var o: i64 = 1;
     while o < 4096 {
       pool.get(keys.at(o).*) match {
         Option.Some(it) => {
           if it.v != o + 1 {
-            return 10
+            return 10;
           }
         }
-        Option.None() => { return 11 }
-      }
-      o = o + 2
+        Option.None() => { return 11; }
+      };
+      o = o + 2;
     }
   }
   // Total inserted = 4096 + 2560 = 6656; every value must have dropped exactly once.
   if cnt.drops != 6656 {
-    return 12
+    return 12;
   }
   if cnt.sum != expected_sum {
-    return 13
+    return 13;
   }
-  return 0
+  return 0;
 }
 "#;
     run_dual_native(&dir, "pool_o1_freelist_churn", src, 0);

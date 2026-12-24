@@ -1,13 +1,13 @@
 
 extern "C" fn putchar(x:i32)->i32;
-struct Ticket{code:i32}
-impl Drop for Ticket{fn drop(self~) {unsafe{putchar(self.code)}}}
-struct State<F>{ticket:Ticket;callback:F;hits:i32}
-fn pack<F:Fn~()->i32>(callback:F, code:i32)->State<F>{return State::<F>{ticket:Ticket{code:code},callback:callback,hits:0}}
-fn tick<G:Fn~()->i32>(state:State<G>)->State<G>{var next=state;let cb=next.callback~;next.hits=cb();return next}
-fn make(n:i32)->#Fn~()->i32{var value=n;return move ()=>{value+=1;return value}}
+struct Ticket{code:i32,}
+impl Drop for Ticket{fn drop(self~) {unsafe{putchar(self.code);}}}
+struct State<F>{ticket:Ticket,callback:F,hits:i32,}
+fn pack<F:Fn~()->i32>(callback:F, code:i32)->State<F>{return State::<F>{ticket:Ticket{code:code},callback:callback,hits:0};}
+fn tick<G:Fn~()->i32>(state:State<G>)->State<G>{var next=state;let cb=next.callback~;next.hits=cb();return next;}
+fn make(n:i32)->#Fn~()->i32{var value=n;return move ()=>{value+=1;return value;};}
 
-fn owned(n:i32)->#Fn~()->i32{let guard=Ticket{code:n};var value=n;return move()=>{value+=1;return value+guard.code-n}}
-fn forward(n:i32)->#Fn~()->i32{return owned(n)}
-fn nested(n:i32)->#Fn~()->i32{var child=owned(n);return move()=>child()}
- fn main()->i32{var state=pack(nested(65),84);let cb=state.callback~;if cb()!=66||cb()!=67{return 1};var old=state.callback;state.callback=nested(66);let next=state.callback~;return old()+next()-135}
+fn owned(n:i32)->#Fn~()->i32{let guard=Ticket{code:n};var value=n;return move()=>{value+=1;return value+guard.code-n;};}
+fn forward(n:i32)->#Fn~()->i32{return owned(n);}
+fn nested(n:i32)->#Fn~()->i32{var child=owned(n);return move()=>child();}
+ fn main()->i32{var state=pack(nested(65),84);let cb=state.callback~;if cb()!=66||cb()!=67{return 1;};var old=state.callback;state.callback=nested(66);let next=state.callback~;return old()+next()-135;}

@@ -177,16 +177,16 @@ fn positive_task_try_reserve_host_launches_and_returns_result() {
     let dir = temp_dir("try_reserve_host");
     let src = r#"
 fn compute(a: i32, b: i32) -> i32 {
-    yield_now()
-    return a * 10 + b
+    yield_now();
+    return a * 10 + b;
 }
 
 fn main() -> i32 {
     if let Option.Some(start) = task.try_reserve(compute) {
-        let t = start(4, 2)
-        return t.wait()
+        let t = start(4, 2);
+        return t.wait();
     }
-    return 1
+    return 1;
 }
 "#;
     run_dual_native(&dir, "try_reserve_host", src, 42);
@@ -208,62 +208,62 @@ struct Job {
 }
 
 fn process(job: Job) -> i32 {
-    yield_now()
-    return job.val + 7
+    yield_now();
+    return job.val + 7;
 }
 
 fn main() -> i32 {
-    let grp: task.Group = task.Group.new(1)
+    let grp: task.Group = task.Group.new(1);
     if grp.capacity() != 1 || grp.available() != 1 {
-        return 10
+        return 10;
     }
-    let j1 = Job { val: 20 }
-    let j2 = Job { val: 30 }
-    let r1 = grp.try_reserve(process)
+    let j1 = Job { val: 20 };
+    let j2 = Job { val: 30 };
+    let r1 = grp.try_reserve(process);
     r1 match {
         Option.Some(start1) => {
             if grp.available() != 0 {
-                return 11
+                return 11;
             }
             // Group is full while reservation is held; j2 stays intact in caller.
             if let Option.Some(_) = grp.try_reserve(process) {
-                return 12
+                return 12;
             }
-            let t1 = start1(j1)
+            let t1 = start1(j1);
             // Spin-yield until t1 finishes producing its result, WITHOUT calling wait().
             while !t1.is_ready() {
-                yield_now()
+                yield_now();
             }
             // Result is still held in t1 -> slot MUST NOT be returned yet (§4.6, §12).
             if grp.available() != 0 {
-                return 13
+                return 13;
             }
             if let Option.Some(_) = grp.try_reserve(process) {
-                return 14
+                return 14;
             }
             // Now wait() extracts the result and returns the slot immediately.
-            let out1 = t1.wait()
+            let out1 = t1.wait();
             if out1 != 27 {
-                return 15
+                return 15;
             }
             if grp.available() != 1 {
-                return 16
+                return 16;
             }
             // Now j2 can be reserved and executed!
             grp.try_reserve(process) match {
                 Option.Some(start2) => {
-                    let t2 = start2(j2)
-                    let out2 = t2.wait()
+                    let t2 = start2(j2);
+                    let out2 = t2.wait();
                     if grp.available() != 1 {
-                        return 17
+                        return 17;
                     }
-                    return out1 + out2
+                    return out1 + out2;
                 }
                 Option.None() => return 18,
             }
         }
         Option.None() => return 19,
-    }
+    };
 }
 "#;
     // out1 = 20 + 7 = 27, out2 = 30 + 7 = 37 => 64
@@ -279,58 +279,58 @@ fn positive_unconsumed_reservation_and_early_return_release_slot() {
     let dir = temp_dir("reservation_drop_and_prop");
     let src = r#"
 fn work(x: i32) -> i32 {
-    return x + 1
+    return x + 1;
 }
 
 fn fail_arg() -> i32!i32 {
-    return .err(9)
+    return .err(9);
 }
 
 fn try_launch(grp: TaskGroup^) -> i32!i32 {
     if let Option.Some(start) = grp.try_reserve(work) {
-        let t = start(fail_arg()!)
-        return .ok(t.wait())
+        let t = start(fail_arg()!);
+        return .ok(t.wait());
     }
-    return .err(1)
+    return .err(1);
 }
 
 fn main() -> i32 {
-    let grp = TaskGroup.new(1)
+    let grp = TaskGroup.new(1);
     // 1. Reserve and drop without calling start.
     if true {
         if let Option.Some(_unused) = grp.try_reserve(work) {
             if grp.available() != 0 {
-                return 10
+                return 10;
             }
         } else {
-            return 11
+            return 11;
         }
     }
     if grp.available() != 1 {
-        return 12
+        return 12;
     }
     // 2. Reserve, fail while evaluating argument (`fail_arg()!`), verify slot returned.
     try_launch(grp^) match {
         .ok(_) => return 13,
         .err(code) => {
             if code != 9 {
-                return 14
+                return 14;
             }
         }
-    }
+    };
     if grp.available() != 1 {
-        return 15
+        return 15;
     }
     // 3. Slot is reusable immediately.
     if let Option.Some(start) = grp.try_reserve(work) {
-        let t = start(41)
-        let res = t.wait()
+        let t = start(41);
+        let res = t.wait();
         if grp.available() != 1 {
-            return 16
+            return 16;
         }
-        return res
+        return res;
     }
-    return 17
+    return 17;
 }
 "#;
     run_dual_native(&dir, "reservation_drop_and_prop", src, 42);
@@ -351,71 +351,71 @@ struct Tracked {
 
 impl Drop for Tracked {
     fn drop(self: Self~) {
-        let _ = self.tag
+        let _ = self.tag;
     }
 }
 
 fn slow_worker(item: Tracked) -> i32 {
-    var i: i32 = 0
+    var i: i32 = 0;
     while i < 40 {
         if is_cancelled() {
-            return -1
+            return -1;
         }
-        yield_now()
-        i = i + 1
+        yield_now();
+        i = i + 1;
     }
-    return item.tag
+    return item.tag;
 }
 
 fn quick_worker(x: i32) -> i32 {
-    yield_now()
-    return x * 2
+    yield_now();
+    return x * 2;
 }
 
 fn main() -> i32 {
-    let grp = TaskGroup.new(2)
+    let grp = TaskGroup.new(2);
     if grp.capacity() != 2 || grp.available() != 2 {
-        return 10
+        return 10;
     }
     // Fill both slots.
     if let Option.Some(s1) = grp.try_reserve(slow_worker) {
         if let Option.Some(s2) = grp.try_reserve(quick_worker) {
             if grp.available() != 0 {
-                return 13
+                return 13;
             }
             // 3rd reservation must fail.
             if let Option.Some(_) = grp.try_reserve(quick_worker) {
-                return 14
+                return 14;
             }
-            let t1 = s1(Tracked { tag: 7 })
-            let t2 = s2(15)
+            let t1 = s1(Tracked { tag: 7 });
+            let t2 = s2(15);
             // Cancel t1 (returns slot 1) and wait t2 (returns slot 2).
-            let _ = t1.cancel()
-            let v2 = t2.wait()
+            let _ = t1.cancel();
+            let v2 = t2.wait();
             if v2 != 30 {
-                return 15
+                return 15;
             }
             if grp.available() != 2 {
-                return 16
+                return 16;
             }
             // Reuse both slots cleanly across another round.
             if let Option.Some(s3) = grp.try_reserve(quick_worker) {
                 if let Option.Some(s4) = grp.try_reserve(quick_worker) {
-                    let t3 = s3(6)
-                    let t4 = s4(15)
-                    let sum = t3.wait() + t4.wait()
+                    let t3 = s3(6);
+                    let t4 = s4(15);
+                    let sum = t3.wait() + t4.wait();
                     if grp.available() != 2 {
-                        return 19
+                        return 19;
                     }
-                    return sum
+                    return sum;
                 }
-                return 18
+                return 18;
             }
-            return 17
+            return 17;
         }
-        return 12
+        return 12;
     }
-    return 11
+    return 11;
 }
 "#;
     // 6*2 + 15*2 = 12 + 30 = 42
@@ -432,13 +432,13 @@ fn positive_host_path_zero_cost_when_bounded_async_unused() {
     let dir = temp_dir("host_zero_cost");
     let src = r#"
 fn step(x: i32) -> i32 {
-    yield_now()
-    return x + 10
+    yield_now();
+    return x + 10;
 }
 
 fn main() -> i32 {
-    let t = go { step(32) }
-    return t.wait()
+    let t = go { step(32) };
+    return t.wait();
 }
 "#;
     let ir = run_dual_native(&dir, "host_zero_cost", src, 42);
@@ -466,19 +466,19 @@ fn positive_baremetal_no_heap_fallible_capacity_and_ram_report() {
     let dir = temp_dir("baremetal_ok");
     let src = r#"
 fn tick(n: i32) -> i32 {
-    yield_now()
-    return n + 3
+    yield_now();
+    return n + 3;
 }
 
 fn main() -> i32 {
-    var acc: i32 = 0
-    var i: i32 = 0
+    var acc: i32 = 0;
+    var i: i32 = 0;
     while i < 5 {
-        let t = go { tick(i) }
-        acc = acc + t.wait()
-        i = i + 1
+        let t = go { tick(i) };
+        acc = acc + t.wait();
+        i = i + 1;
     }
-    return acc
+    return acc;
 }
 "#;
     let policy = AsyncDeploymentPolicy {
@@ -510,8 +510,8 @@ fn positive_baremetal_with_blocking_pool_accepts_blocking() {
     let dir = temp_dir("baremetal_with_pool");
     let src = r#"
 fn main() -> i32 {
-    let v = blocking(() -> i32 => 42)
-    return v
+    let v = blocking(() -> i32 => 42);
+    return v;
 }
 "#;
     let policy = AsyncDeploymentPolicy {
@@ -527,17 +527,17 @@ fn main() -> i32 {
 fn positive_win64_bounded_group_ir_codegen_preflight() {
     let src = r#"
 fn work(x: i32) -> i32 {
-    yield_now()
-    return x + 1
+    yield_now();
+    return x + 1;
 }
 
 fn main() -> i32 {
-    let grp = TaskGroup.new(1)
+    let grp = TaskGroup.new(1);
     if let Option.Some(start) = grp.try_reserve(work) {
-        let t = start(41)
-        return t.wait()
+        let t = start(41);
+        return t.wait();
     }
-    return 0
+    return 0;
 }
 "#;
     let lowered = zil_typeck::lower_source("win64_group.zil", src).expect("lowers");
@@ -565,21 +565,21 @@ fn negative_task_group_dropped_while_reservation_or_task_alive_is_rejected() {
     let dir = temp_dir("neg_group_drop_alive");
     let src = r#"
 fn work(x: i32) -> i32 {
-    return x
+    return x;
 }
 
 fn main() -> i32 {
-    var out: i32 = 0
+    var out: i32 = 0;
     if true {
-        let grp = TaskGroup.new(1)
+        let grp = TaskGroup.new(1);
         if let Option.Some(start) = grp.try_reserve(work) {
             // Attempting to drop/move `grp` while `start` borrows it must be rejected.
-            let _moved = grp
-            let t = start(1)
-            out = t.wait()
+            let _moved = grp;
+            let t = start(1);
+            out = t.wait();
         }
     }
-    return out
+    return out;
 }
 "#;
     assert_rejected_with_policy(
@@ -598,17 +598,17 @@ fn negative_reservation_double_start_is_rejected() {
     let dir = temp_dir("neg_double_start");
     let src = r#"
 fn work(x: i32) -> i32 {
-    return x
+    return x;
 }
 
 fn main() -> i32 {
-    let grp = TaskGroup.new(2)
+    let grp = TaskGroup.new(2);
     if let Option.Some(start) = grp.try_reserve(work) {
-        let t1 = start(1)
-        let t2 = start(2)
-        return t1.wait() + t2.wait()
+        let t1 = start(1);
+        let t2 = start(2);
+        return t1.wait() + t2.wait();
     }
-    return 0
+    return 0;
 }
 "#;
     assert_rejected_with_policy(
@@ -627,17 +627,17 @@ fn negative_reservation_held_across_suspend_is_rejected() {
     let dir = temp_dir("neg_res_suspend");
     let src = r#"
 fn work(x: i32) -> i32 {
-    return x
+    return x;
 }
 
 fn main() -> i32 {
-    let grp = TaskGroup.new(1)
+    let grp = TaskGroup.new(1);
     if let Option.Some(start) = grp.try_reserve(work) {
-        yield_now()
-        let t = start(7)
-        return t.wait()
+        yield_now();
+        let t = start(7);
+        return t.wait();
     }
-    return 0
+    return 0;
 }
 "#;
     assert_rejected_with_policy(
@@ -655,11 +655,11 @@ fn negative_try_reserve_non_fn_item_is_rejected() {
     let dir = temp_dir("neg_non_fn");
     let src = r#"
 fn main() -> i32 {
-    let x: i32 = 5
+    let x: i32 = 5;
     if let Option.Some(start) = task.try_reserve(x) {
-        let _ = start
+        let _ = start;
     }
-    return 0
+    return 0;
 }
 "#;
     assert_rejected_with_policy(
@@ -677,19 +677,19 @@ fn negative_reservation_captured_into_go_is_rejected() {
     let dir = temp_dir("neg_res_capture_go");
     let src = r#"
 fn work(x: i32) -> i32 {
-    return x
+    return x;
 }
 
 fn main() -> i32 {
-    let grp = TaskGroup.new(1)
+    let grp = TaskGroup.new(1);
     if let Option.Some(start) = grp.try_reserve(work) {
         let t = go {
-            let inner = start(5)
+            let inner = start(5);
             inner.wait()
-        }
-        return t.wait()
+        };
+        return t.wait();
     }
-    return 0
+    return 0;
 }
 "#;
     assert_rejected_with_policy(
@@ -708,7 +708,7 @@ fn negative_baremetal_without_blocking_pool_rejects_blocking() {
     let dir = temp_dir("neg_baremetal_blocking");
     let src = r#"
 fn main() -> i32 {
-    return blocking(() -> i32 => 7)
+    return blocking(() -> i32 => 7);
 }
 "#;
     let policy = AsyncDeploymentPolicy {
@@ -731,9 +731,9 @@ fn negative_no_heap_rejects_vec_push_and_unbounded_go() {
     let dir = temp_dir("neg_no_heap");
     let vec_src = r#"
 fn main() -> i32 {
-    var v: Vec<i32> = Vec.new()
-    v.push(1)
-    return 0
+    var v: Vec<i32> = Vec.new();
+    v.push(1);
+    return 0;
 }
 "#;
     let no_heap_policy = AsyncDeploymentPolicy {
@@ -751,8 +751,8 @@ fn main() -> i32 {
 
     let unbounded_go_src = r#"
 fn main() -> i32 {
-    let t = go { 1 }
-    return t.wait()
+    let t = go { 1 };
+    return t.wait();
 }
 "#;
     let no_heap_unbounded = AsyncDeploymentPolicy {
@@ -776,14 +776,14 @@ fn negative_fallible_capacity_rejects_exceeding_static_bound() {
     let dir = temp_dir("neg_cap_exceeded");
     let two_concurrent = r#"
 fn work(x: i32) -> i32 {
-    yield_now()
-    return x
+    yield_now();
+    return x;
 }
 
 fn main() -> i32 {
-    let a = go { work(1) }
-    let b = go { work(2) }
-    return a.wait() + b.wait()
+    let a = go { work(1) };
+    let b = go { work(2) };
+    return a.wait() + b.wait();
 }
 "#;
     let policy_cap1 = AsyncDeploymentPolicy {
@@ -802,16 +802,16 @@ fn main() -> i32 {
     // Unbounded loop spawn without wait -> E-ASYNC-CAPACITY-EXCEEDED.
     let loop_spawn = r#"
 fn work(x: i32) -> i32 {
-    return x
+    return x;
 }
 
 fn main() -> i32 {
-    var i: i32 = 0
+    var i: i32 = 0;
     while i < 10 {
-        let _ = go { work(1) }
-        i = i + 1
+        let _ = go { work(1) };
+        i = i + 1;
     }
-    return 0
+    return 0;
 }
 "#;
     let policy_cap4 = AsyncDeploymentPolicy {
@@ -834,13 +834,13 @@ fn negative_ram_budget_too_small_is_rejected() {
     let dir = temp_dir("neg_ram_budget");
     let src = r#"
 fn work(x: i32) -> i32 {
-    yield_now()
-    return x + 1
+    yield_now();
+    return x + 1;
 }
 
 fn main() -> i32 {
-    let t = go { work(41) }
-    return t.wait()
+    let t = go { work(41) };
+    return t.wait();
 }
 "#;
     let policy = AsyncDeploymentPolicy {
@@ -864,26 +864,26 @@ fn physical_llvm_async_runtime_struct_sizes_match_deployment_constants() {
 
     let normal_src = r#"
 fn work(x: i32) -> i32 {
-    yield_now()
-    return x + 1
+    yield_now();
+    return x + 1;
 }
 fn main() -> i32 {
-    let t = go { work(41) }
-    return t.wait()
+    let t = go { work(41) };
+    return t.wait();
 }
 "#;
     let bounded_src = r#"
 fn work(x: i32) -> i32 {
-    yield_now()
-    return x + 1
+    yield_now();
+    return x + 1;
 }
 fn main() -> i32 {
-    let grp = TaskGroup.new(1)
+    let grp = TaskGroup.new(1);
     if let Option.Some(start) = grp.try_reserve(work) {
-        let t = start(41)
-        return t.wait()
+        let t = start(41);
+        return t.wait();
     }
-    return 0
+    return 0;
 }
 "#;
 
@@ -1021,29 +1021,29 @@ fn main() -> i32 {
 fn no_heap_static_bss_runtime_zero_calloc_verified_ir_and_runtime_interposer() {
     let dir = temp_dir("noheap_zero_calloc");
     let src = r#"
-import std.task
+import std.task;
 
 fn step(n: i32) -> i32 {
-    yield_now()
-    return n + 1
+    yield_now();
+    return n + 1;
 }
 
 fn main() -> i32 {
-    let grp = TaskGroup.new(1)
-    var acc: i32 = 0
-    var i: i32 = 0
+    let grp = TaskGroup.new(1);
+    var acc: i32 = 0;
+    var i: i32 = 0;
     while i < 6 {
         if let Option.Some(start) = grp.try_reserve(step) {
-            let t = start(i)
-            acc = acc + t.wait()
+            let t = start(i);
+            acc = acc + t.wait();
         } else {
-            return 90
+            return 90;
         }
-        i = i + 1
+        i = i + 1;
     }
-    task.sleep_ms(1)
-    let g = go { step(acc) }
-    return g.wait()
+    task.sleep_ms(1);
+    let g = go { step(acc) };
+    return g.wait();
 }
 "#;
     // Expected: sum_{i=0..6} (i + 1) = 21, then step(21) = 22.
@@ -1220,9 +1220,9 @@ void *__wrap_realloc(void *p, size_t sz) {
     // 5. `--no-heap` must reject `Pool.new()` and `x@p` scope arena placement.
     let pool_src = r#"
 fn main() -> i32 {
-    var p: Pool<i32> = Pool.new()
-    let _ = p.put(1)
-    return 0
+    var p: Pool<i32> = Pool.new();
+    let _ = p.put(1);
+    return 0;
 }
 "#;
     assert_rejected_with_policy(
@@ -1235,8 +1235,8 @@ fn main() -> i32 {
 
     let arena_src = r#"
 fn main() -> i32 {
-    let x: i32@ = 7@
-    return x.*
+    let x: i32@ = 7@;
+    return x.*;
 }
 "#;
     assert_rejected_with_policy(
@@ -1259,49 +1259,49 @@ fn main() -> i32 {
 fn no_heap_slot_reuse_heterogeneous_sizes_cross_scope_and_elf_bss_budget() {
     let dir = temp_dir("noheap_slot_reuse_and_bss");
     let src = r#"
-struct SmallRow { a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64 }
-struct MidSlab { p0: SmallRow, p1: SmallRow, p2: SmallRow, p3: SmallRow }
-struct KiloBlock { b0: MidSlab, b1: MidSlab, b2: MidSlab, b3: MidSlab }
+struct SmallRow { a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64, }
+struct MidSlab { p0: SmallRow, p1: SmallRow, p2: SmallRow, p3: SmallRow, }
+struct KiloBlock { b0: MidSlab, b1: MidSlab, b2: MidSlab, b3: MidSlab, }
 
 fn make_1k(seed: i64) -> KiloBlock {
-    let p = SmallRow { a0: seed, a1: seed, a2: seed, a3: seed, a4: seed, a5: seed, a6: seed, a7: seed }
-    let b = MidSlab { p0: p, p1: p, p2: p, p3: p }
-    return KiloBlock { b0: b, b1: b, b2: b, b3: b }
+    let p = SmallRow { a0: seed, a1: seed, a2: seed, a3: seed, a4: seed, a5: seed, a6: seed, a7: seed };
+    let b = MidSlab { p0: p, p1: p, p2: p, p3: p };
+    return KiloBlock { b0: b, b1: b, b2: b, b3: b };
 }
 
 fn large_task(seed: i64) -> i32 {
-    let buf = make_1k(seed)
-    yield_now()
+    let buf = make_1k(seed);
+    yield_now();
     if buf.b0.p0.a0 == seed && buf.b3.p3.a7 == seed {
-        return 10
+        return 10;
     }
-    return 0
+    return 0;
 }
 
 fn small_task(v: i32) -> i32 {
-    yield_now()
-    return v + 3
+    yield_now();
+    return v + 3;
 }
 
 fn inner_scope_helper(x: i32) -> i32 {
-    let t = go { small_task(x) }
-    return t.wait()
+    let t = go { small_task(x) };
+    return t.wait();
 }
 
 fn main() -> i32 {
     // 1. Allocate the single 1-slot static task slot for a large (>1,024 B) task and drop its handle.
-    let big = go { large_task(5) }
-    let r1 = big.wait()
+    let big = go { large_task(5) };
+    let r1 = big.wait();
     // 2. Reuse that SAME 1-slot static pool in the SAME scope for a much smaller (< 0.5x) task.
-    let tiny = go { small_task(7) }
-    let r2 = tiny.wait()
+    let tiny = go { small_task(7) };
+    let r2 = tiny.wait();
     // 3. While main's outer scope is still alive, allocate from a DIFFERENT inner scope.
-    let r3 = inner_scope_helper(10)
+    let r3 = inner_scope_helper(10);
     // 4. Reuse once more in the outer scope after inner scope drops.
-    let final_t = go { small_task(r2 + r3) }
-    let r4 = final_t.wait()
+    let final_t = go { small_task(r2 + r3) };
+    let r4 = final_t.wait();
     // Expected: r1=10, r2=10, r3=13, r4=26 -> r1 + r4 = 36.
-    return r1 + r4
+    return r1 + r4;
 }
 "#;
     let src_path = dir.join("reuse.zil");
@@ -1482,7 +1482,7 @@ fn no_heap_rejects_deep_inline_chain_exceeding_limit_and_accepts_within_limit() 
     let dir = temp_dir("noheap_inline_depth");
     let make_chain = |count: usize| -> String {
         let mut s = String::new();
-        s.push_str("fn leaf(x: i32) -> i32 {\n    yield_now()\n    return x + 1\n}\n");
+        s.push_str("fn leaf(x: i32) -> i32 {\n    yield_now();\n    return x + 1;\n}\n");
         for i in 1..count {
             let prev = if i == 1 {
                 "leaf".to_string()
@@ -1490,11 +1490,11 @@ fn no_heap_rejects_deep_inline_chain_exceeding_limit_and_accepts_within_limit() 
                 format!("step_{}", i - 1)
             };
             s.push_str(&format!(
-                "fn step_{i}(x: i32) -> i32 {{\n    let y = {prev}(x)\n    return y + 1\n}}\n"
+                "fn step_{i}(x: i32) -> i32 {{\n    let y = {prev}(x);\n    return y + 1;\n}}\n"
             ));
         }
         s.push_str(&format!(
-            "fn main() -> i32 {{\n    return step_{}(10)\n}}\n",
+            "fn main() -> i32 {{\n    return step_{}(10);\n}}\n",
             count - 1
         ));
         s
@@ -1562,31 +1562,31 @@ fn no_heap_rejects_deep_inline_chain_exceeding_limit_and_accepts_within_limit() 
 fn host_ram_budget_accounts_for_doubling_slabs_and_static_runtime_tables() {
     let dir = temp_dir("host_doubling_slab_budget");
     let src = r#"
-struct SmallRow { a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64 }
-struct MidSlab { p0: SmallRow, p1: SmallRow, p2: SmallRow, p3: SmallRow }
-struct KiloBlock { b0: MidSlab, b1: MidSlab, b2: MidSlab, b3: MidSlab }
-struct TwoKiloBlock { k0: KiloBlock, k1: KiloBlock }
+struct SmallRow { a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64, }
+struct MidSlab { p0: SmallRow, p1: SmallRow, p2: SmallRow, p3: SmallRow, }
+struct KiloBlock { b0: MidSlab, b1: MidSlab, b2: MidSlab, b3: MidSlab, }
+struct TwoKiloBlock { k0: KiloBlock, k1: KiloBlock, }
 
 fn make_2k(seed: i64) -> TwoKiloBlock {
-    let p = SmallRow { a0: seed, a1: seed, a2: seed, a3: seed, a4: seed, a5: seed, a6: seed, a7: seed }
-    let b = MidSlab { p0: p, p1: p, p2: p, p3: p }
-    let k = KiloBlock { b0: b, b1: b, b2: b, b3: b }
-    return TwoKiloBlock { k0: k, k1: k }
+    let p = SmallRow { a0: seed, a1: seed, a2: seed, a3: seed, a4: seed, a5: seed, a6: seed, a7: seed };
+    let b = MidSlab { p0: p, p1: p, p2: p, p3: p };
+    let k = KiloBlock { b0: b, b1: b, b2: b, b3: b };
+    return TwoKiloBlock { k0: k, k1: k };
 }
 
 fn big_worker(seed: i64) -> i32 {
-    let arr = make_2k(seed)
-    yield_now()
+    let arr = make_2k(seed);
+    yield_now();
     if arr.k0.b0.p0.a0 == seed && arr.k1.b3.p3.a7 == seed {
-        return 7
+        return 7;
     }
-    return 0
+    return 0;
 }
 
 fn main() -> i32 {
-    let a = go { big_worker(3) }
-    let b = go { big_worker(4) }
-    return a.wait() + b.wait()
+    let a = go { big_worker(3) };
+    let b = go { big_worker(4) };
+    return a.wait() + b.wait();
 }
 "#;
     let src_path = dir.join("host_slabs.zil");
@@ -1649,127 +1649,127 @@ fn main() -> i32 {
 fn no_heap_try_reserve_exhaustion_group_isolation_detached_release_and_pinned_drop() {
     let dir = temp_dir("noheap_reserve_isolation_e2e");
     let src = r#"
-import std.task
+import std.task;
 
 struct PinnedBox<@a> {
-    val: i32;
-    drops: AtomicI32^a;
+    val: i32,
+    drops: AtomicI32^a,
 }
 
 impl<@a> !Send for PinnedBox<@a> {}
 
 impl<@a> Drop for PinnedBox<@a> {
     fn drop(self: Self~) {
-        let _ = atomic_fetch_add_ordered(self.drops, 1, MemoryOrder.SeqCst)
+        let _ = atomic_fetch_add_ordered(self.drops, 1, MemoryOrder.SeqCst);
     }
 }
 
 fn consume_task<@s>(t: Task<@s, i32>) {
-    let _ = t
+    let _ = t;
 }
 
 fn plain_work(x: i32) -> i32 {
-    yield_now()
-    return x + 1
+    yield_now();
+    return x + 1;
 }
 
 fn wait_sig_work(sig: task.Signal^, done_flag: AtomicI32^) -> i32 {
-    sig.wait()
-    let _ = atomic_store_ordered(done_flag, 1, MemoryOrder.SeqCst)
-    return 77
+    sig.wait();
+    let _ = atomic_store_ordered(done_flag, 1, MemoryOrder.SeqCst);
+    return 77;
 }
 
 fn main() -> i32 {
-    let grp = TaskGroup.new(1)
-    let sig = task.Signal.new()
-    let done_flag = AtomicI32.new(0)
-    let pin_drops = AtomicI32.new(0)
+    let grp = TaskGroup.new(1);
+    let sig = task.Signal.new();
+    let done_flag = AtomicI32.new(0);
+    let pin_drops = AtomicI32.new(0);
 
     // 1. Default static pool capacity = 1: first `task.try_reserve` succeeds,
     //    second returns None (never aborts), while `grp.try_reserve` STILL succeeds (isolated!).
     if let Option.Some(r1) = task.try_reserve(plain_work) {
         if let Option.Some(_r2) = task.try_reserve(plain_work) {
-            return 10
+            return 10;
         }
         if let Option.Some(g1) = grp.try_reserve(wait_sig_work) {
             if let Option.Some(_g2) = grp.try_reserve(wait_sig_work) {
-                return 11
+                return 11;
             }
             // Start both default task and detached bounded group task BEFORE suspending
             // (a reservation is SyncOnly and cannot be held across `t1.wait()`).
-            let t1 = r1(40)
-            consume_task(g1(sig^, done_flag^))
+            let t1 = r1(40);
+            consume_task(g1(sig^, done_flag^));
             if t1.wait() != 41 {
-                return 12
+                return 12;
             }
             // While still running, capacity MUST remain held (`available() == 0`).
             if grp.available() != 0 {
-                return 13
+                return 13;
             }
             // Unblock the detached task so it completes inside this same scope.
-            sig.fire()
-            var spins: i32 = 0
+            sig.fire();
+            var spins: i32 = 0;
             while grp.available() == 0 && spins < 500 {
-                task.sleep_ms(1)
-                spins += 1
+                task.sleep_ms(1);
+                spins += 1;
             }
             // Capacity MUST be returned immediately on completion, before scope exit!
             if grp.available() != 1 {
-                return 14
+                return 14;
             }
             if atomic_load_ordered(done_flag^, MemoryOrder.SeqCst) != 1 {
-                return 15
+                return 15;
             }
             // Immediately reuse the group slot inside the SAME scope.
             if let Option.Some(g3) = grp.try_reserve(plain_work) {
-                let t3 = g3(9)
+                let t3 = g3(9);
                 if t3.wait() != 10 {
-                    return 16
+                    return 16;
                 }
             } else {
-                return 17
+                return 17;
             }
         } else {
-            return 18
+            return 18;
         }
     } else {
-        return 19
+        return 19;
     }
 
     // 2. Verify unconsumed default reservation releases its static slot cleanly on drop.
     if let Option.Some(_unused) = task.try_reserve(plain_work) {
     } else {
-        return 20
+        return 20;
     }
     if let Option.Some(r_again) = task.try_reserve(plain_work) {
-        let t_again = r_again(2)
+        let t_again = r_again(2);
         if t_again.wait() != 3 {
-            return 21
+            return 21;
         }
     } else {
-        return 22
+        return 22;
     }
 
     // 3. Pinned `!Send` result dropped after completion + handle drop, then slot reused.
     if true {
         let pt = go {
-            yield_now()
-            return PinnedBox { val: 5, drops: pin_drops^ }
-        }
+            yield_now();
+            return PinnedBox { val: 5, drops: pin_drops^ };
+        };
         // Step pinned task to completion, then drop handle without claiming result.
         while !pt.is_ready() {
-            yield_now()
+            yield_now();
         }
     }
     if atomic_load_ordered(pin_drops^, MemoryOrder.SeqCst) != 1 {
-        return 23
+        return 23;
     }
     // Slot must now be reusable immediately.
-    let t_final = go { plain_work(6) }
+    let t_final = go { plain_work(6) };
     if t_final.wait() != 7 {
-        return 24
+        return 24;
     }
-    return 0
+    return 0;
 }
 "#;
     let src_path = dir.join("noheap_reserve_isolation_e2e.zil");
@@ -1844,25 +1844,25 @@ fn main() -> i32 {
 fn no_heap_runtime_pinned_owner_thread_drop_and_many_same_shard_timers() {
     let dir = temp_dir("noheap_pinned_drop_and_timers_rt");
     let zil_src = r#"
-import std.task
+import std.task;
 
 fn leaf(x: i32) -> i32 {
-    task.sleep_ms(1)
-    return x + 1
+    task.sleep_ms(1);
+    return x + 1;
 }
 
 fn nested(x: i32) -> i32 {
-    let t = go { leaf(x) }
-    return t.wait()
+    let t = go { leaf(x) };
+    return t.wait();
 }
 
 fn main() -> i32 {
-    let grp = TaskGroup.new(1)
+    let grp = TaskGroup.new(1);
     if let Option.Some(s) = grp.try_reserve(nested) {
-        let t = s(1)
-        return t.wait()
+        let t = s(1);
+        return t.wait();
     }
-    return 0
+    return 0;
 }
 "#;
     let zil_path = dir.join("rt_seed.zil");
@@ -2153,13 +2153,13 @@ fn host_runtime_retained_tasks_full_sweep_slab_bound() {
     let dir = temp_dir("host_slab_upper_bound_rt");
     let src = r#"
 fn worker(x: i32) -> i32 {
-    yield_now()
-    return x + 1
+    yield_now();
+    return x + 1;
 }
 
 fn main() -> i32 {
-    let t = go { worker(41) }
-    return t.wait()
+    let t = go { worker(41) };
+    return t.wait();
 }
 "#;
     let src_path = dir.join("seed.zil");
@@ -2458,45 +2458,45 @@ fn host_ram_budget_mixed_go_group_concurrent_and_unbounded_proof() {
     // 1. Mixed 8 concurrent `go` + `TaskGroup.new(1)` with big 2,048 B payload:
     //    1 slot would only budget 4,096 B, whereas 9 slots require >= 28,672 B in slabs.
     let mixed_src = r#"
-struct Row8 { a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64 }
-struct Slab4 { p0: Row8, p1: Row8, p2: Row8, p3: Row8 }
-struct BlockK { b0: Slab4, b1: Slab4, b2: Slab4, b3: Slab4 }
-struct Block2K { k0: BlockK, k1: BlockK }
+struct Row8 { a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64, }
+struct Slab4 { p0: Row8, p1: Row8, p2: Row8, p3: Row8, }
+struct BlockK { b0: Slab4, b1: Slab4, b2: Slab4, b3: Slab4, }
+struct Block2K { k0: BlockK, k1: BlockK, }
 
 fn make_pad(seed: i64) -> Block2K {
-    let p = Row8 { a0: seed, a1: seed, a2: seed, a3: seed, a4: seed, a5: seed, a6: seed, a7: seed }
-    let b = Slab4 { p0: p, p1: p, p2: p, p3: p }
-    let k = BlockK { b0: b, b1: b, b2: b, b3: b }
-    return Block2K { k0: k, k1: k }
+    let p = Row8 { a0: seed, a1: seed, a2: seed, a3: seed, a4: seed, a5: seed, a6: seed, a7: seed };
+    let b = Slab4 { p0: p, p1: p, p2: p, p3: p };
+    let k = BlockK { b0: b, b1: b, b2: b, b3: b };
+    return Block2K { k0: k, k1: k };
 }
 
 fn big_work(seed: i64, ret_val: i32) -> i32 {
-    let pad = make_pad(seed)
-    yield_now()
+    let pad = make_pad(seed);
+    yield_now();
     if pad.k0.b0.p0.a0 == seed {
-        return ret_val
+        return ret_val;
     }
-    return 0
+    return 0;
 }
 
 fn main() -> i32 {
-    let grp = TaskGroup.new(1)
-    let t1 = go { big_work(1, 2) }
-    let t2 = go { big_work(2, 3) }
-    let t3 = go { big_work(3, 4) }
-    let t4 = go { big_work(4, 5) }
-    let t5 = go { big_work(5, 6) }
-    let t6 = go { big_work(6, 7) }
-    let t7 = go { big_work(7, 8) }
-    let t8 = go { big_work(8, 9) }
-    var acc: i32 = 0
+    let grp = TaskGroup.new(1);
+    let t1 = go { big_work(1, 2) };
+    let t2 = go { big_work(2, 3) };
+    let t3 = go { big_work(3, 4) };
+    let t4 = go { big_work(4, 5) };
+    let t5 = go { big_work(5, 6) };
+    let t6 = go { big_work(6, 7) };
+    let t7 = go { big_work(7, 8) };
+    let t8 = go { big_work(8, 9) };
+    var acc: i32 = 0;
     if let Option.Some(s) = grp.try_reserve(big_work) {
-        let tg = s(9, 10)
-        acc = acc + tg.wait()
+        let tg = s(9, 10);
+        acc = acc + tg.wait();
     }
-    acc = acc + t1.wait() + t2.wait() + t3.wait() + t4.wait()
-    acc = acc + t5.wait() + t6.wait() + t7.wait() + t8.wait()
-    return acc
+    acc = acc + t1.wait() + t2.wait() + t3.wait() + t4.wait();
+    acc = acc + t5.wait() + t6.wait() + t7.wait() + t8.wait();
+    return acc;
 }
 "#;
     let mixed_path = dir.join("mixed_probe.zil");
@@ -2552,17 +2552,17 @@ fn main() -> i32 {
     // 2. Host unbounded loop `go` with `default_group_capacity = Some(2)` (no `--no-heap`) MUST fail!
     let unbounded_host_src = r#"
 fn tick(x: i32) -> i32 {
-    yield_now()
-    return x
+    yield_now();
+    return x;
 }
 
 fn main() -> i32 {
-    var i: i32 = 0
+    var i: i32 = 0;
     while i < 16 {
-        let _t = go { tick(1) }
-        i = i + 1
+        let _t = go { tick(1) };
+        i = i + 1;
     }
-    return 0
+    return 0;
 }
 "#;
     assert_rejected_with_policy(
@@ -2580,47 +2580,47 @@ fn main() -> i32 {
     // 3. Concurrent `try_join` arms both calling the same `TaskGroup.new(2)` helper:
     //    must sum group slots across both arms (4 total, not static single-site 2).
     let concurrent_grp_src = r#"
-import std.task
+import std.task;
 
-struct Row8 { a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64 }
-struct Slab4 { p0: Row8, p1: Row8, p2: Row8, p3: Row8 }
-struct BlockK { b0: Slab4, b1: Slab4, b2: Slab4, b3: Slab4 }
-struct Block2K { k0: BlockK, k1: BlockK }
+struct Row8 { a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64, }
+struct Slab4 { p0: Row8, p1: Row8, p2: Row8, p3: Row8, }
+struct BlockK { b0: Slab4, b1: Slab4, b2: Slab4, b3: Slab4, }
+struct Block2K { k0: BlockK, k1: BlockK, }
 
 fn make_pad(seed: i64) -> Block2K {
-    let p = Row8 { a0: seed, a1: seed, a2: seed, a3: seed, a4: seed, a5: seed, a6: seed, a7: seed }
-    let b = Slab4 { p0: p, p1: p, p2: p, p3: p }
-    let k = BlockK { b0: b, b1: b, b2: b, b3: b }
-    return Block2K { k0: k, k1: k }
+    let p = Row8 { a0: seed, a1: seed, a2: seed, a3: seed, a4: seed, a5: seed, a6: seed, a7: seed };
+    let b = Slab4 { p0: p, p1: p, p2: p, p3: p };
+    let k = BlockK { b0: b, b1: b, b2: b, b3: b };
+    return Block2K { k0: k, k1: k };
 }
 
 fn work(seed: i64, ret_val: i32) -> i32 {
-    let pad = make_pad(seed)
-    yield_now()
+    let pad = make_pad(seed);
+    yield_now();
     if pad.k0.b0.p0.a0 == seed {
-        return ret_val
+        return ret_val;
     }
-    return 0
+    return 0;
 }
 
 fn run_pair(base: i32) -> i32!i32 {
-    let grp = TaskGroup.new(2)
-    var total: i32 = 0
+    let grp = TaskGroup.new(2);
+    var total: i32 = 0;
     if let Option.Some(s1) = grp.try_reserve(work) {
         if let Option.Some(s2) = grp.try_reserve(work) {
-            let t1 = s1(1, base)
-            let t2 = s2(2, base + 1)
-            total = t1.wait() + t2.wait()
+            let t1 = s1(1, base);
+            let t2 = s2(2, base + 1);
+            total = t1.wait() + t2.wait();
         }
     }
-    return .ok(total)
+    return .ok(total);
 }
 
 fn main() -> i32 {
     task.try_join(() => run_pair(10), () => run_pair(20)) match {
         .ok((a, b)) => return a + b,
         .err(_) => return 99,
-    }
+    };
 }
 "#;
     let cg_path = dir.join("concurrent_grp.zil");
@@ -2687,22 +2687,22 @@ fn main() -> i32 {
     // 4. `TaskGroup.new(2)` inside a CFG loop under host `--ram-budget` MUST be rejected.
     let loop_grp_src = r#"
 fn step(x: i32) -> i32 {
-    yield_now()
-    return x
+    yield_now();
+    return x;
 }
 
 fn main() -> i32 {
-    var i: i32 = 0
+    var i: i32 = 0;
     while i < 4 {
-        let cur: i32 = i
-        let g = TaskGroup.new(2)
+        let cur: i32 = i;
+        let g = TaskGroup.new(2);
         if let Option.Some(s) = g.try_reserve(step) {
-            let t = s(cur)
-            let _ = t.wait()
+            let t = s(cur);
+            let _ = t.wait();
         }
-        i = i + 1
+        i = i + 1;
     }
-    return 0
+    return 0;
 }
 "#;
     assert_rejected_with_policy(
@@ -2737,25 +2737,25 @@ fn main() -> i32 {
 fn no_heap_runtime_group_reservation_walk_drain_and_finish_window_safety() {
     let dir = temp_dir("noheap_group_walk_window_rt");
     let zil_src = r#"
-import std.task
+import std.task;
 
 fn leaf(x: i32) -> i32 {
-    yield_now()
-    return x + 1
+    yield_now();
+    return x + 1;
 }
 
 fn nested(x: i32) -> i32 {
-    let t = go { leaf(x) }
-    return t.wait()
+    let t = go { leaf(x) };
+    return t.wait();
 }
 
 fn main() -> i32 {
-    let grp = TaskGroup.new(1)
+    let grp = TaskGroup.new(1);
     if let Option.Some(s) = grp.try_reserve(nested) {
-        let t = s(1)
-        return t.wait()
+        let t = s(1);
+        return t.wait();
     }
-    return 0
+    return 0;
 }
 "#;
     let zil_path = dir.join("seed.zil");
@@ -3333,7 +3333,7 @@ int main(void) {
 fn no_heap_end_to_end_group_reuse_across_pinned_sibling_cancel_and_early_return() {
     let dir = temp_dir("noheap_group_e2e_reuse");
     let src = r#"
-import std.task
+import std.task;
 
 struct PinToken {
     val: i32,
@@ -3342,83 +3342,83 @@ struct PinToken {
 impl !Send for PinToken {}
 
 fn quick_add(x: i32) -> i32 {
-    yield_now()
-    return x + 1
+    yield_now();
+    return x + 1;
 }
 
 fn wait_then_add(sig: task.Signal^, x: i32) -> i32 {
-    sig.wait()
-    return x + 2
+    sig.wait();
+    return x + 2;
 }
 
 fn fail_arg() -> i32!i32 {
-    return .err(7)
+    return .err(7);
 }
 
 fn try_launch_fail(grp: TaskGroup^) -> i32!i32 {
     if let Option.Some(start) = grp.try_reserve(quick_add) {
-        let t = start(fail_arg()!)
-        return .ok(t.wait())
+        let t = start(fail_arg()!);
+        return .ok(t.wait());
     }
-    return .err(1)
+    return .err(1);
 }
 
 fn consume_task<@s>(t: Task<@s, i32>) {
-    let _ = t
+    let _ = t;
 }
 
 fn main() -> i32 {
-    let grp = TaskGroup.new(1)
+    let grp = TaskGroup.new(1);
 
     // 1. Early `!` return during argument evaluation releases physical slot + group count.
     try_launch_fail(grp^) match {
         .ok(_) => return 10,
         .err(e) => {
             if e != 7 || grp.available() != 1 {
-                return 11
+                return 11;
             }
         }
-    }
+    };
 
     // 2. Task.cancel() returns both physical slot and group count immediately.
-    let sig_c = task.Signal.new()
+    let sig_c = task.Signal.new();
     if let Option.Some(s_cancel) = grp.try_reserve(wait_then_add) {
-        let tc = s_cancel(sig_c^, 5)
-        let _ = tc.cancel()
+        let tc = s_cancel(sig_c^, 5);
+        let _ = tc.cancel();
         if grp.available() != 1 {
-            return 12
+            return 12;
         }
     } else {
-        return 13
+        return 13;
     }
 
     // 3. Detached group task completes -> sibling pinned `!Send` task reserves & starts from `grp`!
-    let done = AtomicI32.new(0)
+    let done = AtomicI32.new(0);
     if let Option.Some(s_det) = grp.try_reserve(quick_add) {
-        let td = s_det(10)
-        consume_task(td)
+        let td = s_det(10);
+        consume_task(td);
     } else {
-        return 14
+        return 14;
     }
     while grp.available() != 1 {
-        yield_now()
+        yield_now();
     }
-    let tok = PinToken { val: 40 }
+    let tok = PinToken { val: 40 };
     let sib = go {
-        let base = tok.val
+        let base = tok.val;
         if let Option.Some(s_sib) = grp.try_reserve(quick_add) {
-            let ts = s_sib(base)
-            let out = ts.wait()
-            let _ = atomic_store_ordered(done^, out, MemoryOrder.SeqCst)
-            return out
+            let ts = s_sib(base);
+            let out = ts.wait();
+            let _ = atomic_store_ordered(done^, out, MemoryOrder.SeqCst);
+            return out;
         }
-        return 0
-    }
-    let sib_out = sib.wait()
+        return 0;
+    };
+    let sib_out = sib.wait();
     if sib_out != 41 || atomic_load_ordered(done^, MemoryOrder.SeqCst) != 41 || grp.available() != 1 {
-        return 15
+        return 15;
     }
-    return 0
+    return 0;
 }
 "#;
     let src_path = dir.join("e2e_group.zil");
@@ -3486,21 +3486,21 @@ fn deployment_capacity_proof_regressions_hostmix_varcap_noheap_default_and_stric
 
     // 1. Host mode mixing infallible `go` + ungrouped `task.try_reserve` under `--ram-budget`.
     let host_mix_src = r#"
-import std.task
+import std.task;
 
 fn work(x: i32) -> i32 {
-    yield_now()
-    return x + 1
+    yield_now();
+    return x + 1;
 }
 
 fn main() -> i32 {
-    let t0 = go { work(1) }
-    var acc: i32 = 0
+    let t0 = go { work(1) };
+    var acc: i32 = 0;
     if let Option.Some(start) = task.try_reserve(work) {
-        let t1 = start(2)
-        acc = t1.wait()
+        let t1 = start(2);
+        acc = t1.wait();
     }
-    return t0.wait() + acc
+    return t0.wait() + acc;
 }
 "#;
     assert_rejected_with_policy(
@@ -3516,22 +3516,22 @@ fn main() -> i32 {
 
     // 2a. Reassigned mutable variable `var n = 1; n = 8; TaskGroup.new(n)` rejected.
     let reassigned_cap_src = r#"
-import std.task
+import std.task;
 
 fn work(x: i32) -> i32 {
-    yield_now()
-    return x + 1
+    yield_now();
+    return x + 1;
 }
 
 fn main() -> i32 {
-    var n: i64 = 1
-    n = 8
-    let grp = TaskGroup.new(n)
+    var n: i64 = 1;
+    n = 8;
+    let grp = TaskGroup.new(n);
     if let Option.Some(start) = grp.try_reserve(work) {
-        let t = start(5)
-        return t.wait()
+        let t = start(5);
+        return t.wait();
     }
-    return 0
+    return 0;
 }
 "#;
     assert_rejected_with_policy(
@@ -3547,24 +3547,24 @@ fn main() -> i32 {
 
     // 2b. Function parameter `TaskGroup.new(n)` rejected under `--no-heap`.
     let param_cap_src = r#"
-import std.task
+import std.task;
 
 fn work(x: i32) -> i32 {
-    yield_now()
-    return x + 1
+    yield_now();
+    return x + 1;
 }
 
 fn launch(n: i64) -> i32 {
-    let grp = TaskGroup.new(n)
+    let grp = TaskGroup.new(n);
     if let Option.Some(start) = grp.try_reserve(work) {
-        let t = start(5)
-        return t.wait()
+        let t = start(5);
+        return t.wait();
     }
-    return 0
+    return 0;
 }
 
 fn main() -> i32 {
-    return launch(2)
+    return launch(2);
 }
 "#;
     assert_rejected_with_policy(
@@ -3584,19 +3584,19 @@ fn main() -> i32 {
     // 3. `--no-heap` with only ungrouped `task.try_reserve` and no `--default-task-capacity`
     //    (and also `--default-task-capacity 0`) rejected with `E-ASYNC-NO-HEAP`.
     let noheap_ungrouped_src = r#"
-import std.task
+import std.task;
 
 fn work(x: i32) -> i32 {
-    yield_now()
-    return x + 1
+    yield_now();
+    return x + 1;
 }
 
 fn main() -> i32 {
     if let Option.Some(start) = task.try_reserve(work) {
-        let t = start(5)
-        return t.wait()
+        let t = start(5);
+        return t.wait();
     }
-    return 0
+    return 0;
 }
 "#;
     assert_rejected_with_policy(
@@ -3628,25 +3628,25 @@ fn main() -> i32 {
     //     rejected at `--default-task-capacity 1`, accepted & executes natively at capacity 2!
     let nested_go_src = r#"
 fn leaf(x: i32) -> i32 {
-    yield_now()
-    return x + 10
+    yield_now();
+    return x + 10;
 }
 
 fn parent(x: i32) -> i32 {
-    let child = go { leaf(x) }
-    return child.wait() + 1
+    let child = go { leaf(x) };
+    return child.wait() + 1;
 }
 
 fn main() -> i32 {
-    let p = go { parent(31) }
-    let r1 = p.wait()
+    let p = go { parent(31) };
+    let r1 = p.wait();
     // Sequential reuse after wait still fits in 2 slots.
-    let p2 = go { parent(r1) }
-    let r2 = p2.wait()
+    let p2 = go { parent(r1) };
+    let r2 = p2.wait();
     if r1 == 42 && r2 == 53 {
-        return 0
+        return 0;
     }
-    return 1
+    return 1;
 }
 "#;
     assert_rejected_with_policy(
@@ -3741,72 +3741,72 @@ fn multi_parent_explicit_group_spawning_ordinary_go_and_noheap_multicgu_depth_bo
     // 1a. Direct `TaskGroup.new(3)` parents spawning ordinary `go`.
     let grp_parents_direct_src = r#"
 fn child_work() -> i64 {
-    yield_now()
-    return 7i64
+    yield_now();
+    return 7i64;
 }
 
 fn parent_work() -> i64 {
-    let c = go { return child_work() }
-    return c.wait()
+    let c = go { return child_work(); };
+    return c.wait();
 }
 
 fn main() -> i32 {
-    let g = TaskGroup.new(3i64)
-    var sum: i64 = 0i64
+    let g = TaskGroup.new(3i64);
+    var sum: i64 = 0i64;
     if let Option.Some(s1) = g.try_reserve(parent_work) {
-        let t1 = s1()
+        let t1 = s1();
         if let Option.Some(s2) = g.try_reserve(parent_work) {
-            let t2 = s2()
+            let t2 = s2();
             if let Option.Some(s3) = g.try_reserve(parent_work) {
-                let t3 = s3()
-                sum = t1.wait() + t2.wait() + t3.wait()
+                let t3 = s3();
+                sum = t1.wait() + t2.wait() + t3.wait();
             } else {
-                sum = t1.wait() + t2.wait()
+                sum = t1.wait() + t2.wait();
             }
         } else {
-            sum = t1.wait()
+            sum = t1.wait();
         }
     }
-    if sum == 21i64 { return 0 }
-    return 1
+    if sum == 21i64 { return 0; }
+    return 1;
 }
 "#;
 
     // 1b. Helper borrowing `TaskGroup^` launches the 3 concurrent parent tasks.
     let grp_parents_helper_src = r#"
 fn child_work() -> i64 {
-    yield_now()
-    return 11i64
+    yield_now();
+    return 11i64;
 }
 
 fn parent_work() -> i64 {
-    let c = go { return child_work() }
-    return c.wait()
+    let c = go { return child_work(); };
+    return c.wait();
 }
 
 fn launch_three<@a>(g: TaskGroup^a) -> i64 {
-    var sum: i64 = 0i64
+    var sum: i64 = 0i64;
     if let Option.Some(s1) = g.try_reserve(parent_work) {
-        let t1 = s1()
+        let t1 = s1();
         if let Option.Some(s2) = g.try_reserve(parent_work) {
-            let t2 = s2()
+            let t2 = s2();
             if let Option.Some(s3) = g.try_reserve(parent_work) {
-                let t3 = s3()
-                sum = t1.wait() + t2.wait() + t3.wait()
+                let t3 = s3();
+                sum = t1.wait() + t2.wait() + t3.wait();
             } else {
-                sum = t1.wait() + t2.wait()
+                sum = t1.wait() + t2.wait();
             }
         } else {
-            sum = t1.wait()
+            sum = t1.wait();
         }
     }
-    return sum
+    return sum;
 }
 
 fn main() -> i32 {
-    let g = TaskGroup.new(3i64)
-    if launch_three(g^) == 33i64 { return 0 }
-    return 1
+    let g = TaskGroup.new(3i64);
+    if launch_three(g^) == 33i64 { return 0; }
+    return 1;
 }
 "#;
 
@@ -3966,16 +3966,16 @@ fn explicit_group_live_parent_peak_matrix_serial_single_concurrent_and_escaping(
     let dir = temp_dir("group_live_parent_peak_matrix");
 
     let common = r#"
-import std.task
+import std.task;
 
 fn child_leaf(v: i32) -> i32 {
-    yield_now()
-    return v + 1
+    yield_now();
+    return v + 1;
 }
 
 fn parent_spawn_one(v: i32) -> i32 {
-    let c = go { child_leaf(v) }
-    return c.wait()
+    let c = go { child_leaf(v) };
+    return c.wait();
 }
 "#;
 
@@ -3983,22 +3983,22 @@ fn parent_spawn_one(v: i32) -> i32 {
     let serial_src = format!(
         r#"{common}
 fn main() -> i32 {{
-    let grp = TaskGroup.new(3)
-    var total: i32 = 0
+    let grp = TaskGroup.new(3);
+    var total: i32 = 0;
     if let Option.Some(s1) = grp.try_reserve(parent_spawn_one) {{
-        let t1 = s1(10)
-        total += t1.wait()
+        let t1 = s1(10);
+        total += t1.wait();
     }}
     if let Option.Some(s2) = grp.try_reserve(parent_spawn_one) {{
-        let t2 = s2(20)
-        total += t2.wait()
+        let t2 = s2(20);
+        total += t2.wait();
     }}
     if let Option.Some(s3) = grp.try_reserve(parent_spawn_one) {{
-        let t3 = s3(30)
-        total += t3.wait()
+        let t3 = s3(30);
+        total += t3.wait();
     }}
-    if total != 63 {{ return 1 }}
-    return 0
+    if total != 63 {{ return 1; }}
+    return 0;
 }}
 "#
     );
@@ -4007,14 +4007,14 @@ fn main() -> i32 {{
     let single_src = format!(
         r#"{common}
 fn main() -> i32 {{
-    let grp = TaskGroup.new(3)
-    var total: i32 = 0
+    let grp = TaskGroup.new(3);
+    var total: i32 = 0;
     if let Option.Some(s1) = grp.try_reserve(parent_spawn_one) {{
-        let t1 = s1(41)
-        total = t1.wait()
+        let t1 = s1(41);
+        total = t1.wait();
     }}
-    if total != 42 {{ return 1 }}
-    return 0
+    if total != 42 {{ return 1; }}
+    return 0;
 }}
 "#
     );
@@ -4023,21 +4023,21 @@ fn main() -> i32 {{
     let concurrent_src = format!(
         r#"{common}
 fn main() -> i32 {{
-    let grp = TaskGroup.new(3)
+    let grp = TaskGroup.new(3);
     if let Option.Some(s1) = grp.try_reserve(parent_spawn_one) {{
-        let t1 = s1(10)
+        let t1 = s1(10);
         if let Option.Some(s2) = grp.try_reserve(parent_spawn_one) {{
-            let t2 = s2(20)
+            let t2 = s2(20);
             if let Option.Some(s3) = grp.try_reserve(parent_spawn_one) {{
-                let t3 = s3(30)
-                if t1.wait() + t2.wait() + t3.wait() != 63 {{ return 1 }}
-                return 0
+                let t3 = s3(30);
+                if t1.wait() + t2.wait() + t3.wait() != 63 {{ return 1; }}
+                return 0;
             }}
-            let _ = t2.wait()
+            let _ = t2.wait();
         }}
-        let _ = t1.wait()
+        let _ = t1.wait();
     }}
-    return 2
+    return 2;
 }}
 "#
     );
@@ -4047,16 +4047,16 @@ fn main() -> i32 {{
         r#"{common}
 fn helper_one(grp: TaskGroup^) -> i32 {{
     if let Option.Some(s) = grp.try_reserve(parent_spawn_one) {{
-        let t = s(41)
-        return t.wait()
+        let t = s(41);
+        return t.wait();
     }}
-    return 0
+    return 0;
 }}
 
 fn main() -> i32 {{
-    let grp = TaskGroup.new(3)
-    if helper_one(grp^) != 42 {{ return 1 }}
-    return 0
+    let grp = TaskGroup.new(3);
+    if helper_one(grp^) != 42 {{ return 1; }}
+    return 0;
 }}
 "#
     );
@@ -4160,31 +4160,31 @@ fn main() -> i32 {{
 fn no_heap_two_scope_two_group_stale_handle_interleaving_safety() {
     let dir = temp_dir("noheap_two_scope_two_group_aba");
     let zil_src = r#"
-import std.task
+import std.task;
 
 fn leaf(x: i32) -> i32 {
-    yield_now()
-    return x + 1
+    yield_now();
+    return x + 1;
 }
 
 fn work(x: i32) -> i32 {
-    let inner = go { leaf(x) }
-    return inner.wait()
+    let inner = go { leaf(x) };
+    return inner.wait();
 }
 
 fn main() -> i32 {
-    let g1 = TaskGroup.new(1)
-    let g2 = TaskGroup.new(1)
+    let g1 = TaskGroup.new(1);
+    let g2 = TaskGroup.new(1);
     if let Option.Some(s1) = g1.try_reserve(work) {
-        let t1 = s1(1)
+        let t1 = s1(1);
         if let Option.Some(s2) = g2.try_reserve(work) {
-            let t2 = s2(2)
-            let _ = t1.wait() + t2.wait()
-            return 0
+            let t2 = s2(2);
+            let _ = t1.wait() + t2.wait();
+            return 0;
         }
-        let _ = t1.wait()
+        let _ = t1.wait();
     }
-    return 0
+    return 0;
 }
 "#;
     let zil_path = dir.join("seed_two.zil");

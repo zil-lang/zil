@@ -21,7 +21,8 @@ impl Parser<'_> {
             let public = p.eat_word("pub");
             if p.at(Symbol::Dollar) && p.in_quote() {
                 if public || !attributes.is_empty(){return p.fail("E-PARSE-QUOTE-LIST","list holes cannot take item modifiers");}
-                p.quote_hole(QuoteHoleKind::ItemList)?;p.end()?;
+                p.quote_hole(QuoteHoleKind::ItemList)?;
+                let _ = p.eat(Symbol::Semicolon);
                 return Ok(Item{kind:ItemKind::Meta(MetaItem::Emit(p.quote_dummy(p.span_from(start)))),attributes,public,span:p.span_from(start)});
             }
             let kind = if p.at_word("fn") { ItemKind::Function(p.function()?) }
@@ -182,11 +183,16 @@ impl Parser<'_> {
             );
         }
         let body = if self.at(Symbol::LBrace) {
-            FunctionBody::Block(self.block(false)?)
+            FunctionBody::Block(self.block()?)
         } else if self.eat(Symbol::FatArrow) {
             self.newlines();
-            if self.at(Symbol::LBrace) {
-                FunctionBody::Block(self.block(true)?)
+            if self.at(Symbol::LBrace) && !self.legacy_09_compat {
+                return self.fail(
+                    "E-PARSE-FN-ARROW-BLOCK",
+                    "`fn name() => { ... }` has been removed; write `fn name() { ... }` or `fn name() => expr;`",
+                );
+            } else if self.at(Symbol::LBrace) {
+                FunctionBody::Block(self.block()?)
             } else {
                 let value = self.expr(true)?;
                 self.end()?;

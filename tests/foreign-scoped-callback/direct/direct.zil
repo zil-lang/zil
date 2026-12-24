@@ -5,7 +5,7 @@ fn main()->i32 {
     let body=()->i32=>42;
     unsafe {
         let result=c_with_callback(reg,close,f~,body);
-        if !result.0 || result.1 != 42 { return 1 }
+        if !result.0 || result.1 != 42 { return 1; }
     }
-    return 0
+    return 0;
 }

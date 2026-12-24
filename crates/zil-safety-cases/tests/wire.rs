@@ -13,21 +13,21 @@ use zil_solve::{Budget, solve_module};
 fn wire_module_and_certificate_roundtrip_and_reverify() {
     let src = r#"
 struct Pair {
-    left: i32;
-    right: i32;
+    left: i32,
+    right: i32,
 }
 
 fn pick<@a>(cond: bool, x: i32^a, y: i32^a) -> i32^a {
     if cond {
-        return x.*^
+        return x.*^;
     }
-    return y.*^
+    return y.*^;
 }
 
 fn main() -> i32 {
-    let p = Pair { left: 10, right: 32 }
-    let r = pick(true, p.left^, p.right^)
-    return r.* + p.right
+    let p = Pair { left: 10, right: 32 };
+    let r = pick(true, p.left^, p.right^);
+    return r.* + p.right;
 }
 "#;
     let lowered = zil_typeck::lower_source("wire_roundtrip.zil", src).expect("lowers");
@@ -113,12 +113,12 @@ fn wire_adversarial_inputs_safe_reject() {
 fn fidelity_accepts_honest_source_map_and_rejects_tampering() {
     let src = r#"
 struct Point {
-    x: i32;
-    y: i32;
+    x: i32,
+    y: i32,
 }
 
 fn sum(p: Point) -> i32 {
-    return p.x + p.y
+    return p.x + p.y;
 }
 "#;
     let lowered = zil_typeck::lower_source("fidelity.zil", src).expect("lowers");
@@ -243,38 +243,38 @@ trait Read {
     fn read(self: Self^) -> i32 with sync;
 }
 
-struct A { v: i32 }
-struct B { v: i32 }
+struct A { v: i32, }
+struct B { v: i32, }
 
 impl Read for A {
-    fn read(self: Self^) -> i32 with sync { return (self.*).v }
+    fn read(self: Self^) -> i32 with sync { return (self.*).v; }
 }
 
 impl Read for B {
-    fn read(self: Self^) -> i32 with sync { return (self.*).v + 10 }
+    fn read(self: Self^) -> i32 with sync { return (self.*).v + 10; }
 }
 
 fn spoof(a: A^) -> i32 {
-    return (a.*).v + 999
+    return (a.*).v + 999;
 }
 
 fn call_read(x: Box<dyn Read>) -> i32 {
-    return x.read()
+    return x.read();
 }
 
 fn run() -> i32!DynCreateError {
-    let a0 = A { v: 1 }
-    let _ = spoof(a0^)
-    let ra = box_new::<dyn Read>(A { v: 1 })!
-    let rb = box_new::<dyn Read>(B { v: 2 })!
-    return call_read(ra) + call_read(rb) - 13
+    let a0 = A { v: 1 };
+    let _ = spoof(a0^);
+    let ra = box_new::<dyn Read>(A { v: 1 })!;
+    let rb = box_new::<dyn Read>(B { v: 2 })!;
+    return call_read(ra) + call_read(rb) - 13;
 }
 
 fn main() -> i32 {
     run() match {
-        .ok(v) => { return v },
-        .err(_) => { return 99 }
-    }
+        .ok(v) => { return v; },
+        .err(_) => { return 99; }
+    };
 }
 "#;
     let lowered = zil_typeck::lower_source("dyn_spoof_attack.zil", src).expect("lowers");

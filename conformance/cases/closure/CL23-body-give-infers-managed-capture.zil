@@ -1,9 +1,9 @@
-import conformance.support.closure_runtime as fx
+import conformance.support.closure_runtime as fx;
 fn make_consumer() -> #Fn() -> i64 {
-    let file = fx.make(17)
-    return () => fx.take(file)
+    let file = fx.make(17);
+    return () => fx.take(file);
 }
 fn check() -> i64 {
-    let consume = make_consumer()
-    return consume()
+    let consume = make_consumer();
+    return consume();
 }

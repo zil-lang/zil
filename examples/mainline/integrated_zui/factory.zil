@@ -1,8 +1,8 @@
-import api
-import model
-import io
+import api;
+import model;
+import io;
 
-struct Model { count: i64 }
+struct Model { count: i64, }
 impl Drop for Model {
     fn drop(self~) { io.emit(82); }
 }

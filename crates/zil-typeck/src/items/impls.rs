@@ -715,7 +715,7 @@ pub(super) fn inherent_target_label(ty: Ty, items: &Items<'_>, types: &Types) ->
         TyData::Int(it) => format!("{it:?}").to_lowercase(),
         TyData::Float(ft) => format!("{ft:?}").to_lowercase(),
         TyData::Bool => "bool".to_string(),
-        TyData::Unit => "void".to_string(),
+        TyData::Unit => "()".to_string(),
         TyData::Type
         | TyData::ConstParam(_)
         | TyData::ConstU32(_)

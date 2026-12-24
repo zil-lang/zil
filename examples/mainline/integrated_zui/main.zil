@@ -1,12 +1,12 @@
-import model
-import factory
-import io
+import model;
+import factory;
+import io;
 
-struct Token { code: i32 }
+struct Token { code: i32, }
 impl Drop for Token {
     fn drop(self~) { io.emit(self.code); }
 }
-struct Buffers { b: Vec<u8>; c: Vec<u8> }
+struct Buffers { b: Vec<u8>, c: Vec<u8>, }
 
 fn value() -> i64 {
     let token = Token { code: 84 };

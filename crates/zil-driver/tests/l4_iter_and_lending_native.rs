@@ -560,13 +560,13 @@ fn source_same_vec_borrow_rejected_and_distinct_owners_native() {
         &bad,
         r#"
 fn main() -> i32 {
-    var a: Vec<i64> = Vec.new()
-    a.push(10)
-    let r = a.at(0)
-    let m = a.at_mut(0)
-    m.* = 20
-    if r.* + m.* == 40 { return 0 }
-    return 1
+    var a: Vec<i64> = Vec.new();
+    a.push(10);
+    let r = a.at(0);
+    let m = a.at_mut(0);
+    m.* = 20;
+    if r.* + m.* == 40 { return 0; }
+    return 1;
 }
 "#,
     )
@@ -594,15 +594,15 @@ fn main() -> i32 {
         &good,
         r#"
 fn main() -> i32 {
-    var a: Vec<i64> = Vec.new()
-    var b: Vec<i64> = Vec.new()
-    a.push(10)
-    b.push(20)
-    let r = a.at(0)
-    let m = b.at_mut(0)
-    m.* = 30
-    if r.* + m.* == 40 { return 0 }
-    return 1
+    var a: Vec<i64> = Vec.new();
+    var b: Vec<i64> = Vec.new();
+    a.push(10);
+    b.push(20);
+    let r = a.at(0);
+    let m = b.at_mut(0);
+    m.* = 30;
+    if r.* + m.* == 40 { return 0; }
+    return 1;
 }
 "#,
     )

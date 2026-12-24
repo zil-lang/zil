@@ -5,115 +5,115 @@
 // edits cannot create an out-of-bounds record. Returned windows borrow storage.
 
 pub fn count(storage:Vec<u8>, width:i64)->i64 {
-    let length=storage.len()
-    if width<=0 || length%width!=0 {return -1}
-    return length/width
+    let length=storage.len();
+    if width<=0 || length%width!=0 {return -1;}
+    return length/width;
 }
 
 // byte_limit bounds logical length and new allocation requests; an already
 // larger capacity is retained. Failure leaves bytes/length/capacity unchanged.
 fn prepare(storage:Vec<u8>, width:i64, extra:i64, byte_limit:i64)->bool {
-    let n=count(storage,width)
-    if n<0 || extra<0 || byte_limit<0 {return false}
-    let length=storage.len()
-    if length>byte_limit || extra>(byte_limit-length)/width {return false}
-    let required=length+extra*width
-    let capacity=storage.capacity()
-    if required<=capacity {return true}
-    var next=capacity
-    if next==0 {next=width}
-    if next<=byte_limit/2 {next*=2}else{next=byte_limit}
-    if next<required {next=required}
-    return storage.reserve(next)
+    let n=count(storage,width);
+    if n<0 || extra<0 || byte_limit<0 {return false;}
+    let length=storage.len();
+    if length>byte_limit || extra>(byte_limit-length)/width {return false;}
+    let required=length+extra*width;
+    let capacity=storage.capacity();
+    if required<=capacity {return true;}
+    var next=capacity;
+    if next==0 {next=width;}
+    if next<=byte_limit/2 {next*=2;}else{next=byte_limit;}
+    if next<required {next=required;}
+    return storage.reserve(next);
 }
 
 pub fn reserve(storage:Vec<u8>,width:i64,additional:i64,byte_limit:i64)->bool {
-    return prepare(storage,width,additional,byte_limit)
+    return prepare(storage,width,additional,byte_limit);
 }
 
 // Empty means invalid index/representation; valid records always have width>0.
 pub fn at(storage:Vec<u8>,width:i64,index:i64)->[u8]^ {
-    let n=count(storage,width)
-    let data=storage.as_slice()
-    if n<0 || index<0 || index>=n {return data[0..0]^}
-    let first=index*width
-    return data[first..first+width]^
+    let n=count(storage,width);
+    let data=storage.as_slice();
+    if n<0 || index<0 || index>=n {return data[0..0]^;}
+    let first=index*width;
+    return data[first..first+width]^;
 }
 
 fn copy_to(data:[u8]~,offset:i64,item:[u8]^) {
-    var at:i64=0
-    while at<item.len() {data[offset+at]=item[at];at+=1}
+    var at:i64=0;
+    while at<item.len() {data[offset+at]=item[at];at+=1;}
 }
 
 pub fn set(storage:Vec<u8>,width:i64,index:i64,item:[u8]^)->bool {
-    let n=count(storage,width)
-    if n<0 || index<0 || index>=n || item.len()!=width {return false}
-    copy_to(storage.as_mut_slice(),index*width,item)
-    return true
+    let n=count(storage,width);
+    if n<0 || index<0 || index>=n || item.len()!=width {return false;}
+    copy_to(storage.as_mut_slice(),index*width,item);
+    return true;
 }
 
 pub fn push(storage:Vec<u8>,width:i64,item:[u8]^,byte_limit:i64)->bool {
-    if width<=0 || item.len()!=width {return false}
-    if !prepare(storage,width,1,byte_limit) {return false}
+    if width<=0 || item.len()!=width {return false;}
+    if !prepare(storage,width,1,byte_limit) {return false;}
     // The checked reservation established enough capacity. Each primitive
     // initializes one byte before publishing its length; no user callback runs.
-    var at:i64=0
-    while at<width {storage.push(item[at]);at+=1}
-    return true
+    var at:i64=0;
+    while at<width {storage.push(item[at]);at+=1;}
+    return true;
 }
 
 fn shift_right(data:[u8]~,start:i64,old_length:i64,width:i64,item:[u8]^) {
-    var at=old_length
-    while at>start {at-=1;data[at+width]=data[at]}
-    copy_to(data,start,item)
+    var at=old_length;
+    while at>start {at-=1;data[at+width]=data[at];}
+    copy_to(data,start,item);
 }
 
 pub fn insert(storage:Vec<u8>,width:i64,index:i64,item:[u8]^,byte_limit:i64)->bool {
-    let n=count(storage,width)
-    if n<0 || index<0 || index>n || item.len()!=width {return false}
-    let old_length=storage.len()
-    if !prepare(storage,width,1,byte_limit) {return false}
-    var at:i64=0
-    while at<width {storage.push(0u8);at+=1}
-    shift_right(storage.as_mut_slice(),index*width,old_length,width,item)
-    return true
+    let n=count(storage,width);
+    if n<0 || index<0 || index>n || item.len()!=width {return false;}
+    let old_length=storage.len();
+    if !prepare(storage,width,1,byte_limit) {return false;}
+    var at:i64=0;
+    while at<width {storage.push(0u8);at+=1;}
+    shift_right(storage.as_mut_slice(),index*width,old_length,width,item);
+    return true;
 }
 
 fn shift_left(data:[u8]~,first:i64,width:i64) {
-    var at=first+width
-    while at<data.len() {data[at-width]=data[at];at+=1}
+    var at=first+width;
+    while at<data.len() {data[at-width]=data[at];at+=1;}
 }
 
 pub fn remove(storage:Vec<u8>,width:i64,index:i64)->bool {
-    let n=count(storage,width)
-    if n<0 || index<0 || index>=n {return false}
-    let new_length=storage.len()-width
-    shift_left(storage.as_mut_slice(),index*width,width)
+    let n=count(storage,width);
+    if n<0 || index<0 || index>=n {return false;}
+    let new_length=storage.len()-width;
+    shift_left(storage.as_mut_slice(),index*width,width);
     // The mutable window has ended before changing the owning header.
-    return bytes_truncate(storage,new_length)
+    return bytes_truncate(storage,new_length);
 }
 
 fn move_last(data:[u8]~,first:i64,width:i64) {
-    let last=data.len()-width
-    var at:i64=0
-    while at<width {data[first+at]=data[last+at];at+=1}
+    let last=data.len()-width;
+    var at:i64=0;
+    while at<width {data[first+at]=data[last+at];at+=1;}
 }
 
 pub fn swap_remove(storage:Vec<u8>,width:i64,index:i64)->bool {
-    let n=count(storage,width)
-    if n<0 || index<0 || index>=n {return false}
-    let new_length=storage.len()-width
-    if index<n-1 {move_last(storage.as_mut_slice(),index*width,width)}
-    return bytes_truncate(storage,new_length)
+    let n=count(storage,width);
+    if n<0 || index<0 || index>=n {return false;}
+    let new_length=storage.len()-width;
+    if index<n-1 {move_last(storage.as_mut_slice(),index*width,width);}
+    return bytes_truncate(storage,new_length);
 }
 
 pub fn pop(storage:Vec<u8>,width:i64)->bool {
-    let n=count(storage,width)
-    if n<=0 {return false}
-    return bytes_truncate(storage,storage.len()-width)
+    let n=count(storage,width);
+    if n<=0 {return false;}
+    return bytes_truncate(storage,storage.len()-width);
 }
 
 pub fn clear(storage:Vec<u8>,width:i64)->bool {
-    if count(storage,width)<0 {return false}
-    return bytes_truncate(storage,0)
+    if count(storage,width)<0 {return false;}
+    return bytes_truncate(storage,0);
 }

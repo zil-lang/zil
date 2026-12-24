@@ -28,7 +28,13 @@ pub fn migrate_15_to_20_with_limits(source: &SourceUnit, limits: &Limits) -> Com
     let has_09_legacy = parsed.diagnostics.iter().any(|d| {
         matches!(
             d.code.as_str(),
-            "E-PARSE-LEGACY-MATCH" | "E-PARSE-LEGACY-CALLABLE" | "E-PARSE-LEGACY-IMPL-TYPE"
+            "E-PARSE-LEGACY-MATCH"
+                | "E-PARSE-LEGACY-CALLABLE"
+                | "E-PARSE-LEGACY-IMPL-TYPE"
+                | "E-PARSE-RETIRED-VOID"
+                | "E-PARSE-RETIRED-YIELD"
+                | "E-PARSE-FN-ARROW-BLOCK"
+                | "E-PARSE-LEGACY-LABEL-REF"
         )
     });
     if has_09_legacy {
@@ -430,8 +436,14 @@ impl<'a> Migrator<'a> {
 
     fn collect_ty(&self, ty: &TypeRef, edits: &mut Vec<Edit>) {
         match &ty.kind {
-            TypeKind::Named { args, .. } => {
-                if !args.is_empty() {
+            TypeKind::Named { path, args } => {
+                if self.migrate_09 && path.len() == 1 && path[0] == "void" && args.is_empty() {
+                    edits.push(Edit {
+                        start: ty.span.start,
+                        end: ty.span.end,
+                        replacement: "()".to_owned(),
+                    });
+                } else if !args.is_empty() {
                     self.rewrite_generic_arg_list(ty.span, args, edits);
                 }
             }
@@ -619,10 +631,14 @@ impl<'a> Migrator<'a> {
         for s in &b.statements {
             self.collect_stmt(s, edits);
         }
+        if let Some(tail) = &b.tail {
+            self.collect_expr(tail, edits);
+        }
     }
 
     fn collect_stmt(&self, s: &Stmt, edits: &mut Vec<Edit>) {
         match &s.kind {
+            StmtKind::Empty => {}
             StmtKind::Binding {
                 pattern, ty, value, ..
             } => {
@@ -632,65 +648,34 @@ impl<'a> Migrator<'a> {
                 }
                 self.collect_expr(value, edits);
             }
-            StmtKind::Return(v) => {
-                if let Some(e) = v {
-                    self.collect_expr(e, edits);
-                }
+            StmtKind::Discard(e) | StmtKind::Expression { expr: e, .. } => {
+                self.collect_expr(e, edits);
             }
-            StmtKind::Yield(e) | StmtKind::Expression(e) => self.collect_expr(e, edits),
-            StmtKind::Break(_) | StmtKind::Continue(_) => {}
             StmtKind::Defer(body) => {
                 if let [
                     Stmt {
                         kind:
-                            StmtKind::Expression(Expr {
-                                kind:
-                                    ExprKind::Closure {
-                                        body: ArrowBody::Block(inner),
+                            StmtKind::Expression {
+                                expr:
+                                    Expr {
+                                        kind:
+                                            ExprKind::Closure {
+                                                body: inner_expr, ..
+                                            },
                                         ..
                                     },
                                 ..
-                            }),
+                            },
                         ..
                     },
                 ] = body.statements.as_slice()
+                    && let ExprKind::Block { block: inner, .. } = &inner_expr.kind
                 {
                     self.collect_block(inner, edits);
                 } else {
                     self.collect_block(body, edits);
                 }
             }
-            StmtKind::If {
-                condition,
-                then_body,
-                else_body,
-            } => {
-                self.collect_cond(condition, edits);
-                self.collect_block(then_body, edits);
-                if let Some(eb) = else_body {
-                    match eb {
-                        ElseBranch::Block(b) => self.collect_block(b, edits),
-                        ElseBranch::If(nested) => self.collect_stmt(nested, edits),
-                    }
-                }
-            }
-            StmtKind::While {
-                condition, body, ..
-            } => {
-                self.collect_cond(condition, edits);
-                self.collect_block(body, edits);
-            }
-            StmtKind::For {
-                pattern,
-                iterable,
-                body,
-                ..
-            } => {
-                self.collect_pattern(pattern, edits);
-                self.collect_expr_in(iterable, true, edits);
-                self.collect_block(body, edits);
-            }
-            StmtKind::Loop { body, .. } | StmtKind::Unsafe(body) => self.collect_block(body, edits),
             StmtKind::Assign { target, value, .. } | StmtKind::CoalesceAssign { target, value } => {
                 self.collect_expr(target, edits);
                 self.collect_expr(value, edits);
@@ -737,17 +722,6 @@ impl<'a> Migrator<'a> {
             Condition::Let { pattern, value } => {
                 self.collect_pattern(pattern, edits);
                 self.collect_expr_in(value, true, edits);
-            }
-        }
-    }
-
-    fn collect_arrow(&self, a: &ArrowBody, edits: &mut Vec<Edit>) {
-        match a {
-            ArrowBody::Expression(e) => self.collect_expr(e, edits),
-            ArrowBody::Block(b) => self.collect_block(b, edits),
-            ArrowBody::ValueBlock { block, tail, .. } => {
-                self.collect_block(block, edits);
-                self.collect_expr(tail, edits);
             }
         }
     }
@@ -824,8 +798,12 @@ impl<'a> Migrator<'a> {
             ExprKind::Literal(_)
             | ExprKind::Name(_)
             | ExprKind::ReceiverMember(_)
-            | ExprKind::Break(_)
             | ExprKind::Continue(_) => {}
+            ExprKind::Break { value, .. } => {
+                if let Some(inner) = value {
+                    self.collect_expr(inner, edits);
+                }
+            }
             ExprKind::Group(inner) => self.collect_expr_in(inner, false, edits),
             ExprKind::Neg { expr: inner }
             | ExprKind::Place { expr: inner, .. }
@@ -995,7 +973,7 @@ impl<'a> Migrator<'a> {
                                 if let Some(g) = &arm.guard {
                                     self.collect_expr(g, ed);
                                 }
-                                self.collect_arrow(&arm.body, ed);
+                                self.collect_expr(&arm.body, ed);
                             }
                         },
                     );
@@ -1018,7 +996,7 @@ impl<'a> Migrator<'a> {
                         if let Some(g) = &arm.guard {
                             self.collect_expr(g, edits);
                         }
-                        self.collect_arrow(&arm.body, edits);
+                        self.collect_expr(&arm.body, edits);
                     }
                 }
             }
@@ -1099,22 +1077,42 @@ impl<'a> Migrator<'a> {
                 if let Some(r) = return_type {
                     self.collect_ty(r, edits);
                 }
-                self.collect_arrow(body, edits);
+                self.collect_expr(body, edits);
             }
             ExprKind::If {
                 condition,
-                then_value,
-                else_value,
+                then_body,
+                else_body,
             } => {
-                self.collect_expr_in(condition, true, edits);
-                self.collect_expr(then_value, edits);
-                self.collect_expr(else_value, edits);
+                self.collect_cond(condition, edits);
+                self.collect_block(then_body, edits);
+                if let Some(eb) = else_body {
+                    self.collect_expr(eb, edits);
+                }
             }
-            ExprKind::Merge { body, .. }
+            ExprKind::While {
+                condition, body, ..
+            } => {
+                self.collect_cond(condition, edits);
+                self.collect_block(body, edits);
+            }
+            ExprKind::For {
+                pattern,
+                iterable,
+                body,
+                ..
+            } => {
+                self.collect_pattern(pattern, edits);
+                self.collect_expr(iterable, edits);
+                self.collect_block(body, edits);
+            }
+            ExprKind::Loop { body, .. }
+            | ExprKind::Unsafe(body)
+            | ExprKind::Merge { body, .. }
             | ExprKind::SyncBlock { block: body }
             | ExprKind::SerialBlock { body, .. }
             | ExprKind::Block { block: body, .. }
-            | ExprKind::MetaBlock(body) => self.collect_block(body, edits),
+            | ExprKind::MetaBlock { block: body, .. } => self.collect_block(body, edits),
             ExprKind::Go { body, .. } => match body {
                 GoBody::Expr(inner) => self.collect_expr(inner, edits),
                 GoBody::Block(b) => self.collect_block(b, edits),
@@ -1123,7 +1121,7 @@ impl<'a> Migrator<'a> {
                 for arm in arms {
                     self.collect_pattern(&arm.pattern, edits);
                     self.collect_expr(&arm.candidate, edits);
-                    self.collect_arrow(&arm.handler, edits);
+                    self.collect_expr(&arm.handler, edits);
                 }
             }
             ExprKind::Quote { template, .. } => {

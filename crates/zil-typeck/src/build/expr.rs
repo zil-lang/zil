@@ -1635,11 +1635,16 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             }
             ExprKind::Block(stmts) => {
                 self.enter_frame();
+                let e_ty = self.ty(e.ty, span);
+                let is_unit = Some(e_ty) == self.tys().lookup(&TyKind::Unit);
+                let is_never = Some(e_ty) == self.tys().lookup(&TyKind::Never);
                 let last_idx = stmts.len().saturating_sub(1);
                 for (i, s) in stmts.iter().enumerate() {
                     match s {
                         Stmt::Let { pattern, init } => self.let_stmt(pattern, init),
-                        Stmt::Expr(x) if i == last_idx => self.into(dest.clone(), x),
+                        Stmt::Expr(x) if i == last_idx && !is_unit && !is_never => {
+                            self.into(dest.clone(), x)
+                        }
                         Stmt::Expr(x) => self.effect(x),
                         Stmt::Defer(x) => {
                             if let Some(f) = self.frames.last_mut() {
@@ -1648,13 +1653,41 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         }
                     }
                 }
-                if !matches!(stmts.last(), Some(Stmt::Expr(_))) {
-                    let unit = self.tys().lookup(&TyKind::Unit);
-                    if Some(self.ty(e.ty, span)) == unit {
-                        self.assign(dest, Rvalue::Use(Operand::Const(ConstValue::Unit)), span);
-                    }
+                if is_unit {
+                    self.assign(dest, Rvalue::Use(Operand::Const(ConstValue::Unit)), span);
                 }
                 self.exit_frame(span);
+            }
+            ExprKind::LabeledBlock(body) => {
+                let exit = self.new_block(span);
+                self.loops.push(LoopFrame {
+                    break_to: exit,
+                    continue_to: None,
+                    dest: Some(dest.clone()),
+                    depth: self.frames.len(),
+                });
+                self.into(dest, body);
+                self.loops.pop();
+                self.goto(exit, span);
+                self.cur = exit;
+            }
+            ExprKind::Loop(body) => {
+                let head = self.new_block(span);
+                let exit = self.new_block(span);
+                self.goto(head, span);
+                self.cur = head;
+                self.loops.push(LoopFrame {
+                    break_to: exit,
+                    continue_to: Some(head),
+                    dest: Some(dest),
+                    depth: self.frames.len(),
+                });
+                self.enter_frame();
+                self.effect(body);
+                self.exit_frame(span);
+                self.loops.pop();
+                self.goto(head, span);
+                self.cur = exit;
             }
             ExprKind::Match { scrutinee, arms } => {
                 let unit = self.tys().lookup(&TyKind::Unit);
@@ -1668,9 +1701,8 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             ExprKind::Trap => {
                 self.terminate(Terminator::Trap(zil_ir::body::TrapKind::Explicit), span);
             }
-            ExprKind::Loop(_)
-            | ExprKind::While { .. }
-            | ExprKind::Break(_)
+            ExprKind::While { .. }
+            | ExprKind::Break(_, _)
             | ExprKind::Continue(_)
             | ExprKind::Return(_)
             | ExprKind::Assign { .. }
@@ -2124,22 +2156,60 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 self.cur = join;
             }
             ExprKind::Match { scrutinee, arms } => self.lower_match(scrutinee, arms, None, span),
+            ExprKind::LabeledBlock(body) => {
+                let ty = self.ty(e.ty, span);
+                if self.needs_cleanup(ty) {
+                    let t = self.temp(ty);
+                    self.into(Place::local(t), e);
+                    self.push(
+                        InstructionKind::Drop {
+                            place: Place::local(t),
+                        },
+                        span,
+                    );
+                } else {
+                    let exit = self.new_block(span);
+                    self.loops.push(LoopFrame {
+                        break_to: exit,
+                        continue_to: None,
+                        dest: None,
+                        depth: self.frames.len(),
+                    });
+                    self.effect(body);
+                    self.loops.pop();
+                    self.goto(exit, span);
+                    self.cur = exit;
+                }
+            }
             ExprKind::Loop(body) => {
-                let head = self.new_block(span);
-                let exit = self.new_block(span);
-                self.goto(head, span);
-                self.cur = head;
-                self.loops.push(LoopFrame {
-                    break_to: exit,
-                    continue_to: head,
-                    depth: self.frames.len(),
-                });
-                self.enter_frame();
-                self.effect(body);
-                self.exit_frame(span);
-                self.loops.pop();
-                self.goto(head, span);
-                self.cur = exit;
+                let ty = self.ty(e.ty, span);
+                if self.needs_cleanup(ty) {
+                    let t = self.temp(ty);
+                    self.into(Place::local(t), e);
+                    self.push(
+                        InstructionKind::Drop {
+                            place: Place::local(t),
+                        },
+                        span,
+                    );
+                } else {
+                    let head = self.new_block(span);
+                    let exit = self.new_block(span);
+                    self.goto(head, span);
+                    self.cur = head;
+                    self.loops.push(LoopFrame {
+                        break_to: exit,
+                        continue_to: Some(head),
+                        dest: None,
+                        depth: self.frames.len(),
+                    });
+                    self.enter_frame();
+                    self.effect(body);
+                    self.exit_frame(span);
+                    self.loops.pop();
+                    self.goto(head, span);
+                    self.cur = exit;
+                }
             }
             ExprKind::While { cond, body } => {
                 let head = self.new_block(span);
@@ -2152,7 +2222,8 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 self.cur = t;
                 self.loops.push(LoopFrame {
                     break_to: exit,
-                    continue_to: head,
+                    continue_to: Some(head),
+                    dest: None,
                     depth: self.frames.len(),
                 });
                 self.effect(body);
@@ -2163,18 +2234,34 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             ExprKind::Trap => {
                 self.terminate(Terminator::Trap(zil_ir::body::TrapKind::Explicit), span);
             }
-            ExprKind::Break(up) | ExprKind::Continue(up) => {
+            ExprKind::Break(up, val_opt) => {
                 let Some(idx) = self.loops.len().checked_sub(1 + *up) else {
                     self.failed = true;
                     return;
                 };
-                let l = &self.loops[idx];
-                let (depth, target) = if matches!(e.kind, ExprKind::Break(_)) {
-                    (l.depth, l.break_to)
-                } else {
-                    (l.depth, l.continue_to)
+                let frame = self.loops[idx].clone();
+                match (val_opt.as_deref(), frame.dest) {
+                    (Some(val), Some(dest)) => self.into(dest, val),
+                    (Some(val), None) => self.effect(val),
+                    (None, Some(dest)) => {
+                        self.assign(dest, Rvalue::Use(Operand::Const(ConstValue::Unit)), span);
+                    }
+                    (None, None) => {}
+                }
+                self.unwind_to(frame.depth, span);
+                self.goto(frame.break_to, span);
+            }
+            ExprKind::Continue(up) => {
+                let Some(idx) = self.loops.len().checked_sub(1 + *up) else {
+                    self.failed = true;
+                    return;
                 };
-                self.unwind_to(depth, span);
+                let frame = self.loops[idx].clone();
+                let Some(target) = frame.continue_to else {
+                    self.failed = true;
+                    return;
+                };
+                self.unwind_to(frame.depth, span);
                 self.goto(target, span);
             }
             ExprKind::Return(value) => {
@@ -2332,7 +2419,28 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         }
     }
 
+    pub(super) fn discard_expr(&mut self, e: &Expr) {
+        let span = e.span;
+        let ty = self.ty(e.ty, span);
+        if self.needs_cleanup(ty) {
+            let t = self.temp(ty);
+            self.into(Place::local(t), e);
+            self.push(
+                InstructionKind::Drop {
+                    place: Place::local(t),
+                },
+                span,
+            );
+        } else {
+            self.effect(e);
+        }
+    }
+
     pub(super) fn let_stmt(&mut self, pattern: &Pat, init: &Expr) {
+        if matches!(pattern.kind, PatKind::Wild) {
+            self.discard_expr(init);
+            return;
+        }
         if let PatKind::Binding(l) = pattern.kind {
             let info = self.locals_info[l.0 as usize].clone();
             let local = self.bind_local(l, &info);

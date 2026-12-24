@@ -1,9 +1,9 @@
-import model
+import model;
 
 pub fn empty()->Vec<model.Root> {
-    return Vec.new()
+    return Vec.new();
 }
 
-pub fn pop(items:Vec<model.Root>)->model.Root!void {
-    return items.pop()
+pub fn pop(items:Vec<model.Root>)->model.Root!() {
+    return .err(items.pop());
 }

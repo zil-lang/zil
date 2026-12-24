@@ -1,6 +1,6 @@
 // ABI boundary retained for follow-up; not a passing 324 regression.
 type LargeArgument=[[[[[[[[[[[[[[[[[[[u8;1];2];2];2];2];2];2];2];2];2];2];2];2];2];2];2];2];2];2];
-fn consume(value:LargeArgument)->i32{return i32(value[0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0])-7}
+fn consume(value:LargeArgument)->i32{return i32(value[0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0])-7;}
 fn main()->i32{
 let a0:[u8;1]=[7u8];
 let a1=[a0,a0];

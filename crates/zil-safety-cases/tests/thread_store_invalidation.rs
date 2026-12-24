@@ -91,18 +91,18 @@ fn thread_helper_invalidates_store_rejected_source_raw_wire() {
 #[test]
 fn direct_same_function_store_reserve_while_element_borrowed_rejected() {
     let src = r#"
-struct R { code: i32 }
+struct R { code: i32, }
 impl Drop for R { fn drop(self~) {} }
-struct P { r: R; n: i32 }
-fn empty() -> Vec<P> { return Vec.new() }
+struct P { r: R, n: i32, }
+fn empty() -> Vec<P> { return Vec.new(); }
 fn main() -> i32 {
-    var s = empty()
-    s.reserve(1)
-    s.push(P { r: R { code: 1 }, n: 7 })
-    let item = s.at(0)
-    let p = item.n^
-    s.reserve(4)
-    return p.*
+    var s = empty();
+    s.reserve(1);
+    s.push(P { r: R { code: 1 }, n: 7 });
+    let item = s.at(0);
+    let p = item.n^;
+    s.reserve(4);
+    return p.*;
 }
 "#;
     assert_rejected_source_raw_and_wire("direct-vec-reserve-invalidation.zil", src);
@@ -111,77 +111,77 @@ fn main() -> i32 {
 #[test]
 fn legal_non_conflicting_thread_and_store_controls_admitted() {
     let disjoint_stores = r#"
-struct R { code: i32 }
+struct R { code: i32, }
 impl Drop for R { fn drop(self~) {} }
-struct P { r: R; n: i32 }
-fn empty() -> Vec<P> { return Vec.new() }
-fn read(p: i32^) -> i32 { return p.* }
+struct P { r: R, n: i32, }
+fn empty() -> Vec<P> { return Vec.new(); }
+fn read(p: i32^) -> i32 { return p.*; }
 fn main() -> i32 {
-    var s1 = empty()
-    var s2 = empty()
-    s1.reserve(1)
-    s1.push(P { r: R { code: 1 }, n: 7 })
-    let item = s1.at(0)
-    let p = item.n^
-    let t = go read(p)
-    s2.reserve(4)
-    return t.wait()
+    var s1 = empty();
+    var s2 = empty();
+    s1.reserve(1);
+    s1.push(P { r: R { code: 1 }, n: 7 });
+    let item = s1.at(0);
+    let p = item.n^;
+    let t = go read(p);
+    s2.reserve(4);
+    return t.wait();
 }
 "#;
     assert_admitted("disjoint-vecs-go.zil", disjoint_stores);
 
     let readonly_query = r#"
-struct R { code: i32 }
+struct R { code: i32, }
 impl Drop for R { fn drop(self~) {} }
-struct P { r: R; n: i32 }
-fn empty() -> Vec<P> { return Vec.new() }
-fn read(p: i32^) -> i32 { return p.* }
+struct P { r: R, n: i32, }
+fn empty() -> Vec<P> { return Vec.new(); }
+fn read(p: i32^) -> i32 { return p.*; }
 fn main() -> i32 {
-    var s = empty()
-    s.reserve(1)
-    s.push(P { r: R { code: 1 }, n: 7 })
-    let item = s.at(0)
-    let p = item.n^
-    let t = go read(p)
-    let n = s.len()
-    let parent = if n > 0 { 1 } else { 0 }
-    return t.wait() + parent
+    var s = empty();
+    s.reserve(1);
+    s.push(P { r: R { code: 1 }, n: 7 });
+    let item = s.at(0);
+    let p = item.n^;
+    let t = go read(p);
+    let n = s.len();
+    let parent = if n > 0 { 1 } else { 0 };
+    return t.wait() + parent;
 }
 "#;
     assert_admitted("readonly-vec-len-go.zil", readonly_query);
 
     let nll_sequential = r#"
-struct R { code: i32 }
+struct R { code: i32, }
 impl Drop for R { fn drop(self~) {} }
-struct P { r: R; n: i32 }
-fn empty() -> Vec<P> { return Vec.new() }
+struct P { r: R, n: i32, }
+fn empty() -> Vec<P> { return Vec.new(); }
 fn main() -> i32 {
-    var s = empty()
-    s.reserve(1)
-    s.push(P { r: R { code: 1 }, n: 7 })
-    let item = s.at(0)
-    let v = item.n
-    s.reserve(4)
-    return v
+    var s = empty();
+    s.reserve(1);
+    s.push(P { r: R { code: 1 }, n: 7 });
+    let item = s.at(0);
+    let v = item.n;
+    s.reserve(4);
+    return v;
 }
 "#;
     assert_admitted("nll-sequential-vec-reserve.zil", nll_sequential);
 
     let unrelated_ref_helper = r#"
-struct R { code: i32 }
+struct R { code: i32, }
 impl Drop for R { fn drop(self~) {} }
-struct P { r: R; n: i32 }
-fn empty() -> Vec<P> { return Vec.new() }
-fn read(p: i32^) -> i32 { return p.* }
+struct P { r: R, n: i32, }
+fn empty() -> Vec<P> { return Vec.new(); }
+fn read(p: i32^) -> i32 { return p.*; }
 fn run(p: i32^, s: Vec<P>~) -> i32 {
-    let t = go read(p)
-    s.reserve(4)
-    return t.wait()
+    let t = go read(p);
+    s.reserve(4);
+    return t.wait();
 }
 fn main() -> i32 {
-    var s = empty()
-    let x: i32 = 42
-    return run(x^, s~)
+    var s = empty();
+    let x: i32 = 42;
+    return run(x^, s~);
 }
 "#;
     assert_admitted("unrelated-ref-helper-go.zil", unrelated_ref_helper);

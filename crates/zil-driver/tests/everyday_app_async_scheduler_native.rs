@@ -261,16 +261,16 @@ fn async_task_scheduler_paired_nearest_safety_negative_controls() {
         "task_handle_escapes_scope",
         r#"
 fn worker(n: i32) -> i32 {
-    yield_now()
-    return n + 1
+    yield_now();
+    return n + 1;
 }
 
 fn main() -> i32 {
     let escaped = s: {
-        let t = go@s worker(1)
+        let t = go@s worker(1);
         t
-    }
-    return escaped.wait()
+    };
+    return escaped.wait();
 }
 "#,
     );
@@ -305,18 +305,18 @@ fn main() -> i32 {
         "suspend_inside_defer",
         r#"
 fn yield_once() {
-    yield_now()
+    yield_now();
 }
 
 fn bad_worker() -> i32 {
-    defer { yield_once() }
-    yield_now()
-    return 1
+    defer { yield_once(); }
+    yield_now();
+    return 1;
 }
 
 fn main() -> i32 {
-    let t = go bad_worker()
-    return t.wait()
+    let t = go bad_worker();
+    return t.wait();
 }
 "#,
     );
@@ -326,12 +326,12 @@ fn main() -> i32 {
         "suspend_in_with_sync_worker",
         r#"
 fn bad_sync_worker(x: i32) -> i32 with sync {
-    yield_now()
-    return x
+    yield_now();
+    return x;
 }
 
 fn main() -> i32 {
-    return bad_sync_worker(7)
+    return bad_sync_worker(7);
 }
 "#,
     );

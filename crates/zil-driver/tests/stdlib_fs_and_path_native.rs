@@ -109,9 +109,9 @@ fn std_fs_dir_metadata_rename_and_read_dir_execute_natively() {
     let dev_null_check = if cfg!(unix) {
         r#"
     // Special device file (/dev/null) is neither regular file nor directory.
-    let dev_null_meta = fs.metadata("/dev/null")!
-    if dev_null_meta.is_dir || dev_null_meta.is_file { return 34 }
-    if fs.is_dir("/dev/null") || fs.is_file("/dev/null") { return 35 }
+    let dev_null_meta = fs.metadata("/dev/null")!;
+    if dev_null_meta.is_dir || dev_null_meta.is_file { return 34; }
+    if fs.is_dir("/dev/null") || fs.is_file("/dev/null") { return 35; }
 "#
     } else {
         ""
@@ -119,169 +119,169 @@ fn std_fs_dir_metadata_rename_and_read_dir_execute_natively() {
 
     let src = format!(
         r#"
-import std.fs
-import std.io
-import std.path
+import std.fs;
+import std.io;
+import std.path;
 
 fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {{
-    if a.len() != b.len() {{ return false }}
-    var i: i64 = 0
+    if a.len() != b.len() {{ return false; }}
+    var i: i64 = 0;
     while i < a.len() {{
-        if a[i] != b[i] {{ return false }}
-        i += 1
+        if a[i] != b[i] {{ return false; }}
+        i += 1;
     }}
-    return true
+    return true;
 }}
 
 fn main() -> i32!io.Error {{
-    let root = "{work_root_str}"
+    let root = "{work_root_str}";
 
     // Clean start: root does not exist yet.
-    if fs.exists(root) {{ return 1 }}
-    if fs.is_dir(root) {{ return 2 }}
-    if fs.is_file(root) {{ return 3 }}
+    if fs.exists(root) {{ return 1; }}
+    if fs.is_dir(root) {{ return 2; }}
+    if fs.is_file(root) {{ return 3; }}
 
     // 1. mkdir + metadata checks.
-    fs.mkdir(root)!
-    if !fs.exists(root) {{ return 4 }}
-    if !fs.is_dir(root) {{ return 5 }}
-    if fs.is_file(root) {{ return 6 }}
-    let root_meta = fs.metadata(root)!
-    if !root_meta.is_dir || root_meta.is_file {{ return 7 }}
+    fs.mkdir(root)!;
+    if !fs.exists(root) {{ return 4; }}
+    if !fs.is_dir(root) {{ return 5; }}
+    if fs.is_file(root) {{ return 6; }}
+    let root_meta = fs.metadata(root)!;
+    if !root_meta.is_dir || root_meta.is_file {{ return 7; }}
 
     // Duplicate mkdir must fail.
     fs.mkdir(root) match {{
-        .ok(_) => {{ return 8 }},
+        .ok(_) => {{ return 8; }},
         .err(_) => {{}}
-    }}
+    }};
 
     // 2. mkdir_all nested, trailing slash, repeated slashes, and idempotency.
-    let nested = path.join(root, "a//b/c/")!
-    fs.mkdir_all(nested.as_slice())!
-    let nested_clean = path.normalize(nested.as_slice())!
-    if !fs.is_dir(nested_clean.as_slice()) {{ return 9 }}
+    let nested = path.join(root, "a//b/c/")!;
+    fs.mkdir_all(nested.as_slice())!;
+    let nested_clean = path.normalize(nested.as_slice())!;
+    if !fs.is_dir(nested_clean.as_slice()) {{ return 9; }}
     // Idempotent mkdir_all on existing directory and root "/".
-    fs.mkdir_all(nested_clean.as_slice())!
-    fs.mkdir_all("/")!
+    fs.mkdir_all(nested_clean.as_slice())!;
+    fs.mkdir_all("/")!;
 
     // 3. read_dir on empty directory skips "." and "..".
-    let empty_entries = fs.read_dir(nested_clean.as_slice())!
-    if empty_entries.len() != 0 {{ return 10 }}
+    let empty_entries = fs.read_dir(nested_clean.as_slice())!;
+    if empty_entries.len() != 0 {{ return 10; }}
 
     // 4. write_bytes + metadata / is_file / is_dir / file_size.
-    let f_empty = path.join(nested_clean.as_slice(), "empty.dat")!
-    fs.write_bytes(f_empty.as_slice(), "")!
-    if !fs.is_file(f_empty.as_slice()) {{ return 11 }}
-    if fs.is_dir(f_empty.as_slice()) {{ return 12 }}
-    if fs.file_size(f_empty.as_slice())! != 0 {{ return 13 }}
+    let f_empty = path.join(nested_clean.as_slice(), "empty.dat")!;
+    fs.write_bytes(f_empty.as_slice(), "")!;
+    if !fs.is_file(f_empty.as_slice()) {{ return 11; }}
+    if fs.is_dir(f_empty.as_slice()) {{ return 12; }}
+    if fs.file_size(f_empty.as_slice())! != 0 {{ return 13; }}
 
-    let payload = "hello-fs-metadata-\0-tail-12345"
-    let f_data = path.join(nested_clean.as_slice(), "alpha.txt")!
-    fs.write_bytes(f_data.as_slice(), payload)!
-    let meta = fs.metadata(f_data.as_slice())!
-    if !meta.is_file || meta.is_dir {{ return 14 }}
-    if meta.size != payload.len() {{ return 15 }}
-    if fs.file_size(f_data.as_slice())! != payload.len() {{ return 16 }}
+    let payload = "hello-fs-metadata-\0-tail-12345";
+    let f_data = path.join(nested_clean.as_slice(), "alpha.txt")!;
+    fs.write_bytes(f_data.as_slice(), payload)!;
+    let meta = fs.metadata(f_data.as_slice())!;
+    if !meta.is_file || meta.is_dir {{ return 14; }}
+    if meta.size != payload.len() {{ return 15; }}
+    if fs.file_size(f_data.as_slice())! != payload.len() {{ return 16; }}
 
     // mkdir_all on an existing regular file must fail.
     fs.mkdir_all(f_data.as_slice()) match {{
-        .ok(_) => {{ return 17 }},
+        .ok(_) => {{ return 17; }},
         .err(_) => {{}}
-    }}
+    }};
 
     // Create additional entries including dotfile, a long filename, and a subdirectory.
-    let f_dot = path.join(nested_clean.as_slice(), ".hidden")!
-    fs.write_bytes(f_dot.as_slice(), "dot")!
-    let long_name = "{long_name}"
-    let f_long = path.join(nested_clean.as_slice(), long_name)!
-    fs.write_bytes(f_long.as_slice(), "long")!
-    let sub_dir = path.join(nested_clean.as_slice(), "sub_dir_long_name_0123456789")!
-    fs.mkdir(sub_dir.as_slice())!
+    let f_dot = path.join(nested_clean.as_slice(), ".hidden")!;
+    fs.write_bytes(f_dot.as_slice(), "dot")!;
+    let long_name = "{long_name}";
+    let f_long = path.join(nested_clean.as_slice(), long_name)!;
+    fs.write_bytes(f_long.as_slice(), "long")!;
+    let sub_dir = path.join(nested_clean.as_slice(), "sub_dir_long_name_0123456789")!;
+    fs.mkdir(sub_dir.as_slice())!;
 {dev_null_check}
     // 5. read_dir returns exact entries and skips "." / "..".
-    var entries = fs.read_dir(nested_clean.as_slice())!
-    if entries.len() != 5 {{ return 18 }}
-    var seen_empty: i32 = 0
-    var seen_alpha: i32 = 0
-    var seen_dot: i32 = 0
-    var seen_long: i32 = 0
-    var seen_sub: i32 = 0
+    var entries = fs.read_dir(nested_clean.as_slice())!;
+    if entries.len() != 5 {{ return 18; }}
+    var seen_empty: i32 = 0;
+    var seen_alpha: i32 = 0;
+    var seen_dot: i32 = 0;
+    var seen_long: i32 = 0;
+    var seen_sub: i32 = 0;
     while entries.len() > 0 {{
         entries.pop() match {{
-            Option.None() => {{ return 19 }},
+            Option.None() => {{ return 19; }},
             Option.Some(item) => {{
-                let name = item.as_slice()
-                if bytes_eq(name, ".") || bytes_eq(name, "..") {{ return 20 }}
-                if bytes_eq(name, "empty.dat") {{ seen_empty += 1 }}
-                else if bytes_eq(name, "alpha.txt") {{ seen_alpha += 1 }}
-                else if bytes_eq(name, ".hidden") {{ seen_dot += 1 }}
-                else if bytes_eq(name, long_name) {{ seen_long += 1 }}
-                else if bytes_eq(name, "sub_dir_long_name_0123456789") {{ seen_sub += 1 }}
-                else {{ return 21 }}
+                let name = item.as_slice();
+                if bytes_eq(name, ".") || bytes_eq(name, "..") {{ return 20; }}
+                if bytes_eq(name, "empty.dat") {{ seen_empty += 1; }}
+                else if bytes_eq(name, "alpha.txt") {{ seen_alpha += 1; }}
+                else if bytes_eq(name, ".hidden") {{ seen_dot += 1; }}
+                else if bytes_eq(name, long_name) {{ seen_long += 1; }}
+                else if bytes_eq(name, "sub_dir_long_name_0123456789") {{ seen_sub += 1; }}
+                else {{ return 21; }}
             }}
-        }}
+        }};
     }}
-    if seen_empty != 1 || seen_alpha != 1 || seen_dot != 1 || seen_long != 1 || seen_sub != 1 {{ return 22 }}
+    if seen_empty != 1 || seen_alpha != 1 || seen_dot != 1 || seen_long != 1 || seen_sub != 1 {{ return 22; }}
 
     // Repeated read_dir calls exercise DirStream Drop / closedir cleanly without leaking fds.
-    var iter: i32 = 0
+    var iter: i32 = 0;
     while iter < 48 {{
-        let batch = fs.read_dir(nested_clean.as_slice())!
-        if batch.len() != 5 {{ return 23 }}
-        iter += 1
+        let batch = fs.read_dir(nested_clean.as_slice())!;
+        if batch.len() != 5 {{ return 23; }}
+        iter += 1;
     }}
 
     // 6. rename file (within dir and across dirs) and rename directory.
-    let f_renamed = path.join(nested_clean.as_slice(), "beta.txt")!
-    fs.rename(f_data.as_slice(), f_renamed.as_slice())!
-    if fs.exists(f_data.as_slice()) {{ return 24 }}
-    if !fs.is_file(f_renamed.as_slice()) {{ return 25 }}
-    let read_back = fs.read_to_bytes(f_renamed.as_slice())!
-    if !bytes_eq(read_back.as_slice(), payload) {{ return 26 }}
+    let f_renamed = path.join(nested_clean.as_slice(), "beta.txt")!;
+    fs.rename(f_data.as_slice(), f_renamed.as_slice())!;
+    if fs.exists(f_data.as_slice()) {{ return 24; }}
+    if !fs.is_file(f_renamed.as_slice()) {{ return 25; }}
+    let read_back = fs.read_to_bytes(f_renamed.as_slice())!;
+    if !bytes_eq(read_back.as_slice(), payload) {{ return 26; }}
 
-    let sub_renamed = path.join(nested_clean.as_slice(), "sub_renamed")!
-    fs.rename(sub_dir.as_slice(), sub_renamed.as_slice())!
-    if fs.exists(sub_dir.as_slice()) {{ return 27 }}
-    if !fs.is_dir(sub_renamed.as_slice()) {{ return 28 }}
+    let sub_renamed = path.join(nested_clean.as_slice(), "sub_renamed")!;
+    fs.rename(sub_dir.as_slice(), sub_renamed.as_slice())!;
+    if fs.exists(sub_dir.as_slice()) {{ return 27; }}
+    if !fs.is_dir(sub_renamed.as_slice()) {{ return 28; }}
 
     // Cross-directory rename into sub_renamed.
-    let f_moved = path.join(sub_renamed.as_slice(), "moved.txt")!
-    fs.rename(f_renamed.as_slice(), f_moved.as_slice())!
-    if fs.exists(f_renamed.as_slice()) {{ return 36 }}
-    if fs.file_size(f_moved.as_slice())! != payload.len() {{ return 37 }}
+    let f_moved = path.join(sub_renamed.as_slice(), "moved.txt")!;
+    fs.rename(f_renamed.as_slice(), f_moved.as_slice())!;
+    if fs.exists(f_renamed.as_slice()) {{ return 36; }}
+    if fs.file_size(f_moved.as_slice())! != payload.len() {{ return 37; }}
 
     // 7. remove_dir fails while non-empty, succeeds after cleanup.
     fs.remove_dir(nested_clean.as_slice()) match {{
-        .ok(_) => {{ return 29 }},
+        .ok(_) => {{ return 29; }},
         .err(_) => {{}}
-    }}
+    }};
 
     fs.remove_file(f_empty.as_slice()) match {{
         .ok(_) => {{}},
-        .err(_) => {{ return 30 }}
-    }}
+        .err(_) => {{ return 30; }}
+    }};
     fs.remove_file(f_moved.as_slice()) match {{
         .ok(_) => {{}},
-        .err(_) => {{ return 31 }}
-    }}
+        .err(_) => {{ return 31; }}
+    }};
     fs.remove_file(f_dot.as_slice()) match {{
         .ok(_) => {{}},
-        .err(_) => {{ return 32 }}
-    }}
+        .err(_) => {{ return 32; }}
+    }};
     fs.remove_file(f_long.as_slice()) match {{
         .ok(_) => {{}},
-        .err(_) => {{ return 38 }}
-    }}
-    fs.remove_dir(sub_renamed.as_slice())!
-    fs.remove_dir(nested_clean.as_slice())!
-    let p_b = path.parent(nested_clean.as_slice())
-    fs.remove_dir(p_b)!
-    let p_a = path.parent(p_b)
-    fs.remove_dir(p_a)!
-    fs.remove_dir(root)!
-    if fs.exists(root) {{ return 33 }}
+        .err(_) => {{ return 38; }}
+    }};
+    fs.remove_dir(sub_renamed.as_slice())!;
+    fs.remove_dir(nested_clean.as_slice())!;
+    let p_b = path.parent(nested_clean.as_slice());
+    fs.remove_dir(p_b)!;
+    let p_a = path.parent(p_b);
+    fs.remove_dir(p_a)!;
+    fs.remove_dir(root)!;
+    if fs.exists(root) {{ return 33; }}
 
-    return 0
+    return 0;
 }}
 "#
     );
@@ -304,165 +304,165 @@ fn std_fs_error_paths_execute_natively() {
 
     let src = format!(
         r#"
-import std.fs
-import std.io
+import std.fs;
+import std.io;
 
 fn main() -> i32!io.Error {{
-    let missing = "{missing_str}"
-    let regular = "{regular_str}"
-    fs.write_bytes(regular, "x")!
+    let missing = "{missing_str}";
+    let regular = "{regular_str}";
+    fs.write_bytes(regular, "x")!;
 
     // Missing path queries.
-    if fs.is_dir(missing) {{ return 1 }}
-    if fs.is_file(missing) {{ return 2 }}
-    if fs.is_dir("") {{ return 3 }}
-    if fs.is_file("bad\0path") {{ return 4 }}
+    if fs.is_dir(missing) {{ return 1; }}
+    if fs.is_file(missing) {{ return 2; }}
+    if fs.is_dir("") {{ return 3; }}
+    if fs.is_file("bad\0path") {{ return 4; }}
 
     fs.metadata(missing) match {{
-        .ok(_) => {{ return 5 }},
+        .ok(_) => {{ return 5; }},
         .err(e) => {{
             e match {{
                 io.Error.Read() => {{}},
-                _ => {{ return 6 }}
-            }}
+                _ => {{ return 6; }}
+            }};
         }}
-    }}
+    }};
     fs.metadata("bad\0path") match {{
-        .ok(_) => {{ return 7 }},
+        .ok(_) => {{ return 7; }},
         .err(e) => {{
             e match {{
                 io.Error.InvalidPath() => {{}},
-                _ => {{ return 8 }}
-            }}
+                _ => {{ return 8; }}
+            }};
         }}
-    }}
+    }};
     fs.file_size("") match {{
-        .ok(_) => {{ return 9 }},
+        .ok(_) => {{ return 9; }},
         .err(e) => {{
             e match {{
                 io.Error.InvalidPath() => {{}},
-                _ => {{ return 10 }}
-            }}
+                _ => {{ return 10; }}
+            }};
         }}
-    }}
+    }};
 
     // read_dir errors: missing dir, regular file, empty path, embedded NUL.
     fs.read_dir(missing) match {{
-        .ok(_) => {{ return 11 }},
+        .ok(_) => {{ return 11; }},
         .err(e) => {{
             e match {{
                 io.Error.Open() => {{}},
-                _ => {{ return 12 }}
-            }}
+                _ => {{ return 12; }}
+            }};
         }}
-    }}
+    }};
     fs.read_dir(regular) match {{
-        .ok(_) => {{ return 13 }},
+        .ok(_) => {{ return 13; }},
         .err(e) => {{
             e match {{
                 io.Error.Open() => {{}},
-                _ => {{ return 14 }}
-            }}
+                _ => {{ return 14; }}
+            }};
         }}
-    }}
+    }};
     fs.read_dir("") match {{
-        .ok(_) => {{ return 15 }},
+        .ok(_) => {{ return 15; }},
         .err(e) => {{
             e match {{
                 io.Error.InvalidPath() => {{}},
-                _ => {{ return 16 }}
-            }}
+                _ => {{ return 16; }}
+            }};
         }}
-    }}
+    }};
     fs.read_dir("bad\0dir") match {{
-        .ok(_) => {{ return 17 }},
+        .ok(_) => {{ return 17; }},
         .err(e) => {{
             e match {{
                 io.Error.InvalidPath() => {{}},
-                _ => {{ return 18 }}
-            }}
+                _ => {{ return 18; }}
+            }};
         }}
-    }}
+    }};
 
     // mkdir / mkdir_all / remove_dir / rename error paths.
     fs.mkdir("bad\0dir") match {{
-        .ok(_) => {{ return 19 }},
+        .ok(_) => {{ return 19; }},
         .err(e) => {{
             e match {{
                 io.Error.InvalidPath() => {{}},
-                _ => {{ return 20 }}
-            }}
+                _ => {{ return 20; }}
+            }};
         }}
-    }}
+    }};
     fs.mkdir_all("") match {{
-        .ok(_) => {{ return 21 }},
+        .ok(_) => {{ return 21; }},
         .err(e) => {{
             e match {{
                 io.Error.InvalidPath() => {{}},
-                _ => {{ return 22 }}
-            }}
+                _ => {{ return 22; }}
+            }};
         }}
-    }}
+    }};
     fs.mkdir_all("bad\0nested/dir") match {{
-        .ok(_) => {{ return 23 }},
+        .ok(_) => {{ return 23; }},
         .err(e) => {{
             e match {{
                 io.Error.InvalidPath() => {{}},
-                _ => {{ return 24 }}
-            }}
+                _ => {{ return 24; }}
+            }};
         }}
-    }}
+    }};
     fs.remove_dir(missing) match {{
-        .ok(_) => {{ return 25 }},
+        .ok(_) => {{ return 25; }},
         .err(e) => {{
             e match {{
                 io.Error.Write() => {{}},
-                _ => {{ return 26 }}
-            }}
+                _ => {{ return 26; }}
+            }};
         }}
-    }}
+    }};
     fs.remove_dir("bad\0dir") match {{
-        .ok(_) => {{ return 27 }},
+        .ok(_) => {{ return 27; }},
         .err(e) => {{
             e match {{
                 io.Error.InvalidPath() => {{}},
-                _ => {{ return 28 }}
-            }}
+                _ => {{ return 28; }}
+            }};
         }}
-    }}
+    }};
     fs.rename(missing, regular) match {{
-        .ok(_) => {{ return 29 }},
+        .ok(_) => {{ return 29; }},
         .err(e) => {{
             e match {{
                 io.Error.Write() => {{}},
-                _ => {{ return 30 }}
-            }}
+                _ => {{ return 30; }}
+            }};
         }}
-    }}
+    }};
     fs.rename(regular, "bad\0dst") match {{
-        .ok(_) => {{ return 31 }},
+        .ok(_) => {{ return 31; }},
         .err(e) => {{
             e match {{
                 io.Error.InvalidPath() => {{}},
-                _ => {{ return 32 }}
-            }}
+                _ => {{ return 32; }}
+            }};
         }}
-    }}
+    }};
     fs.rename("", regular) match {{
-        .ok(_) => {{ return 33 }},
+        .ok(_) => {{ return 33; }},
         .err(e) => {{
             e match {{
                 io.Error.InvalidPath() => {{}},
-                _ => {{ return 34 }}
-            }}
+                _ => {{ return 34; }}
+            }};
         }}
-    }}
+    }};
 
     fs.remove_file(regular) match {{
         .ok(_) => {{}},
-        .err(_) => {{ return 35 }}
-    }}
-    return 0
+        .err(_) => {{ return 35; }}
+    }};
+    return 0;
 }}
 "#
     );
@@ -478,106 +478,106 @@ fn main() -> i32!io.Error {{
 fn std_path_all_operations_execute_natively() {
     let dir = temp_dir("path-ops");
     let src = r#"
-import std.io
-import std.path
+import std.io;
+import std.path;
 
 fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
-    if a.len() != b.len() { return false }
-    var i: i64 = 0
+    if a.len() != b.len() { return false; }
+    var i: i64 = 0;
     while i < a.len() {
-        if a[i] != b[i] { return false }
-        i += 1
+        if a[i] != b[i] { return false; }
+        i += 1;
     }
-    return true
+    return true;
 }
 
 fn check_join(base: [u8]^, child: [u8]^, want: [u8]^) -> bool!io.Error {
-    let got = path.join(base, child)!
-    return bytes_eq(got.as_slice(), want)
+    let got = path.join(base, child)!;
+    return bytes_eq(got.as_slice(), want);
 }
 
 fn check_norm(input: [u8]^, want: [u8]^) -> bool!io.Error {
-    let got = path.normalize(input)!
-    return bytes_eq(got.as_slice(), want)
+    let got = path.normalize(input)!;
+    return bytes_eq(got.as_slice(), want);
 }
 
 fn main() -> i32!io.Error {
     // 1. join
-    if !check_join("/a/b", "c", "/a/b/c")! { return 1 }
-    if !check_join("/a/b/", "c", "/a/b/c")! { return 2 }
-    if !check_join("/", "foo", "/foo")! { return 3 }
-    if !check_join("/a/b", "/c/d", "/c/d")! { return 4 }
-    if !check_join("rel", "/", "/")! { return 5 }
-    if !check_join("", "child", "child")! { return 6 }
-    if !check_join("/base", "", "/base")! { return 7 }
-    if !check_join("/base/", "", "/base/")! { return 8 }
-    if !check_join("", "", "")! { return 9 }
-    if !check_join("a", "b/c", "a/b/c")! { return 10 }
+    if !check_join("/a/b", "c", "/a/b/c")! { return 1; }
+    if !check_join("/a/b/", "c", "/a/b/c")! { return 2; }
+    if !check_join("/", "foo", "/foo")! { return 3; }
+    if !check_join("/a/b", "/c/d", "/c/d")! { return 4; }
+    if !check_join("rel", "/", "/")! { return 5; }
+    if !check_join("", "child", "child")! { return 6; }
+    if !check_join("/base", "", "/base")! { return 7; }
+    if !check_join("/base/", "", "/base/")! { return 8; }
+    if !check_join("", "", "")! { return 9; }
+    if !check_join("a", "b/c", "a/b/c")! { return 10; }
 
     // 2. file_name
-    if !bytes_eq(path.file_name("/a/b/c.txt"), "c.txt") { return 20 }
-    if !bytes_eq(path.file_name("/a/b/c.txt///"), "c.txt") { return 21 }
-    if !bytes_eq(path.file_name("foo"), "foo") { return 22 }
-    if !bytes_eq(path.file_name("foo/"), "foo") { return 23 }
-    if !bytes_eq(path.file_name("/foo"), "foo") { return 24 }
-    if !bytes_eq(path.file_name("/"), "") { return 25 }
-    if !bytes_eq(path.file_name("///"), "") { return 26 }
-    if !bytes_eq(path.file_name(""), "") { return 27 }
-    if !bytes_eq(path.file_name(".gitignore"), ".gitignore") { return 28 }
-    if !bytes_eq(path.file_name("/repo/.gitignore"), ".gitignore") { return 29 }
+    if !bytes_eq(path.file_name("/a/b/c.txt"), "c.txt") { return 20; }
+    if !bytes_eq(path.file_name("/a/b/c.txt///"), "c.txt") { return 21; }
+    if !bytes_eq(path.file_name("foo"), "foo") { return 22; }
+    if !bytes_eq(path.file_name("foo/"), "foo") { return 23; }
+    if !bytes_eq(path.file_name("/foo"), "foo") { return 24; }
+    if !bytes_eq(path.file_name("/"), "") { return 25; }
+    if !bytes_eq(path.file_name("///"), "") { return 26; }
+    if !bytes_eq(path.file_name(""), "") { return 27; }
+    if !bytes_eq(path.file_name(".gitignore"), ".gitignore") { return 28; }
+    if !bytes_eq(path.file_name("/repo/.gitignore"), ".gitignore") { return 29; }
 
     // 3. parent
-    if !bytes_eq(path.parent("/a/b/c"), "/a/b") { return 30 }
-    if !bytes_eq(path.parent("/a/b/c/"), "/a/b") { return 31 }
-    if !bytes_eq(path.parent("/a//b///"), "/a") { return 32 }
-    if !bytes_eq(path.parent("/foo"), "/") { return 33 }
-    if !bytes_eq(path.parent("/foo/"), "/") { return 34 }
-    if !bytes_eq(path.parent("//foo"), "/") { return 35 }
-    if !bytes_eq(path.parent("a/b"), "a") { return 36 }
-    if !bytes_eq(path.parent("a/b/"), "a") { return 37 }
-    if !bytes_eq(path.parent("foo"), "") { return 38 }
-    if !bytes_eq(path.parent("foo/"), "") { return 39 }
-    if !bytes_eq(path.parent("/"), "") { return 40 }
-    if !bytes_eq(path.parent("///"), "") { return 41 }
-    if !bytes_eq(path.parent(""), "") { return 42 }
+    if !bytes_eq(path.parent("/a/b/c"), "/a/b") { return 30; }
+    if !bytes_eq(path.parent("/a/b/c/"), "/a/b") { return 31; }
+    if !bytes_eq(path.parent("/a//b///"), "/a") { return 32; }
+    if !bytes_eq(path.parent("/foo"), "/") { return 33; }
+    if !bytes_eq(path.parent("/foo/"), "/") { return 34; }
+    if !bytes_eq(path.parent("//foo"), "/") { return 35; }
+    if !bytes_eq(path.parent("a/b"), "a") { return 36; }
+    if !bytes_eq(path.parent("a/b/"), "a") { return 37; }
+    if !bytes_eq(path.parent("foo"), "") { return 38; }
+    if !bytes_eq(path.parent("foo/"), "") { return 39; }
+    if !bytes_eq(path.parent("/"), "") { return 40; }
+    if !bytes_eq(path.parent("///"), "") { return 41; }
+    if !bytes_eq(path.parent(""), "") { return 42; }
 
     // 4. extension
-    if !bytes_eq(path.extension("foo.txt"), "txt") { return 50 }
-    if !bytes_eq(path.extension("archive.tar.gz"), "gz") { return 51 }
-    if !bytes_eq(path.extension("/dir.v1/file.zil"), "zil") { return 52 }
-    if !bytes_eq(path.extension("/dir.v1/file"), "") { return 53 }
-    if !bytes_eq(path.extension(".gitignore"), "") { return 54 }
-    if !bytes_eq(path.extension("/repo/.gitignore"), "") { return 55 }
-    if !bytes_eq(path.extension(".config.toml"), "toml") { return 56 }
-    if !bytes_eq(path.extension("trailing."), "") { return 57 }
-    if !bytes_eq(path.extension("."), "") { return 58 }
-    if !bytes_eq(path.extension(".."), "") { return 59 }
-    if !bytes_eq(path.extension("/"), "") { return 60 }
-    if !bytes_eq(path.extension(""), "") { return 61 }
-    if !bytes_eq(path.extension("dir/file.rs/"), "rs") { return 62 }
+    if !bytes_eq(path.extension("foo.txt"), "txt") { return 50; }
+    if !bytes_eq(path.extension("archive.tar.gz"), "gz") { return 51; }
+    if !bytes_eq(path.extension("/dir.v1/file.zil"), "zil") { return 52; }
+    if !bytes_eq(path.extension("/dir.v1/file"), "") { return 53; }
+    if !bytes_eq(path.extension(".gitignore"), "") { return 54; }
+    if !bytes_eq(path.extension("/repo/.gitignore"), "") { return 55; }
+    if !bytes_eq(path.extension(".config.toml"), "toml") { return 56; }
+    if !bytes_eq(path.extension("trailing."), "") { return 57; }
+    if !bytes_eq(path.extension("."), "") { return 58; }
+    if !bytes_eq(path.extension(".."), "") { return 59; }
+    if !bytes_eq(path.extension("/"), "") { return 60; }
+    if !bytes_eq(path.extension(""), "") { return 61; }
+    if !bytes_eq(path.extension("dir/file.rs/"), "rs") { return 62; }
 
     // 5. normalize
-    if !check_norm("", "")! { return 70 }
-    if !check_norm("/", "/")! { return 71 }
-    if !check_norm("///", "/")! { return 72 }
-    if !check_norm("/.", "/")! { return 73 }
-    if !check_norm("/..", "/")! { return 74 }
-    if !check_norm("/../../a/./b/../c///", "/a/c")! { return 75 }
-    if !check_norm("/a//b///c/", "/a/b/c")! { return 76 }
-    if !check_norm(".", ".")! { return 77 }
-    if !check_norm("./", ".")! { return 78 }
-    if !check_norm("a/..", ".")! { return 79 }
-    if !check_norm("a/b/../c", "a/c")! { return 80 }
-    if !check_norm("a/../../b", "../b")! { return 81 }
-    if !check_norm("../a/../b", "../b")! { return 82 }
-    if !check_norm("../../a/b/..", "../../a")! { return 83 }
-    if !check_norm("./a//./b/", "a/b")! { return 84 }
-    if !check_norm("..", "..")! { return 85 }
-    if !check_norm("a/.hidden/..foo", "a/.hidden/..foo")! { return 86 }
-    if !check_norm("./..", "..")! { return 87 }
-    if !check_norm("/a/..", "/")! { return 88 }
+    if !check_norm("", "")! { return 70; }
+    if !check_norm("/", "/")! { return 71; }
+    if !check_norm("///", "/")! { return 72; }
+    if !check_norm("/.", "/")! { return 73; }
+    if !check_norm("/..", "/")! { return 74; }
+    if !check_norm("/../../a/./b/../c///", "/a/c")! { return 75; }
+    if !check_norm("/a//b///c/", "/a/b/c")! { return 76; }
+    if !check_norm(".", ".")! { return 77; }
+    if !check_norm("./", ".")! { return 78; }
+    if !check_norm("a/..", ".")! { return 79; }
+    if !check_norm("a/b/../c", "a/c")! { return 80; }
+    if !check_norm("a/../../b", "../b")! { return 81; }
+    if !check_norm("../a/../b", "../b")! { return 82; }
+    if !check_norm("../../a/b/..", "../../a")! { return 83; }
+    if !check_norm("./a//./b/", "a/b")! { return 84; }
+    if !check_norm("..", "..")! { return 85; }
+    if !check_norm("a/.hidden/..foo", "a/.hidden/..foo")! { return 86; }
+    if !check_norm("./..", "..")! { return 87; }
+    if !check_norm("/a/..", "/")! { return 88; }
 
-    return 0
+    return 0;
 }
 "#;
     let entry = write_source(&dir, "main.zil", src);

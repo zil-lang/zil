@@ -1526,6 +1526,9 @@ fn collect_go_scope_targets_block(b: &ast::Block, out: &mut Vec<String>) {
     for s in &b.statements {
         collect_go_scope_targets_stmt(s, out);
     }
+    if let Some(tail) = &b.tail {
+        collect_go_scope_targets_expr(tail, out);
+    }
 }
 
 fn collect_go_scope_targets_cond(c: &ast::Condition, out: &mut Vec<String>) {
@@ -1538,56 +1541,18 @@ fn collect_go_scope_targets_cond(c: &ast::Condition, out: &mut Vec<String>) {
 
 fn collect_go_scope_targets_stmt(s: &ast::Stmt, out: &mut Vec<String>) {
     match &s.kind {
+        ast::StmtKind::Empty | ast::StmtKind::Meta(_) => {}
         ast::StmtKind::Binding { value, .. }
-        | ast::StmtKind::Yield(value)
-        | ast::StmtKind::Expression(value) => collect_go_scope_targets_expr(value, out),
-        ast::StmtKind::Return(Some(e)) => collect_go_scope_targets_expr(e, out),
-        ast::StmtKind::Return(None) | ast::StmtKind::Break(_) | ast::StmtKind::Continue(_) => {}
-        ast::StmtKind::Defer(blk) | ast::StmtKind::Unsafe(blk) => {
-            collect_go_scope_targets_block(blk, out)
+        | ast::StmtKind::Discard(value)
+        | ast::StmtKind::Expression { expr: value, .. } => {
+            collect_go_scope_targets_expr(value, out)
         }
-        ast::StmtKind::If {
-            condition,
-            then_body,
-            else_body,
-        } => {
-            collect_go_scope_targets_cond(condition, out);
-            collect_go_scope_targets_block(then_body, out);
-            if let Some(eb) = else_body {
-                match eb {
-                    ast::ElseBranch::Block(blk) => collect_go_scope_targets_block(blk, out),
-                    ast::ElseBranch::If(stmt) => collect_go_scope_targets_stmt(stmt, out),
-                }
-            }
-        }
-        ast::StmtKind::While {
-            condition, body, ..
-        } => {
-            collect_go_scope_targets_cond(condition, out);
-            collect_go_scope_targets_block(body, out);
-        }
-        ast::StmtKind::For { iterable, body, .. } => {
-            collect_go_scope_targets_expr(iterable, out);
-            collect_go_scope_targets_block(body, out);
-        }
-        ast::StmtKind::Loop { body, .. } => collect_go_scope_targets_block(body, out),
+        ast::StmtKind::Defer(blk) => collect_go_scope_targets_block(blk, out),
         ast::StmtKind::Assign { target, value, .. }
         | ast::StmtKind::CoalesceAssign { target, value }
         | ast::StmtKind::XorAssign { target, value } => {
             collect_go_scope_targets_expr(target, out);
             collect_go_scope_targets_expr(value, out);
-        }
-        ast::StmtKind::Meta(_) => {}
-    }
-}
-
-fn collect_go_scope_targets_arrow(body: &ast::ArrowBody, out: &mut Vec<String>) {
-    match body {
-        ast::ArrowBody::Expression(e) => collect_go_scope_targets_expr(e, out),
-        ast::ArrowBody::Block(blk) => collect_go_scope_targets_block(blk, out),
-        ast::ArrowBody::ValueBlock { block, tail, .. } => {
-            collect_go_scope_targets_block(block, out);
-            collect_go_scope_targets_expr(tail, out);
         }
     }
 }
@@ -1606,15 +1571,38 @@ fn collect_go_scope_targets_expr(e: &ast::Expr, out: &mut Vec<String>) {
             }
         }
         ast::ExprKind::Block { block, .. }
+        | ast::ExprKind::Unsafe(block)
+        | ast::ExprKind::Loop { body: block, .. }
         | ast::ExprKind::Merge { body: block, .. }
         | ast::ExprKind::SyncBlock { block }
         | ast::ExprKind::SerialBlock { body: block, .. } => {
             collect_go_scope_targets_block(block, out)
         }
+        ast::ExprKind::If {
+            condition,
+            then_body,
+            else_body,
+        } => {
+            collect_go_scope_targets_cond(condition, out);
+            collect_go_scope_targets_block(then_body, out);
+            if let Some(eb) = else_body {
+                collect_go_scope_targets_expr(eb, out);
+            }
+        }
+        ast::ExprKind::While {
+            condition, body, ..
+        } => {
+            collect_go_scope_targets_cond(condition, out);
+            collect_go_scope_targets_block(body, out);
+        }
+        ast::ExprKind::For { iterable, body, .. } => {
+            collect_go_scope_targets_expr(iterable, out);
+            collect_go_scope_targets_block(body, out);
+        }
         ast::ExprKind::Select { arms } => {
             for arm in arms {
                 collect_go_scope_targets_expr(&arm.candidate, out);
-                collect_go_scope_targets_arrow(&arm.handler, out);
+                collect_go_scope_targets_expr(&arm.handler, out);
             }
         }
         ast::ExprKind::Match { value, arms } => {
@@ -1623,7 +1611,7 @@ fn collect_go_scope_targets_expr(e: &ast::Expr, out: &mut Vec<String>) {
                 if let Some(g) = &a.guard {
                     collect_go_scope_targets_expr(g, out);
                 }
-                collect_go_scope_targets_arrow(&a.body, out);
+                collect_go_scope_targets_expr(&a.body, out);
             }
         }
         ast::ExprKind::Call { callee, arguments } => {
@@ -1631,15 +1619,6 @@ fn collect_go_scope_targets_expr(e: &ast::Expr, out: &mut Vec<String>) {
             for a in arguments {
                 collect_go_scope_targets_expr(&a.value, out);
             }
-        }
-        ast::ExprKind::If {
-            condition,
-            then_value,
-            else_value,
-        } => {
-            collect_go_scope_targets_expr(condition, out);
-            collect_go_scope_targets_expr(then_value, out);
-            collect_go_scope_targets_expr(else_value, out);
         }
         ast::ExprKind::Binary { left, right, .. }
         | ast::ExprKind::Xor { left, right }
@@ -1669,7 +1648,10 @@ fn collect_go_scope_targets_expr(e: &ast::Expr, out: &mut Vec<String>) {
         | ast::ExprKind::Place { expr: inner, .. }
         | ast::ExprKind::Member { object: inner, .. }
         | ast::ExprKind::TypeApply { callee: inner, .. }
-        | ast::ExprKind::Return(Some(inner)) => collect_go_scope_targets_expr(inner, out),
+        | ast::ExprKind::Return(Some(inner))
+        | ast::ExprKind::Break {
+            value: Some(inner), ..
+        } => collect_go_scope_targets_expr(inner, out),
         ast::ExprKind::Slice { object, start, end } => {
             collect_go_scope_targets_expr(object, out);
             if let Some(s) = start {
@@ -1726,68 +1708,28 @@ fn collect_go_scope_targets_expr(e: &ast::Expr, out: &mut Vec<String>) {
         | ast::ExprKind::Name(_)
         | ast::ExprKind::ReceiverMember(_)
         | ast::ExprKind::Return(None)
-        | ast::ExprKind::Break(_)
+        | ast::ExprKind::Break { value: None, .. }
         | ast::ExprKind::Continue(_)
         | ast::ExprKind::MetaEval(_)
         | ast::ExprKind::MetaSplice(_)
         | ast::ExprKind::Quote { .. }
-        | ast::ExprKind::MetaBlock(_)
+        | ast::ExprKind::MetaBlock { .. }
         | ast::ExprKind::SyntaxExt { .. } => {}
     }
 }
 
 pub(super) fn collect_place_targets_stmt(s: &ast::Stmt, out: &mut Vec<Option<String>>) {
     match &s.kind {
+        ast::StmtKind::Empty | ast::StmtKind::Meta(_) => {}
         ast::StmtKind::Binding { value, .. }
-        | ast::StmtKind::Yield(value)
-        | ast::StmtKind::Expression(value) => collect_place_targets_expr(value, out),
-        ast::StmtKind::Return(Some(e)) => collect_place_targets_expr(e, out),
-        ast::StmtKind::Return(None) | ast::StmtKind::Break(_) | ast::StmtKind::Continue(_) => {}
-        ast::StmtKind::Defer(blk) | ast::StmtKind::Unsafe(blk) => {
-            collect_place_targets_block(blk, out)
-        }
-        ast::StmtKind::If {
-            condition,
-            then_body,
-            else_body,
-        } => {
-            collect_place_targets_cond(condition, out);
-            collect_place_targets_block(then_body, out);
-            if let Some(eb) = else_body {
-                match eb {
-                    ast::ElseBranch::Block(blk) => collect_place_targets_block(blk, out),
-                    ast::ElseBranch::If(stmt) => collect_place_targets_stmt(stmt, out),
-                }
-            }
-        }
-        ast::StmtKind::While {
-            condition, body, ..
-        } => {
-            collect_place_targets_cond(condition, out);
-            collect_place_targets_block(body, out);
-        }
-        ast::StmtKind::For { iterable, body, .. } => {
-            collect_place_targets_expr(iterable, out);
-            collect_place_targets_block(body, out);
-        }
-        ast::StmtKind::Loop { body, .. } => collect_place_targets_block(body, out),
+        | ast::StmtKind::Discard(value)
+        | ast::StmtKind::Expression { expr: value, .. } => collect_place_targets_expr(value, out),
+        ast::StmtKind::Defer(blk) => collect_place_targets_block(blk, out),
         ast::StmtKind::Assign { target, value, .. }
         | ast::StmtKind::CoalesceAssign { target, value }
         | ast::StmtKind::XorAssign { target, value } => {
             collect_place_targets_expr(target, out);
             collect_place_targets_expr(value, out);
-        }
-        ast::StmtKind::Meta(_) => {}
-    }
-}
-
-fn collect_place_targets_arrow(body: &ast::ArrowBody, out: &mut Vec<Option<String>>) {
-    match body {
-        ast::ArrowBody::Expression(e) => collect_place_targets_expr(e, out),
-        ast::ArrowBody::Block(blk) => collect_place_targets_block(blk, out),
-        ast::ArrowBody::ValueBlock { block, tail, .. } => {
-            collect_place_targets_block(block, out);
-            collect_place_targets_expr(tail, out);
         }
     }
 }
@@ -1795,6 +1737,9 @@ fn collect_place_targets_arrow(body: &ast::ArrowBody, out: &mut Vec<Option<Strin
 pub(super) fn collect_place_targets_block(b: &ast::Block, out: &mut Vec<Option<String>>) {
     for s in &b.statements {
         collect_place_targets_stmt(s, out);
+    }
+    if let Some(tail) = &b.tail {
+        collect_place_targets_expr(tail, out);
     }
 }
 
@@ -1864,12 +1809,35 @@ pub(super) fn collect_place_targets_expr(e: &ast::Expr, out: &mut Vec<Option<Str
             }
         }
         ast::ExprKind::Block { block, .. }
+        | ast::ExprKind::Unsafe(block)
+        | ast::ExprKind::Loop { body: block, .. }
         | ast::ExprKind::Merge { body: block, .. }
         | ast::ExprKind::SyncBlock { block } => collect_place_targets_block(block, out),
         ast::ExprKind::SerialBlock { scope, body } => {
             if let Some(name) = scope.as_single_name() {
                 out.push(Some(name.to_string()));
             }
+            collect_place_targets_block(body, out);
+        }
+        ast::ExprKind::If {
+            condition,
+            then_body,
+            else_body,
+        } => {
+            collect_place_targets_cond(condition, out);
+            collect_place_targets_block(then_body, out);
+            if let Some(eb) = else_body {
+                collect_place_targets_expr(eb, out);
+            }
+        }
+        ast::ExprKind::While {
+            condition, body, ..
+        } => {
+            collect_place_targets_cond(condition, out);
+            collect_place_targets_block(body, out);
+        }
+        ast::ExprKind::For { iterable, body, .. } => {
+            collect_place_targets_expr(iterable, out);
             collect_place_targets_block(body, out);
         }
         ast::ExprKind::Group(inner)
@@ -1881,8 +1849,11 @@ pub(super) fn collect_place_targets_expr(e: &ast::Expr, out: &mut Vec<Option<Str
         | ast::ExprKind::AddrOf { expr: inner, .. }
         | ast::ExprKind::Propagate { expr: inner }
         | ast::ExprKind::Member { object: inner, .. }
-        | ast::ExprKind::TypeApply { callee: inner, .. } => collect_place_targets_expr(inner, out),
-        ast::ExprKind::Return(Some(inner)) => collect_place_targets_expr(inner, out),
+        | ast::ExprKind::TypeApply { callee: inner, .. }
+        | ast::ExprKind::Return(Some(inner))
+        | ast::ExprKind::Break {
+            value: Some(inner), ..
+        } => collect_place_targets_expr(inner, out),
         ast::ExprKind::Binary { left, right, .. }
         | ast::ExprKind::Xor { left, right }
         | ast::ExprKind::Pipeline {
@@ -1924,16 +1895,7 @@ pub(super) fn collect_place_targets_expr(e: &ast::Expr, out: &mut Vec<Option<Str
                 }
             }
         }
-        ast::ExprKind::If {
-            condition,
-            then_value,
-            else_value,
-        } => {
-            collect_place_targets_expr(condition, out);
-            collect_place_targets_expr(then_value, out);
-            collect_place_targets_expr(else_value, out);
-        }
-        ast::ExprKind::Closure { body, .. } => collect_place_targets_arrow(body, out),
+        ast::ExprKind::Closure { body, .. } => collect_place_targets_expr(body, out),
         ast::ExprKind::Go { body, .. } => match body {
             ast::GoBody::Expr(e) => collect_place_targets_expr(e, out),
             ast::GoBody::Block(blk) => collect_place_targets_block(blk, out),
@@ -1941,7 +1903,7 @@ pub(super) fn collect_place_targets_expr(e: &ast::Expr, out: &mut Vec<Option<Str
         ast::ExprKind::Select { arms } => {
             for a in arms {
                 collect_place_targets_expr(&a.candidate, out);
-                collect_place_targets_arrow(&a.handler, out);
+                collect_place_targets_expr(&a.handler, out);
             }
         }
         ast::ExprKind::Match { value, arms } => {
@@ -1950,80 +1912,45 @@ pub(super) fn collect_place_targets_expr(e: &ast::Expr, out: &mut Vec<Option<Str
                 if let Some(g) = &a.guard {
                     collect_place_targets_expr(g, out);
                 }
-                collect_place_targets_arrow(&a.body, out);
+                collect_place_targets_expr(&a.body, out);
             }
         }
         ast::ExprKind::Literal(_)
         | ast::ExprKind::Name(_)
         | ast::ExprKind::ReceiverMember(_)
         | ast::ExprKind::Return(None)
-        | ast::ExprKind::Break(_)
+        | ast::ExprKind::Break { value: None, .. }
         | ast::ExprKind::Continue(_)
         | ast::ExprKind::MetaEval(_)
         | ast::ExprKind::MetaSplice(_)
         | ast::ExprKind::Quote { .. }
-        | ast::ExprKind::MetaBlock(_)
+        | ast::ExprKind::MetaBlock { .. }
         | ast::ExprKind::SyntaxExt { .. } => {}
     }
 }
 
 pub(super) fn collect_calls_stmt(s: &ast::Stmt, out: &mut Vec<(String, Vec<String>)>) {
     match &s.kind {
+        ast::StmtKind::Empty | ast::StmtKind::Meta(_) => {}
         ast::StmtKind::Binding { value, .. }
-        | ast::StmtKind::Yield(value)
-        | ast::StmtKind::Expression(value) => collect_calls_expr(value, out),
-        ast::StmtKind::Return(Some(e)) => collect_calls_expr(e, out),
-        ast::StmtKind::Defer(blk)
-        | ast::StmtKind::Unsafe(blk)
-        | ast::StmtKind::Loop { body: blk, .. } => collect_calls_block(blk, out),
-        ast::StmtKind::If {
-            condition,
-            then_body,
-            else_body,
-        } => {
-            match condition {
-                ast::Condition::Expression(e) | ast::Condition::Let { value: e, .. } => {
-                    collect_calls_expr(e, out);
-                }
-            }
-            collect_calls_block(then_body, out);
-            if let Some(eb) = else_body {
-                match eb {
-                    ast::ElseBranch::Block(blk) => collect_calls_block(blk, out),
-                    ast::ElseBranch::If(stmt) => collect_calls_stmt(stmt, out),
-                }
-            }
-        }
-        ast::StmtKind::While {
-            condition, body, ..
-        } => {
-            match condition {
-                ast::Condition::Expression(e) | ast::Condition::Let { value: e, .. } => {
-                    collect_calls_expr(e, out);
-                }
-            }
-            collect_calls_block(body, out);
-        }
-        ast::StmtKind::For { iterable, body, .. } => {
-            collect_calls_expr(iterable, out);
-            collect_calls_block(body, out);
-        }
+        | ast::StmtKind::Discard(value)
+        | ast::StmtKind::Expression { expr: value, .. } => collect_calls_expr(value, out),
+        ast::StmtKind::Defer(blk) => collect_calls_block(blk, out),
         ast::StmtKind::Assign { target, value, .. }
         | ast::StmtKind::CoalesceAssign { target, value }
         | ast::StmtKind::XorAssign { target, value } => {
             collect_calls_expr(target, out);
             collect_calls_expr(value, out);
         }
-        ast::StmtKind::Return(None)
-        | ast::StmtKind::Break(_)
-        | ast::StmtKind::Continue(_)
-        | ast::StmtKind::Meta(_) => {}
     }
 }
 
 pub(super) fn collect_calls_block(b: &ast::Block, out: &mut Vec<(String, Vec<String>)>) {
     for s in &b.statements {
         collect_calls_stmt(s, out);
+    }
+    if let Some(tail) = &b.tail {
+        collect_calls_expr(tail, out);
     }
 }
 
@@ -2063,9 +1990,40 @@ pub(super) fn collect_calls_expr(e: &ast::Expr, out: &mut Vec<(String, Vec<Strin
             }
         }
         ast::ExprKind::Block { block, .. }
+        | ast::ExprKind::Unsafe(block)
+        | ast::ExprKind::Loop { body: block, .. }
         | ast::ExprKind::Merge { body: block, .. }
         | ast::ExprKind::SyncBlock { block }
         | ast::ExprKind::SerialBlock { body: block, .. } => collect_calls_block(block, out),
+        ast::ExprKind::If {
+            condition,
+            then_body,
+            else_body,
+        } => {
+            match condition.as_ref() {
+                ast::Condition::Expression(e) | ast::Condition::Let { value: e, .. } => {
+                    collect_calls_expr(e, out);
+                }
+            }
+            collect_calls_block(then_body, out);
+            if let Some(eb) = else_body {
+                collect_calls_expr(eb, out);
+            }
+        }
+        ast::ExprKind::While {
+            condition, body, ..
+        } => {
+            match condition.as_ref() {
+                ast::Condition::Expression(e) | ast::Condition::Let { value: e, .. } => {
+                    collect_calls_expr(e, out);
+                }
+            }
+            collect_calls_block(body, out);
+        }
+        ast::ExprKind::For { iterable, body, .. } => {
+            collect_calls_expr(iterable, out);
+            collect_calls_block(body, out);
+        }
         ast::ExprKind::Group(inner)
         | ast::ExprKind::Place { expr: inner, .. }
         | ast::ExprKind::Propagate { expr: inner }
@@ -2073,7 +2031,11 @@ pub(super) fn collect_calls_expr(e: &ast::Expr, out: &mut Vec<(String, Vec<Strin
         | ast::ExprKind::Deref { expr: inner }
         | ast::ExprKind::Not { expr: inner }
         | ast::ExprKind::Neg { expr: inner }
-        | ast::ExprKind::Member { object: inner, .. } => collect_calls_expr(inner, out),
+        | ast::ExprKind::Member { object: inner, .. }
+        | ast::ExprKind::Return(Some(inner))
+        | ast::ExprKind::Break {
+            value: Some(inner), ..
+        } => collect_calls_expr(inner, out),
         ast::ExprKind::Binary { left, right, .. }
         | ast::ExprKind::Coalesce {
             expr: left,
@@ -2081,15 +2043,6 @@ pub(super) fn collect_calls_expr(e: &ast::Expr, out: &mut Vec<(String, Vec<Strin
         } => {
             collect_calls_expr(left, out);
             collect_calls_expr(right, out);
-        }
-        ast::ExprKind::If {
-            condition,
-            then_value,
-            else_value,
-        } => {
-            collect_calls_expr(condition, out);
-            collect_calls_expr(then_value, out);
-            collect_calls_expr(else_value, out);
         }
         ast::ExprKind::Record { fields, .. } => {
             for f in fields {
@@ -2109,14 +2062,7 @@ pub(super) fn collect_calls_expr(e: &ast::Expr, out: &mut Vec<(String, Vec<Strin
                 if let Some(g) = &a.guard {
                     collect_calls_expr(g, out);
                 }
-                match &a.body {
-                    ast::ArrowBody::Expression(e) => collect_calls_expr(e, out),
-                    ast::ArrowBody::Block(blk) => collect_calls_block(blk, out),
-                    ast::ArrowBody::ValueBlock { block, tail, .. } => {
-                        collect_calls_block(block, out);
-                        collect_calls_expr(tail, out);
-                    }
-                }
+                collect_calls_expr(&a.body, out);
             }
         }
         ast::ExprKind::Literal(_)
@@ -2133,13 +2079,13 @@ pub(super) fn collect_calls_expr(e: &ast::Expr, out: &mut Vec<(String, Vec<Strin
         | ast::ExprKind::Closure { .. }
         | ast::ExprKind::Go { .. }
         | ast::ExprKind::Select { .. }
-        | ast::ExprKind::Return(_)
-        | ast::ExprKind::Break(_)
+        | ast::ExprKind::Return(None)
+        | ast::ExprKind::Break { value: None, .. }
         | ast::ExprKind::Continue(_)
         | ast::ExprKind::MetaEval(_)
         | ast::ExprKind::MetaSplice(_)
         | ast::ExprKind::Quote { .. }
-        | ast::ExprKind::MetaBlock(_)
+        | ast::ExprKind::MetaBlock { .. }
         | ast::ExprKind::SyntaxExt { .. } => {}
     }
 }

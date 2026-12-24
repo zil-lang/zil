@@ -1184,52 +1184,26 @@ fn collect_block_referenced_names<'a>(block: &'a ast::Block, out: &mut Vec<&'a s
     for stmt in &block.statements {
         collect_stmt_referenced_names(stmt, out);
     }
+    if let Some(tail) = &block.tail {
+        collect_expr_referenced_names(tail, out);
+    }
 }
 
 fn collect_stmt_referenced_names<'a>(stmt: &'a ast::Stmt, out: &mut Vec<&'a str>) {
     match &stmt.kind {
         ast::StmtKind::Binding { value, .. }
-        | ast::StmtKind::Yield(value)
-        | ast::StmtKind::Expression(value) => collect_expr_referenced_names(value, out),
-        ast::StmtKind::Return(opt) => {
-            if let Some(e) = opt {
-                collect_expr_referenced_names(e, out);
-            }
+        | ast::StmtKind::Discard(value)
+        | ast::StmtKind::Expression { expr: value, .. } => {
+            collect_expr_referenced_names(value, out)
         }
-        ast::StmtKind::Defer(b)
-        | ast::StmtKind::Loop { body: b, .. }
-        | ast::StmtKind::Unsafe(b) => collect_block_referenced_names(b, out),
-        ast::StmtKind::If {
-            condition,
-            then_body,
-            else_body,
-        } => {
-            collect_cond_referenced_names(condition, out);
-            collect_block_referenced_names(then_body, out);
-            if let Some(eb) = else_body {
-                match eb {
-                    ast::ElseBranch::Block(b) => collect_block_referenced_names(b, out),
-                    ast::ElseBranch::If(s) => collect_stmt_referenced_names(s, out),
-                }
-            }
-        }
-        ast::StmtKind::While {
-            condition, body, ..
-        } => {
-            collect_cond_referenced_names(condition, out);
-            collect_block_referenced_names(body, out);
-        }
-        ast::StmtKind::For { iterable, body, .. } => {
-            collect_expr_referenced_names(iterable, out);
-            collect_block_referenced_names(body, out);
-        }
+        ast::StmtKind::Defer(b) => collect_block_referenced_names(b, out),
         ast::StmtKind::Assign { target, value, .. }
         | ast::StmtKind::XorAssign { target, value }
         | ast::StmtKind::CoalesceAssign { target, value } => {
             collect_expr_referenced_names(target, out);
             collect_expr_referenced_names(value, out);
         }
-        ast::StmtKind::Break(_) | ast::StmtKind::Continue(_) | ast::StmtKind::Meta(_) => {}
+        ast::StmtKind::Empty | ast::StmtKind::Meta(_) => {}
     }
 }
 
@@ -1237,17 +1211,6 @@ fn collect_cond_referenced_names<'a>(cond: &'a ast::Condition, out: &mut Vec<&'a
     match cond {
         ast::Condition::Expression(e) | ast::Condition::Let { value: e, .. } => {
             collect_expr_referenced_names(e, out);
-        }
-    }
-}
-
-fn collect_arrow_referenced_names<'a>(body: &'a ast::ArrowBody, out: &mut Vec<&'a str>) {
-    match body {
-        ast::ArrowBody::Expression(e) => collect_expr_referenced_names(e, out),
-        ast::ArrowBody::Block(b) => collect_block_referenced_names(b, out),
-        ast::ArrowBody::ValueBlock { block, tail, .. } => {
-            collect_block_referenced_names(block, out);
-            collect_expr_referenced_names(tail, out);
         }
     }
 }
@@ -1359,15 +1322,27 @@ fn collect_expr_referenced_names<'a>(e: &'a ast::Expr, out: &mut Vec<&'a str>) {
                 }
             }
         }
-        ast::ExprKind::Closure { body, .. } => collect_arrow_referenced_names(body, out),
+        ast::ExprKind::Closure { body, .. } => collect_expr_referenced_names(body, out),
         ast::ExprKind::If {
             condition,
-            then_value,
-            else_value,
+            then_body,
+            else_body,
         } => {
-            collect_expr_referenced_names(condition, out);
-            collect_expr_referenced_names(then_value, out);
-            collect_expr_referenced_names(else_value, out);
+            collect_cond_referenced_names(condition, out);
+            collect_block_referenced_names(then_body, out);
+            if let Some(eb) = else_body {
+                collect_expr_referenced_names(eb, out);
+            }
+        }
+        ast::ExprKind::While {
+            condition, body, ..
+        } => {
+            collect_cond_referenced_names(condition, out);
+            collect_block_referenced_names(body, out);
+        }
+        ast::ExprKind::For { iterable, body, .. } => {
+            collect_expr_referenced_names(iterable, out);
+            collect_block_referenced_names(body, out);
         }
         ast::ExprKind::Match { value, arms } => {
             collect_expr_referenced_names(value, out);
@@ -1375,14 +1350,16 @@ fn collect_expr_referenced_names<'a>(e: &'a ast::Expr, out: &mut Vec<&'a str>) {
                 if let Some(g) = &a.guard {
                     collect_expr_referenced_names(g, out);
                 }
-                collect_arrow_referenced_names(&a.body, out);
+                collect_expr_referenced_names(&a.body, out);
             }
         }
         ast::ExprKind::Merge { body, .. }
         | ast::ExprKind::SyncBlock { block: body }
         | ast::ExprKind::SerialBlock { body, .. }
         | ast::ExprKind::Block { block: body, .. }
-        | ast::ExprKind::MetaBlock(body) => collect_block_referenced_names(body, out),
+        | ast::ExprKind::Loop { body, .. }
+        | ast::ExprKind::Unsafe(body)
+        | ast::ExprKind::MetaBlock { block: body, .. } => collect_block_referenced_names(body, out),
         ast::ExprKind::Go { body, .. } => match body {
             ast::GoBody::Expr(ex) => collect_expr_referenced_names(ex, out),
             ast::GoBody::Block(b) => collect_block_referenced_names(b, out),
@@ -1390,16 +1367,15 @@ fn collect_expr_referenced_names<'a>(e: &'a ast::Expr, out: &mut Vec<&'a str>) {
         ast::ExprKind::Select { arms } => {
             for a in arms {
                 collect_expr_referenced_names(&a.candidate, out);
-                collect_arrow_referenced_names(&a.handler, out);
+                collect_expr_referenced_names(&a.handler, out);
             }
         }
-        ast::ExprKind::Return(opt) => {
+        ast::ExprKind::Return(opt) | ast::ExprKind::Break { value: opt, .. } => {
             if let Some(x) = opt {
                 collect_expr_referenced_names(x, out);
             }
         }
         ast::ExprKind::Literal(_)
-        | ast::ExprKind::Break(_)
         | ast::ExprKind::Continue(_)
         | ast::ExprKind::MetaEval(_)
         | ast::ExprKind::MetaSplice(_)
@@ -2047,6 +2023,7 @@ fn fn_body_has_comptime(body: &ast::FunctionBody) -> bool {
 
 fn block_has_comptime(block: &ast::Block) -> bool {
     block.statements.iter().any(stmt_has_comptime)
+        || block.tail.as_deref().is_some_and(expr_has_comptime)
 }
 
 fn stmt_has_comptime(stmt: &ast::Stmt) -> bool {
@@ -2054,36 +2031,16 @@ fn stmt_has_comptime(stmt: &ast::Stmt) -> bool {
         ast::StmtKind::Binding { value, ty, .. } => {
             ty.as_ref().is_some_and(type_ref_mentions_ct_type) || expr_has_comptime(value)
         }
-        ast::StmtKind::Return(e) => e.as_ref().is_some_and(expr_has_comptime),
-        ast::StmtKind::Yield(e) => expr_has_comptime(e),
-        ast::StmtKind::Break(_) | ast::StmtKind::Continue(_) => false,
-        ast::StmtKind::Defer(b)
-        | ast::StmtKind::Loop { body: b, .. }
-        | ast::StmtKind::Unsafe(b) => block_has_comptime(b),
-        ast::StmtKind::If {
-            condition,
-            then_body,
-            else_body,
-        } => {
-            cond_has_comptime(condition)
-                || block_has_comptime(then_body)
-                || else_body.as_ref().is_some_and(|eb| match eb {
-                    ast::ElseBranch::Block(b) => block_has_comptime(b),
-                    ast::ElseBranch::If(s) => stmt_has_comptime(s),
-                })
-        }
-        ast::StmtKind::While {
-            condition, body, ..
-        } => cond_has_comptime(condition) || block_has_comptime(body),
-        ast::StmtKind::For { iterable, body, .. } => {
-            expr_has_comptime(iterable) || block_has_comptime(body)
-        }
+        ast::StmtKind::Defer(b) => block_has_comptime(b),
         ast::StmtKind::Assign { target, value, .. }
         | ast::StmtKind::XorAssign { target, value }
         | ast::StmtKind::CoalesceAssign { target, value } => {
             expr_has_comptime(target) || expr_has_comptime(value)
         }
-        ast::StmtKind::Expression(e) => expr_has_comptime(e),
+        ast::StmtKind::Discard(e) | ast::StmtKind::Expression { expr: e, .. } => {
+            expr_has_comptime(e)
+        }
+        ast::StmtKind::Empty => false,
         ast::StmtKind::Meta(_) => true,
     }
 }
@@ -2092,16 +2049,6 @@ fn cond_has_comptime(c: &ast::Condition) -> bool {
     match c {
         ast::Condition::Expression(e) => expr_has_comptime(e),
         ast::Condition::Let { value, .. } => expr_has_comptime(value),
-    }
-}
-
-fn arrow_body_has_comptime(body: &ast::ArrowBody) -> bool {
-    match body {
-        ast::ArrowBody::Expression(ex) => expr_has_comptime(ex),
-        ast::ArrowBody::Block(b) => block_has_comptime(b),
-        ast::ArrowBody::ValueBlock { block, tail, .. } => {
-            block_has_comptime(block) || expr_has_comptime(tail)
-        }
     }
 }
 
@@ -2133,15 +2080,16 @@ fn expr_has_comptime(e: &ast::Expr) -> bool {
     match &e.kind {
         ast::ExprKind::MetaEval(_)
         | ast::ExprKind::MetaSplice(_)
-        | ast::ExprKind::MetaBlock(_)
+        | ast::ExprKind::MetaBlock { .. }
         | ast::ExprKind::Quote { .. }
         | ast::ExprKind::SyntaxExt { .. } => true,
         ast::ExprKind::Literal(_)
         | ast::ExprKind::Name(_)
         | ast::ExprKind::ReceiverMember(_)
-        | ast::ExprKind::Break(_)
         | ast::ExprKind::Continue(_) => false,
-        ast::ExprKind::Return(inner) => inner.as_ref().is_some_and(|e| expr_has_comptime(e)),
+        ast::ExprKind::Return(inner) | ast::ExprKind::Break { value: inner, .. } => {
+            inner.as_ref().is_some_and(|e| expr_has_comptime(e))
+        }
         ast::ExprKind::Group(inner)
         | ast::ExprKind::Not { expr: inner }
         | ast::ExprKind::Neg { expr: inner }
@@ -2195,34 +2143,41 @@ fn expr_has_comptime(e: &ast::Expr) -> bool {
                     .iter()
                     .any(|f| f.value.as_ref().is_some_and(expr_has_comptime))
         }
-        ast::ExprKind::Closure { body, .. } => arrow_body_has_comptime(body),
+        ast::ExprKind::Closure { body, .. } => expr_has_comptime(body),
         ast::ExprKind::If {
             condition,
-            then_value,
-            else_value,
+            then_body,
+            else_body,
         } => {
-            expr_has_comptime(condition)
-                || expr_has_comptime(then_value)
-                || expr_has_comptime(else_value)
+            cond_has_comptime(condition)
+                || block_has_comptime(then_body)
+                || else_body.as_deref().is_some_and(expr_has_comptime)
+        }
+        ast::ExprKind::While {
+            condition, body, ..
+        } => cond_has_comptime(condition) || block_has_comptime(body),
+        ast::ExprKind::For { iterable, body, .. } => {
+            expr_has_comptime(iterable) || block_has_comptime(body)
         }
         ast::ExprKind::Match { value, arms } => {
             expr_has_comptime(value)
                 || arms.iter().any(|a| {
-                    a.guard.as_ref().is_some_and(expr_has_comptime)
-                        || arrow_body_has_comptime(&a.body)
+                    a.guard.as_ref().is_some_and(expr_has_comptime) || expr_has_comptime(&a.body)
                 })
         }
         ast::ExprKind::Merge { body: block, .. }
         | ast::ExprKind::SyncBlock { block }
         | ast::ExprKind::SerialBlock { body: block, .. }
-        | ast::ExprKind::Block { block, .. } => block_has_comptime(block),
+        | ast::ExprKind::Block { block, .. }
+        | ast::ExprKind::Loop { body: block, .. }
+        | ast::ExprKind::Unsafe(block) => block_has_comptime(block),
         ast::ExprKind::Go { body, .. } => match body {
             ast::GoBody::Expr(ex) => expr_has_comptime(ex),
             ast::GoBody::Block(b) => block_has_comptime(b),
         },
         ast::ExprKind::Select { arms } => arms
             .iter()
-            .any(|arm| expr_has_comptime(&arm.candidate) || arrow_body_has_comptime(&arm.handler)),
+            .any(|arm| expr_has_comptime(&arm.candidate) || expr_has_comptime(&arm.handler)),
     }
 }
 
@@ -3127,8 +3082,8 @@ mod tests {
 
     #[test]
     fn private_const_and_private_helper_suspend_change_export_sig_fp() {
-        let src_const_a = "const N: usize = 4\npub struct Buf { pub data: [i64; N] }\n";
-        let src_const_b = "const N: usize = 8\npub struct Buf { pub data: [i64; N] }\n";
+        let src_const_a = "const N: usize = 4;\npub struct Buf { pub data: [i64; N] }\n";
+        let src_const_b = "const N: usize = 8;\npub struct Buf { pub data: [i64; N] }\n";
         let m_a = parse_mod(src_const_a);
         let m_b = parse_mod(src_const_b);
         assert_ne!(
@@ -3137,9 +3092,9 @@ mod tests {
             "changing private const N must change export_sig_fp"
         );
 
-        let src_pure_a = "fn deep(x: i64) -> i64 { return x + 1 }\nfn mid(x: i64) -> i64 { return deep(x) }\npub fn api(x: i64) -> i64 { return mid(x) }\n";
-        let src_pure_b = "fn deep(x: i64) -> i64 { return x + 2 }\nfn mid(x: i64) -> i64 { return deep(x) }\npub fn api(x: i64) -> i64 { return mid(x) }\n";
-        let src_susp = "fn deep(x: i64) -> i64 { yield_now()\n return x + 2 }\nfn mid(x: i64) -> i64 { return deep(x) }\npub fn api(x: i64) -> i64 { return mid(x) }\n";
+        let src_pure_a = "fn deep(x: i64) -> i64 { return x + 1; }\nfn mid(x: i64) -> i64 { return deep(x); }\npub fn api(x: i64) -> i64 { return mid(x); }\n";
+        let src_pure_b = "fn deep(x: i64) -> i64 { return x + 2; }\nfn mid(x: i64) -> i64 { return deep(x); }\npub fn api(x: i64) -> i64 { return mid(x); }\n";
+        let src_susp = "fn deep(x: i64) -> i64 { yield_now();\n return x + 2; }\nfn mid(x: i64) -> i64 { return deep(x); }\npub fn api(x: i64) -> i64 { return mid(x); }\n";
         let mp_a = parse_mod(src_pure_a);
         let mp_b = parse_mod(src_pure_b);
         let ms = parse_mod(src_susp);
@@ -3161,38 +3116,38 @@ mod tests {
         // 1. Generic CallableParam forwarding through a private helper (`app -> mid -> lib`):
         let lib_v1 = r#"
 fn priv_helper<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
-    return x
+    return x;
 }
 pub fn run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
-    return priv_helper(cb, x)
+    return priv_helper(cb, x);
 }
 "#;
         let lib_v1_pure = r#"
 fn priv_helper<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
-    return x + 1
+    return x + 1;
 }
 pub fn run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
-    return priv_helper(cb, x)
+    return priv_helper(cb, x);
 }
 "#;
         let lib_v2_invokes_cb = r#"
 fn priv_helper<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
-    return cb(x)
+    return cb(x);
 }
 pub fn run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
-    return priv_helper(cb, x)
+    return priv_helper(cb, x);
 }
 "#;
         let mid_src = r#"
-import lib
+import lib;
 pub fn wrap<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
-    return lib.run(cb, x)
+    return lib.run(cb, x);
 }
 "#;
         let app_src = r#"
-import mid
+import mid;
 fn main() -> i32 {
-    return 0
+    return 0;
 }
 "#;
         let ast_mid = parse_mod(mid_src);
@@ -3257,10 +3212,10 @@ pub trait Puller {
     fn peek(self~) -> i64 with sync;
 }
 fn priv_drive<S: Puller>(s: S~) -> i64 {
-    return s.peek()
+    return s.peek();
 }
 pub fn drive<S: Puller>(s: S~) -> i64 {
-    return priv_drive(s)
+    return priv_drive(s);
 }
 "#;
         let t_lib_v2 = r#"
@@ -3269,16 +3224,16 @@ pub trait Puller {
     fn peek(self~) -> i64 with sync;
 }
 fn priv_drive<S: Puller>(s: S~) -> i64 {
-    return s.pull()
+    return s.pull();
 }
 pub fn drive<S: Puller>(s: S~) -> i64 {
-    return priv_drive(s)
+    return priv_drive(s);
 }
 "#;
         let t_mid_src = r#"
-import lib
+import lib;
 pub fn forward_drive<S: lib.Puller>(s: S~) -> i64 {
-    return lib.drive(s)
+    return lib.drive(s);
 }
 "#;
         let ast_t_mid = parse_mod(t_mid_src);
@@ -3392,70 +3347,70 @@ pub fn forward_drive<S: lib.Puller>(s: S~) -> i64 {
     fn concrete_sync_method_call_edit_preserves_export_and_global_coherence_fp() {
         let lib_v1 = r#"
 pub struct Counter {
-    n: i64;
+    n: i64,
 }
 impl Counter {
     fn step_a(self~) -> i64 {
-        self.n += 1
-        return self.n
+        self.n += 1;
+        return self.n;
     }
     fn step_b(self~) -> i64 {
-        self.n += 2
-        return self.n
+        self.n += 2;
+        return self.n;
     }
     pub fn tick(self~) -> i64 {
-        return self.step_a()
+        return self.step_a();
     }
 }
 pub fn run_counter(c: Counter~) -> i64 {
-    return c.step_a()
+    return c.step_a();
 }
 "#;
         let lib_v1_other_sync_method = r#"
 pub struct Counter {
-    n: i64;
+    n: i64,
 }
 impl Counter {
     fn step_a(self~) -> i64 {
-        self.n += 1
-        return self.n
+        self.n += 1;
+        return self.n;
     }
     fn step_b(self~) -> i64 {
-        self.n += 2
-        return self.n
+        self.n += 2;
+        return self.n;
     }
     pub fn tick(self~) -> i64 {
-        return self.step_b()
+        return self.step_b();
     }
 }
 pub fn run_counter(c: Counter~) -> i64 {
-    return c.step_b()
+    return c.step_b();
 }
 "#;
         let lib_v2_suspends = r#"
 pub struct Counter {
-    n: i64;
+    n: i64,
 }
 impl Counter {
     fn step_a(self~) -> i64 {
-        self.n += 1
-        return self.n
+        self.n += 1;
+        return self.n;
     }
     fn step_b(self~) -> i64 {
-        yield_now()
-        self.n += 2
-        return self.n
+        yield_now();
+        self.n += 2;
+        return self.n;
     }
     pub fn tick(self~) -> i64 {
-        return self.step_b()
+        return self.step_b();
     }
 }
 pub fn run_counter(c: Counter~) -> i64 {
-    return c.step_b()
+    return c.step_b();
 }
 "#;
-        let app_src = "import lib\nfn main() -> i32 { return 0 }\n";
-        let peer_src = "pub fn unrelated(x: i64) -> i64 { return x + 1 }\n";
+        let app_src = "import lib;\nfn main() -> i32 { return 0; }\n";
+        let peer_src = "pub fn unrelated(x: i64) -> i64 { return x + 1; }\n";
         let ast_app = parse_mod(app_src);
         let ast_peer = parse_mod(peer_src);
         let file_ids = [0u32, 1, 2];
@@ -3529,11 +3484,11 @@ pub struct UnrelatedType {
 }
 impl UsedTrait for Target {
     fn used_val(self^) -> i64 with sync {
-        return self.x + 1
+        return self.x + 1;
     }
 }
 pub fn make_target(x: i64) -> Target {
-    return Target { x: x }
+    return Target { x: x };
 }
 "#;
         let core_add_unrelated_impl = format!(
@@ -3565,7 +3520,7 @@ pub struct UnrelatedType {
     pub y: i64,
 }
 pub fn make_target(x: i64) -> Target {
-    return Target { x: x }
+    return Target { x: x };
 }
 "#;
         let core_add_used_blanket = format!(
@@ -3576,10 +3531,10 @@ impl<U> UsedTrait for U {{\n\
         );
         // Consumer B imports `core` and calls `make_target` + `.used_val()` (never naming `Target` or `UsedTrait`!).
         let consumer_src = r#"
-import core
+import core;
 pub fn compute(x: i64) -> i64 {
-    let t = core.make_target(x)
-    return t.used_val()
+    let t = core.make_target(x);
+    return t.used_val();
 }
 "#;
         // Peer C does not even import `core`.
@@ -3653,21 +3608,21 @@ pub struct State {
     pub count: i64,
 }
 fn unrelated_priv(x: i64) -> i64 {
-    return x + 1
+    return x + 1;
 }
 pub fn pure_api(x: i64) -> i64 {
-    return unrelated_priv(x)
+    return unrelated_priv(x);
 }
 fn pause() -> i64 {
-    yield_now()
-    return 10
+    yield_now();
+    return 10;
 }
 fn priv_touch<@w>(s: State@w) -> i64 with @w^ {
-    let v = s.count
-    return pause() + v
+    let v = s.count;
+    return pause() + v;
 }
 pub fn touch<@w>(s: State@w) -> i64 with @w^ {
-    return priv_touch(s)
+    return priv_touch(s);
 }
 "#;
         // Editing an unrelated private helper reachable only from pure non-scoped `pure_api`
@@ -3677,21 +3632,21 @@ pub struct State {
     pub count: i64,
 }
 fn unrelated_priv(x: i64) -> i64 {
-    return x * 3 + 7
+    return x * 3 + 7;
 }
 pub fn pure_api(x: i64) -> i64 {
-    return unrelated_priv(x)
+    return unrelated_priv(x);
 }
 fn pause() -> i64 {
-    yield_now()
-    return 10
+    yield_now();
+    return 10;
 }
 fn priv_touch<@w>(s: State@w) -> i64 with @w^ {
-    let v = s.count
-    return pause() + v
+    let v = s.count;
+    return pause() + v;
 }
 pub fn touch<@w>(s: State@w) -> i64 with @w^ {
-    return priv_touch(s)
+    return priv_touch(s);
 }
 "#;
         // GPT-6 counterexample: `let r = s.count^; return pause() + r.*` inside a private helper
@@ -3701,21 +3656,21 @@ pub struct State {
     pub count: i64,
 }
 fn unrelated_priv(x: i64) -> i64 {
-    return x + 1
+    return x + 1;
 }
 pub fn pure_api(x: i64) -> i64 {
-    return unrelated_priv(x)
+    return unrelated_priv(x);
 }
 fn pause() -> i64 {
-    yield_now()
-    return 10
+    yield_now();
+    return 10;
 }
 fn priv_touch<@w>(s: State@w) -> i64 with @w^ {
-    let r = s.count^
-    return pause() + r.*
+    let r = s.count^;
+    return pause() + r.*;
 }
 pub fn touch<@w>(s: State@w) -> i64 with @w^ {
-    return priv_touch(s)
+    return priv_touch(s);
 }
 "#;
         let lib_unsafe_borrow_across_yield = r#"
@@ -3723,22 +3678,22 @@ pub struct State {
     pub count: i64,
 }
 fn unrelated_priv(x: i64) -> i64 {
-    return x + 1
+    return x + 1;
 }
 pub fn pure_api(x: i64) -> i64 {
-    return unrelated_priv(x)
+    return unrelated_priv(x);
 }
 fn pause() -> i64 {
-    yield_now()
-    return 10
+    yield_now();
+    return 10;
 }
 fn priv_touch<@w>(s: State@w) -> i64 with @w^ {
-    let r = s.count^
-    yield_now()
-    return r.*
+    let r = s.count^;
+    yield_now();
+    return r.*;
 }
 pub fn touch<@w>(s: State@w) -> i64 with @w^ {
-    return priv_touch(s)
+    return priv_touch(s);
 }
 "#;
         let lib_enters_serial = r#"
@@ -3746,30 +3701,30 @@ pub struct State {
     pub count: i64,
 }
 fn unrelated_priv(x: i64) -> i64 {
-    return x + 1
+    return x + 1;
 }
 pub fn pure_api(x: i64) -> i64 {
-    return unrelated_priv(x)
+    return unrelated_priv(x);
 }
 fn pause() -> i64 {
-    yield_now()
-    return 10
+    yield_now();
+    return 10;
 }
 fn priv_touch<@w>(s: State@w) -> i64 with @w^ {
-    let v = s.count + 1
+    let v = s.count + 1;
     serial @w {
         yield_now()
     }
-    return v
+    return v;
 }
 pub fn touch<@w>(s: State@w) -> i64 with @w^ {
-    return priv_touch(s)
+    return priv_touch(s);
 }
 "#;
         let caller_src = r#"
-import lib
+import lib;
 pub fn run<@w>(s: lib.State@w) -> i64 with @w^ {
-    return lib.touch(s)
+    return lib.touch(s);
 }
 "#;
         let ast_caller = parse_mod(caller_src);
@@ -3843,7 +3798,7 @@ pub fn run<@w>(s: lib.State@w) -> i64 with @w^ {
         let mut src = String::from(
             "pub struct State { pub count: i64 }\n\
              pub fn deep<@w>(s: State@w, n: i64) -> i64 with @w^ {\n\
-                 var acc: i64 = s.count\n",
+                 var acc: i64 = s.count;\n",
         );
         for d in 0..20 {
             if d % 2 == 0 {
@@ -3852,11 +3807,11 @@ pub fn run<@w>(s: lib.State@w) -> i64 with @w^ {
                 src.push_str("loop {\n");
             }
         }
-        src.push_str("yield_now()\nacc += 1\nbreak\n");
+        src.push_str("yield_now();\nacc += 1;\nbreak;\n");
         for _ in 0..20 {
-            src.push_str("break\n}\n");
+            src.push_str("break;\n}\n");
         }
-        src.push_str("return acc\n}\n");
+        src.push_str("return acc;\n}\n");
 
         let ast_mod = parse_mod(&src);
         let inputs = [ModuleInput {
@@ -3890,12 +3845,12 @@ pub trait StrExt {
 }
 impl StrExt for str {
     fn tag_str(self, other: str) -> str with sync {
-        return self
+        return self;
     }
 }
 impl i64 {
     pub fn pair_sum(self, other: i64) -> i64 {
-        return self + other
+        return self + other;
     }
 }
 "#;
@@ -3905,19 +3860,19 @@ pub trait StrExt {
 }
 impl i64 {
     pub fn pair_sum(self, other: i64) -> i64 {
-        return self + other
+        return self + other;
     }
 }
 "#;
         let str_caller = r#"
-import ext
+import ext;
 pub fn use_str(s: str) -> str {
-    return s.tag_str("hi")
+    return s.tag_str("hi");
 }
 "#;
         let bool_peer = r#"
 pub fn flip(b: bool) -> bool {
-    return !b
+    return !b;
 }
 "#;
         let ast_caller = parse_mod(str_caller);
@@ -3971,21 +3926,21 @@ pub trait Show {
 pub struct Target {
     pub x: i64,
     fn existing_priv(self^) -> i64 {
-        return self.x + 1
+        return self.x + 1;
     }
 }
 impl Target {
     fn existing_impl_priv(self^) -> i64 {
-        return self.x + 2
+        return self.x + 2;
     }
 }
 impl Show for Target {
     fn tag(self^) -> i64 with sync {
-        return self.x
+        return self.x;
     }
 }
 pub fn make_target(v: i64) -> Target {
-    return Target { x: v }
+    return Target { x: v };
 }
 "#;
         // Positive control: editing ONLY the body of existing non-shadowing private inline &
@@ -3997,21 +3952,21 @@ pub trait Show {
 pub struct Target {
     pub x: i64,
     fn existing_priv(self^) -> i64 {
-        return self.x * 10 + 3
+        return self.x * 10 + 3;
     }
 }
 impl Target {
     fn existing_impl_priv(self^) -> i64 {
-        return self.x * 20 + 4
+        return self.x * 20 + 4;
     }
 }
 impl Show for Target {
     fn tag(self^) -> i64 with sync {
-        return self.x
+        return self.x;
     }
 }
 pub fn make_target(v: i64) -> Target {
-    return Target { x: v }
+    return Target { x: v };
 }
 "#;
         // Shadowing via inline private method `fn tag(self^)` inside `struct Target`
@@ -4022,24 +3977,24 @@ pub trait Show {
 pub struct Target {
     pub x: i64,
     fn existing_priv(self^) -> i64 {
-        return self.x + 1
+        return self.x + 1;
     }
     fn tag(self^) -> i64 {
-        return 99
+        return 99;
     }
 }
 impl Target {
     fn existing_impl_priv(self^) -> i64 {
-        return self.x + 2
+        return self.x + 2;
     }
 }
 impl Show for Target {
     fn tag(self^) -> i64 with sync {
-        return self.x
+        return self.x;
     }
 }
 pub fn make_target(v: i64) -> Target {
-    return Target { x: v }
+    return Target { x: v };
 }
 "#;
         // Shadowing via separate inherent `impl Target` private method `fn tag(self^)`
@@ -4050,31 +4005,31 @@ pub trait Show {
 pub struct Target {
     pub x: i64,
     fn existing_priv(self^) -> i64 {
-        return self.x + 1
+        return self.x + 1;
     }
 }
 impl Target {
     fn existing_impl_priv(self^) -> i64 {
-        return self.x + 2
+        return self.x + 2;
     }
     fn tag(self^) -> i64 {
-        return 99
+        return 99;
     }
 }
 impl Show for Target {
     fn tag(self^) -> i64 with sync {
-        return self.x
+        return self.x;
     }
 }
 pub fn make_target(v: i64) -> Target {
-    return Target { x: v }
+    return Target { x: v };
 }
 "#;
         let consumer_src = r#"
-import core
+import core;
 pub fn read(v: i64) -> i64 {
-    let t = core.make_target(v)
-    return t.tag()
+    let t = core.make_target(v);
+    return t.tag();
 }
 "#;
         let ast_consumer = parse_mod(consumer_src);
@@ -4128,7 +4083,7 @@ pub trait Show {
 }
 impl Show for u8 {
     fn tag(self^) -> i64 with sync {
-        return 11
+        return 11;
     }
 }
 "#;
@@ -4138,12 +4093,12 @@ pub trait Show {
 }
 impl Show for u8 {
     fn tag(self^) -> i64 with sync {
-        return 11
+        return 11;
     }
 }
 impl Show for u16 {
     fn tag(self^) -> i64 with sync {
-        return 22
+        return 22;
     }
 }
 "#;
@@ -4154,10 +4109,10 @@ pub trait Show {
 "#;
         // Consumer never names `u8` or `Show` — ONLY uses the suffixed literal `7u8` and `.tag()`.
         let consumer_src = r#"
-import core
+import core;
 pub fn read_u8() -> i64 {
-    let x = 7u8
-    return x.tag()
+    let x = 7u8;
+    return x.tag();
 }
 "#;
         let ast_consumer = parse_mod(consumer_src);
@@ -4203,12 +4158,12 @@ pub trait Other {
 }
 impl Show for u8 {
     fn tag(self^) -> i64 with sync {
-        return 11
+        return 11;
     }
 }
 impl Other for u16 {
     fn other(self^) -> i64 with sync {
-        return 33
+        return 33;
     }
 }
 "#;
@@ -4221,7 +4176,7 @@ pub trait Other {
 }
 impl Show for u8 {
     fn tag(self^) -> i64 with sync {
-        return 11
+        return 11;
     }
 }
 "#;

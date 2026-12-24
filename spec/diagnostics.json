@@ -920,6 +920,25 @@
       ]
     },
     {
+      "code": "E-PARSE-FN-ARROW-BLOCK",
+      "phases": [
+        "parse"
+      ],
+      "requirements": [
+        "ZIL-RECORD",
+        "ZIL-SYNTAX"
+      ]
+    },
+    {
+      "code": "E-PARSE-LEGACY-LABEL-REF",
+      "phases": [
+        "parse"
+      ],
+      "requirements": [
+        "ZIL-SYNTAX"
+      ]
+    },
+    {
       "code": "E-PARSE-MODULE-STATEMENT",
       "phases": [
         "parse"
@@ -953,6 +972,24 @@
       ],
       "requirements": [
         "ZIL-RECORD"
+      ]
+    },
+    {
+      "code": "E-PARSE-RETIRED-VOID",
+      "phases": [
+        "parse"
+      ],
+      "requirements": [
+        "ZIL-SYNTAX"
+      ]
+    },
+    {
+      "code": "E-PARSE-RETIRED-YIELD",
+      "phases": [
+        "parse"
+      ],
+      "requirements": [
+        "ZIL-SYNTAX"
       ]
     },
     {
@@ -1247,6 +1284,16 @@
       ]
     },
     {
+      "code": "E-UNUSED-ERROR-UNION",
+      "phases": [
+        "types"
+      ],
+      "requirements": [
+        "ZIL-ERROR",
+        "ZIL-SYNTAX"
+      ]
+    },
+    {
       "code": "E-USE-AFTER-MOVE",
       "phases": [
         "analyze"
@@ -1491,6 +1538,15 @@
       "requirements": [
         "ZIL-ARCH",
         "ZIL-CLEANUP"
+      ]
+    },
+    {
+      "code": "W-PARSE-REDUNDANT-SEMICOLON",
+      "phases": [
+        "parse"
+      ],
+      "requirements": [
+        "ZIL-SYNTAX"
       ]
     }
   ]

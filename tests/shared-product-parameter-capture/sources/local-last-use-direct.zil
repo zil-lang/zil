@@ -1,4 +1,4 @@
-struct Mark{n:i32}
-struct Panel{mark:Mark;count:i32}
-fn render(panel:Panel^)->i32{return panel.count}
-fn main()->i32{var panel=Panel{mark:Mark{n:3},count:7};let count=render(panel^);panel.count=9;return count+panel.count-16}
+struct Mark{n:i32,}
+struct Panel{mark:Mark,count:i32,}
+fn render(panel:Panel^)->i32{return panel.count;}
+fn main()->i32{var panel=Panel{mark:Mark{n:3},count:7};let count=render(panel^);panel.count=9;return count+panel.count-16;}

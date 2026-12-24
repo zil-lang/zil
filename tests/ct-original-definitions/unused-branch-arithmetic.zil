@@ -1,5 +1,5 @@
 fn bad<T:Copy,#N:i32,@a>(value:T)->Type {
     if false { let sum=value+value; }
-    return i32
+    return i32;
 }
-fn main()->i32 { return 0 }
+fn main()->i32 { return 0; }

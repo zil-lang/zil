@@ -2561,7 +2561,7 @@ mod domain_borrow_bench {
 
         // 3. Deep 18-layer iterator / generic pipeline stress
         let iter18_src = r#"
-import std.iter
+import std.iter;
 
 pub struct RangeIter {
     pub cur: i64,
@@ -2572,39 +2572,39 @@ impl iter.Iterator for RangeIter {
     type Item = i64;
     fn next(self~) -> Option<i64> {
         if self.cur < self.end {
-            let v = self.cur
-            self.cur += 1
-            return Option.Some(v)
+            let v = self.cur;
+            self.cur += 1;
+            return Option.Some(v);
         }
-        return Option.None()
+        return Option.None();
     }
 }
 
 pub fn deep_pipeline_sum(n: i64) -> i64 {
-    let d0 = RangeIter { cur: 0, end: n }
-    let d1 = iter.map(d0, (v: i64) => v + 1)
-    let d2 = iter.map(d1, (v: i64) => v + 1)
-    let d3 = iter.map(d2, (v: i64) => v + 1)
-    let d4 = iter.map(d3, (v: i64) => v + 1)
-    let d5 = iter.map(d4, (v: i64) => v + 1)
-    let d6 = iter.map(d5, (v: i64) => v + 1)
-    let d7 = iter.map(d6, (v: i64) => v + 1)
-    let d8 = iter.map(d7, (v: i64) => v + 1)
-    let d9 = iter.map(d8, (v: i64) => v + 1)
-    let d10 = iter.map(d9, (v: i64) => v + 1)
-    let d11 = iter.map(d10, (v: i64) => v + 1)
-    let d12 = iter.map(d11, (v: i64) => v + 1)
-    let d13 = iter.map(d12, (v: i64) => v + 1)
-    let d14 = iter.map(d13, (v: i64) => v + 1)
-    let d15 = iter.map(d14, (v: i64) => v + 1)
-    let d16 = iter.map(d15, (v: i64) => v + 1)
-    let d17 = iter.map(d16, (v: i64) => v + 1)
-    let d18 = iter.map(d17, (v: i64) => v + 1)
-    var acc: i64 = 0
+    let d0 = RangeIter { cur: 0, end: n };
+    let d1 = iter.map(d0, (v: i64) => v + 1);
+    let d2 = iter.map(d1, (v: i64) => v + 1);
+    let d3 = iter.map(d2, (v: i64) => v + 1);
+    let d4 = iter.map(d3, (v: i64) => v + 1);
+    let d5 = iter.map(d4, (v: i64) => v + 1);
+    let d6 = iter.map(d5, (v: i64) => v + 1);
+    let d7 = iter.map(d6, (v: i64) => v + 1);
+    let d8 = iter.map(d7, (v: i64) => v + 1);
+    let d9 = iter.map(d8, (v: i64) => v + 1);
+    let d10 = iter.map(d9, (v: i64) => v + 1);
+    let d11 = iter.map(d10, (v: i64) => v + 1);
+    let d12 = iter.map(d11, (v: i64) => v + 1);
+    let d13 = iter.map(d12, (v: i64) => v + 1);
+    let d14 = iter.map(d13, (v: i64) => v + 1);
+    let d15 = iter.map(d14, (v: i64) => v + 1);
+    let d16 = iter.map(d15, (v: i64) => v + 1);
+    let d17 = iter.map(d16, (v: i64) => v + 1);
+    let d18 = iter.map(d17, (v: i64) => v + 1);
+    var acc: i64 = 0;
     for x in d18 {
-        acc += x
+        acc += x;
     }
-    return acc
+    return acc;
 }
 
 pub struct State {
@@ -2612,32 +2612,32 @@ pub struct State {
 }
 
 pub fn deep_pipeline_scoped<@w>(s: State@w, n: i64) -> i64 with @w^ {
-    let d0 = RangeIter { cur: 0, end: n }
-    let d1 = iter.map(d0, (v: i64) => v + 1)
-    let d2 = iter.map(d1, (v: i64) => v + 1)
-    let d3 = iter.map(d2, (v: i64) => v + 1)
-    let d4 = iter.map(d3, (v: i64) => v + 1)
-    let d5 = iter.map(d4, (v: i64) => v + 1)
-    let d6 = iter.map(d5, (v: i64) => v + 1)
-    let d7 = iter.map(d6, (v: i64) => v + 1)
-    let d8 = iter.map(d7, (v: i64) => v + 1)
-    let d9 = iter.map(d8, (v: i64) => v + 1)
-    let d10 = iter.map(d9, (v: i64) => v + 1)
-    let d11 = iter.map(d10, (v: i64) => v + 1)
-    let d12 = iter.map(d11, (v: i64) => v + 1)
-    let d13 = iter.map(d12, (v: i64) => v + 1)
-    let d14 = iter.map(d13, (v: i64) => v + 1)
-    let d15 = iter.map(d14, (v: i64) => v + 1)
-    let d16 = iter.map(d15, (v: i64) => v + 1)
-    let d17 = iter.map(d16, (v: i64) => v + 1)
-    let d18 = iter.map(d17, (v: i64) => v + 1)
-    let r = s.bias^
-    yield_now()
-    var acc: i64 = r.*
+    let d0 = RangeIter { cur: 0, end: n };
+    let d1 = iter.map(d0, (v: i64) => v + 1);
+    let d2 = iter.map(d1, (v: i64) => v + 1);
+    let d3 = iter.map(d2, (v: i64) => v + 1);
+    let d4 = iter.map(d3, (v: i64) => v + 1);
+    let d5 = iter.map(d4, (v: i64) => v + 1);
+    let d6 = iter.map(d5, (v: i64) => v + 1);
+    let d7 = iter.map(d6, (v: i64) => v + 1);
+    let d8 = iter.map(d7, (v: i64) => v + 1);
+    let d9 = iter.map(d8, (v: i64) => v + 1);
+    let d10 = iter.map(d9, (v: i64) => v + 1);
+    let d11 = iter.map(d10, (v: i64) => v + 1);
+    let d12 = iter.map(d11, (v: i64) => v + 1);
+    let d13 = iter.map(d12, (v: i64) => v + 1);
+    let d14 = iter.map(d13, (v: i64) => v + 1);
+    let d15 = iter.map(d14, (v: i64) => v + 1);
+    let d16 = iter.map(d15, (v: i64) => v + 1);
+    let d17 = iter.map(d16, (v: i64) => v + 1);
+    let d18 = iter.map(d17, (v: i64) => v + 1);
+    let r = s.bias^;
+    yield_now();
+    var acc: i64 = r.*;
     for x in d18 {
-        acc += x
+        acc += x;
     }
-    return acc
+    return acc;
 }
 "#;
         let iter18_g = load_inline_with_std(&std_dir, "iter18_stress", iter18_src);
@@ -2649,106 +2649,106 @@ pub struct State { pub count: i64, }
 pub struct Err {}
 
 fn pause_ok() -> i64!Err {
-    yield_now()
-    return 1i64
+    yield_now();
+    return 1i64;
 }
 
 fn pause_err() -> i64!Err {
-    yield_now()
-    return Err {}
+    yield_now();
+    return .err(Err {});
 }
 
 fn helper_borrow<@w>(s: State@w) -> i64^ with @w^ {
-    return s.count^
+    return s.count^;
 }
 
 fn helper_crossing<@w>(s: State@w) -> i64 with @w^ {
-    let r = helper_borrow(s)
-    yield_now()
-    return r.*
+    let r = helper_borrow(s);
+    yield_now();
+    return r.*;
 }
 
 pub fn natural_borrow<@w>(s: State@w) -> i64 with @w^ {
-    var result: i64 = 0
+    var result: i64 = 0;
     if true {
-        let r = s.count^
-        defer { result = r.* }
-        yield_now()
+        let r = s.count^;
+        defer { result = r.*; }
+        yield_now();
     }
-    return result
+    return result;
 }
 
 pub fn natural_scalar<@w>(s: State@w) -> i64 with @w^ {
-    var result: i64 = 0
+    var result: i64 = 0;
     if true {
-        let v = s.count
-        defer { result = v }
-        yield_now()
+        let v = s.count;
+        defer { result = v; }
+        yield_now();
     }
-    return result
+    return result;
 }
 
 pub fn break_borrow<@w>(s: State@w) -> i64 with @w^ {
-    var result: i64 = 0
+    var result: i64 = 0;
     loop {
-        let r = s.count^
-        defer { result = r.* }
-        yield_now()
-        break
+        let r = s.count^;
+        defer { result = r.*; }
+        yield_now();
+        break;
     }
-    return result
+    return result;
 }
 
 pub fn continue_borrow<@w>(s: State@w) -> i64 with @w^ {
-    var result: i64 = 0
-    var i: i64 = 0
+    var result: i64 = 0;
+    var i: i64 = 0;
     while i < 1 {
-        i += 1
-        let r = s.count^
-        defer { result = r.* }
-        yield_now()
-        continue
+        i += 1;
+        let r = s.count^;
+        defer { result = r.*; }
+        yield_now();
+        continue;
     }
-    return result
+    return result;
 }
 
 pub fn try_borrow<@w>(s: State@w) -> i64!Err with @w^ {
-    var result: i64 = 0
+    var result: i64 = 0;
     if true {
-        let r = s.count^
-        defer { result = r.* }
-        let _ = pause_err()!
+        let r = s.count^;
+        defer { result = r.*; }
+        let _ = pause_err()!;
     }
-    return result
+    return result;
 }
 
 pub fn try_scalar<@w>(s: State@w) -> i64!Err with @w^ {
-    var result: i64 = 0
+    var result: i64 = 0;
     if true {
-        let v = s.count
-        defer { result = v }
-        let _ = pause_ok()!
+        let v = s.count;
+        defer { result = v; }
+        let _ = pause_ok()!;
     }
-    return result
+    return result;
 }
 
 pub fn task_scope_then_defer_borrow<@w>(s: State@w) -> i64 with @w^ {
-    var result: i64 = 0
+    var result: i64 = 0;
     ts: {
-        let r = s.count^
-        defer { result = r.* }
-        let _ = go@ts () => { yield_now() }
+        let r = s.count^;
+        defer { result = r.*; }
+        let _ = go@ts () => { yield_now() };
     }
-    return result
+    return result;
 }
 
 pub fn interproc_crossing<@w>(s: State@w) -> i64 with @w^ {
-    return helper_crossing(s)
+    return helper_crossing(s);
 }
 
 pub fn generic_pass<T>(x: T) {
-    yield_now()
-    let _ = x
+    yield_now();
+    let _ = x;
 }
 "#;
         let serial_g = load_inline_with_std(&std_dir, "serial_corpus", serial_corpus);

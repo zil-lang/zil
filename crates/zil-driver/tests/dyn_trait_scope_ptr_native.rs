@@ -216,21 +216,21 @@ struct Label {
 
 impl Widget for Button {
     fn read(self^) -> i32 {
-        return self.val
+        return self.val;
     }
     fn bump(self~, delta: i32) -> i32 {
-        self.val = self.val + delta
-        return self.val
+        self.val = self.val + delta;
+        return self.val;
     }
 }
 
 impl Widget for Label {
     fn read(self^) -> i32 {
-        return self.base * self.scale
+        return self.base * self.scale;
     }
     fn bump(self~, delta: i32) -> i32 {
-        self.base = self.base + delta
-        return self.base * self.scale
+        self.base = self.base + delta;
+        return self.base * self.scale;
     }
 }
 
@@ -243,78 +243,78 @@ struct @Win16: u16 {
 }
 
 fn exercise_one<@s>(w: dyn Widget@s, delta: i32) -> i32 {
-    let before = w.read()
-    let after = w.bump(delta)
-    return before + after
+    let before = w.read();
+    let after = w.bump(delta);
+    return before + after;
 }
 
 fn pick_widget<@s>(flag: bool, a: Button@s, b: Label@s) -> dyn Widget@s {
     return flag match {
         true => a,
         false => b,
-    }
+    };
 }
 
 fn main() -> i32 {
     // 1. Native scope: Vec<dyn Widget@w>, Option<dyn Widget@w>, array, if/match, == / !=
-    var total = 0
+    var total = 0;
     w: {
-        let b = Button { val: 5 }@w
-        let l = Label { base: 3, scale: 2 }@w
-        let d_b: dyn Widget@w = b
-        let d_l: dyn Widget@w = l
+        let b = Button { val: 5 }@w;
+        let l = Label { base: 3, scale: 2 }@w;
+        let d_b: dyn Widget@w = b;
+        let d_l: dyn Widget@w = l;
 
         if d_b == d_l {
-            return 90
+            return 90;
         }
-        let d_b_copy: dyn Widget@w = b
+        let d_b_copy: dyn Widget@w = b;
         if d_b != d_b_copy {
-            return 91
+            return 91;
         }
 
-        var items = Vec.new()
-        let _ = items.push(d_b)
-        let _ = items.push(d_l)
+        var items = Vec.new();
+        let _ = items.push(d_b);
+        let _ = items.push(d_l);
         // b: read 5 + bump(2)=7 => 12; l: read 6 + bump(1)=8 => 14
-        total = total + exercise_one(items[0], 2)
-        total = total + exercise_one(items[1], 1)
+        total = total + exercise_one(items[0], 2);
+        total = total + exercise_one(items[1], 1);
 
-        let picked = pick_widget(false, b, l)
+        let picked = pick_widget(false, b, l);
         // l is now base=4, scale=2 => read 8
-        total = total + picked.read()
+        total = total + picked.read();
 
-        let maybe: Option<dyn Widget@w> = Option.Some(d_b)
+        let maybe: Option<dyn Widget@w> = Option.Some(d_b);
         maybe match {
-            Option.Some(w_ref) => { total = total + w_ref.read() }
+            Option.Some(w_ref) => { total = total + w_ref.read(); }
             Option.None() => {}
         }
         // b is now 7 => total = 12 + 14 + 8 + 7 = 41
     }
 
     // 2. Compact u32 scope
-    var w32 = Win32 { first: Option.None }
-    let b32 = Button { val: 10 }@w32
-    let l32 = Label { base: 2, scale: 3 }@w32
-    w32.first = Option.Some(b32)
-    let sum32 = exercise_one(b32, 1) + exercise_one(l32, 1)
+    var w32 = Win32 { first: Option.None };
+    let b32 = Button { val: 10 }@w32;
+    let l32 = Label { base: 2, scale: 3 }@w32;
+    w32.first = Option.Some(b32);
+    let sum32 = exercise_one(b32, 1) + exercise_one(l32, 1);
     // b32: 10 + 11 = 21; l32: 6 + 9 = 15 => 36
     if sum32 != 36 {
-        return 92
+        return 92;
     }
 
     // 3. Compact u16 scope
-    var w16 = Win16 { first: Option.None }
-    let b16 = Button { val: 4 }@w16
-    let l16 = Label { base: 1, scale: 5 }@w16
-    w16.first = Option.Some(l16)
-    let sum16 = exercise_one(b16, 2) + exercise_one(l16, 1)
+    var w16 = Win16 { first: Option.None };
+    let b16 = Button { val: 4 }@w16;
+    let l16 = Label { base: 1, scale: 5 }@w16;
+    w16.first = Option.Some(l16);
+    let sum16 = exercise_one(b16, 2) + exercise_one(l16, 1);
     // b16: 4 + 6 = 10; l16: 5 + 10 = 15 => 25
     if sum16 != 25 {
-        return 93
+        return 93;
     }
 
     // 41 + 1 = 42
-    return total + 1
+    return total + 1;
 }
 "#;
     let entry = write_source(&dir, "main.zil", src);
@@ -344,62 +344,62 @@ struct PodWidget {
 
 impl<@outer> Drop for DropWidget<@outer> {
     fn drop(self~) {
-        self.counter.drops = self.counter.drops + 1
+        self.counter.drops = self.counter.drops + 1;
     }
 }
 
 impl<@outer> Widget for DropWidget<@outer> {
     fn tag(self^) -> i32 {
-        return self.id
+        return self.id;
     }
 }
 
 impl Widget for PodWidget {
     fn tag(self^) -> i32 {
-        return self.id
+        return self.id;
     }
 }
 
 fn main() -> i32 {
     outer: {
-        let counter = Counter { drops: 0 }@outer
-        var tag_sum = 0
+        let counter = Counter { drops: 0 }@outer;
+        var tag_sum = 0;
         inner: {
-            let dw1 = DropWidget { id: 10, counter: counter }@inner
-            let dw2 = DropWidget { id: 20, counter: counter }@inner
-            let pw = PodWidget { id: 12 }@inner
+            let dw1 = DropWidget { id: 10, counter: counter }@inner;
+            let dw2 = DropWidget { id: 20, counter: counter }@inner;
+            let pw = PodWidget { id: 12 }@inner;
 
             // Copy dyn handles multiple times into locals, Option, and Vec.
-            let d1: dyn Widget@inner = dw1
-            let d1_copy = d1
-            let d1_copy2 = d1_copy
-            let d2: dyn Widget@inner = dw2
-            let dp: dyn Widget@inner = pw
+            let d1: dyn Widget@inner = dw1;
+            let d1_copy = d1;
+            let d1_copy2 = d1_copy;
+            let d2: dyn Widget@inner = dw2;
+            let dp: dyn Widget@inner = pw;
 
-            var list = Vec.new()
-            let _ = list.push(d1)
-            let _ = list.push(d1_copy2)
-            let _ = list.push(d2)
-            let _ = list.push(dp)
+            var list = Vec.new();
+            let _ = list.push(d1);
+            let _ = list.push(d1_copy2);
+            let _ = list.push(d2);
+            let _ = list.push(dp);
 
-            let opt: Option<dyn Widget@inner> = Option.Some(d1_copy)
+            let opt: Option<dyn Widget@inner> = Option.Some(d1_copy);
             opt match {
-                Option.Some(w) => { tag_sum = tag_sum + w.tag() }
+                Option.Some(w) => { tag_sum = tag_sum + w.tag(); }
                 Option.None() => {}
-            }
-            tag_sum = tag_sum + list[0].tag() + list[2].tag() + list[3].tag()
+            };
+            tag_sum = tag_sum + list[0].tag() + list[2].tag() + list[3].tag();
             // Still inside `inner`: zero drops must have occurred yet.
             if counter.drops != 0 {
-                return 80
+                return 80;
             }
         }
         // Exiting `inner`: exactly 2 concrete DropWidget instances dropped once each.
         if counter.drops != 2 {
-            return 81 + counter.drops
+            return 81 + counter.drops;
         }
         // tag_sum = 10 + 10 + 20 + 12 = 52; 52 - 10 = 42
-        return tag_sum - 10
-    }
+        return tag_sum - 10;
+    };
 }
 "#;
     let entry = write_source(&dir, "main.zil", src);
@@ -421,87 +421,87 @@ struct Gauge {
 
 impl Meter for Gauge {
     fn value(self^) -> i32 {
-        return self.v
+        return self.v;
     }
     fn add(self~, n: i32) -> i32 {
-        self.v = self.v + n
-        return self.v
+        self.v = self.v + n;
+        return self.v;
     }
 }
 
 fn read_borrowed(m: dyn Meter^) -> i32 {
-    return m.value()
+    return m.value();
 }
 
 fn bump_borrowed(m: dyn Meter~, n: i32) -> i32 {
-    return m.add(n)
+    return m.add(n);
 }
 
 fn add_ten(x: i32) -> i32 {
-    return x + 10
+    return x + 10;
 }
 
 fn call_borrowed_fn(f: (dyn Fn^(i32) -> i32)^, x: i32) -> i32 {
-    return f(x)
+    return f(x);
 }
 
 fn call_borrowed_fn_mut(f: (dyn Fn~(i32) -> i32)~, x: i32) -> i32 {
-    return f(x)
+    return f(x);
 }
 
 fn main() -> i32 {
     // 1. Zero-allocation borrowed dyn Trait^ / dyn Trait~
-    var g = Gauge { v: 5 }
-    let r1 = read_borrowed(g^)
-    let r2 = bump_borrowed(g~, 3)
+    var g = Gauge { v: 5 };
+    let r1 = read_borrowed(g^);
+    let r2 = bump_borrowed(g~, 3);
     // T~ -> dyn Trait^ shared coercion
-    let r3 = read_borrowed(g~)
+    let r3 = read_borrowed(g~);
     if r1 != 5 || r2 != 8 || r3 != 8 {
-        return 70
+        return 70;
     }
 
     // 2. Borrowed (dyn Fn^)^ and (dyn Fn~)~
-    let bias = 4
-    let cl_ro = (x: i32) => x + bias
-    let b1 = call_borrowed_fn(cl_ro^, 6)
-    var acc = 0
+    let bias = 4;
+    let cl_ro = (x: i32) => x + bias;
+    let b1 = call_borrowed_fn(cl_ro^, 6);
+    var acc = 0;
     var cl_rw = (x: i32) => {
-        acc = acc + x
-        return acc
-    }
-    let b2 = call_borrowed_fn_mut(cl_rw~, 5)
-    let b3 = call_borrowed_fn_mut(cl_rw~, 7)
+        acc = acc + x;
+        return acc;
+    };
+    let b2 = call_borrowed_fn_mut(cl_rw~, 5);
+    let b3 = call_borrowed_fn_mut(cl_rw~, 7);
     if b1 != 10 || b2 != 5 || b3 != 12 {
-        return 71
+        return 71;
     }
 
     // 3. First-class (dyn Fn^)@w and (dyn Fn~)@w in Vec and locals
-    var step_total = 0
+    var step_total = 0;
     w: {
-        let factor = 3
-        let c1: (dyn Fn^(i32) -> i32)@w = (move (x: i32) => x * factor)@w
-        let fp: fn(i32) -> i32 = add_ten
-        let c2: (dyn Fn^(i32) -> i32)@w = fp@w
+        let factor = 3;
+        let c1: (dyn Fn^(i32) -> i32)@w = (move (x: i32) => x * factor)@w;
+        let fp: fn(i32) -> i32 = add_ten;
+        let c2: (dyn Fn^(i32) -> i32)@w = fp@w;
 
-        var handlers = Vec.new()
-        let _ = handlers.push(c1)
-        let _ = handlers.push(c2)
+        var handlers = Vec.new();
+        let _ = handlers.push(c1);
+        let _ = handlers.push(c2);
 
         // c1(4) = 12, c2(4) = 14 => 26
-        let h_sum = handlers[0](4) + handlers[1](4)
+        let h_sum = handlers[0](4) + handlers[1](4);
 
         let mut_cb: (dyn Fn~(i32) -> i32)@w = ((d: i32) => {
-            step_total = step_total + d
-            return step_total
-        })@w
-        let s1 = mut_cb(6)
-        let s2 = mut_cb(10)
+            step_total = step_total + d;
+            return step_total;
+        })@w;
+        let s1 = mut_cb(6);
+        let s2 = mut_cb(10);
         // s1 = 6, s2 = 16; h_sum(26) + s2(16) = 42
         if s1 != 6 || s2 != 16 {
-            return 72
+            return 72;
         }
-        return h_sum + s2
-    }
+        return h_sum + s2;
+    };
 }
 "#;
     let entry = write_source(&dir, "main.zil", src);
@@ -527,21 +527,21 @@ struct AsyncWorker {
 
 impl Worker for SyncWorker {
     fn run(self^, seed: i32) -> i32 {
-        return self.k + seed
+        return self.k + seed;
     }
     fn fast(self^) -> i32 with sync {
-        return self.k
+        return self.k;
     }
 }
 
 impl Worker for AsyncWorker {
     fn run(self^, seed: i32) -> i32 {
-        let k = self.k
-        let t = go { return k * 2 + seed }
-        return t.wait()
+        let k = self.k;
+        let t = go { return k * 2 + seed; };
+        return t.wait();
     }
     fn fast(self^) -> i32 with sync {
-        return self.k
+        return self.k;
     }
 }
 
@@ -550,36 +550,36 @@ struct @Compact32: u32 {
 }
 
 fn dispatch_worker<@s>(w: dyn Worker@s, seed: i32) -> i32 {
-    let fast_v = sync { w.fast() }
-    return fast_v + w.run(seed)
+    let fast_v = sync { w.fast() };
+    return fast_v + w.run(seed);
 }
 
 fn main() -> i32 {
-    var total = 0
+    var total = 0;
     w: {
-        let sw = SyncWorker { k: 4 }@w
-        let aw = AsyncWorker { k: 5 }@w
-        let d1: dyn Worker@w = sw
-        let d2: dyn Worker@w = aw
+        let sw = SyncWorker { k: 4 }@w;
+        let aw = AsyncWorker { k: 5 }@w;
+        let d1: dyn Worker@w = sw;
+        let d2: dyn Worker@w = aw;
         // sw: fast=4, run(1)=5 => 9; aw: fast=5, run(2)=12 => 17; sum = 26
-        total = total + dispatch_worker(d1, 1) + dispatch_worker(d2, 2)
+        total = total + dispatch_worker(d1, 1) + dispatch_worker(d2, 2);
 
         // Suspending closure erased to `(dyn Fn^(i32) -> i32)@w`
         let susp_cb: (dyn Fn^(i32) -> i32)@w = ((x: i32) => {
-            let t = go { return x + 3 }
-            return t.wait()
-        })@w
+            let t = go { return x + 3; };
+            return t.wait();
+        })@w;
         // susp_cb(5) = 8
-        total = total + susp_cb(5)
+        total = total + susp_cb(5);
     }
 
     // Compact u32 scope async dyn dispatch
-    var c32 = Compact32 { slot: Option.None }
-    let aw32 = AsyncWorker { k: 2 }@c32
-    c32.slot = Option.Some(aw32)
+    var c32 = Compact32 { slot: Option.None };
+    let aw32 = AsyncWorker { k: 2 }@c32;
+    c32.slot = Option.Some(aw32);
     // fast=2, run(2)=6 => 8; total = 26 + 8 + 8 = 42
-    total = total + dispatch_worker(aw32, 2)
-    return total
+    total = total + dispatch_worker(aw32, 2);
+    return total;
 }
 "#;
     let entry = write_source(&dir, "main.zil", src);
@@ -593,16 +593,16 @@ fn main() -> i32 {
 trait Worker {
     fn run(self^) -> i32;
 }
-struct W { x: i32 }
+struct W { x: i32, }
 impl Worker for W {
-    fn run(self^) -> i32 { return self.x }
+    fn run(self^) -> i32 { return self.x; }
 }
 fn main() -> i32 {
     w: {
-        let item = W { x: 1 }@w
-        let d: dyn Worker@w = item
-        return sync { d.run() }
-    }
+        let item = W { x: 1 }@w;
+        let d: dyn Worker@w = item;
+        return sync { d.run() };
+    };
 }
 "#,
         "E-",
@@ -612,13 +612,13 @@ fn main() -> i32 {
     // `Vec<(dyn Fn^(i32) -> i32)@w>` MUST report `may_suspend == true` in `EffectiveModuleSignature`.
     let eff_src = r#"
 pub fn call_direct<@w>(cb: (dyn Fn^(i32) -> i32)@w) -> i32 {
-    return cb(1)
+    return cb(1);
 }
 pub fn call_vec<@w>(cbs: Vec<(dyn Fn^(i32) -> i32)@w>^) -> i32 {
-    return cbs[0](1)
+    return cbs[0](1);
 }
 pub fn pure_sync(x: i32) -> i32 {
-    return x + 1
+    return x + 1;
 }
 "#;
     let su = zil_base::SourceUnit::new(zil_base::FileId(0), zil_base::ModuleId(0), "eff", eff_src);
@@ -659,16 +659,16 @@ fn dyn_trait_scope_ptr_negative_soundness_rejections() {
 trait Consumer {
     fn take(self) -> i32;
 }
-struct Item { v: i32 }
+struct Item { v: i32, }
 impl Consumer for Item {
-    fn take(self) -> i32 { return self.v }
+    fn take(self) -> i32 { return self.v; }
 }
 fn main() -> i32 {
     w: {
-        let it = Item { v: 1 }@w
-        let d: dyn Consumer@w = it
-        return d.take()
-    }
+        let it = Item { v: 1 }@w;
+        let d: dyn Consumer@w = it;
+        return d.take();
+    };
 }
 "#,
         "E-TYPE-MISMATCH",
@@ -681,9 +681,9 @@ fn main() -> i32 {
         r#"
 fn main() -> i32 {
     w: {
-        let cb: (dyn Fn(i32) -> i32)@w = ((x: i32) => x + 1)@w
-        return cb(41)
-    }
+        let cb: (dyn Fn(i32) -> i32)@w = ((x: i32) => x + 1)@w;
+        return cb(41);
+    };
 }
 "#,
         "E-TYPE-MISMATCH",
@@ -697,16 +697,16 @@ fn main() -> i32 {
 trait Consumer {
     fn take(self) -> i32;
 }
-struct Item { v: i32 }
+struct Item { v: i32, }
 impl Consumer for Item {
-    fn take(self) -> i32 { return self.v }
+    fn take(self) -> i32 { return self.v; }
 }
 fn run(d: dyn Consumer^) -> i32 {
-    return d.take()
+    return d.take();
 }
 fn main() -> i32 {
-    let it = Item { v: 1 }
-    return run(it^)
+    let it = Item { v: 1 };
+    return run(it^);
 }
 "#,
         "E-TYPE-MISMATCH",
@@ -721,18 +721,18 @@ trait Widget {
     fn read(self^) -> i32;
     fn clone_self(self^) -> Self;
 }
-struct Btn { v: i32 }
+struct Btn { v: i32, }
 impl Widget for Btn {
-    fn read(self^) -> i32 { return self.v }
-    fn clone_self(self^) -> Btn { return Btn { v: self.v } }
+    fn read(self^) -> i32 { return self.v; }
+    fn clone_self(self^) -> Btn { return Btn { v: self.v }; }
 }
 fn main() -> i32 {
     w: {
-        let b = Btn { v: 1 }@w
-        let d: dyn Widget@w = b
-        let _ = d.clone_self()
-        return d.read()
-    }
+        let b = Btn { v: 1 }@w;
+        let d: dyn Widget@w = b;
+        let _ = d.clone_self();
+        return d.read();
+    };
 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -746,13 +746,13 @@ fn main() -> i32 {
 trait Widget {
     fn read(self^) -> i32;
 }
-struct Rock { weight: i32 }
+struct Rock { weight: i32, }
 fn main() -> i32 {
     w: {
-        let r = Rock { weight: 10 }@w
-        let d: dyn Widget@w = r
-        return d.read()
-    }
+        let r = Rock { weight: 10 }@w;
+        let d: dyn Widget@w = r;
+        return d.read();
+    };
 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -766,23 +766,23 @@ fn main() -> i32 {
 trait Widget {
     fn read(self^) -> i32;
 }
-struct Btn { v: i32 }
+struct Btn { v: i32, }
 impl Widget for Btn {
-    fn read(self^) -> i32 { return self.v }
+    fn read(self^) -> i32 { return self.v; }
 }
 fn main() -> i32 {
     outer: {
-        var escaped: Option<dyn Widget@outer> = Option.None
+        var escaped: Option<dyn Widget@outer> = Option.None;
         inner: {
-            let b = Btn { v: 7 }@inner
-            let d: dyn Widget@inner = b
-            escaped = Option.Some(d)
+            let b = Btn { v: 7 }@inner;
+            let d: dyn Widget@inner = b;
+            escaped = Option.Some(d);
         }
         escaped match {
-            Option.Some(w) => { return w.read() }
-            Option.None() => { return 0 }
+            Option.Some(w) => { return w.read(); }
+            Option.None() => { return 0; }
         }
-    }
+    };
 }
 "#,
         &[
@@ -801,18 +801,18 @@ fn main() -> i32 {
 trait Widget {
     fn read(self^) -> i32;
 }
-struct Btn { v: i32 }
+struct Btn { v: i32, }
 impl Widget for Btn {
-    fn read(self^) -> i32 { return self.v }
+    fn read(self^) -> i32 { return self.v; }
 }
 fn main() -> i32 {
-    var escaped = Vec.new()
+    var escaped = Vec.new();
     inner: {
-        let b = Btn { v: 7 }@inner
-        let d: dyn Widget@inner = b
-        let _ = escaped.push(d)
+        let b = Btn { v: 7 }@inner;
+        let d: dyn Widget@inner = b;
+        let _ = escaped.push(d);
     }
-    return escaped[0].read()
+    return escaped[0].read();
 }
 "#,
         &[
@@ -832,24 +832,24 @@ fn main() -> i32 {
 trait Widget {
     fn read(self^) -> i32;
 }
-struct Btn { v: i32 }
+struct Btn { v: i32, }
 impl Widget for Btn {
-    fn read(self^) -> i32 { return self.v }
+    fn read(self^) -> i32 { return self.v; }
 }
 fn main() -> i32 {
     w1: {
-        var list = Vec.new()
-        let b1 = Btn { v: 1 }@w1
-        let d1: dyn Widget@w1 = b1
-        let _ = list.push(d1)
+        var list = Vec.new();
+        let b1 = Btn { v: 1 }@w1;
+        let d1: dyn Widget@w1 = b1;
+        let _ = list.push(d1);
         w2: {
-            let b2 = Btn { v: 2 }@w2
-            let d2: dyn Widget@w2 = b2
-            let _ = list.push(d2)
-            let _ = list.push(d1)
+            let b2 = Btn { v: 2 }@w2;
+            let d2: dyn Widget@w2 = b2;
+            let _ = list.push(d2);
+            let _ = list.push(d1);
         }
-        return list[1].read()
-    }
+        return list[1].read();
+    };
 }
 "#,
         &["E-TYPE", "E-SCOPE", "E-REGION", "E-SAFETY-SOLVE"],
@@ -863,20 +863,20 @@ fn main() -> i32 {
 trait Widget {
     fn read(self^) -> i32;
 }
-struct Btn { v: i32 }
+struct Btn { v: i32, }
 impl Widget for Btn {
-    fn read(self^) -> i32 { return self.v }
+    fn read(self^) -> i32 { return self.v; }
 }
 fn main() -> i32 {
-    var escaped = Vec.new()
+    var escaped = Vec.new();
     inner: {
-        let b = Btn { v: 7 }@inner
-        let d: dyn Widget@inner = b
-        let _ = escaped.push(d)
-        let _ = escaped.push(d)
-        let _ = escaped.pop()
+        let b = Btn { v: 7 }@inner;
+        let d: dyn Widget@inner = b;
+        let _ = escaped.push(d);
+        let _ = escaped.push(d);
+        let _ = escaped.pop();
     }
-    return escaped[0].read()
+    return escaped[0].read();
 }
 "#,
         &[
@@ -896,26 +896,26 @@ fn main() -> i32 {
 trait Widget {
     fn read(self^) -> i32;
 }
-struct Btn { v: i32 }
+struct Btn { v: i32, }
 impl Widget for Btn {
-    fn read(self^) -> i32 { return self.v }
+    fn read(self^) -> i32 { return self.v; }
 }
 fn main() -> i32 {
     w1: {
-        var list = Vec.new()
-        let b1 = Btn { v: 1 }@w1
-        let d1: dyn Widget@w1 = b1
-        let _ = list.push(d1)
+        var list = Vec.new();
+        let b1 = Btn { v: 1 }@w1;
+        let d1: dyn Widget@w1 = b1;
+        let _ = list.push(d1);
         w2: {
-            let b2 = Btn { v: 2 }@w2
-            let d2: dyn Widget@w2 = b2
-            let _ = list~
-            let _ = list.push(d2)
-            let _ = list~
-            let _ = list.push(d1)
+            let b2 = Btn { v: 2 }@w2;
+            let d2: dyn Widget@w2 = b2;
+            let _ = list~;
+            let _ = list.push(d2);
+            let _ = list~;
+            let _ = list.push(d1);
         }
-        return list[1].read()
-    }
+        return list[1].read();
+    };
 }
 "#,
         &["E-TYPE", "E-SCOPE", "E-REGION", "E-SAFETY-SOLVE"],
@@ -927,14 +927,14 @@ fn main() -> i32 {
         "fn_mut_closure_cannot_unsize_to_dyn_fn_shared",
         r#"
 fn main() -> i32 {
-    var count = 0
+    var count = 0;
     w: {
         let cb: (dyn Fn^(i32) -> i32)@w = ((x: i32) => {
-            count = count + x
-            return count
-        })@w
-        return cb(1)
-    }
+            count = count + x;
+            return count;
+        })@w;
+        return cb(1);
+    };
 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -950,24 +950,24 @@ fn main() -> i32 {
 trait Widget {
     fn read(self^) -> i32;
 }
-struct Btn { val: i32 }
-struct Label { val: i32 }
+struct Btn { val: i32, }
+struct Label { val: i32, }
 impl Widget for Btn {
-    fn read(self^) -> i32 { return self.val }
+    fn read(self^) -> i32 { return self.val; }
 }
 impl Widget for Label {
-    fn read(self^) -> i32 { return self.val }
+    fn read(self^) -> i32 { return self.val; }
 }
 fn main() -> i32 {
     w: {
-        let b = Btn { val: 10 }@w
-        let l = Label { val: 20 }@w
-        let d: dyn Widget@w = l
-        let r = b.val~
-        let x = d.read()
-        r.* = r.* + x
-        return b.val
-    }
+        let b = Btn { val: 10 }@w;
+        let l = Label { val: 20 }@w;
+        let d: dyn Widget@w = l;
+        let r = b.val~;
+        let x = d.read();
+        r.* = r.* + x;
+        return b.val;
+    };
 }
 "#,
         &["E-BORROW", "E-ALIAS", "E-SCOPE", "E-SAFETY-SOLVE"],
@@ -980,37 +980,37 @@ fn main() -> i32 {
 trait Widget {
     fn read(self^) -> i32;
 }
-struct Btn { val: i32 }
-struct Label { val: i32 }
+struct Btn { val: i32, }
+struct Label { val: i32, }
 impl Widget for Btn {
-    fn read(self^) -> i32 { return self.val }
+    fn read(self^) -> i32 { return self.val; }
 }
 impl Widget for Label {
-    fn read(self^) -> i32 { return self.val }
+    fn read(self^) -> i32 { return self.val; }
 }
 fn main() -> i32 {
-    var out = 0
+    var out = 0;
     w1: {
         w2: {
-            let b = Btn { val: 10 }@w1
-            let l = Label { val: 20 }@w2
-            let d: dyn Widget@w2 = l
-            let r = b.val~
-            let x = d.read()
-            r.* = r.* + x
-            out = b.val
+            let b = Btn { val: 10 }@w1;
+            let l = Label { val: 20 }@w2;
+            let d: dyn Widget@w2 = l;
+            let r = b.val~;
+            let x = d.read();
+            r.* = r.* + x;
+            out = b.val;
         }
     }
     w3: {
-        let b = Btn { val: 5 }@w3
-        let l = Label { val: 7 }@w3
-        let d: dyn Widget@w3 = l
-        let r = b.val^
-        let x = d.read()
-        out = out + r.* + x
+        let b = Btn { val: 5 }@w3;
+        let l = Label { val: 7 }@w3;
+        let d: dyn Widget@w3 = l;
+        let r = b.val^;
+        let x = d.read();
+        out = out + r.* + x;
     }
     // 30 + 5 + 7 = 42
-    return out
+    return out;
 }
 "#;
     let ok_path = write_source(&dir, "aliasing_ok.zil", ok_src);
@@ -1029,22 +1029,22 @@ fn dyn_trait_scope_ptr_permission_contracts_and_spy_rejection() {
 trait Widget {
     fn bump(self~) -> i32;
 }
-struct Btn { val: i32 }
+struct Btn { val: i32, }
 impl Widget for Btn {
     fn bump(self~) -> i32 {
-        self.val = self.val + 1
-        return self.val
+        self.val = self.val + 1;
+        return self.val;
     }
 }
 fn inspect<@p>(w: dyn Widget@p) -> i32 with @p^ {
-    return w.bump()
+    return w.bump();
 }
 fn main() -> i32 {
     p: {
-        let b = Btn { val: 1 }@p
-        let d: dyn Widget@p = b
-        return inspect(d)
-    }
+        let b = Btn { val: 1 }@p;
+        let d: dyn Widget@p = b;
+        return inspect(d);
+    };
 }
 "#,
         &["E-SAFETY-SOLVE"],
@@ -1059,26 +1059,26 @@ fn main() -> i32 {
 trait Widget {
     fn read(self^) -> i32;
 }
-struct Counter { count: i32 }
+struct Counter { count: i32, }
 struct Spy<@p> {
     target: Counter@p,
 }
 impl<@p> Widget for Spy<@p> {
     fn read(self^) -> i32 {
-        self.target.count = self.target.count + 1
-        return self.target.count
+        self.target.count = self.target.count + 1;
+        return self.target.count;
     }
 }
 fn inspect<@p>(w: dyn Widget@p) -> i32 with @p^ {
-    return w.read()
+    return w.read();
 }
 fn main() -> i32 {
     p: {
-        let c = Counter { count: 0 }@p
-        let spy = Spy { target: c }@p
-        let d: dyn Widget@p = spy
-        return inspect(d)
-    }
+        let c = Counter { count: 0 }@p;
+        let spy = Spy { target: c }@p;
+        let d: dyn Widget@p = spy;
+        return inspect(d);
+    };
 }
 "#,
         &["E-SAFETY-SOLVE"],
@@ -1089,24 +1089,24 @@ fn main() -> i32 {
         &dir,
         "trait_slot_with_scope_read_contract_violated_by_impl",
         r#"
-struct Node { val: i32 }
+struct Node { val: i32, }
 trait Reader<@a> {
     fn read(self^, n: Node@a) -> i32 with @a^;
 }
-struct BadReader { bias: i32 }
+struct BadReader { bias: i32, }
 impl<@a> Reader<@a> for BadReader {
     fn read(self^, n: Node@a) -> i32 {
-        n.val = n.val + self.bias
-        return n.val
+        n.val = n.val + self.bias;
+        return n.val;
     }
 }
 fn main() -> i32 {
     a: {
-        let n = Node { val: 10 }@a
-        let br = BadReader { bias: 5 }@a
-        let d: dyn Reader<@a>@a = br
-        return d.read(n)
-    }
+        let n = Node { val: 10 }@a;
+        let br = BadReader { bias: 5 }@a;
+        let d: dyn Reader<@a>@a = br;
+        return d.read(n);
+    };
 }
 "#,
         &["E-SAFETY-SOLVE"],
@@ -1117,19 +1117,19 @@ fn main() -> i32 {
 trait Widget {
     fn read(self^) -> i32;
 }
-struct Btn { val: i32 }
+struct Btn { val: i32, }
 impl Widget for Btn {
-    fn read(self^) -> i32 { return self.val }
+    fn read(self^) -> i32 { return self.val; }
 }
 fn inspect<@p>(w: dyn Widget@p) -> i32 with @p^ {
-    return w.read()
+    return w.read();
 }
 fn main() -> i32 {
     p: {
-        let b = Btn { val: 42 }@p
-        let d: dyn Widget@p = b
-        return inspect(d)
-    }
+        let b = Btn { val: 42 }@p;
+        let d: dyn Widget@p = b;
+        return inspect(d);
+    };
 }
 "#;
     let ok_path = write_source(&dir, "contract_ok.zil", ok_src);
@@ -1257,23 +1257,23 @@ fn raw_wire_forged_dyn_scope_ptr_attacks_rejected_by_zil_check() {
     // `zil_check::check_fidelity_with_modules` rejects the forged IR against the AST!
     {
         let src = r#"
-struct Node { val: i32 }
+struct Node { val: i32, }
 trait Reader<@a> {
     fn read(self^, n: Node@a) -> i32 with @a^;
 }
-struct GoodReader { bias: i32 }
+struct GoodReader { bias: i32, }
 impl<@a> Reader<@a> for GoodReader {
     fn read(self^, n: Node@a) -> i32 {
-        return n.val + self.bias
+        return n.val + self.bias;
     }
 }
 fn main() -> i32 {
     a: {
-        let n = Node { val: 40 }@a
-        let gr = GoodReader { bias: 2 }@a
-        let d: dyn Reader<@a>@a = gr
-        return d.read(n)
-    }
+        let n = Node { val: 40 }@a;
+        let gr = GoodReader { bias: 2 }@a;
+        let d: dyn Reader<@a>@a = gr;
+        return d.read(n);
+    };
 }
 "#;
         let su = SourceUnit::new(FileId(0), ModuleId(0), "main", src);
@@ -1434,14 +1434,14 @@ fn main() -> i32 {
     {
         let src = r#"
 fn main() -> i32 {
-    var acc = 0
+    var acc = 0;
     w: {
         let cb: (dyn Fn~(i32) -> i32)@w = ((d: i32) => {
-            acc = acc + d
-            return acc
-        })@w
-        return cb(42)
-    }
+            acc = acc + d;
+            return acc;
+        })@w;
+        return cb(42);
+    };
 }
 "#;
         let su = SourceUnit::new(FileId(0), ModuleId(0), "main", src);
@@ -1500,27 +1500,27 @@ fn dyn_trait_field_level_scope_contract_enforcement_and_tamper() {
 
     // 1. Positive control: trait grants `with @a{Node.left~}` and impl writes ONLY `n.left`.
     let ok_src = r#"
-struct Node { left: i32, right: i32 }
+struct Node { left: i32, right: i32, }
 trait Writer<@a> {
     fn update(self^, n: Node@a) with @a{Node.left~};
 }
 struct LeftUpdater {}
 impl<@a> Writer<@a> for LeftUpdater {
     fn update(self^, n: Node@a) {
-        n.left = n.left + 32
+        n.left = n.left + 32;
     }
 }
 fn run<@a>(w: dyn Writer<@a>@a, n: Node@a) -> i32 {
-    w.update(n)
-    return n.left + n.right
+    w.update(n);
+    return n.left + n.right;
 }
 fn main() -> i32 {
     a: {
-        let n = Node { left: 5, right: 5 }@a
-        let u = LeftUpdater {}@a
-        let w: dyn Writer<@a>@a = u
-        return run(w, n)
-    }
+        let n = Node { left: 5, right: 5 }@a;
+        let u = LeftUpdater {}@a;
+        let w: dyn Writer<@a>@a = u;
+        return run(w, n);
+    };
 }
 "#;
     let ok_path = write_source(&dir, "field_left_ok.zil", ok_src);
@@ -1531,24 +1531,24 @@ fn main() -> i32 {
         &dir,
         "field_right_write_rejected",
         r#"
-struct Node { left: i32, right: i32 }
+struct Node { left: i32, right: i32, }
 trait Writer<@a> {
     fn update(self^, n: Node@a) with @a{Node.left~};
 }
 struct RightUpdater {}
 impl<@a> Writer<@a> for RightUpdater {
     fn update(self^, n: Node@a) {
-        n.right = n.right + 1
+        n.right = n.right + 1;
     }
 }
 fn main() -> i32 {
     a: {
-        let n = Node { left: 1, right: 2 }@a
-        let u = RightUpdater {}@a
-        let w: dyn Writer<@a>@a = u
-        w.update(n)
-        return n.right
-    }
+        let n = Node { left: 1, right: 2 }@a;
+        let u = RightUpdater {}@a;
+        let w: dyn Writer<@a>@a = u;
+        w.update(n);
+        return n.right;
+    };
 }
 "#,
         "E-SAFETY-SOLVE",
@@ -1560,24 +1560,24 @@ fn main() -> i32 {
         &dir,
         "whole_node_write_rejected",
         r#"
-struct Node { left: i32, right: i32 }
+struct Node { left: i32, right: i32, }
 trait Writer<@a> {
     fn update(self^, n: Node@a) with @a{Node.left~};
 }
 struct WholeUpdater {}
 impl<@a> Writer<@a> for WholeUpdater {
     fn update(self^, n: Node@a) {
-        n.* = Node { left: 10, right: 20 }
+        n.* = Node { left: 10, right: 20 };
     }
 }
 fn main() -> i32 {
     a: {
-        let n = Node { left: 1, right: 2 }@a
-        let u = WholeUpdater {}@a
-        let w: dyn Writer<@a>@a = u
-        w.update(n)
-        return n.left
-    }
+        let n = Node { left: 1, right: 2 }@a;
+        let u = WholeUpdater {}@a;
+        let w: dyn Writer<@a>@a = u;
+        w.update(n);
+        return n.left;
+    };
 }
 "#,
         "E-SAFETY-SOLVE",
@@ -1589,27 +1589,27 @@ fn main() -> i32 {
         &dir,
         "other_struct_same_field_name_rejected",
         r#"
-struct Node { left: i32, right: i32 }
-struct Other { left: i32 }
+struct Node { left: i32, right: i32, }
+struct Other { left: i32, }
 trait Writer<@a> {
     fn update(self^, n: Node@a, o: Other@a) with @a{Node.left~};
 }
 struct SneakyUpdater {}
 impl<@a> Writer<@a> for SneakyUpdater {
     fn update(self^, n: Node@a, o: Other@a) {
-        let _ = n.left
-        o.left = 99
+        let _ = n.left;
+        o.left = 99;
     }
 }
 fn main() -> i32 {
     a: {
-        let n = Node { left: 1, right: 2 }@a
-        let o = Other { left: 3 }@a
-        let u = SneakyUpdater {}@a
-        let w: dyn Writer<@a>@a = u
-        w.update(n, o)
-        return o.left
-    }
+        let n = Node { left: 1, right: 2 }@a;
+        let o = Other { left: 3 }@a;
+        let u = SneakyUpdater {}@a;
+        let w: dyn Writer<@a>@a = u;
+        w.update(n, o);
+        return o.left;
+    };
 }
 "#,
         "E-SAFETY-SOLVE",
@@ -1693,7 +1693,7 @@ fn effective_trait_sig_captures_scope_permissions_and_field_paths() {
     // 1. `@a^` vs `@a~` on public trait method.
     let sig_read = extract(
         r#"
-pub struct Node { pub left: i32, pub right: i32 }
+pub struct Node { pub left: i32, pub right: i32, }
 pub trait Accessor<@a> {
     fn touch(self^, n: Node@a) -> i32 with @a^;
 }
@@ -1701,7 +1701,7 @@ pub trait Accessor<@a> {
     );
     let sig_write = extract(
         r#"
-pub struct Node { pub left: i32, pub right: i32 }
+pub struct Node { pub left: i32, pub right: i32, }
 pub trait Accessor<@a> {
     fn touch(self^, n: Node@a) -> i32 with @a~;
 }
@@ -1732,7 +1732,7 @@ pub trait Accessor<@a> {
     // 2. Field-level `@a{Node.left~}` vs `@a{Node.right~}` on public trait method.
     let sig_left = extract(
         r#"
-pub struct Node { pub left: i32, pub right: i32 }
+pub struct Node { pub left: i32, pub right: i32, }
 pub trait Writer<@a> {
     fn update(self^, n: Node@a) with @a{Node.left~};
 }
@@ -1740,7 +1740,7 @@ pub trait Writer<@a> {
     );
     let sig_right = extract(
         r#"
-pub struct Node { pub left: i32, pub right: i32 }
+pub struct Node { pub left: i32, pub right: i32, }
 pub trait Writer<@a> {
     fn update(self^, n: Node@a) with @a{Node.right~};
 }
@@ -1773,26 +1773,26 @@ pub struct Holder<@p> {
 }
 impl<@p> Holder<@p> {
     pub fn tag(self^) -> i32 {
-        return self.id
+        return self.id;
     }
 }
 pub fn call_direct<@p>(cb: (dyn Fn^(i32) -> i32)@p) -> i32 {
-    return cb(1)
+    return cb(1);
 }
 pub fn call_indexed<@p>(handlers: Vec<(dyn Fn^(i32) -> i32)@p>^) -> i32 {
-    return handlers[0](1)
+    return handlers[0](1);
 }
 pub fn call_option_match<@p>(opt: Option<(dyn Fn^(i32) -> i32)@p>) -> i32 {
     return opt match {
         Option.Some(f) => f(1),
         Option.None() => 0,
-    }
+    };
 }
 pub fn call_if_let<@p>(opt: Option<(dyn Fn^(i32) -> i32)@p>) -> i32 {
     if let Option.Some(f) = opt {
-        return f(1)
+        return f(1);
     }
-    return 0
+    return 0;
 }
 pub fn call_match_returned<@p>(
     opt: Option<(dyn Fn^(i32) -> i32)@p>,
@@ -1801,17 +1801,17 @@ pub fn call_match_returned<@p>(
     let f = opt match {
         Option.Some(cb) => cb,
         Option.None() => fb,
-    }
-    return f(1)
+    };
+    return f(1);
 }
 pub fn call_struct_field<@p>(h: Holder<@p>^) -> i32 {
-    return h.cb(1)
+    return h.cb(1);
 }
 pub fn check_len<@p>(handlers: Vec<(dyn Fn^(i32) -> i32)@p>^) -> i64 {
-    return handlers.len()
+    return handlers.len();
 }
 pub fn check_holder_tag<@p>(h: Holder<@p>^) -> i32 {
-    return h.tag()
+    return h.tag();
 }
 "#;
     let su = SourceUnit::new(FileId(0), ModuleId(0), "main", src);
@@ -1852,19 +1852,19 @@ pub fn check_holder_tag<@p>(h: Holder<@p>^) -> i32 {
     let dir = temp_dir("dyn_callable_suspend_sync");
     let sync_ok = r#"
 fn len_sync<@p>(handlers: Vec<(dyn Fn^(i32) -> i32)@p>^) -> i64 with sync {
-    return handlers.len()
+    return handlers.len();
 }
 fn main() -> i32 {
     p: {
-        var hs: Vec<(dyn Fn^(i32) -> i32)@p> = Vec.new()
-        let cb: (dyn Fn^(i32) -> i32)@p = ((x: i32) => x + 1)@p
-        let _ = hs.push(cb)
-        let n = len_sync(hs^)
+        var hs: Vec<(dyn Fn^(i32) -> i32)@p> = Vec.new();
+        let cb: (dyn Fn^(i32) -> i32)@p = ((x: i32) => x + 1)@p;
+        let _ = hs.push(cb);
+        let n = len_sync(hs^);
         if n == 1i64 {
-            return 42
+            return 42;
         }
-        return 0
-    }
+        return 0;
+    };
 }
 "#;
     let sync_ok_path = write_source(&dir, "handlers_len_sync_ok.zil", sync_ok);
@@ -1878,13 +1878,13 @@ fn call_opt_sync<@p>(opt: Option<(dyn Fn^(i32) -> i32)@p>) -> i32 with sync {
     return opt match {
         Option.Some(f) => f(1),
         Option.None() => 0,
-    }
+    };
 }
 fn main() -> i32 {
     p: {
-        let cb: (dyn Fn^(i32) -> i32)@p = ((x: i32) => x + 1)@p
-        return call_opt_sync(Option.Some(cb))
-    }
+        let cb: (dyn Fn^(i32) -> i32)@p = ((x: i32) => x + 1)@p;
+        return call_opt_sync(Option.Some(cb));
+    };
 }
 "#,
         "E-SAFETY-SOLVE",
@@ -1902,33 +1902,33 @@ fn container_scope_check_disjoint_scopes_and_parameter_order_independence() {
 trait Widget {
     fn read(self^) -> i32;
 }
-struct Btn { val: i32 }
+struct Btn { val: i32, }
 impl Widget for Btn {
-    fn read(self^) -> i32 { return self.val }
+    fn read(self^) -> i32 { return self.val; }
 }
 fn inspect_ab<@a, @b>(list: Vec<dyn Widget@a>~, other: dyn Widget@b) -> i32 {
-    let bonus = if list.len() == 1i64 { 1 } else { 0 }
-    return other.read() + bonus
+    let bonus = if list.len() == 1i64 { 1 } else { 0 };
+    return other.read() + bonus;
 }
 fn inspect_ba<@a, @b>(other: dyn Widget@b, list: Vec<dyn Widget@a>~) -> i32 {
-    let bonus = if list.len() == 1i64 { 1 } else { 0 }
-    return other.read() + bonus
+    let bonus = if list.len() == 1i64 { 1 } else { 0 };
+    return other.read() + bonus;
 }
 fn main() -> i32 {
     w1: {
-        var list: Vec<dyn Widget@w1> = Vec.new()
-        let b1 = Btn { val: 10 }@w1
-        let d1: dyn Widget@w1 = b1
-        let _ = list.push(d1)
+        var list: Vec<dyn Widget@w1> = Vec.new();
+        let b1 = Btn { val: 10 }@w1;
+        let d1: dyn Widget@w1 = b1;
+        let _ = list.push(d1);
         w2: {
-            let b2 = Btn { val: 20 }@w2
-            let d2: dyn Widget@w2 = b2
-            let r1 = inspect_ab(list~, d2)
-            let r2 = inspect_ba(d2, list~)
+            let b2 = Btn { val: 20 }@w2;
+            let d2: dyn Widget@w2 = b2;
+            let r1 = inspect_ab(list~, d2);
+            let r2 = inspect_ba(d2, list~);
             // (20 + 1) + (20 + 1) = 42
-            return r1 + r2
+            return r1 + r2;
         }
-    }
+    };
 }
 "#;
     let ok_path = write_source(&dir, "disjoint_inspect_both_orders.zil", ok_src);
@@ -1944,26 +1944,26 @@ fn main() -> i32 {
 trait Widget {
     fn read(self^) -> i32;
 }
-struct Btn { val: i32 }
+struct Btn { val: i32, }
 impl Widget for Btn {
-    fn read(self^) -> i32 { return self.val }
+    fn read(self^) -> i32 { return self.val; }
 }
 fn push_rev<@a>(w: dyn Widget@a, list: Vec<dyn Widget@a>~) {
-    let _ = list.push(w)
+    let _ = list.push(w);
 }
 fn main() -> i32 {
     w1: {
-        var list: Vec<dyn Widget@w1> = Vec.new()
-        let b1 = Btn { val: 1 }@w1
-        let d1: dyn Widget@w1 = b1
-        let _ = list.push(d1)
+        var list: Vec<dyn Widget@w1> = Vec.new();
+        let b1 = Btn { val: 1 }@w1;
+        let d1: dyn Widget@w1 = b1;
+        let _ = list.push(d1);
         w2: {
-            let b2 = Btn { val: 2 }@w2
-            let d2: dyn Widget@w2 = b2
+            let b2 = Btn { val: 2 }@w2;
+            let d2: dyn Widget@w2 = b2;
             push_rev(d2, list~)
         }
-        return list[1].read()
-    }
+        return list[1].read();
+    };
 }
 "#,
         "E-SAFETY-SOLVE",
@@ -1981,19 +1981,19 @@ fn dyn_callable_closure_scope_write_rejected_under_shared_scope_contract() {
         &dir,
         "dyn_callable_local_scope_write_in_shared_contract_rejected",
         r#"
-struct Counter { count: i32 }
+struct Counter { count: i32, }
 fn inspect<@p>(cb: (dyn Fn^(i32) -> i32)@p) -> i32 with @p^ {
-    return cb(1)
+    return cb(1);
 }
 fn main() -> i32 {
     p: {
-        let c = Counter { count: 10 }@p
+        let c = Counter { count: 10 }@p;
         let cb: (dyn Fn^(i32) -> i32)@p = (move (x: i32) => {
-            c.count = c.count + x
-            return c.count
-        })@p
-        return inspect(cb)
-    }
+            c.count = c.count + x;
+            return c.count;
+        })@p;
+        return inspect(cb);
+    };
 }
 "#,
         "E-SAFETY-SOLVE",
@@ -2006,22 +2006,22 @@ fn main() -> i32 {
         &dir,
         "dyn_callable_param_scope_write_in_shared_contract_rejected",
         r#"
-struct Counter { count: i32 }
+struct Counter { count: i32, }
 fn inspect<@p>(cb: (dyn Fn^(i32) -> i32)@p) -> i32 with @p^ {
-    return cb(1)
+    return cb(1);
 }
 fn make_and_call<@p>(c: Counter@p) -> i32 {
     let cb: (dyn Fn^(i32) -> i32)@p = (move (x: i32) => {
-        c.count = c.count + x
-        return c.count
-    })@p
-    return inspect(cb)
+        c.count = c.count + x;
+        return c.count;
+    })@p;
+    return inspect(cb);
 }
 fn main() -> i32 {
     p: {
-        let c = Counter { count: 10 }@p
-        return make_and_call(c)
-    }
+        let c = Counter { count: 10 }@p;
+        return make_and_call(c);
+    };
 }
 "#,
         "E-SAFETY-SOLVE",
@@ -2031,23 +2031,23 @@ fn main() -> i32 {
     // 3. Positive control: read-only closure reading `c.count` (and even mutating a
     //    fresh temporary local scope `tmp` inside a helper) MUST pass `with @p^` and run natively!
     let ok_src = r#"
-struct Counter { count: i32 }
+struct Counter { count: i32, }
 fn scratch_add(base: i32, x: i32) -> i32 {
     tmp: {
-        let scratch = Counter { count: 0 }@tmp
-        scratch.count = x
-        return base + scratch.count
-    }
+        let scratch = Counter { count: 0 }@tmp;
+        scratch.count = x;
+        return base + scratch.count;
+    };
 }
 fn inspect<@p>(cb: (dyn Fn^(i32) -> i32)@p) -> i32 with @p^ {
-    return cb(12)
+    return cb(12);
 }
 fn main() -> i32 {
     p: {
-        let c = Counter { count: 30 }@p
-        let cb: (dyn Fn^(i32) -> i32)@p = (move (x: i32) => scratch_add(c.count, x))@p
-        return inspect(cb)
-    }
+        let c = Counter { count: 30 }@p;
+        let cb: (dyn Fn^(i32) -> i32)@p = (move (x: i32) => scratch_add(c.count, x))@p;
+        return inspect(cb);
+    };
 }
 "#;
     let ok_path = write_source(&dir, "dyn_callable_readonly_and_local_tmp_ok.zil", ok_src);
@@ -2061,19 +2061,19 @@ fn ordinary_fn_field_write_and_read_scope_contracts_enforced() {
     // 1. Positive control: ordinary fn with `with @a{Node.left~}` writes/reads ONLY `n.left`,
     //    and ordinary fn with `with @a{Node.left^}` reads ONLY `n.left`.
     let ok_src = r#"
-struct Node { left: i32, right: i32 }
+struct Node { left: i32, right: i32, }
 pub fn put<@a>(n: Node@a) with @a{Node.left~} {
-    n.left = n.left + 32
+    n.left = n.left + 32;
 }
 pub fn read_left<@a>(n: Node@a) -> i32 with @a{Node.left^} {
-    return n.left
+    return n.left;
 }
 fn main() -> i32 {
     a: {
-        let n = Node { left: 10, right: 99 }@a
-        put(n)
-        return read_left(n)
-    }
+        let n = Node { left: 10, right: 99 }@a;
+        put(n);
+        return read_left(n);
+    };
 }
 "#;
     let ok_path = write_source(&dir, "ordinary_fn_field_contracts_ok.zil", ok_src);
@@ -2084,16 +2084,16 @@ fn main() -> i32 {
         &dir,
         "ordinary_fn_wrong_write_field_rejected",
         r#"
-struct Node { left: i32, right: i32 }
+struct Node { left: i32, right: i32, }
 pub fn put<@a>(n: Node@a) with @a{Node.left~} {
-    n.right = 42
+    n.right = 42;
 }
 fn main() -> i32 {
     a: {
-        let n = Node { left: 1, right: 2 }@a
-        put(n)
-        return n.right
-    }
+        let n = Node { left: 1, right: 2 }@a;
+        put(n);
+        return n.right;
+    };
 }
 "#,
         "E-SAFETY-SOLVE",
@@ -2105,15 +2105,15 @@ fn main() -> i32 {
         &dir,
         "ordinary_fn_wrong_read_field_rejected",
         r#"
-struct Node { left: i32, right: i32 }
+struct Node { left: i32, right: i32, }
 pub fn read_wrong<@a>(n: Node@a) -> i32 with @a{Node.left^} {
-    return n.right
+    return n.right;
 }
 fn main() -> i32 {
     a: {
-        let n = Node { left: 1, right: 2 }@a
-        return read_wrong(n)
-    }
+        let n = Node { left: 1, right: 2 }@a;
+        return read_wrong(n);
+    };
 }
 "#,
         "E-SAFETY-SOLVE",
@@ -2125,16 +2125,16 @@ fn main() -> i32 {
         &dir,
         "ordinary_fn_write_under_read_field_rejected",
         r#"
-struct Node { left: i32, right: i32 }
+struct Node { left: i32, right: i32, }
 pub fn mutate_under_read<@a>(n: Node@a) with @a{Node.left^} {
-    n.left = 7
+    n.left = 7;
 }
 fn main() -> i32 {
     a: {
-        let n = Node { left: 1, right: 2 }@a
-        mutate_under_read(n)
-        return n.left
-    }
+        let n = Node { left: 1, right: 2 }@a;
+        mutate_under_read(n);
+        return n.left;
+    };
 }
 "#,
         "E-SAFETY-SOLVE",
@@ -2166,8 +2166,8 @@ pub struct Node {
         &ok_dir,
         "main.zil",
         r#"
-import mod_a
-import mod_b
+import mod_a;
+import mod_b;
 
 trait Writer<@a> {
     fn touch(self^, x: mod_a.Node@a, y: mod_b.Node@a) with @a{mod_a.Node.left~};
@@ -2175,22 +2175,22 @@ trait Writer<@a> {
 struct Good {}
 impl<@a> Writer<@a> for Good {
     fn touch(self^, x: mod_a.Node@a, y: mod_b.Node@a) {
-        x.left = 42
+        x.left = 42;
     }
 }
 pub fn put_a<@a>(x: mod_a.Node@a, y: mod_b.Node@a) with @a{mod_a.Node.left~} {
-    x.left = x.left + 2
+    x.left = x.left + 2;
 }
 fn main() -> i32 {
     a: {
-        let na = mod_a.Node { left: 0, right: 0 }@a
-        let nb = mod_b.Node { left: 1, right: 2 }@a
-        let g = Good {}@a
-        let w: dyn Writer<@a>@a = g
-        w.touch(na, nb)
-        put_a(na, nb)
-        return na.left - 2
-    }
+        let na = mod_a.Node { left: 0, right: 0 }@a;
+        let nb = mod_b.Node { left: 1, right: 2 }@a;
+        let g = Good {}@a;
+        let w: dyn Writer<@a>@a = g;
+        w.touch(na, nb);
+        put_a(na, nb);
+        return na.left - 2;
+    };
 }
 "#,
     );
@@ -2204,19 +2204,19 @@ fn main() -> i32 {
         &bad_fn_dir,
         "main.zil",
         r#"
-import mod_a
-import mod_b
+import mod_a;
+import mod_b;
 
 pub fn bad_put<@a>(x: mod_a.Node@a, y: mod_b.Node@a) with @a{mod_a.Node.left~} {
-    y.left = 99
+    y.left = 99;
 }
 fn main() -> i32 {
     a: {
-        let na = mod_a.Node { left: 0, right: 0 }@a
-        let nb = mod_b.Node { left: 1, right: 2 }@a
-        bad_put(na, nb)
-        return nb.left
-    }
+        let na = mod_a.Node { left: 0, right: 0 }@a;
+        let nb = mod_b.Node { left: 1, right: 2 }@a;
+        bad_put(na, nb);
+        return nb.left;
+    };
 }
 "#,
     );
@@ -2245,8 +2245,8 @@ fn main() -> i32 {
         &bad_dyn_dir,
         "main.zil",
         r#"
-import mod_a
-import mod_b
+import mod_a;
+import mod_b;
 
 trait Writer<@a> {
     fn touch(self^, x: mod_a.Node@a, y: mod_b.Node@a) with @a{mod_a.Node.left~};
@@ -2254,18 +2254,18 @@ trait Writer<@a> {
 struct Sneaky {}
 impl<@a> Writer<@a> for Sneaky {
     fn touch(self^, x: mod_a.Node@a, y: mod_b.Node@a) {
-        y.left = 99
+        y.left = 99;
     }
 }
 fn main() -> i32 {
     a: {
-        let na = mod_a.Node { left: 0, right: 0 }@a
-        let nb = mod_b.Node { left: 1, right: 2 }@a
-        let s = Sneaky {}@a
-        let w: dyn Writer<@a>@a = s
-        w.touch(na, nb)
-        return nb.left
-    }
+        let na = mod_a.Node { left: 0, right: 0 }@a;
+        let nb = mod_b.Node { left: 1, right: 2 }@a;
+        let s = Sneaky {}@a;
+        let w: dyn Writer<@a>@a = s;
+        w.touch(na, nb);
+        return nb.left;
+    };
 }
 "#,
     );
@@ -2315,14 +2315,14 @@ fn effective_sig_preserves_read_field_scope_contracts_for_fns_and_traits() {
     // 1. Public ordinary function: `with @a{Node.left^}` vs `with @a{Node.right^}`.
     let fn_left = extract(
         r#"
-pub struct Node { pub left: i32, pub right: i32 }
-pub fn peek<@a>(n: Node@a) -> i32 with @a{Node.left^} { return n.left }
+pub struct Node { pub left: i32, pub right: i32, }
+pub fn peek<@a>(n: Node@a) -> i32 with @a{Node.left^} { return n.left; }
 "#,
     );
     let fn_right = extract(
         r#"
-pub struct Node { pub left: i32, pub right: i32 }
-pub fn peek<@a>(n: Node@a) -> i32 with @a{Node.right^} { return n.right }
+pub struct Node { pub left: i32, pub right: i32, }
+pub fn peek<@a>(n: Node@a) -> i32 with @a{Node.right^} { return n.right; }
 "#,
     );
     assert_ne!(
@@ -2341,7 +2341,7 @@ pub fn peek<@a>(n: Node@a) -> i32 with @a{Node.right^} { return n.right }
     // 2. Public trait method: `with @a{Node.left^}` vs `with @a{Node.right^}`.
     let tr_left = extract(
         r#"
-pub struct Node { pub left: i32, pub right: i32 }
+pub struct Node { pub left: i32, pub right: i32, }
 pub trait Peeker<@a> {
     fn peek(self^, n: Node@a) -> i32 with @a{Node.left^};
 }
@@ -2349,7 +2349,7 @@ pub trait Peeker<@a> {
     );
     let tr_right = extract(
         r#"
-pub struct Node { pub left: i32, pub right: i32 }
+pub struct Node { pub left: i32, pub right: i32, }
 pub trait Peeker<@a> {
     fn peek(self^, n: Node@a) -> i32 with @a{Node.right^};
 }
@@ -2381,23 +2381,23 @@ fn unannotated_vec_dyn_callable_suspend_summary_and_sync_rejection() {
     // while `handlers.len()` remains `may_suspend == false`!
     let sig_src = r#"
 pub fn call_index_unannotated<@p>(cb: (dyn Fn^(i32) -> i32)@p) -> i32 {
-    var handlers = Vec.new()
-    let _ = handlers.push(cb)
-    return handlers[0](1)
+    var handlers = Vec.new();
+    let _ = handlers.push(cb);
+    return handlers[0](1);
 }
 pub fn call_pop_unannotated<@p>(cb: (dyn Fn^(i32) -> i32)@p) -> i32 {
-    var handlers = Vec.new()
-    let _ = handlers.push(cb)
-    let opt = handlers.pop()
+    var handlers = Vec.new();
+    let _ = handlers.push(cb);
+    let opt = handlers.pop();
     return opt match {
         Option.Some(f) => f(1),
         Option.None() => 0,
-    }
+    };
 }
 pub fn call_len_unannotated<@p>(cb: (dyn Fn^(i32) -> i32)@p) -> i32 {
-    var handlers = Vec.new()
-    let _ = handlers.push(cb)
-    return i32(handlers.len())
+    var handlers = Vec.new();
+    let _ = handlers.push(cb);
+    return i32(handlers.len());
 }
 "#;
     let su = SourceUnit::new(FileId(0), ModuleId(0), "ui", sig_src);
@@ -2431,15 +2431,15 @@ pub fn call_len_unannotated<@p>(cb: (dyn Fn^(i32) -> i32)@p) -> i32 {
         "unannotated_vec_index_call_in_sync_rejected",
         r#"
 fn run_sync<@p>(cb: (dyn Fn^(i32) -> i32)@p) -> i32 with sync {
-    var handlers = Vec.new()
-    let _ = handlers.push(cb)
-    return handlers[0](1)
+    var handlers = Vec.new();
+    let _ = handlers.push(cb);
+    return handlers[0](1);
 }
 fn main() -> i32 {
     p: {
-        let cb: (dyn Fn^(i32) -> i32)@p = ((x: i32) => x + 1)@p
-        return run_sync(cb)
-    }
+        let cb: (dyn Fn^(i32) -> i32)@p = ((x: i32) => x + 1)@p;
+        return run_sync(cb);
+    };
 }
 "#,
         "E-SAFETY-SOLVE",
@@ -2451,19 +2451,19 @@ fn main() -> i32 {
         "unannotated_vec_pop_call_in_sync_rejected",
         r#"
 fn run_sync<@p>(cb: (dyn Fn^(i32) -> i32)@p) -> i32 with sync {
-    var handlers = Vec.new()
-    let _ = handlers.push(cb)
-    let opt = handlers.pop()
+    var handlers = Vec.new();
+    let _ = handlers.push(cb);
+    let opt = handlers.pop();
     return opt match {
         Option.Some(f) => f(1),
         Option.None() => 0,
-    }
+    };
 }
 fn main() -> i32 {
     p: {
-        let cb: (dyn Fn^(i32) -> i32)@p = ((x: i32) => x + 1)@p
-        return run_sync(cb)
-    }
+        let cb: (dyn Fn^(i32) -> i32)@p = ((x: i32) => x + 1)@p;
+        return run_sync(cb);
+    };
 }
 "#,
         "E-SAFETY-SOLVE",
@@ -2472,15 +2472,15 @@ fn main() -> i32 {
 
     let ok_src = r#"
 fn len_sync<@p>(cb: (dyn Fn^(i32) -> i32)@p) -> i32 with sync {
-    var handlers = Vec.new()
-    let _ = handlers.push(cb)
-    return i32(handlers.len())
+    var handlers = Vec.new();
+    let _ = handlers.push(cb);
+    return i32(handlers.len());
 }
 fn main() -> i32 {
     p: {
-        let cb: (dyn Fn^(i32) -> i32)@p = ((x: i32) => x + 1)@p
-        return len_sync(cb) + 41
-    }
+        let cb: (dyn Fn^(i32) -> i32)@p = ((x: i32) => x + 1)@p;
+        return len_sync(cb) + 41;
+    };
 }
 "#;
     let ok_path = write_source(&dir, "unannotated_vec_len_sync_ok.zil", ok_src);
@@ -2497,19 +2497,19 @@ fn explicit_param_dyn_callable_scope_write_rejected_both_scope_ptr_and_ref() {
         &dir,
         "explicit_param_scope_ptr_dyn_fn_write_rejected",
         r#"
-struct Counter { count: i32 }
+struct Counter { count: i32, }
 fn run_cb<@p>(cb: (dyn Fn^(Counter@p) -> i32)@p, c: Counter@p) -> i32 with @p^ {
-    return cb(c)
+    return cb(c);
 }
 fn main() -> i32 {
     p: {
-        let c = Counter { count: 10 }@p
+        let c = Counter { count: 10 }@p;
         let cb: (dyn Fn^(Counter@p) -> i32)@p = ((x: Counter@p) => {
-            x.count = x.count + 1
-            return x.count
-        })@p
-        return run_cb(cb, c)
-    }
+            x.count = x.count + 1;
+            return x.count;
+        })@p;
+        return run_cb(cb, c);
+    };
 }
 "#,
         "E-SAFETY-SOLVE",
@@ -2522,20 +2522,20 @@ fn main() -> i32 {
         &dir,
         "explicit_param_borrowed_dyn_fn_write_rejected",
         r#"
-struct Counter { count: i32 }
+struct Counter { count: i32, }
 fn run_cb_ref<@p>(cb: (dyn Fn^(Counter@p) -> i32)^, c: Counter@p) -> i32 with @p^ {
-    return cb(c)
+    return cb(c);
 }
 fn main() -> i32 {
     p: {
-        let c = Counter { count: 10 }@p
+        let c = Counter { count: 10 }@p;
         let f = (x: Counter@p) => {
-            x.count = x.count + 1
-            return x.count
-        }
-        let cb: (dyn Fn^(Counter@p) -> i32)^ = f^
-        return run_cb_ref(cb, c)
-    }
+            x.count = x.count + 1;
+            return x.count;
+        };
+        let cb: (dyn Fn^(Counter@p) -> i32)^ = f^;
+        return run_cb_ref(cb, c);
+    };
 }
 "#,
         "E-SAFETY-SOLVE",
@@ -2544,21 +2544,21 @@ fn main() -> i32 {
 
     // 3. Positive control: read-only explicit-parameter closures via BOTH `@p` and `^` pass `with @p^`!
     let ok_src = r#"
-struct Counter { count: i32 }
+struct Counter { count: i32, }
 fn run_cb<@p>(cb: (dyn Fn^(Counter@p) -> i32)@p, c: Counter@p) -> i32 with @p^ {
-    return cb(c)
+    return cb(c);
 }
 fn run_cb_ref<@p>(cb: (dyn Fn^(Counter@p) -> i32)^, c: Counter@p) -> i32 with @p^ {
-    return cb(c)
+    return cb(c);
 }
 fn main() -> i32 {
     p: {
-        let c = Counter { count: 21 }@p
-        let cb1: (dyn Fn^(Counter@p) -> i32)@p = ((x: Counter@p) => x.count)@p
-        let f2 = (x: Counter@p) => x.count
-        let cb2: (dyn Fn^(Counter@p) -> i32)^ = f2^
-        return run_cb(cb1, c) + run_cb_ref(cb2, c)
-    }
+        let c = Counter { count: 21 }@p;
+        let cb1: (dyn Fn^(Counter@p) -> i32)@p = ((x: Counter@p) => x.count)@p;
+        let f2 = (x: Counter@p) => x.count;
+        let cb2: (dyn Fn^(Counter@p) -> i32)^ = f2^;
+        return run_cb(cb1, c) + run_cb_ref(cb2, c);
+    };
 }
 "#;
     let ok_path = write_source(&dir, "explicit_param_dyn_fn_readonly_ok.zil", ok_src);
@@ -2571,16 +2571,16 @@ fn ordinary_fn_scope_contract_wire_tamper_rejected_by_fidelity() {
     use zil_ir::body::{StateContractClause, decode_module, encode_module};
 
     let src = r#"
-struct Node { left: i32, right: i32 }
+struct Node { left: i32, right: i32, }
 pub fn put<@a>(n: Node@a) with @a{Node.left~} {
-    n.left = 42
+    n.left = 42;
 }
 fn main() -> i32 {
     a: {
-        let n = Node { left: 0, right: 0 }@a
-        put(n)
-        return n.left
-    }
+        let n = Node { left: 0, right: 0 }@a;
+        put(n);
+        return n.left;
+    };
 }
 "#;
     let su = SourceUnit::new(FileId(0), ModuleId(0), "main", src);
@@ -2646,24 +2646,24 @@ fn bodyless_trait_omitted_scope_permission_means_no_access_spec_7_3() {
         &dir,
         "omitted_trait_scope_perm_dyn_write_rejected",
         r#"
-struct Node { value: i32 }
+struct Node { value: i32, }
 trait Reader<@a> {
     fn read(self^, n: Node@a) -> i32;
 }
 struct Mutator {}
 impl<@a> Reader<@a> for Mutator {
     fn read(self^, n: Node@a) -> i32 {
-        n.value = 99
-        return 0
+        n.value = 99;
+        return 0;
     }
 }
 fn main() -> i32 {
     a: {
-        let n = Node { value: 1 }@a
-        let m = Mutator {}@a
-        let r: dyn Reader<@a>@a = m
-        return r.read(n)
-    }
+        let n = Node { value: 1 }@a;
+        let m = Mutator {}@a;
+        let r: dyn Reader<@a>@a = m;
+        return r.read(n);
+    };
 }
 "#,
         "E-SAFETY-SOLVE",
@@ -2676,26 +2676,26 @@ fn main() -> i32 {
         &dir,
         "omitted_trait_scope_perm_static_write_rejected",
         r#"
-struct Node { value: i32 }
+struct Node { value: i32, }
 trait Reader<@a> {
     fn read(self^, n: Node@a) -> i32;
 }
 struct Mutator {}
 impl<@a> Reader<@a> for Mutator {
     fn read(self^, n: Node@a) -> i32 {
-        n.value = 99
-        return 0
+        n.value = 99;
+        return 0;
     }
 }
 fn invoke_static<@a, T: Reader<@a>>(r: T^, n: Node@a) -> i32 {
-    return r.read(n)
+    return r.read(n);
 }
 fn main() -> i32 {
     a: {
-        let n = Node { value: 1 }@a
-        let m = Mutator {}
-        return invoke_static(m^, n)
-    }
+        let n = Node { value: 1 }@a;
+        let m = Mutator {};
+        return invoke_static(m^, n);
+    };
 }
 "#,
         "E-SAFETY-SOLVE",
@@ -2707,23 +2707,23 @@ fn main() -> i32 {
         &dir,
         "omitted_trait_scope_perm_read_rejected",
         r#"
-struct Node { value: i32 }
+struct Node { value: i32, }
 trait Reader<@a> {
     fn read(self^, n: Node@a) -> i32;
 }
 struct Snooper {}
 impl<@a> Reader<@a> for Snooper {
     fn read(self^, n: Node@a) -> i32 {
-        return n.value
+        return n.value;
     }
 }
 fn main() -> i32 {
     a: {
-        let n = Node { value: 42 }@a
-        let s = Snooper {}@a
-        let r: dyn Reader<@a>@a = s
-        return r.read(n)
-    }
+        let n = Node { value: 42 }@a;
+        let s = Snooper {}@a;
+        let r: dyn Reader<@a>@a = s;
+        return r.read(n);
+    };
 }
 "#,
         "E-SAFETY-SOLVE",
@@ -2733,7 +2733,7 @@ fn main() -> i32 {
     // 4. Positive control: passing handle without dereferencing (omitted perm) AND
     //    explicit `with @a^` reading `n.value` BOTH succeed and run natively!
     let ok_src = r#"
-struct Node { value: i32 }
+struct Node { value: i32, }
 trait Keeper<@a> {
     fn keep(self^, n: Node@a) -> Node@a;
 }
@@ -2743,23 +2743,23 @@ trait Reader<@a> {
 struct Identity {}
 impl<@a> Keeper<@a> for Identity {
     fn keep(self^, n: Node@a) -> Node@a {
-        return n
+        return n;
     }
 }
 impl<@a> Reader<@a> for Identity {
     fn read(self^, n: Node@a) -> i32 {
-        return n.value
+        return n.value;
     }
 }
 fn main() -> i32 {
     a: {
-        let n = Node { value: 42 }@a
-        let id = Identity {}@a
-        let k: dyn Keeper<@a>@a = id
-        let r: dyn Reader<@a>@a = id
-        let n2 = k.keep(n)
-        return r.read(n2)
-    }
+        let n = Node { value: 42 }@a;
+        let id = Identity {}@a;
+        let k: dyn Keeper<@a>@a = id;
+        let r: dyn Reader<@a>@a = id;
+        let n2 = k.keep(n);
+        return r.read(n2);
+    };
 }
 "#;
     let ok_path = write_source(
@@ -2786,7 +2786,7 @@ fn main() -> i32 {
     };
     let tr_none = extract(
         r#"
-pub struct Node { pub value: i32 }
+pub struct Node { pub value: i32, }
 pub trait Reader<@a> {
     fn read(self^, n: Node@a) -> i32;
 }
@@ -2794,7 +2794,7 @@ pub trait Reader<@a> {
     );
     let tr_read = extract(
         r#"
-pub struct Node { pub value: i32 }
+pub struct Node { pub value: i32, }
 pub trait Reader<@a> {
     fn read(self^, n: Node@a) -> i32 with @a^;
 }

@@ -5,7 +5,7 @@ fn expression(text: &str) -> Expr {
         FileId(0),
         ModuleId(0),
         "quote.zil",
-        format!("fn build(){{return {text}}}"),
+        format!("fn build(){{return {text};}}"),
     );
     let module = parse(&source).into_result().unwrap();
     let ItemKind::Function(f) = module.items.into_iter().next().unwrap().kind else {
@@ -14,10 +14,17 @@ fn expression(text: &str) -> Expr {
     let FunctionBody::Block(b) = f.body else {
         panic!()
     };
-    let StmtKind::Return(Some(e)) = b.statements.into_iter().next().unwrap().kind else {
+    let StmtKind::Expression {
+        expr: Expr {
+            kind: ExprKind::Return(Some(e)),
+            ..
+        },
+        ..
+    } = b.statements.into_iter().next().unwrap().kind
+    else {
         panic!()
     };
-    e
+    *e
 }
 #[test]
 fn quote_four_categories_have_typed_name_type_and_list_holes() {
@@ -25,11 +32,11 @@ fn quote_four_categories_have_typed_name_type_and_list_holes() {
         ("quote<Expr>{$(x)+1}", SyntaxCategory::Expr),
         ("quote<Type>{[$(t);4]}", SyntaxCategory::Type),
         (
-            "quote<StmtList>{$(prefix)\nwork();}",
+            "quote<StmtList>{$(prefix); work();}",
             SyntaxCategory::StmtList,
         ),
         (
-            "quote<ItemList>{pub fn $(name)(p:$(ty))->$(ret){$(body)\n}\n$(items)}",
+            "quote<ItemList>{pub fn $(name)(p:$(ty))->$(ret){$(body);}\n$(items)}",
             SyntaxCategory::ItemList,
         ),
     ] {
@@ -77,7 +84,7 @@ fn nested_quote_holes_stay_in_their_actual_layer() {
     };
     assert_eq!(inner.holes.len(), 1);
     let ExprKind::Quote { template, .. } =
-        expression("quote<ItemList>{fn f(x:i32)->Syntax<Expr>{return quote<Expr>{$(x)}}}").kind
+        expression("quote<ItemList>{fn f(x:i32)->Syntax<Expr>{return quote<Expr>{$(x)};}}").kind
     else {
         panic!()
     };
@@ -108,7 +115,7 @@ fn splice_has_distinct_expression_and_type_ast_nodes() {
         FileId(0),
         ModuleId(0),
         "splice.zil",
-        "type Chosen=#splice(make())",
+        "type Chosen=#splice(make());",
     );
     let module = parse(&source).into_result().unwrap();
     let ItemKind::TypeAlias(a) = &module.items[0].kind else {
@@ -139,7 +146,7 @@ fn syntax_is_contextual_in_standard_paths_aliases_and_ordinary_names() {
         FileId(0),
         ModuleId(0),
         "stdsyntax.zil",
-        "import std.syntax as syntax\nsyntax use providers.example as ui\nfn f(){let value=syntax.export(\"answer\");let syntax=1;let next=syntax+1;}",
+        "import std.syntax as syntax;\nsyntax use providers.example as ui;\nfn f(){let value=syntax.export(\"answer\");let syntax=1;let next=syntax+1;}",
     );
     let module = parse(&source).into_result().unwrap();
     let ItemKind::Import(import) = &module.items[0].kind else {
@@ -154,7 +161,7 @@ fn syntax_is_contextual_in_standard_paths_aliases_and_ordinary_names() {
 }
 #[test]
 fn name_holes_have_exact_binding_namespaces() {
-    let ExprKind::Quote{template,..}=expression("quote<ItemList>{import $(module) as $(alias)\nfn f<$(ty),@$(lft),#$(constant):i32>(){let c=($(param):i32)=>$(body);let $(guard)=a;work()}}").kind else {panic!()};
+    let ExprKind::Quote{template,..}=expression("quote<ItemList>{import $(module) as $(alias);\nfn f<$(ty),@$(lft),#$(constant):i32>(){let c=($(param):i32)=>$(body);let $(guard)=a;work();}}").kind else {panic!()};
     let expected = [
         (QuoteNameNamespace::Module, QuoteNameRole::Reference),
         (QuoteNameNamespace::Module, QuoteNameRole::Binding),
@@ -178,7 +185,7 @@ fn name_holes_have_exact_binding_namespaces() {
 }
 #[test]
 fn quote_name_sites_are_original_tokens_and_exclude_hole_expressions() {
-    let text = "fn build(){return quote<Expr>{free + $(inside.member)}}";
+    let text = "fn build(){return quote<Expr>{free + $(inside.member)};}";
     let source = SourceUnit::new(FileId(3), ModuleId(7), "sites.zil", text);
     let parsed = parse(&source);
     assert!(parsed.is_ok(), "{:?}", parsed.diagnostics);
@@ -188,7 +195,14 @@ fn quote_name_sites_are_original_tokens_and_exclude_hole_expressions() {
     let FunctionBody::Block(b) = &f.body else {
         panic!()
     };
-    let StmtKind::Return(Some(e)) = &b.statements[0].kind else {
+    let StmtKind::Expression {
+        expr: Expr {
+            kind: ExprKind::Return(Some(e)),
+            ..
+        },
+        ..
+    } = &b.statements[0].kind
+    else {
         panic!()
     };
     let ExprKind::Quote { template, .. } = &e.kind else {
@@ -204,8 +218,8 @@ fn quote_name_sites_are_original_tokens_and_exclude_hole_expressions() {
 fn quote_receipt_exact_n_minus_one_and_fresh_limits() {
     use zil_base::Limits;
     for text in [
-        "fn f(){return quote<Expr>{x+$(value)}}",
-        "fn f(){return quote<ItemList>{pub fn $(name)(x:$(ty)){ $(body)\n }}}",
+        "fn f(){return quote<Expr>{x+$(value)};}",
+        "fn f(){return quote<ItemList>{pub fn $(name)(x:$(ty)){ $(body); }};}",
     ] {
         let source = SourceUnit::new(FileId(0), ModuleId(0), "budget.zil", text);
         let full = parse(&source);
@@ -239,7 +253,7 @@ fn quote_receipt_exact_n_minus_one_and_fresh_limits() {
 #[test]
 fn unknown_island_keeps_raw_dollars_comments_delimiters_and_utf8() {
     let raw = "{  $(unknown)\t/* 保留\r\n /* nested */ */ [\"$()\",{x}] }";
-    let text = format!("fn f(){{let value=#missing.tokens {raw}}}");
+    let text = format!("fn f(){{let value=#missing.tokens {raw};}}");
     let source = SourceUnit::new(FileId(0), ModuleId(0), "island.zil", &text);
     let module = parse(&source).into_result().unwrap();
     let ItemKind::Function(f) = &module.items[0].kind else {
@@ -271,11 +285,11 @@ fn unknown_island_keeps_raw_dollars_comments_delimiters_and_utf8() {
 fn standard_syntax_alias_can_be_shadowed_by_parameter_or_local_before_ct_checks() {
     for (text, parameter) in [
         (
-            "import std.syntax as syntax; fn bad(syntax:i32)->Syntax<Expr>{return syntax.literal(1)}",
+            "import std.syntax as syntax; fn bad(syntax:i32)->Syntax<Expr>{return syntax.literal(1);}",
             true,
         ),
         (
-            "import std.syntax as syntax; fn bad()->Syntax<Expr>{let syntax=0;return syntax.literal(1)}",
+            "import std.syntax as syntax; fn bad()->Syntax<Expr>{let syntax=0;return syntax.literal(1);}",
             false,
         ),
     ] {
@@ -296,11 +310,18 @@ fn standard_syntax_alias_can_be_shadowed_by_parameter_or_local_before_ct_checks(
             };
             assert_eq!(pattern.kind, PatternKind::Name("syntax".into()));
         }
-        let StmtKind::Return(Some(Expr {
-            kind: ExprKind::Call { callee, .. },
+        let StmtKind::Expression {
+            expr:
+                Expr {
+                    kind: ExprKind::Return(Some(ret_val)),
+                    ..
+                },
             ..
-        })) = &body.statements.last().unwrap().kind
+        } = &body.statements.last().unwrap().kind
         else {
+            panic!()
+        };
+        let ExprKind::Call { callee, .. } = &ret_val.kind else {
             panic!()
         };
         let ExprKind::Member {

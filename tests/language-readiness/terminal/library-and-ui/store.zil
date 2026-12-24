@@ -1,21 +1,21 @@
-import std.store
+import std.store;
 extern "C" fn putchar(value:i32)->i32;
-struct Token { value:i32 }
-impl Drop for Token {fn drop(self~) {unsafe{putchar(self.value)}}}
-struct Item {token:Token;pub id:i32}
-fn item(id:i32)->Item{return Item{token:Token{value:65+id},id:id}}
-fn main()->i32!void {
-    let items:Vec<Item>=store.new()
-    if !store.reserve(items,4){return 91}
-    store.push(items,item(0))
-    store.push(items,item(1))
-    store.push(items,item(2))
-    let removed=store.remove(items,1)!
-    if removed.id!=1 || store.len(items)!=2 || items.at(0).id!=0 || items.at(1).id!=2 {return 92}
-    if store.capacity(items)!=4 {return 93}
-    let final=store.pop(items)!
-    if final.id!=2 || store.len(items)!=1 {return 94}
-    let count=store.clear(items)
-    if count!=1 || store.len(items)!=0 {return 95}
-    return 0
+struct Token { value:i32, }
+impl Drop for Token {fn drop(self~) {unsafe{putchar(self.value);}}}
+struct Item {token:Token,pub id:i32,}
+fn item(id:i32)->Item{return Item{token:Token{value:65+id},id:id};}
+fn main()->i32!() {
+    let items:Vec<Item>=store.new();
+    if !store.reserve(items,4){return 91;}
+    store.push(items,item(0));
+    store.push(items,item(1));
+    store.push(items,item(2));
+    let removed=store.remove(items,1)!;
+    if removed.id!=1 || store.len(items)!=2 || items.at(0).id!=0 || items.at(1).id!=2 {return 92;}
+    if store.capacity(items)!=4 {return 93;}
+    let final=store.pop(items)!;
+    if final.id!=2 || store.len(items)!=1 {return 94;}
+    let count=store.clear(items);
+    if count!=1 || store.len(items)!=0 {return 95;}
+    return 0;
 }

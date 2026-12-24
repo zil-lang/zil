@@ -1,16 +1,16 @@
 pub fn reserve<T>(items: Vec<T>~, capacity: i64) -> bool {
-    return items.reserve(capacity)
+    return items.reserve(capacity);
 }
 pub fn push<T>(items: Vec<T>~, item: T) {
-    items.push(item)
+    items.push(item);
 }
-pub fn pop<T>(items: Vec<T>~) -> Option<T> { return items.pop() }
-pub fn len<T>(items: Vec<T>^) -> i64 { return items.len() }
-pub fn capacity<T>(items: Vec<T>^) -> i64 { return items.capacity() }
-pub fn identity<T>(value: T) -> T { return value }
+pub fn pop<T>(items: Vec<T>~) -> Option<T> { return items.pop(); }
+pub fn len<T>(items: Vec<T>^) -> i64 { return items.len(); }
+pub fn capacity<T>(items: Vec<T>^) -> i64 { return items.capacity(); }
+pub fn identity<T>(value: T) -> T { return value; }
 pub fn seed<T>(value: T, capacity: i64) -> Vec<T> {
-    var items: Vec<T> = Vec.new()
-    if !items.reserve(capacity) { return items }
-    items.push(value)
-    return items
+    var items: Vec<T> = Vec.new();
+    if !items.reserve(capacity) { return items; }
+    items.push(value);
+    return items;
 }

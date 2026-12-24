@@ -114,49 +114,49 @@ fn callable_wildcard_and_f_output_projection_native() {
         &dir,
         "main.zil",
         r#"
-import std.iter
+import std.iter;
 
 struct Transform<F: Fn^(i32) -> _> {
-    f: F;
+    f: F,
 }
 
 fn apply_transform<F>(t: Transform<F>^, x: i32) -> F.Output {
-    return (t.f)(x)
+    return (t.f)(x);
 }
 
-fn triple_to_i64(x: i32) -> i64 => i64(x) * 3
+fn triple_to_i64(x: i32) -> i64 => i64(x) * 3;
 
 fn main() -> i32 {
     // 1. Custom struct using `-> _` + `F.Output` + Implied Bounds on `apply_transform`.
-    let t1 = Transform { f: x => x * 2 + 1 }
-    let r1 = apply_transform(t1^, 10) // 21
+    let t1 = Transform { f: x => x * 2 + 1 };
+    let r1 = apply_transform(t1^, 10); // 21
 
     // 2. Named function item satisfying `Fn^(i32) -> _` with i64 output.
-    let t2 = Transform { f: triple_to_i64 }
-    let r2 = apply_transform(t2^, 7) // 21i64
+    let t2 = Transform { f: triple_to_i64 };
+    let r2 = apply_transform(t2^, 7); // 21i64
 
     // 3. Refreshed `std.iter.Map<I, F>` with untyped closure and type-changing pipeline.
-    let data = [1i32, 2i32, 3i32, 4i32]
-    let filtered = iter.filter(iter.slice_iter(data[..]^), x => x.* % 2 == 0)
-    let mapped = iter.map(filtered, x => i64(x) * 10)
-    var sum: i64 = 0
+    let data = [1i32, 2i32, 3i32, 4i32];
+    let filtered = iter.filter(iter.slice_iter(data[..]^), x => x.* % 2 == 0);
+    let mapped = iter.map(filtered, x => i64(x) * 10);
+    var sum: i64 = 0;
     for v in mapped {
-        sum += v
+        sum += v;
     }
     // filtered = [2, 4] => mapped = [20, 40] => sum = 60.
 
     // 4. Named function passed directly to `iter.map`.
-    let mapped2 = iter.map(iter.slice_iter(data[..]^), triple_to_i64)
-    var sum2: i64 = 0
+    let mapped2 = iter.map(iter.slice_iter(data[..]^), triple_to_i64);
+    var sum2: i64 = 0;
     for v in mapped2 {
-        sum2 += v
+        sum2 += v;
     }
     // (1+2+3+4)*3 = 30.
 
     if r1 == 21 && r2 == 21i64 && sum == 60i64 && sum2 == 30i64 {
-        return 0
+        return 0;
     }
-    return 1
+    return 1;
 }
 "#,
     );
@@ -168,9 +168,9 @@ fn main() -> i32 {
         "wildcard_opaque_return",
         r#"
 fn bad() -> #Fn^(i32) -> _ {
-    return x => x + 1
+    return x => x + 1;
 }
-fn main() -> i32 { return 0 }
+fn main() -> i32 { return 0; }
 "#,
         "E-GENERIC-ARGUMENT",
     );
@@ -181,9 +181,9 @@ fn main() -> i32 { return 0 }
         "conflicting_callable_bounds",
         r#"
 fn bad<F: Fn^(i32) -> i32 + Fn^(i64) -> i64>(f: F) -> i32 {
-    return f(1)
+    return f(1);
 }
-fn main() -> i32 { return 0 }
+fn main() -> i32 { return 0; }
 "#,
         "E-GENERIC-ARGUMENT",
     );
@@ -204,15 +204,15 @@ root = "src/main.zil"
         &dir,
         "src/ordered.zil",
         r#"
-import std.cmp
+import std.cmp;
 
 pub struct SortedBox<T: cmp.Ord> {
-    pub item: T;
+    pub item: T,
 }
 
 impl<T> SortedBox<T> {
     pub fn is_less_than(self: Self^, other: SortedBox<T>^) -> bool {
-        return cmp.is_less(self.item.cmp(other.item^))
+        return cmp.is_less(self.item.cmp(other.item^));
     }
 }
 "#,
@@ -221,9 +221,9 @@ impl<T> SortedBox<T> {
         &dir,
         "src/main.zil",
         r#"
-import std.cmp
-import std.iter
-import ordered
+import std.cmp;
+import std.iter;
+import ordered;
 
 trait CheckEqual {
     fn same_as(self: Self^, other: Self^) -> bool;
@@ -232,30 +232,30 @@ trait CheckEqual {
 // Trait impl inherits `T: cmp.Ord` (and supertrait `cmp.Eq`) from `ordered.SortedBox<T>`.
 impl<T> CheckEqual for ordered.SortedBox<T> {
     fn same_as(self: Self^, other: Self^) -> bool {
-        return self.item.eq(other.item^)
+        return self.item.eq(other.item^);
     }
 }
 
 // Parameter-position implied bound across modules (no `T: cmp.Ord` repeated!).
 fn boxes_ordered<T>(a: ordered.SortedBox<T>^, b: ordered.SortedBox<T>^) -> bool {
-    return cmp.is_less(a.item.cmp(b.item^)) && !a.item.eq(b.item^)
+    return cmp.is_less(a.item.cmp(b.item^)) && !a.item.eq(b.item^);
 }
 
 // Return-position implied bound across modules (no `T: cmp.Ord` repeated!).
 fn make_checked_box<T>(x: T) -> ordered.SortedBox<T> {
     if !x.eq(x^) {
-        return ordered.SortedBox::<T> { item: x }
+        return ordered.SortedBox::<T> { item: x };
     }
-    return ordered.SortedBox::<T> { item: x }
+    return ordered.SortedBox::<T> { item: x };
 }
 
 // Swapped type parameter order in `iter.Map<B, A>` verifies positional substitution.
 fn sum_swapped<A, B>(var m: iter.Map<B, A>) -> i64 where A: Fn~(B.Item) -> i64 {
-    var total: i64 = 0
+    var total: i64 = 0;
     for v in m {
-        total += v
+        total += v;
     }
-    return total
+    return total;
 }
 
 // Bounded cyclic nominal ADT header must terminate cleanly without infinite expansion.
@@ -263,26 +263,26 @@ trait SelfRef<X> {
     fn ping(self: Self^) -> i32;
 }
 struct Loop<T: SelfRef<Loop<T>>> {
-    v: i32;
+    v: i32,
 }
 fn read_loop<T>(l: Loop<T>^) -> i32 {
-    return l.v
+    return l.v;
 }
 
 fn main() -> i32 {
-    let a = make_checked_box(10i32)
-    let b = make_checked_box(20i32)
-    let c = make_checked_box(10i32)
-    if !boxes_ordered(a^, b^) { return 1 }
-    if !a.is_less_than(b^) { return 2 }
-    if !a.same_as(c^) { return 3 }
-    if a.same_as(b^) { return 4 }
+    let a = make_checked_box(10i32);
+    let b = make_checked_box(20i32);
+    let c = make_checked_box(10i32);
+    if !boxes_ordered(a^, b^) { return 1; }
+    if !a.is_less_than(b^) { return 2; }
+    if !a.same_as(c^) { return 3; }
+    if a.same_as(b^) { return 4; }
 
-    let arr = [2i32, 3i32, 4i32]
-    let m = iter.map(iter.slice_iter(arr[..]^), x => i64(x) * 5)
-    if sum_swapped(m) != 45i64 { return 5 }
+    let arr = [2i32, 3i32, 4i32];
+    let m = iter.map(iter.slice_iter(arr[..]^), x => i64(x) * 5);
+    if sum_swapped(m) != 45i64 { return 5; }
 
-    return 0
+    return 0;
 }
 "#,
     );
@@ -294,16 +294,16 @@ fn main() -> i32 {
         &neg_dir,
         "missing_ord",
         r#"
-import std.cmp
+import std.cmp;
 
-struct SortedBox<T: cmp.Ord> { pub item: T }
-fn check_box<T>(b: SortedBox<T>^) -> bool { return b.item.eq(b.item^) }
-struct NoOrd { x: i32 }
+struct SortedBox<T: cmp.Ord> { pub item: T, }
+fn check_box<T>(b: SortedBox<T>^) -> bool { return b.item.eq(b.item^); }
+struct NoOrd { x: i32, }
 
 fn main() -> i32 {
-    let s = SortedBox { item: NoOrd { x: 1 } }
-    let _ = check_box(s^)
-    return 0
+    let s = SortedBox { item: NoOrd { x: 1 } };
+    let _ = check_box(s^);
+    return 0;
 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -316,9 +316,9 @@ fn main() -> i32 {
         r#"
 trait Score { fn score(self: Self^) -> i32; }
 fn bad<T>(x: T^) -> i32 {
-    return x.score()
+    return x.score();
 }
-fn main() -> i32 { return 0 }
+fn main() -> i32 { return 0; }
 "#,
         "E-UNKNOWN-FIELD",
     );
@@ -328,15 +328,15 @@ fn main() -> i32 { return 0 }
         &neg_dir,
         "forbid_private_field_infer",
         r#"
-import std.cmp
+import std.cmp;
 
-struct SortedBox<T: cmp.Ord> { pub item: T }
-struct Wrapper<T> { inner: SortedBox<T> }
+struct SortedBox<T: cmp.Ord> { pub item: T, }
+struct Wrapper<T> { inner: SortedBox<T>, }
 
 fn bad<T>(w: Wrapper<T>^) -> bool {
-    return w.inner.item.eq(w.inner.item^)
+    return w.inner.item.eq(w.inner.item^);
 }
-fn main() -> i32 { return 0 }
+fn main() -> i32 { return 0; }
 "#,
         "E-UNKNOWN-FIELD",
     );
@@ -373,14 +373,14 @@ pub trait Other {
     fn other(self: Self^) -> i32;
 }
 pub struct SortedSet<T: Ord> {
-    pub dummy: i32;
+    pub dummy: i32,
 }
 pub fn first<T>(s: SortedSet<T>^) -> i32 {
-    return s.dummy
+    return s.dummy;
 }
 pub fn compare_all<T>(s: SortedSet<T>^, a: T^, b: T^) -> i32 {
-    if a.eq(b) { return 0 }
-    return a.cmp(b)
+    if a.eq(b) { return 0; }
+    return a.cmp(b);
 }
 "#;
     let src_v2_changed = r#"
@@ -394,15 +394,15 @@ pub trait Other {
     fn other(self: Self^) -> i32;
 }
 pub struct SortedSet<T: Other> {
-    pub dummy: i32;
+    pub dummy: i32,
 }
 pub fn first<T>(s: SortedSet<T>^) -> i32 {
-    return s.dummy
+    return s.dummy;
 }
 pub fn compare_all<T>(s: SortedSet<T>^, a: T^, b: T^) -> i32 {
-    let _ = s
-    let _ = b
-    return a.other()
+    let _ = s;
+    let _ = b;
+    return a.other();
 }
 "#;
     let src_v3_weakened = r#"
@@ -416,16 +416,16 @@ pub trait Other {
     fn other(self: Self^) -> i32;
 }
 pub struct SortedSet<T> {
-    pub dummy: i32;
+    pub dummy: i32,
 }
 pub fn first<T>(s: SortedSet<T>^) -> i32 {
-    return s.dummy
+    return s.dummy;
 }
 pub fn compare_all<T>(s: SortedSet<T>^, a: T^, b: T^) -> i32 {
-    let _ = s
-    let _ = a
-    let _ = b
-    return 0
+    let _ = s;
+    let _ = a;
+    let _ = b;
+    return 0;
 }
 "#;
 
@@ -546,94 +546,94 @@ trait Animal {
     fn clone_self(self: Self^) -> Self;
     fn visit<F: Fn^(i32) -> i32>(self: Self^, cb: F) -> i32;
     fn tagged_sound(self: Self^) -> i32 {
-        return Self.tag() + self.sound()
+        return Self.tag() + self.sound();
     }
 }
 
-struct Dog { energy: i32 }
-struct Cat { energy: i32 }
+struct Dog { energy: i32, }
+struct Cat { energy: i32, }
 
 impl Animal for Dog {
-    fn tag() -> i32 { return 100 }
-    fn sound(self: Self^) -> i32 with sync { return self.energy + 1 }
+    fn tag() -> i32 { return 100; }
+    fn sound(self: Self^) -> i32 with sync { return self.energy + 1; }
     fn feed(self: Self~, delta: i32) -> i32 {
-        self.energy += delta
-        return self.energy
+        self.energy += delta;
+        return self.energy;
     }
-    fn clone_self(self: Self^) -> Self { return Dog { energy: self.energy } }
-    fn visit<F: Fn^(i32) -> i32>(self: Self^, cb: F) -> i32 { return cb(self.energy) }
+    fn clone_self(self: Self^) -> Self { return Dog { energy: self.energy }; }
+    fn visit<F: Fn^(i32) -> i32>(self: Self^, cb: F) -> i32 { return cb(self.energy); }
 }
 
 impl Animal for Cat {
-    fn tag() -> i32 { return 200 }
-    fn sound(self: Self^) -> i32 with sync { return self.energy + 2 }
+    fn tag() -> i32 { return 200; }
+    fn sound(self: Self^) -> i32 with sync { return self.energy + 2; }
     fn feed(self: Self~, delta: i32) -> i32 {
-        self.energy += delta * 2
-        return self.energy
+        self.energy += delta * 2;
+        return self.energy;
     }
-    fn clone_self(self: Self^) -> Self { return Cat { energy: self.energy } }
-    fn visit<F: Fn^(i32) -> i32>(self: Self^, cb: F) -> i32 { return cb(self.energy + 10) }
+    fn clone_self(self: Self^) -> Self { return Cat { energy: self.energy }; }
+    fn visit<F: Fn^(i32) -> i32>(self: Self^, cb: F) -> i32 { return cb(self.energy + 10); }
 }
 
 // Static generic can call ALL methods including `clone_self` and generic `visit`.
 fn static_use<T: Animal>(a: T^) -> i32 {
-    let copy = a.clone_self()
-    let visited = copy.visit(x => x * 2)
-    return visited + a.tagged_sound()
+    let copy = a.clone_self();
+    let visited = copy.visit(x => x * 2);
+    return visited + a.tagged_sound();
 }
 
 // Shared `Box<dyn Animal>^` calls `with sync` slot 0 inside `sync {}` and default slot 2.
 fn dyn_shared(a: Box<dyn Animal>^) -> i32 {
-    let s = sync { a.sound() }
-    return s + a.tagged_sound()
+    let s = sync { a.sound() };
+    return s + a.tagged_sound();
 }
 
 // Exclusive `Box<dyn Animal>~` calls both `self^` and `self~` dispatchable slots.
 fn dyn_exclusive(a: Box<dyn Animal>~, delta: i32) -> i32 {
-    let fed = a.feed(delta)
-    return fed + a.tagged_sound()
+    let fed = a.feed(delta);
+    return fed + a.tagged_sound();
 }
 
 fn main() -> i32 {
-    let dog = Dog { energy: 10 }
+    let dog = Dog { energy: 10 };
 
     // Static generic exercises non-dyn methods (`clone_self`, `visit`) + default `tagged_sound`.
-    let st = static_use(dog^) // 20 + (100 + 11) = 131
-    if st != 131 { return 1 }
+    let st = static_use(dog^); // 20 + (100 + 11) = 131
+    if st != 131 { return 1; }
 
     var bdog = box_new::<dyn Animal>(Dog { energy: 10 }) match {
         .ok(b) => b,
-        .err(_) => { return 10 }
-    }
+        .err(_) => { return 10; }
+    };
     var bcat = box_new::<dyn Animal>(Cat { energy: 5 }) match {
         .ok(b) => b,
-        .err(_) => { return 11 }
-    }
+        .err(_) => { return 11; }
+    };
 
     // Shared `Box<dyn Animal>^` heterogeneous dispatch.
-    let d1 = dyn_shared(bdog^) // 11 + 111 = 122
-    let d2 = dyn_shared(bcat^) // 7 + 207 = 214
-    if d1 != 122 || d2 != 214 { return 2 }
+    let d1 = dyn_shared(bdog^); // 11 + 111 = 122
+    let d2 = dyn_shared(bcat^); // 7 + 207 = 214
+    if d1 != 122 || d2 != 214 { return 2; }
 
     // Exclusive `Box<dyn Animal>~` dispatch.
-    let e1 = dyn_exclusive(bdog~, 4) // energy=14 => 14 + (100 + 15) = 129
-    let e2 = dyn_exclusive(bcat~, 3) // energy=11 => 11 + (200 + 13) = 224
-    if e1 != 129 || e2 != 224 { return 3 }
+    let e1 = dyn_exclusive(bdog~, 4); // energy=14 => 14 + (100 + 15) = 129
+    let e2 = dyn_exclusive(bcat~, 3); // energy=11 => 11 + (200 + 13) = 224
+    if e1 != 129 || e2 != 224 { return 3; }
 
     // Direct `Box<dyn Animal>` dispatch + clean Drop.
-    let boxed_res = box_new::<dyn Animal>(Dog { energy: 20 })
+    let boxed_res = box_new::<dyn Animal>(Dog { energy: 20 });
     boxed_res match {
         .ok(b_in) => {
-            var b = b_in
-            let v1 = sync { b.sound() } // 21
-            let v2 = b.feed(5) // 25
-            let v3 = b.tagged_sound() // 126
-            if v1 != 21 || v2 != 25 || v3 != 126 { return 4 }
+            var b = b_in;
+            let v1 = sync { b.sound() }; // 21
+            let v2 = b.feed(5); // 25
+            let v3 = b.tagged_sound(); // 126
+            if v1 != 21 || v2 != 25 || v3 != 126 { return 4; }
         },
-        .err(_) => { return 5 }
-    }
+        .err(_) => { return 5; }
+    };
 
-    return 0
+    return 0;
 }
 "#,
     );
@@ -648,13 +648,13 @@ trait Animal {
     fn clone_self(self: Self^) -> Self;
     fn visit<F: Fn^(i32) -> i32>(self: Self^, cb: F) -> i32;
 }
-struct Dog { energy: i32 }
+struct Dog { energy: i32, }
 impl Animal for Dog {
-    fn tag() -> i32 { return 1 }
-    fn sound(self: Self^) -> i32 with sync { return self.energy }
-    fn feed(self: Self~, delta: i32) -> i32 { self.energy += delta; return self.energy }
-    fn clone_self(self: Self^) -> Self { return Dog { energy: self.energy } }
-    fn visit<F: Fn^(i32) -> i32>(self: Self^, cb: F) -> i32 { return cb(self.energy) }
+    fn tag() -> i32 { return 1; }
+    fn sound(self: Self^) -> i32 with sync { return self.energy; }
+    fn feed(self: Self~, delta: i32) -> i32 { self.energy += delta; return self.energy; }
+    fn clone_self(self: Self^) -> Self { return Dog { energy: self.energy }; }
+    fn visit<F: Fn^(i32) -> i32>(self: Self^, cb: F) -> i32 { return cb(self.energy); }
 }
 "#;
 
@@ -727,10 +727,10 @@ trait Add {
     fn add(self: Self, other: Self) -> Self;
 }
 fn bad(x: dyn Add^) -> i32 {
-    let _ = x
-    return 0
+    let _ = x;
+    return 0;
 }
-fn main() -> i32 { return 0 }
+fn main() -> i32 { return 0; }
 "#,
         "E-GENERIC-ARGUMENT",
     );
@@ -745,10 +745,10 @@ trait Boxed {
     fn get(self: Self^) -> Self.Item;
 }
 fn bad(x: dyn Boxed^) -> i32 {
-    let _ = x
-    return 0
+    let _ = x;
+    return 0;
 }
-fn main() -> i32 { return 0 }
+fn main() -> i32 { return 0; }
 "#,
         "E-GENERIC-ARGUMENT",
     );
@@ -761,105 +761,105 @@ fn std_cmp_iter_and_pod_hash_protocol_native() {
         &dir,
         "main.zil",
         r#"
-import std.cmp
-import std.iter
-import std.pod_hash_map
-import std.pod_hash_set
+import std.cmp;
+import std.iter;
+import std.pod_hash_map;
+import std.pod_hash_set;
 
 struct Key {
-    pub hi: i32;
-    pub lo: i32;
+    pub hi: i32,
+    pub lo: i32,
 }
 
 impl cmp.Eq for Key {
     fn eq(self: Self^, other: Self^) -> bool {
-        return self.hi == other.hi && self.lo == other.lo
+        return self.hi == other.hi && self.lo == other.lo;
     }
 }
 
 impl cmp.Ord for Key {
     fn cmp(self: Self^, other: Self^) -> cmp.Ordering {
-        if self.hi < other.hi { return cmp.Ordering.Less() }
-        if self.hi > other.hi { return cmp.Ordering.Greater() }
-        if self.lo < other.lo { return cmp.Ordering.Less() }
-        if self.lo > other.lo { return cmp.Ordering.Greater() }
-        return cmp.Ordering.Equal()
+        if self.hi < other.hi { return cmp.Ordering.Less(); }
+        if self.hi > other.hi { return cmp.Ordering.Greater(); }
+        if self.lo < other.lo { return cmp.Ordering.Less(); }
+        if self.lo > other.lo { return cmp.Ordering.Greater(); }
+        return cmp.Ordering.Equal();
     }
 }
 
 impl cmp.Hash for Key {
     fn hash(self: Self^) -> i64 {
-        return i64(self.hi) * 31 + i64(self.lo)
+        return i64(self.hi) * 31 + i64(self.lo);
     }
 }
 
 fn main() -> i32 {
     // 1. Primitive `Eq`, `Ord`, `Hash` checks.
-    let a = 10i32
-    let b = 20i32
-    if !a.eq(10i32^) || a.eq(b^) { return 1 }
-    if !cmp.is_less(a.cmp(b^)) { return 2 }
-    if !cmp.is_greater(b.cmp(a^)) { return 3 }
-    if !cmp.is_equal(a.cmp(10i32^)) { return 4 }
+    let a = 10i32;
+    let b = 20i32;
+    if !a.eq(10i32^) || a.eq(b^) { return 1; }
+    if !cmp.is_less(a.cmp(b^)) { return 2; }
+    if !cmp.is_greater(b.cmp(a^)) { return 3; }
+    if !cmp.is_equal(a.cmp(10i32^)) { return 4; }
 
-    let u1 = 123456789u64
-    let u2 = 123456789u64
-    if !u1.eq(u2^) || u1.hash() != u2.hash() { return 5 }
+    let u1 = 123456789u64;
+    let u2 = 123456789u64;
+    if !u1.eq(u2^) || u1.hash() != u2.hash() { return 5; }
 
     // 2. `std.iter.sort_unstable` using `std.cmp.Ord` on primitives and custom `Key`.
-    var nums = [40i32, 10i32, 30i32, 20i32]
-    iter.sort_unstable(nums[..]~)
-    if nums[0] != 10 || nums[1] != 20 || nums[2] != 30 || nums[3] != 40 { return 6 }
+    var nums = [40i32, 10i32, 30i32, 20i32];
+    iter.sort_unstable(nums[..]~);
+    if nums[0] != 10 || nums[1] != 20 || nums[2] != 30 || nums[3] != 40 { return 6; }
 
     var keys = [
         Key { hi: 2, lo: 1 },
         Key { hi: 1, lo: 5 },
         Key { hi: 1, lo: 2 },
-    ]
-    iter.sort_unstable(keys[..]~)
-    if keys[0].hi != 1 || keys[0].lo != 2 { return 7 }
-    if keys[1].hi != 1 || keys[1].lo != 5 { return 8 }
-    if keys[2].hi != 2 || keys[2].lo != 1 { return 9 }
+    ];
+    iter.sort_unstable(keys[..]~);
+    if keys[0].hi != 1 || keys[0].lo != 2 { return 7; }
+    if keys[1].hi != 1 || keys[1].lo != 5 { return 8; }
+    if keys[2].hi != 2 || keys[2].lo != 1 { return 9; }
 
     // 3. Protocol-driven `PodHashMap` (zero callback arguments!).
     var map = pod_hash_map.with_capacity::<Key, i64>(2) match {
         .ok(m) => m,
-        .err(_) => { return 10 }
-    }
-    let k1 = Key { hi: 1, lo: 2 }
-    let k2 = Key { hi: 3, lo: 4 }
-    let k3 = Key { hi: 5, lo: 6 }
-    let _ = pod_hash_map.insert_growing_eq(map~, k1, 100i64) match { .ok(v) => v, .err(_) => { return 11 } }
-    let _ = pod_hash_map.insert_growing_eq(map~, k2, 200i64) match { .ok(v) => v, .err(_) => { return 12 } }
-    let _ = pod_hash_map.insert_growing_eq(map~, k3, 300i64) match { .ok(v) => v, .err(_) => { return 13 } }
-    if pod_hash_map.len(map^) != 3 { return 14 }
+        .err(_) => { return 10; }
+    };
+    let k1 = Key { hi: 1, lo: 2 };
+    let k2 = Key { hi: 3, lo: 4 };
+    let k3 = Key { hi: 5, lo: 6 };
+    let _ = pod_hash_map.insert_growing_eq(map~, k1, 100i64) match { .ok(v) => v, .err(_) => { return 11; } };
+    let _ = pod_hash_map.insert_growing_eq(map~, k2, 200i64) match { .ok(v) => v, .err(_) => { return 12; } };
+    let _ = pod_hash_map.insert_growing_eq(map~, k3, 300i64) match { .ok(v) => v, .err(_) => { return 13; } };
+    if pod_hash_map.len(map^) != 3 { return 14; }
     let got2 = pod_hash_map.get_eq(map^, k2) match {
         Option.Some(v) => v,
-        Option.None() => { return 15 }
-    }
-    if got2 != 200i64 { return 16 }
+        Option.None() => { return 15; }
+    };
+    if got2 != 200i64 { return 16; }
     let rem = pod_hash_map.remove_eq(map~, k1) match {
         .ok(Option.Some(v)) => v,
-        _ => { return 17 }
-    }
-    if rem != 100i64 || pod_hash_map.len(map^) != 2 { return 18 }
+        _ => { return 17; }
+    };
+    if rem != 100i64 || pod_hash_map.len(map^) != 2 { return 18; }
 
     // 4. Protocol-driven `PodHashSet` (zero callback arguments!).
     var set = pod_hash_set.with_capacity::<i64>(2) match {
         .ok(s) => s,
-        .err(_) => { return 19 }
-    }
-    let ins1 = pod_hash_set.insert_growing_eq(set~, 42i64) match { .ok(v) => v, .err(_) => { return 20 } }
-    let ins2 = pod_hash_set.insert_growing_eq(set~, 42i64) match { .ok(v) => v, .err(_) => { return 21 } }
-    let ins3 = pod_hash_set.insert_growing_eq(set~, 99i64) match { .ok(v) => v, .err(_) => { return 22 } }
-    let ins4 = pod_hash_set.insert_growing_eq(set~, 7i64) match { .ok(v) => v, .err(_) => { return 23 } }
-    if !ins1 || ins2 || !ins3 || !ins4 { return 24 }
-    if !pod_hash_set.contains_eq(set^, 42i64) || !pod_hash_set.contains_eq(set^, 99i64) { return 25 }
-    if pod_hash_set.contains_eq(set^, 123i64) { return 26 }
-    let rm_ok = pod_hash_set.remove_eq(set~, 99i64) match { .ok(v) => v, .err(_) => { return 27 } }
-    if !rm_ok || pod_hash_set.contains_eq(set^, 99i64) { return 28 }
+        .err(_) => { return 19; }
+    };
+    let ins1 = pod_hash_set.insert_growing_eq(set~, 42i64) match { .ok(v) => v, .err(_) => { return 20; } };
+    let ins2 = pod_hash_set.insert_growing_eq(set~, 42i64) match { .ok(v) => v, .err(_) => { return 21; } };
+    let ins3 = pod_hash_set.insert_growing_eq(set~, 99i64) match { .ok(v) => v, .err(_) => { return 22; } };
+    let ins4 = pod_hash_set.insert_growing_eq(set~, 7i64) match { .ok(v) => v, .err(_) => { return 23; } };
+    if !ins1 || ins2 || !ins3 || !ins4 { return 24; }
+    if !pod_hash_set.contains_eq(set^, 42i64) || !pod_hash_set.contains_eq(set^, 99i64) { return 25; }
+    if pod_hash_set.contains_eq(set^, 123i64) { return 26; }
+    let rm_ok = pod_hash_set.remove_eq(set~, 99i64) match { .ok(v) => v, .err(_) => { return 27; } };
+    if !rm_ok || pod_hash_set.contains_eq(set^, 99i64) { return 28; }
 
-    return 0
+    return 0;
 }
 "#,
     );
@@ -878,12 +878,12 @@ fn callable_bounds_adt_impl_conflict_and_supertrait_limit_regressions() {
         "adt_ctor_non_callable",
         r#"
 struct Transform<F: Fn^(i32) -> _> {
-    f: F;
+    f: F,
 }
 
 fn main() -> i32 {
-    let _t = Transform { f: 42i32 }
-    return 0
+    let _t = Transform { f: 42i32 };
+    return 0;
 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -892,14 +892,14 @@ fn main() -> i32 {
     // 2. Conflicting implied callable bounds on the same type parameter MUST be rejected
     //    symmetrically regardless of parameter order (`A<F>, B<F>` AND `B<F>, A<F>`).
     let conflict_decls = r#"
-struct A<F: Fn^(i32) -> i32> { f: F; }
-struct B<F: Fn^(i32) -> i64> { f: F; }
+struct A<F: Fn^(i32) -> i32> { f: F, }
+struct B<F: Fn^(i32) -> i64> { f: F, }
 "#;
     check_rejected(
         &dir,
         "implied_callable_conflict_ab",
         &format!(
-            "{conflict_decls}\nfn test<F>(a: A<F>^, b: B<F>^) {{ let _ = a; let _ = b }}\nfn main() -> i32 {{ return 0 }}\n"
+            "{conflict_decls}\nfn test<F>(a: A<F>^, b: B<F>^) {{ let _ = a; let _ = b; }}\nfn main() -> i32 {{ return 0; }}\n"
         ),
         "E-GENERIC-ARGUMENT",
     );
@@ -907,7 +907,7 @@ struct B<F: Fn^(i32) -> i64> { f: F; }
         &dir,
         "implied_callable_conflict_ba",
         &format!(
-            "{conflict_decls}\nfn test<F>(b: B<F>^, a: A<F>^) {{ let _ = a; let _ = b }}\nfn main() -> i32 {{ return 0 }}\n"
+            "{conflict_decls}\nfn test<F>(b: B<F>^, a: A<F>^) {{ let _ = a; let _ = b; }}\nfn main() -> i32 {{ return 0; }}\n"
         ),
         "E-GENERIC-ARGUMENT",
     );
@@ -919,22 +919,22 @@ trait Runner {
     fn run_it(self: Self^) -> i32;
 }
 struct Wrap<F> {
-    f: F;
+    f: F,
 }
 impl<F: Fn^(i32) -> i32> Runner for Wrap<F> {
     fn run_it(self: Self^) -> i32 {
-        return (self.f)(10)
+        return (self.f)(10);
     }
 }
 fn call_runner<R: Runner>(r: R^) -> i32 {
-    return r.run_it()
+    return r.run_it();
 }
 "#;
     check_rejected(
         &dir,
         "trait_impl_non_callable",
         &format!(
-            "{impl_base}\nfn main() -> i32 {{ let w = Wrap {{ f: 42i32 }}; return call_runner(w^) }}\n"
+            "{impl_base}\nfn main() -> i32 {{ let w = Wrap {{ f: 42i32 }}; return call_runner(w^); }}\n"
         ),
         "E-GENERIC-ARGUMENT",
     );
@@ -942,7 +942,7 @@ fn call_runner<R: Runner>(r: R^) -> i32 {
         &dir,
         "trait_impl_wrong_callable_ret",
         &format!(
-            "{impl_base}\nfn main() -> i32 {{ let w = Wrap {{ f: (x: i32) -> i64 => i64(x) }}; return call_runner(w^) }}\n"
+            "{impl_base}\nfn main() -> i32 {{ let w = Wrap {{ f: (x: i32) -> i64 => i64(x) }}; return call_runner(w^); }}\n"
         ),
         "E-GENERIC-ARGUMENT",
     );
@@ -952,7 +952,7 @@ fn call_runner<R: Runner>(r: R^) -> i32 {
         &dir,
         "trait_impl_callable_ok.zil",
         &format!(
-            "{impl_base}\nfn main() -> i32 {{ let w = Wrap {{ f: (x: i32) -> i32 => x + 32 }}; if call_runner(w^) == 42 {{ return 0 }}; return 1 }}\n"
+            "{impl_base}\nfn main() -> i32 {{ let w = Wrap {{ f: (x: i32) -> i32 => x + 32 }}; if call_runner(w^) == 42 {{ return 0; }} return 1; }}\n"
         ),
     );
     assert_eq!(build_and_run_dual(&dir, &pos_impl), 0);
@@ -970,9 +970,9 @@ fn call_runner<R: Runner>(r: R^) -> i32 {
     chain.push_str(
         r#"
 pub struct TooDeep<X: T66> {
-    pub tag: i32;
+    pub tag: i32,
 }
-fn main() -> i32 { return 0 }
+fn main() -> i32 { return 0; }
 "#,
     );
     check_rejected(
@@ -991,56 +991,56 @@ fn generic_host_method_f_output_projection_native() {
         "main.zil",
         r#"
 struct Host<T> {
-    value: T;
+    value: T,
 }
 
 impl<T> Host<T> {
     fn apply<F: Fn^(i32) -> _>(self: Self^, f: F) -> F.Output {
-        let _ = self
-        return f(21)
+        let _ = self;
+        return f(21);
     }
 
     fn apply_val<F: Fn^(T) -> _>(self: Self^, f: F) -> F.Output where T: Copy {
-        return f(self.value)
+        return f(self.value);
     }
 
     fn apply_where<F>(self: Self^, f: F) -> F.Output where F: Fn^(i32) -> _ {
-        let _ = self
-        return f(10)
+        let _ = self;
+        return f(10);
     }
 }
 
 struct InlineHost<T> {
-    value: T;
+    value: T,
 
     fn map_it<F: Fn^(i32) -> _>(self: Self^, f: F) -> F.Output {
-        let _ = self
-        return f(15)
+        let _ = self;
+        return f(15);
     }
 
     fn map_where<F>(self: Self^, f: F) -> F.Output where F: Fn^(i32) -> _ {
-        let _ = self
-        return f(8)
+        let _ = self;
+        return f(8);
     }
 }
 
 fn main() -> i32 {
     // Host<i64> with F.Output = i32 and bool (distinct from host T = i64!).
-    let h = Host { value: 100i64 }
-    let r1: i32 = h.apply(x => x * 2) // 42
-    let r2: bool = h.apply(x => x > 10) // true
-    let r3: i32 = h.apply_val(v => i32(v - 58i64)) // 42
-    let r4: bool = h.apply_where(x => x == 10) // true
+    let h = Host { value: 100i64 };
+    let r1: i32 = h.apply(x => x * 2); // 42
+    let r2: bool = h.apply(x => x > 10); // true
+    let r3: i32 = h.apply_val(v => i32(v - 58i64)); // 42
+    let r4: bool = h.apply_where(x => x == 10); // true
 
     // Inline generic struct method on InlineHost<bool> returning i32 and i64.
-    let ih = InlineHost { value: true }
-    let r5: i32 = ih.map_it(x => x + 27) // 42
-    let r6: i64 = ih.map_where(x => i64(x) * 5i64) // 40i64
+    let ih = InlineHost { value: true };
+    let r5: i32 = ih.map_it(x => x + 27); // 42
+    let r6: i64 = ih.map_where(x => i64(x) * 5i64); // 40i64
 
     if r1 == 42 && r2 && r3 == 42 && r4 && r5 == 42 && r6 == 40i64 {
-        return 0
+        return 0;
     }
-    return 1
+    return 1;
 }
 "#,
     );
@@ -1056,58 +1056,58 @@ fn multi_module_dyn_default_method_fidelity_native() {
     let mod_a_src = r#"
 pub trait Op {
     fn read(self: Self^) -> i32 {
-        return 100
+        return 100;
     }
 }
 
 pub struct Item {
-    pub v: i32;
+    pub v: i32,
 }
 
 impl Op for Item {
     fn read(self: Self^) -> i32 {
-        return self.v + 1
+        return self.v + 1;
     }
 }
 "#;
     let mod_b_src = r#"
 pub trait Op {
     fn read(self: Self^) -> i32 {
-        return 100
+        return 100;
     }
 }
 
 pub struct Item {
-    pub v: i32;
+    pub v: i32,
 }
 
 impl Op for Item {}
 "#;
     let main_src = r#"
-import mod_a
-import mod_b
+import mod_a;
+import mod_b;
 
 fn call_a(x: Box<dyn mod_a.Op>^) -> i32 {
-    return x.read()
+    return x.read();
 }
 
 fn call_b(x: Box<dyn mod_b.Op>^) -> i32 {
-    return x.read()
+    return x.read();
 }
 
 fn main() -> i32 {
     let ba = box_new::<dyn mod_a.Op>(mod_a.Item { v: 41 }) match {
         .ok(b) => b,
-        .err(_) => { return 10 },
-    }
+        .err(_) => { return 10; },
+    };
     let bb = box_new::<dyn mod_b.Op>(mod_b.Item { v: 7 }) match {
         .ok(b) => b,
-        .err(_) => { return 11 },
-    }
+        .err(_) => { return 11; },
+    };
     if call_a(ba^) == 42 && call_b(bb^) == 100 {
-        return 0
+        return 0;
     }
-    return 1
+    return 1;
 }
 "#;
 
@@ -1256,32 +1256,32 @@ fn cross_package_implied_bounds_on_disk_semantic_cache_invalidation() {
     );
 
     let dep_v1 = r#"
-import std.cmp
+import std.cmp;
 
 pub struct SortedBox<T: cmp.Ord> {
-    pub item: T;
+    pub item: T,
 }
 "#;
     let dep_v2_weakened = r#"
 pub struct SortedBox<T> {
-    pub item: T;
+    pub item: T,
 }
 "#;
     let app_src = r#"
-import std.cmp
-import dep
+import std.cmp;
+import dep;
 
 fn is_smaller<T>(a: dep.SortedBox<T>^, b: dep.SortedBox<T>^) -> bool {
-    return cmp.is_less(a.item.cmp(b.item^)) && !a.item.eq(b.item^)
+    return cmp.is_less(a.item.cmp(b.item^)) && !a.item.eq(b.item^);
 }
 
 fn main() -> i32 {
-    let a = dep.SortedBox { item: 10i32 }
-    let b = dep.SortedBox { item: 20i32 }
+    let a = dep.SortedBox { item: 10i32 };
+    let b = dep.SortedBox { item: 20i32 };
     if is_smaller(a^, b^) {
-        return 0
+        return 0;
     }
-    return 1
+    return 1;
 }
 "#;
 
@@ -1378,19 +1378,19 @@ fn method_where_bounds_on_host_generics_preserved_native() {
         "inherent_method_where_callable_rejected",
         r#"
 struct Host<T> {
-    value: T;
+    value: T,
 }
 
 impl<T> Host<T> {
     fn tag(self: Self^) -> i32 where T: Fn^(i32) -> i32 {
-        let _ = self
-        return 0
+        let _ = self;
+        return 0;
     }
 }
 
 fn main() -> i32 {
-    let h = Host { value: 42i32 }
-    return h.tag()
+    let h = Host { value: 42i32 };
+    return h.tag();
 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -1407,18 +1407,18 @@ trait Marker {
 }
 
 struct Boxed<T: Copy> {
-    value: T;
+    value: T,
 }
 
 impl<T> Boxed<T> {
     fn marked(self: Self^) -> i32 where T: Marker {
-        return self.value.mark()
+        return self.value.mark();
     }
 }
 
 fn main() -> i32 {
-    let b = Boxed { value: 1i32 }
-    return b.marked()
+    let b = Boxed { value: 1i32 };
+    return b.marked();
 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -1435,18 +1435,18 @@ trait Runner {
 }
 
 struct Holder<T> {
-    value: T;
+    value: T,
 }
 
 impl<T> Runner for Holder<T> {
     fn call_extra(self: Self^) -> i32 where T: Fn^(i32) -> i32 {
-        return (self.value)(1)
+        return (self.value)(1);
     }
 }
 
 fn main() -> i32 {
-    let h = Holder { value: 9i32 }
-    return h.call_extra()
+    let h = Holder { value: 9i32 };
+    return h.call_extra();
 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -1463,45 +1463,45 @@ trait Marker {
 }
 
 struct Good {
-    v: i32;
+    v: i32,
 }
 
 impl Marker for Good {
     fn mark(self: Self^) -> i32 {
-        return self.v + 10
+        return self.v + 10;
     }
 }
 
 struct Host<T> {
-    value: T;
+    value: T,
 }
 
 impl<T> Host<T> {
     fn tag(self: Self^) -> i32 where T: Fn^(i32) -> i32 {
-        return (self.value)(41)
+        return (self.value)(41);
     }
 }
 
 struct Boxed<T: Copy> {
-    value: T;
+    value: T,
 }
 
 impl<T> Boxed<T> {
     fn marked(self: Self^) -> i32 where T: Marker {
-        let copy_val = self.value
-        return copy_val.mark()
+        let copy_val = self.value;
+        return copy_val.mark();
     }
 }
 
-fn inc(x: i32) -> i32 => x + 1
+fn inc(x: i32) -> i32 => x + 1;
 
 fn main() -> i32 {
-    let h = Host { value: inc }
-    let b = Boxed { value: Good { v: 32 } }
+    let h = Host { value: inc };
+    let b = Boxed { value: Good { v: 32 } };
     if h.tag() == 42 && b.marked() == 42 {
-        return 0
+        return 0;
     }
-    return 1
+    return 1;
 }
 "#,
     );
@@ -1517,49 +1517,49 @@ fn generic_instantiation_dyn_default_method_fidelity_native() {
     let src = r#"
 pub trait Op {
     fn read(self: Self^) -> i32 {
-        return 100
+        return 100;
     }
 }
 
 pub struct Item<T> {
-    pub value: T;
+    pub value: T,
 }
 
 impl Op for Item<bool> {}
 
 impl Op for Item<i32> {
     fn read(self: Self^) -> i32 {
-        return self.value + 1
+        return self.value + 1;
     }
 }
 
 impl Op for Item<i64> {
     fn read(self: Self^) -> i32 {
-        return i32(self.value) + 200
+        return i32(self.value) + 200;
     }
 }
 
 fn call_op(x: Box<dyn Op>^) -> i32 {
-    return x.read()
+    return x.read();
 }
 
 fn main() -> i32 {
     let b_bool = box_new::<dyn Op>(Item::<bool> { value: true }) match {
         .ok(b) => b,
-        .err(_) => { return 10 },
-    }
+        .err(_) => { return 10; },
+    };
     let b_i32 = box_new::<dyn Op>(Item::<i32> { value: 41 }) match {
         .ok(b) => b,
-        .err(_) => { return 11 },
-    }
+        .err(_) => { return 11; },
+    };
     let b_i64 = box_new::<dyn Op>(Item::<i64> { value: 7i64 }) match {
         .ok(b) => b,
-        .err(_) => { return 12 },
-    }
+        .err(_) => { return 12; },
+    };
     if call_op(b_bool^) == 100 && call_op(b_i32^) == 42 && call_op(b_i64^) == 207 {
-        return 0
+        return 0;
     }
-    return 1
+    return 1;
 }
 "#;
     let main_path = write_source(&dir, "main.zil", src);
@@ -1687,69 +1687,69 @@ fn effective_sig_public_method_callable_bound_changes_fingerprint() {
 
     let src_v1 = r#"
 pub struct Host<T> {
-    pub value: T;
+    pub value: T,
 
     pub fn inline_apply<F: Fn~(i32) -> i32>(self: Self^, var f: F) -> i32 {
-        let _ = self
-        return f(1)
+        let _ = self;
+        return f(1);
     }
 }
 
 impl<T> Host<T> {
     pub fn apply<F: Fn~(i32) -> i32>(self: Self^, var f: F) -> i32 {
-        let _ = self
-        return f(2)
+        let _ = self;
+        return f(2);
     }
 }
 "#;
     let src_v2_impl_bound_tightened = r#"
 pub struct Host<T> {
-    pub value: T;
+    pub value: T,
 
     pub fn inline_apply<F: Fn~(i32) -> i32>(self: Self^, var f: F) -> i32 {
-        let _ = self
-        return f(1)
+        let _ = self;
+        return f(1);
     }
 }
 
 impl<T> Host<T> {
     pub fn apply<F: Fn^(i32) -> i32>(self: Self^, f: F) -> i32 {
-        let _ = self
-        return f(2)
+        let _ = self;
+        return f(2);
     }
 }
 "#;
     let src_v3_inline_bound_tightened = r#"
 pub struct Host<T> {
-    pub value: T;
+    pub value: T,
 
     pub fn inline_apply<F: Fn^(i32) -> i32>(self: Self^, f: F) -> i32 {
-        let _ = self
-        return f(1)
+        let _ = self;
+        return f(1);
     }
 }
 
 impl<T> Host<T> {
     pub fn apply<F: Fn~(i32) -> i32>(self: Self^, var f: F) -> i32 {
-        let _ = self
-        return f(2)
+        let _ = self;
+        return f(2);
     }
 }
 "#;
     let src_v4_private_body_only = r#"
 pub struct Host<T> {
-    pub value: T;
+    pub value: T,
 
     pub fn inline_apply<F: Fn~(i32) -> i32>(self: Self^, var f: F) -> i32 {
-        let _ = self
-        return f(10) + 1
+        let _ = self;
+        return f(10) + 1;
     }
 }
 
 impl<T> Host<T> {
     pub fn apply<F: Fn~(i32) -> i32>(self: Self^, var f: F) -> i32 {
-        let _ = self
-        return f(20) + 2
+        let _ = self;
+        return f(20) + 2;
     }
 }
 "#;
@@ -1812,32 +1812,32 @@ impl<T> Host<T> {
     // and adding a new specialization must not rename or remove existing keys.
     let spec_only_i32 = r#"
 pub struct Host<T> {
-    pub value: T;
+    pub value: T,
 }
 impl Host<i32> {
-    pub fn get(self: Self^) -> i32 { return self.value }
+    pub fn get(self: Self^) -> i32 { return self.value; }
 }
 "#;
     let spec_order_a = r#"
 pub struct Host<T> {
-    pub value: T;
+    pub value: T,
 }
 impl Host<i32> {
-    pub fn get(self: Self^) -> i32 { return self.value }
+    pub fn get(self: Self^) -> i32 { return self.value; }
 }
 impl Host<bool> {
-    pub fn get(self: Self^) -> bool { return self.value }
+    pub fn get(self: Self^) -> bool { return self.value; }
 }
 "#;
     let spec_order_b = r#"
 pub struct Host<T> {
-    pub value: T;
+    pub value: T,
 }
 impl Host<bool> {
-    pub fn get(self: Self^) -> bool { return self.value }
+    pub fn get(self: Self^) -> bool { return self.value; }
 }
 impl Host<i32> {
-    pub fn get(self: Self^) -> i32 { return self.value }
+    pub fn get(self: Self^) -> i32 { return self.value; }
 }
 "#;
     let sig_only_i32 = extract(spec_only_i32);
@@ -1879,20 +1879,20 @@ trait Visitor {
 }
 
 struct Node {
-    v: i32;
+    v: i32,
 }
 
 impl Visitor for Node {
     fn visit<F>(self: Self^, f: F) -> i32 {
-        let _ = self
-        let _ = f
-        return 0
+        let _ = self;
+        let _ = f;
+        return 0;
     }
 }
 
 fn main() -> i32 {
-    let node = Node { v: 1 }
-    return node.visit(42i32)
+    let node = Node { v: 1 };
+    return node.visit(42i32);
 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -1909,22 +1909,22 @@ trait Runner {
 }
 
 struct Holder<T> {
-    value: T;
+    value: T,
 }
 
 impl<T> Runner for Holder<T> {
     fn call_extra(self: Self^) -> i32 where T: Fn^(i32) -> i32 {
-        return (self.value)(1)
+        return (self.value)(1);
     }
 }
 
 fn run_generic<R: Runner>(r: R^) -> i32 {
-    return r.call_extra()
+    return r.call_extra();
 }
 
 fn main() -> i32 {
-    let h = Holder { value: 9i32 }
-    return run_generic(h^)
+    let h = Holder { value: 9i32 };
+    return run_generic(h^);
 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -1939,20 +1939,20 @@ trait Runner {
 }
 
 struct Holder<T> {
-    value: T;
+    value: T,
 }
 
 impl<T> Runner for Holder<T> {
     fn call_extra(self: Self^) -> i32 where T: Fn^(i32) -> i32 {
-        return (self.value)(1)
+        return (self.value)(1);
     }
 }
 
 fn main() -> i32 {
     box_new::<dyn Runner>(Holder { value: 9i32 }) match {
-        .ok(b) => { return b.call_extra() },
-        .err(_) => { return 1 },
-    }
+        .ok(b) => { return b.call_extra(); },
+        .err(_) => { return 1; },
+    };
 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -1969,16 +1969,16 @@ trait Mapper {
 }
 
 struct S {
-    v: i32;
+    v: i32,
 }
 
 impl Mapper for S {
     fn map_val<F: Fn^(i32) -> i32>(self: Self^, var f: F) -> i32 {
-        return f(self.v)
+        return f(self.v);
     }
 }
 
-fn main() -> i32 { return 0 }
+fn main() -> i32 { return 0; }
 "#,
         "E-GENERIC-ARGUMENT",
     );
@@ -1995,13 +1995,13 @@ trait Visitor {
 }
 
 struct Node {
-    v: i32;
+    v: i32,
 }
 
 impl Visitor for Node {
     fn visit<F>(self: Self^, f: F) -> i32 {
-        let _ = f
-        return self.v
+        let _ = f;
+        return self.v;
     }
 }
 
@@ -2010,35 +2010,35 @@ trait Runner {
 }
 
 struct Holder<T> {
-    value: T;
+    value: T,
 }
 
 impl<T: Fn^(i32) -> i32> Runner for Holder<T> {
     fn call_extra(self: Self^) -> i32 {
-        return (self.value)(41)
+        return (self.value)(41);
     }
 }
 
 fn run_generic<R: Runner>(r: R^) -> i32 {
-    return r.call_extra()
+    return r.call_extra();
 }
 
-fn inc(x: i32) -> i32 => x + 1
+fn inc(x: i32) -> i32 => x + 1;
 
 fn main() -> i32 {
-    let node = Node { v: 10 }
-    if node.visit(x => x + 1) != 10 { return 1 }
+    let node = Node { v: 10 };
+    if node.visit(x => x + 1) != 10 { return 1; }
 
-    let h = Holder { value: inc }
-    if h.call_extra() != 42 { return 2 }
-    if run_generic(h^) != 42 { return 3 }
+    let h = Holder { value: inc };
+    if h.call_extra() != 42 { return 2; }
+    if run_generic(h^) != 42 { return 3; }
 
     let bd = box_new::<dyn Runner>(Holder { value: inc }) match {
         .ok(b) => b,
-        .err(_) => { return 4 },
-    }
-    if bd.call_extra() != 42 { return 5 }
-    return 0
+        .err(_) => { return 4; },
+    };
+    if bd.call_extra() != 42 { return 5; }
+    return 0;
 }
 "#,
     );
@@ -2056,39 +2056,39 @@ fn dyn_fidelity_distinguishes_array_length_and_parameterized_trait_args_native()
     let arr_src = r#"
 pub trait Op {
     fn read(self: Self^) -> i32 {
-        return 100
+        return 100;
     }
 }
 
 pub struct Item<T> {
-    pub value: T;
+    pub value: T,
 }
 
 impl Op for Item<[i32; 2]> {}
 
 impl Op for Item<[i32; 3]> {
     fn read(self: Self^) -> i32 {
-        return self.value[0] + self.value[1] + self.value[2]
+        return self.value[0] + self.value[1] + self.value[2];
     }
 }
 
 fn call_op(x: Box<dyn Op>^) -> i32 {
-    return x.read()
+    return x.read();
 }
 
 fn main() -> i32 {
     let b2 = box_new::<dyn Op>(Item::<[i32; 2]> { value: [1i32, 2i32] }) match {
         .ok(b) => b,
-        .err(_) => { return 10 },
-    }
+        .err(_) => { return 10; },
+    };
     let b3 = box_new::<dyn Op>(Item::<[i32; 3]> { value: [10i32, 12i32, 20i32] }) match {
         .ok(b) => b,
-        .err(_) => { return 11 },
-    }
+        .err(_) => { return 11; },
+    };
     if call_op(b2^) == 100 && call_op(b3^) == 42 {
-        return 0
+        return 0;
     }
-    return 1
+    return 1;
 }
 "#;
     let arr_path = write_source(&dir, "arr_main.zil", arr_src);
@@ -2167,43 +2167,43 @@ fn main() -> i32 {
     let tr_src = r#"
 pub trait Op<T> {
     fn read(self: Self^) -> i32 {
-        return 100
+        return 100;
     }
 }
 
 pub struct Item {
-    pub v: i32;
+    pub v: i32,
 }
 
 impl Op<bool> for Item {}
 
 impl Op<i32> for Item {
     fn read(self: Self^) -> i32 {
-        return self.v + 1
+        return self.v + 1;
     }
 }
 
 fn call_bool(x: Box<dyn Op<bool>>^) -> i32 {
-    return x.read()
+    return x.read();
 }
 
 fn call_i32(x: Box<dyn Op<i32>>^) -> i32 {
-    return x.read()
+    return x.read();
 }
 
 fn main() -> i32 {
     let bb = box_new::<dyn Op<bool>>(Item { v: 7 }) match {
         .ok(b) => b,
-        .err(_) => { return 10 },
-    }
+        .err(_) => { return 10; },
+    };
     let bi = box_new::<dyn Op<i32>>(Item { v: 41 }) match {
         .ok(b) => b,
-        .err(_) => { return 11 },
-    }
+        .err(_) => { return 11; },
+    };
     if call_bool(bb^) == 100 && call_i32(bi^) == 42 {
-        return 0
+        return 0;
     }
-    return 1
+    return 1;
 }
 "#;
     let tr_path = write_source(&dir, "tr_main.zil", tr_src);
@@ -2282,24 +2282,24 @@ fn generic_trait_default_callable_method_and_version_isolation_native() {
     let ok_src = r#"
 trait Mapper<A> {
     fn apply<F: Fn^(A) -> i32>(self: Self^, value: A, f: F) -> i32 {
-        let _ = self
-        return f(value)
+        let _ = self;
+        return f(value);
     }
 }
 
 struct Node {
-    bias: i32;
+    bias: i32,
 }
 
 impl Mapper<i32> for Node {}
 
 fn main() -> i32 {
-    let n = Node { bias: 1 }
-    let r = n.apply(41i32, x => x + 1)
+    let n = Node { bias: 1 };
+    let r = n.apply(41i32, x => x + 1);
     if r == 42 {
-        return 0
+        return 0;
     }
-    return 1
+    return 1;
 }
 "#;
     let ok_path = write_source(&dir, "mapper_default_ok.zil", ok_src);
@@ -2313,20 +2313,20 @@ fn main() -> i32 {
         r#"
 trait Mapper<A> {
     fn apply<F: Fn^(A) -> i32>(self: Self^, value: A, f: F) -> i32 {
-        let _ = self
-        return f(value)
+        let _ = self;
+        return f(value);
     }
 }
 
 struct Node {
-    bias: i32;
+    bias: i32,
 }
 
 impl Mapper<i32> for Node {}
 
 fn main() -> i32 {
-    let n = Node { bias: 1 }
-    return n.apply(41i32, 99i32)
+    let n = Node { bias: 1 };
+    return n.apply(41i32, 99i32);
 }
 "#,
         "E-GENERIC-ARGUMENT",

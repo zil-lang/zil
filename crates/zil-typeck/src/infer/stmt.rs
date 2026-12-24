@@ -1,7 +1,14 @@
 use super::*;
 
 impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
-    pub(super) fn block(&mut self, b: &ast::Block) -> Expr {
+    pub(super) fn fn_block(
+        &mut self,
+        b: &ast::Block,
+        ret_ty: Ty,
+        forward_result_scope: bool,
+    ) -> Expr {
+        let unit = self.types.unit();
+        let never = self.types.never();
         self.scopes.push(Vec::new());
         let mut stmts = Vec::new();
         let mut diverges = false;
@@ -19,9 +26,131 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 stmts.push(stmt);
             }
         }
+        if let Some(tail) = &b.tail {
+            let saved_ov = self.override_target_scope;
+            if forward_result_scope && let Some(r_idx) = self.decl.result_scope_param {
+                self.override_target_scope = Some(ResolvedScope {
+                    target: ScopeTarget::ParamArena(r_idx),
+                    region: Some(r_idx),
+                    addr: ScopeAddrSpec::Param(r_idx),
+                });
+            }
+            let val = self.infer_expected(tail, ret_ty);
+            self.override_target_scope = saved_ov;
+            let norm_ret = self.normalize(ret_ty);
+            let is_unit_fallthrough_cf = self.types.shallow(val.ty) == unit
+                && matches!(
+                    tail.kind,
+                    ast::ExprKind::If {
+                        else_body: None,
+                        ..
+                    } | ast::ExprKind::While { .. }
+                        | ast::ExprKind::For { .. }
+                );
+            let ret_accepts_unit = norm_ret == unit
+                || matches!(self.types.data(norm_ret), TyData::Var(_))
+                || matches!(
+                    *self.types.data(norm_ret),
+                    TyData::ErrorUnion { ok, .. } if self.types.shallow(ok) == unit
+                );
+            if self.types.is_never(val.ty) {
+                stmts.push(Stmt::Expr(val));
+                diverges = true;
+            } else if is_unit_fallthrough_cf && !ret_accepts_unit {
+                stmts.push(Stmt::Expr(val));
+            } else {
+                let coerced = self.coerce_value(val, ret_ty, tail.span);
+                stmts.push(Stmt::Expr(Expr {
+                    kind: ExprKind::Return(Some(Box::new(coerced))),
+                    ty: never,
+                    span: tail.span,
+                }));
+                diverges = true;
+            }
+        } else if !diverges {
+            let norm_ret = self.normalize(ret_ty);
+            if let TyData::ErrorUnion { ok, .. } = *self.types.data(norm_ret)
+                && self.types.shallow(ok) == unit
+            {
+                let ok_unit = Expr {
+                    kind: ExprKind::ErrorInject {
+                        ok: true,
+                        value: Box::new(Expr {
+                            kind: ExprKind::Lit(Lit::Unit),
+                            ty: unit,
+                            span: b.span,
+                        }),
+                    },
+                    ty: ret_ty,
+                    span: b.span,
+                };
+                stmts.push(Stmt::Expr(Expr {
+                    kind: ExprKind::Return(Some(Box::new(ok_unit))),
+                    ty: never,
+                    span: b.span,
+                }));
+                diverges = true;
+            }
+        }
+        self.scopes.pop();
+        let ty = if diverges { never } else { unit };
+        Expr {
+            kind: ExprKind::Block(stmts),
+            ty,
+            span: b.span,
+        }
+    }
+
+    pub(super) fn block(&mut self, b: &ast::Block) -> Expr {
+        let unit = self.types.unit();
+        let expr = self.block_value(b, None);
+        if !self.types.is_never(expr.ty) && !self.types.is_error(expr.ty) {
+            let span = b.tail.as_ref().map_or(b.span, |t| t.span);
+            self.coerce(&expr, unit, span);
+        }
+        expr
+    }
+
+    pub(super) fn block_value(&mut self, b: &ast::Block, expected: Option<Ty>) -> Expr {
+        self.scopes.push(Vec::new());
+        let mut stmts = Vec::new();
+        let mut diverges = false;
+        for s in &b.statements {
+            let stmt = self.stmt(s);
+            let ty = match &stmt {
+                Some(Stmt::Expr(e)) => Some(e.ty),
+                Some(Stmt::Let { init, .. }) => Some(init.ty),
+                Some(Stmt::Defer(_)) | None => None,
+            };
+            if ty.is_some_and(|t| self.types.is_never(t)) {
+                diverges = true;
+            }
+            if let Some(stmt) = stmt {
+                stmts.push(stmt);
+            }
+        }
+        let tail_ty = if let Some(tail) = &b.tail {
+            let expr = match expected {
+                Some(exp) => {
+                    let e = self.infer_expected(tail, exp);
+                    self.coerce_value(e, exp, tail.span)
+                }
+                None => self.infer(tail),
+            };
+            if self.types.is_never(expr.ty) {
+                diverges = true;
+            }
+            let ty = expr.ty;
+            stmts.push(Stmt::Expr(expr));
+            Some(ty)
+        } else {
+            None
+        };
         self.scopes.pop();
         let ty = if diverges {
             self.types.never()
+        } else if let Some(t) = tail_ty {
+            t
         } else {
             self.types.unit()
         };
@@ -34,10 +163,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
 
     pub(super) fn stmt(&mut self, s: &ast::Stmt) -> Option<Stmt> {
         let span = s.span;
-        let never = self.types.never();
         let unit = self.types.unit();
         let e = |kind, ty| Some(Stmt::Expr(Expr { kind, ty, span }));
         match &s.kind {
+            ast::StmtKind::Empty => None,
             ast::StmtKind::Binding {
                 mutable,
                 pattern,
@@ -83,194 +212,17 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
                 Some(Stmt::Let { pattern, init })
             }
-            ast::StmtKind::Return(value) => {
-                if self.in_select_candidate {
-                    self.error(
-                        diag::LOOP_CONTROL,
+            ast::StmtKind::Discard(value) => {
+                let init = self.infer(value);
+                let ty = init.ty;
+                Some(Stmt::Let {
+                    pattern: Pat {
+                        kind: PatKind::Wild,
+                        ty,
                         span,
-                        "cannot `return` out of a `select` candidate expression (`zil_async.md §7.2`)",
-                    );
-                    return None;
-                }
-                if !self.meta_yield_stack.is_empty() {
-                    self.error(
-                        diag::LOOP_CONTROL,
-                        span,
-                        "cannot `return` inside a `#{ ... }` compile-time block; use `yield` instead",
-                    );
-                    return None;
-                }
-                if self.defer_depth > 0 {
-                    self.error(
-                        diag::LOOP_CONTROL,
-                        span,
-                        "cannot `return` out of a `defer` block",
-                    );
-                    return None;
-                }
-                let result = self.ret_ty;
-                let saved_ov = self.override_target_scope;
-                if let Some(r_idx) = self.decl.result_scope_param {
-                    self.override_target_scope = Some(ResolvedScope {
-                        target: ScopeTarget::ParamArena(r_idx),
-                        region: Some(r_idx),
-                        addr: ScopeAddrSpec::Param(r_idx),
-                    });
-                }
-                let value = match value {
-                    Some(v) => {
-                        let inferred = self.infer_expected(v, result);
-                        let v = self.coerce_value(inferred, result, span);
-                        Some(Box::new(v))
-                    }
-                    None => {
-                        if self.types.unify(result, unit).is_err() {
-                            self.error(diag::TYPE_MISMATCH, span, "a value must be returned");
-                        }
-                        None
-                    }
-                };
-                self.override_target_scope = saved_ov;
-                e(ExprKind::Return(value), never)
-            }
-            ast::StmtKind::Break(label) | ast::StmtKind::Continue(label) => {
-                let is_break = matches!(s.kind, ast::StmtKind::Break(_));
-                let up = self.resolve_loop_target(label.as_deref(), is_break, span);
-                let kind = if is_break {
-                    ExprKind::Break(up)
-                } else {
-                    ExprKind::Continue(up)
-                };
-                e(kind, never)
-            }
-            ast::StmtKind::If {
-                condition,
-                then_body,
-                else_body,
-            } => Some(Stmt::Expr(self.if_stmt(
-                condition,
-                then_body,
-                else_body.as_ref(),
-                span,
-            ))),
-            ast::StmtKind::While {
-                label,
-                condition,
-                body,
-            } => {
-                self.loop_stack.push(label.clone());
-                let (loop_expr, arena_init) = match condition {
-                    ast::Condition::Expression(c) => {
-                        let cond = self.infer(c);
-                        let b = self.types.bool();
-                        self.coerce(&cond, b, c.span);
-                        self.push_iter_scope();
-                        let body = self.block(body);
-                        let (body, arena_init) = self.finish_iter_body(body);
-                        let (out, ty) = if matches!(cond.kind, ExprKind::Lit(Lit::Bool(true))) {
-                            let ty = if contains_break(&body) { unit } else { never };
-                            (ExprKind::Loop(Box::new(body)), ty)
-                        } else {
-                            (
-                                ExprKind::While {
-                                    cond: Box::new(cond),
-                                    body: Box::new(body),
-                                },
-                                unit,
-                            )
-                        };
-                        (
-                            Expr {
-                                kind: out,
-                                ty,
-                                span,
-                            },
-                            arena_init,
-                        )
-                    }
-                    ast::Condition::Let { pattern, value } => {
-                        // loop { match value { pattern => body, _ => break } }
-                        let scrutinee = self.infer(value);
-                        let scrut_scope = self.infer_expr_scope(&scrutinee);
-                        self.push_iter_scope();
-                        self.scopes.push(Vec::new());
-                        let pat = self.pattern(pattern, scrutinee.ty, false);
-                        if let Some(rs) = scrut_scope {
-                            self.record_pat_scope(&pat, rs);
-                        }
-                        let body = self.block(body);
-                        self.scopes.pop();
-                        let (body, arena_init) = self.finish_iter_body(body);
-                        let wild = Pat {
-                            kind: PatKind::Wild,
-                            ty: scrutinee.ty,
-                            span: pattern.span,
-                        };
-                        let brk = Expr {
-                            kind: ExprKind::Break(0),
-                            ty: never,
-                            span,
-                        };
-                        let m = Expr {
-                            kind: ExprKind::Match {
-                                scrutinee: Box::new(scrutinee),
-                                arms: vec![
-                                    Arm {
-                                        pattern: pat,
-                                        guard: None,
-                                        guard_refs: Vec::new(),
-                                        body,
-                                        span,
-                                    },
-                                    Arm {
-                                        pattern: wild,
-                                        guard: None,
-                                        guard_refs: Vec::new(),
-                                        body: brk,
-                                        span,
-                                    },
-                                ],
-                            },
-                            ty: unit,
-                            span,
-                        };
-                        (
-                            Expr {
-                                kind: ExprKind::Loop(Box::new(m)),
-                                ty: unit,
-                                span,
-                            },
-                            arena_init,
-                        )
-                    }
-                };
-                self.loop_stack.pop();
-                let final_expr = if let Some((aid, addr)) = arena_init {
-                    self.wrap_with_arena_init(aid, addr, loop_expr)
-                } else {
-                    loop_expr
-                };
-                Some(Stmt::Expr(final_expr))
-            }
-            ast::StmtKind::Loop { label, body } => {
-                self.loop_stack.push(label.clone());
-                self.push_iter_scope();
-                let body = self.block(body);
-                let (body, arena_init) = self.finish_iter_body(body);
-                self.loop_stack.pop();
-                // A loop without `break` never finishes.
-                let ty = if contains_break(&body) { unit } else { never };
-                let loop_expr = Expr {
-                    kind: ExprKind::Loop(Box::new(body)),
-                    ty,
-                    span,
-                };
-                let final_expr = if let Some((aid, addr)) = arena_init {
-                    self.wrap_with_arena_init(aid, addr, loop_expr)
-                } else {
-                    loop_expr
-                };
-                Some(Stmt::Expr(final_expr))
+                    },
+                    init,
+                })
             }
             ast::StmtKind::Assign { target, op, value } => {
                 let bin = match op {
@@ -458,30 +410,21 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 };
                 Some(Stmt::Expr(block_expr))
             }
-            ast::StmtKind::Expression(x) => Some(Stmt::Expr(self.infer(x))),
-            ast::StmtKind::Yield(val_expr) => {
-                if self.meta_yield_stack.is_empty() {
-                    self.error(
-                        diag::LOOP_CONTROL,
-                        span,
-                        "`yield` is only allowed inside a `#{ ... }` compile-time block",
-                    );
-                    return None;
-                }
-                let expected = self.meta_yield_stack.last().and_then(|s| s.yield_ty);
-                let val = if let Some(exp) = expected {
-                    let inferred = self.infer_expected(val_expr, exp);
-                    self.coerce_value(inferred, exp, val_expr.span)
-                } else {
-                    self.infer(val_expr)
-                };
-                if let Some(state) = self.meta_yield_stack.last_mut() {
-                    if state.yield_ty.is_none() {
-                        state.yield_ty = Some(val.ty);
+            ast::StmtKind::Expression { expr: x, has_semi } => {
+                let expr = self.infer(x);
+                if *has_semi {
+                    let norm = self.normalize(expr.ty);
+                    if matches!(self.types.data(norm), TyData::ErrorUnion { .. }) {
+                        self.error(
+                            diag::UNUSED_ERROR_UNION,
+                            span,
+                            "error union value must be used; handle with `!`, `match`, `??`, or explicitly discard with `_ = ...;`",
+                        );
                     }
-                    state.has_yield = true;
+                } else if !self.types.is_never(expr.ty) && !self.types.is_error(expr.ty) {
+                    self.coerce(&expr, unit, span);
                 }
-                e(ExprKind::Return(Some(Box::new(val))), never)
+                Some(Stmt::Expr(expr))
             }
             ast::StmtKind::Defer(block) => {
                 if self.defer_depth > 0 {
@@ -492,250 +435,22 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     );
                     return None;
                 }
-                let saved_loop = std::mem::take(&mut self.loop_stack);
+                let saved_targets = std::mem::take(&mut self.break_targets);
                 self.defer_depth += 1;
                 let expr = if block.statements.len() == 1
-                    && let ast::StmtKind::Expression(act) = &block.statements[0].kind
-                    && let ast::ExprKind::Closure {
-                        params,
-                        body: ast::ArrowBody::Block(inner),
-                        ..
-                    } = &act.kind
+                    && block.tail.is_none()
+                    && let ast::StmtKind::Expression { expr: act, .. } = &block.statements[0].kind
+                    && let ast::ExprKind::Closure { params, body, .. } = &act.kind
                     && params.is_empty()
+                    && let ast::ExprKind::Block { block: inner, .. } = &body.kind
                 {
                     self.block(inner)
                 } else {
                     self.block(block)
                 };
                 self.defer_depth -= 1;
-                self.loop_stack = saved_loop;
+                self.break_targets = saved_targets;
                 Some(Stmt::Defer(expr))
-            }
-            ast::StmtKind::For {
-                label,
-                pattern,
-                iterable,
-                body,
-            } => {
-                if let ast::ExprKind::Binary {
-                    op: op @ (ast::BinaryOp::Range | ast::BinaryOp::RangeInclusive),
-                    left,
-                    right,
-                } = &iterable.kind
-                {
-                    let inclusive = *op == ast::BinaryOp::RangeInclusive;
-                    let start_expr = self.infer(left);
-                    let end_expr = self.infer(right);
-                    let iter_ty = start_expr.ty;
-                    let end_expr = self.coerce_value(end_expr, iter_ty, right.span);
-
-                    self.scopes.push(Vec::new());
-                    let cur_local = self.declare("__for_cur", iter_ty, true, left.span);
-                    let end_local = self.declare("__for_end", iter_ty, false, right.span);
-                    let bool_ty = self.types.bool();
-                    let done_local = if inclusive {
-                        Some(self.declare("__for_done", bool_ty, true, iterable.span))
-                    } else {
-                        None
-                    };
-
-                    let cur_place = Expr {
-                        kind: ExprKind::Local(cur_local),
-                        ty: iter_ty,
-                        span: left.span,
-                    };
-                    let end_place = Expr {
-                        kind: ExprKind::Local(end_local),
-                        ty: iter_ty,
-                        span: right.span,
-                    };
-                    let cond = if let Some(dl) = done_local {
-                        Expr {
-                            kind: ExprKind::Local(dl),
-                            ty: bool_ty,
-                            span: iterable.span,
-                        }
-                    } else {
-                        Expr {
-                            kind: ExprKind::Binary {
-                                op: BinOp::Ge,
-                                lhs: Box::new(cur_place.clone()),
-                                rhs: Box::new(end_place.clone()),
-                            },
-                            ty: bool_ty,
-                            span: iterable.span,
-                        }
-                    };
-                    let break_stmt = Stmt::Expr(Expr {
-                        kind: ExprKind::If {
-                            cond: Box::new(cond),
-                            then: Box::new(Expr {
-                                kind: ExprKind::Block(vec![Stmt::Expr(Expr {
-                                    kind: ExprKind::Break(0),
-                                    ty: never,
-                                    span: iterable.span,
-                                })]),
-                                ty: unit,
-                                span: iterable.span,
-                            }),
-                            otherwise: None,
-                        },
-                        ty: unit,
-                        span: iterable.span,
-                    });
-
-                    self.scopes.push(Vec::new());
-                    let pat = self.pattern(pattern, iter_ty, false);
-                    let bind_stmt = Stmt::Let {
-                        pattern: pat,
-                        init: cur_place.clone(),
-                    };
-                    let one_ty = self.types.fresh(VarKind::Int);
-                    let _ = self.types.unify(one_ty, iter_ty);
-                    let inc_only = Expr {
-                        kind: ExprKind::Assign {
-                            place: Box::new(cur_place.clone()),
-                            op: Some(BinOp::Add),
-                            value: Box::new(Expr {
-                                kind: ExprKind::Lit(Lit::Int(1)),
-                                ty: iter_ty,
-                                span: iterable.span,
-                            }),
-                        },
-                        ty: unit,
-                        span: iterable.span,
-                    };
-                    let inc_stmt = if let Some(dl) = done_local {
-                        Stmt::Expr(Expr {
-                            kind: ExprKind::If {
-                                cond: Box::new(Expr {
-                                    kind: ExprKind::Binary {
-                                        op: BinOp::Eq,
-                                        lhs: Box::new(cur_place.clone()),
-                                        rhs: Box::new(end_place.clone()),
-                                    },
-                                    ty: bool_ty,
-                                    span: iterable.span,
-                                }),
-                                then: Box::new(Expr {
-                                    kind: ExprKind::Block(vec![Stmt::Expr(Expr {
-                                        kind: ExprKind::Assign {
-                                            place: Box::new(Expr {
-                                                kind: ExprKind::Local(dl),
-                                                ty: bool_ty,
-                                                span: iterable.span,
-                                            }),
-                                            op: None,
-                                            value: Box::new(Expr {
-                                                kind: ExprKind::Lit(Lit::Bool(true)),
-                                                ty: bool_ty,
-                                                span: iterable.span,
-                                            }),
-                                        },
-                                        ty: unit,
-                                        span: iterable.span,
-                                    })]),
-                                    ty: unit,
-                                    span: iterable.span,
-                                }),
-                                otherwise: Some(Box::new(Expr {
-                                    kind: ExprKind::Block(vec![Stmt::Expr(inc_only)]),
-                                    ty: unit,
-                                    span: iterable.span,
-                                })),
-                            },
-                            ty: unit,
-                            span: iterable.span,
-                        })
-                    } else {
-                        Stmt::Expr(inc_only)
-                    };
-
-                    self.loop_stack.push(label.clone());
-                    self.push_iter_scope();
-                    let body_expr = self.block(body);
-                    let (body_expr, arena_init) = self.finish_iter_body(body_expr);
-                    self.loop_stack.pop();
-                    self.scopes.pop();
-
-                    let loop_expr = Expr {
-                        kind: ExprKind::Loop(Box::new(Expr {
-                            kind: ExprKind::Block(vec![
-                                break_stmt,
-                                bind_stmt,
-                                inc_stmt,
-                                Stmt::Expr(body_expr),
-                            ]),
-                            ty: unit,
-                            span: body.span,
-                        })),
-                        ty: unit,
-                        span,
-                    };
-                    let loop_expr = if let Some((aid, addr)) = arena_init {
-                        self.wrap_with_arena_init(aid, addr, loop_expr)
-                    } else {
-                        loop_expr
-                    };
-                    self.scopes.pop();
-
-                    let mut outer_stmts = vec![
-                        Stmt::Let {
-                            pattern: Pat {
-                                kind: PatKind::Binding(cur_local),
-                                ty: iter_ty,
-                                span: left.span,
-                            },
-                            init: start_expr,
-                        },
-                        Stmt::Let {
-                            pattern: Pat {
-                                kind: PatKind::Binding(end_local),
-                                ty: iter_ty,
-                                span: right.span,
-                            },
-                            init: end_expr,
-                        },
-                    ];
-                    if let Some(dl) = done_local {
-                        outer_stmts.push(Stmt::Let {
-                            pattern: Pat {
-                                kind: PatKind::Binding(dl),
-                                ty: bool_ty,
-                                span: iterable.span,
-                            },
-                            init: Expr {
-                                kind: ExprKind::Binary {
-                                    op: BinOp::Gt,
-                                    lhs: Box::new(cur_place),
-                                    rhs: Box::new(end_place),
-                                },
-                                ty: bool_ty,
-                                span: iterable.span,
-                            },
-                        });
-                    }
-                    outer_stmts.push(Stmt::Expr(loop_expr));
-                    let outer_block = Expr {
-                        kind: ExprKind::Block(outer_stmts),
-                        ty: unit,
-                        span,
-                    };
-                    Some(Stmt::Expr(outer_block))
-                } else {
-                    self.infer_collection_for(label.as_ref(), pattern, iterable, body, span)
-                }
-            }
-            ast::StmtKind::Unsafe(b) => {
-                self.in_unsafe += 1;
-                let expr = self.block(b);
-                self.in_unsafe -= 1;
-                let ty = expr.ty;
-                Some(Stmt::Expr(Expr {
-                    kind: ExprKind::UnsafeBlock(Box::new(expr)),
-                    ty,
-                    span,
-                }))
             }
             ast::StmtKind::Meta(_) => {
                 self.unsupported("meta statements", span);
@@ -744,61 +459,491 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
     }
 
-    pub(super) fn if_stmt(
+    pub(super) fn infer_while_expr(
         &mut self,
+        label: Option<&String>,
         condition: &ast::Condition,
-        then_body: &ast::Block,
-        else_body: Option<&ast::ElseBranch>,
+        body: &ast::Block,
         span: Span,
     ) -> Expr {
         let unit = self.types.unit();
-        let otherwise = else_body.map(|b| match b {
-            ast::ElseBranch::Block(b) => self.block(b),
-            ast::ElseBranch::If(s) => match self.stmt(s) {
-                Some(Stmt::Expr(e)) => e,
-                Some(Stmt::Let { .. } | Stmt::Defer(_)) | None => self.err_expr(s.span),
-            },
-        });
+        let never = self.types.never();
+        self.break_targets
+            .push(BreakTarget::while_or_for(label.cloned(), unit));
+        let (loop_expr, arena_init) = match condition {
+            ast::Condition::Expression(c) => {
+                let cond = self.infer(c);
+                let b = self.types.bool();
+                self.coerce(&cond, b, c.span);
+                self.push_iter_scope();
+                let body = self.block(body);
+                let (body, arena_init) = self.finish_iter_body(body);
+                let has_break = self.break_targets.last().is_some_and(|t| t.has_break);
+                let (out, ty) = if matches!(cond.kind, ExprKind::Lit(Lit::Bool(true))) {
+                    let ty = if has_break { unit } else { never };
+                    (ExprKind::Loop(Box::new(body)), ty)
+                } else {
+                    (
+                        ExprKind::While {
+                            cond: Box::new(cond),
+                            body: Box::new(body),
+                        },
+                        unit,
+                    )
+                };
+                (
+                    Expr {
+                        kind: out,
+                        ty,
+                        span,
+                    },
+                    arena_init,
+                )
+            }
+            ast::Condition::Let { pattern, value } => {
+                // loop { match value { pattern => body, _ => break } }
+                let scrutinee = self.infer(value);
+                let scrut_scope = self.infer_expr_scope(&scrutinee);
+                self.push_iter_scope();
+                self.scopes.push(Vec::new());
+                let pat = self.pattern(pattern, scrutinee.ty, false);
+                if let Some(rs) = scrut_scope {
+                    self.record_pat_scope(&pat, rs);
+                }
+                let body = self.block(body);
+                self.scopes.pop();
+                let (body, arena_init) = self.finish_iter_body(body);
+                let wild = Pat {
+                    kind: PatKind::Wild,
+                    ty: scrutinee.ty,
+                    span: pattern.span,
+                };
+                let brk = Expr {
+                    kind: ExprKind::Break(0, None),
+                    ty: never,
+                    span,
+                };
+                let m = Expr {
+                    kind: ExprKind::Match {
+                        scrutinee: Box::new(scrutinee),
+                        arms: vec![
+                            Arm {
+                                pattern: pat,
+                                guard: None,
+                                guard_refs: Vec::new(),
+                                body,
+                                span,
+                            },
+                            Arm {
+                                pattern: wild,
+                                guard: None,
+                                guard_refs: Vec::new(),
+                                body: brk,
+                                span,
+                            },
+                        ],
+                    },
+                    ty: unit,
+                    span,
+                };
+                (
+                    Expr {
+                        kind: ExprKind::Loop(Box::new(m)),
+                        ty: unit,
+                        span,
+                    },
+                    arena_init,
+                )
+            }
+        };
+        self.break_targets.pop();
+        if let Some((aid, addr)) = arena_init {
+            self.wrap_with_arena_init(aid, addr, loop_expr)
+        } else {
+            loop_expr
+        }
+    }
+
+    pub(super) fn infer_loop_expr(
+        &mut self,
+        label: Option<&String>,
+        body: &ast::Block,
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Expr {
+        let unit = self.types.unit();
+        let never = self.types.never();
+        self.break_targets
+            .push(BreakTarget::loop_target(label.cloned(), expected));
+        self.push_iter_scope();
+        let body = self.block(body);
+        let (body, arena_init) = self.finish_iter_body(body);
+        let target = self.break_targets.pop().expect("balanced break_targets");
+        let ty = if target.has_break {
+            target.break_ty.unwrap_or(unit)
+        } else {
+            never
+        };
+        let loop_expr = Expr {
+            kind: ExprKind::Loop(Box::new(body)),
+            ty,
+            span,
+        };
+        if let Some((aid, addr)) = arena_init {
+            self.wrap_with_arena_init(aid, addr, loop_expr)
+        } else {
+            loop_expr
+        }
+    }
+
+    pub(super) fn infer_for_expr(
+        &mut self,
+        label: Option<&String>,
+        pattern: &ast::Pattern,
+        iterable: &ast::Expr,
+        body: &ast::Block,
+        span: Span,
+    ) -> Expr {
+        let unit = self.types.unit();
+        let never = self.types.never();
+        if let ast::ExprKind::Binary {
+            op: op @ (ast::BinaryOp::Range | ast::BinaryOp::RangeInclusive),
+            left,
+            right,
+        } = &iterable.kind
+        {
+            let inclusive = *op == ast::BinaryOp::RangeInclusive;
+            let start_expr = self.infer(left);
+            let end_expr = self.infer(right);
+            let iter_ty = start_expr.ty;
+            let end_expr = self.coerce_value(end_expr, iter_ty, right.span);
+
+            self.scopes.push(Vec::new());
+            let cur_local = self.declare("__for_cur", iter_ty, true, left.span);
+            let end_local = self.declare("__for_end", iter_ty, false, right.span);
+            let bool_ty = self.types.bool();
+            let done_local = if inclusive {
+                Some(self.declare("__for_done", bool_ty, true, iterable.span))
+            } else {
+                None
+            };
+
+            let cur_place = Expr {
+                kind: ExprKind::Local(cur_local),
+                ty: iter_ty,
+                span: left.span,
+            };
+            let end_place = Expr {
+                kind: ExprKind::Local(end_local),
+                ty: iter_ty,
+                span: right.span,
+            };
+            let cond = if let Some(dl) = done_local {
+                Expr {
+                    kind: ExprKind::Local(dl),
+                    ty: bool_ty,
+                    span: iterable.span,
+                }
+            } else {
+                Expr {
+                    kind: ExprKind::Binary {
+                        op: BinOp::Ge,
+                        lhs: Box::new(cur_place.clone()),
+                        rhs: Box::new(end_place.clone()),
+                    },
+                    ty: bool_ty,
+                    span: iterable.span,
+                }
+            };
+            let break_stmt = Stmt::Expr(Expr {
+                kind: ExprKind::If {
+                    cond: Box::new(cond),
+                    then: Box::new(Expr {
+                        kind: ExprKind::Block(vec![Stmt::Expr(Expr {
+                            kind: ExprKind::Break(0, None),
+                            ty: never,
+                            span: iterable.span,
+                        })]),
+                        ty: unit,
+                        span: iterable.span,
+                    }),
+                    otherwise: None,
+                },
+                ty: unit,
+                span: iterable.span,
+            });
+
+            self.scopes.push(Vec::new());
+            let pat = self.pattern(pattern, iter_ty, false);
+            let bind_stmt = Stmt::Let {
+                pattern: pat,
+                init: cur_place.clone(),
+            };
+            let one_ty = self.types.fresh(VarKind::Int);
+            let _ = self.types.unify(one_ty, iter_ty);
+            let inc_only = Expr {
+                kind: ExprKind::Assign {
+                    place: Box::new(cur_place.clone()),
+                    op: Some(BinOp::Add),
+                    value: Box::new(Expr {
+                        kind: ExprKind::Lit(Lit::Int(1)),
+                        ty: iter_ty,
+                        span: iterable.span,
+                    }),
+                },
+                ty: unit,
+                span: iterable.span,
+            };
+            let inc_stmt = if let Some(dl) = done_local {
+                Stmt::Expr(Expr {
+                    kind: ExprKind::If {
+                        cond: Box::new(Expr {
+                            kind: ExprKind::Binary {
+                                op: BinOp::Eq,
+                                lhs: Box::new(cur_place.clone()),
+                                rhs: Box::new(end_place.clone()),
+                            },
+                            ty: bool_ty,
+                            span: iterable.span,
+                        }),
+                        then: Box::new(Expr {
+                            kind: ExprKind::Block(vec![Stmt::Expr(Expr {
+                                kind: ExprKind::Assign {
+                                    place: Box::new(Expr {
+                                        kind: ExprKind::Local(dl),
+                                        ty: bool_ty,
+                                        span: iterable.span,
+                                    }),
+                                    op: None,
+                                    value: Box::new(Expr {
+                                        kind: ExprKind::Lit(Lit::Bool(true)),
+                                        ty: bool_ty,
+                                        span: iterable.span,
+                                    }),
+                                },
+                                ty: unit,
+                                span: iterable.span,
+                            })]),
+                            ty: unit,
+                            span: iterable.span,
+                        }),
+                        otherwise: Some(Box::new(Expr {
+                            kind: ExprKind::Block(vec![Stmt::Expr(inc_only)]),
+                            ty: unit,
+                            span: iterable.span,
+                        })),
+                    },
+                    ty: unit,
+                    span: iterable.span,
+                })
+            } else {
+                Stmt::Expr(inc_only)
+            };
+
+            self.break_targets
+                .push(BreakTarget::while_or_for(label.cloned(), unit));
+            self.push_iter_scope();
+            let body_expr = self.block(body);
+            let (body_expr, arena_init) = self.finish_iter_body(body_expr);
+            self.break_targets.pop();
+            self.scopes.pop();
+
+            let loop_expr = Expr {
+                kind: ExprKind::Loop(Box::new(Expr {
+                    kind: ExprKind::Block(vec![
+                        break_stmt,
+                        bind_stmt,
+                        inc_stmt,
+                        Stmt::Expr(body_expr),
+                    ]),
+                    ty: unit,
+                    span: body.span,
+                })),
+                ty: unit,
+                span,
+            };
+            let loop_expr = if let Some((aid, addr)) = arena_init {
+                self.wrap_with_arena_init(aid, addr, loop_expr)
+            } else {
+                loop_expr
+            };
+            self.scopes.pop();
+
+            let mut outer_stmts = vec![
+                Stmt::Let {
+                    pattern: Pat {
+                        kind: PatKind::Binding(cur_local),
+                        ty: iter_ty,
+                        span: left.span,
+                    },
+                    init: start_expr,
+                },
+                Stmt::Let {
+                    pattern: Pat {
+                        kind: PatKind::Binding(end_local),
+                        ty: iter_ty,
+                        span: right.span,
+                    },
+                    init: end_expr,
+                },
+            ];
+            if let Some(dl) = done_local {
+                outer_stmts.push(Stmt::Let {
+                    pattern: Pat {
+                        kind: PatKind::Binding(dl),
+                        ty: bool_ty,
+                        span: iterable.span,
+                    },
+                    init: Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::Gt,
+                            lhs: Box::new(cur_place),
+                            rhs: Box::new(end_place),
+                        },
+                        ty: bool_ty,
+                        span: iterable.span,
+                    },
+                });
+            }
+            outer_stmts.push(Stmt::Expr(loop_expr));
+            Expr {
+                kind: ExprKind::Block(outer_stmts),
+                ty: unit,
+                span,
+            }
+        } else {
+            self.infer_collection_for(label, pattern, iterable, body, span)
+        }
+    }
+
+    pub(super) fn infer_if_expr(
+        &mut self,
+        condition: &ast::Condition,
+        then_body: &ast::Block,
+        else_body: Option<&ast::Expr>,
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Expr {
+        let unit = self.types.unit();
+        let (is_own_opaque, is_own_callable) = if let Some(exp) = expected {
+            let et = self.normalize(exp);
+            let data = self.types.data(et);
+            if let TyData::OpaqueReturn { owner, .. } = data
+                && *owner == self.fn_ref
+            {
+                (true, false)
+            } else if let TyData::ImplCallable { owner, .. } = data
+                && *owner == self.fn_ref
+            {
+                (true, true)
+            } else {
+                (false, false)
+            }
+        } else {
+            (false, false)
+        };
+        let branch_expected = if is_own_opaque {
+            if is_own_callable { expected } else { None }
+        } else {
+            expected
+        };
+        let coerce_branch = !is_own_opaque;
         match condition {
             ast::Condition::Expression(c) => {
                 let cond = self.infer(c);
                 let b = self.types.bool();
                 self.coerce(&cond, b, c.span);
-                let then = self.block(then_body);
-                let ty = match &otherwise {
-                    Some(o) if self.types.is_never(then.ty) && self.types.is_never(o.ty) => {
-                        self.types.never()
+                match else_body {
+                    Some(else_expr_ast) => {
+                        let mut then = self.block_value(then_body, branch_expected);
+                        if coerce_branch && let Some(exp) = expected {
+                            then = self.coerce_value(then, exp, then_body.span);
+                        }
+                        let else_hint = branch_expected.or_else(|| {
+                            (!self.types.is_never(then.ty) && !self.types.is_error(then.ty))
+                                .then_some(then.ty)
+                        });
+                        let mut otherwise = match else_hint {
+                            Some(hint) => self.infer_expected(else_expr_ast, hint),
+                            None => self.infer(else_expr_ast),
+                        };
+                        if coerce_branch && let Some(exp) = expected {
+                            otherwise = self.coerce_value(otherwise, exp, else_expr_ast.span);
+                        } else if !self.types.is_never(then.ty)
+                            && !self.types.is_never(otherwise.ty)
+                            && !is_own_opaque
+                        {
+                            otherwise = self.coerce_value(otherwise, then.ty, else_expr_ast.span);
+                        }
+                        let ty = self.join(then.ty, otherwise.ty, span);
+                        Expr {
+                            kind: ExprKind::If {
+                                cond: Box::new(cond),
+                                then: Box::new(then),
+                                otherwise: Some(Box::new(otherwise)),
+                            },
+                            ty,
+                            span,
+                        }
                     }
-                    Some(_) | None => unit,
-                };
-                Expr {
-                    kind: ExprKind::If {
-                        cond: Box::new(cond),
-                        then: Box::new(then),
-                        otherwise: otherwise.map(Box::new),
-                    },
-                    ty,
-                    span,
+                    None => {
+                        let then = self.block(then_body);
+                        Expr {
+                            kind: ExprKind::If {
+                                cond: Box::new(cond),
+                                then: Box::new(then),
+                                otherwise: None,
+                            },
+                            ty: unit,
+                            span,
+                        }
+                    }
                 }
             }
             ast::Condition::Let { pattern, value } => {
                 let scrutinee = self.infer(value);
+                let scrut_scope = self.infer_expr_scope(&scrutinee);
                 self.scopes.push(Vec::new());
                 let pat = self.pattern(pattern, scrutinee.ty, false);
-                let then = self.block(then_body);
-                self.scopes.pop();
-                let else_expr = match otherwise {
-                    Some(o) => o,
-                    None => Expr {
-                        kind: ExprKind::Block(Vec::new()),
-                        ty: unit,
-                        span,
-                    },
-                };
-                let ty = if self.types.is_never(then.ty) && self.types.is_never(else_expr.ty) {
-                    self.types.never()
-                } else {
-                    unit
+                if let Some(rs) = scrut_scope {
+                    self.record_pat_scope(&pat, rs);
+                }
+                let (then, else_expr, ty) = match else_body {
+                    Some(else_expr_ast) => {
+                        let mut then = self.block_value(then_body, branch_expected);
+                        if coerce_branch && let Some(exp) = expected {
+                            then = self.coerce_value(then, exp, then_body.span);
+                        }
+                        self.scopes.pop();
+                        let else_hint = branch_expected.or_else(|| {
+                            (!self.types.is_never(then.ty) && !self.types.is_error(then.ty))
+                                .then_some(then.ty)
+                        });
+                        let mut otherwise = match else_hint {
+                            Some(hint) => self.infer_expected(else_expr_ast, hint),
+                            None => self.infer(else_expr_ast),
+                        };
+                        if coerce_branch && let Some(exp) = expected {
+                            otherwise = self.coerce_value(otherwise, exp, else_expr_ast.span);
+                        } else if !self.types.is_never(then.ty)
+                            && !self.types.is_never(otherwise.ty)
+                            && !is_own_opaque
+                        {
+                            otherwise = self.coerce_value(otherwise, then.ty, else_expr_ast.span);
+                        }
+                        let ty = self.join(then.ty, otherwise.ty, span);
+                        (then, otherwise, ty)
+                    }
+                    None => {
+                        let then = self.block(then_body);
+                        self.scopes.pop();
+                        let otherwise = Expr {
+                            kind: ExprKind::Block(Vec::new()),
+                            ty: unit,
+                            span,
+                        };
+                        (then, otherwise, unit)
+                    }
                 };
                 let wild = Pat {
                     kind: PatKind::Wild,
@@ -954,6 +1099,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 | ExprKind::If { .. }
                 | ExprKind::Match { .. }
                 | ExprKind::Block(_)
+                | ExprKind::LabeledBlock(_)
                 | ExprKind::TaskScopeNew
                 | ExprKind::Go { .. }
                 | ExprKind::TaskWait(_)
@@ -963,7 +1109,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 | ExprKind::Select { .. }
                 | ExprKind::Loop(_)
                 | ExprKind::While { .. }
-                | ExprKind::Break(_)
+                | ExprKind::Break(_, _)
                 | ExprKind::Continue(_)
                 | ExprKind::Trap
                 | ExprKind::Return(_)
@@ -1392,7 +1538,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         for &m in members {
             let core = self.types.shallow(m);
             let is_match = match self.types.data(core) {
-                TyData::Unit => single == Some("void"),
+                TyData::Unit => false,
                 TyData::Bool => single == Some("bool"),
                 TyData::Int(i) => {
                     let name = match i {

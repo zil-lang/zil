@@ -1137,13 +1137,17 @@ fn ast_array_len_matches(
         | ast::ExprKind::SyncBlock { .. }
         | ast::ExprKind::SerialBlock { .. }
         | ast::ExprKind::Block { .. }
+        | ast::ExprKind::While { .. }
+        | ast::ExprKind::For { .. }
+        | ast::ExprKind::Loop { .. }
+        | ast::ExprKind::Unsafe(_)
         | ast::ExprKind::Return(_)
-        | ast::ExprKind::Break(_)
+        | ast::ExprKind::Break { .. }
         | ast::ExprKind::Continue(_)
         | ast::ExprKind::MetaEval(_)
         | ast::ExprKind::MetaSplice(_)
         | ast::ExprKind::Quote { .. }
-        | ast::ExprKind::MetaBlock(_)
+        | ast::ExprKind::MetaBlock { .. }
         | ast::ExprKind::SyntaxExt { .. } => false,
     }
 }
@@ -2235,85 +2239,23 @@ fn collect_block_selects<'a>(b: &'a ast::Block, map: &mut AstExprCollect<'a>) {
                 collect_pattern_selects(pattern, map);
                 collect_expr_selects(value, map);
             }
-            ast::StmtKind::Yield(value) => {
-                collect_expr_selects(value, map);
-            }
             ast::StmtKind::Assign { target, value, .. }
             | ast::StmtKind::CoalesceAssign { target, value }
             | ast::StmtKind::XorAssign { target, value } => {
                 collect_expr_selects(target, map);
                 collect_expr_selects(value, map);
             }
-            ast::StmtKind::Expression(e) => collect_expr_selects(e, map),
-            ast::StmtKind::Return(Some(e)) => collect_expr_selects(e, map),
-            ast::StmtKind::If { .. } => collect_if_stmt_selects(stmt, map),
-            ast::StmtKind::While {
-                label,
-                condition,
-                body,
-            } => {
-                if let Some(lbl) = label {
-                    push_labeled_span(&mut map.labeled_blocks, stmt.span, lbl.as_str());
-                    push_labeled_span(&mut map.labeled_blocks, body.span, lbl.as_str());
-                }
-                collect_cond_selects(condition, map);
-                collect_block_selects(body, map);
+            ast::StmtKind::Discard(e) | ast::StmtKind::Expression { expr: e, .. } => {
+                collect_expr_selects(e, map);
             }
-            ast::StmtKind::For {
-                label,
-                pattern,
-                iterable,
-                body,
-            } => {
-                if let Some(lbl) = label {
-                    push_labeled_span(&mut map.labeled_blocks, stmt.span, lbl.as_str());
-                    push_labeled_span(&mut map.labeled_blocks, body.span, lbl.as_str());
-                }
-                collect_pattern_selects(pattern, map);
-                collect_expr_selects(iterable, map);
-                collect_block_selects(body, map);
-            }
-            ast::StmtKind::Loop { label, body } => {
-                if let Some(lbl) = label {
-                    push_labeled_span(&mut map.labeled_blocks, stmt.span, lbl.as_str());
-                    push_labeled_span(&mut map.labeled_blocks, body.span, lbl.as_str());
-                }
-                collect_block_selects(body, map);
-            }
-            ast::StmtKind::Unsafe(body) | ast::StmtKind::Defer(body) => {
+            ast::StmtKind::Defer(body) => {
                 collect_block_selects(body, map);
             }
             _ => {}
         }
     }
-}
-
-fn collect_if_stmt_selects<'a>(stmt: &'a ast::Stmt, map: &mut AstExprCollect<'a>) {
-    if let ast::StmtKind::If {
-        condition,
-        then_body,
-        else_body,
-    } = &stmt.kind
-    {
-        collect_cond_selects(condition, map);
-        collect_block_selects(then_body, map);
-        if let Some(eb) = else_body {
-            match eb {
-                ast::ElseBranch::Block(b) => collect_block_selects(b, map),
-                ast::ElseBranch::If(s) => collect_if_stmt_selects(s, map),
-            }
-        }
-    }
-}
-
-fn collect_arrow_selects<'a>(body: &'a ast::ArrowBody, map: &mut AstExprCollect<'a>) {
-    match body {
-        ast::ArrowBody::Expression(e) => collect_expr_selects(e, map),
-        ast::ArrowBody::Block(b) => collect_block_selects(b, map),
-        ast::ArrowBody::ValueBlock { block, tail, .. } => {
-            collect_block_selects(block, map);
-            collect_expr_selects(tail, map);
-        }
+    if let Some(tail) = &b.tail {
+        collect_expr_selects(tail, map);
     }
 }
 
@@ -2404,7 +2346,7 @@ fn collect_expr_selects<'a>(e: &'a ast::Expr, map: &mut AstExprCollect<'a>) {
                 if let Some(g) = &arm.guard {
                     collect_expr_selects(g, map);
                 }
-                collect_arrow_selects(&arm.body, map);
+                collect_expr_selects(&arm.body, map);
             }
         }
         ast::ExprKind::Not { expr: operand }
@@ -2470,14 +2412,50 @@ fn collect_expr_selects<'a>(e: &'a ast::Expr, map: &mut AstExprCollect<'a>) {
         }
         ast::ExprKind::If {
             condition,
-            then_value,
-            else_value,
+            then_body,
+            else_body,
         } => {
-            collect_expr_selects(condition, map);
-            collect_expr_selects(then_value, map);
-            collect_expr_selects(else_value, map);
+            collect_cond_selects(condition, map);
+            collect_block_selects(then_body, map);
+            if let Some(eb) = else_body {
+                collect_expr_selects(eb, map);
+            }
         }
-        ast::ExprKind::Closure { body, .. } => collect_arrow_selects(body, map),
+        ast::ExprKind::While {
+            label,
+            condition,
+            body,
+        } => {
+            if let Some(lbl) = label {
+                push_labeled_span(&mut map.labeled_blocks, e.span, lbl.as_str());
+                push_labeled_span(&mut map.labeled_blocks, body.span, lbl.as_str());
+            }
+            collect_cond_selects(condition, map);
+            collect_block_selects(body, map);
+        }
+        ast::ExprKind::For {
+            label,
+            pattern,
+            iterable,
+            body,
+        } => {
+            if let Some(lbl) = label {
+                push_labeled_span(&mut map.labeled_blocks, e.span, lbl.as_str());
+                push_labeled_span(&mut map.labeled_blocks, body.span, lbl.as_str());
+            }
+            collect_pattern_selects(pattern, map);
+            collect_expr_selects(iterable, map);
+            collect_block_selects(body, map);
+        }
+        ast::ExprKind::Loop { label, body } => {
+            if let Some(lbl) = label {
+                push_labeled_span(&mut map.labeled_blocks, e.span, lbl.as_str());
+                push_labeled_span(&mut map.labeled_blocks, body.span, lbl.as_str());
+            }
+            collect_block_selects(body, map);
+        }
+        ast::ExprKind::Unsafe(body) => collect_block_selects(body, map),
+        ast::ExprKind::Closure { body, .. } => collect_expr_selects(body, map),
         ast::ExprKind::SerialBlock { scope, body } => {
             if let (Ok(start), Ok(end)) = (u32::try_from(e.span.start), u32::try_from(e.span.end)) {
                 map.serial_blocks.entry(e.span.file).or_default().push((
@@ -2495,7 +2473,7 @@ fn collect_expr_selects<'a>(e: &'a ast::Expr, map: &mut AstExprCollect<'a>) {
             }
             collect_block_selects(body, map);
         }
-        ast::ExprKind::Block { label, block } => {
+        ast::ExprKind::Block { label, block } | ast::ExprKind::MetaBlock { label, block } => {
             if let Some(lbl) = label {
                 push_labeled_span(&mut map.labeled_blocks, e.span, lbl.as_str());
                 push_labeled_span(&mut map.labeled_blocks, block.span, lbl.as_str());
@@ -2510,10 +2488,15 @@ fn collect_expr_selects<'a>(e: &'a ast::Expr, map: &mut AstExprCollect<'a>) {
         ast::ExprKind::Select { arms } => {
             for arm in arms {
                 collect_expr_selects(&arm.candidate, map);
-                collect_arrow_selects(&arm.handler, map);
+                collect_expr_selects(&arm.handler, map);
             }
         }
-        ast::ExprKind::Return(Some(ex)) => collect_expr_selects(ex, map),
+        ast::ExprKind::Return(Some(ex))
+        | ast::ExprKind::Break {
+            value: Some(ex), ..
+        } => {
+            collect_expr_selects(ex, map);
+        }
         ast::ExprKind::Tuple(xs) | ast::ExprKind::Array(xs) => {
             for x in xs {
                 collect_expr_selects(x, map);
@@ -2646,7 +2629,7 @@ mod tests {
             file_id: FileId(0),
             module_id: ModuleId(0),
             path: "ast_fidelity.zil".into(),
-            text: "struct Pair { a: i32; b: i32 }\nfn main() -> i32 { return 0 }\n".into(),
+            text: "struct Pair { a: i32, b: i32 }\nfn main() -> i32 { return 0; }\n".into(),
         };
         let parsed = zil_syntax::parse(&unit).into_result().expect("parses");
         let (module, field_ref) = dummy_pair_module(true);

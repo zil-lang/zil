@@ -1,1 +1,1 @@
-struct S{x:i32}fn mutex_new()->i32=>1;fn main()->i32=>mutex_new()-1
+struct S{x:i32,}fn mutex_new()->i32=>1;fn main()->i32=>mutex_new()-1;

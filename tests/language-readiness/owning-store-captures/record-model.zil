@@ -1,1 +1,1 @@
-struct Cell{n:i32} struct Model{values:Vec<Cell>} fn make()->Model{let s:Vec<Cell>=Vec.new();s.reserve(1);s.push(Cell{n:42});return Model{values:s}} fn main()->i32{let m=make();return i32(m.values.len())}
+struct Cell{n:i32,} struct Model{values:Vec<Cell>,} fn make()->Model{let s:Vec<Cell>=Vec.new();s.reserve(1);s.push(Cell{n:42});return Model{values:s};} fn main()->i32{let m=make();return i32(m.values.len());}

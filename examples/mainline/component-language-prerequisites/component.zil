@@ -1,11 +1,11 @@
-import bridge
+import bridge;
 
-pub struct Mark { pub code:i32 }
-impl Drop for Mark { fn drop(self~) { bridge.dropped(self.code) } }
-pub struct Panel { mark:Mark; pub count:i32 }
-pub fn open()->Panel { return Panel{mark:Mark{code:80},count:0} }
-pub fn apply(panel:Panel~,event:i32) { panel.count+=event }
+pub struct Mark { pub code:i32, }
+impl Drop for Mark { fn drop(self~) { bridge.dropped(self.code); } }
+pub struct Panel { mark:Mark, pub count:i32, }
+pub fn open()->Panel { return Panel{mark:Mark{code:80},count:0}; }
+pub fn apply(panel:Panel~,event:i32) { panel.count+=event; }
 pub fn event(value:i32)->(i32,(i32,bool)) {
-    bridge.emit(69)
-    return (value,(value+1,true))
+    bridge.emit(69);
+    return (value,(value+1,true));
 }

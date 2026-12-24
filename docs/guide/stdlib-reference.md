@@ -72,7 +72,7 @@
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L2`](../../lib/std/cmp.zil#L2) `pub enum Ordering { Less, Equal, Greater }`
+- [`L2`](../../lib/std/cmp.zil#L2) `pub enum Ordering { Less, Equal, Greater, }`
 
 **公开 Trait**
 
@@ -132,8 +132,8 @@ UTF-8 验证、标量定位与编码工具。源码：[`lib/std/utf8.zil`](../..
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L2`](../../lib/std/utf8.zil#L2) `pub struct Bounds { pub first:i64; pub last:i64; pub count:i64; pub error:i64 }`
-- [`L47`](../../lib/std/utf8.zil#L47) `pub struct Scalar { pub status:i32; pub value:i32; pub next:i64 }`
+- [`L2`](../../lib/std/utf8.zil#L2) `pub struct Bounds { pub first:i64, pub last:i64, pub count:i64, pub error:i64, }`
+- [`L47`](../../lib/std/utf8.zil#L47) `pub struct Scalar { pub status:i32, pub value:i32, pub next:i64, }`
 
 **公开函数**
 
@@ -150,12 +150,12 @@ UTF-8 拥有字符串（`String`）、查找、分割与替换。源码：[`lib/
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L4`](../../lib/std/string.zil#L4) `pub enum Error { InvalidUtf8, Range, Capacity, Allocation, Internal, InvalidScalar }`
-- [`L6`](../../lib/std/string.zil#L6) `pub struct String { data: Vec<u8> }`
-- [`L10`](../../lib/std/string.zil#L10) `pub struct Str<@a> { bytes: [u8]^a }`
-- [`L426`](../../lib/std/string.zil#L426) `pub struct Lines<@a> { bytes: [u8]^a; pos: i64 }`
-- [`L459`](../../lib/std/string.zil#L459) `pub struct Split<@a, @p> { bytes: [u8]^a; sep: [u8]^p; pos: i64; done: bool; empty_stage: i32; }`
-- [`L514`](../../lib/std/string.zil#L514) `pub struct Scalars<@a> { bytes: [u8]^a; pos: i64 }`
+- [`L4`](../../lib/std/string.zil#L4) `pub enum Error { InvalidUtf8, Range, Capacity, Allocation, Internal, InvalidScalar, }`
+- [`L6`](../../lib/std/string.zil#L6) `pub struct String { data: Vec<u8>, }`
+- [`L10`](../../lib/std/string.zil#L10) `pub struct Str<@a> { bytes: [u8]^a, }`
+- [`L426`](../../lib/std/string.zil#L426) `pub struct Lines<@a> { bytes: [u8]^a, pos: i64, }`
+- [`L459`](../../lib/std/string.zil#L459) `pub struct Split<@a, @p> { bytes: [u8]^a, sep: [u8]^p, pos: i64, done: bool, empty_stage: i32, }`
+- [`L514`](../../lib/std/string.zil#L514) `pub struct Scalars<@a> { bytes: [u8]^a, pos: i64, }`
 
 **公开函数**
 
@@ -174,8 +174,8 @@ UTF-8 拥有字符串（`String`）、查找、分割与替换。源码：[`lib/
 - [`L108`](../../lib/std/string.zil#L108) `pub fn str_is_empty<@a>(view: Str<@a>) -> bool`
 - [`L109`](../../lib/std/string.zil#L109) `pub fn str_scalar_len<@a>(view: Str<@a>) -> i64`
 - [`L110`](../../lib/std/string.zil#L110) `pub fn str_to_string<@a>(view: Str<@a>, byte_limit: i64) -> String!Error`
-- [`L115`](../../lib/std/string.zil#L115) `pub fn replace(value: String~, begin: i64, end: i64, insertion: [u8]^, byte_limit: i64) -> void!Error`
-- [`L144`](../../lib/std/string.zil#L144) `pub fn append(value: String~, insertion: [u8]^, byte_limit: i64) -> void!Error`
+- [`L115`](../../lib/std/string.zil#L115) `pub fn replace(value: String~, begin: i64, end: i64, insertion: [u8]^, byte_limit: i64) -> ()!Error`
+- [`L144`](../../lib/std/string.zil#L144) `pub fn append(value: String~, insertion: [u8]^, byte_limit: i64) -> ()!Error`
 - [`L150`](../../lib/std/string.zil#L150) `pub fn clear(value: String~)`
 - [`L151`](../../lib/std/string.zil#L151) `pub fn scalar_at(value: String^, byte_offset: i64) -> utf8.Scalar`
 - [`L154`](../../lib/std/string.zil#L154) `pub fn scalar_at_index(value: String^, index: i64) -> i32!Error`
@@ -185,9 +185,9 @@ UTF-8 拥有字符串（`String`）、查找、分割与替换。源码：[`lib/
 - [`L188`](../../lib/std/string.zil#L188) `pub fn str_eq<@a, @b>(left: Str<@a>, right: Str<@b>) -> bool`
 - [`L233`](../../lib/std/string.zil#L233) `pub fn find_from(value: String^, needle: [u8]^, start: i64) -> i64!Error`
 - [`L244`](../../lib/std/string.zil#L244) `pub fn find(value: String^, needle: [u8]^) -> i64!Error`
-- [`L248`](../../lib/std/string.zil#L248) `pub fn reserve(value: String~, capacity: i64, byte_limit: i64) -> void!Error`
-- [`L254`](../../lib/std/string.zil#L254) `pub fn push_scalar(value: String~, scalar: i32, byte_limit: i64) -> void!Error`
-- [`L263`](../../lib/std/string.zil#L263) `pub fn truncate(value: String~, scalar_count: i64) -> void!Error`
+- [`L248`](../../lib/std/string.zil#L248) `pub fn reserve(value: String~, capacity: i64, byte_limit: i64) -> ()!Error`
+- [`L254`](../../lib/std/string.zil#L254) `pub fn push_scalar(value: String~, scalar: i32, byte_limit: i64) -> ()!Error`
+- [`L263`](../../lib/std/string.zil#L263) `pub fn truncate(value: String~, scalar_count: i64) -> ()!Error`
 - [`L270`](../../lib/std/string.zil#L270) `pub fn substring(value: String^, begin: i64, end: i64, byte_limit: i64) -> String!Error`
 - [`L320`](../../lib/std/string.zil#L320) `pub fn starts_with(value: String^, prefix: [u8]^) -> bool!Error`
 - [`L326`](../../lib/std/string.zil#L326) `pub fn ends_with(value: String^, suffix: [u8]^) -> bool!Error`
@@ -232,8 +232,8 @@ UTF-8 拥有字符串（`String`）、查找、分割与替换。源码：[`lib/
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L2`](../../lib/std/int.zil#L2) `pub enum ParseError { Empty, InvalidDigit, Overflow }`
-- [`L3`](../../lib/std/int.zil#L3) `pub struct Decimal { pub bytes:[u8;20]; pub len:i64 }`
+- [`L2`](../../lib/std/int.zil#L2) `pub enum ParseError { Empty, InvalidDigit, Overflow, }`
+- [`L3`](../../lib/std/int.zil#L3) `pub struct Decimal { pub bytes:[u8;20], pub len:i64, }`
 
 **公开函数**
 
@@ -265,8 +265,8 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L14`](../../lib/std/float.zil#L14) `pub enum Error { Empty, Invalid, Range, Allocation, Locale, Format }`
-- [`L15`](../../lib/std/float.zil#L15) `pub struct Decimal { pub bytes: [u8; 64]; pub len: i64 }`
+- [`L14`](../../lib/std/float.zil#L14) `pub enum Error { Empty, Invalid, Range, Allocation, Locale, Format, }`
+- [`L15`](../../lib/std/float.zil#L15) `pub struct Decimal { pub bytes: [u8; 64], pub len: i64, }`
 
 **公开函数**
 
@@ -287,8 +287,8 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L6`](../../lib/std/text_edit.zil#L6) `pub struct Edit { value: Vec<u8>; pub code: i32; pub source_error: i64; pub insert_error: i64 }`
-- [`L58`](../../lib/std/text_edit.zil#L58) `pub struct Status { pub code: i32; pub source_error: i64; pub insert_error: i64 }`
+- [`L6`](../../lib/std/text_edit.zil#L6) `pub struct Edit { value: Vec<u8>, pub code: i32, pub source_error: i64, pub insert_error: i64, }`
+- [`L58`](../../lib/std/text_edit.zil#L58) `pub struct Status { pub code: i32, pub source_error: i64, pub insert_error: i64, }`
 
 **公开函数**
 
@@ -305,11 +305,11 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L3`](../../lib/std/collections.zil#L3) `pub enum Error { Capacity, Allocation, Internal }`
-- [`L4`](../../lib/std/collections.zil#L4) `pub struct Put { pub replaced: bool; pub previous: i64 }`
-- [`L5`](../../lib/std/collections.zil#L5) `pub struct Removal { pub found: bool; pub value: i64 }`
-- [`L7`](../../lib/std/collections.zil#L7) `pub struct I64Map { entries: Vec<Entry> }`
-- [`L8`](../../lib/std/collections.zil#L8) `pub struct I64Set { entries: Vec<i64> }`
+- [`L3`](../../lib/std/collections.zil#L3) `pub enum Error { Capacity, Allocation, Internal, }`
+- [`L4`](../../lib/std/collections.zil#L4) `pub struct Put { pub replaced: bool, pub previous: i64, }`
+- [`L5`](../../lib/std/collections.zil#L5) `pub struct Removal { pub found: bool, pub value: i64, }`
+- [`L7`](../../lib/std/collections.zil#L7) `pub struct I64Map { entries: Vec<Entry>, }`
+- [`L8`](../../lib/std/collections.zil#L8) `pub struct I64Set { entries: Vec<i64>, }`
 
 **公开函数**
 
@@ -333,9 +333,9 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L8`](../../lib/std/pod_hash_map.zil#L8) `pub struct PodHashMap<K: Copy, V: Copy> { entries: Vec<Entry<K, V>>; buckets: Vec<i64>; limit: i64 }`
-- [`L9`](../../lib/std/pod_hash_map.zil#L9) `pub enum Error { Capacity, Allocation, Internal }`
-- [`L10`](../../lib/std/pod_hash_map.zil#L10) `pub struct Pair<K: Copy, V: Copy> { pub key: K; pub value: V }`
+- [`L8`](../../lib/std/pod_hash_map.zil#L8) `pub struct PodHashMap<K: Copy, V: Copy> { entries: Vec<Entry<K, V>>, buckets: Vec<i64>, limit: i64, }`
+- [`L9`](../../lib/std/pod_hash_map.zil#L9) `pub enum Error { Capacity, Allocation, Internal, }`
+- [`L10`](../../lib/std/pod_hash_map.zil#L10) `pub struct Pair<K: Copy, V: Copy> { pub key: K, pub value: V, }`
 
 **公开函数**
 
@@ -346,12 +346,12 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 - [`L72`](../../lib/std/pod_hash_map.zil#L72) `pub fn get<K, V, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>^, key: K, equals: E^, hash: H^) -> Option<V>`
 - [`L79`](../../lib/std/pod_hash_map.zil#L79) `pub fn insert<K, V, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>~, key: K, value: V, equals: E^, hash: H^) -> Option<V>!Error`
 - [`L96`](../../lib/std/pod_hash_map.zil#L96) `pub fn remove<K, V, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>~, key: K, equals: E^, hash: H^) -> Option<V>!Error`
-- [`L124`](../../lib/std/pod_hash_map.zil#L124) `pub fn reserve<K, V, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>~, capacity: i64, equals: E^, hash: H^) -> void!Error`
+- [`L124`](../../lib/std/pod_hash_map.zil#L124) `pub fn reserve<K, V, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>~, capacity: i64, equals: E^, hash: H^) -> ()!Error`
 - [`L146`](../../lib/std/pod_hash_map.zil#L146) `pub fn insert_growing<K, V, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>~, key: K, value: V, equals: E^, hash: H^) -> Option<V>!Error`
 - [`L163`](../../lib/std/pod_hash_map.zil#L163) `pub fn get_eq<K: cmp.Eq + cmp.Hash, V>(map: PodHashMap<K, V>^, key: K) -> Option<V>`
 - [`L169`](../../lib/std/pod_hash_map.zil#L169) `pub fn insert_eq<K: cmp.Eq + cmp.Hash, V>(map: PodHashMap<K, V>~, key: K, value: V) -> Option<V>!Error`
 - [`L175`](../../lib/std/pod_hash_map.zil#L175) `pub fn remove_eq<K: cmp.Eq + cmp.Hash, V>(map: PodHashMap<K, V>~, key: K) -> Option<V>!Error`
-- [`L181`](../../lib/std/pod_hash_map.zil#L181) `pub fn reserve_eq<K: cmp.Eq + cmp.Hash, V>(map: PodHashMap<K, V>~, capacity: i64) -> void!Error`
+- [`L181`](../../lib/std/pod_hash_map.zil#L181) `pub fn reserve_eq<K: cmp.Eq + cmp.Hash, V>(map: PodHashMap<K, V>~, capacity: i64) -> ()!Error`
 - [`L187`](../../lib/std/pod_hash_map.zil#L187) `pub fn insert_growing_eq<K: cmp.Eq + cmp.Hash, V>(map: PodHashMap<K, V>~, key: K, value: V) -> Option<V>!Error`
 - [`L194`](../../lib/std/pod_hash_map.zil#L194) `pub fn clear<K, V>(map: PodHashMap<K, V>~) -> i64`
 
@@ -362,7 +362,7 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L6`](../../lib/std/pod_hash_set.zil#L6) `pub struct PodHashSet<K: Copy> { state: pod_hash_map.PodHashMap<K, bool> }`
+- [`L6`](../../lib/std/pod_hash_set.zil#L6) `pub struct PodHashSet<K: Copy> { state: pod_hash_map.PodHashMap<K, bool>, }`
 
 **公开函数**
 
@@ -373,12 +373,12 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 - [`L23`](../../lib/std/pod_hash_set.zil#L23) `pub fn contains<K, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(set: PodHashSet<K>^, key: K, equals: E^, hash: H^) -> bool`
 - [`L30`](../../lib/std/pod_hash_set.zil#L30) `pub fn insert<K, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(set: PodHashSet<K>~, key: K, equals: E^, hash: H^) -> bool!pod_hash_map.Error`
 - [`L38`](../../lib/std/pod_hash_set.zil#L38) `pub fn insert_growing<K, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(set: PodHashSet<K>~, key: K, equals: E^, hash: H^) -> bool!pod_hash_map.Error`
-- [`L46`](../../lib/std/pod_hash_set.zil#L46) `pub fn reserve<K, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(set: PodHashSet<K>~, capacity: i64, equals: E^, hash: H^) -> void!pod_hash_map.Error`
+- [`L46`](../../lib/std/pod_hash_set.zil#L46) `pub fn reserve<K, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(set: PodHashSet<K>~, capacity: i64, equals: E^, hash: H^) -> ()!pod_hash_map.Error`
 - [`L50`](../../lib/std/pod_hash_set.zil#L50) `pub fn remove<K, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(set: PodHashSet<K>~, key: K, equals: E^, hash: H^) -> bool!pod_hash_map.Error`
 - [`L59`](../../lib/std/pod_hash_set.zil#L59) `pub fn contains_eq<K: cmp.Eq + cmp.Hash>(set: PodHashSet<K>^, key: K) -> bool`
 - [`L66`](../../lib/std/pod_hash_set.zil#L66) `pub fn insert_eq<K: cmp.Eq + cmp.Hash>(set: PodHashSet<K>~, key: K) -> bool!pod_hash_map.Error`
 - [`L74`](../../lib/std/pod_hash_set.zil#L74) `pub fn insert_growing_eq<K: cmp.Eq + cmp.Hash>(set: PodHashSet<K>~, key: K) -> bool!pod_hash_map.Error`
-- [`L82`](../../lib/std/pod_hash_set.zil#L82) `pub fn reserve_eq<K: cmp.Eq + cmp.Hash>(set: PodHashSet<K>~, capacity: i64) -> void!pod_hash_map.Error`
+- [`L82`](../../lib/std/pod_hash_set.zil#L82) `pub fn reserve_eq<K: cmp.Eq + cmp.Hash>(set: PodHashSet<K>~, capacity: i64) -> ()!pod_hash_map.Error`
 - [`L86`](../../lib/std/pod_hash_set.zil#L86) `pub fn remove_eq<K: cmp.Eq + cmp.Hash>(set: PodHashSet<K>~, key: K) -> bool!pod_hash_map.Error`
 - [`L94`](../../lib/std/pod_hash_set.zil#L94) `pub fn clear<K>(set: PodHashSet<K>~) -> i64`
 
@@ -389,9 +389,9 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L3`](../../lib/std/i64_hash_map.zil#L3) `pub struct I64HashMap { entries: Vec<Entry>; buckets: Vec<i64>; limit: i64 }`
-- [`L4`](../../lib/std/i64_hash_map.zil#L4) `pub enum Error { Capacity, Allocation, Internal }`
-- [`L5`](../../lib/std/i64_hash_map.zil#L5) `pub struct Pair { pub key: i64; pub value: i64 }`
+- [`L3`](../../lib/std/i64_hash_map.zil#L3) `pub struct I64HashMap { entries: Vec<Entry>, buckets: Vec<i64>, limit: i64, }`
+- [`L4`](../../lib/std/i64_hash_map.zil#L4) `pub enum Error { Capacity, Allocation, Internal, }`
+- [`L5`](../../lib/std/i64_hash_map.zil#L5) `pub struct Pair { pub key: i64, pub value: i64, }`
 
 **公开函数**
 
@@ -409,7 +409,7 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L4`](../../lib/std/i64_hash_set.zil#L4) `pub struct I64HashSet { state: i64_hash_map.I64HashMap }`
+- [`L4`](../../lib/std/i64_hash_set.zil#L4) `pub struct I64HashSet { state: i64_hash_map.I64HashMap, }`
 
 **公开函数**
 
@@ -427,10 +427,10 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L5`](../../lib/std/string_map.zil#L5) `pub enum Failure { Capacity, Allocation, Internal }`
-- [`L6`](../../lib/std/string_map.zil#L6) `pub struct InsertError { pub key: string.String; pub reason: Failure }`
-- [`L7`](../../lib/std/string_map.zil#L7) `pub struct Put { pub replaced: bool; pub previous: i64 }`
-- [`L8`](../../lib/std/string_map.zil#L8) `pub struct StringMap { keys: Vec<string.String>; values: Vec<i64> }`
+- [`L5`](../../lib/std/string_map.zil#L5) `pub enum Failure { Capacity, Allocation, Internal, }`
+- [`L6`](../../lib/std/string_map.zil#L6) `pub struct InsertError { pub key: string.String, pub reason: Failure, }`
+- [`L7`](../../lib/std/string_map.zil#L7) `pub struct Put { pub replaced: bool, pub previous: i64, }`
+- [`L8`](../../lib/std/string_map.zil#L8) `pub struct StringMap { keys: Vec<string.String>, values: Vec<i64>, }`
 
 **公开函数**
 
@@ -451,17 +451,17 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L4`](../../lib/std/owning_entries.zil#L4) `pub struct Entry<K, V> { pub key: K; pub value: V }`
-- [`L5`](../../lib/std/owning_entries.zil#L5) `pub struct OwningEntries<K, V> { items: Vec<Entry<K, V>> }`
+- [`L4`](../../lib/std/owning_entries.zil#L4) `pub struct Entry<K, V> { pub key: K, pub value: V, }`
+- [`L5`](../../lib/std/owning_entries.zil#L5) `pub struct OwningEntries<K, V> { items: Vec<Entry<K, V>>, }`
 
 **公开函数**
 
 - [`L53`](../../lib/std/owning_entries.zil#L53) `pub fn new<K, V>() -> OwningEntries<K, V>`
 - [`L57`](../../lib/std/owning_entries.zil#L57) `pub fn len<K, V>(entries: OwningEntries<K, V>^) -> i64`
 - [`L61`](../../lib/std/owning_entries.zil#L61) `pub fn reserve<K, V>(entries: OwningEntries<K, V>~, capacity: i64) -> bool`
-- [`L66`](../../lib/std/owning_entries.zil#L66) `pub fn push<K, V>(entries: OwningEntries<K, V>~, entry: Entry<K, V>) -> void!Entry<K, V>`
-- [`L72`](../../lib/std/owning_entries.zil#L72) `pub fn insert_at<K, V>(entries: OwningEntries<K, V>~, index: i64, entry: Entry<K, V>) -> void!Entry<K, V>`
-- [`L80`](../../lib/std/owning_entries.zil#L80) `pub fn remove_at<K, V>(entries: OwningEntries<K, V>~, index: i64) -> Entry<K, V>!void`
+- [`L66`](../../lib/std/owning_entries.zil#L66) `pub fn push<K, V>(entries: OwningEntries<K, V>~, entry: Entry<K, V>) -> ()!Entry<K, V>`
+- [`L72`](../../lib/std/owning_entries.zil#L72) `pub fn insert_at<K, V>(entries: OwningEntries<K, V>~, index: i64, entry: Entry<K, V>) -> ()!Entry<K, V>`
+- [`L80`](../../lib/std/owning_entries.zil#L80) `pub fn remove_at<K, V>(entries: OwningEntries<K, V>~, index: i64) -> Entry<K, V>!()`
 
 <a id="std-owning_map"></a>
 ### `std.owning_map`
@@ -470,7 +470,7 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L6`](../../lib/std/owning_map.zil#L6) `pub struct OwningMap<K: KeyEq, V> { items: Vec<owning_entries.Entry<K, V>> }`
+- [`L6`](../../lib/std/owning_map.zil#L6) `pub struct OwningMap<K: KeyEq, V> { items: Vec<owning_entries.Entry<K, V>>, }`
 
 **公开 Trait**
 
@@ -487,7 +487,7 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 - [`L69`](../../lib/std/owning_map.zil#L69) `pub fn get<@s, K: KeyEq, V>(map: OwningMap<K, V>^s, key: K^) -> Option<V^s>`
 - [`L80`](../../lib/std/owning_map.zil#L80) `pub fn insert_or_replace<K: KeyEq, V>(map: OwningMap<K, V>~, entry: owning_entries.Entry<K, V>) -> bool!owning_entries.Entry<K, V>`
 - [`L100`](../../lib/std/owning_map.zil#L100) `pub fn replace_existing<K: KeyEq, V>(map: OwningMap<K, V>~, entry: owning_entries.Entry<K, V>, replaced: bool~) -> owning_entries.Entry<K, V>`
-- [`L116`](../../lib/std/owning_map.zil#L116) `pub fn take<K: KeyEq, V>(map: OwningMap<K, V>~, key: K^) -> owning_entries.Entry<K, V>!void`
+- [`L116`](../../lib/std/owning_map.zil#L116) `pub fn take<K: KeyEq, V>(map: OwningMap<K, V>~, key: K^) -> owning_entries.Entry<K, V>!()`
 
 <a id="std-owning_hash_map"></a>
 ### `std.owning_hash_map`
@@ -496,8 +496,8 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L7`](../../lib/std/owning_hash_map.zil#L7) `pub enum Error { Capacity, Allocation, Internal }`
-- [`L10`](../../lib/std/owning_hash_map.zil#L10) `pub struct OwningHashMap<K: owning_map.KeyEq + KeyHash, V> { entries: Vec<owning_entries.Entry<K, V>> buckets: Vec<i64> limit: i64 }`
+- [`L7`](../../lib/std/owning_hash_map.zil#L7) `pub enum Error { Capacity, Allocation, Internal, }`
+- [`L10`](../../lib/std/owning_hash_map.zil#L10) `pub struct OwningHashMap<K: owning_map.KeyEq + KeyHash, V> { entries: Vec<owning_entries.Entry<K, V>>, buckets: Vec<i64>, limit: i64, }`
 
 **公开 Trait**
 
@@ -512,8 +512,8 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 - [`L74`](../../lib/std/owning_hash_map.zil#L74) `pub fn contains<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>^, key: K^) -> bool`
 - [`L79`](../../lib/std/owning_hash_map.zil#L79) `pub fn get<@s, K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>^s, key: K^) -> Option<V^s>`
 - [`L86`](../../lib/std/owning_hash_map.zil#L86) `pub fn key_at<@s, K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>^s, index: i64) -> Option<K^s>`
-- [`L94`](../../lib/std/owning_hash_map.zil#L94) `pub fn reserve<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>~, capacity: i64) -> void!Error`
-- [`L134`](../../lib/std/owning_hash_map.zil#L134) `pub fn take<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>~, key: K^) -> owning_entries.Entry<K, V>!void`
+- [`L94`](../../lib/std/owning_hash_map.zil#L94) `pub fn reserve<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>~, capacity: i64) -> ()!Error`
+- [`L134`](../../lib/std/owning_hash_map.zil#L134) `pub fn take<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>~, key: K^) -> owning_entries.Entry<K, V>!()`
 - [`L144`](../../lib/std/owning_hash_map.zil#L144) `pub fn insert<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>~, entry: owning_entries.Entry<K, V>) -> bool!owning_entries.Entry<K, V>`
 - [`L175`](../../lib/std/owning_hash_map.zil#L175) `pub fn clear<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>~) -> i64`
 - [`L185`](../../lib/std/owning_hash_map.zil#L185) `pub fn into_entries<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>) -> Vec<owning_entries.Entry<K, V>>`
@@ -525,18 +525,18 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L5`](../../lib/std/owning_hash_set.zil#L5) `pub struct OwningHashSet<K: owning_map.KeyEq + owning_hash_map.KeyHash> { state: owning_hash_map.OwningHashMap<K, bool> }`
+- [`L5`](../../lib/std/owning_hash_set.zil#L5) `pub struct OwningHashSet<K: owning_map.KeyEq + owning_hash_map.KeyHash> { state: owning_hash_map.OwningHashMap<K, bool>, }`
 
 **公开函数**
 
 - [`L9`](../../lib/std/owning_hash_set.zil#L9) `pub fn new<K: owning_map.KeyEq + owning_hash_map.KeyHash>() -> OwningHashSet<K>`
 - [`L13`](../../lib/std/owning_hash_set.zil#L13) `pub fn len<K: owning_map.KeyEq + owning_hash_map.KeyHash>(set: OwningHashSet<K>^) -> i64`
 - [`L17`](../../lib/std/owning_hash_set.zil#L17) `pub fn capacity<K: owning_map.KeyEq + owning_hash_map.KeyHash>(set: OwningHashSet<K>^) -> i64`
-- [`L21`](../../lib/std/owning_hash_set.zil#L21) `pub fn reserve<K: owning_map.KeyEq + owning_hash_map.KeyHash>(set: OwningHashSet<K>~, capacity: i64) -> void!owning_hash_map.Error`
+- [`L21`](../../lib/std/owning_hash_set.zil#L21) `pub fn reserve<K: owning_map.KeyEq + owning_hash_map.KeyHash>(set: OwningHashSet<K>~, capacity: i64) -> ()!owning_hash_map.Error`
 - [`L25`](../../lib/std/owning_hash_set.zil#L25) `pub fn contains<K: owning_map.KeyEq + owning_hash_map.KeyHash>(set: OwningHashSet<K>^, key: K^) -> bool`
 - [`L29`](../../lib/std/owning_hash_set.zil#L29) `pub fn key_at<@s, K: owning_map.KeyEq + owning_hash_map.KeyHash>(set: OwningHashSet<K>^s, index: i64) -> Option<K^s>`
 - [`L35`](../../lib/std/owning_hash_set.zil#L35) `pub fn insert<K: owning_map.KeyEq + owning_hash_map.KeyHash>(set: OwningHashSet<K>~, key: K) -> bool!K`
-- [`L43`](../../lib/std/owning_hash_set.zil#L43) `pub fn take<K: owning_map.KeyEq + owning_hash_map.KeyHash>(set: OwningHashSet<K>~, key: K^) -> K!void`
+- [`L43`](../../lib/std/owning_hash_set.zil#L43) `pub fn take<K: owning_map.KeyEq + owning_hash_map.KeyHash>(set: OwningHashSet<K>~, key: K^) -> K!()`
 - [`L48`](../../lib/std/owning_hash_set.zil#L48) `pub fn clear<K: owning_map.KeyEq + owning_hash_map.KeyHash>(set: OwningHashSet<K>~) -> i64`
 - [`L54`](../../lib/std/owning_hash_set.zil#L54) `pub fn into_entries<K: owning_map.KeyEq + owning_hash_map.KeyHash>(set: OwningHashSet<K>) -> Vec<owning_entries.Entry<K, bool>>`
 
@@ -547,13 +547,13 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L10`](../../lib/std/graph.zil#L10) `pub enum Error { Capacity, Allocation, Invalid }`
-- [`L11`](../../lib/std/graph.zil#L11) `pub enum AddFailure { Capacity, Allocation }`
-- [`L12`](../../lib/std/graph.zil#L12) `pub struct AddError { payload: Vec<u8>; pub reason: AddFailure }`
-- [`L13`](../../lib/std/graph.zil#L13) `pub struct NodeKey { pub ticket: i64 }`
-- [`L14`](../../lib/std/graph.zil#L14) `pub struct NodeSnapshot { pub key: NodeKey; pub value: i64 }`
-- [`L15`](../../lib/std/graph.zil#L15) `pub struct EdgeSnapshot { pub from: NodeKey; pub to: NodeKey }`
-- [`L19`](../../lib/std/graph.zil#L19) `pub struct Graph { nodes: Vec<Node>; edges: Vec<Edge>; locations: Vec<i64>; next_ticket: i64; issued: i64 }`
+- [`L10`](../../lib/std/graph.zil#L10) `pub enum Error { Capacity, Allocation, Invalid, }`
+- [`L11`](../../lib/std/graph.zil#L11) `pub enum AddFailure { Capacity, Allocation, }`
+- [`L12`](../../lib/std/graph.zil#L12) `pub struct AddError { payload: Vec<u8>, pub reason: AddFailure, }`
+- [`L13`](../../lib/std/graph.zil#L13) `pub struct NodeKey { pub ticket: i64, }`
+- [`L14`](../../lib/std/graph.zil#L14) `pub struct NodeSnapshot { pub key: NodeKey, pub value: i64, }`
+- [`L15`](../../lib/std/graph.zil#L15) `pub struct EdgeSnapshot { pub from: NodeKey, pub to: NodeKey, }`
+- [`L19`](../../lib/std/graph.zil#L19) `pub struct Graph { nodes: Vec<Node>, edges: Vec<Edge>, locations: Vec<i64>, next_ticket: i64, issued: i64, }`
 
 **公开函数**
 
@@ -586,12 +586,12 @@ Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain`�
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L117`](../../lib/std/iter.zil#L117) `pub struct SliceIter<@a, T: Copy> { values: [T]^a; index: i64; }`
-- [`L139`](../../lib/std/iter.zil#L139) `pub struct Drain<T> { items: Vec<T> }`
-- [`L156`](../../lib/std/iter.zil#L156) `pub struct IntoIter<T> { inner: VecIntoIter<T> }`
-- [`L177`](../../lib/std/iter.zil#L177) `pub struct Map<I: Iterator, F: Fn~(I.Item) -> _> { input: I; callback: F }`
-- [`L202`](../../lib/std/iter.zil#L202) `pub struct Filter<I: Iterator, F: Fn~(I.Item^) -> bool> { input: I; predicate: F }`
-- [`L233`](../../lib/std/iter.zil#L233) `pub struct Collected<T> { items: Vec<T> }`
+- [`L117`](../../lib/std/iter.zil#L117) `pub struct SliceIter<@a, T: Copy> { values: [T]^a, index: i64, }`
+- [`L139`](../../lib/std/iter.zil#L139) `pub struct Drain<T> { items: Vec<T>, }`
+- [`L156`](../../lib/std/iter.zil#L156) `pub struct IntoIter<T> { inner: VecIntoIter<T>, }`
+- [`L177`](../../lib/std/iter.zil#L177) `pub struct Map<I: Iterator, F: Fn~(I.Item) -> _> { input: I, callback: F, }`
+- [`L202`](../../lib/std/iter.zil#L202) `pub struct Filter<I: Iterator, F: Fn~(I.Item^) -> bool> { input: I, predicate: F, }`
+- [`L233`](../../lib/std/iter.zil#L233) `pub struct Collected<T> { items: Vec<T>, }`
 
 **公开 Trait**
 
@@ -606,7 +606,7 @@ Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain`�
 
 **公开函数**
 
-- [`L4`](../../lib/std/iter.zil#L4) `pub fn for_each<T: Copy, F: Fn~(T) -> void>(values: [T]^, callback: F~)`
+- [`L4`](../../lib/std/iter.zil#L4) `pub fn for_each<T: Copy, F: Fn~(T) -> ()>(values: [T]^, callback: F~)`
 - [`L9`](../../lib/std/iter.zil#L9) `pub fn fold<T: Copy, F: Fn~(T, T) -> T>(values: [T]^, initial: T, callback: F~) -> T`
 - [`L16`](../../lib/std/iter.zil#L16) `pub fn any<T: Copy, F: Fn~(T) -> bool>(values: [T]^, predicate: F~) -> bool`
 - [`L22`](../../lib/std/iter.zil#L22) `pub fn all<T: Copy, F: Fn~(T) -> bool>(values: [T]^, predicate: F~) -> bool`
@@ -622,9 +622,9 @@ Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain`�
 - [`L179`](../../lib/std/iter.zil#L179) `pub fn map<I, F>(input: I, callback: F) -> Map<I, F>`
 - [`L204`](../../lib/std/iter.zil#L204) `pub fn filter<I, F>(input: I, predicate: F) -> Filter<I, F>`
 - [`L231`](../../lib/std/iter.zil#L231) `pub fn next<I: Iterator>(cursor: I~) -> Option<I.Item>`
-- [`L237`](../../lib/std/iter.zil#L237) `pub fn collect<I: Iterator>(input: I) -> Collected<I.Item>!void`
-- [`L256`](../../lib/std/iter.zil#L256) `pub fn for_each_owned<I: Iterator, F: Fn~(I.Item) -> void>(cursor: I~, callback: F~)`
-- [`L262`](../../lib/std/iter.zil#L262) `pub fn for_each_lent<I: LendingIterator, F: for<@a> Fn~(I.Item^a) -> void>(cursor: I~, callback: F~)`
+- [`L237`](../../lib/std/iter.zil#L237) `pub fn collect<I: Iterator>(input: I) -> Collected<I.Item>!()`
+- [`L256`](../../lib/std/iter.zil#L256) `pub fn for_each_owned<I: Iterator, F: Fn~(I.Item) -> ()>(cursor: I~, callback: F~)`
+- [`L262`](../../lib/std/iter.zil#L262) `pub fn for_each_lent<I: LendingIterator, F: for<@a> Fn~(I.Item^a) -> ()>(cursor: I~, callback: F~)`
 - [`L272`](../../lib/std/iter.zil#L272) `pub fn into_vec<T>(values: Collected<T>) -> Vec<T>`
 - [`L276`](../../lib/std/iter.zil#L276) `pub fn fold_owned<I: Iterator, A, F: Fn~(A, I.Item) -> A>(input: I, initial: A, callback: F~) -> A`
 
@@ -647,9 +647,9 @@ Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain`�
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L11`](../../lib/std/io.zil#L11) `pub enum Error { Duplicate, Open, InvalidPath, Capacity, Allocation, Read, Write, NoProgress, InvalidResult }`
-- [`L12`](../../lib/std/io.zil#L12) `pub struct ReadResult { pub count: i64; pub eof: bool }`
-- [`L13`](../../lib/std/io.zil#L13) `pub struct File { fd: i32 }`
+- [`L11`](../../lib/std/io.zil#L11) `pub enum Error { Duplicate, Open, InvalidPath, Capacity, Allocation, Read, Write, NoProgress, InvalidResult, }`
+- [`L12`](../../lib/std/io.zil#L12) `pub struct ReadResult { pub count: i64, pub eof: bool, }`
+- [`L13`](../../lib/std/io.zil#L13) `pub struct File { fd: i32, }`
 
 **公开函数**
 
@@ -662,13 +662,13 @@ Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain`�
 - [`L72`](../../lib/std/io.zil#L72) `pub fn empty_buffer() -> [u8; 64]`
 - [`L86`](../../lib/std/io.zil#L86) `pub fn read_chunk(file: File^, buffer: [u8; 64]~) -> ReadResult!Error`
 - [`L108`](../../lib/std/io.zil#L108) `pub fn read_to_end(file: File^, byte_limit: i64) -> Vec<u8>!Error`
-- [`L176`](../../lib/std/io.zil#L176) `pub fn write_all(file: File^, source: [u8]^) -> void!Error`
-- [`L180`](../../lib/std/io.zil#L180) `pub fn print(bytes: [u8]^) -> void!Error`
-- [`L184`](../../lib/std/io.zil#L184) `pub fn println(bytes: [u8]^) -> void!Error`
-- [`L189`](../../lib/std/io.zil#L189) `pub fn eprint(bytes: [u8]^) -> void!Error`
-- [`L193`](../../lib/std/io.zil#L193) `pub fn eprintln(bytes: [u8]^) -> void!Error`
-- [`L198`](../../lib/std/io.zil#L198) `pub fn print_i64(value: i64) -> void!Error`
-- [`L219`](../../lib/std/io.zil#L219) `pub fn println_i64(value: i64) -> void!Error`
+- [`L176`](../../lib/std/io.zil#L176) `pub fn write_all(file: File^, source: [u8]^) -> ()!Error`
+- [`L180`](../../lib/std/io.zil#L180) `pub fn print(bytes: [u8]^) -> ()!Error`
+- [`L184`](../../lib/std/io.zil#L184) `pub fn println(bytes: [u8]^) -> ()!Error`
+- [`L189`](../../lib/std/io.zil#L189) `pub fn eprint(bytes: [u8]^) -> ()!Error`
+- [`L193`](../../lib/std/io.zil#L193) `pub fn eprintln(bytes: [u8]^) -> ()!Error`
+- [`L198`](../../lib/std/io.zil#L198) `pub fn print_i64(value: i64) -> ()!Error`
+- [`L219`](../../lib/std/io.zil#L219) `pub fn println_i64(value: i64) -> ()!Error`
 - [`L227`](../../lib/std/io.zil#L227) `pub fn write_chunk(file: File^, buffer: [u8; 64]^, count: i64) -> i64!Error`
 
 **Trait 实现**
@@ -682,10 +682,10 @@ Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain`�
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L5`](../../lib/std/buffered_io.zil#L5) `pub struct Reader { file: io.File; block: [u8; 64]; begin: i64; end: i64; eof: bool }`
-- [`L6`](../../lib/std/buffered_io.zil#L6) `pub struct Writer { file: io.File; block: [u8; 64]; used: i64 }`
-- [`L66`](../../lib/std/buffered_io.zil#L66) `pub struct Finished { file: io.File }`
-- [`L115`](../../lib/std/buffered_io.zil#L115) `pub struct MemoryBufReader<@m> { data: [u8]^m; pos: i64; filled_end: i64; max_chunk: i64 }`
+- [`L5`](../../lib/std/buffered_io.zil#L5) `pub struct Reader { file: io.File, block: [u8; 64], begin: i64, end: i64, eof: bool, }`
+- [`L6`](../../lib/std/buffered_io.zil#L6) `pub struct Writer { file: io.File, block: [u8; 64], used: i64, }`
+- [`L66`](../../lib/std/buffered_io.zil#L66) `pub struct Finished { file: io.File, }`
+- [`L115`](../../lib/std/buffered_io.zil#L115) `pub struct MemoryBufReader<@m> { data: [u8]^m, pos: i64, filled_end: i64, max_chunk: i64, }`
 
 **公开 Trait**
 
@@ -701,8 +701,8 @@ Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain`�
 - [`L10`](../../lib/std/buffered_io.zil#L10) `pub fn buffered(value: Reader^) -> i64`
 - [`L11`](../../lib/std/buffered_io.zil#L11) `pub fn read_byte(value: Reader~) -> Option<u8>!io.Error`
 - [`L26`](../../lib/std/buffered_io.zil#L26) `pub fn read(value: Reader~, output: [u8]~) -> i64!io.Error`
-- [`L37`](../../lib/std/buffered_io.zil#L37) `pub fn flush(value: Writer~) -> void!io.Error`
-- [`L46`](../../lib/std/buffered_io.zil#L46) `pub fn write_byte(value: Writer~, byte: u8) -> void!io.Error`
+- [`L37`](../../lib/std/buffered_io.zil#L37) `pub fn flush(value: Writer~) -> ()!io.Error`
+- [`L46`](../../lib/std/buffered_io.zil#L46) `pub fn write_byte(value: Writer~, byte: u8) -> ()!io.Error`
 - [`L55`](../../lib/std/buffered_io.zil#L55) `pub fn write(value: Writer~, source: [u8]^) -> i64!io.Error`
 - [`L67`](../../lib/std/buffered_io.zil#L67) `pub fn into_file(value: Finished) -> io.File`
 - [`L68`](../../lib/std/buffered_io.zil#L68) `pub fn finish(value: Writer) -> Finished!Writer`
@@ -725,23 +725,23 @@ Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain`�
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L16`](../../lib/std/fs.zil#L16) `pub enum RemoveError { InvalidPath, Allocation, InvalidResult, Remove }`
-- [`L17`](../../lib/std/fs.zil#L17) `pub struct Metadata { pub size: i64; pub is_dir: bool; pub is_file: bool }`
+- [`L16`](../../lib/std/fs.zil#L16) `pub enum RemoveError { InvalidPath, Allocation, InvalidResult, Remove, }`
+- [`L17`](../../lib/std/fs.zil#L17) `pub struct Metadata { pub size: i64, pub is_dir: bool, pub is_file: bool, }`
 
 **公开函数**
 
 - [`L134`](../../lib/std/fs.zil#L134) `pub fn read_to_bytes(path: [u8]^) -> Vec<u8>!io.Error`
-- [`L140`](../../lib/std/fs.zil#L140) `pub fn write_bytes(path: [u8]^, data: [u8]^) -> void!io.Error`
+- [`L140`](../../lib/std/fs.zil#L140) `pub fn write_bytes(path: [u8]^, data: [u8]^) -> ()!io.Error`
 - [`L146`](../../lib/std/fs.zil#L146) `pub fn exists(path: [u8]^) -> bool`
-- [`L159`](../../lib/std/fs.zil#L159) `pub fn remove_file(path: [u8]^) -> void!RemoveError`
+- [`L159`](../../lib/std/fs.zil#L159) `pub fn remove_file(path: [u8]^) -> ()!RemoveError`
 - [`L170`](../../lib/std/fs.zil#L170) `pub fn metadata(path: [u8]^) -> Metadata!io.Error`
 - [`L188`](../../lib/std/fs.zil#L188) `pub fn is_dir(path: [u8]^) -> bool`
 - [`L196`](../../lib/std/fs.zil#L196) `pub fn is_file(path: [u8]^) -> bool`
 - [`L204`](../../lib/std/fs.zil#L204) `pub fn file_size(path: [u8]^) -> i64!io.Error`
-- [`L210`](../../lib/std/fs.zil#L210) `pub fn mkdir(path: [u8]^) -> void!io.Error`
-- [`L222`](../../lib/std/fs.zil#L222) `pub fn mkdir_all(path: [u8]^) -> void!io.Error`
-- [`L258`](../../lib/std/fs.zil#L258) `pub fn remove_dir(path: [u8]^) -> void!io.Error`
-- [`L268`](../../lib/std/fs.zil#L268) `pub fn rename(from: [u8]^, to: [u8]^) -> void!io.Error`
+- [`L210`](../../lib/std/fs.zil#L210) `pub fn mkdir(path: [u8]^) -> ()!io.Error`
+- [`L222`](../../lib/std/fs.zil#L222) `pub fn mkdir_all(path: [u8]^) -> ()!io.Error`
+- [`L258`](../../lib/std/fs.zil#L258) `pub fn remove_dir(path: [u8]^) -> ()!io.Error`
+- [`L268`](../../lib/std/fs.zil#L268) `pub fn rename(from: [u8]^, to: [u8]^) -> ()!io.Error`
 - [`L281`](../../lib/std/fs.zil#L281) `pub fn read_dir(path: [u8]^) -> Vec<Vec<u8>>!io.Error`
 
 **Trait 实现**
@@ -792,31 +792,31 @@ IPv4 TCP 监听与连接（`TcpListener` / `TcpStream`）。源码：[`lib/std/n
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L38`](../../lib/std/net.zil#L38) `pub struct Ipv4Addr { pub a: u8; pub b: u8; pub c: u8; pub d: u8 }`
-- [`L45`](../../lib/std/net.zil#L45) `pub struct UdpRecv { pub len: i64; pub ip: Ipv4Addr; pub port: i32 }`
-- [`L115`](../../lib/std/net.zil#L115) `pub struct TcpStream { fd: i32 }`
-- [`L379`](../../lib/std/net.zil#L379) `pub struct TcpListener { fd: i32 }`
-- [`L492`](../../lib/std/net.zil#L492) `pub struct UdpSocket { fd: i32 }`
-- [`L636`](../../lib/std/net.zil#L636) `pub struct NetBufReader { stream: TcpStream; block: [u8; 256]; begin: i64; end: i64; eof: bool }`
+- [`L38`](../../lib/std/net.zil#L38) `pub struct Ipv4Addr { pub a: u8, pub b: u8, pub c: u8, pub d: u8, }`
+- [`L45`](../../lib/std/net.zil#L45) `pub struct UdpRecv { pub len: i64, pub ip: Ipv4Addr, pub port: i32, }`
+- [`L115`](../../lib/std/net.zil#L115) `pub struct TcpStream { fd: i32, }`
+- [`L379`](../../lib/std/net.zil#L379) `pub struct TcpListener { fd: i32, }`
+- [`L492`](../../lib/std/net.zil#L492) `pub struct UdpSocket { fd: i32, }`
+- [`L636`](../../lib/std/net.zil#L636) `pub struct NetBufReader { stream: TcpStream, block: [u8; 256], begin: i64, end: i64, eof: bool, }`
 
 **方法（`impl TcpStream`，[`L210`](../../lib/std/net.zil#L210)）**
 
 - [`L211`](../../lib/std/net.zil#L211) `pub fn connect(addr: Ipv4Addr, port: i32) -> TcpStream!io.Error`
-- [`L253`](../../lib/std/net.zil#L253) `pub fn close(self: TcpStream~) -> void!io.Error`
+- [`L253`](../../lib/std/net.zil#L253) `pub fn close(self: TcpStream~) -> ()!io.Error`
 - [`L268`](../../lib/std/net.zil#L268) `pub fn read(self: TcpStream~, buf: [u8]~) -> i64!io.Error`
 - [`L272`](../../lib/std/net.zil#L272) `pub fn read_to_end(self: TcpStream~, byte_limit: i64) -> Vec<u8>!io.Error`
 - [`L324`](../../lib/std/net.zil#L324) `pub fn write(self: TcpStream~, data: [u8]^) -> i64!io.Error`
-- [`L328`](../../lib/std/net.zil#L328) `pub fn write_all(self: TcpStream~, data: [u8]^) -> void!io.Error`
-- [`L342`](../../lib/std/net.zil#L342) `pub fn flush(self: TcpStream~) -> void!io.Error`
-- [`L349`](../../lib/std/net.zil#L349) `pub fn set_nodelay(self: TcpStream~, enabled: bool) -> void!io.Error`
-- [`L365`](../../lib/std/net.zil#L365) `pub fn shutdown_write(self: TcpStream~) -> void!io.Error`
+- [`L328`](../../lib/std/net.zil#L328) `pub fn write_all(self: TcpStream~, data: [u8]^) -> ()!io.Error`
+- [`L342`](../../lib/std/net.zil#L342) `pub fn flush(self: TcpStream~) -> ()!io.Error`
+- [`L349`](../../lib/std/net.zil#L349) `pub fn set_nodelay(self: TcpStream~, enabled: bool) -> ()!io.Error`
+- [`L365`](../../lib/std/net.zil#L365) `pub fn shutdown_write(self: TcpStream~) -> ()!io.Error`
 
 **方法（`impl TcpListener`，[`L394`](../../lib/std/net.zil#L394)）**
 
 - [`L395`](../../lib/std/net.zil#L395) `pub fn bind(addr: Ipv4Addr, port: i32) -> TcpListener!io.Error`
 - [`L429`](../../lib/std/net.zil#L429) `pub fn local_port(self: TcpListener^) -> i32!io.Error`
 - [`L443`](../../lib/std/net.zil#L443) `pub fn accept(self: TcpListener^) -> TcpStream!io.Error`
-- [`L476`](../../lib/std/net.zil#L476) `pub fn close(self: TcpListener~) -> void!io.Error`
+- [`L476`](../../lib/std/net.zil#L476) `pub fn close(self: TcpListener~) -> ()!io.Error`
 
 **方法（`impl UdpSocket`，[`L507`](../../lib/std/net.zil#L507)）**
 
@@ -824,7 +824,7 @@ IPv4 TCP 监听与连接（`TcpListener` / `TcpStream`）。源码：[`lib/std/n
 - [`L528`](../../lib/std/net.zil#L528) `pub fn local_port(self: UdpSocket^) -> i32!io.Error`
 - [`L542`](../../lib/std/net.zil#L542) `pub fn send_to(self: UdpSocket^, data: [u8]^, addr: Ipv4Addr, port: i32) -> i64!io.Error`
 - [`L579`](../../lib/std/net.zil#L579) `pub fn recv_from(self: UdpSocket^, buf: [u8]~) -> UdpRecv!io.Error`
-- [`L617`](../../lib/std/net.zil#L617) `pub fn close(self: UdpSocket~) -> void!io.Error`
+- [`L617`](../../lib/std/net.zil#L617) `pub fn close(self: UdpSocket~) -> ()!io.Error`
 
 **方法（`impl NetBufReader`，[`L654`](../../lib/std/net.zil#L654)）**
 
@@ -871,13 +871,13 @@ UI 输入事件、命中测试与焦点管理。源码：[`lib/std/ui_input.zil`
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L7`](../../lib/std/ui_input.zil#L7) `pub enum Status { Done, Inactive, Stale }`
-- [`L8`](../../lib/std/ui_input.zil#L8) `pub struct Composition { text: string.String; active: bool; begin: i64; end: i64; cursor: i64; revision: u64 }`
-- [`L59`](../../lib/std/ui_input.zil#L59) `pub struct Modifiers { pub shift: bool; pub ctrl: bool; pub alt: bool; }`
-- [`L79`](../../lib/std/ui_input.zil#L79) `pub enum KeyCode { Tab; Enter; Escape; Backspace; ArrowUp; ArrowDown; ArrowLeft; ArrowRight; Space; Char(u8); }`
-- [`L92`](../../lib/std/ui_input.zil#L92) `pub enum InputEvent { KeyDown(KeyCode, Modifiers); PointerMove(i64, i64); PointerDown(i64, i64, i32); PointerUp(i64, i64, i32); Wheel(i64, i64, i64); }`
-- [`L100`](../../lib/std/ui_input.zil#L100) `pub struct HitRegion { pub widget_id: i64; pub bounds: layout.Rect; pub clip: layout.Rect; pub z_order: i32; pub enabled: bool; }`
-- [`L149`](../../lib/std/ui_input.zil#L149) `pub struct FocusManager { order: Vec<i64>; focused: Option<i64>; changes: i64; }`
+- [`L7`](../../lib/std/ui_input.zil#L7) `pub enum Status { Done, Inactive, Stale, }`
+- [`L8`](../../lib/std/ui_input.zil#L8) `pub struct Composition { text: string.String, active: bool, begin: i64, end: i64, cursor: i64, revision: u64, }`
+- [`L59`](../../lib/std/ui_input.zil#L59) `pub struct Modifiers { pub shift: bool, pub ctrl: bool, pub alt: bool, }`
+- [`L79`](../../lib/std/ui_input.zil#L79) `pub enum KeyCode { Tab, Enter, Escape, Backspace, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Space, Char(u8), }`
+- [`L92`](../../lib/std/ui_input.zil#L92) `pub enum InputEvent { KeyDown(KeyCode, Modifiers), PointerMove(i64, i64), PointerDown(i64, i64, i32), PointerUp(i64, i64, i32), Wheel(i64, i64, i64), }`
+- [`L100`](../../lib/std/ui_input.zil#L100) `pub struct HitRegion { pub widget_id: i64, pub bounds: layout.Rect, pub clip: layout.Rect, pub z_order: i32, pub enabled: bool, }`
+- [`L149`](../../lib/std/ui_input.zil#L149) `pub struct FocusManager { order: Vec<i64>, focused: Option<i64>, changes: i64, }`
 
 **方法（`impl Modifiers`，[`L65`](../../lib/std/ui_input.zil#L65)）**
 
@@ -924,14 +924,14 @@ UI 布局几何、弹性布局与滚动视口计算。源码：[`lib/std/ui_layo
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L3`](../../lib/std/ui_layout.zil#L3) `pub struct Rect { pub x:i64; pub y:i64; pub width:i64; pub height:i64 }`
-- [`L4`](../../lib/std/ui_layout.zil#L4) `pub struct Track { pub min:i64; pub max:i64; pub flex:bool }`
-- [`L5`](../../lib/std/ui_layout.zil#L5) `pub enum Error { Invalid, Space, Output }`
-- [`L171`](../../lib/std/ui_layout.zil#L171) `pub struct Insets { pub top: i64; pub right: i64; pub bottom: i64; pub left: i64; }`
-- [`L200`](../../lib/std/ui_layout.zil#L200) `pub enum Align { Start, Center, End, Stretch }`
-- [`L201`](../../lib/std/ui_layout.zil#L201) `pub enum FlexAxis { Row, Column }`
-- [`L203`](../../lib/std/ui_layout.zil#L203) `pub struct FlexItem { pub min: i64; pub max: i64; pub grow: i64; pub basis: i64; pub cross_size: i64; }`
-- [`L493`](../../lib/std/ui_layout.zil#L493) `pub struct ScrollViewport { pub viewport: Rect; pub content_height: i64; pub scroll_y: i64; pub max_scroll_y: i64; }`
+- [`L3`](../../lib/std/ui_layout.zil#L3) `pub struct Rect { pub x:i64, pub y:i64, pub width:i64, pub height:i64, }`
+- [`L4`](../../lib/std/ui_layout.zil#L4) `pub struct Track { pub min:i64, pub max:i64, pub flex:bool, }`
+- [`L5`](../../lib/std/ui_layout.zil#L5) `pub enum Error { Invalid, Space, Output, }`
+- [`L171`](../../lib/std/ui_layout.zil#L171) `pub struct Insets { pub top: i64, pub right: i64, pub bottom: i64, pub left: i64, }`
+- [`L200`](../../lib/std/ui_layout.zil#L200) `pub enum Align { Start, Center, End, Stretch, }`
+- [`L201`](../../lib/std/ui_layout.zil#L201) `pub enum FlexAxis { Row, Column, }`
+- [`L203`](../../lib/std/ui_layout.zil#L203) `pub struct FlexItem { pub min: i64, pub max: i64, pub grow: i64, pub basis: i64, pub cross_size: i64, }`
+- [`L493`](../../lib/std/ui_layout.zil#L493) `pub struct ScrollViewport { pub viewport: Rect, pub content_height: i64, pub scroll_y: i64, pub max_scroll_y: i64, }`
 
 **方法（`impl Insets`，[`L178`](../../lib/std/ui_layout.zil#L178)）**
 
@@ -973,9 +973,9 @@ UI 布局几何、弹性布局与滚动视口计算。源码：[`lib/std/ui_layo
 - [`L8`](../../lib/std/ui_layout.zil#L8) `pub fn valid(rect:Rect)->bool`
 - [`L11`](../../lib/std/ui_layout.zil#L11) `pub fn contains(rect:Rect,x:i64,y:i64)->bool`
 - [`L14`](../../lib/std/ui_layout.zil#L14) `pub fn intersect(a:Rect,b:Rect)->Rect!Error`
-- [`L82`](../../lib/std/ui_layout.zil#L82) `pub fn row(bounds:Rect,tracks:[Track]^,gap:i64,output:[Rect]~)->void!Error`
-- [`L83`](../../lib/std/ui_layout.zil#L83) `pub fn column(bounds:Rect,tracks:[Track]^,gap:i64,output:[Rect]~)->void!Error`
-- [`L282`](../../lib/std/ui_layout.zil#L282) `pub fn layout_flex( bounds: Rect, axis: FlexAxis, items: [FlexItem]^, gap: i64, main_align: Align, cross_align: Align, output: [Rect]~, ) -> void!Error`
+- [`L82`](../../lib/std/ui_layout.zil#L82) `pub fn row(bounds:Rect,tracks:[Track]^,gap:i64,output:[Rect]~)->()!Error`
+- [`L83`](../../lib/std/ui_layout.zil#L83) `pub fn column(bounds:Rect,tracks:[Track]^,gap:i64,output:[Rect]~)->()!Error`
+- [`L282`](../../lib/std/ui_layout.zil#L282) `pub fn layout_flex( bounds: Rect, axis: FlexAxis, items: [FlexItem]^, gap: i64, main_align: Align, cross_align: Align, output: [Rect]~, ) -> ()!Error`
 - [`L546`](../../lib/std/ui_layout.zil#L546) `pub fn compute_scrollbar_thumb( track: Rect, viewport_extent: i64, content_extent: i64, scroll_offset: i64, min_thumb: i64, ) -> Rect!Error`
 
 <a id="std-ui_raster"></a>
@@ -985,11 +985,11 @@ UI 软件光栅化、字形绘制、裁剪栈、脏矩形增量光栅化与绘�
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L5`](../../lib/std/ui_raster.zil#L5) `pub struct Color { pub r:u8; pub g:u8; pub b:u8; pub a:u8 }`
-- [`L6`](../../lib/std/ui_raster.zil#L6) `pub enum Error { Invalid, Buffer }`
-- [`L110`](../../lib/std/ui_raster.zil#L110) `pub struct Surface { pub width: i64; pub height: i64; pub stride: i64; pub pixels: Vec<u8>; }`
-- [`L177`](../../lib/std/ui_raster.zil#L177) `pub enum PaintCmd { FillRect(layout.Rect, Color, bool); StrokeRect(layout.Rect, Color, i64, bool); DrawText(layout.Rect, string.String, Color); PushClip(layout.Rect); PopClip; FocusRing(layout.Rect, Color, i64); }`
-- [`L186`](../../lib/std/ui_raster.zil#L186) `pub struct PaintList { commands: Vec<PaintCmd>; }`
+- [`L5`](../../lib/std/ui_raster.zil#L5) `pub struct Color { pub r:u8, pub g:u8, pub b:u8, pub a:u8, }`
+- [`L6`](../../lib/std/ui_raster.zil#L6) `pub enum Error { Invalid, Buffer, }`
+- [`L110`](../../lib/std/ui_raster.zil#L110) `pub struct Surface { pub width: i64, pub height: i64, pub stride: i64, pub pixels: Vec<u8>, }`
+- [`L177`](../../lib/std/ui_raster.zil#L177) `pub enum PaintCmd { FillRect(layout.Rect, Color, bool), StrokeRect(layout.Rect, Color, i64, bool), DrawText(layout.Rect, string.String, Color), PushClip(layout.Rect), PopClip, FocusRing(layout.Rect, Color, i64), }`
+- [`L186`](../../lib/std/ui_raster.zil#L186) `pub struct PaintList { commands: Vec<PaintCmd>, }`
 
 **方法（`impl Color`，[`L65`](../../lib/std/ui_raster.zil#L65)）**
 
@@ -1002,7 +1002,7 @@ UI 软件光栅化、字形绘制、裁剪栈、脏矩形增量光栅化与绘�
 
 - [`L118`](../../lib/std/ui_raster.zil#L118) `pub fn new(width: i64, height: i64) -> Surface!Error`
 - [`L146`](../../lib/std/ui_raster.zil#L146) `pub fn bounds(self^) -> layout.Rect`
-- [`L150`](../../lib/std/ui_raster.zil#L150) `pub fn clear(self~, color: Color) -> void!Error`
+- [`L150`](../../lib/std/ui_raster.zil#L150) `pub fn clear(self~, color: Color) -> ()!Error`
 - [`L155`](../../lib/std/ui_raster.zil#L155) `pub fn pixel(self^, x: i64, y: i64) -> Color!Error`
 - [`L169`](../../lib/std/ui_raster.zil#L169) `pub fn checksum(self^) -> u64`
 
@@ -1024,9 +1024,9 @@ UI 软件光栅化、字形绘制、裁剪栈、脏矩形增量光栅化与绘�
 
 **公开函数**
 
-- [`L23`](../../lib/std/ui_raster.zil#L23) `pub fn fill(data:[u8]~,width:i64,height:i64,stride:i64,rect:layout.Rect,color:Color,blend:bool)->void!Error`
+- [`L23`](../../lib/std/ui_raster.zil#L23) `pub fn fill(data:[u8]~,width:i64,height:i64,stride:i64,rect:layout.Rect,color:Color,blend:bool)->()!Error`
 - [`L89`](../../lib/std/ui_raster.zil#L89) `pub fn buffer_checksum(data: [u8]^, width: i64, height: i64, stride: i64) -> u64!Error`
-- [`L428`](../../lib/std/ui_raster.zil#L428) `pub fn draw_text_scaled( surface: Surface~, x: i64, y: i64, text: [u8]^, color: Color, clip: layout.Rect, scale: i64, ) -> void!Error`
+- [`L428`](../../lib/std/ui_raster.zil#L428) `pub fn draw_text_scaled( surface: Surface~, x: i64, y: i64, text: [u8]^, color: Color, clip: layout.Rect, scale: i64, ) -> ()!Error`
 - [`L451`](../../lib/std/ui_raster.zil#L451) `pub fn rasterize_paint_list_into( data: [u8]~, width: i64, height: i64, stride: i64, list: PaintList^, ) -> u64!Error`
 - [`L502`](../../lib/std/ui_raster.zil#L502) `pub fn rasterize_paint_list(surface: Surface~, list: PaintList^) -> u64!Error`
 - [`L512`](../../lib/std/ui_raster.zil#L512) `pub fn rasterize_dirty_into( data: [u8]~, width: i64, height: i64, stride: i64, cmds: [PaintCmd]^, dirty_rect: layout.Rect, ) -> i64!Error`
@@ -1040,11 +1040,11 @@ UI 软件光栅化、字形绘制、裁剪栈、脏矩形增量光栅化与绘�
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L57`](../../lib/std/ui_scene.zil#L57) `pub struct DirtyTracker { empty: bool; min_x: i64; min_y: i64; max_x: i64; max_y: i64; generation: i64; }`
-- [`L186`](../../lib/std/ui_scene.zil#L186) `pub struct ZEntry { pub id: i64; pub mount_index: i64; pub z_order: i64; }`
-- [`L199`](../../lib/std/ui_scene.zil#L199) `pub struct ZOrderCache { entries: Vec<ZEntry>; sorted_order: Vec<i64>; dirty: bool; sort_count: i64; next_mount_index: i64; }`
-- [`L369`](../../lib/std/ui_scene.zil#L369) `pub struct Theme { pub bg: raster.Color; pub surface: raster.Color; pub surface_alt: raster.Color; pub border: raster.Color; pub border_focus: raster.Color; pub text: raster.Color; pub text_muted: raster.Color; pub accent: raster.Color; pub accent_hover: raster.Color; pub danger: raster.Color; pub padding: i64; pub gap: i64; pub radius: i64; pub font_scale: i64; }`
-- [`L462`](../../lib/std/ui_scene.zil#L462) `pub struct Utf8TextBuffer { bytes: Vec<u8>; cursor: i64; anchor: i64; }`
+- [`L57`](../../lib/std/ui_scene.zil#L57) `pub struct DirtyTracker { empty: bool, min_x: i64, min_y: i64, max_x: i64, max_y: i64, generation: i64, }`
+- [`L186`](../../lib/std/ui_scene.zil#L186) `pub struct ZEntry { pub id: i64, pub mount_index: i64, pub z_order: i64, }`
+- [`L199`](../../lib/std/ui_scene.zil#L199) `pub struct ZOrderCache { entries: Vec<ZEntry>, sorted_order: Vec<i64>, dirty: bool, sort_count: i64, next_mount_index: i64, }`
+- [`L369`](../../lib/std/ui_scene.zil#L369) `pub struct Theme { pub bg: raster.Color, pub surface: raster.Color, pub surface_alt: raster.Color, pub border: raster.Color, pub border_focus: raster.Color, pub text: raster.Color, pub text_muted: raster.Color, pub accent: raster.Color, pub accent_hover: raster.Color, pub danger: raster.Color, pub padding: i64, pub gap: i64, pub radius: i64, pub font_scale: i64, }`
+- [`L462`](../../lib/std/ui_scene.zil#L462) `pub struct Utf8TextBuffer { bytes: Vec<u8>, cursor: i64, anchor: i64, }`
 
 **方法（`impl DirtyTracker`，[`L66`](../../lib/std/ui_scene.zil#L66)）**
 
@@ -1105,15 +1105,15 @@ UI 软件光栅化、字形绘制、裁剪栈、脏矩形增量光栅化与绘�
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L15`](../../lib/std/ui_widget.zil#L15) `pub struct Size { pub width: i64; pub height: i64; }`
-- [`L26`](../../lib/std/ui_widget.zil#L26) `pub struct WidgetLifecycle { pub mounted: i64; pub unmounted: i64; }`
-- [`L53`](../../lib/std/ui_widget.zil#L53) `pub struct EventOutcome<@w> { pub handled: bool; pub needs_repaint: bool; pub request_focus: bool; pub deferred_callback: Option<(dyn Fn^() -> void)@w>; }`
-- [`L147`](../../lib/std/ui_widget.zil#L147) `pub struct ButtonWidget<@w> { pub id: i64; pub label: string.String; pub bounds: layout.Rect; pub hovered: bool; pub pressed: bool; pub focused: bool; pub mounted: bool; pub clicks: i64; pub on_click: Option<(dyn Fn^() -> void)@w>; }`
-- [`L327`](../../lib/std/ui_widget.zil#L327) `pub struct CheckboxWidget<@w> { pub id: i64; pub label: string.String; pub bounds: layout.Rect; pub checked: bool; pub hovered: bool; pub focused: bool; pub mounted: bool; pub toggles: i64; pub on_toggle: Option<(dyn Fn^() -> void)@w>; }`
-- [`L531`](../../lib/std/ui_widget.zil#L531) `pub struct TextInputWidget<@w> { pub id: i64; pub text: string.String; pub buffer: scene.Utf8TextBuffer; pub cursor: i64; pub byte_limit: i64; pub bounds: layout.Rect; pub focused: bool; pub mounted: bool; pub edits: i64; }`
-- [`L838`](../../lib/std/ui_widget.zil#L838) `pub struct ListViewWidget<@w> { pub id: i64; pub total_items: i64; pub row_height: i64; pub scroll_y: i64; pub selected: i64; pub first_visible: i64; pub last_visible: i64; pub bounds: layout.Rect; pub focused: bool; pub mounted: bool; pub scroll_events: i64; pub bound_ids: Vec<i64>; pub bound_labels: Vec<string.String>; }`
-- [`L1206`](../../lib/std/ui_widget.zil#L1206) `pub struct MountedWidgetMeta { pub clip: layout.Rect; pub has_custom_clip: bool; pub has_container_clip: bool; pub z_order: i32; pub has_custom_z: bool; pub enabled: bool; }`
-- [`L1215`](../../lib/std/ui_widget.zil#L1215) `pub struct WidgetHost<@w> { pub widgets: Vec<dyn UiWidget<@w>@w>; pub widget_meta: Vec<MountedWidgetMeta>; pub focus: input.FocusManager; pub paint_list: raster.PaintList; pub hit_regions: Vec<input.HitRegion>; pub lifecycle: WidgetLifecycle; pub hovered_id: i64; pub captured_id: i64; pub needs_repaint: bool; pub z_cache: scene.ZOrderCache; pub dirty: scene.DirtyTracker; pub next_default_z: i64; paint_order_indices: Vec<i64>; paint_order_dirty: bool; }`
+- [`L15`](../../lib/std/ui_widget.zil#L15) `pub struct Size { pub width: i64, pub height: i64, }`
+- [`L26`](../../lib/std/ui_widget.zil#L26) `pub struct WidgetLifecycle { pub mounted: i64, pub unmounted: i64, }`
+- [`L53`](../../lib/std/ui_widget.zil#L53) `pub struct EventOutcome<@w> { pub handled: bool, pub needs_repaint: bool, pub request_focus: bool, pub deferred_callback: Option<(dyn Fn^() -> ())@w>, }`
+- [`L147`](../../lib/std/ui_widget.zil#L147) `pub struct ButtonWidget<@w> { pub id: i64, pub label: string.String, pub bounds: layout.Rect, pub hovered: bool, pub pressed: bool, pub focused: bool, pub mounted: bool, pub clicks: i64, pub on_click: Option<(dyn Fn^() -> ())@w>, }`
+- [`L327`](../../lib/std/ui_widget.zil#L327) `pub struct CheckboxWidget<@w> { pub id: i64, pub label: string.String, pub bounds: layout.Rect, pub checked: bool, pub hovered: bool, pub focused: bool, pub mounted: bool, pub toggles: i64, pub on_toggle: Option<(dyn Fn^() -> ())@w>, }`
+- [`L531`](../../lib/std/ui_widget.zil#L531) `pub struct TextInputWidget<@w> { pub id: i64, pub text: string.String, pub buffer: scene.Utf8TextBuffer, pub cursor: i64, pub byte_limit: i64, pub bounds: layout.Rect, pub focused: bool, pub mounted: bool, pub edits: i64, }`
+- [`L838`](../../lib/std/ui_widget.zil#L838) `pub struct ListViewWidget<@w> { pub id: i64, pub total_items: i64, pub row_height: i64, pub scroll_y: i64, pub selected: i64, pub first_visible: i64, pub last_visible: i64, pub bounds: layout.Rect, pub focused: bool, pub mounted: bool, pub scroll_events: i64, pub bound_ids: Vec<i64>, pub bound_labels: Vec<string.String>, }`
+- [`L1206`](../../lib/std/ui_widget.zil#L1206) `pub struct MountedWidgetMeta { pub clip: layout.Rect, pub has_custom_clip: bool, pub has_container_clip: bool, pub z_order: i32, pub has_custom_z: bool, pub enabled: bool, }`
+- [`L1215`](../../lib/std/ui_widget.zil#L1215) `pub struct WidgetHost<@w> { pub widgets: Vec<dyn UiWidget<@w>@w>, pub widget_meta: Vec<MountedWidgetMeta>, pub focus: input.FocusManager, pub paint_list: raster.PaintList, pub hit_regions: Vec<input.HitRegion>, pub lifecycle: WidgetLifecycle, pub hovered_id: i64, pub captured_id: i64, pub needs_repaint: bool, pub z_cache: scene.ZOrderCache, pub dirty: scene.DirtyTracker, pub next_default_z: i64, paint_order_indices: Vec<i64>, paint_order_dirty: bool, }`
 
 **公开 Trait**
 
@@ -1146,18 +1146,18 @@ UI 软件光栅化、字形绘制、裁剪栈、脏矩形增量光栅化与绘�
 
 - [`L61`](../../lib/std/ui_widget.zil#L61) `pub fn ignored() -> EventOutcome<@w>`
 - [`L70`](../../lib/std/ui_widget.zil#L70) `pub fn handled_only(needs_repaint: bool, request_focus: bool) -> EventOutcome<@w>`
-- [`L79`](../../lib/std/ui_widget.zil#L79) `pub fn with_callback( needs_repaint: bool, request_focus: bool, cb: Option<(dyn Fn^() -> void)@w>, ) -> EventOutcome<@w>`
+- [`L79`](../../lib/std/ui_widget.zil#L79) `pub fn with_callback( needs_repaint: bool, request_focus: bool, cb: Option<(dyn Fn^() -> ())@w>, ) -> EventOutcome<@w>`
 - [`L92`](../../lib/std/ui_widget.zil#L92) `pub fn run_callback(self) -> bool`
 
 **方法（`impl<@w> ButtonWidget<@w>`，[`L159`](../../lib/std/ui_widget.zil#L159)）**
 
 - [`L160`](../../lib/std/ui_widget.zil#L160) `pub fn new(id: i64, label: [u8]^) -> ButtonWidget<@w>`
-- [`L174`](../../lib/std/ui_widget.zil#L174) `pub fn with_callback( id: i64, label: [u8]^, on_click: (dyn Fn^() -> void)@w, ) -> ButtonWidget<@w>`
+- [`L174`](../../lib/std/ui_widget.zil#L174) `pub fn with_callback( id: i64, label: [u8]^, on_click: (dyn Fn^() -> ())@w, ) -> ButtonWidget<@w>`
 
 **方法（`impl<@w> CheckboxWidget<@w>`，[`L339`](../../lib/std/ui_widget.zil#L339)）**
 
 - [`L340`](../../lib/std/ui_widget.zil#L340) `pub fn new(id: i64, label: [u8]^, checked: bool) -> CheckboxWidget<@w>`
-- [`L354`](../../lib/std/ui_widget.zil#L354) `pub fn with_callback( id: i64, label: [u8]^, checked: bool, on_toggle: (dyn Fn^() -> void)@w, ) -> CheckboxWidget<@w>`
+- [`L354`](../../lib/std/ui_widget.zil#L354) `pub fn with_callback( id: i64, label: [u8]^, checked: bool, on_toggle: (dyn Fn^() -> ())@w, ) -> CheckboxWidget<@w>`
 
 **方法（`impl<@w> TextInputWidget<@w>`，[`L543`](../../lib/std/ui_widget.zil#L543)）**
 
@@ -1211,8 +1211,8 @@ UI 软件光栅化、字形绘制、裁剪栈、脏矩形增量光栅化与绘�
 - [`L1530`](../../lib/std/ui_widget.zil#L1530) `pub fn sync_hit_regions(self~)`
 - [`L1535`](../../lib/std/ui_widget.zil#L1535) `pub fn unmount_widget(self~, widget_id: i64) -> bool`
 - [`L1602`](../../lib/std/ui_widget.zil#L1602) `pub fn unmount_all(self~)`
-- [`L1837`](../../lib/std/ui_widget.zil#L1837) `pub fn layout_stack( self~, bounds: layout.Rect, axis: layout.FlexAxis, gap: i64, cross_align: layout.Align, ) -> void!layout.Error`
-- [`L1902`](../../lib/std/ui_widget.zil#L1902) `pub fn layout_flex_items( self~, bounds: layout.Rect, axis: layout.FlexAxis, items: Vec<layout.FlexItem>, gap: i64, main_align: layout.Align, cross_align: layout.Align, ) -> void!layout.Error`
+- [`L1837`](../../lib/std/ui_widget.zil#L1837) `pub fn layout_stack( self~, bounds: layout.Rect, axis: layout.FlexAxis, gap: i64, cross_align: layout.Align, ) -> ()!layout.Error`
+- [`L1902`](../../lib/std/ui_widget.zil#L1902) `pub fn layout_flex_items( self~, bounds: layout.Rect, axis: layout.FlexAxis, items: Vec<layout.FlexItem>, gap: i64, main_align: layout.Align, cross_align: layout.Align, ) -> ()!layout.Error`
 - [`L1959`](../../lib/std/ui_widget.zil#L1959) `pub fn dispatch_event(self~, event: input.InputEvent) -> bool`
 - [`L2229`](../../lib/std/ui_widget.zil#L2229) `pub fn route_scoped(host: WidgetHost<@w>@w, event: input.InputEvent) -> EventOutcome<@w> with sync`
 - [`L2534`](../../lib/std/ui_widget.zil#L2534) `pub fn dispatch_scoped(host: WidgetHost<@w>@w, event: input.InputEvent) -> bool`
@@ -1240,13 +1240,13 @@ UI 软件光栅化、字形绘制、裁剪栈、脏矩形增量光栅化与绘�
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L44`](../../lib/std/task.zil#L44) `pub struct Signal { fired: AtomicI32; }`
-- [`L74`](../../lib/std/task.zil#L74) `pub struct Limit { avail: AtomicI64; }`
-- [`L78`](../../lib/std/task.zil#L78) `pub struct Permit<@l> { limit: Limit^l; }`
-- [`L166`](../../lib/std/task.zil#L166) `pub struct Chan<T> { slots: Vec<ChanSlot<T>>; cap: i64; mask: i64; is_pow2: bool; _pad0: [i64; 3]; enq_pos: AtomicI64; _pad1: [i64; 7]; deq_pos: AtomicI64; _pad2: [i64; 7]; recv_waiters: AtomicI64; recv_epoch: AtomicI32; _pad3: [i64; 6]; send_waiters: AtomicI64; send_epoch: AtomicI32; _pad4: [i64; 6]; }`
-- [`L630`](../../lib/std/task.zil#L630) `pub struct TaskSet<@s, T> { tasks: Vec<Task<@s, T>>; }`
-- [`L746`](../../lib/std/task.zil#L746) `pub struct Mutex<T> { locked: AtomicI32; data: T; }`
-- [`L751`](../../lib/std/task.zil#L751) `pub struct MutexGuard<@m, T> { release: AsyncLockRelease<@m>; data: T^m; }`
+- [`L44`](../../lib/std/task.zil#L44) `pub struct Signal { fired: AtomicI32, }`
+- [`L74`](../../lib/std/task.zil#L74) `pub struct Limit { avail: AtomicI64, }`
+- [`L78`](../../lib/std/task.zil#L78) `pub struct Permit<@l> { limit: Limit^l, }`
+- [`L166`](../../lib/std/task.zil#L166) `pub struct Chan<T> { slots: Vec<ChanSlot<T>>, cap: i64, mask: i64, is_pow2: bool, _pad0: [i64; 3], enq_pos: AtomicI64, _pad1: [i64; 7], deq_pos: AtomicI64, _pad2: [i64; 7], recv_waiters: AtomicI64, recv_epoch: AtomicI32, _pad3: [i64; 6], send_waiters: AtomicI64, send_epoch: AtomicI32, _pad4: [i64; 6], }`
+- [`L630`](../../lib/std/task.zil#L630) `pub struct TaskSet<@s, T> { tasks: Vec<Task<@s, T>>, }`
+- [`L746`](../../lib/std/task.zil#L746) `pub struct Mutex<T> { locked: AtomicI32, data: T, }`
+- [`L751`](../../lib/std/task.zil#L751) `pub struct MutexGuard<@m, T> { release: AsyncLockRelease<@m>, data: T^m, }`
 
 **方法（`impl Signal`，[`L48`](../../lib/std/task.zil#L48)）**
 
@@ -1336,8 +1336,8 @@ Windows 平台浮点文本解析与格式化适配。源码：[`lib/std/windows/
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L13`](../../lib/std/windows/float.zil#L13) `pub enum Error { Empty, Invalid, Range, Allocation, Locale, Format }`
-- [`L14`](../../lib/std/windows/float.zil#L14) `pub struct Decimal { pub bytes: [u8; 64]; pub len: i64 }`
+- [`L13`](../../lib/std/windows/float.zil#L13) `pub enum Error { Empty, Invalid, Range, Allocation, Locale, Format, }`
+- [`L14`](../../lib/std/windows/float.zil#L14) `pub struct Decimal { pub bytes: [u8; 64], pub len: i64, }`
 
 **公开函数**
 
@@ -1358,23 +1358,23 @@ Windows Win32 Unicode (`*W`) 文件系统适配。源码：[`lib/std/windows/fs.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L30`](../../lib/std/windows/fs.zil#L30) `pub enum RemoveError { InvalidPath, Allocation, InvalidResult, Remove }`
-- [`L31`](../../lib/std/windows/fs.zil#L31) `pub struct Metadata { pub size: i64; pub is_dir: bool; pub is_file: bool }`
+- [`L30`](../../lib/std/windows/fs.zil#L30) `pub enum RemoveError { InvalidPath, Allocation, InvalidResult, Remove, }`
+- [`L31`](../../lib/std/windows/fs.zil#L31) `pub struct Metadata { pub size: i64, pub is_dir: bool, pub is_file: bool, }`
 
 **公开函数**
 
 - [`L236`](../../lib/std/windows/fs.zil#L236) `pub fn read_to_bytes(path: [u8]^) -> Vec<u8>!io.Error`
-- [`L242`](../../lib/std/windows/fs.zil#L242) `pub fn write_bytes(path: [u8]^, data: [u8]^) -> void!io.Error`
+- [`L242`](../../lib/std/windows/fs.zil#L242) `pub fn write_bytes(path: [u8]^, data: [u8]^) -> ()!io.Error`
 - [`L248`](../../lib/std/windows/fs.zil#L248) `pub fn exists(path: [u8]^) -> bool`
-- [`L262`](../../lib/std/windows/fs.zil#L262) `pub fn remove_file(path: [u8]^) -> void!RemoveError`
+- [`L262`](../../lib/std/windows/fs.zil#L262) `pub fn remove_file(path: [u8]^) -> ()!RemoveError`
 - [`L272`](../../lib/std/windows/fs.zil#L272) `pub fn metadata(path: [u8]^) -> Metadata!io.Error`
 - [`L298`](../../lib/std/windows/fs.zil#L298) `pub fn is_dir(path: [u8]^) -> bool`
 - [`L306`](../../lib/std/windows/fs.zil#L306) `pub fn is_file(path: [u8]^) -> bool`
 - [`L314`](../../lib/std/windows/fs.zil#L314) `pub fn file_size(path: [u8]^) -> i64!io.Error`
-- [`L320`](../../lib/std/windows/fs.zil#L320) `pub fn mkdir(path: [u8]^) -> void!io.Error`
-- [`L331`](../../lib/std/windows/fs.zil#L331) `pub fn mkdir_all(path: [u8]^) -> void!io.Error`
-- [`L366`](../../lib/std/windows/fs.zil#L366) `pub fn remove_dir(path: [u8]^) -> void!io.Error`
-- [`L376`](../../lib/std/windows/fs.zil#L376) `pub fn rename(from: [u8]^, to: [u8]^) -> void!io.Error`
+- [`L320`](../../lib/std/windows/fs.zil#L320) `pub fn mkdir(path: [u8]^) -> ()!io.Error`
+- [`L331`](../../lib/std/windows/fs.zil#L331) `pub fn mkdir_all(path: [u8]^) -> ()!io.Error`
+- [`L366`](../../lib/std/windows/fs.zil#L366) `pub fn remove_dir(path: [u8]^) -> ()!io.Error`
+- [`L376`](../../lib/std/windows/fs.zil#L376) `pub fn rename(from: [u8]^, to: [u8]^) -> ()!io.Error`
 - [`L389`](../../lib/std/windows/fs.zil#L389) `pub fn read_dir(path: [u8]^) -> Vec<Vec<u8>>!io.Error`
 
 **Trait 实现**
@@ -1388,9 +1388,9 @@ Windows 平台基础 I/O 与错误适配。源码：[`lib/std/windows/io.zil`](.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L15`](../../lib/std/windows/io.zil#L15) `pub enum Error { Duplicate, Open, InvalidPath, Capacity, Allocation, Read, Write, NoProgress, InvalidResult }`
-- [`L16`](../../lib/std/windows/io.zil#L16) `pub struct ReadResult { pub count: i64; pub eof: bool }`
-- [`L17`](../../lib/std/windows/io.zil#L17) `pub struct File { fd: i32 }`
+- [`L15`](../../lib/std/windows/io.zil#L15) `pub enum Error { Duplicate, Open, InvalidPath, Capacity, Allocation, Read, Write, NoProgress, InvalidResult, }`
+- [`L16`](../../lib/std/windows/io.zil#L16) `pub struct ReadResult { pub count: i64, pub eof: bool, }`
+- [`L17`](../../lib/std/windows/io.zil#L17) `pub struct File { fd: i32, }`
 
 **公开函数**
 
@@ -1403,13 +1403,13 @@ Windows 平台基础 I/O 与错误适配。源码：[`lib/std/windows/io.zil`](.
 - [`L94`](../../lib/std/windows/io.zil#L94) `pub fn empty_buffer() -> [u8; 64]`
 - [`L107`](../../lib/std/windows/io.zil#L107) `pub fn read_chunk(file: File^, buffer: [u8; 64]~) -> ReadResult!Error`
 - [`L127`](../../lib/std/windows/io.zil#L127) `pub fn read_to_end(file: File^, byte_limit: i64) -> Vec<u8>!Error`
-- [`L197`](../../lib/std/windows/io.zil#L197) `pub fn write_all(file: File^, source: [u8]^) -> void!Error`
-- [`L201`](../../lib/std/windows/io.zil#L201) `pub fn print(bytes: [u8]^) -> void!Error`
-- [`L205`](../../lib/std/windows/io.zil#L205) `pub fn println(bytes: [u8]^) -> void!Error`
-- [`L210`](../../lib/std/windows/io.zil#L210) `pub fn eprint(bytes: [u8]^) -> void!Error`
-- [`L214`](../../lib/std/windows/io.zil#L214) `pub fn eprintln(bytes: [u8]^) -> void!Error`
-- [`L219`](../../lib/std/windows/io.zil#L219) `pub fn print_i64(value: i64) -> void!Error`
-- [`L240`](../../lib/std/windows/io.zil#L240) `pub fn println_i64(value: i64) -> void!Error`
+- [`L197`](../../lib/std/windows/io.zil#L197) `pub fn write_all(file: File^, source: [u8]^) -> ()!Error`
+- [`L201`](../../lib/std/windows/io.zil#L201) `pub fn print(bytes: [u8]^) -> ()!Error`
+- [`L205`](../../lib/std/windows/io.zil#L205) `pub fn println(bytes: [u8]^) -> ()!Error`
+- [`L210`](../../lib/std/windows/io.zil#L210) `pub fn eprint(bytes: [u8]^) -> ()!Error`
+- [`L214`](../../lib/std/windows/io.zil#L214) `pub fn eprintln(bytes: [u8]^) -> ()!Error`
+- [`L219`](../../lib/std/windows/io.zil#L219) `pub fn print_i64(value: i64) -> ()!Error`
+- [`L240`](../../lib/std/windows/io.zil#L240) `pub fn println_i64(value: i64) -> ()!Error`
 - [`L245`](../../lib/std/windows/io.zil#L245) `pub fn write_chunk(file: File^, buffer: [u8; 64]^, count: i64) -> i64!Error`
 
 **Trait 实现**
@@ -1423,31 +1423,31 @@ Windows Winsock2 TCP 网络适配。源码：[`lib/std/windows/net.zil`](../../l
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L55`](../../lib/std/windows/net.zil#L55) `pub struct Ipv4Addr { pub a: u8; pub b: u8; pub c: u8; pub d: u8 }`
-- [`L62`](../../lib/std/windows/net.zil#L62) `pub struct UdpRecv { pub len: i64; pub ip: Ipv4Addr; pub port: i32 }`
-- [`L167`](../../lib/std/windows/net.zil#L167) `pub struct TcpStream { sock: i64; wsa_active: bool }`
-- [`L453`](../../lib/std/windows/net.zil#L453) `pub struct TcpListener { sock: i64; wsa_active: bool }`
-- [`L593`](../../lib/std/windows/net.zil#L593) `pub struct UdpSocket { sock: i64; wsa_active: bool }`
-- [`L762`](../../lib/std/windows/net.zil#L762) `pub struct NetBufReader { stream: TcpStream; block: [u8; 256]; begin: i64; end: i64; eof: bool }`
+- [`L55`](../../lib/std/windows/net.zil#L55) `pub struct Ipv4Addr { pub a: u8, pub b: u8, pub c: u8, pub d: u8, }`
+- [`L62`](../../lib/std/windows/net.zil#L62) `pub struct UdpRecv { pub len: i64, pub ip: Ipv4Addr, pub port: i32, }`
+- [`L167`](../../lib/std/windows/net.zil#L167) `pub struct TcpStream { sock: i64, wsa_active: bool, }`
+- [`L453`](../../lib/std/windows/net.zil#L453) `pub struct TcpListener { sock: i64, wsa_active: bool, }`
+- [`L593`](../../lib/std/windows/net.zil#L593) `pub struct UdpSocket { sock: i64, wsa_active: bool, }`
+- [`L762`](../../lib/std/windows/net.zil#L762) `pub struct NetBufReader { stream: TcpStream, block: [u8; 256], begin: i64, end: i64, eof: bool, }`
 
 **方法（`impl TcpStream`，[`L276`](../../lib/std/windows/net.zil#L276)）**
 
 - [`L277`](../../lib/std/windows/net.zil#L277) `pub fn connect(addr: Ipv4Addr, port: i32) -> TcpStream!io.Error`
-- [`L320`](../../lib/std/windows/net.zil#L320) `pub fn close(self: TcpStream~) -> void!io.Error`
+- [`L320`](../../lib/std/windows/net.zil#L320) `pub fn close(self: TcpStream~) -> ()!io.Error`
 - [`L342`](../../lib/std/windows/net.zil#L342) `pub fn read(self: TcpStream~, buf: [u8]~) -> i64!io.Error`
 - [`L346`](../../lib/std/windows/net.zil#L346) `pub fn read_to_end(self: TcpStream~, byte_limit: i64) -> Vec<u8>!io.Error`
 - [`L398`](../../lib/std/windows/net.zil#L398) `pub fn write(self: TcpStream~, data: [u8]^) -> i64!io.Error`
-- [`L402`](../../lib/std/windows/net.zil#L402) `pub fn write_all(self: TcpStream~, data: [u8]^) -> void!io.Error`
-- [`L416`](../../lib/std/windows/net.zil#L416) `pub fn flush(self: TcpStream~) -> void!io.Error`
-- [`L423`](../../lib/std/windows/net.zil#L423) `pub fn set_nodelay(self: TcpStream~, enabled: bool) -> void!io.Error`
-- [`L439`](../../lib/std/windows/net.zil#L439) `pub fn shutdown_write(self: TcpStream~) -> void!io.Error`
+- [`L402`](../../lib/std/windows/net.zil#L402) `pub fn write_all(self: TcpStream~, data: [u8]^) -> ()!io.Error`
+- [`L416`](../../lib/std/windows/net.zil#L416) `pub fn flush(self: TcpStream~) -> ()!io.Error`
+- [`L423`](../../lib/std/windows/net.zil#L423) `pub fn set_nodelay(self: TcpStream~, enabled: bool) -> ()!io.Error`
+- [`L439`](../../lib/std/windows/net.zil#L439) `pub fn shutdown_write(self: TcpStream~) -> ()!io.Error`
 
 **方法（`impl TcpListener`，[`L473`](../../lib/std/windows/net.zil#L473)）**
 
 - [`L474`](../../lib/std/windows/net.zil#L474) `pub fn bind(addr: Ipv4Addr, port: i32) -> TcpListener!io.Error`
 - [`L511`](../../lib/std/windows/net.zil#L511) `pub fn local_port(self: TcpListener^) -> i32!io.Error`
 - [`L525`](../../lib/std/windows/net.zil#L525) `pub fn accept(self: TcpListener^) -> TcpStream!io.Error`
-- [`L570`](../../lib/std/windows/net.zil#L570) `pub fn close(self: TcpListener~) -> void!io.Error`
+- [`L570`](../../lib/std/windows/net.zil#L570) `pub fn close(self: TcpListener~) -> ()!io.Error`
 
 **方法（`impl UdpSocket`，[`L613`](../../lib/std/windows/net.zil#L613)）**
 
@@ -1455,7 +1455,7 @@ Windows Winsock2 TCP 网络适配。源码：[`lib/std/windows/net.zil`](../../l
 - [`L639`](../../lib/std/windows/net.zil#L639) `pub fn local_port(self: UdpSocket^) -> i32!io.Error`
 - [`L653`](../../lib/std/windows/net.zil#L653) `pub fn send_to(self: UdpSocket^, data: [u8]^, addr: Ipv4Addr, port: i32) -> i64!io.Error`
 - [`L694`](../../lib/std/windows/net.zil#L694) `pub fn recv_from(self: UdpSocket^, buf: [u8]~) -> UdpRecv!io.Error`
-- [`L736`](../../lib/std/windows/net.zil#L736) `pub fn close(self: UdpSocket~) -> void!io.Error`
+- [`L736`](../../lib/std/windows/net.zil#L736) `pub fn close(self: UdpSocket~) -> ()!io.Error`
 
 **方法（`impl NetBufReader`，[`L780`](../../lib/std/windows/net.zil#L780)）**
 

@@ -1,6 +1,6 @@
 // 333 source fixture; native execution pending the ABI implementation.
 type LargeArgument=[[[[[[[[[[[[[[[[[[[u8;1];2];2];2];2];2];2];2];2];2];2];2];2];2];2];2];2];2];2];
-fn identity(value:LargeArgument)->LargeArgument{return value}
+fn identity(value:LargeArgument)->LargeArgument{return value;}
 fn main()->i32{
 let a0:[u8;1]=[7u8];
 let a1=[a0,a0];

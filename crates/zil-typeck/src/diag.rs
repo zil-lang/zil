@@ -36,10 +36,10 @@ pub const DROP_DUPLICATE: &str = "E-DROP-DUPLICATE";
 pub const DROP_SIGNATURE: &str = "E-DROP-SIGNATURE";
 pub const RESOURCE_TYPE: &str = "E-RESOURCE-TYPE";
 pub const ERROR_INJECTION: &str = "E-ERROR-INJECTION";
-pub const ERROR_INJECTION_AMBIGUOUS: &str = "E-ERROR-INJECTION-AMBIGUOUS";
 pub const TRY_NOT_ERROR: &str = "E-TRY-NOT-ERROR";
 pub const TRY_RETURN_TYPE: &str = "E-TRY-RETURN-TYPE";
 pub const TRY_ERROR_TYPE: &str = "E-TRY-ERROR-TYPE";
+pub const UNUSED_ERROR_UNION: &str = "E-UNUSED-ERROR-UNION";
 
 pub fn error(code: &str, span: Span, message: impl Into<String>) -> Diagnostic {
     Diagnostic::error(Phase::Types, code, Some(span), message)

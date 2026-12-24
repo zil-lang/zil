@@ -130,19 +130,19 @@ fn std_io_print_and_stderr_execute_natively_on_dual_backends() {
         &dir,
         "main.zil",
         r#"
-import std.io
+import std.io;
 
 fn main() -> i32!io.Error {
-    io.print("hello ")!
-    io.println("world")!
-    io.print_i64(-42)!
-    io.print(",")!
-    io.println_i64(9001)!
-    io.eprint("err:")!
-    io.eprintln("line")!
-    let err_file = io.stderr()!
-    io.write_all(err_file^, "via-stderr\n")!
-    return 0
+    io.print("hello ")!;
+    io.println("world")!;
+    io.print_i64(-42)!;
+    io.print(",")!;
+    io.println_i64(9001)!;
+    io.eprint("err:")!;
+    io.eprintln("line")!;
+    let err_file = io.stderr()!;
+    io.write_all(err_file^, "via-stderr\n")!;
+    return 0;
 }
 "#,
     );
@@ -163,73 +163,73 @@ fn std_fs_roundtrip_and_missing_file_execute_natively_on_dual_backends() {
 
     let src = format!(
         r#"
-import std.fs
-import std.io
+import std.fs;
+import std.io;
 
 fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {{
-    if a.len() != b.len() {{ return false }}
-    var i: i64 = 0
+    if a.len() != b.len() {{ return false; }}
+    var i: i64 = 0;
     while i < a.len() {{
-        if a[i] != b[i] {{ return false }}
-        i += 1
+        if a[i] != b[i] {{ return false; }}
+        i += 1;
     }}
-    return true
+    return true;
 }}
 
 fn main() -> i32!io.Error {{
-    let path = "{target_str}"
-    let missing = "{missing_str}"
-    if fs.exists(path) {{ return 1 }}
-    if fs.exists("bad\0path") {{ return 2 }}
+    let path = "{target_str}";
+    let missing = "{missing_str}";
+    if fs.exists(path) {{ return 1; }}
+    if fs.exists("bad\0path") {{ return 2; }}
 
-    let payload = "alpha-stdlib-payload\n\0binary-tail-1234567890"
-    fs.write_bytes(path, payload)!
-    if !fs.exists(path) {{ return 3 }}
+    let payload = "alpha-stdlib-payload\n\0binary-tail-1234567890";
+    fs.write_bytes(path, payload)!;
+    if !fs.exists(path) {{ return 3; }}
 
-    let read_back = fs.read_to_bytes(path)!
-    if !bytes_eq(read_back.as_slice(), payload) {{ return 4 }}
+    let read_back = fs.read_to_bytes(path)!;
+    if !bytes_eq(read_back.as_slice(), payload) {{ return 4; }}
 
     fs.remove_file(path) match {{
         .ok(_) => {{}},
-        .err(_) => {{ return 5 }}
-    }}
-    if fs.exists(path) {{ return 6 }}
+        .err(_) => {{ return 5; }}
+    }};
+    if fs.exists(path) {{ return 6; }}
 
     fs.remove_file(missing) match {{
-        .ok(_) => {{ return 7 }},
+        .ok(_) => {{ return 7; }},
         .err(e) => {{
             e match {{
                 fs.RemoveError.Remove() => {{}},
-                _ => {{ return 8 }}
-            }}
+                _ => {{ return 8; }}
+            }};
         }}
-    }}
+    }};
 
     fs.remove_file("bad\0path") match {{
-        .ok(_) => {{ return 9 }},
+        .ok(_) => {{ return 9; }},
         .err(e) => {{
             e match {{
                 fs.RemoveError.InvalidPath() => {{}},
-                _ => {{ return 10 }}
-            }}
+                _ => {{ return 10; }}
+            }};
         }}
-    }}
+    }};
 
     fs.remove_file("") match {{
-        .ok(_) => {{ return 11 }},
+        .ok(_) => {{ return 11; }},
         .err(e) => {{
             e match {{
                 fs.RemoveError.InvalidPath() => {{}},
-                _ => {{ return 12 }}
-            }}
+                _ => {{ return 12; }}
+            }};
         }}
-    }}
+    }};
 
     fs.read_to_bytes(missing) match {{
-        .ok(_) => {{ return 13 }},
+        .ok(_) => {{ return 13; }},
         .err(_) => {{}}
-    }}
-    return 0
+    }};
+    return 0;
 }}
 "#
     );
@@ -249,42 +249,42 @@ fn std_env_get_current_dir_and_exit_execute_natively_on_dual_backends() {
         &dir,
         "main.zil",
         r#"
-import std.env
-import std.io
+import std.env;
+import std.io;
 
 fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
-    if a.len() != b.len() { return false }
-    var i: i64 = 0
+    if a.len() != b.len() { return false; }
+    var i: i64 = 0;
     while i < a.len() {
-        if a[i] != b[i] { return false }
-        i += 1
+        if a[i] != b[i] { return false; }
+        i += 1;
     }
-    return true
+    return true;
 }
 
 fn main() -> i32!io.Error {
     env.get("ZIL_TEST_ENV_KEY") match {
-        Option.None() => { return 1 },
+        Option.None() => { return 1; },
         Option.Some(val) => {
-            if !bytes_eq(val.as_slice(), "hello_zil") { return 2 }
+            if !bytes_eq(val.as_slice(), "hello_zil") { return 2; }
         }
-    }
+    };
     env.get("ZIL_TEST_ENV_DEFINITELY_UNSET_99999") match {
         Option.None() => {},
-        Option.Some(_) => { return 3 }
-    }
+        Option.Some(_) => { return 3; }
+    };
     env.get("BAD\0NAME") match {
         Option.None() => {},
-        Option.Some(_) => { return 4 }
-    }
+        Option.Some(_) => { return 4; }
+    };
     env.get("") match {
         Option.None() => {},
-        Option.Some(_) => { return 6 }
-    }
-    let cwd = env.current_dir()!
-    if cwd.len() <= 0 { return 5 }
-    io.print(cwd.as_slice())!
-    return 0
+        Option.Some(_) => { return 6; }
+    };
+    let cwd = env.current_dir()!;
+    if cwd.len() <= 0 { return 5; }
+    io.print(cwd.as_slice())!;
+    return 0;
 }
 "#,
     );
@@ -303,11 +303,11 @@ fn main() -> i32!io.Error {
         &dir,
         "exit_main.zil",
         r#"
-import std.env
+import std.env;
 
 fn main() -> i32 {
-    env.exit(42)
-    return 0
+    env.exit(42);
+    return 0;
 }
 "#,
     );
@@ -324,15 +324,15 @@ fn std_time_monotonic_ns_and_sleep_ms_execute_natively_on_dual_backends() {
         &dir,
         "main.zil",
         r#"
-import std.time
+import std.time;
 
 fn main() -> i32 {
-    let t0 = time.monotonic_ns()
-    time.sleep_ms(5u64)
-    let t1 = time.monotonic_ns()
-    if t1 < t0 { return 1 }
-    if t1 == 0u64 { return 2 }
-    return 0
+    let t0 = time.monotonic_ns();
+    time.sleep_ms(5u64);
+    let t1 = time.monotonic_ns();
+    if t1 < t0 { return 1; }
+    if t1 == 0u64 { return 2; }
+    return 0;
 }
 "#,
     );
@@ -443,7 +443,7 @@ ssize_t read(int fd, void *buf, size_t count) {
 
     let src = format!(
         r#"
-import std.io
+import std.io;
 
 extern "C" fn eintr_arm_write(eintr_before: i32, short_once: i32, eintr_after: i32);
 extern "C" fn eintr_arm_write_eio();
@@ -453,81 +453,81 @@ extern "C" fn eintr_write_hits() -> i32;
 extern "C" fn eintr_read_hits() -> i32;
 
 fn write_phase(path: [u8]^) -> i32!io.Error {{
-    let payload = "hello-eintr-retry"
-    let wf = io.create_write(path, 420)!
+    let payload = "hello-eintr-retry";
+    let wf = io.create_write(path, 420)!;
     // 2 EINTR before short write of 3 bytes, then 2 EINTR before finishing.
-    unsafe {{ eintr_arm_write(2, 1, 2) }}
-    io.write_all(wf^, payload)!
+    unsafe {{ eintr_arm_write(2, 1, 2); }}
+    io.write_all(wf^, payload)!;
 
     // 2 EINTR before write_chunk succeeds.
-    var tail = io.empty_buffer()
-    tail[0] = 33u8 // '!'
-    tail[1] = 84u8 // 'T'
-    tail[2] = 65u8 // 'A'
-    tail[3] = 73u8 // 'I'
-    tail[4] = 76u8 // 'L'
-    unsafe {{ eintr_arm_write(2, 0, 0) }}
-    let wrote = io.write_chunk(wf^, tail^, 5)!
-    if wrote != 5 {{ return 1 }}
+    var tail = io.empty_buffer();
+    tail[0] = 33u8; // '!'
+    tail[1] = 84u8; // 'T'
+    tail[2] = 65u8; // 'A'
+    tail[3] = 73u8; // 'I'
+    tail[4] = 76u8; // 'L'
+    unsafe {{ eintr_arm_write(2, 0, 0); }}
+    let wrote = io.write_chunk(wf^, tail^, 5)!;
+    if wrote != 5 {{ return 1; }}
 
     // Non-EINTR error (EIO) must return Error.Write instead of retrying.
-    unsafe {{ eintr_arm_write_eio() }}
+    unsafe {{ eintr_arm_write_eio(); }}
     io.write_chunk(wf^, tail^, 1) match {{
-        .ok(_) => {{ return 2 }},
+        .ok(_) => {{ return 2; }},
         .err(e) => {{
             e match {{
                 io.Error.Write() => {{}},
-                _ => {{ return 3 }}
-            }}
+                _ => {{ return 3; }}
+            }};
         }}
-    }}
-    return 0
+    }};
+    return 0;
 }}
 
 fn read_phase(path: [u8]^) -> i32!io.Error {{
-    let expected = "hello-eintr-retry!TAIL"
-    let rf = io.open_read(path)!
-    var rbuf = io.empty_buffer()
-    unsafe {{ eintr_arm_read(2) }}
-    let res = io.read_chunk(rf^, rbuf~)!
-    if res.eof {{ return 4 }}
-    if res.count != expected.len() {{ return 5 }}
-    var i: i64 = 0
+    let expected = "hello-eintr-retry!TAIL";
+    let rf = io.open_read(path)!;
+    var rbuf = io.empty_buffer();
+    unsafe {{ eintr_arm_read(2); }}
+    let res = io.read_chunk(rf^, rbuf~)!;
+    if res.eof {{ return 4; }}
+    if res.count != expected.len() {{ return 5; }}
+    var i: i64 = 0;
     while i < expected.len() {{
-        if rbuf[i] != expected[i] {{ return 6 }}
-        i += 1
+        if rbuf[i] != expected[i] {{ return 6; }}
+        i += 1;
     }}
 
     // Non-EINTR error (EIO) must return Error.Read instead of retrying.
-    unsafe {{ eintr_arm_read_eio() }}
+    unsafe {{ eintr_arm_read_eio(); }}
     io.read_chunk(rf^, rbuf~) match {{
-        .ok(_) => {{ return 7 }},
+        .ok(_) => {{ return 7; }},
         .err(e) => {{
             e match {{
                 io.Error.Read() => {{}},
-                _ => {{ return 8 }}
-            }}
+                _ => {{ return 8; }}
+            }};
         }}
-    }}
-    return 0
+    }};
+    return 0;
 }}
 
 fn main() -> i32!io.Error {{
-    let path = "{data_str}"
-    let w_status = write_phase(path)!
-    if w_status != 0 {{ return w_status }}
-    let r_status = read_phase(path)!
-    if r_status != 0 {{ return r_status }}
+    let path = "{data_str}";
+    let w_status = write_phase(path)!;
+    if w_status != 0 {{ return w_status; }}
+    let r_status = read_phase(path)!;
+    if r_status != 0 {{ return r_status; }}
 
-    var w_hits: i32 = 0
-    var r_hits: i32 = 0
+    var w_hits: i32 = 0;
+    var r_hits: i32 = 0;
     unsafe {{
-        w_hits = eintr_write_hits()
-        r_hits = eintr_read_hits()
+        w_hits = eintr_write_hits();
+        r_hits = eintr_read_hits();
     }}
-    if w_hits != 6 {{ return 9 }}
-    if r_hits != 2 {{ return 10 }}
-    return 0
+    if w_hits != 6 {{ return 9; }}
+    if r_hits != 2 {{ return 10; }}
+    return 0;
 }}
 "#
     );
@@ -580,80 +580,80 @@ fn std_env_cli_args_execute_natively_on_dual_backends_and_multi_units() {
         &dir,
         "main.zil",
         r#"
-import std.env
-import std.io
+import std.env;
+import std.io;
 
 fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
-    if a.len() != b.len() { return false }
-    var i: i64 = 0
+    if a.len() != b.len() { return false; }
+    var i: i64 = 0;
     while i < a.len() {
-        if a[i] != b[i] { return false }
-        i += 1
+        if a[i] != b[i] { return false; }
+        i += 1;
     }
-    return true
+    return true;
 }
 
 fn check_arg(index: i64, expected: [u8]^) -> bool {
     env.arg(index) match {
-        Option.None() => { return false },
-        Option.Some(val) => { return bytes_eq(val.as_slice(), expected) }
-    }
+        Option.None() => { return false; },
+        Option.Some(val) => { return bytes_eq(val.as_slice(), expected); }
+    };
 }
 
 fn main() -> i32!io.Error {
-    let count = env.arg_count()
-    if count < 1 { return 1 }
+    let count = env.arg_count();
+    if count < 1 { return 1; }
 
     // argv[0] is always present and non-empty.
     env.arg(0) match {
-        Option.None() => { return 2 },
+        Option.None() => { return 2; },
         Option.Some(prog) => {
-            if prog.len() <= 0 { return 3 }
+            if prog.len() <= 0 { return 3; }
         }
-    }
+    };
 
     // Out-of-bounds indices must return Option.None().
     env.arg(-1) match {
         Option.None() => {},
-        Option.Some(_) => { return 4 }
-    }
+        Option.Some(_) => { return 4; }
+    };
     env.arg(count) match {
         Option.None() => {},
-        Option.Some(_) => { return 5 }
-    }
+        Option.Some(_) => { return 5; }
+    };
     env.arg(99) match {
         Option.None() => {},
-        Option.Some(_) => { return 6 }
-    }
+        Option.Some(_) => { return 6; }
+    };
     env.arg(-9223372036854775807) match {
         Option.None() => {},
-        Option.Some(_) => { return 7 }
-    }
+        Option.Some(_) => { return 7; }
+    };
 
-    let all = env.args()!
-    if all.len() != count { return 8 }
+    let all = env.args()!;
+    if all.len() != count { return 8; }
 
     if count == 1 {
-        io.print("NO_EXTRA_ARGS")!
-        return 0
+        io.print("NO_EXTRA_ARGS")!;
+        return 0;
     }
 
-    if count != 6 { return 9 }
-    if !check_arg(1, "--flag") { return 10 }
-    if !check_arg(2, "hello") { return 11 }
-    if !check_arg(3, "") { return 12 }
-    if !check_arg(4, "world") { return 13 }
-    if !check_arg(5, "café") { return 14 }
+    if count != 6 { return 9; }
+    if !check_arg(1, "--flag") { return 10; }
+    if !check_arg(2, "hello") { return 11; }
+    if !check_arg(3, "") { return 12; }
+    if !check_arg(4, "world") { return 13; }
+    if !check_arg(5, "café") { return 14; }
 
     // Verify Vec<Vec<u8>> elements match arg(i) and print them.
-    var i: i64 = 1
+    var i: i64 = 1;
     while i < all.len() {
-        if i > 1 { io.print("|")! }
-        let item = all.at(i)
-        io.print(item.as_slice())!
-        i += 1
+        if i > 1 { io.print("|")!; }
+        let item = all.at(i);
+        io.print(item.as_slice())!;
+        i += 1;
     }
-    return 0
+    return 0;
 }
 "#,
     );
@@ -681,266 +681,266 @@ fn std_string_everyday_helpers_execute_natively_on_dual_backends() {
         &dir,
         "main.zil",
         r#"
-import std.string
+import std.string;
 
 fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
-    if a.len() != b.len() { return false }
-    var i: i64 = 0
+    if a.len() != b.len() { return false; }
+    var i: i64 = 0;
     while i < a.len() {
-        if a[i] != b[i] { return false }
-        i += 1
+        if a[i] != b[i] { return false; }
+        i += 1;
     }
-    return true
+    return true;
 }
 
 fn str_eq(s: string.String^, expected: [u8]^) -> bool {
-    return bytes_eq(string.as_bytes(s), expected)
+    return bytes_eq(string.as_bytes(s), expected);
 }
 
 fn is_invalid_utf8(e: string.Error) -> bool {
     e match {
-        string.Error.InvalidUtf8() => { return true },
-        _ => { return false }
-    }
+        string.Error.InvalidUtf8() => { return true; },
+        _ => { return false; }
+    };
 }
 
 fn is_capacity(e: string.Error) -> bool {
     e match {
-        string.Error.Capacity() => { return true },
-        _ => { return false }
-    }
+        string.Error.Capacity() => { return true; },
+        _ => { return false; }
+    };
 }
 
 fn test_predicates() -> i32!string.Error {
-    let s = string.from_utf8("hello café world", 64)!
-    let empty_s = string.empty()
-    let bad = [255u8, 128u8]
+    let s = string.from_utf8("hello café world", 64)!;
+    let empty_s = string.empty();
+    let bad = [255u8, 128u8];
 
-    if !string.starts_with(s^, "hello")! { return 1 }
-    if !string.starts_with(s^, "hello café world")! { return 2 }
-    if !string.starts_with(s^, "")! { return 3 }
-    if string.starts_with(s^, "world")! { return 4 }
-    if string.starts_with(s^, "hello café world!")! { return 5 }
-    if !string.starts_with(empty_s^, "")! { return 6 }
-    if string.starts_with(empty_s^, "a")! { return 7 }
+    if !string.starts_with(s^, "hello")! { return 1; }
+    if !string.starts_with(s^, "hello café world")! { return 2; }
+    if !string.starts_with(s^, "")! { return 3; }
+    if string.starts_with(s^, "world")! { return 4; }
+    if string.starts_with(s^, "hello café world!")! { return 5; }
+    if !string.starts_with(empty_s^, "")! { return 6; }
+    if string.starts_with(empty_s^, "a")! { return 7; }
 
-    if !string.ends_with(s^, "world")! { return 8 }
-    if !string.ends_with(s^, "café world")! { return 9 }
-    if !string.ends_with(s^, "")! { return 10 }
-    if string.ends_with(s^, "cafe world")! { return 11 }
-    if string.ends_with(empty_s^, "a")! { return 12 }
-    if !string.ends_with(empty_s^, "")! { return 13 }
+    if !string.ends_with(s^, "world")! { return 8; }
+    if !string.ends_with(s^, "café world")! { return 9; }
+    if !string.ends_with(s^, "")! { return 10; }
+    if string.ends_with(s^, "cafe world")! { return 11; }
+    if string.ends_with(empty_s^, "a")! { return 12; }
+    if !string.ends_with(empty_s^, "")! { return 13; }
 
-    if !string.contains(s^, "café")! { return 14 }
-    if !string.contains(s^, "")! { return 15 }
-    if string.contains(s^, "xyz")! { return 16 }
-    if !string.contains(empty_s^, "")! { return 17 }
-    if string.contains(empty_s^, "a")! { return 18 }
+    if !string.contains(s^, "café")! { return 14; }
+    if !string.contains(s^, "")! { return 15; }
+    if string.contains(s^, "xyz")! { return 16; }
+    if !string.contains(empty_s^, "")! { return 17; }
+    if string.contains(empty_s^, "a")! { return 18; }
 
     // Invalid UTF-8 patterns must be rejected even on empty haystacks.
     string.starts_with(empty_s^, bad[..]^) match {
-        .ok(_) => { return 19 },
-        .err(e) => { if !is_invalid_utf8(e) { return 20 } }
-    }
+        .ok(_) => { return 19; },
+        .err(e) => { if !is_invalid_utf8(e) { return 20; } }
+    };
     string.ends_with(empty_s^, bad[..]^) match {
-        .ok(_) => { return 21 },
-        .err(e) => { if !is_invalid_utf8(e) { return 22 } }
-    }
+        .ok(_) => { return 21; },
+        .err(e) => { if !is_invalid_utf8(e) { return 22; } }
+    };
     string.contains(empty_s^, bad[..]^) match {
-        .ok(_) => { return 23 },
-        .err(e) => { if !is_invalid_utf8(e) { return 24 } }
-    }
-    return 0
+        .ok(_) => { return 23; },
+        .err(e) => { if !is_invalid_utf8(e) { return 24; } }
+    };
+    return 0;
 }
 
 fn test_trim() -> i32!string.Error {
-    let padded = string.from_utf8(" \t\r\nhello café\n\r\t ", 64)!
-    let ts = string.trim_start(padded^, 64)!
-    if !str_eq(ts^, "hello café\n\r\t ") { return 30 }
-    let te = string.trim_end(padded^, 64)!
-    if !str_eq(te^, " \t\r\nhello café") { return 31 }
-    let t = string.trim(padded^, 64)!
-    if !str_eq(t^, "hello café") { return 32 }
+    let padded = string.from_utf8(" \t\r\nhello café\n\r\t ", 64)!;
+    let ts = string.trim_start(padded^, 64)!;
+    if !str_eq(ts^, "hello café\n\r\t ") { return 30; }
+    let te = string.trim_end(padded^, 64)!;
+    if !str_eq(te^, " \t\r\nhello café") { return 31; }
+    let t = string.trim(padded^, 64)!;
+    if !str_eq(t^, "hello café") { return 32; }
 
-    let ws_only = string.from_utf8(" \t\r\n ", 64)!
-    let ws1 = string.trim_start(ws_only^, 64)!
-    let ws2 = string.trim_end(ws_only^, 64)!
-    let ws3 = string.trim(ws_only^, 64)!
-    if !string.is_empty(ws1^) || !string.is_empty(ws2^) || !string.is_empty(ws3^) { return 33 }
+    let ws_only = string.from_utf8(" \t\r\n ", 64)!;
+    let ws1 = string.trim_start(ws_only^, 64)!;
+    let ws2 = string.trim_end(ws_only^, 64)!;
+    let ws3 = string.trim(ws_only^, 64)!;
+    if !string.is_empty(ws1^) || !string.is_empty(ws2^) || !string.is_empty(ws3^) { return 33; }
 
-    let empty_s = string.empty()
-    let et = string.trim(empty_s^, 0)!
-    if !string.is_empty(et^) { return 34 }
+    let empty_s = string.empty();
+    let et = string.trim(empty_s^, 0)!;
+    if !string.is_empty(et^) { return 34; }
 
-    let tight = string.from_utf8("  hello  ", 64)!
-    let ok_tight = string.trim(tight^, 5)!
-    if !str_eq(ok_tight^, "hello") { return 35 }
+    let tight = string.from_utf8("  hello  ", 64)!;
+    let ok_tight = string.trim(tight^, 5)!;
+    if !str_eq(ok_tight^, "hello") { return 35; }
     string.trim(tight^, 4) match {
-        .ok(_) => { return 36 },
-        .err(e) => { if !is_capacity(e) { return 37 } }
-    }
+        .ok(_) => { return 36; },
+        .err(e) => { if !is_capacity(e) { return 37; } }
+    };
     string.trim_start(tight^, -1) match {
-        .ok(_) => { return 38 },
-        .err(e) => { if !is_capacity(e) { return 39 } }
-    }
-    return 0
+        .ok(_) => { return 38; },
+        .err(e) => { if !is_capacity(e) { return 39; } }
+    };
+    return 0;
 }
 
 fn test_split() -> i32!string.Error {
-    let csv = string.from_utf8("a,b,c", 64)!
-    let p1 = string.split(csv^, ",", 64)!
-    if p1.len() != 3 { return 40 }
-    if !str_eq(p1.at(0), "a") { return 41 }
-    if !str_eq(p1.at(1), "b") { return 42 }
-    if !str_eq(p1.at(2), "c") { return 43 }
+    let csv = string.from_utf8("a,b,c", 64)!;
+    let p1 = string.split(csv^, ",", 64)!;
+    if p1.len() != 3 { return 40; }
+    if !str_eq(p1.at(0), "a") { return 41; }
+    if !str_eq(p1.at(1), "b") { return 42; }
+    if !str_eq(p1.at(2), "c") { return 43; }
 
-    let edges = string.from_utf8(",a,,b,", 64)!
-    let p2 = string.split(edges^, ",", 64)!
-    if p2.len() != 5 { return 44 }
-    if !str_eq(p2.at(0), "") { return 45 }
-    if !str_eq(p2.at(1), "a") { return 46 }
-    if !str_eq(p2.at(2), "") { return 47 }
-    if !str_eq(p2.at(3), "b") { return 48 }
-    if !str_eq(p2.at(4), "") { return 49 }
+    let edges = string.from_utf8(",a,,b,", 64)!;
+    let p2 = string.split(edges^, ",", 64)!;
+    if p2.len() != 5 { return 44; }
+    if !str_eq(p2.at(0), "") { return 45; }
+    if !str_eq(p2.at(1), "a") { return 46; }
+    if !str_eq(p2.at(2), "") { return 47; }
+    if !str_eq(p2.at(3), "b") { return 48; }
+    if !str_eq(p2.at(4), "") { return 49; }
 
-    let overlap = string.from_utf8("aaa", 64)!
-    let p3 = string.split(overlap^, "aa", 64)!
-    if p3.len() != 2 { return 50 }
-    if !str_eq(p3.at(0), "") || !str_eq(p3.at(1), "a") { return 51 }
+    let overlap = string.from_utf8("aaa", 64)!;
+    let p3 = string.split(overlap^, "aa", 64)!;
+    if p3.len() != 2 { return 50; }
+    if !str_eq(p3.at(0), "") || !str_eq(p3.at(1), "a") { return 51; }
 
-    let empty_s = string.empty()
-    let p4 = string.split(empty_s^, ",", 0)!
-    if p4.len() != 1 || !str_eq(p4.at(0), "") { return 52 }
+    let empty_s = string.empty();
+    let p4 = string.split(empty_s^, ",", 0)!;
+    if p4.len() != 1 || !str_eq(p4.at(0), "") { return 52; }
 
-    let utf8_s = string.from_utf8("café::你好::🦀", 64)!
-    let p5 = string.split(utf8_s^, "::", 64)!
-    if p5.len() != 3 { return 53 }
-    if !str_eq(p5.at(0), "café") { return 54 }
-    if !str_eq(p5.at(1), "你好") { return 55 }
-    if !str_eq(p5.at(2), "🦀") { return 56 }
+    let utf8_s = string.from_utf8("café::你好::🦀", 64)!;
+    let p5 = string.split(utf8_s^, "::", 64)!;
+    if p5.len() != 3 { return 53; }
+    if !str_eq(p5.at(0), "café") { return 54; }
+    if !str_eq(p5.at(1), "你好") { return 55; }
+    if !str_eq(p5.at(2), "🦀") { return 56; }
 
     // Empty separator splits on Unicode scalar boundaries (matching Rust str::split("")).
-    let ae = string.from_utf8("aé", 64)!
-    let p6 = string.split(ae^, "", 64)!
-    if p6.len() != 4 { return 57 }
-    if !str_eq(p6.at(0), "") || !str_eq(p6.at(1), "a") { return 58 }
-    if !str_eq(p6.at(2), "é") || !str_eq(p6.at(3), "") { return 58 }
+    let ae = string.from_utf8("aé", 64)!;
+    let p6 = string.split(ae^, "", 64)!;
+    if p6.len() != 4 { return 57; }
+    if !str_eq(p6.at(0), "") || !str_eq(p6.at(1), "a") { return 58; }
+    if !str_eq(p6.at(2), "é") || !str_eq(p6.at(3), "") { return 58; }
 
-    let p7 = string.split(empty_s^, "", 0)!
+    let p7 = string.split(empty_s^, "", 0)!;
     if p7.len() != 2 || !str_eq(p7.at(0), "") || !str_eq(p7.at(1), "") {
-        return 59
+        return 59;
     }
 
-    let bad = [192u8, 175u8]
+    let bad = [192u8, 175u8];
     string.split(csv^, bad[..]^, 64) match {
-        .ok(_) => { return 60 },
-        .err(e) => { if !is_invalid_utf8(e) { return 61 } }
-    }
-    let two = string.from_utf8("abc,def", 64)!
+        .ok(_) => { return 60; },
+        .err(e) => { if !is_invalid_utf8(e) { return 61; } }
+    };
+    let two = string.from_utf8("abc,def", 64)!;
     string.split(two^, ",", 5) match {
-        .ok(_) => { return 62 },
-        .err(e) => { if !is_capacity(e) { return 63 } }
-    }
-    return 0
+        .ok(_) => { return 62; },
+        .err(e) => { if !is_capacity(e) { return 63; } }
+    };
+    return 0;
 }
 
 fn test_lines() -> i32!string.Error {
-    let empty_s = string.empty()
-    let l0 = string.lines(empty_s^, 64)!
-    if l0.len() != 0 { return 70 }
+    let empty_s = string.empty();
+    let l0 = string.lines(empty_s^, 64)!;
+    if l0.len() != 0 { return 70; }
 
-    let one_lf = string.from_utf8("\n", 64)!
-    let l1 = string.lines(one_lf^, 64)!
-    if l1.len() != 1 || !str_eq(l1.at(0), "") { return 71 }
+    let one_lf = string.from_utf8("\n", 64)!;
+    let l1 = string.lines(one_lf^, 64)!;
+    if l1.len() != 1 || !str_eq(l1.at(0), "") { return 71; }
 
-    let one_crlf = string.from_utf8("\r\n", 64)!
-    let l2 = string.lines(one_crlf^, 64)!
-    if l2.len() != 1 || !str_eq(l2.at(0), "") { return 72 }
+    let one_crlf = string.from_utf8("\r\n", 64)!;
+    let l2 = string.lines(one_crlf^, 64)!;
+    if l2.len() != 1 || !str_eq(l2.at(0), "") { return 72; }
 
-    let mixed = string.from_utf8("alpha\nbeta\r\ncafé\n", 64)!
-    let l3 = string.lines(mixed^, 64)!
-    if l3.len() != 3 { return 73 }
-    if !str_eq(l3.at(0), "alpha") { return 74 }
-    if !str_eq(l3.at(1), "beta") { return 75 }
-    if !str_eq(l3.at(2), "café") { return 76 }
+    let mixed = string.from_utf8("alpha\nbeta\r\ncafé\n", 64)!;
+    let l3 = string.lines(mixed^, 64)!;
+    if l3.len() != 3 { return 73; }
+    if !str_eq(l3.at(0), "alpha") { return 74; }
+    if !str_eq(l3.at(1), "beta") { return 75; }
+    if !str_eq(l3.at(2), "café") { return 76; }
 
-    let blank = string.from_utf8("a\n\nb", 64)!
-    let l4 = string.lines(blank^, 64)!
-    if l4.len() != 3 { return 77 }
-    if !str_eq(l4.at(0), "a") || !str_eq(l4.at(1), "") { return 78 }
-    if !str_eq(l4.at(2), "b") { return 78 }
+    let blank = string.from_utf8("a\n\nb", 64)!;
+    let l4 = string.lines(blank^, 64)!;
+    if l4.len() != 3 { return 77; }
+    if !str_eq(l4.at(0), "a") || !str_eq(l4.at(1), "") { return 78; }
+    if !str_eq(l4.at(2), "b") { return 78; }
 
-    let trailing_blank = string.from_utf8("a\n\n", 64)!
-    let l5 = string.lines(trailing_blank^, 64)!
+    let trailing_blank = string.from_utf8("a\n\n", 64)!;
+    let l5 = string.lines(trailing_blank^, 64)!;
     if l5.len() != 2 || !str_eq(l5.at(0), "a") || !str_eq(l5.at(1), "") {
-        return 79
+        return 79;
     }
 
-    let bare_cr = string.from_utf8("a\rb\r\r\nc", 64)!
-    let l6 = string.lines(bare_cr^, 64)!
-    if l6.len() != 2 { return 80 }
-    if !str_eq(l6.at(0), "a\rb\r") || !str_eq(l6.at(1), "c") { return 81 }
+    let bare_cr = string.from_utf8("a\rb\r\r\nc", 64)!;
+    let l6 = string.lines(bare_cr^, 64)!;
+    if l6.len() != 2 { return 80; }
+    if !str_eq(l6.at(0), "a\rb\r") || !str_eq(l6.at(1), "c") { return 81; }
 
     string.lines(mixed^, 8) match {
-        .ok(_) => { return 82 },
-        .err(e) => { if !is_capacity(e) { return 83 } }
-    }
-    return 0
+        .ok(_) => { return 82; },
+        .err(e) => { if !is_capacity(e) { return 83; } }
+    };
+    return 0;
 }
 
 fn test_replace_all() -> i32!string.Error {
-    let s = string.from_utf8("foo bar foo baz foo", 64)!
-    let r1 = string.replace_all(s^, "foo", "qux", 64)!
-    if !str_eq(r1^, "qux bar qux baz qux") { return 90 }
+    let s = string.from_utf8("foo bar foo baz foo", 64)!;
+    let r1 = string.replace_all(s^, "foo", "qux", 64)!;
+    if !str_eq(r1^, "qux bar qux baz qux") { return 90; }
 
-    let overlap = string.from_utf8("aaa", 64)!
-    let r2 = string.replace_all(overlap^, "aa", "b", 64)!
-    if !str_eq(r2^, "ba") { return 91 }
+    let overlap = string.from_utf8("aaa", 64)!;
+    let r2 = string.replace_all(overlap^, "aa", "b", 64)!;
+    if !str_eq(r2^, "ba") { return 91; }
 
-    let utf8_s = string.from_utf8("café-café", 64)!
-    let r3 = string.replace_all(utf8_s^, "é", "e!", 64)!
-    if !str_eq(r3^, "cafe!-cafe!") { return 92 }
+    let utf8_s = string.from_utf8("café-café", 64)!;
+    let r3 = string.replace_all(utf8_s^, "é", "e!", 64)!;
+    if !str_eq(r3^, "cafe!-cafe!") { return 92; }
 
-    let del = string.from_utf8("hello", 64)!
-    let r4 = string.replace_all(del^, "l", "", 64)!
-    if !str_eq(r4^, "heo") { return 93 }
+    let del = string.from_utf8("hello", 64)!;
+    let r4 = string.replace_all(del^, "l", "", 64)!;
+    if !str_eq(r4^, "heo") { return 93; }
 
-    let ae = string.from_utf8("aé", 64)!
-    let r5 = string.replace_all(ae^, "", "-", 64)!
-    if !str_eq(r5^, "-a-é-") { return 94 }
+    let ae = string.from_utf8("aé", 64)!;
+    let r5 = string.replace_all(ae^, "", "-", 64)!;
+    if !str_eq(r5^, "-a-é-") { return 94; }
 
-    let empty_s = string.empty()
-    let r6 = string.replace_all(empty_s^, "", "-", 64)!
-    if !str_eq(r6^, "-") { return 95 }
+    let empty_s = string.empty();
+    let r6 = string.replace_all(empty_s^, "", "-", 64)!;
+    if !str_eq(r6^, "-") { return 95; }
 
-    let bad = [255u8]
+    let bad = [255u8];
     string.replace_all(s^, bad[..]^, "x", 64) match {
-        .ok(_) => { return 96 },
-        .err(e) => { if !is_invalid_utf8(e) { return 97 } }
-    }
+        .ok(_) => { return 96; },
+        .err(e) => { if !is_invalid_utf8(e) { return 97; } }
+    };
     string.replace_all(s^, "foo", bad[..]^, 64) match {
-        .ok(_) => { return 98 },
-        .err(e) => { if !is_invalid_utf8(e) { return 99 } }
-    }
+        .ok(_) => { return 98; },
+        .err(e) => { if !is_invalid_utf8(e) { return 99; } }
+    };
     string.replace_all(s^, "foo", "longreplacement", 10) match {
-        .ok(_) => { return 100 },
-        .err(e) => { if !is_capacity(e) { return 101 } }
-    }
-    return 0
+        .ok(_) => { return 100; },
+        .err(e) => { if !is_capacity(e) { return 101; } }
+    };
+    return 0;
 }
 
 fn main() -> i32!string.Error {
-    let c1 = test_predicates()!
-    if c1 != 0 { return c1 }
-    let c2 = test_trim()!
-    if c2 != 0 { return c2 }
-    let c3 = test_split()!
-    if c3 != 0 { return c3 }
-    let c4 = test_lines()!
-    if c4 != 0 { return c4 }
-    let c5 = test_replace_all()!
-    if c5 != 0 { return c5 }
-    return 0
+    let c1 = test_predicates()!;
+    if c1 != 0 { return c1; }
+    let c2 = test_trim()!;
+    if c2 != 0 { return c2; }
+    let c3 = test_split()!;
+    if c3 != 0 { return c3; }
+    let c4 = test_lines()!;
+    if c4 != 0 { return c4; }
+    let c5 = test_replace_all()!;
+    if c5 != 0 { return c5; }
+    return 0;
 }
 "#,
     );

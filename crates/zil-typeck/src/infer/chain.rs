@@ -1463,7 +1463,9 @@ pub(super) fn rewrite_loop_continues_with_reset(e: &mut Expr, arena: LocalId, un
                     }),
                 ]);
             }
-            ExprKind::Loop(body) => walk(body, arena, unit_ty, depth + 1),
+            ExprKind::Loop(body) | ExprKind::LabeledBlock(body) => {
+                walk(body, arena, unit_ty, depth + 1)
+            }
             ExprKind::While { cond, body } => {
                 walk(cond, arena, unit_ty, depth);
                 walk(body, arena, unit_ty, depth + 1);
@@ -1519,9 +1521,13 @@ pub(super) fn rewrite_loop_continues_with_reset(e: &mut Expr, arena: LocalId, un
             | ExprKind::ScopeArenaReset { .. }
             | ExprKind::TaskScopeNew
             | ExprKind::PoolNew
-            | ExprKind::Break(_)
             | ExprKind::Continue(_)
             | ExprKind::Trap => {}
+            ExprKind::Break(_, opt) => {
+                if let Some(v) = opt {
+                    walk(v, arena, unit_ty, depth);
+                }
+            }
             ExprKind::Field { base: inner, .. }
             | ExprKind::TupleField { base: inner, .. }
             | ExprKind::Deref(inner)
@@ -1625,137 +1631,6 @@ pub(super) fn rewrite_loop_continues_with_reset(e: &mut Expr, arena: LocalId, un
         }
     }
     walk(e, arena, unit_ty, 0);
-}
-
-pub(super) fn contains_break(e: &Expr) -> bool {
-    // `break` inside a nested loop belongs to that loop unless its outward depth targets us.
-    pub(super) fn walk(e: &Expr, depth: usize) -> bool {
-        match &e.kind {
-            ExprKind::Break(up) => *up == depth,
-            ExprKind::Loop(body) => walk(body, depth + 1),
-            ExprKind::While { cond, body } => walk(cond, depth) || walk(body, depth + 1),
-            ExprKind::ForClose { body, .. } => walk(body, depth),
-            ExprKind::Block(stmts) => stmts.iter().any(|s| match s {
-                Stmt::Let { init, .. } => walk(init, depth),
-                Stmt::Expr(e) | Stmt::Defer(e) => walk(e, depth),
-            }),
-            ExprKind::If {
-                cond,
-                then,
-                otherwise,
-            } => {
-                walk(cond, depth)
-                    || walk(then, depth)
-                    || otherwise.as_deref().is_some_and(|o| walk(o, depth))
-            }
-            ExprKind::Match { scrutinee, arms } => {
-                walk(scrutinee, depth)
-                    || arms.iter().any(|a| {
-                        a.guard.as_deref().is_some_and(|g| walk(g, depth)) || walk(&a.body, depth)
-                    })
-            }
-            ExprKind::Select { arms } => arms
-                .iter()
-                .any(|a| a.captures.iter().any(|c| walk(c, depth)) || walk(&a.handler, depth)),
-            ExprKind::Go { captures, .. } => captures.iter().any(|c| walk(c, depth)),
-            ExprKind::TaskTryReserve { group, .. } => {
-                group.as_deref().is_some_and(|g| walk(g, depth))
-            }
-            ExprKind::TaskReserveStart {
-                reservation,
-                captures,
-                ..
-            } => walk(reservation, depth) || captures.iter().any(|c| walk(c, depth)),
-            ExprKind::SliceBorrow {
-                place, start, end, ..
-            } => {
-                walk(place, depth)
-                    || start.as_deref().is_some_and(|s| walk(s, depth))
-                    || end.as_deref().is_some_and(|en| walk(en, depth))
-            }
-            ExprKind::Deref(inner)
-            | ExprKind::ScopeDeref { ptr: inner, .. }
-            | ExprKind::ScopePlace { value: inner, .. }
-            | ExprKind::ScopeTryPlace { value: inner, .. }
-            | ExprKind::ScopeMerge { body: inner, .. }
-            | ExprKind::PoolLen { pool: inner }
-            | ExprKind::CellNew { value: inner }
-            | ExprKind::CellGet { cell: inner }
-            | ExprKind::Borrow { place: inner, .. }
-            | ExprKind::AddrOf { place: inner, .. }
-            | ExprKind::PtrCast { operand: inner }
-            | ExprKind::UnsizeDyn { expr: inner, .. }
-            | ExprKind::UnsafeBlock(inner)
-            | ExprKind::SyncBlock(inner)
-            | ExprKind::SerialBlock { body: inner, .. }
-            | ExprKind::TaskWait(inner)
-            | ExprKind::TaskCancel(inner)
-            | ExprKind::Len(inner)
-            | ExprKind::ErrorInject { value: inner, .. }
-            | ExprKind::UnionInject { value: inner }
-            | ExprKind::Try(inner)
-            | ExprKind::CtEval(inner) => walk(inner, depth),
-            ExprKind::PtrAdd { ptr, count }
-            | ExprKind::PoolPut {
-                pool: ptr,
-                value: count,
-            }
-            | ExprKind::PoolGet {
-                pool: ptr,
-                key: count,
-                ..
-            }
-            | ExprKind::PoolRemove {
-                pool: ptr,
-                key: count,
-            }
-            | ExprKind::CellSet {
-                cell: ptr,
-                value: count,
-            }
-            | ExprKind::CellReplace {
-                cell: ptr,
-                value: count,
-            } => walk(ptr, depth) || walk(count, depth),
-            ExprKind::Lit(_)
-            | ExprKind::ConstGeneric(_)
-            | ExprKind::StaticUtf(_)
-            | ExprKind::Local(_)
-            | ExprKind::Capture(_)
-            | ExprKind::ScopeArenaNew { .. }
-            | ExprKind::ScopeArenaReset { .. }
-            | ExprKind::TaskScopeNew
-            | ExprKind::PoolNew
-            | ExprKind::Continue(_)
-            | ExprKind::Trap
-            | ExprKind::Field { .. }
-            | ExprKind::TupleField { .. }
-            | ExprKind::Index { .. }
-            | ExprKind::Unary { .. }
-            | ExprKind::Binary { .. }
-            | ExprKind::Logical { .. }
-            | ExprKind::Convert { .. }
-            | ExprKind::FnRef { .. }
-            | ExprKind::ForeignRef(_)
-            | ExprKind::Call { .. }
-            | ExprKind::IndirectCall { .. }
-            | ExprKind::Closure { .. }
-            | ExprKind::ClosureFnRef(_)
-            | ExprKind::ClosureCall { .. }
-            | ExprKind::TraitCall { .. }
-            | ExprKind::DynCall { .. }
-            | ExprKind::ForeignCall { .. }
-            | ExprKind::Intrinsic { .. }
-            | ExprKind::Adt { .. }
-            | ExprKind::Tuple(_)
-            | ExprKind::Array(_)
-            | ExprKind::Return(_)
-            | ExprKind::Assign { .. }
-            | ExprKind::Swap { .. }
-            | ExprKind::Replace { .. } => false,
-        }
-    }
-    walk(e, 0)
 }
 
 // ---- finalize -------------------------------------------------------------

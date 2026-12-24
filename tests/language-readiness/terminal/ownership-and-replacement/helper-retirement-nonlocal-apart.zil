@@ -1,5 +1,5 @@
-struct R{code:i32}
-struct P{owner:R;n:i32}
+struct R{code:i32,}
+struct P{owner:R,n:i32,}
 fn reset(p:P~){p.owner=R{code:66};}
 fn relay(p:P~,old:R)->i32{reset(p);return old.code;}
 fn main()->i32{

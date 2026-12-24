@@ -1,1 +1,1 @@
-fn main() -> i32 { return missing }
+fn main() -> i32 { return missing; }

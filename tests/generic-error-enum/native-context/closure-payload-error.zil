@@ -1,5 +1,5 @@
-enum Fault { Bad }
-struct Token { code:i32 }
+enum Fault { Bad, }
+struct Token { code:i32, }
 impl Drop for Token { fn drop(self~) { unsafe { putchar(self.code); } } }
 extern "C" fn putchar(code:i32)->i32;
 fn dispose(token:Token) {}
@@ -10,5 +10,5 @@ fn main()->i32!Fault {
         dispose(token);
         return value;
     };
-    return f(bad());
+    return f(.err(bad()));
 }

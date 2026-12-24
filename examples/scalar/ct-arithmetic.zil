@@ -1,1 +1,1 @@
-fn main() -> i32 { return #(6 * 7) }
+fn main() -> i32 { return #(6 * 7); }

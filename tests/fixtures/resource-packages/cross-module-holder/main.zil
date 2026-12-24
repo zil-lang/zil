@@ -1,13 +1,13 @@
-import holder
+import holder;
 fn main()->i32{
- var old=1
- var next=41
+ var old=1;
+ var next=41;
  if true {
-  var session=holder.make(old~)
-  holder.replace(session~,next~)
-  old=7
-  if holder.read(session~)!=41{return 1}
+  var session=holder.make(old~);
+  holder.replace(session~,next~);
+  old=7;
+  if holder.read(session~)!=41{return 1;}
  }
- if old==7 && next==41{return 0}
- return 2
+ if old==7 && next==41{return 0;}
+ return 2;
 }

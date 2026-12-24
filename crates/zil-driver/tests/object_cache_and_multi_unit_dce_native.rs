@@ -8,19 +8,19 @@ use zil_driver::verify_body_program;
 fn multi_unit_executable_dce_prunes_unreachable_functions_and_balances_units() {
     let src = r#"
 fn unused_dead_helper(x: i32) -> i32 {
-    return x + 999
+    return x + 999;
 }
 
 fn helper_a(x: i32) -> i32 {
-    return x + 10
+    return x + 10;
 }
 
 fn helper_b(x: i32) -> i32 {
-    return x + 30
+    return x + 30;
 }
 
 pub fn main() -> i32 {
-    return helper_a(1) + helper_b(2)
+    return helper_a(1) + helper_b(2);
 }
 "#;
     let verified = verify_body_program(&[("multi_dce.zil", src)]).expect("program must verify");

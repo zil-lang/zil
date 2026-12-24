@@ -1,12 +1,12 @@
-import helpers
-import io
+import helpers;
+import io;
 
-struct Initializer { code: i32 }
+struct Initializer { code: i32, }
 impl Drop for Initializer {
     fn drop(self~) { io.emit(self.code); }
 }
 
-struct Model { count: i64 }
+struct Model { count: i64, }
 impl Drop for Model {
     fn drop(self~) { io.emit(82); }
 }

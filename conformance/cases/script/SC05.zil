@@ -1,3 +1,3 @@
 fn work() { }
-work()
+work();
 fn main() { }

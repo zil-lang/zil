@@ -530,6 +530,11 @@ fn main() -> ExitCode {
             _ => 1,
         });
     }
+    if !json {
+        for warning in &report.warnings {
+            print_diagnostic(&report, warning);
+        }
+    }
     if action == "run" {
         return run_native(&report, json, work_profile, &options.limits);
     }

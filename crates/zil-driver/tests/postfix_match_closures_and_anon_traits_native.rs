@@ -114,38 +114,38 @@ fn check_rejected(dir: &Path, name: &str, src: &str, expected_code_prefix: &str)
 fn pipeline_rhs_unary_callable_and_chaining_native() {
     let dir = temp_dir("pipeline-rhs");
     let src = r#"
-fn inc(x: i32) -> i32 => x + 1
-fn double(x: i32) -> i32 => x * 2
+fn inc(x: i32) -> i32 => x + 1;
+fn double(x: i32) -> i32 => x * 2;
 fn make_adder(k: i32) -> #Fn^(i32) -> i32 {
-    return move (x: i32) => x + k
+    return move (x: i32) => x + k;
 }
 
 fn main() -> i32 {
     // PP04: RHS `make_adder(3)` evaluates to a unary callable and receives `1`.
-    let a = 1 |> make_adder(3)
+    let a = 1 |> make_adder(3);
     if a != 4 {
-        return 1
+        return 1;
     }
 
     // Left-associative chaining mixing `|>` and postfix `match` at equal precedence.
     let b = 1 |> inc match {
         2 => 10,
         _ => 0,
-    } |> double
+    } |> double;
     if b != 20 {
-        return 2
+        return 2;
     }
 
     // Chaining a second postfix `match` after another pipe.
     let c = 3 |> make_adder(2) |> double match {
         10 => 42,
         _ => 99,
-    }
+    };
     if c != 42 {
-        return 3
+        return 3;
     }
 
-    return 0
+    return 0;
 }
 "#;
     let entry = write_source(&dir, "main.zil", src);
@@ -156,9 +156,9 @@ fn main() -> i32 {
         &dir,
         "pipe_no_auto_insert",
         r#"
-fn add(a: i32, b: i32) -> i32 => a + b
+fn add(a: i32, b: i32) -> i32 => a + b;
 fn main() -> i32 {
-    return 1 |> add(2)
+    return 1 |> add(2);
 }
 "#,
         "E-CALL-ARITY",
@@ -169,9 +169,9 @@ fn main() -> i32 {
         &dir,
         "pipe_no_tuple_spread",
         r#"
-fn add(a: i32, b: i32) -> i32 => a + b
+fn add(a: i32, b: i32) -> i32 => a + b;
 fn main() -> i32 {
-    return (1, 2) |> add
+    return (1, 2) |> add;
 }
 "#,
         "E-PIPE-NOT-UNARY",
@@ -183,101 +183,101 @@ fn postfix_match_expressions_drop_order_and_rejections_native() {
     let dir = temp_dir("postfix-match");
     let src = r#"
 enum Choice {
-    Left(i32)
-    Right(i32)
+    Left(i32),
+    Right(i32),
 }
 
 struct Num {
-    v: i32
+    v: i32,
 }
 
 impl Num {
-    fn doubled(self^) -> i32 => self.v * 2
+    fn doubled(self^) -> i32 => self.v * 2;
 }
 
 struct Tracked<@c> {
-    drops: AtomicI32^c
-    id: i32
+    drops: AtomicI32^c,
+    id: i32,
 }
 
 impl<@c> Drop for Tracked<@c> {
     fn drop(self~) {
-        let _ = atomic_fetch_add_ordered(self.drops, self.id, MemoryOrder.SeqCst)
+        let _ = atomic_fetch_add_ordered(self.drops, self.id, MemoryOrder.SeqCst);
     }
 }
 
 fn eval_early_return(flag: bool) -> i32 {
     let v = flag match {
         true => {
-            return 77
+            return 77;
         },
         false => {
-            let base = 10
+            let base = 10;
             base + 5
         },
-    }
-    return v + 1
+    };
+    return v + 1;
 }
 
 fn main() -> i32 {
-    let c1 = Choice.Left(4)
-    let c2 = Choice.Right(7)
+    let c1 = Choice.Left(4);
+    let c2 = Choice.Right(7);
 
     // Expression position with arithmetic precedence and parenthesized method call.
     let n1 = 1 + (c1 match {
         Choice.Left(v) => v + 2,
         Choice.Right(v) => v * 3,
-    }) * 2
+    }) * 2;
     if n1 != 13 {
-        return 1
+        return 1;
     }
 
     let n2 = (c2 match {
         Choice.Left(v) => Num { v: v },
         Choice.Right(v) => Num { v: v + 3 },
-    }).doubled()
+    }).doubled();
     if n2 != 20 {
-        return 2
+        return 2;
     }
 
     // Multiline postfix match + ValueBlock with local binding and defer.
-    let drop_sum = AtomicI32.new(0)
-    var defer_acc = 0
+    let drop_sum = AtomicI32.new(0);
+    var defer_acc = 0;
     inner: {
         let chosen = true
             match {
                 true => {
                     defer {
-                        defer_acc += 5
+                        defer_acc += 5;
                     }
-                    let temp = Tracked { drops: drop_sum^, id: 10 }
-                    let res = Tracked { drops: drop_sum^, id: 3 }
+                    let temp = Tracked { drops: drop_sum^, id: 10 };
+                    let res = Tracked { drops: drop_sum^, id: 3 };
                     // `temp` drops when arm ValueBlock exits (+10), `res` moves out.
                     res
                 },
                 false => Tracked { drops: drop_sum^, id: 100 },
-            }
+            };
         // Only `temp` (10) has dropped so far; `defer` ran on ValueBlock exit (+5).
         if atomic_load_ordered(drop_sum^, MemoryOrder.SeqCst) != 10 {
-            return 3
+            return 3;
         }
         if defer_acc != 5 {
-            return 4
+            return 4;
         }
         if chosen.id != 3 {
-            return 5
+            return 5;
         }
     }
     // `chosen` dropped when enclosing block exited (+3 => 13).
     if atomic_load_ordered(drop_sum^, MemoryOrder.SeqCst) != 13 {
-        return 6
+        return 6;
     }
 
     if eval_early_return(true) != 77 || eval_early_return(false) != 16 {
-        return 7
+        return 7;
     }
 
-    return 0
+    return 0;
 }
 "#;
     let entry = write_source(&dir, "main.zil", src);
@@ -289,10 +289,10 @@ fn main() -> i32 {
         "legacy_prefix_match",
         r#"
 fn main() -> i32 {
-    let x = 1
+    let x = 1;
     match x {
-        1 => { return 0 }
-        _ => { return 1 }
+        1 => { return 0; }
+        _ => { return 1; }
     }
 }
 "#,
@@ -305,10 +305,10 @@ fn main() -> i32 {
         "non_exhaustive_postfix_match",
         r#"
 fn main() -> i32 {
-    let flag = true
+    let flag = true;
     return flag match {
         true => 0,
-    }
+    };
 }
 "#,
         "E-MATCH-NONEXHAUSTIVE",
@@ -323,8 +323,8 @@ fn main() -> i32 {
     let x = true match {
         true => 1,
         false => true,
-    }
-    return x
+    };
+    return x;
 }
 "#,
         "E-TYPE-MISMATCH",
@@ -335,20 +335,20 @@ fn main() -> i32 {
         &dir,
         "use_after_move_scrutinee",
         r#"
-struct Own { v: i32 }
+struct Own { v: i32, }
 impl Drop for Own {
     fn drop(self~) {}
 }
-enum Wrap { One(Own) }
+enum Wrap { One(Own), }
 fn main() -> i32 {
-    let w = Wrap.One(Own { v: 1 })
+    let w = Wrap.One(Own { v: 1 });
     let a = w match {
         Wrap.One(o) => o.v,
-    }
+    };
     let b = w match {
         Wrap.One(o) => o.v,
-    }
-    return a + b
+    };
+    return a + b;
 }
 "#,
         "E-SAFETY-SOLVE",
@@ -360,7 +360,7 @@ fn unified_fn_protocol_var_params_borrow_forwarding_and_fnptr_native() {
     let dir = temp_dir("unified-fn-protocol");
     let src = r#"
 struct Resource {
-    val: i32
+    val: i32,
 }
 
 impl Drop for Resource {
@@ -373,106 +373,106 @@ trait Applier {
 }
 
 struct Runner {
-    seed: i32
+    seed: i32,
 }
 
 impl Applier for Runner {
     fn apply_twice(self^, var cb: #Fn~(i32) -> i32) -> i32 {
-        let a = cb(self.seed)
-        let b = cb(self.seed + 1)
-        return a + b
+        let a = cb(self.seed);
+        let b = cb(self.seed + 1);
+        return a + b;
     }
 }
 
 fn call_shared(cb: #Fn^(i32) -> i32, x: i32) -> i32 {
-    return cb(x) + cb(x)
+    return cb(x) + cb(x);
 }
 
 fn call_mut(var cb: #Fn~(i32) -> i32, x: i32) -> i32 {
-    let a = cb(x)
-    let b = cb(x + 1)
-    return a + b
+    let a = cb(x);
+    let b = cb(x + 1);
+    return a + b;
 }
 
 fn forward_twice(var cb: #Fn~(i32) -> i32) -> i32 {
-    let a = call_mut(cb~, 1)
-    let b = call_mut(cb~, 2)
-    return a + b
+    let a = call_mut(cb~, 1);
+    let b = call_mut(cb~, 2);
+    return a + b;
 }
 
 fn call_once(cb: #Fn(i32) -> i32, x: i32) -> i32 {
-    return cb(x)
+    return cb(x);
 }
 
 fn bump_local(var x: i32) -> i32 {
-    x += 5
-    return x
+    x += 5;
+    return x;
 }
 
-fn plain_add_ten(x: i32) -> i32 => x + 10
+fn plain_add_ten(x: i32) -> i32 => x + 10;
 
 fn main() -> i32 {
     // 1. Subtyping Fn^ <: Fn~ <: Fn with read-only closure (shared ref, exclusive ref, by-value).
-    let k = 3
-    var ro = (x: i32) => x + k
+    let k = 3;
+    var ro = (x: i32) => x + k;
     if call_shared(ro^, 2) != 10 {
-        return 1
+        return 1;
     }
     if call_mut(ro^, 2) != 11 || call_mut(ro~, 2) != 11 {
-        return 2
+        return 2;
     }
     if call_once(ro, 2) != 5 {
-        return 3
+        return 3;
     }
 
     // 2. Borrow forwarding on Fn~ closure (scalar + Vec mutation across calls + two-level forwarding).
-    var acc = 0
-    var items: Vec<i32> = Vec.new()
+    var acc = 0;
+    var items: Vec<i32> = Vec.new();
     var mut_cb = (x: i32) => {
-        acc += x
-        items.push(x)
-        return acc
-    }
+        acc += x;
+        items.push(x);
+        return acc;
+    };
     // Pass `mut_cb~` twice to `call_mut` and once to `call_once` (clamped, NOT moved!).
-    let r1 = call_mut(mut_cb~, 2) // acc: 2, then 5 => 7
-    let r2 = call_once(mut_cb~, 4) // acc: 9 => 9
-    let runner = Runner { seed: 1 }
-    let r3 = runner.apply_twice(mut_cb~) // acc: 10, then 12 => 22
-    let r3b = forward_twice(mut_cb~) // acc: 13, 15, 17, 20 => (13+15)+(17+20) = 65
+    let r1 = call_mut(mut_cb~, 2); // acc: 2, then 5 => 7
+    let r2 = call_once(mut_cb~, 4); // acc: 9 => 9
+    let runner = Runner { seed: 1 };
+    let r3 = runner.apply_twice(mut_cb~); // acc: 10, then 12 => 22
+    let r3b = forward_twice(mut_cb~); // acc: 13, 15, 17, 20 => (13+15)+(17+20) = 65
     // Caller still owns `mut_cb` and can invoke it directly!
-    let r4 = mut_cb(8) // acc: 28
+    let r4 = mut_cb(8); // acc: 28
     if r1 != 7 || r2 != 9 || r3 != 22 || r3b != 65 || r4 != 28 {
-        return 4
+        return 4;
     }
     if items.len() != 10 {
-        return 5
+        return 5;
     }
 
     // 3. Consuming Fn closure (moves non-Copy Resource).
-    let res = Resource { val: 40 }
+    let res = Resource { val: 40 };
     let consume = (x: i32) => {
-        let taken = res
-        return taken.val + x
-    }
+        let taken = res;
+        return taken.val + x;
+    };
     if call_once(consume, 2) != 42 {
-        return 6
+        return 6;
     }
 
     // 4. Plain `fn` item and `fn(i32) -> i32` function pointer satisfy Fn^ / Fn~ / Fn.
     if call_shared(plain_add_ten, 1) != 22 {
-        return 7
+        return 7;
     }
-    var fp: fn(i32) -> i32 = plain_add_ten
+    var fp: fn(i32) -> i32 = plain_add_ten;
     if call_shared(fp^, 2) != 24 || call_mut(fp~, 1) != 23 || call_once(fp, 5) != 15 {
-        return 8
+        return 8;
     }
 
     // 5. Callee-local `var` on ordinary owned parameter.
     if bump_local(7) != 12 {
-        return 9
+        return 9;
     }
 
-    return 0
+    return 0;
 }
 "#;
     let entry = write_source(&dir, "main.zil", src);
@@ -484,9 +484,9 @@ fn main() -> i32 {
         "non_var_fn_mut_param",
         r#"
 fn bad(cb: #Fn~(i32) -> i32) -> i32 {
-    return cb(1)
+    return cb(1);
 }
-fn main() -> i32 => 0
+fn main() -> i32 => 0;
 "#,
         "E-ASSIGN-IMMUTABLE",
     );
@@ -530,14 +530,14 @@ fn main() -> i32 => 0
         &dir,
         "fn_mut_cannot_satisfy_fn_shared",
         r#"
-fn need_shared(cb: #Fn^(i32) -> i32) -> i32 => cb(1)
+fn need_shared(cb: #Fn^(i32) -> i32) -> i32 => cb(1);
 fn main() -> i32 {
-    var x = 0
+    var x = 0;
     var cb = (n: i32) => {
-        x += n
-        return x
-    }
-    return need_shared(cb)
+        x += n;
+        return x;
+    };
+    return need_shared(cb);
 }
 "#,
         "E-",
@@ -548,16 +548,16 @@ fn main() -> i32 {
         &dir,
         "consuming_fn_not_fn_mut",
         r#"
-struct Own { v: i32 }
+struct Own { v: i32, }
 impl Drop for Own { fn drop(self~) {} }
-fn need_mut(var cb: #Fn~(i32) -> i32) -> i32 => cb(1)
+fn need_mut(var cb: #Fn~(i32) -> i32) -> i32 => cb(1);
 fn main() -> i32 {
-    let o = Own { v: 1 }
+    let o = Own { v: 1 };
     let c = (x: i32) => {
-        let taken = o
-        return taken.v + x
-    }
-    return need_mut(c)
+        let taken = o;
+        return taken.v + x;
+    };
+    return need_mut(c);
 }
 "#,
         "E-",
@@ -566,16 +566,16 @@ fn main() -> i32 {
         &dir,
         "consuming_fn_not_forwarded_by_mut_ref",
         r#"
-struct Own { v: i32 }
+struct Own { v: i32, }
 impl Drop for Own { fn drop(self~) {} }
-fn need_once(cb: #Fn(i32) -> i32) -> i32 => cb(1)
+fn need_once(cb: #Fn(i32) -> i32) -> i32 => cb(1);
 fn main() -> i32 {
-    let o = Own { v: 1 }
+    let o = Own { v: 1 };
     var c = (x: i32) => {
-        let taken = o
-        return taken.v + x
-    }
-    return need_once(c~)
+        let taken = o;
+        return taken.v + x;
+    };
+    return need_once(c~);
 }
 "#,
         "E-",
@@ -586,14 +586,14 @@ fn main() -> i32 {
         &dir,
         "fn_mut_not_forwarded_by_shared_ref",
         r#"
-fn need_mut(var cb: #Fn~(i32) -> i32) -> i32 => cb(1)
+fn need_mut(var cb: #Fn~(i32) -> i32) -> i32 => cb(1);
 fn main() -> i32 {
-    var x = 0
+    var x = 0;
     var c = (n: i32) => {
-        x += n
-        return x
-    }
-    return need_mut(c^)
+        x += n;
+        return x;
+    };
+    return need_mut(c^);
 }
 "#,
         "E-",
@@ -605,15 +605,15 @@ fn main() -> i32 {
         "borrow_forwarding_aliasing_conflict",
         r#"
 fn run(var cb: #Fn~(i32) -> i32, r: i32^) -> i32 {
-    return cb(r.*)
+    return cb(r.*);
 }
 fn main() -> i32 {
-    var acc = 1
+    var acc = 1;
     var cb = (n: i32) => {
-        acc += n
-        return acc
-    }
-    return run(cb~, acc^)
+        acc += n;
+        return acc;
+    };
+    return run(cb~, acc^);
 }
 "#,
         "E-",
@@ -626,22 +626,22 @@ fn main() -> i32 {
         "borrow_forwarding_cross_arg_vec_aliasing",
         r#"
 fn push_both(var cb: #Fn~(i32) -> i32, v2: Vec<i32>~) -> i32 {
-    let a = cb(1)
-    v2.push(2)
-    return a
+    let a = cb(1);
+    v2.push(2);
+    return a;
 }
 fn main() -> i32 {
-    var v1: Vec<i32> = Vec.new()
-    var v2: Vec<i32> = Vec.new()
-    v2.push(10)
-    let elem = v2[0]^
+    var v1: Vec<i32> = Vec.new();
+    var v2: Vec<i32> = Vec.new();
+    v2.push(10);
+    let elem = v2[0]^;
     var cb = (n: i32) => {
-        v1.push(n)
-        return elem.*
-    }
-    let a = push_both(cb~, v2~)
-    let b = cb(3)
-    return a + b
+        v1.push(n);
+        return elem.*;
+    };
+    let a = push_both(cb~, v2~);
+    let b = cb(3);
+    return a + b;
 }
 "#,
         "E-SAFETY-SOLVE",
@@ -652,7 +652,7 @@ fn main() -> i32 {
 fn anonymous_prefix_trait_inputs_and_opaque_returns_native() {
     let dir = temp_dir("anon-prefix-traits");
     let src = r#"
-import std.iter
+import std.iter;
 
 trait Score {
     fn score(self^) -> i32;
@@ -663,67 +663,67 @@ trait Bonus {
 }
 
 struct Alpha {
-    v: i32
+    v: i32,
 }
 
 struct Beta {
-    v: i32
+    v: i32,
 }
 
 impl Score for Alpha {
-    fn score(self^) -> i32 => self.v
+    fn score(self^) -> i32 => self.v;
 }
 
 impl Bonus for Alpha {
-    fn bonus(self^) -> i32 => self.v * 2
+    fn bonus(self^) -> i32 => self.v * 2;
 }
 
 impl Score for Beta {
-    fn score(self^) -> i32 => self.v + 10
+    fn score(self^) -> i32 => self.v + 10;
 }
 
 // Two independent `#Score^` parameters may be instantiated with distinct concrete types.
 fn pair_sum(a: #Score^, b: #Score^) -> i32 {
-    return a.score() + b.score()
+    return a.score() + b.score();
 }
 
 // Multi-bound parenthesized anonymous input.
 fn total_score(x: (#Score + Bonus)^) -> i32 {
-    return x.score() + x.bonus()
+    return x.score() + x.bonus();
 }
 
 // Non-callable opaque return (single trait).
 fn make_scorer(base: i32) -> #Score {
-    return Beta { v: base }
+    return Beta { v: base };
 }
 
 // Non-callable opaque return (parenthesized multi-bound).
 fn make_combo(base: i32) -> (#Score + Bonus) {
-    return Alpha { v: base }
+    return Alpha { v: base };
 }
 
 // Owning iterator implementing both `Iterator` and `Close`, returned as opaque `#Iterator<Item = i32>`.
 struct TrackedRange<@c> {
-    cur: i32
-    end: i32
-    closed: AtomicI32^c
+    cur: i32,
+    end: i32,
+    closed: AtomicI32^c,
 }
 
 impl<@c> iter.Iterator for TrackedRange<@c> {
-    type Item = i32
+    type Item = i32;
     fn next(self~) -> Option<i32> {
         if self.cur >= self.end {
-            return Option.None
+            return Option.None;
         }
-        let v = self.cur
-        self.cur += 1
-        return Option.Some(v)
+        let v = self.cur;
+        self.cur += 1;
+        return Option.Some(v);
     }
 }
 
 impl<@c> iter.Close for TrackedRange<@c> {
     fn close(self) {
-        let _ = atomic_fetch_add_ordered(self.closed, 1, MemoryOrder.SeqCst)
+        let _ = atomic_fetch_add_ordered(self.closed, 1, MemoryOrder.SeqCst);
     }
 }
 
@@ -732,57 +732,57 @@ fn make_tracked_iter<@c>(end: i32, closed: AtomicI32^c) -> #iter.Iterator<Item =
         cur: 0,
         end: end,
         closed: closed,
-    }
+    };
 }
 
 fn main() -> i32 {
-    let a = Alpha { v: 5 }
-    let b = Beta { v: 7 }
+    let a = Alpha { v: 5 };
+    let b = Beta { v: 7 };
     if pair_sum(a^, b^) != 22 {
-        return 1
+        return 1;
     }
     if total_score(a^) != 15 {
-        return 2
+        return 2;
     }
 
     // Non-callable opaque returns.
-    let s = make_scorer(4)
+    let s = make_scorer(4);
     if s.score() != 14 {
-        return 3
+        return 3;
     }
-    let combo = make_combo(6)
+    let combo = make_combo(6);
     if combo.score() + combo.bonus() != 18 {
-        return 4
+        return 4;
     }
 
     // Compile-time `#(...)` MetaEval remains unaffected.
-    let ct = #(2 + 3 * 4)
+    let ct = #(2 + 3 * 4);
     if ct != 14 {
-        return 5
+        return 5;
     }
 
     // Opaque `#Iterator<Item = i32>` preserves `Close` on BOTH normal exit and early `break`.
-    let closed_count = AtomicI32.new(0)
-    var sum1 = 0
+    let closed_count = AtomicI32.new(0);
+    var sum1 = 0;
     for x in make_tracked_iter(4, closed_count^) {
-        sum1 += x
+        sum1 += x;
     }
     if sum1 != 6 || atomic_load_ordered(closed_count^, MemoryOrder.SeqCst) != 1 {
-        return 6
+        return 6;
     }
 
-    var sum2 = 0
+    var sum2 = 0;
     for x in make_tracked_iter(10, closed_count^) {
-        sum2 += x
+        sum2 += x;
         if x == 2 {
-            break
+            break;
         }
     }
     if sum2 != 3 || atomic_load_ordered(closed_count^, MemoryOrder.SeqCst) != 2 {
-        return 7
+        return 7;
     }
 
-    return 0
+    return 0;
 }
 "#;
     let entry = write_source(&dir, "main.zil", src);
@@ -794,17 +794,17 @@ fn main() -> i32 {
         "opaque_return_mismatch",
         r#"
 trait Score { fn score(self^) -> i32; }
-struct A { v: i32 }
-struct B { v: i32 }
-impl Score for A { fn score(self^) -> i32 => self.v }
-impl Score for B { fn score(self^) -> i32 => self.v }
+struct A { v: i32, }
+struct B { v: i32, }
+impl Score for A { fn score(self^) -> i32 => self.v; }
+impl Score for B { fn score(self^) -> i32 => self.v; }
 fn bad(flag: bool) -> #Score {
     if flag {
-        return A { v: 1 }
+        return A { v: 1 };
     }
-    return B { v: 2 }
+    return B { v: 2 };
 }
-fn main() -> i32 => 0
+fn main() -> i32 => 0;
 "#,
         "E-TYPE-MISMATCH",
     );
@@ -815,11 +815,11 @@ fn main() -> i32 => 0
         "opaque_return_missing_bound",
         r#"
 trait Score { fn score(self^) -> i32; }
-struct Plain { v: i32 }
+struct Plain { v: i32, }
 fn bad() -> #Score {
-    return Plain { v: 1 }
+    return Plain { v: 1 };
 }
-fn main() -> i32 => 0
+fn main() -> i32 => 0;
 "#,
         "E-GENERIC-ARGUMENT",
     );
@@ -833,7 +833,7 @@ trait Score { fn score(self^) -> i32; }
 fn diverge() -> #Score {
     loop {}
 }
-fn main() -> i32 => 0
+fn main() -> i32 => 0;
 "#,
         "E-TYPE-INFERENCE",
     );
@@ -844,8 +844,8 @@ fn main() -> i32 => 0
         "nested_anon_bound_in_callable",
         r#"
 trait Score { fn score(self^) -> i32; }
-fn bad(cb: #Fn^(#Score^) -> i32) -> i32 => 0
-fn main() -> i32 => 0
+fn bad(cb: #Fn^(#Score^) -> i32) -> i32 => 0;
+fn main() -> i32 => 0;
 "#,
         "E-ANON-BOUND-NESTED-FN",
     );
@@ -869,8 +869,8 @@ fn main() -> i32 => 0
         "anon_bound_in_struct_field",
         r#"
 trait Score { fn score(self^) -> i32; }
-struct Bad { item: #Score }
-fn main() -> i32 => 0
+struct Bad { item: #Score, }
+fn main() -> i32 => 0;
 "#,
         "E-ANON-BOUND-POS",
     );
@@ -899,20 +899,20 @@ fn callee_local_var_param_keeps_incremental_export_signature_unchanged() {
 
     let lib_v1 = r#"
 pub fn compute(x: i32, cb: fn(i32) -> i32) -> i32 {
-    return cb(x) + 1
+    return cb(x) + 1;
 }
 "#;
     let lib_v2 = r#"
 pub fn compute(var x: i32, var cb: fn(i32) -> i32) -> i32 {
-    x += 1
-    return cb(x)
+    x += 1;
+    return cb(x);
 }
 "#;
     let main_src = r#"
-import helper
-fn twice(v: i32) -> i32 => v * 2
+import helper;
+fn twice(v: i32) -> i32 => v * 2;
 fn main() -> i32 {
-    return helper.compute(20, twice)
+    return helper.compute(20, twice);
 }
 "#;
 
@@ -1039,17 +1039,17 @@ fn conformance_pipe_corpus_executes_and_rejects_per_spec() {
     // Closure-returning RHS must also preserve exact LHS-before-RHS evaluation order (12).
     let closure_order_src = r#"
 fn source(log: i32~) -> i32 {
-    log.* = log.* * 10 + 1
-    return 7
+    log.* = log.* * 10 + 1;
+    return 7;
 }
 fn target_closure(log: i32~) -> #Fn^(i32) -> i32 {
-    log.* = log.* * 10 + 2
-    return (x: i32) => x
+    log.* = log.* * 10 + 2;
+    return (x: i32) => x;
 }
 fn main() -> i32 {
-    var log = 0
-    let _ = source(log~) |> target_closure(log~)
-    return log
+    var log = 0;
+    let _ = source(log~) |> target_closure(log~);
+    return log;
 }
 "#;
     let cl_entry = write_source(&dir, "pipe_closure_order.zil", closure_order_src);
@@ -1058,19 +1058,19 @@ fn main() -> i32 {
     // P0-3 regression: synthetic pipe temporaries must NEVER shadow user locals named `__pipe_in_*`.
     let no_shadow_src = r#"
 fn add_n(k: i32) -> #Fn^(i32) -> i32 {
-    return move (x: i32) => x + k
+    return move (x: i32) => x + k;
 }
 fn apply(__pipe_in_1: i32, __pipe_in_0: i32) -> i32 {
-    let a = 2i32 |> add_n(__pipe_in_1)
-    let b = (1i32 |> add_n(__pipe_in_0)) |> add_n(__pipe_in_1)
-    return a + b
+    let a = 2i32 |> add_n(__pipe_in_1);
+    let b = (1i32 |> add_n(__pipe_in_0)) |> add_n(__pipe_in_1);
+    return a + b;
 }
 fn main() -> i32 {
     // a = 2 + 40 = 42; b = (1 + 5) + 40 = 46; total = 88
     if apply(40, 5) != 88 {
-        return 1
+        return 1;
     }
-    return 0
+    return 0;
 }
 "#;
     let no_shadow_entry = write_source(&dir, "pipe_no_shadow.zil", no_shadow_src);
@@ -1079,30 +1079,30 @@ fn main() -> i32 {
     // Nested-closure and `go`-block pipeline temporary isolation regression:
     // inner closures restart `LocalId` numbering from 0/1 and MUST NOT clobber outer pipe temps.
     let nested_closure_pipe_src = r#"
-fn inc(x: i32) -> i32 => x + 1
+fn inc(x: i32) -> i32 => x + 1;
 fn apply_nested(x: i32) -> i32 {
-    return x |> ((y: i32) => y |> inc)
+    return x |> ((y: i32) => y |> inc);
 }
 fn apply_double_nested(x: i32) -> i32 {
-    return x |> ((y: i32) => y |> ((z: i32) => z |> inc |> inc))
+    return x |> ((y: i32) => y |> ((z: i32) => z |> inc |> inc));
 }
 fn apply_go_nested(x: i32) -> i32 {
     return x |> ((y: i32) => {
-        let t = go { return y |> inc }
-        return t.wait()
-    })
+        let t = go { return y |> inc; };
+        return t.wait();
+    });
 }
 fn main() -> i32 {
     if apply_nested(41) != 42 {
-        return 1
+        return 1;
     }
     if apply_double_nested(40) != 42 {
-        return 2
+        return 2;
     }
     if apply_go_nested(41) != 42 {
-        return 3
+        return 3;
     }
-    return 0
+    return 0;
 }
 "#;
     let nested_entry = write_source(&dir, "pipe_nested_closure.zil", nested_closure_pipe_src);
@@ -1116,135 +1116,135 @@ fn pipe_preserves_suspend_summary_and_sync_enforcement() {
 
     let src = r#"
 pub fn call_direct(cb: #Fn^(i32) -> i32, x: i32) -> i32 {
-    return cb(x)
+    return cb(x);
 }
 
 pub fn call_pipe(cb: #Fn^(i32) -> i32, x: i32) -> i32 {
-    return x |> cb
+    return x |> cb;
 }
 
 pub fn call_pipe_group(cb: #Fn^(i32) -> i32, x: i32) -> i32 {
-    return x |> (cb)
+    return x |> (cb);
 }
 
 pub fn choose_if<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, x: i32) -> i32 {
-    let f = if flag { a } else { b }
-    return x |> f
+    let f = if flag { a } else { b };
+    return x |> f;
 }
 
 pub fn choose_match<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, x: i32) -> i32 {
     let f = flag match {
         true => a,
         false => b,
-    }
-    return x |> f
+    };
+    return x |> f;
 }
 
 pub fn choose_match_pipe_direct<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, x: i32) -> i32 {
     return x |> (flag match {
         true => a,
         false => b,
-    })
+    });
 }
 
 pub fn choose_match_call_direct<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, x: i32) -> i32 {
     return (flag match {
         true => a,
         false => b,
-    })(x)
+    })(x);
 }
 
 pub fn choose_if_pipe_direct<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, x: i32) -> i32 {
-    return x |> (if flag { a } else { b })
+    return x |> (if flag { a } else { b });
 }
 
 pub fn choose_if_call_direct<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, x: i32) -> i32 {
-    return (if flag { a } else { b })(x)
+    return (if flag { a } else { b })(x);
 }
 
 pub fn choose_match_block_same_name_ab_pipe<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, x: i32) -> i32 {
     return x |> (flag match {
         true => { let f = a; f },
         false => { let f = b; f },
-    })
+    });
 }
 
 pub fn choose_match_block_same_name_ba_pipe<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, x: i32) -> i32 {
     return x |> (flag match {
         true => { let f = b; f },
         false => { let f = a; f },
-    })
+    });
 }
 
 pub fn choose_match_block_same_name_ab_call<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, x: i32) -> i32 {
     return (flag match {
         true => { let f = a; f },
         false => { let f = b; f },
-    })(x)
+    })(x);
 }
 
 pub fn choose_match_block_same_name_ba_let<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, x: i32) -> i32 {
     let cb = flag match {
         true => { let f = b; f },
         false => { let f = a; f },
-    }
-    return x |> cb
+    };
+    return x |> cb;
 }
 
 pub fn choose_match_block_diff_name_ab_pipe<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, x: i32) -> i32 {
     return x |> (flag match {
         true => { let f = a; f },
         false => { let g = b; g },
-    })
+    });
 }
 
 pub fn choose_if_block_same_name<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, c: F, x: i32) -> i32 {
-    var cb = a
+    var cb = a;
     if flag {
-        let f = b
-        cb = f
+        let f = b;
+        cb = f;
     } else {
-        let f = c
-        let _ = f
+        let f = c;
+        let _ = f;
     }
-    return x |> cb
+    return x |> cb;
 }
 
 pub fn choose_outer_assign_vs_shadow<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, c: F, x: i32) -> i32 {
-    var cb = a
+    var cb = a;
     flag match {
         true => {
-            let cb = c
-            let _ = cb
+            let cb = c;
+            let _ = cb;
         },
         false => {
-            cb = b
+            cb = b;
         },
-    }
-    return x |> cb
+    };
+    return x |> cb;
 }
 
 fn async_inc(x: i32) -> i32 {
-    let t = go { return x + 1 }
-    return t.wait()
+    let t = go { return x + 1; };
+    return t.wait();
 }
 
 pub fn choose_local_closure_same_name_async_first(flag: bool, x: i32) -> i32 {
     return x |> (flag match {
         true => { let f = (n: i32) => async_inc(n); f },
         false => { let f = (n: i32) => n + 1; f },
-    })
+    });
 }
 
 pub fn choose_local_closure_same_name_sync_first(flag: bool, x: i32) -> i32 {
     return x |> (flag match {
         true => { let f = (n: i32) => n + 1; f },
         false => { let f = (n: i32) => async_inc(n); f },
-    })
+    });
 }
 
 pub fn call_async_via_pipe(x: i32) -> i32 {
-    return x |> async_inc
+    return x |> async_inc;
 }
 "#;
     let su = SourceUnit {
@@ -1330,19 +1330,19 @@ pub fn call_async_via_pipe(x: i32) -> i32 {
     // Runtime & sync-block enforcement for suspending pipe targets:
     let dir = temp_dir("pipe-async-sync");
     let ok_src = r#"
-import std.task
+import std.task;
 fn apply_pipe(cb: #Fn^(i32) -> i32, x: i32) -> i32 {
-    return x |> cb
+    return x |> cb;
 }
 fn main() -> i32 {
     let v = apply_pipe((n: i32) => {
-        task.sleep_ms(1)
-        return n + 5
-    }, 7)
+        task.sleep_ms(1);
+        return n + 5;
+    }, 7);
     if v != 12 {
-        return 1
+        return 1;
     }
-    return 0
+    return 0;
 }
 "#;
     let ok_entry = write_source(&dir, "pipe_async_ok.zil", ok_src);
@@ -1353,16 +1353,16 @@ fn main() -> i32 {
         &dir,
         "pipe_async_in_sync_rejected",
         r#"
-import std.task
+import std.task;
 fn async_inc(x: i32) -> i32 {
-    task.sleep_ms(1)
-    return x + 1
+    task.sleep_ms(1);
+    return x + 1;
 }
 fn main() -> i32 {
     sync {
-        let _ = 1 |> async_inc
+        let _ = 1 |> async_inc;
     }
-    return 0
+    return 0;
 }
 "#,
         "E-",
@@ -1371,29 +1371,29 @@ fn main() -> i32 {
     // P1-2 regression: `(x: i32) => x |> cb` must derive identical capture modes (`Fn~`/`Fn`)
     // as `(x: i32) => cb(x)`.
     let pipe_capture_ok = r#"
-struct Token { v: i32 }
+struct Token { v: i32, }
 impl Drop for Token { fn drop(self~) {} }
-fn run_mut(var f: #Fn~(i32) -> i32) -> i32 => f(3) + f(4)
-fn run_once(f: #Fn(i32) -> i32) -> i32 => f(5)
+fn run_mut(var f: #Fn~(i32) -> i32) -> i32 => f(3) + f(4);
+fn run_once(f: #Fn(i32) -> i32) -> i32 => f(5);
 fn main() -> i32 {
-    var acc = 10
+    var acc = 10;
     var cb = (n: i32) => {
-        acc += n
-        return acc
-    }
-    var wrapped_mut = (x: i32) => x |> cb
-    let r1 = run_mut(wrapped_mut~) // 13 + 17 = 30
-    let tok = Token { v: 7 }
+        acc += n;
+        return acc;
+    };
+    var wrapped_mut = (x: i32) => x |> cb;
+    let r1 = run_mut(wrapped_mut~); // 13 + 17 = 30
+    let tok = Token { v: 7 };
     let once_cb = (n: i32) => {
-        let t = tok
-        return t.v + n
-    }
-    let wrapped_once = (x: i32) => x |> once_cb
-    let r2 = run_once(wrapped_once) // 7 + 5 = 12
+        let t = tok;
+        return t.v + n;
+    };
+    let wrapped_once = (x: i32) => x |> once_cb;
+    let r2 = run_once(wrapped_once); // 7 + 5 = 12
     if r1 != 30 || r2 != 12 {
-        return 1
+        return 1;
     }
-    return 0
+    return 0;
 }
 "#;
     let cap_entry = write_source(&dir, "pipe_capture_ok.zil", pipe_capture_ok);
@@ -1404,15 +1404,15 @@ fn main() -> i32 {
         &dir,
         "pipe_capture_fn_mut_not_fn_shared",
         r#"
-fn need_shared(cb: #Fn^(i32) -> i32) -> i32 => cb(1)
+fn need_shared(cb: #Fn^(i32) -> i32) -> i32 => cb(1);
 fn main() -> i32 {
-    var acc = 0
+    var acc = 0;
     var cb = (n: i32) => {
-        acc += n
-        return acc
-    }
-    let wrapped = (x: i32) => x |> cb
-    return need_shared(wrapped)
+        acc += n;
+        return acc;
+    };
+    let wrapped = (x: i32) => x |> cb;
+    return need_shared(wrapped);
 }
 "#,
         "E-",
@@ -1423,17 +1423,17 @@ fn main() -> i32 {
         &dir,
         "pipe_capture_fn_once_not_fn_mut",
         r#"
-struct Token { v: i32 }
+struct Token { v: i32, }
 impl Drop for Token { fn drop(self~) {} }
-fn need_mut(var cb: #Fn~(i32) -> i32) -> i32 => cb(1)
+fn need_mut(var cb: #Fn~(i32) -> i32) -> i32 => cb(1);
 fn main() -> i32 {
-    let tok = Token { v: 1 }
+    let tok = Token { v: 1 };
     let once_cb = (n: i32) => {
-        let t = tok
-        return t.v + n
-    }
-    var wrapped = (x: i32) => x |> once_cb
-    return need_mut(wrapped)
+        let t = tok;
+        return t.v + n;
+    };
+    var wrapped = (x: i32) => x |> once_cb;
+    return need_mut(wrapped);
 }
 "#,
         "E-",
@@ -1449,57 +1449,57 @@ trait Score {
 }
 
 struct A {
-    v: i32
+    v: i32,
 }
 
 impl Score for A {
-    fn score(self^) -> i32 => self.v
+    fn score(self^) -> i32 => self.v;
 }
 
 fn make_match(flag: bool) -> #Score {
     return flag match {
         true => A { v: 1 },
         false => A { v: 2 },
-    }
+    };
 }
 
 fn make_match_block(flag: bool) -> #Score {
     return flag match {
         true => {
-            let t = A { v: 10 }
+            let t = A { v: 10 };
             t
         },
         false => A { v: 20 },
-    }
+    };
 }
 
 fn make_match_early(flag: bool) -> #Score {
     return flag match {
         true => {
-            return A { v: 3 }
+            return A { v: 3 };
         },
         false => A { v: 4 },
-    }
+    };
 }
 
 fn make_if(flag: bool) -> #Score {
-    return if flag { A { v: 5 } } else { A { v: 6 } }
+    return if flag { A { v: 5 } } else { A { v: 6 } };
 }
 
 fn main() -> i32 {
     if make_match(true).score() != 1 || make_match(false).score() != 2 {
-        return 1
+        return 1;
     }
     if make_match_block(true).score() != 10 || make_match_block(false).score() != 20 {
-        return 2
+        return 2;
     }
     if make_match_early(true).score() != 3 || make_match_early(false).score() != 4 {
-        return 3
+        return 3;
     }
     if make_if(true).score() != 5 || make_if(false).score() != 6 {
-        return 4
+        return 4;
     }
-    return 0
+    return 0;
 }
 "#;
     let entry = write_source(&dir, "main.zil", src);
@@ -1511,17 +1511,17 @@ fn main() -> i32 {
         "match_opaque_return_mismatch",
         r#"
 trait Score { fn score(self^) -> i32; }
-struct A { v: i32 }
-struct B { v: i32 }
-impl Score for A { fn score(self^) -> i32 => self.v }
-impl Score for B { fn score(self^) -> i32 => self.v }
+struct A { v: i32, }
+struct B { v: i32, }
+impl Score for A { fn score(self^) -> i32 => self.v; }
+impl Score for B { fn score(self^) -> i32 => self.v; }
 fn bad(flag: bool) -> #Score {
     return flag match {
         true => A { v: 1 },
         false => B { v: 2 },
-    }
+    };
 }
-fn main() -> i32 => 0
+fn main() -> i32 => 0;
 "#,
         "E-TYPE-MISMATCH",
     );
@@ -1532,9 +1532,9 @@ fn main() -> i32 => 0
         "opaque_return_mutual_recursion_2",
         r#"
 trait Score { fn score(self^) -> i32; }
-fn f() -> #Score { return g() }
-fn g() -> #Score { return f() }
-fn main() -> i32 => 0
+fn f() -> #Score { return g(); }
+fn g() -> #Score { return f(); }
+fn main() -> i32 => 0;
 "#,
         "E-TYPE-INFERENCE",
     );
@@ -1545,10 +1545,10 @@ fn main() -> i32 => 0
         "opaque_return_mutual_recursion_3",
         r#"
 trait Score { fn score(self^) -> i32; }
-fn f() -> #Score { return g() }
-fn g() -> #Score { return h() }
-fn h() -> #Score { return f() }
-fn main() -> i32 => 0
+fn f() -> #Score { return g(); }
+fn g() -> #Score { return h(); }
+fn h() -> #Score { return f(); }
+fn main() -> i32 => 0;
 "#,
         "E-TYPE-INFERENCE",
     );
@@ -1581,26 +1581,26 @@ fn effective_sig_tracks_anonymous_generic_and_opaque_return_bounds() {
     let base = r#"
 pub trait A { fn a(self^) -> i32; }
 pub trait B { fn b(self^) -> i32; }
-pub struct ImplAB { pub v: i32 }
-impl A for ImplAB { fn a(self^) -> i32 => self.v }
-impl B for ImplAB { fn b(self^) -> i32 => self.v }
+pub struct ImplAB { pub v: i32, }
+impl A for ImplAB { fn a(self^) -> i32 => self.v; }
+impl B for ImplAB { fn b(self^) -> i32 => self.v; }
 
-pub fn process(x: #A^) -> i32 => x.a()
-pub fn run_cb(var cb: #Fn~(i32) -> i32) -> i32 => cb(1)
-pub fn make_ab() -> (#A + B) => ImplAB { v: 1 }
+pub fn process(x: #A^) -> i32 => x.a();
+pub fn run_cb(var cb: #Fn~(i32) -> i32) -> i32 => cb(1);
+pub fn make_ab() -> (#A + B) => ImplAB { v: 1 };
 "#;
 
     // 1. Replacing `#A^` with `#B^` MUST break compatibility.
     let changed_trait = r#"
 pub trait A { fn a(self^) -> i32; }
 pub trait B { fn b(self^) -> i32; }
-pub struct ImplAB { pub v: i32 }
-impl A for ImplAB { fn a(self^) -> i32 => self.v }
-impl B for ImplAB { fn b(self^) -> i32 => self.v }
+pub struct ImplAB { pub v: i32, }
+impl A for ImplAB { fn a(self^) -> i32 => self.v; }
+impl B for ImplAB { fn b(self^) -> i32 => self.v; }
 
-pub fn process(x: #B^) -> i32 => x.b()
-pub fn run_cb(var cb: #Fn~(i32) -> i32) -> i32 => cb(1)
-pub fn make_ab() -> (#A + B) => ImplAB { v: 1 }
+pub fn process(x: #B^) -> i32 => x.b();
+pub fn run_cb(var cb: #Fn~(i32) -> i32) -> i32 => cb(1);
+pub fn make_ab() -> (#A + B) => ImplAB { v: 1 };
 "#;
     let s_base = extract(base);
     let s_changed = extract(changed_trait);
@@ -1622,13 +1622,13 @@ pub fn make_ab() -> (#A + B) => ImplAB { v: 1 }
     let tightened_and_dropped = r#"
 pub trait A { fn a(self^) -> i32; }
 pub trait B { fn b(self^) -> i32; }
-pub struct ImplAB { pub v: i32 }
-impl A for ImplAB { fn a(self^) -> i32 => self.v }
-impl B for ImplAB { fn b(self^) -> i32 => self.v }
+pub struct ImplAB { pub v: i32, }
+impl A for ImplAB { fn a(self^) -> i32 => self.v; }
+impl B for ImplAB { fn b(self^) -> i32 => self.v; }
 
-pub fn process(x: (#A + B)^) -> i32 => x.a()
-pub fn run_cb(cb: #Fn^(i32) -> i32) -> i32 => cb(1)
-pub fn make_ab() -> #A => ImplAB { v: 1 }
+pub fn process(x: (#A + B)^) -> i32 => x.a();
+pub fn run_cb(cb: #Fn^(i32) -> i32) -> i32 => cb(1);
+pub fn make_ab() -> #A => ImplAB { v: 1 };
 "#;
     let s_bad = extract(tightened_and_dropped);
     assert_ne!(
@@ -1639,13 +1639,13 @@ pub fn make_ab() -> #A => ImplAB { v: 1 }
     let opaque_only_changed = r#"
 pub trait A { fn a(self^) -> i32; }
 pub trait B { fn b(self^) -> i32; }
-pub struct ImplAB { pub v: i32 }
-impl A for ImplAB { fn a(self^) -> i32 => self.v }
-impl B for ImplAB { fn b(self^) -> i32 => self.v }
+pub struct ImplAB { pub v: i32, }
+impl A for ImplAB { fn a(self^) -> i32 => self.v; }
+impl B for ImplAB { fn b(self^) -> i32 => self.v; }
 
-pub fn process(x: #A^) -> i32 => x.a()
-pub fn run_cb(var cb: #Fn~(i32) -> i32) -> i32 => cb(1)
-pub fn make_ab() -> #B => ImplAB { v: 1 }
+pub fn process(x: #A^) -> i32 => x.a();
+pub fn run_cb(var cb: #Fn~(i32) -> i32) -> i32 => cb(1);
+pub fn make_ab() -> #B => ImplAB { v: 1 };
 "#;
     let s_opaque_only = extract(opaque_only_changed);
     assert_ne!(
@@ -1667,14 +1667,14 @@ pub fn make_ab() -> #B => ImplAB { v: 1 }
     let compat_refactor = r#"
 pub trait A { fn a(self^) -> i32; }
 pub trait B { fn b(self^) -> i32; }
-pub struct ImplAB { pub v: i32 }
-impl A for ImplAB { fn a(self^) -> i32 => self.v }
-impl B for ImplAB { fn b(self^) -> i32 => self.v }
+pub struct ImplAB { pub v: i32, }
+impl A for ImplAB { fn a(self^) -> i32 => self.v; }
+impl B for ImplAB { fn b(self^) -> i32 => self.v; }
 
-fn brand_new_private_helper() -> i32 => 99
-pub fn process<T: A>(x: T^) -> i32 => x.a()
-pub fn run_cb(cb: #Fn(i32) -> i32) -> i32 => cb(1)
-pub fn make_ab() -> (#A + B) => ImplAB { v: brand_new_private_helper() }
+fn brand_new_private_helper() -> i32 => 99;
+pub fn process<T: A>(x: T^) -> i32 => x.a();
+pub fn run_cb(cb: #Fn(i32) -> i32) -> i32 => cb(1);
+pub fn make_ab() -> (#A + B) => ImplAB { v: brand_new_private_helper() };
 "#;
     let s_compat = extract(compat_refactor);
     let b3 = check_effective_sig_compat(&s_base, &s_compat);

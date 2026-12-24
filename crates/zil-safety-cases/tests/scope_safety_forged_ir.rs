@@ -22,17 +22,17 @@ fn forged_neq_claim_in_certificate_is_rejected_by_checker() {
     // mutable borrows `arr[i]~` and `arr[j]~` WITHOUT any `i != j` guard.
     let src = r#"
 fn unguarded(arr: [i32; 4]~, i: usize, j: usize, flag: bool) -> i32 {
-    var k: i32 = 0
+    var k: i32 = 0;
     if flag {
-        k = 1
+        k = 1;
     } else {
-        k = 2
+        k = 2;
     }
-    let a: i32~ = arr[i]~
-    let b: i32~ = arr[j]~
-    a.* = k
-    b.* = k + 1
-    return a.* + b.*
+    let a: i32~ = arr[i]~;
+    let b: i32~ = arr[j]~;
+    a.* = k;
+    b.* = k + 1;
+    return a.* + b.*;
 }
 "#;
     let lowered = zil_typeck::lower_source("forged_neq.zil", src).expect("lowers");
@@ -46,20 +46,20 @@ fn unguarded(arr: [i32; 4]~, i: usize, j: usize, flag: bool) -> i32 {
     // onto every join-block invariant of the unguarded module and hand it to `zil-check`.
     let guarded_src = r#"
 fn guarded(arr: [i32; 4]~, i: usize, j: usize, flag: bool) -> i32 {
-    var k: i32 = 0
+    var k: i32 = 0;
     if flag {
-        k = 1
+        k = 1;
     } else {
-        k = 2
+        k = 2;
     }
     if i != j {
-        let a: i32~ = arr[i]~
-        let b: i32~ = arr[j]~
-        a.* = k
-        b.* = k + 1
-        return a.* + b.*
+        let a: i32~ = arr[i]~;
+        let b: i32~ = arr[j]~;
+        a.* = k;
+        b.* = k + 1;
+        return a.* + b.*;
     }
-    return 0
+    return 0;
 }
 "#;
     let guarded = zil_typeck::lower_source("guarded_neq.zil", guarded_src).expect("lowers");
@@ -114,13 +114,13 @@ pub struct Counter {
 }
 impl Counter {
     pub fn bump(self: Self~) {
-        self.items = self.items + 1
+        self.items = self.items + 1;
     }
 }
 fn main() -> i32 {
-    var c = Counter { items: 1, stats: 2 }
-    c.bump()
-    return c.items
+    var c = Counter { items: 1, stats: 2 };
+    c.bump();
+    return c.items;
 }
 "#;
     let mut lowered = zil_typeck::lower_source("forged_recv_contract.zil", src).expect("lowers");
@@ -613,21 +613,21 @@ struct Node {
 }
 
 fn bad_after_join(flag: bool) -> i32 {
-    var escaped: Node@? = Option.None
+    var escaped: Node@? = Option.None;
     blk: {
-        let n = Node { val: 7 }@blk
-        escaped = Option.Some(n)
+        let n = Node { val: 7 }@blk;
+        escaped = Option.Some(n);
     }
-    var k: i32 = 0
+    var k: i32 = 0;
     if flag {
-        k = 1
+        k = 1;
     } else {
-        k = 2
+        k = 2;
     }
     escaped match {
-        Option.Some(h) => { return h.val + k }
-        Option.None() => { return k }
-    }
+        Option.Some(h) => { return h.val + k; }
+        Option.None() => { return k; }
+    };
 }
 "#;
     let lowered = zil_typeck::lower_source("forged_scope_live.zil", src).expect("lowers");
@@ -1257,7 +1257,7 @@ struct Inner<@p> {
 
 impl<@p> Drop for Inner<@p> {
     fn drop(self: Self~) {
-        self.node.*.val = 99
+        self.node.*.val = 99;
     }
 }
 
@@ -1267,16 +1267,16 @@ struct Outer<@p> {
 
 impl<@p> Drop for Outer<@p> {
     fn drop(self: Self~) {
-        let _y: i64 = self.inner.node.*.val
+        let _y: i64 = self.inner.node.*.val;
     }
 }
 
 fn main() -> i32 {
     if true {
-        let n: S@ = S { val: 7 }@
-        let _o: Outer<@n> = Outer { inner: Inner { node: n } }
+        let n: S@ = S { val: 7 }@;
+        let _o: Outer<@n> = Outer { inner: Inner { node: n } };
     }
-    return 0
+    return 0;
 }
 "#;
     let mut lowered = zil_typeck::lower_source("forged_drop_with.zil", src).expect("lowers");
@@ -1314,13 +1314,13 @@ struct @Node {
 }
 
 fn mutate_node<@p>(n: Node@p) {
-    n.*.x = 42
+    n.*.x = 42;
 }
 
 fn main() -> i32 {
-    let n: Node@ = Node { x: 1 }@
-    mutate_node(n)
-    return i32(n.*.x)
+    let n: Node@ = Node { x: 1 }@;
+    mutate_node(n);
+    return i32(n.*.x);
 }
 "#;
     let mut lowered = zil_typeck::lower_source("forged_fn_scope_ro.zil", src).expect("lowers");
@@ -1352,12 +1352,12 @@ fn main() -> i32 {
 fn forged_with_sync_contract_on_suspending_fn_is_rejected_by_checker() {
     let src = r#"
 fn worker() -> i64 {
-    yield_now()
-    return 7
+    yield_now();
+    return 7;
 }
 
 fn main() -> i32 {
-    return i32(worker())
+    return i32(worker());
 }
 "#;
     let mut lowered = zil_typeck::lower_source("forged_with_sync.zil", src).expect("lowers");
@@ -1384,12 +1384,12 @@ fn main() -> i32 {
 fn forged_yield_now_inside_sync_block_is_rejected_by_checker() {
     let src = r#"
 fn worker() -> i64 {
-    yield_now()
-    return 11
+    yield_now();
+    return 11;
 }
 
 fn main() -> i32 {
-    return i32(worker())
+    return i32(worker());
 }
 "#;
     let mut lowered = zil_typeck::lower_source("forged_sync_block.zil", src).expect("lowers");
@@ -1443,8 +1443,8 @@ fn main() -> i32 {
 fn forged_unclosed_sync_enter_at_return_is_rejected_by_checker() {
     let src = r#"
 fn main() -> i32 {
-    let x: i32 = sync { 42 }
-    return x
+    let x: i32 = sync { 42 };
+    return x;
 }
 "#;
     let mut lowered = zil_typeck::lower_source("forged_unclosed_sync.zil", src).expect("lowers");
@@ -1474,9 +1474,9 @@ fn main() -> i32 {
 fn forged_vec_push_with_shared_ref_is_rejected_by_checker() {
     let src = r#"
 fn main() -> i32 {
-    var xs: Vec<i64> = Vec.new()
-    xs.push(42)
-    return i32(xs.len())
+    var xs: Vec<i64> = Vec.new();
+    xs.push(42);
+    return i32(xs.len());
 }
 "#;
     let mut lowered = zil_typeck::lower_source("forged_vec_push.zil", src).expect("lowers");
@@ -1531,8 +1531,8 @@ fn forged_async_task_scope_dropped_without_wait_is_rejected_by_checker() {
     // without draining spawned children. `zil-check` must reject independently (`zil_async.md §5.1`).
     let src = r#"
 fn main() -> i32 {
-    let t = go { 1 }
-    return t.wait()
+    let t = go { 1 };
+    return t.wait();
 }
 "#;
     let mut lowered = zil_typeck::lower_source("forged_no_scope_wait.zil", src).expect("lowers");
@@ -1569,13 +1569,13 @@ fn forged_go_spawn_capturing_sync_only_is_rejected_by_checker() {
 fn main() -> i32 {
     mutex_create(1) match {
         .ok(m) => {
-            let g = mutex_lock(m^)
-            mutex_unlock(g)
-            let t = go { 1 }
-            return t.wait()
+            let g = mutex_lock(m^);
+            mutex_unlock(g);
+            let t = go { 1 };
+            return t.wait();
         }
         .err(_) => return 0,
-    }
+    };
 }
 "#;
     let mut lowered = zil_typeck::lower_source("forged_go_synconly.zil", src).expect("lowers");
@@ -1647,16 +1647,16 @@ fn forged_reservation_across_suspend_is_rejected_by_checker() {
     // `AsyncTaskReservation` is `SyncOnly` (`spec/async.md §4.5, §12`).
     let src = r#"
 fn work(x: i32) -> i32 {
-    return x + 1
+    return x + 1;
 }
 
 fn main() -> i32 {
-    let grp = TaskGroup.new(1)
+    let grp = TaskGroup.new(1);
     if let Option.Some(start) = grp.try_reserve(work) {
-        let t = start(41)
-        return t.wait()
+        let t = start(41);
+        return t.wait();
     }
-    return 0
+    return 0;
 }
 "#;
     let mut lowered = zil_typeck::lower_source("forged_res_yield.zil", src).expect("lowers");
@@ -1725,18 +1725,18 @@ fn forged_reservation_wrong_scope_at_start_is_rejected_by_checker() {
     // `zil-check` must reject the scope identity mismatch (`spec/async.md §4.5`).
     let src = r#"
 fn work(x: i32) -> i32 {
-    return x + 1
+    return x + 1;
 }
 
 fn main() -> i32 {
-    let grp = TaskGroup.new(2)
-    let r = go { 1 }
-    let a = r.wait()
+    let grp = TaskGroup.new(2);
+    let r = go { 1 };
+    let a = r.wait();
     if let Option.Some(start) = grp.try_reserve(work) {
-        let t = start(a)
-        return t.wait()
+        let t = start(a);
+        return t.wait();
     }
-    return 0
+    return 0;
 }
 "#;
     let mut lowered = zil_typeck::lower_source("forged_res_scope.zil", src).expect("lowers");
@@ -1819,7 +1819,7 @@ fn independent_check_async_deployment_rejects_policy_violations() {
     // 1. Bare-metal without blocking pool rejects `blocking(...)`.
     let blocking_src = r#"
 fn main() -> i32 {
-    return blocking(() -> i32 => 5)
+    return blocking(() -> i32 => 5);
 }
 "#;
     let lowered = zil_typeck::lower_source("dep_block.zil", blocking_src).expect("lowers");
@@ -1838,13 +1838,13 @@ fn main() -> i32 {
     // 2. Fallible capacity with cap=1 rejects 2 concurrent `go` spawns.
     let two_go_src = r#"
 fn work(x: i32) -> i32 {
-    yield_now()
-    return x
+    yield_now();
+    return x;
 }
 fn main() -> i32 {
-    let a = go { work(1) }
-    let b = go { work(2) }
-    return a.wait() + b.wait()
+    let a = go { work(1) };
+    let b = go { work(2) };
+    return a.wait() + b.wait();
 }
 "#;
     let lowered = zil_typeck::lower_source("dep_cap.zil", two_go_src).expect("lowers");

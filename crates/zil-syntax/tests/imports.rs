@@ -12,7 +12,7 @@ fn parse(text: &str) -> zil_syntax::ParseResult {
 
 #[test]
 fn dotted_imports_and_syntax_imports_preserve_logical_segments() {
-    let result = parse("import math.arithmetic as numbers\nsyntax use build.tokens as builder\n");
+    let result = parse("import math.arithmetic as numbers;\nsyntax use build.tokens as builder;\n");
     assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
     for (index, expected, alias, syntax) in [
         (0, ["math", "arithmetic"], "numbers", false),
@@ -30,11 +30,11 @@ fn dotted_imports_and_syntax_imports_preserve_logical_segments() {
 #[test]
 fn old_and_mixed_separators_have_a_specific_migration_error() {
     for source in [
-        "import a/b",
-        "import a.b/c",
-        "import a/b.c",
-        "import a / b as c",
-        "syntax use a/b as x",
+        "import a/b;",
+        "import a.b/c;",
+        "import a/b.c;",
+        "import a / b as c;",
+        "syntax use a/b as x;",
     ] {
         let result = parse(source);
         assert_eq!(
@@ -47,7 +47,7 @@ fn old_and_mixed_separators_have_a_specific_migration_error() {
 
 #[test]
 fn import_continuation_requires_a_trailing_dot() {
-    let result = parse("import a.\n b as name\n");
+    let result = parse("import a.\n b as name;\n");
     assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
     let ItemKind::Import(import) = &result.module.items[0].kind else {
         panic!("expected an import");
@@ -55,9 +55,9 @@ fn import_continuation_requires_a_trailing_dot() {
     assert_eq!(import.path, ["a", "b"]);
     for source in [
         "import a\n.b",
-        "import a..b",
-        "import a.*",
-        "import \"a.b\"",
+        "import a..b;",
+        "import a.*;",
+        "import \"a.b\";",
     ] {
         assert!(!parse(source).diagnostics.is_empty(), "{source}");
     }
@@ -65,7 +65,7 @@ fn import_continuation_requires_a_trailing_dot() {
 
 #[test]
 fn zil_is_an_ordinary_logical_segment() {
-    let result = parse("import a.zil");
+    let result = parse("import a.zil;");
     assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
     let ItemKind::Import(import) = &result.module.items[0].kind else {
         panic!("expected an import");

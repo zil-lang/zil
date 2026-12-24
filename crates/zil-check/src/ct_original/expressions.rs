@@ -8,6 +8,15 @@ impl Checker<'_, '_, '_> {
         expected: Option<&Ty>,
         depth: usize,
     ) -> R<Value> {
+        Ok(self.expression_flow(env, expr, expected, depth)?.0)
+    }
+    pub(super) fn expression_flow(
+        &mut self,
+        env: &mut Env,
+        expr: &s::Expr,
+        expected: Option<&Ty>,
+        depth: usize,
+    ) -> R<(Value, bool)> {
         self.step(expr.span, depth)?;
         let span = expr.span;
         let value = match &expr.kind {
@@ -241,22 +250,22 @@ impl Checker<'_, '_, '_> {
             }
             s::ExprKind::If {
                 condition,
-                then_value,
-                else_value,
+                then_body,
+                else_body,
             } => {
-                self.expression(env, condition, Some(&bool_ty()), depth + 1)?;
-                let mut yes_env = self.environment_copy(env, span)?;
-                let yes = self.expression(&mut yes_env, then_value, expected, depth + 1)?;
-                let mut no_env = self.environment_copy(env, span)?;
-                let no = self.expression(&mut no_env, else_value, Some(&yes.ty), depth + 1)?;
-                let mut result = Value::typed(yes.ty);
-                if yes.represented == no.represented {
-                    result.represented = yes.represented;
+                let (val, term) = self.if_expr(
+                    env,
+                    condition,
+                    then_body,
+                    else_body.as_deref(),
+                    expected,
+                    span,
+                    depth + 1,
+                )?;
+                if term {
+                    return Ok((val, true));
                 }
-                if yes.constant == no.constant {
-                    result.constant = yes.constant;
-                }
-                result
+                val
             }
             s::ExprKind::Index { object, index } => {
                 let object = self.expression(env, object, None, depth + 1)?;
@@ -312,11 +321,11 @@ impl Checker<'_, '_, '_> {
                                     depth + 1,
                                     span,
                                 )?;
-                                return self.finish_value(value, expected, span);
+                                return Ok((self.finish_value(value, expected, span)?, false));
                             }
                         }
                         let value = self.name_value(env, &path, depth + 1, span)?;
-                        return self.finish_value(value, expected, span);
+                        return Ok((self.finish_value(value, expected, span)?, false));
                     }
                 }
                 let object = self.expression(env, object, None, depth + 1)?;
@@ -461,10 +470,85 @@ impl Checker<'_, '_, '_> {
                 })))
             }
             s::ExprKind::Match { value, arms } => {
-                self.match_expr(env, value, arms, expected, span, depth + 1)?
-                    .0
+                let (val, term) = self.match_expr(env, value, arms, expected, span, depth + 1)?;
+                if term {
+                    return Ok((val, true));
+                }
+                val
             }
-            s::ExprKind::MetaBlock(block) => self.meta_block(env, block, expected, depth + 1)?,
+            s::ExprKind::Block { label, block } => {
+                let (val, term) =
+                    self.block_value(env, block, label.as_deref(), expected, depth + 1)?;
+                if term {
+                    return Ok((val, true));
+                }
+                val
+            }
+            s::ExprKind::While {
+                label,
+                condition,
+                body,
+            } => {
+                let (val, term) =
+                    self.while_expr(env, label.as_deref(), condition, body, span, depth + 1)?;
+                if term {
+                    return Ok((val, true));
+                }
+                val
+            }
+            s::ExprKind::For {
+                label,
+                pattern,
+                iterable,
+                body,
+            } => {
+                let (val, term) = self.for_expr(
+                    env,
+                    label.as_deref(),
+                    pattern,
+                    iterable,
+                    body,
+                    span,
+                    depth + 1,
+                )?;
+                if term {
+                    return Ok((val, true));
+                }
+                val
+            }
+            s::ExprKind::Loop { label, body } => {
+                let (val, term) =
+                    self.loop_expr(env, label.as_deref(), body, expected, span, depth + 1)?;
+                if term {
+                    return Ok((val, true));
+                }
+                val
+            }
+            s::ExprKind::Return(expr) => {
+                return self.return_expr(env, expr.as_deref(), expected, span, depth + 1);
+            }
+            s::ExprKind::Break { label, value } => {
+                return self.break_expr(
+                    env,
+                    label.as_deref(),
+                    value.as_deref(),
+                    expected,
+                    span,
+                    depth + 1,
+                );
+            }
+            s::ExprKind::Continue(label) => {
+                return self.continue_expr(env, label.as_deref(), expected, span);
+            }
+            s::ExprKind::Unsafe(_) => {
+                return Err(bad(
+                    span,
+                    "pure CT execution cannot acquire runtime resource, defer, coalesce-assign, or unsafe obligations",
+                ));
+            }
+            s::ExprKind::MetaBlock { label, block } => {
+                self.meta_block(env, label.as_deref(), block, expected, depth + 1)?
+            }
             // Raw token islands are invocation syntax, never an executable CT
             // value. They remain checked at the Source expansion boundary.
             _ => {
@@ -474,7 +558,7 @@ impl Checker<'_, '_, '_> {
                 ));
             }
         };
-        self.finish_value(value, expected, span)
+        Ok((self.finish_value(value, expected, span)?, false))
     }
     fn finish_value(&mut self, value: Value, expected: Option<&Ty>, span: Span) -> R<Value> {
         if let Some(expected) = expected {

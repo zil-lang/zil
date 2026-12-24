@@ -20,6 +20,8 @@ pub struct ParseResult {
     pub module: ast::Module,
     pub tokens: Vec<token::Token>,
     pub diagnostics: Vec<Diagnostic>,
+    /// Non-fatal parser warnings (for example redundant consecutive semicolons `;;`).
+    pub warnings: Vec<Diagnostic>,
     /// These attachments need a configuration snapshot or compile-time
     /// selection before their attributes can be resolved. The raw AST remains
     /// unverified and must not be mistaken for a materialized module.
@@ -81,6 +83,7 @@ pub struct GeneratedParseResult {
     pub tokens: Vec<token::Token>,
     pub context: GeneratedParseContext,
     pub diagnostics: Vec<Diagnostic>,
+    pub warnings: Vec<Diagnostic>,
     pub usage: ParseUsage,
     /// Untrusted TypeRef meta-syntax routing hint, as in `ParseResult`.
     pub type_meta_candidate: bool,
@@ -154,7 +157,10 @@ pub fn parse_generated(
     if valid {
         let mut entry = 0;
         for token in &lexed.tokens {
-            if token.kind == token::TokenKind::Eof || token.is_trivia() {
+            if token.kind == token::TokenKind::Eof
+                || token.is_trivia()
+                || token.kind == token::TokenKind::Newline
+            {
                 continue;
             }
             while context
@@ -181,14 +187,14 @@ pub fn parse_generated(
             entry += 1;
         }
     }
-    let (syntax, mut errors, nodes, type_meta_candidate) = if diagnostics.is_empty() {
+    let (syntax, mut errors, warnings, nodes, type_meta_candidate) = if diagnostics.is_empty() {
         let remaining = Limits {
             max_nodes: limits.max_nodes - context_work.unwrap(),
             ..limits.clone()
         };
         parser::generated(source, &lexed.tokens, category, &remaining)
     } else {
-        (None, Vec::new(), 0, false)
+        (None, Vec::new(), Vec::new(), 0, false)
     };
     diagnostics.append(&mut errors);
     GeneratedParseResult {
@@ -200,6 +206,7 @@ pub fn parse_generated(
             GeneratedParseContext::default()
         },
         diagnostics,
+        warnings,
         usage: ParseUsage {
             nodes_required: nodes.saturating_add(context_work.unwrap_or(usize::MAX)),
         },
@@ -248,7 +255,7 @@ pub fn parse_with_attribute_context(
     context: &attributes::AttributeContext,
 ) -> ParseResult {
     let lexed = lexer::lex_with_limits(source, limits);
-    let (module, mut diagnostics, parser_nodes, type_meta_candidate) =
+    let (module, mut diagnostics, warnings, parser_nodes, type_meta_candidate) =
         parser::module(source, &lexed.tokens, limits);
     let mut all = lexed.diagnostics;
     all.append(&mut diagnostics);
@@ -262,6 +269,7 @@ pub fn parse_with_attribute_context(
         module,
         tokens: lexed.tokens,
         diagnostics: all,
+        warnings,
         deferred_attributes: validation.deferred,
         cfg_removed: validation.removed,
         usage: ParseUsage {
@@ -273,7 +281,7 @@ pub fn parse_with_attribute_context(
 
 pub(crate) fn parse_for_09_migrate(source: &SourceUnit, limits: &Limits) -> ParseResult {
     let lexed = lexer::lex_with_limits(source, limits);
-    let (module, mut diagnostics, parser_nodes, type_meta_candidate) =
+    let (module, mut diagnostics, warnings, parser_nodes, type_meta_candidate) =
         parser::module_for_09_migrate(source, &lexed.tokens, limits);
     let mut all = lexed.diagnostics;
     all.append(&mut diagnostics);
@@ -281,6 +289,7 @@ pub(crate) fn parse_for_09_migrate(source: &SourceUnit, limits: &Limits) -> Pars
         module,
         tokens: lexed.tokens,
         diagnostics: all,
+        warnings,
         deferred_attributes: Vec::new(),
         cfg_removed: Vec::new(),
         usage: ParseUsage {

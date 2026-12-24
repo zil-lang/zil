@@ -1,1 +1,1 @@
-fn make(value:i32~)->#Fn^()->i32{return move()=>value.*} fn main()->i32{var n=21;let f=make(n~);let a=f();let b=f();return a+b-42}
+fn make(value:i32~)->#Fn^()->i32{return move()=>value.*;} fn main()->i32{var n=21;let f=make(n~);let a=f();let b=f();return a+b-42;}

@@ -242,9 +242,15 @@ impl Checker<'_, '_, '_> {
         }
         let result = self.type_bytes(&env.result, span, 0)?;
         bytes = self.bytes_add(bytes, result, span)?;
-        if let Some(Some(ty)) = &env.yielding {
-            let child = self.type_bytes(ty, span, 0)?;
-            bytes = self.bytes_add(bytes, child, span)?;
+        for target in &env.break_targets {
+            bytes = self.bytes_add(bytes, size_of::<BreakTarget>(), span)?;
+            if let Some(label) = &target.label {
+                bytes = self.bytes_add(bytes, label.len(), span)?;
+            }
+            if let Some(ty) = &target.value_ty {
+                let child = self.type_bytes(ty, span, 0)?;
+                bytes = self.bytes_add(bytes, child, span)?;
+            }
         }
         self.alloc(bytes, span)?;
         Ok(env.clone())

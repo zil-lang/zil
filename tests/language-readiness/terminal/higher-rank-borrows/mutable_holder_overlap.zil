@@ -1,4 +1,4 @@
-import mutable_holder_api as holder
+import mutable_holder_api as holder;
 
 fn main() -> i32 {
     var value: i64 = 40;

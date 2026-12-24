@@ -80,8 +80,8 @@ const CHAN_MPMC_CLOSE_DROP_AND_PINNED_SRC: &str = r#"
 import std.task;
 
 struct DropItem<@c> {
-    drops: AtomicI64^c;
-    val: i64;
+    drops: AtomicI64^c,
+    val: i64,
 }
 
 impl<@c> Drop for DropItem<@c> {
@@ -108,7 +108,7 @@ fn cons_i64(ch: task.Chan<i64>^) -> i64 {
         ch.recv() match {
             Option.Some(v) => { sum += v; }
             Option.None() => { break; }
-        }
+        };
     }
     return sum;
 }
@@ -139,7 +139,7 @@ fn run_mpmc(np: i64, nc: i64, cap: i64, per_p: i64) -> bool {
                         sent += s;
                     }
                     Option.None() => { break; }
-                }
+                };
             }
         }
         ch.close();
@@ -147,7 +147,7 @@ fn run_mpmc(np: i64, nc: i64, cap: i64, per_p: i64) -> bool {
             consumers.pop() match {
                 Option.Some(t) => { recvd += t.wait(); }
                 Option.None() => { break; }
-            }
+            };
         }
     }
     let total_n = np * per_p;
@@ -175,7 +175,7 @@ fn close_cons(ch: task.Chan<i64>^, recv_sum: AtomicI64^) {
                 let _ = atomic_fetch_add_ordered(recv_sum, v, MemoryOrder.AcqRel);
             }
             Option.None() => { return; }
-        }
+        };
     }
 }
 
@@ -189,7 +189,7 @@ fn run_drop_chan<@c>(drops: AtomicI64^c) -> bool {
     ch.recv() match {
         Option.Some(it) => { if it.val != 0i64 { return false; } }
         Option.None() => { return false; }
-    }
+    };
     return ch.len() == 2i64;
 }
 
@@ -219,7 +219,7 @@ fn pinned_receiver(cell: Cell<i64>^, ch: task.Chan<i64>^) -> i64 {
                 cell.set(cur + 1i64);
             }
             Option.None() => { break; }
-        }
+        };
     }
     return sum;
 }
@@ -414,7 +414,7 @@ fn main() -> i32 {
             handles.pop() match {
                 Option.Some(t) => { let _ = t.cancel(); }
                 Option.None() => { break; }
-            }
+            };
         }
     }
     if atomic_load_ordered(r_clean^, MemoryOrder.Acquire) != 300i64 { return 6; }
