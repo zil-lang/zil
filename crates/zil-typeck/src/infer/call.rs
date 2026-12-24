@@ -462,6 +462,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     return self.err_expr(span);
                 };
                 let operand = self.infer(&arg.value);
+                let operand = self.scalar_read(operand);
                 return Expr {
                     kind: ExprKind::Convert {
                         operand: Box::new(operand),
@@ -3426,6 +3427,31 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     && is_place(&callee_expr.kind)
                 {
                     self.check_mutable_place(&callee_expr, "called as a mutable closure");
+                }
+                if mode == ClosureCallMode::Once {
+                    let mut cur = &callee_expr;
+                    while let ExprKind::Field { base, .. }
+                    | ExprKind::TupleField { base, .. }
+                    | ExprKind::Index { base, .. } = &cur.kind
+                    {
+                        cur = base;
+                    }
+                    if let ExprKind::Deref(base) = &cur.kind {
+                        let bt = self.types.shallow(base.ty);
+                        if matches!(self.types.data(bt), TyData::Ref { .. }) {
+                            self.error(
+                                diag::ASSIGN_IMMUTABLE,
+                                span,
+                                "cannot call a consuming `Fn` closure behind a borrowed reference",
+                            );
+                        }
+                    } else if matches!(cur.kind, ExprKind::ScopeDeref { .. }) {
+                        self.error(
+                            diag::ASSIGN_IMMUTABLE,
+                            span,
+                            "cannot call a consuming `Fn` closure behind a scope pointer",
+                        );
+                    }
                 }
                 if arguments.len() != params.len() {
                     self.error(

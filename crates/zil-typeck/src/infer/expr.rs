@@ -1,6 +1,81 @@
 use super::*;
 
 impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
+    fn is_builtin_scalar(&self, ty: Ty) -> bool {
+        match self.types.data(self.types.shallow(ty)) {
+            TyData::Int(_) | TyData::Float(_) | TyData::Bool => true,
+            TyData::Var(v) => matches!(self.types.var_kind(*v), VarKind::Int | VarKind::Float),
+            TyData::Unit
+            | TyData::Never
+            | TyData::Adt { .. }
+            | TyData::Tuple(_)
+            | TyData::Union(_)
+            | TyData::Array { .. }
+            | TyData::Slice(_)
+            | TyData::Ref { .. }
+            | TyData::ScopePtr { .. }
+            | TyData::RawPtr { .. }
+            | TyData::Opaque(_)
+            | TyData::ErrorUnion { .. }
+            | TyData::FnPtr { .. }
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
+            | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
+            | TyData::BoxDyn { .. }
+            | TyData::Param(_)
+            | TyData::SelfParam
+            | TyData::Assoc { .. }
+            | TyData::ArrayConst { .. }
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Type
+            | TyData::Error => false,
+        }
+    }
+
+    /// Reads one layer through a safe scalar borrow (`T^` or `T~` where `T` is
+    /// an integer, float, or `bool`, including inferred numeric literals) for
+    /// built-in scalar operations. Never recurses and never dereferences raw
+    /// pointers, scope pointers, optionals, error unions, or unproved generic
+    /// parameters.
+    pub(super) fn scalar_read(&mut self, expr: Expr) -> Expr {
+        let et = self.normalize(expr.ty);
+        if let TyData::Ref { pointee, .. } = self.types.data(et).clone() {
+            let pt = self.normalize(pointee);
+            if self.is_builtin_scalar(pt) {
+                let span = expr.span;
+                return Expr {
+                    kind: ExprKind::Deref(Box::new(expr)),
+                    ty: pt,
+                    span,
+                };
+            }
+        }
+        expr
+    }
+
+    /// Selects one layer through a safe scalar borrow (`T~` or `T^`) for
+    /// in-place compound assignment (`+=`, `-=`, etc.). Wrapping `T^` into
+    /// `Deref` ensures `check_assignable` emits the exact shared-reference
+    /// mutation error rather than silently treating the binding as a slot.
+    pub(super) fn scalar_compound_target(&mut self, place: Expr) -> Expr {
+        let pt = self.normalize(place.ty);
+        if let TyData::Ref { pointee, .. } = self.types.data(pt).clone() {
+            let inner = self.normalize(pointee);
+            if self.is_builtin_scalar(inner) {
+                let span = place.span;
+                return Expr {
+                    kind: ExprKind::Deref(Box::new(place)),
+                    ty: inner,
+                    span,
+                };
+            }
+        }
+        place
+    }
+
     pub fn infer(&mut self, e: &ast::Expr) -> Expr {
         let span = e.span;
         let mk = |kind, ty| Expr { kind, ty, span };
@@ -137,6 +212,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 let base = self.infer(object);
                 let base = self.auto_deref(base);
                 let idx = self.infer(index);
+                let idx = self.scalar_read(idx);
                 // An unconstrained literal index is a usize.
                 if let TyData::Var(_) = self.types.data(self.types.shallow(idx.ty)) {
                     let usize_ty = self.types.int(IntTy::Usize);
@@ -1740,6 +1816,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             };
         }
         let x = self.infer(operand);
+        let x = self.scalar_read(x);
         let ty = x.ty;
         mk(
             ExprKind::Unary {
@@ -1753,6 +1830,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     pub(super) fn infer_not(&mut self, operand: &ast::Expr, span: Span) -> Expr {
         let mk = |kind, ty| Expr { kind, ty, span };
         let x = self.infer(operand);
+        let x = self.scalar_read(x);
         let xt = self.types.shallow(x.ty);
         let ty = match self.types.data(xt) {
             TyData::Bool => self.types.bool(),
@@ -1983,6 +2061,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
                 let bool_ty = self.types.bool();
                 let ge = self.infer_expected(g, bool_ty);
+                let ge = self.scalar_read(ge);
                 let ge = self.coerce_value(ge, bool_ty, g.span);
                 self.scopes.pop();
                 Box::new(ge)
@@ -2036,8 +2115,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             if mutable && is_place(&base.kind) {
                 self.check_mutable_place(&base, "borrowed exclusively");
             }
-            let start = start.as_ref().map(|e| Box::new(self.infer(e)));
-            let end = end.as_ref().map(|e| Box::new(self.infer(e)));
+            let start = start.as_ref().map(|e| {
+                let v = self.infer(e);
+                Box::new(self.scalar_read(v))
+            });
+            let end = end.as_ref().map(|e| {
+                let v = self.infer(e);
+                Box::new(self.scalar_read(v))
+            });
             let bt = self.types.shallow(base.ty);
             let elem = if let TyData::Array { element, .. }
             | TyData::ArrayConst { element, .. }
@@ -2095,6 +2180,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     pub(super) fn infer_xor(&mut self, left: &ast::Expr, right: &ast::Expr, span: Span) -> Expr {
         let lhs = self.infer(left);
         let rhs = self.infer(right);
+        let lhs = self.scalar_read(lhs);
+        let rhs = self.scalar_read(rhs);
         self.unify(lhs.ty, rhs.ty, span);
         let ty = lhs.ty;
         Expr {
@@ -2117,6 +2204,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     ) -> Expr {
         let lhs = self.infer(left);
         let rhs = self.infer(right);
+        let lhs = self.scalar_read(lhs);
+        let rhs = self.scalar_read(rhs);
         let bin = match op {
             ast::BinaryOp::And | ast::BinaryOp::Or => {
                 let b = self.types.bool();

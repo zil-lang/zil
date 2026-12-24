@@ -241,12 +241,18 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     return Some(Stmt::Expr(assigned));
                 }
                 let place = self.infer(target);
+                let place = if bin.is_some() {
+                    self.scalar_compound_target(place)
+                } else {
+                    place
+                };
                 self.check_assignable(&place);
                 let rhs = if bin.is_none() {
                     let v = self.infer_expected(value, place.ty);
                     self.coerce_value(v, place.ty, value.span)
                 } else {
-                    let v = self.infer(value);
+                    let v = self.infer_expected(value, place.ty);
+                    let v = self.scalar_read(v);
                     self.coerce(&v, place.ty, value.span);
                     v
                 };
@@ -262,8 +268,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             }
             ast::StmtKind::XorAssign { target, value } => {
                 let place = self.infer(target);
+                let place = self.scalar_compound_target(place);
                 self.check_assignable(&place);
-                let v = self.infer(value);
+                let v = self.infer_expected(value, place.ty);
+                let v = self.scalar_read(v);
                 self.coerce(&v, place.ty, value.span);
                 e(
                     ExprKind::Assign {
@@ -840,6 +848,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let (loop_expr, arena_init) = match condition {
             ast::Condition::Expression(c) => {
                 let cond = self.infer(c);
+                let cond = self.scalar_read(cond);
                 let b = self.types.bool();
                 self.coerce(&cond, b, c.span);
                 self.push_iter_scope();
@@ -1218,6 +1227,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         match condition {
             ast::Condition::Expression(c) => {
                 let cond = self.infer(c);
+                let cond = self.scalar_read(cond);
                 let b = self.types.bool();
                 self.coerce(&cond, b, c.span);
                 match else_body {
@@ -1359,11 +1369,20 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 ExprKind::Local(l) => {
                     if !self.locals[l.0 as usize].mutable {
                         let name = self.locals[l.0 as usize].name.clone();
-                        self.error(
+                        let mut d = diag::error(
                             diag::ASSIGN_IMMUTABLE,
                             place.span,
                             format!("`{name}` is not declared with `var` and cannot be {what}"),
                         );
+                        let pty = self.normalize(place.ty);
+                        if what == "assigned"
+                            && matches!(self.types.data(pty), TyData::Ref { mutable: true, .. })
+                        {
+                            d = d.with_note(format!(
+                                "to write through this borrow instead of rebinding `{name}`, use explicit `.*` (e.g. `{name}.* = value;`)"
+                            ));
+                        }
+                        self.diags.push(d);
                     }
                     return;
                 }

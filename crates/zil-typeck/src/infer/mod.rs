@@ -1921,11 +1921,25 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let got = self.normalize(value.ty);
         let exp = self.normalize(expected);
         if self.types.coerce(got, exp).is_err() {
-            self.error(
+            let mut d = diag::error(
                 diag::TYPE_MISMATCH,
                 span,
                 "the value does not have the expected type",
             );
+            if let TyData::Ref { pointee, .. } = self.types.data(got).clone() {
+                let pt = self.normalize(pointee);
+                if self.types.can_unify(pt, exp) {
+                    d = d.with_note("use explicit `.*` to read the target of a borrow");
+                }
+            } else if let TyData::Ref { pointee, .. } = self.types.data(exp).clone() {
+                let pt = self.normalize(pointee);
+                if self.types.can_unify(got, pt) {
+                    d = d.with_note(
+                        "assigning through a borrow requires explicit `.*` on the left-hand side (e.g. `p.* = value;`)",
+                    );
+                }
+            }
+            self.diags.push(d);
         }
     }
 

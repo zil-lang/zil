@@ -1,0 +1,495 @@
+//! End-to-end dual-backend (`clang-o0`, `clang-o2`, and `llvmapi-o0`/`llvmapi-o2` when enabled)
+//! and independent `zil-check` verification tests for ZIL 0.10 assignment & borrow semantics:
+//! - Plain `=` always writes the selected LHS place (never auto-derefs by RHS/expected/var)
+//! - Explicit `.*` diagnostics on `p = 0;`, `p = q + 0;`, `let n: i32 = p;`
+//! - 1-level scalar borrow auto-read (`T^`/`T~` for ints, floats, `bool`) across built-in
+//!   arithmetic, wrapping, bitwise, prefix unary, logical short-circuit, comparison, conditions,
+//!   indexing, slicing, and checked numeric conversions (with typed & inferred literals)
+//! - In-place compound assignment (`p += x` ≡ `p.* += x`) with single LHS/index evaluation and
+//!   preserved overflow checks
+//! - Reference containers (`items[i] = q;` vs `items[i].* = v;` vs `items[idx()] += 1;`)
+//! - Strict boundaries: no recursive deref (`i32^^`), no raw/scope/option/error/generic auto-read,
+//!   shared write rejection, borrow escape rejection, generic forwarding, closure capture, and
+//!   handle vs target borrowing (`p^` vs `p.*^`, `h^` vs `h.*^` vs `h.x^`).
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use zil_base::{Phase, ResultCategory};
+use zil_driver::{
+    CodegenOptions, CompilationSession, CompileOptions, NativeBackend, Optimization, Stage,
+};
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("zil-010-borrow-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn write_source(dir: &Path, filename: &str, src: &str) -> PathBuf {
+    let path = dir.join(filename);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    std::fs::write(&path, src).expect("write source");
+    path
+}
+
+fn dual_configs() -> Vec<(&'static str, NativeBackend, Optimization)> {
+    let mut configs = vec![
+        ("clang-o0", NativeBackend::Clang, Optimization::O0),
+        ("clang-o2", NativeBackend::Clang, Optimization::O2),
+    ];
+    if cfg!(feature = "llvm-api") {
+        configs.push(("llvmapi-o0", NativeBackend::LlvmApi, Optimization::O0));
+        configs.push(("llvmapi-o2", NativeBackend::LlvmApi, Optimization::O2));
+    }
+    configs
+}
+
+fn build_and_run_dual(dir: &Path, tag: &str, src: &str) -> i32 {
+    let entry = write_source(dir, &format!("{tag}.zil"), src);
+    let mut expected_code: Option<i32> = None;
+    for (label, backend, opt) in dual_configs() {
+        let exe = dir.join(format!("bin-{tag}-{label}{}", std::env::consts::EXE_SUFFIX));
+        let mut session = CompilationSession::new();
+        let report = session.compile_path(
+            &entry,
+            &CompileOptions {
+                stop_after: Stage::Build,
+                optimization: opt,
+                backend,
+                output: Some(exe.clone()),
+                codegen: CodegenOptions { units: 1, jobs: 1 },
+                ..CompileOptions::default()
+            },
+        );
+        assert_eq!(
+            report.status,
+            ResultCategory::Success,
+            "[{tag}/{label}] build failed at {:?}: {:?}",
+            report.phase,
+            report.diagnostics
+        );
+        assert_eq!(
+            report.verification_runs, 1,
+            "[{tag}/{label}] expected independent zil-check run"
+        );
+        let output = Command::new(&exe)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|e| panic!("[{tag}/{label}] run failed: {e}"));
+        let code = output.status.code().unwrap_or(-1);
+        if let Some(prev) = expected_code {
+            assert_eq!(
+                code, prev,
+                "[{tag}/{label}] exit code diverged from previous backend"
+            );
+        } else {
+            expected_code = Some(code);
+        }
+    }
+    expected_code.expect("at least one backend")
+}
+
+fn assert_rejected_with(
+    dir: &Path,
+    tag: &str,
+    src: &str,
+    expected_phase: Option<Phase>,
+    expected_code_prefix: &str,
+    expected_note_substr: Option<&str>,
+) {
+    let entry = write_source(dir, &format!("{tag}.zil"), src);
+    let mut session = CompilationSession::new();
+    let report = session.compile_path(
+        &entry,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        report.status,
+        ResultCategory::SafeReject,
+        "[{tag}] expected SafeReject, got {:?}: {:?}",
+        report.status,
+        report.diagnostics
+    );
+    if let Some(phase) = expected_phase {
+        assert_eq!(
+            report.phase, phase,
+            "[{tag}] wrong phase: {:?}",
+            report.diagnostics
+        );
+    }
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code.starts_with(expected_code_prefix)),
+        "[{tag}] expected diagnostic prefix `{expected_code_prefix}`, got {:?}",
+        report.diagnostics
+    );
+    if let Some(substr) = expected_note_substr {
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.notes.iter().any(|n| n.contains(substr)) || d.message.contains(substr)),
+            "[{tag}] expected guidance `{substr}`, got {:?}",
+            report.diagnostics
+        );
+    }
+}
+
+#[test]
+fn plain_assign_vs_compound_assign_and_snapshot_semantics() {
+    let dir = temp_dir("assign-vs-compound");
+
+    // Scenario 1: `var x = 10; let p = x~; p += 1; p.* = 0;` + snapshot `let n = p.*;`
+    let pos1 = r#"
+fn main() -> i32 {
+    var x = 10;
+    let p = x~;
+    p += 1;
+    let n = p.*;
+    p.* = 0;
+    if x == 0 && n == 11 { 42 } else { 1 }
+}
+"#;
+    assert_eq!(
+        build_and_run_dual(&dir, "pos_let_mut_ref_compound", pos1),
+        42
+    );
+
+    // Scenario 2a: `var x = 10; var y = 42; var p = x~; let q = y~; p = q; p += 1;` -> x=10, y=43
+    let pos2a = r#"
+fn main() -> i32 {
+    var x = 10;
+    var y = 42;
+    var p = x~;
+    let q = y~;
+    p = q;
+    p += 1;
+    if x == 10 && y == 43 { 42 } else { 1 }
+}
+"#;
+    assert_eq!(
+        build_and_run_dual(&dir, "pos_rebind_then_compound", pos2a),
+        42
+    );
+
+    // Scenario 2b: `p.* = q + 0; p += 1;` -> x=43, y=42
+    let pos2b = r#"
+fn main() -> i32 {
+    var x = 10;
+    var y = 42;
+    var p = x~;
+    let q = y~;
+    p.* = q + 0;
+    p += 1;
+    if x == 43 && y == 42 { 42 } else { 1 }
+}
+"#;
+    assert_eq!(
+        build_and_run_dual(&dir, "pos_deref_assign_rhs_scalar_read", pos2b),
+        42
+    );
+
+    // Separate rejections (each compiled independently so none masks another):
+    // 1. `let p = x~; p = 0;` -> rejected with explicit `.*` suggestion.
+    assert_rejected_with(
+        &dir,
+        "neg_let_p_assign_zero",
+        "fn main() -> i32 { var x = 10; let p = x~; p = 0; 0 }\n",
+        Some(Phase::Types),
+        "E-",
+        Some(".*"),
+    );
+
+    // 2. `var p = x~; p = 0;` -> rejected with explicit `.*` suggestion.
+    assert_rejected_with(
+        &dir,
+        "neg_var_p_assign_zero",
+        "fn main() -> i32 { var x = 10; var p = x~; p = 0; 0 }\n",
+        Some(Phase::Types),
+        "E-TYPE-MISMATCH",
+        Some(".*"),
+    );
+
+    // 3. `let n: i32 = p;` -> rejected with explicit `.*` suggestion.
+    assert_rejected_with(
+        &dir,
+        "neg_let_n_from_mut_ref",
+        "fn main() -> i32 { var x = 10; let p = x~; let n: i32 = p; n }\n",
+        Some(Phase::Types),
+        "E-TYPE-MISMATCH",
+        Some(".*"),
+    );
+
+    // 4. `let n: i32 = p;` for shared ref -> rejected with explicit `.*` suggestion.
+    assert_rejected_with(
+        &dir,
+        "neg_let_n_from_shared_ref",
+        "fn main() -> i32 { let x = 10; let p = x^; let n: i32 = p; n }\n",
+        Some(Phase::Types),
+        "E-TYPE-MISMATCH",
+        Some(".*"),
+    );
+
+    // 5. `p = q + 0;` -> rejected with explicit `.*` suggestion.
+    assert_rejected_with(
+        &dir,
+        "neg_rebind_p_with_q_plus_zero",
+        "fn main() -> i32 { var x = 10; var y = 42; var p = x~; let q = y~; p = q + 0; p += 1; 0 }\n",
+        Some(Phase::Types),
+        "E-TYPE-MISMATCH",
+        Some(".*"),
+    );
+}
+
+#[test]
+fn reference_containers_single_eval_generic_forwarding_and_closure_capture() {
+    let dir = temp_dir("ref-containers");
+
+    // Reference container slot assign vs target assign + single evaluation of index in `+=`
+    // + generic forwarding + closure capture + handle/target borrow distinction (`p^` vs `p.*^`,
+    // `h^` vs `h.*^` vs `h.x^`, domain pointer identity `==`).
+    let pos = r#"
+struct Node { x: i32, }
+
+fn bump<@a>(p: i32~a) {
+    p += 5;
+}
+
+fn read_nested<@a, @b>(pp: (i32~a)^b) -> i32 {
+    pp.*.*
+}
+
+fn read_handle_slot<@s, @a>(hp: (Node@s)^a) -> i32 {
+    hp.*.x
+}
+
+fn main() -> i32 {
+    var a = 10;
+    var b = 20;
+    var c = 30;
+    var items: [i32~; 2] = [a~, b~];
+    let q = c~;
+    // Slot rebinding: items[0] now borrows c (30), a stays 10.
+    items[0usize] = q;
+    // Target write: writes through items[0] into c -> 35.
+    items[0usize].* = 35;
+    // Single-eval index in compound assignment: idx_calls must be 1!
+    var idx_calls = 0;
+    items[{ idx_calls += 1; 1usize }] += 7;
+    // Now c == 35, b == 27, a == 10, idx_calls == 1.
+    // Test generic forwarding and closure capture on `let r = ...~`.
+    var acc = 0;
+    {
+        let r = acc~;
+        bump(r);
+        var inc = () => { r += 3; };
+        inc();
+        // `r^` borrows `r` itself (`(i32~)^`), `r.*^` borrows target (`i32^`).
+        let rr = r^;
+        let tv = r.*^;
+        let check1 = read_nested(rr) + tv;
+        if check1 != 16 { return 2; }
+    }
+    // Domain pointer handle borrow vs target borrow vs field borrow + identity equality.
+    var scope_ok = 0;
+    s: {
+        let h1 = Node { x: 11 }@s;
+        let h2 = Node { x: 11 }@s;
+        let same_id = h1 == h1;
+        let diff_id = h1 != h2;
+        let slot_ref = h1^;
+        let target_ref = h1.*^;
+        let field_ref = h1.x^;
+        if same_id && diff_id && read_handle_slot(slot_ref) == 11 && target_ref.x == 11 && field_ref == 11 {
+            scope_ok = 1;
+        }
+    }
+    if a == 10 && b == 27 && c == 35 && idx_calls == 1 && acc == 8 && scope_ok == 1 {
+        42
+    } else {
+        1
+    }
+}
+"#;
+    assert_eq!(
+        build_and_run_dual(&dir, "pos_ref_containers_and_handles", pos),
+        42
+    );
+}
+
+#[test]
+fn scalar_auto_read_all_builtin_ops_and_strict_boundaries() {
+    let dir = temp_dir("scalar-ops");
+
+    // All permitted 1-level scalar borrow operations (typed & inferred literals included).
+    let pos = r#"
+fn main() -> i32 {
+    var a: i32 = 10;
+    var b: i32 = 3;
+    var flag: bool = true;
+    var other: bool = false;
+    var bits: u32 = 0x0Fu32;
+    var idx_v: usize = 1usize;
+    var hi_v: usize = 3usize;
+    var flt: f64 = 2.5f64;
+
+    let pa = a^;
+    let pb = b~;
+    let pf = flag^;
+    let po = other~;
+    let pbits = bits~;
+    let pidx = idx_v^;
+    let phi = hi_v^;
+    let pflt = flt^;
+
+    // Arithmetic + inferred/typed literals + wrapping + unary neg
+    let s1 = pa + pb + 1 + (2 + pa);
+    let s2 = (pa +% 5) -% (pb *% 2);
+    let s3 = -pa;
+    // Bitwise + unary not + compound bitwise/xor
+    pbits &= 0x07u32;
+    pbits |= 0x10u32;
+    pbits |^= 0x01u32;
+    let b1 = (pbits << 1u32) >> 1u32;
+    let b2 = !pbits;
+    // Logical short-circuit + unary not + conditions + match guard
+    var sc_hit = 0;
+    let l1 = pf || { sc_hit = 1; true };
+    let l2 = po && { sc_hit = 1; true };
+    let l3 = !po;
+    var cond_sum = 0;
+    if pf { cond_sum += 1; }
+    var countdown = 2;
+    let pc = countdown~;
+    while pc > 0 {
+        pc -= 1;
+        cond_sum += 1;
+    }
+    let guard_ok = 7 match {
+        v if pf == true => v,
+        _ => 0,
+    };
+    // Index & slice bounds + checked numeric conversion
+    let arr: [i32; 4] = [10, 20, 30, 40];
+    let elem = arr[pidx];
+    let sl = arr[pidx..phi]^;
+    let conv_i64 = i64(pa) + i64(pb);
+    let flt_ok = (pflt + 1.5f64) == 4.0f64;
+
+    if s1 == 26
+        && s2 == 9
+        && s3 == -10
+        && b1 == 0x16u32
+        && b2 == !0x16u32
+        && l1 && !l2 && l3 && sc_hit == 0
+        && cond_sum == 3
+        && guard_ok == 7
+        && elem == 20
+        && sl.len() == 2i64
+        && conv_i64 == 13i64
+        && flt_ok
+    {
+        42
+    } else {
+        1
+    }
+}
+"#;
+    assert_eq!(build_and_run_dual(&dir, "pos_scalar_all_ops", pos), 42);
+
+    // All strict boundary rejections (each compiled separately!).
+    let neg_cases: &[(&str, &str, Option<Phase>, &str)] = &[
+        // Shared write rejected for both `let` and `var` bindings holding `T^`
+        (
+            "neg_shared_let_compound",
+            "fn main() -> i32 { let x = 10; let p = x^; p += 1; 0 }\n",
+            Some(Phase::Types),
+            "E-ASSIGN-IMMUTABLE",
+        ),
+        (
+            "neg_shared_var_compound",
+            "fn main() -> i32 { let x = 10; var p = x^; p += 1; 0 }\n",
+            Some(Phase::Types),
+            "E-ASSIGN-IMMUTABLE",
+        ),
+        // No recursive auto-deref (`i32^^`)
+        (
+            "neg_double_ref_arith",
+            "fn main() -> i32 { let x = 10; let p = x^; let pp = p^; pp + 1 }\n",
+            Some(Phase::Types),
+            "E-",
+        ),
+        (
+            "neg_double_ref_compound",
+            "fn main() -> i32 { var x = 10; var p = x~; let pp = p~; pp += 1; 0 }\n",
+            Some(Phase::Types),
+            "E-",
+        ),
+        // Raw pointer does not auto-read
+        (
+            "neg_raw_ptr_arith",
+            "fn main() -> i32 { let x = 10; let r = x.^&; unsafe { r + 1 } }\n",
+            Some(Phase::Types),
+            "E-",
+        ),
+        // Scope pointer does not auto-read
+        (
+            "neg_scope_ptr_arith",
+            "fn main() -> i32 { s: { let h = 10@s; h + 1 } }\n",
+            Some(Phase::Types),
+            "E-",
+        ),
+        // Optional / ErrorUnion / `??` / `!` / `??=` do not scalar-auto-deref
+        (
+            "neg_ref_to_option_coalesce",
+            "fn main() -> i32 { let o: i32? = Option.Some(1); let r = o^; r ?? 0 }\n",
+            Some(Phase::Types),
+            "E-OPERATOR-TYPE",
+        ),
+        (
+            "neg_ref_to_option_coalesce_assign",
+            "fn main() -> i32 { var o: i32? = Option.None; let r = o~; r ??= 1; 0 }\n",
+            Some(Phase::Types),
+            "E-OPERATOR-TYPE",
+        ),
+        (
+            "neg_ref_to_err_propagate",
+            "struct E {}\nfn f() -> i32!E { let v: i32!E = 1; let r = v^; r! }\nfn main() -> i32 { 0 }\n",
+            Some(Phase::Types),
+            "E-",
+        ),
+        // Unproved generic `T^` does not auto-read
+        (
+            "neg_unproved_generic_arith",
+            "fn add<T>(a: T^, b: T^) -> T { a + b }\nfn main() -> i32 { let x = 1; add(x^, x^) }\n",
+            Some(Phase::Types),
+            "E-",
+        ),
+        // Shared borrow cannot call consuming `Fn`
+        (
+            "neg_shared_ref_consuming_fn",
+            "fn call_once<F: Fn() -> i32>(f: F^) -> i32 { f() }\nfn main() -> i32 { 0 }\n",
+            Some(Phase::Types),
+            "E-",
+        ),
+        // Borrow escape rejected
+        (
+            "neg_borrow_escape",
+            "fn escape() -> i32^ { let x = 10; x^ }\nfn main() -> i32 { 0 }\n",
+            None,
+            "E-",
+        ),
+    ];
+
+    for &(tag, src, phase, code) in neg_cases {
+        assert_rejected_with(&dir, tag, src, phase, code, None);
+    }
+}

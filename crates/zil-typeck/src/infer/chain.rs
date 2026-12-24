@@ -1350,12 +1350,18 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
 
         // Leaf assignment (rhs evaluated ONLY when all optional guards succeed).
+        let cur_place = if bin.is_some() {
+            self.scalar_compound_target(cur_place)
+        } else {
+            cur_place
+        };
         self.check_assignable(&cur_place);
         let rhs = if bin.is_none() {
             let v = self.infer_expected(value, cur_place.ty);
             self.coerce_value(v, cur_place.ty, value.span)
         } else {
-            let v = self.infer(value);
+            let v = self.infer_expected(value, cur_place.ty);
+            let v = self.scalar_read(v);
             self.coerce(&v, cur_place.ty, value.span);
             v
         };
