@@ -28,23 +28,30 @@ pub use zil_semantics::{
     host_multi_scope_slabs_upper_bound, host_single_scope_slabs_bytes,
 };
 
+use std::sync::Arc;
+
 use zil_base::{AsyncCapacityReport, AsyncDeploymentPolicy};
 use zil_ir::body::{Certificate, FnId, Module, Sigs};
 
 use crate::contracts::check_contracts;
 use crate::structural::{check_drop_bindings, check_dyn_impls};
 
-/// A module whose every function passed the checker. The only constructor
-/// is [`check_module`]; the fields are private so no other crate can forge
-/// one.
+/// A module whose every function passed the checker. The only constructors
+/// are [`check_module`] and [`check_module_shared`]; the fields are private so
+/// no other crate can forge one.
 #[derive(Debug)]
 pub struct VerifiedModule {
-    module: Module,
+    module: Arc<Module>,
 }
 
 impl VerifiedModule {
     pub fn module(&self) -> &Module {
         &self.module
+    }
+
+    /// Returns a read-only shared handle to the verified Body IR module.
+    pub fn shared_module(&self) -> Arc<Module> {
+        Arc::clone(&self.module)
     }
 }
 
@@ -61,6 +68,16 @@ pub fn check_async_deployment(
 /// Checks `certificate` against `module` and grants admission.
 pub fn check_module(
     module: Module,
+    certificate: &Certificate,
+    budget: CheckBudget,
+) -> Result<VerifiedModule, CheckError> {
+    check_module_shared(Arc::new(module), certificate, budget)
+}
+
+/// Checks `certificate` against a shared read-only `Arc<Module>` and grants
+/// admission without deep-cloning the module.
+pub fn check_module_shared(
+    module: Arc<Module>,
     certificate: &Certificate,
     budget: CheckBudget,
 ) -> Result<VerifiedModule, CheckError> {
@@ -250,4 +267,27 @@ pub fn check_module(
         }
     }
     Ok(VerifiedModule { module })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_module_shared_preserves_arc_identity_and_immutability() {
+        let mut shared = Arc::new(Module::default());
+        let cert = Certificate {
+            functions: Vec::new(),
+        };
+        let verified = check_module_shared(Arc::clone(&shared), &cert, CheckBudget { steps: 1000 })
+            .expect("empty module verifies");
+        assert!(
+            Arc::ptr_eq(&shared, &verified.shared_module()),
+            "VerifiedModule must share the exact verified Arc<Module> without cloning"
+        );
+        assert!(
+            Arc::get_mut(&mut shared).is_none(),
+            "caller must not obtain mutable access while VerifiedModule holds a strong Arc"
+        );
+    }
 }

@@ -156,30 +156,85 @@ pub(crate) fn remove_disk_semantic_candidate(dir: &Path, key: Fingerprint) {
     let _ = fs::remove_file(sem_snapshot_path(dir, key));
 }
 
-pub(crate) fn write_disk_semantic_candidate(
-    dir: &Path,
-    key: Fingerprint,
-    module: &Module,
-    source_map: &SourceMap,
-    cert: &Certificate,
-) {
-    if fs::create_dir_all(dir).is_err() {
-        return;
-    }
-    let bytes = encode_semantic_candidate(module, source_map, cert);
-    let target = sem_snapshot_path(dir, key);
+/// Writes `bytes` to a unique temp file in `dir` (same filesystem) and replaces
+/// `target` atomically, cleaning up the temp file on any error.
+fn atomic_write_file(dir: &Path, tmp_prefix: &str, target: &Path, bytes: &[u8]) -> bool {
     let seq = SEM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".sem.tmp.{}.{seq}", std::process::id()));
-    if fs::write(&tmp, &bytes).is_ok() {
-        if fs::rename(&tmp, &target).is_err() {
-            let _ = fs::remove_file(&tmp);
-        } else {
-            prune_old_files(dir, &target, "sem-", ".zsem", MAX_DISK_SEM_SNAPSHOTS);
+    let tmp = dir.join(format!("{tmp_prefix}.{}.{seq}", std::process::id()));
+    if fs::write(&tmp, bytes).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    if fs::rename(&tmp, target).is_ok() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // Windows replacement can fail if the existing cache file blocks rename;
+        // remove the stale cache entry and retry once before giving up cleanly.
+        let _ = fs::remove_file(target);
+        if fs::rename(&tmp, target).is_ok() {
+            return true;
         }
     }
+    let _ = fs::remove_file(&tmp);
+    false
+}
+
+/// Encodes a SHA-256-protected incremental baseline bundle (`ZBAS`) reusing an
+/// already-encoded `.zsem` byte slice so `(Module, SourceMap, Certificate)` is
+/// serialized at most once.
+pub(crate) fn encode_incremental_baseline_with_zsem(
+    dep_records: &[ModuleDepRecord],
+    zsem: &[u8],
+) -> Option<Vec<u8>> {
+    if dep_records.len() > BASELINE_MAX_RECORDS {
+        return None;
+    }
+    let dep_count = u32::try_from(dep_records.len()).ok()?;
+    let zsem_len = u32::try_from(zsem.len()).ok()?;
+    let mut total_len = 44usize
+        .checked_add(4)?
+        .checked_add(4)?
+        .checked_add(zsem.len())?;
+    for r in dep_records {
+        let pb_len = r.logical_path.len();
+        let _ = u32::try_from(pb_len).ok()?;
+        total_len = total_len.checked_add(105)?.checked_add(pb_len)?;
+    }
+    if total_len > BASELINE_MAX_BYTES {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(BASELINE_MAGIC);
+    out.extend_from_slice(&SEMANTIC_CACHE_ABI_VERSION.to_le_bytes());
+    out.extend_from_slice(&WIRE_VERSION.to_le_bytes());
+    let hash_pos = out.len();
+    out.extend_from_slice(&[0u8; 32]);
+    let payload_start = out.len();
+
+    out.extend_from_slice(&dep_count.to_le_bytes());
+    for r in dep_records {
+        let pb = r.logical_path.as_bytes();
+        out.extend_from_slice(&(pb.len() as u32).to_le_bytes());
+        out.extend_from_slice(pb);
+        out.extend_from_slice(&r.file_id.to_le_bytes());
+        out.extend_from_slice(&r.text_fp.0);
+        out.extend_from_slice(&r.export_sig_fp.0);
+        out.extend_from_slice(&r.dep_iface_fp.0);
+        out.push(u8::from(r.has_comptime));
+    }
+    out.extend_from_slice(&zsem_len.to_le_bytes());
+    out.extend_from_slice(zsem);
+
+    let fp = Fingerprint::of(&out[payload_start..]);
+    out[hash_pos..hash_pos + 32].copy_from_slice(&fp.0);
+    Some(out)
 }
 
 /// Encodes a SHA-256-protected incremental baseline bundle (`ZBAS`).
+#[cfg(test)]
 pub(crate) fn encode_incremental_baseline(
     dep_records: &[ModuleDepRecord],
     module: &Module,
@@ -187,29 +242,8 @@ pub(crate) fn encode_incremental_baseline(
     cert: &Certificate,
 ) -> Vec<u8> {
     let zsem = encode_semantic_candidate(module, source_map, cert);
-    let mut payload = Vec::with_capacity(zsem.len() + dep_records.len() * 128 + 16);
-    payload.extend_from_slice(&(dep_records.len() as u32).to_le_bytes());
-    for r in dep_records {
-        let pb = r.logical_path.as_bytes();
-        payload.extend_from_slice(&(pb.len() as u32).to_le_bytes());
-        payload.extend_from_slice(pb);
-        payload.extend_from_slice(&r.file_id.to_le_bytes());
-        payload.extend_from_slice(&r.text_fp.0);
-        payload.extend_from_slice(&r.export_sig_fp.0);
-        payload.extend_from_slice(&r.dep_iface_fp.0);
-        payload.push(u8::from(r.has_comptime));
-    }
-    payload.extend_from_slice(&(zsem.len() as u32).to_le_bytes());
-    payload.extend_from_slice(&zsem);
-
-    let fp = Fingerprint::of(&payload);
-    let mut out = Vec::with_capacity(4 + 4 + 4 + 32 + payload.len());
-    out.extend_from_slice(BASELINE_MAGIC);
-    out.extend_from_slice(&SEMANTIC_CACHE_ABI_VERSION.to_le_bytes());
-    out.extend_from_slice(&WIRE_VERSION.to_le_bytes());
-    out.extend_from_slice(&fp.0);
-    out.extend_from_slice(&payload);
-    out
+    encode_incremental_baseline_with_zsem(dep_records, &zsem)
+        .expect("test baseline fits within wire limits")
 }
 
 /// Decodes and SHA-256-verifies an incremental baseline bundle (`ZBAS`).
@@ -295,8 +329,12 @@ pub(crate) fn remove_disk_incremental_baseline(dir: &Path, scope_key: Fingerprin
     let _ = fs::remove_file(baseline_path(dir, scope_key));
 }
 
-pub(crate) fn write_disk_incremental_baseline(
+/// Encodes `(module, source_map, cert)` once and persists both the whole-program
+/// semantic candidate (`.zsem`) and incremental baseline bundle (`.zbase`)
+/// borrowing the same encoded candidate bytes.
+pub(crate) fn write_disk_semantic_and_baseline(
     dir: &Path,
+    sem_key: Fingerprint,
     scope_key: Fingerprint,
     dep_records: &[ModuleDepRecord],
     module: &Module,
@@ -306,15 +344,17 @@ pub(crate) fn write_disk_incremental_baseline(
     if fs::create_dir_all(dir).is_err() {
         return;
     }
-    let bytes = encode_incremental_baseline(dep_records, module, source_map, cert);
-    let target = baseline_path(dir, scope_key);
-    let seq = SEM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".base.tmp.{}.{seq}", std::process::id()));
-    if fs::write(&tmp, &bytes).is_ok() {
-        if fs::rename(&tmp, &target).is_err() {
-            let _ = fs::remove_file(&tmp);
-        } else {
-            prune_old_files(dir, &target, "base-", ".zbase", MAX_DISK_BASELINES);
+    let zsem_bytes = encode_semantic_candidate(module, source_map, cert);
+
+    let sem_target = sem_snapshot_path(dir, sem_key);
+    if atomic_write_file(dir, ".sem.tmp", &sem_target, &zsem_bytes) {
+        prune_old_files(dir, &sem_target, "sem-", ".zsem", MAX_DISK_SEM_SNAPSHOTS);
+    }
+
+    if let Some(base_bytes) = encode_incremental_baseline_with_zsem(dep_records, &zsem_bytes) {
+        let base_target = baseline_path(dir, scope_key);
+        if atomic_write_file(dir, ".base.tmp", &base_target, &base_bytes) {
+            prune_old_files(dir, &base_target, "base-", ".zbase", MAX_DISK_BASELINES);
         }
     }
 }
@@ -589,6 +629,164 @@ mod tests {
             "rebuilt current-ABI cache must be reused by subsequent session"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_encoded_write_matches_embedded_zsem_and_overwrites_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "zil-sem-single-enc-{}-{}",
+            std::process::id(),
+            SEM_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp cache dir");
+
+        let sem_key = Fingerprint::of(b"sem-key-v1");
+        let scope_key = Fingerprint::of(b"scope-key-v1");
+        let recs1 = vec![ModuleDepRecord {
+            logical_path: "alpha".into(),
+            file_id: 0,
+            text_fp: Fingerprint::of(b"alpha-v1"),
+            export_sig_fp: Fingerprint::of(b"exp-alpha-v1"),
+            dep_iface_fp: Fingerprint::of(b"dep-alpha-v1"),
+            has_comptime: false,
+        }];
+        let module = Module::default();
+        let smap = SourceMap::default();
+        let cert = Certificate {
+            functions: Vec::new(),
+        };
+
+        write_disk_semantic_and_baseline(&dir, sem_key, scope_key, &recs1, &module, &smap, &cert);
+
+        let zsem_disk = fs::read(sem_snapshot_path(&dir, sem_key)).expect("read .zsem");
+        let zbase_disk = fs::read(baseline_path(&dir, scope_key)).expect("read .zbase");
+        let expected_zsem = encode_semantic_candidate(&module, &smap, &cert);
+        assert_eq!(zsem_disk, expected_zsem);
+        assert!(
+            zbase_disk.ends_with(&zsem_disk),
+            ".zbase must embed the exact single-encoded .zsem byte slice"
+        );
+        let zsem_len_offset = zbase_disk.len() - zsem_disk.len() - 4;
+        let embedded_len = u32::from_le_bytes(
+            zbase_disk[zsem_len_offset..zsem_len_offset + 4]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        assert_eq!(embedded_len, zsem_disk.len());
+
+        let (dec_recs1, _, _, _) =
+            read_disk_incremental_baseline(&dir, scope_key).expect("decode initial baseline");
+        assert_eq!(dec_recs1, recs1);
+
+        // Overwrite existing files atomically with updated dep_records (critical on Windows too).
+        let recs2 = vec![
+            ModuleDepRecord {
+                logical_path: "alpha".into(),
+                file_id: 0,
+                text_fp: Fingerprint::of(b"alpha-v2"),
+                export_sig_fp: Fingerprint::of(b"exp-alpha-v2"),
+                dep_iface_fp: Fingerprint::of(b"dep-alpha-v2"),
+                has_comptime: true,
+            },
+            ModuleDepRecord {
+                logical_path: "beta".into(),
+                file_id: 1,
+                text_fp: Fingerprint::of(b"beta-v2"),
+                export_sig_fp: Fingerprint::of(b"exp-beta-v2"),
+                dep_iface_fp: Fingerprint::of(b"dep-beta-v2"),
+                has_comptime: false,
+            },
+        ];
+        write_disk_semantic_and_baseline(&dir, sem_key, scope_key, &recs2, &module, &smap, &cert);
+        let (dec_recs2, _, _, _) =
+            read_disk_incremental_baseline(&dir, scope_key).expect("decode overwritten baseline");
+        assert_eq!(dec_recs2, recs2);
+        assert!(read_disk_semantic_candidate(&dir, sem_key).is_some());
+
+        // Verify no leftover temp files remain in cache directory.
+        let tmp_leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            tmp_leftovers.is_empty(),
+            "atomic write must not leave stray temp files: {tmp_leftovers:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn baseline_decoder_rejects_bad_magic_wire_truncated_trailing_and_corrupt_inner_zsem() {
+        let records = vec![ModuleDepRecord {
+            logical_path: "mod_x".into(),
+            file_id: 2,
+            text_fp: Fingerprint::of(b"tx"),
+            export_sig_fp: Fingerprint::of(b"ex"),
+            dep_iface_fp: Fingerprint::of(b"dx"),
+            has_comptime: false,
+        }];
+        let module = Module::default();
+        let smap = SourceMap::default();
+        let cert = Certificate {
+            functions: Vec::new(),
+        };
+        let valid = encode_incremental_baseline(&records, &module, &smap, &cert);
+        assert!(decode_incremental_baseline(&valid).is_some());
+
+        // Bad magic
+        let mut bad_magic = valid.clone();
+        bad_magic[0] ^= 0x01;
+        assert!(decode_incremental_baseline(&bad_magic).is_none());
+
+        // Wrong ABI version
+        let mut bad_abi = valid.clone();
+        bad_abi[4..8].copy_from_slice(&(SEMANTIC_CACHE_ABI_VERSION + 1).to_le_bytes());
+        assert!(decode_incremental_baseline(&bad_abi).is_none());
+
+        // Wrong WIRE_VERSION
+        let mut bad_wire = valid.clone();
+        bad_wire[8..12].copy_from_slice(&(WIRE_VERSION + 1).to_le_bytes());
+        assert!(decode_incremental_baseline(&bad_wire).is_none());
+
+        // Truncated header & truncated payload
+        assert!(decode_incremental_baseline(&valid[..10]).is_none());
+        assert!(decode_incremental_baseline(&valid[..valid.len() - 5]).is_none());
+
+        // Trailing garbage with recomputed valid outer SHA-256
+        let mut with_trailing = valid.clone();
+        with_trailing.push(0xAA);
+        let fp_trailing = Fingerprint::of(&with_trailing[44..]);
+        with_trailing[12..44].copy_from_slice(&fp_trailing.0);
+        assert!(decode_incremental_baseline(&with_trailing).is_none());
+
+        // Corrupt embedded .zsem payload even with a freshly recomputed outer ZBAS SHA-256
+        let bad_inner = encode_incremental_baseline_with_zsem(&records, b"not-a-valid-zsem")
+            .expect("outer envelope encodes");
+        assert!(
+            decode_incremental_baseline(&bad_inner).is_none(),
+            "corrupt inner .zsem must be rejected even with valid outer ZBAS hash"
+        );
+
+        // On-disk corrupt baseline is purged on read and returns None
+        let dir = std::env::temp_dir().join(format!(
+            "zil-sem-purge-corrupt-{}-{}",
+            std::process::id(),
+            SEM_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let scope_key = Fingerprint::of(b"corrupt-scope");
+        let path = baseline_path(&dir, scope_key);
+        fs::write(&path, &bad_inner).expect("write corrupt baseline");
+        assert!(read_disk_incremental_baseline(&dir, scope_key).is_none());
+        assert!(
+            !path.exists(),
+            "corrupt baseline must be purged from disk on failed decode"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -7,6 +7,7 @@
 //! diagnostics, or cached query metadata.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use zil_base::{
     AsyncCapacityReport, AsyncDeploymentPolicy, FileId, Fingerprint, FingerprintBuilder, Limits,
@@ -118,7 +119,7 @@ pub struct DeploymentResult {
 pub struct VerifiedProgram {
     checked: VerifiedModule,
     sources: Option<SourceSnapshot>,
-    source_map: Option<SourceMap>,
+    source_map: Option<Arc<SourceMap>>,
     context: ContextKey,
     deployment: DeploymentResult,
 }
@@ -127,7 +128,7 @@ impl VerifiedProgram {
     pub(crate) fn new(
         checked: VerifiedModule,
         sources: Option<SourceSnapshot>,
-        source_map: Option<SourceMap>,
+        source_map: Option<Arc<SourceMap>>,
         context: ContextKey,
         deployment: DeploymentResult,
     ) -> Self {
@@ -157,7 +158,7 @@ impl VerifiedProgram {
 
     /// Body-IR-to-source mapping, present when requested with `retain_sources = true`.
     pub fn source_map(&self) -> Option<&SourceMap> {
-        self.source_map.as_ref()
+        self.source_map.as_deref()
     }
 
     /// Frozen compilation context key.
