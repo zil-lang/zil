@@ -503,16 +503,55 @@ impl Parser<'_> {
         })
     }
 
+    fn formal_stmt_kind_ahead(&mut self) -> Option<FormalStmtKind> {
+        if !self.at(Symbol::Hash) {
+            return None;
+        }
+        let next = self.tokens.get(self.pos + 1)?;
+        if next.kind != TokenKind::Identifier {
+            return None;
+        }
+        Self::formal_stmt_kind_word(next.text(&self.source.text))
+    }
+
+    fn formal_stmt_kind_word(word: &str) -> Option<FormalStmtKind> {
+        match word {
+            "proof" => Some(FormalStmtKind::Proof),
+            "invariant" => Some(FormalStmtKind::Invariant),
+            "assert" => Some(FormalStmtKind::Assert),
+            "reason" => Some(FormalStmtKind::Reason),
+            "decreases" => Some(FormalStmtKind::Decreases),
+            "ghost" => Some(FormalStmtKind::Ghost),
+            _ => None,
+        }
+    }
+
     fn meta_statement_ahead(&mut self) -> bool {
         self.at(Symbol::Hash)
-            && self
+            && (self
                 .tokens
                 .get(self.pos + 1)
                 .is_some_and(|t| matches!(t.text(&self.source.text), "if" | "for" | "emit"))
+                || self.formal_stmt_kind_ahead().is_some())
     }
 
     fn meta_statement(&mut self) -> P<MetaStatement> {
-        self.expect(Symbol::Hash)?;
+        let start = self.expect(Symbol::Hash)?.span;
+        if let Some(kind) = self
+            .tokens
+            .get(self.pos)
+            .filter(|t| t.kind == TokenKind::Identifier)
+            .and_then(|t| Self::formal_stmt_kind_word(t.text(&self.source.text)))
+        {
+            self.bump();
+            self.has_formal_or_ghost = true;
+            let (raw, end_span) = self.scan_formal_raw(true)?;
+            return Ok(MetaStatement::Formal(FormalStmt {
+                kind,
+                raw,
+                span: Span::new(start.file, start.start, end_span.end),
+            }));
+        }
         if self.eat_word("if") {
             let condition = self.meta_condition()?;
             self.newlines();

@@ -10,11 +10,15 @@
 pub mod body_pipeline;
 #[allow(dead_code)]
 mod project_manifest;
+#[cfg(feature = "formal")]
+pub mod prove;
 mod semantic_cache;
 mod verified_program;
 
 pub use body_pipeline::{BodyCompileError, build_body_source_native, verify_body_program};
 pub use project_manifest::ProjectManifest;
+#[cfg(feature = "formal")]
+pub use prove::{ProveCliOptions, ProveReport, prove_path, prove_source, prove_verified};
 pub use verified_program::{
     ContextKey, DeploymentResult, FrontendResult, SourceModuleSnapshot, SourceSnapshot,
     VerifiedProgram,
@@ -25,6 +29,11 @@ pub use zil_backend_llvm::{
 };
 pub use zil_base::{AsyncCapacityReport, AsyncDeploymentPolicy, AsyncEntryLayout};
 pub use zil_db::CancellationToken;
+#[cfg(feature = "formal")]
+pub use zil_prove::{
+    ObligationStatus, ProveMetrics, ProveModuleInput, ProveOptions, ProveVerdict, ProvedModule,
+    SmtSolver, StabilityAssumption, TrustLedger, VerificationLevel,
+};
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File};

@@ -412,6 +412,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     .insert(synth_key.clone(), pipe_local);
                 let synth_arg = ast::Argument {
                     spread: false,
+                    ghost: false,
                     value: ast::Expr {
                         kind: ast::ExprKind::Name(synth_key.clone()),
                         span: input.span,

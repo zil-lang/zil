@@ -11,6 +11,9 @@ pub struct Module {
     pub id: ModuleId,
     pub items: Vec<Item>,
     pub span: Span,
+    /// True iff parsing encountered any formal directive or contextual `ghost` modifier;
+    /// allows zero-overhead fast path when false.
+    pub has_formal_or_ghost: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -72,6 +75,7 @@ pub enum FunctionBody {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Param {
     pub mutable: bool,
+    pub ghost: bool,
     pub name: String,
     pub ty: TypeRef,
     pub attributes: Vec<Attribute>,
@@ -353,6 +357,7 @@ pub struct Field {
     pub ty: TypeRef,
     pub default: Option<Expr>,
     pub public: bool,
+    pub ghost: bool,
     pub attributes: Vec<Attribute>,
     pub span: Span,
 }
@@ -1026,6 +1031,7 @@ pub enum MemberName {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Argument {
     pub spread: bool,
+    pub ghost: bool,
     pub value: Expr,
     pub span: Span,
 }
@@ -1034,6 +1040,7 @@ pub struct Argument {
 pub struct RecordField {
     pub name: String,
     pub value: Option<Expr>,
+    pub ghost: bool,
     pub span: Span,
 }
 
@@ -1064,6 +1071,72 @@ pub enum TokenTreeEntry {
     Tree(TokenTree),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FormalItemKind {
+    Spec,
+    Inv,
+    Model,
+    Lemma,
+    Law,
+    Protocol,
+    Proof,
+    Axiom,
+    GhostStruct,
+}
+
+impl FormalItemKind {
+    pub fn keyword(self) -> &'static str {
+        match self {
+            FormalItemKind::Spec => "spec",
+            FormalItemKind::Inv => "inv",
+            FormalItemKind::Model => "model",
+            FormalItemKind::Lemma => "lemma",
+            FormalItemKind::Law => "law",
+            FormalItemKind::Protocol => "protocol",
+            FormalItemKind::Proof => "proof",
+            FormalItemKind::Axiom => "axiom",
+            FormalItemKind::GhostStruct => "ghost",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FormalItem {
+    pub kind: FormalItemKind,
+    pub raw: String,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FormalStmtKind {
+    Proof,
+    Invariant,
+    Assert,
+    Reason,
+    Decreases,
+    Ghost,
+}
+
+impl FormalStmtKind {
+    pub fn keyword(self) -> &'static str {
+        match self {
+            FormalStmtKind::Proof => "proof",
+            FormalStmtKind::Invariant => "invariant",
+            FormalStmtKind::Assert => "assert",
+            FormalStmtKind::Reason => "reason",
+            FormalStmtKind::Decreases => "decreases",
+            FormalStmtKind::Ghost => "ghost",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FormalStmt {
+    pub kind: FormalStmtKind,
+    pub raw: String,
+    pub span: Span,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum MetaItem {
     If {
@@ -1090,6 +1163,9 @@ pub enum MetaItem {
         body: TokenTree,
         span: Span,
     },
+    /// Rich formal declaration (`#model`, `#lemma`, `#law`, `#protocol`, `#inv`, `#axiom`,
+    /// `#ghost`, or parameterized `#spec`/`#proof`).
+    Formal(FormalItem),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1105,4 +1181,5 @@ pub enum MetaStatement {
         body: Block,
     },
     Emit(Expr),
+    Formal(FormalStmt),
 }

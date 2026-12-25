@@ -1,0 +1,967 @@
+//! Protocol observers, cleanup/cancel/defer phase tracking, and return/inline obligations.
+
+use super::*;
+
+impl<'a> UnifiedExecutor<'a> {
+    pub(super) fn phase_for_span(
+        &self,
+        bi: usize,
+        span: Span,
+        callee: Option<&Callee>,
+    ) -> ExecutionPhase {
+        if self.cancel_unwind_blocks.contains(&bi) {
+            return ExecutionPhase::CancelCleanup;
+        }
+        if self.has_real_spans && span_nonempty(span) {
+            if self
+                .work
+                .defer_info
+                .defer_spans
+                .iter()
+                .any(|&ds| span_contains(ds, span))
+            {
+                return ExecutionPhase::NormalCleanup;
+            }
+            return ExecutionPhase::Body;
+        }
+        // Synthetic zero-span IR fallback: if a callee appears ONLY inside `defer` blocks in AST,
+        // classify calls to it as `NormalCleanup`.
+        if !self.has_real_spans
+            && let Some(c) = callee
+            && self
+                .work
+                .defer_info
+                .defer_only_callees
+                .iter()
+                .any(|name| callee_matches_name(self.func, self.ir, c, name))
+        {
+            return ExecutionPhase::NormalCleanup;
+        }
+        ExecutionPhase::Body
+    }
+
+    pub(super) fn resolve_callee_name(&self, callee: &Callee, env: &SymEnv) -> Option<String> {
+        match callee {
+            Callee::Direct(fid) => self.ir.functions.get(fid.index()).map(|f| {
+                f.name
+                    .split(['.', ':'])
+                    .next_back()
+                    .unwrap_or(&f.name)
+                    .to_owned()
+            }),
+            Callee::DynSlot { object, .. } | Callee::Indirect(object) => {
+                if let Operand::Copy(p) | Operand::Move(p) = object
+                    && let Some(loc) = p.as_local()
+                {
+                    let root = env.ref_alias.get(&loc).map(|(b, _)| *b).unwrap_or(loc);
+                    return self.param_names.get(&root).cloned();
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn matching_after_handlers(
+        &self,
+        proto_idx: usize,
+        callee: &Callee,
+        env: &SymEnv,
+        phase: ExecutionPhase,
+    ) -> Vec<AfterClause> {
+        let Some(cname) = self.resolve_callee_name(callee, env) else {
+            return Vec::new();
+        };
+        let pb = &self.work.protocols[proto_idx];
+        pb.machine
+            .after_handlers
+            .iter()
+            .filter(|h| h.callee == cname && phase.matches_after(h.phase))
+            .cloned()
+            .collect()
+    }
+
+    pub(super) fn is_suspend_call(&self, callee: &Callee) -> bool {
+        match callee {
+            Callee::Intrinsic(
+                IntrinsicOp::YieldNow
+                | IntrinsicOp::TaskScopeWait
+                | IntrinsicOp::TaskScopeCancelWait
+                | IntrinsicOp::TaskWait
+                | IntrinsicOp::TaskCancel
+                | IntrinsicOp::SelectRace
+                | IntrinsicOp::TryJoin
+                | IntrinsicOp::AsyncBlocking
+                | IntrinsicOp::AsyncSleepUntil
+                | IntrinsicOp::AsyncWaitI32
+                | IntrinsicOp::AsyncWaitI64
+                | IntrinsicOp::AsyncWaitTaskScope
+                | IntrinsicOp::AsyncIoWait,
+            ) => true,
+            Callee::Direct(fid) => self.may_suspend_fns.contains(&fid.index()),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` when call operand `op` has an exclusive-reference (`&mut` / `T~`) or
+    /// domain-pointer (`T@s`) type, checked on the operand's own local declaration (NOT on the
+    /// resolved `ref_alias` root, which may be a by-value local struct or scalar).
+    pub(super) fn operand_is_mutable_arg(&self, op: &Operand) -> bool {
+        let (Operand::Copy(p) | Operand::Move(p)) = op else {
+            return false;
+        };
+        let PlaceRoot::Local(base) = p.root else {
+            return false;
+        };
+        matches!(
+            self.func
+                .body
+                .locals
+                .get(base.index())
+                .and_then(|l| self.ir.tys.get(l.ty)),
+            Some(
+                TyKind::Ref {
+                    mutability: zil_ir::body::Mutability::Exclusive,
+                    ..
+                } | TyKind::ScopePtr { .. }
+            )
+        )
+    }
+
+    pub(super) fn invalidate_slot_caches(st: &mut SymbolicState, slot: (Local, Option<FieldIdx>)) {
+        st.len_of_slot.retain(|_, s| *s != slot);
+        st.slice_vec_info.retain(|_, (s, _, _, _)| *s != slot);
+        st.borrowed_elem.retain(|_, (s, _)| *s != slot);
+    }
+
+    /// Havocs every `&mut` and `ScopePtr` argument passed to a non-inlined call across
+    /// field-ref aliases (`&mut s.field`), struct locals (`&mut local_s`), `ScopePtr` structs,
+    /// and non-ADT locals (`&mut x`, `Vec<T>@w`, `i64@w`).
+    pub(super) fn havoc_mutable_call_args(
+        &self,
+        callee: &Callee,
+        args: &[Operand],
+        st: &mut SymbolicState,
+    ) {
+        for (ai, a) in args.iter().enumerate() {
+            if !self.operand_is_mutable_arg(a) {
+                continue;
+            }
+            let (Operand::Copy(p) | Operand::Move(p)) = a else {
+                continue;
+            };
+            let PlaceRoot::Local(arg_loc) = p.root else {
+                continue;
+            };
+            if let Some(&(root, Some(fi))) = st.env.ref_alias.get(&arg_loc) {
+                st.env.havoc_field(root, fi);
+                Self::invalidate_slot_caches(st, (root, Some(fi)));
+                continue;
+            }
+            let root = st
+                .env
+                .ref_alias
+                .get(&arg_loc)
+                .map(|(r, _)| *r)
+                .unwrap_or(arg_loc);
+            if st.env.local_adt.contains_key(&root) {
+                if let Callee::Direct(fid) = callee
+                    && let Some(written) = callee_param_written_fields(self.ir, *fid, ai, 0)
+                {
+                    for fi in written {
+                        st.env.havoc_field(root, fi);
+                        Self::invalidate_slot_caches(st, (root, Some(fi)));
+                    }
+                } else {
+                    let keys: Vec<FieldIdx> = st
+                        .env
+                        .field_expr
+                        .keys()
+                        .filter_map(|(b, fi)| (*b == root).then_some(*fi))
+                        .collect();
+                    for fi in keys {
+                        st.env.havoc_field(root, fi);
+                        Self::invalidate_slot_caches(st, (root, Some(fi)));
+                    }
+                }
+            } else {
+                st.env.fresh_sym_for_local(root);
+                Self::invalidate_slot_caches(st, (root, None));
+                if arg_loc != root && st.env.local_is_scope_ptr.contains(&arg_loc) {
+                    st.env.fresh_sym_for_local(arg_loc);
+                    Self::invalidate_slot_caches(st, (arg_loc, None));
+                }
+            }
+        }
+    }
+
+    pub(super) fn havoc_call_dest(&self, dest: &zil_ir::body::Place, st: &mut SymbolicState) {
+        if let Some(dl) = dest.as_local() {
+            st.env.fresh_sym_for_local(dl);
+            if st.env.local_adt.contains_key(&dl)
+                && !st.env.local_is_ref.contains(&dl)
+                && !st.env.local_is_scope_ptr.contains(&dl)
+            {
+                st.env.havoc_all_fields_of(dl);
+            }
+            Self::invalidate_slot_caches(st, (dl, None));
+        } else if let PlaceRoot::Local(base) = dest.root {
+            if let Some(fi) = first_field_proj(dest) {
+                let root = st.env.ref_alias.get(&base).map(|(r, _)| *r).unwrap_or(base);
+                st.env.havoc_field(root, fi);
+                Self::invalidate_slot_caches(st, (root, Some(fi)));
+            } else if dest
+                .projections
+                .iter()
+                .any(|pr| matches!(pr, zil_ir::body::Projection::Deref))
+            {
+                let (root, opt_fi) = st.env.ref_alias.get(&base).copied().unwrap_or((base, None));
+                match opt_fi {
+                    Some(fi) => {
+                        st.env.havoc_field(root, fi);
+                        Self::invalidate_slot_caches(st, (root, Some(fi)));
+                    }
+                    None => {
+                        st.env.fresh_sym_for_local(root);
+                        if st.env.local_adt.contains_key(&root) {
+                            st.env.havoc_all_fields_of(root);
+                        }
+                        Self::invalidate_slot_caches(st, (root, None));
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn apply_suspend_havoc(&self, st: &mut SymbolicState) {
+        let (havoced_fields, havoced_locals) =
+            st.env
+                .advance_heap_version_at_suspend(self.func, self.ir, &self.work.explicit_stables);
+        for (base, fi) in havoced_fields {
+            Self::invalidate_slot_caches(st, (base, Some(fi)));
+        }
+        for loc in havoced_locals {
+            Self::invalidate_slot_caches(st, (loc, None));
+        }
+    }
+
+    pub(super) fn is_guard_cb_call(&self, proto_idx: usize, callee: &Callee, env: &SymEnv) -> bool {
+        if let Callee::DynSlot { object, .. } | Callee::Indirect(object) = callee
+            && let Operand::Copy(p) | Operand::Move(p) = object
+            && let Some(loc) = p.as_local()
+        {
+            let root = env.ref_alias.get(&loc).map(|(b, _)| *b).unwrap_or(loc);
+            return self.work.protocols[proto_idx]
+                .guard_cb_params
+                .contains(&root);
+        }
+        false
+    }
+
+    pub(super) fn make_vc(
+        &mut self,
+        name: String,
+        st: &SymbolicState,
+        extra_hyps: &[String],
+        concl: String,
+        allow_vacuous: bool,
+    ) -> SmtVc {
+        self.vc_counter += 1;
+        let mut hyps = st.env.type_domain_hyps();
+        hyps.extend(st.facts.iter().cloned());
+        hyps.extend(extra_hyps.iter().cloned());
+        let needs_seq_len =
+            concl.contains("(seq.len ") || hyps.iter().any(|h| h.contains("(seq.len "));
+        if needs_seq_len {
+            for (len_sym, seq_s) in &st.seq_len_eqs {
+                hyps.push(format!("(= {len_sym} (seq.len {seq_s}))"));
+            }
+        }
+        let mut decls = st.env.declarations();
+        if (concl.contains("result") || hyps.iter().any(|h| h.contains("result")))
+            && !st.env.declared.contains_key("result")
+        {
+            let ret_sort = if matches!(self.ir.tys.get(self.func.sig.result), Some(TyKind::Bool)) {
+                "Bool"
+            } else {
+                "Int"
+            };
+            decls.push(format!("(declare-const result {ret_sort})"));
+        }
+        let uses_quant = concl.contains("(forall ")
+            || concl.contains("(exists ")
+            || hyps
+                .iter()
+                .any(|h| h.contains("(forall ") || h.contains("(exists "));
+        let uses_seq = concl.contains("seq.")
+            || hyps.iter().any(|h| h.contains("seq."))
+            || decls.iter().any(|d| d.contains("(Seq Int)"));
+        let uses_mul = concl.contains("(* ") || hyps.iter().any(|h| h.contains("(* "));
+        let logic = if uses_quant {
+            "ALL"
+        } else if uses_seq {
+            "QF_SLIA"
+        } else if uses_mul {
+            "QF_NIA"
+        } else {
+            "QF_LIA"
+        };
+        SmtVc {
+            name: format!("{name}_{}", self.vc_counter),
+            logic: logic.to_owned(),
+            declarations: decls,
+            hypotheses: hyps,
+            conclusion: concl,
+            allow_vacuous,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_vc(
+        &mut self,
+        ob_key: &str,
+        phase: &'static str,
+        vc_label: &str,
+        st: &SymbolicState,
+        extra_hyps: &[String],
+        concl: String,
+        allow_vacuous: bool,
+    ) {
+        let vc = self.make_vc(
+            format!("{}::{vc_label}", self.func.name),
+            st,
+            extra_hyps,
+            concl,
+            allow_vacuous,
+        );
+        self.emitted_vcs.push(EmittedVc {
+            obligation_key: ob_key.to_owned(),
+            phase,
+            vc,
+        });
+    }
+
+    pub(super) fn record_expr_err(&mut self, ob: String, err: ExprError) {
+        match err {
+            ExprError::NameOrType(msg) => {
+                self.failed_expr_obs.entry(ob).or_insert(msg);
+            }
+            ExprError::Unsupported(msg) => {
+                self.unsupported_obs.entry(ob).or_insert(msg);
+            }
+        }
+    }
+
+    /// Evaluates a `FormalExpr` in the UNIFIED Typed Logic IR (`expr::FormalEvalCtx`)
+    /// using the live `SymbolicState`, entry snapshot `entry_env`, and optional extra bindings.
+    pub(super) fn eval_in_state(
+        &self,
+        expr: &FormalExpr,
+        st: &mut SymbolicState,
+        extra: &BTreeMap<String, String>,
+        contrib_deltas: Option<&BTreeMap<(Local, FieldIdx), String>>,
+    ) -> Result<String, ExprError> {
+        // Resolve `#spec` `let` bindings bound to `#model fn` transforms into canonical total slice symbols.
+        let mut full_extra = extra.clone();
+        for mb in &self.work.model_bindings {
+            let total_sym = mb.transform.slice_sym(&mb.src_key, "0", "total");
+            st.env
+                .declared
+                .entry(total_sym.clone())
+                .or_insert_with(|| "(Seq Int)".to_owned());
+            full_extra.entry(mb.var_name.clone()).or_insert(total_sym);
+        }
+        // Snapshot cur & declared cleanly so `FormalEvalCtx` can mutate `declared`.
+        let cur_snapshot = st.env.clone();
+        let mut ctx = FormalEvalCtx {
+            cur: &cur_snapshot,
+            entry: &self.entry_env,
+            func: Some(self.func),
+            ir: Some(self.ir),
+            extra: &full_extra,
+            contrib_deltas,
+            declared: &mut st.env.declared,
+            bound_vars: BTreeMap::new(),
+            qvar_counter: 0,
+            allow_standalone_idents: false,
+            allow_uninterpreted_calls: false,
+        };
+        ctx.lower_and_emit(expr)
+    }
+
+    /// Builds the unified `extra` map for protocol `proto_idx` at live state `st`!
+    pub(super) fn build_proto_extra(
+        &self,
+        proto_idx: usize,
+        st: &mut SymbolicState,
+        ret_smt: Option<&str>,
+    ) -> Result<BTreeMap<String, String>, ExprError> {
+        let pb = &self.work.protocols[proto_idx];
+        let mut base = BTreeMap::new();
+        base.insert(
+            "cancelled".to_owned(),
+            st.proto_obs[proto_idx].cancelled.clone(),
+        );
+        base.insert(
+            "inactive".to_owned(),
+            st.proto_obs[proto_idx].inactive.clone(),
+        );
+        base.insert(
+            "rejected".to_owned(),
+            st.proto_obs[proto_idx].rejected.clone(),
+        );
+        if let Some(rv) = ret_smt {
+            base.insert("result".to_owned(), rv.to_owned());
+        }
+        for (gn, gv) in &st.proto_ghosts[proto_idx] {
+            base.insert(gn.clone(), gv.clone());
+        }
+        for (lname, lexpr) in &self.work.spec_let_exprs {
+            if let Some(mb) = self
+                .work
+                .model_bindings
+                .iter()
+                .find(|m| m.var_name == *lname)
+            {
+                let total_sym = mb.transform.slice_sym(&mb.src_key, "0", "total");
+                st.env
+                    .declared
+                    .entry(total_sym.clone())
+                    .or_insert_with(|| "(Seq Int)".to_owned());
+                base.insert(lname.clone(), total_sym);
+            } else {
+                let v = self.eval_in_state(lexpr, st, &base, None)?;
+                base.insert(lname.clone(), v);
+            }
+        }
+        let mut out = base.clone();
+        for (pn, aexpr) in &pb.proto_arg_exprs {
+            // Arguments referencing `result` (e.g. `success: result`, `replied: result`) are
+            // postcondition-only bindings and are not yet in scope during mid-body `after` hooks!
+            if ret_smt.is_none() && formal_expr_mentions_ident(aexpr, "result") {
+                continue;
+            }
+            let val = self.eval_in_state(aexpr, st, &base, None)?;
+            out.insert(pn.clone(), val);
+        }
+        Ok(out)
+    }
+
+    /// Checks all inline assertions anchored at `(bi, before_inst)` against live `st` (R1/R3)!
+    pub(super) fn check_anchored_inline_stmts(
+        &mut self,
+        bi: usize,
+        before_inst: usize,
+        st: &mut SymbolicState,
+    ) {
+        let Some(checks) = self.point_checks.get(&(bi, before_inst)).cloned() else {
+            return;
+        };
+        let empty = BTreeMap::new();
+        for chk in checks {
+            self.visited_inline_obs.insert(chk.obligation.clone());
+            match self.eval_in_state(&chk.expr, st, &empty, None) {
+                Ok(concl) => {
+                    self.push_vc(
+                        &chk.obligation,
+                        chk.phase_tag,
+                        "inline_assert",
+                        st,
+                        &[],
+                        concl,
+                        true,
+                    );
+                }
+                Err(err) => {
+                    self.record_expr_err(chk.obligation, err);
+                }
+            }
+        }
+    }
+
+    /// Checks a checked-arithmetic instruction at `(bi, ii)` against live `st` when `no_trap` is active!
+    pub(super) fn check_arith_no_trap_inst(
+        &mut self,
+        bi: usize,
+        ii: usize,
+        dest: &zil_ir::body::Place,
+        rvalue: &Rvalue,
+        st: &SymbolicState,
+    ) {
+        if !self.work.check_no_trap || self.failed_trap_sites.contains(&(bi, ii)) {
+            return;
+        }
+        if !st.env.is_int_place(dest) {
+            return;
+        }
+        let int_ty = st.env.int_ty_for_place(dest);
+        let (min_b, max_b) = st.env.int_bounds_for_place(dest);
+        let (tag, obligation_expr) = match rvalue {
+            Rvalue::Binary { op, lhs, rhs }
+                if matches!(
+                    op,
+                    BinOp::Add
+                        | BinOp::Sub
+                        | BinOp::Mul
+                        | BinOp::Div
+                        | BinOp::Rem
+                        | BinOp::Shl
+                        | BinOp::Shr
+                ) =>
+            {
+                let l_smt = st.env.operand_smt(lhs);
+                let r_smt = st.env.operand_smt(rhs);
+                let is_signed = int_ty.is_none_or(IntTy::signed);
+                let width = int_ty.map_or(64, |t| t.bits(64));
+                let expr = match op {
+                    BinOp::Add => format!(
+                        "(and (<= {min_b} (+ {l_smt} {r_smt})) (<= (+ {l_smt} {r_smt}) {max_b}))"
+                    ),
+                    BinOp::Sub => format!(
+                        "(and (<= {min_b} (- {l_smt} {r_smt})) (<= (- {l_smt} {r_smt}) {max_b}))"
+                    ),
+                    BinOp::Mul => format!(
+                        "(and (<= {min_b} (* {l_smt} {r_smt})) (<= (* {l_smt} {r_smt}) {max_b}))"
+                    ),
+                    BinOp::Div => {
+                        if is_signed {
+                            format!(
+                                "(and (not (= {r_smt} 0)) (not (and (= {l_smt} {min_b}) (= {r_smt} (- 1)))))"
+                            )
+                        } else {
+                            format!("(not (= {r_smt} 0))")
+                        }
+                    }
+                    BinOp::Rem => format!("(not (= {r_smt} 0))"),
+                    BinOp::Shl | BinOp::Shr => format!("(and (<= 0 {r_smt}) (< {r_smt} {width}))"),
+                    _ => unreachable!(),
+                };
+                (format!("{op:?}"), expr)
+            }
+            Rvalue::Unary {
+                op: UnOp::Neg,
+                operand,
+            } if int_ty.is_none_or(IntTy::signed) => {
+                let x_smt = st.env.operand_smt(operand);
+                ("Neg".to_owned(), format!("(not (= {x_smt} {min_b}))"))
+            }
+            Rvalue::Convert { operand, .. } => {
+                let src_ty = st.env.int_ty_for_operand(operand);
+                if src_ty != int_ty && src_ty.is_some() {
+                    let x_smt = st.env.operand_smt(operand);
+                    (
+                        "Convert".to_owned(),
+                        format!("(and (<= {min_b} {x_smt}) (<= {x_smt} {max_b}))"),
+                    )
+                } else {
+                    return;
+                }
+            }
+            _ => return,
+        };
+        let ob = format!("no_trap::{}::bb{bi}_i{ii}_{tag}", self.func.name);
+        let vc = self.make_vc(ob.clone(), st, &[], obligation_expr, true);
+        let res = check_vc(&vc, self.opts.solver, self.opts.strict);
+        if !res.is_proved(self.opts.strict) {
+            self.failed_trap_sites.insert((bi, ii));
+        }
+        self.checked_trap_sites.insert((bi, ii));
+        self.immediate_results.push((ob, "no-trap-arith", vc, res));
+    }
+
+    /// Runs cleanup CFG paths on a cancel edge with `is_cancelled() == true`, updating live
+    /// `SymbolicState` (fields, locals, and cleanup-phase `after` handlers!).
+    pub(super) fn run_cleanup_cfg_paths(
+        &mut self,
+        start_bb: usize,
+        init_st: &SymbolicState,
+    ) -> Vec<SymbolicState> {
+        let mut exits = Vec::new();
+        let mut stack: Vec<(usize, SymbolicState, BTreeSet<usize>)> =
+            vec![(start_bb, init_st.clone(), BTreeSet::new())];
+        let mut steps = 0usize;
+        while let Some((bi, mut cst, mut visited)) = stack.pop() {
+            steps += 1;
+            if steps > 128 || !visited.insert(bi) {
+                self.truncated = true;
+                return exits;
+            }
+            cst.phase = ExecutionPhase::CancelCleanup;
+            let Some(blk) = self.func.body.blocks.get(bi) else {
+                exits.push(cst);
+                continue;
+            };
+            for inst in &blk.instructions {
+                if let InstructionKind::Assign { dest, value } = &inst.kind {
+                    cst.env.step_assign(dest, value);
+                }
+            }
+            match &blk.terminator {
+                Terminator::Return { .. } | Terminator::Unreachable | Terminator::Trap(_) => {
+                    exits.push(cst);
+                }
+                Terminator::Goto { target } => {
+                    stack.push((target.index(), cst, visited));
+                }
+                Terminator::Assert {
+                    cond,
+                    expected,
+                    target,
+                    ..
+                } => {
+                    let c = cst.env.operand_smt(cond);
+                    cst.facts
+                        .push(if *expected { c } else { format!("(not {c})") });
+                    stack.push((target.index(), cst, visited));
+                }
+                Terminator::Switch {
+                    discr,
+                    arms,
+                    otherwise,
+                } => {
+                    let d_smt = cst.env.operand_smt(discr);
+                    let is_bool = cst.env.is_bool_operand(discr);
+                    if is_bool && (d_smt == "true" || d_smt == "false") {
+                        let vt = d_smt == "true";
+                        let chosen = arms
+                            .iter()
+                            .find(|(v, _)| (*v != 0) == vt)
+                            .map(|(_, t)| t.index())
+                            .unwrap_or_else(|| otherwise.index());
+                        stack.push((chosen, cst, visited));
+                        continue;
+                    }
+                    for (val, tgt) in arms {
+                        let mut bst = cst.clone();
+                        if is_bool {
+                            bst.facts.push(if *val != 0 {
+                                d_smt.clone()
+                            } else {
+                                format!("(not {d_smt})")
+                            });
+                        } else {
+                            bst.facts.push(format!("(= {d_smt} {val})"));
+                        }
+                        stack.push((tgt.index(), bst, visited.clone()));
+                    }
+                    let mut est = cst;
+                    for (val, _) in arms {
+                        if is_bool {
+                            est.facts.push(if *val == 0 {
+                                d_smt.clone()
+                            } else {
+                                format!("(not {d_smt})")
+                            });
+                        } else {
+                            est.facts.push(format!("(not (= {d_smt} {val}))"));
+                        }
+                    }
+                    stack.push((otherwise.index(), est, visited));
+                }
+                Terminator::Call {
+                    callee,
+                    args,
+                    dest,
+                    target,
+                    ..
+                } => {
+                    if matches!(callee, Callee::Intrinsic(IntrinsicOp::AsyncIsCancelled)) {
+                        if let Some(dl) = dest.as_local() {
+                            cst.env.local_expr.insert(dl, "true".to_owned());
+                        }
+                        stack.push((target.index(), cst, visited));
+                        continue;
+                    }
+                    let arg_smts: Vec<String> =
+                        args.iter().map(|a| cst.env.operand_smt(a)).collect();
+                    let ret_sym = dest.as_local().map(|dl| cst.env.fresh_sym_for_local(dl));
+                    for pi in 0..self.work.protocols.len() {
+                        let matched = self.matching_after_handlers(
+                            pi,
+                            callee,
+                            &cst.env,
+                            ExecutionPhase::CancelCleanup,
+                        );
+                        if matched.is_empty() {
+                            continue;
+                        }
+                        let mut pextra = match self.build_proto_extra(pi, &mut cst, None) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                self.record_expr_err(
+                                    self.work.protocols[pi].sat_obligation.clone(),
+                                    err,
+                                );
+                                return exits;
+                            }
+                        };
+                        let cur_snap = cst.env.clone();
+                        for h in &matched {
+                            let tr = match compile_after_transition(
+                                h,
+                                &cur_snap,
+                                &self.entry_env,
+                                Some(self.func),
+                                Some(self.ir),
+                                &pextra,
+                                &arg_smts,
+                                ret_sym.as_deref(),
+                                &mut cst.env.declared,
+                            ) {
+                                Ok(t) => t,
+                                Err(err) => {
+                                    self.record_expr_err(
+                                        self.work.protocols[pi].sat_obligation.clone(),
+                                        err,
+                                    );
+                                    return exits;
+                                }
+                            };
+                            for (guard, assert_smt) in tr.asserts {
+                                let concl = if guard == "true" {
+                                    assert_smt
+                                } else {
+                                    format!("(=> {guard} {assert_smt})")
+                                };
+                                self.push_vc(
+                                    &self.work.protocols[pi].sat_obligation,
+                                    "async-protocol",
+                                    &format!("cleanup_after_{}", h.callee),
+                                    &cst,
+                                    &[],
+                                    concl,
+                                    true,
+                                );
+                            }
+                            pextra = tr.next_state;
+                        }
+                        for (gn, _, _) in &self.work.protocols[pi].machine.ghost_vars {
+                            if let Some(nv) = pextra.get(gn) {
+                                cst.proto_ghosts[pi].insert(gn.clone(), nv.clone());
+                            }
+                        }
+                    }
+                    stack.push((target.index(), cst, visited));
+                }
+            }
+        }
+        exits
+    }
+
+    /// Checks ALL `proto.ensures_cancel` AND `spec.ensures_cancel` at a suspension/cancel edge,
+    /// computing an INDEPENDENT arithmetic delta `(- post_val pre_val)` for EVERY distinct
+    /// `contribution(obj.field)` target.
+    pub(super) fn check_cancel_edge(&mut self, st: &SymbolicState, cancel_bb: Option<usize>) {
+        let has_proto_cancel = self
+            .work
+            .protocols
+            .iter()
+            .any(|p| !p.machine.ensures_cancel.is_empty());
+        if !has_proto_cancel && self.work.ensures_cancel.is_empty() {
+            return;
+        }
+        let cleanup_entry = cancel_bb.or_else(|| {
+            if self.cancel_unwind_blocks.is_empty() {
+                return None;
+            }
+            let mut inner_targets = BTreeSet::new();
+            for &bi in &self.cancel_unwind_blocks {
+                if let Some(blk) = self.func.body.blocks.get(bi) {
+                    for (_, tgt) in blk.terminator.edges() {
+                        if self.cancel_unwind_blocks.contains(&tgt.index()) {
+                            inner_targets.insert(tgt.index());
+                        }
+                    }
+                }
+            }
+            self.cancel_unwind_blocks
+                .iter()
+                .copied()
+                .find(|b| !inner_targets.contains(b))
+                .or_else(|| self.cancel_unwind_blocks.iter().copied().next())
+        });
+
+        // Collect EVERY distinct `contribution(obj.field)` target across ALL `ensures_cancel` clauses!
+        let mut all_targets: BTreeSet<(Local, FieldIdx)> = BTreeSet::new();
+        for (_, ce) in &self.work.ensures_cancel {
+            collect_all_contribution_targets(ce, self.func, self.ir, &mut all_targets);
+        }
+        let mut pre_vals: BTreeMap<(Local, FieldIdx), String> = BTreeMap::new();
+        for &(cloc, cfi) in &all_targets {
+            let pre_v = st
+                .env
+                .field_expr
+                .get(&(cloc, cfi))
+                .cloned()
+                .or_else(|| self.entry_env.field_expr.get(&(cloc, cfi)).cloned())
+                .unwrap_or_else(|| format!("__field_{}_{}", cloc.index(), cfi.0));
+            pre_vals.insert((cloc, cfi), pre_v);
+        }
+
+        let exit_states = match cleanup_entry {
+            Some(entry_bb) => self.run_cleanup_cfg_paths(entry_bb, st),
+            None => vec![st.clone()],
+        };
+
+        for mut exit_st in exit_states {
+            // Compute independent arithmetic delta `(- post_val pre_val)` per target place (R7)!
+            let mut contrib_deltas: BTreeMap<(Local, FieldIdx), String> = BTreeMap::new();
+            for (&(cloc, cfi), pre_v) in &pre_vals {
+                let post_v = exit_st
+                    .env
+                    .field_expr
+                    .get(&(cloc, cfi))
+                    .cloned()
+                    .unwrap_or_else(|| pre_v.clone());
+                let delta = if post_v == *pre_v {
+                    "0".to_owned()
+                } else {
+                    format!("(- {post_v} {pre_v})")
+                };
+                contrib_deltas.insert((cloc, cfi), delta);
+            }
+
+            // 1. Check EVERY protocol's `ensures_cancel`!
+            for pi in 0..self.work.protocols.len() {
+                if self.work.protocols[pi].machine.ensures_cancel.is_empty() {
+                    continue;
+                }
+                let pextra = match self.build_proto_extra(pi, &mut exit_st, None) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        self.record_expr_err(self.work.protocols[pi].sat_obligation.clone(), err);
+                        continue;
+                    }
+                };
+                let mut parts = Vec::new();
+                let mut err_opt = None;
+                for ce in &self.work.protocols[pi].machine.ensures_cancel {
+                    match self.eval_in_state(ce, &mut exit_st, &pextra, Some(&contrib_deltas)) {
+                        Ok(s) => parts.push(s),
+                        Err(err) => {
+                            err_opt = Some(err);
+                            break;
+                        }
+                    }
+                }
+                if let Some(err) = err_opt {
+                    self.record_expr_err(self.work.protocols[pi].sat_obligation.clone(), err);
+                    continue;
+                }
+                let concl = if parts.len() == 1 {
+                    parts[0].clone()
+                } else {
+                    format!("(and {})", parts.join(" "))
+                };
+                self.push_vc(
+                    &self.work.protocols[pi].sat_obligation,
+                    "async-protocol",
+                    "cancel_edge_proto",
+                    &exit_st,
+                    &[],
+                    concl,
+                    true,
+                );
+            }
+
+            // 2. Check EVERY `#spec` `ensures_cancel` clause with independent per-target deltas!
+            let base_extra = if !self.work.protocols.is_empty() {
+                self.build_proto_extra(0, &mut exit_st, None)
+                    .unwrap_or_default()
+            } else {
+                BTreeMap::new()
+            };
+            for (ob, ce) in &self.work.ensures_cancel {
+                let deltas_opt = expr_has_contribution(ce).then_some(&contrib_deltas);
+                match self.eval_in_state(ce, &mut exit_st, &base_extra, deltas_opt) {
+                    Ok(concl) => {
+                        self.push_vc(
+                            ob,
+                            "async-protocol",
+                            "cancel_edge_spec",
+                            &exit_st,
+                            &[],
+                            concl,
+                            true,
+                        );
+                    }
+                    Err(err) => {
+                        self.record_expr_err(ob.clone(), err);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Checks BOTH ordinary `#spec` `ensures` AND all `#protocol` `ensures` at a `Return` terminator!
+    pub(super) fn check_return_obligations(&mut self, st: &mut SymbolicState, ret_smt: &str) {
+        // 1. Ordinary `#spec` `ensures` (skipped only when function uses unsafe/FFI, handled by `unsafe_drop.rs`).
+        if !self.work.uses_unsafe_or_ffi && !self.work.ensures.is_empty() {
+            let mut extra = BTreeMap::new();
+            extra.insert("result".to_owned(), ret_smt.to_owned());
+            for (ob, ens) in &self.work.ensures {
+                match self.eval_in_state(ens, st, &extra, None) {
+                    Ok(concl) => {
+                        self.push_vc(
+                            ob,
+                            self.opts.level.as_str(),
+                            "spec_ensures",
+                            st,
+                            &[format!("(= result {ret_smt})")],
+                            concl,
+                            true,
+                        );
+                    }
+                    Err(err) => {
+                        self.record_expr_err(ob.clone(), err);
+                    }
+                }
+            }
+        }
+
+        // 2. Active `#protocol` `ensures` (sharing the EXACT SAME live `SymbolicState`!).
+        for pi in 0..self.work.protocols.len() {
+            let pextra = match self.build_proto_extra(pi, st, Some(ret_smt)) {
+                Ok(p) => p,
+                Err(err) => {
+                    self.record_expr_err(self.work.protocols[pi].sat_obligation.clone(), err);
+                    continue;
+                }
+            };
+            let ob = &self.work.protocols[pi].sat_obligation;
+            if self.work.protocols[pi].machine.ensures.is_empty() {
+                self.push_vc(
+                    ob,
+                    "async-protocol",
+                    "return_ensures_empty",
+                    st,
+                    &[],
+                    "true".to_owned(),
+                    true,
+                );
+                continue;
+            }
+            let mut parts = Vec::new();
+            let mut err_opt = None;
+            for ens in &self.work.protocols[pi].machine.ensures {
+                match self.eval_in_state(ens, st, &pextra, None) {
+                    Ok(s) => parts.push(s),
+                    Err(err) => {
+                        err_opt = Some(err);
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = err_opt {
+                self.record_expr_err(ob.clone(), err);
+                continue;
+            }
+            let concl = if parts.len() == 1 {
+                parts[0].clone()
+            } else {
+                format!("(and {})", parts.join(" "))
+            };
+            self.push_vc(ob, "async-protocol", "return_ensures", st, &[], concl, true);
+        }
+    }
+}

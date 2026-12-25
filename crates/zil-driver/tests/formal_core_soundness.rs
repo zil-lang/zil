@@ -1,0 +1,1097 @@
+#![cfg(feature = "formal")]
+
+//! Comprehensive Layer-2 formal soundness integration tests:
+//! - Symbol namespace isolation (`field-last` in both param orders, `quant-generated`)
+//! - Versioned heap across suspension points (all 7 `suspend-*` shapes + loop suspension)
+//! - Loop candidate elimination (2nd-iteration falsification, `stop` havoc, Vec copy layouts)
+//! - Multi-module per-module grouped proving (colliding names `a.read` / `b.read`, orphan rejection)
+//! - Shared Layer-1 `VerifiedProgram` reuse (`prove_verified`) and `.zilp` isolation on ordinary `check`/`build`
+//! - Proof kernel K1–K8 soundness and anti-vacuity checks
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use zil_base::ResultCategory;
+use zil_driver::{
+    CompilationSession, CompileOptions, FrontendResult, ObligationStatus, ProveCliOptions,
+    ProveOptions, ProveVerdict, SmtSolver, Stage, compile_path, prove_path, prove_source,
+    prove_verified,
+};
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "zil_formal_core_{label}_{}_{}",
+        std::process::id(),
+        id
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp test dir");
+    dir
+}
+
+fn opts_z3() -> ProveCliOptions {
+    let mut o = ProveCliOptions::default();
+    o.prove.solver = SmtSolver::Z3;
+    o.prove.strict = false;
+    o
+}
+
+fn opts_cvc5_strict() -> ProveCliOptions {
+    let mut o = ProveCliOptions::default();
+    o.prove.solver = SmtSolver::Cvc5;
+    o.prove.strict = true;
+    o
+}
+
+#[test]
+fn symbol_namespace_isolates_field_projection_and_quantifier_binders() {
+    // 1a. `field-last`: parameter `cell_value` vs field `cell.value` (original param order).
+    let src_last = r#"
+pub struct Counter { pub value: i64, }
+pub fn extract<@w>(cell_value: i64, cell: Counter) -> i64 {
+    return cell.value;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let bad_spec = "#spec extract { ensures result == cell_value }";
+    let good_spec = "#spec extract { ensures result == cell.value }";
+
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        let rep = prove_source("field_last", src_last, Some(bad_spec), &opts);
+        assert_eq!(
+            rep.verdict(),
+            Some(ProveVerdict::Failed),
+            "field-last must fail on {:?} (strict={})",
+            opts.prove.solver,
+            opts.prove.strict
+        );
+
+        let rep_ok = prove_source("field_last_valid", src_last, Some(good_spec), &opts);
+        assert_eq!(
+            rep_ok.verdict(),
+            Some(ProveVerdict::Proved),
+            "field-last-valid must prove on {:?} (strict={})",
+            opts.prove.solver,
+            opts.prove.strict
+        );
+    }
+
+    // 1b. Swapped parameter order `(cell, cell_value)` must also reject false equality.
+    let src_swapped = r#"
+pub struct Counter { pub value: i64, }
+pub fn extract<@w>(cell: Counter, cell_value: i64) -> i64 {
+    return cell.value;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        let rep = prove_source("field_swapped", src_swapped, Some(bad_spec), &opts);
+        assert_eq!(rep.verdict(), Some(ProveVerdict::Failed));
+    }
+
+    // 2. `quant-generated`: parameter literally named `__qvar_0_k` must not collide with
+    //    generated quantifier binder in `forall k: i64, result == k`.
+    let src_quant = r#"
+pub fn ident<@w>(__qvar_0_k: i64) -> i64 { return __qvar_0_k; }
+pub fn main() -> i64 { return 0; }
+"#;
+    let spec_quant = "#spec ident { ensures forall k: i64, result == k }";
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        let rep = prove_source("quant_generated", src_quant, Some(spec_quant), &opts);
+        assert_eq!(
+            rep.verdict(),
+            Some(ProveVerdict::Failed),
+            "quant-generated must fail on {:?} (strict={})",
+            opts.prove.solver,
+            opts.prove.strict
+        );
+    }
+}
+
+#[test]
+fn suspend_heap_versions_cover_all_seven_interference_shapes_and_loops() {
+    let src_direct = r#"
+pub struct @Catalog { pub value: i64, }
+pub fn scan<@w>(catalog: Catalog@w) -> i64 {
+    let saved = catalog.value;
+    yield_now();
+    return saved;
+}
+pub fn revise<@w>(cat: Catalog@w) -> i64 {
+    cat.value = 5;
+    return 5;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let src_implicit = r#"
+pub struct @Catalog { pub value: i64, }
+pub fn scan<@w>(catalog: Catalog@w) -> i64 {
+    yield_now();
+    return 0;
+}
+pub fn revise<@w>(cat: Catalog@w) -> i64 {
+    cat.value = 5;
+    return 5;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let src_post = r#"
+pub struct @Catalog { pub value: i64, }
+pub fn scan<@w>(catalog: Catalog@w) -> i64 {
+    yield_now();
+    let saved = catalog.value;
+    return saved;
+}
+pub fn revise<@w>(cat: Catalog@w) -> i64 {
+    cat.value = 5;
+    return 5;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+
+    let cases: [(&str, &str, &str, ProveVerdict, bool); 7] = [
+        (
+            "suspend_direct",
+            src_direct,
+            "#spec scan { ensures result == catalog.value }",
+            ProveVerdict::Failed,
+            false,
+        ),
+        (
+            "suspend_direct_stable",
+            src_direct,
+            "#spec scan { stable catalog.value\n ensures result == catalog.value }",
+            ProveVerdict::Proved,
+            true,
+        ),
+        (
+            "suspend_implicit",
+            src_implicit,
+            "#spec scan { ensures catalog.value == old(catalog.value) }",
+            ProveVerdict::Failed,
+            false,
+        ),
+        (
+            "suspend_implicit_stable",
+            src_implicit,
+            "#spec scan { stable catalog.value\n ensures catalog.value == old(catalog.value) }",
+            ProveVerdict::Proved,
+            true,
+        ),
+        (
+            "suspend_post",
+            src_post,
+            "#spec scan { ensures result == old(catalog.value) }",
+            ProveVerdict::Failed,
+            false,
+        ),
+        (
+            "suspend_post_stable",
+            src_post,
+            "#spec scan { stable catalog.value\n ensures result == old(catalog.value) }",
+            ProveVerdict::Proved,
+            true,
+        ),
+        (
+            "suspend_valid",
+            src_post,
+            "#spec scan { ensures result == catalog.value }",
+            ProveVerdict::Proved,
+            false,
+        ),
+    ];
+
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        for (name, src, sidecar, expected, expect_stability_ledger) in cases {
+            let rep = prove_source(name, src, Some(sidecar), &opts);
+            assert_eq!(
+                rep.verdict(),
+                Some(expected),
+                "case `{name}` failed on {:?} (strict={}): {:?}",
+                opts.prove.solver,
+                opts.prove.strict,
+                rep.proved.as_ref().map(|p| &p.trust_ledger.failures)
+            );
+            let ledger = &rep.proved.as_ref().expect("proved module").trust_ledger;
+            assert_eq!(
+                !ledger.stability_assumptions.is_empty(),
+                expect_stability_ledger,
+                "case `{name}` stability_assumptions mismatch"
+            );
+            if expect_stability_ledger {
+                assert!(
+                    ledger
+                        .stability_assumptions
+                        .iter()
+                        .any(|s| s.function == "scan" && s.scope == "catalog.value")
+                );
+            }
+        }
+    }
+
+    // Suspension inside a loop must also havoc non-stable domain fields at the loop header.
+    let src_loop_yield = r#"
+pub struct @Catalog { pub value: i64, }
+pub fn scan_loop<@w>(catalog: Catalog@w, n: i64) -> i64 {
+    var i: i64 = 0;
+    var last: i64 = catalog.value;
+    while i < n {
+        last = catalog.value;
+        yield_now();
+        i = i + 1;
+    }
+    return last;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_no_stable = prove_source(
+        "loop_yield_unstable",
+        src_loop_yield,
+        Some("#spec scan_loop { requires n > 0\n ensures result == old(catalog.value) }"),
+        &opts_cvc5_strict(),
+    );
+    assert_eq!(rep_no_stable.verdict(), Some(ProveVerdict::Failed));
+
+    let rep_stable = prove_source(
+        "loop_yield_stable",
+        src_loop_yield,
+        Some(
+            "#spec scan_loop { requires n > 0\n stable catalog.value\n ensures result == old(catalog.value) }",
+        ),
+        &opts_cvc5_strict(),
+    );
+    assert_eq!(rep_stable.verdict(), Some(ProveVerdict::Proved));
+}
+
+#[test]
+fn loop_candidate_elimination_stop_havoc_and_vec_copy_layouts() {
+    // 1. 2nd-iteration falsification: `pending=0; cell.value=pending; pending=1` must retract
+    //    `pending == 0`, re-verify `cell.value == 0`, retract it too, and fail the postcondition.
+    let src_second_iter_bug = r#"
+pub struct Counter { pub value: i64, }
+pub fn mutate<@w>(cell: Counter~, n: i64) -> i64 {
+    var i: i64 = 0;
+    var pending: i64 = 0;
+    while i < n {
+        cell.value = pending;
+        pending = 1;
+        i = i + 1;
+    }
+    return cell.value;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let spec_zero = "#spec mutate { requires n > 0\n ensures result == 0 }";
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        let rep = prove_source(
+            "loop_second_iter_bug",
+            src_second_iter_bug,
+            Some(spec_zero),
+            &opts,
+        );
+        assert_eq!(rep.verdict(), Some(ProveVerdict::Failed));
+    }
+
+    // Positive control: `pending = 0` kept idempotent across iterations proves cleanly.
+    let src_second_iter_ok = r#"
+pub struct Counter { pub value: i64, }
+pub fn mutate<@w>(cell: Counter~, n: i64) -> i64 {
+    var i: i64 = 0;
+    var pending: i64 = 0;
+    while i < n {
+        cell.value = pending;
+        pending = 0;
+        i = i + 1;
+    }
+    return cell.value;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        let rep = prove_source(
+            "loop_second_iter_ok",
+            src_second_iter_ok,
+            Some(spec_zero),
+            &opts,
+        );
+        assert_eq!(rep.verdict(), Some(ProveVerdict::Proved));
+    }
+
+    // 2. `stop` havoc: mutating loop bound from 1 to 2 must refute `#assert i < 1`.
+    let src_stop_havoc = r#"
+pub fn grow_stop<@w>() -> i64 {
+    var i: i64 = 0;
+    var stop: i64 = 1;
+    while i < stop {
+        #assert i < 1
+        stop = 2;
+        i = i + 1;
+    }
+    return i;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        let rep = prove_source("loop_stop_havoc", src_stop_havoc, None, &opts);
+        assert_eq!(rep.verdict(), Some(ProveVerdict::Failed));
+    }
+
+    // 3. Pure Vec-copy loop in header-len, before-loop-len, and body-indexed layouts.
+    let src_copy_in_header = r#"
+pub struct BoxVec { pub dst: Vec<i64>, }
+pub fn copy_all(out: BoxVec~, src: Vec<i64>^) -> i64 {
+    var i: i64 = 0;
+    while i < src.len() {
+        let elem = src[i];
+        out.dst.push(elem);
+        i = i + 1;
+    }
+    return out.dst.len();
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let src_copy_before_loop = r#"
+pub struct BoxVec { pub dst: Vec<i64>, }
+pub fn copy_all(out: BoxVec~, src: Vec<i64>^) -> i64 {
+    var i: i64 = 0;
+    let total = src.len();
+    while i < total {
+        let elem = src[i];
+        out.dst.push(elem);
+        i = i + 1;
+    }
+    return out.dst.len();
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let src_copy_in_body = r#"
+pub struct BoxVec { pub dst: Vec<i64>, }
+pub fn copy_all(out: BoxVec~, src: Vec<i64>^) -> i64 {
+    var i: i64 = 0;
+    while i < src.len() {
+        let idx = i;
+        out.dst.push(src[idx]);
+        i = i + 1;
+    }
+    return out.dst.len();
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let copy_spec = "#spec copy_all { ensures out.dst == old(out.dst) ++ src }";
+    for (name, src) in [
+        ("copy_in_header", src_copy_in_header),
+        ("copy_before_loop", src_copy_before_loop),
+        ("copy_in_body", src_copy_in_body),
+    ] {
+        let rep = prove_source(name, src, Some(copy_spec), &opts_cvc5_strict());
+        assert_eq!(
+            rep.verdict(),
+            Some(ProveVerdict::Proved),
+            "vec copy layout `{name}` failed: diags={:?} failures={:?}",
+            rep.diagnostics,
+            rep.proved.as_ref().map(|p| &p.trust_ledger.failures)
+        );
+    }
+}
+
+#[test]
+fn multi_module_grouped_proving_isolates_colliding_names_and_rejects_orphans() {
+    let dir = unique_temp_dir("multimod");
+    fs::write(dir.join("a.zil"), "pub fn read() -> i64 { return 1; }\n").unwrap();
+    fs::write(dir.join("a.zilp"), "#spec read { ensures result == 1 }\n").unwrap();
+    fs::write(dir.join("b.zil"), "pub fn read() -> i64 { return 2; }\n").unwrap();
+    fs::write(dir.join("b.zilp"), "#spec read { ensures result == 999 }\n").unwrap();
+    let entry = dir.join("main.zil");
+    fs::write(
+        &entry,
+        r#"
+import a;
+import b;
+pub fn main() -> i64 {
+    return a.read() + b.read();
+}
+"#,
+    )
+    .unwrap();
+
+    let rep = prove_path(&entry, &opts_cvc5_strict());
+    assert_eq!(rep.verdict(), Some(ProveVerdict::Failed));
+    let proved = rep.proved.expect("proved report");
+    let ob_a = proved
+        .trust_ledger
+        .obligations
+        .iter()
+        .find(|o| o.name == "spec_clause::a.read::ensures_0")
+        .expect("a.read obligation present");
+    let ob_b = proved
+        .trust_ledger
+        .obligations
+        .iter()
+        .find(|o| o.name == "spec_clause::b.read::ensures_0")
+        .expect("b.read obligation present");
+    assert_eq!(ob_a.status, ObligationStatus::ProvedAlethe);
+    assert_eq!(ob_b.status, ObligationStatus::Failed);
+    assert_eq!(rep.sidecar_files.len(), 2);
+
+    // Orphan rule: attaching a `#spec` in `a.zilp` for a function not declared in `a.zil` fails.
+    fs::write(
+        dir.join("a.zilp"),
+        "#spec nonexistent_foreign_fn { ensures result == 1 }\n",
+    )
+    .unwrap();
+    let orphan_rep = prove_path(&entry, &opts_z3());
+    assert_eq!(orphan_rep.status, ResultCategory::SafeReject);
+    assert!(
+        orphan_rep
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E-PROVE-SIDECAR"),
+        "expected E-PROVE-SIDECAR, got: {:?}",
+        orphan_rep.diagnostics
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prove_verified_reuses_layer1_and_ordinary_check_build_ignore_zilp_sidecars() {
+    let dir = unique_temp_dir("shared_layer1");
+    let entry = dir.join("main.zil");
+    let sidecar = dir.join("main.zilp");
+    fs::write(
+        &entry,
+        r#"
+pub fn add_one(x: i64) -> i64 {
+    return x + 1;
+}
+pub fn main() -> i64 {
+    return add_one(41);
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &sidecar,
+        "#spec add_one { requires x >= 0 && x < 1000\n ensures result == x + 1 }\n",
+    )
+    .unwrap();
+
+    // 1. Prepare VerifiedProgram ONCE with retain_sources=true and feed straight into prove_verified.
+    let compile_opts = CompileOptions {
+        stop_after: Stage::Verify,
+        ..CompileOptions::default()
+    };
+    let mut session = CompilationSession::new();
+    let (program, report) = match session.prepare_verified_path(&entry, &compile_opts, true) {
+        FrontendResult::Ready { program, report } => (program, report),
+        FrontendResult::Stopped(r) => panic!("expected Ready, got {:?}", r.diagnostics),
+    };
+    assert_eq!(report.verification_runs, 1);
+
+    let prove_opts = ProveOptions {
+        solver: SmtSolver::Cvc5,
+        strict: true,
+        ..ProveOptions::default()
+    };
+    let rep = prove_verified("main", &program, None, &prove_opts);
+    assert_eq!(rep.verdict(), Some(ProveVerdict::Proved));
+
+    // 2. Ordinary `compile_path` check must be completely unaffected by editing or corrupting `.zilp`!
+    let check_before = compile_path(&entry, &compile_opts);
+    assert_eq!(check_before.status, ResultCategory::Success);
+    assert_eq!(check_before.verification_runs, 1);
+
+    fs::write(&sidecar, "THIS IS NOT VALID ZILP SYNTAX {{{ #spec ???").unwrap();
+    let check_after = compile_path(&entry, &compile_opts);
+    assert_eq!(check_after.status, ResultCategory::Success);
+    assert_eq!(check_after.verification_runs, 1);
+    assert_eq!(
+        check_before.input_fingerprint,
+        check_after.input_fingerprint
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn kernel_soundness_axiom_disclosure_and_vacuous_requires_fail_closed() {
+    // 1. Vacuous `#spec` preconditions (`x > 10 && x < 0`) must NEVER prove `result == 999`.
+    let src_vac = r#"
+pub fn f(x: i64) -> i64 { return x; }
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_vac = prove_source(
+        "vacuous_spec",
+        src_vac,
+        Some("#spec f { requires x > 10 && x < 0\n ensures result == 999 }"),
+        &opts_cvc5_strict(),
+    );
+    assert_eq!(rep_vac.verdict(), Some(ProveVerdict::Failed));
+
+    // 2. Inline `#axiom` is always disclosed in TrustLedger.axioms (never hidden),
+    //    while `#axiom` inside a `.zilp` sidecar is rejected.
+    let src_ax = r#"
+#axiom("external hardware invariant") fn trust_env() { true }
+pub fn id(x: i64) -> i64 { return x; }
+#spec id { ensures result == x }
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_ax = prove_source("axiom_disclosed", src_ax, None, &opts_cvc5_strict());
+    assert_eq!(
+        rep_ax.verdict(),
+        Some(ProveVerdict::Proved),
+        "axiom_disclosed failed: diags={:?} failures={:?}",
+        rep_ax.diagnostics,
+        rep_ax.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+    let ledger = &rep_ax.proved.as_ref().expect("proved").trust_ledger;
+    assert_eq!(ledger.axioms.len(), 1);
+    assert_eq!(ledger.axioms[0].name, "trust_env");
+
+    let rep_sidecar_ax = prove_source(
+        "sidecar_axiom_forbidden",
+        "pub fn id(x: i64) -> i64 { return x; }\npub fn main() -> i64 { return 0; }\n",
+        Some("#axiom(\"forbidden\") fn illegal_in_sidecar() { true }"),
+        &opts_z3(),
+    );
+    assert_eq!(rep_sidecar_ax.status, ResultCategory::SafeReject);
+}
+
+#[test]
+fn loop_header_call_condition_never_proves_vacuous_exit() {
+    // Regression: `while flip(a)` must allocate fresh symbols on every header evaluation,
+    // never reusing the pre-loop condition symbol to produce vacuous `v && !v`.
+    let src = r#"
+pub fn flip(a: i64) -> bool {
+    return a > 0;
+}
+pub fn loop_with_call_cond(a0: i64) -> i64 {
+    var a: i64 = a0;
+    var x: i64 = 0;
+    while flip(a) {
+        x = 1;
+        a = a - 1;
+    }
+    return x;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let bad_spec = "#spec loop_with_call_cond { ensures result == 0 }";
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        let rep = prove_source("loop_call_cond_false", src, Some(bad_spec), &opts);
+        assert_eq!(
+            rep.verdict(),
+            Some(ProveVerdict::Failed),
+            "while flip(a) must NOT vacuously prove ensures result == 0 on {:?} (strict={})",
+            opts.prove.solver,
+            opts.prove.strict
+        );
+    }
+}
+
+#[test]
+fn lemma_smt_isolates_user_params_from_quantifier_binders() {
+    // Regression: `#lemma bad(qv0: i64)` must NOT capture the internal `qv0` quantifier binder.
+    let src = r#"
+#lemma bad_qv0(qv0: i64) {
+    ensures forall k: i64, qv0 == k
+    #proof { smt }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep = prove_source("lemma_qv0_capture", src, None, &opts_z3());
+    assert_eq!(
+        rep.verdict(),
+        Some(ProveVerdict::Failed),
+        "lemma with param literally named qv0 must NOT prove forall k, qv0 == k"
+    );
+
+    let src2 = r#"
+#lemma bad_qvar(__qvar_0_k: i64) {
+    ensures forall k: i64, __qvar_0_k == k
+    #proof { smt }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep2 = prove_source("lemma_qvar_capture", src2, None, &opts_z3());
+    assert_eq!(
+        rep2.verdict(),
+        Some(ProveVerdict::Failed),
+        "lemma with param literally named __qvar_0_k must NOT prove forall k, __qvar_0_k == k"
+    );
+}
+
+#[test]
+fn mutable_callee_writes_havoc_local_structs_scalars_and_scope_ptrs() {
+    // 1. `&mut local_struct` passed to a callee in straight-line code AND inside a loop.
+    let src_local_struct = r#"
+pub struct Counter { pub value: i64, }
+pub fn inc(c: Counter~) {
+    c.value = c.value + 1;
+}
+pub fn straight_line() -> i64 {
+    var s: Counter = Counter { value: 0 };
+    inc(s~);
+    return s.value;
+}
+pub fn in_loop(n: i64) -> i64 {
+    var s: Counter = Counter { value: 0 };
+    var i: i64 = 0;
+    while i < n {
+        inc(s~);
+        i = i + 1;
+    }
+    return s.value;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        let rep1 = prove_source(
+            "local_struct_straight",
+            src_local_struct,
+            Some("#spec straight_line { ensures result == 0 }"),
+            &opts,
+        );
+        assert_eq!(
+            rep1.verdict(),
+            Some(ProveVerdict::Failed),
+            "inc(s~) must havoc local struct field s.value in straight-line code"
+        );
+        let rep2 = prove_source(
+            "local_struct_loop",
+            src_local_struct,
+            Some("#spec in_loop { requires n >= 0\n ensures result == 0 }"),
+            &opts,
+        );
+        assert_eq!(
+            rep2.verdict(),
+            Some(ProveVerdict::Failed),
+            "inc(s~) inside loop must havoc local struct field s.value"
+        );
+    }
+
+    // 2. Direct `ScopePtr` callee mutation and `ScopePtr` copy-alias mutation.
+    let src_scope_ptr = r#"
+pub struct @Catalog { pub value: i64, }
+pub fn bump<@w>(c: Catalog@w) {
+    c.value = c.value + 1;
+}
+pub fn via_alias<@w>(catalog: Catalog@w) -> i64 {
+    let saved = catalog.value;
+    let alias = catalog;
+    bump(alias);
+    return saved;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        let rep = prove_source(
+            "scope_ptr_alias_callee",
+            src_scope_ptr,
+            Some("#spec via_alias { ensures result == catalog.value }"),
+            &opts,
+        );
+        assert_eq!(
+            rep.verdict(),
+            Some(ProveVerdict::Failed),
+            "bump(alias) via ScopePtr copy alias must havoc catalog.value"
+        );
+    }
+}
+
+#[test]
+fn multi_region_stability_and_header_suspend_fail_closed() {
+    // Unqualified `stable Catalog.value` must NOT stabilize a second region `@b` in multi-region fn.
+    let src_multi_reg = r#"
+pub struct @Catalog { pub value: i64, }
+pub fn two_regions<@a, @b>(x: Catalog@a, y: Catalog@b) -> i64 {
+    let saved = y.value;
+    yield_now();
+    return saved;
+}
+pub fn writer<@r>(c: Catalog@r) {
+    c.value = 99;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_multi = prove_source(
+        "multi_region_unqualified_stable",
+        src_multi_reg,
+        Some("#spec two_regions { stable Catalog.value\n ensures result == y.value }"),
+        &opts_z3(),
+    );
+    assert_eq!(
+        rep_multi.verdict(),
+        Some(ProveVerdict::Failed),
+        "unqualified type-scope stable must NOT stabilize multi-region ScopePtrs"
+    );
+
+    // Loop header suspension must havoc non-stable domain fields.
+    let src_hdr_susp = r#"
+pub struct @Catalog { pub value: i64, }
+pub fn poll_step<@w>(c: Catalog@w) -> bool {
+    yield_now();
+    return c.value > 0;
+}
+pub fn wait_loop<@w>(catalog: Catalog@w) -> i64 {
+    let saved = catalog.value;
+    while poll_step(catalog) {
+        let _ = 0;
+    }
+    return saved;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_hdr = prove_source(
+        "loop_header_suspend",
+        src_hdr_susp,
+        Some("#spec wait_loop { ensures result == catalog.value }"),
+        &opts_z3(),
+    );
+    assert_eq!(
+        rep_hdr.verdict(),
+        Some(ProveVerdict::Failed),
+        "suspension inside loop header call must havoc non-stable catalog.value"
+    );
+}
+
+#[test]
+fn vec_copy_loop_with_no_trap_checks_body_traps() {
+    let src = r#"
+pub struct BoxVec { pub dst: Vec<i64>, }
+pub fn copy_div(out: BoxVec~, src: Vec<i64>^, d: i64) -> i64 {
+    var i: i64 = 0;
+    while i < src.len() {
+        let q = 10 / d;
+        let elem = src[i];
+        out.dst.push(elem);
+        let _ = q;
+        i = i + 1;
+    }
+    return 0;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep = prove_source(
+        "vec_copy_no_trap_div",
+        src,
+        Some("#spec copy_div { no_trap }"),
+        &opts_z3(),
+    );
+    assert_eq!(
+        rep.verdict(),
+        Some(ProveVerdict::Failed),
+        "Vec copy loop with unchecked `10 / d` must fail `no_trap`: diags={:?}",
+        rep.diagnostics
+    );
+}
+
+#[test]
+fn multi_module_rejects_duplicate_protocols_and_cross_module_sidecars() {
+    let dir = unique_temp_dir("multi_mod_collisions");
+    fs::write(
+        dir.join("a.zil"),
+        r#"
+#protocol Shared(x: i64) {
+    ensures x == x
+}
+pub fn read() -> i64 { return 1; }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("b.zil"),
+        r#"
+#protocol Shared(x: i64) {
+    ensures x == x
+}
+pub fn read() -> i64 { return 2; }
+"#,
+    )
+    .unwrap();
+    let entry = dir.join("main.zil");
+    fs::write(
+        &entry,
+        r#"
+import a;
+import b;
+pub fn main() -> i64 { return a.read() + b.read(); }
+"#,
+    )
+    .unwrap();
+
+    let rep = prove_path(&entry, &opts_z3());
+    assert_eq!(
+        rep.verdict(),
+        Some(ProveVerdict::Failed),
+        "duplicate #protocol Shared across modules a and b must fail closed"
+    );
+
+    // Now test cross-module sidecar bypass (`a.zilp` trying to specify `#spec b.read`).
+    fs::write(dir.join("a.zil"), "pub fn read() -> i64 { return 1; }\n").unwrap();
+    fs::write(dir.join("b.zil"), "pub fn read() -> i64 { return 2; }\n").unwrap();
+    fs::write(dir.join("a.zilp"), "#spec b.read { ensures result == 2 }\n").unwrap();
+    let bypass_rep = prove_path(&entry, &opts_z3());
+    assert_eq!(bypass_rep.status, ResultCategory::SafeReject);
+    assert!(
+        bypass_rep
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E-PROVE-SIDECAR"),
+        "cross-module sidecar `#spec b.read` inside `a.zilp` must be rejected: {:?}",
+        bypass_rep.diagnostics
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn undeclared_qv0_in_lemma_and_loop_header_no_trap_fail_closed() {
+    // 1. Undeclared `qv0` inside a quantifier body MUST fail closed (NOT capture binder `qv0`).
+    let src_undecl_qv0 = r#"
+#lemma sneak() {
+    ensures forall k: i64, qv0 == k
+    #proof { smt }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_qv0 = prove_source("lemma_undecl_qv0", src_undecl_qv0, None, &opts_z3());
+    assert_eq!(
+        rep_qv0.verdict(),
+        Some(ProveVerdict::Failed),
+        "undeclared `qv0` inside `#lemma` quantifier must fail closed instead of capturing `qv0`"
+    );
+
+    // 2. Trapping division inside `while (10 / d) > 0` header MUST fail `no_trap`.
+    let src_hdr_trap = r#"
+pub fn bad_loop_cond(d: i64) -> i64 {
+    while (10 / d) > 0 {
+        return 1;
+    }
+    return 0;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        let rep = prove_source(
+            "loop_header_div_no_trap",
+            src_hdr_trap,
+            Some("#spec bad_loop_cond { no_trap }"),
+            &opts,
+        );
+        assert_eq!(
+            rep.verdict(),
+            Some(ProveVerdict::Failed),
+            "trapping `10 / d` in `while` header must fail `no_trap` on {:?} (strict={})",
+            opts.prove.solver,
+            opts.prove.strict
+        );
+    }
+
+    // 3. Protocol `ensures` audit with SMT-keyword param/ghost names must remain isolated.
+    let src_proto_kw = r#"
+#protocol KwProto(assert: i64) {
+    var check = 0
+    ensures assert == assert && check >= 0
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_kw = prove_source("proto_smt_kw_ensures", src_proto_kw, None, &opts_z3());
+    assert_eq!(
+        rep_kw.verdict(),
+        Some(ProveVerdict::Proved),
+        "protocol with SMT-keyword param/ghost names must audit cleanly: {:?}",
+        rep_kw.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+}
+
+#[test]
+fn imported_module_extern_ffi_spec_resolves_preregistered_obligation() {
+    let dir = unique_temp_dir("imported_extern_ffi");
+    fs::write(
+        dir.join("a.zil"),
+        r#"
+extern "C" fn c_abs(x: i64) -> i64;
+#spec c_abs {
+    requires x >= 0
+    ensures result >= 0
+}
+pub fn call_abs(x: i64) -> i64 {
+    trust {
+        return c_abs(x);
+    }
+}
+#spec call_abs {
+    requires x >= 0
+    ensures result >= 0
+}
+"#,
+    )
+    .unwrap();
+    let entry = dir.join("main.zil");
+    fs::write(
+        &entry,
+        r#"
+import a;
+pub fn main() -> i64 { return a.call_abs(5); }
+"#,
+    )
+    .unwrap();
+
+    let rep = prove_path(&entry, &opts_z3());
+    assert_eq!(
+        rep.verdict(),
+        Some(ProveVerdict::Proved),
+        "imported module extern \"C\" #spec must resolve cleanly (not Incomplete): diags={:?} obs={:?}",
+        rep.diagnostics,
+        rep.proved.as_ref().map(|p| &p.trust_ledger.obligations)
+    );
+    let ledger = &rep.proved.as_ref().expect("proved").trust_ledger;
+    assert!(
+        ledger
+            .obligations
+            .iter()
+            .any(|o| o.name == "ffi_assumption::a.c_abs"
+                && o.status == ObligationStatus::TrustedAxiom),
+        "expected TrustedAxiom obligation `ffi_assumption::a.c_abs`, got: {:?}",
+        ledger.obligations
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn uninterpreted_calls_cannot_capture_binders_alias_v0_or_inject_smt_ops() {
+    // 1. `#lemma sneak_call() { ensures forall k: i64, qv0() == k; #proof { smt } }` -> Failed!
+    let src_qv0 = r#"
+#lemma sneak_call() {
+    ensures forall k: i64, qv0() == k
+    #proof { smt }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    assert_eq!(
+        prove_source("lemma_qv0_call", src_qv0, None, &opts_z3()).verdict(),
+        Some(ProveVerdict::Failed),
+        "qv0() call must NOT capture quantifier binder qv0"
+    );
+
+    // 2. `#lemma alias_param(a: i64) { ensures v0() == a; #proof { smt } }` -> Failed!
+    let src_v0 = r#"
+#lemma alias_param(a: i64) {
+    ensures v0() == a
+    #proof { smt }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    assert_eq!(
+        prove_source("lemma_v0_call", src_v0, None, &opts_z3()).verdict(),
+        Some(ProveVerdict::Failed),
+        "v0() call must NOT alias SymEnv parameter v0"
+    );
+
+    // 3. `#lemma smt_op() { ensures not(false); #proof { smt } }` -> Failed!
+    let src_not = r#"
+#lemma smt_op() {
+    ensures not(false)
+    #proof { smt }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    assert_eq!(
+        prove_source("lemma_smt_op_inject", src_not, None, &opts_z3()).verdict(),
+        Some(ProveVerdict::Failed),
+        "not(false) call must NOT inject SMT built-in `(not false)`"
+    );
+}
+
+#[test]
+fn ffi_call_site_instantiation_blocks_v0_smuggling_and_if_result_capture() {
+    // 1. Undeclared `v0` in extern C `#spec` must be rejected instead of aliasing caller param `v0`.
+    let src_v0_smuggle = r#"
+extern "C" fn c_id(x: i64) -> i64;
+#spec c_id {
+    ensures v0 == 99
+}
+pub fn leak(secret: i64) -> i64 {
+    trust {
+        let _r = c_id(0);
+        return secret;
+    }
+}
+#spec leak {
+    ensures result == 99
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    assert_eq!(
+        prove_source("ffi_v0_smuggle", src_v0_smuggle, None, &opts_z3()).verdict(),
+        Some(ProveVerdict::Failed),
+        "extern C `#spec` with undeclared `v0 == 99` must fail closed"
+    );
+
+    // 2. `if true { result == 99 } else { false }` on extern C `#spec` must bind `result`
+    //    to `c_id`'s discarded return value, NEVER to wrapper `leak2`'s `result`.
+    let src_if_result = r#"
+extern "C" fn c_id(x: i64) -> i64;
+#spec c_id {
+    ensures if true { result == 99 } else { false }
+}
+pub fn leak2(a: i64) -> i64 {
+    trust {
+        let _r = c_id(a);
+        return a;
+    }
+}
+#spec leak2 {
+    ensures result == 99
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    assert_eq!(
+        prove_source("ffi_if_result_capture", src_if_result, None, &opts_z3()).verdict(),
+        Some(ProveVerdict::Failed),
+        "extern C `if` postcondition must bind `result` to the FFI call return, not wrapper `result`"
+    );
+}
+
+#[test]
+fn inner_slice_loop_mutating_struct_field_cannot_preserve_stale_value() {
+    let src = r#"
+pub struct State { pub flag: i64, }
+pub fn nested_mutate(s: State~, src: Vec<i64>^) -> i64 {
+    var i: i64 = 0;
+    while i < 1 {
+        s.flag = 0;
+        var batch: Vec<i64> = Vec.new();
+        var j: i64 = 0;
+        while j < src.len() {
+            s.flag = 1;
+            let elem = src[j];
+            batch.push(elem);
+            j = j + 1;
+        }
+        #assert s.flag == 0
+        i = i + 1;
+    }
+    return s.flag;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        let rep = prove_source(
+            "inner_slice_struct_mut",
+            src,
+            Some("#spec nested_mutate { requires src.len() > 0\n ensures result == 0 }"),
+            &opts,
+        );
+        assert_eq!(
+            rep.verdict(),
+            Some(ProveVerdict::Failed),
+            "inner slice loop writing `s.flag = 1` must NOT preserve stale `s.flag == 0` on {:?} (strict={})",
+            opts.prove.solver,
+            opts.prove.strict
+        );
+    }
+}

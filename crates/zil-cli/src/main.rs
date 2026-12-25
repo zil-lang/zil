@@ -14,6 +14,10 @@ use zil_driver::{
     NativeBackend, Optimization, ProjectManifest, Stage, SyntaxLock, WindowsLinkOptions,
     compile_path, discover_tests, fix_path,
 };
+#[cfg(feature = "formal")]
+use zil_driver::{
+    ObligationStatus, ProveCliOptions, ProveVerdict, SmtSolver, VerificationLevel, prove_path,
+};
 
 // The executable owns the default policy; library callers choose explicitly.
 const DEFAULT_BACKEND: NativeBackend = if cfg!(feature = "llvm-api") {
@@ -25,7 +29,7 @@ const DEFAULT_BACKEND: NativeBackend = if cfg!(feature = "llvm-api") {
 const HELP: &str = concat!(
     "ZIL ",
     env!("CARGO_PKG_VERSION"),
-    " — ZIL 0.10 compiler\n\nUsage:\n  zil check FILE [--stop-after parse|core|types|analyze|verify] [--json]\n  zil build FILE [-o OUTPUT] [--entry NAME] [--emit-dir DIR] [--json]\n  zil run FILE [--entry NAME] [--emit-dir DIR] [--json]\n  zil test [PROJECT] [--test-timeout-ms N] [--json]\n  zil fix PATH [--write] [--check] [--json]\n  zil lock [PROJECT]\n  zil qc [--tool PATH] COMMAND [OPTIONS]\n  zil version\n\nOptions:\n  --resident               Explicit JSON stdio session for check/build; compile/clear/stats/quit\n  --resident-capacity N    Raw query entries, 8..16384 (default: 32; not a byte bound)\n  --resident-reset-after N Drop all retained state every N requests, 1..4096 (default: 64)\n  --cache-dir DIR           Store unverified source candidates\n  --semantic-cache DIR      Trusted-local semantic build cache (opt-in; fresh Verify always runs)\n  --syntax-lock PATH        Read a locked syntax-provider registry\n  --object-cache DIR        Trusted local LLVM API object cache (opt-in)\n  --object-cache-max-mb N   Best-effort soft LRU budget in MiB (default: 32; 0=unlimited; active build objects kept)\n  --backend clang|llvm-api  Object generation strategy (standard build: llvm-api)\n  --clang PATH              LLVM clang executable (default: ZIL_CLANG or clang)\n  --emit-dir DIR            Write actual phase artifacts\n  --target native|win64     Select the checked target ABI\n  --windows-lib PATH        Explicit Win64 import archive (repeatable)\n  --linker PATH             Win64 lld-link executable\n  --closed-executable      Linux build: generated ZIL symbols have no export contract\n  --incremental-o2         O2 build: bounded complete imports or ordinary multi-unit fallback\n  --function-merging MODE   O2 build: off|after|before-and-after (default: off)\n  --opt O0|O2               Native LLVM optimization level\n  --codegen-units N         Maximum native units, 1..64 (default: 1)\n  --codegen-jobs N          Concurrent native compiles, 1..64 (default: 1)\n  --compile-timeout-ms N    Cooperative deadline checked between compiler phases\n  --test-timeout-ms N       Per-test native execution deadline (default: 5000)\n  --profile native|managed  Managed is explicitly Unsupported\n  --work-profile standard|alpha  Bounded compiler work quota (default: alpha)\n  --bare-metal              Bare-metal async target: reject blocking(...) unless --with-blocking-pool\n  --with-blocking-pool      Declare that a bare-metal target supplies a blocking thread pool\n  --no-heap                 Reject reachable general-purpose heap allocation and unbounded go\n  --fallible-capacity       Require static capacity proof for every infallible go\n  --default-task-capacity N Static slot bound for the default task group\n  --ram-budget BYTES        Enforce static async RAM upper bound in bytes\n  --async-capacity-report   Emit static frame/group/RAM upper-bound report\n\nNative run requires an explicit main; it adds no implicit module execution or GC.\nUnsupported language features return Unsupported; they are never silently accepted.\n"
+    " — ZIL 0.10 compiler\n\nUsage:\n  zil check FILE [--stop-after parse|core|types|analyze|verify] [--json]\n  zil build FILE [-o OUTPUT] [--entry NAME] [--emit-dir DIR] [--json]\n  zil run FILE [--entry NAME] [--emit-dir DIR] [--json]\n  zil prove FILE [--mode runtime|bounded|smt|lean] [--strict] [--solver z3|cvc5] [--bounded N] [--export-lean DIR] [--json]\n  zil test [PROJECT] [--test-timeout-ms N] [--json]\n  zil fix PATH [--write] [--check] [--json]\n  zil lock [PROJECT]\n  zil qc [--tool PATH] COMMAND [OPTIONS]\n  zil version\n\nOptions:\n  --resident               Explicit JSON stdio session for check/build; compile/clear/stats/quit\n  --resident-capacity N    Raw query entries, 8..16384 (default: 32; not a byte bound)\n  --resident-reset-after N Drop all retained state every N requests, 1..4096 (default: 64)\n  --cache-dir DIR           Store unverified source candidates\n  --semantic-cache DIR      Trusted-local semantic build cache (opt-in; fresh Verify always runs)\n  --syntax-lock PATH        Read a locked syntax-provider registry\n  --object-cache DIR        Trusted local LLVM API object cache (opt-in)\n  --object-cache-max-mb N   Best-effort soft LRU budget in MiB (default: 32; 0=unlimited; active build objects kept)\n  --backend clang|llvm-api  Object generation strategy (standard build: llvm-api)\n  --clang PATH              LLVM clang executable (default: ZIL_CLANG or clang)\n  --emit-dir DIR            Write actual phase artifacts\n  --target native|win64     Select the checked target ABI\n  --windows-lib PATH        Explicit Win64 import archive (repeatable)\n  --linker PATH             Win64 lld-link executable\n  --closed-executable      Linux build: generated ZIL symbols have no export contract\n  --incremental-o2         O2 build: bounded complete imports or ordinary multi-unit fallback\n  --function-merging MODE   O2 build: off|after|before-and-after (default: off)\n  --opt O0|O2               Native LLVM optimization level\n  --codegen-units N         Maximum native units, 1..64 (default: 1)\n  --codegen-jobs N          Concurrent native compiles, 1..64 (default: 1)\n  --compile-timeout-ms N    Cooperative deadline checked between compiler phases\n  --test-timeout-ms N       Per-test native execution deadline (default: 5000)\n  --profile native|managed  Managed is explicitly Unsupported\n  --work-profile standard|alpha  Bounded compiler work quota (default: alpha)\n  --bare-metal              Bare-metal async target: reject blocking(...) unless --with-blocking-pool\n  --with-blocking-pool      Declare that a bare-metal target supplies a blocking thread pool\n  --no-heap                 Reject reachable general-purpose heap allocation and unbounded go\n  --fallible-capacity       Require static capacity proof for every infallible go\n  --default-task-capacity N Static slot bound for the default task group\n  --ram-budget BYTES        Enforce static async RAM upper bound in bytes\n  --async-capacity-report   Emit static frame/group/RAM upper-bound report\n\nNative run requires an explicit main; it adds no implicit module execution or GC.\nUnsupported language features return Unsupported; they are never silently accepted.\n"
 );
 fn usage(message: &str, json: bool) -> ExitCode {
     let diagnostic = Diagnostic::error(Phase::Driver, "E-CLI-ARGUMENT", None, message);
@@ -69,9 +73,12 @@ fn main() -> ExitCode {
     let action = &args[0];
     if !matches!(
         action.as_str(),
-        "check" | "build" | "run" | "test" | "fix" | "lock"
+        "check" | "build" | "run" | "prove" | "test" | "fix" | "lock"
     ) {
         return usage("unknown command", json);
+    }
+    if action == "prove" {
+        return run_prove_cli(&args[1..], json);
     }
     if action == "fix" {
         let mut target: Option<PathBuf> = None;
@@ -897,4 +904,208 @@ fn run_tests(
     } else {
         ExitCode::from(1)
     }
+}
+
+#[cfg(not(feature = "formal"))]
+fn run_prove_cli(_args: &[String], json: bool) -> ExitCode {
+    let diag = Diagnostic::unsupported(
+        Phase::Driver,
+        "zil prove requires the optional `formal` feature (rebuild zil-cli with `--features formal`)",
+        None,
+    );
+    if json {
+        println!(
+            "{{\"status\":\"Unsupported\",\"phase\":\"driver\",\"diagnostics\":[{}]}}",
+            diag.to_json()
+        );
+    } else {
+        eprintln!("error[{}]: {}", diag.code, diag.message);
+    }
+    ExitCode::from(3)
+}
+
+#[cfg(feature = "formal")]
+fn run_prove_cli(args: &[String], json: bool) -> ExitCode {
+    let mut opts = ProveCliOptions::default();
+    WorkProfile::default().apply(&mut opts.compile.limits);
+    let mut target: Option<PathBuf> = None;
+    let mut solver_explicit = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {}
+            "--strict" => {
+                opts.prove.strict = true;
+                if !solver_explicit {
+                    opts.prove.solver = SmtSolver::Cvc5;
+                }
+            }
+            "--allow-empty-no-done" => {
+                opts.prove.require_empty_catalog_done = false;
+            }
+            "--mode" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return usage("--mode requires runtime|bounded|smt|lean", json);
+                };
+                opts.prove.level = match val.as_str() {
+                    "runtime" | "L1" => VerificationLevel::Runtime,
+                    "bounded" | "L2" => VerificationLevel::Bounded,
+                    "smt" | "L3" => VerificationLevel::Smt,
+                    "lean" | "L4" => VerificationLevel::Lean,
+                    _ => return usage("unknown --mode; expected runtime|bounded|smt|lean", json),
+                };
+            }
+            "--bounded" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return usage("--bounded requires a positive integer depth", json);
+                };
+                let Ok(steps @ 1..=256) = val.parse::<usize>() else {
+                    return usage("--bounded depth must be in 1..=256", json);
+                };
+                opts.prove.level = VerificationLevel::Bounded;
+                opts.prove.bounded_steps = steps;
+            }
+            "--solver" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return usage("--solver requires z3 or cvc5", json);
+                };
+                solver_explicit = true;
+                opts.prove.solver = match val.as_str() {
+                    "z3" => SmtSolver::Z3,
+                    "cvc5" => SmtSolver::Cvc5,
+                    _ => return usage("unknown --solver; expected z3 or cvc5", json),
+                };
+            }
+            "--export-lean" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return usage("--export-lean requires an output directory", json);
+                };
+                opts.prove.export_lean_dir = Some(PathBuf::from(val));
+            }
+            other if other.starts_with('-') => {
+                return usage(&format!("unknown option for zil prove: {other}"), json);
+            }
+            path_arg => {
+                if target.is_some() {
+                    return usage("zil prove takes exactly one input file", json);
+                }
+                target = Some(PathBuf::from(path_arg));
+            }
+        }
+        i += 1;
+    }
+
+    let Some(path) = target else {
+        return usage("zil prove requires a .zil file path", json);
+    };
+
+    let report = prove_path(&path, &opts);
+    if let Some(proved) = &report.proved {
+        if json {
+            println!(
+                "{}",
+                proved
+                    .trust_ledger
+                    .to_json(&proved.metrics, proved.level, proved.strict)
+            );
+        } else {
+            let l = &proved.trust_ledger;
+            let m = &proved.metrics;
+            let verdict = proved.verdict();
+            println!(
+                "zil prove [{} | strict={}]: {}",
+                proved.level.as_str(),
+                proved.strict,
+                verdict.as_str()
+            );
+            println!(
+                "  TrustLedger: kernel_lemmas={} smt_alethe_checked={} smt_trusted={} bounded={} lean={} unsafe={}/{} axioms={} stability_assumptions={} truncated={} unknown={} unsupported={} unproved={}",
+                l.kernel_checked_lemmas.len(),
+                l.smt_checked_proofs.len(),
+                l.smt_trusted_vcs.len(),
+                l.bounded_checks.len(),
+                l.lean_checked_theorems.len(),
+                l.unsafe_obligations.iter().filter(|u| u.proved).count(),
+                l.unsafe_obligations.len(),
+                l.axioms.len(),
+                l.stability_assumptions.len(),
+                l.count_by_status(ObligationStatus::Truncated),
+                l.count_by_status(ObligationStatus::Unknown),
+                l.count_by_status(ObligationStatus::Unsupported),
+                l.count_by_status(ObligationStatus::Unproved),
+            );
+            println!(
+                "  Metrics (8): program_loc={} spec_loc={} manual_proof_loc={} auto_proof_loc={} adapter_loc={} unproved={} axioms={} prove_ms={}ms",
+                m.program_loc,
+                m.spec_loc,
+                m.manual_proof_loc,
+                m.auto_generated_proof_loc,
+                m.verifier_adapter_loc,
+                m.unproved_obligations,
+                m.trusted_axioms,
+                m.prove_ms
+            );
+            println!("  BackendTrust: {}", l.compiler_backend_trust);
+            if !report.sidecar_files.is_empty() {
+                let paths: Vec<String> = report
+                    .sidecar_files
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
+                println!("  Sidecars: {}", paths.join(", "));
+            }
+            if !proved.exported_lean.is_empty() {
+                println!(
+                    "  LeanExport: {} theorem(s) exported",
+                    proved.exported_lean.len()
+                );
+            }
+            for a in &l.axioms {
+                println!("  [AXIOM] {} ({}): {}", a.name, a.module, a.reason);
+            }
+            for s in &l.stability_assumptions {
+                println!("  [STABLE] {} ({}): {}", s.function, s.scope, s.source);
+            }
+            for o in &l.obligations {
+                if o.status.is_unproved_or_incomplete() && o.status != ObligationStatus::Failed {
+                    eprintln!(
+                        "  [{}] {} [{}]: {}",
+                        o.status.as_str(),
+                        o.name,
+                        o.phase,
+                        o.detail
+                    );
+                }
+            }
+            for f in &l.failures {
+                eprintln!("  [FAIL] {} [{}]: {}", f.obligation, f.phase, f.reason);
+                if let Some(ce) = &f.counterexample {
+                    eprintln!("    counterexample: {ce}");
+                }
+            }
+        }
+        return match proved.verdict() {
+            ProveVerdict::Proved | ProveVerdict::BoundedPass => ExitCode::SUCCESS,
+            ProveVerdict::Incomplete | ProveVerdict::Failed => ExitCode::from(1),
+        };
+    }
+
+    if json {
+        let diags: Vec<String> = report.diagnostics.iter().map(Diagnostic::to_json).collect();
+        println!(
+            "{{\"status\":{},\"phase\":{},\"diagnostics\":[{}]}}",
+            json_string(report.status.as_str()),
+            json_string(report.phase.as_str()),
+            diags.join(",")
+        );
+    } else {
+        for d in &report.diagnostics {
+            eprintln!("error[{}]: {}", d.code, d.message);
+        }
+    }
+    ExitCode::from(1)
 }

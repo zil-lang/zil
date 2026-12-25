@@ -152,6 +152,7 @@ dependencies = [
  "zil-db",
  "zil-interp",
  "zil-ir",
+ "zil-prove",
  "zil-solve",
  "zil-syntax",
  "zil-typeck",
@@ -185,6 +186,17 @@ dependencies = [
 [[package]]
 name = "zil-llvm-api"
 version = "0.10.0"
+
+[[package]]
+name = "zil-prove"
+version = "0.10.0"
+dependencies = [
+ "zil-base",
+ "zil-check",
+ "zil-ir",
+ "zil-semantics",
+ "zil-syntax",
+]
 
 [[package]]
 name = "zil-safety-cases"

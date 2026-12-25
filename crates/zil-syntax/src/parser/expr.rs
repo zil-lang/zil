@@ -1135,10 +1135,27 @@ impl Parser<'_> {
             let mut values = Vec::new();
             while !p.at(Symbol::RParen) {
                 let start = p.peek().span;
+                let ghost = p.at_word("ghost")
+                    && p.tokens.get(p.pos + 1).is_some_and(|next| {
+                        matches!(
+                            next.kind,
+                            TokenKind::Identifier
+                                | TokenKind::Integer
+                                | TokenKind::String
+                                | TokenKind::Symbol(
+                                    Symbol::LParen | Symbol::LBracket | Symbol::Bang
+                                )
+                        )
+                    });
+                if ghost {
+                    p.bump();
+                    p.has_formal_or_ghost = true;
+                }
                 let spread = p.eat(Symbol::Ellipsis);
                 let value = p.expr(true)?;
                 values.push(Argument {
                     spread,
+                    ghost,
                     value,
                     span: p.span_from(start),
                 });
@@ -1600,6 +1617,14 @@ impl Parser<'_> {
                     );
                 }
                 let start = p.peek().span;
+                let ghost = p.at_word("ghost")
+                    && p.tokens
+                        .get(p.pos + 1)
+                        .is_some_and(|next| next.kind == TokenKind::Identifier);
+                if ghost {
+                    p.bump();
+                    p.has_formal_or_ghost = true;
+                }
                 let name = p.ident_kind(QuoteNameNamespace::Member, QuoteNameRole::Reference)?;
                 let value = if p.eat(Symbol::Colon) {
                     Some(p.expr(true)?)
@@ -1609,6 +1634,7 @@ impl Parser<'_> {
                 fields.push(RecordField {
                     name,
                     value,
+                    ghost,
                     span: p.span_from(start),
                 });
                 if !p.eat(Symbol::Comma) {

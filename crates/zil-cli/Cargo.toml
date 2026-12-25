@@ -10,12 +10,13 @@ workspace = true
 
 [dependencies]
 zil-base.workspace = true
-zil-driver.workspace = true
+zil-driver = { workspace = true, default-features = false }
 
 [[bin]]
 name = "zil"
 path = "src/main.rs"
 
 [features]
-default = ["llvm-api"]
+default = ["llvm-api", "formal"]
 llvm-api = ["zil-driver/llvm-api"]
+formal = ["zil-driver/formal"]

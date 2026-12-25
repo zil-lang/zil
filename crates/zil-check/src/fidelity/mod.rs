@@ -1131,7 +1131,7 @@ fn collect_ast_field_indices<'a>(
         for item in &m.items {
             match &item.kind {
                 ast::ItemKind::Aggregate(a) => {
-                    for (i, f) in a.fields.iter().enumerate() {
+                    for (i, f) in a.fields.iter().filter(|f| !f.ghost).enumerate() {
                         map.insert((a.name.as_str(), f.name.as_str()), FieldIdx::from_index(i));
                     }
                 }

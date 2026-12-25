@@ -23,6 +23,7 @@ pub(crate) fn module(
             id: source.module_id,
             items,
             span: source.span(),
+            has_formal_or_ghost: parser.has_formal_or_ghost,
         },
         parser.diagnostics,
         parser.warnings,
@@ -46,6 +47,7 @@ pub(crate) fn module_for_09_migrate(
             id: source.module_id,
             items,
             span: source.span(),
+            has_formal_or_ghost: parser.has_formal_or_ghost,
         },
         parser.diagnostics,
         parser.warnings,
@@ -110,6 +112,7 @@ fn make_parser<'a>(
         allow_fn_type_with_contract: true,
         in_arm_guard: false,
         legacy_09_compat,
+        has_formal_or_ghost: false,
     }
 }
 
@@ -145,6 +148,8 @@ struct Parser<'a> {
     in_arm_guard: bool,
     /// Internal-only flag for `zil fix` AST migration from 0.9 surface syntax.
     legacy_09_compat: bool,
+    /// Set iff parsing observed any formal directive or contextual `ghost` modifier.
+    has_formal_or_ghost: bool,
 }
 
 impl Parser<'_> {
