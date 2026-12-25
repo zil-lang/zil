@@ -33,16 +33,18 @@ pub use kernel::{
     KernelViolation, StateVersionTracker, check_k3_strict_positivity, check_proof_kernel,
 };
 pub use lean_comparator::{
-    ComparatorError, ExportedLeanTheorem, LeanProofReceipt, export_lean_module, verify_lean_receipt,
+    ComparatorError, ExportedLeanTheorem, LeanProofReceipt, export_lean_module, run_lean_verifier,
+    verify_lean_receipt,
 };
 pub use ledger::{
-    AxiomEntry, FailureRecord, ProofRecord, ProveMetrics, TrustLedger, UnsafeObligationRecord,
-    VerificationLevel,
+    AxiomEntry, FailureRecord, ObligationEntry, ObligationStatus, ProofRecord, ProveMetrics,
+    ProveVerdict, TrustLedger, UnsafeObligationRecord, VerificationLevel,
 };
 pub use protocol::{
-    DomainReadFootprint, ExtractedProducerModel, ProtocolCheckOptions, check_domain_stability,
-    extract_domain_read_footprint, extract_producer_from_body_ir,
-    verify_three_party_chunk_protocol,
+    DomainReadFootprint, ExtractedConsumerModel, ExtractedProducerModel,
+    PROTOCOL_EXTRACTOR_ADAPTER_LOC, ProtocolCheckOptions, check_domain_stability,
+    extract_consumer_from_body_ir, extract_domain_read_footprint, extract_producer_from_body_ir,
+    verify_consumer_spec_body_ir, verify_three_party_chunk_protocol,
 };
 pub use smt::{SatStatus, SmtSolver, SmtVc, VacuityStatus, VcResult, check_vc};
 pub use spec_ir::{SpecError, SpecModule, check_spec_fidelity, lower_spec_module};
@@ -87,8 +89,12 @@ pub struct ProvedModule {
 }
 
 impl ProvedModule {
+    pub fn verdict(&self) -> ProveVerdict {
+        self.trust_ledger.verdict(self.level, self.strict)
+    }
+
     pub fn is_proved(&self) -> bool {
-        self.trust_ledger.is_clean()
+        self.verdict() == ProveVerdict::Proved
     }
 }
 
@@ -106,16 +112,23 @@ pub fn prove_module(
     let start = Instant::now();
     let mut ledger = TrustLedger {
         compiler_backend_trust:
-            "L5-unverified-llvm-backend (Body IR -> LLVM IR -> clang/lld is outside formal proof boundary; source-to-Body-IR fidelity checked by zil-check)"
+            "L5-unverified-llvm-backend + std.*-runtime-ffi (Body IR -> LLVM IR -> clang/lld and embedded std.* runtime FFI are outside formal proof boundary; source-to-Body-IR fidelity checked by zil-check)"
                 .to_owned(),
         ..TrustLedger::default()
     };
 
-    // 1. Lower SpecIR and run independent SpecIR fidelity check.
+    // 1. Lower SpecIR and run independent content-level SpecIR fidelity check.
     let spec = match lower_spec_module(module_name, ast_mod, sidecar_items) {
         Ok(s) => s,
         Err(errs) => {
             for e in errs {
+                ledger.record_obligation(
+                    format!("spec_ir::{module_name}"),
+                    "spec-lower",
+                    ObligationStatus::Failed,
+                    e.message.clone(),
+                    None,
+                );
                 ledger.failures.push(FailureRecord {
                     obligation: format!("spec_ir::{module_name}"),
                     phase: "spec-lower".to_owned(),
@@ -132,6 +145,13 @@ pub fn prove_module(
     if ledger.failures.is_empty()
         && let Err(e) = check_spec_fidelity(ast_mod, sidecar_items, &spec)
     {
+        ledger.record_obligation(
+            format!("spec_fidelity::{module_name}"),
+            "spec-fidelity",
+            ObligationStatus::Failed,
+            e.message.clone(),
+            None,
+        );
         ledger.failures.push(FailureRecord {
             obligation: format!("spec_fidelity::{module_name}"),
             phase: "spec-fidelity".to_owned(),
@@ -156,29 +176,49 @@ pub fn prove_module(
     let profiles =
         verify::verify_module_body_ir(verified, &spec, &vopts, &mut ledger, &mut auto_proof_lines);
 
-    // 4. 3-Party Async Protocol & 2-Step Domain Stability Verification.
+    // 4. 3-Party Async Protocol & Scoped 2-Step Domain Stability Verification.
     let popts = ProtocolCheckOptions {
         solver: opts.solver,
         strict: opts.strict,
         bounded_depth: (opts.level == VerificationLevel::Bounded).then_some(opts.bounded_steps),
         require_empty_catalog_done: opts.require_empty_catalog_done,
     };
-    let _proto_vcs = protocol::verify_async_protocols(
+    let proto_vcs = protocol::verify_async_protocols(
         verified,
+        ast_mod,
         &spec,
         &popts,
         &mut ledger,
         &mut auto_proof_lines,
     );
 
-    // 5. Sequential `unsafe` + `ghost linear` + `Drop` / FFI `RawBufPerm` verification.
-    unsafe_drop::verify_unsafe_and_drop(verified, &spec, opts.solver, opts.strict, &mut ledger);
+    // 5. Path-sensitive `unsafe` + `ghost linear` + `Drop` / sound FFI verification.
+    unsafe_drop::verify_unsafe_and_drop(
+        verified,
+        ast_mod,
+        &spec,
+        opts.solver,
+        opts.strict,
+        &mut ledger,
+    );
 
-    // 6. Level-4 Lean 4 export (if requested via `--export-lean DIR`).
-    let exported_lean = if let Some(dir) = &opts.export_lean_dir {
+    // 6. Level-4 Lean 4 export (if requested via `--export-lean DIR` or `--mode lean`)
+    //    and real external `lean` execution in `--mode lean` (fail-closed if `lean` is absent!).
+    let lean_out_dir = opts.export_lean_dir.clone().or_else(|| {
+        (opts.level == VerificationLevel::Lean)
+            .then(|| std::env::temp_dir().join(format!("zil_lean_l4_{module_name}")))
+    });
+    let exported_lean = if let Some(dir) = &lean_out_dir {
         match export_lean_module(&spec, dir) {
             Ok(list) => list,
             Err(e) => {
+                ledger.record_obligation(
+                    format!("lean_export::{module_name}"),
+                    "lean-export",
+                    ObligationStatus::Failed,
+                    e.clone(),
+                    None,
+                );
                 ledger.failures.push(FailureRecord {
                     obligation: format!("lean_export::{module_name}"),
                     phase: "lean-export".to_owned(),
@@ -192,7 +232,56 @@ pub fn prove_module(
         Vec::new()
     };
 
+    if opts.level == VerificationLevel::Lean {
+        for thm in &exported_lean {
+            match run_lean_verifier(thm) {
+                Ok((_, rec)) => {
+                    ledger.record_obligation(
+                        rec.obligation.clone(),
+                        "lean4-comparator",
+                        ObligationStatus::ProvedLeanExternal,
+                        format!(
+                            "verified by real `lean` execution on {}",
+                            thm.file_path.display()
+                        ),
+                        None,
+                    );
+                    ledger.lean_checked_theorems.push(rec);
+                }
+                Err(ComparatorError::LeanBinaryNotFound { detail }) => {
+                    ledger.record_obligation(
+                        format!("lean::{}", thm.name),
+                        "lean4-comparator",
+                        ObligationStatus::Unsupported,
+                        format!(
+                            "L4 Lean external verification incomplete: {detail} (exported {})",
+                            thm.file_path.display()
+                        ),
+                        None,
+                    );
+                }
+                Err(err) => {
+                    ledger.record_obligation(
+                        format!("lean::{}", thm.name),
+                        "lean4-comparator",
+                        ObligationStatus::Failed,
+                        err.to_string(),
+                        None,
+                    );
+                    ledger.failures.push(FailureRecord {
+                        obligation: format!("lean::{}", thm.name),
+                        phase: "lean4-comparator".to_owned(),
+                        reason: err.to_string(),
+                        counterexample: None,
+                    });
+                }
+            }
+        }
+    }
+
     // 7. Compute exact, honest 8-metric scorecard.
+    // `raw_source` contains ONLY `.zil` source files (never `.zilp` sidecars), so subtract
+    // ONLY `spec.inline_formal_loc` (formal lines inside `.zil`), NEVER `.zilp` lines!
     let total_non_empty = raw_source
         .lines()
         .filter(|l| {
@@ -200,15 +289,20 @@ pub fn prove_module(
             !t.is_empty() && !t.starts_with("//")
         })
         .count();
-    let formal_total = spec.spec_loc + spec.manual_proof_loc;
-    let program_loc = total_non_empty.saturating_sub(formal_total);
+    let program_loc = total_non_empty.saturating_sub(spec.inline_formal_loc);
+    let verifier_adapter_loc = if proto_vcs > 0 {
+        PROTOCOL_EXTRACTOR_ADAPTER_LOC
+    } else {
+        0
+    };
+    let unproved_obligations = ledger.incomplete_or_failed_count(opts.strict);
     let metrics = ProveMetrics {
         program_loc,
         spec_loc: spec.spec_loc,
         manual_proof_loc: spec.manual_proof_loc,
         auto_generated_proof_loc: auto_proof_lines,
-        verifier_adapter_loc: 0,
-        unproved_obligations: ledger.failures.len(),
+        verifier_adapter_loc,
+        unproved_obligations,
         trusted_axioms: ledger.axioms.len(),
         prove_ms: start.elapsed().as_millis() as u64,
     };

@@ -1,8 +1,11 @@
-//! Level-4 Lean 4 Exporter and 4-Check External Proof Comparator.
+//! Level-4 Lean 4 Exporter, Real `lean` Executor, and 5-Check External Proof Comparator.
 //!
 //! Guarantees that external proofs (Lean 4 / future AnTT) NEVER become an unchecked
-//! blind spot by enforcing four independent checks before admitting a theorem into
+//! blind spot by enforcing five independent checks before admitting a theorem into
 //! `TrustLedger::lean_checked_theorems`:
+//! 0. **Theorem Name & On-Disk File Integrity**: verifies `receipt.theorem_name == exported.name`,
+//!    the exported `.lean` file actually exists on disk, and its live SHA-256 matches both
+//!    `exported.lean_source_sha256` and `receipt.checked_file_sha256`.
 //! 1. **Structural Statement AST Equality**: exact match between ZIL `SpecIR` theorem
 //!    statement and exported Lean 4 theorem statement (rejects weakened statements).
 //! 2. **Transitive Definition Fingerprint Lock**: SHA-256 fingerprint over every
@@ -10,14 +13,17 @@
 //! 3. **Axiom Whitelist Audit**: rejects `sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`,
 //!    or any non-whitelisted axiom (only standard Lean core axioms `propext`,
 //!    `Classical.choice`, `Quot.sound` are permitted).
-//! 4. **Receipt Integrity & Binding**: verifies proof checker exit status and receipt
-//!    binding to exact theorem & definition fingerprints.
+//! 4. **Real Execution & Exit Status**: `run_lean_verifier` invokes the real `lean` binary on
+//!    `exported.file_path` (returning `ComparatorError::LeanBinaryNotFound` if `lean` is absent —
+//!    NEVER faking `proof_object_checked = true` without executing Lean!).
 
 use crate::ledger::ProofRecord;
 use crate::spec_ir::SpecModule;
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use zil_base::Fingerprint;
 use zil_syntax::formal::{FormalBinOp, FormalExpr, FormalUnOp, LemmaDecl, ModelFnDecl};
 
@@ -31,30 +37,52 @@ pub struct ExportedLeanTheorem {
     pub canonical_statement: String,
     pub statement_fp: String,
     pub transitive_defs_fp: String,
+    pub lean_source_sha256: String,
     pub lean_source: String,
 }
 
-/// Receipt produced by an external Lean 4 checker run (or deterministic verifier).
+/// Receipt produced by executing the external Lean 4 verifier (`run_lean_verifier`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeanProofReceipt {
     pub theorem_name: String,
     pub checked_statement: String,
     pub checked_defs_fp: String,
+    pub checked_file_sha256: String,
     pub used_axioms: Vec<String>,
     pub exit_code: i32,
+    /// Must be `true` (set exclusively by genuine `lean` process execution).
+    pub executed_lean_binary: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ComparatorError {
+    TheoremNameMismatch { expected: String, actual: String },
+    ExportedFileMissing { path: PathBuf },
+    ExportedFileTampered { expected: String, actual: String },
     StatementMismatch { expected: String, actual: String },
     DefinitionFingerprintMismatch { expected: String, actual: String },
     ForbiddenAxiom { axiom: String },
     NonZeroExit { exit_code: i32 },
+    UnverifiedExecution,
+    LeanBinaryNotFound { detail: String },
 }
 
 impl std::fmt::Display for ComparatorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            ComparatorError::TheoremNameMismatch { expected, actual } => write!(
+                f,
+                "[Lean Comparator Check 0] theorem name mismatch: expected `{expected}`, got `{actual}`"
+            ),
+            ComparatorError::ExportedFileMissing { path } => write!(
+                f,
+                "[Lean Comparator Check 0] exported Lean file missing on disk: {}",
+                path.display()
+            ),
+            ComparatorError::ExportedFileTampered { expected, actual } => write!(
+                f,
+                "[Lean Comparator Check 0] exported Lean file SHA-256 mismatch: expected `{expected}`, got `{actual}`"
+            ),
             ComparatorError::StatementMismatch { expected, actual } => write!(
                 f,
                 "[Lean Comparator Check 1] statement AST mismatch: expected `{expected}`, got `{actual}`"
@@ -70,6 +98,14 @@ impl std::fmt::Display for ComparatorError {
             ComparatorError::NonZeroExit { exit_code } => write!(
                 f,
                 "[Lean Comparator Check 4] external Lean checker exited with status {exit_code}"
+            ),
+            ComparatorError::UnverifiedExecution => write!(
+                f,
+                "[Lean Comparator Check 4] receipt was not produced by executing the external `lean` binary"
+            ),
+            ComparatorError::LeanBinaryNotFound { detail } => write!(
+                f,
+                "[Lean Comparator] external `lean` binary unavailable: {detail}"
             ),
         }
     }
@@ -248,8 +284,8 @@ fn render_lean_theorem_stmt(lemma: &LemmaDecl) -> String {
     format!("theorem {} {} : {full}", lemma.name, params.join(" "))
 }
 
-/// Exports all `#model` definitions and `#lemma` / `#law` theorems of `spec` into
-/// standalone `.lean` files under `out_dir`, returning fingerprints locked for the Comparator.
+/// Exports all `#model` definitions and `#lemma` theorems of `spec` into standalone
+/// `.lean` files under `out_dir`, locking statement, definition, and file SHA-256 hashes.
 pub fn export_lean_module(
     spec: &SpecModule,
     out_dir: &Path,
@@ -288,6 +324,7 @@ pub fn export_lean_module(
             stmt = canonical_statement,
             name = lemma.name
         );
+        let lean_source_sha256 = Fingerprint::of(lean_source.as_bytes()).to_hex();
         let file_path = out_dir.join(format!("{}.lean", lemma.name));
         fs::write(&file_path, &lean_source)
             .map_err(|e| format!("failed writing {}: {e}", file_path.display()))?;
@@ -297,17 +334,140 @@ pub fn export_lean_module(
             canonical_statement,
             statement_fp,
             transitive_defs_fp: transitive_defs_fp.clone(),
+            lean_source_sha256,
             lean_source,
         });
     }
     Ok(exported)
 }
 
-/// Executes all 4 independent checks of the Lean Comparator on an external receipt.
+/// Parses `#print axioms <name>` output lines emitted by real Lean 4 execution.
+fn parse_lean_printed_axioms(
+    stdout: &str,
+    theorem_name: &str,
+) -> Result<Vec<String>, ComparatorError> {
+    let prefix_dep = format!("'{theorem_name}' depends on axioms:");
+    let prefix_none = format!("'{theorem_name}' does not depend on any axioms");
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains(&prefix_none) {
+            return Ok(Vec::new());
+        }
+        if let Some((_, rest)) = trimmed.split_once(&prefix_dep) {
+            let cleaned = rest.trim().trim_start_matches('[').trim_end_matches(']');
+            let axioms: Vec<String> = cleaned
+                .split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            return Ok(axioms);
+        }
+    }
+    // Fail-closed: if Lean didn't print axiom list for this exact theorem, treat as forbidden unknown!
+    Err(ComparatorError::ForbiddenAxiom {
+        axiom: format!("missing `#print axioms {theorem_name}` confirmation from Lean output"),
+    })
+}
+
+/// Actually executes the external `lean` 4 binary on `exported.file_path`, parses its
+/// `#print axioms` output, builds a verified [`LeanProofReceipt`], and runs all Comparator checks.
+///
+/// If `lean` is NOT installed on `PATH`, returns `Err(ComparatorError::LeanBinaryNotFound)`
+/// (NEVER faking a passing external Lean proof!).
+pub fn run_lean_verifier(
+    exported: &ExportedLeanTheorem,
+) -> Result<(LeanProofReceipt, ProofRecord), ComparatorError> {
+    if !exported.file_path.is_file() {
+        return Err(ComparatorError::ExportedFileMissing {
+            path: exported.file_path.clone(),
+        });
+    }
+    let disk_bytes =
+        fs::read(&exported.file_path).map_err(|_| ComparatorError::ExportedFileMissing {
+            path: exported.file_path.clone(),
+        })?;
+    let disk_sha = Fingerprint::of(&disk_bytes).to_hex();
+    if disk_sha != exported.lean_source_sha256 {
+        return Err(ComparatorError::ExportedFileTampered {
+            expected: exported.lean_source_sha256.clone(),
+            actual: disk_sha,
+        });
+    }
+
+    let output = Command::new("lean")
+        .arg(&exported.file_path)
+        .output()
+        .map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                ComparatorError::LeanBinaryNotFound {
+                    detail: "`lean` executable not found on PATH".to_owned(),
+                }
+            } else {
+                ComparatorError::LeanBinaryNotFound {
+                    detail: format!("failed executing `lean`: {e}"),
+                }
+            }
+        })?;
+
+    let exit_code = output.status.code().unwrap_or(1);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let used_axioms = if exit_code == 0 {
+        parse_lean_printed_axioms(&stdout, &exported.name)?
+    } else {
+        Vec::new()
+    };
+
+    let receipt = LeanProofReceipt {
+        theorem_name: exported.name.clone(),
+        checked_statement: exported.canonical_statement.clone(),
+        checked_defs_fp: exported.transitive_defs_fp.clone(),
+        checked_file_sha256: disk_sha,
+        used_axioms,
+        exit_code,
+        executed_lean_binary: true,
+    };
+    let rec = verify_lean_receipt(exported, &receipt)?;
+    Ok((receipt, rec))
+}
+
+/// Executes all 5 independent checks of the Lean Comparator on an external receipt.
+/// Rejects: mismatched theorem names, missing/tampered `.lean` disk files, weakened statements,
+/// tampered definition fingerprints, `sorryAx`/forbidden axioms, non-zero exit codes, and
+/// hand-fabricated receipts where `executed_lean_binary == false`.
 pub fn verify_lean_receipt(
     exported: &ExportedLeanTheorem,
     receipt: &LeanProofReceipt,
 ) -> Result<ProofRecord, ComparatorError> {
+    // Check 0a: Theorem name binding!
+    if receipt.theorem_name.trim() != exported.name.trim() {
+        return Err(ComparatorError::TheoremNameMismatch {
+            expected: exported.name.clone(),
+            actual: receipt.theorem_name.clone(),
+        });
+    }
+    // Check 0b: Exported `.lean` file MUST exist on disk and match locked SHA-256!
+    if !exported.file_path.is_file() {
+        return Err(ComparatorError::ExportedFileMissing {
+            path: exported.file_path.clone(),
+        });
+    }
+    let disk_bytes =
+        fs::read(&exported.file_path).map_err(|_| ComparatorError::ExportedFileMissing {
+            path: exported.file_path.clone(),
+        })?;
+    let disk_sha = Fingerprint::of(&disk_bytes).to_hex();
+    if disk_sha != exported.lean_source_sha256 {
+        return Err(ComparatorError::ExportedFileTampered {
+            expected: exported.lean_source_sha256.clone(),
+            actual: disk_sha,
+        });
+    }
+    if receipt.checked_file_sha256 != exported.lean_source_sha256 {
+        return Err(ComparatorError::ExportedFileTampered {
+            expected: exported.lean_source_sha256.clone(),
+            actual: receipt.checked_file_sha256.clone(),
+        });
+    }
     // Check 1: Structural statement AST equality (exact canonical theorem match).
     if receipt.checked_statement.trim() != exported.canonical_statement.trim() {
         return Err(ComparatorError::StatementMismatch {
@@ -329,7 +489,10 @@ pub fn verify_lean_receipt(
             return Err(ComparatorError::ForbiddenAxiom { axiom: ax.clone() });
         }
     }
-    // Check 4: Independent checker exit status.
+    // Check 4: Independent checker execution & exit status.
+    if !receipt.executed_lean_binary {
+        return Err(ComparatorError::UnverifiedExecution);
+    }
     if receipt.exit_code != 0 {
         return Err(ComparatorError::NonZeroExit {
             exit_code: receipt.exit_code,
@@ -338,7 +501,7 @@ pub fn verify_lean_receipt(
     Ok(ProofRecord {
         obligation: format!("lean::{}", exported.name),
         engine: "lean4-comparator".to_owned(),
-        steps: 4,
+        steps: 5,
         vacuity_checked: true,
         proof_object_checked: true,
     })
@@ -350,7 +513,7 @@ mod tests {
     use zil_base::{FileId, ModuleId, SourceUnit};
 
     #[test]
-    fn lean_comparator_accepts_honest_receipt_and_rejects_sorry_or_tampered_statement() {
+    fn p1_lean_comparator_checks_name_file_hash_execution_axioms_and_statement() {
         let src = r#"
 #model fn wanted(xs: Seq<i64>, q: i64) -> Seq<i64> {
     xs.filter(it => matches(it, q)).map(it => it.id)
@@ -365,20 +528,42 @@ mod tests {
         assert!(parsed.is_ok());
         let spec = crate::spec_ir::lower_spec_module("lean_test", &parsed.module, &[])
             .expect("spec lowers");
-        let tmp = std::env::temp_dir().join("zil_lean_comp_test");
+        let tmp = std::env::temp_dir().join("zil_lean_comp_p1_test");
         let exported = export_lean_module(&spec, &tmp).expect("export works");
         assert_eq!(exported.len(), 1);
         let thm = &exported[0];
 
-        // Honest receipt passes all 4 checks.
+        // Genuine-shape receipt passes all 5 checks when `.lean` file exists on disk with matching SHA-256.
         let good = LeanProofReceipt {
             theorem_name: thm.name.clone(),
             checked_statement: thm.canonical_statement.clone(),
             checked_defs_fp: thm.transitive_defs_fp.clone(),
+            checked_file_sha256: thm.lean_source_sha256.clone(),
             used_axioms: vec!["propext".to_owned()],
             exit_code: 0,
+            executed_lean_binary: true,
         };
         assert!(verify_lean_receipt(thm, &good).is_ok());
+
+        // Attack 0a: Mismatched theorem name MUST be rejected!
+        let wrong_name = LeanProofReceipt {
+            theorem_name: "some_other_theorem".to_owned(),
+            ..good.clone()
+        };
+        assert!(matches!(
+            verify_lean_receipt(thm, &wrong_name),
+            Err(ComparatorError::TheoremNameMismatch { .. })
+        ));
+
+        // Attack 0b: Unexecuted hand-built receipt (`executed_lean_binary: false`) MUST be rejected!
+        let unexecuted = LeanProofReceipt {
+            executed_lean_binary: false,
+            ..good.clone()
+        };
+        assert!(matches!(
+            verify_lean_receipt(thm, &unexecuted),
+            Err(ComparatorError::UnverifiedExecution)
+        ));
 
         // Attack 1: `sorryAx` MUST be rejected!
         let sorry = LeanProofReceipt {
@@ -403,11 +588,25 @@ mod tests {
         // Attack 3: Tampered definition fingerprint MUST be rejected!
         let tampered_def = LeanProofReceipt {
             checked_defs_fp: "0000deadbeef".to_owned(),
-            ..good
+            ..good.clone()
         };
         assert!(matches!(
             verify_lean_receipt(thm, &tampered_def),
             Err(ComparatorError::DefinitionFingerprintMismatch { .. })
+        ));
+
+        // Attack 4: Tampered `.lean` file on disk MUST be rejected!
+        fs::write(&thm.file_path, "-- tampered!\n").expect("tamper disk file");
+        assert!(matches!(
+            verify_lean_receipt(thm, &good),
+            Err(ComparatorError::ExportedFileTampered { .. })
+        ));
+
+        // Attack 5: Missing `.lean` file on disk MUST be rejected!
+        let _ = fs::remove_file(&thm.file_path);
+        assert!(matches!(
+            verify_lean_receipt(thm, &good),
+            Err(ComparatorError::ExportedFileMissing { .. })
         ));
 
         let _ = fs::remove_dir_all(&tmp);

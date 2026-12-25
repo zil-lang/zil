@@ -22,7 +22,7 @@
 //!   equational normalization (`filter`/`map`/`++` laws), `calc`, `rw`, `apply`, and
 //!   Trait method contracts / `#law` obligations.
 
-use crate::ledger::{AxiomEntry, FailureRecord, ProofRecord, TrustLedger};
+use crate::ledger::{AxiomEntry, FailureRecord, ObligationStatus, ProofRecord, TrustLedger};
 use crate::smt::{SmtSolver, SmtVc, check_vc, encode_formal_expr_smt};
 use crate::spec_ir::SpecModule;
 use std::collections::{BTreeMap, BTreeSet};
@@ -187,6 +187,13 @@ pub fn check_proof_kernel(
             reason: ax.reason.clone(),
             module: spec.module_name.clone(),
         });
+        ledger.record_obligation(
+            format!("axiom::{}", ax.name),
+            "proof-kernel",
+            ObligationStatus::TrustedAxiom,
+            ax.reason.clone(),
+            None,
+        );
     }
 
     // K4: Cross-check ghost erasure against VerifiedModule Body IR if present.
@@ -299,12 +306,23 @@ pub fn check_proof_kernel(
         deps.remove(&l.name);
         lemma_deps.insert(l.name.clone(), deps);
     }
+    let mut cyclic_lemmas: BTreeSet<String> = BTreeSet::new();
     if let Some(cycle) = find_cycle(&lemma_deps) {
+        for c in &cycle {
+            cyclic_lemmas.insert(c.clone());
+        }
         violations.push(KernelViolation::K6CircularLemmaDependency { cycle });
     }
 
-    // Fail-closed: every K3/K4/K6/K7 violation MUST be recorded in TrustLedger.failures!
+    // Fail-closed: every K3/K4/K6/K7 violation MUST be recorded in TrustLedger.obligations & failures!
     for v in &violations {
+        ledger.record_obligation(
+            format!("proof_kernel::{}", spec.module_name),
+            "proof-kernel",
+            ObligationStatus::Failed,
+            v.to_string(),
+            None,
+        );
         ledger.failures.push(FailureRecord {
             obligation: format!("proof_kernel::{}", spec.module_name),
             phase: "proof-kernel".to_owned(),
@@ -324,17 +342,51 @@ pub fn check_proof_kernel(
         }
     }
 
-    let axiom_names: BTreeSet<String> = spec.axioms.iter().map(|a| a.name.clone()).collect();
-    let mut proved_lemmas: BTreeSet<String> = axiom_names.clone();
+    // Seed proved theorem table with declared `#axiom` statements (never bare names!).
+    let mut proved_theorems: BTreeMap<String, ProvedTheorem> = BTreeMap::new();
+    for ax in &spec.axioms {
+        proved_theorems.insert(
+            ax.name.clone(),
+            ProvedTheorem {
+                params: ax.params.iter().map(|(n, _)| n.clone()).collect(),
+                requires: Vec::new(),
+                ensures: vec![ax.prop.clone()],
+            },
+        );
+    }
 
-    // K1 + K2 + K8: Check every `#lemma`.
+    // K1 + K2 + K8: Check every `#lemma` (ALL ensures clauses!).
     for lemma in &spec.lemmas {
-        match check_single_lemma(lemma, &models, &proved_lemmas, solver, strict) {
-            Ok(rec) => {
-                proved_lemmas.insert(lemma.name.clone());
+        if cyclic_lemmas.contains(&lemma.name) {
+            continue;
+        }
+        match check_single_lemma(lemma, &models, &proved_theorems, solver, strict) {
+            Ok((rec, status)) => {
+                proved_theorems.insert(
+                    lemma.name.clone(),
+                    ProvedTheorem {
+                        params: lemma.params.iter().map(|(n, _)| n.clone()).collect(),
+                        requires: lemma.requires.clone(),
+                        ensures: lemma.ensures.clone(),
+                    },
+                );
+                ledger.record_obligation(
+                    rec.obligation.clone(),
+                    "proof-kernel",
+                    status,
+                    format!("checked by {}", rec.engine),
+                    None,
+                );
                 ledger.kernel_checked_lemmas.push(rec);
             }
             Err(v) => {
+                ledger.record_obligation(
+                    format!("lemma::{}", lemma.name),
+                    "proof-kernel",
+                    ObligationStatus::Failed,
+                    v.to_string(),
+                    None,
+                );
                 ledger.failures.push(FailureRecord {
                     obligation: format!("lemma::{}", lemma.name),
                     phase: "proof-kernel".to_owned(),
@@ -364,12 +416,33 @@ pub fn check_proof_kernel(
             body_expr: None,
             span: law.span,
         };
-        match check_single_lemma(&synthetic, &models, &proved_lemmas, solver, strict) {
-            Ok(rec) => {
-                proved_lemmas.insert(law.name.clone());
+        match check_single_lemma(&synthetic, &models, &proved_theorems, solver, strict) {
+            Ok((rec, status)) => {
+                proved_theorems.insert(
+                    law.name.clone(),
+                    ProvedTheorem {
+                        params: law.params.iter().map(|(n, _)| n.clone()).collect(),
+                        requires: Vec::new(),
+                        ensures: vec![law.prop.clone()],
+                    },
+                );
+                ledger.record_obligation(
+                    rec.obligation.clone(),
+                    "trait-law",
+                    status,
+                    format!("checked by {}", rec.engine),
+                    None,
+                );
                 ledger.kernel_checked_lemmas.push(rec);
             }
             Err(v) => {
+                ledger.record_obligation(
+                    synthetic.name.clone(),
+                    "trait-law",
+                    ObligationStatus::Failed,
+                    v.to_string(),
+                    None,
+                );
                 ledger.failures.push(FailureRecord {
                     obligation: synthetic.name,
                     phase: "trait-law".to_owned(),
@@ -397,6 +470,13 @@ pub fn check_proof_kernel(
                             req_model.name, tc.trait_name
                         ),
                     };
+                    ledger.record_obligation(
+                        format!("trait_impl::{}::{}", ib.trait_name, ib.target_type),
+                        "trait-contract",
+                        ObligationStatus::Failed,
+                        v.to_string(),
+                        None,
+                    );
                     ledger.failures.push(FailureRecord {
                         obligation: format!("trait_impl::{}::{}", ib.trait_name, ib.target_type),
                         phase: "trait-contract".to_owned(),
@@ -412,13 +492,21 @@ pub fn check_proof_kernel(
     violations
 }
 
+/// Verified statement of an already-checked lemma, law, axiom, or local `have` hypothesis.
+#[derive(Clone, Debug)]
+struct ProvedTheorem {
+    params: Vec<String>,
+    requires: Vec<FormalExpr>,
+    ensures: Vec<FormalExpr>,
+}
+
 fn check_single_lemma(
     lemma: &LemmaDecl,
     models: &BTreeMap<String, &ModelFnDecl>,
-    proved: &BTreeSet<String>,
+    proved: &BTreeMap<String, ProvedTheorem>,
     solver: SmtSolver,
     strict: bool,
-) -> Result<ProofRecord, KernelViolation> {
+) -> Result<(ProofRecord, ObligationStatus), KernelViolation> {
     // K2: Reject bare recursive body without termination proof (`#lemma impossible() -> Proof<False> { impossible() }`).
     if let Some(body) = &lemma.body_expr {
         let mut calls = BTreeSet::new();
@@ -436,11 +524,17 @@ fn check_single_lemma(
         });
     }
 
-    // K1: Reject empty proof when ensures claims `false` or has no valid construction.
-    if lemma.ensures.is_empty() && lemma.proof.is_empty() {
+    // K1: Reject missing ensures or missing proof derivation.
+    if lemma.ensures.is_empty() {
         return Err(KernelViolation::K1UnconstructedProof {
             name: lemma.name.clone(),
-            reason: "lemma declares neither an `ensures` proposition nor a proof term".to_owned(),
+            reason: "lemma missing `ensures` goal".to_owned(),
+        });
+    }
+    if lemma.proof.is_empty() {
+        return Err(KernelViolation::K1UnconstructedProof {
+            name: lemma.name.clone(),
+            reason: "lemma missing `#proof { ... }` derivation".to_owned(),
         });
     }
 
@@ -457,49 +551,58 @@ fn check_single_lemma(
         }
     }
 
-    let Some(goal) = lemma.ensures.first() else {
-        return Err(KernelViolation::K1UnconstructedProof {
-            name: lemma.name.clone(),
-            reason: "lemma missing `ensures` goal".to_owned(),
-        });
-    };
-
-    if lemma.proof.is_empty() {
-        return Err(KernelViolation::K1UnconstructedProof {
-            name: lemma.name.clone(),
-            reason: "lemma missing `#proof { ... }` derivation".to_owned(),
-        });
-    }
-
-    // Execute K8 proof-term checker on the step list.
+    // Execute K8 proof-term checker on EVERY `ensures` clause (never silently drop `ensures[1..]`).
     let mut step_count = 0usize;
     let mut used_smt_alethe = false;
-    check_proof_steps(
-        &lemma.name,
-        &lemma.params,
-        &lemma.requires,
-        goal,
-        &lemma.proof,
-        models,
-        proved,
-        None,
-        solver,
-        strict,
-        &mut step_count,
-        &mut used_smt_alethe,
-    )?;
+    let mut used_smt_trusted = false;
+    for goal in &lemma.ensures {
+        check_proof_steps(
+            &lemma.name,
+            &lemma.params,
+            &lemma.requires,
+            goal,
+            &lemma.proof,
+            models,
+            proved,
+            None,
+            solver,
+            strict,
+            &mut step_count,
+            &mut used_smt_alethe,
+            &mut used_smt_trusted,
+        )?;
+    }
 
-    Ok(ProofRecord {
-        obligation: format!("lemma::{}", lemma.name),
-        engine: if used_smt_alethe {
-            "kernel+alethe".to_owned()
-        } else {
-            "zil-proof-kernel".to_owned()
+    let (engine, status, proof_object_checked) = if used_smt_trusted {
+        (
+            format!("kernel+{}", solver.name()),
+            ObligationStatus::ProvedSmtTrusted,
+            false,
+        )
+    } else if used_smt_alethe {
+        (
+            "kernel+alethe".to_owned(),
+            ObligationStatus::ProvedAlethe,
+            true,
+        )
+    } else {
+        (
+            "zil-proof-kernel".to_owned(),
+            ObligationStatus::ProvedKernel,
+            true,
+        )
+    };
+
+    Ok((
+        ProofRecord {
+            obligation: format!("lemma::{}", lemma.name),
+            engine,
+            steps: step_count.max(1),
+            vacuity_checked: true,
+            proof_object_checked,
         },
-        steps: step_count.max(1),
-        vacuity_checked: true,
-        proof_object_checked: true,
-    })
+        status,
+    ))
 }
 
 /// Induction context carrying the strict structural sub-term IH `(var, head, tail)`.
@@ -518,12 +621,13 @@ fn check_proof_steps(
     goal: &FormalExpr,
     steps: &[ProofStep],
     models: &BTreeMap<String, &ModelFnDecl>,
-    proved: &BTreeSet<String>,
+    proved: &BTreeMap<String, ProvedTheorem>,
     ind_ctx: Option<&InductCtx>,
     solver: SmtSolver,
     strict: bool,
     step_count: &mut usize,
     used_smt_alethe: &mut bool,
+    used_smt_trusted: &mut bool,
 ) -> Result<(), KernelViolation> {
     if steps.is_empty() {
         return Err(KernelViolation::K8ProofStepFailed {
@@ -532,11 +636,16 @@ fn check_proof_steps(
         });
     }
 
-    for step in steps {
+    let mut cur_goal = goal.clone();
+    let mut local_hyps: Vec<FormalExpr> = requires.to_vec();
+    let mut local_proved: BTreeMap<String, ProvedTheorem> = proved.clone();
+
+    for (idx, step) in steps.iter().enumerate() {
         *step_count += 1;
+        let is_last = idx + 1 == steps.len();
         match step {
             ProofStep::Refl => {
-                let norm = normalize_expr(goal, models, &BTreeMap::new(), None);
+                let norm = normalize_expr(&cur_goal, models, &BTreeMap::new(), None);
                 if is_refl_eq(&norm) {
                     return Ok(());
                 }
@@ -569,20 +678,25 @@ fn check_proof_steps(
                     });
                 }
                 // 1. Base case: substitute `var -> []` (`EmptySeq`).
-                let base_goal = subst_var(goal, var, &FormalExpr::EmptySeq);
+                let base_goal = subst_var(&cur_goal, var, &FormalExpr::EmptySeq);
+                let base_hyps: Vec<FormalExpr> = local_hyps
+                    .iter()
+                    .map(|h| subst_var(h, var, &FormalExpr::EmptySeq))
+                    .collect();
                 check_proof_steps(
                     lemma_name,
                     params,
-                    requires,
+                    &base_hyps,
                     &base_goal,
                     base,
                     models,
-                    proved,
+                    &local_proved,
                     None,
                     solver,
                     strict,
                     step_count,
                     used_smt_alethe,
+                    used_smt_trusted,
                 )?;
 
                 // 2. Step case: substitute `var -> [head] ++ tail`, granting strict sub-term IH on `tail`!
@@ -595,8 +709,12 @@ fn check_proof_steps(
                     )])),
                     rhs: Box::new(FormalExpr::Ident(tail_var.clone())),
                 };
-                let step_goal = subst_var(goal, var, &cons_expr);
-                let ih_goal = subst_var(goal, var, &FormalExpr::Ident(tail_var.clone()));
+                let step_goal = subst_var(&cur_goal, var, &cons_expr);
+                let step_hyps: Vec<FormalExpr> = local_hyps
+                    .iter()
+                    .map(|h| subst_var(h, var, &cons_expr))
+                    .collect();
+                let ih_goal = subst_var(&cur_goal, var, &FormalExpr::Ident(tail_var.clone()));
                 let ctx = InductCtx {
                     ind_var: var.clone(),
                     tail_var,
@@ -605,16 +723,17 @@ fn check_proof_steps(
                 check_proof_steps(
                     lemma_name,
                     params,
-                    requires,
+                    &step_hyps,
                     &step_goal,
                     ind_step,
                     models,
-                    proved,
+                    &local_proved,
                     Some(&ctx),
                     solver,
                     strict,
                     step_count,
                     used_smt_alethe,
+                    used_smt_trusted,
                 )?;
                 return Ok(());
             }
@@ -642,20 +761,21 @@ fn check_proof_steps(
                     };
                     let mut assumptions = BTreeMap::new();
                     assumptions.insert(expr_key(expr), assume_val);
-                    let reduced = normalize_expr(goal, models, &assumptions, ind_ctx);
+                    let reduced = normalize_expr(&cur_goal, models, &assumptions, ind_ctx);
                     check_proof_steps(
                         lemma_name,
                         params,
-                        requires,
+                        &local_hyps,
                         &reduced,
                         branch_steps,
                         models,
-                        proved,
+                        &local_proved,
                         ind_ctx,
                         solver,
                         strict,
                         step_count,
                         used_smt_alethe,
+                        used_smt_trusted,
                     )?;
                 }
                 if !(saw_true && saw_false) {
@@ -688,7 +808,7 @@ fn check_proof_steps(
                         ),
                     });
                 }
-                let norm = normalize_expr(goal, models, &BTreeMap::new(), Some(ctx));
+                let norm = normalize_expr(&cur_goal, models, &BTreeMap::new(), Some(ctx));
                 if is_refl_eq(&norm) {
                     return Ok(());
                 }
@@ -699,17 +819,110 @@ fn check_proof_steps(
                     ),
                 });
             }
-            ProofStep::Apply { lemma, .. } | ProofStep::Rw { lemma, .. } => {
-                if !proved.contains(lemma) {
+            ProofStep::Apply { lemma, args } => {
+                let Some(thm) = local_proved.get(lemma) else {
                     return Err(KernelViolation::K1UnconstructedProof {
                         name: lemma_name.to_owned(),
                         reason: format!("proof references unproved or unknown lemma `{lemma}`"),
                     });
+                };
+                if args.len() != thm.params.len() {
+                    return Err(KernelViolation::K8ProofStepFailed {
+                        lemma: lemma_name.to_owned(),
+                        reason: format!(
+                            "`apply {lemma}` arity mismatch: expected {} argument(s), got {}",
+                            thm.params.len(),
+                            args.len()
+                        ),
+                    });
+                }
+                // Instantiate theorem preconditions & postconditions with simultaneous substitution.
+                for req in &thm.requires {
+                    let inst_req = subst_many(req, &thm.params, args);
+                    let req_norm = normalize_expr(&inst_req, models, &BTreeMap::new(), ind_ctx);
+                    let req_ok = is_refl_eq(&req_norm)
+                        || local_hyps
+                            .iter()
+                            .any(|h| exprs_equiv(h, &inst_req, models, ind_ctx));
+                    if !req_ok {
+                        return Err(KernelViolation::K8ProofStepFailed {
+                            lemma: lemma_name.to_owned(),
+                            reason: format!(
+                                "`apply {lemma}` failed: instantiated precondition `{inst_req:?}` is not satisfied"
+                            ),
+                        });
+                    }
+                }
+                let matched = thm.ensures.iter().any(|ens| {
+                    let inst_ens = subst_many(ens, &thm.params, args);
+                    exprs_equiv(&inst_ens, &cur_goal, models, ind_ctx)
+                });
+                if !matched {
+                    return Err(KernelViolation::K8ProofStepFailed {
+                        lemma: lemma_name.to_owned(),
+                        reason: format!(
+                            "`apply {lemma}` failed: instantiated theorem statement does not entail goal `{cur_goal:?}`"
+                        ),
+                    });
                 }
                 return Ok(());
             }
+            ProofStep::Rw { lemma, reverse } => {
+                let Some(thm) = local_proved.get(lemma) else {
+                    return Err(KernelViolation::K1UnconstructedProof {
+                        name: lemma_name.to_owned(),
+                        reason: format!("`rw` references unproved or unknown lemma `{lemma}`"),
+                    });
+                };
+                if !thm.requires.is_empty() {
+                    return Err(KernelViolation::K8ProofStepFailed {
+                        lemma: lemma_name.to_owned(),
+                        reason: format!(
+                            "`rw {lemma}` cannot use conditional lemma with preconditions"
+                        ),
+                    });
+                }
+                let eq_rule = thm.ensures.iter().find_map(|e| match e {
+                    FormalExpr::Binary {
+                        op: FormalBinOp::Eq,
+                        lhs,
+                        rhs,
+                    } => Some(if *reverse {
+                        (rhs.as_ref(), lhs.as_ref())
+                    } else {
+                        (lhs.as_ref(), rhs.as_ref())
+                    }),
+                    _ => None,
+                });
+                let Some((pat, rep)) = eq_rule else {
+                    return Err(KernelViolation::K8ProofStepFailed {
+                        lemma: lemma_name.to_owned(),
+                        reason: format!("`rw {lemma}` requires an equational (`==`) theorem"),
+                    });
+                };
+                let rewritten = rewrite_with_pattern(&cur_goal, &thm.params, pat, rep);
+                if rewritten == cur_goal {
+                    return Err(KernelViolation::K8ProofStepFailed {
+                        lemma: lemma_name.to_owned(),
+                        reason: format!(
+                            "`rw {lemma}` did not match any subexpression in goal `{cur_goal:?}`"
+                        ),
+                    });
+                }
+                cur_goal = rewritten;
+                if is_last
+                    && is_refl_eq(&normalize_expr(
+                        &cur_goal,
+                        models,
+                        &BTreeMap::new(),
+                        ind_ctx,
+                    ))
+                {
+                    return Ok(());
+                }
+            }
             ProofStep::Smt => {
-                let vc = build_lemma_smt_vc(lemma_name, params, requires, goal);
+                let vc = build_lemma_smt_vc(lemma_name, params, &local_hyps, &cur_goal);
                 let res = check_vc(&vc, solver, strict);
                 if !res.is_proved(strict) {
                     return Err(KernelViolation::K8ProofStepFailed {
@@ -724,6 +937,8 @@ fn check_proof_steps(
                 }
                 if res.alethe_report.is_some() {
                     *used_smt_alethe = true;
+                } else {
+                    *used_smt_trusted = true;
                 }
                 return Ok(());
             }
@@ -734,13 +949,43 @@ fn check_proof_steps(
                         reason: "`calc` requires at least 2 expressions".to_owned(),
                     });
                 }
+                let norm_goal = normalize_expr(&cur_goal, models, &BTreeMap::new(), ind_ctx);
+                let FormalExpr::Binary {
+                    op: FormalBinOp::Eq,
+                    lhs: goal_lhs,
+                    rhs: goal_rhs,
+                } = &norm_goal
+                else {
+                    return Err(KernelViolation::K8ProofStepFailed {
+                        lemma: lemma_name.to_owned(),
+                        reason: format!("`calc` requires an equality goal, got `{norm_goal:?}`"),
+                    });
+                };
+                let first_norm = normalize_expr(&chain[0], models, &BTreeMap::new(), ind_ctx);
+                let last_norm = normalize_expr(
+                    chain.last().expect("len >= 2"),
+                    models,
+                    &BTreeMap::new(),
+                    ind_ctx,
+                );
+                if first_norm != *goal_lhs.as_ref() || last_norm != *goal_rhs.as_ref() {
+                    return Err(KernelViolation::K8ProofStepFailed {
+                        lemma: lemma_name.to_owned(),
+                        reason: format!(
+                            "`calc` chain endpoints ({first_norm:?} == {last_norm:?}) do not match goal ({goal_lhs:?} == {goal_rhs:?})"
+                        ),
+                    });
+                }
                 for pair in chain.windows(2) {
                     let eq = FormalExpr::Binary {
                         op: FormalBinOp::Eq,
                         lhs: Box::new(pair[0].clone()),
                         rhs: Box::new(pair[1].clone()),
                     };
-                    let vc = build_lemma_smt_vc(lemma_name, params, requires, &eq);
+                    if is_refl_eq(&normalize_expr(&eq, models, &BTreeMap::new(), ind_ctx)) {
+                        continue;
+                    }
+                    let vc = build_lemma_smt_vc(lemma_name, params, &local_hyps, &eq);
                     let res = check_vc(&vc, solver, strict);
                     if !res.is_proved(strict) {
                         return Err(KernelViolation::K8ProofStepFailed {
@@ -750,35 +995,57 @@ fn check_proof_steps(
                     }
                     if res.alethe_report.is_some() {
                         *used_smt_alethe = true;
+                    } else {
+                        *used_smt_trusted = true;
                     }
                 }
                 return Ok(());
             }
-            ProofStep::Have { prop, by, .. } => {
+            ProofStep::Have { name, prop, by } => {
                 check_proof_steps(
                     lemma_name,
                     params,
-                    requires,
+                    &local_hyps,
                     prop,
                     by,
                     models,
-                    proved,
+                    &local_proved,
                     ind_ctx,
                     solver,
                     strict,
                     step_count,
                     used_smt_alethe,
+                    used_smt_trusted,
                 )?;
+                local_hyps.push(prop.clone());
+                if !name.is_empty() {
+                    local_proved.insert(
+                        name.clone(),
+                        ProvedTheorem {
+                            params: Vec::new(),
+                            requires: Vec::new(),
+                            ensures: vec![prop.clone()],
+                        },
+                    );
+                }
             }
             ProofStep::Assert(e) => {
-                let vc = build_lemma_smt_vc(lemma_name, params, requires, e);
-                let res = check_vc(&vc, solver, strict);
-                if !res.is_proved(strict) {
-                    return Err(KernelViolation::K8ProofStepFailed {
-                        lemma: lemma_name.to_owned(),
-                        reason: "proof `assert` failed SMT verification".to_owned(),
-                    });
+                if !is_refl_eq(&normalize_expr(e, models, &BTreeMap::new(), ind_ctx)) {
+                    let vc = build_lemma_smt_vc(lemma_name, params, &local_hyps, e);
+                    let res = check_vc(&vc, solver, strict);
+                    if !res.is_proved(strict) {
+                        return Err(KernelViolation::K8ProofStepFailed {
+                            lemma: lemma_name.to_owned(),
+                            reason: "proof `assert` failed SMT verification".to_owned(),
+                        });
+                    }
+                    if res.alethe_report.is_some() {
+                        *used_smt_alethe = true;
+                    } else {
+                        *used_smt_trusted = true;
+                    }
                 }
+                local_hyps.push(e.clone());
             }
             ProofStep::Consume(_) => {}
         }
@@ -787,6 +1054,201 @@ fn check_proof_steps(
         lemma: lemma_name.to_owned(),
         reason: "proof steps did not conclude goal".to_owned(),
     })
+}
+
+fn subst_many(expr: &FormalExpr, params: &[String], args: &[FormalExpr]) -> FormalExpr {
+    // Two-pass substitution using fresh sentinel identifiers prevents capture/aliasing
+    // when swapping parameter names (e.g. `apply comm(b, a)`).
+    let mut cur = expr.clone();
+    for (i, p) in params.iter().enumerate() {
+        cur = subst_var(&cur, p, &FormalExpr::Ident(format!("__zil_ksubst_{i}__")));
+    }
+    for (i, a) in args.iter().enumerate() {
+        cur = subst_var(&cur, &format!("__zil_ksubst_{i}__"), a);
+    }
+    cur
+}
+
+fn exprs_equiv(
+    a: &FormalExpr,
+    b: &FormalExpr,
+    models: &BTreeMap<String, &ModelFnDecl>,
+    ind_ctx: Option<&InductCtx>,
+) -> bool {
+    let na = normalize_expr(a, models, &BTreeMap::new(), ind_ctx);
+    let nb = normalize_expr(b, models, &BTreeMap::new(), ind_ctx);
+    if na == nb {
+        return true;
+    }
+    if let (
+        FormalExpr::Binary {
+            op: FormalBinOp::Eq,
+            lhs: al,
+            rhs: ar,
+        },
+        FormalExpr::Binary {
+            op: FormalBinOp::Eq,
+            lhs: bl,
+            rhs: br,
+        },
+    ) = (&na, &nb)
+        && al == br
+        && ar == bl
+    {
+        return true;
+    }
+    false
+}
+
+fn match_pattern(
+    pat: &FormalExpr,
+    target: &FormalExpr,
+    pat_vars: &BTreeSet<&str>,
+    bindings: &mut BTreeMap<String, FormalExpr>,
+) -> bool {
+    if let FormalExpr::Ident(name) = pat
+        && pat_vars.contains(name.as_str())
+    {
+        if let Some(prev) = bindings.get(name) {
+            return prev == target;
+        }
+        bindings.insert(name.clone(), target.clone());
+        return true;
+    }
+    match (pat, target) {
+        (FormalExpr::Bool(a), FormalExpr::Bool(b)) => a == b,
+        (FormalExpr::Int(a), FormalExpr::Int(b)) => a == b,
+        (FormalExpr::Str(a), FormalExpr::Str(b)) => a == b,
+        (FormalExpr::Ident(a), FormalExpr::Ident(b)) => a == b,
+        (FormalExpr::EmptySeq, FormalExpr::EmptySeq) => true,
+        (FormalExpr::Unary { op: op1, expr: e1 }, FormalExpr::Unary { op: op2, expr: e2 }) => {
+            op1 == op2 && match_pattern(e1, e2, pat_vars, bindings)
+        }
+        (
+            FormalExpr::Binary {
+                op: op1,
+                lhs: l1,
+                rhs: r1,
+            },
+            FormalExpr::Binary {
+                op: op2,
+                lhs: l2,
+                rhs: r2,
+            },
+        ) => {
+            op1 == op2
+                && match_pattern(l1, l2, pat_vars, bindings)
+                && match_pattern(r1, r2, pat_vars, bindings)
+        }
+        (
+            FormalExpr::Call {
+                callee: c1,
+                args: a1,
+            },
+            FormalExpr::Call {
+                callee: c2,
+                args: a2,
+            },
+        ) => {
+            c1 == c2
+                && a1.len() == a2.len()
+                && a1
+                    .iter()
+                    .zip(a2)
+                    .all(|(x, y)| match_pattern(x, y, pat_vars, bindings))
+        }
+        (
+            FormalExpr::MethodCall {
+                receiver: r1,
+                method: m1,
+                args: a1,
+            },
+            FormalExpr::MethodCall {
+                receiver: r2,
+                method: m2,
+                args: a2,
+            },
+        ) => {
+            m1 == m2
+                && a1.len() == a2.len()
+                && match_pattern(r1, r2, pat_vars, bindings)
+                && a1
+                    .iter()
+                    .zip(a2)
+                    .all(|(x, y)| match_pattern(x, y, pat_vars, bindings))
+        }
+        (FormalExpr::Field { base: b1, name: n1 }, FormalExpr::Field { base: b2, name: n2 }) => {
+            n1 == n2 && match_pattern(b1, b2, pat_vars, bindings)
+        }
+        (FormalExpr::Deref(a), FormalExpr::Deref(b)) => match_pattern(a, b, pat_vars, bindings),
+        (FormalExpr::ListLit(a), FormalExpr::ListLit(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(x, y)| match_pattern(x, y, pat_vars, bindings))
+        }
+        _ => false,
+    }
+}
+
+fn rewrite_with_pattern(
+    expr: &FormalExpr,
+    params: &[String],
+    pat: &FormalExpr,
+    rep: &FormalExpr,
+) -> FormalExpr {
+    let pat_vars: BTreeSet<&str> = params.iter().map(String::as_str).collect();
+    let mut bindings = BTreeMap::new();
+    if match_pattern(pat, expr, &pat_vars, &mut bindings) {
+        let bound_params: Vec<String> = bindings.keys().cloned().collect();
+        let bound_args: Vec<FormalExpr> = bindings.values().cloned().collect();
+        return subst_many(rep, &bound_params, &bound_args);
+    }
+    match expr {
+        FormalExpr::Unary { op, expr: inner } => FormalExpr::Unary {
+            op: *op,
+            expr: Box::new(rewrite_with_pattern(inner, params, pat, rep)),
+        },
+        FormalExpr::Binary { op, lhs, rhs } => FormalExpr::Binary {
+            op: *op,
+            lhs: Box::new(rewrite_with_pattern(lhs, params, pat, rep)),
+            rhs: Box::new(rewrite_with_pattern(rhs, params, pat, rep)),
+        },
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => FormalExpr::If {
+            cond: Box::new(rewrite_with_pattern(cond, params, pat, rep)),
+            then_br: Box::new(rewrite_with_pattern(then_br, params, pat, rep)),
+            else_br: Box::new(rewrite_with_pattern(else_br, params, pat, rep)),
+        },
+        FormalExpr::Call { callee, args } => FormalExpr::Call {
+            callee: callee.clone(),
+            args: args
+                .iter()
+                .map(|a| rewrite_with_pattern(a, params, pat, rep))
+                .collect(),
+        },
+        FormalExpr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => FormalExpr::MethodCall {
+            receiver: Box::new(rewrite_with_pattern(receiver, params, pat, rep)),
+            method: method.clone(),
+            args: args
+                .iter()
+                .map(|a| rewrite_with_pattern(a, params, pat, rep))
+                .collect(),
+        },
+        FormalExpr::ListLit(xs) => FormalExpr::ListLit(
+            xs.iter()
+                .map(|x| rewrite_with_pattern(x, params, pat, rep))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 fn build_lemma_smt_vc(
@@ -1316,4 +1778,87 @@ fn find_cycle(graph: &BTreeMap<String, BTreeSet<String>>) -> Option<Vec<String>>
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zil_base::{FileId, ModuleId, SourceUnit};
+
+    fn run_kernel(src: &str) -> (Vec<KernelViolation>, TrustLedger) {
+        let su = SourceUnit::new(FileId(1), ModuleId(1), "kernel_test.zil", src);
+        let parsed = zil_syntax::parse(&su);
+        assert!(parsed.is_ok(), "parse failed: {:?}", parsed.diagnostics);
+        let spec = crate::spec_ir::lower_spec_module("kernel_test", &parsed.module, &[])
+            .expect("lower spec");
+        let mut ledger = TrustLedger::default();
+        let v = check_proof_kernel(&spec, None, SmtSolver::Z3, false, &mut ledger);
+        (v, ledger)
+    }
+
+    #[test]
+    fn p0_2_cannot_prove_false_using_unrelated_lemma_or_rw_or_calc_or_second_ensures() {
+        // GPT-6 exact counterexample: `apply identity(x)` MUST NOT prove `ensures false`!
+        let bad_apply = r#"
+#lemma identity(x: i64) {
+    ensures x == x
+    #proof { refl }
+}
+#lemma unrelated(x: i64) {
+    ensures false
+    #proof { apply identity(x) }
+}
+"#;
+        let (v, l) = run_kernel(bad_apply);
+        assert!(
+            !v.is_empty() && !l.is_clean(),
+            "apply identity(x) must NOT prove false"
+        );
+
+        // Multi-ensures: second `ensures false` MUST NOT be dropped!
+        let bad_multi = r#"
+#lemma two_goals(x: i64) {
+    ensures x == x
+    ensures false
+    #proof { refl }
+}
+"#;
+        let (v, l) = run_kernel(bad_multi);
+        assert!(
+            !v.is_empty() && !l.is_clean(),
+            "second ensures false must be rejected"
+        );
+
+        // `calc` whose endpoints do not match the goal MUST be rejected!
+        let bad_calc = r#"
+#lemma bad_calc_goal(x: i64, y: i64) {
+    ensures x == y
+    #proof {
+        calc { x == x }
+    }
+}
+"#;
+        let (v, l) = run_kernel(bad_calc);
+        assert!(
+            !v.is_empty() && !l.is_clean(),
+            "calc with mismatched endpoints must be rejected"
+        );
+
+        // Valid `apply` matching instantiated theorem statement MUST pass!
+        let good_apply = r#"
+#lemma identity(x: i64) {
+    ensures x == x
+    #proof { refl }
+}
+#lemma apply_ok(y: i64) {
+    ensures y == y
+    #proof { apply identity(y) }
+}
+"#;
+        let (v, l) = run_kernel(good_apply);
+        assert!(
+            v.is_empty() && l.is_clean(),
+            "valid apply must succeed: {v:?}"
+        );
+    }
 }

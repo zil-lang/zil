@@ -16,13 +16,13 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zil_base::ResultCategory;
 use zil_driver::{
-    CompileOptions, NativeBackend, ProveCliOptions, ProveOptions, SmtSolver, Stage,
-    VerificationLevel, compile_path, prove_path, prove_source,
+    CompileOptions, NativeBackend, ObligationStatus, ProveCliOptions, ProveOptions, ProveVerdict,
+    SmtSolver, Stage, VerificationLevel, compile_path, prove_path, prove_source,
 };
 use zil_prove::{
-    DomainReadFootprint, ExtractedProducerModel, LeanProofReceipt, ProtocolCheckOptions,
+    ComparatorError, DomainReadFootprint, LeanProofReceipt, PROTOCOL_EXTRACTOR_ADAPTER_LOC,
     StateVersionTracker, TrustLedger, check_domain_stability, check_k3_strict_positivity,
-    check_spec_fidelity, lower_spec_module, verify_lean_receipt, verify_three_party_chunk_protocol,
+    check_spec_fidelity, lower_spec_module, run_lean_verifier, verify_lean_receipt,
 };
 
 fn unique_temp_dir(prefix: &str) -> PathBuf {
@@ -45,7 +45,7 @@ fn repo_root() -> PathBuf {
 }
 
 // ============================================================================
-// B1: First-Class Theorems, Trait Laws, K1–K8 Kernel & Lean 4 Comparator
+// B1: First-Class Theorems, Trait Laws, K1–K8 Kernel & Hardened Lean 4 Comparator
 // ============================================================================
 
 #[test]
@@ -119,11 +119,14 @@ pub fn main() -> i64 {
         .proved
         .as_ref()
         .unwrap_or_else(|| panic!("proved module: diags={:?}", rep.diagnostics));
-    assert!(
-        rep.is_proved(),
-        "B1 must prove cleanly under strict cvc5+Alethe; failures: {:?}",
-        proved.trust_ledger.failures
+    assert_eq!(
+        rep.verdict(),
+        Some(ProveVerdict::Proved),
+        "B1 must prove cleanly under strict cvc5+Alethe; failures={:?}, obligations={:?}",
+        proved.trust_ledger.failures,
+        proved.trust_ledger.obligations
     );
+    assert_eq!(proved.metrics.verifier_adapter_loc, 0);
     assert!(
         proved.trust_ledger.kernel_checked_lemmas.len() >= 2,
         "expected wanted_split + Combiner::assoc kernel-checked: {:?}",
@@ -138,34 +141,90 @@ pub fn main() -> i64 {
         "expected exported Lean 4 theorem(s)"
     );
 
-    // Check real `.lean` file written to disk and test 4-Check Lean Comparator!
+    // Check real `.lean` file written to disk and test ALL 5 hardened Lean Comparator checks!
     let thm = &proved.exported_lean[0];
     assert!(thm.file_path.is_file(), "exported .lean file must exist");
     let lean_text = fs::read_to_string(&thm.file_path).expect("read lean file");
     assert!(lean_text.contains("theorem wanted_split"));
 
-    // Honest receipt passes all 4 checks.
     let honest = LeanProofReceipt {
         theorem_name: thm.name.clone(),
         checked_statement: thm.canonical_statement.clone(),
         checked_defs_fp: thm.transitive_defs_fp.clone(),
+        checked_file_sha256: thm.lean_source_sha256.clone(),
         used_axioms: vec!["propext".to_owned(), "Quot.sound".to_owned()],
         exit_code: 0,
+        executed_lean_binary: true,
     };
     assert!(verify_lean_receipt(thm, &honest).is_ok());
 
-    // Tampered receipts rejected:
+    // P1 Attack 0a: mismatched theorem name MUST be rejected!
+    let mut wrong_name = honest.clone();
+    wrong_name.theorem_name = "different_theorem".to_owned();
+    assert!(matches!(
+        verify_lean_receipt(thm, &wrong_name),
+        Err(ComparatorError::TheoremNameMismatch { .. })
+    ));
+
+    // P1 Attack 0b: unexecuted hand-constructed receipt MUST be rejected!
+    let mut unexecuted = honest.clone();
+    unexecuted.executed_lean_binary = false;
+    assert!(matches!(
+        verify_lean_receipt(thm, &unexecuted),
+        Err(ComparatorError::UnverifiedExecution)
+    ));
+
+    // P1 Attacks 1-3: sorryAx, weakened statement, tampered defs FP!
     let mut with_sorry = honest.clone();
     with_sorry.used_axioms.push("sorryAx".to_owned());
-    assert!(verify_lean_receipt(thm, &with_sorry).is_err());
+    assert!(matches!(
+        verify_lean_receipt(thm, &with_sorry),
+        Err(ComparatorError::ForbiddenAxiom { .. })
+    ));
 
     let mut weakened = honest.clone();
     weakened.checked_statement = "True".to_owned();
-    assert!(verify_lean_receipt(thm, &weakened).is_err());
+    assert!(matches!(
+        verify_lean_receipt(thm, &weakened),
+        Err(ComparatorError::StatementMismatch { .. })
+    ));
 
     let mut bad_fp = honest.clone();
     bad_fp.checked_defs_fp = "0000".to_owned();
-    assert!(verify_lean_receipt(thm, &bad_fp).is_err());
+    assert!(matches!(
+        verify_lean_receipt(thm, &bad_fp),
+        Err(ComparatorError::DefinitionFingerprintMismatch { .. })
+    ));
+
+    // P1 Live L4 check: when `lean` binary is absent on PATH, `run_lean_verifier` MUST return
+    // `LeanBinaryNotFound` and `--mode lean` MUST return `ProveVerdict::Incomplete` (NEVER faking Proved!).
+    if Command::new("lean").arg("--version").output().is_err() {
+        assert!(matches!(
+            run_lean_verifier(thm),
+            Err(ComparatorError::LeanBinaryNotFound { .. })
+        ));
+        let mut l4_opts = opts.clone();
+        l4_opts.prove.level = VerificationLevel::Lean;
+        let l4_rep = prove_source("b1_l4_honest", src, None, &l4_opts);
+        assert_eq!(
+            l4_rep.verdict(),
+            Some(ProveVerdict::Incomplete),
+            "L4 mode without installed `lean` binary MUST be Incomplete (never fake Proved!)"
+        );
+        assert!(!l4_rep.is_proved());
+    }
+
+    // P1 Attack 4 & 5: tampered disk file & deleted disk file MUST be rejected!
+    fs::write(&thm.file_path, "-- tampered\n").expect("tamper lean file");
+    assert!(matches!(
+        verify_lean_receipt(thm, &honest),
+        Err(ComparatorError::ExportedFileTampered { .. })
+    ));
+    fs::remove_file(&thm.file_path).expect("delete lean file");
+    assert!(matches!(
+        verify_lean_receipt(thm, &honest),
+        Err(ComparatorError::ExportedFileMissing { .. })
+    ));
 
     println!(
         "[B1] PROVED (strict=cvc5+Alethe): kernel_lemmas={}, smt_alethe={}, lean_exported={}, metrics={:?}",
@@ -184,6 +243,45 @@ fn b1_adversarial_kernel_k1_to_k8_and_sidecar_rejections() {
     opts.prove.level = VerificationLevel::Smt;
     opts.prove.solver = SmtSolver::Z3;
 
+    // P0-2 GPT-6 EXACT counterexample: `apply identity(x)` MUST NOT prove `ensures false`!
+    let p0_2_false = r#"
+#lemma identity(x: i64) {
+    ensures x == x
+    #proof { refl }
+}
+#lemma unrelated(x: i64) {
+    ensures false
+    #proof { apply identity(x) }
+}
+pub fn main() -> i64 { return 0 }
+"#;
+    let r = prove_source("p0_2_false", p0_2_false, None, &opts);
+    assert!(
+        !r.is_proved(),
+        "P0-2: apply identity(x) MUST NEVER prove `ensures false`!"
+    );
+
+    // P0-2 Multi-ensures: second `ensures false` MUST NOT be dropped!
+    let p0_2_multi = r#"
+#lemma two_ensures(x: i64) {
+    ensures x == x
+    ensures false
+    #proof { refl }
+}
+pub fn main() -> i64 { return 0 }
+"#;
+    assert!(!prove_source("p0_2_multi", p0_2_multi, None, &opts).is_proved());
+
+    // P0-2 `calc` chain with mismatched endpoints MUST be rejected!
+    let p0_2_calc = r#"
+#lemma bad_calc(x: i64, y: i64) {
+    ensures x == y
+    #proof { calc { x == x } }
+}
+pub fn main() -> i64 { return 0 }
+"#;
+    assert!(!prove_source("p0_2_calc", p0_2_calc, None, &opts).is_proved());
+
     // K2: Non-terminating self-recursion `impossible() -> Proof<False> { impossible() }` MUST be rejected!
     let k2_loop = r#"
 #lemma impossible() -> Proof<False> {
@@ -194,11 +292,7 @@ fn b1_adversarial_kernel_k1_to_k8_and_sidecar_rejections() {
 }
 pub fn main() -> i64 { return 0 }
 "#;
-    let r = prove_source("k2_loop", k2_loop, None, &opts);
-    assert!(
-        !r.is_proved(),
-        "K2 must reject self-recursive lemma `impossible()`"
-    );
+    assert!(!prove_source("k2_loop", k2_loop, None, &opts).is_proved());
 
     // K2: Non-decreasing induction hypothesis `ih(a)` instead of `ih(tail)` MUST be rejected!
     let k2_bad_ih = r#"
@@ -216,23 +310,17 @@ pub fn main() -> i64 { return 0 }
 }
 pub fn main() -> i64 { return 0 }
 "#;
-    let r = prove_source("k2_bad_ih", k2_bad_ih, None, &opts);
-    assert!(
-        !r.is_proved(),
-        "K2 must reject non-strict-subterm IH `ih(a)`"
-    );
+    assert!(!prove_source("k2_bad_ih", k2_bad_ih, None, &opts).is_proved());
 
-    // K3: Negative inductive definition MUST be rejected!
+    // K3, K5, K6, K7 checks
     assert!(check_k3_strict_positivity("Bad", &["(Bad -> Prop)"]).is_err());
 
-    // K5: Stale state-bound proof after mutation MUST be rejected!
     let mut tracker = StateVersionTracker::default();
     let _v0 = tracker.bind_proof("p_sorted", "xs");
     assert!(tracker.check_proof_fresh("p_sorted").is_ok());
     tracker.record_mutation("xs");
     assert!(tracker.check_proof_fresh("p_sorted").is_err());
 
-    // K6: Mutual circular lemma dependency `lem_a <-> lem_b` MUST be rejected!
     let k6_cycle = r#"
 #lemma lem_a(x: i64) {
     ensures x == x
@@ -244,13 +332,8 @@ pub fn main() -> i64 { return 0 }
 }
 pub fn main() -> i64 { return 0 }
 "#;
-    let r = prove_source("k6_cycle", k6_cycle, None, &opts);
-    assert!(
-        !r.is_proved(),
-        "K6 must reject circular mutual lemmas lem_a <-> lem_b"
-    );
+    assert!(!prove_source("k6_cycle", k6_cycle, None, &opts).is_proved());
 
-    // K7: Wrapping `#ghost linear` resource inside duplicable `Proof<FdPerm>` MUST be rejected!
     let k7_dup = r#"
 #ghost linear struct FdPerm {
     fd: i32;
@@ -260,30 +343,23 @@ pub fn sneaky(x: i64, ghost p: Proof<FdPerm>) -> i64 {
 }
 pub fn main() -> i64 { return sneaky(1, ghost 0) }
 "#;
-    let r = prove_source("k7_dup", k7_dup, None, &opts);
-    assert!(
-        !r.is_proved(),
-        "K7 must reject wrapping linear ghost resource FdPerm in duplicable Proof<...>"
-    );
+    assert!(!prove_source("k7_dup", k7_dup, None, &opts).is_proved());
 
-    // Sidecar orphan rule: `.zilp` attaching `#spec` to nonexistent foreign function MUST be rejected!
+    // Sidecar orphan rule & `#axiom` prohibition
     let base_src = "pub fn local_fn(x: i64) -> i64 { return x }\npub fn main() -> i64 { return local_fn(1) }\n";
     let orphan_sidecar = "#spec foreign_mod.other_fn { ensures result == 0 }\n";
-    let r = prove_source("orphan_test", base_src, Some(orphan_sidecar), &opts);
-    assert!(
-        r.status != ResultCategory::Success,
-        "orphan .zilp proof targeting undeclared/foreign item must be rejected"
+    assert_ne!(
+        prove_source("orphan_test", base_src, Some(orphan_sidecar), &opts).status,
+        ResultCategory::Success
     );
-
-    // Sidecar `#axiom` prohibition: `.zilp` introducing `#axiom` MUST be rejected!
     let axiom_sidecar = "#axiom sneaky_ax { ensures false }\n";
-    let r = prove_source("axiom_sidecar_test", base_src, Some(axiom_sidecar), &opts);
-    assert!(
-        r.status != ResultCategory::Success,
-        ".zilp sidecar must NEVER be allowed to introduce #axiom"
+    assert_ne!(
+        prove_source("axiom_sidecar_test", base_src, Some(axiom_sidecar), &opts).status,
+        ResultCategory::Success
     );
 
-    // SpecIR Fidelity check: dropping a spec from lowered SpecModule MUST be caught!
+    // P0-2 Content-Level SpecIR Fidelity: replacing an `ensures` expression with `false` while
+    // keeping declaration & clause counts IDENTICAL MUST be rejected!
     let unit = zil_base::SourceUnit::new(
         zil_base::FileId(0),
         zil_base::ModuleId(0),
@@ -295,15 +371,52 @@ pub fn main() -> i64 { return sneaky(1, ghost 0) }
         .expect("parse");
     let mut lowered = lower_spec_module("fid", &parsed, &[]).expect("lower");
     assert!(check_spec_fidelity(&parsed, &[], &lowered).is_ok());
-    lowered.specs.clear(); // Simulate silent spec drop!
+    // Mutate content WITHOUT changing counts!
+    lowered.specs[0].clauses[0] =
+        zil_syntax::formal::FormalClause::Ensures(zil_syntax::formal::FormalExpr::Bool(false));
     assert!(
         check_spec_fidelity(&parsed, &[], &lowered).is_err(),
-        "SpecIR fidelity check must reject silently dropped #spec"
+        "P0-2: SpecIR content fidelity MUST reject mutated proposition with identical counts!"
+    );
+
+    // P0-2 Fail-Closed TrustLedger: Truncated / Unknown / Unsupported / Unproved NEVER clean!
+    for bad_status in [
+        ObligationStatus::Truncated,
+        ObligationStatus::Unknown,
+        ObligationStatus::Unsupported,
+        ObligationStatus::Unproved,
+    ] {
+        let mut ledger = TrustLedger::default();
+        ledger.record_obligation("test_ob", "test", bad_status, "incomplete", None);
+        assert!(ledger.failures.is_empty());
+        assert!(
+            !ledger.is_clean(),
+            "TrustLedger with {bad_status:?} and 0 failures MUST NOT be clean!"
+        );
+        assert_eq!(
+            ledger.verdict(VerificationLevel::Smt, false),
+            ProveVerdict::Incomplete
+        );
+    }
+
+    // P0-3 Semantic Alethe: invalid resolution (`x = 1`, `x >= 0` -> `(cl)`) MUST be rejected!
+    let invalid_alethe = r#"
+(assume a0 (= x 1))
+(assume a1 (>= x 0))
+(step t1 (cl) :rule resolution :premises (a0 a1))
+"#;
+    assert!(
+        zil_prove::alethe::verify_alethe_proof(
+            invalid_alethe,
+            &["(= x 1)".to_owned(), "(>= x 0)".to_owned()]
+        )
+        .is_err(),
+        "P0-3: invalid Alethe resolution MUST be rejected!"
     );
 }
 
 // ============================================================================
-// B2: Native ArithCert + Dual Vec.at_mut Swap & Proof<P> Isolation
+// B2: Native ArithCert + Dual Vec.at_mut Swap, Proof<P> Isolation & P0-1 Soundness
 // ============================================================================
 
 #[test]
@@ -339,11 +452,8 @@ pub fn main() -> i64 {
     v.push(20)
     v.push(30)
     v.push(40)
-    // Swap indices 0 and 3 via chained Farkas certificate -> [40, 20, 30, 10]
     swap_chained(v~, 0, 2, 3)
-    // Swap indices 1 and 2 via scaled Farkas certificate (2*1 - 2*2 = -2 <= -1) -> [40, 30, 20, 10]
     swap_scaled(v~, 1, 2)
-    // Expect 40 + 2 = 42 if v[0]==40, v[1]==30, v[2]==20, v[3]==10!
     if v.at(0).* == 40 && v.at(1).* == 30 && v.at(2).* == 20 && v.at(3).* == 10 {
         return 42
     }
@@ -375,9 +485,7 @@ pub fn main() -> i64 {
         "native swap_chained + swap_scaled binary must return exact swapped exit code 42"
     );
 
-    // 2. Security Boundary Test: `Proof<i != j>` (a Layer-2 ghost parameter!) MUST NEVER
-    //    authorize simultaneous `v.at_mut(i)` & `v.at_mut(j)` in Layer 1 without a genuine
-    //    Layer-1 checked `ArithCert`!
+    // 2. Security Boundary Test: `Proof<i != j>` MUST NEVER authorize Layer-1 dual `Vec.at_mut`!
     let bypass_attempt = r#"
 fn try_bypass(v: Vec<i64>~, i: i64, j: i64, ghost distinct: Proof<i != j>) {
     let a = v.at_mut(i)
@@ -398,96 +506,46 @@ pub fn main() -> i64 {
     fs::write(&bypass_path, bypass_attempt).expect("write bypass.zil");
     let mut check_opts = CompileOptions::default();
     check_opts.stop_after = Stage::Verify;
-    let bypass_rep = compile_path(&bypass_path, &check_opts);
     assert_eq!(
-        bypass_rep.status,
+        compile_path(&bypass_path, &check_opts).status,
         ResultCategory::SafeReject,
-        "Layer 1 MUST reject dual Vec.at_mut when only Layer-2 Proof<i != j> is supplied without ArithCert!"
+        "Layer 1 MUST reject dual Vec.at_mut when only Layer-2 Proof<i != j> is supplied!"
+    );
+
+    // 3. P0-1 GPT-6 Reassignment Soundness Counterexample (`var d = 0; let s = 1; let x = s + d; d = s`):
+    //    `d == x == 1` at runtime; Layer 1 MUST reject dual `v.at_mut(d)` / `v.at_mut(x)`!
+    let p0_1_repro = r#"
+fn alias_reassign(v: Vec<i64>~) {
+    var d: i64 = 0
+    let s: i64 = 1
+    let x: i64 = s + d
+    d = s
+    let a = v.at_mut(d)
+    let b = v.at_mut(x)
+    a.* = 10
+    b.* = 20
+}
+pub fn main() -> i64 { return 0 }
+"#;
+    let p0_1_path = dir.join("p0_1_repro.zil");
+    fs::write(&p0_1_path, p0_1_repro).expect("write p0_1_repro.zil");
+    assert_eq!(
+        compile_path(&p0_1_path, &check_opts).status,
+        ResultCategory::SafeReject,
+        "P0-1: Layer 1 MUST reject unsound dual Vec.at_mut after `x = s + d; d = s`!"
     );
 
     println!(
-        "[B2] PASS: native swap_chained + swap_scaled executed -> exit=42; Proof<i != j> bypass REJECTED by Layer 1"
+        "[B2] PASS: native swap_chained + swap_scaled executed -> exit=42; Proof<i != j> bypass AND P0-1 reassignment aliasing BOTH REJECTED by Layer 1"
     );
     let _ = fs::remove_dir_all(&dir);
 }
 
 // ============================================================================
-// B3: Real `examples/mainline/zui-vlist/` Benchmark + Patched L3 Strict + Mutations
+// B3: Real `examples/mainline/zui-vlist/` Benchmark + Real `.zil` Source Mutations
 // ============================================================================
 
-#[test]
-fn b3_real_zui_bug_detection_and_patched_strict_alethe_proof() {
-    let zui_dir = repo_root().join("examples/mainline/zui-vlist");
-    let zui_main = zui_dir.join("main.zil");
-    assert!(zui_main.is_file(), "real zui-vlist/main.zil must exist");
-
-    // Part A: Run L2 `--mode bounded` on the REAL UNMODIFIED `examples/mainline/zui-vlist/main.zil`!
-    let mut bounded_opts = ProveCliOptions::default();
-    bounded_opts.prove = ProveOptions {
-        level: VerificationLevel::Bounded,
-        bounded_steps: 12,
-        solver: SmtSolver::Z3,
-        strict: false,
-        export_lean_dir: None,
-        require_empty_catalog_done: true,
-    };
-    let raw_rep = prove_path(&zui_main, &bounded_opts);
-    let raw_proved = raw_rep.proved.as_ref().expect("unmodified ZUI report");
-    assert!(
-        !raw_rep.is_proved(),
-        "unmodified ZUI must fail L2 bounded check due to real bugs"
-    );
-
-    let caught_prefix_overflow = raw_proved
-        .trust_ledger
-        .failures
-        .iter()
-        .any(|f| f.obligation.contains("has_item_prefix_digits") && f.phase == "no-trap-arith");
-    let caught_empty_catalog =
-        raw_proved.trust_ledger.failures.iter().any(|f| {
-            f.obligation.contains("empty_catalog_completion") && f.phase == "async-protocol"
-        });
-    assert!(
-        caught_prefix_overflow,
-        "L2 bounded MUST catch search.zil:54 `5 + digits.len()` overflow in real unmodified ZUI! Failures: {:?}",
-        raw_proved.trust_ledger.failures
-    );
-    assert!(
-        caught_empty_catalog,
-        "L2 bounded MUST catch search.zil empty-catalog missing completion in real unmodified ZUI!"
-    );
-    println!(
-        "[B3-A] Unmodified real ZUI (program_loc={}, spec_loc=0): CAUGHT real search.zil:54 overflow + empty_catalog_completion ({} total L2 findings in {}ms)",
-        raw_proved.metrics.program_loc,
-        raw_proved.trust_ledger.failures.len(),
-        raw_proved.metrics.prove_ms
-    );
-
-    // Part B: Copy real ZUI to temp dir, apply the two real bug fixes in `search.zil`, attach
-    //         `search.zilp` + `event_loop.zilp` sidecars (ZERO edits to `examples/mainline/zui-vlist/`!),
-    //         and verify FULL L3 `--strict` (`cvc5 --produce-proofs --proof-format-mode=alethe`)!
-    let tmp = unique_temp_dir("zil_b3_patched_zui");
-    copy_dir_files(&zui_dir, &tmp);
-
-    let search_path = tmp.join("search.zil");
-    let orig_search = fs::read_to_string(&search_path).expect("read copied search.zil");
-    let patched_search = orig_search
-        .replace(
-            "if label_bytes.len() < 5 + digits.len() {",
-            "if label_bytes.len() < 5 || label_bytes.len() - 5 < digits.len() {",
-        )
-        .replace(
-            "    while cursor < total {",
-            "    if total == 0 {\n        var empty_batch: Vec<i64> = Vec.new()\n        if !on_chunk(gen, empty_batch, true) {\n            aborted = true\n            return false\n        }\n        return true\n    }\n\n    while cursor < total {",
-        );
-    assert_ne!(
-        orig_search, patched_search,
-        "both ZUI fixes must apply cleanly"
-    );
-    fs::write(&search_path, patched_search).expect("write patched search.zil");
-
-    // Sibling `.zilp` sidecar for `search.zil`: business model + split lemma + 3-party protocol + no_trap!
-    let search_zilp = r#"
+const ZUI_SEARCH_ZILP: &str = r#"
 #model fn wanted(xs: Seq<CatalogItem>, q: String) -> Seq<i64> {
     xs.filter(x => matches_query(x, q)).map(x => x.id)
 }
@@ -547,17 +605,70 @@ fn b3_real_zui_bug_detection_and_patched_strict_alethe_proof() {
     ensures_cancel contribution(metrics.tasks_cancelled) == 1
 }
 "#;
-    fs::write(tmp.join("search.zilp"), search_zilp).expect("write search.zilp");
 
-    // Sibling `.zilp` sidecar for `event_loop.zil`: independent consumer & host settlement spec!
-    let event_loop_zilp = r#"
+const ZUI_EVENT_LOOP_ZILP: &str = r#"
 #spec apply_search_update {
     ensures result == old(self.is_gen_active(gen))
     ensures self.matches.seq() == old(self.matches.seq()) ++ (if result { old(batch.seq()) } else { [] })
     ensures self.searching == (old(self.searching) && !(result && done))
 }
 "#;
-    fs::write(tmp.join("event_loop.zilp"), event_loop_zilp).expect("write event_loop.zilp");
+
+fn run_zui_source_mutation(
+    patched_dir: &Path,
+    label: &str,
+    rel_file: &str,
+    mutate: impl FnOnce(&str) -> String,
+) {
+    let mdir = unique_temp_dir(&format!("zil_b3_mut_{label}"));
+    copy_dir_files(patched_dir, &mdir);
+    let target_file = mdir.join(rel_file);
+    let orig = fs::read_to_string(&target_file).expect("read target file for mutation");
+    let mutated = mutate(&orig);
+    assert_ne!(
+        orig, mutated,
+        "mutation `{label}` must actually modify `{rel_file}`"
+    );
+    fs::write(&target_file, mutated).expect("write mutated file");
+
+    let mut opts = ProveCliOptions::default();
+    opts.prove = ProveOptions {
+        level: VerificationLevel::Smt,
+        bounded_steps: 12,
+        solver: SmtSolver::Z3,
+        strict: false,
+        export_lean_dir: None,
+        require_empty_catalog_done: true,
+    };
+    let rep = prove_path(&mdir.join("main.zil"), &opts);
+    // Mutation must still parse/typecheck (testing Layer-2 detection, not a syntax typo!)
+    // and MUST be rejected by Layer-2 verification!
+    assert!(
+        rep.proved.is_some(),
+        "real source mutation `{label}` should compile through Layer 1 so Layer 2 rejects it; diags={:?}",
+        rep.diagnostics
+    );
+    assert!(
+        !rep.is_proved(),
+        "P0-4: REAL `.zil`/`.zilp` source mutation `{label}` MUST BE REJECTED by Layer 2! verdict={:?}",
+        rep.verdict()
+    );
+    let _ = fs::remove_dir_all(&mdir);
+}
+
+#[test]
+fn b3_real_zui_bug_detection_and_patched_strict_alethe_proof() {
+    let zui_dir = repo_root().join("examples/mainline/zui-vlist");
+    let zui_main = zui_dir.join("main.zil");
+    assert!(zui_main.is_file(), "real zui-vlist/main.zil must exist");
+
+    // Part A: Same-Obligation Baseline Comparison!
+    // Copy UNMODIFIED real ZUI with the EXACT SAME `.zilp` sidecars & L3 `--strict` options as B3-B.
+    let unpatched_tmp = unique_temp_dir("zil_b3_unpatched_same_obs");
+    copy_dir_files(&zui_dir, &unpatched_tmp);
+    fs::write(unpatched_tmp.join("search.zilp"), ZUI_SEARCH_ZILP).expect("write search.zilp");
+    fs::write(unpatched_tmp.join("event_loop.zilp"), ZUI_EVENT_LOOP_ZILP)
+        .expect("write event_loop.zilp");
 
     let mut strict_opts = ProveCliOptions::default();
     strict_opts.prove = ProveOptions {
@@ -569,123 +680,292 @@ fn b3_real_zui_bug_detection_and_patched_strict_alethe_proof() {
         require_empty_catalog_done: true,
     };
 
+    let raw_rep = prove_path(&unpatched_tmp.join("main.zil"), &strict_opts);
+    let raw_proved = raw_rep.proved.as_ref().expect("unpatched ZUI report");
+    assert_eq!(
+        raw_rep.verdict(),
+        Some(ProveVerdict::Failed),
+        "unmodified ZUI MUST FAIL on the exact same L3 --strict obligation set!"
+    );
+    let caught_prefix_overflow = raw_proved
+        .trust_ledger
+        .failures
+        .iter()
+        .any(|f| f.obligation.contains("has_item_prefix_digits") && f.phase == "no-trap-arith");
+    let caught_empty_catalog =
+        raw_proved.trust_ledger.failures.iter().any(|f| {
+            f.obligation.contains("empty_catalog_completion") && f.phase == "async-protocol"
+        });
+    assert!(
+        caught_prefix_overflow,
+        "L3 --strict MUST catch search.zil:54 `5 + digits.len()` overflow! failures={:?}",
+        raw_proved.trust_ledger.failures
+    );
+    assert!(
+        caught_empty_catalog,
+        "L3 --strict MUST catch search.zil empty-catalog missing completion! failures={:?}",
+        raw_proved.trust_ledger.failures
+    );
+    assert_eq!(
+        raw_proved.metrics.program_loc, 1487,
+        "unmodified ZUI program_loc must be exact 1487 (never subtracting .zilp!)"
+    );
+    println!(
+        "[B3-A] Unmodified real ZUI (same L3 --strict obligations, program_loc={}): CAUGHT search.zil:54 overflow + empty_catalog_completion ({} failures in {}ms)",
+        raw_proved.metrics.program_loc,
+        raw_proved.trust_ledger.failures.len(),
+        raw_proved.metrics.prove_ms
+    );
+    let _ = fs::remove_dir_all(&unpatched_tmp);
+
+    // Part B: Patched copy of real ZUI (`examples/mainline/zui-vlist/` untouched!) + exact same `.zilp`
+    //         sidecars under FULL L3 `--strict` (`cvc5 --produce-proofs --proof-format-mode=alethe` +
+    //         our semantic Alethe verifier)!
+    let tmp = unique_temp_dir("zil_b3_patched_zui");
+    copy_dir_files(&zui_dir, &tmp);
+
+    let search_path = tmp.join("search.zil");
+    let orig_search = fs::read_to_string(&search_path).expect("read copied search.zil");
+    let patched_search = orig_search
+        .replace(
+            "if label_bytes.len() < 5 + digits.len() {",
+            "if label_bytes.len() < 5 || label_bytes.len() - 5 < digits.len() {",
+        )
+        .replace(
+            "    while cursor < total {",
+            "    if total == 0 {\n        var empty_batch: Vec<i64> = Vec.new()\n        if !on_chunk(gen, empty_batch, true) {\n            aborted = true\n            return false\n        }\n        return true\n    }\n\n    while cursor < total {",
+        );
+    assert_ne!(orig_search, patched_search, "both ZUI fixes must apply");
+    fs::write(&search_path, patched_search).expect("write patched search.zil");
+    fs::write(tmp.join("search.zilp"), ZUI_SEARCH_ZILP).expect("write search.zilp");
+    fs::write(tmp.join("event_loop.zilp"), ZUI_EVENT_LOOP_ZILP).expect("write event_loop.zilp");
+
     let patched_main = tmp.join("main.zil");
     let patched_rep = prove_path(&patched_main, &strict_opts);
     let patched_proved = patched_rep.proved.as_ref().expect("patched ZUI report");
-    assert!(
-        patched_rep.is_proved(),
-        "Patched ZUI with .zilp sidecars MUST pass full L3 --strict (cvc5+Alethe)! Failures: {:?}",
-        patched_proved.trust_ledger.failures
-    );
     assert_eq!(
-        patched_rep.sidecar_files.len(),
-        2,
-        "must load search.zilp + event_loop.zilp"
+        patched_rep.verdict(),
+        Some(ProveVerdict::Proved),
+        "Patched ZUI with .zilp sidecars MUST pass full L3 --strict (semantic Alethe)! failures={:?}, incomplete={:?}",
+        patched_proved.trust_ledger.failures,
+        patched_proved
+            .trust_ledger
+            .obligations
+            .iter()
+            .filter(|o| o.status.is_unproved_or_incomplete())
+            .collect::<Vec<_>>()
     );
+    assert_eq!(patched_rep.sidecar_files.len(), 2);
     assert!(
-        patched_proved.trust_ledger.smt_checked_proofs.len() >= 7,
-        "expected >= 7 Alethe proof-checked VCs, got {}",
+        patched_proved.trust_ledger.smt_checked_proofs.len() >= 12,
+        "expected >= 12 semantic Alethe proof-checked VCs (no_trap + producer + consumer + 3-party), got {}",
         patched_proved.trust_ledger.smt_checked_proofs.len()
     );
     assert_eq!(patched_proved.trust_ledger.smt_trusted_vcs.len(), 0);
-    assert!(
-        patched_proved.trust_ledger.kernel_checked_lemmas.len() >= 2,
-        "expected wanted_split + OrderedChunks audited by kernel"
-    );
-
-    // Also verify normal `zil check` on the patched ZUI succeeds cleanly (ignoring `.zilp`!)
-    let mut normal_check = CompileOptions::default();
-    normal_check.stop_after = Stage::Verify;
-    let chk = compile_path(&patched_main, &normal_check);
-    assert_eq!(chk.status, ResultCategory::Success);
-
-    println!(
-        "[B3-B] Patched ZUI PROVED (L3 --strict cvc5+Alethe): kernel_lemmas={}, alethe_checked={}, unsafe={}/{}, metrics={:?}",
-        patched_proved.trust_ledger.kernel_checked_lemmas.len(),
-        patched_proved.trust_ledger.smt_checked_proofs.len(),
+    assert_eq!(
         patched_proved
             .trust_ledger
-            .unsafe_obligations
-            .iter()
-            .filter(|u| u.proved)
-            .count(),
-        patched_proved.trust_ledger.unsafe_obligations.len(),
+            .count_by_status(ObligationStatus::Truncated),
+        0
+    );
+    assert_eq!(
+        patched_proved
+            .trust_ledger
+            .count_by_status(ObligationStatus::Unsupported),
+        0
+    );
+    assert_eq!(
+        patched_proved.metrics.program_loc, 1495,
+        "patched ZUI program_loc must be exact 1495 (NOT 1436!)"
+    );
+    assert_eq!(patched_proved.metrics.spec_loc, 45);
+    assert_eq!(patched_proved.metrics.manual_proof_loc, 14);
+    assert_eq!(
+        patched_proved.metrics.verifier_adapter_loc, PROTOCOL_EXTRACTOR_ADAPTER_LOC,
+        "honest non-zero verifier_adapter_loc disclosure required"
+    );
+    assert_eq!(patched_proved.metrics.unproved_obligations, 0);
+
+    // Normal `zil check` ignores `.zilp` and succeeds cleanly!
+    let mut normal_check = CompileOptions::default();
+    normal_check.stop_after = Stage::Verify;
+    assert_eq!(
+        compile_path(&patched_main, &normal_check).status,
+        ResultCategory::Success
+    );
+
+    println!(
+        "[B3-B] Patched ZUI PROVED (L3 --strict semantic Alethe): kernel_lemmas={}, alethe_checked={}, metrics={:?}",
+        patched_proved.trust_ledger.kernel_checked_lemmas.len(),
+        patched_proved.trust_ledger.smt_checked_proofs.len(),
         patched_proved.metrics
     );
 
-    // Part C: Adversarial Protocol & Domain Stability Mutations (all 5 must be REJECTED!)
-    let popts = ProtocolCheckOptions {
-        solver: SmtSolver::Z3,
-        strict: false,
-        bounded_depth: None,
-        require_empty_catalog_done: true,
-    };
-    let clean_model = ExtractedProducerModel {
-        fn_name: "run_chunked_search".to_owned(),
-        sends_empty_done_when_zero: true,
-        checks_own_gen: true,
-        allows_cancel_after_done: false,
-        cleanup_calls_on_chunk: false,
-        has_chunk_loop: true,
-        has_yield: true,
-    };
+    // Part C: ALL 11 REAL `.zil` / `.zilp` SOURCE-LEVEL MUTATIONS (NO struct-field shortcuts!)
+    // 1. Remove empty-catalog guard in `search.zil`
+    run_zui_source_mutation(&tmp, "no_empty_done", "search.zil", |s| {
+        s.replace(
+            "    if total == 0 {\n        var empty_batch: Vec<i64> = Vec.new()\n        if !on_chunk(gen, empty_batch, true) {\n            aborted = true\n            return false\n        }\n        return true\n    }\n\n",
+            "",
+        )
+    });
+    // 2. Wrong generation in `is_gen_active(gen + 1u64)` in `search.zil`
+    run_zui_source_mutation(&tmp, "wrong_gen_check", "search.zil", |s| {
+        s.replacen("is_gen_active(gen)", "is_gen_active(gen + 1u64)", 1)
+    });
+    // 3. Remove `if cursor < total` guard before `yield_now()` (allows cancel AFTER done=true!)
+    run_zui_source_mutation(&tmp, "cancel_after_done", "search.zil", |s| {
+        s.replace(
+            "        if cursor < total {\n            yield_now()",
+            "        if total >= 0 {\n            yield_now()",
+        )
+    });
+    // 4a. Rogue extra `on_chunk` inside `defer { ... }` in real ZUI `search.zil`:
+    //     ZIL's Layer-1 async checker already rejects suspending `dyn Fn` inside `defer` (`E-LOOP-CONTROL`)!
+    {
+        let mdir = unique_temp_dir("zil_b3_mut_defer_l1");
+        copy_dir_files(&tmp, &mdir);
+        let sp = mdir.join("search.zil");
+        let s = fs::read_to_string(&sp).expect("read search.zil");
+        let mutated = s.replace(
+            "        metrics.tasks_finished += 1\n    }",
+            "        let _ = on_chunk(gen, Vec.new(), false)\n        metrics.tasks_finished += 1\n    }",
+        );
+        fs::write(&sp, mutated).expect("write mutated search.zil");
+        let rep = prove_path(&mdir.join("main.zil"), &strict_opts);
+        assert!(
+            !rep.is_proved() && rep.diagnostics.iter().any(|d| d.code == "E-LOOP-CONTROL"),
+            "suspending `on_chunk` in `defer` must be rejected by Layer 1 E-LOOP-CONTROL; diags={:?}",
+            rep.diagnostics
+        );
+        let _ = fs::remove_dir_all(&mdir);
+    }
+    // 4b. Real `.zil` source mutation with a `with sync` `on_chunk` called inside `defer`
+    //     (passes Layer 1 cleanly, MUST be rejected by Layer 2 `no_delivery_in_cleanup`!):
+    {
+        let sync_defer_src = r#"
+fn on_chunk(gen: u64, batch: Vec<i64>, done: bool) -> bool with sync {
+    return gen > 0u64 && done && batch.len() >= 0
+}
 
-    // Mutation 1: empty catalog sends no completion event
-    let mut m1 = clean_model.clone();
-    m1.sends_empty_done_when_zero = false;
-    let mut l1 = TrustLedger::default();
-    let mut a1 = 0;
-    verify_three_party_chunk_protocol(&m1, &popts, &mut l1, &mut a1);
-    assert!(
-        !l1.is_clean(),
-        "mutation 1 (empty catalog no done) must fail"
-    );
+pub fn run_chunked_search(gen: u64) -> bool {
+    defer {
+        let _ = on_chunk(gen, Vec.new(), false)
+    }
+    let b: Vec<i64> = Vec.new()
+    if !on_chunk(gen, b, true) {
+        return false
+    }
+    return true
+}
 
-    // Mutation 2: checks wrong generation in `is_gen_active(other_gen)`
-    let mut m2 = clean_model.clone();
-    m2.checks_own_gen = false;
-    let mut l2 = TrustLedger::default();
-    verify_three_party_chunk_protocol(&m2, &popts, &mut l2, &mut a1);
-    assert!(!l2.is_clean(), "mutation 2 (wrong gen check) must fail");
+pub fn main() -> i64 {
+    let _ = run_chunked_search(1u64)
+    return 0
+}
+"#;
+        let rep = prove_source("b3_sync_defer_on_chunk", sync_defer_src, None, &strict_opts);
+        let proved = rep.proved.as_ref().unwrap_or_else(|| {
+            panic!(
+                "sync defer mutation should pass Layer 1; diags={:?}",
+                rep.diagnostics
+            )
+        });
+        assert!(
+            !rep.is_proved()
+                && proved.trust_ledger.failures.iter().any(|f| {
+                    f.obligation.contains("gen_check_and_cleanup_discipline")
+                        && f.counterexample
+                            .as_deref()
+                            .is_some_and(|c| c.contains("cleanup_called_on_chunk () Bool true"))
+                }),
+            "Layer 2 MUST reject `with sync` `on_chunk` inside `defer` with counterexample `cleanup_called_on_chunk = true`! failures={:?}",
+            proved.trust_ledger.failures
+        );
+    }
+    // 5. Corrupt inner loop element `batch.push(item.id)` -> `batch.push(0)` in `search.zil`
+    run_zui_source_mutation(&tmp, "corrupt_batch_push", "search.zil", |s| {
+        s.replace("batch.push(item.id)", "batch.push(0)")
+    });
+    // 6. Ignore rejected `on_chunk` return value in `search.zil`
+    run_zui_source_mutation(&tmp, "ignore_on_chunk_reject", "search.zil", |s| {
+        s.replace(
+            "        if !on_chunk(gen, batch, is_done) {\n            aborted = true\n            return false\n        }",
+            "        let _ = on_chunk(gen, batch, is_done)",
+        )
+    });
+    // 7. Trivial `return false` producer in `search.zil`
+    run_zui_source_mutation(&tmp, "trivial_return_false", "search.zil", |s| {
+        s.replace(
+            "    if total == 0 {",
+            "    return false\n    if total == 0 {",
+        )
+    });
+    // 8. Consumer `apply_search_update` swallows all chunks (`return true`) in `event_loop.zil`
+    run_zui_source_mutation(&tmp, "consumer_swallows_chunks", "event_loop.zil", |s| {
+        s.replace(
+            "        if self.closing || gen != self.query_gen {",
+            "        return true\n        if self.closing || gen != self.query_gen {",
+        )
+    });
+    // 9. Consumer `apply_search_update` pushes wrong item `self.matches.push(0)` in `event_loop.zil`
+    run_zui_source_mutation(&tmp, "consumer_corrupt_push", "event_loop.zil", |s| {
+        s.replace("self.matches.push(id)", "self.matches.push(0)")
+    });
+    // 10. Consumer `apply_search_update` omits `if done { self.searching = false }` in `event_loop.zil`
+    run_zui_source_mutation(&tmp, "consumer_no_clear_searching", "event_loop.zil", |s| {
+        s.replace(
+            "        if done {\n            self.searching = false\n        }",
+            "",
+        )
+    });
+    // 11. Protocol observer mutation: `assert g == gen` -> `assert false` in `search.zilp`
+    run_zui_source_mutation(&tmp, "protocol_assert_false", "search.zilp", |s| {
+        s.replace("assert g == gen", "assert false")
+    });
 
-    // Mutation 3: cancel allowed after final done=true chunk
-    let mut m3 = clean_model.clone();
-    m3.allows_cancel_after_done = true;
-    let mut l3 = TrustLedger::default();
-    verify_three_party_chunk_protocol(&m3, &popts, &mut l3, &mut a1);
-    assert!(!l3.is_clean(), "mutation 3 (post-done cancel) must fail");
-
-    // Mutation 4: defer cleanup issues rogue extra `on_chunk`
-    let mut m4 = clean_model.clone();
-    m4.cleanup_calls_on_chunk = true;
-    let mut l4 = TrustLedger::default();
-    verify_three_party_chunk_protocol(&m4, &popts, &mut l4, &mut a1);
-    assert!(
-        !l4.is_clean(),
-        "mutation 4 (cleanup rogue on_chunk) must fail"
-    );
-
-    // Mutation 5: 2-Step Domain Stability conflict (read across yield vs concurrent write!)
+    // 12. Scoped 2-Step Domain Stability check: unrelated `stable` MUST be REJECTED,
+    //     matching `stable catalog.items` accepted!
     let mut read_scopes = BTreeSet::new();
     read_scopes.insert("@r0.items".to_owned());
-    let fp = DomainReadFootprint {
+    let mut host_writes = BTreeSet::new();
+    host_writes.insert("@r0.items".to_owned());
+
+    let fp_none = DomainReadFootprint {
         function: "run_chunked_search".to_owned(),
-        read_scopes,
+        read_scopes: read_scopes.clone(),
         has_suspend_point: true,
         explicit_stable_clauses: Vec::new(),
     };
-    let mut host_writes = BTreeSet::new();
-    host_writes.insert("@r0.items".to_owned());
+    assert!(check_domain_stability(&fp_none, &host_writes).is_err());
+
+    let fp_unrelated = DomainReadFootprint {
+        function: "run_chunked_search".to_owned(),
+        read_scopes: read_scopes.clone(),
+        has_suspend_point: true,
+        explicit_stable_clauses: vec!["unrelated_obj.other_field".to_owned()],
+    };
     assert!(
-        check_domain_stability(&fp, &host_writes).is_err(),
-        "mutation 5 (concurrent write to read scope across yield) must fail stability check"
+        check_domain_stability(&fp_unrelated, &host_writes).is_err(),
+        "P0-4: unrelated `stable` declaration MUST NOT bypass conflicting `@r0.items` stability!"
     );
 
+    let fp_matching = DomainReadFootprint {
+        function: "run_chunked_search".to_owned(),
+        read_scopes,
+        has_suspend_point: true,
+        explicit_stable_clauses: vec!["catalog.items".to_owned()],
+    };
+    assert!(check_domain_stability(&fp_matching, &host_writes).is_ok());
+
+    println!(
+        "[B3-C] ALL 11 real .zil/.zilp source mutations + scoped stability checks REJECTED/VERIFIED!"
+    );
     let _ = fs::remove_dir_all(&tmp);
 }
 
 // ============================================================================
-// B4: Sequential `unsafe` + `#ghost linear` + `Drop`/`close` + FFI `has_nul`
+// B4: Path-Sensitive `unsafe` + `#ghost linear` + `Drop` & Sound FFI
 // ============================================================================
 
 #[test]
@@ -698,8 +978,8 @@ fn b4_unsafe_ghost_linear_drop_and_ffi_has_nul() {
         ..ProveOptions::default()
     };
 
-    // 1. Valid `File` with `#ghost linear struct FdPerm`, one-shot `#ghost consume self.perm`
-    //    in `File::close`, and FFI `open_c_path` with explicit `has_nul(buf)` precondition!
+    // Valid `File` + explicit external C ABI assumption `#spec c_open_stub` (disclosed in TrustLedger.axioms)
+    // + `open_c_path` wrapper proved from `c_open_stub` under L3 `--strict` semantic Alethe!
     let valid_src = r#"
 #ghost linear struct FdPerm {
     fd: i32;
@@ -707,14 +987,23 @@ fn b4_unsafe_ghost_linear_drop_and_ffi_has_nul() {
 
 extern "C" fn c_open_stub(p: i64) -> i32;
 
+#spec c_open_stub {
+    requires has_nul(p)
+    ensures result >= -1
+}
+
 pub struct File {
     pub fd: i32;
     ghost perm: FdPerm;
 }
 
 impl File {
-    pub fn close(self) -> i32 {
-        #ghost consume self.perm
+    pub fn close(self, flag: bool) -> i32 {
+        if flag {
+            #ghost consume self.perm
+        } else {
+            #ghost consume self.perm
+        }
         return self.fd
     }
 }
@@ -732,7 +1021,7 @@ pub fn open_c_path(buf: i64, len: i64) -> i32 {
 
 pub fn main() -> i64 {
     let f = File { fd: 3i32, ghost perm: 0 }
-    let _ = f.close()
+    let _ = f.close(true)
     return 0
 }
 "#;
@@ -741,52 +1030,117 @@ pub fn main() -> i64 {
         .proved
         .as_ref()
         .unwrap_or_else(|| panic!("b4 valid proved: diags={:?}", rep_ok.diagnostics));
-    assert!(
-        rep_ok.is_proved(),
-        "B4 valid File + open_c_path must prove under strict cvc5+Alethe! Failures: {:?}",
-        ok_mod.trust_ledger.failures
+    assert_eq!(
+        rep_ok.verdict(),
+        Some(ProveVerdict::Proved),
+        "B4 valid mutually-exclusive both-branch consume + sound FFI must prove under strict Alethe! failures={:?}, obligations={:?}",
+        ok_mod.trust_ledger.failures,
+        ok_mod.trust_ledger.obligations
     );
     assert!(
-        ok_mod.trust_ledger.unsafe_obligations.len() >= 2
-            && ok_mod
-                .trust_ledger
-                .unsafe_obligations
-                .iter()
-                .all(|u| u.proved),
-        "all unsafe/drop obligations must be proved: {:?}",
-        ok_mod.trust_ledger.unsafe_obligations
+        ok_mod
+            .trust_ledger
+            .axioms
+            .iter()
+            .any(|a| a.name.contains("c_open_stub")),
+        "external FFI assumption for c_open_stub MUST be transparently disclosed in TrustLedger.axioms"
     );
 
-    // 2. Mutation A: Double-close (double `#ghost consume self.perm`) MUST be rejected!
+    // P0-5 Mutation 1: Single-branch consume (`if flag { #ghost consume self.perm }`, missing else!) -> REJECTED!
+    let single_branch = valid_src.replace(
+        "        } else {\n            #ghost consume self.perm\n        }",
+        "        }",
+    );
+    assert!(
+        !prove_source("b4_single_branch", &single_branch, None, &opts).is_proved(),
+        "P0-5: single-branch consume MUST be rejected as leak on else path!"
+    );
+
+    // P0-5 Mutation 2: Early return before consume -> REJECTED!
+    let early_ret = valid_src.replace(
+        "        if flag {\n            #ghost consume self.perm\n        } else {\n            #ghost consume self.perm\n        }",
+        "        if flag {\n            return -1i32\n        }\n        #ghost consume self.perm",
+    );
+    assert!(
+        !prove_source("b4_early_ret", &early_ret, None, &opts).is_proved(),
+        "P0-5: early return before linear ghost consume MUST be rejected!"
+    );
+
+    // P0-5 Mutation 3: Double-consume -> REJECTED!
     let double_close = valid_src.replace(
-        "#ghost consume self.perm",
-        "#ghost consume self.perm\n        #ghost consume self.perm",
+        "        if flag {\n            #ghost consume self.perm\n        } else {\n            #ghost consume self.perm\n        }",
+        "        #ghost consume self.perm\n        #ghost consume self.perm",
     );
-    let rep_dbl = prove_source("b4_double_close", &double_close, None, &opts);
     assert!(
-        !rep_dbl.is_proved(),
-        "B4 mutation (double-close / double-consume of linear ghost resource) MUST be rejected!"
+        !prove_source("b4_double_close", &double_close, None, &opts).is_proved(),
+        "P0-5: double-consume MUST be rejected!"
     );
 
-    // 3. Mutation B: Resource leak (missing `#ghost consume self.perm`) MUST be rejected!
+    // P0-5 Mutation 4: Unconditional leak -> REJECTED!
     let leak_src = valid_src.replace("#ghost consume self.perm", "");
-    let rep_leak = prove_source("b4_leak", &leak_src, None, &opts);
     assert!(
-        !rep_leak.is_proved(),
-        "B4 mutation (unsettled linear ghost resource leak) MUST be rejected!"
+        !prove_source("b4_leak", &leak_src, None, &opts).is_proved(),
+        "P0-5: unconditional linear ghost leak MUST be rejected!"
     );
 
-    // 4. Mutation C: Missing `has_nul(buf)` precondition on C-string FFI MUST be rejected!
+    // P0-5 Mutation 5: Missing `has_nul(buf)` precondition -> REJECTED!
     let missing_nul = valid_src.replace("has_nul(buf) && ", "");
-    let rep_nul = prove_source("b4_missing_nul", &missing_nul, None, &opts);
     assert!(
-        !rep_nul.is_proved(),
-        "B4 mutation (missing has_nul precondition on open_c_path FFI) MUST be rejected!"
+        !prove_source("b4_missing_nul", &missing_nul, None, &opts).is_proved(),
+        "P0-5: missing has_nul(buf) precondition MUST be rejected!"
+    );
+
+    // P0-5 Mutation 6: GPT-6 exact counterexample — FFI wrapper with `ensures false` -> REJECTED!
+    let ensures_false = valid_src.replace(
+        "#spec open_c_path {\n    requires has_nul(buf) && raw_buf_valid(buf, len) && len > 0\n    ensures result >= -1\n}",
+        "#spec open_c_path {\n    requires has_nul(buf) && raw_buf_valid(buf, len) && len > 0\n    ensures false\n}",
+    );
+    assert!(
+        !prove_source("b4_ensures_false", &ensures_false, None, &opts).is_proved(),
+        "P0-5: FFI wrapper claiming `ensures false` MUST be rejected!"
+    );
+
+    // P0-5 Mutation 7: GPT-6 exact counterexample — FFI wrapper with NO `#spec` -> Incomplete (NOT clean!)!
+    let no_ffi_spec = valid_src.replace(
+        "#spec open_c_path {\n    requires has_nul(buf) && raw_buf_valid(buf, len) && len > 0\n    ensures result >= -1\n}",
+        "",
+    );
+    let rep_unspec = prove_source("b4_no_ffi_spec", &no_ffi_spec, None, &opts);
+    let unspec_mod = rep_unspec.proved.as_ref().expect("unspec module");
+    assert_eq!(
+        rep_unspec.verdict(),
+        Some(ProveVerdict::Incomplete),
+        "P0-5: unannotated FFI function MUST produce Incomplete verdict (NEVER clean!)"
+    );
+    assert!(!rep_unspec.is_proved());
+    assert!(!unspec_mod.trust_ledger.is_clean());
+    assert!(unspec_mod.metrics.unproved_obligations >= 1);
+
+    // P0-5 Mutation 8: Inconsistent `extern "C"` assumption (`ensures false`) -> REJECTED!
+    let bad_extern_spec = valid_src.replace(
+        "#spec c_open_stub {\n    requires has_nul(p)\n    ensures result >= -1\n}",
+        "#spec c_open_stub {\n    requires has_nul(p)\n    ensures false\n}",
+    );
+    assert!(
+        !prove_source("b4_bad_extern_spec", &bad_extern_spec, None, &opts).is_proved(),
+        "P0-5: inconsistent extern FFI assumption (`ensures false`) MUST be rejected!"
+    );
+
+    // P0-5 Bonus: `defer { #ghost consume self.perm }` settles across early return cleanly!
+    let defer_valid = valid_src.replace(
+        "        if flag {\n            #ghost consume self.perm\n        } else {\n            #ghost consume self.perm\n        }",
+        "        defer {\n            #ghost consume self.perm\n        }\n        if flag {\n            return -1i32\n        }",
+    );
+    let rep_defer = prove_source("b4_defer_valid", &defer_valid, None, &opts);
+    assert_eq!(
+        rep_defer.verdict(),
+        Some(ProveVerdict::Proved),
+        "defer linear ghost consume across early return must pass: {:?}",
+        rep_defer.proved.as_ref().map(|p| &p.trust_ledger.failures)
     );
 
     println!(
-        "[B4] PROVED valid File + open_c_path ({} unsafe obligations proved); double-close, leak, and missing has_nul ALL REJECTED",
-        ok_mod.trust_ledger.unsafe_obligations.len()
+        "[B4] PROVED valid mutually-exclusive branch + defer + sound FFI; ALL 8 P0-5 adversarial mutations REJECTED!"
     );
 }
 

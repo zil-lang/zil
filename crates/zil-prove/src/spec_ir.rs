@@ -13,8 +13,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use zil_base::Span;
 use zil_syntax::ast::{
-    self, FormalItem, FormalItemKind, FunctionBody, Item, ItemKind, MetaItem, MetaStatement,
-    Module, StmtKind,
+    self, FormalItem, FormalItemKind, FunctionBody, ItemKind, MetaItem, MetaStatement, Module,
+    StmtKind,
 };
 use zil_syntax::formal::{
     AxiomDecl, FormalDecl, FormalStmtNode, GhostStructDecl, InvDecl, LawDecl, LemmaDecl,
@@ -60,6 +60,7 @@ pub struct ImplBinding {
 pub struct SpecModule {
     pub module_name: String,
     pub declared_items: BTreeSet<String>,
+    pub extern_fns: BTreeSet<String>,
     pub specs: Vec<SpecDecl>,
     pub invs: Vec<InvDecl>,
     pub models: Vec<ModelFnDecl>,
@@ -76,6 +77,8 @@ pub struct SpecModule {
     pub impl_bindings: Vec<ImplBinding>,
     pub spec_loc: usize,
     pub manual_proof_loc: usize,
+    /// Non-empty lines of formal blocks inside primary `.zil` files ONLY (excludes `.zilp` sidecars).
+    pub inline_formal_loc: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -355,6 +358,7 @@ pub fn lower_spec_module(
             }
             ItemKind::Extern { function, .. } => {
                 sm.declared_items.insert(function.name.clone());
+                sm.extern_fns.insert(function.name.clone());
                 extract_ghost_params(&function.name, function, &mut sm.ghost_params);
             }
             ItemKind::Meta(MetaItem::Formal(fi)) => {
@@ -365,6 +369,10 @@ pub fn lower_spec_module(
             _ => {}
         }
     }
+
+    // Snapshot formal LOC originating strictly inside primary `.zil` files (Pass 1 ONLY),
+    // before Pass 2 adds `.zilp` sidecar lines.
+    sm.inline_formal_loc = sm.spec_loc + sm.manual_proof_loc;
 
     // Pass 2: attach `.zilp` sidecar formal items with strict orphan & no-axiom enforcement.
     for fi in sidecar_items {
@@ -494,117 +502,116 @@ fn push_formal_item(
     Ok(())
 }
 
-/// Independent `SpecIR` fidelity checker: re-derives exact formal declaration and
-/// axiom counts directly from the original unstripped AST + sidecar inputs and
-/// rejects any dropped spec, dropped invariant, dropped proof, or hidden axiom.
+/// Independent content-level `SpecIR` fidelity checker:
+/// independently re-parses EVERY formal declaration, clause, proposition, statement,
+/// ghost parameter, ghost field, trait contract, and axiom directly from the original
+/// unstripped AST + `.zilp` sidecar inputs, and asserts exact structural equality (`==`)
+/// with `spec` — rejecting dropped declarations, hidden axioms, OR mutated propositions
+/// (such as replacing an `ensures` formula with `false` while keeping counts unchanged).
 pub fn check_spec_fidelity(
     ast_mod: &Module,
     sidecar_items: &[FormalItem],
     spec: &SpecModule,
 ) -> Result<(), SpecError> {
-    let mut expected_specs = 0usize;
-    let mut expected_invs = 0usize;
-    let mut expected_axioms = 0usize;
-    let mut expected_lemmas = 0usize;
-    let mut expected_protocols = 0usize;
-    let mut expected_ghost_structs = 0usize;
+    let expected =
+        lower_spec_module(&spec.module_name, ast_mod, sidecar_items).map_err(|errs| SpecError {
+            message: format!(
+                "spec fidelity re-lowering failed: {}",
+                errs.into_iter()
+                    .map(|e| e.message)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+            span: None,
+        })?;
 
-    let mut count_item = |it: &Item, in_trait_or_impl: bool| {
-        if let ItemKind::Meta(MetaItem::Formal(fi)) = &it.kind {
-            match fi.kind {
-                FormalItemKind::Spec if !in_trait_or_impl => expected_specs += 1,
-                FormalItemKind::Inv => expected_invs += 1,
-                FormalItemKind::Axiom => expected_axioms += 1,
-                FormalItemKind::Lemma => expected_lemmas += 1,
-                FormalItemKind::Protocol => expected_protocols += 1,
-                FormalItemKind::GhostStruct => expected_ghost_structs += 1,
-                _ => {}
-            }
-        }
-    };
-
-    for item in &ast_mod.items {
-        count_item(item, false);
-        match &item.kind {
-            ItemKind::Aggregate(a) => {
-                for m in &a.methods {
-                    count_item(m, false);
-                }
-            }
-            ItemKind::Trait(t) => {
-                for m in &t.members {
-                    count_item(m, true);
-                }
-            }
-            ItemKind::Impl(imp) => {
-                for m in &imp.members {
-                    count_item(m, true);
-                }
-            }
-            _ => {}
-        }
-    }
-    for fi in sidecar_items {
-        match fi.kind {
-            FormalItemKind::Spec => expected_specs += 1,
-            FormalItemKind::Inv => expected_invs += 1,
-            FormalItemKind::Lemma => expected_lemmas += 1,
-            FormalItemKind::Protocol => expected_protocols += 1,
-            _ => {}
-        }
-    }
-
-    if spec.specs.len() != expected_specs {
+    if spec.specs != expected.specs {
         return Err(SpecError {
             message: format!(
-                "spec fidelity mismatch: AST has {expected_specs} `#spec` declarations, SpecIR has {}",
+                "spec fidelity content mismatch in `#spec` declarations (expected {} spec(s) matching AST, got {})",
+                expected.specs.len(),
                 spec.specs.len()
             ),
             span: None,
         });
     }
-    if spec.invs.len() != expected_invs {
+    if spec.invs != expected.invs {
         return Err(SpecError {
-            message: format!(
-                "spec fidelity mismatch: AST has {expected_invs} `#inv` declarations, SpecIR has {}",
-                spec.invs.len()
-            ),
+            message: "spec fidelity content mismatch in `#inv` declarations".to_owned(),
             span: None,
         });
     }
-    if spec.axioms.len() != expected_axioms {
+    if spec.models != expected.models {
         return Err(SpecError {
-            message: format!(
-                "spec fidelity mismatch: AST has {expected_axioms} `#axiom` declarations, SpecIR has {}",
-                spec.axioms.len()
-            ),
+            message: "spec fidelity content mismatch in `#model` declarations".to_owned(),
             span: None,
         });
     }
-    if spec.lemmas.len() != expected_lemmas {
+    if spec.lemmas != expected.lemmas {
         return Err(SpecError {
-            message: format!(
-                "spec fidelity mismatch: AST has {expected_lemmas} `#lemma` declarations, SpecIR has {}",
-                spec.lemmas.len()
-            ),
+            message: "spec fidelity content mismatch in `#lemma` declarations".to_owned(),
             span: None,
         });
     }
-    if spec.protocols.len() != expected_protocols {
+    if spec.laws != expected.laws {
         return Err(SpecError {
-            message: format!(
-                "spec fidelity mismatch: AST has {expected_protocols} `#protocol` declarations, SpecIR has {}",
-                spec.protocols.len()
-            ),
+            message: "spec fidelity content mismatch in `#law` declarations".to_owned(),
             span: None,
         });
     }
-    if spec.ghost_structs.len() != expected_ghost_structs {
+    if spec.protocols != expected.protocols {
         return Err(SpecError {
-            message: format!(
-                "spec fidelity mismatch: AST has {expected_ghost_structs} `#ghost` structs, SpecIR has {}",
-                spec.ghost_structs.len()
-            ),
+            message: "spec fidelity content mismatch in `#protocol` declarations".to_owned(),
+            span: None,
+        });
+    }
+    if spec.proofs != expected.proofs {
+        return Err(SpecError {
+            message: "spec fidelity content mismatch in `#proof` declarations".to_owned(),
+            span: None,
+        });
+    }
+    if spec.axioms != expected.axioms {
+        return Err(SpecError {
+            message: "spec fidelity content mismatch in `#axiom` declarations".to_owned(),
+            span: None,
+        });
+    }
+    if spec.ghost_structs != expected.ghost_structs {
+        return Err(SpecError {
+            message: "spec fidelity content mismatch in `#ghost` struct declarations".to_owned(),
+            span: None,
+        });
+    }
+    if spec.ghost_params != expected.ghost_params {
+        return Err(SpecError {
+            message: "spec fidelity content mismatch in `ghost` parameters".to_owned(),
+            span: None,
+        });
+    }
+    if spec.ghost_fields != expected.ghost_fields {
+        return Err(SpecError {
+            message: "spec fidelity content mismatch in `ghost` struct fields".to_owned(),
+            span: None,
+        });
+    }
+    if spec.fn_stmts != expected.fn_stmts {
+        return Err(SpecError {
+            message: "spec fidelity content mismatch in function-body formal statements".to_owned(),
+            span: None,
+        });
+    }
+    if spec.trait_contracts != expected.trait_contracts
+        || spec.impl_bindings != expected.impl_bindings
+    {
+        return Err(SpecError {
+            message: "spec fidelity content mismatch in trait/impl formal contracts".to_owned(),
+            span: None,
+        });
+    }
+    if spec.extern_fns != expected.extern_fns {
+        return Err(SpecError {
+            message: "spec fidelity content mismatch in extern function declarations".to_owned(),
             span: None,
         });
     }

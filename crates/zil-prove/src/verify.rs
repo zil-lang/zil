@@ -17,7 +17,7 @@
 //!   proof-object checking.
 
 use crate::classify::{FnSemanticProfile, classify_function};
-use crate::ledger::{FailureRecord, ProofRecord, TrustLedger, VerificationLevel};
+use crate::ledger::{FailureRecord, ObligationStatus, ProofRecord, TrustLedger, VerificationLevel};
 use crate::smt::{SatStatus, SmtSolver, SmtVc, check_vc, encode_formal_expr_smt};
 use crate::spec_ir::SpecModule;
 use std::collections::{BTreeMap, BTreeSet};
@@ -246,8 +246,10 @@ pub fn verify_module_body_ir(
 
         // 2. Check functional `requires => ensures` VCs on Body IR paths!
         if !ensures.is_empty() {
-            // Skip protocol specs handled by `protocol.rs` (those with `after` / `satisfies`)
-            // and unsafe raw-ptr specs handled by `unsafe_drop.rs`.
+            // Protocol specs (`after`/`satisfies`/`ensures_cancel`) and consumer specs
+            // (`apply_search_update`) are discharged in `protocol.rs`; unsafe/FFI specs
+            // are discharged in `unsafe_drop.rs`. Everything else MUST be verified here
+            // or explicitly recorded as `ObligationStatus::Unsupported` (NEVER silently skipped!).
             let is_protocol = fn_specs.is_some_and(|list| {
                 list.iter().any(|s| {
                     s.clauses.iter().any(|c| {
@@ -260,20 +262,34 @@ pub fn verify_module_body_ir(
                     })
                 })
             });
-            let is_view_or_old_spec = ensures.iter().any(|e| {
-                let dbg = format!("{e:?}");
-                dbg.contains("Old(") || dbg.contains("method: \"seq\"")
-            });
-            if !is_protocol && !is_view_or_old_spec && !profiles[fi].uses_unsafe_or_ffi {
-                verify_function_spec_body_ir(
-                    func,
-                    &ir.tys,
-                    &requires,
-                    &ensures,
-                    opts,
-                    ledger,
-                    auto_proof_lines,
-                );
+            let is_consumer = crate::protocol::is_consumer_spec_target(&func.name);
+            if !is_protocol && !is_consumer && !profiles[fi].uses_unsafe_or_ffi {
+                let uses_unsupported_view = ensures.iter().any(|e| {
+                    let dbg = format!("{e:?}");
+                    dbg.contains("Old(") || dbg.contains("method: \"seq\"")
+                });
+                if uses_unsupported_view {
+                    ledger.record_obligation(
+                        format!("spec::{}", func.name),
+                        opts.level.as_str(),
+                        ObligationStatus::Unsupported,
+                        format!(
+                            "`{}` `#spec` uses `old(...)`/`.seq()` view clauses not supported by scalar Body-IR path verifier",
+                            func.name
+                        ),
+                        None,
+                    );
+                } else {
+                    verify_function_spec_body_ir(
+                        func,
+                        &ir.tys,
+                        &requires,
+                        &ensures,
+                        opts,
+                        ledger,
+                        auto_proof_lines,
+                    );
+                }
             }
         }
     }
@@ -281,16 +297,139 @@ pub fn verify_module_body_ir(
     profiles
 }
 
+/// Identifies natural loop headers (targets of back-edges `src >= hdr`) and collects
+/// the set of blocks in a loop body together with locals modified inside it.
+fn detect_counting_loop_at_header(func: &Function, hdr: usize) -> Option<(Local, BTreeSet<Local>)> {
+    // Collect blocks with edges back to `hdr`.
+    let mut back_srcs = Vec::new();
+    for (bi, blk) in func.body.blocks.iter().enumerate() {
+        if bi >= hdr {
+            for (_, tgt) in blk.terminator.edges() {
+                if tgt.index() == hdr {
+                    back_srcs.push(bi);
+                }
+            }
+        }
+    }
+    if back_srcs.is_empty() {
+        return None;
+    }
+
+    // Reverse BFS from back-edge sources up to `hdr` to collect natural loop blocks.
+    let mut preds: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (bi, blk) in func.body.blocks.iter().enumerate() {
+        for (_, tgt) in blk.terminator.edges() {
+            preds.entry(tgt.index()).or_default().push(bi);
+        }
+    }
+    let mut loop_blocks = BTreeSet::new();
+    loop_blocks.insert(hdr);
+    let mut stack = back_srcs;
+    while let Some(b) = stack.pop() {
+        if loop_blocks.insert(b)
+            && let Some(ps) = preds.get(&b)
+        {
+            for &p in ps {
+                if !loop_blocks.contains(&p) {
+                    stack.push(p);
+                }
+            }
+        }
+    }
+
+    // Check if `hdr` compares some counter local `c < bound` (resolving simple copy temps).
+    let hdr_blk = &func.body.blocks[hdr];
+    let mut hdr_copy_of: BTreeMap<Local, Local> = BTreeMap::new();
+    let mut counter_cand: Option<Local> = None;
+    for inst in &hdr_blk.instructions {
+        if let InstructionKind::Assign { dest, value } = &inst.kind {
+            if let Some(dl) = dest.as_local()
+                && let Rvalue::Use(Operand::Copy(sp) | Operand::Move(sp)) = value
+                && let Some(sl) = sp.as_local()
+            {
+                let root = hdr_copy_of.get(&sl).copied().unwrap_or(sl);
+                hdr_copy_of.insert(dl, root);
+            }
+            if let Rvalue::Binary {
+                op: BinOp::Lt,
+                lhs: Operand::Copy(p) | Operand::Move(p),
+                ..
+            } = value
+                && let Some(l) = p.as_local()
+            {
+                counter_cand = Some(hdr_copy_of.get(&l).copied().unwrap_or(l));
+            }
+        }
+    }
+    let counter = counter_cand?;
+
+    // Collect all modified locals inside `loop_blocks`, and verify `counter` is ONLY
+    // modified by `counter = counter + 1` (either direct or via a single temp).
+    let mut modified_locals = BTreeSet::new();
+    let mut counter_has_inc_1 = false;
+    let mut counter_has_other_write = false;
+    for &bi in &loop_blocks {
+        let blk = &func.body.blocks[bi];
+        let mut copy_of_counter: BTreeSet<Local> = BTreeSet::new();
+        let mut inc_of_counter: BTreeSet<Local> = BTreeSet::new();
+        copy_of_counter.insert(counter);
+        for inst in &blk.instructions {
+            if let InstructionKind::Assign { dest, value } = &inst.kind
+                && let Some(dl) = dest.as_local()
+            {
+                modified_locals.insert(dl);
+                let is_add_1 = matches!(
+                    value,
+                    Rvalue::Binary {
+                        op: BinOp::Add,
+                        lhs: Operand::Copy(lp) | Operand::Move(lp),
+                        rhs: Operand::Const(ConstValue::Int { bits: 1, .. }),
+                    } if lp.as_local().is_some_and(|l| copy_of_counter.contains(&l))
+                );
+                if dl == counter {
+                    let is_inc_from_temp = matches!(
+                        value,
+                        Rvalue::Use(Operand::Copy(sp) | Operand::Move(sp))
+                        if sp.as_local().is_some_and(|l| inc_of_counter.contains(&l))
+                    );
+                    if is_add_1 || is_inc_from_temp {
+                        counter_has_inc_1 = true;
+                    } else {
+                        counter_has_other_write = true;
+                    }
+                } else if is_add_1 {
+                    inc_of_counter.insert(dl);
+                } else if let Rvalue::Use(Operand::Copy(sp) | Operand::Move(sp)) = value
+                    && sp.as_local().is_some_and(|l| copy_of_counter.contains(&l))
+                {
+                    copy_of_counter.insert(dl);
+                }
+            }
+        }
+        if let Terminator::Call { dest, .. } = &blk.terminator
+            && let Some(dl) = dest.as_local()
+        {
+            modified_locals.insert(dl);
+            if dl == counter {
+                counter_has_other_write = true;
+            }
+        }
+    }
+
+    if counter_has_inc_1 && !counter_has_other_write {
+        Some((counter, modified_locals))
+    } else {
+        None
+    }
+}
+
 /// Symbolically extracts checked integer arithmetic VCs directly from real Body IR
 /// CFG paths (`i64::MIN <= lhs op rhs <= i64::MAX` / `rhs != 0`) and discharges them via SMT!
 ///
-/// Path-sensitive across `Switch`, `Assert`, `Rvalue::Len` (`>= 0`), and `VecLen` calls:
-/// - On `examples/mainline/zui-vlist/search.zil:54`:
-///   `if label_bytes.len() < 5 + digits.len()`
-///   emits `(<= (+ 5 digits_len) 9223372036854775807)` under `(>= digits_len 0)` and
-///   AUTOMATICALLY finds a concrete SMT counterexample (`digits_len = 9223372036854775803`).
-/// - On guarded expressions (`if label_bytes.len() >= 5 && label_bytes.len() - 5 >= digits.len()`),
-///   the branch condition proves non-overflow with zero false positives!
+/// Uses sound inductive counting-loop summarization for standard `while i < bound { ...; i += 1 }`
+/// loops (havocing all other loop-modified locals and asserting `0 <= i`) so functions like
+/// `has_item_prefix_digits` are proved genuinely unbounded with ZERO truncation. Any path or
+/// depth truncation in L3 / `--strict` mode is fail-closed recorded as `ObligationStatus::Truncated`.
 fn verify_checked_arith_no_trap(
     func: &Function,
     tys: &TyTable,
@@ -301,8 +440,15 @@ fn verify_checked_arith_no_trap(
 ) {
     let base_env = SymEnv::from_function(func, tys);
     let base_hyps: Vec<String> = requires.iter().map(encode_formal_expr_smt).collect();
-    let max_depth = opts.bounded_steps.clamp(8, 24);
+    // L2 Bounded respects `opts.bounded_steps`; L3/L4 explores full acyclic CFG + inductive loops
+    // without artificial truncation on straight-line short-circuit chains (still fail-closed on real caps!).
+    let (max_depth, max_paths) = if opts.level == VerificationLevel::Bounded {
+        (opts.bounded_steps.clamp(8, 28), 32usize)
+    } else {
+        (func.body.blocks.len().saturating_mul(2).max(64), 256usize)
+    };
     let mut visited_paths = 0usize;
+    let mut truncated = false;
     let mut failed_sites: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut passed_sites: BTreeSet<(usize, usize)> = BTreeSet::new();
 
@@ -312,18 +458,47 @@ fn verify_checked_arith_no_trap(
         bi: usize,
         mut env: SymEnv,
         mut hyps: Vec<String>,
+        inductive_headers: BTreeSet<usize>,
         depth: usize,
         max_depth: usize,
+        max_paths: usize,
         visited_paths: &mut usize,
+        truncated: &mut bool,
         failed_sites: &mut BTreeSet<(usize, usize)>,
         passed_sites: &mut BTreeSet<(usize, usize)>,
         opts: &VerifyOptions,
         ledger: &mut TrustLedger,
         auto_proof_lines: &mut usize,
     ) {
-        if depth > max_depth || bi >= func.body.blocks.len() || *visited_paths >= 32 {
+        if bi >= func.body.blocks.len() {
             return;
         }
+        // Sound inductive loop back-edge termination: we already proved the invariant
+        // holds across an arbitrary iteration, so returning at the back-edge is complete!
+        if inductive_headers.contains(&bi) {
+            *visited_paths += 1;
+            return;
+        }
+        if depth > max_depth || *visited_paths >= max_paths {
+            *truncated = true;
+            return;
+        }
+
+        // Attempt sound inductive counting-loop summarization when first entering a loop header.
+        let mut next_inductive = inductive_headers;
+        if let Some((counter, modified)) = detect_counting_loop_at_header(func, bi)
+            && env.local_expr.get(&counter).map(String::as_str) == Some("0")
+        {
+            // Havoc every loop-modified local (sound over-approximation) and assert `0 <= counter`.
+            for ml in modified {
+                let sym = env.fresh_sym_for_local(ml);
+                if ml == counter {
+                    hyps.push(format!("(<= 0 {sym})"));
+                }
+            }
+            next_inductive.insert(bi);
+        }
+
         let block = &func.body.blocks[bi];
         for (ii, inst) in block.instructions.iter().enumerate() {
             if let InstructionKind::Assign {
@@ -381,17 +556,36 @@ fn verify_checked_arith_no_trap(
                         if passed_sites.insert((bi, ii)) {
                             record_vc_success(opts, &vc.name, &res, ledger, auto_proof_lines);
                         }
-                    } else if res.conclusion == SatStatus::Sat || res.error.is_some() {
+                    } else if res.conclusion == SatStatus::Unknown && res.error.is_none() {
+                        ledger.record_obligation(
+                            vc.name,
+                            "no-trap-arith",
+                            ObligationStatus::Unknown,
+                            format!(
+                                "solver returned unknown for `{}` at bb{bi}:i{ii}",
+                                func.name
+                            ),
+                            None,
+                        );
+                    } else {
                         failed_sites.insert((bi, ii));
+                        let reason = res.error.unwrap_or_else(|| {
+                            format!(
+                                "checked integer `{op:?}` in `{}` at bb{bi}:i{ii} can overflow/trap",
+                                func.name
+                            )
+                        });
+                        ledger.record_obligation(
+                            vc.name.clone(),
+                            "no-trap-arith",
+                            ObligationStatus::Failed,
+                            reason.clone(),
+                            res.counterexample.clone(),
+                        );
                         ledger.failures.push(FailureRecord {
                             obligation: vc.name,
                             phase: "no-trap-arith".to_owned(),
-                            reason: res.error.unwrap_or_else(|| {
-                                format!(
-                                    "checked integer `{op:?}` in `{}` at bb{bi}:i{ii} can overflow/trap",
-                                    func.name
-                                )
-                            }),
+                            reason,
                             counterexample: res.counterexample,
                         });
                     }
@@ -416,9 +610,12 @@ fn verify_checked_arith_no_trap(
                     target.index(),
                     env,
                     hyps,
+                    next_inductive,
                     depth + 1,
                     max_depth,
+                    max_paths,
                     visited_paths,
+                    truncated,
                     failed_sites,
                     passed_sites,
                     opts,
@@ -449,9 +646,12 @@ fn verify_checked_arith_no_trap(
                         target.index(),
                         env.clone(),
                         branch_hyps,
+                        next_inductive.clone(),
                         depth + 1,
                         max_depth,
+                        max_paths,
                         visited_paths,
+                        truncated,
                         failed_sites,
                         passed_sites,
                         opts,
@@ -476,9 +676,12 @@ fn verify_checked_arith_no_trap(
                     otherwise.index(),
                     env,
                     else_hyps,
+                    next_inductive,
                     depth + 1,
                     max_depth,
+                    max_paths,
                     visited_paths,
+                    truncated,
                     failed_sites,
                     passed_sites,
                     opts,
@@ -503,9 +706,12 @@ fn verify_checked_arith_no_trap(
                     target.index(),
                     env,
                     hyps,
+                    next_inductive,
                     depth + 1,
                     max_depth,
+                    max_paths,
                     visited_paths,
+                    truncated,
                     failed_sites,
                     passed_sites,
                     opts,
@@ -537,9 +743,12 @@ fn verify_checked_arith_no_trap(
                     target.index(),
                     env,
                     hyps,
+                    next_inductive,
                     depth + 1,
                     max_depth,
+                    max_paths,
                     visited_paths,
+                    truncated,
                     failed_sites,
                     passed_sites,
                     opts,
@@ -555,19 +764,36 @@ fn verify_checked_arith_no_trap(
         0,
         base_env,
         base_hyps,
+        BTreeSet::new(),
         0,
         max_depth,
+        max_paths,
         &mut visited_paths,
+        &mut truncated,
         &mut failed_sites,
         &mut passed_sites,
         opts,
         ledger,
         auto_proof_lines,
     );
+
+    if truncated && opts.level >= VerificationLevel::Smt {
+        ledger.record_obligation(
+            format!("no_trap::{}::path_coverage", func.name),
+            "no-trap-arith",
+            ObligationStatus::Truncated,
+            format!(
+                "path/depth cap truncated `no_trap` exploration of `{}` (cannot claim unbounded proof)",
+                func.name
+            ),
+            None,
+        );
+    }
 }
 
-/// Symbolically encodes bounded CFG paths of `func` from entry to `Return` and checks
+/// Symbolically encodes CFG paths of `func` from entry to `Return` and checks
 /// every `ensures` clause against `requires` + SSA path relations in SMT!
+/// Any depth/path truncation in L3+ is fail-closed recorded as `ObligationStatus::Truncated`.
 fn verify_function_spec_body_ir(
     func: &Function,
     tys: &TyTable,
@@ -580,11 +806,48 @@ fn verify_function_spec_body_ir(
     let base_env = SymEnv::from_function(func, tys);
     let mut paths: Vec<(SymEnv, Vec<String>, String)> = Vec::new();
     let max_depth = opts.bounded_steps.clamp(4, 32);
+    let mut truncated = false;
 
-    collect_symbolic_return_paths(func, 0, base_env, Vec::new(), 0, max_depth, &mut paths);
+    collect_symbolic_return_paths(
+        func,
+        0,
+        base_env,
+        Vec::new(),
+        0,
+        max_depth,
+        &mut paths,
+        &mut truncated,
+    );
 
     if paths.is_empty() {
+        ledger.record_obligation(
+            format!("spec::{}", func.name),
+            opts.level.as_str(),
+            if truncated {
+                ObligationStatus::Truncated
+            } else {
+                ObligationStatus::Unsupported
+            },
+            format!(
+                "no symbolic return path reached within depth {max_depth} for `{}`",
+                func.name
+            ),
+            None,
+        );
         return;
+    }
+
+    if truncated && opts.level >= VerificationLevel::Smt {
+        ledger.record_obligation(
+            format!("spec::{}::path_coverage", func.name),
+            opts.level.as_str(),
+            ObligationStatus::Truncated,
+            format!(
+                "path/depth cap truncated `#spec` verification of `{}` (cannot claim unbounded proof)",
+                func.name
+            ),
+            None,
+        );
     }
 
     for (pi, (env, path_hyps, ret_smt)) in paths.iter().enumerate() {
@@ -615,16 +878,35 @@ fn verify_function_spec_body_ir(
             let res = check_vc(&vc, opts.solver, opts.strict);
             if res.is_proved(opts.strict) {
                 record_vc_success(opts, &vc.name, &res, ledger, auto_proof_lines);
-            } else if res.conclusion == SatStatus::Sat || res.error.is_some() {
+            } else if res.conclusion == SatStatus::Unknown && res.error.is_none() {
+                ledger.record_obligation(
+                    vc.name,
+                    opts.level.as_str(),
+                    ObligationStatus::Unknown,
+                    format!(
+                        "solver returned unknown for postcondition #{ei} of `{}`",
+                        func.name
+                    ),
+                    None,
+                );
+            } else {
+                let reason = res.error.unwrap_or_else(|| {
+                    format!(
+                        "postcondition #{ei} of `{}` falsified on path #{pi}",
+                        func.name
+                    )
+                });
+                ledger.record_obligation(
+                    vc.name.clone(),
+                    opts.level.as_str(),
+                    ObligationStatus::Failed,
+                    reason.clone(),
+                    res.counterexample.clone(),
+                );
                 ledger.failures.push(FailureRecord {
                     obligation: vc.name,
                     phase: opts.level.as_str().to_owned(),
-                    reason: res.error.unwrap_or_else(|| {
-                        format!(
-                            "postcondition #{ei} of `{}` falsified on path #{pi}",
-                            func.name
-                        )
-                    }),
+                    reason,
                     counterexample: res.counterexample,
                 });
             }
@@ -632,6 +914,7 @@ fn verify_function_spec_body_ir(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_symbolic_return_paths(
     func: &Function,
     block_idx: usize,
@@ -640,8 +923,13 @@ fn collect_symbolic_return_paths(
     depth: usize,
     max_depth: usize,
     out: &mut Vec<(SymEnv, Vec<String>, String)>,
+    truncated: &mut bool,
 ) {
-    if depth >= max_depth || out.len() >= 16 || block_idx >= func.body.blocks.len() {
+    if block_idx >= func.body.blocks.len() {
+        return;
+    }
+    if depth >= max_depth || out.len() >= 16 {
+        *truncated = true;
         return;
     }
     let block = &func.body.blocks[block_idx];
@@ -668,6 +956,7 @@ fn collect_symbolic_return_paths(
                 depth + 1,
                 max_depth,
                 out,
+                truncated,
             );
         }
         Terminator::Switch {
@@ -696,6 +985,7 @@ fn collect_symbolic_return_paths(
                     depth + 1,
                     max_depth,
                     out,
+                    truncated,
                 );
             }
             let mut else_hyps = hyps;
@@ -718,6 +1008,7 @@ fn collect_symbolic_return_paths(
                 depth + 1,
                 max_depth,
                 out,
+                truncated,
             );
         }
         Terminator::Assert {
@@ -740,6 +1031,7 @@ fn collect_symbolic_return_paths(
                 depth + 1,
                 max_depth,
                 out,
+                truncated,
             );
         }
         Terminator::Call {
@@ -750,7 +1042,6 @@ fn collect_symbolic_return_paths(
         } => {
             if let Some(l) = dest.as_local() {
                 let sym = env.fresh_sym_for_local(l);
-                // Length intrinsics (`VecLen`, `SliceLen`, etc.) are always `>= 0`.
                 if matches!(
                     callee,
                     Callee::Intrinsic(
@@ -770,6 +1061,7 @@ fn collect_symbolic_return_paths(
                 depth + 1,
                 max_depth,
                 out,
+                truncated,
             );
         }
         Terminator::Unreachable | Terminator::Trap(_) => {}
@@ -784,6 +1076,13 @@ fn record_vc_success(
     auto_proof_lines: &mut usize,
 ) {
     if opts.level == VerificationLevel::Bounded {
+        ledger.record_obligation(
+            name.to_owned(),
+            "L2-bounded",
+            ObligationStatus::BoundedOnly,
+            format!("bounded check via {}", opts.solver.name()),
+            None,
+        );
         ledger.bounded_checks.push(ProofRecord {
             obligation: name.to_owned(),
             engine: opts.solver.name().to_owned(),
@@ -793,6 +1092,13 @@ fn record_vc_success(
         });
     } else if let Some(alethe) = &res.alethe_report {
         *auto_proof_lines += alethe.steps;
+        ledger.record_obligation(
+            name.to_owned(),
+            "L3-smt",
+            ObligationStatus::ProvedAlethe,
+            format!("verified {} semantic Alethe steps", alethe.steps),
+            None,
+        );
         ledger.smt_checked_proofs.push(ProofRecord {
             obligation: name.to_owned(),
             engine: "cvc5+alethe".to_owned(),
@@ -801,6 +1107,13 @@ fn record_vc_success(
             proof_object_checked: true,
         });
     } else {
+        ledger.record_obligation(
+            name.to_owned(),
+            "L3-smt",
+            ObligationStatus::ProvedSmtTrusted,
+            format!("solver {} UNSAT + SAT(H)", opts.solver.name()),
+            None,
+        );
         ledger.smt_trusted_vcs.push(ProofRecord {
             obligation: name.to_owned(),
             engine: opts.solver.name().to_owned(),

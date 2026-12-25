@@ -987,18 +987,15 @@ fn run_prove_cli(args: &[String], json: bool) -> ExitCode {
         } else {
             let l = &proved.trust_ledger;
             let m = &proved.metrics;
+            let verdict = proved.verdict();
             println!(
                 "zil prove [{} | strict={}]: {}",
                 proved.level.as_str(),
                 proved.strict,
-                if proved.is_proved() {
-                    "PROVED"
-                } else {
-                    "FAILED"
-                }
+                verdict.as_str()
             );
             println!(
-                "  TrustLedger: kernel_lemmas={} smt_alethe_checked={} smt_trusted={} bounded={} lean={} unsafe={}/{} axioms={}",
+                "  TrustLedger: kernel_lemmas={} smt_alethe_checked={} smt_trusted={} bounded={} lean={} unsafe={}/{} axioms={} truncated={} unknown={} unsupported={} unproved={}",
                 l.kernel_checked_lemmas.len(),
                 l.smt_checked_proofs.len(),
                 l.smt_trusted_vcs.len(),
@@ -1006,7 +1003,11 @@ fn run_prove_cli(args: &[String], json: bool) -> ExitCode {
                 l.lean_checked_theorems.len(),
                 l.unsafe_obligations.iter().filter(|u| u.proved).count(),
                 l.unsafe_obligations.len(),
-                l.axioms.len()
+                l.axioms.len(),
+                l.count_by_status(zil_driver::ObligationStatus::Truncated),
+                l.count_by_status(zil_driver::ObligationStatus::Unknown),
+                l.count_by_status(zil_driver::ObligationStatus::Unsupported),
+                l.count_by_status(zil_driver::ObligationStatus::Unproved),
             );
             println!(
                 "  Metrics (8): program_loc={} spec_loc={} manual_proof_loc={} auto_proof_loc={} adapter_loc={} unproved={} axioms={} prove_ms={}ms",
@@ -1037,6 +1038,19 @@ fn run_prove_cli(args: &[String], json: bool) -> ExitCode {
             for a in &l.axioms {
                 println!("  [AXIOM] {} ({}): {}", a.name, a.module, a.reason);
             }
+            for o in &l.obligations {
+                if o.status.is_unproved_or_incomplete()
+                    && o.status != zil_driver::ObligationStatus::Failed
+                {
+                    eprintln!(
+                        "  [{}] {} [{}]: {}",
+                        o.status.as_str(),
+                        o.name,
+                        o.phase,
+                        o.detail
+                    );
+                }
+            }
             for f in &l.failures {
                 eprintln!("  [FAIL] {} [{}]: {}", f.obligation, f.phase, f.reason);
                 if let Some(ce) = &f.counterexample {
@@ -1044,10 +1058,13 @@ fn run_prove_cli(args: &[String], json: bool) -> ExitCode {
                 }
             }
         }
-        return if proved.is_proved() {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::from(1)
+        return match proved.verdict() {
+            zil_driver::ProveVerdict::Proved | zil_driver::ProveVerdict::BoundedPass => {
+                ExitCode::SUCCESS
+            }
+            zil_driver::ProveVerdict::Incomplete | zil_driver::ProveVerdict::Failed => {
+                ExitCode::from(1)
+            }
         };
     }
 

@@ -23,7 +23,8 @@ pub use zil_backend_llvm::{
 pub use zil_base::{AsyncCapacityReport, AsyncDeploymentPolicy, AsyncEntryLayout};
 pub use zil_db::CancellationToken;
 pub use zil_prove::{
-    ProveMetrics, ProveOptions, ProvedModule, SmtSolver, TrustLedger, VerificationLevel,
+    ObligationStatus, ProveMetrics, ProveOptions, ProveVerdict, ProvedModule, SmtSolver,
+    TrustLedger, VerificationLevel,
 };
 
 use std::collections::{BTreeMap, HashMap, VecDeque};

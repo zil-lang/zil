@@ -44,6 +44,10 @@ pub struct ProveReport {
 }
 
 impl ProveReport {
+    pub fn verdict(&self) -> Option<zil_prove::ProveVerdict> {
+        self.proved.as_ref().map(ProvedModule::verdict)
+    }
+
     pub fn is_proved(&self) -> bool {
         self.status == ResultCategory::Success
             && self.proved.as_ref().is_some_and(ProvedModule::is_proved)
@@ -553,10 +557,13 @@ fn prove_loaded(
         &options.prove,
     );
 
-    let status = if proved.is_proved() {
-        ResultCategory::Success
-    } else {
-        ResultCategory::SafeReject
+    let status = match proved.verdict() {
+        zil_prove::ProveVerdict::Proved | zil_prove::ProveVerdict::BoundedPass => {
+            ResultCategory::Success
+        }
+        zil_prove::ProveVerdict::Incomplete | zil_prove::ProveVerdict::Failed => {
+            ResultCategory::SafeReject
+        }
     };
 
     ProveReport {

@@ -238,8 +238,9 @@ pub fn check_vc(vc: &SmtVc, solver: SmtSolver, strict: bool) -> VcResult {
                 let status = parse_sat_line(&out);
                 match status {
                     SatStatus::Unsat => {
-                        let expected_asserts = vc.hypotheses.len() + 1;
-                        match verify_alethe_proof(&out, expected_asserts) {
+                        let mut expected_asserts = vc.hypotheses.clone();
+                        expected_asserts.push(format!("(not {})", vc.conclusion));
+                        match verify_alethe_proof(&out, &expected_asserts) {
                             Ok(report) => VcResult {
                                 name: vc.name.clone(),
                                 vacuity,
