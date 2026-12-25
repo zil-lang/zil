@@ -57,7 +57,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     .iter()
                     .map(|s| self.resolve_scope_addr(*s))
                     .collect();
-                let mut operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
+                let mut operands = self.eval_operands_plain(args);
                 let decl = self.mono.items.func(*callee);
                 let callee_regions = decl.region_params.len() as u32;
                 let callee_placing = decl.placing_scope_params.clone();
@@ -637,7 +637,10 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 self.cur = next;
             }
             ExprKind::CellSet { cell, value } => {
-                let cell_op = self.operand(cell);
+                let mut cell_op = self.operand(cell);
+                if !Self::expr_is_pure_read(value) && is_place(&cell.kind) {
+                    cell_op = self.snapshot_operand(cell, cell_op);
+                }
                 let val_op = self.operand(value);
                 let next = self.new_block(span);
                 self.terminate(
@@ -653,7 +656,10 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 self.cur = next;
             }
             ExprKind::CellReplace { cell, value } => {
-                let cell_op = self.operand(cell);
+                let mut cell_op = self.operand(cell);
+                if !Self::expr_is_pure_read(value) && is_place(&cell.kind) {
+                    cell_op = self.snapshot_operand(cell, cell_op);
+                }
                 let val_op = self.operand(value);
                 let next = self.new_block(span);
                 self.terminate(
@@ -673,7 +679,6 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 mode,
                 args,
             } => {
-                let operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
                 let cl_ty = self.closed(closure.ty);
                 let mut inner_ty = cl_ty;
                 let mut deref_count = 0usize;
@@ -687,15 +692,23 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     inner_ty = self.mono.types.shallow(pointee);
                 }
                 if matches!(self.mono.types.data(inner_ty), TyData::FnPtr { .. }) {
-                    let target_fn = if deref_count == 0 {
+                    let args_may_mutate = args.iter().any(|a| !Self::expr_is_pure_read(a));
+                    let mut target_fn = if deref_count == 0 {
                         self.operand(closure)
                     } else {
-                        let mut place = self.place(closure);
+                        let mut place = self.place_pinned(closure, args_may_mutate);
                         for _ in 0..deref_count {
                             place.projections.push(Projection::Deref);
                         }
                         Operand::Copy(place)
                     };
+                    if args_may_mutate && (deref_count > 0 || is_place(&closure.kind)) {
+                        let fn_ty = self.ty(inner_ty, closure.span);
+                        let t = self.temp(fn_ty);
+                        self.assign(Place::local(t), Rvalue::Use(target_fn), closure.span);
+                        target_fn = Operand::Copy(Place::local(t));
+                    }
+                    let operands = self.eval_operands_plain(args);
                     let target = self.new_block(span);
                     self.terminate(
                         Terminator::Call {
@@ -710,6 +723,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     self.cur = target;
                     return;
                 }
+                let operands = self.eval_operands_plain(args);
                 let mut place = self.place(closure);
                 for _ in 0..deref_count {
                     place.projections.push(Projection::Deref);
@@ -843,7 +857,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     return;
                 };
                 full_args.extend(closed_method_args);
-                let operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
+                let operands = self.eval_operands_plain(args);
                 let Some(f) = self.mono.instance_scoped_with_sharing(
                     fn_ref,
                     full_args,
@@ -906,8 +920,11 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     }
                     sync
                 };
-                let obj = self.operand(object);
-                let operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
+                let mut obj = self.operand(object);
+                if args.iter().any(|a| !Self::expr_is_pure_read(a)) && is_place(&object.kind) {
+                    obj = self.snapshot_operand(object, obj);
+                }
+                let operands = self.eval_operands_plain(args);
                 let target = self.new_block(span);
                 let cancel = if !self.in_defer_unwind && !slot_sync_only {
                     Some(self.build_cancel_block(span))
@@ -930,8 +947,11 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 self.cur = target;
             }
             ExprKind::IndirectCall { callee, args } => {
-                let target_fn = self.operand(callee);
-                let operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
+                let mut target_fn = self.operand(callee);
+                if args.iter().any(|a| !Self::expr_is_pure_read(a)) && is_place(&callee.kind) {
+                    target_fn = self.snapshot_operand(callee, target_fn);
+                }
+                let operands = self.eval_operands_plain(args);
                 let target = self.new_block(span);
                 self.terminate(
                     Terminator::Call {
@@ -961,7 +981,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 );
             }
             ExprKind::ForeignCall { callee, args } => {
-                let operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
+                let operands = self.eval_operands_plain(args);
                 let target = self.new_block(span);
                 self.terminate(
                     Terminator::Call {
@@ -998,7 +1018,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         );
                     }
                 }
-                let operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
+                let operands = self.eval_operands_plain(args);
                 let target = self.new_block(span);
                 let cancel = if matches!(
                     op,
@@ -1377,7 +1397,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 closure,
                 captures,
             } => {
-                let mut cap_ops: Vec<Operand> = captures.iter().map(|c| self.operand(c)).collect();
+                let mut cap_ops = self.eval_operands_plain(captures);
                 self.append_compact_closure_arena_captures(&mut cap_ops, span);
                 let Some(def) = self.mono.ensure_closure_scoped(
                     self.owner_fn,
@@ -1486,7 +1506,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 // Evaluate task arguments BEFORE moving the reservation (`spec/async.md §4.5.5`):
                 // if argument evaluation returns early or propagates `!`, `drop_elab` drops
                 // the unconsumed reservation synchronously and returns the reserved slot.
-                let mut cap_ops: Vec<Operand> = captures.iter().map(|c| self.operand(c)).collect();
+                let mut cap_ops = self.eval_operands_plain(captures);
                 self.append_compact_closure_arena_captures(&mut cap_ops, span);
                 let res_op = self.operand(reservation);
                 let Some(def) = self.mono.ensure_closure_scoped(
@@ -1532,8 +1552,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 let mut cand_ops = Vec::with_capacity(arms.len());
                 let mut arm_ret_tys = Vec::with_capacity(arms.len());
                 for arm in arms {
-                    let mut cap_ops: Vec<Operand> =
-                        arm.captures.iter().map(|c| self.operand(c)).collect();
+                    let mut cap_ops = self.eval_operands_plain(&arm.captures);
                     self.append_compact_closure_arena_captures(&mut cap_ops, arm.span);
                     let Some(def) = self.mono.ensure_closure_scoped(
                         self.owner_fn,
@@ -1715,7 +1734,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             }
             ExprKind::Replace { place, value } => {
                 let ty = self.ty(place.ty, place.span);
-                let p = self.place(place);
+                let p = self.place_pinned(place, !Self::expr_is_pure_read(value));
                 let rv = self.rvalue(value);
                 let v = self.temp(ty);
                 self.assign(Place::local(v), rv, span);
@@ -2290,7 +2309,8 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             }
             ExprKind::Assign { place, op, value } => {
                 let ty = self.ty(place.ty, place.span);
-                let p = self.place(place);
+                let rhs_may_mutate = !Self::expr_is_pure_read(value);
+                let p = self.place_pinned(place, rhs_may_mutate);
                 let rv = match op {
                     Some(op) => {
                         let lhs_tmp = self.temp(ty);
@@ -2338,7 +2358,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 }
             }
             ExprKind::Swap { left, right } => {
-                let lp = self.place(left);
+                let lp = self.place_pinned(left, !Self::expr_is_pure_read(right));
                 let rp = self.place(right);
                 self.push(
                     InstructionKind::Swap {
