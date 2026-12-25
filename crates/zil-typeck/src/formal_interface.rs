@@ -266,56 +266,120 @@ pub fn extract_formal_interface(
     let mut named_external_assumptions = Vec::new();
     let mut trust_obligations = Vec::new();
 
-    for item in &ast_mod.items {
+    fn has_trust_contract(f: &ast::Function) -> bool {
+        f.with_contract.as_ref().is_some_and(|c| {
+            c.items
+                .iter()
+                .any(|it| matches!(it, ast::ContractItem::Trust(_)))
+        })
+    }
+
+    fn has_sync_contract(f: &ast::Function) -> bool {
+        f.with_contract.as_ref().is_some_and(|c| {
+            c.items
+                .iter()
+                .any(|it| matches!(it, ast::ContractItem::Sync(_)))
+        })
+    }
+
+    fn record_public_fn(
+        key: String,
+        f: &ast::Function,
+        source_text: &str,
+        eff_sig: &EffectiveModuleSignature,
+        public_functions: &mut BTreeMap<String, FormalFnSummary>,
+    ) {
+        let (param_types, result_type, requires_trust, mut modifiable_ranges) =
+            if let Some(ef) = eff_sig.functions.get(&key) {
+                (
+                    ef.param_types.clone(),
+                    ef.result_type.clone(),
+                    ef.requires_trust,
+                    collect_modifiable_ranges(f, &ef.param_types),
+                )
+            } else {
+                let pts: Vec<String> = f
+                    .params
+                    .iter()
+                    .map(|p| slice_span(source_text, p.ty.span).trim().to_string())
+                    .collect();
+                let ret = f
+                    .return_type
+                    .as_ref()
+                    .map(|r| slice_span(source_text, r.span).trim().to_string())
+                    .unwrap_or_else(|| "()".to_string());
+                let mrs = collect_modifiable_ranges(f, &pts);
+                (pts, ret, has_trust_contract(f), mrs)
+            };
+        modifiable_ranges.sort();
+        modifiable_ranges.dedup();
+        public_functions.insert(
+            key.clone(),
+            FormalFnSummary {
+                name: key,
+                param_types,
+                result_type,
+                requires_trust,
+                sync_only: has_sync_contract(f),
+                modifiable_ranges,
+                span: f.span,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_item(
+        item: &ast::Item,
+        source_text: &str,
+        eff_sig: &EffectiveModuleSignature,
+        public_functions: &mut BTreeMap<String, FormalFnSummary>,
+        public_specs: &mut Vec<FormalSpecEntry>,
+        private_specs: &mut Vec<FormalSpecEntry>,
+        private_proofs: &mut Vec<FormalProofEntry>,
+        named_external_assumptions: &mut Vec<ExternalAssumption>,
+        trust_obligations: &mut Vec<TrustObligation>,
+    ) {
         match &item.kind {
             ast::ItemKind::Function(f) => {
-                if item.public
-                    && let Some(ef) = eff_sig.functions.get(&f.name)
-                {
-                    let mut modifiable_ranges = collect_modifiable_ranges(f, ef);
-                    modifiable_ranges.sort();
-                    modifiable_ranges.dedup();
-                    public_functions.insert(
-                        f.name.clone(),
-                        FormalFnSummary {
-                            name: f.name.clone(),
-                            param_types: ef.param_types.clone(),
-                            result_type: ef.result_type.clone(),
-                            requires_trust: ef.requires_trust,
-                            sync_only: f.with_contract.as_ref().is_some_and(|c| {
-                                c.items
-                                    .iter()
-                                    .any(|it| matches!(it, ast::ContractItem::Sync(_)))
-                            }),
-                            modifiable_ranges,
-                            span: f.span,
-                        },
-                    );
+                if item.public {
+                    record_public_fn(f.name.clone(), f, source_text, eff_sig, public_functions);
                 }
-                if f.with_contract.as_ref().is_some_and(|c| {
-                    c.items
-                        .iter()
-                        .any(|it| matches!(it, ast::ContractItem::Trust(_)))
-                }) {
+                if has_trust_contract(f) {
                     trust_obligations.push(TrustObligation {
                         owner: f.name.clone(),
                         kind: TrustObligationKind::WithTrustDecl,
                         span: f.span,
                     });
                 }
-                collect_fn_trust_blocks(&f.name, &f.body, &mut trust_obligations);
+                collect_fn_trust_blocks(&f.name, &f.body, trust_obligations);
             }
             ast::ItemKind::Extern {
                 abi,
                 trusted,
                 function,
             } => {
+                if item.public {
+                    record_public_fn(
+                        function.name.clone(),
+                        function,
+                        source_text,
+                        eff_sig,
+                        public_functions,
+                    );
+                }
                 if *trusted {
                     named_external_assumptions.push(ExternalAssumption {
                         name: function.name.clone(),
                         kind: ExternalAssumptionKind::TrustExtern,
                         detail: format!("trust extern {abi} fn {}", function.name),
                         span: item.span,
+                    });
+                }
+                if has_trust_contract(function) {
+                    trust_obligations.push(TrustObligation {
+                        owner: function.name.clone(),
+                        kind: TrustObligationKind::WithTrustDecl,
+                        span: function.span,
                     });
                 }
             }
@@ -364,50 +428,137 @@ pub fn extract_formal_interface(
             ast::ItemKind::Aggregate(a) => {
                 for m in &a.methods {
                     if let ast::ItemKind::Function(f) = &m.kind {
-                        let owner = format!("{}.{}", a.name, f.name);
-                        if f.with_contract.as_ref().is_some_and(|c| {
-                            c.items
-                                .iter()
-                                .any(|it| matches!(it, ast::ContractItem::Trust(_)))
-                        }) {
+                        let owner = format!("{}::{}", a.name, f.name);
+                        if m.public {
+                            record_public_fn(
+                                owner.clone(),
+                                f,
+                                source_text,
+                                eff_sig,
+                                public_functions,
+                            );
+                        }
+                        if has_trust_contract(f) {
                             trust_obligations.push(TrustObligation {
                                 owner: owner.clone(),
                                 kind: TrustObligationKind::WithTrustDecl,
                                 span: f.span,
                             });
                         }
-                        collect_fn_trust_blocks(&owner, &f.body, &mut trust_obligations);
+                        collect_fn_trust_blocks(&owner, &f.body, trust_obligations);
+                    }
+                }
+            }
+            ast::ItemKind::Trait(tr) => {
+                for m in &tr.members {
+                    if let ast::ItemKind::Function(f) = &m.kind {
+                        let owner = format!("{}::{}", tr.name, f.name);
+                        if item.public {
+                            record_public_fn(
+                                owner.clone(),
+                                f,
+                                source_text,
+                                eff_sig,
+                                public_functions,
+                            );
+                        }
+                        if has_trust_contract(f) {
+                            trust_obligations.push(TrustObligation {
+                                owner: owner.clone(),
+                                kind: TrustObligationKind::WithTrustDecl,
+                                span: f.span,
+                            });
+                        }
+                        collect_fn_trust_blocks(&owner, &f.body, trust_obligations);
                     }
                 }
             }
             ast::ItemKind::Impl(imp) => {
+                let target_txt = slice_span(source_text, imp.target.span).trim().to_string();
+                let prefix = match &imp.trait_type {
+                    Some(tr) => {
+                        let tr_txt = slice_span(source_text, tr.span).trim().to_string();
+                        format!("<{target_txt} as {tr_txt}>")
+                    }
+                    None => target_txt,
+                };
                 for m in &imp.members {
                     if let ast::ItemKind::Function(f) = &m.kind {
-                        let owner = format!("impl::{}", f.name);
-                        if f.with_contract.as_ref().is_some_and(|c| {
-                            c.items
-                                .iter()
-                                .any(|it| matches!(it, ast::ContractItem::Trust(_)))
-                        }) {
+                        let owner = format!("{prefix}::{}", f.name);
+                        if m.public {
+                            record_public_fn(
+                                owner.clone(),
+                                f,
+                                source_text,
+                                eff_sig,
+                                public_functions,
+                            );
+                        }
+                        if has_trust_contract(f) {
                             trust_obligations.push(TrustObligation {
                                 owner: owner.clone(),
                                 kind: TrustObligationKind::WithTrustDecl,
                                 span: f.span,
                             });
                         }
-                        collect_fn_trust_blocks(&owner, &f.body, &mut trust_obligations);
+                        collect_fn_trust_blocks(&owner, &f.body, trust_obligations);
                     }
+                }
+            }
+            ast::ItemKind::Meta(ast::MetaItem::If {
+                then_items,
+                else_items,
+                ..
+            }) => {
+                for sub in then_items.iter().chain(else_items.iter()) {
+                    visit_item(
+                        sub,
+                        source_text,
+                        eff_sig,
+                        public_functions,
+                        public_specs,
+                        private_specs,
+                        private_proofs,
+                        named_external_assumptions,
+                        trust_obligations,
+                    );
+                }
+            }
+            ast::ItemKind::Meta(ast::MetaItem::For { items, .. }) => {
+                for sub in items {
+                    visit_item(
+                        sub,
+                        source_text,
+                        eff_sig,
+                        public_functions,
+                        public_specs,
+                        private_specs,
+                        private_proofs,
+                        named_external_assumptions,
+                        trust_obligations,
+                    );
                 }
             }
             ast::ItemKind::Import(_)
             | ast::ItemKind::Enum(_)
-            | ast::ItemKind::Trait(_)
             | ast::ItemKind::TypeAlias(_)
             | ast::ItemKind::Const(_)
-            | ast::ItemKind::Meta(
-                ast::MetaItem::If { .. } | ast::MetaItem::For { .. } | ast::MetaItem::Emit(_),
-            ) => {}
+            | ast::ItemKind::Meta(ast::MetaItem::Emit(_)) => {}
         }
+    }
+
+    for item in &ast_mod.items {
+        visit_item(
+            item,
+            source_text,
+            eff_sig,
+            &mut public_functions,
+            &mut public_specs,
+            &mut private_specs,
+            &mut private_proofs,
+            &mut named_external_assumptions,
+            &mut trust_obligations,
+        );
     }
 
     FormalModuleInterface {
@@ -486,12 +637,9 @@ pub fn verify_formal_interface(
     }
 }
 
-fn collect_modifiable_ranges(
-    f: &ast::Function,
-    ef: &crate::effective_sig::EffectiveFnSig,
-) -> Vec<ModifiableRange> {
+fn collect_modifiable_ranges(f: &ast::Function, param_types: &[String]) -> Vec<ModifiableRange> {
     let mut out = Vec::new();
-    for (p, pty) in f.params.iter().zip(ef.param_types.iter()) {
+    for (p, pty) in f.params.iter().zip(param_types.iter()) {
         if matches!(p.ty.kind, ast::TypeKind::Ref { unique: true, .. }) {
             out.push(ModifiableRange {
                 target: format!("param:{}", p.name),

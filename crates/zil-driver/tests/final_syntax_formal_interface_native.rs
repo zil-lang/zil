@@ -299,3 +299,88 @@ fn main() -> i32 {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn formal_interface_covers_trait_defaults_and_public_impl_methods() {
+    let trait_src = "trait T { fn f(self: Self^) -> i32 with trust { trust { 1 } } } struct S { x: i32 } impl T for S {} fn main() -> i32 { 0 }";
+    let u_tr = SourceUnit::new(FileId(0), ModuleId(0), "formal.zil", trait_src);
+    let p_tr = zil_syntax::parse(&u_tr);
+    assert!(p_tr.is_ok(), "{:?}", p_tr.diagnostics);
+    let eff_tr = extract_effective_signature(
+        &[zil_typeck::ModuleInput {
+            path: "formal".into(),
+            ast: &p_tr.module,
+        }],
+        0,
+        trait_src,
+    )
+    .expect("eff_tr");
+    let iface_tr = extract_formal_interface("formal", &p_tr.module, trait_src, &eff_tr);
+    assert_eq!(
+        iface_tr.trust_obligations.len(),
+        2,
+        "trait default `with trust` + `trust {{ ... }}` must both be recorded: {:?}",
+        iface_tr.trust_obligations
+    );
+    let rep_tr = verify_formal_interface(
+        &iface_tr,
+        FormalVerifyMode::Strict,
+        &UnavailableProofBackend,
+    );
+    assert_eq!(rep_tr.outcomes.len(), 2);
+    assert!(
+        !rep_tr.all_verified(),
+        "strict mode must NOT mark unproved trait default trust obligations verified"
+    );
+
+    let method_plain = "pub struct S { pub x: i32 } impl S { pub fn f(self: Self^) -> i32 { .x } }";
+    let method_trust =
+        "pub struct S { pub x: i32 } impl S { pub fn f(self: Self^) -> i32 with trust { .x } }";
+    let u_m1 = SourceUnit::new(FileId(0), ModuleId(0), "formal.zil", method_plain);
+    let u_m2 = SourceUnit::new(FileId(0), ModuleId(0), "formal.zil", method_trust);
+    let p_m1 = zil_syntax::parse(&u_m1);
+    let p_m2 = zil_syntax::parse(&u_m2);
+    assert!(p_m1.is_ok() && p_m2.is_ok());
+    let eff_m1 = extract_effective_signature(
+        &[zil_typeck::ModuleInput {
+            path: "formal".into(),
+            ast: &p_m1.module,
+        }],
+        0,
+        method_plain,
+    )
+    .expect("eff_m1");
+    let eff_m2 = extract_effective_signature(
+        &[zil_typeck::ModuleInput {
+            path: "formal".into(),
+            ast: &p_m2.module,
+        }],
+        0,
+        method_trust,
+    )
+    .expect("eff_m2");
+    let iface_m1 = extract_formal_interface("formal", &p_m1.module, method_plain, &eff_m1);
+    let iface_m2 = extract_formal_interface("formal", &p_m2.module, method_trust, &eff_m2);
+    assert!(
+        iface_m1.public_functions.contains_key("S::f"),
+        "expected S::f in public_functions: {:?}",
+        iface_m1.public_functions.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        iface_m2.public_functions.contains_key("S::f"),
+        "expected S::f in public_functions: {:?}",
+        iface_m2.public_functions.keys().collect::<Vec<_>>()
+    );
+    assert_ne!(
+        iface_m1.public_interface_fingerprint(),
+        iface_m2.public_interface_fingerprint(),
+        "adding `with trust` to a public impl method MUST change public_interface_fingerprint"
+    );
+    let rep_m2 = verify_formal_interface(
+        &iface_m2,
+        FormalVerifyMode::Strict,
+        &UnavailableProofBackend,
+    );
+    assert!(!rep_m2.all_verified());
+}
+
