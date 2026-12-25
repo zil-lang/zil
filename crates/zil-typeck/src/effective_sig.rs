@@ -853,7 +853,7 @@ pub fn extract_effective_signature(
                 &collected,
                 &mut types,
                 &mut thir_diags,
-                &thir_fns,
+                &mut thir_fns,
                 None,
                 thir_limits,
                 crate::thir::FnRef(i as u32),
@@ -879,6 +879,7 @@ pub fn extract_effective_signature(
             &types,
             &thir_fns,
             &fn_uncond_susp,
+            None,
         );
     let target_pub_fns: Vec<usize> = collected
         .fns

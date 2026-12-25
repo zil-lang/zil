@@ -201,13 +201,14 @@ pub fn lower_program_incremental(
     let mut thir: Vec<Option<Rc<thir::ThirFn>>> = vec![None; items.fns.len()];
     // Pass 1: infer compile-time Type-using functions first so `#(...)`
     // expressions in ordinary functions can evaluate them.
+    let mut empty_ct_thir: [Option<Rc<thir::ThirFn>>; 0] = [];
     for (i, _) in items.fns.iter().enumerate() {
         if is_ct_flags[i] {
             thir[i] = infer::infer_fn(
                 &items,
                 &mut types,
                 &mut diags,
-                &[],
+                &mut empty_ct_thir,
                 None,
                 limits,
                 thir::FnRef(i as u32),
@@ -226,7 +227,7 @@ pub fn lower_program_incremental(
                 &items,
                 &mut types,
                 &mut diags,
-                &thir,
+                &mut thir,
                 ct_ref,
                 limits,
                 thir::FnRef(i as u32),
@@ -389,13 +390,14 @@ fn lower_program_with_baseline(
     // reachable from dirty modules). Any reused root or untouched generic template
     // whose THIR is later demanded during monomorphization is inferred lazily on demand.
     let mut thir: Vec<Option<Rc<thir::ThirFn>>> = vec![None; fn_count];
+    let mut empty_ct_thir: [Option<Rc<thir::ThirFn>>; 0] = [];
     for i in 0..fn_count {
         if is_ct_flags[i] {
             thir[i] = infer::infer_fn(
                 &items,
                 &mut types,
                 &mut diags,
-                &[],
+                &mut empty_ct_thir,
                 None,
                 limits,
                 thir::FnRef(i as u32),
@@ -422,7 +424,7 @@ fn lower_program_with_baseline(
             &items,
             &mut types,
             &mut diags,
-            &thir,
+            &mut thir,
             ct_ref,
             limits,
             thir::FnRef(i as u32),
@@ -447,6 +449,12 @@ fn lower_program_with_baseline(
         return Err(diags);
     }
 
+    let phase_b_reinferred = reused
+        .iter()
+        .enumerate()
+        .filter(|&(i, &was_reused)| was_reused && thir[i].is_some())
+        .count();
+
     // Phase C: resume `Mono` with the full pre-populated interning tables and queues,
     // and lower ONLY the dirty non-reused roots (plus any closures, `dyn` vtable slots,
     // or generic/scoped instances demanded during lowering).
@@ -456,6 +464,7 @@ fn lower_program_with_baseline(
         &mut types,
         &mut thir,
         seeded_fn_susp.clone(),
+        reused.clone(),
         &mut diags,
         limits,
         ct,
@@ -480,7 +489,8 @@ fn lower_program_with_baseline(
     let source_map = std::mem::take(&mut mono.source_map);
     let mono_shared_hits = mono.mono_shared_hits;
     let mono_distinct_instances = mono.mono_distinct_instances;
-    let reinferred_roots = mono.reinferred_roots;
+    let phase_c_reinferred = mono.reinferred_roots;
+    let reinferred_roots = phase_b_reinferred + phase_c_reinferred;
     let rebuilt_instances = mono.rebuilt_instances;
     let missing_maps = mono.missing_maps;
     let pruned_cancel_fns = std::mem::take(&mut mono.pruned_cancel_fns);
@@ -489,7 +499,7 @@ fn lower_program_with_baseline(
     if !diags.is_empty() {
         return Err(diags);
     }
-    if reinferred_roots > 0 {
+    if phase_c_reinferred > 0 {
         infer::check_opaque_return_cycles(&items, &types, &thir, &mut diags);
         if !diags.is_empty() {
             return Err(diags);

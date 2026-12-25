@@ -1564,6 +1564,10 @@ impl CompilationSession {
                                         report.full_fallback_rebuilds += 1;
                                         report.fallback_reason =
                                             Some("incremental_typeck_error".to_string());
+                                        semantic_cache_poisoned = true;
+                                        if let Ok(mut g) = self.fn_cert_cache.write() {
+                                            g.clear();
+                                        }
                                         self.semantic_snapshots
                                             .retain(|s| s.scope_key != inc_scope_key);
                                         if let Some(dir) = options.semantic_cache.as_deref() {
@@ -1627,6 +1631,10 @@ impl CompilationSession {
                     report.candidate_rejections += 1;
                     report.full_fallback_rebuilds += 1;
                     report.fallback_reason = Some(format!("fidelity_mismatch:{:?}", e.reason));
+                    semantic_cache_poisoned = true;
+                    if let Ok(mut g) = self.fn_cert_cache.write() {
+                        g.clear();
+                    }
                     self.semantic_snapshots
                         .retain(|s| s.scope_key != inc_scope_key);
                     if let Some(dir) = options.semantic_cache.as_deref() {
@@ -1703,6 +1711,21 @@ impl CompilationSession {
                         lowered = match lower_program(&mod_inputs, typeck_limits, Some(&mut ct)) {
                             Ok(l) => l,
                             Err(diags) => {
+                                // Incremental lowering succeeded yet fresh lowering errored:
+                                // purge the divergent baseline fail-closed.
+                                report.candidate_rejections += 1;
+                                report.full_fallback_rebuilds += 1;
+                                report.fallback_reason =
+                                    Some("incremental_diverged_typeck".to_string());
+                                cert_cache.purge_all();
+                                self.semantic_snapshots
+                                    .retain(|s| s.scope_key != inc_scope_key);
+                                if let Some(dir) = options.semantic_cache.as_deref() {
+                                    semantic_cache::remove_disk_incremental_baseline(
+                                        dir,
+                                        inc_scope_key,
+                                    );
+                                }
                                 report.phase = Phase::Types;
                                 report.status = highest_category(&diags);
                                 report.diagnostics = diags;
@@ -1715,6 +1738,19 @@ impl CompilationSession {
                             &lowered.source_map,
                             &ast_pairs,
                         ) {
+                            report.candidate_rejections += 1;
+                            report.full_fallback_rebuilds += 1;
+                            report.fallback_reason =
+                                Some("incremental_diverged_fidelity".to_string());
+                            cert_cache.purge_all();
+                            self.semantic_snapshots
+                                .retain(|s| s.scope_key != inc_scope_key);
+                            if let Some(dir) = options.semantic_cache.as_deref() {
+                                semantic_cache::remove_disk_incremental_baseline(
+                                    dir,
+                                    inc_scope_key,
+                                );
+                            }
                             report.phase = Phase::Verify;
                             report.status = ResultCategory::SafeReject;
                             report.diagnostics.push(Diagnostic::error(
@@ -1818,6 +1854,20 @@ impl CompilationSession {
                                 match lower_program(&mod_inputs, typeck_limits, Some(&mut ct)) {
                                     Ok(l) => l,
                                     Err(diags) => {
+                                        // Incremental lowering + solve succeeded yet fresh lowering
+                                        // errored: purge the corrupted baseline fail-closed.
+                                        report.candidate_rejections += 1;
+                                        report.full_fallback_rebuilds += 1;
+                                        report.fallback_reason =
+                                            Some("incremental_diverged_typeck".to_string());
+                                        self.semantic_snapshots
+                                            .retain(|s| s.scope_key != inc_scope_key);
+                                        if let Some(dir) = options.semantic_cache.as_deref() {
+                                            semantic_cache::remove_disk_incremental_baseline(
+                                                dir,
+                                                inc_scope_key,
+                                            );
+                                        }
                                         report.phase = Phase::Types;
                                         report.status = highest_category(&diags);
                                         report.diagnostics = diags;
@@ -1830,6 +1880,18 @@ impl CompilationSession {
                                 &fresh.source_map,
                                 &ast_pairs,
                             ) {
+                                report.candidate_rejections += 1;
+                                report.full_fallback_rebuilds += 1;
+                                report.fallback_reason =
+                                    Some("incremental_diverged_fidelity".to_string());
+                                self.semantic_snapshots
+                                    .retain(|s| s.scope_key != inc_scope_key);
+                                if let Some(dir) = options.semantic_cache.as_deref() {
+                                    semantic_cache::remove_disk_incremental_baseline(
+                                        dir,
+                                        inc_scope_key,
+                                    );
+                                }
                                 report.phase = Phase::Verify;
                                 report.status = ResultCategory::SafeReject;
                                 report.diagnostics.push(Diagnostic::error(
@@ -1914,6 +1976,27 @@ impl CompilationSession {
                                 }
                             }
                             Err(se) => {
+                                // `solve_module_with_prebuilt_and_cache` succeeded earlier, yet
+                                // fresh `solve_module` rejected: a cached/prebuilt cert masked a
+                                // real safety error, so purge the defective baseline fail-closed.
+                                report.candidate_rejections += 1;
+                                if used_incremental {
+                                    report.full_fallback_rebuilds += 1;
+                                    report.fallback_reason = Some(
+                                        "incremental_forged_cert_masked_solver_error".to_string(),
+                                    );
+                                    self.semantic_snapshots
+                                        .retain(|s| s.scope_key != inc_scope_key);
+                                    if let Some(dir) = options.semantic_cache.as_deref() {
+                                        semantic_cache::remove_disk_incremental_baseline(
+                                            dir,
+                                            inc_scope_key,
+                                        );
+                                    }
+                                } else {
+                                    report.fallback_reason =
+                                        Some("cert_cache_masked_solver_error".to_string());
+                                }
                                 report.phase = Phase::Analyze;
                                 report.status = ResultCategory::SafeReject;
                                 report.diagnostics.push(Diagnostic::error(

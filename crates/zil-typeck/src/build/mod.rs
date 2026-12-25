@@ -334,9 +334,10 @@ pub struct Mono<'c, 'a, 'e> {
     closure_fn_queue: VecDeque<(MonoClosureKey, FnId)>,
     ensured: HashSet<TyId>,
     pub(super) seeded_fn_susp: Vec<bool>,
-    fn_susp: Vec<bool>,
-    cl_susp: Vec<Vec<bool>>,
-    reinferring: Vec<FnRef>,
+    pub(super) reused_fns: Option<Vec<bool>>,
+    pub(super) fn_susp: Vec<bool>,
+    pub(super) cl_susp: Vec<Vec<bool>>,
+    pub(super) reinferring: Vec<FnRef>,
     /// Active owner scope context `(owner_fn, scope_addrs, scope_eq)` while lowering
     /// a function/closure signature or body so nested `lower_ty(TyData::Closure)`
     /// inherits the enclosing owner's scope addressing and aliasing partition.
@@ -398,17 +399,20 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             types,
             ThirStore::ReadOnly(thir),
             Vec::new(),
+            None,
             diags,
             limits,
             ct,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new_with_store(
         items: &'c Items<'a>,
         types: &'c mut Types,
         thir: ThirStore<'c>,
         seeded_fn_susp: Vec<bool>,
+        reused_fns: Option<Vec<bool>>,
         diags: &'c mut Vec<Diagnostic>,
         limits: Limits,
         ct: Option<&'e mut dyn ConstEvaluator>,
@@ -421,6 +425,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 types,
                 thir.as_slice(),
                 &seeded_fn_susp,
+                reused_fns.as_deref(),
             )
         };
         Mono {
@@ -446,6 +451,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             closure_fn_queue: VecDeque::new(),
             ensured: HashSet::new(),
             seeded_fn_susp,
+            reused_fns,
             fn_susp,
             cl_susp,
             reinferring: Vec::new(),
@@ -487,6 +493,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
         types: &'c mut Types,
         thir: &'c mut [Option<Rc<ThirFn>>],
         seeded_fn_susp: Vec<bool>,
+        reused_fns: Vec<bool>,
         diags: &'c mut Vec<Diagnostic>,
         limits: Limits,
         ct: Option<&'e mut dyn ConstEvaluator>,
@@ -499,6 +506,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 types,
                 thir,
                 &seeded_fn_susp,
+                Some(&reused_fns),
             )
         };
         Mono {
@@ -524,6 +532,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             closure_fn_queue: parts.closure_fn_queue,
             ensured: parts.ensured,
             seeded_fn_susp,
+            reused_fns: Some(reused_fns),
             fn_susp,
             cl_susp,
             reinferring: Vec::new(),
@@ -553,20 +562,23 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             return None;
         }
         self.reinferring.push(f);
-        let inferred = {
-            let ct_ref: Option<&mut dyn ConstEvaluator> = match &mut self.ct {
-                Some(c) => Some(&mut **c),
-                None => None,
-            };
-            crate::infer::infer_fn(
-                self.items,
-                self.types,
-                self.diags,
-                self.thir.as_slice(),
-                ct_ref,
-                self.limits,
-                f,
-            )
+        let inferred = match &mut self.thir {
+            ThirStore::Mutable(slice) => {
+                let ct_ref: Option<&mut dyn ConstEvaluator> = match &mut self.ct {
+                    Some(c) => Some(&mut **c),
+                    None => None,
+                };
+                crate::infer::infer_fn(
+                    self.items,
+                    self.types,
+                    self.diags,
+                    slice,
+                    ct_ref,
+                    self.limits,
+                    f,
+                )
+            }
+            ThirStore::ReadOnly(_) => None,
         };
         self.reinferring.pop();
         let rc = Rc::new(inferred?);
@@ -579,6 +591,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             self.types,
             self.thir.as_slice(),
             &self.seeded_fn_susp,
+            self.reused_fns.as_deref(),
         );
         self.fn_susp = fn_susp;
         self.cl_susp = cl_susp;
@@ -2657,6 +2670,12 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 let concrete = self.ensure_thir(owner).and_then(|t| t.opaque_return_ty)?;
                 let resolved = self.types.subst(concrete, &owner_args);
                 let resolved = self.resolve_opaque_ty(resolved);
+                if matches!(
+                    self.types.data(self.types.shallow(resolved)),
+                    TyData::OpaqueReturn { .. }
+                ) {
+                    return None;
+                }
                 return self.lower_ty(resolved, span);
             }
             TyData::Dyn {

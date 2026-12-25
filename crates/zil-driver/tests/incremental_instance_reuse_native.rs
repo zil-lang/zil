@@ -272,15 +272,19 @@ impl Meter for Gauge {
     )
     .expect("write leaf.zil");
 
-    // Domain helper module whose private helper changes domain borrow origin in mutation 5:
-    // v1 reads `@a` cleanly; v2 switches the private helper to read `@b` (same syntax signature!),
-    // and v3 holds a domain borrow across `yield_now()` via the private helper.
+    // Domain helper module whose private helper changes domain read/borrow behavior in mutation 5:
+    // v1 reads `@a` before `yield_now()` (safe in `serial @d1`);
+    // v2 switches the private helper to read `@b` before `yield_now()` (still safe, +8 runtime delta);
+    // v3 holds a `@a` borrow across `yield_now()` with identical syntax signature and `may_suspend == true`,
+    // forcing downstream `main` (`serial @d1`) to invalidate and SafeReject identically to fresh!
     let domain_v1 = r#"
 pub struct Bank { pub a: i64, pub b: i64 }
 
 fn pick_priv<@a, @b>(x: Bank@a, y: Bank@b) -> i64 with @a^, @b^ {
+    let v = x.a;
     let _ = y.b;
-    return x.a;
+    yield_now();
+    return v;
 }
 
 pub fn pick_pub<@a, @b>(x: Bank@a, y: Bank@b) -> i64 with @a^, @b^ {
@@ -291,8 +295,24 @@ pub fn pick_pub<@a, @b>(x: Bank@a, y: Bank@b) -> i64 with @a^, @b^ {
 pub struct Bank { pub a: i64, pub b: i64 }
 
 fn pick_priv<@a, @b>(x: Bank@a, y: Bank@b) -> i64 with @a^, @b^ {
+    let v = y.a;
     let _ = x.b;
-    return y.a;
+    yield_now();
+    return v;
+}
+
+pub fn pick_pub<@a, @b>(x: Bank@a, y: Bank@b) -> i64 with @a^, @b^ {
+    return pick_priv(x, y);
+}
+"#;
+    let domain_v3_cross_suspend_borrow = r#"
+pub struct Bank { pub a: i64, pub b: i64 }
+
+fn pick_priv<@a, @b>(x: Bank@a, y: Bank@b) -> i64 with @a^, @b^ {
+    let r = x.a^;
+    let _ = y.b;
+    yield_now();
+    return r.*;
 }
 
 pub fn pick_pub<@a, @b>(x: Bank@a, y: Bank@b) -> i64 with @a^, @b^ {
@@ -306,7 +326,7 @@ pub fn pick_pub<@a, @b>(x: Bank@a, y: Bank@b) -> i64 with @a^, @b^ {
         fs::write(&main_path, body).expect("write main.zil");
     };
 
-    // Baseline v1: generic i64, Gauge impl, closure capturing 1 value, select -> i64, domain pick_pub.
+    // Baseline v1: generic i64, Gauge impl, closure capturing 1 value, select -> i64, serial domain pick_pub.
     write_main(
         r#"
 import leaf;
@@ -331,7 +351,9 @@ fn eval_domains() -> i64 {
         let b1 = domain_mod.Bank { a: 1, b: 2 }@d1;
         d2: {
             let b2 = domain_mod.Bank { a: 9, b: 10 }@d2;
-            out = domain_mod.pick_pub(b1, b2);
+            serial @d1 {
+                out = domain_mod.pick_pub(b1, b2);
+            }
         }
     }
     return out;
@@ -389,7 +411,9 @@ fn eval_domains() -> i64 {
         let b1 = domain_mod.Bank { a: 1, b: 2 }@d1;
         d2: {
             let b2 = domain_mod.Bank { a: 9, b: 10 }@d2;
-            out = domain_mod.pick_pub(b1, b2);
+            serial @d1 {
+                out = domain_mod.pick_pub(b1, b2);
+            }
         }
     }
     return out;
@@ -449,7 +473,9 @@ fn eval_domains() -> i64 {
         let b1 = domain_mod.Bank { a: 1, b: 2 }@d1;
         d2: {
             let b2 = domain_mod.Bank { a: 9, b: 10 }@d2;
-            out = domain_mod.pick_pub(b1, b2);
+            serial @d1 {
+                out = domain_mod.pick_pub(b1, b2);
+            }
         }
     }
     return out;
@@ -532,7 +558,9 @@ fn eval_domains() -> i64 {
         let b1 = domain_mod.Bank { a: 1, b: 2 }@d1;
         d2: {
             let b2 = domain_mod.Bank { a: 9, b: 10 }@d2;
-            out = domain_mod.pick_pub(b1, b2);
+            serial @d1 {
+                out = domain_mod.pick_pub(b1, b2);
+            }
         }
     }
     return out;
@@ -573,15 +601,19 @@ fn main() -> i32 {
         &fresh_exe,
     );
 
-    // Mutation 5: edit private helper in `domain_mod.zil` so the active domain read switches from `@a` (`b1.a = 1`) to `@b` (`b2.a = 9`).
+    // Mutation 5a: edit private helper in `domain_mod.zil` so the active domain read switches from `@a` (`b1.a = 1`) to `@b` (`b2.a = 9`).
     fs::write(dir.join("domain_mod.zil"), domain_v2).expect("write domain_v2");
-    let r5 = session.compile_path(&main_path, &w_opts);
-    assert_eq!(r5.status, ResultCategory::Success, "{:?}", r5.diagnostics);
-    assert_eq!(r5.full_fallback_rebuilds, 0);
+    let r5a = session.compile_path(&main_path, &w_opts);
+    assert_eq!(r5a.status, ResultCategory::Success, "{:?}", r5a.diagnostics);
+    assert_eq!(r5a.full_fallback_rebuilds, 0);
+    assert!(
+        r5a.reused_typeck_fns >= 2,
+        "unrelated leaf module must stay reused during domain_mod edit"
+    );
     assert_build_matches_fresh(
-        "m5-private-helper-domain-origin",
+        "m5a-private-helper-domain-read-switch",
         &main_path,
-        &r5,
+        &r5a,
         &warm_exe,
         &fresh_exe,
     );
@@ -597,6 +629,28 @@ fn main() -> i32 {
         v2_code - v1_code,
         8,
         "switching private helper domain read from b1.a (1) to b2.a (9) must change runtime exit code by +8"
+    );
+
+    // Mutation 5b: private helper now holds a `@a` borrow across `yield_now()` with identical
+    // public signature and `may_suspend == true`; `main.zil`'s `serial @d1` caller MUST
+    // invalidate and SafeReject identically to a fresh no-cache build!
+    fs::write(dir.join("domain_mod.zil"), domain_v3_cross_suspend_borrow).expect("write domain_v3");
+    let r5b = session.compile_path(&main_path, &w_opts);
+    assert_eq!(
+        r5b.status,
+        ResultCategory::SafeReject,
+        "holding @a borrow across yield_now() inside serial @d1 must SafeReject"
+    );
+    assert_eq!(
+        r5b.full_fallback_rebuilds, 0,
+        "genuine safety rejection after private helper domain-borrow edit must not purge valid baseline"
+    );
+    assert_build_matches_fresh(
+        "m5b-private-helper-cross-suspend-domain-borrow",
+        &main_path,
+        &r5b,
+        &warm_exe,
+        &fresh_exe,
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -765,6 +819,13 @@ fn main() -> i32 {
     assert_eq!(r_bad_zbase.verification_attempts, 2);
     assert_eq!(r_bad_zbase.verification_runs, 1);
 
+    let json_bad = r_bad_zbase.to_json();
+    assert!(
+        json_bad.contains("\"fallback_reason\":\"checker_rejected_incremental\"")
+            && json_bad.contains("\"incremental_reuse\":{"),
+        "CompileReport::to_json() must expose fallback_reason and incremental_reuse: {json_bad}"
+    );
+
     // Case 4: Genuine user diagnostic -> fix -> restore in a resident session.
     // Must match fresh diagnostic spans, preserve the valid baseline on error,
     // reuse `util` roots immediately on fix, and hit exact cache on restore.
@@ -798,7 +859,60 @@ fn main() -> i32 {
         "fixing genuine user error must immediately reuse preserved baseline roots: reused={}",
         r_fix.reused_typeck_fns
     );
+    let json_fix = r_fix.to_json();
+    assert!(
+        json_fix.contains("\"fallback_reason\":null")
+            && json_fix.contains(&format!(
+                "\"committed_roots\":{}",
+                r_fix.incremental_reuse.committed_roots
+            )),
+        "clean incremental CompileReport::to_json() must expose committed_roots and null fallback_reason: {json_fix}"
+    );
     assert_build_matches_fresh("user-fix", &main_path, &r_fix, &warm_exe, &fresh_exe);
+
+    // Case 5: Genuine user Phase::Analyze (solver borrow-conflict) safety error
+    // must also preserve the baseline so fixing it reuses `util` immediately.
+    let main_borrow_err = r#"
+import util;
+fn main() -> i32 {
+    var x: i64 = 5;
+    let r1 = x~;
+    let r2 = x~;
+    r1.* = 1;
+    r2.* = 2;
+    return i32(util.helper_a(x));
+}
+"#;
+    fs::write(&main_path, main_borrow_err).expect("write main_borrow_err");
+    let r_borrow = s_edit.compile_path(&main_path, &w_opts);
+    assert_eq!(r_borrow.status, ResultCategory::SafeReject);
+    assert_eq!(r_borrow.phase, Phase::Analyze);
+    assert_eq!(r_borrow.candidate_rejections, 0);
+    assert_eq!(r_borrow.full_fallback_rebuilds, 0);
+    assert!(r_borrow.fallback_reason.is_none());
+    assert_build_matches_fresh(
+        "user-borrow-err",
+        &main_path,
+        &r_borrow,
+        &warm_exe,
+        &fresh_exe,
+    );
+
+    fs::write(&main_path, main_v2).expect("fix borrow err -> main_v2");
+    let r_after_borrow = s_edit.compile_path(&main_path, &w_opts);
+    assert_eq!(r_after_borrow.status, ResultCategory::Success);
+    assert_eq!(r_after_borrow.full_fallback_rebuilds, 0);
+    assert!(
+        r_after_borrow.reused_typeck_fns >= 2,
+        "baseline preserved across Phase::Analyze error must reuse util roots immediately"
+    );
+    assert_build_matches_fresh(
+        "user-after-borrow-fix",
+        &main_path,
+        &r_after_borrow,
+        &warm_exe,
+        &fresh_exe,
+    );
 
     fs::write(&main_path, main_v1).expect("restore main_v1");
     let r_restore = s_edit.compile_path(&main_path, &w_opts);
@@ -812,6 +926,232 @@ fn main() -> i32 {
         &warm_exe,
         &fresh_exe,
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression test for two demand-driven incremental lowering edge cases:
+/// 1. A generic suspending trait impl in a sibling clean module NOT imported by
+///    the dirty caller must still be treated as conservatively suspending so
+///    callers emit `cancel: Some(...)` and run `defer` cancellation cleanup natively.
+/// 2. `#(...)` compile-time value and type evaluation calling reused helpers in
+///    a clean module must lazily recover THIR without losing suspension flags.
+#[test]
+fn lazy_suspending_generic_trait_impl_and_ct_eval_emit_cancel_cleanup_and_match_fresh() {
+    let dir = temp_dir("lazy-cancel-and-ct");
+    let sem_cache = dir.join("sem-cache");
+    let obj_cache = dir.join("obj-cache");
+    let warm_exe = dir.join(format!("warm{}", std::env::consts::EXE_SUFFIX));
+    let fresh_exe = dir.join(format!("fresh{}", std::env::consts::EXE_SUFFIX));
+
+    // Trait & concrete receiver live in `iface.zil`.
+    fs::write(
+        dir.join("iface.zil"),
+        r#"
+pub trait AsyncStep {
+    fn step<T>(self^, x: T) -> i64;
+}
+
+pub struct Worker {
+    pub base: i64,
+}
+"#,
+    )
+    .expect("write iface.zil");
+
+    // Generic suspending trait impl lives in sibling module `provider.zil`, which
+    // `dirty_caller.zil` does NOT directly import (only `main.zil` imports both).
+    fs::write(
+        dir.join("provider.zil"),
+        r#"
+import iface;
+
+impl iface.AsyncStep for iface.Worker {
+    fn step<T>(self^, x: T) -> i64 {
+        let _ = x;
+        yield_now();
+        yield_now();
+        return self.base + 100;
+    }
+}
+
+pub fn make_worker(b: i64) -> iface.Worker {
+    return iface.Worker { base: b };
+}
+"#,
+    )
+    .expect("write provider.zil");
+
+    // Pure non-CT module (`has_comptime == false`) whose `ct_offset` root IS reused
+    // in Phase A (`thir[ct_offset] == None`), then lazily demanded by BOTH
+    // `eval_ct_type_expr` (Phase B) and `eval_ct` (Phase C)!
+    fs::write(
+        dir.join("pure_val.zil"),
+        r#"
+pub fn ct_offset(n: i64) -> i64 {
+    return n * 3 + 1;
+}
+"#,
+    )
+    .expect("write pure_val.zil");
+
+    // Compile-time Type helper module calling the reused `pure_val.ct_offset`.
+    fs::write(
+        dir.join("pure_ct_ty.zil"),
+        r#"
+import pure_val;
+
+pub fn ct_num_ty(n: i64) -> Type {
+    if pure_val.ct_offset(n) > 10 {
+        return i64;
+    }
+    return i32;
+}
+"#,
+    )
+    .expect("write pure_ct_ty.zil");
+
+    // Keep `dirty_caller.zil` free of `#(...)` (`has_comptime == false`) so
+    // editing its private `fast_branch` leaves `main.zil` REUSED and guarantees
+    // `provider.zil` is NOT in `needed_generic_mods` (forcing Phase C lazy THIR
+    // recovery + conservative cancel-edge emission on `provider::Worker::step<i32>`!).
+    let write_caller = |extra_bias: i64| {
+        fs::write(
+            dir.join("dirty_caller.zil"),
+            format!(
+                r#"
+import iface;
+
+fn fast_branch(x: i64) -> i64 {{
+    yield_now();
+    return x + {extra_bias};
+}}
+
+fn slow_with_defer<W: iface.AsyncStep>(w: W^, flag: i64~) -> i64 {{
+    defer {{
+        flag.* = flag.* + 40;
+    }}
+    return w.step.<i32>(1i32);
+}}
+
+pub fn run_race(w: iface.Worker^) -> i64 {{
+    var cleaned: i64 = 0;
+    let t = go {{
+        return select {{
+            a = slow_with_defer(w, cleaned~) => a,
+            b = fast_branch(5) => b,
+        }};
+    }};
+    let win = t.wait();
+    return win + cleaned;
+}}
+"#
+            ),
+        )
+        .expect("write dirty_caller.zil");
+    };
+
+    // Separate CT consumer module that evaluates `#(pure_ct_ty.ct_num_ty(4))`
+    // (Phase B `eval_ct_type_expr`) and `#(pure_val.ct_offset(4))` (Phase C `eval_ct`),
+    // both targeting the reused `pure_val.ct_offset`.
+    let write_ct_caller = |ct_n: i64| {
+        fs::write(
+            dir.join("ct_caller.zil"),
+            format!(
+                r#"
+import pure_val;
+import pure_ct_ty;
+
+pub fn ct_value() -> i64 {{
+    let typed_ct: #(pure_ct_ty.ct_num_ty({ct_n})) = #(pure_val.ct_offset({ct_n}));
+    return typed_ct;
+}}
+"#
+            ),
+        )
+        .expect("write ct_caller.zil");
+    };
+
+    let main_path = dir.join("main.zil");
+    fs::write(
+        &main_path,
+        r#"
+import provider;
+import dirty_caller;
+import ct_caller;
+
+fn main() -> i32 {
+    let w = provider.make_worker(7);
+    return i32(dirty_caller.run_race(w^) + ct_caller.ct_value());
+}
+"#,
+    )
+    .expect("write main.zil");
+
+    write_caller(2);
+    write_ct_caller(4);
+    let mut session = CompilationSession::new();
+    let w_opts = build_opts(&warm_exe, Some(&sem_cache), Some(&obj_cache));
+
+    let r0 = session.compile_path(&main_path, &w_opts);
+    assert_eq!(r0.status, ResultCategory::Success, "{:?}", r0.diagnostics);
+    assert_build_matches_fresh("lazy-cancel-v0", &main_path, &r0, &warm_exe, &fresh_exe);
+    let (v0_code, _) = run_bin(&warm_exe);
+    // fast_branch(5) = 7, defer cleanup ran (+40), ct_offset(4) = 13 -> 60!
+    assert_eq!(
+        v0_code, 60,
+        "expected defer cancel cleanup (+40) + fast_branch (7) + ct_offset (13) == 60"
+    );
+
+    // Edit 1: edit `dirty_caller.zil` (`has_comptime == false`).
+    // `provider.zil`, `pure_val.zil`, AND `main.zil` stay reusable;
+    // `provider::Worker::step<i32>` is skipped in Phase B and lazily recovered
+    // in Phase C with conservative cancel-edge emission!
+    write_caller(6);
+    let r1 = session.compile_path(&main_path, &w_opts);
+    assert_eq!(r1.status, ResultCategory::Success, "{:?}", r1.diagnostics);
+    assert_eq!(
+        r1.full_fallback_rebuilds, 0,
+        "lazy generic suspending impl + CT eval must not trigger full fallback: {:?}",
+        r1.fallback_reason
+    );
+    assert!(
+        r1.reused_typeck_fns >= 2,
+        "provider and pure_val roots must stay reused: reused={}",
+        r1.reused_typeck_fns
+    );
+    assert!(
+        r1.incremental_reuse.reinferred_roots >= 1,
+        "expected lazy THIR recovery for skipped generic/CT callees: {:?}",
+        r1.incremental_reuse
+    );
+    assert_build_matches_fresh("lazy-cancel-v1", &main_path, &r1, &warm_exe, &fresh_exe);
+    let (v1_code, _) = run_bin(&warm_exe);
+    // fast_branch(5) = 11, defer cleanup ran (+40), ct_offset(4) = 13 -> 64!
+    assert_eq!(
+        v1_code, 64,
+        "incremental build MUST preserve cancel edge so defer cleanup (+40) executes on cancellation"
+    );
+
+    // Edit 2: edit `ct_caller.zil` to exercise Phase B `eval_ct_type_expr` + Phase C `eval_ct`
+    // lazily recovering reused `pure_val::ct_offset` with a different constant argument (5 -> 16).
+    write_ct_caller(5);
+    let r2 = session.compile_path(&main_path, &w_opts);
+    assert_eq!(r2.status, ResultCategory::Success, "{:?}", r2.diagnostics);
+    assert_eq!(r2.full_fallback_rebuilds, 0);
+    assert!(
+        r2.reused_typeck_fns >= 2,
+        "unrelated runtime modules must stay reused during ct_caller edit"
+    );
+    assert!(
+        r2.incremental_reuse.reinferred_roots >= 1,
+        "expected lazy THIR recovery of pure_val::ct_offset during CT eval: {:?}",
+        r2.incremental_reuse
+    );
+    assert_build_matches_fresh("lazy-ct-v2", &main_path, &r2, &warm_exe, &fresh_exe);
+    let (v2_code, _) = run_bin(&warm_exe);
+    // fast_branch(5) = 11, defer cleanup (+40), ct_offset(5) = 16 -> 67!
+    assert_eq!(v2_code, 67);
 
     let _ = fs::remove_dir_all(&dir);
 }

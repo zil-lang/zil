@@ -2443,13 +2443,13 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
         if let Some(&mapped) = self.adt_verified.get(&prev_id) {
             return Some(mapped);
         }
-        let prev_def: &AdtDef = self.prev.tys.adt(prev_id);
+        let prev_def: &AdtDef = self.prev.tys.get_adt(prev_id)?;
         let &Some(curr_id) = self.curr_adt_by_name.get(&prev_def.name)? else {
             return None;
         };
         // Tentatively insert before checking fields to handle recursive ADT references cleanly.
         self.adt_verified.insert(prev_id, curr_id);
-        let curr_def = self.mono.module.tys.adt(curr_id).clone();
+        let curr_def = self.mono.module.tys.get_adt(curr_id)?.clone();
         if prev_def.kind != curr_def.kind
             || prev_def.type_params != curr_def.type_params
             || prev_def.region_params != curr_def.region_params
@@ -2490,7 +2490,7 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
         if let Some(&mapped) = self.args_map.get(&prev_args) {
             return Some(mapped);
         }
-        let pa = self.prev.tys.args(prev_args);
+        let pa = self.prev.tys.get_args(prev_args)?;
         let mut tys = Vec::with_capacity(pa.tys.len());
         for &t in &pa.tys {
             tys.push(self.remap_ty(t)?);
@@ -2509,7 +2509,7 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
         if let Some(&mapped) = self.ty_map.get(&prev_ty) {
             return Some(mapped);
         }
-        let kind = match self.prev.tys.kind(prev_ty) {
+        let kind = match self.prev.tys.get(prev_ty)? {
             TyKind::Unit => TyKind::Unit,
             TyKind::Bool => TyKind::Bool,
             TyKind::Never => TyKind::Never,
@@ -4562,6 +4562,119 @@ fn main() -> i32 {
             inc.module.functions.len(),
             inc.source_map.functions.len(),
             "every emitted function must have a corresponding source map entry"
+        );
+    }
+
+    #[test]
+    fn fn_remapper_rejects_adt_flag_mismatch_duplicates_and_oob_ids() {
+        let base_src = r#"
+pub struct Item {
+    pub x: i64,
+}
+pub fn touch(v: Item) -> i64 {
+    return v.x + 1;
+}
+"#;
+        let base_ast = parse_mod(base_src);
+        let lowered = crate::lower_program(
+            &[ModuleInput {
+                path: "m".into(),
+                ast: &base_ast,
+            }],
+            crate::Limits::default(),
+            None,
+        )
+        .expect("lower base");
+
+        let mut types = crate::ty::Types::default();
+        let mut diags = Vec::new();
+        let items = crate::items::collect_program(
+            &[ModuleInput {
+                path: "m".into(),
+                ast: &base_ast,
+            }],
+            &mut types,
+            &mut diags,
+        );
+        assert!(diags.is_empty());
+        let empty_thir: [Option<std::rc::Rc<crate::thir::ThirFn>>; 0] = [];
+        let mut mono = crate::build::Mono::new(
+            &items,
+            &mut types,
+            &empty_thir,
+            &mut diags,
+            crate::Limits::default(),
+            None,
+        );
+        mono.lower_foreigns();
+        let is_ct = vec![false; items.fns.len()];
+        let pre = pre_register_non_generic_items(&mut mono, &is_ct);
+        let curr_fn_id = pre.root_fn_ids[0].expect("registered touch root");
+
+        // 1. Mutate `is_linear` on prev_module's `Item` ADT: remap MUST reject and roll back cleanly.
+        let mut flagged_mod = lowered.module.clone();
+        let item_adt_id = (0..flagged_mod.tys.adt_count())
+            .map(|i| AdtId(i as u32))
+            .find(|&id| flagged_mod.tys.adt(id).name.ends_with("Item"))
+            .expect("Item adt");
+        let mut altered = flagged_mod.tys.adt(item_adt_id).clone();
+        altered.is_linear = !altered.is_linear;
+        flagged_mod.tys.set_adt(item_adt_id, altered);
+        let prev_idx_flag = PrevModuleIndex::new(&flagged_mod, &lowered.source_map, None);
+        let statics_before = mono.module.statics.len();
+        let smaps_before = mono.source_map.functions.len();
+        let res_flag = try_reuse_root_fn(
+            &prev_idx_flag,
+            &items.fns[0].name,
+            curr_fn_id,
+            &pre.root_by_name,
+            &pre.adt_by_name,
+            &pre.foreign_by_sym,
+            &mut mono,
+        );
+        assert!(
+            res_flag.is_none(),
+            "AdtDef is_linear mismatch must reject root reuse"
+        );
+        assert_eq!(mono.module.statics.len(), statics_before);
+        assert_eq!(mono.source_map.functions.len(), smaps_before);
+
+        // 2. Ambiguous (duplicate) ADT name in `curr_adt_by_name` (`None`) must reject cleanly.
+        let mut dup_adts = pre.adt_by_name.clone();
+        for v in dup_adts.values_mut() {
+            *v = None;
+        }
+        let prev_idx_ok = PrevModuleIndex::new(&lowered.module, &lowered.source_map, None);
+        let res_dup_adt = try_reuse_root_fn(
+            &prev_idx_ok,
+            &items.fns[0].name,
+            curr_fn_id,
+            &pre.root_by_name,
+            &dup_adts,
+            &pre.foreign_by_sym,
+            &mut mono,
+        );
+        assert!(
+            res_dup_adt.is_none(),
+            "duplicate/ambiguous ADT mapping must reject root reuse"
+        );
+
+        // 3. Forged out-of-bounds TyId inside prev_module must return None instead of panicking.
+        let mut oob_mod = lowered.module.clone();
+        oob_mod.functions[0].sig.result = TyId(999_999);
+        let prev_idx_oob = PrevModuleIndex::new(&oob_mod, &lowered.source_map, None);
+        let res_oob = try_reuse_root_fn(
+            &prev_idx_oob,
+            &items.fns[0].name,
+            curr_fn_id,
+            &pre.root_by_name,
+            &pre.adt_by_name,
+            &pre.foreign_by_sym,
+            &mut mono,
+        );
+        assert!(
+            res_oob.is_none(),
+            "out-of-bounds TyId in forged baseline must fail closed without panicking"
         );
     }
 }

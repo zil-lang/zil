@@ -2849,6 +2849,7 @@ pub(crate) fn compute_may_suspend_for_cancel_with_seeds(
     types: &Types,
     thir: &[Option<Rc<ThirFn>>],
     seeded_fn_susp: &[bool],
+    reused_fns: Option<&[bool]>,
 ) -> (Vec<bool>, Vec<Vec<bool>>) {
     fn expr_may_susp(
         e: &Expr,
@@ -3059,6 +3060,13 @@ pub(crate) fn compute_may_suspend_for_cancel_with_seeds(
     for (i, &seeded) in seeded_fn_susp.iter().enumerate() {
         if i < fn_susp.len() && seeded {
             fn_susp[i] = true;
+        }
+    }
+    if let Some(reused) = reused_fns {
+        for (i, tf_opt) in thir.iter().enumerate() {
+            if tf_opt.is_none() && !reused.get(i).copied().unwrap_or(false) {
+                fn_susp[i] = true;
+            }
         }
     }
     let mut cl_susp: Vec<Vec<bool>> = thir

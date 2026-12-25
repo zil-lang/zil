@@ -2034,11 +2034,13 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         let subst = self.subst.clone();
         let ct_handle = self.mono.ct.take();
         let seeded_susp = self.mono.seeded_fn_susp.clone();
+        let reused_fns = self.mono.reused_fns.clone();
         let mut ct_mono = Mono::new_with_store(
             self.mono.items,
             self.mono.types,
             self.mono.thir.reborrow(),
             seeded_susp,
+            reused_fns,
             self.mono.diags,
             self.mono.limits,
             ct_handle,
@@ -2047,9 +2049,15 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         ct_mono.lower_foreigns();
         let Some(result) = ct_mono.lower_ty(closed_ty, span) else {
             let reinferred = ct_mono.reinferred_roots;
+            let ct_fn_susp = std::mem::take(&mut ct_mono.fn_susp);
+            let ct_cl_susp = std::mem::take(&mut ct_mono.cl_susp);
             self.mono.ct = ct_mono.ct.take();
             drop(ct_mono);
-            self.mono.reinferred_roots += reinferred;
+            if reinferred > 0 {
+                self.mono.fn_susp = ct_fn_susp;
+                self.mono.cl_susp = ct_cl_susp;
+                self.mono.reinferred_roots += reinferred;
+            }
             self.failed = true;
             return None;
         };
@@ -2093,9 +2101,15 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         let (body, _) = b.finish();
         if failed {
             let reinferred = ct_mono.reinferred_roots;
+            let ct_fn_susp = std::mem::take(&mut ct_mono.fn_susp);
+            let ct_cl_susp = std::mem::take(&mut ct_mono.cl_susp);
             self.mono.ct = ct_mono.ct.take();
             drop(ct_mono);
-            self.mono.reinferred_roots += reinferred;
+            if reinferred > 0 {
+                self.mono.fn_susp = ct_fn_susp;
+                self.mono.cl_susp = ct_cl_susp;
+                self.mono.reinferred_roots += reinferred;
+            }
             self.failed = true;
             return None;
         }
@@ -2108,9 +2122,15 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         ct_mono.run();
         let ct_module = std::mem::take(&mut ct_mono.module);
         let reinferred = ct_mono.reinferred_roots;
+        let ct_fn_susp = std::mem::take(&mut ct_mono.fn_susp);
+        let ct_cl_susp = std::mem::take(&mut ct_mono.cl_susp);
         self.mono.ct = ct_mono.ct.take();
         drop(ct_mono);
-        self.mono.reinferred_roots += reinferred;
+        if reinferred > 0 {
+            self.mono.fn_susp = ct_fn_susp;
+            self.mono.cl_susp = ct_cl_susp;
+            self.mono.reinferred_roots += reinferred;
+        }
         let evaluator = self.mono.ct.as_deref_mut()?;
         match evaluator.eval(ct_module, entry, span) {
             Ok(v) => Some(v),
