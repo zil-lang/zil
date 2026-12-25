@@ -201,7 +201,9 @@ pub struct EffectiveFnSig {
     pub name: String,
     pub type_params: usize,
     pub region_params: usize,
+    pub param_names: Vec<String>,
     pub param_types: Vec<String>,
+    pub param_is_exclusive_ref: Vec<bool>,
     pub result_type: String,
     /// Positional generic parameter bounds (covering both named `<T: ...>` and anonymous `#Trait`).
     pub generic_bounds: Vec<EffectiveGenericBound>,
@@ -862,10 +864,21 @@ pub fn extract_effective_signature(
             strip_module_prefix(&fdecl.name, &target.path)
         };
 
+        let param_names: Vec<String> = fdecl.params.iter().map(|p| p.name.clone()).collect();
         let param_types: Vec<String> = fdecl
             .params
             .iter()
             .map(|p| format_ty_canonical(p.ty, &collected, &types))
+            .collect();
+        let param_is_exclusive_ref: Vec<bool> = fdecl
+            .params
+            .iter()
+            .map(|p| {
+                matches!(
+                    types.data(types.shallow(p.ty)),
+                    TyData::Ref { mutable: true, .. }
+                )
+            })
             .collect();
         let result_type = format_ty_canonical(fdecl.result, &collected, &types);
         let generic_bounds: Vec<EffectiveGenericBound> = fdecl
@@ -966,7 +979,9 @@ pub fn extract_effective_signature(
                 name: short_name,
                 type_params: fdecl.generics.len(),
                 region_params: fdecl.region_params.len(),
+                param_names,
                 param_types,
+                param_is_exclusive_ref,
                 result_type,
                 generic_bounds,
                 opaque_return_bounds,

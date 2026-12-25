@@ -10,7 +10,7 @@
 //!   unproved `trust` site, missing proof, unknown result, timeout, or unavailable backend
 //!   explicitly as `ProofStatus::Unverified(...)` and never marks it verified.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use zil_base::{Fingerprint, FingerprintBuilder, Span};
 use zil_syntax::ast;
@@ -288,12 +288,71 @@ pub fn extract_formal_interface(
         })
     }
 
+    fn collect_type_aliases<'a>(items: &'a [ast::Item], out: &mut HashMap<&'a str, &'a ast::TypeRef>) {
+        for item in items {
+            match &item.kind {
+                ast::ItemKind::TypeAlias(ta) => {
+                    if let Some(val) = &ta.value {
+                        out.insert(ta.name.as_str(), val);
+                    }
+                }
+                ast::ItemKind::Meta(ast::MetaItem::If {
+                    then_items,
+                    else_items,
+                    ..
+                }) => {
+                    collect_type_aliases(then_items, out);
+                    collect_type_aliases(else_items, out);
+                }
+                ast::ItemKind::Meta(ast::MetaItem::For { items: sub, .. }) => {
+                    collect_type_aliases(sub, out);
+                }
+                ast::ItemKind::Import(_)
+                | ast::ItemKind::Function(_)
+                | ast::ItemKind::Aggregate(_)
+                | ast::ItemKind::Enum(_)
+                | ast::ItemKind::Trait(_)
+                | ast::ItemKind::Impl(_)
+                | ast::ItemKind::Const(_)
+                | ast::ItemKind::Extern { .. }
+                | ast::ItemKind::Meta(
+                    ast::MetaItem::Spec { .. }
+                    | ast::MetaItem::Proof { .. }
+                    | ast::MetaItem::Emit(_),
+                ) => {}
+            }
+        }
+    }
+
+    fn is_ast_type_exclusive_ref(
+        ty: &ast::TypeRef,
+        type_aliases: &HashMap<&str, &ast::TypeRef>,
+        depth: usize,
+    ) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        if let ast::TypeKind::Ref { unique: true, .. } = &ty.kind {
+            return true;
+        }
+        if let ast::TypeKind::Named { path, .. } = &ty.kind
+            && path.len() == 1
+            && let Some(rhs) = type_aliases.get(path[0].as_str())
+        {
+            return is_ast_type_exclusive_ref(rhs, type_aliases, depth + 1);
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn record_public_fn(
         key: String,
         f: &ast::Function,
+        default_receiver: Option<&ast::Param>,
         force_requires_trust: bool,
         source_text: &str,
         eff_sig: &EffectiveModuleSignature,
+        type_aliases: &HashMap<&str, &ast::TypeRef>,
         public_functions: &mut BTreeMap<String, FormalFnSummary>,
     ) {
         let (
@@ -306,20 +365,36 @@ pub fn extract_formal_interface(
                 ef.param_types.clone(),
                 ef.result_type.clone(),
                 ef.requires_trust,
-                collect_access_ranges(f, &ef.param_types),
+                collect_access_ranges(
+                    f,
+                    &ef.param_names,
+                    &ef.param_types,
+                    &ef.param_is_exclusive_ref,
+                ),
             )
         } else {
-            let pts: Vec<String> = f
-                .params
+            let mut effective_params: Vec<&ast::Param> = Vec::new();
+            if let Some(recv) = default_receiver
+                && !f.params.iter().any(|p| p.name == "self")
+            {
+                effective_params.push(recv);
+            }
+            effective_params.extend(f.params.iter());
+            let pnames: Vec<String> = effective_params.iter().map(|p| p.name.clone()).collect();
+            let pts: Vec<String> = effective_params
                 .iter()
                 .map(|p| slice_span(source_text, p.ty.span).trim().to_string())
+                .collect();
+            let pexcl: Vec<bool> = effective_params
+                .iter()
+                .map(|p| is_ast_type_exclusive_ref(&p.ty, type_aliases, 0))
                 .collect();
             let ret = f
                 .return_type
                 .as_ref()
                 .map(|r| slice_span(source_text, r.span).trim().to_string())
                 .unwrap_or_else(|| "()".to_string());
-            let ranges = collect_access_ranges(f, &pts);
+            let ranges = collect_access_ranges(f, &pnames, &pts, &pexcl);
             (pts, ret, has_trust_contract(f), ranges)
         };
         modifiable_ranges.sort();
@@ -346,6 +421,7 @@ pub fn extract_formal_interface(
         item: &ast::Item,
         source_text: &str,
         eff_sig: &EffectiveModuleSignature,
+        type_aliases: &HashMap<&str, &ast::TypeRef>,
         public_functions: &mut BTreeMap<String, FormalFnSummary>,
         public_specs: &mut Vec<FormalSpecEntry>,
         private_specs: &mut Vec<FormalSpecEntry>,
@@ -359,9 +435,11 @@ pub fn extract_formal_interface(
                     record_public_fn(
                         f.name.clone(),
                         f,
+                        None,
                         false,
                         source_text,
                         eff_sig,
+                        type_aliases,
                         public_functions,
                     );
                 }
@@ -383,9 +461,11 @@ pub fn extract_formal_interface(
                     record_public_fn(
                         function.name.clone(),
                         function,
+                        None,
                         !*trusted,
                         source_text,
                         eff_sig,
+                        type_aliases,
                         public_functions,
                     );
                 }
@@ -469,9 +549,11 @@ pub fn extract_formal_interface(
                                 record_public_fn(
                                     owner.clone(),
                                     f,
+                                    None,
                                     false,
                                     source_text,
                                     eff_sig,
+                                    type_aliases,
                                     public_functions,
                                 );
                             }
@@ -527,9 +609,11 @@ pub fn extract_formal_interface(
                                 record_public_fn(
                                     owner.clone(),
                                     f,
+                                    None,
                                     false,
                                     source_text,
                                     eff_sig,
+                                    type_aliases,
                                     public_functions,
                                 );
                             }
@@ -576,9 +660,11 @@ pub fn extract_formal_interface(
                                 record_public_fn(
                                     owner.clone(),
                                     f,
+                                    imp.receiver_default.as_ref(),
                                     false,
                                     source_text,
                                     eff_sig,
+                                    type_aliases,
                                     public_functions,
                                 );
                             }
@@ -619,6 +705,7 @@ pub fn extract_formal_interface(
                         sub,
                         source_text,
                         eff_sig,
+                        type_aliases,
                         public_functions,
                         public_specs,
                         private_specs,
@@ -637,6 +724,7 @@ pub fn extract_formal_interface(
                         sub,
                         source_text,
                         eff_sig,
+                        type_aliases,
                         public_functions,
                         public_specs,
                         private_specs,
@@ -653,11 +741,15 @@ pub fn extract_formal_interface(
         }
     }
 
+    let mut type_aliases: HashMap<&str, &ast::TypeRef> = HashMap::new();
+    collect_type_aliases(&ast_mod.items, &mut type_aliases);
+
     for item in &ast_mod.items {
         visit_item(
             item,
             source_text,
             eff_sig,
+            &type_aliases,
             &mut public_functions,
             &mut public_specs,
             &mut private_specs,
@@ -745,14 +837,20 @@ pub fn verify_formal_interface(
 
 fn collect_access_ranges(
     f: &ast::Function,
+    param_names: &[String],
     param_types: &[String],
+    param_is_exclusive_ref: &[bool],
 ) -> (Vec<ModifiableRange>, Vec<ModifiableRange>) {
     let mut writes = Vec::new();
     let mut reads = Vec::new();
-    for (p, pty) in f.params.iter().zip(param_types.iter()) {
-        if matches!(p.ty.kind, ast::TypeKind::Ref { unique: true, .. }) {
+    for ((pname, pty), &is_excl) in param_names
+        .iter()
+        .zip(param_types.iter())
+        .zip(param_is_exclusive_ref.iter())
+    {
+        if is_excl {
             writes.push(ModifiableRange {
-                target: format!("param:{}", p.name),
+                target: format!("param:{pname}"),
                 detail: pty.clone(),
             });
         }
