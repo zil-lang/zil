@@ -257,10 +257,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     )
             );
             let diag_start = self.diags.len();
-            let saved_unsafe = self.in_unsafe;
-            self.in_unsafe = 0;
+            // Per `spec/async.md §65`, `go f(a, b)` evaluates the callee and arguments
+            // in the parent task, so they inherit the parent's `trust { ... }` scope.
+            // Crossing into the spawned task cuts `trust` authorization: `lift_call_to_go_closure`
+            // enforces that the spawned call target itself does not require `trust`.
             let inferred = self.infer(expr);
-            self.in_unsafe = saved_unsafe;
             if is_wait_call {
                 for d in &mut self.diags[diag_start..] {
                     if d.code == diag::UNKNOWN_FIELD || d.code == "E-UNSUPPORTED" {
@@ -274,9 +275,72 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             if let Some((closure_id, captures)) = self.lift_call_to_go_closure(inferred, span) {
                 return (closure_id, captures, res_ty);
             }
-            // Fallback for compound / desugared call expressions: compile as a zero-arg closure.
+            // Fallback for compound / desugared call expressions: compile as a zero-arg closure
+            // under `in_unsafe = 0` so nothing in the spawned body inherits parent trust.
         }
         self.infer_async_closure_expr(expr, span, false)
+    }
+
+    /// Returns `true` if `slot` on dyn object `obj_ty` targets a `with trust` trait method.
+    fn dyn_call_requires_trust(&mut self, obj_ty: Ty, slot: u32) -> bool {
+        let mut cur = self.types.shallow(obj_ty);
+        loop {
+            match self.types.data(cur).clone() {
+                TyData::Ref { pointee, .. } | TyData::ScopePtr { pointee, .. } => {
+                    cur = self.types.shallow(pointee);
+                }
+                TyData::Dyn {
+                    trait_ref,
+                    trait_args,
+                    assoc_bindings,
+                    ..
+                }
+                | TyData::BoxDyn {
+                    trait_ref,
+                    trait_args,
+                    assoc_bindings,
+                    ..
+                } => {
+                    let dispatchable = self.items.dyn_dispatchable_methods(
+                        trait_ref,
+                        &trait_args,
+                        &assoc_bindings,
+                        self.types,
+                    );
+                    return dispatchable
+                        .get(slot as usize)
+                        .and_then(|&raw_idx| self.items.trait_decl(trait_ref).methods.get(raw_idx))
+                        .is_some_and(|m| m.requires_trust);
+                }
+                TyData::Unit
+                | TyData::Type
+                | TyData::Bool
+                | TyData::Never
+                | TyData::Int(_)
+                | TyData::Float(_)
+                | TyData::Adt { .. }
+                | TyData::Tuple(_)
+                | TyData::Union { .. }
+                | TyData::Array { .. }
+                | TyData::ArrayConst { .. }
+                | TyData::Slice(_)
+                | TyData::RawPtr { .. }
+                | TyData::Opaque(_)
+                | TyData::ErrorUnion { .. }
+                | TyData::FnPtr { .. }
+                | TyData::Closure { .. }
+                | TyData::ImplCallable { .. }
+                | TyData::OpaqueReturn { .. }
+                | TyData::DynCallable { .. }
+                | TyData::Param(_)
+                | TyData::ConstParam(_)
+                | TyData::ConstU32(_)
+                | TyData::SelfParam
+                | TyData::Assoc { .. }
+                | TyData::Var(_)
+                | TyData::Error => return false,
+            }
+        }
     }
 
     /// Lifts a parent-evaluated call THIR expression into a zero-argument `FnOnce` closure
@@ -298,6 +362,16 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 task_scope_args,
                 args,
             } => {
+                if self.in_unsafe > 0 && self.items.func(callee).requires_trust {
+                    let fname = self.items.func(callee).name.clone();
+                    self.error(
+                        diag::TRUST_REQUIRED,
+                        span,
+                        format!(
+                            "calling `with trust` function `{fname}` inside a spawned task requires an explicit `trust {{ ... }}` block inside `go {{ ... }}`"
+                        ),
+                    );
+                }
                 if !scope_args.is_empty() || !task_scope_args.is_empty() {
                     self.error(
                         diag::TYPE_MISMATCH,
@@ -340,7 +414,81 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 );
                 Some((cid, args))
             }
+            ExprKind::TraitCall {
+                trait_ref,
+                trait_args,
+                method_args,
+                self_ty,
+                method,
+                args,
+            } => {
+                if self.in_unsafe > 0
+                    && self
+                        .items
+                        .trait_decl(trait_ref)
+                        .methods
+                        .iter()
+                        .find(|m| m.name == method)
+                        .is_some_and(|m| m.requires_trust)
+                {
+                    self.error(
+                        diag::TRUST_REQUIRED,
+                        span,
+                        format!(
+                            "calling `with trust` trait method `{method}` inside a spawned task requires an explicit `trust {{ ... }}` block inside `go {{ ... }}`"
+                        ),
+                    );
+                }
+                let capture_tys: Vec<Ty> = args.iter().map(|a| a.ty).collect();
+                let body_args: Vec<Expr> = capture_tys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &ty)| Expr {
+                        kind: ExprKind::Capture(i as u32),
+                        ty,
+                        span,
+                    })
+                    .collect();
+                let call_expr = Expr {
+                    kind: ExprKind::TraitCall {
+                        trait_ref,
+                        trait_args,
+                        method_args,
+                        self_ty,
+                        method,
+                        args: body_args,
+                    },
+                    ty: res_ty,
+                    span,
+                };
+                let cid = self.push_synthetic_async_closure(
+                    capture_tys,
+                    res_ty,
+                    Expr {
+                        kind: ExprKind::Return(Some(Box::new(call_expr))),
+                        ty: ret_never,
+                        span,
+                    },
+                );
+                Some((cid, args))
+            }
             ExprKind::IndirectCall { callee, args } => {
+                let ct = self.types.shallow(callee.ty);
+                if self.in_unsafe > 0
+                    && matches!(
+                        self.types.data(ct),
+                        TyData::FnPtr {
+                            requires_trust: true,
+                            ..
+                        }
+                    )
+                {
+                    self.error(
+                        diag::TRUST_REQUIRED,
+                        span,
+                        "calling a `with trust` function pointer inside a spawned task requires an explicit `trust { ... }` block inside `go { ... }`",
+                    );
+                }
                 let mut captures = Vec::with_capacity(args.len() + 1);
                 captures.push(*callee);
                 captures.extend(args);
@@ -383,6 +531,22 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 mode,
                 args,
             } => {
+                let ct = self.types.shallow(closure.ty);
+                if self.in_unsafe > 0
+                    && matches!(
+                        self.types.data(ct),
+                        TyData::FnPtr {
+                            requires_trust: true,
+                            ..
+                        }
+                    )
+                {
+                    self.error(
+                        diag::TRUST_REQUIRED,
+                        span,
+                        "calling a `with trust` function pointer inside a spawned task requires an explicit `trust { ... }` block inside `go { ... }`",
+                    );
+                }
                 let mut captures = Vec::with_capacity(args.len() + 1);
                 captures.push(*closure);
                 captures.extend(args);
@@ -422,6 +586,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 Some((cid, captures))
             }
             ExprKind::DynCall { object, slot, args } => {
+                if self.in_unsafe > 0 && self.dyn_call_requires_trust(object.ty, slot) {
+                    self.error(
+                        diag::TRUST_REQUIRED,
+                        span,
+                        "calling a `with trust` dyn trait method inside a spawned task requires an explicit `trust { ... }` block inside `go { ... }`",
+                    );
+                }
                 let mut captures = Vec::with_capacity(args.len() + 1);
                 captures.push(*object);
                 captures.extend(args);
@@ -461,6 +632,17 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 Some((cid, captures))
             }
             ExprKind::ForeignCall { callee, args } => {
+                let fdecl = self.items.foreign(callee);
+                if self.in_unsafe > 0 && (!fdecl.trusted || fdecl.requires_trust) {
+                    let fname = fdecl.name.clone();
+                    self.error(
+                        diag::FFI_UNSAFE,
+                        span,
+                        format!(
+                            "calling foreign function `{fname}` inside a spawned task requires an explicit `trust {{ ... }}` block inside `go {{ ... }}`"
+                        ),
+                    );
+                }
                 let capture_tys: Vec<Ty> = args.iter().map(|a| a.ty).collect();
                 let arg_caps: Vec<Expr> = capture_tys
                     .iter()
@@ -491,6 +673,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 Some((cid, args))
             }
             ExprKind::Intrinsic { op, args } => {
+                if self.in_unsafe > 0 && matches!(op, IntrinsicOp::ScopedCallback) {
+                    self.error(
+                        diag::FFI_UNSAFE,
+                        span,
+                        "calling `c_with_callback` inside a spawned task requires an explicit `trust { ... }` block inside `go { ... }`",
+                    );
+                }
                 let capture_tys: Vec<Ty> = args.iter().map(|a| a.ty).collect();
                 let arg_caps: Vec<Expr> = capture_tys
                     .iter()
@@ -609,7 +798,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ExprKind::ForeignRef(_)
             | ExprKind::Closure { .. }
             | ExprKind::ClosureFnRef(_)
-            | ExprKind::TraitCall { .. }
             | ExprKind::Adt { .. }
             | ExprKind::ErrorInject { .. }
             | ExprKind::UnionInject { .. }
