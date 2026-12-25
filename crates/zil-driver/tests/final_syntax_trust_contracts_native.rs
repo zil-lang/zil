@@ -943,3 +943,150 @@ fn main() -> i32 {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn go_shared_deref_hoisting_len_and_pool_wait_recovery_regressions() {
+    let dir = temp_dir("go_shared_deref_and_pool_wait");
+
+    let pos_cases: &[(&str, &str, i32)] = &[
+        (
+            "pos_go_array_and_slice_len_reborrow",
+            r#"
+fn main() -> i32 {
+    var arr = [1, 2];
+    let pa = arr~;
+    let ta = go pa.len();
+    let na = ta.wait();
+    pa[0usize] = 40;
+
+    var buf = [10, 20, 30];
+    var sl = buf[0usize..2usize]~;
+    let ps = sl~;
+    let ts = go ps.len();
+    let ns = ts.wait();
+    ps[0usize] = 40;
+
+    if na == 2 && ns == 2 && pa[0usize] == 40 && ps[0usize] == 40 {
+        42
+    } else {
+        0
+    }
+}
+"#,
+            42,
+        ),
+        (
+            "pos_go_noncopy_array_len_reborrow",
+            r#"
+struct Guard { v: i32, }
+impl Drop for Guard { fn drop(self~) {} }
+fn main() -> i32 {
+    var arr = [Guard { v: 1 }, Guard { v: 2 }];
+    let p = arr~;
+    let t = go p.len();
+    let n = t.wait();
+    p[0usize].v = 40;
+    p[0usize].v + n:>i32
+}
+"#,
+            42,
+        ),
+        (
+            "pos_go_pool_put_wait_recovers_parent_ref",
+            r#"
+fn main() -> i32 {
+    var x = Pool.<i32>.new();
+    let p = x~;
+    _ = {
+        let t = go p.put(42);
+        _ = t.wait();
+    };
+    let n1 = p.len():>i32;
+    let t2 = go p.put(99);
+    _ = t2.wait();
+    let n2 = p.len():>i32;
+    if n1 == 1 && n2 == 2 { 42 } else { 0 }
+}
+"#,
+            42,
+        ),
+        (
+            "pos_go_option_and_error_union_readonly_queries",
+            r#"
+struct Err { c: i32, }
+fn main() -> i32 {
+    var o: i32? = Some(10);
+    let po = o~;
+    let to1 = go po.is_some();
+    let b1 = to1.wait();
+    let to2 = go po.unwrap_or(0);
+    let v1 = to2.wait();
+    po.* = Some(42);
+
+    var r: i32!Err = 20;
+    let pr = r~;
+    let tr = go pr.is_ok();
+    let b2 = tr.wait();
+    pr.* = 30;
+
+    if b1 && v1 == 10 && b2 && (po.* ?? 0) == 42 { 42 } else { 0 }
+}
+"#,
+            42,
+        ),
+    ];
+    for &(tag, src, want) in pos_cases {
+        assert_eq!(build_and_run(&dir, tag, src), want, "case {tag}");
+    }
+
+    let neg_cases: &[(&str, &str)] = &[
+        (
+            "neg_go_array_len_mutate_before_wait",
+            r#"
+fn main() -> i32 {
+    var arr = [1, 2];
+    let p = arr~;
+    let t = go p.len();
+    p[0usize] = 99;
+    t.wait():>i32
+}
+"#,
+        ),
+        (
+            "neg_go_pool_access_before_wait",
+            r#"
+fn main() -> i32 {
+    var x = Pool.<i32>.new();
+    let p = x~;
+    let t = go p.put(42);
+    let n = p.len():>i32;
+    _ = t.wait();
+    n
+}
+"#,
+        ),
+        (
+            "neg_go_pool_get_live_ref_blocks_mut_access",
+            r#"
+fn main() -> i32 {
+    var x = Pool.<i32>.new();
+    let k = x.put(42);
+    let p = x~;
+    let t = go p.get(k);
+    let r = t.wait();
+    _ = p.put(99);
+    r match { Some(v) => v.*, None => 0 }
+}
+"#,
+        ),
+    ];
+    for &(tag, src) in neg_cases {
+        let diags = check_rejected(&dir, tag, src);
+        assert!(
+            diags.iter().any(|d| d.code == "E-SAFETY-SOLVE"),
+            "{tag}: expected E-SAFETY-SOLVE, got {diags:#?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

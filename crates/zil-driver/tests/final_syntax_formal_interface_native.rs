@@ -849,3 +849,115 @@ fn structural_canonical_type_digests_distinguish_compound_groupings() {
         iface_direct.public_interface_fingerprint()
     );
 }
+
+#[test]
+fn trait_impl_method_signatures_validated_at_definition_time() {
+    let dir = temp_dir("trait_impl_sig_consistency");
+    let verify = |tag: &str, src: &str| {
+        let path = dir.join(format!("{tag}.zil"));
+        std::fs::write(&path, src).expect("write source");
+        let mut session = CompilationSession::new();
+        let opts = CompileOptions {
+            stop_after: Stage::Verify,
+            ..CompileOptions::default()
+        };
+        session.compile_path(&path, &opts)
+    };
+
+    // Every mismatched trait impl method MUST be rejected at definition time even when never called.
+    let neg_cases: &[(&str, &str)] = &[
+        (
+            "neg_param_i32_vs_bool",
+            "pub trait T { fn f(self^, p: i32); }\npub struct S {}\nimpl T for S { fn f(self^, p: bool) { _ = p; } }\nfn main() -> i32 => 0;\n",
+        ),
+        (
+            "neg_compound_err_ref",
+            "pub struct E {}\npub trait T { fn f(self^, p: (i32!E)^); }\npub struct S {}\nimpl T for S { fn f(self^, p: i32!E^) { _ = p; } }\nfn main() -> i32 => 0;\n",
+        ),
+        (
+            "neg_compound_nested_err",
+            "pub struct E {}\npub struct F {}\npub trait T { fn f(self^, p: (i32!E)!F); }\npub struct S {}\nimpl T for S { fn f(self^, p: i32!(E!F)) { _ = p; } }\nfn main() -> i32 => 0;\n",
+        ),
+        (
+            "neg_compound_fn_ref",
+            "pub trait T { fn f(self^, p: (fn() -> i32)^); }\npub struct S {}\nimpl T for S { fn f(self^, p: fn() -> i32^) { _ = p; } }\nfn main() -> i32 => 0;\n",
+        ),
+        (
+            "neg_return_type_mismatch",
+            "pub trait T { fn f(self^) -> i32; }\npub struct S {}\nimpl T for S { fn f(self^) -> bool => true; }\nfn main() -> i32 => 0;\n",
+        ),
+        (
+            "neg_receiver_mutability_mismatch",
+            "pub trait T { fn f(self^); }\npub struct S {}\nimpl T for S { fn f(self~) {} }\nfn main() -> i32 => 0;\n",
+        ),
+        (
+            "neg_arity_mismatch",
+            "pub trait T { fn f(self^, p: i32); }\npub struct S {}\nimpl T for S { fn f(self^) {} }\nfn main() -> i32 => 0;\n",
+        ),
+        (
+            "neg_method_generic_count_mismatch",
+            "pub trait T { fn f<U>(self^, x: U) -> U; }\npub struct S {}\nimpl T for S { fn f(self^, x: i32) -> i32 => x; }\nfn main() -> i32 => 0;\n",
+        ),
+        (
+            "neg_assoc_type_return_mismatch",
+            "pub trait P { type Item; fn get(self^) -> Self.Item; }\npub struct S {}\nimpl P for S { type Item = i32; fn get(self^) -> bool => true; }\nfn main() -> i32 => 0;\n",
+        ),
+        (
+            "neg_fn_ptr_effect_mismatch",
+            "pub trait T { fn f(self^, cb: fn() -> i32); }\npub struct S {}\nimpl T for S { fn f(self^, cb: fn() -> i32 with trust) { _ = cb; } }\nfn main() -> i32 => 0;\n",
+        ),
+    ];
+
+    for &(tag, src) in neg_cases {
+        let report = verify(tag, src);
+        assert_eq!(
+            report.status,
+            ResultCategory::SafeReject,
+            "{tag}: expected SafeReject, got {:?} ({:?})",
+            report.status,
+            report.diagnostics
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "E-TYPE-MISMATCH"),
+            "{tag}: expected E-TYPE-MISMATCH, got {:?}",
+            report.diagnostics
+        );
+    }
+
+    // Positive controls: matching via generic alias expansion, compound grouping, and associated type.
+    let pos_src = r#"
+pub struct E {}
+pub type Id<T> = T;
+pub type A = Id<(i32!E)^>;
+pub trait T {
+    type Item;
+    fn f(self^, p: (i32!E)^) -> Self.Item;
+}
+pub struct S {}
+impl T for S {
+    type Item = i32;
+    fn f(self^, p: A) -> i32 {
+        _ = p;
+        42
+    }
+}
+fn main() -> i32 {
+    let s = S {};
+    let v: i32!E = 1;
+    s.f(v^)
+}
+"#;
+    let pos_report = verify("pos_alias_compound_assoc", pos_src);
+    assert_eq!(
+        pos_report.status,
+        ResultCategory::Success,
+        "expected Success for matching trait impl, got {:?} ({:?})",
+        pos_report.status,
+        pos_report.diagnostics
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

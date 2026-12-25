@@ -1030,3 +1030,201 @@ fn main() -> i32 {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn two_phase_reserve_domain_aliases_disjoint_siblings_and_methods() {
+    let dir = temp_dir("two_phase_reserve_unified");
+
+    let pos_cases: &[(&str, &str, i32)] = &[
+        (
+            "pos_struct_disjoint_sibling_with_nested_fnmut",
+            r#"
+struct Boxed<T> { cb: T, n: i32, }
+fn make(k: i32) -> #Fn~(i32) -> i32 { var n = k; move (x: i32) -> i32 => { n += x; n } }
+fn main() -> i32 {
+    var pair = Boxed { cb: make(10), n: 1 };
+    pair.cb({ pair.n = 2; pair.cb(pair.n) })
+}
+"#,
+            24,
+        ),
+        (
+            "pos_tuple_disjoint_sibling_with_nested_fnmut",
+            r#"
+fn make(k: i32) -> #Fn~(i32) -> i32 { var n = k; move (x: i32) -> i32 => { n += x; n } }
+fn main() -> i32 {
+    var pair = (make(10), 1);
+    pair.0({ pair.1 = 2; pair.0(pair.1) })
+}
+"#,
+            24,
+        ),
+        (
+            "pos_domain_disjoint_sibling_and_alias_nested_fnmut",
+            r#"
+struct Boxed<T> { cb: T, n: i32, }
+fn make(k: i32) -> #Fn~(i32) -> i32 { var n = k; move (x: i32) -> i32 => { n += x; n } }
+fn main() -> i32 {
+    s: {
+        let x = Boxed { cb: make(10), n: 1 }@s;
+        let y = x;
+        let a = x.cb({ y.n = 2; x.cb(x.n) });
+        let z = Boxed { cb: make(10), n: 1 }@s;
+        let b = z.cb({ z.n = 1; z.cb(z.n) });
+        if a == 24 && b == 22 { 42 } else { 0 }
+    }
+}
+"#,
+            42,
+        ),
+        (
+            "pos_pool_disjoint_sibling_and_alias_nested",
+            r#"
+struct Boxed<T> { cb: T, n: i32, }
+fn main() -> i32 {
+    var pair = Boxed { cb: Pool.<i32>.new(), n: 1 };
+    let a = pair.cb.remove({ pair.n = 2; pair.cb.put(40 + pair.n) }) ?? 0;
+    let b = s: {
+        let x = Boxed { cb: Pool.<i32>.new(), n: 1 }@s;
+        let y = x;
+        x.cb.remove(y.cb.put(42)) ?? 0
+    };
+    if a == 42 && b == 42 { 42 } else { 0 }
+}
+"#,
+            42,
+        ),
+        (
+            "pos_ordinary_method_two_phase_sync_and_go",
+            r#"
+struct Counter { n: i32, }
+impl Counter {
+    fn add(self~, v: i32) -> i32 { self.n += v; self.n }
+}
+fn main() -> i32 {
+    var s1 = Counter { n: 21 };
+    let r1 = s1.add(s1.n);
+
+    var s2 = Counter { n: 21 };
+    let p2 = s2~;
+    let r2 = p2.add(p2.n);
+
+    var s3 = Counter { n: 21 };
+    let t3 = go s3.add(s3.n);
+    let r3 = t3.wait();
+
+    var s4 = Counter { n: 21 };
+    let p4 = s4~;
+    let t4 = go p4.add(p4.n);
+    let r4 = t4.wait();
+
+    if r1 == 42 && r2 == 42 && r3 == 42 && r4 == 42 && p4.n == 42 { 42 } else { 0 }
+}
+"#,
+            42,
+        ),
+        (
+            "pos_bounded_receiver_field_summary_with_two_phase_helper",
+            r#"
+struct State {
+    items: Vec<i32>,
+    dirty: i32,
+}
+impl State {
+    fn mark_dirty(self~, delta: i32) {
+        self.dirty += delta;
+    }
+    fn touch_with_live_item_loan(self~) -> i32 {
+        let first = self.items[0usize]^;
+        self.mark_dirty(self.dirty + 1);
+        first.* + self.dirty
+    }
+}
+fn main() -> i32 {
+    var st = State { items: Vec.<i32>.new(), dirty: 1 };
+    st.items.push(40);
+    // first.* == 40, dirty becomes 1 + (1 + 1) = 3 => 43 - 1 == 42
+    st.touch_with_live_item_loan() - 1
+}
+"#,
+            42,
+        ),
+    ];
+    for &(tag, src, want) in pos_cases {
+        assert_eq!(build_and_run_dual(&dir, tag, src), want, "case {tag}");
+    }
+
+    let neg_cases: &[(&str, &str)] = &[
+        (
+            "neg_fnmut_replace_via_domain_alias",
+            r#"
+struct Boxed<T> { cb: T, n: i32, }
+fn make(k: i32) -> #Fn~(i32) -> i32 { var n = k; move (x: i32) -> i32 => { n += x; n } }
+fn main() -> i32 {
+    s: {
+        let x = Boxed { cb: make(10), n: 1 }@s;
+        let y = x;
+        x.cb({ let v = x.cb(1); y.cb = make(20); v })
+    }
+}
+"#,
+        ),
+        (
+            "neg_pool_replace_via_domain_alias",
+            r#"
+struct Boxed<T> { cb: T, n: i32, }
+fn main() -> i32 {
+    s: {
+        let x = Boxed { cb: Pool.<i32>.new(), n: 1 }@s;
+        let y = x;
+        x.cb.remove({ let key = x.cb.put(42); y.cb = Pool.<i32>.new(); key }) ?? 0
+    }
+}
+"#,
+        ),
+        (
+            "neg_method_receiver_rebind_owned",
+            r#"
+struct Counter { n: i32, }
+impl Counter { fn add(self~, v: i32) -> i32 { self.n += v; self.n } }
+fn main() -> i32 {
+    var s = Counter { n: 10 };
+    s.add({ s = Counter { n: 100 }; 1 })
+}
+"#,
+        ),
+        (
+            "neg_method_receiver_rebind_ref",
+            r#"
+struct Counter { n: i32, }
+impl Counter { fn add(self~, v: i32) -> i32 { self.n += v; self.n } }
+fn main() -> i32 {
+    var s1 = Counter { n: 10 };
+    var s2 = Counter { n: 100 };
+    var p = s1~;
+    p.add({ p = s2~; 1 })
+}
+"#,
+        ),
+        (
+            "neg_method_receiver_replace_via_domain_alias",
+            r#"
+struct Counter { n: i32, }
+impl Counter { fn add(self~, v: i32) -> i32 { self.n += v; self.n } }
+struct Boxed { c: Counter, }
+fn main() -> i32 {
+    s: {
+        let x = Boxed { c: Counter { n: 10 } }@s;
+        let y = x;
+        x.c.add({ y.c = Counter { n: 100 }; 1 })
+    }
+}
+"#,
+        ),
+    ];
+    for &(tag, src) in neg_cases {
+        assert_rejected_with(&dir, tag, src, None, "E-SAFETY-SOLVE", None);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
