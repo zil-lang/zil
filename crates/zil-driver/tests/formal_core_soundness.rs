@@ -960,3 +960,138 @@ pub fn main() -> i64 { return a.call_abs(5); }
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn uninterpreted_calls_cannot_capture_binders_alias_v0_or_inject_smt_ops() {
+    // 1. `#lemma sneak_call() { ensures forall k: i64, qv0() == k; #proof { smt } }` -> Failed!
+    let src_qv0 = r#"
+#lemma sneak_call() {
+    ensures forall k: i64, qv0() == k
+    #proof { smt }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    assert_eq!(
+        prove_source("lemma_qv0_call", src_qv0, None, &opts_z3()).verdict(),
+        Some(ProveVerdict::Failed),
+        "qv0() call must NOT capture quantifier binder qv0"
+    );
+
+    // 2. `#lemma alias_param(a: i64) { ensures v0() == a; #proof { smt } }` -> Failed!
+    let src_v0 = r#"
+#lemma alias_param(a: i64) {
+    ensures v0() == a
+    #proof { smt }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    assert_eq!(
+        prove_source("lemma_v0_call", src_v0, None, &opts_z3()).verdict(),
+        Some(ProveVerdict::Failed),
+        "v0() call must NOT alias SymEnv parameter v0"
+    );
+
+    // 3. `#lemma smt_op() { ensures not(false); #proof { smt } }` -> Failed!
+    let src_not = r#"
+#lemma smt_op() {
+    ensures not(false)
+    #proof { smt }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    assert_eq!(
+        prove_source("lemma_smt_op_inject", src_not, None, &opts_z3()).verdict(),
+        Some(ProveVerdict::Failed),
+        "not(false) call must NOT inject SMT built-in `(not false)`"
+    );
+}
+
+#[test]
+fn ffi_call_site_instantiation_blocks_v0_smuggling_and_if_result_capture() {
+    // 1. Undeclared `v0` in extern C `#spec` must be rejected instead of aliasing caller param `v0`.
+    let src_v0_smuggle = r#"
+extern "C" fn c_id(x: i64) -> i64;
+#spec c_id {
+    ensures v0 == 99
+}
+pub fn leak(secret: i64) -> i64 {
+    trust {
+        let _r = c_id(0);
+        return secret;
+    }
+}
+#spec leak {
+    ensures result == 99
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    assert_eq!(
+        prove_source("ffi_v0_smuggle", src_v0_smuggle, None, &opts_z3()).verdict(),
+        Some(ProveVerdict::Failed),
+        "extern C `#spec` with undeclared `v0 == 99` must fail closed"
+    );
+
+    // 2. `if true { result == 99 } else { false }` on extern C `#spec` must bind `result`
+    //    to `c_id`'s discarded return value, NEVER to wrapper `leak2`'s `result`.
+    let src_if_result = r#"
+extern "C" fn c_id(x: i64) -> i64;
+#spec c_id {
+    ensures if true { result == 99 } else { false }
+}
+pub fn leak2(a: i64) -> i64 {
+    trust {
+        let _r = c_id(a);
+        return a;
+    }
+}
+#spec leak2 {
+    ensures result == 99
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    assert_eq!(
+        prove_source("ffi_if_result_capture", src_if_result, None, &opts_z3()).verdict(),
+        Some(ProveVerdict::Failed),
+        "extern C `if` postcondition must bind `result` to the FFI call return, not wrapper `result`"
+    );
+}
+
+#[test]
+fn inner_slice_loop_mutating_struct_field_cannot_preserve_stale_value() {
+    let src = r#"
+pub struct State { pub flag: i64, }
+pub fn nested_mutate(s: State~, src: Vec<i64>^) -> i64 {
+    var i: i64 = 0;
+    while i < 1 {
+        s.flag = 0;
+        var batch: Vec<i64> = Vec.new();
+        var j: i64 = 0;
+        while j < src.len() {
+            s.flag = 1;
+            let elem = src[j];
+            batch.push(elem);
+            j = j + 1;
+        }
+        #assert s.flag == 0
+        i = i + 1;
+    }
+    return s.flag;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        let rep = prove_source(
+            "inner_slice_struct_mut",
+            src,
+            Some("#spec nested_mutate { requires src.len() > 0\n ensures result == 0 }"),
+            &opts,
+        );
+        assert_eq!(
+            rep.verdict(),
+            Some(ProveVerdict::Failed),
+            "inner slice loop writing `s.flag = 1` must NOT preserve stale `s.flag == 0` on {:?} (strict={})",
+            opts.prove.solver,
+            opts.prove.strict
+        );
+    }
+}

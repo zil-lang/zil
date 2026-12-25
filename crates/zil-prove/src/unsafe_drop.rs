@@ -25,7 +25,7 @@
 use crate::ledger::{
     AxiomEntry, FailureRecord, ObligationStatus, ProofRecord, TrustLedger, UnsafeObligationRecord,
 };
-use crate::smt::{SatStatus, SmtSolver, SmtVc, VacuityStatus, check_vc, encode_formal_expr_smt};
+use crate::smt::{SatStatus, SmtSolver, SmtVc, VacuityStatus, check_vc};
 use crate::spec_ir::SpecModule;
 use std::collections::{BTreeMap, BTreeSet};
 use zil_check::VerifiedModule;
@@ -730,8 +730,12 @@ fn collect_ffi_pred_decls(exprs: &[FormalExpr]) -> Vec<String> {
     let (_idents, preds) = collect_ffi_free_idents_and_preds(exprs);
     let mut decls = Vec::new();
     for (p, arity) in preds {
+        if arity == 0 {
+            continue;
+        }
+        let uf = crate::expr::isolated_uf_sym(&p, arity);
         let arg_sorts = vec!["Int"; arity].join(" ");
-        decls.push(format!("(declare-fun {p} ({arg_sorts}) Bool)"));
+        decls.push(format!("(declare-fun {uf} ({arg_sorts}) Bool)"));
     }
     decls.sort();
     decls.dedup();
@@ -740,18 +744,39 @@ fn collect_ffi_pred_decls(exprs: &[FormalExpr]) -> Vec<String> {
 
 /// Audits `#spec` declarations attached to `extern "C"` functions:
 /// - Records each as an explicit `TrustedAxiom` in `TrustLedger.axioms` & `obligations`;
-/// - Verifies `SAT(requires ∧ ensures)` using isolated `SymEnv` symbols so contradictory FFI
-///   specs (e.g. `ensures false`) and malformed expressions are REJECTED!
+/// - Restricts free identifiers strictly to declared extern parameter names (and `result` in
+///   `ensures`) so undeclared symbols like `v0` cannot smuggle assumptions into callers;
+/// - Verifies `SAT(requires ∧ ensures)` using isolated `SymEnv` + `uf_*` symbols so contradictory
+///   FFI specs (e.g. `ensures false`) and malformed expressions are REJECTED!
 fn audit_extern_ffi_assumptions(
     spec: &SpecModule,
     solver: SmtSolver,
     ledger: &mut TrustLedger,
 ) -> BTreeMap<String, ExternFfiContract> {
-    let mut out = BTreeMap::new();
+    let mut out: BTreeMap<String, ExternFfiContract> = BTreeMap::new();
     for sp in &spec.specs {
         let target = sp.target.join(".");
         let short = sp.target.last().cloned().unwrap_or_default();
         if !spec.extern_fns.contains(&target) && !spec.extern_fns.contains(&short) {
+            continue;
+        }
+        if out.contains_key(&short) {
+            let reason = format!(
+                "duplicate `extern \"C\"` FFI specification for C symbol `{short}` (`{target}`)"
+            );
+            ledger.record_obligation(
+                format!("ffi_assumption::{target}"),
+                "unsafe-ffi",
+                ObligationStatus::Failed,
+                reason.clone(),
+                None,
+            );
+            ledger.failures.push(FailureRecord {
+                obligation: format!("ffi_assumption::{target}"),
+                phase: "unsafe-ffi".to_owned(),
+                reason,
+                counterexample: None,
+            });
             continue;
         }
         let mut requires = Vec::new();
@@ -764,26 +789,54 @@ fn audit_extern_ffi_assumptions(
             }
         }
 
+        let Some(declared_params) = spec
+            .extern_fn_params
+            .get(&target)
+            .or_else(|| spec.extern_fn_params.get(&short))
+        else {
+            let reason = format!(
+                "missing parameter signature for `extern \"C\"` FFI specification `{target}`"
+            );
+            ledger.record_obligation(
+                format!("ffi_assumption::{target}"),
+                "unsafe-ffi",
+                ObligationStatus::Failed,
+                reason.clone(),
+                None,
+            );
+            ledger.failures.push(FailureRecord {
+                obligation: format!("ffi_assumption::{target}"),
+                phase: "unsafe-ffi".to_owned(),
+                reason,
+                counterexample: None,
+            });
+            continue;
+        };
+
         // Anti-vacuity consistency check: `SAT(requires ∧ ensures)` MUST hold!
         let mut all_exprs = requires.clone();
         all_exprs.extend(ensures.iter().cloned());
-        let (free_idents, preds) = collect_ffi_free_idents_and_preds(&all_exprs);
+        let (_free_idents, preds) = collect_ffi_free_idents_and_preds(&all_exprs);
         let mut sym_env = crate::verify::SymEnv::default();
         let empty_env = crate::verify::SymEnv::default();
-        let mut extra = BTreeMap::new();
-        for id in free_idents {
-            let sym = sym_env.alloc_sym("Int", format!("ffi_{target}_{id}"));
-            extra.insert(id, sym);
+        let mut req_extra = BTreeMap::new();
+        for pname in declared_params {
+            let sym = sym_env.alloc_sym("Int", format!("ffi_{target}_{pname}"));
+            req_extra.insert(pname.clone(), sym);
         }
+        let mut ens_extra = req_extra.clone();
+        let ret_sym = sym_env.alloc_sym("Int", format!("ffi_{target}_result"));
+        ens_extra.insert("result".to_owned(), ret_sym);
+
         let mut hyps = Vec::with_capacity(all_exprs.len());
         let mut encode_err: Option<String> = None;
-        for expr in &all_exprs {
+        for expr in &requires {
             let mut ctx = crate::expr::FormalEvalCtx {
                 cur: &empty_env,
                 entry: &empty_env,
                 func: None,
                 ir: None,
-                extra: &extra,
+                extra: &req_extra,
                 contrib_deltas: None,
                 declared: &mut sym_env.declared,
                 bound_vars: BTreeMap::new(),
@@ -796,6 +849,30 @@ fn audit_extern_ffi_assumptions(
                 Err(err) => {
                     encode_err = Some(err.into_string());
                     break;
+                }
+            }
+        }
+        if encode_err.is_none() {
+            for expr in &ensures {
+                let mut ctx = crate::expr::FormalEvalCtx {
+                    cur: &empty_env,
+                    entry: &empty_env,
+                    func: None,
+                    ir: None,
+                    extra: &ens_extra,
+                    contrib_deltas: None,
+                    declared: &mut sym_env.declared,
+                    bound_vars: BTreeMap::new(),
+                    qvar_counter: 0,
+                    allow_standalone_idents: false,
+                    allow_uninterpreted_calls: true,
+                };
+                match ctx.lower_and_emit(expr) {
+                    Ok(s) => hyps.push(s),
+                    Err(err) => {
+                        encode_err = Some(err.into_string());
+                        break;
+                    }
                 }
             }
         }
@@ -818,8 +895,12 @@ fn audit_extern_ffi_assumptions(
         }
         let mut decls = sym_env.declarations();
         for (p, arity) in preds {
+            if arity == 0 {
+                continue;
+            }
+            let uf = crate::expr::isolated_uf_sym(&p, arity);
             let arg_sorts = vec!["Int"; arity].join(" ");
-            decls.push(format!("(declare-fun {p} ({arg_sorts}) Bool)"));
+            decls.push(format!("(declare-fun {uf} ({arg_sorts}) Bool)"));
         }
         decls.sort();
         decls.dedup();
@@ -1120,16 +1201,71 @@ fn verify_ffi_and_raw_buf_obligations(
                     }
 
                     // Check EVERY callee precondition with ACTUAL call-site arguments!
-                    let mut decls = env.declarations();
-                    decls.extend(pred_decls.iter().cloned());
-                    decls.sort();
-                    decls.dedup();
+                    let empty_env = crate::verify::SymEnv::default();
                     for (ri, creq) in ext.requires.iter().enumerate() {
-                        let req_smt = encode_ffi_expr_subst(creq, &pmap);
+                        let mut ctx = crate::expr::FormalEvalCtx {
+                            cur: &empty_env,
+                            entry: &empty_env,
+                            func: None,
+                            ir: Some(ir),
+                            extra: &pmap,
+                            contrib_deltas: None,
+                            declared: &mut env.declared,
+                            bound_vars: BTreeMap::new(),
+                            qvar_counter: 0,
+                            allow_standalone_idents: false,
+                            allow_uninterpreted_calls: true,
+                        };
+                        let req_smt = match ctx.lower_and_emit(creq) {
+                            Ok(s) => s,
+                            Err(err) => {
+                                *all_ok = false;
+                                let ob =
+                                    format!("ffi_pre::{}::site{site_id}_{sym}_req{ri}", func.name);
+                                let reason = format!(
+                                    "failed to instantiate precondition #{ri} of extern FFI `{sym}` in `{}`: {}",
+                                    func.name,
+                                    err.message()
+                                );
+                                ledger.record_obligation(
+                                    ob.clone(),
+                                    "unsafe-ffi",
+                                    ObligationStatus::Failed,
+                                    reason.clone(),
+                                    None,
+                                );
+                                ledger.unsafe_obligations.push(UnsafeObligationRecord {
+                                    function: func.name.clone(),
+                                    kind: "ffi-precondition".to_owned(),
+                                    proved: false,
+                                    detail: reason.clone(),
+                                });
+                                ledger.failures.push(FailureRecord {
+                                    obligation: ob,
+                                    phase: "unsafe-ffi".to_owned(),
+                                    reason,
+                                    counterexample: None,
+                                });
+                                return;
+                            }
+                        };
+                        let mut decls = env.declarations();
+                        decls.extend(pred_decls.iter().cloned());
+                        decls.sort();
+                        decls.dedup();
+                        let uses_quant = req_smt.contains("(forall ")
+                            || req_smt.contains("(exists ")
+                            || req_smt.contains("seq.")
+                            || hyps.iter().any(|h| {
+                                h.contains("(forall ")
+                                    || h.contains("(exists ")
+                                    || h.contains("seq.")
+                            });
+                        let logic = if uses_quant { "ALL" } else { "QF_UFLIA" };
                         let vc = SmtVc {
                             name: format!("ffi_pre::{}::site{site_id}_{sym}_req{ri}", func.name),
-                            logic: "QF_UFLIA".to_owned(),
-                            declarations: decls.clone(),
+                            logic: logic.to_owned(),
+                            declarations: decls,
                             hypotheses: hyps.clone(),
                             conclusion: req_smt,
                             allow_vacuous: true,
@@ -1170,13 +1306,50 @@ fn verify_ffi_and_raw_buf_obligations(
                     let call_ret_sym = if let Some(dloc) = dest.as_local() {
                         env.fresh_sym_for_local(dloc)
                     } else {
-                        let s = format!("ffi_discarded_{site_id}");
-                        env.declared.insert(s.clone(), "Int".to_owned());
-                        s
+                        env.alloc_sym("Int", format!("ffi_discarded_{site_id}"))
                     };
                     pmap.insert("result".to_owned(), call_ret_sym);
-                    for cens in &ext.ensures {
-                        hyps.push(encode_ffi_expr_subst(cens, &pmap));
+                    for (ci, cens) in ext.ensures.iter().enumerate() {
+                        let mut ctx = crate::expr::FormalEvalCtx {
+                            cur: &empty_env,
+                            entry: &empty_env,
+                            func: None,
+                            ir: Some(ir),
+                            extra: &pmap,
+                            contrib_deltas: None,
+                            declared: &mut env.declared,
+                            bound_vars: BTreeMap::new(),
+                            qvar_counter: 0,
+                            allow_standalone_idents: false,
+                            allow_uninterpreted_calls: true,
+                        };
+                        match ctx.lower_and_emit(cens) {
+                            Ok(ens_smt) => hyps.push(ens_smt),
+                            Err(err) => {
+                                *all_ok = false;
+                                let ob =
+                                    format!("ffi_post::{}::site{site_id}_{sym}_ens{ci}", func.name);
+                                let reason = format!(
+                                    "failed to instantiate postcondition #{ci} of extern FFI `{sym}` in `{}`: {}",
+                                    func.name,
+                                    err.message()
+                                );
+                                ledger.record_obligation(
+                                    ob.clone(),
+                                    "unsafe-ffi",
+                                    ObligationStatus::Failed,
+                                    reason.clone(),
+                                    None,
+                                );
+                                ledger.failures.push(FailureRecord {
+                                    obligation: ob,
+                                    phase: "unsafe-ffi".to_owned(),
+                                    reason,
+                                    counterexample: None,
+                                });
+                                return;
+                            }
+                        }
                     }
                 } else {
                     // Calling an extern FFI without an `extern` `#spec`: havoc return value (no assumptions!).
@@ -1553,62 +1726,6 @@ fn verify_ffi_and_raw_buf_obligations(
                 func.name
             ),
         });
-    }
-}
-
-fn encode_ffi_expr_subst(e: &FormalExpr, subst: &BTreeMap<String, String>) -> String {
-    use zil_syntax::formal::{FormalBinOp, FormalUnOp};
-    match e {
-        FormalExpr::Ident(s) => subst.get(s).cloned().unwrap_or_else(|| s.clone()),
-        FormalExpr::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
-        FormalExpr::Int(v) => {
-            if *v < 0 {
-                format!("(- {})", v.unsigned_abs())
-            } else {
-                v.to_string()
-            }
-        }
-        FormalExpr::Call { callee, args } => {
-            if args.is_empty() {
-                callee.clone()
-            } else {
-                let parts: Vec<String> = args
-                    .iter()
-                    .map(|a| encode_ffi_expr_subst(a, subst))
-                    .collect();
-                format!("({callee} {})", parts.join(" "))
-            }
-        }
-        FormalExpr::Unary { op, expr } => {
-            let inner = encode_ffi_expr_subst(expr, subst);
-            match op {
-                FormalUnOp::Not => format!("(not {inner})"),
-                FormalUnOp::Neg => format!("(- {inner})"),
-            }
-        }
-        FormalExpr::Binary { op, lhs, rhs } => {
-            let l = encode_ffi_expr_subst(lhs, subst);
-            let r = encode_ffi_expr_subst(rhs, subst);
-            match op {
-                FormalBinOp::Add => format!("(+ {l} {r})"),
-                FormalBinOp::Sub => format!("(- {l} {r})"),
-                FormalBinOp::Mul => format!("(* {l} {r})"),
-                FormalBinOp::Div => crate::smt::smt_trunc_div(&l, &r),
-                FormalBinOp::Mod => crate::smt::smt_trunc_rem(&l, &r),
-                FormalBinOp::Eq => format!("(= {l} {r})"),
-                FormalBinOp::Ne => format!("(not (= {l} {r}))"),
-                FormalBinOp::Lt => format!("(< {l} {r})"),
-                FormalBinOp::Le => format!("(<= {l} {r})"),
-                FormalBinOp::Gt => format!("(> {l} {r})"),
-                FormalBinOp::Ge => format!("(>= {l} {r})"),
-                FormalBinOp::And => format!("(and {l} {r})"),
-                FormalBinOp::Or => format!("(or {l} {r})"),
-                FormalBinOp::Implies => format!("(=> {l} {r})"),
-                FormalBinOp::Iff => format!("(= {l} {r})"),
-                FormalBinOp::Concat => format!("(seq.++ {l} {r})"),
-            }
-        }
-        other => encode_formal_expr_smt(other),
     }
 }
 

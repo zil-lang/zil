@@ -685,6 +685,22 @@ pub(crate) fn expr_has_contribution(expr: &FormalExpr) -> bool {
     }
 }
 
+/// Computes a bijective, collision-free SMT symbol for an uninterpreted function call
+/// `(callee, arity)` using hex encoding (`uf_<hex>_<arity>`). Guaranteed disjoint from
+/// `SymEnv` (`v<N>`), quantifier binders (`qv<N>`), field projections (`fp_*`), and every
+/// SMT-LIB built-in operator (`not`, `and`, `distinct`, `true`, `false`).
+pub(crate) fn isolated_uf_sym(callee: &str, arity: usize) -> String {
+    let mut out = String::with_capacity(callee.len() * 2 + 12);
+    out.push_str("uf_");
+    for b in callee.as_bytes() {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    use std::fmt::Write;
+    let _ = write!(&mut out, "_{arity}");
+    out
+}
+
 /// Unified typed formal expression resolver & emitter bound to a live program-point `SymEnv`,
 /// entry snapshot `entry`, optional `IrModule` / `Function` for exact type checking, pure
 /// helper inlining, and per-place `contribution(...)` deltas, plus optional extra bindings
@@ -1165,8 +1181,12 @@ impl<'a> FormalEvalCtx<'a> {
                         return Ok(LogicExpr::Term { smt: v.clone(), ty });
                     }
                     if self.allow_standalone_idents || self.allow_uninterpreted_calls {
+                        let uf = isolated_uf_sym(callee, 0);
+                        self.declared
+                            .entry(uf.clone())
+                            .or_insert_with(|| "Int".to_owned());
                         return Ok(LogicExpr::Term {
-                            smt: callee.clone(),
+                            smt: uf,
                             ty: LogicTy::Unknown,
                         });
                     }
@@ -1175,12 +1195,13 @@ impl<'a> FormalEvalCtx<'a> {
                     )));
                 }
                 if self.allow_standalone_idents || self.allow_uninterpreted_calls {
+                    let uf = isolated_uf_sym(callee, args.len());
                     let mut rendered = Vec::with_capacity(args.len());
                     for a in args {
                         rendered.push(self.lower_inner(a, use_entry)?.emit_smt());
                     }
                     return Ok(LogicExpr::Term {
-                        smt: format!("({callee} {})", rendered.join(" ")),
+                        smt: format!("({uf} {})", rendered.join(" ")),
                         ty: LogicTy::Unknown,
                     });
                 }

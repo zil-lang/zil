@@ -1289,7 +1289,7 @@ fn build_lemma_smt_vc(
             bound_vars: BTreeMap::new(),
             qvar_counter: 0,
             allow_standalone_idents: false,
-            allow_uninterpreted_calls: true,
+            allow_uninterpreted_calls: false,
         };
         ctx.lower_and_emit(e)
             .unwrap_or_else(|_| "__unsupported_formal_expr".to_owned())

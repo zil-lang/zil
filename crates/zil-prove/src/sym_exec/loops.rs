@@ -819,7 +819,24 @@ impl<'a> UnifiedExecutor<'a> {
             if bi != hdr && self.natural_loops.contains_key(&bi) {
                 return None;
             }
-            if let Terminator::Call { callee, .. } = &self.func.body.blocks[bi].terminator {
+            let blk = &self.func.body.blocks[bi];
+            for inst in &blk.instructions {
+                if inst.kind.effects().contains(Effect::Suspend)
+                    || matches!(
+                        inst.kind,
+                        InstructionKind::Replace { .. } | InstructionKind::Swap { .. }
+                    )
+                {
+                    return None;
+                }
+            }
+            if blk.terminator.effects().contains(Effect::Suspend) {
+                return None;
+            }
+            if let Terminator::Call { callee, cancel, .. } = &blk.terminator {
+                if cancel.is_some() || self.is_suspend_call(callee) {
+                    return None;
+                }
                 for pi in 0..self.work.protocols.len() {
                     if !self
                         .matching_after_handlers(pi, callee, &st.env, ExecutionPhase::Body)
@@ -846,7 +863,12 @@ impl<'a> UnifiedExecutor<'a> {
 
         let header_set: BTreeSet<usize> = header_blocks.iter().copied().collect();
         let body_blocks: BTreeSet<usize> = loop_blocks.difference(&header_set).copied().collect();
-        let (modified_locals, _) = self.compute_write_set(&body_blocks, &st.env);
+        let (mut modified_locals, w_body_fields) = self.compute_write_set(&body_blocks, &st.env);
+        let (w_hdr_locals, w_hdr_fields) = self.compute_write_set(&header_set, &st.env);
+        if !w_body_fields.is_empty() || !w_hdr_fields.is_empty() {
+            return None;
+        }
+        modified_locals.extend(w_hdr_locals);
 
         let mut init_ist = st.clone();
         let iter_k_sym = init_ist.env.alloc_sym("Int", format!("inner_k_{hdr}"));
@@ -994,7 +1016,9 @@ impl<'a> UnifiedExecutor<'a> {
                     ..
                 } => {
                     match callee {
-                        Callee::Intrinsic(IntrinsicOp::VecBorrow { .. }) => {
+                        Callee::Intrinsic(IntrinsicOp::VecBorrow {
+                            mutability: zil_ir::body::Mutability::Shared,
+                        }) => {
                             if let (Some(a0), Some(a1), Some(dl)) =
                                 (args.first(), args.get(1), dest.as_local())
                                 && let Some(ss) = ist.env.resolve_vec_slot(a0)
@@ -1022,6 +1046,8 @@ impl<'a> UnifiedExecutor<'a> {
                                         ist.env.field_expr.insert((dl, FieldIdx(fi as u32)), sym);
                                     }
                                 }
+                            } else {
+                                return None;
                             }
                         }
                         Callee::Intrinsic(IntrinsicOp::VecPush) => {
@@ -1062,9 +1088,14 @@ impl<'a> UnifiedExecutor<'a> {
                                     field_proj,
                                     guard_pred: cur_guard.clone(),
                                 });
+                            } else {
+                                return None;
                             }
                         }
                         Callee::Direct(fid) => {
+                            if args.iter().any(|a| self.operand_is_mutable_arg(a)) {
+                                return None;
+                            }
                             if let Some(cf) = self.ir.functions.get(fid.index())
                                 && matches!(self.ir.tys.get(cf.sig.result), Some(TyKind::Bool))
                                 && let Some(dl) = dest.as_local()
@@ -1098,9 +1129,11 @@ impl<'a> UnifiedExecutor<'a> {
                                     format!("({})", parts.join(" "))
                                 });
                                 pred_locals.insert(dl, (pred_smt, pdecls));
+                            } else {
+                                return None;
                             }
                         }
-                        _ => {}
+                        _ => return None,
                     }
                     stack.push((target.index(), ist, pred_locals, pushes, cur_guard, visited));
                 }
