@@ -1,6 +1,6 @@
 import Lean.Elab.Command
 import Lean.Util.CollectAxioms
-import Domain.Boundaries
+import Domain.Monitor
 import Domain.Teardown
 import Domain.Compact
 
@@ -9,6 +9,7 @@ import Domain.Compact
 -- Model 给出静态规则 Check 与独立的按地址执行语义 run。via 为所有者名，none 表示经已有借用访问。
 -- 一个域共用一种指针字段布局，字段按不相交叶子建模。按域和字段保守排斥冲突，不依赖对象互异。
 -- 跨域边指向较早建立的域，活的类型依赖阻止目标域先结束。并入时存活的本段指针组成结果。
+-- Erasure 将域操作降为无权限标记的槽指令，Monitor 在真实槽地址上检查别名和回收。
 -- Safety 证明通过静态核验的控制流在任意有限执行前缀上满足访问安全，到达终点时所有域均已回收。
 -- Borrow 证明共享借用期间的字段稳定和独占访问，Teardown 证明分步释放对保留根不可见。
 -- 对照 crates/zil-semantics/src/transfer.rs、borrow.rs。尚未证明 Rust 检查器与本演算的对应。
@@ -33,6 +34,8 @@ run_cmd do
   logInfo m!"Axiom audit passed for {checked} theorem declarations"
 
 #print axioms memorySafety
+#print axioms lowerCorrect
+#print axioms rawReady
 #print axioms frozen
 #print axioms teardownSafety
 #print axioms Compact.compactSafety
