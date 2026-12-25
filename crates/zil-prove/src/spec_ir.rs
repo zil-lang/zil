@@ -155,6 +155,10 @@ pub struct SpecModule {
     pub manual_proof_loc: usize,
     /// Non-empty lines of formal blocks inside primary `.zil` files ONLY (excludes `.zilp` sidecars).
     pub inline_formal_loc: usize,
+    /// Maps a module-qualified `#spec` target (e.g. `["event_loop", "apply_search_update"]`)
+    /// to its owning module prefix (`["event_loop"]`) ONLY when the user originally wrote an
+    /// unqualified single-segment `#spec method` inside that module.
+    pub spec_unqualified_module: BTreeMap<Vec<String>, Vec<String>>,
     /// Cross-module name collision errors detected during `merge_from` (fail-closed).
     pub merge_collisions: Vec<String>,
 }
@@ -197,10 +201,15 @@ impl SpecModule {
             .map(|(k, v)| (qualify_name(k), v))
             .collect();
         for sp in &mut self.specs {
+            let was_unqualified = sp.target.len() == 1;
             if !sp.target.starts_with(&prefix_segs) {
                 let mut q = prefix_segs.clone();
                 q.extend(std::mem::take(&mut sp.target));
                 sp.target = q;
+            }
+            if was_unqualified {
+                self.spec_unqualified_module
+                    .insert(sp.target.clone(), prefix_segs.clone());
             }
         }
         for inv in &mut self.invs {
@@ -298,6 +307,8 @@ impl SpecModule {
         self.spec_loc += other.spec_loc;
         self.manual_proof_loc += other.manual_proof_loc;
         self.inline_formal_loc += other.inline_formal_loc;
+        self.spec_unqualified_module
+            .extend(other.spec_unqualified_module);
         self.merge_collisions.extend(other.merge_collisions);
     }
 }

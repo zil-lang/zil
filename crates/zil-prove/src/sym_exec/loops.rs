@@ -302,74 +302,123 @@ impl<'a> UnifiedExecutor<'a> {
         base_env: &SymEnv,
     ) -> (BTreeSet<Local>, BTreeSet<(Local, FieldIdx)>) {
         let mut alias_env = base_env.clone();
-        for _ in 0..3 {
+        let max_alias_iters = self.func.body.locals.len().saturating_add(1);
+        for _ in 0..max_alias_iters {
+            let prev = alias_env.ref_alias.len() + alias_env.indexed_ref_alias.len();
             for &bi in blocks {
                 for inst in &self.func.body.blocks[bi].instructions {
                     if let InstructionKind::Assign { dest, value } = &inst.kind
                         && matches!(
                             value,
-                            Rvalue::Ref { .. } | Rvalue::Use(Operand::Copy(_) | Operand::Move(_))
+                            Rvalue::Ref { .. }
+                                | Rvalue::SliceRef { .. }
+                                | Rvalue::Use(Operand::Copy(_) | Operand::Move(_))
                         )
                     {
                         alias_env.step_assign(dest, value);
                     }
                 }
             }
+            if alias_env.ref_alias.len() + alias_env.indexed_ref_alias.len() == prev {
+                break;
+            }
         }
         let mut w_locals = BTreeSet::new();
         let mut w_fields = BTreeSet::new();
+        let mut touched_regions: BTreeSet<zil_ir::body::Region> = BTreeSet::new();
+        let mut has_raw_ptr = false;
         let mut has_suspend = false;
-        let record_place = |place: &zil_ir::body::Place,
-                            w_locals: &mut BTreeSet<Local>,
-                            w_fields: &mut BTreeSet<(Local, FieldIdx)>| {
-            if let Some(dl) = place.as_local() {
-                w_locals.insert(dl);
-                if alias_env.local_adt.contains_key(&dl)
-                    && !alias_env.local_is_ref.contains(&dl)
-                    && !alias_env.local_is_scope_ptr.contains(&dl)
-                {
-                    for &(b, fi) in alias_env.field_expr.keys() {
-                        if b == dl {
-                            w_fields.insert((dl, fi));
+        let record_place =
+            |place: &zil_ir::body::Place,
+             w_locals: &mut BTreeSet<Local>,
+             w_fields: &mut BTreeSet<(Local, FieldIdx)>,
+             touched_regions: &mut BTreeSet<zil_ir::body::Region>| {
+                if let Some(dl) = place.as_local() {
+                    w_locals.insert(dl);
+                    if alias_env.local_adt.contains_key(&dl)
+                        && !alias_env.local_is_ref.contains(&dl)
+                        && !alias_env.local_is_scope_ptr.contains(&dl)
+                    {
+                        for &(b, fi) in alias_env.field_expr.keys() {
+                            if b == dl {
+                                w_fields.insert((dl, fi));
+                            }
                         }
                     }
-                }
-            } else if let PlaceRoot::Local(base) = place.root {
-                if let Some(fi) = first_field_proj(place) {
-                    let root = alias_env
-                        .ref_alias
-                        .get(&base)
-                        .map(|(b, _)| *b)
-                        .unwrap_or(base);
-                    w_fields.insert((root, fi));
-                } else if place
-                    .projections
-                    .iter()
-                    .any(|pr| matches!(pr, zil_ir::body::Projection::Deref))
-                {
-                    let (root, opt_fi) = alias_env
-                        .ref_alias
-                        .get(&base)
-                        .copied()
-                        .unwrap_or((base, None));
-                    match opt_fi {
-                        Some(fi) => {
+                } else if let PlaceRoot::Local(base) = place.root {
+                    if crate::verify::place_has_index(place) {
+                        if let Some(fi) = crate::verify::first_field_proj_before_index(place) {
+                            let root = alias_env
+                                .indexed_ref_alias
+                                .get(&base)
+                                .or_else(|| alias_env.ref_alias.get(&base))
+                                .map(|(b, _)| *b)
+                                .unwrap_or(base);
                             w_fields.insert((root, fi));
+                            if let Some(&reg) = alias_env.local_scope_region.get(&root) {
+                                touched_regions.insert(reg);
+                            }
+                        } else {
+                            let (root, opt_fi) = alias_env
+                                .indexed_ref_alias
+                                .get(&base)
+                                .or_else(|| alias_env.ref_alias.get(&base))
+                                .copied()
+                                .unwrap_or((base, None));
+                            match opt_fi {
+                                Some(fi) => {
+                                    w_fields.insert((root, fi));
+                                }
+                                None => {
+                                    w_locals.insert(root);
+                                }
+                            }
+                            if let Some(&reg) = alias_env.local_scope_region.get(&root) {
+                                touched_regions.insert(reg);
+                            }
                         }
-                        None => {
-                            w_locals.insert(root);
-                            if alias_env.local_adt.contains_key(&root) {
-                                for &(b, fi) in alias_env.field_expr.keys() {
-                                    if b == root {
-                                        w_fields.insert((root, fi));
+                    } else if let Some(fi) = crate::verify::first_field_proj_before_index(place) {
+                        let root = alias_env
+                            .ref_alias
+                            .get(&base)
+                            .map(|(b, _)| *b)
+                            .unwrap_or(base);
+                        w_fields.insert((root, fi));
+                        if let Some(&reg) = alias_env.local_scope_region.get(&root) {
+                            touched_regions.insert(reg);
+                        }
+                    } else if place
+                        .projections
+                        .iter()
+                        .any(|pr| matches!(pr, zil_ir::body::Projection::Deref))
+                    {
+                        let (root, opt_fi) = alias_env
+                            .indexed_ref_alias
+                            .get(&base)
+                            .or_else(|| alias_env.ref_alias.get(&base))
+                            .copied()
+                            .unwrap_or((base, None));
+                        match opt_fi {
+                            Some(fi) => {
+                                w_fields.insert((root, fi));
+                            }
+                            None => {
+                                w_locals.insert(root);
+                                if alias_env.local_adt.contains_key(&root) {
+                                    for &(b, fi) in alias_env.field_expr.keys() {
+                                        if b == root {
+                                            w_fields.insert((root, fi));
+                                        }
                                     }
                                 }
                             }
                         }
+                        if let Some(&reg) = alias_env.local_scope_region.get(&root) {
+                            touched_regions.insert(reg);
+                        }
                     }
                 }
-            }
-        };
+            };
 
         for &bi in blocks {
             let blk = &self.func.body.blocks[bi];
@@ -379,15 +428,15 @@ impl<'a> UnifiedExecutor<'a> {
                 }
                 match &inst.kind {
                     InstructionKind::Assign { dest, .. } => {
-                        record_place(dest, &mut w_locals, &mut w_fields);
+                        record_place(dest, &mut w_locals, &mut w_fields, &mut touched_regions);
                     }
                     InstructionKind::Replace { place, old, .. } => {
                         w_locals.insert(*old);
-                        record_place(place, &mut w_locals, &mut w_fields);
+                        record_place(place, &mut w_locals, &mut w_fields, &mut touched_regions);
                     }
                     InstructionKind::Swap { left, right } => {
-                        record_place(left, &mut w_locals, &mut w_fields);
-                        record_place(right, &mut w_locals, &mut w_fields);
+                        record_place(left, &mut w_locals, &mut w_fields, &mut touched_regions);
+                        record_place(right, &mut w_locals, &mut w_fields, &mut touched_regions);
                     }
                     _ => {}
                 }
@@ -402,7 +451,7 @@ impl<'a> UnifiedExecutor<'a> {
                 if self.is_suspend_call(callee) {
                     has_suspend = true;
                 }
-                record_place(dest, &mut w_locals, &mut w_fields);
+                record_place(dest, &mut w_locals, &mut w_fields, &mut touched_regions);
                 if matches!(
                     callee,
                     Callee::Intrinsic(
@@ -446,7 +495,37 @@ impl<'a> UnifiedExecutor<'a> {
                     let PlaceRoot::Local(arg_loc) = p.root else {
                         continue;
                     };
+                    let arg_ty = self.func.body.locals.get(arg_loc.index()).map(|l| l.ty);
+                    if let Some(&(root, opt_fi)) = alias_env.indexed_ref_alias.get(&arg_loc) {
+                        if let Some(ty) = arg_ty {
+                            super::cfg_points::collect_scope_ptr_regions(
+                                &self.ir.tys,
+                                ty,
+                                0,
+                                &mut touched_regions,
+                                &mut has_raw_ptr,
+                            );
+                        }
+                        match opt_fi {
+                            Some(fi) => {
+                                w_fields.insert((root, fi));
+                            }
+                            None => {
+                                w_locals.insert(root);
+                            }
+                        }
+                        continue;
+                    }
                     if let Some(&(root, Some(fi))) = alias_env.ref_alias.get(&arg_loc) {
+                        if let Some(ty) = arg_ty {
+                            super::cfg_points::collect_scope_ptr_regions(
+                                &self.ir.tys,
+                                ty,
+                                0,
+                                &mut touched_regions,
+                                &mut has_raw_ptr,
+                            );
+                        }
                         w_fields.insert((root, fi));
                         continue;
                     }
@@ -459,10 +538,48 @@ impl<'a> UnifiedExecutor<'a> {
                         if let Callee::Direct(fid) = callee
                             && let Some(written) = callee_param_written_fields(self.ir, *fid, ai, 0)
                         {
+                            if !written.is_empty()
+                                && let Some(ty) = arg_ty
+                            {
+                                super::cfg_points::collect_scope_ptr_regions(
+                                    &self.ir.tys,
+                                    ty,
+                                    0,
+                                    &mut touched_regions,
+                                    &mut has_raw_ptr,
+                                );
+                            }
+                            let adt_id = alias_env.local_adt[&root];
+                            let fields = self
+                                .ir
+                                .tys
+                                .adt(adt_id)
+                                .variants
+                                .first()
+                                .map(|v| v.fields.as_slice())
+                                .unwrap_or(&[]);
                             for fi in written {
+                                if let Some(fdef) = fields.get(fi.0 as usize) {
+                                    super::cfg_points::collect_scope_ptr_regions(
+                                        &self.ir.tys,
+                                        fdef.ty,
+                                        0,
+                                        &mut touched_regions,
+                                        &mut has_raw_ptr,
+                                    );
+                                }
                                 w_fields.insert((root, fi));
                             }
                         } else {
+                            if let Some(ty) = arg_ty {
+                                super::cfg_points::collect_scope_ptr_regions(
+                                    &self.ir.tys,
+                                    ty,
+                                    0,
+                                    &mut touched_regions,
+                                    &mut has_raw_ptr,
+                                );
+                            }
                             for &(b, fi) in alias_env.field_expr.keys() {
                                 if b == root {
                                     w_fields.insert((root, fi));
@@ -470,11 +587,47 @@ impl<'a> UnifiedExecutor<'a> {
                             }
                         }
                     } else {
+                        if let Some(ty) = arg_ty {
+                            super::cfg_points::collect_scope_ptr_regions(
+                                &self.ir.tys,
+                                ty,
+                                0,
+                                &mut touched_regions,
+                                &mut has_raw_ptr,
+                            );
+                        }
                         w_locals.insert(root);
                         if arg_loc != root && alias_env.local_is_scope_ptr.contains(&arg_loc) {
                             w_locals.insert(arg_loc);
                         }
                     }
+                }
+            }
+        }
+        if !touched_regions.is_empty() || has_raw_ptr {
+            for &sl in &alias_env.local_is_scope_ptr {
+                let matches_region = has_raw_ptr
+                    || self
+                        .func
+                        .body
+                        .locals
+                        .get(sl.index())
+                        .and_then(|d| self.ir.tys.get(d.ty))
+                        .is_some_and(|k| match k {
+                            TyKind::ScopePtr { region, .. } => touched_regions.contains(region),
+                            _ => false,
+                        });
+                if !matches_region {
+                    continue;
+                }
+                if alias_env.local_adt.contains_key(&sl) {
+                    for &(b, fi) in alias_env.field_expr.keys() {
+                        if b == sl {
+                            w_fields.insert((sl, fi));
+                        }
+                    }
+                } else {
+                    w_locals.insert(sl);
                 }
             }
         }

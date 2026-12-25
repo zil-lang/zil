@@ -163,6 +163,33 @@ fn run_solver_raw(solver: SmtSolver, script: &str, extra_args: &[&str]) -> Resul
         .map_err(|e| format!("failed waiting on SMT solver: {e}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let sat_line = parse_sat_line(&stdout);
+    let has_pre_result_error = stdout
+        .lines()
+        .take_while(|l| {
+            let t = l.trim();
+            t != "sat" && t != "unsat" && t != "unknown"
+        })
+        .chain(stderr.lines())
+        .find(|l| l.trim_start().starts_with("(error "));
+    if let Some(err_line) = has_pre_result_error {
+        return Err(format!(
+            "solver `{}` reported SMT-LIB error: {}",
+            solver.binary(),
+            err_line.trim()
+        ));
+    }
+    if sat_line == SatStatus::Unsat
+        && let Some(err_line) = stdout
+            .lines()
+            .find(|l| l.trim_start().starts_with("(error "))
+    {
+        return Err(format!(
+            "solver `{}` reported SMT-LIB error after unsat: {}",
+            solver.binary(),
+            err_line.trim()
+        ));
+    }
     if stdout.trim().is_empty() && !output.status.success() {
         return Err(format!(
             "solver `{}` failed: {}",
@@ -442,5 +469,27 @@ mod tests {
         let vres = check_vc(&vacuous, SmtSolver::Z3, false);
         assert_eq!(vres.vacuity, VacuityStatus::Vacuous);
         assert!(!vres.is_proved(false));
+
+        // SMT-LIB2 sort errors MUST fail closed on both z3 and cvc5 --strict (never silently unsat!).
+        let bad_sort = SmtVc {
+            name: "sort_error_test".to_owned(),
+            logic: "QF_SLIA".to_owned(),
+            declarations: vec!["(declare-const s Int)".to_owned()],
+            hypotheses: vec!["(= (seq.nth s 0) 1)".to_owned()],
+            conclusion: "(= 1 1)".to_owned(),
+            allow_vacuous: true,
+        };
+        let z3_err = check_vc(&bad_sort, SmtSolver::Z3, false);
+        assert!(
+            !z3_err.is_proved(false),
+            "z3 sort error must fail closed: {z3_err:?}"
+        );
+        assert!(z3_err.error.is_some());
+        let cvc5_err = check_vc(&bad_sort, SmtSolver::Cvc5, true);
+        assert!(
+            !cvc5_err.is_proved(true),
+            "cvc5 --strict sort error must fail closed: {cvc5_err:?}"
+        );
+        assert!(cvc5_err.error.is_some());
     }
 }

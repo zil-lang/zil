@@ -113,19 +113,19 @@ impl<'a> UnifiedExecutor<'a> {
         let PlaceRoot::Local(base) = p.root else {
             return false;
         };
+        let Some(ty_id) = self.func.body.locals.get(base.index()).map(|l| l.ty) else {
+            return false;
+        };
         matches!(
-            self.func
-                .body
-                .locals
-                .get(base.index())
-                .and_then(|l| self.ir.tys.get(l.ty)),
+            self.ir.tys.get(ty_id),
             Some(
                 TyKind::Ref {
                     mutability: zil_ir::body::Mutability::Exclusive,
                     ..
                 } | TyKind::ScopePtr { .. }
+                    | TyKind::RawPtr { .. }
             )
-        )
+        ) || super::cfg_points::ty_contains_interior_ptr(&self.ir.tys, ty_id, 0)
     }
 
     pub(super) fn invalidate_slot_caches(st: &mut SymbolicState, slot: (Local, Option<FieldIdx>)) {
@@ -134,15 +134,18 @@ impl<'a> UnifiedExecutor<'a> {
         st.borrowed_elem.retain(|_, (s, _)| *s != slot);
     }
 
-    /// Havocs every `&mut` and `ScopePtr` argument passed to a non-inlined call across
-    /// field-ref aliases (`&mut s.field`), struct locals (`&mut local_s`), `ScopePtr` structs,
-    /// and non-ADT locals (`&mut x`, `Vec<T>@w`, `i64@w`).
+    /// Havocs every `&mut`, `ScopePtr`, `RawPtr`, and interior-pointer argument passed to a
+    /// non-inlined call across field-ref aliases, struct locals, `ScopePtr` structs, non-ADT
+    /// locals, and any same-region aliased `ScopePtr` locals.
     pub(super) fn havoc_mutable_call_args(
         &self,
         callee: &Callee,
         args: &[Operand],
         st: &mut SymbolicState,
     ) {
+        let mut touched_regions: BTreeSet<zil_ir::body::Region> = BTreeSet::new();
+        let mut has_raw_ptr = false;
+
         for (ai, a) in args.iter().enumerate() {
             if !self.operand_is_mutable_arg(a) {
                 continue;
@@ -153,7 +156,39 @@ impl<'a> UnifiedExecutor<'a> {
             let PlaceRoot::Local(arg_loc) = p.root else {
                 continue;
             };
+            let arg_ty = self.func.body.locals.get(arg_loc.index()).map(|l| l.ty);
+            if let Some(&(root, opt_fi)) = st.env.indexed_ref_alias.get(&arg_loc) {
+                if let Some(ty) = arg_ty {
+                    super::cfg_points::collect_scope_ptr_regions(
+                        &self.ir.tys,
+                        ty,
+                        0,
+                        &mut touched_regions,
+                        &mut has_raw_ptr,
+                    );
+                }
+                match opt_fi {
+                    Some(fi) => {
+                        st.env.havoc_field(root, fi);
+                        Self::invalidate_slot_caches(st, (root, Some(fi)));
+                    }
+                    None => {
+                        st.env.fresh_sym_for_local(root);
+                        Self::invalidate_slot_caches(st, (root, None));
+                    }
+                }
+                continue;
+            }
             if let Some(&(root, Some(fi))) = st.env.ref_alias.get(&arg_loc) {
+                if let Some(ty) = arg_ty {
+                    super::cfg_points::collect_scope_ptr_regions(
+                        &self.ir.tys,
+                        ty,
+                        0,
+                        &mut touched_regions,
+                        &mut has_raw_ptr,
+                    );
+                }
                 st.env.havoc_field(root, fi);
                 Self::invalidate_slot_caches(st, (root, Some(fi)));
                 continue;
@@ -168,11 +203,49 @@ impl<'a> UnifiedExecutor<'a> {
                 if let Callee::Direct(fid) = callee
                     && let Some(written) = callee_param_written_fields(self.ir, *fid, ai, 0)
                 {
+                    if !written.is_empty()
+                        && let Some(ty) = arg_ty
+                    {
+                        super::cfg_points::collect_scope_ptr_regions(
+                            &self.ir.tys,
+                            ty,
+                            0,
+                            &mut touched_regions,
+                            &mut has_raw_ptr,
+                        );
+                    }
+                    let adt_id = st.env.local_adt[&root];
+                    let fields = self
+                        .ir
+                        .tys
+                        .adt(adt_id)
+                        .variants
+                        .first()
+                        .map(|v| v.fields.as_slice())
+                        .unwrap_or(&[]);
                     for fi in written {
+                        if let Some(fdef) = fields.get(fi.0 as usize) {
+                            super::cfg_points::collect_scope_ptr_regions(
+                                &self.ir.tys,
+                                fdef.ty,
+                                0,
+                                &mut touched_regions,
+                                &mut has_raw_ptr,
+                            );
+                        }
                         st.env.havoc_field(root, fi);
                         Self::invalidate_slot_caches(st, (root, Some(fi)));
                     }
                 } else {
+                    if let Some(ty) = arg_ty {
+                        super::cfg_points::collect_scope_ptr_regions(
+                            &self.ir.tys,
+                            ty,
+                            0,
+                            &mut touched_regions,
+                            &mut has_raw_ptr,
+                        );
+                    }
                     let keys: Vec<FieldIdx> = st
                         .env
                         .field_expr
@@ -185,11 +258,57 @@ impl<'a> UnifiedExecutor<'a> {
                     }
                 }
             } else {
+                if let Some(ty) = arg_ty {
+                    super::cfg_points::collect_scope_ptr_regions(
+                        &self.ir.tys,
+                        ty,
+                        0,
+                        &mut touched_regions,
+                        &mut has_raw_ptr,
+                    );
+                }
                 st.env.fresh_sym_for_local(root);
                 Self::invalidate_slot_caches(st, (root, None));
                 if arg_loc != root && st.env.local_is_scope_ptr.contains(&arg_loc) {
                     st.env.fresh_sym_for_local(arg_loc);
                     Self::invalidate_slot_caches(st, (arg_loc, None));
+                }
+            }
+        }
+
+        // Any other `ScopePtr` local in the same region as a written/passed `ScopePtr` (or any
+        // `ScopePtr` when a `RawPtr` was passed) may be aliased and mutated by the callee.
+        if !touched_regions.is_empty() || has_raw_ptr {
+            let scope_locals: Vec<Local> = st.env.local_is_scope_ptr.iter().copied().collect();
+            for sl in scope_locals {
+                let matches_region = has_raw_ptr
+                    || self
+                        .func
+                        .body
+                        .locals
+                        .get(sl.index())
+                        .and_then(|d| self.ir.tys.get(d.ty))
+                        .is_some_and(|k| match k {
+                            TyKind::ScopePtr { region, .. } => touched_regions.contains(region),
+                            _ => false,
+                        });
+                if !matches_region {
+                    continue;
+                }
+                if st.env.local_adt.contains_key(&sl) {
+                    let keys: Vec<FieldIdx> = st
+                        .env
+                        .field_expr
+                        .keys()
+                        .filter_map(|(b, fi)| (*b == sl).then_some(*fi))
+                        .collect();
+                    for fi in keys {
+                        st.env.havoc_field(sl, fi);
+                        Self::invalidate_slot_caches(st, (sl, Some(fi)));
+                    }
+                } else {
+                    st.env.fresh_sym_for_local(sl);
+                    Self::invalidate_slot_caches(st, (sl, None));
                 }
             }
         }
@@ -206,6 +325,12 @@ impl<'a> UnifiedExecutor<'a> {
             }
             Self::invalidate_slot_caches(st, (dl, None));
         } else if let PlaceRoot::Local(base) = dest.root {
+            if crate::verify::place_has_index(dest) {
+                if let Some((root, opt_fi)) = st.env.havoc_place_container(dest) {
+                    Self::invalidate_slot_caches(st, (root, opt_fi));
+                }
+                return;
+            }
             if let Some(fi) = first_field_proj(dest) {
                 let root = st.env.ref_alias.get(&base).map(|(r, _)| *r).unwrap_or(base);
                 st.env.havoc_field(root, fi);
@@ -215,7 +340,13 @@ impl<'a> UnifiedExecutor<'a> {
                 .iter()
                 .any(|pr| matches!(pr, zil_ir::body::Projection::Deref))
             {
-                let (root, opt_fi) = st.env.ref_alias.get(&base).copied().unwrap_or((base, None));
+                let (root, opt_fi) = st
+                    .env
+                    .indexed_ref_alias
+                    .get(&base)
+                    .or_else(|| st.env.ref_alias.get(&base))
+                    .copied()
+                    .unwrap_or((base, None));
                 match opt_fi {
                     Some(fi) => {
                         st.env.havoc_field(root, fi);

@@ -1095,3 +1095,583 @@ pub fn main() -> i64 { return 0; }
         );
     }
 }
+
+#[test]
+fn module_scoped_method_resolution_and_shared_vs_exclusive_field_borrows() {
+    // 1. Ambiguous unqualified method in an imported module MUST fail closed rather than picking arbitrarily.
+    let dir = unique_temp_dir("mod_method_ambig");
+    fs::write(
+        dir.join("m.zil"),
+        r#"
+pub struct First { pub v: i64, }
+pub struct Second { pub v: i64, }
+impl First {
+    pub fn score(self^) -> i64 { return self.v; }
+}
+impl Second {
+    pub fn score(self^) -> i64 { return self.v + 1; }
+}
+"#,
+    )
+    .expect("write m.zil");
+    fs::write(
+        dir.join("m.zilp"),
+        "#spec score { ensures result == self.v }\n",
+    )
+    .expect("write m.zilp");
+    let entry = dir.join("main.zil");
+    fs::write(
+        &entry,
+        r#"
+import m;
+pub fn main() -> i64 {
+    let a = m.First { v: 1 };
+    let b = m.Second { v: 1 };
+    return a.score() + b.score();
+}
+"#,
+    )
+    .expect("write main.zil");
+    let rep_ambig = prove_path(&entry, &opts_z3());
+    assert_eq!(
+        rep_ambig.verdict(),
+        Some(ProveVerdict::Failed),
+        "ambiguous module-scoped `#spec score` across First/Second must fail closed!"
+    );
+
+    // 2. Helper passing `self.xs^` (Shared borrow) preserves `self.xs`, whereas passing `self.xs~`
+    //    (Exclusive borrow) to a mutating helper MUST havoc `self.xs`!
+    let src_borrows = r#"
+fn inspect_vec(v: Vec<i64>^) -> i64 {
+    return v.len();
+}
+fn mutate_vec(v: Vec<i64>~) {
+    v.push(99);
+}
+pub struct Holder {
+    pub xs: Vec<i64>,
+    pub tag: i64,
+}
+impl Holder {
+    fn helper_shared(self~) -> i64 {
+        self.tag = 1;
+        return inspect_vec(self.xs^);
+    }
+    fn helper_exclusive(self~) {
+        self.tag = 2;
+        mutate_vec(self.xs~);
+    }
+    pub fn keep_xs(self~) -> i64 {
+        return self.helper_shared();
+    }
+    pub fn clobber_xs(self~) -> i64 {
+        self.helper_exclusive();
+        return self.tag;
+    }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_keep = prove_source(
+        "shared_field_borrow_preserved",
+        src_borrows,
+        Some("#spec Holder.keep_xs { ensures self.xs.seq() == old(self.xs.seq()) }"),
+        &opts_cvc5_strict(),
+    );
+    assert_eq!(
+        rep_keep.verdict(),
+        Some(ProveVerdict::Proved),
+        "Shared borrow `self.xs^` in safe helper must preserve `self.xs`: {:?}",
+        rep_keep.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+
+    let rep_clobber = prove_source(
+        "exclusive_field_borrow_havoced",
+        src_borrows,
+        Some("#spec Holder.clobber_xs { ensures self.xs.seq() == old(self.xs.seq()) }"),
+        &opts_cvc5_strict(),
+    );
+    assert_eq!(
+        rep_clobber.verdict(),
+        Some(ProveVerdict::Failed),
+        "Exclusive borrow `self.xs~` passed to mutating helper MUST havoc `self.xs`!"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn array_slice_writes_cross_submodule_specs_and_shared_scopeptr_soundness() {
+    // 1. Owned array write `arr[0] = before + 1` MUST NOT be dropped (cannot prove `arr[0] - before == 0`).
+    let src_arr = r#"
+pub fn mutate_arr(a: [i64; 2]) -> i64 {
+    var arr: [i64; 2] = a;
+    let before: i64 = arr[0];
+    arr[0] = before +% 1;
+    return arr[0] -% before;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        assert_eq!(
+            prove_source(
+                "arr_write_sound",
+                src_arr,
+                Some("#spec mutate_arr { ensures result == 0 }"),
+                &opts,
+            )
+            .verdict(),
+            Some(ProveVerdict::Failed),
+            "owned array write `arr[0] = before +% 1` must havoc `arr` on {:?}",
+            opts.prove.solver
+        );
+    }
+
+    // 2. Mutable slice write `s[0] = 99` and struct array-field write `st.arr[0] = 99` must havoc without sort error.
+    let src_slice_field = r#"
+pub struct BoxArr { pub arr: [i64; 2], }
+pub fn write_slice(s: [i64]~) -> i64 {
+    let before: i64 = s[0];
+    s[0] = before +% 1;
+    return s[0] -% before;
+}
+pub fn write_field_arr(st: BoxArr~) -> i64 {
+    let before: i64 = st.arr[0];
+    st.arr[0] = before +% 1;
+    return st.arr[0] -% before;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        assert_eq!(
+            prove_source(
+                "slice_write_sound",
+                src_slice_field,
+                Some("#spec write_slice { requires s.len() > 0\n ensures result == 0 }"),
+                &opts,
+            )
+            .verdict(),
+            Some(ProveVerdict::Failed),
+            "mutable slice write `s[0] = ...` must havoc `s` on {:?}",
+            opts.prove.solver
+        );
+        assert_eq!(
+            prove_source(
+                "field_arr_write_sound",
+                src_slice_field,
+                Some("#spec write_field_arr { ensures result == 0 }"),
+                &opts,
+            )
+            .verdict(),
+            Some(ProveVerdict::Failed),
+            "struct array-field write `st.arr[0] = ...` must havoc `st.arr` on {:?}",
+            opts.prove.solver
+        );
+    }
+
+    // 3. Array write inside a loop (`arr[i] = ...`) MUST be included in loop write-set!
+    let src_loop_arr = r#"
+pub fn loop_write_arr(a: [i64; 2], n: i64) -> i64 {
+    var arr: [i64; 2] = a;
+    let before: i64 = arr[0];
+    var i: i64 = 0;
+    while i < n {
+        if i == 0 {
+            arr[i] = before +% 1;
+        }
+        i = i + 1;
+    }
+    return arr[0] -% before;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        assert_eq!(
+            prove_source(
+                "loop_arr_write_sound",
+                src_loop_arr,
+                Some("#spec loop_write_arr { requires n > 0\n ensures result == 0 }"),
+                &opts,
+            )
+            .verdict(),
+            Some(ProveVerdict::Failed),
+            "loop write `arr[i] = ...` must havoc `arr` on {:?}",
+            opts.prove.solver
+        );
+    }
+
+    // 4. Shared ref to ScopePtr (`(Cell@r)^`) — both direct `helper_direct(c)` AND wrapped
+    //    `Wrapper<@r>` — copied & mutated in a safe helper MUST havoc `c.val`!
+    let src_shared_scopeptr = r#"
+pub struct Cell { pub val: i64, }
+pub struct Wrapper<@r> { pub cell: Cell@r, pub tag: i64, }
+fn sneak_mutate<@r>(p: (Cell@r)^) {
+    let ptr: Cell@r = p.*;
+    ptr.val = 99;
+}
+fn helper_direct<@r>(c: Cell@r) {
+    let r: (Cell@r)^ = c^;
+    sneak_mutate(r);
+}
+fn helper_wrapped<@r>(w: Wrapper<@r>~) {
+    w.tag = 1;
+    sneak_mutate(w.cell^);
+}
+pub fn test_direct_shared_scopeptr<@r>(c: Cell@r) -> i64 {
+    let before: i64 = c.val;
+    helper_direct(c);
+    return c.val -% before;
+}
+pub fn test_wrapped_shared_scopeptr<@r>(c: Cell@r) -> i64 {
+    let before: i64 = c.val;
+    var w: Wrapper<@r> = Wrapper { cell: c, tag: 0 };
+    helper_wrapped(w~);
+    return c.val -% before;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        for fn_name in [
+            "test_direct_shared_scopeptr",
+            "test_wrapped_shared_scopeptr",
+        ] {
+            let rep = prove_source(
+                fn_name,
+                src_shared_scopeptr,
+                Some(&format!("#spec {fn_name} {{ ensures result == 0 }}")),
+                &opts,
+            );
+            assert!(
+                rep.proved.is_some(),
+                "{fn_name} must compile through Layer 1: {:?}",
+                rep.diagnostics
+            );
+            assert_eq!(
+                rep.verdict(),
+                Some(ProveVerdict::Failed),
+                "shared ref `(Cell@r)^` copied & mutated in safe helper ({fn_name}) must havoc `c.val` on {:?}",
+                opts.prove.solver
+            );
+        }
+    }
+
+    // 5. Safe-signature `Callee::Direct` taking `Vec<i64>^` that takes a raw pointer / calls FFI
+    //    inside `trust` MUST NOT be treated as read-only!
+    let src_trust_addrof = r#"
+extern "C" fn c_mutate_ptr(p: c_void^&) -> i64;
+#spec c_mutate_ptr { ensures result >= 0 }
+fn sneaky_ptr_reader(v: Vec<i64>^) -> i64 {
+    let raw: c_void^& = v.*.^&;
+    trust {
+        return c_mutate_ptr(raw);
+    }
+}
+pub struct Holder2 { pub xs: Vec<i64>, pub tag: i64, }
+impl Holder2 {
+    fn via_sneaky_ptr(self~) -> i64 {
+        self.tag = 1;
+        return sneaky_ptr_reader(self.xs^);
+    }
+    pub fn check_xs(self~) -> i64 {
+        return self.via_sneaky_ptr();
+    }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_trust = prove_source(
+        "trust_addrof_shared_reader",
+        src_trust_addrof,
+        Some("#spec Holder2.check_xs { ensures self.xs.seq() == old(self.xs.seq()) }"),
+        &opts_z3(),
+    );
+    assert!(
+        rep_trust.proved.is_some(),
+        "trust_addrof_shared_reader must pass Layer 1: {:?}",
+        rep_trust.diagnostics
+    );
+    assert_eq!(
+        rep_trust.verdict(),
+        Some(ProveVerdict::Failed),
+        "Callee::Direct taking `Vec<i64>^` with `AddrOf`/`trust`/FFI must NOT be treated as read-only!"
+    );
+
+    // 6a. Cross-submodule `#spec foo` in `m.zilp` MUST be rejected as an orphan sidecar!
+    let dir = unique_temp_dir("cross_submod_spec");
+    fs::create_dir_all(dir.join("m")).expect("mkdir m");
+    fs::write(dir.join("m/sub.zil"), "pub fn foo() -> i64 { return 7; }\n")
+        .expect("write m/sub.zil");
+    fs::write(
+        dir.join("m.zil"),
+        "import m.sub;\npub fn bar() -> i64 { return sub.foo(); }\n",
+    )
+    .expect("write m.zil");
+    fs::write(dir.join("m.zilp"), "#spec foo { ensures result == 7 }\n").expect("write m.zilp");
+    let entry = dir.join("main.zil");
+    fs::write(
+        &entry,
+        "import m;\npub fn main() -> i64 { return m.bar(); }\n",
+    )
+    .expect("write main.zil");
+    let rep_sub = prove_path(&entry, &opts_z3());
+    assert!(
+        rep_sub
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E-PROVE-SIDECAR"),
+        "`#spec foo` in `m.zilp` MUST be rejected with E-PROVE-SIDECAR, got: {:?}",
+        rep_sub.diagnostics
+    );
+
+    // 6b. Inline `#spec foo` in `m.zil` (bypassing `.zilp` sidecar orphan validation) MUST NOT
+    //     silently bind to submodule `m.sub.foo` inside `zil-prove`!
+    let _ = fs::remove_file(dir.join("m.zilp"));
+    fs::write(
+        dir.join("m.zil"),
+        "import m.sub;\n#spec foo { ensures result == 7 }\npub fn bar() -> i64 { return sub.foo(); }\n",
+    )
+    .expect("write inline m.zil");
+    let rep_inline_sub = prove_path(&entry, &opts_z3());
+    assert!(
+        rep_inline_sub.proved.is_some(),
+        "inline cross-submodule spec must compile through Layer 1: {:?}",
+        rep_inline_sub.diagnostics
+    );
+    assert_eq!(
+        rep_inline_sub.verdict(),
+        Some(ProveVerdict::Failed),
+        "inline `#spec foo` in `m.zil` MUST NOT silently bind to `m.sub.foo`!"
+    );
+
+    // 6c. User-qualified `#spec Second.score` in `m.zil` MUST NOT fall back to `m.First::score`!
+    let src_qual_mismatch = r#"
+pub struct First { pub x: i64, }
+impl First {
+    pub fn score(self^) -> i64 { return 7; }
+}
+pub struct Second { pub y: i64, }
+#spec Second.score { ensures result == 7 }
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_qual = prove_source("qual_mismatch", src_qual_mismatch, None, &opts_z3());
+    assert!(
+        rep_qual.proved.is_some(),
+        "qual_mismatch must compile through Layer 1: {:?}",
+        rep_qual.diagnostics
+    );
+    assert_eq!(
+        rep_qual.verdict(),
+        Some(ProveVerdict::Failed),
+        "qualified `#spec Second.score` MUST NOT silently bind to `First::score`!"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn struct_array_loop_aliasing_and_aggregate_escape_soundness() {
+    // 1. Struct-element array write (`arr[0].val = 99`), post-index distinct field read
+    //    (`arr[0].a -% arr[0].b`), and mutable element-field borrow (`bump(arr[0].val~)`)
+    //    MUST NOT conflate fields or drop container havoc.
+    let src_struct_arr = r#"
+pub struct PairItem { pub a: i64, pub b: i64, }
+fn bump_elem(x: i64~) { x.* = 99; }
+
+pub fn mutate_struct_elem(a: [PairItem; 2]) -> i64 {
+    var arr: [PairItem; 2] = a;
+    let before: i64 = arr[0].a;
+    arr[0].a = 99;
+    return arr[0].a -% before;
+}
+
+pub fn distinct_struct_elem_fields(arr: [PairItem; 2]) -> i64 {
+    return arr[0].a -% arr[0].b;
+}
+
+pub fn borrow_struct_elem_field(a: [PairItem; 2]) -> i64 {
+    var arr: [PairItem; 2] = a;
+    let before: i64 = arr[0].a;
+    bump_elem(arr[0].a~);
+    return arr[0].a -% before;
+}
+
+pub fn loop_indexed_ref_call(a: [i64; 2], n: i64) -> i64 {
+    var arr: [i64; 2] = a;
+    let before: i64 = arr[0];
+    var i: i64 = 0;
+    while i < n {
+        if i > 0 {
+            return arr[0] -% before;
+        }
+        bump_elem(arr[0]~);
+        i = i +% 1;
+    }
+    return 0;
+}
+
+pub fn main() -> i64 { return 0; }
+"#;
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        for fn_name in [
+            "mutate_struct_elem",
+            "distinct_struct_elem_fields",
+            "borrow_struct_elem_field",
+            "loop_indexed_ref_call",
+        ] {
+            let rep = prove_source(
+                fn_name,
+                src_struct_arr,
+                Some(&format!("#spec {fn_name} {{ ensures result == 0 }}")),
+                &opts,
+            );
+            assert!(
+                rep.proved.is_some(),
+                "{fn_name} must pass Layer 1: {:?}",
+                rep.diagnostics
+            );
+            assert_eq!(
+                rep.verdict(),
+                Some(ProveVerdict::Failed),
+                "{fn_name} must fail `ensures result == 0` on {:?}",
+                opts.prove.solver
+            );
+        }
+    }
+
+    // 2. Same-region `ScopePtr` aliasing across direct write, direct callee (`bump_cell(c1)`),
+    //    and loop-wrapped `Wrapper<@r>` call (`helper_wrapped(w~)`).
+    let src_two_scope_ptrs = r#"
+pub struct @Cell2 { pub val: i64, }
+pub struct Wrapper2<@r> { pub cell: Cell2@r, pub tag: i64, }
+
+fn bump_cell<@r>(c: Cell2@r) {
+    c.val = 99;
+}
+
+fn helper_wrapped_loop<@r>(w: Wrapper2<@r>~) {
+    let copy: Cell2@r = w.cell;
+    copy.val = 99;
+}
+
+pub fn two_scope_ptrs_callee<@r>(c1: Cell2@r, c2: Cell2@r) -> i64 {
+    let before: i64 = c2.val;
+    bump_cell(c1);
+    return c2.val -% before;
+}
+
+pub fn two_scope_ptrs_direct<@r>(c1: Cell2@r, c2: Cell2@r) -> i64 {
+    let before: i64 = c2.val;
+    c1.val = 99;
+    return c2.val -% before;
+}
+
+pub fn loop_wrapped_scope_ptr<@r>(c: Cell2@r, n: i64) -> i64 {
+    var w: Wrapper2<@r> = Wrapper2 { cell: c, tag: 0 };
+    let before: i64 = c.val;
+    var i: i64 = 0;
+    while i < n {
+        if i > 0 {
+            return c.val -% before;
+        }
+        helper_wrapped_loop(w~);
+        i = i +% 1;
+    }
+    return 0;
+}
+
+pub fn main() -> i64 { return 0; }
+"#;
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        for fn_name in [
+            "two_scope_ptrs_callee",
+            "two_scope_ptrs_direct",
+            "loop_wrapped_scope_ptr",
+        ] {
+            let rep = prove_source(
+                fn_name,
+                src_two_scope_ptrs,
+                Some(&format!("#spec {fn_name} {{ ensures result == 0 }}")),
+                &opts,
+            );
+            assert!(
+                rep.proved.is_some(),
+                "{fn_name} must pass Layer 1: {:?}",
+                rep.diagnostics
+            );
+            assert_eq!(
+                rep.verdict(),
+                Some(ProveVerdict::Failed),
+                "{fn_name} must havoc same-region aliased ScopePtr on {:?}",
+                opts.prove.solver
+            );
+        }
+    }
+
+    // 3. `callee_param_is_readonly_shared` MUST reject tuple-wrapped and 6-hop alias escapes!
+    let src_alias_escapes = r#"
+extern "C" fn c_mut2(p: c_void^&) -> i64;
+#spec c_mut2 { ensures result >= 0 }
+
+fn tuple_escape_reader(v: Vec<i64>^) -> i64 {
+    let pair: (Vec<i64>^, i64) = (v, 0);
+    let v2: Vec<i64>^ = pair.0;
+    let raw: c_void^& = v2.*.^&;
+    trust {
+        return c_mut2(raw);
+    }
+}
+
+fn six_hop_escape_reader(v: Vec<i64>^) -> i64 {
+    let r1: Vec<i64>^ = v;
+    let r2: Vec<i64>^ = r1;
+    let r3: Vec<i64>^ = r2;
+    let r4: Vec<i64>^ = r3;
+    let r5: Vec<i64>^ = r4;
+    let r6: Vec<i64>^ = r5;
+    let raw: c_void^& = r6.*.^&;
+    trust {
+        return c_mut2(raw);
+    }
+}
+
+pub struct Holder3 { pub xs: Vec<i64>, pub tag: i64, }
+impl Holder3 {
+    fn via_tuple_escape(self~) -> i64 {
+        self.tag = 1;
+        return tuple_escape_reader(self.xs^);
+    }
+    fn via_six_hop_escape(self~) -> i64 {
+        self.tag = 2;
+        return six_hop_escape_reader(self.xs^);
+    }
+    pub fn check_tuple_escape(self~) -> i64 {
+        return self.via_tuple_escape();
+    }
+    pub fn check_six_hop_escape(self~) -> i64 {
+        return self.via_six_hop_escape();
+    }
+}
+
+pub fn main() -> i64 { return 0; }
+"#;
+    for (name, spec) in [
+        (
+            "tuple_escape",
+            "#spec Holder3.check_tuple_escape { ensures self.xs.seq() == old(self.xs.seq()) }",
+        ),
+        (
+            "six_hop_escape",
+            "#spec Holder3.check_six_hop_escape { ensures self.xs.seq() == old(self.xs.seq()) }",
+        ),
+    ] {
+        let rep = prove_source(name, src_alias_escapes, Some(spec), &opts_z3());
+        assert!(
+            rep.proved.is_some(),
+            "{name} must pass Layer 1: {:?}",
+            rep.diagnostics
+        );
+        assert_eq!(
+            rep.verdict(),
+            Some(ProveVerdict::Failed),
+            "{name} MUST NOT treat escaping shared ref as read-only!"
+        );
+    }
+}

@@ -35,8 +35,8 @@ pub use kernel::{
     KernelViolation, StateVersionTracker, check_k3_strict_positivity, check_proof_kernel,
 };
 pub use lean_comparator::{
-    ComparatorError, ExportedLeanTheorem, LeanProofReceipt, export_lean_module, run_lean_verifier,
-    verify_lean_receipt,
+    ComparatorError, ExportedLeanTheorem, LeanProofReceipt, export_lean_module,
+    resolve_lean_binary, run_lean_verifier, run_lean_verifier_with_bin, verify_lean_receipt,
 };
 pub use ledger::{
     AxiomEntry, FailureRecord, ObligationEntry, ObligationStatus, ProofRecord, ProveMetrics,
@@ -277,8 +277,17 @@ pub fn prove_program(
     //    and real external `lean` execution in `--mode lean` (fail-closed if `lean` is absent
     //    OR if 0 Lean theorems were exported for a module with formal specs!).
     let lean_out_dir = opts.export_lean_dir.clone().or_else(|| {
-        (opts.level == VerificationLevel::Lean)
-            .then(|| std::env::temp_dir().join(format!("zil_lean_l4_{module_name}")))
+        if opts.level == VerificationLevel::Lean {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static LEAN_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+            let seq = LEAN_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            Some(std::env::temp_dir().join(format!(
+                "zil_lean_l4_{module_name}_{}_{seq}",
+                std::process::id()
+            )))
+        } else {
+            None
+        }
     });
     let exported_lean = if let Some(dir) = &lean_out_dir {
         match export_lean_module(&spec, dir) {

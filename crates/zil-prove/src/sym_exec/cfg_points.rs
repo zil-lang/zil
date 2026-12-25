@@ -899,6 +899,323 @@ pub(super) fn find_closure_ir_fn(
 
 /// Computes the transitive set of fields of `&mut` / `ScopePtr` parameter `param_idx` written by
 /// `callee` (up to call depth 3), returning `None` if `callee` may write arbitrary/unknown fields.
+/// Returns `true` if `ty` (or any transitive constituent) may provide interior mutability
+/// through a shared reference (e.g. `ScopePtr`, `RawPtr`, `Dyn`, opaque non-Vec handle, or
+/// unknown/deep type). Only pure value types (`Int`, `Bool`, `Float`, `Vec<pure>`, plain ADTs)
+/// return `false`.
+pub(super) fn ty_contains_interior_ptr(
+    tys: &zil_ir::body::TyTable,
+    ty: zil_ir::body::TyId,
+    depth: usize,
+) -> bool {
+    use zil_ir::body::{OpaqueTy, TyKind};
+    if depth > 8 {
+        return true;
+    }
+    match tys.get(ty) {
+        Some(TyKind::Unit | TyKind::Bool | TyKind::Int(_) | TyKind::Float(_) | TyKind::Never) => {
+            false
+        }
+        Some(TyKind::Ref { pointee, .. } | TyKind::Slice(pointee)) => {
+            ty_contains_interior_ptr(tys, *pointee, depth + 1)
+        }
+        Some(TyKind::Array { element, .. }) => ty_contains_interior_ptr(tys, *element, depth + 1),
+        Some(TyKind::Opaque(OpaqueTy::Vec { element })) => {
+            ty_contains_interior_ptr(tys, *element, depth + 1)
+        }
+        Some(TyKind::Tuple(elems)) => elems
+            .iter()
+            .any(|&e| ty_contains_interior_ptr(tys, e, depth + 1)),
+        Some(TyKind::Adt { adt, .. }) => tys.adt(*adt).variants.iter().any(|v| {
+            v.fields
+                .iter()
+                .any(|f| ty_contains_interior_ptr(tys, f.ty, depth + 1))
+        }),
+        // ScopePtr, RawPtr, Dyn, BoxDyn, Closure, non-Vec Opaque, FnPtr, ErrorUnion, or missing:
+        // conservatively treat as potentially containing interior mutability.
+        _ => true,
+    }
+}
+
+/// Collects every `ScopePtr` region reachable inside `ty`, and sets `*has_raw = true` if a
+/// `RawPtr` (or unknown/deep/opaque interior pointer) is encountered.
+pub(super) fn collect_scope_ptr_regions(
+    tys: &zil_ir::body::TyTable,
+    ty: zil_ir::body::TyId,
+    depth: usize,
+    regions: &mut BTreeSet<zil_ir::body::Region>,
+    has_raw: &mut bool,
+) {
+    use zil_ir::body::{OpaqueTy, TyKind};
+    if depth > 8 {
+        *has_raw = true;
+        return;
+    }
+    match tys.get(ty) {
+        Some(TyKind::Unit | TyKind::Bool | TyKind::Int(_) | TyKind::Float(_) | TyKind::Never) => {}
+        Some(TyKind::ScopePtr {
+            region, pointee, ..
+        }) => {
+            regions.insert(*region);
+            collect_scope_ptr_regions(tys, *pointee, depth + 1, regions, has_raw);
+        }
+        Some(TyKind::RawPtr { .. }) => {
+            *has_raw = true;
+        }
+        Some(TyKind::Ref { pointee, .. } | TyKind::Slice(pointee)) => {
+            collect_scope_ptr_regions(tys, *pointee, depth + 1, regions, has_raw);
+        }
+        Some(TyKind::Array { element, .. }) => {
+            collect_scope_ptr_regions(tys, *element, depth + 1, regions, has_raw);
+        }
+        Some(TyKind::Opaque(OpaqueTy::Vec { element })) => {
+            collect_scope_ptr_regions(tys, *element, depth + 1, regions, has_raw);
+        }
+        Some(TyKind::Tuple(elems)) => {
+            for &e in elems {
+                collect_scope_ptr_regions(tys, e, depth + 1, regions, has_raw);
+            }
+        }
+        Some(TyKind::Adt { adt, .. }) => {
+            for v in &tys.adt(*adt).variants {
+                for f in &v.fields {
+                    collect_scope_ptr_regions(tys, f.ty, depth + 1, regions, has_raw);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Recursively verifies from Body IR that direct callee `fid` treats parameter `param_idx` as a
+/// strictly read-only shared reference (no interior `ScopePtr`/`RawPtr`, no `AddrOf`/`PtrCast`,
+/// no writes through aliases, no `Foreign`/opaque/mutating calls on aliases).
+fn callee_param_is_readonly_shared(
+    ir: &IrModule,
+    fid: zil_ir::body::FnId,
+    param_idx: usize,
+    depth: usize,
+) -> bool {
+    if depth > 3 {
+        return false;
+    }
+    let Some(callee_fn) = ir.functions.get(fid.index()) else {
+        return false;
+    };
+    if callee_fn.body.blocks.is_empty() || param_idx >= callee_fn.body.param_count as usize {
+        return false;
+    }
+    let target_loc = Local::from_index(param_idx);
+    let Some(param_decl) = callee_fn.body.locals.get(target_loc.index()) else {
+        return false;
+    };
+    let Some(zil_ir::body::TyKind::Ref {
+        mutability: zil_ir::body::Mutability::Shared,
+        pointee,
+        ..
+    }) = ir.tys.get(param_decl.ty)
+    else {
+        return false;
+    };
+    if ty_contains_interior_ptr(&ir.tys, *pointee, 0) {
+        return false;
+    }
+
+    let mut aliases: BTreeSet<Local> = BTreeSet::new();
+    aliases.insert(target_loc);
+    let operand_touches_alias = |op: &Operand, aliases: &BTreeSet<Local>| -> bool {
+        matches!(
+            op,
+            Operand::Copy(p) | Operand::Move(p)
+                if matches!(p.root, PlaceRoot::Local(b) if aliases.contains(&b))
+        )
+    };
+    let max_iters = callee_fn.body.locals.len().saturating_add(1);
+    for _ in 0..max_iters {
+        let prev = aliases.len();
+        for blk in &callee_fn.body.blocks {
+            for inst in &blk.instructions {
+                if let InstructionKind::Assign { dest, value } = &inst.kind {
+                    match value {
+                        Rvalue::AddrOf { place, .. } => {
+                            if let PlaceRoot::Local(b) = place.root
+                                && aliases.contains(&b)
+                            {
+                                return false;
+                            }
+                        }
+                        Rvalue::PtrCast { operand, .. }
+                        | Rvalue::PtrAdd { ptr: operand, .. }
+                        | Rvalue::UnsizeDyn { operand, .. }
+                        | Rvalue::Convert { operand, .. } => {
+                            if operand_touches_alias(operand, &aliases) {
+                                return false;
+                            }
+                        }
+                        Rvalue::ErrorUnion { value: operand, .. } => {
+                            if matches!(
+                                operand,
+                                Operand::Copy(p) | Operand::Move(p)
+                                    if matches!(p.root, PlaceRoot::Local(b) if aliases.contains(&b))
+                                        && p.projections.is_empty()
+                            ) {
+                                return false;
+                            }
+                        }
+                        Rvalue::Aggregate { operands, .. } => {
+                            if operands.iter().any(|op| {
+                                matches!(
+                                    op,
+                                    Operand::Copy(p) | Operand::Move(p)
+                                        if matches!(p.root, PlaceRoot::Local(b) if aliases.contains(&b))
+                                            && p.projections.is_empty()
+                                )
+                            }) {
+                                return false;
+                            }
+                        }
+                        Rvalue::Reserve { place, .. } => {
+                            if let PlaceRoot::Local(b) = place.root
+                                && aliases.contains(&b)
+                            {
+                                return false;
+                            }
+                        }
+                        Rvalue::Ref {
+                            mutability, place, ..
+                        }
+                        | Rvalue::SliceRef {
+                            mutability, place, ..
+                        } => {
+                            if let PlaceRoot::Local(b) = place.root
+                                && aliases.contains(&b)
+                            {
+                                if *mutability != zil_ir::body::Mutability::Shared {
+                                    return false;
+                                }
+                                let Some(dl) = dest.as_local() else {
+                                    return false;
+                                };
+                                aliases.insert(dl);
+                            }
+                        }
+                        Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) => {
+                            if let PlaceRoot::Local(b) = p.root
+                                && aliases.contains(&b)
+                            {
+                                if let Some(dl) = dest.as_local() {
+                                    let dl_is_ptr_like =
+                                        callee_fn.body.locals.get(dl.index()).is_none_or(|d| {
+                                            matches!(
+                                                ir.tys.get(d.ty),
+                                                Some(
+                                                    zil_ir::body::TyKind::Ref { .. }
+                                                        | zil_ir::body::TyKind::ScopePtr { .. }
+                                                        | zil_ir::body::TyKind::RawPtr { .. }
+                                                ) | None
+                                            )
+                                        });
+                                    if dl_is_ptr_like {
+                                        aliases.insert(dl);
+                                    }
+                                } else if p.projections.is_empty() {
+                                    return false;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if aliases.len() == prev {
+            break;
+        }
+    }
+
+    let place_writes_alias = |p: &zil_ir::body::Place| -> bool {
+        p.as_local().is_none() && matches!(p.root, PlaceRoot::Local(b) if aliases.contains(&b))
+    };
+
+    for blk in &callee_fn.body.blocks {
+        for inst in &blk.instructions {
+            match &inst.kind {
+                InstructionKind::Assign { dest, .. } if place_writes_alias(dest) => return false,
+                InstructionKind::Replace { place, value, .. } => {
+                    if place_writes_alias(place)
+                        || matches!(
+                            value,
+                            Operand::Copy(p) | Operand::Move(p)
+                                if matches!(p.root, PlaceRoot::Local(b) if aliases.contains(&b))
+                                    && p.projections.is_empty()
+                        )
+                    {
+                        return false;
+                    }
+                }
+                InstructionKind::Swap { left, right }
+                    if place_writes_alias(left) || place_writes_alias(right) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        match &blk.terminator {
+            Terminator::Return {
+                value: Operand::Copy(p) | Operand::Move(p),
+            } => {
+                if let PlaceRoot::Local(b) = p.root
+                    && aliases.contains(&b)
+                    && p.projections.is_empty()
+                {
+                    return false;
+                }
+            }
+            Terminator::Call {
+                callee, args, dest, ..
+            } => {
+                if place_writes_alias(dest) {
+                    return false;
+                }
+                let touches_alias = args.iter().any(|a| operand_touches_alias(a, &aliases));
+                if !touches_alias {
+                    continue;
+                }
+                match callee {
+                    Callee::Intrinsic(
+                        IntrinsicOp::VecLen
+                        | IntrinsicOp::VecBorrow {
+                            mutability: zil_ir::body::Mutability::Shared,
+                        }
+                        | IntrinsicOp::AsyncIsCancelled,
+                    ) => {}
+                    Callee::Direct(sub_fid) => {
+                        for (sub_ai, a) in args.iter().enumerate() {
+                            if let Operand::Copy(p) | Operand::Move(p) = a
+                                && let PlaceRoot::Local(b) = p.root
+                                && aliases.contains(&b)
+                                && (!p.projections.is_empty()
+                                    || !callee_param_is_readonly_shared(
+                                        ir,
+                                        *sub_fid,
+                                        sub_ai,
+                                        depth + 1,
+                                    ))
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 pub(super) fn callee_param_written_fields(
     ir: &IrModule,
     fid: zil_ir::body::FnId,
@@ -920,8 +1237,10 @@ pub(super) fn callee_param_written_fields(
     let mut field_aliases: BTreeMap<Local, FieldIdx> = BTreeMap::new();
     base_aliases.insert(target_loc);
 
-    // Fixpoint alias collection so out-of-order CFG blocks cannot miss an alias.
-    for _ in 0..4 {
+    // Fixpoint alias collection until convergence so arbitrary alias chains, out-of-order CFG
+    // blocks, and deref copies (e.g. copying a `ScopePtr` out of `(Cell@r)^`) cannot miss an alias.
+    let max_iters = callee_fn.body.locals.len().saturating_add(1);
+    for _ in 0..max_iters {
         let prev_len = base_aliases.len() + field_aliases.len();
         for blk in &callee_fn.body.blocks {
             for inst in &blk.instructions {
@@ -929,21 +1248,46 @@ pub(super) fn callee_param_written_fields(
                     && let Some(dl) = dest.as_local()
                 {
                     match value {
-                        Rvalue::Ref { place, .. } => {
-                            if let PlaceRoot::Local(base) = place.root
-                                && base_aliases.contains(&base)
-                            {
-                                if let Some(fi) = first_field_proj(place) {
+                        Rvalue::Ref { place, .. }
+                        | Rvalue::SliceRef { place, .. }
+                        | Rvalue::Reserve { place, .. }
+                        | Rvalue::AddrOf { place, .. } => {
+                            if let PlaceRoot::Local(base) = place.root {
+                                if base_aliases.contains(&base) {
+                                    if let Some(fi) =
+                                        crate::verify::first_field_proj_before_index(place)
+                                    {
+                                        field_aliases.insert(dl, fi);
+                                    } else {
+                                        base_aliases.insert(dl);
+                                    }
+                                } else if let Some(&fi) = field_aliases.get(&base) {
                                     field_aliases.insert(dl, fi);
-                                } else {
-                                    base_aliases.insert(dl);
                                 }
                             }
                         }
-                        Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) => {
-                            if let Some(sl) = p.as_local() {
+                        Rvalue::Use(Operand::Copy(p) | Operand::Move(p))
+                        | Rvalue::PtrCast {
+                            operand: Operand::Copy(p) | Operand::Move(p),
+                            ..
+                        }
+                        | Rvalue::PtrAdd {
+                            ptr: Operand::Copy(p) | Operand::Move(p),
+                            ..
+                        }
+                        | Rvalue::UnsizeDyn {
+                            operand: Operand::Copy(p) | Operand::Move(p),
+                            ..
+                        } => {
+                            if let PlaceRoot::Local(sl) = p.root {
                                 if base_aliases.contains(&sl) {
-                                    base_aliases.insert(dl);
+                                    if let Some(fi) =
+                                        crate::verify::first_field_proj_before_index(p)
+                                    {
+                                        field_aliases.insert(dl, fi);
+                                    } else {
+                                        base_aliases.insert(dl);
+                                    }
                                 } else if let Some(&fi) = field_aliases.get(&sl) {
                                     field_aliases.insert(dl, fi);
                                 }
@@ -967,7 +1311,7 @@ pub(super) fn callee_param_written_fields(
             }
             if let PlaceRoot::Local(base) = place.root {
                 if base_aliases.contains(&base) {
-                    let fi = first_field_proj(place)?;
+                    let fi = crate::verify::first_field_proj_before_index(place)?;
                     written.insert(fi);
                 } else if let Some(&fi) = field_aliases.get(&base) {
                     written.insert(fi);
@@ -975,15 +1319,41 @@ pub(super) fn callee_param_written_fields(
             }
             Some(())
         };
+    let check_escaped_operand = |op: &Operand, written: &mut BTreeSet<FieldIdx>| -> Option<()> {
+        if let Operand::Copy(p) | Operand::Move(p) = op
+            && let PlaceRoot::Local(b) = p.root
+            && p.projections.is_empty()
+        {
+            if base_aliases.contains(&b) {
+                return None;
+            }
+            if let Some(&fi) = field_aliases.get(&b) {
+                written.insert(fi);
+            }
+        }
+        Some(())
+    };
 
     for blk in &callee_fn.body.blocks {
         for inst in &blk.instructions {
             match &inst.kind {
-                InstructionKind::Assign { dest, .. } => {
+                InstructionKind::Assign { dest, value } => {
                     record_place_write(dest, &mut written)?;
+                    match value {
+                        Rvalue::Aggregate { operands, .. } => {
+                            for op in operands {
+                                check_escaped_operand(op, &mut written)?;
+                            }
+                        }
+                        Rvalue::ErrorUnion { value: operand, .. } => {
+                            check_escaped_operand(operand, &mut written)?;
+                        }
+                        _ => {}
+                    }
                 }
-                InstructionKind::Replace { place, .. } => {
+                InstructionKind::Replace { place, value, .. } => {
                     record_place_write(place, &mut written)?;
+                    check_escaped_operand(value, &mut written)?;
                 }
                 InstructionKind::Swap { left, right } => {
                     record_place_write(left, &mut written)?;
@@ -991,6 +1361,9 @@ pub(super) fn callee_param_written_fields(
                 }
                 _ => {}
             }
+        }
+        if let Terminator::Return { value } = &blk.terminator {
+            check_escaped_operand(value, &mut written)?;
         }
         if let Terminator::Call {
             callee, args, dest, ..
@@ -1018,7 +1391,7 @@ pub(super) fn callee_param_written_fields(
                         if let Some(&fi) = field_aliases.get(&base) {
                             written.insert(fi);
                         } else if base_aliases.contains(&base)
-                            && let Some(fi) = first_field_proj(p)
+                            && let Some(fi) = crate::verify::first_field_proj_before_index(p)
                         {
                             written.insert(fi);
                         }
@@ -1029,8 +1402,13 @@ pub(super) fn callee_param_written_fields(
                         if let Operand::Copy(p) | Operand::Move(p) = arg
                             && let PlaceRoot::Local(base) = p.root
                         {
+                            if p.projections.is_empty()
+                                && callee_param_is_readonly_shared(ir, *sub_fid, sub_ai, depth + 1)
+                            {
+                                continue;
+                            }
                             if base_aliases.contains(&base) {
-                                if let Some(fi) = first_field_proj(p) {
+                                if let Some(fi) = crate::verify::first_field_proj_before_index(p) {
                                     written.insert(fi);
                                 } else {
                                     let sub_w = callee_param_written_fields(
@@ -1052,6 +1430,8 @@ pub(super) fn callee_param_written_fields(
                 | Callee::Indirect(_)
                 | Callee::Closure { .. }
                 | Callee::Intrinsic(_) => {
+                    // Stay 100% conservative for all foreign/dynamic/indirect/closure/unknown callees:
+                    // even a shared ref could carry interior ScopePtrs or reach `trust`/FFI mutation.
                     for a in args {
                         if let Operand::Copy(p) | Operand::Move(p) = a
                             && let PlaceRoot::Local(b) = p.root

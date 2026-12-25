@@ -812,11 +812,16 @@ fn check_proof_steps(
                 if is_refl_eq(&norm) {
                     return Ok(());
                 }
+                let unfolded_ih = InductCtx {
+                    ind_var: ctx.ind_var.clone(),
+                    tail_var: ctx.tail_var.clone(),
+                    ih_goal: unfold_non_recursive_models(&ctx.ih_goal, models),
+                };
                 let unfolded = normalize_expr(
                     &unfold_non_recursive_models(&norm, models),
                     models,
                     &BTreeMap::new(),
-                    Some(ctx),
+                    Some(&unfolded_ih),
                 );
                 if is_refl_eq(&unfolded) {
                     return Ok(());
