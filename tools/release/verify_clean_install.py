@@ -22,19 +22,21 @@ from typing import Any
 
 SAFE_REJECT_SOURCE = """\
 struct Owned {
-    buf: Vec<u8>;
+    buf: Vec<u8>,
 }
 
 fn consume(o: Owned) -> i64 {
-    return o.buf.len()
+    return o.buf.len();
 }
 
 fn main() -> i32 {
-    let x = Owned { buf: Vec.new() }
-    let a = consume(x)
-    let b = consume(x)
-    if a == b { return 0 }
-    return 1
+    let x = Owned { buf: Vec.<u8>.new() };
+    let a = consume(x);
+    let b = consume(x);
+    if a == b {
+        return 0;
+    }
+    return 1;
 }
 """
 
@@ -256,16 +258,23 @@ def verify_bundle(
             nc = _run([zil_exe, "check", str(neg_file), "--json"], env=env, cwd=work_dir)
             neg_ok = False
             parsed_status = ""
+            diag_codes: list[str] = []
             try:
                 payload = json.loads(nc.stdout)
                 parsed_status = str(payload.get("status", ""))
-                neg_ok = nc.returncode != 0 and parsed_status == "SafeReject"
+                diag_codes = [str(d.get("code", "")) for d in (payload.get("diagnostics") or [])]
+                neg_ok = (
+                    nc.returncode != 0
+                    and parsed_status == "SafeReject"
+                    and "E-SAFETY-SOLVE" in diag_codes
+                )
             except Exception:  # noqa: BLE001
                 neg_ok = False
             checks["safe_reject_control"] = {
                 "status": "pass" if neg_ok else "fail",
                 "exit_code": nc.returncode,
                 "reported_status": parsed_status,
+                "diagnostic_codes": diag_codes,
             }
             if not neg_ok:
                 errors.append(

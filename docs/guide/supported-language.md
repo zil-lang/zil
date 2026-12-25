@@ -1,6 +1,6 @@
-# ZIL 当前支持范围（开发预览）
+# ZIL 当前支持范围（`v0.10.0`）
 
-> **状态**：`0.10.0-dev`（规范 **`ZIL-0.10`**，基线能力继承自 `v0.9.1`）。支持环境为 Linux x86_64 与 Windows x64（Rust `1.100.0` + Clang / LLVM `23.1.4`）。
+> **状态**：`0.10.0`（规范 **`ZIL-0.10`**，在 `v0.9.1` 基线上完成统一块表达式、定稿语法与底层借用/任务/形式化接口升级）。支持环境为 Linux x86_64 与 Windows x64（Rust `1.100.0` + Clang / LLVM `23.1.4`）。
 >
 > - **新手入门**：先看 [快速开始](quickstart.md) 与 [语言导览](language-tour.md)
 > - **标准库 API**：[`stdlib-reference.md`](stdlib-reference.md)
@@ -62,4 +62,4 @@ cargo build --locked --no-default-features -p zil-cli
 
 - **8 类完整多模块日常应用**（[`examples/everyday-apps/`](../../examples/everyday-apps)）：文本统计与文件搜索、CSV 处理、JSON 解析与序列化、CLI Todo、HTTP/1.1 服务与客户端、文件批处理、图依赖分析、异步任务调度器。
 - **独立安全核验与失败分类**：CLI 严格区分 `Success`、`SafeReject`（安全拒绝，不得生成产物）、`Unsupported`（未实现能力显式拒绝）、`ResourceLimit`（超配额）与 `InfraError`。
-- **产品验收声明**：`v0.9.1` 基线已通过全套语言能力族、8 类日常应用、10,000 并发无栈异步与 Rust 对照基准校验；`0.10.0` 当前处于规范收编冻结与分批落地阶段；[`validation/product-gates.json`](../../validation/product-gates.json) 规定的正式稳定版产品门持续独立跟踪，正式稳定版将升至 `1.0.0`。
+- **产品验收声明**：`v0.10.0` 已通过 Linux x86_64 与 Windows x64 双平台全量验证、Alpha Acceptance（Fixed Projects 21/21、Roam 42+24、8 类日常应用与 12 项基础能力双后端对照）及隔离洁净环境安装核验；[`validation/product-gates.json`](../../validation/product-gates.json) 规定的正式稳定版产品门持续独立跟踪，正式稳定版将升至 `1.0.0`。
