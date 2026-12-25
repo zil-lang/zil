@@ -329,6 +329,11 @@ enum GoCapUse {
         mutable: bool,
         deref_count: usize,
     },
+    /// Read-only access behind `deref_count` derefs (e.g. `ExprKind::Len` for
+    /// array/slice `.len()`, or tag-only `Match` for `.is_some()`/`.is_ok()`).
+    SharedDeref {
+        deref_count: usize,
+    },
     ReborrowRef,
     Direct,
 }
@@ -337,6 +342,7 @@ enum GoCapUse {
 enum HoistedGoCap {
     Borrow { ref_ty: Ty, deref_count: usize },
     ClosureCall { ref_ty: Ty, deref_count: usize },
+    SharedDeref { ref_ty: Ty, deref_count: usize },
 }
 
 impl GoParentSavedState {
@@ -536,6 +542,48 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         !self.is_parent_const_or_value_name(first)
     }
 
+    fn pat_has_mut_ref_binding(pat: &Pat) -> bool {
+        match &pat.kind {
+            PatKind::RefBinding { mutable: true, .. } => true,
+            PatKind::Deref(inner)
+            | PatKind::ErrorArm { inner, .. }
+            | PatKind::UnionArm { inner, .. } => Self::pat_has_mut_ref_binding(inner),
+            PatKind::Tuple(items) | PatKind::Adt { fields: items, .. } => {
+                items.iter().any(Self::pat_has_mut_ref_binding)
+            }
+            PatKind::Wild
+            | PatKind::Binding(_)
+            | PatKind::RefBinding { mutable: false, .. }
+            | PatKind::Lit(_) => false,
+        }
+    }
+
+    fn collect_go_cap_uses_mut_place(mut e: &Expr, uses: &mut [GoCapUse]) {
+        loop {
+            if let ExprKind::Capture(idx) = e.kind {
+                if let Some(slot) = uses.get_mut(idx as usize) {
+                    *slot = GoCapUse::Direct;
+                }
+                return;
+            }
+            if let ExprKind::Deref(inner)
+            | ExprKind::ScopeDeref { ptr: inner, .. }
+            | ExprKind::Field { base: inner, .. }
+            | ExprKind::TupleField { base: inner, .. } = &e.kind
+            {
+                e = inner;
+                continue;
+            }
+            if let ExprKind::Index { base, index } = &e.kind {
+                Self::collect_go_cap_uses_expr(index, uses);
+                e = base;
+                continue;
+            }
+            Self::collect_go_cap_uses_expr(e, uses);
+            return;
+        }
+    }
+
     fn collect_go_cap_uses_expr(e: &Expr, uses: &mut [GoCapUse]) {
         fn mark(slot: &mut GoCapUse, next: GoCapUse) {
             *slot = match (*slot, next) {
@@ -573,6 +621,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             deref_count,
                         },
                     );
+                } else if *mutable {
+                    Self::collect_go_cap_uses_mut_place(place, uses);
                 } else {
                     Self::collect_go_cap_uses_expr(place, uses);
                 }
@@ -602,6 +652,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             deref_count,
                         },
                     );
+                } else if *mode == zil_ir::body::ClosureCallMode::Mut {
+                    Self::collect_go_cap_uses_mut_place(closure, uses);
                 } else {
                     Self::collect_go_cap_uses_expr(closure, uses);
                 }
@@ -681,6 +733,43 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
                 Self::collect_go_cap_uses_expr(key, uses);
             }
+            ExprKind::Len(inner) => {
+                let mut cur = inner.as_ref();
+                let mut deref_count = 0usize;
+                while let ExprKind::Deref(sub) = &cur.kind {
+                    deref_count += 1;
+                    cur = sub.as_ref();
+                }
+                if let ExprKind::Capture(idx) = cur.kind
+                    && let Some(slot) = uses.get_mut(idx as usize)
+                {
+                    mark(slot, GoCapUse::SharedDeref { deref_count });
+                } else {
+                    Self::collect_go_cap_uses_expr(inner, uses);
+                }
+            }
+            ExprKind::Deref(inner) => {
+                let mut cur = inner.as_ref();
+                let mut deref_count = 1usize;
+                while let ExprKind::Deref(sub) = &cur.kind {
+                    deref_count += 1;
+                    cur = sub.as_ref();
+                }
+                if let ExprKind::Capture(idx) = cur.kind
+                    && let Some(slot) = uses.get_mut(idx as usize)
+                {
+                    mark(slot, GoCapUse::SharedDeref { deref_count });
+                } else {
+                    Self::collect_go_cap_uses_expr(inner, uses);
+                }
+            }
+            ExprKind::AddrOf { place, write } => {
+                if *write {
+                    Self::collect_go_cap_uses_mut_place(place, uses);
+                } else {
+                    Self::collect_go_cap_uses_expr(place, uses);
+                }
+            }
             ExprKind::Block(stmts) => {
                 for s in stmts {
                     Self::collect_go_cap_uses_stmt(s, uses);
@@ -695,7 +784,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ExprKind::SerialBlock { body: inner, .. }
             | ExprKind::Field { base: inner, .. }
             | ExprKind::TupleField { base: inner, .. }
-            | ExprKind::Deref(inner)
             | ExprKind::ScopeDeref { ptr: inner, .. }
             | ExprKind::ScopePlace { value: inner, .. }
             | ExprKind::ScopeTryPlace { value: inner, .. }
@@ -703,9 +791,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ExprKind::PoolLen { pool: inner }
             | ExprKind::CellNew { value: inner }
             | ExprKind::CellGet { cell: inner }
-            | ExprKind::AddrOf { place: inner, .. }
             | ExprKind::PtrCast { operand: inner }
-            | ExprKind::Len(inner)
             | ExprKind::Unary { operand: inner, .. }
             | ExprKind::Convert { operand: inner }
             | ExprKind::ErrorInject { value: inner, .. }
@@ -717,25 +803,36 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ExprKind::TaskCancel(inner) => {
                 Self::collect_go_cap_uses_expr(inner, uses);
             }
+            ExprKind::Assign { place, value, .. } | ExprKind::Replace { place, value } => {
+                Self::collect_go_cap_uses_mut_place(place, uses);
+                Self::collect_go_cap_uses_expr(value, uses);
+            }
+            ExprKind::Swap { left, right } => {
+                Self::collect_go_cap_uses_mut_place(left, uses);
+                Self::collect_go_cap_uses_mut_place(right, uses);
+            }
             ExprKind::Index { base: a, index: b }
             | ExprKind::CellSet { cell: a, value: b }
             | ExprKind::CellReplace { cell: a, value: b }
             | ExprKind::PtrAdd { ptr: a, count: b }
             | ExprKind::Binary { lhs: a, rhs: b, .. }
             | ExprKind::Logical { lhs: a, rhs: b, .. }
-            | ExprKind::While { cond: a, body: b }
-            | ExprKind::Assign {
-                place: a, value: b, ..
-            }
-            | ExprKind::Swap { left: a, right: b }
-            | ExprKind::Replace { place: a, value: b } => {
+            | ExprKind::While { cond: a, body: b } => {
                 Self::collect_go_cap_uses_expr(a, uses);
                 Self::collect_go_cap_uses_expr(b, uses);
             }
             ExprKind::SliceBorrow {
-                place, start, end, ..
+                place,
+                start,
+                end,
+                mutable,
+                inclusive: _,
             } => {
-                Self::collect_go_cap_uses_expr(place, uses);
+                if *mutable {
+                    Self::collect_go_cap_uses_mut_place(place, uses);
+                } else {
+                    Self::collect_go_cap_uses_expr(place, uses);
+                }
                 if let Some(s) = start {
                     Self::collect_go_cap_uses_expr(s, uses);
                 }
@@ -755,7 +852,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
             }
             ExprKind::Match { scrutinee, arms } => {
-                Self::collect_go_cap_uses_expr(scrutinee, uses);
+                if arms
+                    .iter()
+                    .any(|arm| Self::pat_has_mut_ref_binding(&arm.pattern))
+                {
+                    Self::collect_go_cap_uses_mut_place(scrutinee, uses);
+                } else {
+                    Self::collect_go_cap_uses_expr(scrutinee, uses);
+                }
                 for arm in arms {
                     if let Some(g) = &arm.guard {
                         Self::collect_go_cap_uses_expr(g, uses);
@@ -891,6 +995,59 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     Self::rewrite_hoisted_go_caps_stmt(s, hoisted);
                 }
             }
+            ExprKind::Len(inner) => {
+                let mut cur = inner.as_ref();
+                let mut deref_count = 0usize;
+                while let ExprKind::Deref(sub) = &cur.kind {
+                    deref_count += 1;
+                    cur = sub.as_ref();
+                }
+                if let ExprKind::Capture(idx) = cur.kind
+                    && let Some(Some(HoistedGoCap::SharedDeref {
+                        ref_ty,
+                        deref_count: expected,
+                    })) = hoisted.get(idx as usize)
+                    && deref_count == *expected
+                {
+                    let inner_ty = inner.ty;
+                    let inner_span = inner.span;
+                    **inner = Expr {
+                        kind: ExprKind::Deref(Box::new(Expr {
+                            kind: ExprKind::Capture(idx),
+                            ty: *ref_ty,
+                            span: inner_span,
+                        })),
+                        ty: inner_ty,
+                        span: inner_span,
+                    };
+                    return;
+                }
+                Self::rewrite_hoisted_go_caps_expr(inner, hoisted);
+            }
+            ExprKind::Deref(inner) => {
+                let mut cur = inner.as_ref();
+                let mut deref_count = 1usize;
+                while let ExprKind::Deref(sub) = &cur.kind {
+                    deref_count += 1;
+                    cur = sub.as_ref();
+                }
+                if let ExprKind::Capture(idx) = cur.kind
+                    && let Some(Some(HoistedGoCap::SharedDeref {
+                        ref_ty,
+                        deref_count: expected,
+                    })) = hoisted.get(idx as usize)
+                    && deref_count == *expected
+                {
+                    let inner_span = inner.span;
+                    **inner = Expr {
+                        kind: ExprKind::Capture(idx),
+                        ty: *ref_ty,
+                        span: inner_span,
+                    };
+                    return;
+                }
+                Self::rewrite_hoisted_go_caps_expr(inner, hoisted);
+            }
             ExprKind::LabeledBlock(inner)
             | ExprKind::Loop(inner)
             | ExprKind::UnsafeBlock(inner)
@@ -900,7 +1057,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ExprKind::SerialBlock { body: inner, .. }
             | ExprKind::Field { base: inner, .. }
             | ExprKind::TupleField { base: inner, .. }
-            | ExprKind::Deref(inner)
             | ExprKind::ScopeDeref { ptr: inner, .. }
             | ExprKind::ScopePlace { value: inner, .. }
             | ExprKind::ScopeTryPlace { value: inner, .. }
@@ -910,7 +1066,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ExprKind::CellGet { cell: inner }
             | ExprKind::AddrOf { place: inner, .. }
             | ExprKind::PtrCast { operand: inner }
-            | ExprKind::Len(inner)
             | ExprKind::Unary { operand: inner, .. }
             | ExprKind::Convert { operand: inner }
             | ExprKind::ErrorInject { value: inner, .. }
@@ -1430,6 +1585,75 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         span: cspan,
                     };
                     hoisted[i] = Some(HoistedGoCap::ClosureCall {
+                        ref_ty,
+                        deref_count,
+                    });
+                    any_hoisted = true;
+                }
+                GoCapUse::SharedDeref { deref_count } => {
+                    let mut pointees = Vec::with_capacity(deref_count);
+                    let mut cur_ty = captures[i].ty;
+                    let first_norm = self.normalize(cur_ty);
+                    let first_is_mut = matches!(
+                        *self.types.data(first_norm),
+                        TyData::Ref { mutable: true, .. }
+                    );
+                    for _ in 0..deref_count {
+                        let norm = self.normalize(cur_ty);
+                        if let TyData::Ref { pointee, .. } = *self.types.data(norm) {
+                            pointees.push(pointee);
+                            cur_ty = pointee;
+                        } else {
+                            break;
+                        }
+                    }
+                    if pointees.len() != deref_count {
+                        continue;
+                    }
+                    if deref_count > 0 && !first_is_mut {
+                        // Already a `Copy` shared reference (`p^`); no hoist needed.
+                        continue;
+                    }
+                    if deref_count == 0
+                        && (!is_place(&captures[i].kind)
+                            || self
+                                .items
+                                .is_copy_in_env(cur_ty, &self.decl.generics, self.types))
+                    {
+                        continue;
+                    }
+                    let cspan = captures[i].span;
+                    let ref_ty = self.types.intern(TyData::Ref {
+                        region: None,
+                        mutable: false,
+                        pointee: cur_ty,
+                    });
+                    let old = std::mem::replace(
+                        &mut captures[i],
+                        Expr {
+                            kind: ExprKind::Trap,
+                            ty: ref_ty,
+                            span: cspan,
+                        },
+                    );
+                    let mut place = old;
+                    for pt in pointees {
+                        place = Expr {
+                            kind: ExprKind::Deref(Box::new(place)),
+                            ty: pt,
+                            span: cspan,
+                        };
+                    }
+                    captures[i] = Expr {
+                        kind: ExprKind::Borrow {
+                            mutable: false,
+                            place: Box::new(place),
+                            two_phase: false,
+                        },
+                        ty: ref_ty,
+                        span: cspan,
+                    };
+                    hoisted[i] = Some(HoistedGoCap::SharedDeref {
                         ref_ty,
                         deref_count,
                     });

@@ -2157,6 +2157,64 @@ impl Kernel<'_> {
         Ok(())
     }
 
+    fn add_closure_mutated_sources(
+        &self,
+        state: &State,
+        closure: &Place,
+        base_mutated: &mut BitSet,
+        source_mutated: &mut Vec<(usize, BitSet)>,
+        exclusive_ancestors: &mut Vec<(Local, usize)>,
+        next_source_id: &mut usize,
+    ) -> u64 {
+        let csum = self.closure_def_of_place(closure).and_then(|(def, _)| {
+            self.sigs
+                .return_summaries
+                .and_then(|ms| ms.iter().find(|s| s.closure == Some(def)))
+        });
+        let cmut = csum.map_or(u64::MAX, |s| s.mutating_captures);
+        if cmut != 0 {
+            let mut used_fields = false;
+            if closure.projections.is_empty()
+                && let PlaceRoot::Local(rl) = closure.root
+                && let Some(rfields) = state.carries.fields_of(rl)
+            {
+                let max_bit = if rfields.len() >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << rfields.len()) - 1
+                };
+                if (cmut & !max_bit) == 0 {
+                    used_fields = true;
+                    for (ci, fl) in rfields.iter().enumerate() {
+                        if (cmut & (1u64 << ci)) != 0 && !fl.is_empty() {
+                            let src_id = *next_source_id;
+                            *next_source_id += 1;
+                            source_mutated.push((src_id, fl.clone()));
+                            for lid in fl.iter() {
+                                if let Some(loan) = self.loans.get(lid)
+                                    && loan.kind == LoanKind::Exclusive
+                                    && loan
+                                        .place
+                                        .projections
+                                        .iter()
+                                        .all(|pr| matches!(pr, Projection::Deref))
+                                    && let PlaceRoot::Local(parent) = loan.place.root
+                                    && !exclusive_ancestors.contains(&(parent, src_id))
+                                {
+                                    exclusive_ancestors.push((parent, src_id));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !used_fields {
+                base_mutated.union_with(&self.reach(state, closure.root));
+            }
+        }
+        csum.map_or(u64::MAX, |s| s.mutating_params)
+    }
+
     /// Rejects any call that may structurally mutate a `Vec`, `Pool`, or `ScopeArena`
     /// while a reference borrowing from overlapping storage is live or passed
     /// concurrently into the same call.
@@ -2175,6 +2233,8 @@ impl Kernel<'_> {
         };
         let mut base_mutated = self.empty_loans();
         let mut arg_mutated: Vec<(usize, BitSet)> = Vec::new();
+        let mut exclusive_borrow_ancestors: Vec<(Local, usize)> = Vec::new();
+        let mut next_source_id = args.len();
         let mut thread_parent_mut_caps = 0u64;
         let mut closure_mut_caps = 0u64;
         let mut mutated_arg_mask = 0u64;
@@ -2203,7 +2263,14 @@ impl Kernel<'_> {
                                 .and_then(|ms| ms.iter().find(|s| s.closure == Some(def)))
                         })
                         .map_or(0, |s| s.mutating_captures);
-                    let _ = self.add_closure_mutated_loans(state, p, &mut base_mutated);
+                    let _ = self.add_closure_mutated_sources(
+                        state,
+                        p,
+                        &mut base_mutated,
+                        &mut arg_mutated,
+                        &mut exclusive_borrow_ancestors,
+                        &mut next_source_id,
+                    );
                 }
             }
             Callee::Intrinsic(IntrinsicOp::SelectRace | IntrinsicOp::TryJoin) => {
@@ -2240,7 +2307,14 @@ impl Kernel<'_> {
                             .and_then(|ms| ms.iter().find(|s| s.closure == Some(def)))
                     })
                     .map_or(0, |s| s.mutating_captures);
-                let pmut = self.add_closure_mutated_loans(state, closure, &mut base_mutated);
+                let pmut = self.add_closure_mutated_sources(
+                    state,
+                    closure,
+                    &mut base_mutated,
+                    &mut arg_mutated,
+                    &mut exclusive_borrow_ancestors,
+                    &mut next_source_id,
+                );
                 mutated_arg_mask = pmut;
                 for (ai, arg) in args.iter().enumerate() {
                     if (ai >= 64 || (pmut & (1u64 << ai)) != 0)
@@ -2323,10 +2397,11 @@ impl Kernel<'_> {
         };
         let mut mutated_arg_locals: Vec<Local> = Vec::new();
         // Locals uniquely borrowed exclusively by mutated argument `ai` (for example,
-        // `mut_cb` when passing `mut_cb~` into a borrow-forwarded `#Fn~` parameter).
-        // They are exempt from conflicting with `ai`'s own mutation, while remaining
-        // checked against `base_mutated` and every other mutated argument `aj != ai`.
-        let mut exclusive_borrow_ancestors: Vec<(Local, usize)> = Vec::new();
+        // `mut_cb` when passing `mut_cb~` into a borrow-forwarded `#Fn~` parameter, or
+        // `p: Pool~` when spawning `go p.put(42)` via exclusive reborrow `p.*~`).
+        // They are exempt from conflicting with that source's own mutation (their active
+        // exclusive reborrow already blocks concurrent access until completion), while
+        // remaining checked against `base_mutated` and every other mutated source `aj != ai`.
         for (ai, arg) in args.iter().enumerate() {
             if (ai >= 64 || (mutated_arg_mask & (1u64 << ai)) != 0)
                 && let Operand::Copy(p) | Operand::Move(p) = arg

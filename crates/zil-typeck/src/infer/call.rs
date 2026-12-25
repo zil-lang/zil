@@ -2235,7 +2235,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             if explicit.is_none() && mname == "len" && arguments.is_empty() {
                 let derefed = self.auto_deref(receiver.clone());
                 let bt = self.types.shallow(derefed.ty);
-                if matches!(self.types.data(bt), TyData::Array { .. } | TyData::Slice(_)) {
+                if matches!(
+                    self.types.data(bt),
+                    TyData::Array { .. } | TyData::ArrayConst { .. } | TyData::Slice(_)
+                ) {
                     let i64_ty = self.types.int(IntTy::I64);
                     return Expr {
                         kind: ExprKind::Len(Box::new(derefed)),
