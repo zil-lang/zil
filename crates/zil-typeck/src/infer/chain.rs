@@ -530,7 +530,36 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         Some(ok_s)
                     }
                 }
-                _ => None,
+                TyData::Unit
+                | TyData::Bool
+                | TyData::Never
+                | TyData::Int(_)
+                | TyData::Float(_)
+                | TyData::Adt { .. }
+                | TyData::Tuple(_)
+                | TyData::Union(_)
+                | TyData::Array { .. }
+                | TyData::Slice(_)
+                | TyData::Ref { .. }
+                | TyData::ScopePtr { .. }
+                | TyData::RawPtr { .. }
+                | TyData::Opaque(_)
+                | TyData::FnPtr { .. }
+                | TyData::Closure { .. }
+                | TyData::ImplCallable { .. }
+                | TyData::OpaqueReturn { .. }
+                | TyData::Dyn { .. }
+                | TyData::DynCallable { .. }
+                | TyData::BoxDyn { .. }
+                | TyData::Param(_)
+                | TyData::SelfParam
+                | TyData::Assoc { .. }
+                | TyData::ArrayConst { .. }
+                | TyData::ConstParam(_)
+                | TyData::ConstU32(_)
+                | TyData::Type
+                | TyData::Var(_)
+                | TyData::Error => None,
             };
             // When the chain projects a borrow/raw-addr (`a?.x^`, `a?.x~`), borrow real storage
             // from place scrutinees instead of moving into a temporary copy.
