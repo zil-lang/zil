@@ -32,7 +32,7 @@
 | 编号 | 事项 | 分支 / PR | 当前状态 | 退出条件 |
 | --- | --- | --- | --- | --- |
 | **G1.6** | 统一块表达式、强分号、显式 `.err(e)`、`_ = expr;` 弃值、`#[must_use]` 与带值 `:lbl` `break`（含 Fixed Projects / Roam 收口） | [`#271`](https://github.com/zil-lang/zil/pull/271)（`d3a68ea`） | 🟢 复验返工收口且双平台 CI 绿灯，待审合入 | 规范/语法/解析/类型/核验/双后端/夹具与 Roam 模板全链贯通，双平台 CI 绿灯 |
-| **G1.7** | `0.10` 语法定稿与完整实施（赋值/标量借用穿透、`.<T>`、`:>`、链式与变体投影、`[v; N]`/`b'...'`、组合子、`trust`/`with trust`/`trust extern`、`#spec`/`#proof` 接口锚点、无色异步术语统一） | [`#272`](https://github.com/zil-lang/zil/pull/272)（`b79652c`） | 🟢 全部审阅返工、正式回归、Windows 全套扩展覆盖、双平台 CI 与 Alpha Acceptance 绿灯，待审合入 | 独立于 `#271` 逐项交付，不自动合入或发版，双平台 CI 与 Alpha Acceptance 绿灯 |
+| **G1.7** | `0.10` 语法定稿与完整实施（赋值/标量借用穿透、`.<T>`、`:>`、链式与变体投影、`[v; N]`/`b'...'`、组合子、`trust`/`with trust`/`trust extern`、`#spec`/`#proof` 接口锚点、无色异步术语统一） | [`#272`](https://github.com/zil-lang/zil/pull/272)（`f70cd78`） | 🟢 与 `#271` 零冲突合入并完成二轮审阅全部返工，双平台 CI 与 Alpha Acceptance 绿灯，待审合入 | 独立于 `#271` 逐项交付，不自动合入或发版，双平台 CI 与 Alpha Acceptance 绿灯 |
 | **G10.8** | `v0.10.0` 里程碑联合验收与正式发版 | 待 `#271`/`#272` 合入后切 `release/0.10.0` | ⏸️ 等待 `#271`/`#272` 评审合入 `main` | 双平台全量联合 CI、Alpha Acceptance 与性能重采样全部实测通过，签发双平台 `v0.10.0` |
 
 ---
