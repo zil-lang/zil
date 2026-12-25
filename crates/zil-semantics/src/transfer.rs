@@ -2256,9 +2256,29 @@ impl<'a> Kernel<'a> {
         }
     }
 
-    /// Records checked integer linear inequalities (`Z`) from binary operations.
-    /// Wrapping ops (`WrappingAdd`, `WrappingSub`, `WrappingMul`), div/rem, bitwise,
-    /// shifts, and floats NEVER produce mathematical integer linear facts.
+    fn operand_int_ty(&self, op: &Operand) -> Option<zil_ir::body::IntTy> {
+        match op {
+            Operand::Copy(p) | Operand::Move(p) => {
+                let l = p.as_local()?;
+                let decl = self.body.locals.get(l.index())?;
+                match self.tys.get(decl.ty) {
+                    Some(TyKind::Int(it)) => Some(*it),
+                    _ => None,
+                }
+            }
+            Operand::Const(zil_ir::body::ConstValue::Int { ty, .. }) => Some(*ty),
+            Operand::Const(_) | Operand::Pooled(_) => None,
+        }
+    }
+
+    /// Records exact mathematical-integer (`Z`) linear inequalities from integer
+    /// comparisons (`<`, `<=`, `>`, `>=`, `==`).
+    ///
+    /// Arithmetic ops (`Add`, `Sub`, `Mul`, `WrappingAdd`, `WrappingSub`, `WrappingMul`,
+    /// `Div`, `Rem`), bitwise ops, shifts, and floats NEVER produce `Z` linear facts:
+    /// `zil-backend-llvm` currently lowers `Add`/`Sub`/`Mul` as plain wrapping LLVM
+    /// `add`/`sub`/`mul` without overflow traps, so assuming non-wrapping `Z` equalities
+    /// would be unsound under native execution.
     fn record_checked_linear_binary(
         &self,
         state: &mut State,
@@ -2272,6 +2292,15 @@ impl<'a> Kernel<'a> {
 
         match op {
             B::Lt | B::Le | B::Gt | B::Ge | B::Eq => {
+                let Some(l_ty) = self.operand_int_ty(lhs) else {
+                    return;
+                };
+                let Some(r_ty) = self.operand_int_ty(rhs) else {
+                    return;
+                };
+                if l_ty != r_ty {
+                    return;
+                }
                 let (l_loc, l_const) = (self.operand_int_local(lhs), Self::operand_int_const(lhs));
                 let (r_loc, r_const) = (self.operand_int_local(rhs), Self::operand_int_const(rhs));
                 let pair: crate::state::LinCondPair = match (l_loc, l_const, r_loc, r_const) {
@@ -2389,104 +2418,10 @@ impl<'a> Kernel<'a> {
                     state.insert_lin_cond(dest, pair);
                 }
             }
-            // Checked integer arithmetic (`Add`, `Sub`, `Mul` by constant) traps on overflow,
-            // so on the post-instruction state the mathematical integer equality holds exactly.
-            B::Add => {
-                if !self
-                    .body
-                    .locals
-                    .get(dest.index())
-                    .is_some_and(|d| matches!(self.tys.get(d.ty), Some(TyKind::Int(_))))
-                {
-                    return;
-                }
-                let (l_loc, l_const) = (self.operand_int_local(lhs), Self::operand_int_const(lhs));
-                let (r_loc, r_const) = (self.operand_int_local(rhs), Self::operand_int_const(rhs));
-                match (l_loc, l_const, r_loc, r_const) {
-                    (Some(a), _, Some(b), _) if a != dest && b != dest => {
-                        if let Some(f1) = LinearIneq::canonical(&[(dest, 1), (a, -1), (b, -1)], 0) {
-                            state.insert_lin_fact(f1);
-                        }
-                        if let Some(f2) = LinearIneq::canonical(&[(dest, -1), (a, 1), (b, 1)], 0) {
-                            state.insert_lin_fact(f2);
-                        }
-                    }
-                    (Some(a), _, None, Some(c)) | (None, Some(c), Some(a), _) if a != dest => {
-                        if let Some(f1) =
-                            LinearIneq::canonical(&[(dest, 1), (a, -1)], i128::from(c))
-                        {
-                            state.insert_lin_fact(f1);
-                        }
-                        if let Some(neg_c) = i128::from(c).checked_neg()
-                            && let Some(f2) = LinearIneq::canonical(&[(a, 1), (dest, -1)], neg_c)
-                        {
-                            state.insert_lin_fact(f2);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            B::Sub => {
-                if !self
-                    .body
-                    .locals
-                    .get(dest.index())
-                    .is_some_and(|d| matches!(self.tys.get(d.ty), Some(TyKind::Int(_))))
-                {
-                    return;
-                }
-                let (l_loc, l_const) = (self.operand_int_local(lhs), Self::operand_int_const(lhs));
-                let (r_loc, r_const) = (self.operand_int_local(rhs), Self::operand_int_const(rhs));
-                match (l_loc, l_const, r_loc, r_const) {
-                    (Some(a), _, Some(b), _) if a != dest && b != dest => {
-                        if let Some(f1) = LinearIneq::canonical(&[(dest, 1), (a, -1), (b, 1)], 0) {
-                            state.insert_lin_fact(f1);
-                        }
-                        if let Some(f2) = LinearIneq::canonical(&[(dest, -1), (a, 1), (b, -1)], 0) {
-                            state.insert_lin_fact(f2);
-                        }
-                    }
-                    (Some(a), _, None, Some(c)) if a != dest => {
-                        if let Some(neg_c) = i128::from(c).checked_neg()
-                            && let Some(f1) = LinearIneq::canonical(&[(dest, 1), (a, -1)], neg_c)
-                        {
-                            state.insert_lin_fact(f1);
-                        }
-                        if let Some(f2) =
-                            LinearIneq::canonical(&[(a, 1), (dest, -1)], i128::from(c))
-                        {
-                            state.insert_lin_fact(f2);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            B::Mul => {
-                if !self
-                    .body
-                    .locals
-                    .get(dest.index())
-                    .is_some_and(|d| matches!(self.tys.get(d.ty), Some(TyKind::Int(_))))
-                {
-                    return;
-                }
-                let (l_loc, l_const) = (self.operand_int_local(lhs), Self::operand_int_const(lhs));
-                let (r_loc, r_const) = (self.operand_int_local(rhs), Self::operand_int_const(rhs));
-                if let (Some(a), Some(c)) = match (l_loc, l_const, r_loc, r_const) {
-                    (Some(a), _, None, Some(c)) | (None, Some(c), Some(a), _) => (Some(a), Some(c)),
-                    _ => (None, None),
-                } && a != dest
-                    && c.unsigned_abs() <= 1024
-                {
-                    if let Some(f1) = LinearIneq::canonical(&[(dest, 1), (a, -i128::from(c))], 0) {
-                        state.insert_lin_fact(f1);
-                    }
-                    if let Some(f2) = LinearIneq::canonical(&[(dest, -1), (a, i128::from(c))], 0) {
-                        state.insert_lin_fact(f2);
-                    }
-                }
-            }
-            B::WrappingAdd
+            B::Add
+            | B::Sub
+            | B::Mul
+            | B::WrappingAdd
             | B::WrappingSub
             | B::WrappingMul
             | B::Div

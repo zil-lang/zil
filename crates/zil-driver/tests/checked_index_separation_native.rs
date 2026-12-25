@@ -8,13 +8,13 @@ use contract_semantics_support::{
 };
 use std::process::{Command, Stdio};
 use zil_base::ResultCategory;
-use zil_check::{CheckBudget, check_module};
+use zil_check::{CheckBudget, CheckErrorKind, check_module};
 use zil_driver::{
     CodegenOptions, CompilationSession, CompileOptions, NativeBackend, Optimization, Stage,
 };
 use zil_ir::body::{
-    ArithGoal, ArithTerm, BlockArithCert, BlockId, LinearIneqClaim, LoanIdxFreshClaim, LoanOrigin,
-    Local, WIRE_VERSION, decode_certificate, encode_certificate,
+    ArithGoal, ArithTerm, BlockArithCert, BlockId, LinearIneqClaim, LoanOrigin, Local,
+    WIRE_VERSION, decode_certificate, encode_certificate,
 };
 use zil_solve::{Budget as SolveBudget, solve_module};
 use zil_typeck::lower_source;
@@ -44,8 +44,8 @@ fn chained_vec_mut_and_shared(v: Vec<i64>~, i: i64, k: i64, j: i64) -> i64 {
     return 0;
 }
 
-fn scaled_vec_mut(v: Vec<i64>~, i: i64, j: i64) -> i64 {
-    if 0 <= i && 2 * i < 2 * j && j < v.len() {
+fn constant_separated_vec_mut(v: Vec<i64>~, i: i64, j: i64) -> i64 {
+    if 0 <= i && i <= 1 && 2 <= j && j < v.len() {
         let a: i64~ = v.at_mut(i);
         let b: i64~ = v.at_mut(j);
         a.* = a.* + 1;
@@ -55,14 +55,17 @@ fn scaled_vec_mut(v: Vec<i64>~, i: i64, j: i64) -> i64 {
     return 0;
 }
 
-fn checked_offset_vec_mut(v: Vec<i64>~, i: i64) -> i64 {
-    let j: i64 = i + 1;
-    if 0 <= i && j < v.len() {
-        let a: i64~ = v.at_mut(i);
-        let b: i64~ = v.at_mut(j);
-        a.* = a.* * 2;
-        b.* = b.* * 3;
-        return a.* + b.*;
+fn widening_separated_vec_mut(v: Vec<i64>~, a_u8: u8, m_u8: u8, b_u8: u8) -> i64 {
+    if a_u8 < m_u8 && m_u8 <= b_u8 {
+        let i: i64 = i64(a_u8);
+        let j: i64 = i64(b_u8);
+        if j < v.len() {
+            let a: i64~ = v.at_mut(i);
+            let b: i64~ = v.at_mut(j);
+            a.* = a.* * 2;
+            b.* = b.* * 3;
+            return a.* + b.*;
+        }
     }
     return 0;
 }
@@ -134,10 +137,10 @@ pub fn main() -> i32 {
     if chained_vec_mut_and_shared(v~, 1, 2, 4) != 7 { return 3; }
     if v[1] != 7 { return 4; }
 
-    if scaled_vec_mut(v~, 0, 2) != 17 { return 5; }
+    if constant_separated_vec_mut(v~, 0, 2) != 17 { return 5; }
     if v[0] != 12 || v[2] != 5 { return 6; }
 
-    if checked_offset_vec_mut(v~, 1) != 29 { return 7; }
+    if widening_separated_vec_mut(v~, 1u8, 2u8, 2u8) != 29 { return 7; }
     if v[1] != 14 || v[2] != 15 { return 8; }
 
     if equality_bridge_vec_mut(v~, 0, 0, 4) != 28 { return 9; }
@@ -269,6 +272,77 @@ fn bad(v: Vec<i64>~, i: i64) -> i64 {
     a.* = 1;
     b.* = 2;
     return a.* + b.*;
+}
+pub fn main() -> i32 { return 0; }
+"#,
+        ),
+        (
+            "exploit_add_u8_wrap_does_not_separate",
+            r#"
+fn bad(v: Vec<i64>~) -> i64 {
+    let x: u8 = 128u8;
+    let y: u8 = x + x;
+    let i: i64 = 0;
+    let j: i64 = i64(y);
+    let a: i64~ = v.at_mut(i);
+    let b: i64~ = v.at_mut(j);
+    a.* = 111;
+    b.* = 222;
+    return a.*;
+}
+pub fn main() -> i32 { return 0; }
+"#,
+        ),
+        (
+            "exploit_mul_i64_wrap_does_not_separate",
+            r#"
+fn bad(v: Vec<i64>~, x: i64) -> i64 {
+    if 1 <= x {
+        let y: i64 = 2 * x;
+        let j: i64 = 2 * y;
+        let i: i64 = 0;
+        let a: i64~ = v.at_mut(i);
+        let b: i64~ = v.at_mut(j);
+        a.* = 111;
+        b.* = 222;
+        return a.*;
+    }
+    return 0;
+}
+pub fn main() -> i32 { return 0; }
+"#,
+        ),
+        (
+            "exploit_sub_u8_wrap_does_not_separate",
+            r#"
+fn bad(v: Vec<i64>~) -> i64 {
+    let z: u8 = 0u8;
+    let y: u8 = z - 1u8;
+    let k: u8 = 255u8;
+    let i: i64 = i64(y);
+    let j: i64 = i64(k);
+    let a: i64~ = v.at_mut(i);
+    let b: i64~ = v.at_mut(j);
+    a.* = 111;
+    b.* = 222;
+    return a.*;
+}
+pub fn main() -> i32 { return 0; }
+"#,
+        ),
+        (
+            "untrapped_add_offset_does_not_separate",
+            r#"
+fn bad(v: Vec<i64>~, i: i64) -> i64 {
+    let j: i64 = i + 1;
+    if 0 <= i && j < v.len() {
+        let a: i64~ = v.at_mut(i);
+        let b: i64~ = v.at_mut(j);
+        a.* = 1;
+        b.* = 2;
+        return a.* + b.*;
+    }
+    return 0;
 }
 pub fn main() -> i32 { return 0; }
 "#,
@@ -832,60 +906,96 @@ fn diamond_chained(v: Vec<i64>~, i: i64, k: i64, j: i64, flag: bool) -> i64 {
         );
     }
 
-    // 3. Forging an arith_cert or loan_idx_fresh onto an UNSAFE function (`mutate_index_after_vec_borrow`)
-    //    MUST be rejected by `zil-check`.
+    // 3. Forging a real `LoanOrigin::At(...)` `LoanIdxFreshClaim` after one diamond arm
+    //    mutates the borrowed index local MUST be rejected specifically with `EdgeNotCovered`
+    //    (not merely early `UnknownLoan` or `InvalidArithCert`).
     {
-        let bad_src = r#"
-fn bad_stale(v: Vec<i64>~, idx_a: i64, j: i64) -> i64 {
-    var i: i64 = idx_a;
-    let a: i64~ = v.at_mut(i);
-    i = 0;
-    if i < j {
+        let fresh_src = r#"
+fn diamond_fresh_only(v: Vec<i64>~, flag: bool, i: i64, k: i64, j: i64) -> i64 {
+    if 0 <= i && i < k && k <= j && j < v.len() {
+        let a: i64~ = v.at_mut(i);
         let b: i64~ = v.at_mut(j);
-        a.* = 1;
-        b.* = 2;
-        return a.* + b.*;
+        var bonus: i64 = 0;
+        if flag {
+            bonus = 1;
+        } else {
+            bonus = 2;
+        }
+        return a.* + b.* + bonus;
     }
-    return a.*;
+    return 0;
 }
 "#;
-        let bad_mod = lower_source("bad_stale.zil", bad_src).expect("lowers");
+        let fresh_lowered = lower_source("diamond_fresh_only.zil", fresh_src)
+            .expect("diamond_fresh_only must lower");
+        let fresh_cert = solve_module(&fresh_lowered.module, SolveBudget { steps: 200_000 })
+            .expect("diamond_fresh_only must solve");
+        let fresh_fi = fresh_lowered
+            .module
+            .functions
+            .iter()
+            .position(|f| f.name == "diamond_fresh_only")
+            .expect("diamond_fresh_only function");
+        let join_inv_idx = fresh_cert.functions[fresh_fi]
+            .invariants
+            .iter()
+            .position(|inv| !inv.loan_idx_fresh.is_empty())
+            .expect("diamond_fresh_only must carry a real-origin loan_idx_fresh invariant");
+        let fresh_idx_local =
+            fresh_cert.functions[fresh_fi].invariants[join_inv_idx].loan_idx_fresh[0].index;
+
+        // First strip `lin_facts` from the join invariant (leaving only `loan_idx_fresh` and
+        // non-arithmetic claims). The unmodified IR MUST still pass `check_module`, proving that
+        // `lin_facts` on the join invariant play no part in the subsequent rejection.
+        let mut stripped_cert = fresh_cert.clone();
+        stripped_cert.functions[fresh_fi].invariants[join_inv_idx]
+            .lin_facts
+            .clear();
+        check_module(
+            fresh_lowered.module.clone(),
+            &stripped_cert,
+            CheckBudget { steps: 200_000 },
+        )
+        .expect("unmodified diamond_fresh_only with empty join lin_facts must still verify");
+
+        // Now redirect `bonus = 1` inside the `if flag` arm to write `fresh_idx_local`,
+        // invalidating `loan_idx_fresh` on that arm while keeping the honest certificate's
+        // real `LoanOrigin::At(...)` claim on the diamond join invariant.
+        let mut mutated_mod = fresh_lowered.module.clone();
+        let mut mutated_any = false;
+        for blk in &mut mutated_mod.functions[fresh_fi].body.blocks {
+            for inst in &mut blk.instructions {
+                if let zil_ir::body::InstructionKind::Assign {
+                    dest,
+                    value:
+                        zil_ir::body::Rvalue::Use(zil_ir::body::Operand::Const(
+                            zil_ir::body::ConstValue::Int {
+                                ty: zil_ir::body::IntTy::I64,
+                                bits: 1,
+                            },
+                        )),
+                } = &mut inst.kind
+                    && dest.projections.is_empty()
+                {
+                    *dest = zil_ir::body::Place::local(fresh_idx_local);
+                    mutated_any = true;
+                    break;
+                }
+            }
+            if mutated_any {
+                break;
+            }
+        }
         assert!(
-            solve_module(&bad_mod.module, SolveBudget { steps: 200_000 }).is_err(),
-            "solver must reject stale index borrow"
+            mutated_any,
+            "expected to find `bonus = 1` arm to mutate index local"
         );
-        // Attempt to forge empty/fresh certificate: checker must reject.
-        let forged = zil_ir::body::Certificate {
-            functions: (0..bad_mod.module.functions.len())
-                .map(|i| zil_ir::body::FunctionCertificate {
-                    function: zil_ir::body::FnId::from_index(i),
-                    invariants: (0..bad_mod.module.functions[i].body.blocks.len())
-                        .map(|bi| zil_ir::body::BlockInvariant {
-                            block: BlockId::from_index(bi),
-                            init: Vec::new(),
-                            variants: Vec::new(),
-                            tags: Vec::new(),
-                            flags: Vec::new(),
-                            loans: Vec::new(),
-                            neq: Vec::new(),
-                            lin_facts: Vec::new(),
-                            loan_idx_fresh: vec![LoanIdxFreshClaim {
-                                loan: LoanOrigin::External,
-                                index: Local(1),
-                            }],
-                            scope_owners: Vec::new(),
-                            ptr_scopes: Vec::new(),
-                            live_scopes: Vec::new(),
-                            merge_parents: Vec::new(),
-                        })
-                        .collect(),
-                    arith_certs: Vec::new(),
-                })
-                .collect(),
-        };
+        let err = check_module(mutated_mod, &stripped_cert, CheckBudget { steps: 200_000 })
+            .expect_err("forged real-origin loan_idx_fresh after index mutation must be rejected");
         assert!(
-            check_module(bad_mod.module, &forged, CheckBudget { steps: 200_000 }).is_err(),
-            "forged loan_idx_fresh certificate on unsafe function must be rejected"
+            matches!(err.kind, CheckErrorKind::EdgeNotCovered { .. }),
+            "expected EdgeNotCovered on forged real-origin loan_idx_fresh, got {:?}",
+            err
         );
     }
 

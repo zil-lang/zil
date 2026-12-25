@@ -6,8 +6,10 @@
 //! 2. To verify a goal `G`, the checker appends the integer negation row(s) of
 //!    `G` to form `A' x <= b'` and checks `λ >= 0`, `λ^T A' = 0`, `λ^T b' < 0`
 //!    using strictly checked `i128` arithmetic (any overflow -> reject).
-//! 3. Only checked integer ops (`+`, `-`, `*const`, `<`, `<=`, `>`, `>=`, `==`)
-//!    produce linear premises; wrapping ops (`+%`, `-%`, `*%`) never do.
+//! 3. Only exact machine-integer operations (`<`, `<=`, `>`, `>=`, `==`,
+//!    constants, copies, and value-preserving widenings) produce linear
+//!    premises; wrapping or untrapped arithmetic (`+`, `-`, `*`, `+%`, `-%`,
+//!    `*%`) and narrowing casts never do.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::wildcard_enum_match_arm)]
