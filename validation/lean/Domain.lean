@@ -1,6 +1,6 @@
 import Lean.Elab.Command
 import Lean.Util.CollectAxioms
-import Domain.Client
+import Domain.Regression
 import Domain.Teardown
 import Domain.Compact
 
@@ -15,6 +15,7 @@ import Domain.Compact
 -- Extension.relativeSafety 是相对安全定理。普通系统须满足 BaseSound，两个分配空间隔离。
 -- 保存到容器或闭包的域根单独保活。域对普通存储的共享借用随并入移交，不允许静默失效。
 -- Client 给出具体所有权模型和双向越界的反事实验证。基语言独自安全不足以推出组合安全。
+-- Decision.Backend.compilerSafety 由直线域程序的自动核验成功推出目标安全。两条可空后继均须通过。
 -- 对照 crates/zil-semantics/src/transfer.rs、borrow.rs。尚未证明 Rust 检查器与本演算的对应。
 -- 证明限于顺序执行。显式清理前须结束任务，用户析构体、异步调度、裸指针和 FFI 不在模型内。
 -- Compact 单独核验紧凑偏移计算，保留基址、分配器实现和 LLVM 降低仍需独立验证。
@@ -36,6 +37,9 @@ run_cmd do
   if checked == 0 then throwError "No domain theorems checked"
   logInfo m!"Axiom audit passed for {checked} theorem declarations"
 
+#print axioms Decision.Backend.compilerSafety
+#print axioms Decision.ringCompiledSafe
+#print axioms Decision.rejected
 #print axioms Extension.relativeSafety
 #print axioms Extension.Client.mixedSafe
 #print axioms Extension.Client.hiddenRootRequired
