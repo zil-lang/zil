@@ -81,8 +81,18 @@ pub struct SmtVc {
 }
 
 impl SmtVc {
+    pub fn effective_logic(&self) -> &str {
+        let has_quant = self.conclusion.contains("(forall ")
+            || self.conclusion.contains("(exists ")
+            || self
+                .hypotheses
+                .iter()
+                .any(|h| h.contains("(forall ") || h.contains("(exists "));
+        if has_quant { "ALL" } else { &self.logic }
+    }
+
     pub fn render_premise_script(&self) -> String {
-        let mut s = format!("(set-logic {})\n", self.logic);
+        let mut s = format!("(set-logic {})\n", self.effective_logic());
         for d in &self.declarations {
             s.push_str(d);
             s.push('\n');
@@ -101,7 +111,7 @@ impl SmtVc {
         if produce_proofs {
             s.push_str("(set-option :produce-proofs true)\n");
         }
-        s.push_str(&format!("(set-logic {})\n", self.logic));
+        s.push_str(&format!("(set-logic {})\n", self.effective_logic()));
         for d in &self.declarations {
             s.push_str(d);
             s.push('\n');
@@ -484,7 +494,7 @@ pub fn encode_formal_expr_smt(expr: &FormalExpr) -> String {
         FormalExpr::Old(inner) => format!("old_{}", encode_formal_expr_smt(inner)),
         FormalExpr::Final(inner) => format!("final_{}", encode_formal_expr_smt(inner)),
         FormalExpr::Contribution(inner) => format!("contrib_{}", encode_formal_expr_smt(inner)),
-        FormalExpr::Lambda { .. } => "true".to_owned(),
+        FormalExpr::Lambda { .. } => "__unsupported_lambda".to_owned(),
         FormalExpr::Quant {
             kind,
             var,
@@ -497,6 +507,152 @@ pub fn encode_formal_expr_smt(expr: &FormalExpr) -> String {
             };
             let sort = smt_sort_for_ty(ty);
             format!("({q} (({var} {sort})) {})", encode_formal_expr_smt(body))
+        }
+    }
+}
+
+/// Fail-closed SMT-LIB2 encoder for formal expressions: NEVER silently lowers unsupported
+/// forms (such as bare lambdas) to `"true"`; returns `Err(reason)` instead so callers record
+/// `ObligationStatus::Unsupported`.
+pub fn try_encode_formal_expr_smt(expr: &FormalExpr) -> Result<String, String> {
+    match expr {
+        FormalExpr::Bool(b) => Ok(if *b { "true" } else { "false" }.to_owned()),
+        FormalExpr::Int(v) => {
+            if *v < 0 {
+                Ok(format!("(- {})", v.unsigned_abs()))
+            } else {
+                Ok(v.to_string())
+            }
+        }
+        FormalExpr::Str(s) => Ok(format!("\"{}\"", s.replace('"', "\"\""))),
+        FormalExpr::Ident(s) => Ok(s.clone()),
+        FormalExpr::EmptySeq => Ok("(as seq.empty (Seq Int))".to_owned()),
+        FormalExpr::ListLit(xs) => {
+            if xs.is_empty() {
+                Ok("(as seq.empty (Seq Int))".to_owned())
+            } else if xs.len() == 1 {
+                Ok(format!(
+                    "(seq.unit {})",
+                    try_encode_formal_expr_smt(&xs[0])?
+                ))
+            } else {
+                let mut parts = Vec::with_capacity(xs.len());
+                for x in xs {
+                    parts.push(format!("(seq.unit {})", try_encode_formal_expr_smt(x)?));
+                }
+                Ok(format!("(seq.++ {})", parts.join(" ")))
+            }
+        }
+        FormalExpr::Unary { op, expr } => {
+            let inner = try_encode_formal_expr_smt(expr)?;
+            match op {
+                FormalUnOp::Not => Ok(format!("(not {inner})")),
+                FormalUnOp::Neg => Ok(format!("(- {inner})")),
+            }
+        }
+        FormalExpr::Binary { op, lhs, rhs } => {
+            let l = try_encode_formal_expr_smt(lhs)?;
+            let r = try_encode_formal_expr_smt(rhs)?;
+            Ok(match op {
+                FormalBinOp::Add => format!("(+ {l} {r})"),
+                FormalBinOp::Sub => format!("(- {l} {r})"),
+                FormalBinOp::Mul => format!("(* {l} {r})"),
+                FormalBinOp::Div => smt_trunc_div(&l, &r),
+                FormalBinOp::Mod => smt_trunc_rem(&l, &r),
+                FormalBinOp::Concat => format!("(seq.++ {l} {r})"),
+                FormalBinOp::Eq => format!("(= {l} {r})"),
+                FormalBinOp::Ne => format!("(not (= {l} {r}))"),
+                FormalBinOp::Lt => format!("(< {l} {r})"),
+                FormalBinOp::Le => format!("(<= {l} {r})"),
+                FormalBinOp::Gt => format!("(> {l} {r})"),
+                FormalBinOp::Ge => format!("(>= {l} {r})"),
+                FormalBinOp::And => format!("(and {l} {r})"),
+                FormalBinOp::Or => format!("(or {l} {r})"),
+                FormalBinOp::Implies => format!("(=> {l} {r})"),
+                FormalBinOp::Iff => format!("(= {l} {r})"),
+            })
+        }
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => Ok(format!(
+            "(ite {} {} {})",
+            try_encode_formal_expr_smt(cond)?,
+            try_encode_formal_expr_smt(then_br)?,
+            try_encode_formal_expr_smt(else_br)?
+        )),
+        FormalExpr::Field { base, name } => {
+            Ok(format!("{}_{name}", try_encode_formal_expr_smt(base)?))
+        }
+        FormalExpr::Deref(base) => try_encode_formal_expr_smt(base),
+        FormalExpr::Index { base, index } => Ok(format!(
+            "(seq.nth {} {})",
+            try_encode_formal_expr_smt(base)?,
+            try_encode_formal_expr_smt(index)?
+        )),
+        FormalExpr::Slice { base, start, end } => {
+            let b = try_encode_formal_expr_smt(base)?;
+            let s = match start {
+                Some(x) => try_encode_formal_expr_smt(x)?,
+                None => "0".to_owned(),
+            };
+            let len = match end {
+                Some(e) => format!("(- {} {s})", try_encode_formal_expr_smt(e)?),
+                None => format!("(- (seq.len {b}) {s})"),
+            };
+            Ok(format!("(seq.extract {b} {s} {len})"))
+        }
+        FormalExpr::Call { callee, args } => {
+            if args.is_empty() {
+                Ok(callee.clone())
+            } else {
+                let mut rendered = Vec::with_capacity(args.len());
+                for a in args {
+                    rendered.push(try_encode_formal_expr_smt(a)?);
+                }
+                Ok(format!("({callee} {})", rendered.join(" ")))
+            }
+        }
+        FormalExpr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => {
+            let r = try_encode_formal_expr_smt(receiver)?;
+            match method.as_str() {
+                "len" if args.is_empty() => Ok(format!("(seq.len {r})")),
+                "seq" | "view" if args.is_empty() => Ok(r),
+                "is_prefix_of" if args.len() == 1 => Ok(format!(
+                    "(seq.prefixof {r} {})",
+                    try_encode_formal_expr_smt(&args[0])?
+                )),
+                _ => Err(format!(
+                    "unsupported method call `.{method}(...)` in SMT expression lowering"
+                )),
+            }
+        }
+        FormalExpr::Old(inner) => Ok(format!("old_{}", try_encode_formal_expr_smt(inner)?)),
+        FormalExpr::Final(inner) => Ok(format!("final_{}", try_encode_formal_expr_smt(inner)?)),
+        FormalExpr::Contribution(inner) => {
+            Ok(format!("contrib_{}", try_encode_formal_expr_smt(inner)?))
+        }
+        FormalExpr::Lambda { .. } => {
+            Err("lambda expression cannot be directly lowered to an SMT term".to_owned())
+        }
+        FormalExpr::Quant {
+            kind,
+            var,
+            ty,
+            body,
+        } => {
+            let q = match kind {
+                zil_syntax::formal::FormalQuant::Forall => "forall",
+                zil_syntax::formal::FormalQuant::Exists => "exists",
+            };
+            let sort = smt_sort_for_ty(ty);
+            let b = try_encode_formal_expr_smt(body)?;
+            Ok(format!("({q} (({var} {sort})) {b})"))
         }
     }
 }

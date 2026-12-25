@@ -587,6 +587,7 @@ const ZUI_SEARCH_ZILP: &str = r#"
     ensures success == finished
     ensures success ==> delivered == expected
     ensures !success ==> abort
+    ensures_cancel delivered.is_prefix_of(expected) && !finished
 }
 
 #spec has_item_prefix_digits {
@@ -779,7 +780,7 @@ fn b3_real_zui_bug_detection_and_patched_strict_alethe_proof() {
         patched_proved.metrics.program_loc, 1495,
         "patched ZUI program_loc must be exact 1495 (NOT 1436!)"
     );
-    assert_eq!(patched_proved.metrics.spec_loc, 45);
+    assert_eq!(patched_proved.metrics.spec_loc, 46);
     assert_eq!(patched_proved.metrics.manual_proof_loc, 14);
     assert_eq!(
         patched_proved.metrics.verifier_adapter_loc, 0,
@@ -2512,5 +2513,695 @@ pub fn main() -> i64 { return 0 }
 
     println!(
         "[R3-ADV] ALL GPT-6 Round-3 P0 adversarial counterexamples (qualified binding, match/closure formals, handlerless protocol, 3 loop mutations, 12 stream/protocol mutations) VERIFIED/REJECTED!"
+    );
+}
+
+#[test]
+fn p0_round4_gpt6_adversarial_and_general_protocols() {
+    let mut strict_opts = ProveCliOptions::default();
+    strict_opts.prove = ProveOptions {
+        level: VerificationLevel::Smt,
+        bounded_steps: 12,
+        solver: SmtSolver::Cvc5,
+        strict: true,
+        export_lean_dir: None,
+        require_empty_catalog_done: true,
+    };
+    let mut z3_opts = ProveCliOptions::default();
+    z3_opts.prove = ProveOptions {
+        level: VerificationLevel::Smt,
+        bounded_steps: 12,
+        solver: SmtSolver::Z3,
+        strict: false,
+        export_lean_dir: None,
+        require_empty_catalog_done: true,
+    };
+
+    // ------------------------------------------------------------------------
+    // P0-1: Protocol expressions MUST fail-closed (ZERO `_ => "true"` fallback);
+    // false quantifiers `forall x: i64, x == 0` & `exists x: i64, x != x` MUST be REJECTED!
+    // ------------------------------------------------------------------------
+    let p0_1_src = r#"
+pub fn ping_once<@w>(ping: (dyn Fn^() -> bool)@w) -> bool {
+    let _ = ping()
+    return true
+}
+"#;
+    for (label, ens_clause, expect_proved) in [
+        ("true", "ensures true", true),
+        ("false", "ensures false", false),
+        ("forall_false", "ensures forall x: i64, x == 0", false),
+        ("exists_false", "ensures exists x: i64, x != x", false),
+    ] {
+        let zilp = format!(
+            r#"
+#protocol P1Proto() {{
+    var calls = 0
+    after[phase=all] ping() -> ok {{
+        calls = calls + 1
+    }}
+    {ens_clause}
+}}
+#spec ping_once {{
+    ensures ping satisfies P1Proto()
+}}
+"#
+        );
+        let rep = prove_source(&format!("r4_p01_{label}"), p0_1_src, Some(&zilp), &z3_opts);
+        assert!(
+            rep.proved.is_some(),
+            "R4 P0-1 `{label}` must pass Layer 1; diags={:?}",
+            rep.diagnostics
+        );
+        assert_eq!(
+            rep.is_proved(),
+            expect_proved,
+            "R4 P0-1 `{label}` expected proved={expect_proved}, got verdict={:?}",
+            rep.verdict()
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // P0-2: Non-idempotent loop field updates (`self.flag = !self.flag`) MUST NOT
+    // reuse single-iteration result for arbitrary non-empty loops; idempotent (`self.flag = false`) PROVES!
+    // ------------------------------------------------------------------------
+    let p0_2_flip_src = r#"
+pub struct Toggle {
+    pub flag: bool,
+}
+impl Toggle {
+    pub fn flip_all(self~, xs: Vec<i64>^) {
+        var i = 0
+        while i < xs.len() {
+            self.flag = !self.flag
+            i += 1
+        }
+    }
+    pub fn clear_all(self~, xs: Vec<i64>^) {
+        var i = 0
+        while i < xs.len() {
+            self.flag = false
+            i += 1
+        }
+    }
+}
+"#;
+    let p0_2_flip_bad = r#"
+#spec Toggle.flip_all {
+    ensures old(xs.seq()).len() > 0 ==> self.flag == !old(self.flag)
+}
+"#;
+    let r_p02_bad = prove_source(
+        "r4_p02_flip_non_idempotent",
+        p0_2_flip_src,
+        Some(p0_2_flip_bad),
+        &strict_opts,
+    );
+    assert!(
+        r_p02_bad.proved.is_some() && !r_p02_bad.is_proved(),
+        "R4 P0-2: non-idempotent `self.flag = !self.flag` MUST be REJECTED! verdict={:?}",
+        r_p02_bad.verdict()
+    );
+    let p0_2_clear_ok = r#"
+#spec Toggle.clear_all {
+    ensures old(xs.seq()).len() > 0 ==> !self.flag
+}
+"#;
+    let r_p02_ok = prove_source(
+        "r4_p02_clear_idempotent",
+        p0_2_flip_src,
+        Some(p0_2_clear_ok),
+        &strict_opts,
+    );
+    assert!(
+        r_p02_ok.is_proved(),
+        "R4 P0-2: idempotent `self.flag = false` MUST PROVE under --strict! verdict={:?}, failures={:?}",
+        r_p02_ok.verdict(),
+        r_p02_ok.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+
+    // ------------------------------------------------------------------------
+    // P0-3: Protocol loop MUST havoc/induct ordinary mutated local state (`token = 1` vs `token = 0`)!
+    // ------------------------------------------------------------------------
+    let p0_3_proto = r#"
+#protocol OnlyZero() {
+    var calls = 0
+    after[phase=all] emit(x) -> ok {
+        assert x == 0
+        calls = calls + 1
+    }
+    ensures calls >= 0
+}
+#spec send_tokens {
+    ensures emit satisfies OnlyZero()
+}
+"#;
+    for (label, init_val, body_val, expect_proved) in [
+        ("zero_stays_zero", 0, 0, true),
+        ("one_stays_one", 1, 1, false),
+        ("zero_mutates_to_one", 0, 1, false),
+    ] {
+        let src = format!(
+            r#"
+pub fn send_tokens<@w>(limit: i64, emit: (dyn Fn^(i64) -> bool)@w) -> bool {{
+    var i: i64 = 0
+    var token: i64 = {init_val}
+    while i < limit {{
+        let _ = emit(token)
+        token = {body_val}
+        i += 1
+    }}
+    return true
+}}
+"#
+        );
+        let rep = prove_source(
+            &format!("r4_p03_{label}"),
+            &src,
+            Some(p0_3_proto),
+            &strict_opts,
+        );
+        assert!(
+            rep.proved.is_some(),
+            "R4 P0-3 `{label}` must pass Layer 1; diags={:?}",
+            rep.diagnostics
+        );
+        assert_eq!(
+            rep.is_proved(),
+            expect_proved,
+            "R4 P0-3 `{label}` expected proved={expect_proved}, got verdict={:?}",
+            rep.verdict()
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // P0-4: Model functions MUST NOT drop unrecognized `.filter(...)` OR predicate extra args!
+    // ------------------------------------------------------------------------
+    for (label, model_body) in [
+        ("filter_false", "rs.filter(r => false).map(r => r.seq_no)"),
+        (
+            "filter_gt_zero",
+            "rs.filter(r => r.seq_no > 0).map(r => r.seq_no)",
+        ),
+    ] {
+        let mut_zilp = PAGED_STREAM_ZILP.replacen("rs.map(r => r.seq_no)", model_body, 1);
+        assert_ne!(mut_zilp, PAGED_STREAM_ZILP);
+        let rep = prove_source(
+            &format!("r4_p04_{label}"),
+            PAGED_STREAM_ZIL,
+            Some(&mut_zilp),
+            &z3_opts,
+        );
+        assert!(
+            rep.proved.is_some() && !rep.is_proved(),
+            "R4 P0-4 `{label}` MUST be REJECTED (unrecognized filter must never degrade to map)! verdict={:?}",
+            rep.verdict()
+        );
+    }
+
+    let p0_4_extra_arg_src = r#"
+pub struct Row {
+    pub seq_no: i64,
+}
+pub struct @Table {
+    pub rows: Vec<Row>,
+}
+fn pick_row(r: Row^, tag: i64) -> bool with sync {
+    return r.seq_no == tag
+}
+pub fn stream_filtered<@a, @w>(
+    tbl: Table@a,
+    emit_page: (dyn Fn^(u64, Vec<i64>, bool) -> bool)@w,
+) -> bool {
+    let total = tbl.rows.len()
+    if total == 0 {
+        var empty: Vec<i64> = Vec.new()
+        if !emit_page(1u64, empty, true) {
+            return false
+        }
+        return true
+    }
+    var pos = 0
+    while pos < total {
+        let limit = if pos + 4 < total { pos + 4 } else { total }
+        var page: Vec<i64> = Vec.new()
+        var j = pos
+        while j < limit {
+            let rec = tbl.rows.at(j)
+            if pick_row(rec, 1) {
+                page.push(rec.seq_no)
+            }
+            j += 1
+        }
+        let is_eof = limit == total
+        if !emit_page(1u64, page, is_eof) {
+            return false
+        }
+        pos = limit
+    }
+    return true
+}
+"#;
+    let mk_p04_zilp = |model_arg: i64| {
+        format!(
+            r#"
+#model fn wanted_rows(rs: Seq<Row>) -> Seq<i64> {{
+    rs.filter(r => pick_row(r, {model_arg})).map(r => r.seq_no)
+}}
+#protocol FilteredPages(sid: u64, expected: Seq<i64>, ok_done: bool, aborted: bool) {{
+    var received = Seq.empty()
+    var closed = false
+    var failed = false
+    after[phase=all] emit_page(s, pg, eof) -> accepted {{
+        assert s == sid
+        assert !closed && !failed
+        if accepted {{
+            received = received ++ pg
+            assert received.is_prefix_of(expected)
+            if eof {{
+                assert received == expected
+                closed = true
+            }}
+        }} else {{
+            failed = true
+        }}
+    }}
+    ensures received.is_prefix_of(expected)
+    ensures ok_done == closed
+    ensures ok_done ==> received == expected
+    ensures !ok_done ==> aborted
+}}
+#spec stream_filtered {{
+    let want = old(wanted_rows(tbl.rows.seq()))
+    ensures emit_page satisfies FilteredPages(
+        sid: 1,
+        expected: want,
+        ok_done: result,
+        aborted: rejected
+    )
+}}
+"#
+        )
+    };
+    let r_p04_mismatch = prove_source(
+        "r4_p04_extra_arg_mismatch",
+        p0_4_extra_arg_src,
+        Some(&mk_p04_zilp(2)),
+        &strict_opts,
+    );
+    assert!(
+        r_p04_mismatch.proved.is_some() && !r_p04_mismatch.is_proved(),
+        "R4 P0-4: `pick_row(rec, 1)` vs model `pick_row(r, 2)` MUST be REJECTED! verdict={:?}, diags={:?}",
+        r_p04_mismatch.verdict(),
+        r_p04_mismatch.diagnostics
+    );
+    let r_p04_match = prove_source(
+        "r4_p04_extra_arg_match",
+        p0_4_extra_arg_src,
+        Some(&mk_p04_zilp(1)),
+        &strict_opts,
+    );
+    assert!(
+        r_p04_match.is_proved(),
+        "R4 P0-4: `pick_row(rec, 1)` vs model `pick_row(r, 1)` MUST PROVE under --strict! verdict={:?}, failures={:?}",
+        r_p04_match.verdict(),
+        r_p04_match
+            .proved
+            .as_ref()
+            .map(|p| &p.trust_ledger.failures)
+    );
+
+    // ------------------------------------------------------------------------
+    // P0-5: `ensures_cancel contribution(stats.stops) == 1` MUST track exact arithmetic delta
+    // (0, +1, +1;+1, +0, +2)!
+    // ------------------------------------------------------------------------
+    let p0_5_zilp = r#"
+#protocol StopProto() {
+    var pings = 0
+    after[phase=all] ping() -> ok {
+        pings = pings + 1
+    }
+    ensures pings >= 0
+}
+#spec cancellable_worker {
+    ensures ping satisfies StopProto()
+    ensures_cancel contribution(stats.stops) == 1
+}
+"#;
+    for (label, defer_body, expect_proved) in [
+        ("no_write", "", false),
+        ("plus_1", "stats.stops += 1", true),
+        (
+            "plus_1_twice",
+            "stats.stops += 1\n        stats.stops += 1",
+            false,
+        ),
+        ("plus_0", "stats.stops += 0", false),
+        ("plus_2", "stats.stops += 2", false),
+    ] {
+        let src = format!(
+            r#"
+pub struct @StopStats {{
+    pub stops: i64,
+}}
+pub fn cancellable_worker<@w>(stats: StopStats@w, ping: (dyn Fn^() -> bool)@w) -> bool {{
+    defer {{
+        {defer_body}
+    }}
+    let _ = ping()
+    yield_now()
+    return true
+}}
+"#
+        );
+        let rep = prove_source(
+            &format!("r4_p05_{label}"),
+            &src,
+            Some(p0_5_zilp),
+            &strict_opts,
+        );
+        assert!(
+            rep.proved.is_some(),
+            "R4 P0-5 `{label}` must pass Layer 1; diags={:?}",
+            rep.diagnostics
+        );
+        assert_eq!(
+            rep.is_proved(),
+            expect_proved,
+            "R4 P0-5 `{label}` expected proved={expect_proved}, got verdict={:?}",
+            rep.verdict()
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // P0-6: `after[phase=all|body|cleanup]` MUST bind to actual execution phase,
+    // AND nonexistent protocol target `no_such_callback` MUST be REJECTED!
+    // ------------------------------------------------------------------------
+    let p0_6_src = r#"
+pub fn emit_once<@w>(emit: (dyn Fn^() -> bool)@w) -> bool {
+    let _ = emit()
+    return true
+}
+"#;
+    for (label, phase, expected_count, expect_proved) in [
+        ("all_1", "all", 1, true),
+        ("body_1", "body", 1, true),
+        ("cleanup_1", "cleanup", 1, false),
+        ("cleanup_0", "cleanup", 0, true),
+    ] {
+        let zilp = format!(
+            r#"
+#protocol PhaseProto() {{
+    var calls = 0
+    after[phase={phase}] emit() -> ok {{
+        calls = calls + 1
+    }}
+    ensures calls == {expected_count}
+}}
+#spec emit_once {{
+    ensures emit satisfies PhaseProto()
+}}
+"#
+        );
+        let rep = prove_source(
+            &format!("r4_p06_{label}"),
+            p0_6_src,
+            Some(&zilp),
+            &strict_opts,
+        );
+        assert!(
+            rep.proved.is_some(),
+            "R4 P0-6 `{label}` must pass Layer 1; diags={:?}",
+            rep.diagnostics
+        );
+        assert_eq!(
+            rep.is_proved(),
+            expect_proved,
+            "R4 P0-6 `{label}` expected proved={expect_proved}, got verdict={:?}",
+            rep.verdict()
+        );
+    }
+
+    let p0_6_bad_target_src = r#"
+pub fn dispatch_bad<@w>(
+    send_req: (dyn Fn^(i64) -> bool)@w,
+    recv_resp: (dyn Fn^(i64) -> bool)@w,
+) -> bool {
+    if !send_req(1) {
+        return false
+    }
+    if !recv_resp(1) {
+        return false
+    }
+    return true
+}
+"#;
+    let p0_6_bad_target_zilp = r#"
+#protocol ReqResp(max_in_flight: i64) {
+    var pending = 0
+    after[phase=all] send_req(id) -> ok {
+        assert pending < max_in_flight
+        if ok {
+            pending = pending + 1
+        }
+    }
+    after[phase=all] recv_resp(id) -> ok {
+        assert pending >= 1
+        if ok {
+            pending = pending - 1
+        }
+    }
+    ensures pending == 0
+}
+#spec dispatch_bad {
+    ensures no_such_callback satisfies ReqResp(max_in_flight: 1)
+}
+"#;
+    let r_p06_bad = prove_source(
+        "r4_p06_nonexistent_target",
+        p0_6_bad_target_src,
+        Some(p0_6_bad_target_zilp),
+        &strict_opts,
+    );
+    assert!(
+        r_p06_bad.proved.is_some() && !r_p06_bad.is_proved(),
+        "R4 P0-6: nonexistent protocol target `no_such_callback` MUST be REJECTED! verdict={:?}",
+        r_p06_bad.verdict()
+    );
+
+    // ------------------------------------------------------------------------
+    // P0-7: Free `#spec score` MUST NOT pollute `Second.score`'s inline `#assert`,
+    // AND inline `#assert` inside `if x == 0 { #assert x == 0 }` MUST receive path condition!
+    // ------------------------------------------------------------------------
+    let p0_7_pollute_src = r#"
+pub fn score(x: i64) -> i64 {
+    return x
+}
+pub struct Second {
+    pub v: i64,
+}
+impl Second {
+    pub fn score(self^, x: i64) -> i64 {
+        #assert x == 0
+        return self.v
+    }
+}
+"#;
+    let p0_7_free_spec = r#"
+#spec score {
+    requires x == 0
+    ensures result == 0
+}
+"#;
+    let r_p07_pollute = prove_source(
+        "r4_p07_no_cross_fn_pollution",
+        p0_7_pollute_src,
+        Some(p0_7_free_spec),
+        &strict_opts,
+    );
+    assert!(
+        r_p07_pollute.proved.is_some() && !r_p07_pollute.is_proved(),
+        "R4 P0-7: free `#spec score` MUST NOT pollute `Second.score` `#assert x == 0`! verdict={:?}",
+        r_p07_pollute.verdict()
+    );
+    let p0_7_method_spec = r#"
+#spec Second.score {
+    requires x == 0
+}
+"#;
+    let r_p07_qualified = prove_source(
+        "r4_p07_qualified_method_spec",
+        p0_7_pollute_src,
+        Some(p0_7_method_spec),
+        &strict_opts,
+    );
+    assert!(
+        r_p07_qualified.is_proved(),
+        "R4 P0-7: qualified `#spec Second.score` MUST prove `Second.score` `#assert x == 0`! verdict={:?}, failures={:?}",
+        r_p07_qualified.verdict(),
+        r_p07_qualified
+            .proved
+            .as_ref()
+            .map(|p| &p.trust_ledger.failures)
+    );
+
+    let p0_7_path_ok_src = r#"
+pub fn branch_assert_ok(x: i64) -> i64 {
+    if x == 0 {
+        #assert x == 0
+        return 0
+    }
+    return 1
+}
+"#;
+    let r_p07_path_ok = prove_source("r4_p07_path_cond_ok", p0_7_path_ok_src, None, &strict_opts);
+    assert!(
+        r_p07_path_ok.is_proved(),
+        "R4 P0-7: `if x == 0 {{ #assert x == 0 }}` MUST PROVE under --strict! verdict={:?}, failures={:?}",
+        r_p07_path_ok.verdict(),
+        r_p07_path_ok
+            .proved
+            .as_ref()
+            .map(|p| &p.trust_ledger.failures)
+    );
+    let p0_7_path_bad_src = r#"
+pub fn branch_assert_bad(x: i64) -> i64 {
+    if x == 0 {
+        #assert x == 1
+        return 0
+    }
+    return 1
+}
+"#;
+    let r_p07_path_bad = prove_source(
+        "r4_p07_path_cond_bad",
+        p0_7_path_bad_src,
+        None,
+        &strict_opts,
+    );
+    assert!(
+        r_p07_path_bad.proved.is_some() && !r_p07_path_bad.is_proved(),
+        "R4 P0-7: `if x == 0 {{ #assert x == 1 }}` MUST be REJECTED! verdict={:?}",
+        r_p07_path_bad.verdict()
+    );
+
+    // ------------------------------------------------------------------------
+    // P1-1: Mixed ordinary `ensures` + `#protocol` `satisfies` in one `#spec` MUST compose
+    // (NOT return `Incomplete`)!
+    // ------------------------------------------------------------------------
+    let p1_1_ok_zilp = r#"
+#protocol ReqRespMixed(max_in_flight: i64) {
+    var pending = 0
+    after[phase=all] send_req(id) -> ok {
+        assert pending < max_in_flight
+        if ok {
+            pending = pending + 1
+        }
+    }
+    after[phase=all] recv_resp(id) -> ok {
+        assert pending >= 1
+        pending = pending - 1
+    }
+    ensures pending == 0
+}
+#spec dispatch_bad {
+    ensures send_req satisfies ReqRespMixed(max_in_flight: 1)
+    ensures true
+}
+"#;
+    let r_p11_ok = prove_source(
+        "r4_p11_mixed_ok",
+        p0_6_bad_target_src,
+        Some(p1_1_ok_zilp),
+        &strict_opts,
+    );
+    assert!(
+        r_p11_ok.is_proved(),
+        "R4 P1-1: mixed `satisfies` + `ensures true` MUST PROVE under --strict! verdict={:?}, failures={:?}",
+        r_p11_ok.verdict(),
+        r_p11_ok.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+    let p1_1_bad_zilp = p1_1_ok_zilp.replace("ensures true", "ensures false");
+    let r_p11_bad = prove_source(
+        "r4_p11_mixed_false",
+        p0_6_bad_target_src,
+        Some(&p1_1_bad_zilp),
+        &strict_opts,
+    );
+    assert_eq!(
+        r_p11_bad.verdict(),
+        Some(ProveVerdict::Failed),
+        "R4 P1-1: mixed `satisfies` + `ensures false` MUST be Failed (NOT Incomplete)! verdict={:?}",
+        r_p11_bad.verdict()
+    );
+
+    // ------------------------------------------------------------------------
+    // Heterogeneous 4th Protocol (`Balanced` credit/debit, ZERO Rust verifier changes!)
+    // ------------------------------------------------------------------------
+    let balanced_zilp = r#"
+#protocol Balanced() {
+    var balance = 0
+    after[phase=all] credit(x) -> ok {
+        balance = balance + x
+    }
+    after[phase=all] debit(y) -> ok {
+        assert balance >= y
+        balance = balance - y
+    }
+    ensures balance == 0
+}
+#spec settle {
+    ensures credit satisfies Balanced()
+}
+"#;
+    for (label, body, expect_proved) in [
+        (
+            "credit7_debit7",
+            "let _ = credit(7)\n    let _ = debit(7)",
+            true,
+        ),
+        (
+            "credit7_debit6",
+            "let _ = credit(7)\n    let _ = debit(6)",
+            false,
+        ),
+        (
+            "debit7_credit7",
+            "let _ = debit(7)\n    let _ = credit(7)",
+            false,
+        ),
+    ] {
+        let src = format!(
+            r#"
+pub fn settle<@w>(
+    credit: (dyn Fn^(i64) -> bool)@w,
+    debit: (dyn Fn^(i64) -> bool)@w,
+) -> bool {{
+    {body}
+    return true
+}}
+"#
+        );
+        let rep = prove_source(
+            &format!("r4_balanced_{label}"),
+            &src,
+            Some(balanced_zilp),
+            &strict_opts,
+        );
+        assert!(
+            rep.proved.is_some(),
+            "R4 Balanced `{label}` must pass Layer 1; diags={:?}",
+            rep.diagnostics
+        );
+        assert_eq!(
+            rep.is_proved(),
+            expect_proved,
+            "R4 Balanced `{label}` expected proved={expect_proved}, got verdict={:?}",
+            rep.verdict()
+        );
+    }
+
+    println!(
+        "[R4-ADV] ALL GPT-6 Round-4 P0/P1 adversarial counterexamples (P0-1 quantifiers/fail-closed, P0-2 non-idempotent loop, P0-3 protocol loop local state, P0-4 filter+extra-arg models, P0-5 exact cancel delta, P0-6 phase+target binding, P0-7 cross-fn+path-cond inline asserts, P1-1 mixed contracts, Balanced protocol) VERIFIED/REJECTED!"
     );
 }

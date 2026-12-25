@@ -33,13 +33,13 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use zil_check::VerifiedModule;
 use zil_ir::body::{
     BinOp, Callee, EdgeKind, FieldIdx, Function, InstructionKind, IntrinsicOp, Local,
-    Module as IrModule, Operand, Place, PlaceRoot, Projection, Rvalue, Terminator, TyId, TyKind,
-    UnOp,
+    Module as IrModule, Operand, Place, PlaceRoot, Projection, Region, Rvalue, Terminator, TyId,
+    TyKind, UnOp,
 };
 use zil_syntax::ast::{self, ItemKind, StmtKind};
 use zil_syntax::formal::{
-    AfterClause, FormalBinOp, FormalClause, FormalExpr, FormalUnOp, GhostStmt, ModelFnDecl,
-    ProtocolDecl,
+    AfterClause, AfterPhase, FormalBinOp, FormalClause, FormalExpr, FormalUnOp, GhostStmt,
+    ModelFnDecl, ProtocolDecl,
 };
 
 // ============================================================================
@@ -219,7 +219,8 @@ fn compile_protocol_machine(proto: &ProtocolDecl) -> ProtocolMachine {
         match cl {
             FormalClause::GhostVar { name, value } => {
                 let sort = smt_sort_from_ty_or_init("", Some(value));
-                let init_smt = eval_proto_expr(value, &BTreeMap::new());
+                let init_smt = eval_proto_expr(value, &BTreeMap::new())
+                    .unwrap_or_else(|_| format!("__unsupported_init_{name}"));
                 ghost_vars.push((name.clone(), sort, init_smt));
             }
             FormalClause::After(ac) => after_handlers.push(ac.clone()),
@@ -239,39 +240,42 @@ fn compile_protocol_machine(proto: &ProtocolDecl) -> ProtocolMachine {
     }
 }
 
-fn eval_proto_expr(e: &FormalExpr, env: &BTreeMap<String, String>) -> String {
+/// Fail-closed SMT-LIB2 lowering for `#protocol` expressions:
+/// NEVER falls back to `"true"`; translates `Quant` (`forall`/`exists`) faithfully and returns
+/// `Err(reason)` for any genuinely unsupported expression so the verifier records `Unsupported`.
+fn eval_proto_expr(e: &FormalExpr, env: &BTreeMap<String, String>) -> Result<String, String> {
     if is_empty_seq_expr(e) {
-        return "(as seq.empty (Seq Int))".to_owned();
+        return Ok("(as seq.empty (Seq Int))".to_owned());
     }
     match e {
-        FormalExpr::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
+        FormalExpr::Bool(b) => Ok(if *b { "true" } else { "false" }.to_owned()),
         FormalExpr::Int(v) => {
             if *v < 0 {
-                format!("(- {})", v.unsigned_abs())
+                Ok(format!("(- {})", v.unsigned_abs()))
             } else {
-                v.to_string()
+                Ok(v.to_string())
             }
         }
-        FormalExpr::Str(s) => format!("\"{}\"", s.replace('"', "\"\"")),
-        FormalExpr::EmptySeq => "(as seq.empty (Seq Int))".to_owned(),
+        FormalExpr::Str(s) => Ok(format!("\"{}\"", s.replace('"', "\"\""))),
+        FormalExpr::EmptySeq => Ok("(as seq.empty (Seq Int))".to_owned()),
         FormalExpr::ListLit(xs) => {
             if xs.is_empty() {
-                "(as seq.empty (Seq Int))".to_owned()
+                Ok("(as seq.empty (Seq Int))".to_owned())
             } else if xs.len() == 1 {
-                format!("(seq.unit {})", eval_proto_expr(&xs[0], env))
+                Ok(format!("(seq.unit {})", eval_proto_expr(&xs[0], env)?))
             } else {
-                let parts: Vec<String> = xs
-                    .iter()
-                    .map(|x| format!("(seq.unit {})", eval_proto_expr(x, env)))
-                    .collect();
-                format!("(seq.++ {})", parts.join(" "))
+                let mut parts = Vec::with_capacity(xs.len());
+                for x in xs {
+                    parts.push(format!("(seq.unit {})", eval_proto_expr(x, env)?));
+                }
+                Ok(format!("(seq.++ {})", parts.join(" ")))
             }
         }
-        FormalExpr::Ident(id) => env.get(id).cloned().unwrap_or_else(|| id.clone()),
+        FormalExpr::Ident(id) => Ok(env.get(id).cloned().unwrap_or_else(|| id.clone())),
         FormalExpr::Old(inner) | FormalExpr::Deref(inner) => eval_proto_expr(inner, env),
         FormalExpr::Unary { op, expr } => {
-            let inner = eval_proto_expr(expr, env);
-            match op {
+            let inner = eval_proto_expr(expr, env)?;
+            Ok(match op {
                 FormalUnOp::Not => {
                     if inner == "true" {
                         "false".to_owned()
@@ -282,12 +286,12 @@ fn eval_proto_expr(e: &FormalExpr, env: &BTreeMap<String, String>) -> String {
                     }
                 }
                 FormalUnOp::Neg => format!("(- {inner})"),
-            }
+            })
         }
         FormalExpr::Binary { op, lhs, rhs } => {
-            let l = eval_proto_expr(lhs, env);
-            let r = eval_proto_expr(rhs, env);
-            match op {
+            let l = eval_proto_expr(lhs, env)?;
+            let r = eval_proto_expr(rhs, env)?;
+            Ok(match op {
                 FormalBinOp::Add => format!("(+ {l} {r})"),
                 FormalBinOp::Sub => format!("(- {l} {r})"),
                 FormalBinOp::Mul => format!("(* {l} {r})"),
@@ -304,56 +308,96 @@ fn eval_proto_expr(e: &FormalExpr, env: &BTreeMap<String, String>) -> String {
                 FormalBinOp::Or => format!("(or {l} {r})"),
                 FormalBinOp::Implies => format!("(=> {l} {r})"),
                 FormalBinOp::Iff => format!("(= {l} {r})"),
-            }
+            })
         }
         FormalExpr::If {
             cond,
             then_br,
             else_br,
         } => {
-            let c = eval_proto_expr(cond, env);
+            let c = eval_proto_expr(cond, env)?;
             if c == "true" {
                 eval_proto_expr(then_br, env)
             } else if c == "false" {
                 eval_proto_expr(else_br, env)
             } else {
-                format!(
+                Ok(format!(
                     "(ite {c} {} {})",
-                    eval_proto_expr(then_br, env),
-                    eval_proto_expr(else_br, env)
-                )
+                    eval_proto_expr(then_br, env)?,
+                    eval_proto_expr(else_br, env)?
+                ))
             }
+        }
+        FormalExpr::Index { base, index } => Ok(format!(
+            "(seq.nth {} {})",
+            eval_proto_expr(base, env)?,
+            eval_proto_expr(index, env)?
+        )),
+        FormalExpr::Slice { base, start, end } => {
+            let b = eval_proto_expr(base, env)?;
+            let s = match start {
+                Some(x) => eval_proto_expr(x, env)?,
+                None => "0".to_owned(),
+            };
+            let len = match end {
+                Some(en) => format!("(- {} {s})", eval_proto_expr(en, env)?),
+                None => format!("(- (seq.len {b}) {s})"),
+            };
+            Ok(format!("(seq.extract {b} {s} {len})"))
         }
         FormalExpr::MethodCall {
             receiver,
             method,
             args,
         } => {
-            let r = eval_proto_expr(receiver, env);
+            let r = eval_proto_expr(receiver, env)?;
             match method.as_str() {
-                "is_prefix_of" if args.len() == 1 => {
-                    format!("(seq.prefixof {r} {})", eval_proto_expr(&args[0], env))
-                }
-                "len" => format!("(seq.len {r})"),
-                "seq" | "view" => r,
-                _ => {
-                    let mut all = vec![r];
-                    all.extend(args.iter().map(|a| eval_proto_expr(a, env)));
-                    format!("({method} {})", all.join(" "))
-                }
+                "is_prefix_of" if args.len() == 1 => Ok(format!(
+                    "(seq.prefixof {r} {})",
+                    eval_proto_expr(&args[0], env)?
+                )),
+                "len" if args.is_empty() => Ok(format!("(seq.len {r})")),
+                "seq" | "view" if args.is_empty() => Ok(r),
+                _ => Err(format!(
+                    "unsupported protocol method call `.{method}(...)` in SMT lowering"
+                )),
             }
         }
-        FormalExpr::Field { base, name } => format!("{}_{name}", eval_proto_expr(base, env)),
-        FormalExpr::Contribution(inner) => format!("contrib_{}", eval_proto_expr(inner, env)),
+        FormalExpr::Field { base, name } => Ok(format!("{}_{name}", eval_proto_expr(base, env)?)),
+        FormalExpr::Contribution(inner) => Ok(format!("contrib_{}", eval_proto_expr(inner, env)?)),
         FormalExpr::Call { callee, args } => {
             if args.is_empty() {
-                callee.clone()
+                Ok(callee.clone())
             } else {
-                let parts: Vec<String> = args.iter().map(|a| eval_proto_expr(a, env)).collect();
-                format!("({callee} {})", parts.join(" "))
+                let mut parts = Vec::with_capacity(args.len());
+                for a in args {
+                    parts.push(eval_proto_expr(a, env)?);
+                }
+                Ok(format!("({callee} {})", parts.join(" ")))
             }
         }
-        _ => "true".to_owned(),
+        FormalExpr::Quant {
+            kind,
+            var,
+            ty,
+            body,
+        } => {
+            let q = match kind {
+                zil_syntax::formal::FormalQuant::Forall => "forall",
+                zil_syntax::formal::FormalQuant::Exists => "exists",
+            };
+            let sort = smt_sort_from_ty_or_init(ty, None);
+            let mut inner_env = env.clone();
+            inner_env.insert(var.clone(), var.clone());
+            let b = eval_proto_expr(body, &inner_env)?;
+            Ok(format!("({q} (({var} {sort})) {b})"))
+        }
+        FormalExpr::Final(_) => {
+            Err("`final(...)` expression is not yet supported in protocol SMT lowering".to_owned())
+        }
+        FormalExpr::Lambda { .. } => {
+            Err("lambda expression cannot be directly lowered in protocol SMT".to_owned())
+        }
     }
 }
 
@@ -367,15 +411,15 @@ fn compile_ghost_stmts(
     guard: &str,
     mut state: BTreeMap<String, String>,
     out_asserts: &mut Vec<(String, String)>,
-) -> BTreeMap<String, String> {
+) -> Result<BTreeMap<String, String>, String> {
     for st in stmts {
         match st {
             GhostStmt::Assert(e) => {
-                let a = eval_proto_expr(e, &state);
+                let a = eval_proto_expr(e, &state)?;
                 out_asserts.push((guard.to_owned(), a));
             }
             GhostStmt::Assign { target, value } => {
-                let v = eval_proto_expr(value, &state);
+                let v = eval_proto_expr(value, &state)?;
                 state.insert(target.clone(), v);
             }
             GhostStmt::OrAssign { target, value } => {
@@ -383,12 +427,12 @@ fn compile_ghost_stmts(
                     .get(target)
                     .cloned()
                     .unwrap_or_else(|| "false".to_owned());
-                let v = eval_proto_expr(value, &state);
+                let v = eval_proto_expr(value, &state)?;
                 state.insert(target.clone(), format!("(or {cur} {v})"));
             }
             GhostStmt::AddAssign { target, value } => {
                 let cur = state.get(target).cloned().unwrap_or_else(|| "0".to_owned());
-                let v = eval_proto_expr(value, &state);
+                let v = eval_proto_expr(value, &state)?;
                 state.insert(target.clone(), format!("(+ {cur} {v})"));
             }
             GhostStmt::If {
@@ -396,13 +440,13 @@ fn compile_ghost_stmts(
                 then_stmts,
                 else_stmts,
             } => {
-                let c = eval_proto_expr(cond, &state);
+                let c = eval_proto_expr(cond, &state)?;
                 if c == "true" {
-                    state = compile_ghost_stmts(then_stmts, guard, state, out_asserts);
+                    state = compile_ghost_stmts(then_stmts, guard, state, out_asserts)?;
                     continue;
                 }
                 if c == "false" {
-                    state = compile_ghost_stmts(else_stmts, guard, state, out_asserts);
+                    state = compile_ghost_stmts(else_stmts, guard, state, out_asserts)?;
                     continue;
                 }
                 let g_then = if guard == "true" {
@@ -415,8 +459,8 @@ fn compile_ghost_stmts(
                 } else {
                     format!("(and {guard} (not {c}))")
                 };
-                let s_then = compile_ghost_stmts(then_stmts, &g_then, state.clone(), out_asserts);
-                let s_else = compile_ghost_stmts(else_stmts, &g_else, state, out_asserts);
+                let s_then = compile_ghost_stmts(then_stmts, &g_then, state.clone(), out_asserts)?;
+                let s_else = compile_ghost_stmts(else_stmts, &g_else, state, out_asserts)?;
                 let mut merged = BTreeMap::new();
                 let keys: BTreeSet<String> = s_then.keys().chain(s_else.keys()).cloned().collect();
                 for k in keys {
@@ -433,7 +477,7 @@ fn compile_ghost_stmts(
             GhostStmt::Consume(_) => {}
         }
     }
-    state
+    Ok(state)
 }
 
 fn compile_after_transition(
@@ -441,7 +485,7 @@ fn compile_after_transition(
     base_env: &BTreeMap<String, String>,
     arg_bindings: &[String],
     ret_binding: Option<&str>,
-) -> CompiledAfterTransition {
+) -> Result<CompiledAfterTransition, String> {
     let mut env = base_env.clone();
     for (p, val) in handler.args.iter().zip(arg_bindings.iter()) {
         env.insert(p.clone(), val.clone());
@@ -450,7 +494,7 @@ fn compile_after_transition(
         env.insert(rname.clone(), rval.to_owned());
     }
     let mut asserts = Vec::new();
-    let next_state = compile_ghost_stmts(&handler.stmts, "true", env, &mut asserts);
+    let next_state = compile_ghost_stmts(&handler.stmts, "true", env, &mut asserts)?;
     // Remove transient parameter/ret bindings so only ghost vars & protocol params persist!
     let mut clean_next = base_env.clone();
     for (k, v) in next_state {
@@ -458,10 +502,10 @@ fn compile_after_transition(
             clean_next.insert(k, v);
         }
     }
-    CompiledAfterTransition {
+    Ok(CompiledAfterTransition {
         asserts,
         next_state: clean_next,
-    }
+    })
 }
 
 fn stmts_branch_on_ident(stmts: &[GhostStmt], name: &str) -> bool {
@@ -601,7 +645,7 @@ pub fn audit_protocol_spec_clauses(
     let mut checked = 0usize;
     for proto in &spec.protocols {
         let machine = compile_protocol_machine(proto);
-        let mut audit_err: Option<String> = None;
+        let mut audit_err: Option<(ObligationStatus, String)> = None;
 
         // Build base declarations for protocol params & ghost vars.
         let mut base_decls = Vec::new();
@@ -611,40 +655,64 @@ pub fn audit_protocol_spec_clauses(
             base_decls.push(format!("(declare-const {pn} {s})"));
             sym_env.insert(pn.clone(), pn.clone());
         }
-        for (gn, gs, _) in &machine.ghost_vars {
+        for (gn, gs, init_s) in &machine.ghost_vars {
+            if init_s.starts_with("__unsupported_init_") {
+                audit_err = Some((
+                    ObligationStatus::Unsupported,
+                    format!(
+                        "protocol `{}` ghost variable `{gn}` initializer uses unsupported SMT expression",
+                        proto.name
+                    ),
+                ));
+                break;
+            }
             base_decls.push(format!("(declare-const {gn} {gs})"));
             sym_env.insert(gn.clone(), gn.clone());
         }
 
-        // 1. Audit `proto.ensures` satisfiability (catches `#protocol Test() { ensures false }`
-        //    and `ensures if ok_done { false } else { false }` directly!).
-        if !machine.ensures.is_empty() {
-            let ens_hyps: Vec<String> = machine
-                .ensures
-                .iter()
-                .map(|e| eval_proto_expr(e, &sym_env))
-                .collect();
-            let uses_seq = ens_hyps.iter().any(|h| h.contains("seq."))
-                || base_decls.iter().any(|d| d.contains("(Seq "));
-            let vc = SmtVc {
-                name: format!("protocol_audit::{}::ensures_sat", proto.name),
-                logic: if uses_seq { "QF_SLIA" } else { "QF_LIA" }.to_owned(),
-                declarations: base_decls.clone(),
-                hypotheses: ens_hyps,
-                conclusion: "true".to_owned(),
-                allow_vacuous: false,
-            };
-            let res = check_vc(&vc, solver, false);
-            if res.vacuity == crate::smt::VacuityStatus::Vacuous {
-                audit_err = Some(format!(
-                    "protocol `{}` has unsatisfiable `ensures` clauses (`UNSAT`)",
-                    proto.name
-                ));
+        // 1. Audit `proto.ensures` satisfiability (catches `#protocol Test() { ensures false }`,
+        //    unsatisfiable quantifiers like `forall x: i64, x == 0` / `exists x: i64, x != x`,
+        //    and unsupported expressions!).
+        if audit_err.is_none() && !machine.ensures.is_empty() {
+            let mut ens_hyps = Vec::with_capacity(machine.ensures.len());
+            for e in &machine.ensures {
+                match eval_proto_expr(e, &sym_env) {
+                    Ok(s) => ens_hyps.push(s),
+                    Err(err) => {
+                        audit_err = Some((
+                            ObligationStatus::Unsupported,
+                            format!("protocol `{}` has unsupported `ensures`: {err}", proto.name),
+                        ));
+                        break;
+                    }
+                }
+            }
+            if audit_err.is_none() {
+                let uses_seq = ens_hyps.iter().any(|h| h.contains("seq."))
+                    || base_decls.iter().any(|d| d.contains("(Seq "));
+                let vc = SmtVc {
+                    name: format!("protocol_audit::{}::ensures_sat", proto.name),
+                    logic: if uses_seq { "QF_SLIA" } else { "QF_LIA" }.to_owned(),
+                    declarations: base_decls.clone(),
+                    hypotheses: ens_hyps,
+                    conclusion: "true".to_owned(),
+                    allow_vacuous: false,
+                };
+                let res = check_vc(&vc, solver, false);
+                if res.vacuity == crate::smt::VacuityStatus::Vacuous {
+                    audit_err = Some((
+                        ObligationStatus::Failed,
+                        format!(
+                            "protocol `{}` has unsatisfiable `ensures` clauses (`UNSAT`)",
+                            proto.name
+                        ),
+                    ));
+                }
             }
         }
 
-        // 2. Group `after` handlers by callee name and audit ALL handlers for each callee
-        //    together on BOTH `ret = true` and `ret = false` branches!
+        // 2. Group `after` handlers by `(callee, phase)` and audit ALL handlers together on
+        //    BOTH `ret = true` and `ret = false` branches!
         if audit_err.is_none() {
             let mut by_callee: BTreeMap<&str, Vec<&AfterClause>> = BTreeMap::new();
             for ah in &machine.after_handlers {
@@ -683,9 +751,22 @@ pub fn audit_protocol_spec_clauses(
                     let mut st = sym_env.clone();
                     let mut all_asserts = Vec::new();
                     for h in &handlers {
-                        let tr = compile_after_transition(h, &st, &arg_syms, Some(ret_val));
-                        all_asserts.extend(tr.asserts);
-                        st = tr.next_state;
+                        match compile_after_transition(h, &st, &arg_syms, Some(ret_val)) {
+                            Ok(tr) => {
+                                all_asserts.extend(tr.asserts);
+                                st = tr.next_state;
+                            }
+                            Err(err) => {
+                                audit_err = Some((
+                                    ObligationStatus::Unsupported,
+                                    format!(
+                                        "protocol `{}` observer `{callee}` has unsupported expression: {err}",
+                                        proto.name
+                                    ),
+                                ));
+                                break 'callee_loop;
+                            }
+                        }
                     }
                     if all_asserts.is_empty() {
                         continue;
@@ -712,9 +793,12 @@ pub fn audit_protocol_spec_clauses(
                     };
                     let res = check_vc(&vc, solver, false);
                     if res.vacuity == crate::smt::VacuityStatus::Vacuous {
-                        audit_err = Some(format!(
-                            "protocol `{}` observer(s) for `{callee}` have unsatisfiable assertions on `ret={ret_val}` (`UNSAT`)",
-                            proto.name
+                        audit_err = Some((
+                            ObligationStatus::Failed,
+                            format!(
+                                "protocol `{}` observer(s) for `{callee}` have unsatisfiable assertions on `ret={ret_val}` (`UNSAT`)",
+                                proto.name
+                            ),
                         ));
                         break 'callee_loop;
                     }
@@ -722,11 +806,11 @@ pub fn audit_protocol_spec_clauses(
             }
         }
 
-        if let Some(reason) = audit_err {
+        if let Some((status, reason)) = audit_err {
             ledger.record_obligation(
                 format!("protocol::{}", proto.name),
                 "protocol-audit",
-                ObligationStatus::Failed,
+                status,
                 reason.clone(),
                 None,
             );
@@ -771,10 +855,12 @@ pub fn audit_protocol_spec_clauses(
 /// Every distinct field name or predicate function yields a DISTINCT `op_tag`!
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ModelTransform {
-    /// Canonical SMT operator tag, e.g. `map_seq_no` or `filter_matches_query_map_id`.
+    /// Canonical SMT operator tag, e.g. `map_seq_no` or `filter_matches_query_args_req_query_map_id`.
     op_tag: String,
-    /// Optional filter predicate function short name (e.g. `matches_query`).
+    /// Optional filter predicate function short name (e.g. `matches_query`, `pick_row`).
     filter_pred: Option<String>,
+    /// Canonical SMT terms of ALL extra arguments passed to the filter predicate (`args[1..]`).
+    filter_extra_args: Vec<String>,
     /// Projected element field name (e.g. `seq_no`, `id`, `payload`), or `None` for identity.
     map_field: Option<String>,
     /// True iff transformation preserves sequence length 1-to-1 (no filter!).
@@ -799,6 +885,157 @@ fn sanitize_smt_ident(s: &str) -> String {
         .collect()
 }
 
+fn build_filter_map_op_tag(pred: &str, extra_args: &[String], field: &str) -> String {
+    if extra_args.is_empty() {
+        format!(
+            "filter_{}_map_{}",
+            sanitize_smt_ident(pred),
+            sanitize_smt_ident(field)
+        )
+    } else {
+        let arg_sig: Vec<String> = extra_args.iter().map(|a| sanitize_smt_ident(a)).collect();
+        format!(
+            "filter_{}_args_{}_map_{}",
+            sanitize_smt_ident(pred),
+            arg_sig.join("__"),
+            sanitize_smt_ident(field)
+        )
+    }
+}
+
+fn fnv1a_64_hex(s: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+fn subst_formal_expr(e: &FormalExpr, subst: &BTreeMap<String, FormalExpr>) -> FormalExpr {
+    match e {
+        FormalExpr::Ident(n) => subst.get(n).cloned().unwrap_or_else(|| e.clone()),
+        FormalExpr::Unary { op, expr } => FormalExpr::Unary {
+            op: *op,
+            expr: Box::new(subst_formal_expr(expr, subst)),
+        },
+        FormalExpr::Binary { op, lhs, rhs } => FormalExpr::Binary {
+            op: *op,
+            lhs: Box::new(subst_formal_expr(lhs, subst)),
+            rhs: Box::new(subst_formal_expr(rhs, subst)),
+        },
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => FormalExpr::If {
+            cond: Box::new(subst_formal_expr(cond, subst)),
+            then_br: Box::new(subst_formal_expr(then_br, subst)),
+            else_br: Box::new(subst_formal_expr(else_br, subst)),
+        },
+        FormalExpr::Field { base, name } => FormalExpr::Field {
+            base: Box::new(subst_formal_expr(base, subst)),
+            name: name.clone(),
+        },
+        FormalExpr::Deref(inner) => FormalExpr::Deref(Box::new(subst_formal_expr(inner, subst))),
+        FormalExpr::Old(inner) => FormalExpr::Old(Box::new(subst_formal_expr(inner, subst))),
+        FormalExpr::Final(inner) => FormalExpr::Final(Box::new(subst_formal_expr(inner, subst))),
+        FormalExpr::Contribution(inner) => {
+            FormalExpr::Contribution(Box::new(subst_formal_expr(inner, subst)))
+        }
+        FormalExpr::Call { callee, args } => FormalExpr::Call {
+            callee: callee.clone(),
+            args: args.iter().map(|a| subst_formal_expr(a, subst)).collect(),
+        },
+        FormalExpr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => FormalExpr::MethodCall {
+            receiver: Box::new(subst_formal_expr(receiver, subst)),
+            method: method.clone(),
+            args: args.iter().map(|a| subst_formal_expr(a, subst)).collect(),
+        },
+        FormalExpr::ListLit(xs) => {
+            FormalExpr::ListLit(xs.iter().map(|x| subst_formal_expr(x, subst)).collect())
+        }
+        FormalExpr::Index { base, index } => FormalExpr::Index {
+            base: Box::new(subst_formal_expr(base, subst)),
+            index: Box::new(subst_formal_expr(index, subst)),
+        },
+        FormalExpr::Slice { base, start, end } => FormalExpr::Slice {
+            base: Box::new(subst_formal_expr(base, subst)),
+            start: start
+                .as_ref()
+                .map(|s| Box::new(subst_formal_expr(s, subst))),
+            end: end
+                .as_ref()
+                .map(|en| Box::new(subst_formal_expr(en, subst))),
+        },
+        FormalExpr::Lambda { params, body } => {
+            let mut inner = subst.clone();
+            for p in params {
+                inner.remove(p);
+            }
+            FormalExpr::Lambda {
+                params: params.clone(),
+                body: Box::new(subst_formal_expr(body, &inner)),
+            }
+        }
+        FormalExpr::Quant {
+            kind,
+            var,
+            ty,
+            body,
+        } => {
+            let mut inner = subst.clone();
+            inner.remove(var);
+            FormalExpr::Quant {
+                kind: *kind,
+                var: var.clone(),
+                ty: ty.clone(),
+                body: Box::new(subst_formal_expr(body, &inner)),
+            }
+        }
+        FormalExpr::Bool(_) | FormalExpr::Int(_) | FormalExpr::Str(_) | FormalExpr::EmptySeq => {
+            e.clone()
+        }
+    }
+}
+
+fn eval_model_arg_in_entry(e: &FormalExpr, entry_env: &SymEnv) -> String {
+    match e {
+        FormalExpr::Old(inner) | FormalExpr::Deref(inner) => {
+            eval_model_arg_in_entry(inner, entry_env)
+        }
+        FormalExpr::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
+        FormalExpr::Int(v) => {
+            if *v < 0 {
+                format!("(- {})", v.unsigned_abs())
+            } else {
+                v.to_string()
+            }
+        }
+        FormalExpr::Ident(id) => entry_env
+            .name_to_local
+            .get(id)
+            .and_then(|loc| entry_env.local_expr.get(loc))
+            .cloned()
+            .unwrap_or_else(|| id.clone()),
+        FormalExpr::Field { base, name } => {
+            if let FormalExpr::Ident(bname) = base.as_ref()
+                && let Some(&bloc) = entry_env.name_to_local.get(bname)
+                && let Some(&fi) = entry_env.adt_field_names.get(&(bloc, name.clone()))
+                && let Some(val) = entry_env.field_expr.get(&(bloc, fi))
+            {
+                return val.clone();
+            }
+            format!("{}_{name}", eval_model_arg_in_entry(base, entry_env))
+        }
+        other => format!("expr_{}", fnv1a_64_hex(&format!("{other:?}"))),
+    }
+}
+
 fn extract_lambda_field(e: &FormalExpr) -> Option<String> {
     if let FormalExpr::Lambda { params, body } = e
         && params.len() == 1
@@ -810,7 +1047,7 @@ fn extract_lambda_field(e: &FormalExpr) -> Option<String> {
     None
 }
 
-fn extract_lambda_pred_fn(e: &FormalExpr) -> Option<String> {
+fn extract_lambda_pred_call(e: &FormalExpr) -> Option<(String, Vec<FormalExpr>)> {
     if let FormalExpr::Lambda { params, body } = e
         && params.len() == 1
         && let FormalExpr::Call { callee, args } = body.as_ref()
@@ -818,13 +1055,23 @@ fn extract_lambda_pred_fn(e: &FormalExpr) -> Option<String> {
             .first()
             .is_some_and(|a| matches!(a, FormalExpr::Ident(p) if p == &params[0]))
     {
-        return Some(callee.clone());
+        return Some((callee.clone(), args[1..].to_vec()));
     }
     None
 }
 
-fn extract_model_transform(md: &ModelFnDecl) -> Option<ModelTransform> {
+fn extract_model_transform(
+    md: &ModelFnDecl,
+    spec_call_args: &[FormalExpr],
+    entry_env: &SymEnv,
+) -> Option<ModelTransform> {
     let body = md.body.as_ref()?;
+    let mut param_subst: BTreeMap<String, FormalExpr> = BTreeMap::new();
+    for ((pname, _), aexpr) in md.params.iter().zip(spec_call_args.iter()) {
+        param_subst.insert(pname.clone(), aexpr.clone());
+    }
+    let seq_param_name = md.params.first().map(|(n, _)| n.as_str());
+
     match body {
         FormalExpr::MethodCall {
             receiver,
@@ -832,43 +1079,100 @@ fn extract_model_transform(md: &ModelFnDecl) -> Option<ModelTransform> {
             args,
         } if method == "map" && args.len() == 1 => {
             let field = extract_lambda_field(&args[0])?;
-            // Check if receiver is `xs.filter(x => pred(x, ...))`.
-            if let FormalExpr::MethodCall {
-                method: r_method,
-                args: r_args,
-                ..
-            } = receiver.as_ref()
-                && r_method == "filter"
-                && r_args.len() == 1
-                && let Some(pred) = extract_lambda_pred_fn(&r_args[0])
-            {
-                let tag = format!(
-                    "filter_{}_map_{}",
-                    sanitize_smt_ident(&pred),
-                    sanitize_smt_ident(&field)
-                );
-                return Some(ModelTransform {
-                    op_tag: tag,
-                    filter_pred: Some(pred),
-                    map_field: Some(field),
-                    length_preserving: false,
-                });
+            match receiver.as_ref() {
+                // Direct `xs.map(r => r.field)` (ONLY when receiver is the sequence parameter!).
+                FormalExpr::Ident(rn) if seq_param_name.is_none_or(|sp| sp == rn.as_str()) => {
+                    let tag = format!("map_{}", sanitize_smt_ident(&field));
+                    Some(ModelTransform {
+                        op_tag: tag,
+                        filter_pred: None,
+                        filter_extra_args: Vec::new(),
+                        map_field: Some(field),
+                        length_preserving: true,
+                    })
+                }
+                // `xs.filter(lambda).map(r => r.field)`: NEVER silently drop `.filter(...)` to plain `map`!
+                FormalExpr::MethodCall {
+                    receiver: inner_r,
+                    method: r_method,
+                    args: r_args,
+                } if r_method == "filter" && r_args.len() == 1 => {
+                    let inner_is_seq_param = matches!(
+                        inner_r.as_ref(),
+                        FormalExpr::Ident(rn) if seq_param_name.is_none_or(|sp| sp == rn.as_str())
+                    );
+                    if !inner_is_seq_param {
+                        let sig = fnv1a_64_hex(&format!("{body:?}:{spec_call_args:?}"));
+                        return Some(ModelTransform {
+                            op_tag: format!("custom_model_{}_{sig}", sanitize_smt_ident(&md.name)),
+                            filter_pred: Some("<custom>".to_owned()),
+                            filter_extra_args: Vec::new(),
+                            map_field: Some(field),
+                            length_preserving: false,
+                        });
+                    }
+                    if let Some((pred, extra_exprs)) = extract_lambda_pred_call(&r_args[0]) {
+                        let extra_smts: Vec<String> = extra_exprs
+                            .iter()
+                            .map(|ae| {
+                                let sub = subst_formal_expr(ae, &param_subst);
+                                eval_model_arg_in_entry(&sub, entry_env)
+                            })
+                            .collect();
+                        let tag = build_filter_map_op_tag(&pred, &extra_smts, &field);
+                        Some(ModelTransform {
+                            op_tag: tag,
+                            filter_pred: Some(pred),
+                            filter_extra_args: extra_smts,
+                            map_field: Some(field),
+                            length_preserving: false,
+                        })
+                    } else {
+                        // Arbitrary filter lambda (e.g. `r => false`, `r => r.seq_no > 0`):
+                        // preserve exact AST fingerprint so it NEVER aliases plain `map_<field>`!
+                        let sub_filter = subst_formal_expr(&r_args[0], &param_subst);
+                        let sig = fnv1a_64_hex(&format!("{sub_filter:?}"));
+                        Some(ModelTransform {
+                            op_tag: format!("filter_expr_{sig}_map_{}", sanitize_smt_ident(&field)),
+                            filter_pred: Some(format!("expr_{sig}")),
+                            filter_extra_args: Vec::new(),
+                            map_field: Some(field),
+                            length_preserving: false,
+                        })
+                    }
+                }
+                // Any other receiver expression: distinct custom model tag (NEVER plain `map`!).
+                _ => {
+                    let sig = fnv1a_64_hex(&format!("{body:?}:{spec_call_args:?}"));
+                    Some(ModelTransform {
+                        op_tag: format!("custom_model_{}_{sig}", sanitize_smt_ident(&md.name)),
+                        filter_pred: Some("<custom>".to_owned()),
+                        filter_extra_args: Vec::new(),
+                        map_field: Some(field),
+                        length_preserving: false,
+                    })
+                }
             }
-            let tag = format!("map_{}", sanitize_smt_ident(&field));
+        }
+        FormalExpr::Ident(rn) if seq_param_name.is_none_or(|sp| sp == rn.as_str()) => {
             Some(ModelTransform {
-                op_tag: tag,
+                op_tag: "id".to_owned(),
                 filter_pred: None,
-                map_field: Some(field),
+                filter_extra_args: Vec::new(),
+                map_field: None,
                 length_preserving: true,
             })
         }
-        FormalExpr::Ident(_) => Some(ModelTransform {
-            op_tag: "id".to_owned(),
-            filter_pred: None,
-            map_field: None,
-            length_preserving: true,
-        }),
-        _ => None,
+        _ => {
+            let sig = fnv1a_64_hex(&format!("{body:?}:{spec_call_args:?}"));
+            Some(ModelTransform {
+                op_tag: format!("custom_model_{}_{sig}", sanitize_smt_ident(&md.name)),
+                filter_pred: Some("<custom>".to_owned()),
+                filter_extra_args: Vec::new(),
+                map_field: None,
+                length_preserving: false,
+            })
+        }
     }
 }
 
@@ -1032,7 +1336,7 @@ impl ObsFlags {
 }
 
 type VecSlot = (Local, Option<FieldIdx>);
-type FilterPredObs = (String, VecSlot, String);
+type FilterPredObs = (String, VecSlot, String, Vec<String>);
 type SliceVecInfo = (VecSlot, String, String, ModelTransform);
 type ElemFieldProj = (VecSlot, String, Option<String>);
 
@@ -1046,7 +1350,7 @@ struct ProtoExecState {
     len_of_slot: BTreeMap<Local, VecSlot>,
     /// Tracks locals holding an element borrowed from `(src_slot, index_smt)`.
     borrowed_elem: BTreeMap<Local, (VecSlot, String)>,
-    /// Tracks locals holding `pred_fn(borrowed_elem)`.
+    /// Tracks locals holding `pred_fn(borrowed_elem, extra_args...)`.
     filter_pred_local: BTreeMap<Local, FilterPredObs>,
     /// Tracks locals holding the Bool result of `is_cancelled()` (true => abort).
     cancel_check_locals: BTreeSet<Local>,
@@ -1091,13 +1395,13 @@ struct ProtoVerifierCtx<'a> {
     model_bindings: Vec<SpecModelBinding>,
     /// Extra `#spec` `ensures_cancel` clauses (e.g. `contribution(metrics.tasks_cancelled) == 1`).
     spec_ensures_cancel: Vec<FormalExpr>,
-    /// Expected ID expression SMT (if any protocol param is Int/u64, for validating guard callbacks!).
+    /// Expected ID expression SMT (explicitly derived from `assert arg == param` in `after`).
     expected_id_smt: Option<String>,
     /// Entry environment snapshot for `old(...)`.
     entry_env: SymEnv,
     /// Map from `Local` (param index) to its parameter name (for `Callee::DynSlot` matching).
     param_names: BTreeMap<Local, String>,
-    /// Params that are 1-arg bool guard callbacks (not observed by an `after` handler).
+    /// Params that are 1-arg bool guard callbacks (populated ONLY when `#spec` uses `inactive`).
     guard_cb_params: BTreeSet<Local>,
     /// Natural loop headers mapped to their loop block sets.
     natural_loops: BTreeMap<usize, BTreeSet<usize>>,
@@ -1107,6 +1411,8 @@ struct ProtoVerifierCtx<'a> {
     vcs: Vec<SmtVc>,
     vc_counter: usize,
     truncated: bool,
+    /// Fail-closed reason if any `#spec` / `#protocol` expression could not be lowered to SMT!
+    unsupported_reason: Option<String>,
 }
 
 impl<'a> ProtoVerifierCtx<'a> {
@@ -1141,11 +1447,23 @@ impl<'a> ProtoVerifierCtx<'a> {
         }
     }
 
-    fn matching_after_handlers(&self, callee: &Callee, env: &SymEnv) -> Vec<&'a AfterClause> {
+    fn matching_after_handlers(
+        &self,
+        callee: &Callee,
+        env: &SymEnv,
+        in_cleanup: bool,
+    ) -> Vec<&'a AfterClause> {
         self.machine
             .after_handlers
             .iter()
-            .filter(|h| self.callee_matches_name(callee, &h.callee, env))
+            .filter(|h| {
+                let phase_ok = match h.phase {
+                    AfterPhase::All => true,
+                    AfterPhase::Body => !in_cleanup,
+                    AfterPhase::Cleanup => in_cleanup,
+                };
+                phase_ok && self.callee_matches_name(callee, &h.callee, env)
+            })
             .collect()
     }
 
@@ -1176,36 +1494,37 @@ impl<'a> ProtoVerifierCtx<'a> {
 
     /// Evaluates a `#spec` expression (such as `old(req.gen)`, `want`, `result`, `!result`,
     /// `[]`, `cancelled || inactive || rejected`, `false`) in `(st, entry_env)`!
+    /// Fail-closed: NEVER falls back to `"true"`.
     fn eval_spec_expr(
         &self,
         expr: &FormalExpr,
         st: &mut ProtoExecState,
         ret_smt: Option<&str>,
-    ) -> String {
+    ) -> Result<String, String> {
         if is_empty_seq_expr(expr) {
-            return "(as seq.empty (Seq Int))".to_owned();
+            return Ok("(as seq.empty (Seq Int))".to_owned());
         }
         match expr {
-            FormalExpr::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
+            FormalExpr::Bool(b) => Ok(if *b { "true" } else { "false" }.to_owned()),
             FormalExpr::Int(v) => {
                 if *v < 0 {
-                    format!("(- {})", v.unsigned_abs())
+                    Ok(format!("(- {})", v.unsigned_abs()))
                 } else {
-                    v.to_string()
+                    Ok(v.to_string())
                 }
             }
             FormalExpr::Ident(id) => {
                 if id == "result" {
-                    return ret_smt.unwrap_or("result").to_owned();
+                    return Ok(ret_smt.unwrap_or("result").to_owned());
                 }
                 if id == "cancelled" {
-                    return st.obs.cancelled.clone();
+                    return Ok(st.obs.cancelled.clone());
                 }
                 if id == "inactive" {
-                    return st.obs.inactive.clone();
+                    return Ok(st.obs.inactive.clone());
                 }
                 if id == "rejected" {
-                    return st.obs.rejected.clone();
+                    return Ok(st.obs.rejected.clone());
                 }
                 // Check `#spec` `let` model bindings (e.g. `want = old(wanted(catalog.items.seq(), ...))`)!
                 if let Some(mb) = self.model_bindings.iter().find(|m| m.var_name == *id) {
@@ -1214,24 +1533,24 @@ impl<'a> ProtoVerifierCtx<'a> {
                         .declared
                         .entry(sym.clone())
                         .or_insert_with(|| "(Seq Int)".to_owned());
-                    return sym;
+                    return Ok(sym);
                 }
                 if let Some(let_e) = self.spec_let_exprs.get(id) {
                     return self.eval_spec_expr(let_e, st, ret_smt);
                 }
                 if let Some(gv) = st.ghost.get(id) {
-                    return gv.clone();
+                    return Ok(gv.clone());
                 }
                 if let Some(&loc) = st.env.name_to_local.get(id)
                     && let Some(sym) = st.env.local_expr.get(&loc)
                 {
-                    return sym.clone();
+                    return Ok(sym.clone());
                 }
                 st.env
                     .declared
                     .entry(id.clone())
                     .or_insert_with(|| "Int".to_owned());
-                id.clone()
+                Ok(id.clone())
             }
             FormalExpr::Old(inner) => self.eval_in_entry(inner, st),
             FormalExpr::Deref(inner) => self.eval_spec_expr(inner, st, ret_smt),
@@ -1241,19 +1560,19 @@ impl<'a> ProtoVerifierCtx<'a> {
                     && let Some(&fi) = st.env.adt_field_names.get(&(bloc, name.clone()))
                     && let Some(val) = st.env.field_expr.get(&(bloc, fi))
                 {
-                    return val.clone();
+                    return Ok(val.clone());
                 }
-                let b = self.eval_spec_expr(base, st, ret_smt);
+                let b = self.eval_spec_expr(base, st, ret_smt)?;
                 let sym = format!("{b}_{name}");
                 st.env
                     .declared
                     .entry(sym.clone())
                     .or_insert_with(|| "Int".to_owned());
-                sym
+                Ok(sym)
             }
             FormalExpr::Unary { op, expr } => {
-                let inner = self.eval_spec_expr(expr, st, ret_smt);
-                match op {
+                let inner = self.eval_spec_expr(expr, st, ret_smt)?;
+                Ok(match op {
                     FormalUnOp::Not => {
                         if inner == "true" {
                             "false".to_owned()
@@ -1264,12 +1583,12 @@ impl<'a> ProtoVerifierCtx<'a> {
                         }
                     }
                     FormalUnOp::Neg => format!("(- {inner})"),
-                }
+                })
             }
             FormalExpr::Binary { op, lhs, rhs } => {
-                let l = self.eval_spec_expr(lhs, st, ret_smt);
-                let r = self.eval_spec_expr(rhs, st, ret_smt);
-                match op {
+                let l = self.eval_spec_expr(lhs, st, ret_smt)?;
+                let r = self.eval_spec_expr(rhs, st, ret_smt)?;
+                Ok(match op {
                     FormalBinOp::Add => format!("(+ {l} {r})"),
                     FormalBinOp::Sub => format!("(- {l} {r})"),
                     FormalBinOp::Mul => format!("(* {l} {r})"),
@@ -1286,24 +1605,24 @@ impl<'a> ProtoVerifierCtx<'a> {
                     FormalBinOp::Or => format!("(or {l} {r})"),
                     FormalBinOp::Implies => format!("(=> {l} {r})"),
                     FormalBinOp::Iff => format!("(= {l} {r})"),
-                }
+                })
             }
             FormalExpr::If {
                 cond,
                 then_br,
                 else_br,
             } => {
-                let c = self.eval_spec_expr(cond, st, ret_smt);
+                let c = self.eval_spec_expr(cond, st, ret_smt)?;
                 if c == "true" {
                     self.eval_spec_expr(then_br, st, ret_smt)
                 } else if c == "false" {
                     self.eval_spec_expr(else_br, st, ret_smt)
                 } else {
-                    format!(
+                    Ok(format!(
                         "(ite {c} {} {})",
-                        self.eval_spec_expr(then_br, st, ret_smt),
-                        self.eval_spec_expr(else_br, st, ret_smt)
-                    )
+                        self.eval_spec_expr(then_br, st, ret_smt)?,
+                        self.eval_spec_expr(else_br, st, ret_smt)?
+                    ))
                 }
             }
             FormalExpr::MethodCall {
@@ -1311,26 +1630,26 @@ impl<'a> ProtoVerifierCtx<'a> {
                 method,
                 args,
             } => {
-                let r = self.eval_spec_expr(receiver, st, ret_smt);
+                let r = self.eval_spec_expr(receiver, st, ret_smt)?;
                 match method.as_str() {
-                    "seq" | "view" => r,
-                    "len" => format!("(seq.len {r})"),
-                    "is_prefix_of" if args.len() == 1 => {
-                        format!(
-                            "(seq.prefixof {r} {})",
-                            self.eval_spec_expr(&args[0], st, ret_smt)
-                        )
-                    }
-                    _ => r,
+                    "seq" | "view" if args.is_empty() => Ok(r),
+                    "len" if args.is_empty() => Ok(format!("(seq.len {r})")),
+                    "is_prefix_of" if args.len() == 1 => Ok(format!(
+                        "(seq.prefixof {r} {})",
+                        self.eval_spec_expr(&args[0], st, ret_smt)?
+                    )),
+                    _ => Err(format!(
+                        "unsupported `#spec` method call `.{method}(...)` in protocol lowering"
+                    )),
                 }
             }
             _ => eval_proto_expr(expr, &st.ghost),
         }
     }
 
-    fn eval_in_entry(&self, expr: &FormalExpr, st: &mut ProtoExecState) -> String {
+    fn eval_in_entry(&self, expr: &FormalExpr, st: &mut ProtoExecState) -> Result<String, String> {
         if is_empty_seq_expr(expr) {
-            return "(as seq.empty (Seq Int))".to_owned();
+            return Ok("(as seq.empty (Seq Int))".to_owned());
         }
         match expr {
             FormalExpr::Old(inner) | FormalExpr::Deref(inner) => self.eval_in_entry(inner, st),
@@ -1344,9 +1663,9 @@ impl<'a> ProtoVerifierCtx<'a> {
                             .entry(sym.clone())
                             .or_insert_with(|| s.clone());
                     }
-                    return sym.clone();
+                    return Ok(sym.clone());
                 }
-                id.clone()
+                Ok(id.clone())
             }
             FormalExpr::Field { base, name } => {
                 if let FormalExpr::Ident(bname) = base.as_ref()
@@ -1360,15 +1679,15 @@ impl<'a> ProtoVerifierCtx<'a> {
                             .entry(val.clone())
                             .or_insert_with(|| s.clone());
                     }
-                    return val.clone();
+                    return Ok(val.clone());
                 }
-                let b = self.eval_in_entry(base, st);
+                let b = self.eval_in_entry(base, st)?;
                 let sym = format!("{b}_{name}");
                 st.env
                     .declared
                     .entry(sym.clone())
                     .or_insert_with(|| "Int".to_owned());
-                sym
+                Ok(sym)
             }
             _ => self.eval_spec_expr(expr, st, None),
         }
@@ -1380,11 +1699,11 @@ impl<'a> ProtoVerifierCtx<'a> {
         &self,
         st: &mut ProtoExecState,
         ret_smt: Option<&str>,
-    ) -> BTreeMap<String, String> {
+    ) -> Result<BTreeMap<String, String>, String> {
         let mut penv = st.ghost.clone();
         for (pn, pt) in &self.machine.params {
             if let Some(arg_expr) = self.proto_arg_exprs.get(pn) {
-                let v = self.eval_spec_expr(arg_expr, st, ret_smt);
+                let v = self.eval_spec_expr(arg_expr, st, ret_smt)?;
                 penv.insert(pn.clone(), v);
             } else {
                 let s = smt_sort_from_ty_or_init(pt, None);
@@ -1392,7 +1711,7 @@ impl<'a> ProtoVerifierCtx<'a> {
                 penv.insert(pn.clone(), pn.clone());
             }
         }
-        penv
+        Ok(penv)
     }
 
     fn emit_vc(
@@ -1427,18 +1746,28 @@ impl<'a> ProtoVerifierCtx<'a> {
 
     /// Checks EVERY `proto.ensures` clause at a `Terminator::Return`!
     fn check_return_ensures(&mut self, st: &mut ProtoExecState, ret_smt: &str) {
-        let penv = self.build_proto_eval_env(st, Some(ret_smt));
+        let penv = match self.build_proto_eval_env(st, Some(ret_smt)) {
+            Ok(p) => p,
+            Err(err) => {
+                self.unsupported_reason = Some(err);
+                return;
+            }
+        };
         if self.machine.ensures.is_empty() {
             // Even an empty `#protocol` emits 1 explicit check (`true`) so 0-VC bypass never occurs.
             self.emit_vc("return_ensures_empty", st, &[], "true".to_owned(), true);
             return;
         }
-        let parts: Vec<String> = self
-            .machine
-            .ensures
-            .iter()
-            .map(|e| eval_proto_expr(e, &penv))
-            .collect();
+        let mut parts = Vec::with_capacity(self.machine.ensures.len());
+        for e in &self.machine.ensures {
+            match eval_proto_expr(e, &penv) {
+                Ok(s) => parts.push(s),
+                Err(err) => {
+                    self.unsupported_reason = Some(err);
+                    return;
+                }
+            }
+        }
         let concl = if parts.len() == 1 {
             parts[0].clone()
         } else {
@@ -1447,114 +1776,314 @@ impl<'a> ProtoVerifierCtx<'a> {
         self.emit_vc("return_ensures", st, &[], concl, true);
     }
 
-    /// Checks EVERY `proto.ensures_cancel` + `spec.ensures_cancel` clause at a suspension point
-    /// or cancel edge, including checking whether `defer` cleanup invokes any observed callback!
-    fn check_cancel_edge(&mut self, st: &mut ProtoExecState, cancel_bb: Option<usize>) {
-        // Check AST `defer` blocks AND IR cancel-unwind blocks for rogue observed callbacks!
-        let mut cleanup_called_cb = false;
-        if let Some(amod) = self.ast_mod {
-            let short_fn = self.func.name.rsplit('.').next().unwrap_or(&self.func.name);
-            for ah in &self.machine.after_handlers {
-                if ast_fn_defer_calls_ident(amod, short_fn, &ah.callee) {
-                    cleanup_called_cb = true;
+    /// Symbolically executes the actual cancel-cleanup CFG starting at `start_bb` with
+    /// `is_cancelled() == true`, tracking exact field writes (`+= 0`, `+= 1`, `+= 2`, repeated
+    /// writes, branches, `&mut` aliases) and cleanup-phase `after` handlers!
+    /// Returns a list of `(exit_state, path_extra_hyps)` for every reachable cleanup exit path.
+    fn run_cleanup_cfg_paths(
+        &mut self,
+        start_bb: usize,
+        init_st: &ProtoExecState,
+    ) -> Vec<ProtoExecState> {
+        let mut exits = Vec::new();
+        let mut stack: Vec<(usize, ProtoExecState, BTreeSet<usize>)> =
+            vec![(start_bb, init_st.clone(), BTreeSet::new())];
+        let mut steps = 0usize;
+        while let Some((bi, mut cst, mut visited)) = stack.pop() {
+            steps += 1;
+            if steps > 128 || !visited.insert(bi) {
+                self.truncated = true;
+                return exits;
+            }
+            let Some(blk) = self.func.body.blocks.get(bi) else {
+                exits.push(cst);
+                continue;
+            };
+            for inst in &blk.instructions {
+                if let InstructionKind::Assign { dest, value } = &inst.kind {
+                    cst.env.step_assign(dest, value);
                 }
             }
-        }
-        let mut cleanup_blocks = self.cancel_unwind_blocks.clone();
-        if let Some(cbb) = cancel_bb {
-            let mut q = VecDeque::new();
-            if cleanup_blocks.insert(cbb) {
-                q.push_back(cbb);
-            }
-            while let Some(bi) = q.pop_front() {
-                if let Some(blk) = self.func.body.blocks.get(bi) {
-                    for (_, tgt) in blk.terminator.edges() {
-                        if cleanup_blocks.insert(tgt.index()) {
-                            q.push_back(tgt.index());
+            match &blk.terminator {
+                Terminator::Return { .. } | Terminator::Unreachable | Terminator::Trap { .. } => {
+                    exits.push(cst);
+                }
+                Terminator::Goto { target } => {
+                    stack.push((target.index(), cst, visited));
+                }
+                Terminator::Assert {
+                    cond,
+                    expected,
+                    target,
+                    ..
+                } => {
+                    let c = cst.env.operand_smt(cond);
+                    cst.hyps
+                        .push(if *expected { c } else { format!("(not {c})") });
+                    stack.push((target.index(), cst, visited));
+                }
+                Terminator::Switch {
+                    discr,
+                    arms,
+                    otherwise,
+                } => {
+                    let d_smt = cst.env.operand_smt(discr);
+                    let is_bool = cst.env.is_bool_operand(discr);
+                    if is_bool && (d_smt == "true" || d_smt == "false") {
+                        let vt = d_smt == "true";
+                        let chosen = arms
+                            .iter()
+                            .find(|(v, _)| (*v != 0) == vt)
+                            .map(|(_, t)| t.index())
+                            .unwrap_or_else(|| otherwise.index());
+                        stack.push((chosen, cst, visited));
+                        continue;
+                    }
+                    for (val, tgt) in arms {
+                        let mut bst = cst.clone();
+                        if is_bool {
+                            bst.hyps.push(if *val != 0 {
+                                d_smt.clone()
+                            } else {
+                                format!("(not {d_smt})")
+                            });
+                        } else {
+                            bst.hyps.push(format!("(= {d_smt} {val})"));
+                        }
+                        stack.push((tgt.index(), bst, visited.clone()));
+                    }
+                    let mut est = cst;
+                    for (val, _) in arms {
+                        if is_bool {
+                            est.hyps.push(if *val == 0 {
+                                d_smt.clone()
+                            } else {
+                                format!("(not {d_smt})")
+                            });
+                        } else {
+                            est.hyps.push(format!("(not (= {d_smt} {val}))"));
                         }
                     }
+                    stack.push((otherwise.index(), est, visited));
                 }
-            }
-        }
-        for &bi in &cleanup_blocks {
-            if let Some(blk) = self.func.body.blocks.get(bi)
-                && let Terminator::Call { callee, .. } = &blk.terminator
-                && !self.matching_after_handlers(callee, &st.env).is_empty()
-            {
-                cleanup_called_cb = true;
-            }
-        }
-
-        let penv = self.build_proto_eval_env(st, None);
-        let mut concls = Vec::new();
-        for ce in &self.machine.ensures_cancel {
-            concls.push(eval_proto_expr(ce, &penv));
-        }
-        // If protocol has a Bool completion variable set in an `if` inside `after`, and did not
-        // write an explicit `ensures_cancel`, verify completion-atomicity (cannot cancel after
-        // firing a completion flag!).
-        if self.machine.ensures_cancel.is_empty() {
-            for (gn, gs, init_smt) in &self.machine.ghost_vars {
-                if gs == "Bool"
-                    && init_smt == "false"
-                    && let Some(cur) = st.ghost.get(gn)
-                    && cur != "false"
-                {
-                    // Check if `gn` is conditionally set to `true` inside an `after` handler
-                    // (e.g., `if last { finished = true }`).
-                    let set_in_nested_if = self
-                        .machine
-                        .after_handlers
-                        .iter()
-                        .any(|h| ghost_var_set_in_nested_if(&h.stmts, gn, 0));
-                    if set_in_nested_if {
-                        concls.push(format!("(not {cur})"));
+                Terminator::Call {
+                    callee,
+                    args,
+                    dest,
+                    target,
+                    ..
+                } => {
+                    // On a cancel edge, `is_cancelled()` is guaranteed `true`!
+                    if matches!(callee, Callee::Intrinsic(IntrinsicOp::AsyncIsCancelled)) {
+                        if let Some(dl) = dest.as_local() {
+                            cst.env.local_expr.insert(dl, "true".to_owned());
+                        }
+                        stack.push((target.index(), cst, visited));
+                        continue;
                     }
-                }
-            }
-        }
-        if cleanup_called_cb {
-            concls.push("false".to_owned());
-        }
-
-        // Handle `#spec` `ensures_cancel` (including `contribution(obj.field) == 1`)!
-        let mut extra_hyps = Vec::new();
-        for ce in &self.spec_ensures_cancel {
-            if let Some((cloc, cfi)) = resolve_contribution_target(ce, self.func, self.ir) {
-                let mut wrote_in_cleanup = false;
-                for &bi in &cleanup_blocks {
-                    if let Some(blk) = self.func.body.blocks.get(bi) {
-                        for inst in &blk.instructions {
-                            if let InstructionKind::Assign { dest, .. } = &inst.kind
-                                && dest.root == PlaceRoot::Local(cloc)
-                                && dest
-                                    .projections
-                                    .iter()
-                                    .any(|p| matches!(p, Projection::Field(fr) if fr.field == cfi))
-                            {
-                                wrote_in_cleanup = true;
+                    // Run any `after[phase=cleanup | all]` handlers observed during cleanup!
+                    let matched = self.matching_after_handlers(callee, &cst.env, true);
+                    if !matched.is_empty() {
+                        let arg_smts: Vec<String> =
+                            args.iter().map(|a| cst.env.operand_smt(a)).collect();
+                        let ret_sym = dest.as_local().map(|dl| cst.env.fresh_sym_for_local(dl));
+                        let mut penv = match self.build_proto_eval_env(&mut cst, None) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                self.unsupported_reason = Some(err);
+                                return exits;
+                            }
+                        };
+                        for h in &matched {
+                            let tr = match compile_after_transition(
+                                h,
+                                &penv,
+                                &arg_smts,
+                                ret_sym.as_deref(),
+                            ) {
+                                Ok(t) => t,
+                                Err(err) => {
+                                    self.unsupported_reason = Some(err);
+                                    return exits;
+                                }
+                            };
+                            for (guard, assert_smt) in tr.asserts {
+                                let concl = if guard == "true" {
+                                    assert_smt
+                                } else {
+                                    format!("(=> {guard} {assert_smt})")
+                                };
+                                self.emit_vc(
+                                    &format!("cleanup_after_{}", h.callee),
+                                    &cst,
+                                    &[],
+                                    concl,
+                                    true,
+                                );
+                            }
+                            penv = tr.next_state;
+                        }
+                        for (gn, _, _) in &self.machine.ghost_vars {
+                            if let Some(nv) = penv.get(gn) {
+                                cst.ghost.insert(gn.clone(), nv.clone());
                             }
                         }
+                        stack.push((target.index(), cst, visited));
+                        continue;
+                    }
+                    if let Some(dl) = dest.as_local() {
+                        cst.env.fresh_sym_for_local(dl);
+                    }
+                    stack.push((target.index(), cst, visited));
+                }
+            }
+        }
+        exits
+    }
+
+    /// Checks EVERY `proto.ensures_cancel` + `spec.ensures_cancel` clause at a suspension point
+    /// or cancel edge by symbolically executing the actual cleanup CFG (computing exact arithmetic
+    /// deltas `(- final_val entry_val)` for `contribution(...)` and executing cleanup observers!).
+    fn check_cancel_edge(&mut self, st: &mut ProtoExecState, cancel_bb: Option<usize>) {
+        // Determine cleanup CFG entry block (either the explicit `CallCancel` target or the
+        // entry root of `cancel_unwind_blocks`).
+        let cleanup_entry = cancel_bb.or_else(|| {
+            if self.cancel_unwind_blocks.is_empty() {
+                return None;
+            }
+            let mut inner_targets = BTreeSet::new();
+            for &bi in &self.cancel_unwind_blocks {
+                if let Some(blk) = self.func.body.blocks.get(bi) {
+                    for (_, tgt) in blk.terminator.edges() {
+                        if self.cancel_unwind_blocks.contains(&tgt.index()) {
+                            inner_targets.insert(tgt.index());
+                        }
                     }
                 }
-                let contrib_val = if wrote_in_cleanup { 1 } else { 0 };
-                let c_smt = eval_proto_expr(ce, &penv);
-                bind_contrib_symbols(ce, &penv, contrib_val, &mut st.env, &mut extra_hyps);
-                concls.push(c_smt);
-            } else {
-                concls.push(eval_proto_expr(ce, &penv));
+            }
+            self.cancel_unwind_blocks
+                .iter()
+                .copied()
+                .find(|b| !inner_targets.contains(b))
+                .or_else(|| self.cancel_unwind_blocks.iter().copied().next())
+        });
+
+        // Snapshot pre-cleanup field values for exact `contribution(obj.field)` arithmetic deltas!
+        let mut contrib_targets: Vec<(usize, Local, FieldIdx, String)> = Vec::new();
+        for (idx, ce) in self.spec_ensures_cancel.iter().enumerate() {
+            if let Some((cloc, cfi)) = resolve_contribution_target(ce, self.func, self.ir) {
+                let pre_val = st
+                    .env
+                    .field_expr
+                    .get(&(cloc, cfi))
+                    .cloned()
+                    .or_else(|| self.entry_env.field_expr.get(&(cloc, cfi)).cloned())
+                    .unwrap_or_else(|| format!("__field_{}_{}", cloc.index(), cfi.0));
+                contrib_targets.push((idx, cloc, cfi, pre_val));
             }
         }
 
-        if concls.is_empty() {
-            return;
-        }
-        let concl = if concls.len() == 1 {
-            concls[0].clone()
-        } else {
-            format!("(and {})", concls.join(" "))
+        // Symbolically execute the cleanup CFG (if present) or keep current state if no cleanup exists.
+        let exit_states = match cleanup_entry {
+            Some(entry_bb) => self.run_cleanup_cfg_paths(entry_bb, st),
+            None => vec![st.clone()],
         };
-        self.emit_vc("cancel_edge", st, &extra_hyps, concl, true);
+
+        // Also check AST `defer` blocks for calls to `after[phase=all]` observers that might not
+        // appear on a synthetic IR cancel edge.
+        let mut ast_defer_called_all_cb = false;
+        if cleanup_entry.is_none()
+            && let Some(amod) = self.ast_mod
+        {
+            let short_fn = self.func.name.rsplit('.').next().unwrap_or(&self.func.name);
+            for ah in &self.machine.after_handlers {
+                if ah.phase != AfterPhase::Body
+                    && ast_fn_defer_calls_ident(amod, short_fn, &ah.callee)
+                {
+                    ast_defer_called_all_cb = true;
+                }
+            }
+        }
+
+        for mut exit_st in exit_states {
+            let penv = match self.build_proto_eval_env(&mut exit_st, None) {
+                Ok(p) => p,
+                Err(err) => {
+                    self.unsupported_reason = Some(err);
+                    return;
+                }
+            };
+            let mut concls = Vec::new();
+            for ce in &self.machine.ensures_cancel {
+                match eval_proto_expr(ce, &penv) {
+                    Ok(s) => concls.push(s),
+                    Err(err) => {
+                        self.unsupported_reason = Some(err);
+                        return;
+                    }
+                }
+            }
+            if ast_defer_called_all_cb {
+                concls.push("false".to_owned());
+            }
+
+            let mut extra_hyps = Vec::new();
+            for (idx, ce) in self.spec_ensures_cancel.iter().enumerate() {
+                if let Some(&(_, cloc, cfi, ref pre_val)) =
+                    contrib_targets.iter().find(|(i, _, _, _)| *i == idx)
+                {
+                    let post_val = exit_st
+                        .env
+                        .field_expr
+                        .get(&(cloc, cfi))
+                        .cloned()
+                        .unwrap_or_else(|| pre_val.clone());
+                    // Exact arithmetic delta: `(- post_val pre_val)`!
+                    // Distinguishes `+= 0` (0), `+= 1` (1), `+= 2` (2), `+= 1; += 1` (2), and branches!
+                    let delta_smt = if post_val == *pre_val {
+                        "0".to_owned()
+                    } else {
+                        format!("(- {post_val} {pre_val})")
+                    };
+                    let c_smt = match eval_proto_expr(ce, &penv) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            self.unsupported_reason = Some(err);
+                            return;
+                        }
+                    };
+                    if let Err(err) = bind_contrib_symbols(
+                        ce,
+                        &penv,
+                        &delta_smt,
+                        &mut exit_st.env,
+                        &mut extra_hyps,
+                    ) {
+                        self.unsupported_reason = Some(err);
+                        return;
+                    }
+                    concls.push(c_smt);
+                } else {
+                    match eval_proto_expr(ce, &penv) {
+                        Ok(s) => concls.push(s),
+                        Err(err) => {
+                            self.unsupported_reason = Some(err);
+                            return;
+                        }
+                    }
+                }
+            }
+
+            if concls.is_empty() {
+                continue;
+            }
+            let concl = if concls.len() == 1 {
+                concls[0].clone()
+            } else {
+                format!("(and {})", concls.join(" "))
+            };
+            self.emit_vc("cancel_edge", &exit_st, &extra_hyps, concl, true);
+        }
     }
 
     /// Detects and soundly summarizes an inner data-building loop `while j < limit` that contains
@@ -1571,7 +2100,9 @@ impl<'a> ProtoVerifierCtx<'a> {
                 return None;
             }
             if let Terminator::Call { callee, .. } = &self.func.body.blocks[bi].terminator
-                && !self.matching_after_handlers(callee, &st.env).is_empty()
+                && !self
+                    .matching_after_handlers(callee, &st.env, false)
+                    .is_empty()
             {
                 return None;
             }
@@ -1850,7 +2381,13 @@ impl<'a> ProtoVerifierCtx<'a> {
                                     .next_back()
                                     .unwrap_or(&cf.name)
                                     .to_owned();
-                                ist.filter_pred_local.insert(dl, (pred_short, ss, ismt));
+                                let extra_args: Vec<String> = args
+                                    .iter()
+                                    .skip(1)
+                                    .map(|a| ist.env.operand_smt(a))
+                                    .collect();
+                                ist.filter_pred_local
+                                    .insert(dl, (pred_short, ss, ismt, extra_args));
                             }
                         }
                         _ => {}
@@ -1899,6 +2436,7 @@ impl<'a> ProtoVerifierCtx<'a> {
                 Some(ModelTransform {
                     op_tag: tag,
                     filter_pred: None,
+                    filter_extra_args: Vec::new(),
                     map_field: fname.clone(),
                     length_preserving: true,
                 })
@@ -1917,7 +2455,7 @@ impl<'a> ProtoVerifierCtx<'a> {
         }
 
         // Case B: 2-path `FilterMap` loop (`if pred(item, q) { batch.push(item.id) }`):
-        // One path pushes 1 element guarded by `pred(src[k])`, the other path pushes 0 elements!
+        // One path pushes 1 element guarded by `pred(src[k], extra_args...)`, the other path pushes 0 elements!
         if iter_results.len() == 2 {
             let push_path = iter_results.iter().find(|r| !r.pushes.is_empty())?;
             let skip_path = iter_results.iter().find(|r| r.pushes.is_empty());
@@ -1931,19 +2469,16 @@ impl<'a> ProtoVerifierCtx<'a> {
                 && push_path.pushes.len() == 1
                 && let Some((ss, ismt, fname)) = &push_path.pushes[0].field_proj
                 && *ismt == iter_k_sym
-                && let Some((pred_fn, p_ss, p_ismt)) = &push_path.pushes[0].guard_pred
+                && let Some((pred_fn, p_ss, p_ismt, extra_args)) = &push_path.pushes[0].guard_pred
                 && p_ss == ss
                 && *p_ismt == iter_k_sym
             {
                 let field = fname.clone().unwrap_or_else(|| "elem".to_owned());
-                let tag = format!(
-                    "filter_{}_map_{}",
-                    sanitize_smt_ident(pred_fn),
-                    sanitize_smt_ident(&field)
-                );
+                let tag = build_filter_map_op_tag(pred_fn, extra_args, &field);
                 Some(ModelTransform {
                     op_tag: tag,
                     filter_pred: Some(pred_fn.clone()),
+                    filter_extra_args: extra_args.clone(),
                     map_field: fname.clone(),
                     length_preserving: false,
                 })
@@ -2120,9 +2655,72 @@ impl<'a> ProtoVerifierCtx<'a> {
         let mut ghost_written: BTreeSet<String> = BTreeSet::new();
         for &bi in &loop_blocks {
             if let Terminator::Call { callee, .. } = &self.func.body.blocks[bi].terminator {
-                for h in self.matching_after_handlers(callee, &loop_alias_env) {
+                for h in self.matching_after_handlers(callee, &loop_alias_env, false) {
                     collect_written_ghost_vars(&h.stmts, &mut ghost_written);
                 }
+            }
+        }
+
+        // Compute the exact subset of `loop_blocks` that can reach `hdr` via a back-edge
+        // (i.e., excluding early-return-only blocks like `aborted = true; return false`).
+        let mut loop_preds: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        let mut back_srcs: Vec<usize> = Vec::new();
+        for &bi in &loop_blocks {
+            for (ek, tgt) in self.func.body.blocks[bi].terminator.edges() {
+                if ek == EdgeKind::CallCancel {
+                    continue;
+                }
+                let t = tgt.index();
+                if t == hdr {
+                    back_srcs.push(bi);
+                } else if loop_blocks.contains(&t) {
+                    loop_preds.entry(t).or_default().push(bi);
+                }
+            }
+        }
+        let mut can_reach_hdr: BTreeSet<usize> = BTreeSet::new();
+        let mut rq: VecDeque<usize> = VecDeque::new();
+        for src in back_srcs {
+            if can_reach_hdr.insert(src) {
+                rq.push_back(src);
+            }
+        }
+        while let Some(b) = rq.pop_front() {
+            if b == hdr {
+                continue;
+            }
+            if let Some(ps) = loop_preds.get(&b) {
+                for &p in ps {
+                    if can_reach_hdr.insert(p) {
+                        rq.push_back(p);
+                    }
+                }
+            }
+        }
+
+        // Sound complete loop write-set over ordinary locals & struct fields in `can_reach_hdr`!
+        let mut written_locals_in_cycle: BTreeSet<Local> = BTreeSet::new();
+        let mut written_fields_in_cycle: BTreeSet<(Local, FieldIdx)> = BTreeSet::new();
+        for &bi in &can_reach_hdr {
+            let blk = &self.func.body.blocks[bi];
+            for inst in &blk.instructions {
+                if let InstructionKind::Assign { dest, .. } = &inst.kind {
+                    if let Some(dl) = dest.as_local() {
+                        if dl != c_loc {
+                            written_locals_in_cycle.insert(dl);
+                        }
+                    } else if let PlaceRoot::Local(root) = dest.root
+                        && let Some(fi) = first_field_proj(dest)
+                    {
+                        written_fields_in_cycle.insert((root, fi));
+                    }
+                }
+            }
+            if let Terminator::Call { dest, .. } = &blk.terminator
+                && let Some(dl) = dest.as_local()
+                && dl != c_loc
+            {
+                written_locals_in_cycle.insert(dl);
             }
         }
 
@@ -2186,6 +2784,72 @@ impl<'a> ProtoVerifierCtx<'a> {
         inv_st.hyps.push(format!("(< {c_entry} {b_smt})"));
         inv_st.hyps.push(format!("(<= {c_entry} {pos_sym})"));
         inv_st.hyps.push(format!("(< {pos_sym} {b_smt})"));
+
+        // Soundly havoc ALL loop-mutated ordinary locals & fields unless every write in
+        // `can_reach_hdr` is provably self-preserving (matching `entry_val`), in which case
+        // keep `entry_val` AND verify `(= next_val entry_val)` via SMT on every back-edge!
+        let mut inv_local_framed: Vec<(Local, String)> = Vec::new();
+        for &ml in &written_locals_in_cycle {
+            let entry_val = st.env.local_expr.get(&ml).cloned();
+            let self_preserving = if let Some(ref ev) = entry_val {
+                let mut all_match = true;
+                for &bi in &can_reach_hdr {
+                    let blk = &self.func.body.blocks[bi];
+                    for inst in &blk.instructions {
+                        if let InstructionKind::Assign { dest, value } = &inst.kind
+                            && dest.as_local() == Some(ml)
+                        {
+                            let matches_ev = match value {
+                                Rvalue::Use(op @ Operand::Const(_)) => {
+                                    st.env.operand_smt(op) == *ev
+                                }
+                                Rvalue::Use(op @ (Operand::Copy(p) | Operand::Move(p))) => {
+                                    p.as_local().is_some_and(|sl| {
+                                        sl != c_loc
+                                            && !written_locals_in_cycle.contains(&sl)
+                                            && st.env.operand_smt(op) == *ev
+                                    })
+                                }
+                                _ => false,
+                            };
+                            if !matches_ev {
+                                all_match = false;
+                                break;
+                            }
+                        }
+                    }
+                    if let Terminator::Call { dest, .. } = &blk.terminator
+                        && dest.as_local() == Some(ml)
+                    {
+                        all_match = false;
+                    }
+                    if !all_match {
+                        break;
+                    }
+                }
+                all_match
+            } else {
+                false
+            };
+
+            if self_preserving && let Some(ev) = entry_val {
+                inv_st.env.local_expr.insert(ml, ev.clone());
+                inv_local_framed.push((ml, ev));
+            } else {
+                inv_st.env.fresh_sym_for_local(ml);
+                inv_st.len_of_slot.remove(&ml);
+                inv_st.borrowed_elem.remove(&ml);
+                inv_st.filter_pred_local.remove(&ml);
+                inv_st.cancel_check_locals.remove(&ml);
+                inv_st.guard_check_locals.remove(&ml);
+                inv_st.neg_of_local.remove(&ml);
+                inv_st.cb_result_locals.remove(&ml);
+                inv_st.slice_vec_info.remove(&ml);
+            }
+        }
+        for &(root, fi) in &written_fields_in_cycle {
+            inv_st.env.havoc_field(root, fi);
+        }
 
         // Save invariant formulas for checking Init + Preservation!
         let mut inv_ghost_entry: BTreeMap<String, String> = BTreeMap::new();
@@ -2262,6 +2926,7 @@ impl<'a> ProtoVerifierCtx<'a> {
             bound_smt: b_smt,
             int_lower_bounds: inv_int_lower_bounds,
             bool_framed: inv_bool_framed,
+            local_framed: inv_local_framed,
             seq_target: inv_seq_target,
         };
 
@@ -2310,6 +2975,11 @@ impl<'a> ProtoVerifierCtx<'a> {
                 for (gn, expected_b) in &lp.bool_framed {
                     if let Some(gv) = cont_st.ghost.get(gn) {
                         pres_concls.push(format!("(= {gv} {expected_b})"));
+                    }
+                }
+                for (ml, expected_val) in &lp.local_framed {
+                    if let Some(lv) = cont_st.env.local_expr.get(ml) {
+                        pres_concls.push(format!("(= {lv} {expected_val})"));
                     }
                 }
                 if let Some((gn, src_slot, tr)) = &lp.seq_target
@@ -2638,8 +3308,9 @@ impl<'a> ProtoVerifierCtx<'a> {
                     self.check_cancel_edge(&mut st, cancel.map(|c| c.index()));
                 }
 
-                // 2. Check if this call matches ANY `#protocol` `after` handler(s)!
-                let matched_handlers = self.matching_after_handlers(callee, &st.env);
+                // 2. Check if this call matches ANY `#protocol` `after` handler(s) for the current phase!
+                let in_cleanup = self.cancel_unwind_blocks.contains(&bi);
+                let matched_handlers = self.matching_after_handlers(callee, &st.env, in_cleanup);
                 if !matched_handlers.is_empty() {
                     let arg_smts: Vec<String> =
                         args.iter().map(|a| st.env.operand_smt(a)).collect();
@@ -2680,10 +3351,26 @@ impl<'a> ProtoVerifierCtx<'a> {
 
                         // Build protocol eval env (all protocol params + current ghost vars),
                         // run ALL matching `after` handlers in order, and immediately check EVERY assert!
-                        let mut penv = self.build_proto_eval_env(&mut bst, None);
+                        let mut penv = match self.build_proto_eval_env(&mut bst, None) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                self.unsupported_reason = Some(err);
+                                return;
+                            }
+                        };
                         for h in &matched_handlers {
-                            let tr =
-                                compile_after_transition(h, &penv, &arg_smts, ret_sym.as_deref());
+                            let tr = match compile_after_transition(
+                                h,
+                                &penv,
+                                &arg_smts,
+                                ret_sym.as_deref(),
+                            ) {
+                                Ok(t) => t,
+                                Err(err) => {
+                                    self.unsupported_reason = Some(err);
+                                    return;
+                                }
+                            };
                             for (guard, assert_smt) in tr.asserts {
                                 let concl = if guard == "true" {
                                     assert_smt
@@ -2781,6 +3468,7 @@ struct ActiveProtocolLoop {
     bound_smt: String,
     int_lower_bounds: Vec<(String, String)>,
     bool_framed: Vec<(String, String)>,
+    local_framed: Vec<(Local, String)>,
     seq_target: Option<(String, (Local, Option<FieldIdx>), ModelTransform)>,
 }
 
@@ -2803,29 +3491,6 @@ fn collect_written_ghost_vars(stmts: &[GhostStmt], out: &mut BTreeSet<String>) {
             GhostStmt::Assert(_) | GhostStmt::Consume(_) => {}
         }
     }
-}
-
-fn ghost_var_set_in_nested_if(stmts: &[GhostStmt], target: &str, depth: usize) -> bool {
-    for st in stmts {
-        match st {
-            GhostStmt::Assign { target: t, value }
-                if depth >= 1 && t == target && matches!(value, FormalExpr::Bool(true)) =>
-            {
-                return true;
-            }
-            GhostStmt::If {
-                then_stmts,
-                else_stmts,
-                ..
-            } if ghost_var_set_in_nested_if(then_stmts, target, depth + 1)
-                || ghost_var_set_in_nested_if(else_stmts, target, depth + 1) =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
 }
 
 fn first_field_proj(p: &Place) -> Option<FieldIdx> {
@@ -2993,25 +3658,26 @@ fn resolve_contribution_target(
 fn bind_contrib_symbols(
     e: &FormalExpr,
     env: &BTreeMap<String, String>,
-    val: i64,
+    val_smt: &str,
     sym_env: &mut SymEnv,
     hyps: &mut Vec<String>,
-) {
+) -> Result<(), String> {
     match e {
         FormalExpr::Contribution(inner) => {
-            let sym = format!("contrib_{}", eval_proto_expr(inner, env));
+            let sym = format!("contrib_{}", eval_proto_expr(inner, env)?);
             sym_env
                 .declared
                 .entry(sym.clone())
                 .or_insert_with(|| "Int".to_owned());
-            hyps.push(format!("(= {sym} {val})"));
+            hyps.push(format!("(= {sym} {val_smt})"));
+            Ok(())
         }
         FormalExpr::Binary { lhs, rhs, .. } => {
-            bind_contrib_symbols(lhs, env, val, sym_env, hyps);
-            bind_contrib_symbols(rhs, env, val, sym_env, hyps);
+            bind_contrib_symbols(lhs, env, val_smt, sym_env, hyps)?;
+            bind_contrib_symbols(rhs, env, val_smt, sym_env, hyps)
         }
-        FormalExpr::Unary { expr, .. } => bind_contrib_symbols(expr, env, val, sym_env, hyps),
-        _ => {}
+        FormalExpr::Unary { expr, .. } => bind_contrib_symbols(expr, env, val_smt, sym_env, hyps),
+        _ => Ok(()),
     }
 }
 
@@ -3152,6 +3818,117 @@ fn formal_expr_path_string(e: &FormalExpr) -> Option<String> {
     }
 }
 
+fn format_ir_region(r: Region) -> String {
+    match r {
+        Region::Static => "@static".to_owned(),
+        Region::Param(n) => format!("@r{n}"),
+        Region::Var(v) => format!("@rv{}", v.0),
+    }
+}
+
+fn formal_expr_mentions_ident(e: &FormalExpr, target: &str) -> bool {
+    match e {
+        FormalExpr::Ident(s) => s == target,
+        FormalExpr::Unary { expr, .. }
+        | FormalExpr::Old(expr)
+        | FormalExpr::Deref(expr)
+        | FormalExpr::Final(expr)
+        | FormalExpr::Contribution(expr) => formal_expr_mentions_ident(expr, target),
+        FormalExpr::Binary { lhs, rhs, .. } => {
+            formal_expr_mentions_ident(lhs, target) || formal_expr_mentions_ident(rhs, target)
+        }
+        FormalExpr::Field { base, .. } => formal_expr_mentions_ident(base, target),
+        FormalExpr::Index { base, index } => {
+            formal_expr_mentions_ident(base, target) || formal_expr_mentions_ident(index, target)
+        }
+        FormalExpr::Call { args, .. } => args.iter().any(|a| formal_expr_mentions_ident(a, target)),
+        FormalExpr::MethodCall { receiver, args, .. } => {
+            formal_expr_mentions_ident(receiver, target)
+                || args.iter().any(|a| formal_expr_mentions_ident(a, target))
+        }
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            formal_expr_mentions_ident(cond, target)
+                || formal_expr_mentions_ident(then_br, target)
+                || formal_expr_mentions_ident(else_br, target)
+        }
+        FormalExpr::ListLit(elems) => elems.iter().any(|x| formal_expr_mentions_ident(x, target)),
+        FormalExpr::Slice { base, start, end } => {
+            formal_expr_mentions_ident(base, target)
+                || start
+                    .as_deref()
+                    .is_some_and(|e| formal_expr_mentions_ident(e, target))
+                || end
+                    .as_deref()
+                    .is_some_and(|e| formal_expr_mentions_ident(e, target))
+        }
+        FormalExpr::Quant { body, .. } | FormalExpr::Lambda { body, .. } => {
+            formal_expr_mentions_ident(body, target)
+        }
+        FormalExpr::Int(_) | FormalExpr::Bool(_) | FormalExpr::Str(_) | FormalExpr::EmptySeq => {
+            false
+        }
+    }
+}
+
+/// Derives the protocol's expected session/generation ID parameter strictly from an explicit
+/// `assert <cb_arg> == <proto_param>` (or `<proto_param> == <cb_arg>`) inside an `after` handler,
+/// rather than blindly assuming the first `Int` parameter is an ID.
+fn find_after_id_param(
+    machine: &ProtocolMachine,
+    proto_arg_exprs: &BTreeMap<String, FormalExpr>,
+) -> Option<String> {
+    fn scan_stmts(
+        stmts: &[GhostStmt],
+        cb_params: &[String],
+        proto_arg_exprs: &BTreeMap<String, FormalExpr>,
+    ) -> Option<String> {
+        for st in stmts {
+            match st {
+                GhostStmt::Assert(FormalExpr::Binary {
+                    op: FormalBinOp::Eq,
+                    lhs,
+                    rhs,
+                }) => {
+                    if let (FormalExpr::Ident(a), FormalExpr::Ident(b)) =
+                        (lhs.as_ref(), rhs.as_ref())
+                    {
+                        if cb_params.iter().any(|p| p == a) && proto_arg_exprs.contains_key(b) {
+                            return Some(b.clone());
+                        }
+                        if cb_params.iter().any(|p| p == b) && proto_arg_exprs.contains_key(a) {
+                            return Some(a.clone());
+                        }
+                    }
+                }
+                GhostStmt::If {
+                    then_stmts,
+                    else_stmts,
+                    ..
+                } => {
+                    if let Some(found) = scan_stmts(then_stmts, cb_params, proto_arg_exprs)
+                        .or_else(|| scan_stmts(else_stmts, cb_params, proto_arg_exprs))
+                    {
+                        return Some(found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    for h in &machine.after_handlers {
+        if let Some(found) = scan_stmts(&h.stmts, &h.args, proto_arg_exprs) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 /// Extracts a function's `DomainReadFootprint` directly from its Body IR & explicit `stable` clauses.
 pub fn extract_domain_read_footprint(
     func: &Function,
@@ -3177,13 +3954,14 @@ pub fn extract_domain_read_footprint(
                 | Rvalue::Use(Operand::Copy(place) | Operand::Move(place)) = value
                 && let PlaceRoot::Local(loc) = place.root
                 && let Some(ld) = func.body.locals.get(loc.index())
-                && matches!(ir.tys.get(ld.ty), Some(TyKind::ScopePtr { .. }))
+                && let Some(TyKind::ScopePtr { region, .. }) = ir.tys.get(ld.ty)
                 && let Some(fi) = first_field_proj(place)
             {
+                let reg = format_ir_region(*region);
                 let base_name = ld.name.as_deref().unwrap_or("obj");
                 let fname =
                     field_name_for_adt_idx(ir, ld.ty, fi).unwrap_or_else(|| format!("f{}", fi.0));
-                read_scopes.insert(format!("@r0.{base_name}.{fname}"));
+                read_scopes.insert(format!("{reg}.{base_name}.{fname}"));
             }
         }
     }
@@ -3208,7 +3986,7 @@ pub fn verify_async_protocols(
     let mut total = audit_protocol_spec_clauses(spec, opts.solver, ledger);
     let ir = verified.module();
 
-    // Collect module-wide host-written scopes for 2-step domain stability.
+    // Collect module-wide host-written scopes for 2-step domain stability using real IR `Region`.
     let mut host_written_scopes: BTreeSet<String> = BTreeSet::new();
     for f in &ir.functions {
         for blk in &f.body.blocks {
@@ -3216,13 +3994,14 @@ pub fn verify_async_protocols(
                 if let InstructionKind::Assign { dest, .. } = &inst.kind
                     && let PlaceRoot::Local(loc) = dest.root
                     && let Some(ld) = f.body.locals.get(loc.index())
-                    && matches!(ir.tys.get(ld.ty), Some(TyKind::ScopePtr { .. }))
+                    && let Some(TyKind::ScopePtr { region, .. }) = ir.tys.get(ld.ty)
                     && let Some(fi) = first_field_proj(dest)
                 {
+                    let reg = format_ir_region(*region);
                     let base_name = ld.name.as_deref().unwrap_or("obj");
                     let fname = field_name_for_adt_idx(ir, ld.ty, fi)
                         .unwrap_or_else(|| format!("f{}", fi.0));
-                    host_written_scopes.insert(format!("@r0.{base_name}.{fname}"));
+                    host_written_scopes.insert(format!("{reg}.{base_name}.{fname}"));
                 }
             }
         }
@@ -3277,6 +4056,7 @@ pub fn verify_async_protocols(
         }
 
         // 2. Collect `#spec` `let` bindings & model transforms + `ensures_cancel`.
+        let fn_entry_env = SymEnv::from_function(func, ir);
         let mut spec_let_exprs: BTreeMap<String, FormalExpr> = BTreeMap::new();
         let mut model_bindings: Vec<SpecModelBinding> = Vec::new();
         let mut spec_ensures_cancel: Vec<FormalExpr> = Vec::new();
@@ -3291,7 +4071,7 @@ pub fn verify_async_protocols(
                     };
                     if let FormalExpr::Call { callee, args } = inner
                         && let Some(md) = spec.models.iter().find(|m| m.name == *callee)
-                        && let Some(tr) = extract_model_transform(md)
+                        && let Some(tr) = extract_model_transform(md, args, &fn_entry_env)
                         && let Some(a0) = args.first()
                         && let Some(src_slot) = resolve_vec_source_slot(a0, func, ir)
                     {
@@ -3343,7 +4123,7 @@ pub fn verify_async_protocols(
                 }
             }
 
-            let entry_env = SymEnv::from_function(func, ir);
+            let entry_env = fn_entry_env.clone();
             let mut param_names: BTreeMap<Local, String> = BTreeMap::new();
             let mut guard_cb_params: BTreeSet<Local> = BTreeSet::new();
             let observed_callees: BTreeSet<&str> = machine
@@ -3351,6 +4131,9 @@ pub fn verify_async_protocols(
                 .iter()
                 .map(|h| h.callee.as_str())
                 .collect();
+            let proto_uses_inactive = proto_args
+                .iter()
+                .any(|(_, aexpr)| formal_expr_mentions_ident(aexpr, "inactive"));
             for (i, ld) in func
                 .body
                 .locals
@@ -3361,15 +4144,51 @@ pub fn verify_async_protocols(
                 let loc = Local::from_index(i);
                 if let Some(n) = &ld.name {
                     param_names.insert(loc, n.clone());
-                    if !observed_callees.contains(n.as_str()) && is_dyn_fn_ty(&ir.tys, ld.ty) {
+                    if proto_uses_inactive
+                        && !observed_callees.contains(n.as_str())
+                        && is_dyn_fn_ty(&ir.tys, ld.ty)
+                    {
                         guard_cb_params.insert(loc);
                     }
                 }
             }
 
-            // Determine expected ID SMT expr (if protocol has an Int/u64 param bound in `#spec`)
-            // so guard callbacks (`is_gen_active(arg)` / `is_stream_open(arg)`) only set `inactive`
-            // when called with the actual expected ID!
+            // P0-6: Strictly verify that the `satisfies` target `<cb_name>` actually exists
+            // as a parameter of `func` (or callable in `ir`) AND participates in `machine`!
+            let cb_exists_in_fn = param_names.values().any(|n| n == cb_name)
+                || ir
+                    .functions
+                    .iter()
+                    .any(|f| f.name == cb_name || f.name.rsplit('.').next() == Some(cb_name));
+            let cb_bound_in_proto =
+                observed_callees.is_empty() || observed_callees.contains(cb_name);
+            if !cb_exists_in_fn || !cb_bound_in_proto {
+                let reason = if !cb_exists_in_fn {
+                    format!(
+                        "protocol target `{cb_name}` in `#spec {target_name}` does not exist in `{}`",
+                        func.name
+                    )
+                } else {
+                    format!(
+                        "protocol target `{cb_name}` in `#spec {target_name}` is not observed by any `after` handler in `#protocol {proto_name}`"
+                    )
+                };
+                ledger.record_obligation(
+                    sat_ob.clone(),
+                    "async-protocol",
+                    ObligationStatus::Failed,
+                    reason.clone(),
+                    None,
+                );
+                ledger.failures.push(FailureRecord {
+                    obligation: sat_ob,
+                    phase: "async-protocol".to_owned(),
+                    reason,
+                    counterexample: None,
+                });
+                continue;
+            }
+
             let mut init_st = ProtoExecState {
                 env: entry_env.clone(),
                 ghost: BTreeMap::new(),
@@ -3407,20 +4226,41 @@ pub fn verify_async_protocols(
                 vcs: Vec::new(),
                 vc_counter: 0,
                 truncated: false,
+                unsupported_reason: None,
             };
-            // Resolve first integer-typed protocol parameter as expected ID for guard-callback checks.
-            for (pn, pt) in &machine.params {
-                if smt_sort_from_ty_or_init(pt, None) == "Int"
-                    && let Some(aexpr) = proto_arg_exprs.get(pn)
-                {
-                    ctx.expected_id_smt = Some(ctx.eval_in_entry(aexpr, &mut init_st));
-                    break;
+            // P1-2: Derive expected ID SMT expr ONLY from a protocol parameter explicitly
+            // compared against a callback argument inside an `after` handler (`assert arg == param`).
+            if let Some(id_param) = find_after_id_param(&machine, &proto_arg_exprs)
+                && let Some(aexpr) = proto_arg_exprs.get(&id_param)
+            {
+                match ctx.eval_in_entry(aexpr, &mut init_st) {
+                    Ok(id_smt) => ctx.expected_id_smt = Some(id_smt),
+                    Err(err) => ctx.unsupported_reason = Some(err),
                 }
             }
 
-            ctx.walk_cfg(0, init_st, 0, None);
+            if ctx.unsupported_reason.is_none() {
+                ctx.walk_cfg(0, init_st, 0, None);
+            }
 
-            // Fail-closed: 0 generated VCs or truncated exploration MUST NEVER return Proved!
+            // Fail-closed: unsupported expressions, 0 generated VCs, or truncated exploration
+            // MUST NEVER return Proved!
+            if let Some(err) = ctx.unsupported_reason {
+                ledger.record_obligation(
+                    sat_ob.clone(),
+                    "async-protocol",
+                    ObligationStatus::Unsupported,
+                    err.clone(),
+                    None,
+                );
+                ledger.failures.push(FailureRecord {
+                    obligation: sat_ob,
+                    phase: "async-protocol".to_owned(),
+                    reason: err,
+                    counterexample: None,
+                });
+                continue;
+            }
             if ctx.vcs.is_empty() || ctx.truncated {
                 let status = if ctx.truncated {
                     ObligationStatus::Truncated
@@ -3614,5 +4454,179 @@ mod tests {
             explicit_stable_clauses: vec!["items".to_owned()],
         };
         assert!(check_domain_stability(&fp_bare_ok, &bare_writes).is_ok());
+    }
+
+    #[test]
+    fn p0_8_extract_domain_read_footprint_uses_real_ir_regions() {
+        use zil_base::{FileId, Span};
+        use zil_ir::body::{
+            AdtDef, AdtKind, Block, Body, FieldDef, FieldRef, FnRole, FnSig, GenericArgs,
+            Instruction, LocalDecl, Module as IrModule, Mutability, ParamEnv, Place, PlaceRoot,
+            Projection, Region, ResumeMode, Rvalue, ScopeAddr, TyKind, TyTable, VariantDef,
+            VariantIdx,
+        };
+
+        let mut tys = TyTable::new();
+        let ty_i64 = tys.intern(TyKind::Int(zil_ir::body::IntTy::I64));
+        let ty_unit = tys.intern(TyKind::Unit);
+        let empty_args = tys.intern_args(GenericArgs {
+            tys: Vec::new(),
+            regions: Vec::new(),
+        });
+        let adt_id = tys.add_adt(AdtDef {
+            name: "Catalog".to_owned(),
+            kind: AdtKind::Record,
+            type_params: 0,
+            region_params: 0,
+            variants: vec![VariantDef {
+                name: "Catalog".to_owned(),
+                fields: vec![FieldDef {
+                    name: "items".to_owned(),
+                    ty: ty_i64,
+                }],
+            }],
+            user_drop: false,
+            scope_addr: None,
+            is_linear: false,
+            not_send: false,
+            not_share: false,
+        });
+        let ty_cat = tys.intern(TyKind::Adt {
+            adt: adt_id,
+            args: empty_args,
+        });
+        let ty_scope_r0 = tys.intern(TyKind::ScopePtr {
+            region: Region::Param(0),
+            addr: ScopeAddr::Native,
+            pointee: ty_cat,
+        });
+        let ty_scope_r1 = tys.intern(TyKind::ScopePtr {
+            region: Region::Param(1),
+            addr: ScopeAddr::Native,
+            pointee: ty_cat,
+        });
+        let ty_ref_i64 = tys.intern(TyKind::Ref {
+            region: Region::Param(0),
+            mutability: Mutability::Shared,
+            pointee: ty_i64,
+        });
+
+        let dummy_span = Span::new(FileId(0), 0, 0);
+        let func = Function {
+            name: "cross_region_reader".to_owned(),
+            sig: FnSig {
+                params: vec![ty_scope_r0, ty_scope_r1],
+                result: ty_unit,
+                type_params: 0,
+                region_params: 2,
+                role: FnRole::Normal,
+                resume_mode: ResumeMode::Local,
+                state_contracts: Vec::new(),
+            },
+            body: Body {
+                param_count: 2,
+                locals: vec![
+                    LocalDecl {
+                        ty: ty_scope_r0,
+                        name: Some("cat_a".to_owned()),
+                    },
+                    LocalDecl {
+                        ty: ty_scope_r1,
+                        name: Some("cat_b".to_owned()),
+                    },
+                    LocalDecl {
+                        ty: ty_ref_i64,
+                        name: None,
+                    },
+                    LocalDecl {
+                        ty: ty_ref_i64,
+                        name: None,
+                    },
+                ],
+                captures: Vec::new(),
+                closure: None,
+                result: ty_unit,
+                param_env: ParamEnv::default(),
+                drop_flags: Vec::new(),
+                blocks: vec![Block {
+                    instructions: vec![
+                        Instruction {
+                            kind: InstructionKind::Assign {
+                                dest: Place::local(Local(2)),
+                                value: Rvalue::Ref {
+                                    region: Region::Param(0),
+                                    mutability: Mutability::Shared,
+                                    place: Place {
+                                        root: PlaceRoot::Local(Local(0)),
+                                        projections: vec![Projection::Field(FieldRef {
+                                            adt: adt_id,
+                                            variant: VariantIdx(0),
+                                            field: FieldIdx(0),
+                                            args: empty_args,
+                                        })],
+                                    },
+                                },
+                            },
+                            span: dummy_span,
+                        },
+                        Instruction {
+                            kind: InstructionKind::Assign {
+                                dest: Place::local(Local(3)),
+                                value: Rvalue::Ref {
+                                    region: Region::Param(1),
+                                    mutability: Mutability::Shared,
+                                    place: Place {
+                                        root: PlaceRoot::Local(Local(1)),
+                                        projections: vec![Projection::Field(FieldRef {
+                                            adt: adt_id,
+                                            variant: VariantIdx(0),
+                                            field: FieldIdx(0),
+                                            args: empty_args,
+                                        })],
+                                    },
+                                },
+                            },
+                            span: dummy_span,
+                        },
+                    ],
+                    terminator: Terminator::Return {
+                        value: Operand::Const(zil_ir::body::ConstValue::Unit),
+                    },
+                    terminator_span: dummy_span,
+                }],
+            },
+        };
+        let ir = IrModule {
+            tys,
+            functions: vec![func.clone()],
+            foreigns: Vec::new(),
+            statics: Vec::new(),
+            dyn_impls: Vec::new(),
+        };
+        let fp = extract_domain_read_footprint(&func, &ir, vec!["@r0.cat_b.items".to_owned()]);
+        assert!(
+            fp.read_scopes.contains("@r0.cat_a.items"),
+            "expected `@r0.cat_a.items`, got {:?}",
+            fp.read_scopes
+        );
+        assert!(
+            fp.read_scopes.contains("@r1.cat_b.items"),
+            "expected `@r1.cat_b.items` (NOT collapsed to `@r0`!), got {:?}",
+            fp.read_scopes
+        );
+
+        let mut writes = BTreeSet::new();
+        writes.insert("@r1.cat_b.items".to_owned());
+        let mut fp_susp = fp;
+        fp_susp.has_suspend_point = true;
+        assert!(
+            check_domain_stability(&fp_susp, &writes).is_err(),
+            "`stable @r0.cat_b.items` MUST NOT cover `@r1.cat_b.items`!"
+        );
+        fp_susp.explicit_stable_clauses = vec!["@r1.cat_b.items".to_owned()];
+        assert!(
+            check_domain_stability(&fp_susp, &writes).is_ok(),
+            "`stable @r1.cat_b.items` must cover `@r1.cat_b.items`"
+        );
     }
 }

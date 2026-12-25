@@ -19,8 +19,8 @@
 use crate::classify::{FnSemanticProfile, classify_function};
 use crate::ledger::{FailureRecord, ObligationStatus, ProofRecord, TrustLedger, VerificationLevel};
 use crate::smt::{
-    SatStatus, SmtSolver, SmtVc, check_vc, encode_formal_expr_smt, smt_trunc_div, smt_trunc_rem,
-    smt_wrap_int,
+    SatStatus, SmtSolver, SmtVc, check_vc, smt_trunc_div, smt_trunc_rem, smt_wrap_int,
+    try_encode_formal_expr_smt,
 };
 use crate::spec_ir::SpecModule;
 use std::collections::{BTreeMap, BTreeSet};
@@ -315,7 +315,6 @@ pub fn verify_module_body_ir(
         let mut has_no_trap = false;
         let mut has_no_alloc = false;
         let mut has_no_oom = false;
-        let mut is_protocol_spec = false;
 
         for cl in &sp.clauses {
             match cl {
@@ -324,9 +323,6 @@ pub fn verify_module_body_ir(
                 FormalClause::NoTrap => has_no_trap = true,
                 FormalClause::NoAlloc => has_no_alloc = true,
                 FormalClause::NoOom => has_no_oom = true,
-                FormalClause::After(_)
-                | FormalClause::Satisfies { .. }
-                | FormalClause::EnsuresCancel(_) => is_protocol_spec = true,
                 _ => {}
             }
         }
@@ -451,10 +447,9 @@ pub fn verify_module_body_ir(
         }
 
         // 1c. Generic functional `requires => ensures` verification on Body IR!
-        //     Handles scalar functions, struct methods (`self.field`), `Vec<T>` sequences,
-        //     `old(...)`, pure `with sync` helpers, AND counting Vec-copy loops — ZERO
-        //     benchmark-specific function-name dispatch!
-        if !ensures.is_empty() && !is_protocol_spec && !profile.uses_unsafe_or_ffi {
+        //     Runs even when the same `#spec` also declares `#protocol` `satisfies` clauses
+        //     so ordinary functional postconditions compose naturally with protocol contracts!
+        if !ensures.is_empty() && !profile.uses_unsafe_or_ffi {
             verify_function_spec_body_ir(
                 func,
                 ir,
@@ -501,15 +496,20 @@ fn verify_inline_function_statements(
             .into_iter()
             .map(ToOwned::to_owned)
             .collect();
-        let ir_fn = resolve_ir_function(ir, &segs).ok().map(|(_, f)| f);
+        let resolved = resolve_ir_function(ir, &segs).ok();
+        let target_fid = resolved.map(|(fi, _)| fi);
+        let ir_fn = resolved.map(|(_, f)| f);
+
+        // Exact identity binding: collect `requires` ONLY from specs that resolve to the
+        // EXACT same IR `FuncId` (never short-name matching across free functions & methods!).
         let requires: Vec<FormalExpr> = spec
             .specs
             .iter()
-            .filter(|s| {
-                let t = s.target.join(".");
-                t == *fn_name
-                    || (s.target.len() == 1
-                        && split_path_segments(fn_name).last() == Some(&s.target[0].as_str()))
+            .filter(|s| match target_fid {
+                Some(fid) => resolve_ir_function(ir, &s.target)
+                    .ok()
+                    .is_some_and(|(sfi, _)| sfi == fid),
+                None => s.target.join(".") == *fn_name,
             })
             .flat_map(|s| s.clauses.iter())
             .filter_map(|c| match c {
@@ -529,6 +529,7 @@ fn verify_inline_function_statements(
                         ir_fn,
                         ir,
                         &requires,
+                        &rec.path_conds,
                         opts,
                         ledger,
                         auto_proof_lines,
@@ -554,8 +555,6 @@ fn verify_inline_function_statements(
                             counterexample: None,
                         });
                     } else {
-                        // Even inside a loop, an invariant must at least be satisfiable and
-                        // provable from entry preconditions (never silently accept `#invariant false`!).
                         check_inline_assertion(
                             &ob,
                             fn_name,
@@ -563,6 +562,7 @@ fn verify_inline_function_statements(
                             ir_fn,
                             ir,
                             &requires,
+                            &rec.path_conds,
                             opts,
                             ledger,
                             auto_proof_lines,
@@ -578,6 +578,7 @@ fn verify_inline_function_statements(
                         ir_fn,
                         ir,
                         &requires,
+                        &rec.path_conds,
                         opts,
                         ledger,
                         auto_proof_lines,
@@ -596,6 +597,7 @@ fn verify_inline_function_statements(
                             ir_fn,
                             ir,
                             &requires,
+                            &rec.path_conds,
                             opts,
                             ledger,
                             auto_proof_lines,
@@ -658,6 +660,7 @@ fn verify_inline_proof_block(
     ir_fn: Option<&Function>,
     ir: &IrModule,
     requires: &[FormalExpr],
+    path_conds: &[FormalExpr],
     opts: &VerifyOptions,
     ledger: &mut TrustLedger,
     auto_proof_lines: &mut usize,
@@ -712,6 +715,7 @@ fn verify_inline_proof_block(
             ir_fn,
             ir,
             requires,
+            path_conds,
             opts,
             ledger,
             auto_proof_lines,
@@ -742,6 +746,7 @@ fn check_inline_assertion(
     ir_fn: Option<&Function>,
     ir: &IrModule,
     requires: &[FormalExpr],
+    path_conds: &[FormalExpr],
     opts: &VerifyOptions,
     ledger: &mut TrustLedger,
     auto_proof_lines: &mut usize,
@@ -751,18 +756,50 @@ fn check_inline_assertion(
         .unwrap_or_default();
     let mut hyps = env.type_domain_hyps();
     for r in requires {
-        hyps.push(encode_formal_expr_smt(r));
+        match try_encode_formal_expr_smt(r) {
+            Ok(s) => hyps.push(s),
+            Err(err) => {
+                ledger.record_obligation(
+                    ob.to_owned(),
+                    "inline-stmt",
+                    ObligationStatus::Unsupported,
+                    format!("unsupported `requires` expression in `{fn_name}`: {err}"),
+                    None,
+                );
+                return;
+            }
+        }
     }
-    // Ensure any free identifiers mentioned in `expr` are declared in SMT.
+    for pc in path_conds {
+        if let Ok(s) = try_encode_formal_expr_smt(pc) {
+            hyps.push(s);
+        }
+    }
+    let concl = match try_encode_formal_expr_smt(expr) {
+        Ok(c) => c,
+        Err(err) => {
+            ledger.record_obligation(
+                ob.to_owned(),
+                "inline-stmt",
+                ObligationStatus::Unsupported,
+                format!("unsupported inline assertion expression in `{fn_name}`: {err}"),
+                None,
+            );
+            return;
+        }
+    };
+    // Ensure any free identifiers mentioned in `expr`/`requires`/`path_conds` are declared in SMT.
     let mut free = BTreeSet::new();
     collect_formal_idents(expr, &mut free);
     for r in requires {
         collect_formal_idents(r, &mut free);
     }
+    for pc in path_conds {
+        collect_formal_idents(pc, &mut free);
+    }
     for id in free {
         env.declared.entry(id).or_insert_with(|| "Int".to_owned());
     }
-    let concl = encode_formal_expr_smt(expr);
     let uses_seq = concl.contains("seq.") || hyps.iter().any(|h| h.contains("seq."));
     let vc = SmtVc {
         name: ob.to_owned(),
@@ -1003,7 +1040,10 @@ fn verify_checked_arith_no_trap(
     auto_proof_lines: &mut usize,
 ) -> bool {
     let base_env = SymEnv::from_function(func, ir);
-    let base_hyps: Vec<String> = requires.iter().map(encode_formal_expr_smt).collect();
+    let base_hyps: Vec<String> = requires
+        .iter()
+        .filter_map(|r| try_encode_formal_expr_smt(r).ok())
+        .collect();
     let (max_depth, max_paths) = if opts.level == VerificationLevel::Bounded {
         (opts.bounded_steps.clamp(8, 28), 32usize)
     } else {
@@ -1599,13 +1639,22 @@ struct VecCopyLoopSummary {
     exit_bb: usize,
     /// `(dst_target, push_vals_in_one_iter)`
     pushes: BTreeMap<(Local, Option<FieldIdx>), Vec<String>>,
-    /// Exact extra struct field writes `((base, field_idx), new_val_smt)` inside loop body.
-    extra_field_writes: Vec<((Local, FieldIdx), String)>,
+    /// Extra struct field writes `((base, field_idx), idempotent_val_or_none)` inside loop body.
+    /// `Some(val)` ONLY when `val` references ZERO symbols from the loop's complete write-set
+    /// `W = W_local ∪ W_field ∪ {iter_k_sym}` (provably idempotent across 1..N iterations);
+    /// `None` forces conservative havoc (e.g. `self.flag = !self.flag`, `self.count += 1`).
+    extra_field_writes: Vec<((Local, FieldIdx), Option<String>)>,
     src_seq_smt: String,
     bound_smt: String,
     counter_step_exact_plus_1: bool,
     iter_k_sym: String,
     loop_modified_locals: BTreeSet<Local>,
+}
+
+fn smt_expr_tokens(expr: &str) -> BTreeSet<&str> {
+    expr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 fn summarize_vec_counting_loop(
@@ -1808,6 +1857,39 @@ fn summarize_vec_counting_loop(
     let counter_step_exact_plus_1 =
         step_expr == format!("(+ {iter_k_sym} 1)") || step_expr == format!("(+ 1 {iter_k_sym})");
 
+    // Compute the complete SMT symbol write-set `W = W_local ∪ W_field ∪ {iter_k_sym}` of this loop!
+    // A single-iteration update `f := post_val` is sound for arbitrary non-empty iteration counts
+    // `n >= 1` ONLY when `post_val` depends on ZERO symbols in `W` (provably constant/idempotent,
+    // e.g. `self.searching = false`). Non-idempotent updates like `self.flag = !self.flag` or
+    // `self.count += 1` depend on `self_flag`/`self_count ∈ W` and MUST be conservatively havoced!
+    let mut written_smt_syms: BTreeSet<String> = BTreeSet::new();
+    written_smt_syms.insert(iter_k_sym.clone());
+    for &ml in &modified_locals {
+        if let Some(s) = env.local_expr.get(&ml) {
+            for tok in smt_expr_tokens(s) {
+                written_smt_syms.insert(tok.to_owned());
+            }
+        }
+    }
+    for (&(base, fi), post_val) in &iter_env.field_expr {
+        if pre_field_expr.get(&(base, fi)) != Some(post_val)
+            && let Some(pre_s) = pre_field_expr.get(&(base, fi))
+        {
+            for tok in smt_expr_tokens(pre_s) {
+                written_smt_syms.insert(tok.to_owned());
+            }
+        }
+    }
+    for &(base, fi_opt) in pushes.keys() {
+        if let Some(fi) = fi_opt
+            && let Some(pre_s) = pre_field_expr.get(&(base, fi))
+        {
+            for tok in smt_expr_tokens(pre_s) {
+                written_smt_syms.insert(tok.to_owned());
+            }
+        }
+    }
+
     // Record EVERY struct field mutated during the iteration (excluding Vec slots already in `pushes`).
     let mut extra_field_writes = Vec::new();
     for (&(base, fi), post_val) in &iter_env.field_expr {
@@ -1815,7 +1897,14 @@ fn summarize_vec_counting_loop(
             continue;
         }
         if pre_field_expr.get(&(base, fi)) != Some(post_val) {
-            extra_field_writes.push(((base, fi), post_val.clone()));
+            let depends_on_write_set = smt_expr_tokens(post_val)
+                .iter()
+                .any(|tok| written_smt_syms.contains(*tok));
+            if depends_on_write_set {
+                extra_field_writes.push(((base, fi), None));
+            } else {
+                extra_field_writes.push(((base, fi), Some(post_val.clone())));
+            }
         }
     }
 
@@ -1919,8 +2008,8 @@ fn verify_function_spec_body_ir(
                 encode_formal_in_env(req, &entry_env, &entry_env, ir, &mut work_env)
             {
                 hyps.push(r_smt);
-            } else {
-                hyps.push(encode_formal_expr_smt(req));
+            } else if let Ok(r_smt) = try_encode_formal_expr_smt(req) {
+                hyps.push(r_smt);
             }
         }
         hyps.extend(path_hyps.iter().cloned());
@@ -2452,12 +2541,16 @@ fn collect_symbolic_return_paths(
                     env1.write_vec_slot(slot, fresh_dst);
                 }
             }
-            // Apply EVERY extra struct field written during the loop body (e.g. `self.searching = false`)!
-            for ((base, fi), post_val) in summary.extra_field_writes {
-                if post_val.contains(&summary.iter_k_sym) {
-                    env1.havoc_field(base, fi);
-                } else {
-                    env1.field_expr.insert((base, fi), post_val);
+            // Apply EVERY extra struct field written during the loop body:
+            // keep only provably idempotent loop-invariant values; conservatively havoc all others!
+            for ((base, fi), idempotent_val) in summary.extra_field_writes {
+                match idempotent_val {
+                    Some(post_val) => {
+                        env1.field_expr.insert((base, fi), post_val);
+                    }
+                    None => {
+                        env1.havoc_field(base, fi);
+                    }
                 }
             }
             collect_symbolic_return_paths(
@@ -2915,7 +3008,7 @@ impl SymEnv {
         sym
     }
 
-    fn havoc_field(&mut self, base: Local, fi: FieldIdx) {
+    pub(crate) fn havoc_field(&mut self, base: Local, fi: FieldIdx) {
         self.counter += 1;
         let sym = format!("f_{}_{}_{}", base.0, fi.0, self.counter);
         let sort = self
