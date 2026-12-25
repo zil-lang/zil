@@ -23,7 +23,7 @@
 | **G7** | 外部接口、C ABI 与裸指针 | ✅ 已就绪 | `T^&`/`T~&`/`c_void`（含空指针 niche）、`trust {}`/`with trust`/`trust extern` 不可擦除调用合同、Linux SysV & Win64 MSVC C ABI、`c_with_callback`、`AsyncRegistration`（**G1.7 已合入**） | 保持零退化 | 跨线程借入捕获回调、非 x86_64 目标 ABI |
 | **G8** | 无色无栈异步与并发 | ✅ 已就绪 | 自动挂起推导（含分支作用域、直接表达式回调与 THIR 动态回调）、双 ABI 稳定帧、无锁 Vyukov M:N 调度与统一 Dekker / Waker `in_flight` 回收（**G8.8 已合入**）、`Chan`、`go`/`select`/`sync`/`for` `close`、词法串行执行器 `serial @w {}`（**G8.7 已合入**）、零堆/裸机/RAM 上界、仿射 `Mutex`/原子 | ZUI 真实事件循环集成验证 | 更复杂跨模块无栈组合与泛型并发派生细节 |
 | **G9** | 标准库与 ZUI | 🔄 0.10 深化 | `Vec`/`Pool`/`Cell`/UTF-8 & `Str<@a>`/`iter`（`Map<I, F>`/`Filter<I, F>`）/`cmp`（`Eq`/`Hash`/`Ord`）/`HashMap`/`HashSet`/`graph`/`buffered_io`/`fs`/`path`/`env`/`time`/异步 `net` TCP+UDP；软件 UI 核（**G9.7**）、`serial @w {}` ZUI 虚拟列表与真实窗口集成（**G9.8-A/B/C/E**）、`ui_font`/`ui_scene`（**G9.9**）与保留式 `WidgetHost` / `paint_dirty`（**G9.10 已合入**） | 保持稳定，待 `v0.10.0` 发版后继续 ZUI 上层组件与应用深化 | `G9.4–G9.6` ZUI（OS 窗口/GPU/字体/IME/应用层）、TLS/Unicode 排版 |
-| **G10** | 工具链、性能与产品交付 | 🔄 0.10 收口 | Linux x86_64 & Win64 双后端（LLVM 23 + Clang）、8 类日常应用、常驻/语义/对象缓存、`domain_borrow_deps`（**G10.9-D**）、精确 `!range`/调度快路径（**G10.9-P**）、细粒度增量失效与 SCC 记忆化（**G10.9**）、域擦除泛型代码共享与 CFG 域来源数据流（**G10.10 已合入**）、双平台 `v0.9.1` 发布 | 完成历史一致性清理后切 `release/0.10.0`，执行双平台联合验证、`Alpha Acceptance`、四组基准重采样与 `v0.10.0` 正式发版（**G10.8**） | LSP/格式化器/包生态、macOS/ARM64、`G10.6` 终态产品门（`1.0.0`） |
+| **G10** | 工具链、性能与产品交付 | 🔄 0.10 提速 | Linux x86_64 & Win64 双后端（LLVM 23 + Clang）、8 类日常应用、常驻/语义/对象缓存、`domain_borrow_deps`（**G10.9-D**）、精确 `!range`/调度快路径（**G10.9-P**）、细粒度增量失效与 SCC 记忆化（**G10.9**）、域擦除泛型代码共享与 CFG 域来源数据流（**G10.10 已合入**）、双平台 `v0.10.0` 发布（**G10.8 已发版**） | 以 `v0.10.0`（`fd29a73`）为冻结基线推进 **G10.11** 编译专项提速，随后补充学习资料/一页纸语法与 **G1.8** 查缺补漏 | LSP/格式化器/包生态、macOS/ARM64、`G10.6` 终态产品门（`1.0.0`） |
 
 ---
 
@@ -31,17 +31,17 @@
 
 | 编号 | 事项 | 分支 / PR | 当前状态 | 退出条件 |
 | --- | --- | --- | --- | --- |
-| **G1.8** | `0.10` 发版前历史 Conformance 13 项一致性清理（`CL04/10/12`、`RX15–19/21/28`、`RC05`、`PP07`、`SC04`）与复合返回值 `PoolKey` 来源专项核验 | 待建分支 | ⏸️ 就绪待启动（基于 `main@c8ab5ba`） | 对照现行 `_zil_design.md` 逐项裁决修正编译器或更新过时样例，双平台 CI 绿灯 |
-| **G10.8** | `v0.10.0` 里程碑联合验收与正式发版 | 待 **G1.8** 合入后切 `release/0.10.0` | ⏸️ 等待 **G1.8** 收口 | 双平台全量联合 CI、Alpha Acceptance 与性能重采样全部实测通过，签发双平台 `v0.10.0` |
+| **G10.11** | 编译专项提速（以 `v0.10.0` / `fd29a73` 为冻结基线，剖析并优化前端解析/类型推导/求解核验/代码生成编译耗时） | 待建分支 | ⏸️ 就绪待启动（基于 `v0.10.0` 基线） | 建立可复现编译耗时基准，落地关键热点优化且不弱化独立 `zil-check` 核验，双平台 CI 绿灯 |
 
 ---
 
-## 三、待办队列（`0.10` 路线，沿用 `G1`–`G10` 编号）
+## 三、待办队列（`0.10.x` / 后续演进，沿用 `G1`–`G10` 编号）
 
-### 下一阶段 — `v0.10.0` 发版后并行演进
+### `v0.10.0` 之后并行演进
 
 | 编号 | 事项 | 规划分支 | 核心范围 |
 | --- | --- | --- | --- |
+| **G1.8** | `0.10.x` 查缺补漏与文档补齐 | `fix/010-conformance-and-docs` | 历史 Conformance 13 项一致性清理、复合返回值 `PoolKey` 来源专项核验、学习资料与一页纸语法速查 |
 | **G9.11** | ZUI 正式组件库与应用深化 | `feat/011-zui-components` | 在 `ui_scene` + 保留式 `WidgetHost` + `serial @w {}` 之上扩充真实控件、IME/字体与端到端交互延迟优化 |
 
 ---
@@ -50,6 +50,7 @@
 
 | 完成项 | 关联域 | PR | 提交 |
 | --- | --- | --- | --- |
+| `v0.10.0`（`ZIL-0.10`）双平台正式发版：洁净环境 `E-SAFETY-SOLVE` 核验加固、文档收口与 Linux/Windows 双平台归档发布（`G10.8`） | G10 | [#273](https://github.com/zil-lang/zil/pull/273) / [`v0.10.0`](https://github.com/zil-lang/zil/releases/tag/v0.10.0) | `fd29a73` |
 | `0.10` 语法定稿、统一两阶段借用、跨任务 `PoolKey` 来源、Trait 区域/完整性校验、`trust` 合同与形式化接口（`G1.7`） | G1 / G2 / G3 / G7 | [#272](https://github.com/zil-lang/zil/pull/272) | `c8ab5ba` |
 | 统一块表达式 `BlockExpr`、强分号、`_ = expr;` 弃值、`#[must_use]`、显式 `.err(e)` 与 `:lbl` 跳出（`G1.6`） | G1 / G4 | [#271](https://github.com/zil-lang/zil/pull/271) | `c79a26c` |
 | 域擦除泛型代码共享、统一 CFG 域来源数据流（`break`/`continue`/`defer`）与 TBAA 别名加固（`G10.10`） | G10 / G3 | [#269](https://github.com/zil-lang/zil/pull/269) | `10a2e85` |
@@ -57,7 +58,6 @@
 | 细粒度增量失效：按 trait/type/blanket 分桶、私有方法遮蔽、数值后缀与 Tarjan SCC 记忆化（`G10.9`） | G10 / G6 | [#267](https://github.com/zil-lang/zil/pull/267) | `85c4c71` |
 | 保留式 ZUI：`WidgetHost` 稳定 Z 序、`paint_dirty` 直接索引 $O(N)$ 绘制、`Utf8TextBuffer` 与公平计时（`G9.10`） | G9 | [#268](https://github.com/zil-lang/zil/pull/268) | `70f83a4` |
 | 正式 ZUI 架构基础层：`ui_font` 5×7 字形图集、`ui_raster` 脏矩形绘制、`ui_scene` `i64` 边界原语（`G9.9`） | G9 | [#266](https://github.com/zil-lang/zil/pull/266) | `dbdc490` |
-| ZUI 真实窗口联合集成：`ListViewWidget` 真实行绑定、串行域坐标统一与 `600×360` 采样隔离（`G9.8-E`） | G9 / G8 | [#264](https://github.com/zil-lang/zil/pull/264) | `d078009` |
 
 ---
 
