@@ -221,24 +221,70 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let Some((target, region)) = self.resolve_go_task_scope(scope, span) else {
             return self.err_expr(span);
         };
-        let (closure_id, captures, res_ty) = match body {
-            ast::GoBody::Block(b) => self.infer_async_closure_block(b, span),
-            ast::GoBody::Expr(expr) => self.infer_go_expr(expr, span),
-        };
-        let task_ty = self.types.intern(TyData::Opaque(OpaqueKind::AsyncTask {
-            region,
-            result: res_ty,
-        }));
-        Expr {
-            kind: ExprKind::Go {
-                scope: target,
-                closure: closure_id,
-                captures,
+        match body {
+            ast::GoBody::Block(b) => {
+                let (closure_id, captures, res_ty) = self.infer_async_closure_block(b, span);
+                let task_ty = self.types.intern(TyData::Opaque(OpaqueKind::AsyncTask {
+                    region,
+                    result: res_ty,
+                }));
+                Expr {
+                    kind: ExprKind::Go {
+                        scope: target,
+                        closure: closure_id,
+                        captures,
+                    },
+                    ty: task_ty,
+                    span,
+                }
+            }
+            ast::GoBody::Expr(expr) => match self.infer_go_expr(expr, span) {
+                GoExprResult::Spawn {
+                    closure: closure_id,
+                    captures,
+                    res_ty,
+                } => {
+                    let task_ty = self.types.intern(TyData::Opaque(OpaqueKind::AsyncTask {
+                        region,
+                        result: res_ty,
+                    }));
+                    Expr {
+                        kind: ExprKind::Go {
+                            scope: target,
+                            closure: closure_id,
+                            captures,
+                        },
+                        ty: task_ty,
+                        span,
+                    }
+                }
+                GoExprResult::Diverging {
+                    captures,
+                    div_idx,
+                    res_ty,
+                } => {
+                    let task_ty = self.types.intern(TyData::Opaque(OpaqueKind::AsyncTask {
+                        region,
+                        result: res_ty,
+                    }));
+                    self.lower_diverging_task_launch(captures, div_idx, task_ty, span)
+                }
             },
-            ty: task_ty,
-            span,
         }
     }
+}
+
+enum GoExprResult {
+    Spawn {
+        closure: ClosureRef,
+        captures: Vec<Expr>,
+        res_ty: Ty,
+    },
+    Diverging {
+        captures: Vec<Expr>,
+        div_idx: usize,
+        res_ty: Ty,
+    },
 }
 
 /// Saved parent-task inference context while evaluating the outer syntactic call of `go <call>`.
@@ -273,9 +319,23 @@ pub(super) struct GoParentCallFrame {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GoCapUse {
     None,
-    Borrow { mutable: bool, ref_ty: Ty },
-    ClosureCall { mutable: bool },
+    Borrow {
+        mutable: bool,
+        ref_ty: Ty,
+        deref_count: usize,
+    },
+    ClosureCall {
+        mutable: bool,
+        deref_count: usize,
+    },
+    ReborrowRef,
     Direct,
+}
+
+#[derive(Clone, Copy)]
+enum HoistedGoCap {
+    Borrow { ref_ty: Ty, deref_count: usize },
+    ClosureCall { ref_ty: Ty, deref_count: usize },
 }
 
 impl GoParentSavedState {
@@ -490,7 +550,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
             }
             ExprKind::Borrow { mutable, place } => {
-                if let ExprKind::Capture(idx) = place.kind
+                let mut cur = place.as_ref();
+                let mut deref_count = 0usize;
+                while let ExprKind::Deref(inner) = &cur.kind {
+                    deref_count += 1;
+                    cur = inner.as_ref();
+                }
+                if let ExprKind::Capture(idx) = cur.kind
                     && let Some(slot) = uses.get_mut(idx as usize)
                 {
                     mark(
@@ -498,6 +564,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         GoCapUse::Borrow {
                             mutable: *mutable,
                             ref_ty: e.ty,
+                            deref_count,
                         },
                     );
                 } else {
@@ -509,7 +576,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 mode,
                 args,
             } => {
-                if let ExprKind::Capture(idx) = closure.kind
+                let mut cur = closure.as_ref();
+                let mut deref_count = 0usize;
+                while let ExprKind::Deref(inner) = &cur.kind {
+                    deref_count += 1;
+                    cur = inner.as_ref();
+                }
+                if let ExprKind::Capture(idx) = cur.kind
                     && matches!(
                         mode,
                         zil_ir::body::ClosureCallMode::Shared | zil_ir::body::ClosureCallMode::Mut
@@ -520,6 +593,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         slot,
                         GoCapUse::ClosureCall {
                             mutable: *mode == zil_ir::body::ClosureCallMode::Mut,
+                            deref_count,
                         },
                     );
                 } else {
@@ -559,10 +633,47 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
             }
             ExprKind::DynCall { object, args, .. } => {
-                Self::collect_go_cap_uses_expr(object, uses);
+                if let ExprKind::Capture(idx) = object.kind
+                    && let Some(slot) = uses.get_mut(idx as usize)
+                {
+                    mark(slot, GoCapUse::ReborrowRef);
+                } else {
+                    Self::collect_go_cap_uses_expr(object, uses);
+                }
                 for a in args {
                     Self::collect_go_cap_uses_expr(a, uses);
                 }
+            }
+            ExprKind::PoolPut { pool, value } => {
+                if let ExprKind::Capture(idx) = pool.kind
+                    && let Some(slot) = uses.get_mut(idx as usize)
+                {
+                    mark(slot, GoCapUse::ReborrowRef);
+                } else {
+                    Self::collect_go_cap_uses_expr(pool, uses);
+                }
+                Self::collect_go_cap_uses_expr(value, uses);
+            }
+            ExprKind::PoolGet { pool, key, mutable } => {
+                if *mutable
+                    && let ExprKind::Capture(idx) = pool.kind
+                    && let Some(slot) = uses.get_mut(idx as usize)
+                {
+                    mark(slot, GoCapUse::ReborrowRef);
+                } else {
+                    Self::collect_go_cap_uses_expr(pool, uses);
+                }
+                Self::collect_go_cap_uses_expr(key, uses);
+            }
+            ExprKind::PoolRemove { pool, key } => {
+                if let ExprKind::Capture(idx) = pool.kind
+                    && let Some(slot) = uses.get_mut(idx as usize)
+                {
+                    mark(slot, GoCapUse::ReborrowRef);
+                } else {
+                    Self::collect_go_cap_uses_expr(pool, uses);
+                }
+                Self::collect_go_cap_uses_expr(key, uses);
             }
             ExprKind::Block(stmts) => {
                 for s in stmts {
@@ -601,11 +712,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 Self::collect_go_cap_uses_expr(inner, uses);
             }
             ExprKind::Index { base: a, index: b }
-            | ExprKind::PoolPut { pool: a, value: b }
-            | ExprKind::PoolGet {
-                pool: a, key: b, ..
-            }
-            | ExprKind::PoolRemove { pool: a, key: b }
             | ExprKind::CellSet { cell: a, value: b }
             | ExprKind::CellReplace { cell: a, value: b }
             | ExprKind::PtrAdd { ptr: a, count: b }
@@ -690,11 +796,21 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
     }
 
-    fn rewrite_hoisted_go_caps_expr(e: &mut Expr, hoisted: &[Option<(bool, Ty)>]) {
+    fn rewrite_hoisted_go_caps_expr(e: &mut Expr, hoisted: &[Option<HoistedGoCap>]) {
         match &mut e.kind {
             ExprKind::Borrow { place, .. } => {
-                if let ExprKind::Capture(idx) = place.kind
-                    && let Some(Some((false, ref_ty))) = hoisted.get(idx as usize)
+                let mut cur = place.as_ref();
+                let mut deref_count = 0usize;
+                while let ExprKind::Deref(inner) = &cur.kind {
+                    deref_count += 1;
+                    cur = inner.as_ref();
+                }
+                if let ExprKind::Capture(idx) = cur.kind
+                    && let Some(Some(HoistedGoCap::Borrow {
+                        ref_ty,
+                        deref_count: expected,
+                    })) = hoisted.get(idx as usize)
+                    && deref_count == *expected
                 {
                     e.kind = ExprKind::Capture(idx);
                     e.ty = *ref_ty;
@@ -703,10 +819,25 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 Self::rewrite_hoisted_go_caps_expr(place, hoisted);
             }
             ExprKind::ClosureCall { closure, args, .. } => {
-                if let ExprKind::Capture(idx) = closure.kind
-                    && let Some(Some((true, ref_ty))) = hoisted.get(idx as usize)
+                let mut cur = closure.as_ref();
+                let mut deref_count = 0usize;
+                while let ExprKind::Deref(inner) = &cur.kind {
+                    deref_count += 1;
+                    cur = inner.as_ref();
+                }
+                if let ExprKind::Capture(idx) = cur.kind
+                    && let Some(Some(HoistedGoCap::ClosureCall {
+                        ref_ty,
+                        deref_count: expected,
+                    })) = hoisted.get(idx as usize)
+                    && deref_count == *expected
                 {
-                    closure.ty = *ref_ty;
+                    let cspan = closure.span;
+                    **closure = Expr {
+                        kind: ExprKind::Capture(idx),
+                        ty: *ref_ty,
+                        span: cspan,
+                    };
                 } else {
                     Self::rewrite_hoisted_go_caps_expr(closure, hoisted);
                 }
@@ -867,7 +998,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
     }
 
-    fn rewrite_hoisted_go_caps_stmt(s: &mut Stmt, hoisted: &[Option<(bool, Ty)>]) {
+    fn rewrite_hoisted_go_caps_stmt(s: &mut Stmt, hoisted: &[Option<HoistedGoCap>]) {
         match s {
             Stmt::Let { init, .. } | Stmt::Expr(init) => {
                 Self::rewrite_hoisted_go_caps_expr(init, hoisted);
@@ -876,16 +1007,69 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
     }
 
+    /// Lowers a `go <call>` or reserved task `.start(...)` whose parent-evaluated
+    /// operand at `div_idx` diverges (`Never`), preserving earlier operand evaluation
+    /// and LIFO cleanup without constructing a child task taking a `Never` capture.
+    fn lower_diverging_task_launch(
+        &mut self,
+        captures: Vec<Expr>,
+        div_idx: usize,
+        task_ty: Ty,
+        span: Span,
+    ) -> Expr {
+        let mut stmts = Vec::with_capacity(div_idx + 2);
+        let mut iter = captures.into_iter();
+        for idx in 0..div_idx {
+            if let Some(cap) = iter.next() {
+                let tmp_id = LocalId(self.locals.len() as u32);
+                let cty = cap.ty;
+                let cspan = cap.span;
+                self.locals.push(LocalInfo {
+                    name: format!("__go_div_cap_{idx}"),
+                    ty: cty,
+                    mutable: false,
+                    span: cspan,
+                });
+                stmts.push(Stmt::Let {
+                    pattern: Pat {
+                        kind: PatKind::Binding(tmp_id),
+                        ty: cty,
+                        span: cspan,
+                    },
+                    init: cap,
+                });
+            }
+        }
+        if let Some(div_cap) = iter.next() {
+            stmts.push(Stmt::Expr(div_cap));
+        }
+        stmts.push(Stmt::Expr(Expr {
+            kind: ExprKind::Trap,
+            ty: task_ty,
+            span,
+        }));
+        Expr {
+            kind: ExprKind::Block(stmts),
+            ty: task_ty,
+            span,
+        }
+    }
+
     /// Evaluates `go f(a, b)` callee/receiver and arguments in the parent task (`spec/async.md §65`)
     /// by fixing the parent/child boundary on the syntactic call BEFORE any desugaring
     /// (including parenthesized calls, constructors, numeric casts, and built-in methods).
-    fn infer_go_expr(&mut self, expr: &ast::Expr, span: Span) -> (ClosureRef, Vec<Expr>, Ty) {
+    fn infer_go_expr(&mut self, expr: &ast::Expr, span: Span) -> GoExprResult {
         let unwrapped = Self::peel_ast_groups(expr);
         let ast::ExprKind::Call {
             callee, arguments, ..
         } = &unwrapped.kind
         else {
-            return self.infer_async_closure_expr(expr, span, false);
+            let (closure, captures, res_ty) = self.infer_async_closure_expr(expr, span, false);
+            return GoExprResult::Spawn {
+                closure,
+                captures,
+                res_ty,
+            };
         };
 
         // Handle implicit method receiver `.m(...)` inside `impl` by desugaring to `self.m(...)`
@@ -1112,21 +1296,36 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let child_locals = child_state.locals;
         let mut captures = frame.captures;
 
-        // Hoist receiver/closure borrows (`s.run(...)`, `cb(...)`) from `Capture(i)` out into the
-        // parent capture expression when `captures[i]` is a real place, so `go s.run(x)` borrows
-        // `s` (`s^` / `s~`) rather than moving `s` by value.
+        // Hoist receiver/closure/argument borrows and reborrows (`s.run(...)`, `bump(p)`, `cb(...)`)
+        // from `Capture(i)` out into the parent capture expression when `captures[i]` is a real place,
+        // so `go s.run(x)` borrows `s` and `go bump(p)` reborrows `p.*~` instead of moving `p`.
         let mut uses = vec![GoCapUse::None; captures.len()];
         Self::collect_go_cap_uses_expr(&body_expr, &mut uses);
-        let mut hoisted: Vec<Option<(bool, Ty)>> = vec![None; captures.len()];
+        let mut hoisted: Vec<Option<HoistedGoCap>> = vec![None; captures.len()];
         let mut any_hoisted = false;
         for (i, use_kind) in uses.iter().enumerate() {
             if !is_place(&captures[i].kind) {
                 continue;
             }
             match *use_kind {
-                GoCapUse::Borrow { mutable, ref_ty } => {
-                    if mutable {
-                        self.check_mutable_place(&captures[i], "mutated");
+                GoCapUse::Borrow {
+                    mutable,
+                    ref_ty,
+                    deref_count,
+                } => {
+                    let mut pointees = Vec::with_capacity(deref_count);
+                    let mut cur_ty = captures[i].ty;
+                    for _ in 0..deref_count {
+                        let norm = self.normalize(cur_ty);
+                        if let TyData::Ref { pointee, .. } = *self.types.data(norm) {
+                            pointees.push(pointee);
+                            cur_ty = pointee;
+                        } else {
+                            break;
+                        }
+                    }
+                    if pointees.len() != deref_count {
+                        continue;
                     }
                     let cspan = captures[i].span;
                     let old = std::mem::replace(
@@ -1137,26 +1336,62 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             span: cspan,
                         },
                     );
+                    let mut place = old;
+                    for pt in pointees {
+                        place = Expr {
+                            kind: ExprKind::Deref(Box::new(place)),
+                            ty: pt,
+                            span: cspan,
+                        };
+                    }
+                    if mutable {
+                        self.check_mutable_place(&place, "mutated");
+                    }
                     captures[i] = Expr {
                         kind: ExprKind::Borrow {
                             mutable,
-                            place: Box::new(old),
+                            place: Box::new(place),
                         },
                         ty: ref_ty,
                         span: cspan,
                     };
-                    hoisted[i] = Some((false, ref_ty));
+                    hoisted[i] = Some(HoistedGoCap::Borrow {
+                        ref_ty,
+                        deref_count,
+                    });
                     any_hoisted = true;
                 }
-                GoCapUse::ClosureCall { mutable } => {
-                    if mutable {
-                        self.check_mutable_place(&captures[i], "mutated");
+                GoCapUse::ClosureCall {
+                    mutable,
+                    deref_count,
+                } => {
+                    let mut pointees = Vec::new();
+                    let mut cur_ty = captures[i].ty;
+                    let mut all_mut = true;
+                    loop {
+                        let norm = self.normalize(cur_ty);
+                        if let TyData::Ref {
+                            mutable: r_mut,
+                            pointee,
+                            ..
+                        } = *self.types.data(norm)
+                        {
+                            all_mut &= r_mut;
+                            pointees.push(pointee);
+                            cur_ty = pointee;
+                        } else {
+                            break;
+                        }
+                    }
+                    if !pointees.is_empty() && !all_mut {
+                        // Already a `Copy` shared reference (`c^`); no hoist needed.
+                        continue;
                     }
                     let cspan = captures[i].span;
                     let ref_ty = self.types.intern(TyData::Ref {
                         region: None,
                         mutable,
-                        pointee: captures[i].ty,
+                        pointee: cur_ty,
                     });
                     let old = std::mem::replace(
                         &mut captures[i],
@@ -1166,22 +1401,78 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             span: cspan,
                         },
                     );
+                    let mut place = old;
+                    for pt in pointees {
+                        place = Expr {
+                            kind: ExprKind::Deref(Box::new(place)),
+                            ty: pt,
+                            span: cspan,
+                        };
+                    }
+                    if mutable {
+                        self.check_mutable_place(&place, "mutated");
+                    }
                     captures[i] = Expr {
                         kind: ExprKind::Borrow {
                             mutable,
-                            place: Box::new(old),
+                            place: Box::new(place),
                         },
                         ty: ref_ty,
                         span: cspan,
                     };
-                    hoisted[i] = Some((true, ref_ty));
+                    hoisted[i] = Some(HoistedGoCap::ClosureCall {
+                        ref_ty,
+                        deref_count,
+                    });
                     any_hoisted = true;
+                }
+                GoCapUse::ReborrowRef => {
+                    let orig_ty = captures[i].ty;
+                    let norm = self.normalize(orig_ty);
+                    if let TyData::Ref {
+                        mutable: true,
+                        pointee,
+                        ..
+                    } = *self.types.data(norm)
+                    {
+                        let cspan = captures[i].span;
+                        let old = std::mem::replace(
+                            &mut captures[i],
+                            Expr {
+                                kind: ExprKind::Trap,
+                                ty: orig_ty,
+                                span: cspan,
+                            },
+                        );
+                        let place = Expr {
+                            kind: ExprKind::Deref(Box::new(old)),
+                            ty: pointee,
+                            span: cspan,
+                        };
+                        self.check_mutable_place(&place, "mutated");
+                        captures[i] = Expr {
+                            kind: ExprKind::Borrow {
+                                mutable: true,
+                                place: Box::new(place),
+                            },
+                            ty: orig_ty,
+                            span: cspan,
+                        };
+                    }
                 }
                 GoCapUse::None | GoCapUse::Direct => {}
             }
         }
         if any_hoisted {
             Self::rewrite_hoisted_go_caps_expr(&mut body_expr, &hoisted);
+        }
+
+        if let Some(div_idx) = captures.iter().position(|c| self.types.is_never(c.ty)) {
+            return GoExprResult::Diverging {
+                captures,
+                div_idx,
+                res_ty,
+            };
         }
 
         let capture_tys: Vec<Ty> = captures.iter().map(|c| c.ty).collect();
@@ -1200,7 +1491,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 span,
             },
         });
-        (cid, captures, res_ty)
+        GoExprResult::Spawn {
+            closure: cid,
+            captures,
+            res_ty,
+        }
     }
 
     /// Infers a `go { ... }` block as a zero-argument `FnOnce` closure that accepts
@@ -1742,6 +2037,18 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             checked_args.push(self.coerce_arg(v, *p, a.span));
         }
         let captures = checked_args;
+        if let Some(div_idx) = captures.iter().position(|c| self.types.is_never(c.ty)) {
+            let task_ty = self
+                .types
+                .intern(TyData::Opaque(OpaqueKind::AsyncTask { region, result }));
+            if is_place(&callee_expr.kind) {
+                return self.lower_diverging_task_launch(captures, div_idx, task_ty, span);
+            }
+            let mut all = Vec::with_capacity(captures.len() + 1);
+            all.push(callee_expr);
+            all.extend(captures);
+            return self.lower_diverging_task_launch(all, div_idx + 1, task_ty, span);
+        }
         let capture_tys: Vec<Ty> = captures.iter().map(|c| c.ty).collect();
         let cap_args: Vec<Expr> = captures
             .iter()
