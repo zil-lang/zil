@@ -133,6 +133,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::CtEval(_)
             | ExprKind::Tuple(_)
             | ExprKind::Array(_)
+            | ExprKind::ArrayRepeat(_)
             | ExprKind::Block(_)
             | ExprKind::LabeledBlock(_)
             | ExprKind::UnsafeBlock(_)
@@ -1410,6 +1411,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::Adt { .. }
             | ExprKind::Tuple(_)
             | ExprKind::Array(_)
+            | ExprKind::ArrayRepeat(_)
             | ExprKind::If { .. }
             | ExprKind::Match { .. }
             | ExprKind::Block(_)
@@ -1630,6 +1632,39 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 Rvalue::Aggregate {
                     kind: AggregateKind::Array { element },
                     operands: self.eval_operands(e.span, items),
+                }
+            }
+            ExprKind::ArrayRepeat(item) => {
+                const MAX_REPEAT_LEN: u32 = 65_536;
+                let ty = self.ty(e.ty, e.span);
+                if let TyKind::Array { element, length } = *self.tys().kind(ty) {
+                    if length > MAX_REPEAT_LEN {
+                        self.mono.diags.push(diag::error(
+                            diag::ARRAY_LENGTH,
+                            e.span,
+                            format!(
+                                "array repeat length {length} exceeds maximum capacity {MAX_REPEAT_LEN}"
+                            ),
+                        ));
+                        self.failed = true;
+                        Rvalue::Aggregate {
+                            kind: AggregateKind::Array { element },
+                            operands: Vec::new(),
+                        }
+                    } else {
+                        let op = self.operand(item);
+                        Rvalue::Aggregate {
+                            kind: AggregateKind::Array { element },
+                            operands: vec![op; length as usize],
+                        }
+                    }
+                } else {
+                    self.failed = true;
+                    let element = self.mono.module.tys.intern(TyKind::Unit);
+                    Rvalue::Aggregate {
+                        kind: AggregateKind::Array { element },
+                        operands: Vec::new(),
+                    }
                 }
             }
             ExprKind::Borrow { mutable, place } => {

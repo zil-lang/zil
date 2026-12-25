@@ -352,20 +352,6 @@ pub fn infer_fn<'a>(
             return None;
         }
     };
-    for (elem_ty, sp) in std::mem::take(&mut cx.array_repeat_copy_checks) {
-        let resolved = cx.types.shallow(elem_ty);
-        if !matches!(cx.types.data(resolved), TyData::Error)
-            && !cx
-                .items
-                .is_copy_in_env(resolved, &cx.decl.generics, cx.types)
-        {
-            cx.error(
-                diag::TYPE_MISMATCH,
-                sp,
-                "array repeat literal `[v; N]` requires a `Copy` element type",
-            );
-        }
-    }
     body = cx.pop_and_wrap_task_scope(body);
     if let Some(root) = cx.scope_frames.pop()
         && let Some(arena_local) = root.lazy_arena_local
@@ -394,6 +380,7 @@ pub fn infer_fn<'a>(
         ));
     }
     let explicit_scope_overrides = cx.explicit_scope_overrides;
+    let array_repeat_copy_checks = std::mem::take(&mut cx.array_repeat_copy_checks);
     let mut thir = ThirFn {
         locals: cx.locals,
         params,
@@ -420,6 +407,18 @@ pub fn infer_fn<'a>(
         reported_linear_generic: std::collections::HashSet::new(),
     }
     .function(&mut thir);
+    for (elem_ty, sp) in array_repeat_copy_checks {
+        let resolved = types.zonk(elem_ty).unwrap_or_else(|| types.shallow(elem_ty));
+        if !matches!(types.data(resolved), TyData::Error | TyData::Var(_))
+            && !items.is_copy_in_env(resolved, &decl.generics, types)
+        {
+            diags.push(diag::error(
+                diag::TYPE_MISMATCH,
+                sp,
+                "array repeat literal `[v; N]` requires a `Copy` element type",
+            ));
+        }
+    }
     if diags.len() == errors_before {
         scope_prov::reconcile_thir_scope_provenance(
             items,

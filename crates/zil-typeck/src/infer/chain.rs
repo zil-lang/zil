@@ -1683,6 +1683,7 @@ pub(super) fn rewrite_loop_continues_with_reset(e: &mut Expr, arena: LocalId, un
             | ExprKind::TaskWait(inner)
             | ExprKind::TaskCancel(inner)
             | ExprKind::Len(inner)
+            | ExprKind::ArrayRepeat(inner)
             | ExprKind::ErrorInject { value: inner, .. }
             | ExprKind::UnionInject { value: inner }
             | ExprKind::Try(inner)

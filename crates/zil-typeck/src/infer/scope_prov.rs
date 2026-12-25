@@ -743,6 +743,10 @@ impl<'c, 'a, 't> CfgBuilder<'c, 'a, 't> {
                 }
                 self.default_slot_for_ty(e.ty)
             }
+            ExprKind::ArrayRepeat(item) => {
+                let _ = self.lower_expr(item);
+                self.default_slot_for_ty(e.ty)
+            }
 
             ExprKind::Block(stmts) => {
                 self.enter_defer_frame();
@@ -1785,6 +1789,7 @@ fn writeback_expr(
         | ExprKind::TaskWait(x)
         | ExprKind::TaskCancel(x)
         | ExprKind::Len(x)
+        | ExprKind::ArrayRepeat(x)
         | ExprKind::Unary { operand: x, .. }
         | ExprKind::Convert { operand: x }
         | ExprKind::ErrorInject { value: x, .. }

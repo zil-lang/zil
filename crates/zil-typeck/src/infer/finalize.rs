@@ -903,6 +903,7 @@ impl Finalizer<'_, '_> {
             | ExprKind::TaskWait(inner)
             | ExprKind::TaskCancel(inner)
             | ExprKind::Len(inner)
+            | ExprKind::ArrayRepeat(inner)
             | ExprKind::ErrorInject { value: inner, .. }
             | ExprKind::UnionInject { value: inner }
             | ExprKind::Try(inner)
@@ -1178,6 +1179,7 @@ pub(super) fn expr_contains_suspend(e: &Expr) -> bool {
         | ExprKind::Unary { operand: base, .. }
         | ExprKind::Convert { operand: base }
         | ExprKind::Len(base)
+        | ExprKind::ArrayRepeat(base)
         | ExprKind::Try(base)
         | ExprKind::ErrorInject { value: base, .. }
         | ExprKind::UnionInject { value: base }
@@ -1332,6 +1334,7 @@ pub(super) fn unwrap_local_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::Select { .. }
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
+        | ExprKind::ArrayRepeat(_)
         | ExprKind::Unary { .. }
         | ExprKind::Binary { .. }
         | ExprKind::Logical { .. }
@@ -1418,6 +1421,7 @@ pub(super) fn unwrap_local_or_borrow_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::Select { .. }
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
+        | ExprKind::ArrayRepeat(_)
         | ExprKind::Unary { .. }
         | ExprKind::Binary { .. }
         | ExprKind::Logical { .. }
@@ -1530,6 +1534,7 @@ pub(super) fn expr_any(e: &Expr, pred: &mut impl FnMut(&Expr) -> bool) -> bool {
         | ExprKind::Unary { operand: base, .. }
         | ExprKind::Convert { operand: base }
         | ExprKind::Len(base)
+        | ExprKind::ArrayRepeat(base)
         | ExprKind::Try(base)
         | ExprKind::ErrorInject { value: base, .. }
         | ExprKind::UnionInject { value: base }
@@ -1778,6 +1783,7 @@ pub(super) fn propagate_tainted_locals(
             | ExprKind::PtrAdd { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Len(_)
+            | ExprKind::ArrayRepeat(_)
             | ExprKind::Unary { .. }
             | ExprKind::Binary { .. }
             | ExprKind::Logical { .. }
@@ -1871,6 +1877,7 @@ pub(super) fn local_is_called(e: &Expr, target: LocalId) -> bool {
         | ExprKind::Select { .. }
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
+        | ExprKind::ArrayRepeat(_)
         | ExprKind::Unary { .. }
         | ExprKind::Binary { .. }
         | ExprKind::Logical { .. }
@@ -1949,6 +1956,7 @@ pub(super) fn unwrap_capture_ref(e: &Expr) -> Option<u32> {
         | ExprKind::Select { .. }
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
+        | ExprKind::ArrayRepeat(_)
         | ExprKind::Unary { .. }
         | ExprKind::Binary { .. }
         | ExprKind::Logical { .. }
@@ -2071,6 +2079,7 @@ pub(super) fn expr_declares_local(e: &Expr, target: LocalId) -> bool {
         | ExprKind::ErrorInject { value: inner, .. }
         | ExprKind::UnionInject { value: inner }
         | ExprKind::Len(inner)
+        | ExprKind::ArrayRepeat(inner)
         | ExprKind::Unary { operand: inner, .. }
         | ExprKind::Convert { operand: inner }
         | ExprKind::PtrCast { operand: inner }
@@ -2370,6 +2379,7 @@ pub(super) fn value_is_consumed(
             | ExprKind::PoolLen { pool: inner }
             | ExprKind::CellGet { cell: inner }
             | ExprKind::Len(inner)
+            | ExprKind::ArrayRepeat(inner)
             | ExprKind::Unary { operand: inner, .. }
             | ExprKind::Convert { operand: inner }
             | ExprKind::PtrCast { operand: inner }
@@ -2653,6 +2663,7 @@ fn expr_suspends_inner(
         | ExprKind::SyncBlock(x)
         | ExprKind::SerialBlock { body: x, .. }
         | ExprKind::Len(x)
+        | ExprKind::ArrayRepeat(x)
         | ExprKind::Unary { operand: x, .. }
         | ExprKind::Convert { operand: x }
         | ExprKind::ErrorInject { value: x, .. }
@@ -2961,6 +2972,7 @@ pub(crate) fn compute_may_suspend_for_cancel_with_seeds(
             | ExprKind::SyncBlock(x)
             | ExprKind::SerialBlock { body: x, .. }
             | ExprKind::Len(x)
+            | ExprKind::ArrayRepeat(x)
             | ExprKind::Unary { operand: x, .. }
             | ExprKind::Convert { operand: x }
             | ExprKind::ErrorInject { value: x, .. }
@@ -3309,6 +3321,7 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             | ExprKind::SyncBlock(x)
             | ExprKind::SerialBlock { body: x, .. }
             | ExprKind::Len(x)
+            | ExprKind::ArrayRepeat(x)
             | ExprKind::Unary { operand: x, .. }
             | ExprKind::Convert { operand: x }
             | ExprKind::ErrorInject { value: x, .. }
@@ -3502,6 +3515,7 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             | ExprKind::PtrAdd { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Len(_)
+            | ExprKind::ArrayRepeat(_)
             | ExprKind::Unary { .. }
             | ExprKind::Binary { .. }
             | ExprKind::Logical { .. }

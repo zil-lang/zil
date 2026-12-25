@@ -617,6 +617,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ExprKind::CtEval(_)
             | ExprKind::Tuple(_)
             | ExprKind::Array(_)
+            | ExprKind::ArrayRepeat(_)
             | ExprKind::If { .. }
             | ExprKind::Match { .. }
             | ExprKind::Block(_)

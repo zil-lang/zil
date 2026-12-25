@@ -637,6 +637,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ExprKind::TaskReserveStart { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Len(_)
+            | ExprKind::ArrayRepeat(_)
             | ExprKind::Unary { .. }
             | ExprKind::Binary { .. }
             | ExprKind::Logical { .. }
@@ -776,6 +777,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ExprKind::AddrOf { place: inner, .. }
             | ExprKind::PtrCast { operand: inner, .. }
             | ExprKind::Len(inner)
+            | ExprKind::ArrayRepeat(inner)
             | ExprKind::ErrorInject { value: inner, .. }
             | ExprKind::UnionInject { value: inner, .. }
             | ExprKind::CellNew { value: inner }
@@ -1525,6 +1527,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 | ExprKind::SerialBlock { .. }
                 | ExprKind::SliceBorrow { .. }
                 | ExprKind::Len(_)
+                | ExprKind::ArrayRepeat(_)
                 | ExprKind::ForeignCall { .. }
                 | ExprKind::Intrinsic { .. }
                 | ExprKind::ErrorInject { .. }

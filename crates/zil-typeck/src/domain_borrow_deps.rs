@@ -1745,6 +1745,7 @@ impl<'a, 'c> MiniCfgBuilder<'a, 'c> {
             | ExprKind::Select { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Len(_)
+            | ExprKind::ArrayRepeat(_)
             | ExprKind::Unary { .. }
             | ExprKind::Binary { .. }
             | ExprKind::Logical { .. }
@@ -2861,6 +2862,30 @@ impl<'a, 'c> MiniCfgBuilder<'a, 'c> {
                     for s in srcs {
                         self.emit(MiniOp::Use(s));
                     }
+                    self.emit(MiniOp::Assign {
+                        dst,
+                        rhs: MiniRhs::Clear,
+                        strong: true,
+                    });
+                }
+                dst
+            }
+            ExprKind::ArrayRepeat(x) => {
+                let src = self.lower_expr(x);
+                let dst = self.fresh_slot();
+                if carry_ptr || carry_borrow {
+                    self.emit(MiniOp::Assign {
+                        dst,
+                        rhs: MiniRhs::Aggregate {
+                            srcs: vec![src],
+                            closure_id: None,
+                            carry_ptr,
+                            carry_borrow,
+                        },
+                        strong: true,
+                    });
+                } else {
+                    self.emit(MiniOp::Use(src));
                     self.emit(MiniOp::Assign {
                         dst,
                         rhs: MiniRhs::Clear,
@@ -4264,6 +4289,7 @@ fn collect_thir_call_deps(
         | ExprKind::TaskWait(base)
         | ExprKind::TaskCancel(base)
         | ExprKind::Len(base)
+        | ExprKind::ArrayRepeat(base)
         | ExprKind::Unary { operand: base, .. }
         | ExprKind::Convert { operand: base }
         | ExprKind::ErrorInject { value: base, .. }

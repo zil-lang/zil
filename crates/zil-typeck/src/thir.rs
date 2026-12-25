@@ -391,6 +391,9 @@ pub enum ExprKind {
     CtEval(Box<Expr>),
     Tuple(Vec<Expr>),
     Array(Vec<Expr>),
+    /// `[v; N]` where `N` is a const generic parameter (`TyData::ArrayConst`),
+    /// expanded into `N` copies of the evaluated `Copy` value during monomorphization.
+    ArrayRepeat(Box<Expr>),
     If {
         cond: Box<Expr>,
         then: Box<Expr>,
@@ -499,6 +502,7 @@ pub fn is_place(kind: &ExprKind) -> bool {
         | ExprKind::CtEval(_)
         | ExprKind::Tuple(_)
         | ExprKind::Array(_)
+        | ExprKind::ArrayRepeat(_)
         | ExprKind::If { .. }
         | ExprKind::Match { .. }
         | ExprKind::Block(_)

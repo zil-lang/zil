@@ -1767,7 +1767,8 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::Convert { .. }
             | ExprKind::Adt { .. }
             | ExprKind::Tuple(_)
-            | ExprKind::Array(_) => {
+            | ExprKind::Array(_)
+            | ExprKind::ArrayRepeat(_) => {
                 let rv = self.rvalue(e);
                 self.assign(dest, rv, span);
             }
@@ -2417,7 +2418,8 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::Convert { .. }
             | ExprKind::Adt { .. }
             | ExprKind::Tuple(_)
-            | ExprKind::Array(_) => {
+            | ExprKind::Array(_)
+            | ExprKind::ArrayRepeat(_) => {
                 // Evaluated for its side effects/checks; the value is discarded.
                 let ty = self.ty(e.ty, span);
                 let t = self.temp(ty);
@@ -2505,6 +2507,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::CtEval(_)
             | ExprKind::Tuple(_)
             | ExprKind::Array(_)
+            | ExprKind::ArrayRepeat(_)
             | ExprKind::If { .. }
             | ExprKind::Match { .. }
             | ExprKind::Block(_)

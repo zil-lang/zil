@@ -759,11 +759,11 @@ pub(super) fn resolve_type_full_ext(
             let Some(length) = length else {
                 return Ok(types.intern(TyData::Slice(element)));
             };
-            let n = eval_const_u32(length, from, modules, mod_by_path);
-            if let Some(length) = n {
-                return Ok(types.intern(TyData::Array { element, length }));
+            let mut unwrapped = length;
+            while let ast::ExprKind::Group(inner) = &unwrapped.kind {
+                unwrapped = inner;
             }
-            if let ast::ExprKind::Name(cname) = &length.kind
+            if let ast::ExprKind::Name(cname) = &unwrapped.kind
                 && let Some(idx) = generics.iter().rposition(|g| g == cname)
             {
                 let len_ty = types.intern(TyData::ConstParam(idx as u32));
@@ -771,6 +771,10 @@ pub(super) fn resolve_type_full_ext(
                     element,
                     length: len_ty,
                 }));
+            }
+            let n = eval_const_u32(length, from, modules, mod_by_path);
+            if let Some(length) = n {
+                return Ok(types.intern(TyData::Array { element, length }));
             }
             Err(diag::error(
                 diag::ARRAY_LENGTH,

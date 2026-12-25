@@ -1374,10 +1374,39 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 self.infer(expr)
             }
             ast::ExprKind::ArrayRepeat { value, length } => {
-                let elem_exp = if let TyData::Array { element, .. } = ed {
-                    Some(element)
-                } else {
-                    None
+                let elem_exp = match ed {
+                    TyData::Array { element, .. } | TyData::ArrayConst { element, .. } => {
+                        Some(element)
+                    }
+                    TyData::Unit
+                    | TyData::Bool
+                    | TyData::Never
+                    | TyData::Int(_)
+                    | TyData::Float(_)
+                    | TyData::Adt { .. }
+                    | TyData::Tuple(_)
+                    | TyData::Union(_)
+                    | TyData::Slice(_)
+                    | TyData::Ref { .. }
+                    | TyData::ScopePtr { .. }
+                    | TyData::RawPtr { .. }
+                    | TyData::Opaque(_)
+                    | TyData::FnPtr { .. }
+                    | TyData::Closure { .. }
+                    | TyData::ImplCallable { .. }
+                    | TyData::OpaqueReturn { .. }
+                    | TyData::Dyn { .. }
+                    | TyData::DynCallable { .. }
+                    | TyData::BoxDyn { .. }
+                    | TyData::Param(_)
+                    | TyData::SelfParam
+                    | TyData::Assoc { .. }
+                    | TyData::ConstParam(_)
+                    | TyData::ConstU32(_)
+                    | TyData::ErrorUnion { .. }
+                    | TyData::Type
+                    | TyData::Var(_)
+                    | TyData::Error => None,
                 };
                 self.infer_array_repeat(value, length, elem_exp, expr.span)
             }
@@ -2344,6 +2373,30 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         )
     }
 
+    fn expr_references_local_or_generic(&self, expr: &ast::Expr) -> bool {
+        if let ast::ExprKind::Name(name) = &expr.kind {
+            self.lookup_local(name).is_some()
+                || self.decl.generics.iter().any(|g| g.name == *name)
+        } else if let ast::ExprKind::Group(inner) = &expr.kind {
+            self.expr_references_local_or_generic(inner)
+        } else if let ast::ExprKind::Binary { left, right, .. } = &expr.kind {
+            self.expr_references_local_or_generic(left)
+                || self.expr_references_local_or_generic(right)
+        } else if let ast::ExprKind::Member { object, .. } = &expr.kind {
+            let mut cur = object.as_ref();
+            while let ast::ExprKind::Member { object: o, .. } = &cur.kind {
+                cur = o;
+            }
+            if let ast::ExprKind::Name(root) = &cur.kind {
+                self.lookup_local(root).is_some()
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    }
+
     pub(super) fn infer_array_repeat(
         &mut self,
         value: &ast::Expr,
@@ -2352,16 +2405,41 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         span: Span,
     ) -> Expr {
         const MAX_REPEAT_LEN: u32 = 65_536;
-        let Some(len) = self.items.eval_const_u32(length, self.current_module) else {
+        let mut unwrapped_len = length;
+        while let ast::ExprKind::Group(inner) = &unwrapped_len.kind {
+            unwrapped_len = inner;
+        }
+        // Check const generic parameter first unless shadowed by a local variable/parameter.
+        let const_param_idx = if let ast::ExprKind::Name(cname) = &unwrapped_len.kind
+            && self.lookup_local(cname).is_none()
+            && let Some(idx) = self
+                .decl
+                .generics
+                .iter()
+                .rposition(|g| g.name == *cname && g.const_ty.is_some())
+        {
+            Some(idx as u32)
+        } else {
+            None
+        };
+        let concrete_len =
+            if const_param_idx.is_some() || self.expr_references_local_or_generic(length) {
+                None
+            } else {
+                self.items.eval_const_u32(length, self.current_module)
+            };
+        if const_param_idx.is_none() && concrete_len.is_none() {
             self.error(
                 diag::ARRAY_LENGTH,
                 length.span,
-                "array repeat length `[v; N]` must be a non-negative compile-time integer",
+                "array repeat length `[v; N]` must be a non-negative compile-time integer or const generic parameter",
             );
             let _ = self.infer(value);
             return self.err_expr(span);
-        };
-        if len > MAX_REPEAT_LEN {
+        }
+        if let Some(len) = concrete_len
+            && len > MAX_REPEAT_LEN
+        {
             self.error(
                 diag::ARRAY_LENGTH,
                 length.span,
@@ -2379,19 +2457,44 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         };
         let elem_ty = val.ty;
         self.array_repeat_copy_checks.push((elem_ty, value.span));
-        let arr_ty = self.types.intern(TyData::Array {
-            element: elem_ty,
-            length: len,
-        });
         // Bind `v` strictly once even when `len == 0` so side effects execute exactly once.
         let tmp = self.declare_hidden("__arr_rep", elem_ty, false, value.span);
-        let items = (0..len)
-            .map(|_| Expr {
-                kind: ExprKind::Local(tmp),
-                ty: elem_ty,
-                span: value.span,
-            })
-            .collect();
+        let (arr_ty, arr_expr) = if let Some(idx) = const_param_idx {
+            let len_ty = self.types.intern(TyData::ConstParam(idx));
+            let arr_ty = self.types.intern(TyData::ArrayConst {
+                element: elem_ty,
+                length: len_ty,
+            });
+            let arr_expr = Expr {
+                kind: ExprKind::ArrayRepeat(Box::new(Expr {
+                    kind: ExprKind::Local(tmp),
+                    ty: elem_ty,
+                    span: value.span,
+                })),
+                ty: arr_ty,
+                span,
+            };
+            (arr_ty, arr_expr)
+        } else {
+            let len = concrete_len.unwrap_or(0);
+            let arr_ty = self.types.intern(TyData::Array {
+                element: elem_ty,
+                length: len,
+            });
+            let items = (0..len)
+                .map(|_| Expr {
+                    kind: ExprKind::Local(tmp),
+                    ty: elem_ty,
+                    span: value.span,
+                })
+                .collect();
+            let arr_expr = Expr {
+                kind: ExprKind::Array(items),
+                ty: arr_ty,
+                span,
+            };
+            (arr_ty, arr_expr)
+        };
         Expr {
             kind: ExprKind::Block(vec![
                 Stmt::Let {
@@ -2402,11 +2505,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     },
                     init: val,
                 },
-                Stmt::Expr(Expr {
-                    kind: ExprKind::Array(items),
-                    ty: arr_ty,
-                    span,
-                }),
+                Stmt::Expr(arr_expr),
             ]),
             ty: arr_ty,
             span,
@@ -3258,6 +3357,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ExprKind::TaskWait(base)
             | ExprKind::TaskCancel(base)
             | ExprKind::Len(base)
+            | ExprKind::ArrayRepeat(base)
             | ExprKind::Unary { operand: base, .. }
             | ExprKind::Convert { operand: base }
             | ExprKind::ErrorInject { value: base, .. }
@@ -3463,6 +3563,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ExprKind::TaskWait(base)
             | ExprKind::TaskCancel(base)
             | ExprKind::Len(base)
+            | ExprKind::ArrayRepeat(base)
             | ExprKind::Unary { operand: base, .. }
             | ExprKind::Convert { operand: base }
             | ExprKind::ErrorInject { value: base, .. }

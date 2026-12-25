@@ -150,6 +150,7 @@ pub(super) fn capture_place_field(expr: &Expr) -> Option<(u32, Option<u32>)> {
             | ExprKind::CellSet { .. }
             | ExprKind::CellReplace { .. }
             | ExprKind::Len(_)
+            | ExprKind::ArrayRepeat(_)
             | ExprKind::Call { .. }
             | ExprKind::ForeignCall { .. }
             | ExprKind::IndirectCall { .. }
@@ -240,6 +241,7 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
             | ExprKind::CellSet { .. }
             | ExprKind::CellReplace { .. }
             | ExprKind::Len(_)
+            | ExprKind::ArrayRepeat(_)
             | ExprKind::Call { .. }
             | ExprKind::ForeignCall { .. }
             | ExprKind::IndirectCall { .. }
@@ -319,6 +321,7 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
             | ExprKind::CellSet { .. }
             | ExprKind::CellReplace { .. }
             | ExprKind::Len(_)
+            | ExprKind::ArrayRepeat(_)
             | ExprKind::Call { .. }
             | ExprKind::ForeignCall { .. }
             | ExprKind::IndirectCall { .. }
@@ -394,6 +397,7 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
         | ExprKind::CellSet { .. }
         | ExprKind::CellReplace { .. }
         | ExprKind::Len(_)
+        | ExprKind::ArrayRepeat(_)
         | ExprKind::Call { .. }
         | ExprKind::ForeignCall { .. }
         | ExprKind::IndirectCall { .. }
@@ -579,6 +583,7 @@ pub(super) fn analyze_capture_moves(
             | ExprKind::CellSet { .. }
             | ExprKind::CellReplace { .. }
             | ExprKind::Len(_)
+            | ExprKind::ArrayRepeat(_)
             | ExprKind::Call { .. }
             | ExprKind::ForeignCall { .. }
             | ExprKind::IndirectCall { .. }
@@ -765,6 +770,7 @@ pub(super) fn analyze_capture_moves(
                 }
                 false
             }
+            ExprKind::ArrayRepeat(x) => walk_expr(ctx, x, state, res, break_uninit),
             ExprKind::Closure { captures, .. } | ExprKind::Go { captures, .. } => {
                 for c in captures {
                     if walk_expr(ctx, c, state, res, break_uninit.as_deref_mut()) {
