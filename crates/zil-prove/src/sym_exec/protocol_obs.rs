@@ -203,6 +203,17 @@ impl<'a> UnifiedExecutor<'a> {
                 if let Callee::Direct(fid) = callee
                     && let Some(written) = callee_param_written_fields(self.ir, *fid, ai, 0)
                 {
+                    if !written.is_empty()
+                        && let Some(ty) = arg_ty
+                    {
+                        super::cfg_points::collect_scope_ptr_regions(
+                            &self.ir.tys,
+                            ty,
+                            0,
+                            &mut touched_regions,
+                            &mut has_raw_ptr,
+                        );
+                    }
                     let adt_id = st.env.local_adt[&root];
                     let fields = self
                         .ir

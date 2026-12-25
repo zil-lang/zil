@@ -298,6 +298,33 @@ pub(crate) fn place_has_index(p: &Place) -> bool {
         .any(|pr| matches!(pr, Projection::Index(_) | Projection::ConstIndex(_)))
 }
 
+/// Returns the first `Projection::Field` appearing *before* any `Index`/`ConstIndex`
+/// projection. For `arr[i].val` (`[Index(i), Field(val)]`), returns `None` so callers
+/// operate on the owning container `arr` rather than a nonexistent field of `arr`.
+pub(crate) fn first_field_proj_before_index(p: &Place) -> Option<FieldIdx> {
+    for proj in &p.projections {
+        match proj {
+            Projection::Field(fr) => return Some(fr.field),
+            Projection::Index(_) | Projection::ConstIndex(_) => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Returns true iff `p` projects a struct field *after* an array/slice index (`arr[i].field`).
+pub(crate) fn place_has_field_after_index(p: &Place) -> bool {
+    let mut seen_index = false;
+    for proj in &p.projections {
+        match proj {
+            Projection::Index(_) | Projection::ConstIndex(_) => seen_index = true,
+            Projection::Field(_) if seen_index => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 // ---- Shared Symbolic SSA Environment for Body IR (Scalar + Struct + Vec) ----
 
 fn is_vec_ty(tys: &TyTable, mut ty: TyId) -> bool {
@@ -330,12 +357,7 @@ fn smt_sort_for_ir_ty(tys: &TyTable, ty: TyId) -> &'static str {
 }
 
 fn first_field_proj(p: &Place) -> Option<FieldIdx> {
-    for proj in &p.projections {
-        if let Projection::Field(fr) = proj {
-            return Some(fr.field);
-        }
-    }
-    None
+    first_field_proj_before_index(p)
 }
 
 pub(crate) fn peel_adt_id(tys: &TyTable, mut ty: TyId) -> Option<zil_ir::body::AdtId> {
@@ -387,6 +409,7 @@ pub(crate) struct SymEnv {
     pub(crate) local_is_seq: BTreeSet<Local>,
     pub(crate) local_is_ref: BTreeSet<Local>,
     pub(crate) local_is_scope_ptr: BTreeSet<Local>,
+    pub(crate) local_scope_region: BTreeMap<Local, zil_ir::body::Region>,
     pub(crate) local_int_ty: BTreeMap<Local, IntTy>,
     pub(crate) local_adt: BTreeMap<Local, zil_ir::body::AdtId>,
     pub(crate) local_bounds: BTreeMap<Local, (String, String)>,
@@ -442,8 +465,9 @@ impl SymEnv {
             if matches!(tys.get(decl.ty), Some(TyKind::Ref { .. })) {
                 env.local_is_ref.insert(loc);
             }
-            if matches!(tys.get(decl.ty), Some(TyKind::ScopePtr { .. })) {
+            if let Some(TyKind::ScopePtr { region, .. }) = tys.get(decl.ty) {
                 env.local_is_scope_ptr.insert(loc);
+                env.local_scope_region.insert(loc, *region);
             }
             if is_vec_ty(tys, decl.ty) {
                 env.local_is_seq.insert(loc);
@@ -760,8 +784,11 @@ impl SymEnv {
                 if let Some(l) = p.as_local() {
                     return self.local_is_bool.contains(&l);
                 }
+                if place_has_field_after_index(p) {
+                    return false;
+                }
                 if let PlaceRoot::Local(base) = p.root
-                    && let Some(fi) = first_field_proj(p)
+                    && let Some(fi) = first_field_proj_before_index(p)
                 {
                     let root = self.ref_alias.get(&base).map(|(b, _)| *b).unwrap_or(base);
                     return self.field_sort.get(&(root, fi)).map(String::as_str) == Some("Bool");
@@ -796,7 +823,7 @@ impl SymEnv {
             }
             Operand::Copy(p) | Operand::Move(p) => {
                 if let PlaceRoot::Local(base) = p.root {
-                    let base_expr = if let Some(fi) = first_field_proj(p) {
+                    let base_expr = if let Some(fi) = first_field_proj_before_index(p) {
                         let root = self.ref_alias.get(&base).map(|(b, _)| *b).unwrap_or(base);
                         self.field_expr.get(&(root, fi)).cloned()
                     } else if let Some(&(root, Some(fi))) = self.ref_alias.get(&base) {
@@ -836,13 +863,45 @@ impl SymEnv {
         }
     }
 
+    /// Havocs other `ScopePtr` locals in the same region that may alias `root` on a direct write.
+    fn havoc_aliased_scope_ptrs(&mut self, root: Local, written_field: Option<FieldIdx>) {
+        let Some(&reg) = self.local_scope_region.get(&root) else {
+            return;
+        };
+        let root_adt = self.local_adt.get(&root).copied();
+        let others: Vec<Local> = self
+            .local_is_scope_ptr
+            .iter()
+            .copied()
+            .filter(|&sl| {
+                sl != root
+                    && self.local_scope_region.get(&sl) == Some(&reg)
+                    && self.ref_alias.get(&sl).map(|(b, _)| *b) != Some(root)
+                    && (root_adt.is_none()
+                        || !self.local_adt.contains_key(&sl)
+                        || self.local_adt.get(&sl).copied() == root_adt)
+            })
+            .collect();
+        for other in others {
+            if let Some(fi) = written_field {
+                if self.field_expr.contains_key(&(other, fi)) {
+                    self.havoc_field(other, fi);
+                }
+            } else if self.local_adt.contains_key(&other) {
+                self.havoc_all_fields_of(other);
+            } else {
+                self.fresh_sym_for_local(other);
+            }
+        }
+    }
+
     /// Soundly havocs the container local or field backing an indexed place (`arr[i]`,
-    /// `s[i]`, `s.arr[i]`), preserving its `(Seq Int)` SMT sort.
+    /// `s[i]`, `s.arr[i]`, `arr[i].val`), preserving its `(Seq Int)` SMT sort.
     pub(crate) fn havoc_place_container(&mut self, p: &Place) -> Option<(Local, Option<FieldIdx>)> {
         let PlaceRoot::Local(base) = p.root else {
             return None;
         };
-        if let Some(fi) = first_field_proj(p) {
+        if let Some(fi) = first_field_proj_before_index(p) {
             let root = self
                 .indexed_ref_alias
                 .get(&base)
@@ -850,6 +909,7 @@ impl SymEnv {
                 .map(|(b, _)| *b)
                 .unwrap_or(base);
             self.havoc_field(root, fi);
+            self.havoc_aliased_scope_ptrs(root, Some(fi));
             return Some((root, Some(fi)));
         }
         if let Some(&(root, Some(fi))) = self
@@ -858,6 +918,7 @@ impl SymEnv {
             .or_else(|| self.ref_alias.get(&base))
         {
             self.havoc_field(root, fi);
+            self.havoc_aliased_scope_ptrs(root, Some(fi));
             return Some((root, Some(fi)));
         }
         let root = self
@@ -867,6 +928,7 @@ impl SymEnv {
             .map(|(b, _)| *b)
             .unwrap_or(base);
         self.fresh_sym_for_local(root);
+        self.havoc_aliased_scope_ptrs(root, None);
         Some((root, None))
     }
 
@@ -874,16 +936,17 @@ impl SymEnv {
         if dest.as_local().is_none()
             && let PlaceRoot::Local(base) = dest.root
         {
-            // Any write through an index projection (`arr[i] = v`, `s[i] = v`, `s.arr[i] = v`)
-            // MUST havoc the owning `(Seq Int)` container (never silently drop or overwrite with scalar).
+            // Any write through an index projection (`arr[i] = v`, `s[i] = v`, `s.arr[i] = v`,
+            // `arr[i].val = v`) MUST havoc the owning `(Seq Int)` container.
             if place_has_index(dest) {
                 self.havoc_place_container(dest);
                 return;
             }
-            if let Some(fi) = first_field_proj(dest) {
+            if let Some(fi) = first_field_proj_before_index(dest) {
                 let root = self.ref_alias.get(&base).map(|(b, _)| *b).unwrap_or(base);
                 let val = self.eval_rvalue_smt(rvalue, None);
                 self.field_expr.insert((root, fi), val);
+                self.havoc_aliased_scope_ptrs(root, Some(fi));
                 return;
             }
             if dest
@@ -895,9 +958,11 @@ impl SymEnv {
                     match opt_fi {
                         Some(fi) => {
                             self.havoc_field(root, fi);
+                            self.havoc_aliased_scope_ptrs(root, Some(fi));
                         }
                         None => {
                             self.fresh_sym_for_local(root);
+                            self.havoc_aliased_scope_ptrs(root, None);
                         }
                     }
                     return;
@@ -907,6 +972,7 @@ impl SymEnv {
                 match opt_fi {
                     Some(fi) => {
                         self.field_expr.insert((root, fi), val);
+                        self.havoc_aliased_scope_ptrs(root, Some(fi));
                     }
                     None => {
                         self.local_expr.insert(root, val);
@@ -920,6 +986,7 @@ impl SymEnv {
                                 self.havoc_all_fields_of(root);
                             }
                         }
+                        self.havoc_aliased_scope_ptrs(root, None);
                     }
                 }
                 return;
@@ -932,9 +999,13 @@ impl SymEnv {
         };
         if let Rvalue::Ref {
             place, mutability, ..
+        }
+        | Rvalue::SliceRef {
+            place, mutability, ..
         } = rvalue
             && let PlaceRoot::Local(base) = place.root
         {
+            let is_slice_ref = matches!(rvalue, Rvalue::SliceRef { .. });
             self.ref_alias.remove(&d);
             self.indexed_ref_alias.remove(&d);
             let root = self
@@ -943,23 +1014,30 @@ impl SymEnv {
                 .or_else(|| self.ref_alias.get(&base))
                 .map(|(b, _)| *b)
                 .unwrap_or(base);
-            let fi = first_field_proj(place).or_else(|| {
+            let fi = first_field_proj_before_index(place).or_else(|| {
                 self.indexed_ref_alias
                     .get(&base)
                     .or_else(|| self.ref_alias.get(&base))
                     .and_then(|&(_, f)| f)
             });
-            if place_has_index(place) || self.indexed_ref_alias.contains_key(&base) {
+            if is_slice_ref || place_has_index(place) || self.indexed_ref_alias.contains_key(&base)
+            {
                 self.indexed_ref_alias.insert(d, (root, fi));
-                let elem_expr = self.operand_smt(&Operand::Copy(place.clone()));
+                let elem_expr = if is_slice_ref || place_has_field_after_index(place) {
+                    self.fresh_sym_for_local(d)
+                } else {
+                    self.operand_smt(&Operand::Copy(place.clone()))
+                };
                 self.local_expr.insert(d, elem_expr);
                 if *mutability == zil_ir::body::Mutability::Exclusive {
                     match fi {
                         Some(f) => {
                             self.havoc_field(root, f);
+                            self.havoc_aliased_scope_ptrs(root, Some(f));
                         }
                         None => {
                             self.fresh_sym_for_local(root);
+                            self.havoc_aliased_scope_ptrs(root, None);
                         }
                     }
                 }
@@ -979,8 +1057,14 @@ impl SymEnv {
             && self.local_adt.contains_key(&d)
         {
             for (i, op) in operands.iter().enumerate() {
-                let fv = self.operand_smt(op);
-                self.field_expr.insert((d, FieldIdx(i as u32)), fv);
+                let fi = FieldIdx(i as u32);
+                let sort = self
+                    .field_sort
+                    .get(&(d, fi))
+                    .cloned()
+                    .unwrap_or_else(|| "Int".to_owned());
+                let fv = self.eval_operand_with_sort(op, &sort);
+                self.field_expr.insert((d, fi), fv);
             }
         } else if let Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) = rvalue
             && self.local_adt.contains_key(&d)
@@ -1037,8 +1121,8 @@ impl SymEnv {
     }
 
     pub(crate) fn step_swap(&mut self, left: &Place, right: &Place) {
-        let left_val = self.operand_smt(&Operand::Copy(left.clone()));
-        let right_val = self.operand_smt(&Operand::Copy(right.clone()));
+        let left_val = self.eval_operand_with_sort(&Operand::Copy(left.clone()), "Int");
+        let right_val = self.eval_operand_with_sort(&Operand::Copy(right.clone()), "Int");
         let write_expr = |env: &mut SymEnv, p: &Place, val: String| {
             if let Some(dl) = p.as_local() {
                 env.local_expr.insert(dl, val);
@@ -1053,9 +1137,10 @@ impl SymEnv {
                     env.havoc_place_container(p);
                     return;
                 }
-                if let Some(fi) = first_field_proj(p) {
+                if let Some(fi) = first_field_proj_before_index(p) {
                     let root = env.ref_alias.get(&base).map(|(b, _)| *b).unwrap_or(base);
                     env.field_expr.insert((root, fi), val);
+                    env.havoc_aliased_scope_ptrs(root, Some(fi));
                 } else if p
                     .projections
                     .iter()
@@ -1065,9 +1150,11 @@ impl SymEnv {
                         match opt_fi {
                             Some(fi) => {
                                 env.havoc_field(root, fi);
+                                env.havoc_aliased_scope_ptrs(root, Some(fi));
                             }
                             None => {
                                 env.fresh_sym_for_local(root);
+                                env.havoc_aliased_scope_ptrs(root, None);
                             }
                         }
                         return;
@@ -1076,12 +1163,14 @@ impl SymEnv {
                     match opt_fi {
                         Some(fi) => {
                             env.field_expr.insert((root, fi), val);
+                            env.havoc_aliased_scope_ptrs(root, Some(fi));
                         }
                         None => {
                             env.local_expr.insert(root, val);
                             if env.local_adt.contains_key(&root) {
                                 env.havoc_all_fields_of(root);
                             }
+                            env.havoc_aliased_scope_ptrs(root, None);
                         }
                     }
                 }
@@ -1091,28 +1180,48 @@ impl SymEnv {
         write_expr(self, right, left_val);
     }
 
+    fn eval_operand_with_sort(&mut self, op: &Operand, fallback_sort: &str) -> String {
+        if let Operand::Copy(p) | Operand::Move(p) = op
+            && place_has_field_after_index(p)
+        {
+            return self.alloc_sym(fallback_sort, "elem_field");
+        }
+        self.operand_smt(op)
+    }
+
     fn eval_rvalue_smt(&mut self, rvalue: &Rvalue, dest_local: Option<Local>) -> String {
         match rvalue {
             Rvalue::Use(op) | Rvalue::Convert { operand: op, .. } => {
-                if let (Operand::Copy(p) | Operand::Move(p), Some(dl)) = (op, dest_local)
-                    && let Some(sl) = p.as_local()
-                {
-                    if let Some(&idx_aliased) = self.indexed_ref_alias.get(&sl) {
-                        self.indexed_ref_alias.insert(dl, idx_aliased);
-                    } else if let Some(&aliased) = self.ref_alias.get(&sl) {
-                        self.ref_alias.insert(dl, aliased);
-                    } else if self.local_is_scope_ptr.contains(&sl) {
-                        self.ref_alias.insert(dl, (sl, None));
-                        self.local_is_scope_ptr.insert(dl);
-                    } else if self.local_is_ref.contains(&sl) {
-                        self.ref_alias.insert(dl, (sl, None));
-                        self.local_is_ref.insert(dl);
+                if let (Operand::Copy(p) | Operand::Move(p), Some(dl)) = (op, dest_local) {
+                    if place_has_field_after_index(p) {
+                        return self.fresh_sym_for_local(dl);
+                    }
+                    if let Some(sl) = p.as_local() {
+                        if let Some(&idx_aliased) = self.indexed_ref_alias.get(&sl) {
+                            self.indexed_ref_alias.insert(dl, idx_aliased);
+                        } else if let Some(&aliased) = self.ref_alias.get(&sl) {
+                            self.ref_alias.insert(dl, aliased);
+                        } else if self.local_is_scope_ptr.contains(&sl) {
+                            self.ref_alias.insert(dl, (sl, None));
+                            self.local_is_scope_ptr.insert(dl);
+                            if let Some(&reg) = self.local_scope_region.get(&sl) {
+                                self.local_scope_region.insert(dl, reg);
+                            }
+                        } else if self.local_is_ref.contains(&sl) {
+                            self.ref_alias.insert(dl, (sl, None));
+                            self.local_is_ref.insert(dl);
+                        }
                     }
                 }
-                self.operand_smt(op)
+                self.eval_operand_with_sort(op, "Int")
             }
             Rvalue::Unary { op, operand } => {
-                let inner = self.operand_smt(operand);
+                let sort = if matches!(op, UnOp::Not) {
+                    "Bool"
+                } else {
+                    "Int"
+                };
+                let inner = self.eval_operand_with_sort(operand, sort);
                 match op {
                     UnOp::Not => format!("(not {inner})"),
                     UnOp::Neg => format!("(- {inner})"),
@@ -1130,8 +1239,19 @@ impl SymEnv {
                 }
             }
             Rvalue::Binary { op, lhs, rhs } => {
-                let l = self.operand_smt(lhs);
-                let r = self.operand_smt(rhs);
+                let lhs_post_idx = matches!(
+                    lhs,
+                    Operand::Copy(p) | Operand::Move(p) if place_has_field_after_index(p)
+                );
+                let rhs_post_idx = matches!(
+                    rhs,
+                    Operand::Copy(p) | Operand::Move(p) if place_has_field_after_index(p)
+                );
+                if matches!(op, BinOp::Eq | BinOp::Ne) && (lhs_post_idx || rhs_post_idx) {
+                    return self.alloc_sym("Bool", "elem_cmp");
+                }
+                let l = self.eval_operand_with_sort(lhs, "Int");
+                let r = self.eval_operand_with_sort(rhs, "Int");
                 let dst_int_ty = dest_local.and_then(|l| self.local_int_ty.get(&l).copied());
                 match op {
                     BinOp::Add => format!("(+ {l} {r})"),

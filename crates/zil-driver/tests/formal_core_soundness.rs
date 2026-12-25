@@ -1465,3 +1465,213 @@ pub fn main() -> i64 { return 0; }
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn struct_array_loop_aliasing_and_aggregate_escape_soundness() {
+    // 1. Struct-element array write (`arr[0].val = 99`), post-index distinct field read
+    //    (`arr[0].a -% arr[0].b`), and mutable element-field borrow (`bump(arr[0].val~)`)
+    //    MUST NOT conflate fields or drop container havoc.
+    let src_struct_arr = r#"
+pub struct PairItem { pub a: i64, pub b: i64, }
+fn bump_elem(x: i64~) { x.* = 99; }
+
+pub fn mutate_struct_elem(a: [PairItem; 2]) -> i64 {
+    var arr: [PairItem; 2] = a;
+    let before: i64 = arr[0].a;
+    arr[0].a = 99;
+    return arr[0].a -% before;
+}
+
+pub fn distinct_struct_elem_fields(arr: [PairItem; 2]) -> i64 {
+    return arr[0].a -% arr[0].b;
+}
+
+pub fn borrow_struct_elem_field(a: [PairItem; 2]) -> i64 {
+    var arr: [PairItem; 2] = a;
+    let before: i64 = arr[0].a;
+    bump_elem(arr[0].a~);
+    return arr[0].a -% before;
+}
+
+pub fn loop_indexed_ref_call(a: [i64; 2], n: i64) -> i64 {
+    var arr: [i64; 2] = a;
+    let before: i64 = arr[0];
+    var i: i64 = 0;
+    while i < n {
+        if i > 0 {
+            return arr[0] -% before;
+        }
+        bump_elem(arr[0]~);
+        i = i +% 1;
+    }
+    return 0;
+}
+
+pub fn main() -> i64 { return 0; }
+"#;
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        for fn_name in [
+            "mutate_struct_elem",
+            "distinct_struct_elem_fields",
+            "borrow_struct_elem_field",
+            "loop_indexed_ref_call",
+        ] {
+            let rep = prove_source(
+                fn_name,
+                src_struct_arr,
+                Some(&format!("#spec {fn_name} {{ ensures result == 0 }}")),
+                &opts,
+            );
+            assert!(
+                rep.proved.is_some(),
+                "{fn_name} must pass Layer 1: {:?}",
+                rep.diagnostics
+            );
+            assert_eq!(
+                rep.verdict(),
+                Some(ProveVerdict::Failed),
+                "{fn_name} must fail `ensures result == 0` on {:?}",
+                opts.prove.solver
+            );
+        }
+    }
+
+    // 2. Same-region `ScopePtr` aliasing across direct write, direct callee (`bump_cell(c1)`),
+    //    and loop-wrapped `Wrapper<@r>` call (`helper_wrapped(w~)`).
+    let src_two_scope_ptrs = r#"
+pub struct @Cell2 { pub val: i64, }
+pub struct Wrapper2<@r> { pub cell: Cell2@r, pub tag: i64, }
+
+fn bump_cell<@r>(c: Cell2@r) {
+    c.val = 99;
+}
+
+fn helper_wrapped_loop<@r>(w: Wrapper2<@r>~) {
+    let copy: Cell2@r = w.cell;
+    copy.val = 99;
+}
+
+pub fn two_scope_ptrs_callee<@r>(c1: Cell2@r, c2: Cell2@r) -> i64 {
+    let before: i64 = c2.val;
+    bump_cell(c1);
+    return c2.val -% before;
+}
+
+pub fn two_scope_ptrs_direct<@r>(c1: Cell2@r, c2: Cell2@r) -> i64 {
+    let before: i64 = c2.val;
+    c1.val = 99;
+    return c2.val -% before;
+}
+
+pub fn loop_wrapped_scope_ptr<@r>(c: Cell2@r, n: i64) -> i64 {
+    var w: Wrapper2<@r> = Wrapper2 { cell: c, tag: 0 };
+    let before: i64 = c.val;
+    var i: i64 = 0;
+    while i < n {
+        if i > 0 {
+            return c.val -% before;
+        }
+        helper_wrapped_loop(w~);
+        i = i +% 1;
+    }
+    return 0;
+}
+
+pub fn main() -> i64 { return 0; }
+"#;
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        for fn_name in [
+            "two_scope_ptrs_callee",
+            "two_scope_ptrs_direct",
+            "loop_wrapped_scope_ptr",
+        ] {
+            let rep = prove_source(
+                fn_name,
+                src_two_scope_ptrs,
+                Some(&format!("#spec {fn_name} {{ ensures result == 0 }}")),
+                &opts,
+            );
+            assert!(
+                rep.proved.is_some(),
+                "{fn_name} must pass Layer 1: {:?}",
+                rep.diagnostics
+            );
+            assert_eq!(
+                rep.verdict(),
+                Some(ProveVerdict::Failed),
+                "{fn_name} must havoc same-region aliased ScopePtr on {:?}",
+                opts.prove.solver
+            );
+        }
+    }
+
+    // 3. `callee_param_is_readonly_shared` MUST reject tuple-wrapped and 6-hop alias escapes!
+    let src_alias_escapes = r#"
+extern "C" fn c_mut2(p: c_void^&) -> i64;
+#spec c_mut2 { ensures result >= 0 }
+
+fn tuple_escape_reader(v: Vec<i64>^) -> i64 {
+    let pair: (Vec<i64>^, i64) = (v, 0);
+    let v2: Vec<i64>^ = pair.0;
+    let raw: c_void^& = v2.*.^&;
+    trust {
+        return c_mut2(raw);
+    }
+}
+
+fn six_hop_escape_reader(v: Vec<i64>^) -> i64 {
+    let r1: Vec<i64>^ = v;
+    let r2: Vec<i64>^ = r1;
+    let r3: Vec<i64>^ = r2;
+    let r4: Vec<i64>^ = r3;
+    let r5: Vec<i64>^ = r4;
+    let r6: Vec<i64>^ = r5;
+    let raw: c_void^& = r6.*.^&;
+    trust {
+        return c_mut2(raw);
+    }
+}
+
+pub struct Holder3 { pub xs: Vec<i64>, pub tag: i64, }
+impl Holder3 {
+    fn via_tuple_escape(self~) -> i64 {
+        self.tag = 1;
+        return tuple_escape_reader(self.xs^);
+    }
+    fn via_six_hop_escape(self~) -> i64 {
+        self.tag = 2;
+        return six_hop_escape_reader(self.xs^);
+    }
+    pub fn check_tuple_escape(self~) -> i64 {
+        return self.via_tuple_escape();
+    }
+    pub fn check_six_hop_escape(self~) -> i64 {
+        return self.via_six_hop_escape();
+    }
+}
+
+pub fn main() -> i64 { return 0; }
+"#;
+    for (name, spec) in [
+        (
+            "tuple_escape",
+            "#spec Holder3.check_tuple_escape { ensures self.xs.seq() == old(self.xs.seq()) }",
+        ),
+        (
+            "six_hop_escape",
+            "#spec Holder3.check_six_hop_escape { ensures self.xs.seq() == old(self.xs.seq()) }",
+        ),
+    ] {
+        let rep = prove_source(name, src_alias_escapes, Some(spec), &opts_z3());
+        assert!(
+            rep.proved.is_some(),
+            "{name} must pass Layer 1: {:?}",
+            rep.diagnostics
+        );
+        assert_eq!(
+            rep.verdict(),
+            Some(ProveVerdict::Failed),
+            "{name} MUST NOT treat escaping shared ref as read-only!"
+        );
+    }
+}
