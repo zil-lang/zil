@@ -14,10 +14,17 @@ structure Scope (H : Host) where
   next : Reason → Nat
   onAlias : Nat
 
+-- Atomic trust calls model undefined behavior by none, including an internal
+-- invalid access even if it would leave the final bytes unchanged.
+structure Boundary (H : Host) where
+  spec : List (Source H)
+  invoke : State H → Option (State H)
+
 inductive Node (H : Host) where
   | stop
   | act (i : Source H) (next : Bool → Nat)
   | scope (w : Scope H)
+  | trusted (api : Boundary H) (next : Nat)
 
 abbrev Code (H : Host) := Nat → Node H
 
@@ -43,6 +50,8 @@ inductive Runs (code : Code H) : Nat → State H → Watch → Prop
   | init : Runs code 0 (empty H) (fun _ => none)
   | step {pc s q a n} (pre : Runs code pc s q) (f : code pc = .act a n) :
       Runs code (n (nextBit s (compile a))) (execute s (compile a)) (event q a)
+  | call {pc s q api n u} (pre : Runs code pc s q) (f : code pc = .trusted api n)
+      (result : api.invoke s = some u) : Runs code n u (watch q api.spec)
   | alias {pc s q w} (pre : Runs code pc s q) (f : code pc = .scope w)
       (same : ¬ w.dispatch.enabled s.graph) : Runs code w.onAlias s q
   | leave {pc s q w b u r} (pre : Runs code pc s q) (f : code pc = .scope w)
@@ -53,6 +62,7 @@ inductive Runs (code : Code H) : Nat → State H → Watch → Prop
 def Admits (L : Layout) (cert : Cert H) (t : Static H) : Node H → Prop
   | .stop => ∀ d, ¬ t.ctx.live d
   | .act a n => ordinary a ∧ ∃ k, Typed L t a k ∧ ∀ hit, cert (n hit) (k hit)
+  | .trusted api n => (∀ i ∈ api.spec, ordinary i) ∧ Checks L t (cert n) api.spec
   | .scope w => w.parent = L.parent w.domain ∧
       (∀ e, w.effects e → Allowed L t.ctx w.dispatch e) ∧
       (∀ x y o, w.dispatch = .split o x y → cert w.onAlias t) ∧
@@ -60,6 +70,15 @@ def Admits (L : Layout) (cert : Cert H) (t : Static H) : Node H → Prop
 
 def WellTyped (L : Layout) (code : Code H) (cert : Cert H) :=
   cert 0 (Extension.initial H) ∧ ∀ pc t, cert pc t → Admits L cert t (code pc)
+
+-- A separate obligation on implementers, universally quantified over clients.
+-- A signature alone cannot turn a faulty implementation into a safe one.
+def Refines (L : Layout) (api : Boundary H) :=
+  ∀ (t : Static H) s m (post : Post H), Match L t s m → Checks L t post api.spec →
+    api.invoke s = some (eval s api.spec)
+
+def Contracts (L : Layout) (code : Code H) :=
+  ∀ pc api n, code pc = .trusted api n → Refines L api
 
 theorem scheduled (types : Admits L cert t (.scope w)) (tr : Within w s b u) :
     Schedule L t.ctx w.dispatch s b u := by
@@ -71,7 +90,8 @@ theorem scheduled (types : Admits L cert t (.scope w)) (tr : Within w s b u) :
     | issue e => exact types.2.1 e issued
     | _ => trivial
 
-theorem preservation (h : BaseSound H) (v : WellTyped L code cert) (tr : Runs code pc s q) :
+theorem preservation (h : BaseSound H) (v : WellTyped L code cert)
+    (contracts : Contracts L code) (tr : Runs code pc s q) :
     ∃ t m, cert pc t ∧ Match L t s m ∧ q = observe t.ctx := by
   induction tr with
   | init => exact ⟨_, blank, v.1, beginMatch h L, rfl⟩
@@ -82,6 +102,13 @@ theorem preservation (h : BaseSound H) (v : WellTyped L code cert) (tr : Runs co
     obtain ⟨_, k, allow, cont⟩ := ok
     obtain ⟨audit, u, post⟩ := composeStep h sim allow
     exact ⟨_, u, cont _, post, audit⟩
+  | @call pc s q api n u _ f result ih =>
+    obtain ⟨t, m, valid, sim, rfl⟩ := ih
+    have ok := v.2 pc t valid
+    rw [f] at ok
+    rw [contracts pc api n f t s m _ sim ok.2] at result
+    cases result
+    exact (traceSafety h sim ok.2).2
   | @alias pc s q w _ f same ih =>
     obtain ⟨t, m, valid, sim, rfl⟩ := ih
     have ok := v.2 pc t valid
@@ -115,10 +142,12 @@ def Safe (code : Code H) (pc : Nat) (s : State H) (q : Watch) :=
     | .stop => Done s
     | .act a _ => SafeStep s q (compile a)
     | .scope w => WindowSafe w s q
+    | .trusted api _ => SafeTrace s q api.spec ∧ api.invoke s = some (eval s api.spec)
 
-theorem scopeSafety (h : BaseSound H) (v : WellTyped L code cert) (tr : Runs code pc s q) :
+theorem scopeSafety (h : BaseSound H) (v : WellTyped L code cert)
+    (contracts : Contracts L code) (tr : Runs code pc s q) :
     Safe code pc s q := by
-  obtain ⟨t, m, valid, sim, rfl⟩ := preservation h v tr
+  obtain ⟨t, m, valid, sim, rfl⟩ := preservation h v contracts tr
   refine ⟨sim.safe h, ?_⟩
   have ok := v.2 pc t valid
   cases f : code pc with
@@ -127,6 +156,9 @@ theorem scopeSafety (h : BaseSound H) (v : WellTyped L code cert) (tr : Runs cod
     rw [f] at ok
     obtain ⟨_, _, allow, _⟩ := ok
     exact targetReady h sim allow
+  | trusted api n =>
+    rw [f] at ok
+    exact ⟨(traceSafety h sim ok.2).1, contracts _ api n f t s m _ sim ok.2⟩
   | scope w =>
     rw [f] at ok
     intro en b u run
@@ -139,5 +171,31 @@ theorem scopeSafety (h : BaseSound H) (v : WellTyped L code cert) (tr : Runs cod
       exact pendingNoRace sim en steps (scheduled ok other)
     · intro r j
       exact ⟨quiet r j, (exitSafety h next (ok.2.2.2 r)).1⟩
+
+def Pure (code : Code H) := ∀ pc api n, code pc ≠ .trusted api n
+
+theorem safeCore (h : BaseSound H) (v : WellTyped L code cert) (pureCode : Pure code)
+    (tr : Runs code pc s q) : Safe code pc s q :=
+  scopeSafety h v (fun pc api n eq => (pureCode pc api n eq).elim) tr
+
+-- An apparently effect-free interface can fail. The client-side checks alone
+-- cannot establish safety, even for a program that uses no memory of its own.
+def faulty (H : Host) : Boundary H := ⟨[], fun _ => none⟩
+def unchecked (H : Host) : Code H := fun j => if j = 0 then .trusted (faulty H) 1 else .stop
+
+theorem contractRequired (h : BaseSound H) (L : Layout) :
+    WellTyped L (unchecked H) (fun _ t => t = Extension.initial H) ∧
+    Runs (unchecked H) 0 (empty H) (fun _ => none) ∧
+    ¬ Contracts L (unchecked H) ∧ ¬ Safe (unchecked H) 0 (empty H) (fun _ => none) := by
+  refine ⟨⟨rfl, ?_⟩, .init, ?_, ?_⟩
+  · rintro j t rfl
+    unfold unchecked
+    split
+    · exact ⟨by simp [faulty], rfl⟩
+    · simp [Admits, Extension.initial, Ctx.live, start]
+  · intro trusted
+    exact Option.noConfusion (trusted 0 (faulty H) 1 rfl _ _ _ (fun _ => True) (beginMatch h L) trivial)
+  · intro safe
+    exact Option.noConfusion (show none = some (empty H) from safe.2.2)
 
 end ZIL.Domain.Scoped
