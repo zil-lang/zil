@@ -1344,6 +1344,49 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                     }
                 }
             }
+            if body.closure.is_some() && body.captures.len() <= 64 {
+                use zil_ir::body::{OpaqueTy, TyKind};
+                let key_mask = body
+                    .captures
+                    .iter()
+                    .enumerate()
+                    .fold(0u64, |mask, (i, &ty)| {
+                        if matches!(
+                            module.tys.get(ty),
+                            Some(TyKind::Opaque(OpaqueTy::PoolKey { .. }))
+                        ) {
+                            mask | (1 << i)
+                        } else {
+                            mask
+                        }
+                    });
+                if key_mask != 0 {
+                    let pairs = &mut summaries[fi].pool_capture_pairs;
+                    pairs.clear();
+                    for b in &body.blocks {
+                        if let Terminator::Call {
+                            callee:
+                                Callee::Intrinsic(IntrinsicOp::PoolGet { .. } | IntrinsicOp::PoolRemove),
+                            args,
+                            ..
+                        } = &b.terminator
+                            && let [pool, key] = args.as_slice()
+                        {
+                            let p = op_place_cap_deps(pool, &cap_deps);
+                            let k = op_place_cap_deps(key, &cap_deps);
+                            if p.is_power_of_two()
+                                && k.is_power_of_two()
+                                && p != k
+                                && k & key_mask != 0
+                            {
+                                pairs.push((p.trailing_zeros(), k.trailing_zeros()));
+                            }
+                        }
+                    }
+                    pairs.sort_unstable();
+                    pairs.dedup();
+                }
+            }
             let next_field_masks = match &ret_fields {
                 FieldFlow::Known(v) => v.clone(),
                 FieldFlow::Unset | FieldFlow::Top => Vec::new(),

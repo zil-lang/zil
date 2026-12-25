@@ -1011,6 +1011,38 @@ fn main() -> i32 {
             42,
         ),
         (
+            "pos_go_pool_key_roundtrip",
+            r#"
+fn main() -> i32 {
+    var x = Pool.<i32>.new();
+    let p = x~;
+    let t = go p.put(40);
+    let u = t;
+    let k = u.wait();
+    let update = go p.get_mut(k);
+    let slot = update.wait() ?? return 0;
+    slot.* += 2;
+    let read = go p.get(k);
+    if (read.wait() ?? return 0).* != 42 { return 1; }
+    let take = go p.remove(k);
+    take.wait() ?? 0
+}
+"#,
+            42,
+        ),
+        (
+            "pos_go_pool_same_origin_join",
+            r#"
+fn main() -> i32 {
+    var x = Pool.<i32>.new();
+    let k = if x.len() == 0 { let a = go x.put(42); a.wait() }
+        else { let b = go x.put(1); b.wait() };
+    x.remove(k) ?? 0
+}
+"#,
+            42,
+        ),
+        (
             "pos_go_option_and_error_union_readonly_queries",
             r#"
 struct Err { c: i32, }
@@ -1064,6 +1096,22 @@ fn main() -> i32 {
     n
 }
 "#,
+        ),
+        (
+            "neg_go_pool_key_foreign_capture",
+            "fn main()->i32 { var a=Pool.<i32>.new(); var b=Pool.<i32>.new(); let k=a.put(42); let t=go b.remove(k); t.wait() ?? 0 }",
+        ),
+        (
+            "neg_go_pool_key_foreign_result",
+            "fn main()->i32 { var a=Pool.<i32>.new(); var b=Pool.<i32>.new(); let t=go a.put(42); b.remove(t.wait()) ?? 0 }",
+        ),
+        (
+            "neg_go_pool_key_replaced_owner",
+            "fn main()->i32 { var a=Pool.<i32>.new(); let p=a~; let t=go p.put(42); let k=t.wait(); p.*=Pool.<i32>.new(); p.remove(k) ?? 0 }",
+        ),
+        (
+            "neg_go_pool_key_ambiguous_join",
+            "fn main()->i32 { var x=Pool.<i32>.new(); var y=Pool.<i32>.new(); let k=if x.len()==0 {let a=go y.put(42);a.wait()} else {let b=go x.put(1);b.wait()}; x.remove(k) ?? 0 }",
         ),
         (
             "neg_go_pool_get_live_ref_blocks_mut_access",

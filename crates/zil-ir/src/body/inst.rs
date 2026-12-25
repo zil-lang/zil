@@ -955,6 +955,8 @@ pub struct ReturnSummary {
     pub param_mask: u64,
     /// Closure capture indices (`0..64`) that may flow into the return value.
     pub capture_mask: u64,
+    /// Pairs of (pool, key) captures whose instance equality is required at construction.
+    pub pool_capture_pairs: Vec<(u32, u32)>,
     /// When the return value is a closure whose capture fields have known
     /// parameter origins, per-field parameter masks (`field_idx -> param_mask`).
     pub ret_field_param_masks: Vec<u64>,
