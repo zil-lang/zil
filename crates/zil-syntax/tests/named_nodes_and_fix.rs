@@ -331,6 +331,52 @@ fn fix_rewrites_legacy_error_constructors_and_reserved_traits() {
     );
 }
 
+#[test]
+fn fix_preserves_user_declared_and_shadowed_legacy_names() {
+    // 1. User-defined `fn error_ok` returning Result (must NOT change behavior from 42 to 41).
+    let user_fn_res = "fn error_ok(x: i32) -> i32!i32 { .ok(x + 1) }\nfn main() -> i32 { let r: i32!i32 = error_ok(41); r ?? 0 }\n";
+    assert_eq!(
+        migrate_15_to_20(&source_unit(user_fn_res)).expect("default fix"),
+        user_fn_res
+    );
+    assert_eq!(
+        zil_syntax::fix::migrate_from_zero_nine(&source_unit(user_fn_res)).expect("from-09"),
+        user_fn_res
+    );
+
+    // 2. User-defined `fn error_ok` returning plain i32 (must NOT turn into invalid `.ok(41)`).
+    let user_fn_int = "fn error_ok(x: i32) -> i32 { x + 1 }\nfn main() -> i32 { error_ok(41) }\n";
+    assert_eq!(
+        migrate_15_to_20(&source_unit(user_fn_int)).expect("default fix"),
+        user_fn_int
+    );
+    assert_eq!(
+        zil_syntax::fix::migrate_from_zero_nine(&source_unit(user_fn_int)).expect("from-09"),
+        user_fn_int
+    );
+
+    // 3. Generic user-defined `error_ok` / `error_err`, local shadowing, parameter, and import alias.
+    let shadowed = r#"import helper as error_err;
+trait Transfer {}
+fn error_ok<T>(x: T) -> T { x }
+fn call_local(f: fn(i32) -> i32) -> i32 {
+    let error_ok = f;
+    error_ok(41)
+}
+fn call_param(error_ok: fn(i32) -> i32) -> i32 {
+    error_ok(41)
+}
+fn use_trait<T: Transfer>(x: T) -> T {
+    let _ = error_err(x);
+    error_ok.<T>(x)
+}
+"#;
+    let fixed_default = migrate_15_to_20(&source_unit(shadowed)).expect("default fix");
+    assert_eq!(fixed_default, shadowed, "shadowed names were altered");
+    let fixed_twice = migrate_15_to_20(&source_unit(&fixed_default)).expect("idempotent");
+    assert_eq!(fixed_twice, shadowed);
+}
+
 fn collect_zil_files(dir: &Path, out: &mut Vec<PathBuf>) {
     if !dir.is_dir() {
         return;
