@@ -534,13 +534,20 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             };
             // When the chain projects a borrow/raw-addr (`a?.x^`, `a?.x~`), borrow real storage
             // from place scrutinees instead of moving into a temporary copy.
+            // Also when a place holds an exclusive ref payload (`p: S~?`), reborrow through the
+            // wrapper instead of moving the non-Copy `S~` out of `p`.
             if ref_mut.is_none()
-                && let Some(want_mut) = borrow_chain_mode
                 && is_place(&scrut.kind)
                 && let Some(inner_pt) = inner_payload_ty
             {
-                let inner_is_ref = matches!(self.types.data(inner_pt), TyData::Ref { .. });
-                if !inner_is_ref {
+                if let TyData::Ref {
+                    mutable: inner_mut, ..
+                } = *self.types.data(inner_pt)
+                {
+                    if inner_mut {
+                        ref_mut = Some(borrow_chain_mode != Some(false));
+                    }
+                } else if let Some(want_mut) = borrow_chain_mode {
                     if want_mut {
                         self.check_mutable_place(&scrut, "borrowed exclusively");
                     }

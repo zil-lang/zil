@@ -889,6 +889,15 @@ impl<'a> Kernel<'a> {
                 }
             }
         }
+        let pre_deref_scope_targets: Option<(Vec<Local>, bool)> =
+            if let InstructionKind::Assign { dest, .. } = kind
+                && pre_assign_scope_ptr.is_some()
+                && dest.projections.as_slice() == [Projection::Deref]
+            {
+                Some(self.storage_targets(state, dest.root, true))
+            } else {
+                None
+            };
         for access in kind.accesses() {
             let mask = if matches!(access.access, PlaceAccess::Borrow(_)) {
                 borrow_field_mask
@@ -969,6 +978,10 @@ impl<'a> Kernel<'a> {
             if let Some(id) = pre_assign_scope_ptr {
                 if let Some(dl) = dest.as_local() {
                     state.ptr_scopes.insert(dl, id);
+                } else if let Some((targets, external)) = &pre_deref_scope_targets {
+                    if !external && targets.len() == 1 {
+                        state.ptr_scopes.insert(targets[0], id);
+                    }
                 } else if dest.first_deref().is_none()
                     && let PlaceRoot::Local(dl) = dest.root
                     && state.merge_parents.get(&id).is_some()

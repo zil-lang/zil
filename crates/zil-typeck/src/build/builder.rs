@@ -63,12 +63,103 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         }
     }
 
+    /// True when evaluating `e` cannot mutate any local variable or memory
+    /// (pure reads/constants/arithmetic), so earlier operands do not need to be
+    /// snapshotted before evaluating `e`.
+    pub(super) fn expr_is_pure_read(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Lit(_)
+            | ExprKind::ConstGeneric(_)
+            | ExprKind::StaticUtf(_)
+            | ExprKind::Local(_)
+            | ExprKind::Capture(_)
+            | ExprKind::FnRef { .. }
+            | ExprKind::ForeignRef(_)
+            | ExprKind::ClosureFnRef(_) => true,
+            ExprKind::Field { base, .. }
+            | ExprKind::TupleField { base, .. }
+            | ExprKind::Deref(base)
+            | ExprKind::ScopeDeref { ptr: base, .. }
+            | ExprKind::Unary { operand: base, .. }
+            | ExprKind::Convert { operand: base }
+            | ExprKind::PtrCast { operand: base }
+            | ExprKind::Len(base) => Self::expr_is_pure_read(base),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                Self::expr_is_pure_read(lhs) && Self::expr_is_pure_read(rhs)
+            }
+            ExprKind::Index { base, index } => {
+                Self::expr_is_pure_read(base) && Self::expr_is_pure_read(index)
+            }
+            ExprKind::PtrAdd { ptr, count } => {
+                Self::expr_is_pure_read(ptr) && Self::expr_is_pure_read(count)
+            }
+            ExprKind::Borrow { .. }
+            | ExprKind::AddrOf { .. }
+            | ExprKind::SliceBorrow { .. }
+            | ExprKind::ScopeArenaNew { .. }
+            | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::ScopePlace { .. }
+            | ExprKind::ScopeTryPlace { .. }
+            | ExprKind::UnsizeDyn { .. }
+            | ExprKind::PoolNew
+            | ExprKind::PoolPut { .. }
+            | ExprKind::PoolGet { .. }
+            | ExprKind::PoolRemove { .. }
+            | ExprKind::PoolLen { .. }
+            | ExprKind::ForClose { .. }
+            | ExprKind::CellNew { .. }
+            | ExprKind::CellGet { .. }
+            | ExprKind::CellSet { .. }
+            | ExprKind::CellReplace { .. }
+            | ExprKind::TaskScopeNew
+            | ExprKind::Go { .. }
+            | ExprKind::TaskWait(_)
+            | ExprKind::TaskCancel(_)
+            | ExprKind::TaskTryReserve { .. }
+            | ExprKind::TaskReserveStart { .. }
+            | ExprKind::Logical { .. }
+            | ExprKind::Call { .. }
+            | ExprKind::ForeignCall { .. }
+            | ExprKind::IndirectCall { .. }
+            | ExprKind::Closure { .. }
+            | ExprKind::ClosureCall { .. }
+            | ExprKind::TraitCall { .. }
+            | ExprKind::DynCall { .. }
+            | ExprKind::Intrinsic { .. }
+            | ExprKind::Adt { .. }
+            | ExprKind::ErrorInject { .. }
+            | ExprKind::UnionInject { .. }
+            | ExprKind::Try(_)
+            | ExprKind::CtEval(_)
+            | ExprKind::Tuple(_)
+            | ExprKind::Array(_)
+            | ExprKind::Block(_)
+            | ExprKind::LabeledBlock(_)
+            | ExprKind::UnsafeBlock(_)
+            | ExprKind::SyncBlock(_)
+            | ExprKind::ScopeMerge { .. }
+            | ExprKind::SerialBlock { .. }
+            | ExprKind::If { .. }
+            | ExprKind::Match { .. }
+            | ExprKind::Select { .. }
+            | ExprKind::While { .. }
+            | ExprKind::Loop(_)
+            | ExprKind::Break(..)
+            | ExprKind::Continue(_)
+            | ExprKind::Return(_)
+            | ExprKind::Assign { .. }
+            | ExprKind::Swap { .. }
+            | ExprKind::Replace { .. }
+            | ExprKind::Trap => false,
+        }
+    }
+
     pub(super) fn eval_operands(&mut self, parent_span: Span, exprs: &[Expr]) -> Vec<Operand> {
         let mut out = Vec::with_capacity(exprs.len());
-        let last = exprs.len().saturating_sub(1);
         for (i, expr) in exprs.iter().enumerate() {
             let mut op = self.operand(expr);
-            if i < last && matches!(op, Operand::Copy(_)) {
+            let later_may_mutate = exprs[i + 1..].iter().any(|e| !Self::expr_is_pure_read(e));
+            if later_may_mutate && matches!(op, Operand::Copy(_)) {
                 let ty = self.ty(expr.ty, expr.span);
                 let t = self.temp(ty);
                 self.assign(Place::local(t), Rvalue::Use(op), expr.span);
@@ -1425,14 +1516,18 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             },
             ExprKind::Binary { op, lhs, rhs } => {
                 let lhs_op = self.operand(lhs);
-                let lhs = match lhs_op {
-                    Operand::Const(_) | Operand::Pooled(_) => lhs_op,
-                    Operand::Copy(_) | Operand::Move(_) => {
-                        let lty = self.ty(lhs.ty, lhs.span);
-                        let t = self.temp(lty);
-                        self.assign(Place::local(t), Rvalue::Use(lhs_op), lhs.span);
-                        self.use_place(Place::local(t), lty)
+                let lhs = if !Self::expr_is_pure_read(rhs) {
+                    match lhs_op {
+                        Operand::Const(_) | Operand::Pooled(_) => lhs_op,
+                        Operand::Copy(_) | Operand::Move(_) => {
+                            let lty = self.ty(lhs.ty, lhs.span);
+                            let t = self.temp(lty);
+                            self.assign(Place::local(t), Rvalue::Use(lhs_op), lhs.span);
+                            self.use_place(Place::local(t), lty)
+                        }
                     }
+                } else {
+                    lhs_op
                 };
                 self.record_eval(e.span, 0);
                 let rhs = self.operand(rhs);
@@ -1455,14 +1550,18 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             }
             ExprKind::PtrAdd { ptr, count } => {
                 let ptr_op = self.operand(ptr);
-                let ptr = match ptr_op {
-                    Operand::Const(_) | Operand::Pooled(_) => ptr_op,
-                    Operand::Copy(_) | Operand::Move(_) => {
-                        let pty = self.ty(ptr.ty, ptr.span);
-                        let t = self.temp(pty);
-                        self.assign(Place::local(t), Rvalue::Use(ptr_op), ptr.span);
-                        self.use_place(Place::local(t), pty)
+                let ptr = if !Self::expr_is_pure_read(count) {
+                    match ptr_op {
+                        Operand::Const(_) | Operand::Pooled(_) => ptr_op,
+                        Operand::Copy(_) | Operand::Move(_) => {
+                            let pty = self.ty(ptr.ty, ptr.span);
+                            let t = self.temp(pty);
+                            self.assign(Place::local(t), Rvalue::Use(ptr_op), ptr.span);
+                            self.use_place(Place::local(t), pty)
+                        }
                     }
+                } else {
+                    ptr_op
                 };
                 let count = self.operand(count);
                 Rvalue::PtrAdd { ptr, count }
