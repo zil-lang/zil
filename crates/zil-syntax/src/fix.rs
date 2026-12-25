@@ -1504,7 +1504,9 @@ impl<'a> Migrator<'a> {
                 self.collect_expr_in(else_expr, true, edits);
             }
             ExprKind::Xor { left, right } => {
-                let start_idx = self.tokens.partition_point(|t| t.span.start < left.span.end);
+                let start_idx = self
+                    .tokens
+                    .partition_point(|t| t.span.start < left.span.end);
                 for tok in &self.tokens[start_idx..] {
                     if tok.span.end > right.span.start {
                         break;

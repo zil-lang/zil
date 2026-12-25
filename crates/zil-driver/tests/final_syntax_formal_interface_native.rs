@@ -400,11 +400,8 @@ fn formal_interface_field_defaults_const_extern_read_contracts_and_private_proof
         )
         .expect("effective signature");
         let iface = extract_formal_interface("formal", &p.module, src, &eff);
-        let rep = verify_formal_interface(
-            &iface,
-            FormalVerifyMode::Strict,
-            &UnavailableProofBackend,
-        );
+        let rep =
+            verify_formal_interface(&iface, FormalVerifyMode::Strict, &UnavailableProofBackend);
         (iface, rep)
     };
 
@@ -496,4 +493,3 @@ fn main() -> i32 { 42 }
         "write field contract change must alter public_interface_fingerprint"
     );
 }
-

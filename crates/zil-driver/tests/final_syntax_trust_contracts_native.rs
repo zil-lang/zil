@@ -591,3 +591,72 @@ fn main() -> i32 => 0;
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn go_parent_task_trust_arguments_and_spawned_callee_boundary_regressions() {
+    let dir = temp_dir("go_parent_trust_audit");
+
+    // 1. Parent-evaluated arguments in `trust { go work(input()) }` inherit parent trust,
+    //    both for direct functions and safe trait methods.
+    let ok_parent = r#"
+trait SafeRun {
+    fn run(n: i32) -> i32;
+}
+struct Worker {}
+impl SafeRun for Worker {
+    fn run(n: i32) -> i32 => n;
+}
+fn input() -> i32 with trust => 21;
+fn work(n: i32) -> i32 => n;
+fn main() -> i32 {
+    trust {
+        let t1 = go work(input());
+        let t2 = go Worker.run(input());
+        t1.wait() + t2.wait()
+    }
+}
+"#;
+    assert_eq!(
+        build_and_run(&dir, "pos_go_parent_trust_args", ok_parent),
+        42
+    );
+
+    // 2. Spawning trust-requiring callees (fn, extern, fnptr, trait method, or block body)
+    //    inside an outer `trust { ... }` MUST still be rejected.
+    let neg_cases: &[(&str, &str, &str)] = &[
+        (
+            "neg_go_block_body",
+            "fn danger() -> i32 with trust => 42;\nfn main() -> i32 { trust { let t = go { danger() }; t.wait() } }\n",
+            "E-UNSAFE-REQUIRED",
+        ),
+        (
+            "neg_go_untrusted_extern",
+            "extern \"C\" fn abs(x: i32) -> i32;\nfn input() -> i32 with trust => -42;\nfn main() -> i32 { trust { let t = go abs(input()); t.wait() } }\n",
+            "E-FFI-UNSAFE",
+        ),
+        (
+            "neg_go_trust_fnptr",
+            "fn danger(n: i32) -> i32 with trust => n;\nfn input() -> i32 with trust => 42;\nfn main() -> i32 { let f: fn(i32) -> i32 with trust = danger; trust { let t = go f(input()); t.wait() } }\n",
+            "E-UNSAFE-REQUIRED",
+        ),
+        (
+            "neg_go_trust_trait_method",
+            "trait Bad { fn bad(n: i32) -> i32 with trust; }\nstruct S {}\nimpl Bad for S { fn bad(n: i32) -> i32 with trust => n; }\nfn input() -> i32 with trust => 42;\nfn main() -> i32 { trust { let t = go S.bad(input()); t.wait() } }\n",
+            "E-UNSAFE-REQUIRED",
+        ),
+        (
+            "neg_field_default_missing_trust",
+            "extern \"C\" fn abs(v: i32) -> i32;\nstruct S { n: i32 = abs(-42), }\nfn main() -> i32 { let s = S {}; s.n }\n",
+            "E-FFI-UNSAFE",
+        ),
+    ];
+    for &(tag, src, code) in neg_cases {
+        let diags = check_rejected(&dir, tag, src);
+        assert!(
+            diags.iter().any(|d| d.code == code),
+            "{tag}: expected {code}, got {diags:#?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -753,3 +753,74 @@ fn run<T: Transfer>(v: T^) -> i32 { v.id() }
         "expected E-FIX-AMBIGUOUS-NONE, got {decl_err:?}"
     );
 }
+
+#[test]
+fn fix_mixed_legacy_none_ambiguity_method_none_and_comment_preservation() {
+    // 1. Mixed legacy (`unsafe` or `::<T>`) + bare `None` pattern MUST fail closed with
+    //    `E-FIX-AMBIGUOUS-NONE` in BOTH default `zil fix` and `--from-09`.
+    let mixed_unsafe = "fn main() -> i32 { let x: i32? = Option.Some(1); unsafe { if let None = x { 7 } else { 9 } } }\n";
+    let err_default_u = migrate_15_to_20(&source_unit(mixed_unsafe))
+        .expect_err("default fix must reject mixed unsafe + bare None");
+    assert!(
+        err_default_u
+            .iter()
+            .any(|d| d.code == "E-FIX-AMBIGUOUS-NONE"),
+        "{err_default_u:?}"
+    );
+    let err_09_u = zil_syntax::fix::migrate_from_zero_nine(&source_unit(mixed_unsafe))
+        .expect_err("--from-09 must reject mixed unsafe + bare None");
+    assert!(
+        err_09_u.iter().any(|d| d.code == "E-FIX-AMBIGUOUS-NONE"),
+        "{err_09_u:?}"
+    );
+
+    let mixed_turbo = "fn id<T>(x: T) -> T { x }\nfn main() -> i32 { let x: i32? = Option.Some(1); if let None = id::<i32?>(x) { 7 } else { 9 } }\n";
+    let err_default_t = migrate_15_to_20(&source_unit(mixed_turbo))
+        .expect_err("default fix must reject mixed ::<T> + bare None");
+    assert!(
+        err_default_t
+            .iter()
+            .any(|d| d.code == "E-FIX-AMBIGUOUS-NONE"),
+        "{err_default_t:?}"
+    );
+
+    // 2. Qualified inherent/trait method named `None` MUST NOT trigger E-FIX-AMBIGUOUS-NONE.
+    let method_none = "struct S {}\nimpl S { fn None(self^) -> i32 { 42 } }\nfn main() -> i32 { let s = S {}; s.None() }\n";
+    assert_eq!(
+        migrate_15_to_20(&source_unit(method_none)).expect("default fix keeps method None"),
+        method_none
+    );
+    assert_eq!(
+        zil_syntax::fix::migrate_from_zero_nine(&source_unit(method_none))
+            .expect("--from-09 keeps method None"),
+        method_none
+    );
+
+    // 3. Comments inside `|^=` / `|^` and generic scope arguments MUST stay verbatim and idempotent.
+    let comment_xor =
+        "fn main() -> i32 { var x = 1i32; x /* ^= */ |^= 3i32; (x /* ^ */ |^ 0i32) }\n";
+    for out in [
+        migrate_15_to_20(&source_unit(comment_xor)).expect("default comment_xor"),
+        zil_syntax::fix::migrate_from_zero_nine(&source_unit(comment_xor))
+            .expect("--from-09 comment_xor"),
+    ] {
+        assert_eq!(out, comment_xor);
+        assert_eq!(
+            migrate_15_to_20(&source_unit(&out)).expect("idempotent comment_xor"),
+            comment_xor
+        );
+    }
+
+    let scope_comment = "struct Holder<@a> { pointer: i32^a, }\nfn peek<@a>(h: Holder</*keep*/ @a>^) -> i32 { h.pointer.* }\nfn main() -> i32 { 42 }\n";
+    for out in [
+        migrate_15_to_20(&source_unit(scope_comment)).expect("default scope_comment"),
+        zil_syntax::fix::migrate_from_zero_nine(&source_unit(scope_comment))
+            .expect("--from-09 scope_comment"),
+    ] {
+        assert_eq!(out, scope_comment);
+        assert_eq!(
+            migrate_15_to_20(&source_unit(&out)).expect("idempotent scope_comment"),
+            scope_comment
+        );
+    }
+}

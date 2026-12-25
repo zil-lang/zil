@@ -350,3 +350,70 @@ fn main() -> i32 {
 "#;
     assert_eq!(build_and_run(&dir, "pos_opt_err_audit", pos), 42);
 }
+
+#[test]
+fn generic_union_explicit_dup_reject_and_sub_union_chain_widening_native() {
+    let dir = temp_dir("opt_err_generic_union_audit");
+
+    // 1. Explicit written generic union instantiations collapsing duplicates MUST be rejected.
+    let dup_cases: &[(&str, &str)] = &[
+        (
+            "neg_union_written_dup",
+            "struct A { n: i32, } struct B { n: i32, } struct S { x: i32, } impl S { fn read(self^) -> i32!A => self.x; } fn f(v: S!(B | B)) -> i32 { v?.read() ?? 7 } fn main() -> i32 { 0 }\n",
+        ),
+        (
+            "neg_union_generic_dup",
+            "struct A {} fn f<T, E>(v: i32!(T | E)) -> i32 { v ?? 0 } fn main() -> i32 { f.<A, A>(42) }\n",
+        ),
+        (
+            "neg_union_generic_written",
+            "struct A {} fn f<E>(v: i32!(A | E)) -> i32 { v ?? 0 } fn main() -> i32 { f.<A>(42) }\n",
+        ),
+    ];
+    for &(tag, src) in dup_cases {
+        let diags = check_rejected(&dir, tag, src);
+        assert!(
+            diags.iter().any(|d| d.code == "E-TYPE-MISMATCH"),
+            "{tag}: expected E-TYPE-MISMATCH, got {diags:?}"
+        );
+    }
+
+    // 2. Multi-member generic error chains (`E = B | C`, `E = B | A`, plus owning `Drop` payloads)
+    //    must widen sub-unions cleanly without double-drop or safety failures.
+    let pos = r#"
+struct A { n: i32, }
+struct B { n: i32, }
+struct C { n: i32, }
+struct DropB { log: Cell<i32>^, }
+struct DropC { log: Cell<i32>^, }
+impl Drop for DropB { fn drop(self~) { self.log.set(self.log.get() + 10); } }
+impl Drop for DropC { fn drop(self~) { self.log.set(self.log.get() + 20); } }
+struct S { x: i32, }
+impl S { fn read(self^) -> i32!A => self.x; }
+
+fn f<E>(v: S!E) -> i32 { v?.read() ?? 7 }
+fn f_drop<E>(v: S!E) -> i32 { v?.read() ?? 32 }
+
+fn main() -> i32 {
+    let s_bc_err: S!(B | C) = .err(B { n: 1 });
+    let r1 = f(s_bc_err); // 7
+
+    let s_bc_ok: S!(B | C) = S { x: 42 };
+    let r2 = f(s_bc_ok); // 42
+
+    let s_ba_err: S!(B | A) = .err(B { n: 2 });
+    let r3 = f(s_ba_err); // 7
+
+    let c = Cell.new(0);
+    let s_drop: S!(DropB | DropC) = .err(DropB { log: c^ });
+    let r4 = f_drop(s_drop) + c.get(); // 32 + 10 == 42
+
+    if r1 == 7 && r2 == 42 && r3 == 7 && r4 == 42 {
+        42
+    } else {
+        1
+    }
+}
+"#;
+    assert_eq!(build_and_run(&dir, "pos_sub_union_widening", pos), 42);
+}

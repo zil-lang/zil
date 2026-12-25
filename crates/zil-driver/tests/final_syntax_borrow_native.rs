@@ -541,3 +541,100 @@ fn main() -> i32 {
         42
     );
 }
+
+#[test]
+fn eval_order_operands_handle_pinning_and_rebind_conflict_regressions() {
+    let dir = temp_dir("eval_order_pinning_audit");
+
+    let pos_eval = r#"
+struct BoxI { v: i32, }
+struct Node { x: i32, }
+
+fn first_i32(a: i32, b: i32) -> i32 { a }
+fn first_box(a: BoxI, b: i32) -> i32 { a.v }
+fn ret_ten(x: i32) -> i32 { 10 }
+fn ret_twenty(x: i32) -> i32 { 20 }
+fn plus_ten(x: i32) -> i32 { x + 10 }
+fn plus_hundred(x: i32) -> i32 { x + 100 }
+fn make_adder(k: i32) -> #Fn^(i32) -> i32 => move (x: i32) -> i32 => x + k;
+
+fn main() -> i32 {
+    // 1. Call arg snapshot (Copy & non-Copy).
+    var x1 = 10;
+    let r_arg = first_i32(x1, { x1 = 20; 1 }); // 10
+
+    var b1 = BoxI { v: 10 };
+    let r_arg_nc = first_box(b1, { b1 = BoxI { v: 20 }; 1 }); // 10
+
+    // 2. Indirect callee snapshot before impure argument mutates callee variable.
+    var fp: fn(i32) -> i32 = ret_ten;
+    let r_callee = fp({ fp = ret_twenty; 0 }); // 10
+
+    // 3. Tuple & record operand left-to-right snapshots (Copy & non-Copy).
+    var x2 = 10;
+    let t1 = (x2, { x2 = 20; 1 }); // t1.0 == 10
+    var b2 = BoxI { v: 10 };
+    let t2 = (b2, { b2 = BoxI { v: 20 }; 1 }); // t2.0.v == 10
+    var x3 = 10;
+    let rec = Node { x: x3 };
+    let t3 = (rec.x, { x3 = 20; 1 }); // 10
+
+    // 4. Scope handle rebind during compound assign pins original target handle!
+    let r_handle = s: {
+        var hx = Node { x: 10 }@s;
+        let hy = Node { x: 20 }@s;
+        var h = hx;
+        h.x += { h = hy; 1 };
+        hx.x * 100 + hy.x
+    }; // 1120 (hx.x == 11, hy.x == 20)
+
+    // 5. Pipeline left-to-right evaluation with mutation, indirect callee, and factory.
+    var pm = 10;
+    let r_pipe_mut = pm |> ((v: i32) -> i32 => { pm = 20; v + 13 }); // 23
+    var pf: fn(i32) -> i32 = plus_ten;
+    let r_pipe_ind = 10 |> { let g = pf; pf = plus_hundred; g }; // 20
+    var pk = 10;
+    let r_pipe_fac = 10 |> make_adder({ let k = pk; pk = 100; k }); // 20
+
+    if r_arg == 10
+        && r_arg_nc == 10
+        && r_callee == 10
+        && t1.0 == 10
+        && t2.0.v == 10
+        && t3.0 == 10
+        && r_handle == 1120
+        && r_pipe_mut == 23
+        && r_pipe_ind == 20
+        && r_pipe_fac == 20
+    {
+        42
+    } else {
+        1
+    }
+}
+"#;
+    assert_eq!(
+        build_and_run_dual(&dir, "pos_eval_order_pinning", pos_eval),
+        42
+    );
+
+    // 6. Rebinding a mutable reference while pinned for LHS compound/plain assign
+    //    must be safely rejected by the borrow solver (never silently writing to wrong target!).
+    let rebind_negs: &[(&str, &str)] = &[
+        (
+            "neg_pin_ref_compound_rebind",
+            "fn main() -> i32 { var x = 10; var y = 20; var p = x~; p += { p = y~; 1 }; x }\n",
+        ),
+        (
+            "neg_pin_ref_explicit_deref_rebind",
+            "fn main() -> i32 { var x = 10; var y = 20; var p = x~; p.* += { p = y~; 1 }; x }\n",
+        ),
+        (
+            "neg_pin_ref_array_rebind",
+            "fn main() -> i32 { var x = 10; var y = 20; var a = [x~]; a[0usize] += { a = [y~]; 1 }; x }\n",
+        ),
+    ];
+    for &(tag, src) in rebind_negs {
+        assert_rejected_with(&dir, tag, src, None, "E-SAFETY-SOLVE", None);
+    }
+}
