@@ -830,3 +830,203 @@ fn main() -> i32 {
         assert_rejected_with(&dir, tag, src, None, "E-SAFETY-SOLVE", None);
     }
 }
+
+#[test]
+fn record_source_order_read_before_move_pool_and_fnmut_pinning_regressions() {
+    let dir = temp_dir("eval_order_and_pinning");
+
+    let pos_cases: &[(&str, &str, i32)] = &[
+        (
+            "pos_record_source_order_ba",
+            r#"
+struct S { a: i32, b: i32, }
+fn main() -> i32 {
+    var n = 0;
+    let s = S { b: { n = n * 10 + 1; 1 }, a: { n = n * 10 + 2; 2 } };
+    if s.a == 2 && s.b == 1 { n } else { 0 }
+}
+"#,
+            12,
+        ),
+        (
+            "pos_record_contextual_and_enum_source_order",
+            r#"
+struct S { a: i32, b: i32, }
+enum E { Pair { a: i32, b: i32, }, }
+fn main() -> i32 {
+    var n1 = 0;
+    let s: S = .{ b: { n1 = n1 * 10 + 1; 1 }, a: { n1 = n1 * 10 + 2; 2 } };
+    var n2 = 0;
+    let e = E.Pair { b: { n2 = n2 * 10 + 1; 1 }, a: { n2 = n2 * 10 + 2; 2 } };
+    _ = s;
+    _ = e;
+    if n1 == 12 && n2 == 12 { 42 } else { 0 }
+}
+"#,
+            42,
+        ),
+        (
+            "pos_record_defaults_after_explicit_source_order",
+            r#"
+struct Log { v: Cell<i32>, }
+fn record_step(log: Log^, digit: i32) -> i32 {
+    log.v.set(log.v.get() * 10 + digit);
+    digit
+}
+struct S { a: i32 = 10, b: i32 = 20, c: i32 = 30, }
+fn main() -> i32 {
+    var n = 0;
+    let s = S { c: { n = n * 10 + 1; 3 }, a: { n = n * 10 + 2; 1 } };
+    let log = Log { v: Cell.<i32>.new(0) };
+    _ = record_step(log^, 4);
+    if n == 12 && s.a == 1 && s.b == 20 && s.c == 3 && log.v.get() == 4 { 42 } else { 0 }
+}
+"#,
+            42,
+        ),
+        (
+            "pos_record_read_before_move_and_partial_drop",
+            r#"
+struct G { n: i32, }
+impl Drop for G { fn drop(self~) {} }
+struct T { g: G, v: i32, }
+fn run_early(flag: bool) -> i32 {
+    let s = T {
+        g: G { n: 10 },
+        v: { if flag { return 42; } 1 },
+    };
+    s.g.n + s.v
+}
+fn main() -> i32 {
+    let g = G { n: 10 };
+    let t = T { v: g.n + 1, g: g };
+    if t.v == 11 && t.g.n == 10 && run_early(true) == 42 { 42 } else { 0 }
+}
+"#,
+            42,
+        ),
+        (
+            "pos_read_before_move_triple_and_tuple",
+            r#"
+struct G { n: i32, }
+impl Drop for G { fn drop(self~) {} }
+fn triple(x: i32, g: G, y: i32) -> i32 { _ = g; x + y }
+fn main() -> i32 {
+    let g1 = G { n: 20 };
+    let a = triple(g1.n, g1, 1);
+    let g2 = G { n: 20 };
+    let t = (g2.n, g2, 1);
+    let b = t.0 + t.2;
+    if a == 21 && b == 21 { 42 } else { 0 }
+}
+"#,
+            42,
+        ),
+        (
+            "pos_fnmut_nested_and_array_idx_pin",
+            r#"
+fn make(k: i32) -> #Fn~(i32) -> i32 { var n = k; move (x: i32) -> i32 => { n += x; n } }
+fn apply_twice(x: i64, var f: #Fn~(i64) -> i64) -> i64 { return f(f(x)); }
+fn main() -> i32 {
+    var c = make(10);
+    let r1 = c(c(1));
+    var d = make(10);
+    var p = d~;
+    let r2 = p(p(1));
+    var step: i64 = 3;
+    var adder = (v: i64) -> i64 => { step += 1; return v + step; };
+    let r3 = apply_twice(1, adder~):>i32;
+    var a = [make(10), make(20)];
+    var i = 0usize;
+    let r4 = a[i]({ i = 1usize; 1 });
+    if r1 == 22 && r2 == 22 && r3 == 10 && r4 == 11 { 42 } else { 0 }
+}
+"#,
+            42,
+        ),
+        (
+            "pos_pool_receiver_first_and_nested_calls",
+            r#"
+fn main() -> i32 {
+    var n1 = 0;
+    var a1 = [Pool.<i32>.new()];
+    let k1 = a1[{ n1 = n1 * 10 + 1; 0usize }].put({ n1 = n1 * 10 + 2; 42 });
+    var n2 = 0;
+    let r2 = a1[{ n2 = n2 * 10 + 1; 0usize }].get({ n2 = n2 * 10 + 2; k1 });
+    _ = r2;
+    var n3 = 0;
+    let r3 = a1[{ n3 = n3 * 10 + 1; 0usize }].get_mut({ n3 = n3 * 10 + 2; k1 });
+    _ = r3;
+    var n4 = 0;
+    let r4 = a1[{ n4 = n4 * 10 + 1; 0usize }].remove({ n4 = n4 * 10 + 2; k1 });
+    _ = r4;
+    var n5 = 0;
+    let k5 = a1[{ n5 = n5 * 10 + 1; 0usize }]~.put({ n5 = n5 * 10 + 2; 9 });
+    _ = k5;
+    var p = Pool.<i32>.new();
+    _ = p.put(10);
+    let kp = p.put(p.len():>i32 + 41);
+    let v_len = p.get(kp) match { Some(v) => v.*, None => 0 };
+    let v_nested = p.remove(p.put(42)) ?? 0;
+    if n1 == 12 && n2 == 12 && n3 == 12 && n4 == 12 && n5 == 12 && v_len == 42 && v_nested == 42 {
+        42
+    } else {
+        0
+    }
+}
+"#,
+            42,
+        ),
+    ];
+    for &(tag, src, want) in pos_cases {
+        assert_eq!(build_and_run_dual(&dir, tag, src), want, "case {tag}");
+    }
+
+    let neg_cases: &[(&str, &str)] = &[
+        (
+            "neg_record_move_then_read_source_order",
+            "struct G { n: i32, }\nimpl Drop for G { fn drop(self~) {} }\nstruct T { v: i32, g: G, }\nfn main() -> i32 { let g = G { n: 10 }; let t = T { g: g, v: g.n + 1 }; t.v }\n",
+        ),
+        (
+            "neg_fnmut_rebind_owned",
+            "fn make(k: i32) -> #Fn~(i32) -> i32 { var n = k; move (x: i32) -> i32 => { n += x; n } }\nfn main() -> i32 { var c = make(10); c({ c = make(20); 1 }) }\n",
+        ),
+        (
+            "neg_fnmut_rebind_ref",
+            "fn make(k: i32) -> #Fn~(i32) -> i32 { var n = k; move (x: i32) -> i32 => { n += x; n } }\nfn main() -> i32 { var c = make(10); var d = make(20); var p = c~; p({ p = d~; 1 }) }\n",
+        ),
+        (
+            "neg_fnmut_deref_overwrite_let_ref",
+            "fn make(k: i32) -> #Fn~(i32) -> i32 { var n = k; move (x: i32) -> i32 => { n += x; n } }\nfn main() -> i32 { var c = make(10); let p = c~; p({ p.* = make(30); 1 }) }\n",
+        ),
+        (
+            "neg_fnmut_rebind_array",
+            "fn make(k: i32) -> #Fn~(i32) -> i32 { var n = k; move (x: i32) -> i32 => { n += x; n } }\nfn main() -> i32 { var a = [make(10)]; a[0usize]({ a = [make(20)]; 1 }) }\n",
+        ),
+        (
+            "neg_fnmut_rebind_array_elem",
+            "fn make(k: i32) -> #Fn~(i32) -> i32 { var n = k; move (x: i32) -> i32 => { n += x; n } }\nfn main() -> i32 { var a = [make(10)]; a[0usize]({ a[0usize] = make(20); 1 }) }\n",
+        ),
+        (
+            "neg_fnmut_nested_plus_rebind",
+            "fn make(k: i32) -> #Fn~(i32) -> i32 { var n = k; move (x: i32) -> i32 => { n += x; n } }\nfn main() -> i32 { var c = make(10); c({ let v = c(1); c = make(20); v }) }\n",
+        ),
+        (
+            "neg_pool_rebind_owned",
+            "fn main() -> i32 { var p = Pool.<i32>.new(); let k = p.put({ p = Pool.<i32>.new(); 42 }); _ = k; 0 }\n",
+        ),
+        (
+            "neg_pool_rebind_ref",
+            "fn main() -> i32 { var p1 = Pool.<i32>.new(); var p2 = Pool.<i32>.new(); var r = p1~; let k = r.put({ r = p2~; 42 }); _ = k; 0 }\n",
+        ),
+        (
+            "neg_pool_deref_overwrite_let_ref",
+            "fn main() -> i32 { var p1 = Pool.<i32>.new(); let r = p1~; let k = r.put({ r.* = Pool.<i32>.new(); 42 }); _ = k; 0 }\n",
+        ),
+    ];
+    for &(tag, src) in neg_cases {
+        assert_rejected_with(&dir, tag, src, None, "E-SAFETY-SOLVE", None);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -595,12 +595,154 @@ fn formal_interface_resolved_modifiable_ranges_for_aliases_and_default_receivers
             .is_empty()
     );
 
-    // 6. Fallback `pub trait` method with aliased exclusive ref parameter also records `param:p`.
+    // 6. `pub trait` method with aliased exclusive ref parameter records `param:p`.
     let iface_trait_alias =
         analyze("pub type W = i32~;\npub trait Touch { fn touch(self~, p: W); }\n");
     let touch_ranges = &iface_trait_alias.public_functions["Touch::touch"].modifiable_ranges;
     assert!(
         touch_ranges.iter().any(|r| r.target == "param:p"),
         "expected param:p in trait method modifiable_ranges: {touch_ranges:?}"
+    );
+}
+
+#[test]
+fn formal_interface_generic_aliases_traits_generic_impls_and_canonical_identity() {
+    let analyze = |src: &str| {
+        let u = SourceUnit::new(FileId(0), ModuleId(0), "formal.zil", src);
+        let p = zil_syntax::parse(&u);
+        assert!(p.is_ok(), "parse failed for `{src}`: {:?}", p.diagnostics);
+        let eff = extract_effective_signature(
+            &[zil_typeck::ModuleInput {
+                path: "formal".into(),
+                ast: &p.module,
+            }],
+            0,
+            src,
+        )
+        .expect("effective signature");
+        let iface = extract_formal_interface("formal", &p.module, src, &eff);
+        (eff, iface)
+    };
+
+    // 1. Generic alias `Id<i32~>` and indirect `W = Id<i32~>` on a public trait MUST record
+    //    `param:p: I32~`, match direct `i32~`, and change fingerprint when flipped to `Id<i32^>`.
+    let (eff_tr_w, iface_tr_w) = analyze(
+        "pub type Id<T> = T;\npub type W = Id<i32~>;\npub trait Touch { fn touch(self^, p: W); }\n",
+    );
+    let (eff_tr_id, iface_tr_id) =
+        analyze("pub type Id<T> = T;\npub trait Touch { fn touch(self^, p: Id<i32~>); }\n");
+    let (eff_tr_dir, iface_tr_dir) = analyze("pub trait Touch { fn touch(self^, p: i32~); }\n");
+    let (eff_tr_ro, iface_tr_ro) = analyze(
+        "pub type Id<T> = T;\npub type W = Id<i32^>;\npub trait Touch { fn touch(self^, p: W); }\n",
+    );
+    let want_p = vec![zil_typeck::ModifiableRange {
+        target: "param:p".to_string(),
+        detail: "I32~".to_string(),
+    }];
+    assert_eq!(
+        iface_tr_w.public_functions["Touch::touch"].modifiable_ranges,
+        want_p
+    );
+    assert_eq!(
+        iface_tr_id.public_functions["Touch::touch"].modifiable_ranges,
+        want_p
+    );
+    assert_eq!(
+        iface_tr_dir.public_functions["Touch::touch"].modifiable_ranges,
+        want_p
+    );
+    assert!(
+        iface_tr_ro.public_functions["Touch::touch"]
+            .modifiable_ranges
+            .is_empty()
+    );
+    assert_eq!(
+        iface_tr_w.public_interface_fingerprint(),
+        iface_tr_id.public_interface_fingerprint()
+    );
+    assert_eq!(
+        iface_tr_w.public_interface_fingerprint(),
+        iface_tr_dir.public_interface_fingerprint()
+    );
+    assert_ne!(
+        iface_tr_w.public_interface_fingerprint(),
+        iface_tr_ro.public_interface_fingerprint()
+    );
+    assert_eq!(eff_tr_w.fingerprint(), eff_tr_id.fingerprint());
+    assert_eq!(eff_tr_w.fingerprint(), eff_tr_dir.fingerprint());
+    assert_ne!(eff_tr_w.fingerprint(), eff_tr_ro.fingerprint());
+
+    // 2. Generic `impl<T> Boxed<T>` with indirect generic alias `W = Id<i32~>`, direct `Id<i32~>`,
+    //    renamed type parameter `impl<U> Boxed<U>`, and default receiver `impl<T> Boxed<T>(self: Boxed<T>~)`
+    //    MUST use canonical resolved identity (`Boxed<T0>::touch`) and record exact write ranges.
+    let (_, iface_gen_w) = analyze(
+        "pub type Id<T> = T;\npub type W = Id<i32~>;\npub struct Boxed<T> { pub v: T, }\nimpl<T> Boxed<T> { pub fn touch(self^, p: W) { p.* = 42; } }\n",
+    );
+    let (_, iface_gen_u) = analyze(
+        "pub struct Boxed<T> { pub v: T, }\nimpl<U> Boxed<U> { pub fn touch(self^, p: i32~) { p.* = 42; } }\n",
+    );
+    let (_, iface_gen_ro) = analyze(
+        "pub type Id<T> = T;\npub type W = Id<i32^>;\npub struct Boxed<T> { pub v: T, }\nimpl<T> Boxed<T> { pub fn touch(self^, p: W) { _ = p.*; } }\n",
+    );
+    assert_eq!(
+        iface_gen_w.public_functions["Boxed<T0>::touch"].modifiable_ranges,
+        want_p
+    );
+    assert_eq!(
+        iface_gen_w.public_interface_fingerprint(),
+        iface_gen_u.public_interface_fingerprint(),
+        "generic impl renaming `T` -> `U` and alias expansion must produce identical fingerprints"
+    );
+    assert_ne!(
+        iface_gen_w.public_interface_fingerprint(),
+        iface_gen_ro.public_interface_fingerprint(),
+        "changing generic impl alias from `Id<i32~>` to `Id<i32^>` must change fingerprint"
+    );
+
+    let (_, iface_gen_def_mut) = analyze(
+        "pub type Id<T> = T;\npub type W = Id<i32~>;\npub struct Boxed<T> { pub v: T, }\nimpl<T> Boxed<T>(self: Boxed<T>~) { pub fn touch(p: W) { p.* = 42; } }\n",
+    );
+    let (_, iface_gen_exp_mut) = analyze(
+        "pub struct Boxed<T> { pub v: T, }\nimpl<T> Boxed<T> { pub fn touch(self: Boxed<T>~, p: i32~) { p.* = 42; } }\n",
+    );
+    assert_eq!(
+        iface_gen_def_mut.public_functions["Boxed<T0>::touch"].modifiable_ranges,
+        iface_gen_exp_mut.public_functions["Boxed<T0>::touch"].modifiable_ranges
+    );
+    assert_eq!(
+        iface_gen_def_mut.public_interface_fingerprint(),
+        iface_gen_exp_mut.public_interface_fingerprint()
+    );
+
+    // 3. Public trait impl `impl<T> Touch for Boxed<T>` with generic alias `W = Id<i32~>` vs `Id<i32^>`.
+    let (_, iface_timpl_w) = analyze(
+        "pub type Id<T> = T;\npub type W = Id<i32~>;\npub trait Touch { fn touch(self^, p: W); }\npub struct Boxed<T> { pub v: T, }\nimpl<T> Touch for Boxed<T> { fn touch(self^, p: W) { p.* = 42; } }\n",
+    );
+    let (_, iface_timpl_ro) = analyze(
+        "pub type Id<T> = T;\npub type W = Id<i32^>;\npub trait Touch { fn touch(self^, p: W); }\npub struct Boxed<T> { pub v: T, }\nimpl<T> Touch for Boxed<T> { fn touch(self^, p: W) { _ = p.*; } }\n",
+    );
+    assert_eq!(
+        iface_timpl_w.public_functions["<Boxed<T0> as Touch>::touch"].modifiable_ranges,
+        want_p
+    );
+    assert!(
+        iface_timpl_ro.public_functions["<Boxed<T0> as Touch>::touch"]
+            .modifiable_ranges
+            .is_empty()
+    );
+    assert_ne!(
+        iface_timpl_w.public_interface_fingerprint(),
+        iface_timpl_ro.public_interface_fingerprint()
+    );
+
+    // 4. Target type alias equivalence: `impl AliasS` == `impl S` under canonical identity.
+    let (_, iface_alias_impl) = analyze(
+        "pub struct S { pub x: i32, }\npub type AliasS = S;\nimpl AliasS { pub fn bump(self~) { self.x += 1; } }\n",
+    );
+    let (_, iface_direct_impl) =
+        analyze("pub struct S { pub x: i32, }\nimpl S { pub fn bump(self~) { self.x += 1; } }\n");
+    assert_eq!(
+        iface_alias_impl.public_interface_fingerprint(),
+        iface_direct_impl.public_interface_fingerprint()
     );
 }

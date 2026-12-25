@@ -811,3 +811,135 @@ fn main() -> i32 {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn go_reborrow_hoisting_and_diverging_parent_arg_regressions() {
+    let dir = temp_dir("go_reborrow_and_diverging");
+
+    let pos_cases: &[(&str, &str, i32)] = &[
+        (
+            "pos_go_reborrow_direct_read_generic_method_and_consecutive",
+            r#"
+struct Boxed { v: i32, }
+impl Boxed {
+    fn bump(self~) -> i32 { self.v += 1; self.v }
+    fn get(self^) -> i32 { self.v }
+}
+fn bump(x: i32~) -> i32 { x += 1; x.* }
+fn read(x: i32^) -> i32 { x.* }
+fn fwd_mut<T>(x: T~, f: fn(T~) -> i32) -> i32 { f(x) }
+fn fwd_any<T>(f: fn(T) -> i32, x: T) -> i32 { f(x) }
+fn helper(p: i32~) -> i32 { let t = go bump(p); _ = t.wait(); p.* }
+fn make_adder(k: i32) -> #Fn~(i32) -> i32 { var n = k; move (x: i32) -> i32 => { n += x; n } }
+fn main() -> i32 {
+    var x = 40;
+    let p = x~;
+    let t1 = go bump(p);
+    _ = t1.wait();
+    let t2 = go bump(p);
+    _ = t2.wait();
+    let t3 = go read(p);
+    let r3 = t3.wait();
+    let t4 = go fwd_mut(p, bump);
+    _ = t4.wait();
+    let t5 = go fwd_any(bump, p);
+    _ = t5.wait();
+    let r_param = helper(p);
+
+    var b = Boxed { v: 40 };
+    let bp = b~;
+    let tb1 = go bp.bump();
+    _ = tb1.wait();
+    let tb2 = go bp.get();
+    let rb2 = tb2.wait();
+    _ = bp.bump();
+
+    var c = make_adder(40);
+    let cp = c~;
+    let tc = go cp(1);
+    _ = tc.wait();
+    let rc = cp(1);
+
+    if p.* == 45 && r3 == 42 && r_param == 45 && rb2 == 41 && bp.get() == 42 && rc == 42 {
+        42
+    } else {
+        0
+    }
+}
+"#,
+            42,
+        ),
+        (
+            "pos_go_diverging_return_if_break_and_drop_cleanup",
+            r#"
+struct Guard { log: Cell<i32>^, digit: i32, }
+impl Drop for Guard {
+    fn drop(self~) { self.log.set(self.log.get() * 10 + self.digit); }
+}
+struct S { n: i32, }
+impl S { fn run(self~, x: i32) -> i32 { self.n + x } }
+fn work(x: i32) -> i32 { x }
+fn work_guard(g: Guard, x: i32) -> i32 { _ = g; x }
+fn ret_direct() -> i32 { let t = go work({ return 42; }); t.wait() }
+fn ret_both_branches(flag: bool) -> i32 {
+    let t = go work({ if flag { return 42; } else { return 7; } });
+    t.wait()
+}
+fn break_labeled() -> i32 {
+    a: {
+        let t = go work({ break :a 42; });
+        t.wait()
+    }
+}
+fn ret_with_guard_cleanup(log: Cell<i32>^) -> i32 {
+    let outer = Guard { log: log, digit: 2 };
+    let t = go work_guard(Guard { log: log, digit: 1 }, { return 42; });
+    _ = outer;
+    t.wait()
+}
+fn ret_with_receiver() -> i32 {
+    var s = S { n: 42 };
+    let t = go s.run({ return s.n; });
+    t.wait()
+}
+fn main() -> i32 {
+    let log = Cell.<i32>.new(0);
+    let r1 = ret_direct();
+    let r2 = ret_both_branches(true);
+    let r3 = break_labeled();
+    let r4 = ret_with_guard_cleanup(log^);
+    let r5 = ret_with_receiver();
+    if r1 == 42 && r2 == 42 && r3 == 42 && r4 == 42 && r5 == 42 && log.get() == 12 {
+        42
+    } else {
+        0
+    }
+}
+"#,
+            42,
+        ),
+    ];
+    for &(tag, src, want) in pos_cases {
+        assert_eq!(build_and_run(&dir, tag, src), want, "case {tag}");
+    }
+
+    let neg_cases: &[(&str, &str)] = &[
+        (
+            "neg_go_access_before_wait",
+            "fn bump(x: i32~) -> i32 { x += 1; x.* }\nfn main() -> i32 { var x = 41; let p = x~; let t = go bump(p); let v = p.*; t.wait() + v }\n",
+        ),
+        (
+            "neg_go_retained_ref_conflict",
+            "fn pass(x: i32~) -> i32~ { x += 1; x }\nfn main() -> i32 { var x = 41; let p = x~; let t = go pass(p); let q = t.wait(); let v = p.*; q.* + v }\n",
+        ),
+    ];
+    for &(tag, src) in neg_cases {
+        let diags = check_rejected(&dir, tag, src);
+        assert!(
+            diags.iter().any(|d| d.code == "E-SAFETY-SOLVE"),
+            "{tag}: expected E-SAFETY-SOLVE, got {diags:#?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
