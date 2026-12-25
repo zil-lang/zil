@@ -2357,12 +2357,14 @@ mod tests {
                 target: BlockId::from_index(5),
             },
         );
-        // Merge (BB5) + Loop back-edge (BB6) forcing 2nd iteration Swap + Replace + StorageDead + Drop + Return.
+        // Merge (BB5) + Loop back-edge (BB6) forcing 2nd iteration non-trivial Swap + Replace + StorageDead + Drop + Return.
         let bb5 = block(
             vec![
+                // Swap genuinely distinct slots across page 0 (local 4) and tail page 2 (local 35):
+                // local 4 carries ptr_origins {0, 1}; local 35 acquires ref_target 14 in BB6.
                 inst(InstructionKind::Swap {
                     left: local_place(4),
-                    right: local_place(38),
+                    right: local_place(35),
                 }),
                 inst(InstructionKind::Replace {
                     place: local_place(37),
@@ -2386,18 +2388,30 @@ mod tests {
                         place: local_place(15),
                     },
                 }),
+                inst(InstructionKind::Assign {
+                    dest: local_place(35),
+                    value: Rvalue::Ref {
+                        region: Region::Static,
+                        mutability: Mutability::Exclusive,
+                        place: local_place(14),
+                    },
+                }),
                 inst(InstructionKind::StorageDead(Local::from_index(19))),
             ],
             Terminator::Goto {
                 target: BlockId::from_index(5),
             },
         );
+        // BB7: Drop clears borrow_origins[5], StorageDead clears non-empty non-owners (local 3 ref_targets,
+        // local 4 ptr_origins + ref_targets), and StorageDead on scope-owner local 0 preserves ptr_origins[0].
         let bb7 = block(
             vec![
                 inst(InstructionKind::Drop {
                     place: local_place(5),
                 }),
-                inst(InstructionKind::StorageDead(Local::from_index(5))),
+                inst(InstructionKind::StorageDead(Local::from_index(3))),
+                inst(InstructionKind::StorageDead(Local::from_index(4))),
+                inst(InstructionKind::StorageDead(Local::from_index(0))),
             ],
             Terminator::Return {
                 value: Operand::Const(ConstValue::Unit),
@@ -2463,6 +2477,18 @@ mod tests {
         );
         assert_eq!(bb5_in.ref_targets[3], BTreeSet::from([15, 20, 39]));
 
+        // Verify BB5 Swap genuinely mutated both local 4 (gained ref_target 14 from local 35)
+        // and local 35 (gained ptr_origins {0, 1} from local 4).
+        let bb5_out = trace.exit[5].as_ref().expect("BB5 exit");
+        assert_eq!(bb5_out.ref_targets[4], BTreeSet::from([14]));
+        assert_eq!(
+            bb5_out.ptr_origins[35],
+            BTreeSet::from([
+                DomainOrigin::ScopeLocal(Local::from_index(0)),
+                DomainOrigin::ScopeLocal(Local::from_index(1)),
+            ])
+        );
+
         // Verify branch isolation: BB3 exit sees ONLY branch A's origins, BB4 exit sees ONLY branch B's.
         let bb3_out = trace.exit[3].as_ref().expect("BB3 reachable");
         let bb4_out = trace.exit[4].as_ref().expect("BB4 reachable");
@@ -2477,9 +2503,159 @@ mod tests {
         assert_eq!(bb3_out.ref_targets[3], BTreeSet::from([20]));
         assert_eq!(bb4_out.ref_targets[3], BTreeSet::from([39]));
 
-        // Verify BB7 Drop + StorageDead cleared local 5's borrow_origins.
+        // Verify BB7 Drop cleared borrow_origins[5], StorageDead cleared non-empty non-owners (3, 4),
+        // and StorageDead preserved scope-owner local 0's ptr_origins.
         let bb7_out = trace.exit[7].as_ref().expect("BB7 reachable");
         assert!(bb7_out.borrow_origins[5].is_empty());
+        assert!(bb7_out.ref_targets[3].is_empty());
+        assert!(bb7_out.ptr_origins[4].is_empty());
+        assert!(bb7_out.ref_targets[4].is_empty());
+        assert_eq!(
+            bb7_out.ptr_origins[0],
+            BTreeSet::from([DomainOrigin::ScopeLocal(Local::from_index(0))])
+        );
+    }
+
+    #[test]
+    fn slot_set_exhaustive_algebra_matches_btree_set() {
+        let universes: &[&[u32]] = &[&[], &[1], &[2], &[1, 2], &[2, 3], &[1, 2, 3], &[1, 3, 5, 7]];
+        let to_slot_set = |xs: &[u32]| -> SlotSet<u32> {
+            let mut s = SlotSet::new();
+            for &x in xs {
+                s.insert(x);
+            }
+            s
+        };
+        for &a_slice in universes {
+            let a_slot = to_slot_set(a_slice);
+            let a_bt: BTreeSet<u32> = a_slice.iter().copied().collect();
+            assert_eq!(a_slot.is_empty(), a_bt.is_empty());
+            assert_eq!(a_slot.to_btree_set(), a_bt);
+            for probe in 0..8 {
+                assert_eq!(a_slot.contains(&probe), a_bt.contains(&probe));
+            }
+            for &b_slice in universes {
+                let b_slot = to_slot_set(b_slice);
+                let b_bt: BTreeSet<u32> = b_slice.iter().copied().collect();
+                assert_eq!(a_slot == b_slot, a_bt == b_bt);
+                assert_eq!(a_slot.is_subset(&b_slot), a_bt.is_subset(&b_bt));
+
+                let mut merged_slot = a_slot.clone();
+                let mut merged_bt = a_bt.clone();
+                let before = merged_bt.len();
+                merged_bt.extend(&b_bt);
+                let expected_grew = merged_bt.len() != before;
+                let actual_grew = merged_slot.union_with(&b_slot);
+                assert_eq!(actual_grew, expected_grew);
+                assert_eq!(merged_slot.to_btree_set(), merged_bt);
+                let mut seen = Vec::new();
+                merged_slot.for_each(|x| seen.push(x));
+                let expected_order: Vec<u32> = merged_bt.iter().copied().collect();
+                assert_eq!(seen, expected_order);
+            }
+            let mut cleared = a_slot.clone();
+            cleared.clear();
+            assert!(cleared.is_empty());
+            assert_eq!(cleared, SlotSet::Empty);
+        }
+    }
+
+    #[test]
+    fn differential_two_edge_call_return_vs_cancel_isolation() {
+        // Passing (`Ok(())`) 2-edge `Terminator::Call` (`CallReturn` + `CallCancel`) verifying
+        // that `CallReturn` updates `dest` (ptr_origins) while `CallCancel` does NOT observe
+        // `dest`'s update, exercising the `st_opt.clone()` + `st_opt.take()` edge loop live.
+        let mut module = Module::default();
+        let unit_ty = module.tys.intern(TyKind::Unit);
+        let i32_ty = module.tys.intern(TyKind::Int(IntTy::I32));
+        let arena_ty = module.tys.intern(TyKind::Opaque(OpaqueTy::ScopeArena {
+            addr: ScopeAddr::Native,
+        }));
+        let scope_ptr_ty = module.tys.intern(TyKind::ScopePtr {
+            region: Region::Static,
+            addr: ScopeAddr::Native,
+            pointee: i32_ty,
+        });
+
+        let mut locals = vec![
+            LocalDecl {
+                ty: i32_ty,
+                name: None,
+            };
+            24
+        ];
+        locals[0].ty = arena_ty;
+        locals[18].ty = scope_ptr_ty; // dest sits in tail page (index 18 >= 16)
+
+        let bb0 = block(
+            vec![],
+            Terminator::Call {
+                callee: Callee::Intrinsic(IntrinsicOp::ScopePlace {
+                    addr: ScopeAddr::Native,
+                }),
+                args: vec![Operand::Copy(local_place(0))],
+                dest: local_place(18),
+                target: BlockId::from_index(1),
+                cancel: Some(BlockId::from_index(2)),
+            },
+        );
+        let bb1 = block(
+            vec![],
+            Terminator::Return {
+                value: Operand::Const(ConstValue::Unit),
+            },
+        );
+        let bb2 = block(
+            vec![],
+            Terminator::Return {
+                value: Operand::Const(ConstValue::Unit),
+            },
+        );
+
+        module.functions.push(Function {
+            name: "two_edge_call_return_vs_cancel".into(),
+            sig: FnSig {
+                params: vec![],
+                result: unit_ty,
+                type_params: 0,
+                region_params: 0,
+                role: FnRole::Normal,
+                resume_mode: ResumeMode::Local,
+                state_contracts: vec![],
+            },
+            body: Body {
+                locals,
+                param_count: 0,
+                captures: vec![],
+                closure: None,
+                result: unit_ty,
+                param_env: ParamEnv::default(),
+                drop_flags: vec![],
+                blocks: vec![bb0, bb1, bb2],
+            },
+        });
+
+        let ctx = SerialEntryCtx {
+            fn_idx: 0,
+            is_go_task: false,
+            active_on_entry: false,
+            domain_params: BTreeSet::new(),
+            domain_captures: BTreeSet::new(),
+        };
+        let (res, trace) = run_differential_check(&module, &ctx, &[false], &[false]);
+        assert!(res.is_ok());
+
+        let bb1_in = trace.entry[1].as_ref().expect("CallReturn BB1 visited");
+        let bb2_in = trace.entry[2].as_ref().expect("CallCancel BB2 visited");
+        assert_eq!(
+            bb1_in.ptr_origins[18],
+            BTreeSet::from([DomainOrigin::ScopeLocal(Local::from_index(0))]),
+            "CallReturn successor must observe dest ptr_origins update"
+        );
+        assert!(
+            bb2_in.ptr_origins[18].is_empty(),
+            "CallCancel successor must NOT observe CallReturn dest mutation"
+        );
     }
 
     #[test]
