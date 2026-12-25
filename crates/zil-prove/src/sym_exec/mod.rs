@@ -1172,7 +1172,13 @@ pub fn verify_module_unified_spec(
         if spec.extern_fns.contains(&target) || spec.extern_fns.contains(&short) {
             continue;
         }
-        let (fi, func) = match resolve_ir_function(ir, &sp.target) {
+        let (fi, func) = match crate::verify::resolve_ir_function_in_module(
+            ir,
+            &sp.target,
+            spec.spec_unqualified_module
+                .get(&sp.target)
+                .map(Vec::as_slice),
+        ) {
             Ok(resolved) => resolved,
             Err(reason) => {
                 ledger.record_obligation(

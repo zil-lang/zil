@@ -348,8 +348,9 @@ impl<'a> UnifiedExecutor<'a> {
                     .any(|pr| matches!(pr, zil_ir::body::Projection::Deref))
                 {
                     let (root, opt_fi) = alias_env
-                        .ref_alias
+                        .indexed_ref_alias
                         .get(&base)
+                        .or_else(|| alias_env.ref_alias.get(&base))
                         .copied()
                         .unwrap_or((base, None));
                     match opt_fi {
@@ -365,6 +366,21 @@ impl<'a> UnifiedExecutor<'a> {
                                     }
                                 }
                             }
+                        }
+                    }
+                } else if crate::verify::place_has_index(place) {
+                    let (root, opt_fi) = alias_env
+                        .indexed_ref_alias
+                        .get(&base)
+                        .or_else(|| alias_env.ref_alias.get(&base))
+                        .copied()
+                        .unwrap_or((base, None));
+                    match opt_fi {
+                        Some(fi) => {
+                            w_fields.insert((root, fi));
+                        }
+                        None => {
+                            w_locals.insert(root);
                         }
                     }
                 }

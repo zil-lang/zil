@@ -111,10 +111,104 @@ impl std::fmt::Display for ComparatorError {
     }
 }
 
-/// Sanitizes a ZIL declaration name (possibly module-qualified like `mod_a.split`)
+const LEAN_RESERVED_KEYWORDS: &[&str] = &[
+    "sorry",
+    "axiom",
+    "theorem",
+    "def",
+    "structure",
+    "inductive",
+    "import",
+    "namespace",
+    "end",
+    "by",
+    "open",
+    "set_option",
+    "variable",
+    "universe",
+    "example",
+    "opaque",
+    "private",
+    "protected",
+    "noncomputable",
+    "unsafe",
+    "partial",
+    "macro",
+    "syntax",
+    "elab",
+    "infix",
+    "prefix",
+    "postfix",
+    "where",
+    "let",
+    "in",
+    "if",
+    "then",
+    "else",
+    "match",
+    "with",
+    "fun",
+    "forall",
+];
+
+fn is_valid_lean_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return false;
+    }
+    !LEAN_RESERVED_KEYWORDS.contains(&s)
+}
+
+/// Injectively maps a ZIL declaration name (possibly module-qualified like `mod_a.split`)
 /// into a single valid Lean 4 identifier.
+///
+/// Simple single-segment names without `.`, `::`, or `__q_` remain unchanged; qualified or
+/// separator-bearing names receive a deterministic hash disambiguator so distinct ZIL names
+/// (`a.b` vs `a_b`) never collide or overwrite one another's `.lean` files.
 fn lean_decl_name(name: &str) -> String {
-    name.replace("::", "_").replace('.', "_")
+    if !name.contains('.') && !name.contains("::") && !name.contains("__q_") {
+        return name.to_owned();
+    }
+    let sanitized: String = name
+        .replace("::", "_")
+        .replace('.', "_")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let fp = Fingerprint::of(name.as_bytes()).to_hex();
+    format!("{sanitized}__q_{}", &fp[..12])
+}
+
+fn escape_lean_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn is_prop_expr(e: &FormalExpr) -> bool {
@@ -151,7 +245,8 @@ fn render_lean_bool_expr(e: &FormalExpr) -> String {
     }
 }
 
-/// Renders a named `FormalExpr` into clean, idiomatic Lean 4 syntax.
+/// Renders a named `FormalExpr` into clean, idiomatic Lean 4 syntax preserving ZIL semantics
+/// (including truncating-toward-zero `Int.tdiv` / `Int.tmod` and escaped string literals).
 pub fn render_lean_expr(e: &FormalExpr) -> String {
     match e {
         FormalExpr::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
@@ -162,7 +257,7 @@ pub fn render_lean_expr(e: &FormalExpr) -> String {
                 v.to_string()
             }
         }
-        FormalExpr::Str(s) => format!("\"{}\"", s.replace('"', "\\\"")),
+        FormalExpr::Str(s) => escape_lean_string(s),
         FormalExpr::Ident(id) => id.clone(),
         FormalExpr::EmptySeq => "[]".to_owned(),
         FormalExpr::ListLit(xs) => {
@@ -185,25 +280,32 @@ pub fn render_lean_expr(e: &FormalExpr) -> String {
         FormalExpr::Binary { op, lhs, rhs } => {
             let l = render_lean_expr(lhs);
             let r = render_lean_expr(rhs);
-            let sym = match op {
-                FormalBinOp::Add => "+",
-                FormalBinOp::Sub => "-",
-                FormalBinOp::Mul => "*",
-                FormalBinOp::Div => "/",
-                FormalBinOp::Mod => "%",
-                FormalBinOp::Concat => "++",
-                FormalBinOp::Eq => "=",
-                FormalBinOp::Ne => "≠",
-                FormalBinOp::Lt => "<",
-                FormalBinOp::Le => "≤",
-                FormalBinOp::Gt => ">",
-                FormalBinOp::Ge => "≥",
-                FormalBinOp::And => "∧",
-                FormalBinOp::Or => "∨",
-                FormalBinOp::Implies => "→",
-                FormalBinOp::Iff => "↔",
-            };
-            format!("({l} {sym} {r})")
+            match op {
+                // ZIL `/` and `%` truncate toward zero (`Int.tdiv` / `Int.tmod`),
+                // whereas Lean 4 core `/` and `%` on `Int` are Euclidean (`ediv`/`emod`).
+                FormalBinOp::Div => format!("(Int.tdiv {l} {r})"),
+                FormalBinOp::Mod => format!("(Int.tmod {l} {r})"),
+                _ => {
+                    let sym = match op {
+                        FormalBinOp::Add => "+",
+                        FormalBinOp::Sub => "-",
+                        FormalBinOp::Mul => "*",
+                        FormalBinOp::Concat => "++",
+                        FormalBinOp::Eq => "=",
+                        FormalBinOp::Ne => "≠",
+                        FormalBinOp::Lt => "<",
+                        FormalBinOp::Le => "≤",
+                        FormalBinOp::Gt => ">",
+                        FormalBinOp::Ge => "≥",
+                        FormalBinOp::And => "∧",
+                        FormalBinOp::Or => "∨",
+                        FormalBinOp::Implies => "→",
+                        FormalBinOp::Iff => "↔",
+                        FormalBinOp::Div | FormalBinOp::Mod => unreachable!(),
+                    };
+                    format!("({l} {sym} {r})")
+                }
+            }
         }
         FormalExpr::If {
             cond,
@@ -375,12 +477,35 @@ pub fn export_lean_module(
         )
     })?;
 
+    let mut used_decl_names: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
     let mut defs_block = String::new();
     let mut simp_lemmas: Vec<String> = Vec::new();
     for m in &spec.models {
+        let lean_name = lean_decl_name(&m.name);
+        if !is_valid_lean_ident(&lean_name) {
+            return Err(format!(
+                "invalid Lean identifier `{lean_name}` derived from `#model {}`",
+                m.name
+            ));
+        }
+        for (p, _) in &m.params {
+            if !is_valid_lean_ident(p) {
+                return Err(format!(
+                    "invalid Lean parameter identifier `{p}` in `#model {}`",
+                    m.name
+                ));
+            }
+        }
+        if let Some(prev) = used_decl_names.insert(lean_name.clone(), m.name.clone()) {
+            return Err(format!(
+                "Lean declaration name collision `{lean_name}` between `{prev}` and `{}`",
+                m.name
+            ));
+        }
         defs_block.push_str(&render_lean_model(m));
         defs_block.push_str("\n\n");
-        simp_lemmas.push(lean_decl_name(&m.name));
+        simp_lemmas.push(lean_name);
     }
     for std_rule in [
         "List.filter_append",
@@ -394,9 +519,38 @@ pub fn export_lean_module(
     let simp_list = simp_lemmas.join(", ");
     let transitive_defs_fp = Fingerprint::of(defs_block.as_bytes()).to_hex();
 
+    let mut used_paths: BTreeSet<PathBuf> = BTreeSet::new();
     let mut exported = Vec::new();
     for lemma in &spec.lemmas {
         let lean_name = lean_decl_name(&lemma.name);
+        if !is_valid_lean_ident(&lean_name) {
+            return Err(format!(
+                "invalid Lean identifier `{lean_name}` derived from `#lemma {}`",
+                lemma.name
+            ));
+        }
+        for (p, _) in &lemma.params {
+            if !is_valid_lean_ident(p) {
+                return Err(format!(
+                    "invalid Lean parameter identifier `{p}` in `#lemma {}`",
+                    lemma.name
+                ));
+            }
+        }
+        if let Some(prev) = used_decl_names.insert(lean_name.clone(), lemma.name.clone()) {
+            return Err(format!(
+                "Lean declaration name collision `{lean_name}` between `{prev}` and `{}`",
+                lemma.name
+            ));
+        }
+        let file_path = out_dir.join(format!("{lean_name}.lean"));
+        if !used_paths.insert(file_path.clone()) {
+            return Err(format!(
+                "Lean export path collision for `{}` at {}",
+                lemma.name,
+                file_path.display()
+            ));
+        }
         let canonical_statement = render_lean_theorem_stmt(lemma);
         let statement_fp = Fingerprint::of(canonical_statement.as_bytes()).to_hex();
         let lean_source = format!(
@@ -407,7 +561,7 @@ pub fn export_lean_module(
                 "set_option linter.unusedSimpArgs false\n\n",
                 "{defs}",
                 "{stmt} := by\n",
-                "  first | rfl | simp [{simp_list}] | omega\n\n",
+                "  first | rfl | decide | simp [{simp_list}] | omega\n\n",
                 "#print axioms {lean_name}\n"
             ),
             stmt_fp = statement_fp,
@@ -418,7 +572,6 @@ pub fn export_lean_module(
             lean_name = lean_name,
         );
         let lean_source_sha256 = Fingerprint::of(lean_source.as_bytes()).to_hex();
-        let file_path = out_dir.join(format!("{lean_name}.lean"));
         fs::write(&file_path, &lean_source)
             .map_err(|e| format!("failed writing {}: {e}", file_path.display()))?;
         exported.push(ExportedLeanTheorem {
@@ -467,30 +620,87 @@ pub fn resolve_lean_binary() -> Option<PathBuf> {
     None
 }
 
-/// Parses `#print axioms <name>` output lines emitted by real Lean 4 execution.
+/// Strictly parses `#print axioms <name>` output emitted by real Lean 4 execution.
+///
+/// Enforces exact line-start formatting (`'<name>' does not depend on any axioms` or
+/// `'<name>' depends on axioms: [...]`), balanced `[...]` brackets (supporting multi-line
+/// wrapped lists), and **exactly one** `#print axioms` record across the entire stdout
+/// (rejecting missing, spoofed, malformed, or duplicate/contradictory lines).
 fn parse_lean_printed_axioms(
     stdout: &str,
     theorem_name: &str,
 ) -> Result<Vec<String>, ComparatorError> {
+    let exact_none = format!("'{theorem_name}' does not depend on any axioms");
     let prefix_dep = format!("'{theorem_name}' depends on axioms:");
-    let prefix_none = format!("'{theorem_name}' does not depend on any axioms");
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.contains(&prefix_none) {
-            return Ok(Vec::new());
+    let lines: Vec<&str> = stdout.lines().collect();
+    let mut found: Option<Vec<String>> = None;
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed == exact_none {
+            if found.is_some() {
+                return Err(ComparatorError::ForbiddenAxiom {
+                    axiom: format!("duplicate `#print axioms` output for `{theorem_name}`"),
+                });
+            }
+            found = Some(Vec::new());
+            i += 1;
+            continue;
         }
-        if let Some((_, rest)) = trimmed.split_once(&prefix_dep) {
-            let cleaned = rest.trim().trim_start_matches('[').trim_end_matches(']');
-            let axioms: Vec<String> = cleaned
-                .split(',')
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect();
-            return Ok(axioms);
+        if let Some(rest_first) = trimmed.strip_prefix(&prefix_dep) {
+            if found.is_some() {
+                return Err(ComparatorError::ForbiddenAxiom {
+                    axiom: format!("duplicate `#print axioms` output for `{theorem_name}`"),
+                });
+            }
+            let mut acc = rest_first.trim().to_owned();
+            let mut j = i + 1;
+            while !acc.contains(']') && j < lines.len() {
+                acc.push(' ');
+                acc.push_str(lines[j].trim());
+                j += 1;
+            }
+            let Some(inner) = acc
+                .trim()
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+            else {
+                return Err(ComparatorError::ForbiddenAxiom {
+                    axiom: format!(
+                        "malformed `#print axioms {theorem_name}` bracketed list: `{acc}`"
+                    ),
+                });
+            };
+            let mut axioms = Vec::new();
+            for part in inner.split(',') {
+                let ax = part.trim();
+                if ax.is_empty() {
+                    return Err(ComparatorError::ForbiddenAxiom {
+                        axiom: format!(
+                            "empty entry in `#print axioms {theorem_name}` list: `{acc}`"
+                        ),
+                    });
+                }
+                axioms.push(ax.to_owned());
+            }
+            found = Some(axioms);
+            i = j;
+            continue;
         }
+        // Reject stray `#print axioms` output for any other theorem so output cannot be spoofed.
+        if trimmed.starts_with('\'')
+            && (trimmed.contains("' depends on axioms:")
+                || trimmed.contains("' does not depend on any axioms"))
+        {
+            return Err(ComparatorError::ForbiddenAxiom {
+                axiom: format!("unexpected `#print axioms` line in Lean output: `{trimmed}`"),
+            });
+        }
+        i += 1;
     }
-    // Fail-closed: if Lean didn't print axiom list for this exact theorem, treat as forbidden unknown!
-    Err(ComparatorError::ForbiddenAxiom {
+
+    found.ok_or_else(|| ComparatorError::ForbiddenAxiom {
         axiom: format!("missing `#print axioms {theorem_name}` confirmation from Lean output"),
     })
 }
@@ -770,6 +980,33 @@ mod tests {
             Err(ComparatorError::ExportedFileMissing { .. })
         ));
 
+        // String escaping must neutralize trailing backslashes & newlines (no Lean syntax injection).
+        let rendered_str = render_lean_expr(&FormalExpr::Str("abc\\\n\"axiom".to_owned()));
+        assert_eq!(rendered_str, "\"abc\\\\\\n\\\"axiom\"");
+
+        // Qualified names `a.b` vs `a_b` must map injectively to distinct Lean identifiers & files!
+        assert_ne!(lean_decl_name("a.b"), lean_decl_name("a_b"));
+        assert_ne!(lean_decl_name("a.b_c"), lean_decl_name("a_b.c"));
+
+        // Strict `#print axioms` parser rejects substring spoofing, unclosed lists, and duplicates.
+        assert!(parse_lean_printed_axioms("'foo' does not depend on any axioms", "foo").is_ok());
+        assert!(
+            parse_lean_printed_axioms("info: 'foo' does not depend on any axioms", "foo").is_err()
+        );
+        assert!(
+            parse_lean_printed_axioms(
+                "'foo' does not depend on any axioms\n'foo' depends on axioms: [sorryAx]",
+                "foo"
+            )
+            .is_err()
+        );
+        assert!(parse_lean_printed_axioms("'foo' depends on axioms: [propext", "foo").is_err());
+        assert_eq!(
+            parse_lean_printed_axioms("'foo' depends on axioms: [propext,\n  Quot.sound]", "foo")
+                .expect("multi-line wrapped axiom list"),
+            vec!["propext".to_owned(), "Quot.sound".to_owned()]
+        );
+
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -790,6 +1027,10 @@ mod tests {
     ensures a + b == b + a
     #proof { smt }
 }
+#lemma trunc_div_neg() {
+    ensures (-1) / 2 == 0 && (-1) % 2 == -1
+    #proof { smt }
+}
 "#;
         let su = SourceUnit::new(FileId(2), ModuleId(2), "lean_real.zil", valid_src);
         let parsed = zil_syntax::parse(&su);
@@ -798,7 +1039,7 @@ mod tests {
             .expect("spec lowers");
         let tmp = test_temp_dir("real_lean");
         let exported = export_lean_module(&spec, &tmp).expect("export works");
-        assert_eq!(exported.len(), 2);
+        assert_eq!(exported.len(), 3);
 
         for thm in &exported {
             let (receipt, rec) = run_lean_verifier(thm).unwrap_or_else(|e| {
@@ -811,6 +1052,25 @@ mod tests {
             assert_eq!(receipt.exit_code, 0);
             assert!(rec.proof_object_checked);
         }
+
+        // Euclidean division claim `(-1) / 2 == -1` MUST FAIL under ZIL's truncating `Int.tdiv`!
+        let euclid_src = r#"
+#lemma false_euclid_div() {
+    ensures (-1) / 2 == -1
+    #proof { smt }
+}
+"#;
+        let esu = SourceUnit::new(FileId(4), ModuleId(4), "lean_euclid.zil", euclid_src);
+        let eparsed = zil_syntax::parse(&esu);
+        assert!(eparsed.is_ok());
+        let espec = crate::spec_ir::lower_spec_module("lean_euclid", &eparsed.module, &[])
+            .expect("spec lowers");
+        let etmp = test_temp_dir("real_lean_euclid");
+        let eexported = export_lean_module(&espec, &etmp).expect("export works");
+        assert!(matches!(
+            run_lean_verifier(&eexported[0]),
+            Err(ComparatorError::NonZeroExit { .. })
+        ));
 
         // False theorem MUST fail real Lean checking with NonZeroExit.
         let false_src = r#"
@@ -842,6 +1102,7 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&etmp);
         let _ = fs::remove_dir_all(&ftmp);
     }
 }

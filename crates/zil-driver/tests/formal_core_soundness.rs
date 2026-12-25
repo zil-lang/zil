@@ -1198,3 +1198,270 @@ pub fn main() -> i64 { return 0; }
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn array_slice_writes_cross_submodule_specs_and_shared_scopeptr_soundness() {
+    // 1. Owned array write `arr[0] = before + 1` MUST NOT be dropped (cannot prove `arr[0] - before == 0`).
+    let src_arr = r#"
+pub fn mutate_arr(a: [i64; 2]) -> i64 {
+    var arr: [i64; 2] = a;
+    let before: i64 = arr[0];
+    arr[0] = before +% 1;
+    return arr[0] -% before;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        assert_eq!(
+            prove_source(
+                "arr_write_sound",
+                src_arr,
+                Some("#spec mutate_arr { ensures result == 0 }"),
+                &opts,
+            )
+            .verdict(),
+            Some(ProveVerdict::Failed),
+            "owned array write `arr[0] = before +% 1` must havoc `arr` on {:?}",
+            opts.prove.solver
+        );
+    }
+
+    // 2. Mutable slice write `s[0] = 99` and struct array-field write `st.arr[0] = 99` must havoc without sort error.
+    let src_slice_field = r#"
+pub struct BoxArr { pub arr: [i64; 2], }
+pub fn write_slice(s: [i64]~) -> i64 {
+    let before: i64 = s[0];
+    s[0] = before +% 1;
+    return s[0] -% before;
+}
+pub fn write_field_arr(st: BoxArr~) -> i64 {
+    let before: i64 = st.arr[0];
+    st.arr[0] = before +% 1;
+    return st.arr[0] -% before;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        assert_eq!(
+            prove_source(
+                "slice_write_sound",
+                src_slice_field,
+                Some("#spec write_slice { requires s.len() > 0\n ensures result == 0 }"),
+                &opts,
+            )
+            .verdict(),
+            Some(ProveVerdict::Failed),
+            "mutable slice write `s[0] = ...` must havoc `s` on {:?}",
+            opts.prove.solver
+        );
+        assert_eq!(
+            prove_source(
+                "field_arr_write_sound",
+                src_slice_field,
+                Some("#spec write_field_arr { ensures result == 0 }"),
+                &opts,
+            )
+            .verdict(),
+            Some(ProveVerdict::Failed),
+            "struct array-field write `st.arr[0] = ...` must havoc `st.arr` on {:?}",
+            opts.prove.solver
+        );
+    }
+
+    // 3. Array write inside a loop (`arr[i] = ...`) MUST be included in loop write-set!
+    let src_loop_arr = r#"
+pub fn loop_write_arr(a: [i64; 2], n: i64) -> i64 {
+    var arr: [i64; 2] = a;
+    let before: i64 = arr[0];
+    var i: i64 = 0;
+    while i < n {
+        if i == 0 {
+            arr[i] = before +% 1;
+        }
+        i = i + 1;
+    }
+    return arr[0] -% before;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        assert_eq!(
+            prove_source(
+                "loop_arr_write_sound",
+                src_loop_arr,
+                Some("#spec loop_write_arr { requires n > 0\n ensures result == 0 }"),
+                &opts,
+            )
+            .verdict(),
+            Some(ProveVerdict::Failed),
+            "loop write `arr[i] = ...` must havoc `arr` on {:?}",
+            opts.prove.solver
+        );
+    }
+
+    // 4. Shared ref to ScopePtr (`(Cell@r)^`) — both direct `helper_direct(c)` AND wrapped
+    //    `Wrapper<@r>` — copied & mutated in a safe helper MUST havoc `c.val`!
+    let src_shared_scopeptr = r#"
+pub struct Cell { pub val: i64, }
+pub struct Wrapper<@r> { pub cell: Cell@r, pub tag: i64, }
+fn sneak_mutate<@r>(p: (Cell@r)^) {
+    let ptr: Cell@r = p.*;
+    ptr.val = 99;
+}
+fn helper_direct<@r>(c: Cell@r) {
+    let r: (Cell@r)^ = c^;
+    sneak_mutate(r);
+}
+fn helper_wrapped<@r>(w: Wrapper<@r>~) {
+    w.tag = 1;
+    sneak_mutate(w.cell^);
+}
+pub fn test_direct_shared_scopeptr<@r>(c: Cell@r) -> i64 {
+    let before: i64 = c.val;
+    helper_direct(c);
+    return c.val -% before;
+}
+pub fn test_wrapped_shared_scopeptr<@r>(c: Cell@r) -> i64 {
+    let before: i64 = c.val;
+    var w: Wrapper<@r> = Wrapper { cell: c, tag: 0 };
+    helper_wrapped(w~);
+    return c.val -% before;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        for fn_name in [
+            "test_direct_shared_scopeptr",
+            "test_wrapped_shared_scopeptr",
+        ] {
+            let rep = prove_source(
+                fn_name,
+                src_shared_scopeptr,
+                Some(&format!("#spec {fn_name} {{ ensures result == 0 }}")),
+                &opts,
+            );
+            assert!(
+                rep.proved.is_some(),
+                "{fn_name} must compile through Layer 1: {:?}",
+                rep.diagnostics
+            );
+            assert_eq!(
+                rep.verdict(),
+                Some(ProveVerdict::Failed),
+                "shared ref `(Cell@r)^` copied & mutated in safe helper ({fn_name}) must havoc `c.val` on {:?}",
+                opts.prove.solver
+            );
+        }
+    }
+
+    // 5. Safe-signature `Callee::Direct` taking `Vec<i64>^` that takes a raw pointer / calls FFI
+    //    inside `trust` MUST NOT be treated as read-only!
+    let src_trust_addrof = r#"
+extern "C" fn c_mutate_ptr(p: c_void^&) -> i64;
+#spec c_mutate_ptr { ensures result >= 0 }
+fn sneaky_ptr_reader(v: Vec<i64>^) -> i64 {
+    let raw: c_void^& = v.*.^&;
+    trust {
+        return c_mutate_ptr(raw);
+    }
+}
+pub struct Holder2 { pub xs: Vec<i64>, pub tag: i64, }
+impl Holder2 {
+    fn via_sneaky_ptr(self~) -> i64 {
+        self.tag = 1;
+        return sneaky_ptr_reader(self.xs^);
+    }
+    pub fn check_xs(self~) -> i64 {
+        return self.via_sneaky_ptr();
+    }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_trust = prove_source(
+        "trust_addrof_shared_reader",
+        src_trust_addrof,
+        Some("#spec Holder2.check_xs { ensures self.xs.seq() == old(self.xs.seq()) }"),
+        &opts_z3(),
+    );
+    assert!(
+        rep_trust.proved.is_some(),
+        "trust_addrof_shared_reader must pass Layer 1: {:?}",
+        rep_trust.diagnostics
+    );
+    assert_eq!(
+        rep_trust.verdict(),
+        Some(ProveVerdict::Failed),
+        "Callee::Direct taking `Vec<i64>^` with `AddrOf`/`trust`/FFI must NOT be treated as read-only!"
+    );
+
+    // 6a. Cross-submodule `#spec foo` in `m.zilp` MUST be rejected as an orphan sidecar!
+    let dir = unique_temp_dir("cross_submod_spec");
+    fs::create_dir_all(dir.join("m")).expect("mkdir m");
+    fs::write(dir.join("m/sub.zil"), "pub fn foo() -> i64 { return 7; }\n")
+        .expect("write m/sub.zil");
+    fs::write(
+        dir.join("m.zil"),
+        "import m.sub;\npub fn bar() -> i64 { return sub.foo(); }\n",
+    )
+    .expect("write m.zil");
+    fs::write(dir.join("m.zilp"), "#spec foo { ensures result == 7 }\n").expect("write m.zilp");
+    let entry = dir.join("main.zil");
+    fs::write(
+        &entry,
+        "import m;\npub fn main() -> i64 { return m.bar(); }\n",
+    )
+    .expect("write main.zil");
+    let rep_sub = prove_path(&entry, &opts_z3());
+    assert!(
+        rep_sub
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E-PROVE-SIDECAR"),
+        "`#spec foo` in `m.zilp` MUST be rejected with E-PROVE-SIDECAR, got: {:?}",
+        rep_sub.diagnostics
+    );
+
+    // 6b. Inline `#spec foo` in `m.zil` (bypassing `.zilp` sidecar orphan validation) MUST NOT
+    //     silently bind to submodule `m.sub.foo` inside `zil-prove`!
+    let _ = fs::remove_file(dir.join("m.zilp"));
+    fs::write(
+        dir.join("m.zil"),
+        "import m.sub;\n#spec foo { ensures result == 7 }\npub fn bar() -> i64 { return sub.foo(); }\n",
+    )
+    .expect("write inline m.zil");
+    let rep_inline_sub = prove_path(&entry, &opts_z3());
+    assert!(
+        rep_inline_sub.proved.is_some(),
+        "inline cross-submodule spec must compile through Layer 1: {:?}",
+        rep_inline_sub.diagnostics
+    );
+    assert_eq!(
+        rep_inline_sub.verdict(),
+        Some(ProveVerdict::Failed),
+        "inline `#spec foo` in `m.zil` MUST NOT silently bind to `m.sub.foo`!"
+    );
+
+    // 6c. User-qualified `#spec Second.score` in `m.zil` MUST NOT fall back to `m.First::score`!
+    let src_qual_mismatch = r#"
+pub struct First { pub x: i64, }
+impl First {
+    pub fn score(self^) -> i64 { return 7; }
+}
+pub struct Second { pub y: i64, }
+#spec Second.score { ensures result == 7 }
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_qual = prove_source("qual_mismatch", src_qual_mismatch, None, &opts_z3());
+    assert!(
+        rep_qual.proved.is_some(),
+        "qual_mismatch must compile through Layer 1: {:?}",
+        rep_qual.diagnostics
+    );
+    assert_eq!(
+        rep_qual.verdict(),
+        Some(ProveVerdict::Failed),
+        "qualified `#spec Second.score` MUST NOT silently bind to `First::score`!"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

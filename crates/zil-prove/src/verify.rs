@@ -169,6 +169,14 @@ pub(crate) fn resolve_ir_function<'a>(
     ir: &'a IrModule,
     target_segs: &[String],
 ) -> Result<(usize, &'a Function), String> {
+    resolve_ir_function_in_module(ir, target_segs, None)
+}
+
+pub(crate) fn resolve_ir_function_in_module<'a>(
+    ir: &'a IrModule,
+    target_segs: &[String],
+    unqualified_mod_prefix: Option<&[String]>,
+) -> Result<(usize, &'a Function), String> {
     let target_str = target_segs.join(".");
     if target_segs.is_empty() {
         return Err("empty `#spec` target path".to_owned());
@@ -214,31 +222,48 @@ pub(crate) fn resolve_ir_function<'a>(
                 names.join(", ")
             ));
         }
-        // Module-scoped unique method match: a `#spec method` written inside module `m` is
-        // qualified to `m.method`, while Body IR names methods `m.Type.method`. Match ONLY
-        // within the exact module prefix (`segs[..n-1] == t_refs[..n-1]`) and fail on ambiguity.
-        let mod_prefix = &t_refs[..t_refs.len() - 1];
-        let leaf = t_refs[t_refs.len() - 1];
-        let mod_method: Vec<(usize, &Function)> = ir
-            .functions
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| {
-                let segs = split_path_segments(&f.name);
-                segs.len() == t_refs.len() + 1
-                    && &segs[..mod_prefix.len()] == mod_prefix
-                    && segs.last().copied() == Some(leaf)
-            })
-            .collect();
-        if mod_method.len() == 1 {
-            return Ok(mod_method[0]);
-        }
-        if mod_method.len() > 1 {
-            let names: Vec<&str> = mod_method.iter().map(|(_, f)| f.name.as_str()).collect();
-            return Err(format!(
-                "ambiguous module-qualified `#spec {target_str}` matches multiple methods: {}",
-                names.join(", ")
-            ));
+        // Module-scoped unique method match: ONLY when the user wrote an unqualified single-segment
+        // `#spec method` inside module `mod_prefix`, match an actual `::` method `<mod_prefix>.<Type>::<leaf>`
+        // owned directly by a type in `mod_prefix` (NEVER matching submodule free functions `m.sub.foo`
+        // or user-qualified paths like `Second.score` -> `Second.Inner::score`).
+        if let Some(mod_prefix) = unqualified_mod_prefix
+            && !mod_prefix.is_empty()
+            && t_refs.len() == mod_prefix.len() + 1
+            && t_refs[..mod_prefix.len()]
+                .iter()
+                .zip(mod_prefix.iter())
+                .all(|(a, b)| *a == b.as_str())
+        {
+            let leaf = t_refs[t_refs.len() - 1];
+            let mod_method: Vec<(usize, &Function)> = ir
+                .functions
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| {
+                    let Some((owner_path, method_leaf)) = f.name.rsplit_once("::") else {
+                        return false;
+                    };
+                    if method_leaf != leaf {
+                        return false;
+                    }
+                    let owner_segs = split_path_segments(owner_path);
+                    owner_segs.len() == mod_prefix.len() + 1
+                        && owner_segs[..mod_prefix.len()]
+                            .iter()
+                            .zip(mod_prefix.iter())
+                            .all(|(a, b)| *a == b.as_str())
+                })
+                .collect();
+            if mod_method.len() == 1 {
+                return Ok(mod_method[0]);
+            }
+            if mod_method.len() > 1 {
+                let names: Vec<&str> = mod_method.iter().map(|(_, f)| f.name.as_str()).collect();
+                return Err(format!(
+                    "ambiguous module-qualified `#spec {target_str}` matches multiple methods: {}",
+                    names.join(", ")
+                ));
+            }
         }
         return Err(format!(
             "qualified `#spec {target_str}` not found in Body IR"
@@ -265,6 +290,12 @@ pub(crate) fn resolve_ir_function<'a>(
             ))
         }
     }
+}
+
+pub(crate) fn place_has_index(p: &Place) -> bool {
+    p.projections
+        .iter()
+        .any(|pr| matches!(pr, Projection::Index(_) | Projection::ConstIndex(_)))
 }
 
 // ---- Shared Symbolic SSA Environment for Body IR (Scalar + Struct + Vec) ----
@@ -367,6 +398,9 @@ pub(crate) struct SymEnv {
     pub(crate) adt_field_names: BTreeMap<(Local, String), FieldIdx>,
     pub(crate) name_to_local: BTreeMap<String, Local>,
     pub(crate) ref_alias: BTreeMap<Local, (Local, Option<FieldIdx>)>,
+    /// Tracks references created from an indexed container place (e.g. `arr[i]~` or `s.arr[i]~`),
+    /// so writes through `*elem_ref` havoc the owning `(Seq Int)` container without corrupting its sort.
+    pub(crate) indexed_ref_alias: BTreeMap<Local, (Local, Option<FieldIdx>)>,
     pub(crate) len_cache: BTreeMap<Local, String>,
     pub(crate) declared: BTreeMap<String, String>,
     /// Diagnostic-only human-readable origin labels (`v0 -> "cell_value"`, `v2 -> "cell.value@h0"`).
@@ -802,10 +836,50 @@ impl SymEnv {
         }
     }
 
+    /// Soundly havocs the container local or field backing an indexed place (`arr[i]`,
+    /// `s[i]`, `s.arr[i]`), preserving its `(Seq Int)` SMT sort.
+    pub(crate) fn havoc_place_container(&mut self, p: &Place) -> Option<(Local, Option<FieldIdx>)> {
+        let PlaceRoot::Local(base) = p.root else {
+            return None;
+        };
+        if let Some(fi) = first_field_proj(p) {
+            let root = self
+                .indexed_ref_alias
+                .get(&base)
+                .or_else(|| self.ref_alias.get(&base))
+                .map(|(b, _)| *b)
+                .unwrap_or(base);
+            self.havoc_field(root, fi);
+            return Some((root, Some(fi)));
+        }
+        if let Some(&(root, Some(fi))) = self
+            .indexed_ref_alias
+            .get(&base)
+            .or_else(|| self.ref_alias.get(&base))
+        {
+            self.havoc_field(root, fi);
+            return Some((root, Some(fi)));
+        }
+        let root = self
+            .indexed_ref_alias
+            .get(&base)
+            .or_else(|| self.ref_alias.get(&base))
+            .map(|(b, _)| *b)
+            .unwrap_or(base);
+        self.fresh_sym_for_local(root);
+        Some((root, None))
+    }
+
     pub(crate) fn step_assign(&mut self, dest: &Place, rvalue: &Rvalue) {
         if dest.as_local().is_none()
             && let PlaceRoot::Local(base) = dest.root
         {
+            // Any write through an index projection (`arr[i] = v`, `s[i] = v`, `s.arr[i] = v`)
+            // MUST havoc the owning `(Seq Int)` container (never silently drop or overwrite with scalar).
+            if place_has_index(dest) {
+                self.havoc_place_container(dest);
+                return;
+            }
             if let Some(fi) = first_field_proj(dest) {
                 let root = self.ref_alias.get(&base).map(|(b, _)| *b).unwrap_or(base);
                 let val = self.eval_rvalue_smt(rvalue, None);
@@ -817,6 +891,17 @@ impl SymEnv {
                 .iter()
                 .any(|pr| matches!(pr, Projection::Deref))
             {
+                if let Some(&(root, opt_fi)) = self.indexed_ref_alias.get(&base) {
+                    match opt_fi {
+                        Some(fi) => {
+                            self.havoc_field(root, fi);
+                        }
+                        None => {
+                            self.fresh_sym_for_local(root);
+                        }
+                    }
+                    return;
+                }
                 let (root, opt_fi) = self.ref_alias.get(&base).copied().unwrap_or((base, None));
                 let val = self.eval_rvalue_smt(rvalue, None);
                 match opt_fi {
@@ -845,11 +930,41 @@ impl SymEnv {
         let Some(d) = dest.as_local() else {
             return;
         };
-        if let Rvalue::Ref { place, .. } = rvalue
+        if let Rvalue::Ref {
+            place, mutability, ..
+        } = rvalue
             && let PlaceRoot::Local(base) = place.root
         {
-            let root = self.ref_alias.get(&base).map(|(b, _)| *b).unwrap_or(base);
-            let fi = first_field_proj(place);
+            self.ref_alias.remove(&d);
+            self.indexed_ref_alias.remove(&d);
+            let root = self
+                .indexed_ref_alias
+                .get(&base)
+                .or_else(|| self.ref_alias.get(&base))
+                .map(|(b, _)| *b)
+                .unwrap_or(base);
+            let fi = first_field_proj(place).or_else(|| {
+                self.indexed_ref_alias
+                    .get(&base)
+                    .or_else(|| self.ref_alias.get(&base))
+                    .and_then(|&(_, f)| f)
+            });
+            if place_has_index(place) || self.indexed_ref_alias.contains_key(&base) {
+                self.indexed_ref_alias.insert(d, (root, fi));
+                let elem_expr = self.operand_smt(&Operand::Copy(place.clone()));
+                self.local_expr.insert(d, elem_expr);
+                if *mutability == zil_ir::body::Mutability::Exclusive {
+                    match fi {
+                        Some(f) => {
+                            self.havoc_field(root, f);
+                        }
+                        None => {
+                            self.fresh_sym_for_local(root);
+                        }
+                    }
+                }
+                return;
+            }
             self.ref_alias.insert(d, (root, fi));
             if let Some(f) = fi
                 && let Some(val) = self.field_expr.get(&(root, f)).cloned()
@@ -882,6 +997,8 @@ impl SymEnv {
                     .iter()
                     .any(|pr| matches!(pr, Projection::Deref))
                 && first_field_proj(p).is_none()
+                && !place_has_index(p)
+                && !self.indexed_ref_alias.contains_key(&base)
             {
                 Some(self.ref_alias.get(&base).map(|(b, _)| *b).unwrap_or(base))
             } else {
@@ -905,6 +1022,7 @@ impl SymEnv {
             }
         }
         self.ref_alias.remove(&d);
+        self.indexed_ref_alias.remove(&d);
         let expr = self.eval_rvalue_smt(rvalue, Some(d));
         self.local_expr.insert(d, expr);
     }
@@ -931,6 +1049,10 @@ impl SymEnv {
                     env.havoc_all_fields_of(dl);
                 }
             } else if let PlaceRoot::Local(base) = p.root {
+                if place_has_index(p) {
+                    env.havoc_place_container(p);
+                    return;
+                }
                 if let Some(fi) = first_field_proj(p) {
                     let root = env.ref_alias.get(&base).map(|(b, _)| *b).unwrap_or(base);
                     env.field_expr.insert((root, fi), val);
@@ -939,6 +1061,17 @@ impl SymEnv {
                     .iter()
                     .any(|pr| matches!(pr, Projection::Deref))
                 {
+                    if let Some(&(root, opt_fi)) = env.indexed_ref_alias.get(&base) {
+                        match opt_fi {
+                            Some(fi) => {
+                                env.havoc_field(root, fi);
+                            }
+                            None => {
+                                env.fresh_sym_for_local(root);
+                            }
+                        }
+                        return;
+                    }
                     let (root, opt_fi) = env.ref_alias.get(&base).copied().unwrap_or((base, None));
                     match opt_fi {
                         Some(fi) => {
@@ -964,7 +1097,9 @@ impl SymEnv {
                 if let (Operand::Copy(p) | Operand::Move(p), Some(dl)) = (op, dest_local)
                     && let Some(sl) = p.as_local()
                 {
-                    if let Some(&aliased) = self.ref_alias.get(&sl) {
+                    if let Some(&idx_aliased) = self.indexed_ref_alias.get(&sl) {
+                        self.indexed_ref_alias.insert(dl, idx_aliased);
+                    } else if let Some(&aliased) = self.ref_alias.get(&sl) {
                         self.ref_alias.insert(dl, aliased);
                     } else if self.local_is_scope_ptr.contains(&sl) {
                         self.ref_alias.insert(dl, (sl, None));
