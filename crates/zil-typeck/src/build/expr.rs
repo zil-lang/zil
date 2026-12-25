@@ -3093,10 +3093,33 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     self.terminate(Terminator::Unreachable, span);
                     return;
                 };
-                let Some((adt, member_ids)) = self.mono.union_adt(&members, span) else {
+                let Some(lowered) = self.mono.lower_union(&members, span) else {
                     self.failed = true;
                     self.terminate(Terminator::Unreachable, span);
                     return;
+                };
+                let (adt, member_ids) = match lowered {
+                    UnionLowered::Single(single_ty) => {
+                        let mut sub_rows = Vec::new();
+                        for row in &rows {
+                            let mut row = row.clone();
+                            match row.cols.iter().position(|(p, _)| *p == test_place) {
+                                None => sub_rows.push(row),
+                                Some(k) => {
+                                    let (_, pat) = row.cols.remove(k);
+                                    if let PatKind::UnionArm { member_ty, inner } = &pat.kind
+                                        && self.ty(*member_ty, pat.span) == single_ty
+                                    {
+                                        row.cols.insert(k, (test_place.clone(), inner.as_ref()));
+                                        sub_rows.push(row);
+                                    }
+                                }
+                            }
+                        }
+                        self.decide(sub_rows, match_arms, arm_blocks, arm_bindings, span);
+                        return;
+                    }
+                    UnionLowered::Adt(adt, member_ids) => (adt, member_ids),
                 };
                 let Some(empty_args) = self.mono.args_id(&[], span) else {
                     self.failed = true;

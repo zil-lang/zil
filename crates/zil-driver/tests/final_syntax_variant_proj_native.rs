@@ -189,13 +189,14 @@ fn main() -> i32 {
     );
     assert!(diags.iter().any(|d| d.code.starts_with("E-")), "{diags:?}");
 
-    // 2. Linear enum cannot silently discard non-matching Linear variant via by-value `.Open`!
+    // 2. Linear enum cannot silently discard non-matching Linear variant via by-value `.Ping`!
     let diags = check_rejected(
         &dir,
         "neg_vproj_linear_discard",
         r#"
-linear struct Tok { id: i32, }
-linear enum Action {
+struct Tok { id: i32, }
+impl Linear for Tok { fn abandon(self) {} }
+enum Action {
     Hold(Tok),
     Ping(i32),
 }
@@ -206,7 +207,10 @@ fn main() -> i32 {
 }
 "#,
     );
-    assert!(diags.iter().any(|d| d.code.starts_with("E-")), "{diags:?}");
+    assert!(
+        diags.iter().any(|d| d.code == "E-SAFETY-SOLVE"),
+        "expected E-SAFETY-SOLVE for Linear miss discard, got: {diags:?}"
+    );
 
     // 3. Record variant cannot use postfix variant projection (must use `match`).
     let diags = check_rejected(

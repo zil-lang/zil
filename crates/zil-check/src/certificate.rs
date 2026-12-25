@@ -186,13 +186,13 @@ pub fn check_function(
     // Which blocks may inherit a state: exactly one predecessor, not the
     // entry re-entered by an edge.
     let preds = body.predecessors();
-    for (b, p) in preds.iter().enumerate() {
-        let needs = p.len() > 1 || (b == 0 && !p.is_empty());
-        if needs && invariant[b].is_none() {
-            return Err(err(CheckErrorKind::MissingInvariant(BlockId::from_index(
-                b,
-            ))));
-        }
+    let needs_invariant: Vec<bool> = preds
+        .iter()
+        .enumerate()
+        .map(|(b, p)| p.len() > 1 || (b == 0 && !p.is_empty()))
+        .collect();
+    if !preds.is_empty() && needs_invariant[0] && invariant[0].is_none() {
+        return Err(err(CheckErrorKind::MissingInvariant(BlockId(0))));
     }
 
     // Starts: the entry (from the initial state) and every certified block.
@@ -255,7 +255,12 @@ pub fn check_function(
                         }));
                     }
                 }
-                None => work.push((target, s)),
+                None => {
+                    if needs_invariant[target.index()] {
+                        return Err(err(CheckErrorKind::MissingInvariant(target)));
+                    }
+                    work.push((target, s));
+                }
             }
         }
     }

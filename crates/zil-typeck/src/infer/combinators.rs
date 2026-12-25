@@ -8,7 +8,15 @@
 //!   `ok`, `err`, `flatten`, `transpose` (alongside existing `is_ok`, `is_err`,
 //!   `unwrap`, `expect`, `unwrap_or`).
 
+use super::expr::PipeLocalUse;
 use super::*;
+
+struct CombinatorCb {
+    stmt: Stmt,
+    local: LocalId,
+    ty: Ty,
+    consumed: bool,
+}
 
 impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     pub(super) fn is_option_or_error_combinator(name: &str) -> bool {
@@ -223,10 +231,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
 
     /// Lower a single-use combinator callback invocation.
     ///
-    /// Returns `(pre_stmt, call_expr)`:
-    /// - `pre_stmt` (when `Some`) binds the evaluated callback value before the `match`
+    /// Returns `(pre_cb, call_expr)`:
+    /// - `pre_cb` (when `Some`) binds the evaluated callback value before the `match`
     ///   so argument evaluation order and drop timing are deterministic even when the
-    ///   matching arm is not taken.
+    ///   matching arm is not taken; if `call_expr` consumes `cb_local` (`Fn` / `FnOnce`),
+    ///   `wrap_combinator_block` moves and drops `cb_local` in untaken arms so both arms
+    ///   leave `cb_local` definitely uninitialized at the match join.
     /// - `call_expr` executes lazily inside the matching arm and supports `Fn`, `Fn~`,
     ///   `Fn^`, function pointers, generic functions, and constructors (`Some`, `i64`, etc.).
     fn lower_combinator_call(
@@ -235,7 +245,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         arg_locals: &[(LocalId, Ty, Span)],
         expected_ret: Option<Ty>,
         span: Span,
-    ) -> (Option<Stmt>, Expr) {
+    ) -> (Option<CombinatorCb>, Expr) {
         let mut synth_keys: Vec<(String, Option<LocalId>)> = Vec::with_capacity(arg_locals.len());
         let mut synth_args: Vec<ast::Argument> = Vec::with_capacity(arg_locals.len());
         let mut arg_tys: Vec<Ty> = Vec::with_capacity(arg_locals.len());
@@ -280,14 +290,20 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             } else {
                 self.hidden_pipe_locals.remove(&cb_key);
             }
+            let consumed = Self::is_fn_once_call_of(&call, cb_local);
             (
-                Some(Stmt::Let {
-                    pattern: Pat {
-                        kind: PatKind::Binding(cb_local),
-                        ty: cb_ty,
-                        span: cb_arg.span,
+                Some(CombinatorCb {
+                    stmt: Stmt::Let {
+                        pattern: Pat {
+                            kind: PatKind::Binding(cb_local),
+                            ty: cb_ty,
+                            span: cb_arg.span,
+                        },
+                        init: cb_expr,
                     },
-                    init: cb_expr,
+                    local: cb_local,
+                    ty: cb_ty,
+                    consumed,
                 }),
                 call,
             )
@@ -325,14 +341,20 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 } else {
                     self.hidden_pipe_locals.remove(&cb_key);
                 }
+                let consumed = Self::is_fn_once_call_of(&call, cb_local);
                 (
-                    Some(Stmt::Let {
-                        pattern: Pat {
-                            kind: PatKind::Binding(cb_local),
-                            ty: loc_ty,
-                            span: cb_arg.span,
+                    Some(CombinatorCb {
+                        stmt: Stmt::Let {
+                            pattern: Pat {
+                                kind: PatKind::Binding(cb_local),
+                                ty: loc_ty,
+                                span: cb_arg.span,
+                            },
+                            init: cb_expr,
                         },
-                        init: cb_expr,
+                        local: cb_local,
+                        ty: loc_ty,
+                        consumed,
                     }),
                     call,
                 )
@@ -357,14 +379,20 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             } else {
                 self.hidden_pipe_locals.remove(&cb_key);
             }
+            let consumed = Self::is_fn_once_call_of(&call, cb_local);
             (
-                Some(Stmt::Let {
-                    pattern: Pat {
-                        kind: PatKind::Binding(cb_local),
-                        ty: cb_ty,
-                        span: cb_arg.span,
+                Some(CombinatorCb {
+                    stmt: Stmt::Let {
+                        pattern: Pat {
+                            kind: PatKind::Binding(cb_local),
+                            ty: cb_ty,
+                            span: cb_arg.span,
+                        },
+                        init: cb_expr,
                     },
-                    init: cb_expr,
+                    local: cb_local,
+                    ty: cb_ty,
+                    consumed,
                 }),
                 call,
             )
@@ -381,11 +409,22 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         (pre_stmt, call_expr)
     }
 
+    fn is_fn_once_call_of(call: &Expr, cb_local: LocalId) -> bool {
+        matches!(
+            &call.kind,
+            ExprKind::ClosureCall {
+                closure,
+                mode: ClosureCallMode::Once,
+                ..
+            } if matches!(closure.kind, ExprKind::Local(l) if l == cb_local)
+        )
+    }
+
     fn wrap_combinator_block(
         &mut self,
         scrutinee: Expr,
         bt: Ty,
-        pre_cb: Option<Stmt>,
+        pre_cb: Option<CombinatorCb>,
         build_match: impl FnOnce(Expr) -> Expr,
         span: Span,
     ) -> Expr {
@@ -395,7 +434,48 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             ty: bt,
             span: scrutinee.span,
         };
-        let match_expr = build_match(scrut_ref);
+        let mut match_expr = build_match(scrut_ref);
+        if let Some(cb) = &pre_cb
+            && cb.consumed
+            && let ExprKind::Match { arms, .. } = &mut match_expr.kind
+        {
+            let unit_ty = self.types.unit();
+            for arm in arms {
+                if Self::classify_pipe_local_use(&arm.body, cb.local) == PipeLocalUse::Unused {
+                    let drop_local = self.declare_hidden("__comb_cb_drop", cb.ty, false, arm.span);
+                    let drop_block = Expr {
+                        kind: ExprKind::Block(vec![Stmt::Let {
+                            pattern: Pat {
+                                kind: PatKind::Binding(drop_local),
+                                ty: cb.ty,
+                                span: arm.span,
+                            },
+                            init: Expr {
+                                kind: ExprKind::Local(cb.local),
+                                ty: cb.ty,
+                                span: arm.span,
+                            },
+                        }]),
+                        ty: unit_ty,
+                        span: arm.span,
+                    };
+                    let body_ty = arm.body.ty;
+                    let orig = std::mem::replace(
+                        &mut arm.body,
+                        Expr {
+                            kind: ExprKind::Lit(Lit::Unit),
+                            ty: unit_ty,
+                            span: arm.span,
+                        },
+                    );
+                    arm.body = Expr {
+                        kind: ExprKind::Block(vec![Stmt::Expr(drop_block), Stmt::Expr(orig)]),
+                        ty: body_ty,
+                        span: arm.span,
+                    };
+                }
+            }
+        }
         let ty = match_expr.ty;
         let mut stmts = vec![Stmt::Let {
             pattern: Pat {
@@ -405,8 +485,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             },
             init: scrutinee,
         }];
-        if let Some(cb_stmt) = pre_cb {
-            stmts.push(cb_stmt);
+        if let Some(cb) = pre_cb {
+            stmts.push(cb.stmt);
         }
         stmts.push(Stmt::Expr(match_expr));
         Expr {

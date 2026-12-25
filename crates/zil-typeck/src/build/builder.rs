@@ -1798,18 +1798,38 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 let union_ty = self.closed(e.ty);
                 let val_ty = self.ty(value.ty, value.span);
                 if let TyData::Union(members) = self.mono.types.data(union_ty).clone()
-                    && let Some((adt, member_ids)) = self.mono.union_adt(&members, e.span)
-                    && let Some(variant) = member_ids.iter().position(|&m| m == val_ty)
-                    && let Some(args) = self.mono.args_id(&[], e.span)
+                    && let Some(lowered) = self.mono.lower_union(&members, e.span)
                 {
-                    let op = self.operand(value);
-                    Rvalue::Aggregate {
-                        kind: AggregateKind::Adt {
-                            adt,
-                            variant: VariantIdx(variant as u32),
-                            args,
-                        },
-                        operands: vec![op],
+                    match lowered {
+                        UnionLowered::Single(single_ty) if single_ty == val_ty => {
+                            Rvalue::Use(self.operand(value))
+                        }
+                        UnionLowered::Adt(adt, member_ids) => {
+                            let union_ir_ty = self.ty(e.ty, e.span);
+                            if val_ty == union_ir_ty {
+                                Rvalue::Use(self.operand(value))
+                            } else if let Some(variant) =
+                                member_ids.iter().position(|&m| m == val_ty)
+                                && let Some(args) = self.mono.args_id(&[], e.span)
+                            {
+                                let op = self.operand(value);
+                                Rvalue::Aggregate {
+                                    kind: AggregateKind::Adt {
+                                        adt,
+                                        variant: VariantIdx(variant as u32),
+                                        args,
+                                    },
+                                    operands: vec![op],
+                                }
+                            } else {
+                                self.failed = true;
+                                Rvalue::Use(Operand::Const(ConstValue::Unit))
+                            }
+                        }
+                        UnionLowered::Single(_) => {
+                            self.failed = true;
+                            Rvalue::Use(Operand::Const(ConstValue::Unit))
+                        }
                     }
                 } else {
                     self.failed = true;

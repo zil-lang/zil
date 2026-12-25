@@ -2851,47 +2851,101 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             ty: opt_ty,
             span,
         };
-        let scrutinee = if ref_mode.is_some() {
-            Expr {
+        if ref_mode.is_some() {
+            let scrutinee = Expr {
                 kind: ExprKind::Deref(Box::new(base)),
                 ty: enum_ty,
                 span,
-            }
-        } else {
-            base
-        };
-        let mut arms = vec![Arm {
-            pattern: Pat {
-                kind: PatKind::Adt {
-                    adt,
-                    variant: v_idx,
-                    args,
-                    fields: field_pats,
+            };
+            let mut arms = vec![Arm {
+                pattern: Pat {
+                    kind: PatKind::Adt {
+                        adt,
+                        variant: v_idx,
+                        args,
+                        fields: field_pats,
+                    },
+                    ty: enum_ty,
+                    span,
                 },
-                ty: enum_ty,
-                span,
-            },
-            guard: None,
-            guard_refs: Vec::new(),
-            body: hit_body,
-            span,
-        }];
-        if variant_count > 1 {
-            arms.push(Arm {
-                pattern: self.wild(enum_ty, span),
                 guard: None,
                 guard_refs: Vec::new(),
-                body: miss_body,
+                body: hit_body,
                 span,
-            });
-        }
-        Expr {
-            kind: ExprKind::Match {
-                scrutinee: Box::new(scrutinee),
-                arms,
-            },
-            ty: opt_ty,
-            span,
+            }];
+            if variant_count > 1 {
+                arms.push(Arm {
+                    pattern: self.wild(enum_ty, span),
+                    guard: None,
+                    guard_refs: Vec::new(),
+                    body: miss_body,
+                    span,
+                });
+            }
+            Expr {
+                kind: ExprKind::Match {
+                    scrutinee: Box::new(scrutinee),
+                    arms,
+                },
+                ty: opt_ty,
+                span,
+            }
+        } else {
+            // By-value variant projection consumes `base` once unconditionally and drops any
+            // non-matching variant immediately inside the miss arm (enforcing Move/Drop/Linear).
+            let scrut_local = self.declare_hidden("__vproj_scrut", enum_ty, false, span);
+            let scrut_ref = Expr {
+                kind: ExprKind::Local(scrut_local),
+                ty: enum_ty,
+                span,
+            };
+            let mut arms = vec![Arm {
+                pattern: Pat {
+                    kind: PatKind::Adt {
+                        adt,
+                        variant: v_idx,
+                        args,
+                        fields: field_pats,
+                    },
+                    ty: enum_ty,
+                    span,
+                },
+                guard: None,
+                guard_refs: Vec::new(),
+                body: hit_body,
+                span,
+            }];
+            if variant_count > 1 {
+                arms.push(Arm {
+                    pattern: self.wild(enum_ty, span),
+                    guard: None,
+                    guard_refs: Vec::new(),
+                    body: miss_body,
+                    span,
+                });
+            }
+            Expr {
+                kind: ExprKind::Block(vec![
+                    Stmt::Let {
+                        pattern: Pat {
+                            kind: PatKind::Binding(scrut_local),
+                            ty: enum_ty,
+                            span,
+                        },
+                        init: base,
+                    },
+                    Stmt::Expr(Expr {
+                        kind: ExprKind::Match {
+                            scrutinee: Box::new(scrut_ref),
+                            arms,
+                        },
+                        ty: opt_ty,
+                        span,
+                    }),
+                ]),
+                ty: opt_ty,
+                span,
+            }
         }
     }
 
@@ -3142,7 +3196,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
     }
 
-    fn classify_pipe_local_use(expr: &Expr, target: LocalId) -> PipeLocalUse {
+    pub(super) fn classify_pipe_local_use(expr: &Expr, target: LocalId) -> PipeLocalUse {
         fn combine(a: PipeLocalUse, b: PipeLocalUse) -> PipeLocalUse {
             match (a, b) {
                 (PipeLocalUse::Move, _) | (_, PipeLocalUse::Move) => PipeLocalUse::Move,
@@ -3589,7 +3643,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PipeLocalUse {
+pub(super) enum PipeLocalUse {
     Unused,
     SharedOnly,
     ExclusiveReborrow,
