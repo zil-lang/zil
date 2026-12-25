@@ -100,8 +100,11 @@ impl LinearIneq {
     }
 
     /// Rewrites `from` -> `to`, returning a new canonical inequality (used on copy/injective convert).
+    /// Substitutes `from -> to` in a linear inequality ONLY when `from` is present
+    /// and `to` is NOT already mentioned (preventing stale pre-assignment `to_old`
+    /// from collapsing with post-assignment `to_new`).
     pub fn substitute(&self, from: Local, to: Local) -> Option<Self> {
-        if !self.mentions(from) {
+        if !self.mentions(from) || self.mentions(to) {
             return None;
         }
         let raw: Vec<(Local, i128)> = self
@@ -788,5 +791,20 @@ mod tests {
         assert!(verify_refutation(&premises, goal, &[MAX_CERT_WEIGHT + 1, 1, 1]).is_err());
         // Wrong length -> rejected
         assert!(verify_refutation(&premises, goal, &[1, 1]).is_err());
+    }
+
+    #[test]
+    fn substitute_rejects_stale_target_aliasing_p0_1() {
+        let (d, s, x) = (Local(0), Local(1), Local(2));
+        // x = s + d_old (encoded as x - s - d <= 0 and -x + s + d <= 0)
+        let f1 = LinearIneq::canonical(&[(x, 1), (s, -1), (d, -1)], 0).unwrap();
+        let f2 = LinearIneq::canonical(&[(x, -1), (s, 1), (d, 1)], 0).unwrap();
+        // Substituting s -> d MUST return None because `d` already occurs in the inequality!
+        assert!(f1.substitute(s, d).is_none());
+        assert!(f2.substitute(s, d).is_none());
+        // Substituting into a fresh local `t` that does NOT occur is sound and allowed.
+        let t = Local(3);
+        let r = f1.substitute(s, t).expect("fresh target substitution");
+        assert!(r.mentions(t) && !r.mentions(s));
     }
 }

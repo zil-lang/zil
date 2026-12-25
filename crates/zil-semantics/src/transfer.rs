@@ -510,10 +510,33 @@ impl<'a> Kernel<'a> {
             let same_ptr_size = matches!((from, to), (I::Isize | I::Usize, I::Isize | I::Usize));
             same_ptr_size || bounds(from).1 <= bounds(to).0
         };
-        let copy_convert_src = if let InstructionKind::Assign { dest, value } = kind {
+        let int_value_preserving = |from: zil_ir::body::IntTy, to: zil_ir::body::IntTy| -> bool {
+            use zil_ir::body::IntTy as I;
+            if from == to {
+                return true;
+            }
+            matches!(
+                (from, to),
+                (I::I8, I::I16 | I::I32 | I::I64 | I::Isize)
+                    | (I::I16, I::I32 | I::I64 | I::Isize)
+                    | (I::I32, I::I64 | I::Isize)
+                    | (
+                        I::U8,
+                        I::U16 | I::U32 | I::U64 | I::Usize | I::I16 | I::I32 | I::I64 | I::Isize
+                    )
+                    | (
+                        I::U16,
+                        I::U32 | I::U64 | I::Usize | I::I32 | I::I64 | I::Isize
+                    )
+                    | (I::U32, I::U64 | I::Usize | I::I64)
+            )
+        };
+        let (copy_convert_src, copy_lin_src) = if let InstructionKind::Assign { dest, value } = kind
+        {
             match value {
                 Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) => {
-                    dest.as_local().zip(p.as_local())
+                    let pair = dest.as_local().zip(p.as_local());
+                    (pair, pair)
                 }
                 Rvalue::Convert {
                     operand: Operand::Copy(p) | Operand::Move(p),
@@ -530,12 +553,20 @@ impl<'a> Kernel<'a> {
                         Some(TyKind::Int(it)) => Some(*it),
                         _ => None,
                     };
-                    if let (Some(si), Some(di)) = (src_int, dst_int)
-                        && int_injective(si, di)
-                    {
-                        dest.as_local().zip(p.as_local())
+                    if let (Some(si), Some(di)) = (src_int, dst_int) {
+                        let neq_pair = if int_injective(si, di) {
+                            dest.as_local().zip(p.as_local())
+                        } else {
+                            None
+                        };
+                        let lin_pair = if int_value_preserving(si, di) {
+                            dest.as_local().zip(p.as_local())
+                        } else {
+                            None
+                        };
+                        (neq_pair, lin_pair)
                     } else {
-                        None
+                        (None, None)
                     }
                 }
                 Rvalue::Use(Operand::Const(_) | Operand::Pooled(_))
@@ -555,10 +586,10 @@ impl<'a> Kernel<'a> {
                 | Rvalue::Len(_)
                 | Rvalue::FnRef(_)
                 | Rvalue::ForeignFnRef(_)
-                | Rvalue::StaticUtf(_) => None,
+                | Rvalue::StaticUtf(_) => (None, None),
             }
         } else {
-            None
+            (None, None)
         };
         let propagated_neq: Vec<(Local, Local)> = copy_convert_src
             .filter(|(d, s)| d != s)
@@ -567,6 +598,10 @@ impl<'a> Kernel<'a> {
                     .neq
                     .iter()
                     .filter_map(|((a, b), _)| {
+                        // Exclude any old `neq` pair mentioning `d_old` (would alias `d != d`!).
+                        if *a == d || *b == d {
+                            return None;
+                        }
                         if *a == s {
                             Some(if d <= *b { (d, *b) } else { (*b, d) })
                         } else if *b == s {
@@ -578,16 +613,21 @@ impl<'a> Kernel<'a> {
                     .collect()
             })
             .unwrap_or_default();
-        let propagated_lin_facts: Vec<crate::arith_cert::LinearIneq> = copy_convert_src
+        let propagated_lin_facts: Vec<crate::arith_cert::LinearIneq> = copy_lin_src
             .filter(|(d, s)| d != s)
             .map(|(d, s)| {
                 let mut out = Vec::new();
                 for (f, _) in state.lin_facts.iter() {
-                    if let Some(rewritten) = f.substitute(s, d) {
+                    // Soundness invariant (P0-1): NEVER substitute `s -> d` into a pre-assignment
+                    // fact that already mentions `d_old`! That would conflate `d_old` and `d_new`
+                    // (e.g. `x = s + d_old; d = s` collapsing into `x = 2*d_new`).
+                    if !f.mentions(d)
+                        && let Some(rewritten) = f.substitute(s, d)
+                    {
                         out.push(rewritten);
                     }
                 }
-                // For checked integer copies/conversions (`d = s`), also record `d == s`.
+                // For value-preserving integer copies/widenings (`d = s`), record `d == s`.
                 let s_is_int = self
                     .body
                     .locals
@@ -606,7 +646,14 @@ impl<'a> Kernel<'a> {
             .unwrap_or_default();
         let propagated_cond = copy_convert_src
             .filter(|(d, s)| d != s)
-            .and_then(|(d, s)| state.neq_conds.get(&s).copied().map(|v| (d, v)))
+            .and_then(|(d, s)| {
+                state
+                    .neq_conds
+                    .get(&s)
+                    .copied()
+                    .filter(|(lo, hi, _)| *lo != d && *hi != d)
+                    .map(|v| (d, v))
+            })
             .or_else(|| {
                 if let InstructionKind::Assign {
                     dest,
@@ -618,15 +665,27 @@ impl<'a> Kernel<'a> {
                 } = kind
                     && let (Some(d), Some(s)) = (dest.as_local(), p.as_local())
                     && let Some((lo, hi, on_true)) = state.neq_conds.get(&s).copied()
+                    && lo != d
+                    && hi != d
                 {
                     Some((d, (lo, hi, !on_true)))
                 } else {
                     None
                 }
             });
-        let propagated_lin_cond = copy_convert_src
+        let propagated_lin_cond = copy_lin_src
             .filter(|(d, s)| d != s)
-            .and_then(|(d, s)| state.lin_conds.get(&s).cloned().map(|v| (d, v)))
+            .and_then(|(d, s)| {
+                state.lin_conds.get(&s).cloned().map(|(t, f)| {
+                    (
+                        d,
+                        (
+                            t.filter(|lf| !lf.mentions(d)),
+                            f.filter(|lf| !lf.mentions(d)),
+                        ),
+                    )
+                })
+            })
             .or_else(|| {
                 if let InstructionKind::Assign {
                     dest,
@@ -639,7 +698,13 @@ impl<'a> Kernel<'a> {
                     && let (Some(d), Some(s)) = (dest.as_local(), p.as_local())
                     && let Some((on_t, on_f)) = state.lin_conds.get(&s).cloned()
                 {
-                    Some((d, (on_f, on_t)))
+                    Some((
+                        d,
+                        (
+                            on_f.filter(|lf| !lf.mentions(d)),
+                            on_t.filter(|lf| !lf.mentions(d)),
+                        ),
+                    ))
                 } else {
                     None
                 }

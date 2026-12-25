@@ -298,3 +298,84 @@ pub fn main() -> i64 { return 0 }
         .expect_err("non-integer local in ArithCert goal must be rejected");
     assert!(matches!(err.kind, CheckErrorKind::InvalidArithCert(_)));
 }
+
+#[test]
+fn p0_1_reassignment_cannot_alias_stale_dest_or_authorize_unsound_dual_borrow() {
+    // 1. GPT-6's exact P0-1 end-to-end ZIL program:
+    //    `var d = 0; let s = 1; let x = s + d; d = s;` -> `d == x == 1`!
+    //    Full `typeck -> solve -> check` MUST reject dual `v.at_mut(d)` / `v.at_mut(x)`!
+    let p0_1_src = r#"
+fn unsound_copy_alias(v: Vec<i64>~, s_in: i64) {
+    if s_in >= 1 && s_in < v.len() {
+        var d: i64 = 0
+        let s: i64 = s_in
+        let x: i64 = s + d
+        d = s
+        if d >= 1 && d < v.len() && x < v.len() {
+            let a = v.at_mut(d)
+            let b = v.at_mut(x)
+            a.* = 1
+            b.* = 2
+        }
+    }
+}
+pub fn main() -> i64 {
+    var v: Vec<i64> = Vec.new()
+    v.push(10)
+    v.push(20)
+    unsound_copy_alias(v~, 1)
+    return 0
+}
+"#;
+    expect_kernel_rejects(p0_1_src, "P0-1: x = s + d; d = s (d == x) dual borrow");
+
+    // 2. `s != d_old; d = s` must NEVER derive `d != d` and authorize `v.at_mut(d)` twice!
+    let self_neq_src = r#"
+fn unsound_neq_self_alias(v: Vec<i64>~, s: i64, d_init: i64) {
+    var d: i64 = d_init
+    if s != d && 0 <= s && s < v.len() {
+        d = s
+        let a = v.at_mut(d)
+        let b = v.at_mut(d)
+        a.* = 1
+        b.* = 2
+    }
+}
+pub fn main() -> i64 {
+    var v: Vec<i64> = Vec.new()
+    v.push(10)
+    unsound_neq_self_alias(v~, 0, 1)
+    return 0
+}
+"#;
+    expect_kernel_rejects(self_neq_src, "P0-1: s != d; d = s self-neq dual borrow");
+
+    // 3. Sign-changing cast `i64 -> u64` must NOT preserve Z-order linear inequalities!
+    let sign_cast_src = r#"
+fn unsound_sign_cast(v: Vec<i64>~, s: i64, y: u64) {
+    if s < 0 && y > 0u64 {
+        let d: u64 = u64(s)
+        // If `s < 0` leaked onto `d: u64`, combined with `y > 0`, solver could falsely prove `d < y`
+        // even when `s == -1` and `y == u64::MAX` (`d == y`)!
+        if d < u64(v.len()) && y < u64(v.len()) {
+            let di: i64 = i64(d)
+            let yi: i64 = i64(y)
+            let a = v.at_mut(di)
+            let b = v.at_mut(yi)
+            a.* = 1
+            b.* = 2
+        }
+    }
+}
+pub fn main() -> i64 {
+    var v: Vec<i64> = Vec.new()
+    v.push(10)
+    unsound_sign_cast(v~, -1, 1u64)
+    return 0
+}
+"#;
+    expect_kernel_rejects(
+        sign_cast_src,
+        "P0-1: sign-changing i64->u64 cast dual borrow",
+    );
+}
