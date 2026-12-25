@@ -1,0 +1,2516 @@
+//! Unified Body-IR Symbolic Execution Engine, Program-Point Anchor Binder, & Hoare Loop Inductor.
+//!
+//! Single source of truth replacing all three previous independent verification pipelines
+//! (ordinary contracts, inline assertions/invariants, and `#protocol` state machines):
+//! - **R1 (One `SymbolicState`)**: Every program point carries ONE unified state
+//!   `(SymEnv, PathFacts, ProtocolGhosts, ObsFlags, ExecutionPhase)`.
+//! - **R2 (One CFG Executor & One Hoare Loop Inductor)**: Ordinary `ensures`, inline `#assert` /
+//!   `#invariant` / `#proof`, checked arithmetic `no_trap`, `#protocol` `after` / `ensures`, and
+//!   `ensures_cancel` ALL run inside ONE CFG traversal and ONE 4-step Hoare loop rule
+//!   (`P => I`, havoc complete write-set `W`, `I ∧ B => wp(S, I)`, `I_proved ∧ ¬B => exit`).
+//! - **R3 (Body-IR Program-Point Binding)**: Inline `#assert`, `#proof`, and `#invariant` bind
+//!   directly to Body-IR anchors (`Point { block, before_inst }` or `LoopInvariant { hdr }`);
+//!   standalone AST path-condition inference has been deleted.
+//! - **R4 (Unified Entry Preconditions, Versions & Write-Sets)**: `#spec` `requires` are loaded
+//!   ONCE into the shared entry `SymbolicState` so ordinary contracts, inline assertions, and
+//!   protocols observe identical preconditions and identical mutated field/local versions.
+//! - **R5 (True `#invariant` Induction)**: User `#invariant` generates real Init + Preservation
+//!   VCs; falsified invariants are NEVER assumed at loop exit.
+//! - **R6 (Unified Typed Expression Lowering)**: All three paths evaluate formal expressions
+//!   exclusively through [`crate::expr::FormalEvalCtx`] (fail-closed, exact machine integer
+//!   quantifier bounds).
+//! - **R7 (Per-Place `contribution(...)` Deltas)**: Every distinct `contribution(obj.field)` in
+//!   `ensures_cancel` computes its own independent arithmetic delta `(- post_val pre_val)`.
+//! - **R8 (First-Class `ExecutionPhase`)**: Distinguishes `Body`, `NormalCleanup` (`defer` on
+//!   normal exit/return), and `CancelCleanup` (cancel unwind paths) directly from Body-IR spans
+//!   and cancel edges.
+
+use crate::classify::{FnSemanticProfile, classify_function};
+use crate::expr::{
+    ExprError, FormalEvalCtx, collect_all_contribution_targets, expr_has_contribution,
+    field_name_for_adt_idx, find_adt_field_idx, inline_pure_fn_with_args, resolve_vec_source_slot,
+    sanitize_smt_ident,
+};
+use crate::ledger::{
+    FailureRecord, ObligationStatus, ProofRecord, StabilityAssumption, TrustLedger,
+    VerificationLevel,
+};
+use crate::protocol::{
+    ProtocolMachine, audit_protocol_spec_clauses, check_domain_stability_with_type_aliases,
+    collect_host_written_scopes, collect_written_ghost_vars, compile_after_transition,
+    compile_protocol_machine, compute_may_suspend_fns, extract_domain_read_footprint,
+    first_field_proj, stmts_branch_on_ident,
+};
+use crate::smt::{SatStatus, SmtSolver, SmtVc, VcResult, check_vc};
+use crate::spec_ir::{
+    AstControlStep, AstNeighborHint, FnDeferInfo, FnFormalStmtRecord, SpecModule,
+};
+use crate::verify::{SymEnv, VerifyOptions, peel_adt_id, resolve_ir_function, split_path_segments};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use zil_base::Span;
+use zil_check::VerifiedModule;
+use zil_ir::body::{
+    BinOp, Callee, EdgeKind, Effect, FieldIdx, Function, InstructionKind, IntTy, IntrinsicOp,
+    Local, Module as IrModule, Operand, PlaceRoot, Rvalue, Terminator, TyId, TyKind, UnOp,
+};
+use zil_syntax::ast;
+use zil_syntax::formal::{
+    AfterClause, AfterPhase, FormalBinOp, FormalClause, FormalExpr, FormalStmtNode, GhostStmt,
+    ModelFnDecl, ProofStep,
+};
+
+mod cfg_points;
+mod loops;
+mod model_equiv;
+mod protocol_obs;
+
+use cfg_points::*;
+use loops::*;
+use model_equiv::*;
+// ============================================================================
+// Part 1: Unified Program-Point State, ExecutionPhase, & Semantic Model IR
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExecutionPhase {
+    Body,
+    NormalCleanup,
+    CancelCleanup,
+}
+
+impl ExecutionPhase {
+    fn matches_after(self, phase: AfterPhase) -> bool {
+        match phase {
+            AfterPhase::All => true,
+            AfterPhase::Body => self == ExecutionPhase::Body,
+            AfterPhase::Cleanup => {
+                matches!(
+                    self,
+                    ExecutionPhase::NormalCleanup | ExecutionPhase::CancelCleanup
+                )
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ObsFlags {
+    pub cancelled: String,
+    pub inactive: String,
+    pub rejected: String,
+}
+
+impl ObsFlags {
+    fn init() -> Self {
+        Self {
+            cancelled: "false".to_owned(),
+            inactive: "false".to_owned(),
+            rejected: "false".to_owned(),
+        }
+    }
+
+    fn or_bool(cur: &str, add: &str) -> String {
+        if cur == "true" || add == "true" {
+            "true".to_owned()
+        } else if cur == "false" {
+            add.to_owned()
+        } else if add == "false" {
+            cur.to_owned()
+        } else {
+            format!("(or {cur} {add})")
+        }
+    }
+}
+
+type VecSlot = (Local, Option<FieldIdx>);
+type SliceVecInfo = (VecSlot, String, String, ModelTransform);
+
+/// Semantic model transform over a source sequence (R9/Issue ⑨): carries the REAL SMT
+/// element predicate `pred_smt` over canonical element fields (`__elem_<field>`), NOT
+/// just an opaque AST hash!
+#[derive(Clone, Debug)]
+pub(crate) struct SymbolicState {
+    pub env: SymEnv,
+    pub facts: Vec<String>,
+    /// Ghost state per active protocol instance attached to the function.
+    pub proto_ghosts: Vec<BTreeMap<String, String>>,
+    /// Observation flags per active protocol instance.
+    pub proto_obs: Vec<ObsFlags>,
+    pub phase: ExecutionPhase,
+    /// Auxiliary CFG value tracking shared by loop induction and protocols.
+    pub len_of_slot: BTreeMap<Local, VecSlot>,
+    pub borrowed_elem: BTreeMap<Local, (VecSlot, String)>,
+    pub cancel_check_locals: BTreeSet<Local>,
+    pub guard_check_locals: BTreeMap<Local, String>,
+    pub neg_of_local: BTreeMap<Local, Local>,
+    pub cb_result_locals: BTreeSet<Local>,
+    pub slice_vec_info: BTreeMap<Local, SliceVecInfo>,
+    pub slice_axioms_emitted: BTreeSet<String>,
+    /// Lazy `(len_sym, seq_smt)` equalities recorded by `VecLen` — emitted in `make_vc` ONLY
+    /// when a VC references `(seq.len ...)` so `cvc5` Alethe never triggers spurious `:rule hole`
+    /// sequence-length lemmas on pure sequence/integer VCs.
+    pub seq_len_eqs: Vec<(String, String)>,
+}
+
+/// An inline formal statement anchored onto a concrete Body-IR program point (R3).
+#[derive(Clone, Debug)]
+struct InlineCheck {
+    obligation: String,
+    expr: FormalExpr,
+    phase_tag: &'static str,
+}
+
+#[derive(Clone, Debug)]
+struct LoopInvariantCheck {
+    obligation: String,
+    expr: FormalExpr,
+}
+
+/// One validated `#protocol` `satisfies` attachment bound to a function.
+#[derive(Clone, Debug)]
+struct ProtocolBinding {
+    sat_obligation: String,
+    cb_name: String,
+    machine: ProtocolMachine,
+    proto_arg_exprs: BTreeMap<String, FormalExpr>,
+    expected_id_smt: Option<String>,
+    guard_cb_params: BTreeSet<Local>,
+}
+
+/// Aggregated obligations for ONE Body-IR `Function` (`FuncId`), verified together in
+/// ONE unified symbolic pass (R1/R2/R4).
+#[derive(Default)]
+struct FnWorkItem {
+    requires: Vec<FormalExpr>,
+    ensures: Vec<(String, FormalExpr)>, // (obligation_name, expr)
+    ensures_cancel: Vec<(String, FormalExpr)>,
+    explicit_stables: Vec<String>,
+    spec_let_exprs: BTreeMap<String, FormalExpr>,
+    model_bindings: Vec<SpecModelBinding>,
+    protocols: Vec<ProtocolBinding>,
+    inline_records: Vec<(String, FnFormalStmtRecord, &'static str)>,
+    check_no_trap: bool,
+    no_trap_obs: Vec<String>,
+    defer_info: FnDeferInfo,
+    uses_unsafe_or_ffi: bool,
+}
+
+// ============================================================================
+// Part 2: Natural Loops, RPO, & Body-IR Program-Point Anchor Binder (R3)
+// ============================================================================
+
+struct EmittedVc {
+    obligation_key: String,
+    phase: &'static str,
+    vc: SmtVc,
+}
+
+struct UnifiedExecutor<'a> {
+    func: &'a Function,
+    ir: &'a IrModule,
+    work: &'a FnWorkItem,
+    opts: &'a VerifyOptions,
+    entry_env: SymEnv,
+    param_names: BTreeMap<Local, String>,
+    may_suspend_fns: BTreeSet<usize>,
+    natural_loops: BTreeMap<usize, BTreeSet<usize>>,
+    cancel_unwind_blocks: BTreeSet<usize>,
+    has_real_spans: bool,
+    point_checks: BTreeMap<(usize, usize), Vec<InlineCheck>>,
+    loop_invariants: BTreeMap<usize, Vec<LoopInvariantCheck>>,
+    visited_inline_obs: BTreeSet<String>,
+    emitted_vcs: Vec<EmittedVc>,
+    /// Immediate SMT results for obligations checked inline (loop invariants, auto-invariants, model_equiv).
+    immediate_results: Vec<(String, &'static str, SmtVc, VcResult)>,
+    checked_trap_sites: BTreeSet<(usize, usize)>,
+    failed_trap_sites: BTreeSet<(usize, usize)>,
+    unsupported_obs: BTreeMap<String, String>,
+    failed_expr_obs: BTreeMap<String, String>,
+    vc_counter: usize,
+    truncated: bool,
+    max_depth: usize,
+    max_vcs: usize,
+}
+
+impl<'a> UnifiedExecutor<'a> {
+    /// THE ONE Unified Body-IR CFG Executor (R1 / R2)!
+    fn walk_cfg(
+        &mut self,
+        bi: usize,
+        mut st: SymbolicState,
+        depth: usize,
+        active_loop: Option<&ActiveLoopFrame>,
+        mut loop_collector: Option<&mut LoopRunCollector>,
+    ) {
+        if bi >= self.func.body.blocks.len() {
+            return;
+        }
+        // Abort remaining exploration of a doomed loop attempt immediately once any
+        // candidate auto-invariant failed preservation (the attempt will roll back anyway).
+        if loop_collector.as_ref().is_some_and(|c| c.any_auto_failed()) {
+            return;
+        }
+        if depth > self.max_depth || self.emitted_vcs.len() > self.max_vcs {
+            self.truncated = true;
+            return;
+        }
+
+        // Back-edge of active unified Hoare loop!
+        if let Some(lp) = active_loop
+            && bi == lp.hdr
+        {
+            let mut eval_st = st.clone();
+            let next_pos_opt = lp
+                .cursor_loc
+                .and_then(|cl| eval_st.env.local_expr.get(&cl).cloned());
+            let next_cond_opt =
+                self.eval_header_cond(&lp.header_blocks, lp.body_start, &mut eval_st);
+            let next_cond = if lp.header_is_positive_lt
+                && !lp.bound_mutated
+                && let (Some(np), Some(b_head)) = (&next_pos_opt, &lp.bound_smt_at_head)
+            {
+                format!("(< {np} {b_head})")
+            } else if lp.header_is_positive_lt
+                && let (Some(np), Some(bl)) = (&next_pos_opt, lp.bound_loc)
+                && let Some(nb) = eval_st.env.local_expr.get(&bl)
+            {
+                format!("(< {np} {nb})")
+            } else {
+                next_cond_opt.unwrap_or_else(|| "true".to_owned())
+            };
+
+            // 1. Unconditional Hoare Preservation (`{I ∧ B} S {I}`) for explicit user `#invariant`s
+            //    BEFORE branching on `next_cond` (holds on BOTH continuing AND final iterations!).
+            {
+                let empty_extra = BTreeMap::new();
+                for inv in &lp.user_invariants {
+                    match self.eval_in_state(&inv.expr, &mut st, &empty_extra, None) {
+                        Ok(concl) => {
+                            let vc = self.make_vc(
+                                format!("{}::inv_pres", inv.obligation),
+                                &st,
+                                &[],
+                                concl,
+                                true,
+                            );
+                            let res = check_vc(&vc, self.opts.solver, self.opts.strict);
+                            if !res.is_proved(self.opts.strict)
+                                && let Some(ref mut col) = loop_collector
+                            {
+                                col.any_user_inv_pres_failed = true;
+                            }
+                            self.immediate_results.push((
+                                inv.obligation.clone(),
+                                "loop-invariant",
+                                vc,
+                                res,
+                            ));
+                        }
+                        Err(err) => {
+                            if let Some(ref mut col) = loop_collector {
+                                col.any_user_inv_pres_failed = true;
+                            }
+                            self.record_expr_err(inv.obligation.clone(), err);
+                        }
+                    }
+                }
+            }
+
+            // Branch A: Continuing iteration (`next_cond` holds) -> VERIFY EVERY ACTIVE
+            // AUTO-INVARIANT CANDIDATE UNDER `self.opts.strict` (Round-6 Rule 1)!
+            {
+                let mut cont_st = st.clone();
+                cont_st.facts.push(next_cond.clone());
+
+                // A1. Cursor lower-bound candidate (`c_entry <= next_pos`) — fixes GPT-6 P0-1!
+                if let Some(c_entry) = &lp.cursor_lb {
+                    if let Some(np) = &next_pos_opt {
+                        let ob = format!(
+                            "loop_auto_inv::{}::hdr_{}::cursor_lb",
+                            self.func.name, lp.hdr
+                        );
+                        let vc = self.make_vc(
+                            ob.clone(),
+                            &cont_st,
+                            &[],
+                            format!("(<= {c_entry} {np})"),
+                            true,
+                        );
+                        let res = check_vc(&vc, self.opts.solver, self.opts.strict);
+                        if res.is_proved(self.opts.strict) {
+                            if let Some(ref mut col) = loop_collector {
+                                col.proved_auto_checks.push((ob, "loop-auto-inv", vc, res));
+                            }
+                        } else if let Some(ref mut col) = loop_collector {
+                            col.cursor_lb_failed = true;
+                        }
+                    } else if let Some(ref mut col) = loop_collector {
+                        col.cursor_lb_failed = true;
+                    }
+                }
+
+                // A2. Self-preserving local frame candidates (`lv == expected_val`)!
+                for (ml, expected_val) in &lp.local_framed {
+                    if let Some(lv) = cont_st.env.local_expr.get(ml).cloned() {
+                        let ob = format!(
+                            "loop_auto_inv::{}::hdr_{}::local_{}",
+                            self.func.name, lp.hdr, ml.0
+                        );
+                        let vc = self.make_vc(
+                            ob.clone(),
+                            &cont_st,
+                            &[],
+                            format!("(= {lv} {expected_val})"),
+                            true,
+                        );
+                        let res = check_vc(&vc, self.opts.solver, self.opts.strict);
+                        if res.is_proved(self.opts.strict) {
+                            if let Some(ref mut col) = loop_collector {
+                                col.proved_auto_checks.push((ob, "loop-auto-inv", vc, res));
+                            }
+                        } else if let Some(ref mut col) = loop_collector {
+                            col.failed_local_framed.insert(*ml);
+                        }
+                    } else if let Some(ref mut col) = loop_collector {
+                        col.failed_local_framed.insert(*ml);
+                    }
+                }
+
+                // A3. Idempotent constant-field candidates (`next_pos > c_entry => fv == cv`)!
+                for (root, fi, cv, c_entry) in &lp.idempotent_fields {
+                    if let (Some(np), Some(fv)) = (
+                        &next_pos_opt,
+                        cont_st.env.field_expr.get(&(*root, *fi)).cloned(),
+                    ) {
+                        let ob = format!(
+                            "loop_auto_inv::{}::hdr_{}::idem_{}_{}",
+                            self.func.name, lp.hdr, root.0, fi.0
+                        );
+                        let vc = self.make_vc(
+                            ob.clone(),
+                            &cont_st,
+                            &[],
+                            format!("(=> (> {np} {c_entry}) (= {fv} {cv}))"),
+                            true,
+                        );
+                        let res = check_vc(&vc, self.opts.solver, self.opts.strict);
+                        if res.is_proved(self.opts.strict) {
+                            if let Some(ref mut col) = loop_collector {
+                                col.proved_auto_checks.push((ob, "loop-auto-inv", vc, res));
+                            }
+                        } else if let Some(ref mut col) = loop_collector {
+                            col.failed_idempotent_fields.insert((*root, *fi));
+                        }
+                    } else if let Some(ref mut col) = loop_collector {
+                        col.failed_idempotent_fields.insert((*root, *fi));
+                    }
+                }
+
+                // A4. Protocol ghost lower-bound, boolean-frame, and sequence-slice candidates!
+                for (p, gn, lb) in &lp.proto_int_lbs {
+                    if let Some(gv) = cont_st.proto_ghosts[*p].get(gn).cloned() {
+                        let ob = format!(
+                            "loop_auto_inv::{}::hdr_{}::proto_{p}_{gn}_lb",
+                            self.func.name, lp.hdr
+                        );
+                        let vc = self.make_vc(
+                            ob.clone(),
+                            &cont_st,
+                            &[],
+                            format!("(>= {gv} {lb})"),
+                            true,
+                        );
+                        let res = check_vc(&vc, self.opts.solver, self.opts.strict);
+                        if res.is_proved(self.opts.strict) {
+                            if let Some(ref mut col) = loop_collector {
+                                col.proved_auto_checks.push((ob, "loop-auto-inv", vc, res));
+                            }
+                        } else if let Some(ref mut col) = loop_collector {
+                            col.failed_proto_int_lbs.insert((*p, gn.clone()));
+                        }
+                    } else if let Some(ref mut col) = loop_collector {
+                        col.failed_proto_int_lbs.insert((*p, gn.clone()));
+                    }
+                }
+
+                for (p, gn, eb) in &lp.proto_bool_framed {
+                    if let Some(gv) = cont_st.proto_ghosts[*p].get(gn).cloned() {
+                        let ob = format!(
+                            "loop_auto_inv::{}::hdr_{}::proto_{p}_{gn}_frame",
+                            self.func.name, lp.hdr
+                        );
+                        let vc =
+                            self.make_vc(ob.clone(), &cont_st, &[], format!("(= {gv} {eb})"), true);
+                        let res = check_vc(&vc, self.opts.solver, self.opts.strict);
+                        if res.is_proved(self.opts.strict) {
+                            if let Some(ref mut col) = loop_collector {
+                                col.proved_auto_checks.push((ob, "loop-auto-inv", vc, res));
+                            }
+                        } else if let Some(ref mut col) = loop_collector {
+                            col.failed_proto_bool_framed.insert((*p, gn.clone()));
+                        }
+                    } else if let Some(ref mut col) = loop_collector {
+                        col.failed_proto_bool_framed.insert((*p, gn.clone()));
+                    }
+                }
+
+                for (p, gn, src_slot, tr) in &lp.proto_seq_targets {
+                    if let (Some(gv), Some(np)) =
+                        (cont_st.proto_ghosts[*p].get(gn).cloned(), &next_pos_opt)
+                    {
+                        let sk = slot_key_name(self.func, self.ir, *src_slot);
+                        let target_sym = tr.slice_sym(&sk, "0", &sanitize_smt_ident(np));
+                        cont_st
+                            .env
+                            .declared
+                            .entry(target_sym.clone())
+                            .or_insert_with(|| "(Seq Int)".to_owned());
+                        self.push_vc(
+                            &self.work.protocols[*p].sat_obligation,
+                            "async-protocol",
+                            "loop_preservation",
+                            &cont_st,
+                            &[],
+                            format!("(= {gv} {target_sym})"),
+                            true,
+                        );
+                    }
+                }
+            }
+
+            // Branch B: Loop terminates (`¬next_cond`) -> collect exit state for Step 5!
+            {
+                let mut exit_st = st;
+                exit_st.facts.push(format!("(not {next_cond})"));
+                if lp.header_is_positive_lt
+                    && !lp.bound_mutated
+                    && let (Some(np), Some(b_head)) = (&next_pos_opt, &lp.bound_smt_at_head)
+                {
+                    for (_, _, src_slot, tr) in &lp.proto_seq_targets {
+                        let sk = slot_key_name(self.func, self.ir, *src_slot);
+                        let lim_sym = tr.slice_sym(&sk, "0", &sanitize_smt_ident(np));
+                        let tot_sym = tr.slice_sym(&sk, "0", "total");
+                        exit_st
+                            .env
+                            .declared
+                            .entry(lim_sym.clone())
+                            .or_insert_with(|| "(Seq Int)".to_owned());
+                        exit_st
+                            .env
+                            .declared
+                            .entry(tot_sym.clone())
+                            .or_insert_with(|| "(Seq Int)".to_owned());
+                        exit_st
+                            .facts
+                            .push(format!("(=> (= {np} {b_head}) (= {lim_sym} {tot_sym}))"));
+                    }
+                }
+                if let Some(col) = loop_collector {
+                    col.exit_states.push(exit_st);
+                }
+            }
+            return;
+        }
+
+        // Entering a natural loop header!
+        if self.natural_loops.contains_key(&bi) && active_loop.is_none_or(|lp| lp.hdr != bi) {
+            self.execute_unified_loop(bi, st, depth, active_loop, loop_collector);
+            return;
+        }
+
+        let blk = &self.func.body.blocks[bi];
+        for (ii, inst) in blk.instructions.iter().enumerate() {
+            self.check_anchored_inline_stmts(bi, ii, &mut st);
+            if let InstructionKind::Assign { dest, value } = &inst.kind {
+                self.check_arith_no_trap_inst(bi, ii, dest, value, &st);
+                if let Some(dl) = dest.as_local() {
+                    if let Rvalue::Unary {
+                        op: UnOp::Not,
+                        operand: Operand::Copy(p) | Operand::Move(p),
+                    } = value
+                        && let Some(sl) = p.as_local()
+                    {
+                        st.neg_of_local.insert(dl, sl);
+                    } else {
+                        st.neg_of_local.remove(&dl);
+                    }
+                    if let Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) = value
+                        && let Some(sl) = p.as_local()
+                    {
+                        if let Some(&ls) = st.len_of_slot.get(&sl) {
+                            st.len_of_slot.insert(dl, ls);
+                        }
+                        if let Some(sv) = st.slice_vec_info.get(&sl).cloned() {
+                            st.slice_vec_info.insert(dl, sv);
+                        }
+                        if st.cancel_check_locals.contains(&sl) {
+                            st.cancel_check_locals.insert(dl);
+                        }
+                        if let Some(ga) = st.guard_check_locals.get(&sl).cloned() {
+                            st.guard_check_locals.insert(dl, ga);
+                        }
+                        if st.cb_result_locals.contains(&sl) {
+                            st.cb_result_locals.insert(dl);
+                        }
+                    }
+                }
+                st.env.step_assign(dest, value);
+                if matches!(value, Rvalue::Len(_))
+                    && let Some(l) = dest.as_local()
+                    && let Some(sym) = st.env.local_expr.get(&l)
+                {
+                    st.facts.push(format!("(>= {sym} 0)"));
+                }
+            }
+            if inst.kind.effects().contains(Effect::Suspend) {
+                self.apply_suspend_havoc(&mut st);
+            }
+        }
+
+        // Check inline assertions anchored immediately before the block terminator!
+        self.check_anchored_inline_stmts(bi, blk.instructions.len(), &mut st);
+
+        match &blk.terminator {
+            Terminator::Return { value } => {
+                let ret_smt = st.env.operand_smt(value);
+                self.check_return_obligations(&mut st, &ret_smt);
+            }
+            Terminator::Goto { target } => {
+                self.walk_cfg(target.index(), st, depth + 1, active_loop, loop_collector);
+            }
+            Terminator::Assert {
+                cond,
+                expected,
+                target,
+                ..
+            } => {
+                let c = st.env.operand_smt(cond);
+                st.facts
+                    .push(if *expected { c } else { format!("(not {c})") });
+                self.walk_cfg(target.index(), st, depth + 1, active_loop, loop_collector);
+            }
+            Terminator::Switch {
+                discr,
+                arms,
+                otherwise,
+            } => {
+                let d_smt = st.env.operand_smt(discr);
+                let is_bool = st.env.is_bool_operand(discr);
+                let discr_local = match discr {
+                    Operand::Copy(p) | Operand::Move(p) => p.as_local(),
+                    _ => None,
+                };
+                let apply_obs = |s: &mut SymbolicState, is_true_branch: bool| {
+                    let Some(dl) = discr_local else {
+                        return;
+                    };
+                    let (orig_l, effective_val) = if let Some(&inner) = s.neg_of_local.get(&dl) {
+                        (inner, !is_true_branch)
+                    } else {
+                        (dl, is_true_branch)
+                    };
+                    for pi in 0..self.work.protocols.len() {
+                        if s.cancel_check_locals.contains(&orig_l) && effective_val {
+                            s.proto_obs[pi].cancelled = "true".to_owned();
+                        }
+                        if let Some(ga) = s.guard_check_locals.get(&orig_l)
+                            && !effective_val
+                        {
+                            let eq_expr = match &self.work.protocols[pi].expected_id_smt {
+                                Some(exp_id) => {
+                                    if ga == exp_id {
+                                        "true".to_owned()
+                                    } else {
+                                        format!("(= {ga} {exp_id})")
+                                    }
+                                }
+                                None => "true".to_owned(),
+                            };
+                            s.proto_obs[pi].inactive =
+                                ObsFlags::or_bool(&s.proto_obs[pi].inactive, &eq_expr);
+                        }
+                        if s.cb_result_locals.contains(&orig_l) && !effective_val {
+                            s.proto_obs[pi].rejected = "true".to_owned();
+                        }
+                    }
+                };
+
+                if is_bool && (d_smt == "true" || d_smt == "false") {
+                    let vt = d_smt == "true";
+                    let chosen = arms
+                        .iter()
+                        .find(|(v, _)| (*v != 0) == vt)
+                        .map(|(_, t)| t.index())
+                        .unwrap_or_else(|| otherwise.index());
+                    apply_obs(&mut st, vt);
+                    self.walk_cfg(chosen, st, depth + 1, active_loop, loop_collector);
+                    return;
+                }
+
+                for (val, target) in arms {
+                    let mut bst = st.clone();
+                    if is_bool {
+                        let is_t = *val != 0;
+                        bst.facts.push(if is_t {
+                            d_smt.clone()
+                        } else {
+                            format!("(not {d_smt})")
+                        });
+                        apply_obs(&mut bst, is_t);
+                    } else {
+                        bst.facts.push(format!("(= {d_smt} {val})"));
+                    }
+                    self.walk_cfg(
+                        target.index(),
+                        bst,
+                        depth + 1,
+                        active_loop,
+                        loop_collector.as_deref_mut(),
+                    );
+                }
+                let mut est = st;
+                for (val, _) in arms {
+                    if is_bool {
+                        let is_t = *val == 0;
+                        est.facts.push(if is_t {
+                            d_smt.clone()
+                        } else {
+                            format!("(not {d_smt})")
+                        });
+                        apply_obs(&mut est, is_t);
+                    } else {
+                        est.facts.push(format!("(not (= {d_smt} {val}))"));
+                    }
+                }
+                self.walk_cfg(
+                    otherwise.index(),
+                    est,
+                    depth + 1,
+                    active_loop,
+                    loop_collector,
+                );
+            }
+            Terminator::Call {
+                callee,
+                args,
+                dest,
+                target,
+                cancel,
+            } => {
+                // 1. Suspension / cancel-edge check!
+                let is_susp = blk.terminator.effects().contains(Effect::Suspend)
+                    || self.is_suspend_call(callee);
+                if is_susp || cancel.is_some() {
+                    self.check_cancel_edge(&st, cancel.map(|c| c.index()));
+                }
+
+                // 2. Determine EXACT execution phase (`Body` / `NormalCleanup` / `CancelCleanup`) (R8)!
+                let call_phase = self.phase_for_span(bi, blk.terminator_span, Some(callee));
+                st.phase = call_phase;
+
+                // 3. Emit verified same-transform sequence-splitting axioms for any slice-loop Vec arg!
+                for a in args {
+                    if let Operand::Copy(p) | Operand::Move(p) = a
+                        && let Some(al) = p.as_local()
+                        && let Some((src_slot, lo_smt, hi_smt, tr)) =
+                            st.slice_vec_info.get(&al).cloned()
+                    {
+                        let sk = slot_key_name(self.func, self.ir, src_slot);
+                        let lo_k = sanitize_smt_ident(&lo_smt);
+                        let hi_k = sanitize_smt_ident(&hi_smt);
+                        let ax_key = format!("{}_{sk}_{lo_k}_{hi_k}", tr.op_tag);
+                        if st.slice_axioms_emitted.insert(ax_key) {
+                            let s_0_lo = tr.slice_sym(&sk, "0", &lo_k);
+                            let s_lo_hi = tr.slice_sym(&sk, &lo_k, &hi_k);
+                            let s_0_hi = tr.slice_sym(&sk, "0", &hi_k);
+                            let s_hi_tot = tr.slice_sym(&sk, &hi_k, "total");
+                            let s_0_tot = tr.slice_sym(&sk, "0", "total");
+                            for s in [&s_0_lo, &s_lo_hi, &s_0_hi, &s_hi_tot, &s_0_tot] {
+                                st.env
+                                    .declared
+                                    .entry(s.clone())
+                                    .or_insert_with(|| "(Seq Int)".to_owned());
+                            }
+                            // Replace any superseded coarse partition `(= s_0_tot (seq.++ s_0_lo ...))`
+                            // with the strictly stronger refined partition `s_0_hi = s_0_lo ++ s_lo_hi`
+                            // and `s_0_tot = s_0_hi ++ s_hi_tot` (avoids overlapping word equations that
+                            // cause cvc5 Alethe Fresh Skolem aborts).
+                            let coarse_prefix = format!("(= {s_0_tot} (seq.++ {s_0_lo} ");
+                            st.facts.retain(|h| !h.starts_with(&coarse_prefix));
+                            st.facts
+                                .push(format!("(= {s_0_hi} (seq.++ {s_0_lo} {s_lo_hi}))"));
+                            st.facts
+                                .push(format!("(= {s_0_tot} (seq.++ {s_0_hi} {s_hi_tot}))"));
+                            if let Some(lp) = active_loop
+                                && let Some(b_head) = &lp.bound_smt_at_head
+                                && !lp.bound_mutated
+                            {
+                                st.facts.push(format!(
+                                    "(=> (= {hi_smt} {b_head}) (= {s_hi_tot} (as seq.empty (Seq Int))))"
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                // 4. Collect matching protocol `after` handlers across ALL active protocols for `call_phase`!
+                let mut matched_per_proto: Vec<(usize, Vec<AfterClause>)> = Vec::new();
+                for pi in 0..self.work.protocols.len() {
+                    let hs = self.matching_after_handlers(pi, callee, &st.env, call_phase);
+                    if !hs.is_empty() {
+                        matched_per_proto.push((pi, hs));
+                    }
+                }
+
+                if !matched_per_proto.is_empty() {
+                    let arg_smts: Vec<String> =
+                        args.iter().map(|a| st.env.operand_smt(a)).collect();
+                    let ret_is_bool = dest
+                        .as_local()
+                        .is_some_and(|dl| st.env.local_is_bool.contains(&dl));
+                    let any_branches_on_ret = matched_per_proto.iter().any(|(_, hs)| {
+                        hs.iter().any(|h| {
+                            h.ret
+                                .as_ref()
+                                .is_some_and(|r| stmts_branch_on_ident(&h.stmts, r))
+                        })
+                    });
+                    let branches: Vec<Option<&str>> = if ret_is_bool && any_branches_on_ret {
+                        vec![Some("true"), Some("false")]
+                    } else {
+                        vec![None]
+                    };
+
+                    for br in branches {
+                        let mut bst = st.clone();
+                        let ret_sym = if let Some(bval) = br {
+                            if let Some(dl) = dest.as_local() {
+                                bst.env.local_expr.insert(dl, bval.to_owned());
+                                bst.cb_result_locals.insert(dl);
+                            }
+                            if bval == "false" {
+                                for obs in &mut bst.proto_obs {
+                                    obs.rejected = "true".to_owned();
+                                }
+                            }
+                            Some(bval.to_owned())
+                        } else {
+                            dest.as_local().map(|dl| {
+                                bst.cb_result_locals.insert(dl);
+                                bst.env.fresh_sym_for_local(dl)
+                            })
+                        };
+
+                        for (pi, hs) in &matched_per_proto {
+                            let mut pextra = match self.build_proto_extra(*pi, &mut bst, None) {
+                                Ok(p) => p,
+                                Err(err) => {
+                                    self.record_expr_err(
+                                        self.work.protocols[*pi].sat_obligation.clone(),
+                                        err,
+                                    );
+                                    continue;
+                                }
+                            };
+                            let cur_snap = bst.env.clone();
+                            let mut failed_tr = false;
+                            for h in hs {
+                                let tr = match compile_after_transition(
+                                    h,
+                                    &cur_snap,
+                                    &self.entry_env,
+                                    Some(self.func),
+                                    Some(self.ir),
+                                    &pextra,
+                                    &arg_smts,
+                                    ret_sym.as_deref(),
+                                    &mut bst.env.declared,
+                                ) {
+                                    Ok(t) => t,
+                                    Err(err) => {
+                                        self.record_expr_err(
+                                            self.work.protocols[*pi].sat_obligation.clone(),
+                                            err,
+                                        );
+                                        failed_tr = true;
+                                        break;
+                                    }
+                                };
+                                for (guard, assert_smt) in tr.asserts {
+                                    let concl = if guard == "true" {
+                                        assert_smt
+                                    } else {
+                                        format!("(=> {guard} {assert_smt})")
+                                    };
+                                    self.push_vc(
+                                        &self.work.protocols[*pi].sat_obligation,
+                                        "async-protocol",
+                                        &format!("after_{}", h.callee),
+                                        &bst,
+                                        &[],
+                                        concl,
+                                        true,
+                                    );
+                                }
+                                pextra = tr.next_state;
+                            }
+                            if !failed_tr {
+                                for (gn, _, _) in &self.work.protocols[*pi].machine.ghost_vars {
+                                    if let Some(nv) = pextra.get(gn) {
+                                        bst.proto_ghosts[*pi].insert(gn.clone(), nv.clone());
+                                    }
+                                }
+                            }
+                        }
+                        if is_susp {
+                            self.apply_suspend_havoc(&mut bst);
+                        }
+                        self.walk_cfg(
+                            target.index(),
+                            bst,
+                            depth + 1,
+                            active_loop,
+                            loop_collector.as_deref_mut(),
+                        );
+                    }
+                    return;
+                }
+
+                // 5. Built-in intrinsics, pure helper calls, and explicit guard callbacks!
+                match callee {
+                    Callee::Intrinsic(IntrinsicOp::VecNew) => {
+                        if let Some(dl) = dest.as_local() {
+                            st.env
+                                .local_expr
+                                .insert(dl, "(as seq.empty (Seq Int))".to_owned());
+                            st.env.local_is_seq.insert(dl);
+                        }
+                    }
+                    Callee::Intrinsic(IntrinsicOp::VecLen) => {
+                        if let Some(dl) = dest.as_local() {
+                            if let Some(a0) = args.first()
+                                && let Some(ss) = st.env.resolve_vec_slot(a0)
+                            {
+                                st.len_of_slot.insert(dl, ss);
+                                let sym = st.env.fresh_sym_for_local(dl);
+                                st.facts.push(format!("(>= {sym} 0)"));
+                                if let Some(seq_s) = st.env.read_vec_slot(ss) {
+                                    st.seq_len_eqs.push((sym.clone(), seq_s));
+                                }
+                                let sk = slot_key_name(self.func, self.ir, ss);
+                                for mb in &self.work.model_bindings {
+                                    if mb.src_slot == ss {
+                                        let total_sym = mb.transform.slice_sym(&sk, "0", "total");
+                                        st.env
+                                            .declared
+                                            .entry(total_sym.clone())
+                                            .or_insert_with(|| "(Seq Int)".to_owned());
+                                        st.facts.push(format!(
+                                            "(=> (= {sym} 0) (= {total_sym} (as seq.empty (Seq Int))))"
+                                        ));
+                                    }
+                                }
+                            } else {
+                                let sym = st.env.fresh_sym_for_local(dl);
+                                st.facts.push(format!("(>= {sym} 0)"));
+                            }
+                        }
+                    }
+                    Callee::Intrinsic(IntrinsicOp::VecPush) => {
+                        if let (Some(a0), Some(a1)) = (args.first(), args.get(1))
+                            && let Some(slot) = st.env.resolve_vec_slot(a0)
+                            && let Some(cur_s) = st.env.read_vec_slot(slot)
+                        {
+                            let val_s = st.env.operand_smt(a1);
+                            st.env.write_vec_slot(
+                                slot,
+                                format!("(seq.++ {cur_s} (seq.unit {val_s}))"),
+                            );
+                        }
+                    }
+                    Callee::Intrinsic(IntrinsicOp::VecBorrow { .. }) => {
+                        if let (Some(a0), Some(a1), Some(dl)) =
+                            (args.first(), args.get(1), dest.as_local())
+                            && let Some(ss) = st.env.resolve_vec_slot(a0)
+                            && let Some(seq_s) = st.env.read_vec_slot(ss)
+                        {
+                            let idx_s = st.env.operand_smt(a1);
+                            st.env
+                                .local_expr
+                                .insert(dl, format!("(seq.nth {seq_s} {idx_s})"));
+                        }
+                    }
+                    Callee::Intrinsic(IntrinsicOp::AsyncIsCancelled) => {
+                        if let Some(dl) = dest.as_local() {
+                            st.env.fresh_sym_for_local(dl);
+                            st.cancel_check_locals.insert(dl);
+                        }
+                    }
+                    Callee::Direct(fid) => {
+                        // Inline pure helper method/function calls (e.g. `self.is_gen_active(gen)`)!
+                        let mut handled = false;
+                        if let Some(cf) = self.ir.functions.get(fid.index())
+                            && let Some(dl) = dest.as_local()
+                            && cf.body.param_count as usize == args.len()
+                        {
+                            if let Some(Operand::Copy(p) | Operand::Move(p)) = args.first()
+                                && let Some(root) = st.env.resolve_struct_base(p)
+                                && st.env.local_adt.contains_key(&root)
+                            {
+                                let rest_args: Vec<String> =
+                                    args.iter().skip(1).map(|a| st.env.operand_smt(a)).collect();
+                                let cur_snap = st.env.clone();
+                                if let Some(inlined) = crate::expr::inline_pure_method_on_receiver(
+                                    self.ir,
+                                    cf,
+                                    &cur_snap,
+                                    root,
+                                    &rest_args,
+                                    &mut st.env.declared,
+                                ) {
+                                    st.env.local_expr.insert(dl, inlined);
+                                    handled = true;
+                                }
+                            } else {
+                                let all_args: Vec<String> =
+                                    args.iter().map(|a| st.env.operand_smt(a)).collect();
+                                if let Some(inlined) = inline_pure_fn_with_args(
+                                    self.ir,
+                                    cf,
+                                    &all_args,
+                                    None,
+                                    &mut st.env.declared,
+                                ) {
+                                    st.env.local_expr.insert(dl, inlined);
+                                    handled = true;
+                                }
+                            }
+                        }
+                        if !handled {
+                            // Precisely havoc ONLY the fields of each `&mut` struct arg that
+                            // `callee` transitively writes (falling back to full havoc if opaque).
+                            for (ai, a) in args.iter().enumerate() {
+                                if let Operand::Copy(p) | Operand::Move(p) = a
+                                    && let Some(r) = st.env.resolve_struct_base(p)
+                                    && matches!(
+                                        self.func
+                                            .body
+                                            .locals
+                                            .get(r.index())
+                                            .and_then(|l| self.ir.tys.get(l.ty)),
+                                        Some(TyKind::Ref {
+                                            mutability: zil_ir::body::Mutability::Exclusive,
+                                            ..
+                                        })
+                                    )
+                                {
+                                    if let Some(written) =
+                                        callee_param_written_fields(self.ir, *fid, ai, 0)
+                                    {
+                                        for fi in written {
+                                            st.env.havoc_field(r, fi);
+                                        }
+                                    } else {
+                                        st.env.havoc_all_fields_of(r);
+                                    }
+                                }
+                            }
+                            if let Some(dl) = dest.as_local() {
+                                st.env.fresh_sym_for_local(dl);
+                            }
+                        }
+                    }
+                    _ if (0..self.work.protocols.len())
+                        .any(|pi| self.is_guard_cb_call(pi, callee, &st.env)) =>
+                    {
+                        if let Some(dl) = dest.as_local() {
+                            st.env.fresh_sym_for_local(dl);
+                            if let Some(a0) = args.first() {
+                                let ga = st.env.operand_smt(a0);
+                                st.guard_check_locals.insert(dl, ga);
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(dl) = dest.as_local() {
+                            st.env.fresh_sym_for_local(dl);
+                        }
+                    }
+                }
+                if is_susp {
+                    self.apply_suspend_havoc(&mut st);
+                }
+                self.walk_cfg(target.index(), st, depth + 1, active_loop, loop_collector);
+            }
+            Terminator::Unreachable | Terminator::Trap(_) => {}
+        }
+    }
+}
+
+fn record_vc_outcome(
+    opts: &VerifyOptions,
+    ob: &str,
+    phase: &'static str,
+    vc: &SmtVc,
+    res: &VcResult,
+    ledger: &mut TrustLedger,
+    auto_proof_lines: &mut usize,
+) -> ObligationStatus {
+    *auto_proof_lines += 2;
+    if res.is_proved(opts.strict) {
+        if let Some(alethe) = &res.alethe_report {
+            *auto_proof_lines += alethe.steps;
+            let status = if opts.level == VerificationLevel::Bounded {
+                ObligationStatus::BoundedOnly
+            } else {
+                ObligationStatus::ProvedAlethe
+            };
+            ledger.record_obligation(
+                ob.to_owned(),
+                phase,
+                status,
+                format!("verified {} semantic Alethe steps", alethe.steps),
+                None,
+            );
+            ledger.smt_checked_proofs.push(ProofRecord {
+                obligation: ob.to_owned(),
+                engine: "cvc5+alethe".to_owned(),
+                steps: alethe.steps,
+                vacuity_checked: true,
+                proof_object_checked: true,
+            });
+            status
+        } else {
+            let status = if opts.level == VerificationLevel::Bounded {
+                ObligationStatus::BoundedOnly
+            } else {
+                ObligationStatus::ProvedSmtTrusted
+            };
+            ledger.record_obligation(
+                ob.to_owned(),
+                phase,
+                status,
+                format!("solver {} UNSAT + SAT(H)", opts.solver.name()),
+                None,
+            );
+            ledger.smt_trusted_vcs.push(ProofRecord {
+                obligation: ob.to_owned(),
+                engine: opts.solver.name().to_owned(),
+                steps: 1,
+                vacuity_checked: true,
+                proof_object_checked: false,
+            });
+            status
+        }
+    } else if res.conclusion == SatStatus::Unknown && res.error.is_none() {
+        ledger.record_obligation(
+            ob.to_owned(),
+            phase,
+            ObligationStatus::Unknown,
+            format!("solver returned unknown for `{}`", vc.name),
+            None,
+        );
+        ObligationStatus::Unknown
+    } else {
+        let reason = res
+            .error
+            .clone()
+            .unwrap_or_else(|| format!("VC `{}` refuted with concrete counterexample", vc.name));
+        ledger.record_obligation(
+            ob.to_owned(),
+            phase,
+            ObligationStatus::Failed,
+            reason.clone(),
+            res.counterexample.clone(),
+        );
+        ledger.failures.push(FailureRecord {
+            obligation: ob.to_owned(),
+            phase: phase.to_owned(),
+            reason,
+            counterexample: res.counterexample.clone(),
+        });
+        ObligationStatus::Failed
+    }
+}
+
+pub fn verify_module_unified(
+    verified: &VerifiedModule,
+    _ast_mod: &ast::Module,
+    spec: &SpecModule,
+    opts: &VerifyOptions,
+    ledger: &mut TrustLedger,
+    auto_proof_lines: &mut usize,
+) -> Vec<FnSemanticProfile> {
+    verify_module_unified_spec(verified, spec, opts, ledger, auto_proof_lines)
+}
+
+pub fn verify_module_unified_spec(
+    verified: &VerifiedModule,
+    spec: &SpecModule,
+    opts: &VerifyOptions,
+    ledger: &mut TrustLedger,
+    auto_proof_lines: &mut usize,
+) -> Vec<FnSemanticProfile> {
+    let ir = verified.module();
+    let profiles: Vec<FnSemanticProfile> = ir
+        .functions
+        .iter()
+        .map(|f| classify_function(f, &ir.tys))
+        .collect();
+
+    // 1. Audit `#protocol` declarations for typed name/type resolution & SAT consistency.
+    let _ = audit_protocol_spec_clauses(spec, Some(ir), opts.solver, ledger);
+
+    // 2. Collect module-wide host-written scopes (both param-named & type-qualified)
+    //    and transitively suspending functions.
+    let (host_written_named, host_written_typed) = collect_host_written_scopes(ir);
+    let may_suspend_fns = compute_may_suspend_fns(ir);
+
+    // 3. Aggregate ALL obligations onto exact resolved `FuncId`s!
+    let mut fn_work: BTreeMap<usize, FnWorkItem> = BTreeMap::new();
+    let mut audited_no_trap_fns: BTreeSet<usize> = BTreeSet::new();
+
+    // Attach `defer` metadata from AST to each resolved IR function.
+    for (fn_name, dinfo) in &spec.fn_defer_info {
+        let segs: Vec<String> = split_path_segments(fn_name)
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        if let Ok((fi, _)) = resolve_ir_function(ir, &segs) {
+            fn_work.entry(fi).or_default().defer_info = dinfo.clone();
+        }
+    }
+
+    // 3a. Aggregate `#spec` declarations.
+    for sp in &spec.specs {
+        let target = sp.target.join(".");
+        let short = sp.target.last().cloned().unwrap_or_else(|| target.clone());
+        if spec.extern_fns.contains(&target) || spec.extern_fns.contains(&short) {
+            continue;
+        }
+        let (fi, func) = match resolve_ir_function(ir, &sp.target) {
+            Ok(resolved) => resolved,
+            Err(reason) => {
+                ledger.record_obligation(
+                    format!("spec_target::{target}"),
+                    "spec-verify",
+                    ObligationStatus::Failed,
+                    reason.clone(),
+                    None,
+                );
+                ledger.failures.push(FailureRecord {
+                    obligation: format!("spec_target::{target}"),
+                    phase: "spec-verify".to_owned(),
+                    reason,
+                    counterexample: None,
+                });
+                continue;
+            }
+        };
+        let profile = &profiles[fi];
+        let fn_entry_env = SymEnv::from_function(func, ir);
+        let work = fn_work.entry(fi).or_default();
+        work.uses_unsafe_or_ffi = profile.uses_unsafe_or_ffi;
+
+        let mut has_no_alloc = false;
+        let mut has_no_oom = false;
+        let mut has_no_trap = false;
+        let mut explicit_stables = Vec::new();
+        let mut ensures_idx = 0usize;
+        let mut cancel_idx = 0usize;
+
+        for cl in &sp.clauses {
+            match cl {
+                FormalClause::Requires(e) => work.requires.push(e.clone()),
+                FormalClause::Ensures(e) => {
+                    work.ensures.push((
+                        format!("spec_clause::{target}::ensures_{ensures_idx}"),
+                        e.clone(),
+                    ));
+                    ensures_idx += 1;
+                }
+                FormalClause::EnsuresCancel(e) => {
+                    work.ensures_cancel.push((
+                        format!("spec_clause::{target}::ensures_cancel_{cancel_idx}"),
+                        e.clone(),
+                    ));
+                    cancel_idx += 1;
+                }
+                FormalClause::NoAlloc => has_no_alloc = true,
+                FormalClause::NoOom => has_no_oom = true,
+                FormalClause::NoTrap => has_no_trap = true,
+                FormalClause::Stable(e) => {
+                    if let Some(p) = formal_expr_path_string(e) {
+                        explicit_stables.push(p);
+                    }
+                }
+                FormalClause::GhostLet { name, value } => {
+                    work.spec_let_exprs.insert(name.clone(), value.clone());
+                    let inner = match value {
+                        FormalExpr::Old(e) => e.as_ref(),
+                        other => other,
+                    };
+                    if let FormalExpr::Call { callee, args } = inner
+                        && let Some(md) = spec.models.iter().find(|m| m.name == *callee)
+                        && let Some(tr) = extract_model_transform(md, args, &fn_entry_env, ir)
+                        && let Some(a0) = args.first()
+                        && let Some(src_slot) = resolve_vec_source_slot(a0, func, ir)
+                    {
+                        let src_key = slot_key_name(func, ir, src_slot);
+                        work.model_bindings.push(SpecModelBinding {
+                            var_name: name.clone(),
+                            src_slot,
+                            src_key,
+                            transform: tr,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        for scope in &explicit_stables {
+            if !work.explicit_stables.contains(scope) {
+                work.explicit_stables.push(scope.clone());
+            }
+            let assumption = StabilityAssumption {
+                function: func.name.clone(),
+                scope: scope.clone(),
+                source: format!("#spec {target} stable {scope}"),
+            };
+            if !ledger.stability_assumptions.contains(&assumption) {
+                ledger.stability_assumptions.push(assumption);
+            }
+        }
+
+        // Effect contracts (`no_alloc`, `no_oom`).
+        if has_no_alloc {
+            let ob = format!("spec_clause::{target}::no_alloc");
+            if profile.no_alloc {
+                ledger.record_obligation(
+                    ob.clone(),
+                    "effect-contract",
+                    ObligationStatus::ProvedKernel,
+                    format!(
+                        "`{}` contains no heap allocation intrinsics or calls",
+                        func.name
+                    ),
+                    None,
+                );
+                ledger.kernel_checked_lemmas.push(ProofRecord {
+                    obligation: ob,
+                    engine: "effect-checker".to_owned(),
+                    steps: 1,
+                    vacuity_checked: true,
+                    proof_object_checked: true,
+                });
+            } else {
+                let reason = format!(
+                    "`{}` violates `#spec` `no_alloc`: Body IR allocates",
+                    func.name
+                );
+                ledger.record_obligation(
+                    ob.clone(),
+                    "effect-contract",
+                    ObligationStatus::Failed,
+                    reason.clone(),
+                    None,
+                );
+                ledger.failures.push(FailureRecord {
+                    obligation: ob,
+                    phase: "effect-contract".to_owned(),
+                    reason,
+                    counterexample: None,
+                });
+            }
+        }
+        if has_no_oom {
+            let ob = format!("spec_clause::{target}::no_oom");
+            if profile.no_oom {
+                ledger.record_obligation(
+                    ob.clone(),
+                    "effect-contract",
+                    ObligationStatus::ProvedKernel,
+                    format!(
+                        "`{}` contains no fallible/OOM-trapping allocation",
+                        func.name
+                    ),
+                    None,
+                );
+                ledger.kernel_checked_lemmas.push(ProofRecord {
+                    obligation: ob,
+                    engine: "effect-checker".to_owned(),
+                    steps: 1,
+                    vacuity_checked: true,
+                    proof_object_checked: true,
+                });
+            } else {
+                let reason = format!(
+                    "`{}` violates `#spec` `no_oom`: Body IR contains OOM-trapping allocation",
+                    func.name
+                );
+                ledger.record_obligation(
+                    ob.clone(),
+                    "effect-contract",
+                    ObligationStatus::Failed,
+                    reason.clone(),
+                    None,
+                );
+                ledger.failures.push(FailureRecord {
+                    obligation: ob,
+                    phase: "effect-contract".to_owned(),
+                    reason,
+                    counterexample: None,
+                });
+            }
+        }
+        if has_no_trap {
+            audited_no_trap_fns.insert(fi);
+            work.check_no_trap = true;
+            work.no_trap_obs
+                .push(format!("spec_clause::{target}::no_trap"));
+        }
+
+        // Scoped 2-Step Domain Stability (with real IR Region + type-qualified cross-fn alias check!).
+        // Runs on EVERY `#spec`-annotated function (returns Ok immediately when `!fp.has_suspend_point`),
+        // so suspending ordinary `#spec` functions ALSO require `stable` for host-written cross-suspend reads!
+        {
+            let fp = extract_domain_read_footprint(func, ir, explicit_stables);
+            if let Err(err) = check_domain_stability_with_type_aliases(
+                func,
+                ir,
+                &fp,
+                &host_written_named,
+                &host_written_typed,
+            ) {
+                let ob = format!("stability::{}", func.name);
+                ledger.record_obligation(
+                    ob.clone(),
+                    "domain-stability",
+                    ObligationStatus::Failed,
+                    err.reason.clone(),
+                    None,
+                );
+                ledger.failures.push(FailureRecord {
+                    obligation: ob,
+                    phase: "domain-stability".to_owned(),
+                    reason: err.reason,
+                    counterexample: None,
+                });
+            }
+        }
+
+        // Validate and bind EVERY `ensures <cb> satisfies <Proto>(...)` (Issue ⑧ strict callable check!).
+        for cl in &sp.clauses {
+            let FormalClause::Satisfies {
+                target: cb_name,
+                protocol: proto_name,
+                args: proto_args,
+            } = cl
+            else {
+                continue;
+            };
+            let sat_ob = format!("spec_clause::{target}::satisfies_{cb_name}_{proto_name}");
+            let Some(proto) = spec.protocols.iter().find(|p| p.name == *proto_name) else {
+                let reason =
+                    format!("protocol `{proto_name}` referenced by `#spec {target}` not found");
+                ledger.record_obligation(
+                    sat_ob.clone(),
+                    "async-protocol",
+                    ObligationStatus::Failed,
+                    reason.clone(),
+                    None,
+                );
+                ledger.failures.push(FailureRecord {
+                    obligation: sat_ob,
+                    phase: "async-protocol".to_owned(),
+                    reason,
+                    counterexample: None,
+                });
+                continue;
+            };
+            let machine = match compile_protocol_machine(proto, Some(ir)) {
+                Ok(m) => m,
+                Err(err) => {
+                    let (status, reason) = match err {
+                        ExprError::NameOrType(m) => (ObligationStatus::Failed, m),
+                        ExprError::Unsupported(m) => (ObligationStatus::Unsupported, m),
+                    };
+                    ledger.record_obligation(
+                        sat_ob.clone(),
+                        "async-protocol",
+                        status,
+                        reason.clone(),
+                        None,
+                    );
+                    ledger.failures.push(FailureRecord {
+                        obligation: sat_ob,
+                        phase: "async-protocol".to_owned(),
+                        reason,
+                        counterexample: None,
+                    });
+                    continue;
+                }
+            };
+
+            let observed_callees: BTreeSet<&str> = machine
+                .after_handlers
+                .iter()
+                .map(|h| h.callee.as_str())
+                .collect();
+
+            // Issue ⑧: Strictly check that `cb_name` is a CALLABLE parameter or IR function
+            // (NEVER a plain `i64`/`bool`/struct!) and matches `after` handler arity!
+            let param_match = func
+                .body
+                .locals
+                .iter()
+                .take(func.body.param_count as usize)
+                .enumerate()
+                .find(|(_, ld)| ld.name.as_deref() == Some(cb_name.as_str()));
+            let ir_fn_match = ir.functions.iter().find(|f| {
+                f.name == *cb_name || f.name.split(['.', ':']).next_back() == Some(cb_name.as_str())
+            });
+
+            let target_err: Option<String> = if let Some((_, ld)) = param_match {
+                match callable_ty_info(&ir.tys, ld.ty) {
+                    None => Some(format!(
+                        "protocol target `{cb_name}` in `#spec {target}` has non-callable type (expected function, closure, or `dyn Fn`)"
+                    )),
+                    Some(opt_arity) => {
+                        if let Some(arity) = opt_arity
+                            && let Some(bad_h) = machine
+                                .after_handlers
+                                .iter()
+                                .find(|h| h.callee == *cb_name && h.args.len() != arity)
+                        {
+                            Some(format!(
+                                "protocol target `{cb_name}` expects {arity} argument(s), but `after {}` binds {}",
+                                bad_h.callee,
+                                bad_h.args.len()
+                            ))
+                        } else if !observed_callees.is_empty()
+                            && !observed_callees.contains(cb_name.as_str())
+                        {
+                            Some(format!(
+                                "protocol target `{cb_name}` in `#spec {target}` is not observed by any `after` handler in `#protocol {proto_name}`"
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                }
+            } else if let Some(cf) = ir_fn_match {
+                let arity = cf.body.param_count as usize;
+                if let Some(bad_h) = machine
+                    .after_handlers
+                    .iter()
+                    .find(|h| h.callee == *cb_name && h.args.len() != arity)
+                {
+                    Some(format!(
+                        "protocol target function `{cb_name}` takes {arity} parameter(s), but `after {}` binds {}",
+                        bad_h.callee,
+                        bad_h.args.len()
+                    ))
+                } else if !observed_callees.is_empty()
+                    && !observed_callees.contains(cb_name.as_str())
+                {
+                    Some(format!(
+                        "protocol target `{cb_name}` in `#spec {target}` is not observed by any `after` handler in `#protocol {proto_name}`"
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                Some(format!(
+                    "protocol target `{cb_name}` in `#spec {target}` does not exist in `{}`",
+                    func.name
+                ))
+            };
+
+            if let Some(reason) = target_err {
+                ledger.record_obligation(
+                    sat_ob.clone(),
+                    "async-protocol",
+                    ObligationStatus::Failed,
+                    reason.clone(),
+                    None,
+                );
+                ledger.failures.push(FailureRecord {
+                    obligation: sat_ob,
+                    phase: "async-protocol".to_owned(),
+                    reason,
+                    counterexample: None,
+                });
+                continue;
+            }
+
+            let mut proto_arg_exprs = BTreeMap::new();
+            for (idx, (aname, aexpr)) in proto_args.iter().enumerate() {
+                if !aname.is_empty() {
+                    proto_arg_exprs.insert(aname.clone(), aexpr.clone());
+                } else if let Some((pname, _)) = machine.params.get(idx) {
+                    proto_arg_exprs.insert(pname.clone(), aexpr.clone());
+                }
+            }
+
+            // Explicit `inactive` guard callbacks ONLY when `proto_args` references `inactive`
+            // AND the parameter is a 1-arg `Bool`-returning callable not observed by `after`!
+            let proto_uses_inactive = proto_args
+                .iter()
+                .any(|(_, aexpr)| formal_expr_mentions_ident(aexpr, "inactive"));
+            let mut guard_cb_params = BTreeSet::new();
+            if proto_uses_inactive {
+                for (i, ld) in func
+                    .body
+                    .locals
+                    .iter()
+                    .take(func.body.param_count as usize)
+                    .enumerate()
+                {
+                    if let Some(n) = &ld.name
+                        && !observed_callees.contains(n.as_str())
+                        && is_bool_guard_callable_ty(&ir.tys, ld.ty)
+                    {
+                        guard_cb_params.insert(Local::from_index(i));
+                    }
+                }
+            }
+
+            let mut tmp_decls = fn_entry_env.declared.clone();
+            let empty_extra = BTreeMap::new();
+            let expected_id_smt = find_after_id_param(&machine, &proto_arg_exprs).and_then(|ip| {
+                let aexpr = proto_arg_exprs.get(&ip)?;
+                let mut ctx = FormalEvalCtx {
+                    cur: &fn_entry_env,
+                    entry: &fn_entry_env,
+                    func: Some(func),
+                    ir: Some(ir),
+                    extra: &empty_extra,
+                    contrib_deltas: None,
+                    declared: &mut tmp_decls,
+                    bound_vars: BTreeMap::new(),
+                    qvar_counter: 0,
+                    allow_standalone_idents: false,
+                };
+                ctx.lower_and_emit(aexpr).ok()
+            });
+
+            work.protocols.push(ProtocolBinding {
+                sat_obligation: sat_ob,
+                cb_name: cb_name.clone(),
+                machine,
+                proto_arg_exprs,
+                expected_id_smt,
+                guard_cb_params,
+            });
+        }
+    }
+
+    // 3b. L2 Bounded mode: audit non-std checked-arith functions even without explicit `#spec`.
+    if opts.level == VerificationLevel::Bounded {
+        for (fi, func) in ir.functions.iter().enumerate() {
+            if !audited_no_trap_fns.contains(&fi)
+                && !profiles[fi].arith_trap_sites.is_empty()
+                && !func.name.starts_with("std.")
+            {
+                fn_work.entry(fi).or_default().check_no_trap = true;
+            }
+        }
+    }
+
+    // 3c. Aggregate ALL inline formal statements (`#assert`, `#invariant`, `#proof`, `#ghost assert`)
+    //     onto their EXACT Body-IR functions (routing closure statements to lowered closure Body IR!).
+    for (fn_name, recs) in &spec.fn_stmt_records {
+        let segs: Vec<String> = split_path_segments(fn_name)
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        let owner_fi = resolve_ir_function(ir, &segs).ok().map(|(fi, _)| fi);
+
+        for (idx, rec) in recs.iter().enumerate() {
+            let (ob, phase_tag, opt_node_ok): (String, &'static str, bool) = match &rec.node {
+                FormalStmtNode::Assert(_) => (
+                    format!("stmt::{fn_name}::assert_{idx}"),
+                    "inline-stmt",
+                    true,
+                ),
+                FormalStmtNode::Invariant(_) => {
+                    let ob = format!("stmt::{fn_name}::invariant_{idx}");
+                    if !rec.inside_loop {
+                        let reason = format!(
+                            "`#invariant` #{idx} in `{fn_name}` appears outside any loop (`while`/`for`/`loop`)"
+                        );
+                        ledger.record_obligation(
+                            ob.clone(),
+                            "inline-stmt",
+                            ObligationStatus::Failed,
+                            reason.clone(),
+                            None,
+                        );
+                        ledger.failures.push(FailureRecord {
+                            obligation: ob,
+                            phase: "inline-stmt".to_owned(),
+                            reason,
+                            counterexample: None,
+                        });
+                        continue;
+                    }
+                    (ob, "loop-invariant", true)
+                }
+                FormalStmtNode::Proof(steps) => {
+                    let ob = format!("stmt::{fn_name}::proof_{idx}");
+                    if steps.is_empty() {
+                        let reason =
+                            format!("empty `#proof {{}}` block in `{fn_name}` proves nothing");
+                        ledger.record_obligation(
+                            ob.clone(),
+                            "inline-stmt",
+                            ObligationStatus::Failed,
+                            reason.clone(),
+                            None,
+                        );
+                        ledger.failures.push(FailureRecord {
+                            obligation: ob,
+                            phase: "inline-stmt".to_owned(),
+                            reason,
+                            counterexample: None,
+                        });
+                        continue;
+                    }
+                    if steps.iter().all(|s| matches!(s, ProofStep::Consume(_))) {
+                        ledger.resolve_preregistered(
+                            &ob,
+                            "unsafe-drop",
+                            ObligationStatus::ProvedKernel,
+                            format!(
+                                "linear ghost `consume` proof step in `{fn_name}` checked by drop-settlement"
+                            ),
+                        );
+                        continue;
+                    }
+                    let mut asserts = Vec::new();
+                    let mut has_unsupported = false;
+                    for s in steps {
+                        match s {
+                            ProofStep::Assert(e) => asserts.push(e.clone()),
+                            ProofStep::Have { prop, .. } => asserts.push(prop.clone()),
+                            ProofStep::Consume(_) | ProofStep::Refl | ProofStep::Smt => {}
+                            _ => has_unsupported = true,
+                        }
+                    }
+                    if asserts.is_empty() {
+                        if has_unsupported {
+                            ledger.record_obligation(
+                                ob,
+                                "inline-stmt",
+                                ObligationStatus::Unsupported,
+                                format!("inline `#proof` block in `{fn_name}` contains unsupported tactic steps"),
+                                None,
+                            );
+                        } else {
+                            ledger.resolve_preregistered(
+                                &ob,
+                                "inline-stmt",
+                                ObligationStatus::ProvedKernel,
+                                format!("trivial inline `#proof` step in `{fn_name}`"),
+                            );
+                        }
+                        continue;
+                    }
+                    (ob, "inline-stmt", true)
+                }
+                FormalStmtNode::Ghost(gs) => {
+                    let mut asserts = Vec::new();
+                    collect_ghost_stmt_asserts(gs, &mut asserts);
+                    if asserts.is_empty() {
+                        continue;
+                    }
+                    (
+                        format!("stmt::{fn_name}::ghost_assert_{idx}"),
+                        "inline-stmt",
+                        true,
+                    )
+                }
+                FormalStmtNode::Decreases(_) => {
+                    ledger.record_obligation(
+                        format!("stmt::{fn_name}::decreases_{idx}"),
+                        "inline-stmt",
+                        ObligationStatus::Unsupported,
+                        format!(
+                            "inline `#decreases` termination measure in `{fn_name}` is not yet mechanically verified"
+                        ),
+                        None,
+                    );
+                    continue;
+                }
+                FormalStmtNode::Reason(_) => continue,
+            };
+            let _ = opt_node_ok;
+
+            // Route closure-body formal statements directly to the lowered closure `Function`!
+            let closure_step = rec
+                .control_path
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(pos, step)| match step {
+                    AstControlStep::Closure {
+                        closure_span,
+                        closure_ord,
+                    } => Some((pos, *closure_span, *closure_ord)),
+                    _ => None,
+                });
+
+            let (target_fi_opt, routed_rec) = if let Some((pos, cspan, cord)) = closure_step {
+                let mut trimmed = rec.clone();
+                trimmed.control_path = rec.control_path[pos + 1..].to_vec();
+                (find_closure_ir_fn(ir, cspan, cord), trimmed)
+            } else {
+                (owner_fi, rec.clone())
+            };
+
+            let Some(tfi) = target_fi_opt else {
+                ledger.record_obligation(
+                    ob.clone(),
+                    phase_tag,
+                    ObligationStatus::Unsupported,
+                    format!(
+                        "could not bind inline formal statement `{ob}` in `{fn_name}` to a lowered Body-IR function"
+                    ),
+                    None,
+                );
+                continue;
+            };
+            fn_work
+                .entry(tfi)
+                .or_default()
+                .inline_records
+                .push((ob, routed_rec, phase_tag));
+        }
+    }
+
+    // 4. Execute THE ONE unified `UnifiedExecutor` ONCE per function with obligations!
+    for (fi, work) in &fn_work {
+        let func = &ir.functions[*fi];
+        let rpo = compute_rpo(func);
+        let natural_loops = compute_natural_loops(func);
+        let cancel_unwind_blocks = compute_cancel_unwind_blocks(func);
+        let has_real_spans = func_has_real_spans(func);
+
+        // Bind ALL inline statements on `func` to exact Body-IR program points (R3)!
+        let mut point_checks: BTreeMap<(usize, usize), Vec<InlineCheck>> = BTreeMap::new();
+        let mut loop_invariants: BTreeMap<usize, Vec<LoopInvariantCheck>> = BTreeMap::new();
+        let mut expected_inline_obs: BTreeSet<String> = BTreeSet::new();
+
+        for (ob, rec, phase_tag) in &work.inline_records {
+            match &rec.node {
+                FormalStmtNode::Invariant(expr) => {
+                    let Some((lspan, lord)) = rec.enclosing_loop else {
+                        ledger.record_obligation(
+                            ob.clone(),
+                            "loop-invariant",
+                            ObligationStatus::Failed,
+                            format!("`#invariant` `{ob}` has no enclosing loop"),
+                            None,
+                        );
+                        continue;
+                    };
+                    if let Some(hdr) = find_loop_header_for_ast(
+                        func,
+                        &rpo,
+                        &natural_loops,
+                        has_real_spans,
+                        lspan,
+                        lord,
+                    ) {
+                        expected_inline_obs.insert(ob.clone());
+                        loop_invariants
+                            .entry(hdr)
+                            .or_default()
+                            .push(LoopInvariantCheck {
+                                obligation: ob.clone(),
+                                expr: expr.clone(),
+                            });
+                    } else {
+                        ledger.record_obligation(
+                            ob.clone(),
+                            "loop-invariant",
+                            ObligationStatus::Unsupported,
+                            format!(
+                                "could not anchor `#invariant` `{ob}` to a natural loop header in `{}`",
+                                func.name
+                            ),
+                            None,
+                        );
+                    }
+                }
+                FormalStmtNode::Assert(expr) => {
+                    if let Some(pt) = bind_inline_point(func, ir, &rpo, &natural_loops, rec) {
+                        expected_inline_obs.insert(ob.clone());
+                        point_checks.entry(pt).or_default().push(InlineCheck {
+                            obligation: ob.clone(),
+                            expr: expr.clone(),
+                            phase_tag,
+                        });
+                    } else {
+                        ledger.record_obligation(
+                            ob.clone(),
+                            *phase_tag,
+                            ObligationStatus::Unsupported,
+                            format!(
+                                "could not anchor `#assert` `{ob}` to Body IR in `{}`",
+                                func.name
+                            ),
+                            None,
+                        );
+                    }
+                }
+                FormalStmtNode::Proof(steps) => {
+                    let mut asserts = Vec::new();
+                    for s in steps {
+                        match s {
+                            ProofStep::Assert(e) => asserts.push(e.clone()),
+                            ProofStep::Have { prop, .. } => asserts.push(prop.clone()),
+                            _ => {}
+                        }
+                    }
+                    let expr = conjoin_exprs(&asserts);
+                    if let Some(pt) = bind_inline_point(func, ir, &rpo, &natural_loops, rec) {
+                        expected_inline_obs.insert(ob.clone());
+                        point_checks.entry(pt).or_default().push(InlineCheck {
+                            obligation: ob.clone(),
+                            expr,
+                            phase_tag,
+                        });
+                    } else {
+                        ledger.record_obligation(
+                            ob.clone(),
+                            *phase_tag,
+                            ObligationStatus::Unsupported,
+                            format!(
+                                "could not anchor `#proof` `{ob}` to Body IR in `{}`",
+                                func.name
+                            ),
+                            None,
+                        );
+                    }
+                }
+                FormalStmtNode::Ghost(gs) => {
+                    let mut asserts = Vec::new();
+                    collect_ghost_stmt_asserts(gs, &mut asserts);
+                    let expr = conjoin_exprs(&asserts);
+                    if let Some(pt) = bind_inline_point(func, ir, &rpo, &natural_loops, rec) {
+                        expected_inline_obs.insert(ob.clone());
+                        point_checks.entry(pt).or_default().push(InlineCheck {
+                            obligation: ob.clone(),
+                            expr,
+                            phase_tag,
+                        });
+                    } else {
+                        ledger.record_obligation(
+                            ob.clone(),
+                            *phase_tag,
+                            ObligationStatus::Unsupported,
+                            format!(
+                                "could not anchor `#ghost` `{ob}` to Body IR in `{}`",
+                                func.name
+                            ),
+                            None,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Build THE ONE shared entry `SymbolicState` (R1 / R4):
+        // initializes `SymEnv`, ALL `#spec` `requires` (shared by ordinary + inline + protocol + no_trap!),
+        // and ALL active protocol ghost states!
+        let entry_env = SymEnv::from_function(func, ir);
+        let mut param_names = BTreeMap::new();
+        for (i, ld) in func
+            .body
+            .locals
+            .iter()
+            .take(func.body.param_count as usize)
+            .enumerate()
+        {
+            if let Some(n) = &ld.name {
+                param_names.insert(Local::from_index(i), n.clone());
+            }
+        }
+        let mut init_st = SymbolicState {
+            env: entry_env.clone(),
+            facts: Vec::new(),
+            proto_ghosts: work
+                .protocols
+                .iter()
+                .map(|pb| {
+                    pb.machine
+                        .ghost_vars
+                        .iter()
+                        .map(|(gn, _, init_s)| (gn.clone(), init_s.clone()))
+                        .collect()
+                })
+                .collect(),
+            proto_obs: vec![ObsFlags::init(); work.protocols.len()],
+            phase: ExecutionPhase::Body,
+            len_of_slot: BTreeMap::new(),
+            borrowed_elem: BTreeMap::new(),
+            cancel_check_locals: BTreeSet::new(),
+            guard_check_locals: BTreeMap::new(),
+            neg_of_local: BTreeMap::new(),
+            cb_result_locals: BTreeSet::new(),
+            slice_vec_info: BTreeMap::new(),
+            slice_axioms_emitted: BTreeSet::new(),
+            seq_len_eqs: Vec::new(),
+        };
+
+        // Encode EVERY `#spec` `requires` ONCE into the shared entry state `init_st.facts`!
+        // Skip FFI/unsafe-only wrappers whose contracts (e.g. `requires has_nul(buf)`) are owned
+        // by `unsafe_drop.rs` when there are no protocols or inline assertions on the function.
+        let mut req_encode_err: Option<ExprError> = None;
+        let encode_reqs = !work.uses_unsafe_or_ffi
+            || !work.protocols.is_empty()
+            || !expected_inline_obs.is_empty();
+        let empty_extra = BTreeMap::new();
+        if encode_reqs {
+            for req in &work.requires {
+                let cur_snap = init_st.env.clone();
+                let mut ctx = FormalEvalCtx {
+                    cur: &cur_snap,
+                    entry: &entry_env,
+                    func: Some(func),
+                    ir: Some(ir),
+                    extra: &empty_extra,
+                    contrib_deltas: None,
+                    declared: &mut init_st.env.declared,
+                    bound_vars: BTreeMap::new(),
+                    qvar_counter: 0,
+                    allow_standalone_idents: false,
+                };
+                match ctx.lower_and_emit(req) {
+                    Ok(r_smt) => init_st.facts.push(r_smt),
+                    Err(err) => {
+                        req_encode_err = Some(err);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(err) = req_encode_err {
+            let (status, phase, label) = match &err {
+                ExprError::NameOrType(_) => (
+                    ObligationStatus::Failed,
+                    "typed-logic-ir",
+                    "invalid `requires` expression",
+                ),
+                ExprError::Unsupported(_) => (
+                    ObligationStatus::Unsupported,
+                    "spec-verify",
+                    "unsupported `requires` expression",
+                ),
+            };
+            let msg = format!("{label} in `{}`: {}", func.name, err.message());
+            if !work.uses_unsafe_or_ffi {
+                for (ob, _) in &work.ensures {
+                    ledger.record_obligation(ob.clone(), phase, status, msg.clone(), None);
+                    ledger.failures.push(FailureRecord {
+                        obligation: ob.clone(),
+                        phase: phase.to_owned(),
+                        reason: msg.clone(),
+                        counterexample: None,
+                    });
+                }
+            }
+            for pb in &work.protocols {
+                ledger.record_obligation(
+                    pb.sat_obligation.clone(),
+                    phase,
+                    status,
+                    msg.clone(),
+                    None,
+                );
+                ledger.failures.push(FailureRecord {
+                    obligation: pb.sat_obligation.clone(),
+                    phase: phase.to_owned(),
+                    reason: msg.clone(),
+                    counterexample: None,
+                });
+            }
+            for ob in &expected_inline_obs {
+                ledger.record_obligation(ob.clone(), phase, status, msg.clone(), None);
+                ledger.failures.push(FailureRecord {
+                    obligation: ob.clone(),
+                    phase: phase.to_owned(),
+                    reason: msg.clone(),
+                    counterexample: None,
+                });
+            }
+            continue;
+        }
+
+        // Anti-vacuity gate at function entry: if explicit `requires` is unsatisfiable
+        // (`UNSAT(type_domain ∧ requires)`), fail-closed across ALL obligations of this function!
+        if !work.requires.is_empty() && !work.uses_unsafe_or_ffi {
+            let mut req_hyps = init_st.env.type_domain_hyps();
+            req_hyps.extend(init_st.facts.iter().cloned());
+            let req_decls = init_st.env.declarations();
+            let uses_quant = req_hyps
+                .iter()
+                .any(|h| h.contains("(forall ") || h.contains("(exists "));
+            let uses_seq = req_hyps.iter().any(|h| h.contains("seq."))
+                || req_decls.iter().any(|d| d.contains("(Seq Int)"));
+            let req_logic = if uses_quant {
+                "ALL"
+            } else if uses_seq {
+                "QF_SLIA"
+            } else {
+                "QF_LIA"
+            };
+            let req_vc = SmtVc {
+                name: format!("{}::requires_sat", func.name),
+                logic: req_logic.to_owned(),
+                declarations: req_decls,
+                hypotheses: req_hyps,
+                conclusion: "true".to_owned(),
+                allow_vacuous: false,
+            };
+            let req_res = check_vc(&req_vc, opts.solver, false);
+            if req_res.vacuity == crate::smt::VacuityStatus::Vacuous {
+                let reason = format!(
+                    "vacuous `#spec` preconditions (`requires`) on `{}` are unsatisfiable (UNSAT)",
+                    func.name
+                );
+                for (ob, _) in &work.ensures {
+                    ledger.record_obligation(
+                        ob.clone(),
+                        opts.level.as_str(),
+                        ObligationStatus::Failed,
+                        reason.clone(),
+                        None,
+                    );
+                    ledger.failures.push(FailureRecord {
+                        obligation: ob.clone(),
+                        phase: opts.level.as_str().to_owned(),
+                        reason: reason.clone(),
+                        counterexample: None,
+                    });
+                }
+                for pb in &work.protocols {
+                    ledger.record_obligation(
+                        pb.sat_obligation.clone(),
+                        "async-protocol",
+                        ObligationStatus::Failed,
+                        reason.clone(),
+                        None,
+                    );
+                    ledger.failures.push(FailureRecord {
+                        obligation: pb.sat_obligation.clone(),
+                        phase: "async-protocol".to_owned(),
+                        reason: reason.clone(),
+                        counterexample: None,
+                    });
+                }
+                for ob in &expected_inline_obs {
+                    ledger.record_obligation(
+                        ob.clone(),
+                        "inline-stmt",
+                        ObligationStatus::Failed,
+                        reason.clone(),
+                        None,
+                    );
+                    ledger.failures.push(FailureRecord {
+                        obligation: ob.clone(),
+                        phase: "inline-stmt".to_owned(),
+                        reason: reason.clone(),
+                        counterexample: None,
+                    });
+                }
+                continue;
+            }
+        }
+
+        let max_depth = if opts.level == VerificationLevel::Bounded {
+            opts.bounded_steps.clamp(12, 48)
+        } else {
+            func.body.blocks.len().saturating_mul(4).max(128)
+        };
+        let mut exec = UnifiedExecutor {
+            func,
+            ir,
+            work,
+            opts,
+            entry_env,
+            param_names,
+            may_suspend_fns: may_suspend_fns.clone(),
+            natural_loops,
+            cancel_unwind_blocks,
+            has_real_spans,
+            point_checks,
+            loop_invariants,
+            visited_inline_obs: BTreeSet::new(),
+            emitted_vcs: Vec::new(),
+            immediate_results: Vec::new(),
+            checked_trap_sites: BTreeSet::new(),
+            failed_trap_sites: BTreeSet::new(),
+            unsupported_obs: BTreeMap::new(),
+            failed_expr_obs: BTreeMap::new(),
+            vc_counter: 0,
+            truncated: false,
+            max_depth,
+            max_vcs: 768,
+        };
+
+        exec.walk_cfg(0, init_st, 0, None, None);
+
+        // 5. Discharge all emitted & immediate VCs and update `TrustLedger` per obligation!
+        let mut ob_vc_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut ob_worst_status: BTreeMap<String, ObligationStatus> = BTreeMap::new();
+        let mut merge_status = |ob: &str, st: ObligationStatus| {
+            *ob_vc_counts.entry(ob.to_owned()).or_insert(0) += 1;
+            ob_worst_status
+                .entry(ob.to_owned())
+                .and_modify(|cur| {
+                    if status_rank(st) > status_rank(*cur) {
+                        *cur = st;
+                    }
+                })
+                .or_insert(st);
+        };
+
+        let mut seen_immediate_vcs: BTreeSet<String> = BTreeSet::new();
+        for (ob, phase, vc, res) in &exec.immediate_results {
+            if !seen_immediate_vcs.insert(vc.name.clone()) {
+                continue;
+            }
+            let st = record_vc_outcome(opts, &vc.name, phase, vc, res, ledger, auto_proof_lines);
+            merge_status(ob, st);
+        }
+
+        for item in &exec.emitted_vcs {
+            let res = check_vc(&item.vc, opts.solver, opts.strict);
+            let st = record_vc_outcome(
+                opts,
+                &item.vc.name,
+                item.phase,
+                &item.vc,
+                &res,
+                ledger,
+                auto_proof_lines,
+            );
+            merge_status(&item.obligation_key, st);
+        }
+
+        // Record Typed Logic IR name/type errors as `Failed` (NEVER `Unsupported` or `Proved`!).
+        for (ob, reason) in &exec.failed_expr_obs {
+            ledger.record_obligation(
+                ob.clone(),
+                "typed-logic-ir",
+                ObligationStatus::Failed,
+                reason.clone(),
+                None,
+            );
+            ledger.failures.push(FailureRecord {
+                obligation: ob.clone(),
+                phase: "typed-logic-ir".to_owned(),
+                reason: reason.clone(),
+                counterexample: None,
+            });
+            merge_status(ob, ObligationStatus::Failed);
+        }
+
+        // Record genuinely unsupported constructs cleanly (fail-closed!).
+        for (ob, reason) in &exec.unsupported_obs {
+            if exec.failed_expr_obs.contains_key(ob) {
+                continue;
+            }
+            ledger.record_obligation(
+                ob.clone(),
+                "unified-verify",
+                ObligationStatus::Unsupported,
+                reason.clone(),
+                None,
+            );
+            ledger.failures.push(FailureRecord {
+                obligation: ob.clone(),
+                phase: "unified-verify".to_owned(),
+                reason: reason.clone(),
+                counterexample: None,
+            });
+            merge_status(ob, ObligationStatus::Unsupported);
+        }
+
+        // Summarize every ordinary `ensures` obligation!
+        if !work.uses_unsafe_or_ffi {
+            for (ob, _) in &work.ensures {
+                if exec.failed_expr_obs.contains_key(ob) || exec.unsupported_obs.contains_key(ob) {
+                    continue;
+                }
+                if exec.truncated {
+                    ledger.record_obligation(
+                        ob.clone(),
+                        opts.level.as_str(),
+                        ObligationStatus::Truncated,
+                        format!("unified CFG exploration truncated for `{}`", func.name),
+                        None,
+                    );
+                } else if let Some(&st) = ob_worst_status.get(ob) {
+                    let count = ob_vc_counts.get(ob).copied().unwrap_or(0);
+                    ledger.record_obligation(
+                        ob.clone(),
+                        opts.level.as_str(),
+                        st,
+                        format!("discharged {count} unified CFG VC(s) for `{}`", func.name),
+                        None,
+                    );
+                } else {
+                    ledger.record_obligation(
+                        ob.clone(),
+                        opts.level.as_str(),
+                        ObligationStatus::Unsupported,
+                        format!("no return path reached for `{}`", func.name),
+                        None,
+                    );
+                }
+            }
+        }
+
+        // Summarize every `#protocol` `satisfies` obligation!
+        for pb in &work.protocols {
+            let ob = &pb.sat_obligation;
+            if exec.failed_expr_obs.contains_key(ob) || exec.unsupported_obs.contains_key(ob) {
+                continue;
+            }
+            if exec.truncated {
+                ledger.record_obligation(
+                    ob.clone(),
+                    "async-protocol",
+                    ObligationStatus::Truncated,
+                    format!(
+                        "unified CFG exploration truncated for `{}` (`{} satisfies {}`)",
+                        func.name, pb.cb_name, pb.machine.name
+                    ),
+                    None,
+                );
+            } else if let Some(&st) = ob_worst_status.get(ob) {
+                let count = ob_vc_counts.get(ob).copied().unwrap_or(0);
+                ledger.record_obligation(
+                    ob.clone(),
+                    "async-protocol",
+                    st,
+                    format!(
+                        "discharged {count} unified ghost-instrumented CFG VC(s) for `{} satisfies {}`",
+                        pb.cb_name, pb.machine.name
+                    ),
+                    None,
+                );
+            } else {
+                ledger.record_obligation(
+                    ob.clone(),
+                    "async-protocol",
+                    ObligationStatus::Unsupported,
+                    format!(
+                        "no verification conditions generated for `{}` (`{} satisfies {}`)",
+                        func.name, pb.cb_name, pb.machine.name
+                    ),
+                    None,
+                );
+            }
+        }
+
+        // Summarize every `#spec` `ensures_cancel` obligation!
+        for (ob, _) in &work.ensures_cancel {
+            if exec.failed_expr_obs.contains_key(ob) || exec.unsupported_obs.contains_key(ob) {
+                continue;
+            }
+            if exec.truncated {
+                ledger.record_obligation(
+                    ob.clone(),
+                    "async-protocol",
+                    ObligationStatus::Truncated,
+                    format!("cancel-edge verification truncated for `{}`", func.name),
+                    None,
+                );
+            } else if let Some(&st) = ob_worst_status.get(ob) {
+                let count = ob_vc_counts.get(ob).copied().unwrap_or(0);
+                ledger.record_obligation(
+                    ob.clone(),
+                    "async-protocol",
+                    st,
+                    format!("checked {count} cancel-edge VC(s) in `{}`", func.name),
+                    None,
+                );
+            } else {
+                // Function had no suspend/cancel edge -> vacuously satisfied on cancel!
+                let st = if opts.strict {
+                    ObligationStatus::ProvedAlethe
+                } else {
+                    ObligationStatus::ProvedSmtTrusted
+                };
+                ledger.record_obligation(
+                    ob.clone(),
+                    "async-protocol",
+                    st,
+                    format!("no cancel edge reachable in `{}`", func.name),
+                    None,
+                );
+            }
+        }
+
+        // Summarize every anchored inline `#assert` / `#invariant` / `#proof` obligation!
+        for ob in &expected_inline_obs {
+            if exec.failed_expr_obs.contains_key(ob) || exec.unsupported_obs.contains_key(ob) {
+                continue;
+            }
+            if let Some(&st) = ob_worst_status.get(ob) {
+                let count = ob_vc_counts.get(ob).copied().unwrap_or(0);
+                ledger.record_obligation(
+                    ob.clone(),
+                    "inline-stmt",
+                    st,
+                    format!("verified {count} program-point VC(s) in `{}`", func.name),
+                    None,
+                );
+            } else if exec.truncated {
+                ledger.record_obligation(
+                    ob.clone(),
+                    "inline-stmt",
+                    ObligationStatus::Truncated,
+                    format!("unified CFG exploration truncated before reaching `{ob}`"),
+                    None,
+                );
+            } else {
+                ledger.record_obligation(
+                    ob.clone(),
+                    "inline-stmt",
+                    ObligationStatus::Unsupported,
+                    format!(
+                        "program point for `{ob}` was not reached in `{}`",
+                        func.name
+                    ),
+                    None,
+                );
+            }
+        }
+
+        // Summarize `no_trap` obligations!
+        for ob in &work.no_trap_obs {
+            if !exec.truncated && exec.failed_trap_sites.is_empty() {
+                let st = if opts.level == VerificationLevel::Bounded {
+                    ObligationStatus::BoundedOnly
+                } else if opts.strict {
+                    ObligationStatus::ProvedAlethe
+                } else {
+                    ObligationStatus::ProvedSmtTrusted
+                };
+                ledger.resolve_preregistered(
+                    ob,
+                    "no-trap-arith",
+                    st,
+                    format!(
+                        "all {} checked arithmetic site(s) in `{}` verified trap-free",
+                        exec.checked_trap_sites.len(),
+                        func.name
+                    ),
+                );
+            } else {
+                ledger.record_obligation(
+                    ob.clone(),
+                    "no-trap-arith",
+                    ObligationStatus::Failed,
+                    format!(
+                        "checked arithmetic `no_trap` failed or truncated for `{}`",
+                        func.name
+                    ),
+                    None,
+                );
+            }
+        }
+    }
+
+    profiles
+}
+
+fn status_rank(s: ObligationStatus) -> u8 {
+    match s {
+        ObligationStatus::ProvedKernel
+        | ObligationStatus::ProvedAlethe
+        | ObligationStatus::ProvedLeanExternal => 0,
+        ObligationStatus::ProvedSmtTrusted => 1,
+        ObligationStatus::BoundedOnly => 2,
+        ObligationStatus::TrustedAxiom => 3,
+        ObligationStatus::Unknown => 4,
+        ObligationStatus::Truncated => 5,
+        ObligationStatus::Unsupported => 6,
+        ObligationStatus::Unproved => 7,
+        ObligationStatus::Failed => 8,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zil_ir::body::{ClosureDef, ClosureKind, GenericArgs, IntTy, TyTable};
+
+    #[test]
+    fn r6_r8_closure_arity_and_guard_return_ty_enforced() {
+        let mut tys = TyTable::new();
+        let ty_i64 = tys.intern(TyKind::Int(IntTy::I64));
+        let ty_bool = tys.intern(TyKind::Bool);
+        let empty_args = tys.intern_args(GenericArgs {
+            tys: Vec::new(),
+            regions: Vec::new(),
+        });
+
+        let c1_bool = tys.add_closure(ClosureDef {
+            kind: ClosureKind::Fn,
+            type_params: 0,
+            captures: Vec::new(),
+            params: vec![ty_i64],
+            result: ty_bool,
+        });
+        let c1_i64 = tys.add_closure(ClosureDef {
+            kind: ClosureKind::Fn,
+            type_params: 0,
+            captures: Vec::new(),
+            params: vec![ty_i64],
+            result: ty_i64,
+        });
+        let c2_bool = tys.add_closure(ClosureDef {
+            kind: ClosureKind::Fn,
+            type_params: 0,
+            captures: Vec::new(),
+            params: vec![ty_i64, ty_i64],
+            result: ty_bool,
+        });
+
+        let ty_c1_bool = tys.intern(TyKind::Closure {
+            def: c1_bool,
+            args: empty_args,
+        });
+        let ty_c1_i64 = tys.intern(TyKind::Closure {
+            def: c1_i64,
+            args: empty_args,
+        });
+        let ty_c2_bool = tys.intern(TyKind::Closure {
+            def: c2_bool,
+            args: empty_args,
+        });
+
+        assert_eq!(callable_ty_info(&tys, ty_c1_bool), Some(Some(1)));
+        assert_eq!(callable_ty_info(&tys, ty_c1_i64), Some(Some(1)));
+        assert_eq!(callable_ty_info(&tys, ty_c2_bool), Some(Some(2)));
+        assert_eq!(callable_ty_info(&tys, ty_i64), None);
+
+        assert!(is_bool_guard_callable_ty(&tys, ty_c1_bool));
+        assert!(
+            !is_bool_guard_callable_ty(&tys, ty_c1_i64),
+            "1-arg i64-returning closure MUST NOT pass Bool guard check"
+        );
+        assert!(
+            !is_bool_guard_callable_ty(&tys, ty_c2_bool),
+            "2-arg closure MUST NOT pass 1-arg Bool guard check"
+        );
+    }
+}

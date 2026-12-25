@@ -271,8 +271,12 @@ fn collect_module_item_decls(
                 collect_module_item_decls(items, vals, tys);
             }
             ItemKind::Impl(_)
-            | ItemKind::Meta(MetaItem::Emit(_) | MetaItem::Spec { .. } | MetaItem::Proof { .. }) => {
-            }
+            | ItemKind::Meta(
+                MetaItem::Emit(_)
+                | MetaItem::Spec { .. }
+                | MetaItem::Proof { .. }
+                | MetaItem::Formal(_),
+            ) => {}
         }
     }
 }
@@ -621,7 +625,7 @@ impl<'a> Migrator<'a> {
                         self.ensure_semi(item.span, edits);
                     }
                 }
-                MetaItem::Spec { .. } | MetaItem::Proof { .. } => {}
+                MetaItem::Spec { .. } | MetaItem::Proof { .. } | MetaItem::Formal(_) => {}
             },
         }
     }
@@ -1257,6 +1261,7 @@ impl<'a> Migrator<'a> {
                         self.ensure_semi(s.span, edits);
                     }
                 }
+                MetaStatement::Formal(_) => {}
             },
         }
     }

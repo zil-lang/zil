@@ -258,6 +258,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             arg_tys.push(ty);
             synth_args.push(ast::Argument {
                 spread: false,
+                ghost: false,
                 value: ast::Expr {
                     kind: ast::ExprKind::Name(key),
                     span: aspan,

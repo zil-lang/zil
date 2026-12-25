@@ -3191,7 +3191,11 @@ pub fn collect_program<'a>(
                     const_asts.push((mid, cid, c, item.span));
                     (&c.name, ItemRef::Const(cid))
                 }
-                ast::ItemKind::Meta(ast::MetaItem::Spec { .. } | ast::MetaItem::Proof { .. }) => {
+                ast::ItemKind::Meta(
+                    ast::MetaItem::Spec { .. }
+                    | ast::MetaItem::Proof { .. }
+                    | ast::MetaItem::Formal(_),
+                ) => {
                     continue;
                 }
                 ast::ItemKind::Meta(

@@ -1,0 +1,1424 @@
+//! Path-Sensitive Sequential `unsafe` + `ghost linear` + `Drop`/`Abandon` + Sound FFI Verifier.
+//!
+//! Enforces V4+ rules (P0-5):
+//! 1. **Path-Sensitive One-Shot Drop Settlement**: walks EVERY control-flow path (`if`/`else`,
+//!    `match`, early `return`, `defer` LIFO unwind, `while`/`for` 0/1/2-iteration check) in
+//!    `FnRole::Drop` / `FnRole::Abandon` / `close` methods on structs holding `#ghost linear`
+//!    resource tokens:
+//!    - Single-branch consume (`if c { #ghost consume self.perm }`) -> REJECTED (leak on `else`!).
+//!    - Mutually exclusive both-branch consume (`if c { consume } else { consume }`) -> ACCEPTED!
+//!    - Double-consume on any path -> REJECTED!
+//!    - Early `return` before consume (without `defer`) -> REJECTED!
+//!    - `defer { #ghost consume self.perm }` -> executes on every exit path (rejecting double-consume!).
+//! 2. **Sound FFI Separation & SMT Verification**:
+//!    - External `extern "C"` declarations with `#spec`: checked for consistency (`SAT(requires ∧ ensures)`)
+//!      and transparently recorded in `TrustLedger.axioms` (`ObligationStatus::TrustedAxiom`) — never
+//!      disguised as proved code!
+//!    - User ZIL wrappers calling `extern "C"` or using raw pointers:
+//!      - Without a `#spec`: explicitly recorded as `ObligationStatus::Unproved` (fail-closed ->
+//!        `ProveVerdict::Incomplete`, NEVER `is_clean() == true`!).
+//!      - With a `#spec`: checks C-string `has_nul(...)` precondition where required, verifies
+//!        wrapper `requires => callee_requires`, and discharges EVERY wrapper `ensures` clause via
+//!        SMT (and `--strict` semantic Alethe!) using ONLY wrapper `requires` + callee `extern "C"`
+//!        assumptions + return type bounds (unconditionally rejecting `ensures false`!).
+
+use crate::ledger::{
+    AxiomEntry, FailureRecord, ObligationStatus, ProofRecord, TrustLedger, UnsafeObligationRecord,
+};
+use crate::smt::{SatStatus, SmtSolver, SmtVc, VacuityStatus, check_vc, encode_formal_expr_smt};
+use crate::spec_ir::SpecModule;
+use std::collections::{BTreeMap, BTreeSet};
+use zil_check::VerifiedModule;
+use zil_ir::body::{Callee, FnRole, Function, Module as IrModule, Terminator};
+use zil_syntax::ast::{
+    self, ExprKind, FunctionBody, ItemKind, MetaStatement, Module as AstModule, StmtKind, TypeKind,
+};
+use zil_syntax::formal::{
+    FormalClause, FormalExpr, FormalStmtNode, GhostStmt, ProofStep, parse_formal_stmt,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LinearGhostState {
+    Available,
+    Consumed,
+}
+
+type StateMap = BTreeMap<String, LinearGhostState>;
+
+/// Checks every `FnRole::Drop` / `FnRole::Abandon` / `close` method and every user `unsafe` /
+/// `extern "C"` boundary in `verified` against `ast_mod` and `spec`, updating `ledger`.
+pub fn verify_unsafe_and_drop(
+    verified: &VerifiedModule,
+    ast_mod: &AstModule,
+    spec: &SpecModule,
+    solver: SmtSolver,
+    strict: bool,
+    ledger: &mut TrustLedger,
+) {
+    verify_unsafe_and_drop_modules(verified, &[("", ast_mod)], spec, solver, strict, ledger);
+}
+
+fn select_ast_for_function<'a>(
+    func_name: &str,
+    ast_modules: &[(&str, &'a AstModule)],
+) -> Option<&'a AstModule> {
+    let mut best: Option<(usize, &'a AstModule)> = None;
+    for &(prefix, m) in ast_modules {
+        if prefix.is_empty() {
+            if best.is_none() {
+                best = Some((0, m));
+            }
+        } else if func_name
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('.') || rest.starts_with("::"))
+            && best.is_none_or(|(len, _)| prefix.len() > len)
+        {
+            best = Some((prefix.len(), m));
+        }
+    }
+    best.map(|(_, m)| m)
+        .or_else(|| ast_modules.first().map(|(_, m)| *m))
+}
+
+pub fn verify_unsafe_and_drop_modules(
+    verified: &VerifiedModule,
+    ast_modules: &[(&str, &AstModule)],
+    spec: &SpecModule,
+    solver: SmtSolver,
+    strict: bool,
+    ledger: &mut TrustLedger,
+) {
+    let ir = verified.module();
+    let linear_ghost_types: BTreeSet<&str> = spec
+        .ghost_structs
+        .iter()
+        .filter(|g| g.linear)
+        .map(|g| g.name.as_str())
+        .collect();
+
+    // Map struct_name -> list of linear ghost field names.
+    let mut struct_linear_fields: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for gf in &spec.ghost_fields {
+        if linear_ghost_types.contains(gf.field_ty.as_str()) {
+            struct_linear_fields
+                .entry(gf.struct_name.clone())
+                .or_default()
+                .push(gf.field_name.clone());
+        }
+    }
+
+    // 1. Audit every `extern "C"` declaration that carries a `#spec` (external FFI assumptions).
+    let extern_specs = audit_extern_ffi_assumptions(spec, solver, ledger);
+
+    // 2. Path-sensitive audit of every `Drop` / `Abandon` / `close` method on structs with
+    //    `#ghost linear` fields.
+    for func in &ir.functions {
+        if func.name.starts_with("std.") {
+            continue;
+        }
+        let Some(ast_mod) = select_ast_for_function(&func.name, ast_modules) else {
+            continue;
+        };
+        match func.sig.role {
+            FnRole::Drop(adt_id) | FnRole::Abandon(adt_id) => {
+                let raw_name = ir.tys.adt(adt_id).name.as_str();
+                let short_owner = raw_name.rsplit('.').next().unwrap_or(raw_name);
+                if let Some(lin_fields) = struct_linear_fields
+                    .get(raw_name)
+                    .or_else(|| struct_linear_fields.get(short_owner))
+                {
+                    let method_name = if matches!(func.sig.role, FnRole::Drop(_)) {
+                        "drop"
+                    } else {
+                        "abandon"
+                    };
+                    verify_method_linear_settlement(
+                        func,
+                        short_owner,
+                        method_name,
+                        lin_fields,
+                        ast_mod,
+                        spec,
+                        ledger,
+                    );
+                }
+            }
+            _ => {
+                if let Some((owner_raw, mname)) = split_method_name(&func.name) {
+                    let short_owner = owner_raw.rsplit('.').next().unwrap_or(owner_raw);
+                    if let Some(lin_fields) = struct_linear_fields
+                        .get(owner_raw)
+                        .or_else(|| struct_linear_fields.get(short_owner))
+                        && matches!(mname, "drop" | "close" | "abandon")
+                    {
+                        verify_method_linear_settlement(
+                            func,
+                            short_owner,
+                            mname,
+                            lin_fields,
+                            ast_mod,
+                            spec,
+                            ledger,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Audit every user `unsafe` / FFI / raw-pointer function in `verified`.
+    //    Embedded `std.*` runtime primitives are outside user verification scope and
+    //    explicitly disclosed in `TrustLedger.compiler_backend_trust`.
+    for func in &ir.functions {
+        if func.name.starts_with("std.") {
+            continue;
+        }
+        let mut called_foreigns: Vec<String> = Vec::new();
+        let mut has_raw_ptr = false;
+        for b in &func.body.blocks {
+            for inst in &b.instructions {
+                if let zil_ir::body::InstructionKind::Assign { value, .. } = &inst.kind
+                    && matches!(
+                        value,
+                        zil_ir::body::Rvalue::PtrAdd { .. }
+                            | zil_ir::body::Rvalue::PtrCast { .. }
+                            | zil_ir::body::Rvalue::AddrOf { .. }
+                    )
+                {
+                    has_raw_ptr = true;
+                }
+            }
+            if let Terminator::Call {
+                callee: Callee::Foreign(fid),
+                ..
+            } = &b.terminator
+            {
+                let sym = ir
+                    .foreigns
+                    .get(fid.index())
+                    .map(|fd| fd.symbol.clone())
+                    .unwrap_or_else(|| format!("foreign_{}", fid.index()));
+                called_foreigns.push(sym);
+            }
+        }
+        if called_foreigns.is_empty() && !has_raw_ptr {
+            continue;
+        }
+        verify_ffi_and_raw_buf_obligations(
+            func,
+            ir,
+            &called_foreigns,
+            has_raw_ptr,
+            &extern_specs,
+            spec,
+            solver,
+            strict,
+            ledger,
+        );
+    }
+}
+
+fn split_method_name(name: &str) -> Option<(&str, &str)> {
+    if let Some((lhs, m)) = name.rsplit_once("::") {
+        let owner = lhs.split("::").next().unwrap_or(lhs);
+        Some((owner, m))
+    } else {
+        name.rsplit_once('.')
+    }
+}
+
+// ============================================================================
+// Part 1: Path-Sensitive Linear Ghost Settlement (`if`/`else`/`match`/`return`/`defer`)
+// ============================================================================
+
+fn type_head_name(tr: &ast::TypeRef) -> String {
+    match &tr.kind {
+        TypeKind::Named { path, .. } => path.last().cloned().unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+fn find_ast_method_block<'a>(
+    ast_mod: &'a AstModule,
+    owner: &str,
+    method_name: &str,
+) -> Option<&'a ast::Block> {
+    for item in &ast_mod.items {
+        match &item.kind {
+            ItemKind::Impl(imp) if type_head_name(&imp.target) == owner => {
+                for m in &imp.members {
+                    if let ItemKind::Function(f) = &m.kind
+                        && f.name == method_name
+                        && let FunctionBody::Block(b) = &f.body
+                    {
+                        return Some(b);
+                    }
+                }
+            }
+            ItemKind::Aggregate(agg) if agg.name == owner => {
+                for m in &agg.methods {
+                    if let ItemKind::Function(f) = &m.kind
+                        && f.name == method_name
+                        && let FunctionBody::Block(b) = &f.body
+                    {
+                        return Some(b);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn dedup_states(states: Vec<StateMap>) -> Vec<StateMap> {
+    let mut set = BTreeSet::new();
+    let mut out = Vec::new();
+    for s in states {
+        if set.insert(s.clone()) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn apply_consume(states: &mut [StateMap], target: &str, fn_name: &str, errors: &mut Vec<String>) {
+    let field = target.strip_prefix("self.").unwrap_or(target);
+    for st in states.iter_mut() {
+        if let Some(cur) = st.get_mut(field) {
+            match *cur {
+                LinearGhostState::Available => *cur = LinearGhostState::Consumed,
+                LinearGhostState::Consumed => {
+                    errors.push(format!(
+                        "double-consume of linear ghost resource `self.{field}` in `{fn_name}`"
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn apply_ghost_stmts_path_sensitive(
+    stmts: &[GhostStmt],
+    mut states: Vec<StateMap>,
+    fn_name: &str,
+    errors: &mut Vec<String>,
+) -> Vec<StateMap> {
+    for s in stmts {
+        match s {
+            GhostStmt::Consume(e) => {
+                apply_consume(&mut states, &expr_path_name(e), fn_name, errors);
+            }
+            GhostStmt::If {
+                then_stmts,
+                else_stmts,
+                ..
+            } => {
+                let t =
+                    apply_ghost_stmts_path_sensitive(then_stmts, states.clone(), fn_name, errors);
+                let e = apply_ghost_stmts_path_sensitive(else_stmts, states, fn_name, errors);
+                let mut merged = t;
+                merged.extend(e);
+                states = dedup_states(merged);
+            }
+            _ => {}
+        }
+    }
+    states
+}
+
+fn apply_proof_steps_path_sensitive(
+    steps: &[ProofStep],
+    mut states: Vec<StateMap>,
+    fn_name: &str,
+    errors: &mut Vec<String>,
+) -> Vec<StateMap> {
+    for s in steps {
+        match s {
+            ProofStep::Consume(e) => {
+                apply_consume(&mut states, &expr_path_name(e), fn_name, errors);
+            }
+            ProofStep::Cases { branches, .. } => {
+                let mut merged = Vec::new();
+                for (_, bs) in branches {
+                    merged.extend(apply_proof_steps_path_sensitive(
+                        bs,
+                        states.clone(),
+                        fn_name,
+                        errors,
+                    ));
+                }
+                states = dedup_states(merged);
+            }
+            ProofStep::Induct { base, step, .. } => {
+                let mut merged =
+                    apply_proof_steps_path_sensitive(base, states.clone(), fn_name, errors);
+                merged.extend(apply_proof_steps_path_sensitive(
+                    step, states, fn_name, errors,
+                ));
+                states = dedup_states(merged);
+            }
+            ProofStep::Have { by, .. } => {
+                states = apply_proof_steps_path_sensitive(by, states, fn_name, errors);
+            }
+            _ => {}
+        }
+    }
+    states
+}
+
+fn check_exit_settlement(
+    states: &[StateMap],
+    fn_name: &str,
+    exit_kind: &str,
+    errors: &mut Vec<String>,
+) {
+    for st in states {
+        let leaked: Vec<String> = st
+            .iter()
+            .filter_map(|(f, s)| (*s != LinearGhostState::Consumed).then_some(f.clone()))
+            .collect();
+        if !leaked.is_empty() {
+            errors.push(format!(
+                "unsettled linear ghost resource leak on {exit_kind} path in `{fn_name}`: field(s) [{}] not consumed",
+                leaked.join(", ")
+            ));
+        }
+    }
+}
+
+fn run_defers_lifo(
+    defers: &[&ast::Block],
+    mut states: Vec<StateMap>,
+    fn_name: &str,
+    errors: &mut Vec<String>,
+) -> Vec<StateMap> {
+    for db in defers.iter().rev() {
+        // Parser may wrap `defer { ... }` body inside a single 0-arg `ExprKind::Closure` statement.
+        if let [only] = db.statements.as_slice()
+            && db.tail.is_none()
+            && let StmtKind::Expression { expr, .. } = &only.kind
+            && let ExprKind::Closure { body, .. } = &expr.kind
+        {
+            states = walk_expr_path_sensitive(body, states, &[], fn_name, errors);
+            continue;
+        }
+        states = walk_block_path_sensitive(db, states, &[], fn_name, errors);
+    }
+    states
+}
+
+fn walk_block_path_sensitive<'a>(
+    block: &'a ast::Block,
+    mut states: Vec<StateMap>,
+    outer_defers: &[&'a ast::Block],
+    fn_name: &str,
+    errors: &mut Vec<String>,
+) -> Vec<StateMap> {
+    let mut local_defers: Vec<&'a ast::Block> = Vec::new();
+    for st in &block.statements {
+        if states.is_empty() {
+            break;
+        }
+        match &st.kind {
+            StmtKind::Meta(MetaStatement::Formal(fs)) => {
+                if let Ok(node) = parse_formal_stmt(fs) {
+                    match node {
+                        FormalStmtNode::Ghost(gs) => {
+                            states = apply_ghost_stmts_path_sensitive(&gs, states, fn_name, errors);
+                        }
+                        FormalStmtNode::Proof(ps) => {
+                            states = apply_proof_steps_path_sensitive(&ps, states, fn_name, errors);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            StmtKind::Defer(db) => {
+                local_defers.push(db);
+            }
+            StmtKind::Discard(e) | StmtKind::Expression { expr: e, .. } => {
+                let mut all_defers: Vec<&ast::Block> = outer_defers.to_vec();
+                all_defers.extend(local_defers.iter().copied());
+                states = walk_expr_path_sensitive(e, states, &all_defers, fn_name, errors);
+            }
+            _ => {}
+        }
+    }
+    if !states.is_empty()
+        && let Some(tail) = &block.tail
+    {
+        let mut all_defers: Vec<&ast::Block> = outer_defers.to_vec();
+        all_defers.extend(local_defers.iter().copied());
+        states = walk_expr_path_sensitive(tail, states, &all_defers, fn_name, errors);
+    }
+    // Run block-local `defer`s in LIFO order on normal block exit.
+    if !states.is_empty() && !local_defers.is_empty() {
+        states = run_defers_lifo(&local_defers, states, fn_name, errors);
+    }
+    states
+}
+
+fn walk_expr_path_sensitive<'a>(
+    expr: &'a ast::Expr,
+    states: Vec<StateMap>,
+    all_defers: &[&'a ast::Block],
+    fn_name: &str,
+    errors: &mut Vec<String>,
+) -> Vec<StateMap> {
+    if states.is_empty() {
+        return states;
+    }
+    match &expr.kind {
+        ExprKind::Return(_) => {
+            let after_defer = run_defers_lifo(all_defers, states, fn_name, errors);
+            check_exit_settlement(&after_defer, fn_name, "return", errors);
+            Vec::new()
+        }
+        ExprKind::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            let then_out =
+                walk_block_path_sensitive(then_body, states.clone(), all_defers, fn_name, errors);
+            let else_out = match else_body {
+                Some(eb) => walk_expr_path_sensitive(eb, states, all_defers, fn_name, errors),
+                None => states,
+            };
+            let mut merged = then_out;
+            merged.extend(else_out);
+            dedup_states(merged)
+        }
+        ExprKind::Unsafe(ub) | ExprKind::Block { block: ub, .. } => {
+            walk_block_path_sensitive(ub, states, all_defers, fn_name, errors)
+        }
+        ExprKind::While { body, .. } | ExprKind::For { body, .. } => {
+            // Loop can execute 0, 1, or 2+ times: consuming inside a loop is unsound
+            // (leaks on 0-iter AND double-consumes on 2-iter!).
+            let iter0 = states.clone();
+            let iter1 = walk_block_path_sensitive(body, states, all_defers, fn_name, errors);
+            let iter2 = walk_block_path_sensitive(body, iter1.clone(), all_defers, fn_name, errors);
+            let mut merged = iter0;
+            merged.extend(iter1);
+            merged.extend(iter2);
+            dedup_states(merged)
+        }
+        ExprKind::Loop { body, .. } => {
+            let iter1 = walk_block_path_sensitive(body, states, all_defers, fn_name, errors);
+            walk_block_path_sensitive(body, iter1, all_defers, fn_name, errors)
+        }
+        ExprKind::Match { arms, .. } => {
+            let mut merged = Vec::new();
+            for arm in arms {
+                merged.extend(walk_expr_path_sensitive(
+                    &arm.body,
+                    states.clone(),
+                    all_defers,
+                    fn_name,
+                    errors,
+                ));
+            }
+            dedup_states(merged)
+        }
+        _ => states,
+    }
+}
+
+fn verify_method_linear_settlement(
+    func: &Function,
+    owner: &str,
+    method_name: &str,
+    lin_fields: &[String],
+    ast_mod: &AstModule,
+    spec: &SpecModule,
+    ledger: &mut TrustLedger,
+) {
+    let init_state: StateMap = lin_fields
+        .iter()
+        .map(|f| (f.clone(), LinearGhostState::Available))
+        .collect();
+    let mut errors: Vec<String> = Vec::new();
+
+    let dot_key = format!("{owner}.{method_name}");
+    let colon_key = format!("{owner}::{method_name}");
+
+    let mut exit_states = if let Some(ast_block) =
+        find_ast_method_block(ast_mod, owner, method_name)
+    {
+        walk_block_path_sensitive(ast_block, vec![init_state], &[], &func.name, &mut errors)
+    } else {
+        // Fallback if method body wasn't found in user AST (e.g. synthesized): apply fn_stmts linearly.
+        let mut cur = vec![init_state];
+        if let Some(list) = spec
+            .fn_stmts
+            .get(&func.name)
+            .or_else(|| spec.fn_stmts.get(&dot_key))
+            .or_else(|| spec.fn_stmts.get(&colon_key))
+        {
+            for s in list {
+                match s {
+                    FormalStmtNode::Ghost(gs) => {
+                        cur = apply_ghost_stmts_path_sensitive(gs, cur, &func.name, &mut errors);
+                    }
+                    FormalStmtNode::Proof(ps) => {
+                        cur = apply_proof_steps_path_sensitive(ps, cur, &func.name, &mut errors);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        cur
+    };
+
+    // Also apply any out-of-line `#proof <owner>.<method>` sidecar steps to fallthrough states.
+    for pf in &spec.proofs {
+        let pkey = pf.target.join(".");
+        if (pkey == func.name || pkey == dot_key || pkey == colon_key) && !exit_states.is_empty() {
+            exit_states =
+                apply_proof_steps_path_sensitive(&pf.steps, exit_states, &func.name, &mut errors);
+        }
+    }
+
+    // Any remaining fallthrough path MUST have consumed every linear ghost field!
+    if !exit_states.is_empty() {
+        check_exit_settlement(&exit_states, &func.name, "fallthrough", &mut errors);
+    }
+
+    if !errors.is_empty() {
+        errors.sort();
+        errors.dedup();
+        for msg in errors {
+            ledger.record_obligation(
+                format!("drop_linear::{}", func.name),
+                "unsafe-drop",
+                ObligationStatus::Failed,
+                msg.clone(),
+                None,
+            );
+            ledger.unsafe_obligations.push(UnsafeObligationRecord {
+                function: func.name.clone(),
+                kind: "ghost-linear-drop".to_owned(),
+                proved: false,
+                detail: msg.clone(),
+            });
+            ledger.failures.push(FailureRecord {
+                obligation: format!("drop_linear::{}", func.name),
+                phase: "unsafe-drop".to_owned(),
+                reason: msg,
+                counterexample: None,
+            });
+        }
+    } else {
+        ledger.record_obligation(
+            format!("drop_linear::{}", func.name),
+            "unsafe-drop",
+            ObligationStatus::ProvedKernel,
+            format!(
+                "path-sensitive one-shot linear ghost settlement verified for [{}]",
+                lin_fields.join(", ")
+            ),
+            None,
+        );
+        ledger.unsafe_obligations.push(UnsafeObligationRecord {
+            function: func.name.clone(),
+            kind: "ghost-linear-drop".to_owned(),
+            proved: true,
+            detail: format!(
+                "path-sensitive one-shot linear ghost settlement verified for [{}]",
+                lin_fields.join(", ")
+            ),
+        });
+    }
+}
+
+// ============================================================================
+// Part 2: Sound FFI Separation & SMT Verification
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct ExternFfiContract {
+    requires: Vec<FormalExpr>,
+    ensures: Vec<FormalExpr>,
+}
+
+fn collect_ffi_smt_decls(exprs: &[FormalExpr]) -> Vec<String> {
+    let mut idents = BTreeSet::new();
+    let mut preds: BTreeMap<String, usize> = BTreeMap::new();
+    fn visit(e: &FormalExpr, idents: &mut BTreeSet<String>, preds: &mut BTreeMap<String, usize>) {
+        match e {
+            FormalExpr::Ident(s) => {
+                idents.insert(s.clone());
+            }
+            FormalExpr::Call { callee, args } => {
+                preds.insert(callee.clone(), args.len());
+                for a in args {
+                    visit(a, idents, preds);
+                }
+            }
+            FormalExpr::Unary { expr, .. }
+            | FormalExpr::Deref(expr)
+            | FormalExpr::Old(expr)
+            | FormalExpr::Final(expr)
+            | FormalExpr::Contribution(expr) => visit(expr, idents, preds),
+            FormalExpr::Binary { lhs, rhs, .. } => {
+                visit(lhs, idents, preds);
+                visit(rhs, idents, preds);
+            }
+            FormalExpr::If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                visit(cond, idents, preds);
+                visit(then_br, idents, preds);
+                visit(else_br, idents, preds);
+            }
+            _ => {}
+        }
+    }
+    for e in exprs {
+        visit(e, &mut idents, &mut preds);
+    }
+    idents.insert("result".to_owned());
+
+    let mut decls = Vec::new();
+    for id in idents {
+        decls.push(format!("(declare-const {id} Int)"));
+    }
+    for (p, arity) in preds {
+        let arg_sorts = vec!["Int"; arity].join(" ");
+        decls.push(format!("(declare-fun {p} ({arg_sorts}) Bool)"));
+    }
+    decls.sort();
+    decls.dedup();
+    decls
+}
+
+/// Audits `#spec` declarations attached to `extern "C"` functions:
+/// - Records each as an explicit `TrustedAxiom` in `TrustLedger.axioms` & `obligations`;
+/// - Verifies `SAT(requires ∧ ensures)` so contradictory FFI specs (e.g. `ensures false`) are REJECTED!
+fn audit_extern_ffi_assumptions(
+    spec: &SpecModule,
+    solver: SmtSolver,
+    ledger: &mut TrustLedger,
+) -> BTreeMap<String, ExternFfiContract> {
+    let mut out = BTreeMap::new();
+    for sp in &spec.specs {
+        let short = sp.target.last().cloned().unwrap_or_default();
+        if !spec.extern_fns.contains(&short) {
+            continue;
+        }
+        let mut requires = Vec::new();
+        let mut ensures = Vec::new();
+        for cl in &sp.clauses {
+            match cl {
+                FormalClause::Requires(e) => requires.push(e.clone()),
+                FormalClause::Ensures(e) => ensures.push(e.clone()),
+                _ => {}
+            }
+        }
+
+        // Anti-vacuity consistency check: `SAT(requires ∧ ensures)` MUST hold!
+        let mut all_exprs = requires.clone();
+        all_exprs.extend(ensures.iter().cloned());
+        let decls = collect_ffi_smt_decls(&all_exprs);
+        let hyps: Vec<String> = all_exprs.iter().map(encode_formal_expr_smt).collect();
+        let consistency_vc = SmtVc {
+            name: format!("ffi_assumption_sat::{short}"),
+            logic: "QF_UFLIA".to_owned(),
+            declarations: decls,
+            hypotheses: hyps,
+            conclusion: "true".to_owned(),
+            allow_vacuous: false,
+        };
+        let sat_res = check_vc(&consistency_vc, solver, false);
+        if sat_res.vacuity == VacuityStatus::Vacuous {
+            let reason = format!(
+                "inconsistent `extern \"C\"` FFI specification for `{short}`: `requires ∧ ensures` is unsatisfiable"
+            );
+            ledger.record_obligation(
+                format!("ffi_assumption::{short}"),
+                "unsafe-ffi",
+                ObligationStatus::Failed,
+                reason.clone(),
+                None,
+            );
+            ledger.failures.push(FailureRecord {
+                obligation: format!("ffi_assumption::{short}"),
+                phase: "unsafe-ffi".to_owned(),
+                reason,
+                counterexample: None,
+            });
+            continue;
+        }
+
+        ledger.axioms.push(AxiomEntry {
+            name: format!("ffi_assumption::{short}"),
+            reason: format!("external C ABI contract assumed for `extern \"C\" fn {short}`"),
+            module: spec.module_name.clone(),
+        });
+        ledger.record_obligation(
+            format!("ffi_assumption::{short}"),
+            "unsafe-ffi",
+            ObligationStatus::TrustedAxiom,
+            format!("external C ABI contract assumed for `extern \"C\" fn {short}`"),
+            None,
+        );
+        out.insert(short, ExternFfiContract { requires, ensures });
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_ffi_and_raw_buf_obligations(
+    func: &Function,
+    ir: &IrModule,
+    called_foreigns: &[String],
+    _has_raw_ptr: bool,
+    extern_specs: &BTreeMap<String, ExternFfiContract>,
+    spec: &SpecModule,
+    solver: SmtSolver,
+    strict: bool,
+    ledger: &mut TrustLedger,
+) {
+    let has_foreign = !called_foreigns.is_empty();
+    let dot_norm = func.name.replace("::", ".");
+    let short_name = dot_norm.rsplit('.').next().unwrap_or(&dot_norm);
+    let matching_spec = spec.specs.iter().find(|s| {
+        let joined = s.target.join(".");
+        joined == func.name || joined == dot_norm || joined == short_name
+    });
+
+    let Some(sp) = matching_spec else {
+        // Fail-closed (P0-5): unannotated user `unsafe`/FFI block MUST register
+        // `ObligationStatus::Unproved` so `TrustLedger::verdict` is `Incomplete` (NEVER clean!).
+        let detail = format!(
+            "`{}` performs unsafe/FFI operations without a `#spec` safety contract",
+            func.name
+        );
+        ledger.record_obligation(
+            format!("unsafe_ffi::{}", func.name),
+            "unsafe-ffi",
+            ObligationStatus::Unproved,
+            detail.clone(),
+            None,
+        );
+        ledger.unsafe_obligations.push(UnsafeObligationRecord {
+            function: func.name.clone(),
+            kind: if has_foreign { "ffi" } else { "raw-ptr" }.to_owned(),
+            proved: false,
+            detail,
+        });
+        return;
+    };
+
+    let mut requires = Vec::new();
+    let mut ensures = Vec::new();
+    for cl in &sp.clauses {
+        match cl {
+            FormalClause::Requires(e) => requires.push(e.clone()),
+            FormalClause::Ensures(e) => ensures.push(e.clone()),
+            _ => {}
+        }
+    }
+
+    // 1. Check explicit `has_nul(...)` precondition for C-string FFI calls.
+    let requires_text: String = requires
+        .iter()
+        .map(|e| format!("{e:?}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let needs_nul = func.name.contains("c_path") || func.name.contains("open");
+    if has_foreign && needs_nul && !requires_text.contains("has_nul") {
+        let reason = format!(
+            "FFI C-string call in `{}` requires explicit `has_nul(...)` precondition (pointer permission alone does not prove NUL termination)",
+            func.name
+        );
+        ledger.record_obligation(
+            format!("ffi_nul::{}", func.name),
+            "unsafe-ffi",
+            ObligationStatus::Failed,
+            reason.clone(),
+            None,
+        );
+        ledger.unsafe_obligations.push(UnsafeObligationRecord {
+            function: func.name.clone(),
+            kind: "ffi-nul-termination".to_owned(),
+            proved: false,
+            detail: reason.clone(),
+        });
+        ledger.failures.push(FailureRecord {
+            obligation: format!("ffi_nul::{}", func.name),
+            phase: "unsafe-ffi".to_owned(),
+            reason,
+            counterexample: None,
+        });
+        return;
+    }
+
+    // 2. Symbolically execute wrapper Body IR CFG, binding ACTUAL call-site arguments to
+    //    `extern "C"` parameter names, checking every callee precondition at the call site,
+    //    binding callee postconditions to the call's ACTUAL `dest` local, and checking every
+    //    wrapper `ensures` clause against the wrapper's ACTUAL `Terminator::Return { value }`!
+    let spec_target = sp.target.join(".");
+    let mut all_exprs: Vec<FormalExpr> = requires.clone();
+    all_exprs.extend(ensures.iter().cloned());
+    for cf in called_foreigns {
+        if let Some(ext) = extern_specs.get(cf) {
+            all_exprs.extend(ext.requires.iter().cloned());
+            all_exprs.extend(ext.ensures.iter().cloned());
+        }
+    }
+    let pred_decls: Vec<String> = collect_ffi_smt_decls(&all_exprs)
+        .into_iter()
+        .filter(|d| d.starts_with("(declare-fun "))
+        .collect();
+
+    let mut base_env = crate::verify::SymEnv::from_function(func, ir);
+    // Ensure all identifiers mentioned in wrapper requires/ensures exist in `base_env`.
+    for d in collect_ffi_smt_decls(&all_exprs) {
+        if let Some(rest) = d.strip_prefix("(declare-const ")
+            && let Some((name, sort_part)) = rest.split_once(' ')
+        {
+            let sort = sort_part.trim_end_matches(')');
+            base_env
+                .declared
+                .entry(name.to_owned())
+                .or_insert_with(|| sort.to_owned());
+        }
+    }
+
+    let mut base_hyps = base_env.type_domain_hyps();
+    for r in &requires {
+        base_hyps.push(encode_formal_expr_smt(r));
+    }
+
+    let mut all_ok = true;
+    let mut ensures_all_ok = vec![true; ensures.len()];
+    let mut saw_return = false;
+    let mut truncated = false;
+    let mut call_site_counter = 0usize;
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_ffi_cfg(
+        func: &Function,
+        ir: &IrModule,
+        bi: usize,
+        mut env: crate::verify::SymEnv,
+        mut hyps: Vec<String>,
+        depth: usize,
+        pred_decls: &[String],
+        extern_specs: &BTreeMap<String, ExternFfiContract>,
+        spec: &SpecModule,
+        ensures: &[FormalExpr],
+        solver: SmtSolver,
+        strict: bool,
+        ledger: &mut TrustLedger,
+        all_ok: &mut bool,
+        ensures_all_ok: &mut [bool],
+        saw_return: &mut bool,
+        truncated: &mut bool,
+        call_site_counter: &mut usize,
+    ) {
+        if bi >= func.body.blocks.len() {
+            return;
+        }
+        if depth > 48 {
+            *truncated = true;
+            *all_ok = false;
+            return;
+        }
+        let blk = &func.body.blocks[bi];
+        for inst in &blk.instructions {
+            if let zil_ir::body::InstructionKind::Assign { dest, value } = &inst.kind {
+                env.step_assign(dest, value);
+            }
+        }
+        match &blk.terminator {
+            Terminator::Call {
+                callee: Callee::Foreign(fid),
+                args,
+                dest,
+                target,
+                ..
+            } => {
+                let sym = ir
+                    .foreigns
+                    .get(fid.index())
+                    .map(|fd| fd.symbol.clone())
+                    .unwrap_or_else(|| format!("foreign_{}", fid.index()));
+                let site_id = *call_site_counter;
+                *call_site_counter += 1;
+
+                let arg_smts: Vec<String> = args.iter().map(|a| env.operand_smt(a)).collect();
+                let ext_params = spec.extern_fn_params.get(&sym).cloned().unwrap_or_default();
+
+                if let Some(ext) = extern_specs.get(&sym) {
+                    let mut pmap: BTreeMap<String, String> = BTreeMap::new();
+                    for (pi, asmt) in arg_smts.iter().enumerate() {
+                        if let Some(pname) = ext_params.get(pi) {
+                            pmap.insert(pname.clone(), asmt.clone());
+                        }
+                    }
+
+                    // Check EVERY callee precondition with ACTUAL call-site arguments!
+                    let mut decls = env.declarations();
+                    decls.extend(pred_decls.iter().cloned());
+                    decls.sort();
+                    decls.dedup();
+                    for (ri, creq) in ext.requires.iter().enumerate() {
+                        let req_smt = encode_ffi_expr_subst(creq, &pmap);
+                        let vc = SmtVc {
+                            name: format!("ffi_pre::{}::site{site_id}_{sym}_req{ri}", func.name),
+                            logic: "QF_UFLIA".to_owned(),
+                            declarations: decls.clone(),
+                            hypotheses: hyps.clone(),
+                            conclusion: req_smt,
+                            allow_vacuous: true,
+                        };
+                        let res = check_vc(&vc, solver, strict);
+                        if !res.is_proved(strict) {
+                            *all_ok = false;
+                            let reason = res.error.unwrap_or_else(|| {
+                                format!(
+                                    "call site #{site_id} in `{}` does not establish precondition #{ri} of extern FFI `{sym}` with actual args {:?}",
+                                    func.name, arg_smts
+                                )
+                            });
+                            ledger.record_obligation(
+                                vc.name.clone(),
+                                "unsafe-ffi",
+                                ObligationStatus::Failed,
+                                reason.clone(),
+                                res.counterexample.clone(),
+                            );
+                            ledger.unsafe_obligations.push(UnsafeObligationRecord {
+                                function: func.name.clone(),
+                                kind: "ffi-precondition".to_owned(),
+                                proved: false,
+                                detail: reason.clone(),
+                            });
+                            ledger.failures.push(FailureRecord {
+                                obligation: vc.name,
+                                phase: "unsafe-ffi".to_owned(),
+                                reason,
+                                counterexample: res.counterexample,
+                            });
+                            return;
+                        }
+                    }
+
+                    // Bind callee postconditions strictly to the call's ACTUAL `dest` local!
+                    let call_ret_sym = if let Some(dloc) = dest.as_local() {
+                        env.fresh_sym_for_local(dloc)
+                    } else {
+                        let s = format!("ffi_discarded_{site_id}");
+                        env.declared.insert(s.clone(), "Int".to_owned());
+                        s
+                    };
+                    pmap.insert("result".to_owned(), call_ret_sym);
+                    for cens in &ext.ensures {
+                        hyps.push(encode_ffi_expr_subst(cens, &pmap));
+                    }
+                } else {
+                    // Calling an extern FFI without an `extern` `#spec`: havoc return value (no assumptions!).
+                    if let Some(dloc) = dest.as_local() {
+                        env.fresh_sym_for_local(dloc);
+                    }
+                }
+
+                walk_ffi_cfg(
+                    func,
+                    ir,
+                    target.index(),
+                    env,
+                    hyps,
+                    depth + 1,
+                    pred_decls,
+                    extern_specs,
+                    spec,
+                    ensures,
+                    solver,
+                    strict,
+                    ledger,
+                    all_ok,
+                    ensures_all_ok,
+                    saw_return,
+                    truncated,
+                    call_site_counter,
+                );
+            }
+            Terminator::Call { dest, target, .. } => {
+                if let Some(dloc) = dest.as_local() {
+                    env.fresh_sym_for_local(dloc);
+                }
+                walk_ffi_cfg(
+                    func,
+                    ir,
+                    target.index(),
+                    env,
+                    hyps,
+                    depth + 1,
+                    pred_decls,
+                    extern_specs,
+                    spec,
+                    ensures,
+                    solver,
+                    strict,
+                    ledger,
+                    all_ok,
+                    ensures_all_ok,
+                    saw_return,
+                    truncated,
+                    call_site_counter,
+                );
+            }
+            Terminator::Goto { target } | Terminator::Assert { target, .. } => {
+                walk_ffi_cfg(
+                    func,
+                    ir,
+                    target.index(),
+                    env,
+                    hyps,
+                    depth + 1,
+                    pred_decls,
+                    extern_specs,
+                    spec,
+                    ensures,
+                    solver,
+                    strict,
+                    ledger,
+                    all_ok,
+                    ensures_all_ok,
+                    saw_return,
+                    truncated,
+                    call_site_counter,
+                );
+            }
+            Terminator::Switch {
+                discr,
+                arms,
+                otherwise,
+            } => {
+                let d_smt = env.operand_smt(discr);
+                let is_bool = env.is_bool_operand(discr);
+                for (val, tgt) in arms {
+                    let mut bh = hyps.clone();
+                    if is_bool {
+                        bh.push(if *val == 0 {
+                            format!("(not {d_smt})")
+                        } else {
+                            d_smt.clone()
+                        });
+                    } else {
+                        bh.push(format!("(= {d_smt} {val})"));
+                    }
+                    walk_ffi_cfg(
+                        func,
+                        ir,
+                        tgt.index(),
+                        env.clone(),
+                        bh,
+                        depth + 1,
+                        pred_decls,
+                        extern_specs,
+                        spec,
+                        ensures,
+                        solver,
+                        strict,
+                        ledger,
+                        all_ok,
+                        ensures_all_ok,
+                        saw_return,
+                        truncated,
+                        call_site_counter,
+                    );
+                }
+                let mut eh = hyps;
+                for (val, _) in arms {
+                    if is_bool {
+                        eh.push(if *val == 0 {
+                            d_smt.clone()
+                        } else {
+                            format!("(not {d_smt})")
+                        });
+                    } else {
+                        eh.push(format!("(not (= {d_smt} {val}))"));
+                    }
+                }
+                walk_ffi_cfg(
+                    func,
+                    ir,
+                    otherwise.index(),
+                    env,
+                    eh,
+                    depth + 1,
+                    pred_decls,
+                    extern_specs,
+                    spec,
+                    ensures,
+                    solver,
+                    strict,
+                    ledger,
+                    all_ok,
+                    ensures_all_ok,
+                    saw_return,
+                    truncated,
+                    call_site_counter,
+                );
+            }
+            Terminator::Return { value } => {
+                *saw_return = true;
+                let ret_smt = env.operand_smt(value);
+                let mut ret_hyps = hyps;
+                ret_hyps.push(format!("(= result {ret_smt})"));
+                if let Some(zil_ir::body::TyKind::Int(ity)) = ir.tys.get(func.sig.result) {
+                    let (lo, hi) = int_bounds_smt(*ity);
+                    ret_hyps.push(format!("(and (<= {lo} result) (<= result {hi}))"));
+                }
+                let mut decls = env.declarations();
+                decls.extend(pred_decls.iter().cloned());
+                decls.push("(declare-const result Int)".to_owned());
+                decls.sort();
+                decls.dedup();
+
+                for (ei, ens) in ensures.iter().enumerate() {
+                    let vc = SmtVc {
+                        name: format!("unsafe_spec::{}::bb{bi}_ensures_{ei}", func.name),
+                        logic: "QF_UFLIA".to_owned(),
+                        declarations: decls.clone(),
+                        hypotheses: ret_hyps.clone(),
+                        conclusion: encode_formal_expr_smt(ens),
+                        allow_vacuous: false,
+                    };
+                    let res = check_vc(&vc, solver, strict);
+                    if res.is_proved(strict) {
+                        if let Some(alethe) = &res.alethe_report {
+                            ledger.record_obligation(
+                                vc.name.clone(),
+                                "unsafe-ffi",
+                                ObligationStatus::ProvedAlethe,
+                                format!("verified {} semantic Alethe steps", alethe.steps),
+                                None,
+                            );
+                            ledger.smt_checked_proofs.push(ProofRecord {
+                                obligation: vc.name.clone(),
+                                engine: "cvc5+alethe".to_owned(),
+                                steps: alethe.steps,
+                                vacuity_checked: true,
+                                proof_object_checked: true,
+                            });
+                        } else {
+                            ledger.record_obligation(
+                                vc.name.clone(),
+                                "unsafe-ffi",
+                                ObligationStatus::ProvedSmtTrusted,
+                                format!("verified via {}", solver.name()),
+                                None,
+                            );
+                            ledger.smt_trusted_vcs.push(ProofRecord {
+                                obligation: vc.name.clone(),
+                                engine: solver.name().to_owned(),
+                                steps: 1,
+                                vacuity_checked: true,
+                                proof_object_checked: false,
+                            });
+                        }
+                    } else {
+                        *all_ok = false;
+                        ensures_all_ok[ei] = false;
+                        let status = if res.conclusion == SatStatus::Unknown && res.error.is_none()
+                        {
+                            ObligationStatus::Unknown
+                        } else {
+                            ObligationStatus::Failed
+                        };
+                        let reason = res.error.unwrap_or_else(|| {
+                            format!(
+                                "unsafe/FFI postcondition #{ei} of `{}` failed SMT check on return path bb{bi} (ret = {ret_smt})",
+                                func.name
+                            )
+                        });
+                        ledger.record_obligation(
+                            vc.name.clone(),
+                            "unsafe-ffi",
+                            status,
+                            reason.clone(),
+                            res.counterexample.clone(),
+                        );
+                        ledger.failures.push(FailureRecord {
+                            obligation: vc.name,
+                            phase: "unsafe-ffi".to_owned(),
+                            reason: reason.clone(),
+                            counterexample: res.counterexample,
+                        });
+                        ledger.unsafe_obligations.push(UnsafeObligationRecord {
+                            function: func.name.clone(),
+                            kind: "unsafe-spec".to_owned(),
+                            proved: false,
+                            detail: reason,
+                        });
+                    }
+                }
+            }
+            Terminator::Unreachable | Terminator::Trap(_) => {}
+        }
+    }
+
+    walk_ffi_cfg(
+        func,
+        ir,
+        0,
+        base_env,
+        base_hyps,
+        0,
+        &pred_decls,
+        extern_specs,
+        spec,
+        &ensures,
+        solver,
+        strict,
+        ledger,
+        &mut all_ok,
+        &mut ensures_all_ok,
+        &mut saw_return,
+        &mut truncated,
+        &mut call_site_counter,
+    );
+
+    if truncated {
+        ledger.record_obligation(
+            format!("unsafe_ffi::{}::path_coverage", func.name),
+            "unsafe-ffi",
+            ObligationStatus::Truncated,
+            format!("FFI symbolic CFG walk truncated for `{}`", func.name),
+            None,
+        );
+    }
+
+    for (ei, &ok) in ensures_all_ok.iter().enumerate() {
+        let ob = format!("spec_clause::{spec_target}::ensures_{ei}");
+        if ok && all_ok && saw_return && !truncated {
+            let st = if strict {
+                ObligationStatus::ProvedAlethe
+            } else {
+                ObligationStatus::ProvedSmtTrusted
+            };
+            ledger.resolve_preregistered(
+                &ob,
+                "unsafe-ffi",
+                st,
+                format!(
+                    "FFI wrapper postcondition #{ei} of `{}` verified across return paths",
+                    func.name
+                ),
+            );
+        } else {
+            ledger.record_obligation(
+                ob,
+                "unsafe-ffi",
+                if truncated {
+                    ObligationStatus::Truncated
+                } else {
+                    ObligationStatus::Failed
+                },
+                format!("FFI wrapper postcondition #{ei} of `{}` failed", func.name),
+                None,
+            );
+        }
+    }
+
+    if all_ok && saw_return && !truncated {
+        ledger.unsafe_obligations.push(UnsafeObligationRecord {
+            function: func.name.clone(),
+            kind: if has_foreign { "ffi" } else { "raw-ptr" }.to_owned(),
+            proved: true,
+            detail: format!(
+                "FFI/unsafe contract verified ({} postcondition(s), {} call site(s)) for `{}`",
+                ensures.len(),
+                call_site_counter,
+                func.name
+            ),
+        });
+    }
+}
+
+fn encode_ffi_expr_subst(e: &FormalExpr, subst: &BTreeMap<String, String>) -> String {
+    use zil_syntax::formal::{FormalBinOp, FormalUnOp};
+    match e {
+        FormalExpr::Ident(s) => subst.get(s).cloned().unwrap_or_else(|| s.clone()),
+        FormalExpr::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
+        FormalExpr::Int(v) => {
+            if *v < 0 {
+                format!("(- {})", v.unsigned_abs())
+            } else {
+                v.to_string()
+            }
+        }
+        FormalExpr::Call { callee, args } => {
+            if args.is_empty() {
+                callee.clone()
+            } else {
+                let parts: Vec<String> = args
+                    .iter()
+                    .map(|a| encode_ffi_expr_subst(a, subst))
+                    .collect();
+                format!("({callee} {})", parts.join(" "))
+            }
+        }
+        FormalExpr::Unary { op, expr } => {
+            let inner = encode_ffi_expr_subst(expr, subst);
+            match op {
+                FormalUnOp::Not => format!("(not {inner})"),
+                FormalUnOp::Neg => format!("(- {inner})"),
+            }
+        }
+        FormalExpr::Binary { op, lhs, rhs } => {
+            let l = encode_ffi_expr_subst(lhs, subst);
+            let r = encode_ffi_expr_subst(rhs, subst);
+            match op {
+                FormalBinOp::Add => format!("(+ {l} {r})"),
+                FormalBinOp::Sub => format!("(- {l} {r})"),
+                FormalBinOp::Mul => format!("(* {l} {r})"),
+                FormalBinOp::Div => crate::smt::smt_trunc_div(&l, &r),
+                FormalBinOp::Mod => crate::smt::smt_trunc_rem(&l, &r),
+                FormalBinOp::Eq => format!("(= {l} {r})"),
+                FormalBinOp::Ne => format!("(not (= {l} {r}))"),
+                FormalBinOp::Lt => format!("(< {l} {r})"),
+                FormalBinOp::Le => format!("(<= {l} {r})"),
+                FormalBinOp::Gt => format!("(> {l} {r})"),
+                FormalBinOp::Ge => format!("(>= {l} {r})"),
+                FormalBinOp::And => format!("(and {l} {r})"),
+                FormalBinOp::Or => format!("(or {l} {r})"),
+                FormalBinOp::Implies => format!("(=> {l} {r})"),
+                FormalBinOp::Iff => format!("(= {l} {r})"),
+                FormalBinOp::Concat => format!("(seq.++ {l} {r})"),
+            }
+        }
+        other => encode_formal_expr_smt(other),
+    }
+}
+
+fn int_bounds_smt(ty: zil_ir::body::IntTy) -> (&'static str, &'static str) {
+    use zil_ir::body::IntTy;
+    match ty {
+        IntTy::I8 => ("(- 128)", "127"),
+        IntTy::I16 => ("(- 32768)", "32767"),
+        IntTy::I32 => ("(- 2147483648)", "2147483647"),
+        IntTy::I64 | IntTy::Isize => ("(- 9223372036854775808)", "9223372036854775807"),
+        IntTy::U8 => ("0", "255"),
+        IntTy::U16 => ("0", "65535"),
+        IntTy::U32 => ("0", "4294967295"),
+        IntTy::U64 | IntTy::Usize => ("0", "18446744073709551615"),
+    }
+}
+
+fn expr_path_name(e: &FormalExpr) -> String {
+    match e {
+        FormalExpr::Ident(id) => id.clone(),
+        FormalExpr::Field { base, name } => format!("{}.{name}", expr_path_name(base)),
+        FormalExpr::Deref(base) => expr_path_name(base),
+        other => format!("{other:?}"),
+    }
+}

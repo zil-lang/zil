@@ -65,6 +65,10 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y g++ zstd binutils libzstd1 libxml2 zlib1g
           fi
+          if ! command -v z3 >/dev/null 2>&1 || ! command -v cvc5 >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends z3 cvc5
+          fi
           if [ ! -f "$LLVM_PREFIX/install-receipt.json" ]; then
             rm -rf "$LLVM_PREFIX"
             mkdir -p "$(dirname "$LLVM_PREFIX")"

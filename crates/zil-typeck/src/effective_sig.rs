@@ -1526,6 +1526,7 @@ pub fn extract_effective_signature(
                 | ast::ItemKind::Meta(
                     ast::MetaItem::Spec { .. }
                     | ast::MetaItem::Proof { .. }
+                    | ast::MetaItem::Formal(_)
                     | ast::MetaItem::Emit(_),
                 ) => {}
             }

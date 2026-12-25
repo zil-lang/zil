@@ -716,7 +716,9 @@ pub fn extract_formal_interface(
             ast::ItemKind::Meta(ast::MetaItem::Emit(expr)) => {
                 collect_expr_trust_blocks("#emit", expr, trust_obligations);
             }
-            ast::ItemKind::Import(_) | ast::ItemKind::TypeAlias(_) => {}
+            ast::ItemKind::Import(_)
+            | ast::ItemKind::TypeAlias(_)
+            | ast::ItemKind::Meta(ast::MetaItem::Formal(_)) => {}
         }
     }
 
@@ -929,6 +931,7 @@ fn collect_block_trust_blocks(owner: &str, b: &ast::Block, out: &mut Vec<TrustOb
                     collect_block_trust_blocks(owner, body, out);
                 }
                 ast::MetaStatement::Emit(e) => collect_expr_trust_blocks(owner, e, out),
+                ast::MetaStatement::Formal(_) => {}
             },
         }
     }

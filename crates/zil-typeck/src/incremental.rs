@@ -1410,8 +1410,9 @@ fn hash_fn_signature(
     hash_attrs(h, attrs, src);
     hash_str(h, &f.name);
     hash_generic_params(h, &f.generics, src);
-    h.update(&(f.params.len() as u64).to_le_bytes());
-    for p in &f.params {
+    let runtime_params: Vec<&ast::Param> = f.params.iter().filter(|p| !p.ghost).collect();
+    h.update(&(runtime_params.len() as u64).to_le_bytes());
+    for p in runtime_params {
         hash_str(h, &p.name);
         hash_attrs(h, &p.attributes, src);
         hash_type_ref(h, &p.ty, src);
@@ -1475,7 +1476,10 @@ fn hash_fn_signature(
     // always re-run the authoritative THIR + `zil-semantics` + `zil-check` verification.
     let has_scope_effects = encl_has_scope_generic
         || has_scope_generics(&f.generics)
-        || f.params.iter().any(|p| type_ref_mentions_scope(&p.ty))
+        || f.params
+            .iter()
+            .filter(|p| !p.ghost)
+            .any(|p| type_ref_mentions_scope(&p.ty))
         || f.return_type.as_ref().is_some_and(type_ref_mentions_scope)
         || f.with_contract
             .as_ref()
@@ -1483,13 +1487,17 @@ fn hash_fn_signature(
     let has_non_scalar_param = f
         .params
         .iter()
+        .filter(|p| !p.ghost)
         .any(|p| !type_ref_is_primitive_scalar(&p.ty));
     let may_pin_across_suspend =
         (body_has_suspend || has_inv_params || has_inv_methods) && has_non_scalar_param;
     let may_return_borrowed_payload = f.return_type.as_ref().is_some_and(|rt| {
         !type_ref_is_primitive_scalar(rt)
             && (type_ref_may_carry_borrow(rt)
-                || f.params.iter().any(|p| type_ref_may_carry_borrow(&p.ty)))
+                || f.params
+                    .iter()
+                    .filter(|p| !p.ghost)
+                    .any(|p| type_ref_may_carry_borrow(&p.ty)))
     });
     let needs_body_for_effects =
         has_scope_effects || may_pin_across_suspend || may_return_borrowed_payload;
@@ -1560,8 +1568,9 @@ fn hash_aggregate(
     hash_attrs(h, attrs, src);
     hash_str(h, &agg.name);
     hash_generic_params(h, &agg.generics, src);
-    h.update(&(agg.fields.len() as u64).to_le_bytes());
-    for f in &agg.fields {
+    let runtime_fields: Vec<&ast::Field> = agg.fields.iter().filter(|f| !f.ghost).collect();
+    h.update(&(runtime_fields.len() as u64).to_le_bytes());
+    for f in runtime_fields {
         hash_field(h, f, src);
     }
     let mut encl = Vec::new();
@@ -1573,8 +1582,22 @@ fn hash_aggregate(
     let encl_scope = has_scope_generics(&agg.generics);
     // Include candidate-selection headers for private inline methods (shadowing affects
     // external method lookup -> `E-VISIBILITY`) while keeping their bodies isolated.
-    h.update(&(agg.methods.len() as u64).to_le_bytes());
-    for m in &agg.methods {
+    let runtime_methods: Vec<&ast::Item> = agg
+        .methods
+        .iter()
+        .filter(|m| {
+            !matches!(
+                m.kind,
+                ast::ItemKind::Meta(
+                    ast::MetaItem::Formal(_)
+                        | ast::MetaItem::Spec { .. }
+                        | ast::MetaItem::Proof { .. }
+                )
+            )
+        })
+        .collect();
+    h.update(&(runtime_methods.len() as u64).to_le_bytes());
+    for m in runtime_methods {
         if let ast::ItemKind::Function(f) = &m.kind {
             if !m.public {
                 hash_private_method_shadow_header(h, f, m.public);
@@ -1961,8 +1984,9 @@ fn module_export_signature_fp_inner(
                     priv_callees,
                 );
             }
-            ast::ItemKind::Meta(ast::MetaItem::Proof { .. }) => {
-                // Private `#proof` anchors never alter runtime ABI or public export signatures.
+            ast::ItemKind::Meta(ast::MetaItem::Proof { .. } | ast::MetaItem::Formal(_)) => {
+                // Private `#proof` anchors and formal declarations never alter runtime ABI
+                // or public runtime export signatures.
             }
             ast::ItemKind::Meta(ast::MetaItem::Spec { name, assume, .. }) => {
                 if item.public || *assume {
@@ -1988,7 +2012,9 @@ fn module_export_signature_fp_inner(
 fn module_has_comptime(ast_mod: &ast::Module) -> bool {
     for item in &ast_mod.items {
         match &item.kind {
-            ast::ItemKind::Meta(ast::MetaItem::Spec { .. } | ast::MetaItem::Proof { .. }) => {}
+            ast::ItemKind::Meta(
+                ast::MetaItem::Spec { .. } | ast::MetaItem::Proof { .. } | ast::MetaItem::Formal(_),
+            ) => {}
             ast::ItemKind::Meta(
                 ast::MetaItem::If { .. } | ast::MetaItem::For { .. } | ast::MetaItem::Emit(_),
             ) => return true,
@@ -2072,6 +2098,7 @@ fn stmt_has_comptime(stmt: &ast::Stmt) -> bool {
             expr_has_comptime(e)
         }
         ast::StmtKind::Empty => false,
+        ast::StmtKind::Meta(ast::MetaStatement::Formal(_)) => false,
         ast::StmtKind::Meta(_) => true,
     }
 }

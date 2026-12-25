@@ -172,6 +172,30 @@ pub fn lower_program_incremental(
     ct: Option<&mut dyn ConstEvaluator>,
     baseline: Option<IncrementalBaseline<'_>>,
 ) -> Result<Lowered, Vec<Diagnostic>> {
+    let any_formal = modules.iter().any(|m| m.ast.has_formal_or_ghost);
+    let owned_stripped: Vec<Option<ast::Module>>;
+    let stripped_inputs: Vec<ModuleInput<'_>>;
+    let modules: &[ModuleInput<'_>] = if any_formal {
+        owned_stripped = modules
+            .iter()
+            .map(|m| {
+                m.ast
+                    .has_formal_or_ghost
+                    .then(|| zil_syntax::strip_formal_and_ghost(m.ast))
+            })
+            .collect();
+        stripped_inputs = modules
+            .iter()
+            .zip(&owned_stripped)
+            .map(|(m, ast)| ModuleInput {
+                path: m.path.clone(),
+                ast: ast.as_ref().unwrap_or(m.ast),
+            })
+            .collect();
+        &stripped_inputs
+    } else {
+        modules
+    };
     let mut types = ty::Types::default();
     let mut diags = Vec::new();
     let items = items::collect_program(modules, &mut types, &mut diags);
