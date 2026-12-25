@@ -637,10 +637,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 self.cur = next;
             }
             ExprKind::CellSet { cell, value } => {
-                let mut cell_op = self.operand(cell);
-                if !Self::expr_is_pure_read(value) && is_place(&cell.kind) {
-                    cell_op = self.snapshot_operand(cell, cell_op);
-                }
+                let cell_op = self.eval_operand_before(cell, std::slice::from_ref(value.as_ref()));
                 let val_op = self.operand(value);
                 let next = self.new_block(span);
                 self.terminate(
@@ -656,10 +653,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 self.cur = next;
             }
             ExprKind::CellReplace { cell, value } => {
-                let mut cell_op = self.operand(cell);
-                if !Self::expr_is_pure_read(value) && is_place(&cell.kind) {
-                    cell_op = self.snapshot_operand(cell, cell_op);
-                }
+                let cell_op = self.eval_operand_before(cell, std::slice::from_ref(value.as_ref()));
                 let val_op = self.operand(value);
                 let next = self.new_block(span);
                 self.terminate(
@@ -694,7 +688,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 if matches!(self.mono.types.data(inner_ty), TyData::FnPtr { .. }) {
                     let args_may_mutate = args.iter().any(|a| !Self::expr_is_pure_read(a));
                     let mut target_fn = if deref_count == 0 {
-                        self.operand(closure)
+                        self.eval_operand_before(closure, args)
                     } else {
                         let mut place = self.place_pinned(closure, args_may_mutate);
                         for _ in 0..deref_count {
@@ -702,7 +696,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         }
                         Operand::Copy(place)
                     };
-                    if args_may_mutate && (deref_count > 0 || is_place(&closure.kind)) {
+                    if args_may_mutate && deref_count > 0 {
                         let fn_ty = self.ty(inner_ty, closure.span);
                         let t = self.temp(fn_ty);
                         self.assign(Place::local(t), Rvalue::Use(target_fn), closure.span);
@@ -722,11 +716,6 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     );
                     self.cur = target;
                     return;
-                }
-                let operands = self.eval_operands_plain(args);
-                let mut place = self.place(closure);
-                for _ in 0..deref_count {
-                    place.projections.push(Projection::Deref);
                 }
                 let effective_mode = if deref_count > 0 {
                     // Never emit `ClosureCallMode::Once` through a reference; clamp to
@@ -781,6 +770,34 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 } else {
                     *mode
                 };
+                // Strict left-to-right evaluation (`_zil_design.md`): evaluate the closure
+                // callee BEFORE evaluating its arguments.
+                let mut place = if deref_count == 0
+                    && effective_mode == zil_ir::body::ClosureCallMode::Once
+                    && is_place(&closure.kind)
+                {
+                    match self.eval_operand_before(closure, args) {
+                        Operand::Copy(p) | Operand::Move(p) => p,
+                        Operand::Const(c) => {
+                            let cty = self.ty(closure.ty, closure.span);
+                            let t = self.temp(cty);
+                            self.assign(Place::local(t), Rvalue::Use(Operand::Const(c)), closure.span);
+                            Place::local(t)
+                        }
+                        Operand::Pooled(c) => {
+                            let cty = self.ty(closure.ty, closure.span);
+                            let t = self.temp(cty);
+                            self.assign(Place::local(t), Rvalue::Use(Operand::Pooled(c)), closure.span);
+                            Place::local(t)
+                        }
+                    }
+                } else {
+                    self.place(closure)
+                };
+                for _ in 0..deref_count {
+                    place.projections.push(Projection::Deref);
+                }
+                let operands = self.eval_operands_plain(args);
                 let target = self.new_block(span);
                 let closure_suspends = resolve_closure_for_suspend(self.mono.types, cl_ty)
                     .is_some_and(|(o, i)| {
@@ -920,10 +937,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     }
                     sync
                 };
-                let mut obj = self.operand(object);
-                if args.iter().any(|a| !Self::expr_is_pure_read(a)) && is_place(&object.kind) {
-                    obj = self.snapshot_operand(object, obj);
-                }
+                let obj = self.eval_operand_before(object, args);
                 let operands = self.eval_operands_plain(args);
                 let target = self.new_block(span);
                 let cancel = if !self.in_defer_unwind && !slot_sync_only {
@@ -947,10 +961,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 self.cur = target;
             }
             ExprKind::IndirectCall { callee, args } => {
-                let mut target_fn = self.operand(callee);
-                if args.iter().any(|a| !Self::expr_is_pure_read(a)) && is_place(&callee.kind) {
-                    target_fn = self.snapshot_operand(callee, target_fn);
-                }
+                let target_fn = self.eval_operand_before(callee, args);
                 let operands = self.eval_operands_plain(args);
                 let target = self.new_block(span);
                 self.terminate(

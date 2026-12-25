@@ -178,7 +178,11 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         let mut out = Vec::with_capacity(exprs.len());
         for (i, expr) in exprs.iter().enumerate() {
             let mut op = self.operand(expr);
-            if last_mut.is_some_and(|m| m > i) && is_place(&expr.kind) {
+            let later_exists = i + 1 < exprs.len();
+            let later_may_mutate = last_mut.is_some_and(|m| m > i);
+            if is_place(&expr.kind)
+                && (later_may_mutate || (later_exists && matches!(op, Operand::Move(_))))
+            {
                 op = self.snapshot_operand(expr, op);
             }
             out.push(op);
@@ -187,6 +191,19 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             }
         }
         out
+    }
+
+    pub(super) fn eval_operand_before(&mut self, expr: &Expr, later: &[Expr]) -> Operand {
+        let op = self.operand(expr);
+        let later_exists = !later.is_empty();
+        let later_may_mutate = later.iter().any(|e| !Self::expr_is_pure_read(e));
+        if is_place(&expr.kind)
+            && (later_may_mutate || (later_exists && matches!(op, Operand::Move(_))))
+        {
+            self.snapshot_operand(expr, op)
+        } else {
+            op
+        }
     }
 
     pub(super) fn eval_operands(&mut self, parent_span: Span, exprs: &[Expr]) -> Vec<Operand> {
@@ -1623,20 +1640,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 operand: self.operand(operand),
             },
             ExprKind::Binary { op, lhs, rhs } => {
-                let lhs_op = self.operand(lhs);
-                let lhs = if !Self::expr_is_pure_read(rhs) {
-                    match lhs_op {
-                        Operand::Const(_) | Operand::Pooled(_) => lhs_op,
-                        Operand::Copy(_) | Operand::Move(_) => {
-                            let lty = self.ty(lhs.ty, lhs.span);
-                            let t = self.temp(lty);
-                            self.assign(Place::local(t), Rvalue::Use(lhs_op), lhs.span);
-                            self.use_place(Place::local(t), lty)
-                        }
-                    }
-                } else {
-                    lhs_op
-                };
+                let lhs = self.eval_operand_before(lhs, std::slice::from_ref(rhs.as_ref()));
                 self.record_eval(e.span, 0);
                 let rhs = self.operand(rhs);
                 self.record_eval(e.span, 1);
@@ -1657,20 +1661,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 Rvalue::PtrCast { operand, to }
             }
             ExprKind::PtrAdd { ptr, count } => {
-                let ptr_op = self.operand(ptr);
-                let ptr = if !Self::expr_is_pure_read(count) {
-                    match ptr_op {
-                        Operand::Const(_) | Operand::Pooled(_) => ptr_op,
-                        Operand::Copy(_) | Operand::Move(_) => {
-                            let pty = self.ty(ptr.ty, ptr.span);
-                            let t = self.temp(pty);
-                            self.assign(Place::local(t), Rvalue::Use(ptr_op), ptr.span);
-                            self.use_place(Place::local(t), pty)
-                        }
-                    }
-                } else {
-                    ptr_op
-                };
+                let ptr = self.eval_operand_before(ptr, std::slice::from_ref(count.as_ref()));
                 let count = self.operand(count);
                 Rvalue::PtrAdd { ptr, count }
             }
