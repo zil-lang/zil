@@ -223,6 +223,30 @@ pub struct ProveMetrics {
 }
 
 impl TrustLedger {
+    /// Pre-registers a parsed formal obligation from `SpecIR` as `Unproved` so that
+    /// no verifier pass can ever silently omit or ignore a user-written formal requirement.
+    pub fn preregister_obligation(
+        &mut self,
+        name: impl Into<String>,
+        phase: impl Into<String>,
+        detail: impl Into<String>,
+    ) {
+        let name = name.into();
+        if self.obligations.iter().any(|o| o.name == name) {
+            return;
+        }
+        self.obligations.push(ObligationEntry {
+            name,
+            phase: phase.into(),
+            status: ObligationStatus::Unproved,
+            detail: detail.into(),
+            counterexample: None,
+        });
+    }
+
+    /// Records or updates an obligation outcome. If an obligation with the same `name`
+    /// was pre-registered (or recorded earlier), updates it in place without ever
+    /// overwriting a `Failed` verdict with a passing status.
     pub fn record_obligation(
         &mut self,
         name: impl Into<String>,
@@ -231,13 +255,47 @@ impl TrustLedger {
         detail: impl Into<String>,
         counterexample: Option<String>,
     ) {
+        let name = name.into();
+        let phase = phase.into();
+        let detail = detail.into();
+        if let Some(existing) = self.obligations.iter_mut().find(|o| o.name == name) {
+            if existing.status == ObligationStatus::Failed && status != ObligationStatus::Failed {
+                return;
+            }
+            existing.phase = phase;
+            existing.status = status;
+            existing.detail = detail;
+            if counterexample.is_some() {
+                existing.counterexample = counterexample;
+            }
+            return;
+        }
         self.obligations.push(ObligationEntry {
-            name: name.into(),
-            phase: phase.into(),
+            name,
+            phase,
             status,
-            detail: detail.into(),
+            detail,
             counterexample,
         });
+    }
+
+    /// Marks any pre-registered obligations matching `predicate` as resolved with `status`
+    /// (ONLY transitioning obligations currently in `Unproved` state).
+    pub fn resolve_preregistered(
+        &mut self,
+        name: &str,
+        phase: &str,
+        status: ObligationStatus,
+        detail: impl Into<String>,
+    ) {
+        let detail = detail.into();
+        if let Some(existing) = self.obligations.iter_mut().find(|o| o.name == name)
+            && existing.status == ObligationStatus::Unproved
+        {
+            existing.phase = phase.to_owned();
+            existing.status = status;
+            existing.detail = detail;
+        }
     }
 
     pub fn count_by_status(&self, status: ObligationStatus) -> usize {

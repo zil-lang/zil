@@ -48,6 +48,8 @@ enum SmtOp {
     Sub,
     Mul,
     Div,
+    IntDiv,
+    IntMod,
     Lt,
     Le,
     Gt,
@@ -97,6 +99,8 @@ fn parse_smt_op(head: &str) -> Option<SmtOp> {
         Some(SmtOp::Implies)
     } else {
         match head {
+            "div" => Some(SmtOp::IntDiv),
+            "mod" => Some(SmtOp::IntMod),
             "not" => Some(SmtOp::Not),
             "and" => Some(SmtOp::And),
             "or" => Some(SmtOp::Or),
@@ -1268,9 +1272,21 @@ fn verify_rule_semantically<'a>(
         | "comp_simplify" | "ac_simp" => {
             if clause.len() == 1
                 && let Some((lhs, rhs)) = as_eq(&clause[0])
-                && normalize_alethe_term(lhs) == normalize_alethe_term(rhs)
             {
-                Ok(rule)
+                let nl = normalize_alethe_term(lhs);
+                let nr = normalize_alethe_term(rhs);
+                if nl == nr
+                    || check_propositional_equiv(&nl, &nr)
+                    || verify_ground_constant_eq(clause)
+                {
+                    Ok(rule)
+                } else {
+                    Err(AletheError {
+                        message: format!(
+                            "step `{id}` `{rule}` failed independent equational normal-form check"
+                        ),
+                    })
+                }
             } else {
                 Err(AletheError {
                     message: format!(
@@ -1280,11 +1296,17 @@ fn verify_rule_semantically<'a>(
             }
         }
         "hole" => {
-            // cvc5 1.1.2 emits `:rule hole` for ground constant-folding evaluations such as
-            // `(= (> 1 0) true)`. We NEVER trust `:rule hole` blindly: ONLY accept if our
-            // independent checked-i128 evaluator proves `eval(lhs) == eval(rhs)`!
+            // cvc5 1.1.2 emits `:rule hole` for ground constant-folding evaluations (e.g.
+            // `(= (> 1 0) true)`) and free-monoid sequence cancellation rewrites.
+            // We NEVER trust `:rule hole` blindly: ONLY accept if our independent checked
+            // ground evaluator OR our independent equational normalizer proves `lhs == rhs`!
             if verify_ground_constant_eq(clause) {
                 Ok("zil_checked_ground_eval")
+            } else if clause.len() == 1
+                && let Some((lhs, rhs)) = as_eq(&clause[0])
+                && normalize_alethe_term(lhs) == normalize_alethe_term(rhs)
+            {
+                Ok("zil_checked_algebraic_eq")
             } else {
                 Err(AletheError {
                     message: format!(
@@ -1992,6 +2014,39 @@ fn normalize_alethe_once(e: &SExpr) -> SExpr {
                     }
                 }
             }
+            // Sound free-monoid sequence cancellation:
+            //   `(seq.++ a x) = (seq.++ a y)` <=> `x = y`
+            //   `(seq.++ x b) = (seq.++ y b)` <=> `x = y`
+            let is_seq_shape = |x: &SExpr| {
+                is_empty_seq_expr(x)
+                    || matches!(
+                        sexpr_head_op(x),
+                        Some((SmtOp::SeqConcat | SmtOp::SeqUnit | SmtOp::SeqExtract, _))
+                    )
+            };
+            if is_seq_shape(a) || is_seq_shape(b) {
+                let pa = flatten_seq_concat(a);
+                let pb = flatten_seq_concat(b);
+                let mut l = 0;
+                while l < pa.len() && l < pb.len() && pa[l] == pb[l] {
+                    l += 1;
+                }
+                let mut ra = pa.len();
+                let mut rb = pb.len();
+                while ra > l && rb > l && pa[ra - 1] == pb[rb - 1] {
+                    ra -= 1;
+                    rb -= 1;
+                }
+                if l > 0 || ra < pa.len() || rb < pb.len() {
+                    let na = rebuild_seq_concat(&pa[l..ra]);
+                    let nb = rebuild_seq_concat(&pb[l..rb]);
+                    return normalize_alethe_once(&SExpr::List(vec![
+                        SExpr::Atom("=".to_owned()),
+                        na,
+                        nb,
+                    ]));
+                }
+            }
             let (lo, hi) = if a <= b {
                 (a.clone(), b.clone())
             } else {
@@ -2111,12 +2166,253 @@ fn normalize_alethe_once(e: &SExpr) -> SExpr {
                 SExpr::List(list)
             }
         }
+        SmtOp::SeqPrefixOf if norm_args.len() == 2 => {
+            // Exact SMT-LIB definition: `(seq.prefixof a b) <=> (= a (seq.extract b 0 (seq.len a)))`
+            let a = &norm_args[0];
+            let b = &norm_args[1];
+            let len_a = SExpr::List(vec![SExpr::Atom("seq.len".to_owned()), a.clone()]);
+            let sub = SExpr::List(vec![
+                SExpr::Atom("seq.extract".to_owned()),
+                b.clone(),
+                SExpr::Atom("0".to_owned()),
+                len_a,
+            ]);
+            normalize_alethe_once(&SExpr::List(vec![
+                SExpr::Atom("=".to_owned()),
+                a.clone(),
+                sub,
+            ]))
+        }
+        SmtOp::SeqLen if norm_args.len() == 1 => {
+            let inner = &norm_args[0];
+            if is_empty_seq_expr(inner) {
+                SExpr::Atom("0".to_owned())
+            } else if matches!(sexpr_head_op(inner), Some((SmtOp::SeqUnit, [_]))) {
+                SExpr::Atom("1".to_owned())
+            } else if let Some((SmtOp::SeqConcat, parts)) = sexpr_head_op(inner) {
+                // Exact homomorphism: `len(a ++ b ++ ...) = len(a) + len(b) + ...`
+                let mut sum_list = vec![SExpr::Atom("+".to_owned())];
+                for p in parts {
+                    sum_list.push(normalize_alethe_once(&SExpr::List(vec![
+                        SExpr::Atom("seq.len".to_owned()),
+                        p.clone(),
+                    ])));
+                }
+                normalize_alethe_once(&SExpr::List(sum_list))
+            } else {
+                SExpr::List(vec![SExpr::Atom("seq.len".to_owned()), inner.clone()])
+            }
+        }
+        SmtOp::SeqExtract if norm_args.len() == 3 => {
+            let (s, start, len) = (&norm_args[0], &norm_args[1], &norm_args[2]);
+            let start_zero = parse_int_const(start) == Some(0);
+            if parse_int_const(len) == Some(0) || is_empty_seq_expr(s) {
+                return rebuild_seq_concat(&[]);
+            }
+            if start_zero {
+                let s_parts = flatten_seq_concat(s);
+                if let Some(len_poly) = parse_lin_poly(len) {
+                    // Check if `len` equals `sum_{i=0..k} seq.len(s_parts[i])` for some prefix `k`!
+                    let mut prefix_poly = LinPoly::zero();
+                    for (idx, part) in s_parts.iter().enumerate() {
+                        let part_len = normalize_alethe_once(&SExpr::List(vec![
+                            SExpr::Atom("seq.len".to_owned()),
+                            part.clone(),
+                        ]));
+                        let Some(pp) = parse_lin_poly(&part_len) else {
+                            break;
+                        };
+                        if prefix_poly.add_scaled(&pp, Rat::from_int(1)).is_none() {
+                            break;
+                        }
+                        if prefix_poly == len_poly {
+                            return rebuild_seq_concat(&s_parts[..=idx]);
+                        }
+                    }
+                }
+            }
+            SExpr::List(vec![
+                SExpr::Atom("seq.extract".to_owned()),
+                s.clone(),
+                start.clone(),
+                len.clone(),
+            ])
+        }
         _ => {
             let mut rebuilt = vec![items[0].clone()];
             rebuilt.extend(norm_args);
             SExpr::List(rebuilt)
         }
     }
+}
+
+fn rebuild_seq_concat(parts: &[SExpr]) -> SExpr {
+    if parts.is_empty() {
+        SExpr::List(vec![
+            SExpr::Atom("as".to_owned()),
+            SExpr::Atom("seq.empty".to_owned()),
+            SExpr::List(vec![
+                SExpr::Atom("Seq".to_owned()),
+                SExpr::Atom("Int".to_owned()),
+            ]),
+        ])
+    } else if parts.len() == 1 {
+        parts[0].clone()
+    } else {
+        let mut list = vec![SExpr::Atom("seq.++".to_owned())];
+        list.extend(parts.iter().cloned());
+        SExpr::List(list)
+    }
+}
+
+fn flatten_seq_concat(e: &SExpr) -> Vec<SExpr> {
+    if is_empty_seq_expr(e) {
+        return Vec::new();
+    }
+    if let Some((SmtOp::SeqConcat, args)) = sexpr_head_op(e) {
+        let mut out = Vec::new();
+        for a in args {
+            out.extend(flatten_seq_concat(a));
+        }
+        out
+    } else {
+        vec![e.clone()]
+    }
+}
+
+/// Sound exact Boolean truth-table equivalence checker for propositional formulas over
+/// at most 8 distinct atomic subterms (handles De Morgan, Boolean `ite`, distributivity,
+/// absorption, `=>`, `=`, `not`, `and`, `or`).
+fn check_propositional_equiv(a: &SExpr, b: &SExpr) -> bool {
+    fn collect_atoms(e: &SExpr, out: &mut Vec<SExpr>) -> bool {
+        if let Some(at) = e.as_atom()
+            && (at == "true" || at == "false")
+        {
+            return true;
+        }
+        if let Some((op, args)) = sexpr_head_op(e) {
+            match op {
+                SmtOp::Not if args.len() == 1 => return collect_atoms(&args[0], out),
+                SmtOp::And | SmtOp::Or => {
+                    return args.iter().all(|x| collect_atoms(x, out));
+                }
+                SmtOp::Implies if args.len() == 2 => {
+                    return collect_atoms(&args[0], out) && collect_atoms(&args[1], out);
+                }
+                SmtOp::Ite
+                    if args.len() == 3 && is_prop_expr(&args[1]) && is_prop_expr(&args[2]) =>
+                {
+                    return collect_atoms(&args[0], out)
+                        && collect_atoms(&args[1], out)
+                        && collect_atoms(&args[2], out);
+                }
+                SmtOp::Eq
+                    if args.len() == 2 && is_prop_expr(&args[0]) && is_prop_expr(&args[1]) =>
+                {
+                    return collect_atoms(&args[0], out) && collect_atoms(&args[1], out);
+                }
+                _ => {}
+            }
+        }
+        if !out.contains(e) {
+            if out.len() >= 8 {
+                return false;
+            }
+            out.push(e.clone());
+        }
+        true
+    }
+    fn is_prop_expr(e: &SExpr) -> bool {
+        if let Some(at) = e.as_atom()
+            && (at == "true" || at == "false")
+        {
+            return true;
+        }
+        if let Some((op, _)) = sexpr_head_op(e) {
+            matches!(
+                op,
+                SmtOp::Not
+                    | SmtOp::And
+                    | SmtOp::Or
+                    | SmtOp::Implies
+                    | SmtOp::Eq
+                    | SmtOp::Lt
+                    | SmtOp::Le
+                    | SmtOp::Gt
+                    | SmtOp::Ge
+                    | SmtOp::SeqPrefixOf
+                    | SmtOp::SeqContains
+            )
+        } else {
+            false
+        }
+    }
+    fn eval_prop(e: &SExpr, atoms: &[SExpr], mask: u32) -> Option<bool> {
+        if let Some(at) = e.as_atom() {
+            if at == "true" {
+                return Some(true);
+            }
+            if at == "false" {
+                return Some(false);
+            }
+        }
+        if let Some(idx) = atoms.iter().position(|x| x == e) {
+            return Some(((mask >> idx) & 1) != 0);
+        }
+        let (op, args) = sexpr_head_op(e)?;
+        match op {
+            SmtOp::Not if args.len() == 1 => Some(!eval_prop(&args[0], atoms, mask)?),
+            SmtOp::And => {
+                for x in args {
+                    if !eval_prop(x, atoms, mask)? {
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            }
+            SmtOp::Or => {
+                for x in args {
+                    if eval_prop(x, atoms, mask)? {
+                        return Some(true);
+                    }
+                }
+                Some(false)
+            }
+            SmtOp::Implies if args.len() == 2 => {
+                Some(!eval_prop(&args[0], atoms, mask)? || eval_prop(&args[1], atoms, mask)?)
+            }
+            SmtOp::Ite if args.len() == 3 => {
+                if eval_prop(&args[0], atoms, mask)? {
+                    eval_prop(&args[1], atoms, mask)
+                } else {
+                    eval_prop(&args[2], atoms, mask)
+                }
+            }
+            SmtOp::Eq if args.len() == 2 => {
+                Some(eval_prop(&args[0], atoms, mask)? == eval_prop(&args[1], atoms, mask)?)
+            }
+            _ => None,
+        }
+    }
+
+    let mut atoms = Vec::new();
+    if !collect_atoms(a, &mut atoms) || !collect_atoms(b, &mut atoms) {
+        return false;
+    }
+    // Must contain at least one boolean connective (avoid treating unrelated non-bool atoms as equivalent).
+    if atoms.len() == 2 && (&atoms[0] == a || &atoms[1] == a) && (&atoms[0] == b || &atoms[1] == b)
+    {
+        return false;
+    }
+    let total = 1u32 << atoms.len();
+    for mask in 0..total {
+        let va = eval_prop(a, &atoms, mask);
+        let vb = eval_prop(b, &atoms, mask);
+        if va.is_none() || va != vb {
+            return false;
+        }
+    }
+    true
 }
 
 fn parse_int_const(e: &SExpr) -> Option<i128> {
@@ -2198,6 +2494,44 @@ fn eval_ground_sexpr(e: &SExpr) -> Option<GroundVal> {
                         acc = acc.checked_mul(v)?;
                     }
                     Some(GroundVal::Int(acc))
+                }
+                (SmtOp::IntDiv, [a, b]) => {
+                    let (GroundVal::Int(x), GroundVal::Int(y)) =
+                        (eval_ground_sexpr(a)?, eval_ground_sexpr(b)?)
+                    else {
+                        return None;
+                    };
+                    if y == 0 {
+                        return None;
+                    }
+                    // Exact SMT-LIB Euclidean integer division:
+                    // `0 <= r < |y|` and `x = y * q + r`.
+                    let abs_y = y.checked_abs()?;
+                    let r = x.rem_euclid(abs_y);
+                    let q = x.checked_sub(r)?.checked_div(y)?;
+                    Some(GroundVal::Int(q))
+                }
+                (SmtOp::IntMod, [a, b]) => {
+                    let (GroundVal::Int(x), GroundVal::Int(y)) =
+                        (eval_ground_sexpr(a)?, eval_ground_sexpr(b)?)
+                    else {
+                        return None;
+                    };
+                    if y == 0 {
+                        return None;
+                    }
+                    let abs_y = y.checked_abs()?;
+                    Some(GroundVal::Int(x.rem_euclid(abs_y)))
+                }
+                (SmtOp::Ite, [c, t, f]) => {
+                    let GroundVal::Bool(b) = eval_ground_sexpr(c)? else {
+                        return None;
+                    };
+                    if b {
+                        eval_ground_sexpr(t)
+                    } else {
+                        eval_ground_sexpr(f)
+                    }
                 }
                 (SmtOp::Lt, [a, b]) => {
                     let (GroundVal::Int(x), GroundVal::Int(y)) =

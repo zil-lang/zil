@@ -223,9 +223,18 @@ pub fn render_lean_expr(e: &FormalExpr) -> String {
         FormalExpr::Old(inner) => format!("old_{}", render_lean_expr(inner)),
         FormalExpr::Final(inner) => format!("final_{}", render_lean_expr(inner)),
         FormalExpr::Contribution(inner) => format!("contrib_{}", render_lean_expr(inner)),
-        FormalExpr::Quant { var, ty, body, .. } => {
+        FormalExpr::Quant {
+            kind,
+            var,
+            ty,
+            body,
+        } => {
+            let q = match kind {
+                zil_syntax::formal::FormalQuant::Forall => "∀",
+                zil_syntax::formal::FormalQuant::Exists => "∃",
+            };
             format!(
-                "(∀ ({var} : {}), {})",
+                "({q} ({var} : {}), {})",
                 render_lean_type(ty),
                 render_lean_expr(body)
             )
@@ -272,11 +281,15 @@ fn render_lean_theorem_stmt(lemma: &LemmaDecl) -> String {
         .iter()
         .map(|(n, ty)| format!("({n} : {})", render_lean_type(ty)))
         .collect();
-    let goal = lemma
-        .ensures
-        .first()
-        .map(render_lean_expr)
-        .unwrap_or_else(|| "True".to_owned());
+    // Conjoin EVERY `ensures` clause (NEVER drop ensures[1..]!).
+    let goal = if lemma.ensures.is_empty() {
+        "True".to_owned()
+    } else if lemma.ensures.len() == 1 {
+        render_lean_expr(&lemma.ensures[0])
+    } else {
+        let parts: Vec<String> = lemma.ensures.iter().map(render_lean_expr).collect();
+        format!("({})", parts.join(" ∧ "))
+    };
     let mut full = goal;
     for req in lemma.requires.iter().rev() {
         full = format!("({} → {full})", render_lean_expr(req));

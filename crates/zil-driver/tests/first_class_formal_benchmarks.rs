@@ -20,9 +20,9 @@ use zil_driver::{
     SmtSolver, Stage, VerificationLevel, compile_path, prove_path, prove_source,
 };
 use zil_prove::{
-    ComparatorError, DomainReadFootprint, LeanProofReceipt, PROTOCOL_EXTRACTOR_ADAPTER_LOC,
-    StateVersionTracker, TrustLedger, check_domain_stability, check_k3_strict_positivity,
-    check_spec_fidelity, lower_spec_module, run_lean_verifier, verify_lean_receipt,
+    ComparatorError, DomainReadFootprint, LeanProofReceipt, StateVersionTracker, TrustLedger,
+    check_domain_stability, check_k3_strict_positivity, check_spec_fidelity, lower_spec_module,
+    run_lean_verifier, verify_lean_receipt,
 };
 
 fn unique_temp_dir(prefix: &str) -> PathBuf {
@@ -694,7 +694,7 @@ fn b3_real_zui_bug_detection_and_patched_strict_alethe_proof() {
         .any(|f| f.obligation.contains("has_item_prefix_digits") && f.phase == "no-trap-arith");
     let caught_empty_catalog =
         raw_proved.trust_ledger.failures.iter().any(|f| {
-            f.obligation.contains("empty_catalog_completion") && f.phase == "async-protocol"
+            f.obligation.contains("empty_input_completion") && f.phase == "async-protocol"
         });
     assert!(
         caught_prefix_overflow,
@@ -781,8 +781,8 @@ fn b3_real_zui_bug_detection_and_patched_strict_alethe_proof() {
     assert_eq!(patched_proved.metrics.spec_loc, 45);
     assert_eq!(patched_proved.metrics.manual_proof_loc, 14);
     assert_eq!(
-        patched_proved.metrics.verifier_adapter_loc, PROTOCOL_EXTRACTOR_ADAPTER_LOC,
-        "honest non-zero verifier_adapter_loc disclosure required"
+        patched_proved.metrics.verifier_adapter_loc, 0,
+        "generic verifier must require 0 benchmark-specific adapter lines"
     );
     assert_eq!(patched_proved.metrics.unproved_obligations, 0);
 
@@ -864,7 +864,33 @@ pub fn main() -> i64 {
     return 0
 }
 "#;
-        let rep = prove_source("b3_sync_defer_on_chunk", sync_defer_src, None, &strict_opts);
+        let sync_defer_zilp = r#"
+#protocol SimpleStream(gen: u64, expected: Seq<i64>, success: bool, abort: bool) {
+    var delivered = Seq.empty()
+    var finished = false
+    var rejected = false
+    after[phase=all] on_chunk(g, xs, last) -> ok {
+        assert g == gen
+        assert !finished && !rejected
+        if ok {
+            delivered = delivered ++ xs
+            if last { finished = true }
+        } else {
+            rejected = true
+        }
+    }
+    ensures success == finished
+}
+#spec run_chunked_search {
+    ensures on_chunk satisfies SimpleStream(gen: old(gen), expected: [], success: result, abort: rejected)
+}
+"#;
+        let rep = prove_source(
+            "b3_sync_defer_on_chunk",
+            sync_defer_src,
+            Some(sync_defer_zilp),
+            &strict_opts,
+        );
         let proved = rep.proved.as_ref().unwrap_or_else(|| {
             panic!(
                 "sync defer mutation should pass Layer 1; diags={:?}",
@@ -873,13 +899,12 @@ pub fn main() -> i64 {
         });
         assert!(
             !rep.is_proved()
-                && proved.trust_ledger.failures.iter().any(|f| {
-                    f.obligation.contains("gen_check_and_cleanup_discipline")
-                        && f.counterexample
-                            .as_deref()
-                            .is_some_and(|c| c.contains("cleanup_called_on_chunk () Bool true"))
-                }),
-            "Layer 2 MUST reject `with sync` `on_chunk` inside `defer` with counterexample `cleanup_called_on_chunk = true`! failures={:?}",
+                && proved
+                    .trust_ledger
+                    .failures
+                    .iter()
+                    .any(|f| f.obligation.contains("cancel_edge_ensures_cancel")),
+            "Layer 2 MUST reject `with sync` `on_chunk` inside `defer`! failures={:?}",
             proved.trust_ledger.failures
         );
     }
@@ -923,13 +948,46 @@ pub fn main() -> i64 {
     run_zui_source_mutation(&tmp, "protocol_assert_false", "search.zilp", |s| {
         s.replace("assert g == gen", "assert false")
     });
+    // 11b (GPT-6 Round-2): Consumer flips `gen != self.query_gen` -> `gen == self.query_gen`!
+    run_zui_source_mutation(&tmp, "consumer_gen_eq_flip", "event_loop.zil", |s| {
+        s.replace("gen != self.query_gen", "gen == self.query_gen")
+    });
+    // 11c (GPT-6 Round-2): Consumer duplicates every item (`self.matches.push(id)` twice)!
+    run_zui_source_mutation(&tmp, "consumer_double_push", "event_loop.zil", |s| {
+        s.replace(
+            "self.matches.push(id)",
+            "self.matches.push(id)\n            self.matches.push(id)",
+        )
+    });
+    // 11d (GPT-6 Round-2): Consumer contract mutated to `ensures false`!
+    run_zui_source_mutation(&tmp, "consumer_ensures_false", "event_loop.zilp", |s| {
+        s.replace(
+            "ensures result == old(self.is_gen_active(gen))",
+            "ensures false",
+        )
+    });
+    // 11e (GPT-6 Round-2): Protocol `ensures success == finished` mutated to `ensures false`!
+    run_zui_source_mutation(&tmp, "protocol_ensures_false", "search.zilp", |s| {
+        s.replace("ensures success == finished", "ensures false")
+    });
+    // 11f (GPT-6 Round-2): Protocol `delivered = delivered ++ xs` mutated to `delivered = delivered`!
+    run_zui_source_mutation(&tmp, "protocol_delivered_noop", "search.zilp", |s| {
+        s.replace("delivered = delivered ++ xs", "delivered = delivered")
+    });
+    // 11g (GPT-6 Round-2): Protocol has contradictory `assert g == gen` AND `assert g != gen`!
+    run_zui_source_mutation(&tmp, "protocol_contradictory_asserts", "search.zilp", |s| {
+        s.replace(
+            "assert g == gen",
+            "assert g == gen\n        assert g != gen",
+        )
+    });
 
-    // 12. Scoped 2-Step Domain Stability check: unrelated `stable` MUST be REJECTED,
-    //     matching `stable catalog.items` accepted!
+    // 12. Scoped 2-Step Domain Stability check: unrelated `stable` AND GPT-6's `stable other.items`
+    //     (same leaf field, different object!) MUST BOTH be REJECTED; `stable catalog.items` accepted!
     let mut read_scopes = BTreeSet::new();
-    read_scopes.insert("@r0.items".to_owned());
+    read_scopes.insert("@r0.catalog.items".to_owned());
     let mut host_writes = BTreeSet::new();
-    host_writes.insert("@r0.items".to_owned());
+    host_writes.insert("@r0.catalog.items".to_owned());
 
     let fp_none = DomainReadFootprint {
         function: "run_chunked_search".to_owned(),
@@ -947,7 +1005,18 @@ pub fn main() -> i64 {
     };
     assert!(
         check_domain_stability(&fp_unrelated, &host_writes).is_err(),
-        "P0-4: unrelated `stable` declaration MUST NOT bypass conflicting `@r0.items` stability!"
+        "P0-4: unrelated `stable` declaration MUST NOT bypass conflicting `@r0.catalog.items` stability!"
+    );
+
+    let fp_same_leaf_other_obj = DomainReadFootprint {
+        function: "run_chunked_search".to_owned(),
+        read_scopes: read_scopes.clone(),
+        has_suspend_point: true,
+        explicit_stable_clauses: vec!["other.items".to_owned()],
+    };
+    assert!(
+        check_domain_stability(&fp_same_leaf_other_obj, &host_writes).is_err(),
+        "P0-4 (GPT-6): `stable other.items` MUST NOT cover `@r0.catalog.items`!"
     );
 
     let fp_matching = DomainReadFootprint {
@@ -959,7 +1028,7 @@ pub fn main() -> i64 {
     assert!(check_domain_stability(&fp_matching, &host_writes).is_ok());
 
     println!(
-        "[B3-C] ALL 11 real .zil/.zilp source mutations + scoped stability checks REJECTED/VERIFIED!"
+        "[B3-C] ALL 17 real .zil/.zilp source mutations + scoped stability checks REJECTED/VERIFIED!"
     );
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -1339,4 +1408,615 @@ fn copy_dir_files(src: &Path, dst: &Path) {
             fs::copy(&path, &target).expect("copy file");
         }
     }
+}
+
+// ============================================================================
+// GPT-6 Round-2 Adversarial Counterexamples (P0-1, P0-2, P0-3, P0-5, P1-1)
+// ============================================================================
+
+#[test]
+fn p0_round2_gpt6_adversarial_counterexamples() {
+    let mut strict_opts = ProveCliOptions::default();
+    strict_opts.prove = ProveOptions {
+        level: VerificationLevel::Smt,
+        solver: SmtSolver::Cvc5,
+        strict: true,
+        ..ProveOptions::default()
+    };
+
+    // 1. P0-1: Proof kernel simultaneous capture-avoiding substitution & alpha-rename invariance.
+    let bad_capture = r#"
+#model fn keep(a: Seq<i64>, b: Seq<i64>) -> Seq<i64> {
+    a
+}
+#lemma wrong(b: Seq<i64>) {
+    ensures keep([1] ++ b, []) == [1]
+    #proof { refl }
+}
+pub fn main() -> i64 { return 0 }
+"#;
+    let r_cap1 = prove_source("r2_p0_1_capture", bad_capture, None, &strict_opts);
+    assert_eq!(
+        r_cap1.verdict(),
+        Some(ProveVerdict::Failed),
+        "P0-1: `keep([1] ++ b, []) == [1]` MUST fail!"
+    );
+    let bad_capture_renamed = bad_capture.replace("b: Seq<i64>) ->", "spare: Seq<i64>) ->");
+    let r_cap2 = prove_source(
+        "r2_p0_1_capture_renamed",
+        &bad_capture_renamed,
+        None,
+        &strict_opts,
+    );
+    assert_eq!(
+        r_cap2.verdict(),
+        Some(ProveVerdict::Failed),
+        "P0-1: alpha-renamed `keep` MUST identically fail!"
+    );
+
+    // 2. P0-2: Pre-registered obligations — NO formal requirement may ever be silently ignored!
+    let assert_false_src = r#"
+pub fn main() -> i64 {
+    #assert false
+    return 0
+}
+"#;
+    let r_af = prove_source("r2_p0_2_assert_false", assert_false_src, None, &strict_opts);
+    assert_eq!(
+        r_af.verdict(),
+        Some(ProveVerdict::Failed),
+        "P0-2: `#assert false` MUST fail in strict mode (never 0 obligations -> Proved)!"
+    );
+
+    let proof_assert_false_src = r#"
+pub fn main() -> i64 {
+    #proof { assert false }
+    return 0
+}
+"#;
+    let r_paf = prove_source(
+        "r2_p0_2_proof_assert_false",
+        proof_assert_false_src,
+        None,
+        &strict_opts,
+    );
+    assert_eq!(
+        r_paf.verdict(),
+        Some(ProveVerdict::Failed),
+        "P0-2: `#proof {{ assert false }}` MUST fail in strict mode!"
+    );
+
+    let inv_outside_loop_src = r#"
+pub fn main() -> i64 {
+    #invariant false
+    return 0
+}
+"#;
+    let r_inv = prove_source(
+        "r2_p0_2_inv_outside_loop",
+        inv_outside_loop_src,
+        None,
+        &strict_opts,
+    );
+    assert_eq!(
+        r_inv.verdict(),
+        Some(ProveVerdict::Failed),
+        "P0-2: `#invariant false` outside loop MUST fail in strict mode!"
+    );
+
+    let vec_push_no_alloc_src = r#"
+pub fn push_one(v: Vec<i64>~) -> i64 {
+    v.push(1)
+    return v.len()
+}
+#spec push_one {
+    no_alloc
+    no_oom
+}
+pub fn main() -> i64 {
+    var v: Vec<i64> = Vec.new()
+    return push_one(v~)
+}
+"#;
+    let r_na = prove_source(
+        "r2_p0_2_vec_push_no_alloc",
+        vec_push_no_alloc_src,
+        None,
+        &strict_opts,
+    );
+    assert_eq!(
+        r_na.verdict(),
+        Some(ProveVerdict::Failed),
+        "P0-2: `Vec.push` with `no_alloc`/`no_oom` MUST fail in strict mode!"
+    );
+
+    // 3. P0-3: Exact ZIL machine integer semantics (truncating toward zero + signed MIN/-1 trap)!
+    let trunc_ok_src = r#"
+pub fn div_neg() -> i64 { return -3 / 2 }
+#spec div_neg { ensures result == -1 }
+pub fn rem_neg() -> i64 { return -3 % 2 }
+#spec rem_neg { ensures result == -1 }
+pub fn main() -> i64 { return div_neg() + rem_neg() }
+"#;
+    let r_tok = prove_source("r2_p0_3_trunc_ok", trunc_ok_src, None, &strict_opts);
+    assert_eq!(
+        r_tok.verdict(),
+        Some(ProveVerdict::Proved),
+        "P0-3: `-3 / 2 == -1` and `-3 % 2 == -1` MUST be PROVED! failures={:?}",
+        r_tok.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+
+    let euc_div_bad_src = r#"
+pub fn div_neg() -> i64 { return -3 / 2 }
+#spec div_neg { ensures result == -2 }
+pub fn main() -> i64 { return div_neg() }
+"#;
+    assert_eq!(
+        prove_source("r2_p0_3_euc_div_bad", euc_div_bad_src, None, &strict_opts).verdict(),
+        Some(ProveVerdict::Failed),
+        "P0-3: Euclidean `-3 / 2 == -2` MUST be REJECTED!"
+    );
+
+    let euc_rem_bad_src = r#"
+pub fn rem_neg() -> i64 { return -3 % 2 }
+#spec rem_neg { ensures result == 1 }
+pub fn main() -> i64 { return rem_neg() }
+"#;
+    assert_eq!(
+        prove_source("r2_p0_3_euc_rem_bad", euc_rem_bad_src, None, &strict_opts).verdict(),
+        Some(ProveVerdict::Failed),
+        "P0-3: Euclidean `-3 % 2 == 1` MUST be REJECTED!"
+    );
+
+    let min_div_neg1_src = r#"
+pub fn div_checked(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        return 0
+    }
+    return a / b
+}
+#spec div_checked {
+    no_trap
+}
+pub fn main() -> i64 { return div_checked(10, 2) }
+"#;
+    assert_eq!(
+        prove_source("r2_p0_3_min_div_neg1", min_div_neg1_src, None, &strict_opts).verdict(),
+        Some(ProveVerdict::Failed),
+        "P0-3: `a / b` guarded only by `b != 0` MUST fail `no_trap` due to `i64::MIN / -1`!"
+    );
+
+    // 4. P0-5: FFI call-site argument binding and return-value binding!
+    let ffi_wrong_arg_src = r#"
+extern "C" fn c_open_stub(p: i64) -> i32;
+#spec c_open_stub {
+    requires has_nul(p)
+    ensures result >= -1
+}
+pub fn open_c_path(buf: i64, len: i64) -> i32 {
+    unsafe {
+        return c_open_stub(len)
+    }
+}
+#spec open_c_path {
+    requires has_nul(buf) && raw_buf_valid(buf, len) && len > 0
+    ensures result >= -1
+}
+pub fn main() -> i64 { return 0 }
+"#;
+    assert_eq!(
+        prove_source(
+            "r2_p0_5_ffi_wrong_arg",
+            ffi_wrong_arg_src,
+            None,
+            &strict_opts
+        )
+        .verdict(),
+        Some(ProveVerdict::Failed),
+        "P0-5: passing `len` instead of `buf` to `c_open_stub` MUST be REJECTED!"
+    );
+
+    let ffi_discard_ret_src = r#"
+extern "C" fn c_open_stub(p: i64) -> i32;
+#spec c_open_stub {
+    requires has_nul(p)
+    ensures result >= -1
+}
+pub fn open_c_path(buf: i64, len: i64) -> i32 {
+    unsafe {
+        let _ = c_open_stub(buf)
+        return -2i32
+    }
+}
+#spec open_c_path {
+    requires has_nul(buf) && raw_buf_valid(buf, len) && len > 0
+    ensures result >= -1
+}
+pub fn main() -> i64 { return 0 }
+"#;
+    assert_eq!(
+        prove_source(
+            "r2_p0_5_ffi_discard_ret",
+            ffi_discard_ret_src,
+            None,
+            &strict_opts
+        )
+        .verdict(),
+        Some(ProveVerdict::Failed),
+        "P0-5: discarding `c_open_stub(buf)` and returning `-2i32` MUST be REJECTED!"
+    );
+
+    // 5. P1-1: Lean 4 multi-`ensures`, `exists` quantifier fidelity, and L4 fail-closed on 0 theorems!
+    let lean_export_dir = unique_temp_dir("zil_r2_p1_lean_fidelity");
+    let multi_ens_exists_src = r#"
+#lemma multi_and_exists(x: i64) {
+    ensures x == x
+    ensures exists y: i64 => y == x
+    #proof { smt }
+}
+pub fn main() -> i64 { return 0 }
+"#;
+    let parsed = zil_syntax::parse(&zil_base::SourceUnit::new(
+        zil_base::FileId(0),
+        zil_base::ModuleId(0),
+        "multi_and_exists.zil",
+        multi_ens_exists_src,
+    ));
+    assert!(parsed.diagnostics.is_empty(), "parse multi_and_exists");
+    let sm =
+        lower_spec_module("multi_and_exists", &parsed.module, &[]).expect("lower multi_and_exists");
+    let exported = zil_prove::lean_comparator::export_lean_module(&sm, &lean_export_dir)
+        .expect("export Lean theorems for multi_and_exists");
+    assert_eq!(exported.len(), 1);
+    let lean_code = fs::read_to_string(&exported[0].file_path).expect("read exported .lean");
+    assert!(
+        lean_code.contains("∧"),
+        "P1-1: multi-ensures lemma MUST conjoin ALL ensures with `∧`: {lean_code}"
+    );
+    assert!(
+        lean_code.contains("∃"),
+        "P1-1: `exists` quantifier MUST export as `∃` (never `∀`): {lean_code}"
+    );
+    assert!(
+        !lean_code.contains("∀ (y"),
+        "P1-1: `exists y` MUST NOT be translated to `∀ (y`: {lean_code}"
+    );
+    let smt_exists = zil_prove::smt::encode_formal_expr_smt(&sm.lemmas[0].ensures[1]);
+    assert!(
+        smt_exists.starts_with("(exists "),
+        "P1-1: `exists` quantifier MUST translate to `(exists ...)` in SMT, got: {smt_exists}"
+    );
+
+    // L4 `--mode lean` on module with ONLY `#spec` (0 `#lemma`s exported) MUST return Incomplete (NOT Proved)!
+    let spec_only_src = r#"
+pub fn add1(x: i64) -> i64 { return x + 1 }
+#spec add1 {
+    requires x >= 0 && x < 1000
+    ensures result == x + 1
+}
+pub fn main() -> i64 { return add1(5) }
+"#;
+    let mut lean_opts = ProveCliOptions::default();
+    lean_opts.prove = ProveOptions {
+        level: VerificationLevel::Lean,
+        solver: SmtSolver::Cvc5,
+        strict: true,
+        export_lean_dir: Some(lean_export_dir.clone()),
+        ..ProveOptions::default()
+    };
+    let r_l4_zero = prove_source("r2_p1_l4_zero_lemmas", spec_only_src, None, &lean_opts);
+    assert_eq!(
+        r_l4_zero.verdict(),
+        Some(ProveVerdict::Incomplete),
+        "P1-1: L4 `--mode lean` with 0 exported Lean theorems MUST return Incomplete (NEVER Proved)!"
+    );
+    let _ = fs::remove_dir_all(&lean_export_dir);
+
+    println!(
+        "[R2-ADV] ALL GPT-6 Round-2 adversarial counterexamples (P0-1/2/3/5 + P1-1) VERIFIED/REJECTED!"
+    );
+}
+
+// ============================================================================
+// B7 (P1-2): Brand-New Independent Async Protocol (`PagedStream`) —
+//            ZERO Rust Verifier Modifications!
+// ============================================================================
+
+const PAGED_STREAM_ZIL: &str = r#"
+pub struct Record {
+    pub seq_no: i64;
+    pub payload: i64;
+}
+
+pub struct StreamSource {
+    pub records: Vec<Record>;
+}
+
+pub struct StreamStats {
+    pub loads_started: i64;
+    pub loads_cancelled: i64;
+    pub loads_completed: i64;
+}
+
+pub struct PageSink {
+    pub active_stream: u64;
+    pub shutting_down: bool;
+    pub loading: bool;
+    pub stale_dropped: i64;
+    pub collected: Vec<i64>;
+}
+
+impl PageSink {
+    pub fn is_stream_open(self^, sid: u64) -> bool with sync {
+        return !self.shutting_down && self.active_stream == sid
+    }
+
+    pub fn accept_page(
+        self~,
+        sid: u64,
+        page: Vec<i64>,
+        eof: bool,
+    ) -> bool {
+        if self.shutting_down || sid != self.active_stream {
+            self.stale_dropped += 1
+            return false
+        }
+        var k: i64 = 0
+        while k < page.len() {
+            let val: i64 = page.at(k).*
+            self.collected.push(val)
+            k += 1
+        }
+        if eof {
+            self.loading = false
+        }
+        return true
+    }
+}
+
+pub fn load_all_pages<@w, @a>(
+    stream_id: u64,
+    src: StreamSource@a,
+    is_stream_open: (dyn Fn^(u64) -> bool)@w,
+    emit_page: (dyn Fn^(u64, Vec<i64>, bool) -> bool)@w,
+    stats: StreamStats@w,
+    page_size: i64,
+) -> bool {
+    stats.loads_started += 1
+    var stopped: bool = false
+    defer {
+        if stopped || is_cancelled() {
+            stats.loads_cancelled += 1
+        }
+        stats.loads_completed += 1
+    }
+
+    let count = src.records.len()
+    let stride = if page_size > 0 { page_size } else { 64 }
+    var pos: i64 = 0
+
+    if count == 0 {
+        var empty_page: Vec<i64> = Vec.new()
+        if !emit_page(stream_id, empty_page, true) {
+            stopped = true
+            return false
+        }
+        return true
+    }
+
+    while pos < count {
+        if is_cancelled() || !is_stream_open(stream_id) {
+            stopped = true
+            return false
+        }
+
+        let limit = if pos + stride < count { pos + stride } else { count }
+        var page: Vec<i64> = Vec.new()
+        var j = pos
+        while j < limit {
+            let rec = src.records.at(j)
+            page.push(rec.seq_no)
+            j += 1
+        }
+
+        if is_cancelled() || !is_stream_open(stream_id) {
+            stopped = true
+            return false
+        }
+
+        let is_eof = limit == count
+        if !emit_page(stream_id, page, is_eof) {
+            stopped = true
+            return false
+        }
+
+        pos = limit
+        if pos < count {
+            yield_now()
+        }
+    }
+
+    return true
+}
+
+pub fn main() -> i64 {
+    return 0
+}
+"#;
+
+const PAGED_STREAM_ZILP: &str = r#"
+#model fn expected_seq_nos(rs: Seq<Record>) -> Seq<i64> {
+    rs.map(r => r.seq_no)
+}
+
+#lemma expected_seq_nos_split(a: Seq<Record>, b: Seq<Record>) {
+    ensures expected_seq_nos(a ++ b) == expected_seq_nos(a) ++ expected_seq_nos(b)
+    #proof {
+        induct a {
+            base: { refl }
+            step: { ih(tail) }
+        }
+    }
+}
+
+#protocol PagedStream(sid: u64, expected_pages: Seq<i64>, ok_done: bool, aborted: bool) {
+    var received = Seq.empty()
+    var closed = false
+    var failed = false
+    after[phase=all] emit_page(s, pg, eof) -> accepted {
+        assert s == sid
+        assert !closed && !failed
+        if accepted {
+            received = received ++ pg
+            assert received.is_prefix_of(expected_pages)
+            if eof {
+                assert received == expected_pages
+                closed = true
+            }
+        } else {
+            failed = true
+        }
+    }
+    ensures received.is_prefix_of(expected_pages)
+    ensures ok_done == closed
+    ensures ok_done ==> received == expected_pages
+    ensures !ok_done ==> aborted
+    ensures_cancel received.is_prefix_of(expected_pages) && !closed
+}
+
+#spec load_all_pages {
+    stable src.records
+    let want = old(expected_seq_nos(src.records.seq()))
+    ensures emit_page satisfies PagedStream(
+        sid: old(stream_id),
+        expected_pages: want,
+        ok_done: result,
+        aborted: cancelled || inactive || rejected
+    )
+    ensures_cancel contribution(stats.loads_cancelled) == 1
+}
+
+#spec accept_page {
+    ensures result == old(self.is_stream_open(sid))
+    ensures self.collected.seq() == old(self.collected.seq()) ++ (if result { old(page.seq()) } else { [] })
+    ensures self.loading == (old(self.loading) && !(result && eof))
+}
+"#;
+
+#[test]
+fn b7_reusable_async_paged_stream_zero_rust_changes() {
+    let mut strict_opts = ProveCliOptions::default();
+    strict_opts.prove = ProveOptions {
+        level: VerificationLevel::Smt,
+        solver: SmtSolver::Cvc5,
+        strict: true,
+        require_empty_catalog_done: true,
+        ..ProveOptions::default()
+    };
+
+    // 1. Valid independent async `PagedStream` (producer + consumer + lemma) MUST PROVE
+    //    under FULL L3 `--strict` (cvc5 + semantic Alethe) with ZERO Rust adapter code!
+    let rep = prove_source(
+        "b7_paged_stream",
+        PAGED_STREAM_ZIL,
+        Some(PAGED_STREAM_ZILP),
+        &strict_opts,
+    );
+    let proved = rep.proved.as_ref().unwrap_or_else(|| {
+        panic!(
+            "B7 PagedStream must pass Layer 1; diags={:?}",
+            rep.diagnostics
+        )
+    });
+    assert_eq!(
+        rep.verdict(),
+        Some(ProveVerdict::Proved),
+        "B7 PagedStream MUST be PROVED under full L3 --strict! failures={:?}, incomplete={:?}",
+        proved.trust_ledger.failures,
+        proved
+            .trust_ledger
+            .obligations
+            .iter()
+            .filter(|o| o.status.is_unproved_or_incomplete())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        proved.metrics.verifier_adapter_loc, 0,
+        "B7 PagedStream must require 0 verifier adapter LOC"
+    );
+    assert_eq!(proved.trust_ledger.smt_trusted_vcs.len(), 0);
+    assert!(
+        proved.trust_ledger.smt_checked_proofs.len() >= 10,
+        "expected >= 10 semantic Alethe proof-checked VCs for PagedStream, got {}",
+        proved.trust_ledger.smt_checked_proofs.len()
+    );
+
+    // 2. Seven real `.zil`/`.zilp` source mutations on `PagedStream` MUST ALL be REJECTED!
+    let mutations: [(&str, bool, &str, &str); 7] = [
+        (
+            "wrong_stream_id",
+            false,
+            "is_stream_open(stream_id)",
+            "is_stream_open(stream_id + 1u64)",
+        ),
+        (
+            "missing_empty_eof",
+            false,
+            "    if count == 0 {\n        var empty_page: Vec<i64> = Vec.new()\n        if !emit_page(stream_id, empty_page, true) {\n            stopped = true\n            return false\n        }\n        return true\n    }\n",
+            "",
+        ),
+        (
+            "cancel_after_eof",
+            false,
+            "        if pos < count {\n            yield_now()",
+            "        if count >= 0 {\n            yield_now()",
+        ),
+        (
+            "protocol_received_noop",
+            true,
+            "received = received ++ pg",
+            "received = received",
+        ),
+        (
+            "protocol_ensures_false",
+            true,
+            "ensures ok_done == closed",
+            "ensures false",
+        ),
+        (
+            "sink_double_push",
+            false,
+            "self.collected.push(val)",
+            "self.collected.push(val)\n            self.collected.push(val)",
+        ),
+        (
+            "sink_flip_sid_cmp",
+            false,
+            "sid != self.active_stream",
+            "sid == self.active_stream",
+        ),
+    ];
+
+    for (label, mutate_zilp, from, to) in mutations {
+        let (zil, zilp) = if mutate_zilp {
+            let m = PAGED_STREAM_ZILP.replacen(from, to, 1);
+            assert_ne!(m, PAGED_STREAM_ZILP, "B7 mutation `{label}` must apply");
+            (PAGED_STREAM_ZIL.to_owned(), m)
+        } else {
+            let m = PAGED_STREAM_ZIL.replacen(from, to, 1);
+            assert_ne!(m, PAGED_STREAM_ZIL, "B7 mutation `{label}` must apply");
+            (m, PAGED_STREAM_ZILP.to_owned())
+        };
+        let mrep = prove_source(&format!("b7_mut_{label}"), &zil, Some(&zilp), &strict_opts);
+        assert!(
+            !mrep.is_proved(),
+            "B7 PagedStream mutation `{label}` MUST be REJECTED! verdict={:?}",
+            mrep.verdict()
+        );
+    }
+
+    println!(
+        "[B7] Reusable async `PagedStream` PROVED (L3 --strict semantic Alethe, alethe_checked={}, verifier_adapter_loc=0) + ALL 7 real source mutations REJECTED!",
+        proved.trust_ledger.smt_checked_proofs.len()
+    );
 }

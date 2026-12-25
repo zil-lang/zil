@@ -41,13 +41,13 @@ pub use ledger::{
     ProveVerdict, TrustLedger, UnsafeObligationRecord, VerificationLevel,
 };
 pub use protocol::{
-    DomainReadFootprint, ExtractedConsumerModel, ExtractedProducerModel,
-    PROTOCOL_EXTRACTOR_ADAPTER_LOC, ProtocolCheckOptions, check_domain_stability,
-    extract_consumer_from_body_ir, extract_domain_read_footprint, extract_producer_from_body_ir,
-    verify_consumer_spec_body_ir, verify_three_party_chunk_protocol,
+    DomainReadFootprint, ProtocolCheckOptions, check_domain_stability,
+    extract_domain_read_footprint,
 };
 pub use smt::{SatStatus, SmtSolver, SmtVc, VacuityStatus, VcResult, check_vc};
-pub use spec_ir::{SpecError, SpecModule, check_spec_fidelity, lower_spec_module};
+pub use spec_ir::{
+    SpecError, SpecModule, check_spec_fidelity, lower_spec_module, preregister_spec_obligations,
+};
 pub use verify::{
     BorrowId, DomainHeap, GhostAllocId, LogicPlacePath, ProphecyStore, VerifyOptions,
 };
@@ -160,13 +160,18 @@ pub fn prove_module(
         });
     }
 
+    // 1b. Pre-register EVERY parsed formal obligation from SpecIR as `Unproved` BEFORE any
+    //     verifier runs so NO formal clause or inline statement can ever be silently dropped!
+    preregister_spec_obligations(&spec, &mut ledger);
+
     // 2. Minimal First-Class Proof Kernel (K1–K8).
     let _kernel_violations =
         check_proof_kernel(&spec, Some(verified), opts.solver, opts.strict, &mut ledger);
 
     let mut auto_proof_lines = 0usize;
 
-    // 3. Body IR classification + L1/L2/L3 functional & `no_trap` verification.
+    // 3. Generic Body IR classification + L1/L2/L3 functional, effect (`no_alloc`/`no_oom`),
+    //    `no_trap`, and inline `#assert`/`#proof`/`#invariant` verification.
     let vopts = VerifyOptions {
         level: opts.level,
         bounded_steps: opts.bounded_steps,
@@ -176,14 +181,14 @@ pub fn prove_module(
     let profiles =
         verify::verify_module_body_ir(verified, &spec, &vopts, &mut ledger, &mut auto_proof_lines);
 
-    // 4. 3-Party Async Protocol & Scoped 2-Step Domain Stability Verification.
+    // 4. Generic `#protocol` Ghost State-Machine & Scoped 2-Step Domain Stability Verification.
     let popts = ProtocolCheckOptions {
         solver: opts.solver,
         strict: opts.strict,
         bounded_depth: (opts.level == VerificationLevel::Bounded).then_some(opts.bounded_steps),
         require_empty_catalog_done: opts.require_empty_catalog_done,
     };
-    let proto_vcs = protocol::verify_async_protocols(
+    let _proto_vcs = protocol::verify_async_protocols(
         verified,
         ast_mod,
         &spec,
@@ -192,7 +197,7 @@ pub fn prove_module(
         &mut auto_proof_lines,
     );
 
-    // 5. Path-sensitive `unsafe` + `ghost linear` + `Drop` / sound FFI verification.
+    // 5. Path-sensitive `unsafe` + `ghost linear` + `Drop` / call-site FFI verification.
     unsafe_drop::verify_unsafe_and_drop(
         verified,
         ast_mod,
@@ -203,7 +208,8 @@ pub fn prove_module(
     );
 
     // 6. Level-4 Lean 4 export (if requested via `--export-lean DIR` or `--mode lean`)
-    //    and real external `lean` execution in `--mode lean` (fail-closed if `lean` is absent!).
+    //    and real external `lean` execution in `--mode lean` (fail-closed if `lean` is absent
+    //    OR if 0 Lean theorems were exported for a module with formal specs!).
     let lean_out_dir = opts.export_lean_dir.clone().or_else(|| {
         (opts.level == VerificationLevel::Lean)
             .then(|| std::env::temp_dir().join(format!("zil_lean_l4_{module_name}")))
@@ -233,6 +239,17 @@ pub fn prove_module(
     };
 
     if opts.level == VerificationLevel::Lean {
+        if exported_lean.is_empty() {
+            ledger.record_obligation(
+                format!("lean_coverage::{module_name}"),
+                "lean4-comparator",
+                ObligationStatus::Unsupported,
+                format!(
+                    "L4 Lean external verification requested for `{module_name}`, but 0 Lean theorems were exported/verified (function `#spec` obligations are not yet exported to Lean 4)"
+                ),
+                None,
+            );
+        }
         for thm in &exported_lean {
             match run_lean_verifier(thm) {
                 Ok((_, rec)) => {
@@ -290,11 +307,9 @@ pub fn prove_module(
         })
         .count();
     let program_loc = total_non_empty.saturating_sub(spec.inline_formal_loc);
-    let verifier_adapter_loc = if proto_vcs > 0 {
-        PROTOCOL_EXTRACTOR_ADAPTER_LOC
-    } else {
-        0
-    };
+    // Zero benchmark-specific adapter LOC: all contract & `#protocol` verification is now
+    // performed generically by `verify.rs` and `protocol.rs` with zero app-specific dispatch.
+    let verifier_adapter_loc = 0usize;
     let unproved_obligations = ledger.incomplete_or_failed_count(opts.strict);
     let metrics = ProveMetrics {
         program_loc,

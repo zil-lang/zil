@@ -56,11 +56,18 @@ pub struct ImplBinding {
     pub laws: Vec<LawDecl>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct FnFormalStmtRecord {
+    pub node: FormalStmtNode,
+    pub inside_loop: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SpecModule {
     pub module_name: String,
     pub declared_items: BTreeSet<String>,
     pub extern_fns: BTreeSet<String>,
+    pub extern_fn_params: BTreeMap<String, Vec<String>>,
     pub specs: Vec<SpecDecl>,
     pub invs: Vec<InvDecl>,
     pub models: Vec<ModelFnDecl>,
@@ -73,6 +80,7 @@ pub struct SpecModule {
     pub ghost_params: Vec<GhostParamInfo>,
     pub ghost_fields: Vec<GhostFieldInfo>,
     pub fn_stmts: BTreeMap<String, Vec<FormalStmtNode>>,
+    pub fn_stmt_records: BTreeMap<String, Vec<FnFormalStmtRecord>>,
     pub trait_contracts: Vec<TraitContract>,
     pub impl_bindings: Vec<ImplBinding>,
     pub spec_loc: usize,
@@ -93,7 +101,8 @@ fn non_empty_lines(raw: &str) -> usize {
 
 fn collect_stmt_formals(
     stmts: &[ast::Stmt],
-    out: &mut Vec<FormalStmtNode>,
+    inside_loop: bool,
+    out: &mut Vec<FnFormalStmtRecord>,
     proof_loc: &mut usize,
 ) -> Result<(), SpecError> {
     for st in stmts {
@@ -104,31 +113,53 @@ fn collect_stmt_formals(
                     message: format!("failed to parse formal statement: {}", e.message),
                     span: Some(e.span),
                 })?;
-                out.push(parsed);
+                out.push(FnFormalStmtRecord {
+                    node: parsed,
+                    inside_loop,
+                });
             }
             StmtKind::If {
                 then_body,
                 else_body,
                 ..
             } => {
-                collect_stmt_formals(&then_body.statements, out, proof_loc)?;
+                collect_stmt_formals(&then_body.statements, inside_loop, out, proof_loc)?;
                 if let Some(eb) = else_body {
                     match eb {
                         ast::ElseBranch::Block(b) => {
-                            collect_stmt_formals(&b.statements, out, proof_loc)?;
+                            collect_stmt_formals(&b.statements, inside_loop, out, proof_loc)?;
                         }
                         ast::ElseBranch::If(nested) => {
-                            collect_stmt_formals(std::slice::from_ref(nested), out, proof_loc)?;
+                            collect_stmt_formals(
+                                std::slice::from_ref(nested),
+                                inside_loop,
+                                out,
+                                proof_loc,
+                            )?;
                         }
                     }
                 }
             }
             StmtKind::While { body, .. }
             | StmtKind::For { body, .. }
-            | StmtKind::Loop { body, .. }
-            | StmtKind::Defer(body)
-            | StmtKind::Unsafe(body) => {
-                collect_stmt_formals(&body.statements, out, proof_loc)?;
+            | StmtKind::Loop { body, .. } => {
+                collect_stmt_formals(&body.statements, true, out, proof_loc)?;
+            }
+            StmtKind::Defer(body) | StmtKind::Unsafe(body) => {
+                // Also unwrap parser-wrapped defer closure bodies.
+                if let [only] = body.statements.as_slice()
+                    && let StmtKind::Expression(expr) = &only.kind
+                    && let ast::ExprKind::Closure {
+                        body:
+                            ast::ArrowBody::Block(inner)
+                            | ast::ArrowBody::ValueBlock { block: inner, .. },
+                        ..
+                    } = &expr.kind
+                {
+                    collect_stmt_formals(&inner.statements, inside_loop, out, proof_loc)?;
+                } else {
+                    collect_stmt_formals(&body.statements, inside_loop, out, proof_loc)?;
+                }
             }
             _ => {}
         }
@@ -196,14 +227,19 @@ pub fn lower_spec_module(
                 sm.declared_items.insert(f.name.clone());
                 extract_ghost_params(&f.name, f, &mut sm.ghost_params);
                 if let FunctionBody::Block(b) = &f.body {
-                    let mut stmts = Vec::new();
-                    if let Err(e) =
-                        collect_stmt_formals(&b.statements, &mut stmts, &mut sm.manual_proof_loc)
-                    {
+                    let mut recs = Vec::new();
+                    if let Err(e) = collect_stmt_formals(
+                        &b.statements,
+                        false,
+                        &mut recs,
+                        &mut sm.manual_proof_loc,
+                    ) {
                         errs.push(e);
                     }
-                    if !stmts.is_empty() {
-                        sm.fn_stmts.insert(f.name.clone(), stmts);
+                    if !recs.is_empty() {
+                        let nodes = recs.iter().map(|r| r.node.clone()).collect();
+                        sm.fn_stmts.insert(f.name.clone(), nodes);
+                        sm.fn_stmt_records.insert(f.name.clone(), recs);
                     }
                 }
             }
@@ -228,16 +264,19 @@ pub fn lower_spec_module(
                             sm.declared_items.insert(f.name.clone());
                             extract_ghost_params(&qname, f, &mut sm.ghost_params);
                             if let FunctionBody::Block(b) = &f.body {
-                                let mut stmts = Vec::new();
+                                let mut recs = Vec::new();
                                 if let Err(e) = collect_stmt_formals(
                                     &b.statements,
-                                    &mut stmts,
+                                    false,
+                                    &mut recs,
                                     &mut sm.manual_proof_loc,
                                 ) {
                                     errs.push(e);
                                 }
-                                if !stmts.is_empty() {
-                                    sm.fn_stmts.insert(qname, stmts);
+                                if !recs.is_empty() {
+                                    let nodes = recs.iter().map(|r| r.node.clone()).collect();
+                                    sm.fn_stmts.insert(qname.clone(), nodes);
+                                    sm.fn_stmt_records.insert(qname, recs);
                                 }
                             }
                         }
@@ -313,16 +352,19 @@ pub fn lower_spec_module(
                             binding.method_names.push(f.name.clone());
                             extract_ghost_params(&qname, f, &mut sm.ghost_params);
                             if let FunctionBody::Block(b) = &f.body {
-                                let mut stmts = Vec::new();
+                                let mut recs = Vec::new();
                                 if let Err(e) = collect_stmt_formals(
                                     &b.statements,
-                                    &mut stmts,
+                                    false,
+                                    &mut recs,
                                     &mut sm.manual_proof_loc,
                                 ) {
                                     errs.push(e);
                                 }
-                                if !stmts.is_empty() {
-                                    sm.fn_stmts.insert(qname, stmts);
+                                if !recs.is_empty() {
+                                    let nodes = recs.iter().map(|r| r.node.clone()).collect();
+                                    sm.fn_stmts.insert(qname.clone(), nodes);
+                                    sm.fn_stmt_records.insert(qname, recs);
                                 }
                             }
                         }
@@ -359,6 +401,10 @@ pub fn lower_spec_module(
             ItemKind::Extern { function, .. } => {
                 sm.declared_items.insert(function.name.clone());
                 sm.extern_fns.insert(function.name.clone());
+                sm.extern_fn_params.insert(
+                    function.name.clone(),
+                    function.params.iter().map(|p| p.name.clone()).collect(),
+                );
                 extract_ghost_params(&function.name, function, &mut sm.ghost_params);
             }
             ItemKind::Meta(MetaItem::Formal(fi)) => {
@@ -616,4 +662,183 @@ pub fn check_spec_fidelity(
         });
     }
     Ok(())
+}
+
+/// Pre-registers EVERY formal verification obligation parsed into `SpecIR` as
+/// `ObligationStatus::Unproved` in `TrustLedger` BEFORE any verifier pass runs.
+///
+/// Soundness guarantee (P0-2): no parsed `#spec` clause (`no_trap`, `no_alloc`, `no_oom`,
+/// `ensures`, `ensures_cancel`, `satisfies`, `after`, `decreases`), `#lemma`, `#protocol`,
+/// `#law`, `#inv`, or function-body formal statement (`#assert`, `#proof`, `#invariant`,
+/// `#decreases`, `#ghost { assert ... }`) can EVER be silently dropped to yield `Proved`.
+pub fn preregister_spec_obligations(spec: &SpecModule, ledger: &mut crate::ledger::TrustLedger) {
+    use zil_syntax::formal::{FormalClause, GhostStmt};
+
+    fn ghost_has_assert(stmts: &[GhostStmt]) -> bool {
+        stmts.iter().any(|s| match s {
+            GhostStmt::Assert(_) => true,
+            GhostStmt::If {
+                then_stmts,
+                else_stmts,
+                ..
+            } => ghost_has_assert(then_stmts) || ghost_has_assert(else_stmts),
+            _ => false,
+        })
+    }
+
+    for l in &spec.lemmas {
+        ledger.preregister_obligation(
+            format!("lemma::{}", l.name),
+            "proof-kernel",
+            format!("pre-registered `#lemma {}`", l.name),
+        );
+    }
+    for p in &spec.protocols {
+        ledger.preregister_obligation(
+            format!("protocol::{}", p.name),
+            "protocol-audit",
+            format!("pre-registered `#protocol {}`", p.name),
+        );
+    }
+    for inv in &spec.invs {
+        let target = inv.target.join(".");
+        ledger.preregister_obligation(
+            format!("inv::{target}"),
+            "type-inv",
+            format!("pre-registered `#inv {target}`"),
+        );
+    }
+    for sp in &spec.specs {
+        let target = sp.target.join(".");
+        let short = sp.target.last().cloned().unwrap_or_else(|| target.clone());
+        if spec.extern_fns.contains(&target) || spec.extern_fns.contains(&short) {
+            ledger.preregister_obligation(
+                format!("ffi_assumption::{short}"),
+                "unsafe-ffi",
+                format!("pre-registered extern FFI `#spec {short}`"),
+            );
+            continue;
+        }
+        let mut ens_idx = 0usize;
+        let mut cancel_idx = 0usize;
+        let mut after_idx = 0usize;
+        let mut dec_idx = 0usize;
+        for cl in &sp.clauses {
+            match cl {
+                FormalClause::NoTrap => {
+                    ledger.preregister_obligation(
+                        format!("spec_clause::{target}::no_trap"),
+                        "no-trap-arith",
+                        format!("pre-registered `no_trap` on `{target}`"),
+                    );
+                }
+                FormalClause::NoAlloc => {
+                    ledger.preregister_obligation(
+                        format!("spec_clause::{target}::no_alloc"),
+                        "effect-contract",
+                        format!("pre-registered `no_alloc` on `{target}`"),
+                    );
+                }
+                FormalClause::NoOom => {
+                    ledger.preregister_obligation(
+                        format!("spec_clause::{target}::no_oom"),
+                        "effect-contract",
+                        format!("pre-registered `no_oom` on `{target}`"),
+                    );
+                }
+                FormalClause::Ensures(_) => {
+                    ledger.preregister_obligation(
+                        format!("spec_clause::{target}::ensures_{ens_idx}"),
+                        "spec-verify",
+                        format!("pre-registered `ensures` #{ens_idx} on `{target}`"),
+                    );
+                    ens_idx += 1;
+                }
+                FormalClause::EnsuresCancel(_) => {
+                    ledger.preregister_obligation(
+                        format!("spec_clause::{target}::ensures_cancel_{cancel_idx}"),
+                        "async-protocol",
+                        format!("pre-registered `ensures_cancel` #{cancel_idx} on `{target}`"),
+                    );
+                    cancel_idx += 1;
+                }
+                FormalClause::Satisfies {
+                    target: cb,
+                    protocol,
+                    ..
+                } => {
+                    ledger.preregister_obligation(
+                        format!("spec_clause::{target}::satisfies_{cb}_{protocol}"),
+                        "async-protocol",
+                        format!("pre-registered `{cb} satisfies {protocol}` on `{target}`"),
+                    );
+                }
+                FormalClause::After(_) => {
+                    ledger.preregister_obligation(
+                        format!("spec_clause::{target}::after_{after_idx}"),
+                        "async-protocol",
+                        format!("pre-registered `after` observer #{after_idx} on `{target}`"),
+                    );
+                    after_idx += 1;
+                }
+                FormalClause::Decreases(_) => {
+                    ledger.preregister_obligation(
+                        format!("spec_clause::{target}::decreases_{dec_idx}"),
+                        "termination",
+                        format!("pre-registered `decreases` #{dec_idx} on `{target}`"),
+                    );
+                    dec_idx += 1;
+                }
+                FormalClause::Requires(_)
+                | FormalClause::Invariant(_)
+                | FormalClause::Stable(_)
+                | FormalClause::Reason(_)
+                | FormalClause::GhostLet { .. }
+                | FormalClause::GhostVar { .. }
+                | FormalClause::ProofBlock(_) => {}
+            }
+        }
+    }
+    for (fn_name, recs) in &spec.fn_stmt_records {
+        for (idx, rec) in recs.iter().enumerate() {
+            match &rec.node {
+                FormalStmtNode::Assert(_) => {
+                    ledger.preregister_obligation(
+                        format!("stmt::{fn_name}::assert_{idx}"),
+                        "inline-stmt",
+                        format!("pre-registered `#assert` #{idx} in `{fn_name}`"),
+                    );
+                }
+                FormalStmtNode::Invariant(_) => {
+                    ledger.preregister_obligation(
+                        format!("stmt::{fn_name}::invariant_{idx}"),
+                        "inline-stmt",
+                        format!("pre-registered `#invariant` #{idx} in `{fn_name}`"),
+                    );
+                }
+                FormalStmtNode::Proof(_) => {
+                    ledger.preregister_obligation(
+                        format!("stmt::{fn_name}::proof_{idx}"),
+                        "inline-stmt",
+                        format!("pre-registered `#proof` #{idx} in `{fn_name}`"),
+                    );
+                }
+                FormalStmtNode::Decreases(_) => {
+                    ledger.preregister_obligation(
+                        format!("stmt::{fn_name}::decreases_{idx}"),
+                        "inline-stmt",
+                        format!("pre-registered `#decreases` #{idx} in `{fn_name}`"),
+                    );
+                }
+                FormalStmtNode::Ghost(gs) if ghost_has_assert(gs) => {
+                    ledger.preregister_obligation(
+                        format!("stmt::{fn_name}::ghost_assert_{idx}"),
+                        "inline-stmt",
+                        format!("pre-registered `#ghost assert` #{idx} in `{fn_name}`"),
+                    );
+                }
+                FormalStmtNode::Ghost(_) | FormalStmtNode::Reason(_) => {}
+            }
+        }
+    }
 }

@@ -812,6 +812,15 @@ fn check_proof_steps(
                 if is_refl_eq(&norm) {
                     return Ok(());
                 }
+                let unfolded = normalize_expr(
+                    &unfold_non_recursive_models(&norm, models),
+                    models,
+                    &BTreeMap::new(),
+                    Some(ctx),
+                );
+                if is_refl_eq(&unfolded) {
+                    return Ok(());
+                }
                 return Err(KernelViolation::K8ProofStepFailed {
                     lemma: lemma_name.to_owned(),
                     reason: format!(
@@ -1057,16 +1066,11 @@ fn check_proof_steps(
 }
 
 fn subst_many(expr: &FormalExpr, params: &[String], args: &[FormalExpr]) -> FormalExpr {
-    // Two-pass substitution using fresh sentinel identifiers prevents capture/aliasing
-    // when swapping parameter names (e.g. `apply comm(b, a)`).
-    let mut cur = expr.clone();
-    for (i, p) in params.iter().enumerate() {
-        cur = subst_var(&cur, p, &FormalExpr::Ident(format!("__zil_ksubst_{i}__")));
+    let mut map = BTreeMap::new();
+    for (p, a) in params.iter().zip(args.iter()) {
+        map.insert(p.clone(), a.clone());
     }
-    for (i, a) in args.iter().enumerate() {
-        cur = subst_var(&cur, &format!("__zil_ksubst_{i}__"), a);
-    }
-    cur
+    subst_simultaneous(expr, &map)
 }
 
 fn exprs_equiv(
@@ -1287,74 +1291,309 @@ fn build_lemma_smt_vc(
 
 // ---- Equational Normalizer for Structural Sequence Induction ----------------
 
-fn subst_var(e: &FormalExpr, target: &str, replacement: &FormalExpr) -> FormalExpr {
+fn collect_all_vars(e: &FormalExpr, out: &mut BTreeSet<String>) {
     match e {
-        FormalExpr::Ident(id) if id == target => replacement.clone(),
+        FormalExpr::Ident(id) => {
+            out.insert(id.clone());
+        }
+        FormalExpr::Unary { expr, .. }
+        | FormalExpr::Deref(expr)
+        | FormalExpr::Old(expr)
+        | FormalExpr::Final(expr)
+        | FormalExpr::Contribution(expr) => collect_all_vars(expr, out),
+        FormalExpr::Binary { lhs, rhs, .. } => {
+            collect_all_vars(lhs, out);
+            collect_all_vars(rhs, out);
+        }
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            collect_all_vars(cond, out);
+            collect_all_vars(then_br, out);
+            collect_all_vars(else_br, out);
+        }
+        FormalExpr::ListLit(xs) => {
+            for x in xs {
+                collect_all_vars(x, out);
+            }
+        }
+        FormalExpr::Field { base, .. } => collect_all_vars(base, out),
+        FormalExpr::Index { base, index } => {
+            collect_all_vars(base, out);
+            collect_all_vars(index, out);
+        }
+        FormalExpr::Slice { base, start, end } => {
+            collect_all_vars(base, out);
+            if let Some(s) = start {
+                collect_all_vars(s, out);
+            }
+            if let Some(en) = end {
+                collect_all_vars(en, out);
+            }
+        }
+        FormalExpr::Call { args, .. } => {
+            for a in args {
+                collect_all_vars(a, out);
+            }
+        }
+        FormalExpr::MethodCall { receiver, args, .. } => {
+            collect_all_vars(receiver, out);
+            for a in args {
+                collect_all_vars(a, out);
+            }
+        }
+        FormalExpr::Lambda { params, body } => {
+            for p in params {
+                out.insert(p.clone());
+            }
+            collect_all_vars(body, out);
+        }
+        FormalExpr::Quant { var, body, .. } => {
+            out.insert(var.clone());
+            collect_all_vars(body, out);
+        }
+        FormalExpr::Bool(_) | FormalExpr::Int(_) | FormalExpr::Str(_) | FormalExpr::EmptySeq => {}
+    }
+}
+
+fn collect_free_vars(e: &FormalExpr, bound: &BTreeSet<String>, out: &mut BTreeSet<String>) {
+    match e {
+        FormalExpr::Ident(id) => {
+            if !bound.contains(id) {
+                out.insert(id.clone());
+            }
+        }
+        FormalExpr::Unary { expr, .. }
+        | FormalExpr::Deref(expr)
+        | FormalExpr::Old(expr)
+        | FormalExpr::Final(expr)
+        | FormalExpr::Contribution(expr) => collect_free_vars(expr, bound, out),
+        FormalExpr::Binary { lhs, rhs, .. } => {
+            collect_free_vars(lhs, bound, out);
+            collect_free_vars(rhs, bound, out);
+        }
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            collect_free_vars(cond, bound, out);
+            collect_free_vars(then_br, bound, out);
+            collect_free_vars(else_br, bound, out);
+        }
+        FormalExpr::ListLit(xs) => {
+            for x in xs {
+                collect_free_vars(x, bound, out);
+            }
+        }
+        FormalExpr::Field { base, .. } => collect_free_vars(base, bound, out),
+        FormalExpr::Index { base, index } => {
+            collect_free_vars(base, bound, out);
+            collect_free_vars(index, bound, out);
+        }
+        FormalExpr::Slice { base, start, end } => {
+            collect_free_vars(base, bound, out);
+            if let Some(s) = start {
+                collect_free_vars(s, bound, out);
+            }
+            if let Some(en) = end {
+                collect_free_vars(en, bound, out);
+            }
+        }
+        FormalExpr::Call { args, .. } => {
+            for a in args {
+                collect_free_vars(a, bound, out);
+            }
+        }
+        FormalExpr::MethodCall { receiver, args, .. } => {
+            collect_free_vars(receiver, bound, out);
+            for a in args {
+                collect_free_vars(a, bound, out);
+            }
+        }
+        FormalExpr::Lambda { params, body } => {
+            let mut inner = bound.clone();
+            for p in params {
+                inner.insert(p.clone());
+            }
+            collect_free_vars(body, &inner, out);
+        }
+        FormalExpr::Quant { var, body, .. } => {
+            let mut inner = bound.clone();
+            inner.insert(var.clone());
+            collect_free_vars(body, &inner, out);
+        }
+        FormalExpr::Bool(_) | FormalExpr::Int(_) | FormalExpr::Str(_) | FormalExpr::EmptySeq => {}
+    }
+}
+
+fn fresh_binder_name(base: &str, avoid: &BTreeSet<String>) -> String {
+    let mut idx = 0usize;
+    loop {
+        let cand = format!("__alpha_{base}_{idx}");
+        if !avoid.contains(&cand) {
+            return cand;
+        }
+        idx += 1;
+    }
+}
+
+/// Simultaneous, capture-avoiding substitution over all `FormalExpr` forms.
+/// Substituting `{a -> [1] ++ b, b -> []}` into `a` yields `[1] ++ b` (NEVER `[1] ++ []`),
+/// and binders in `Lambda`/`Quant` are alpha-renamed whenever they would capture a free
+/// variable of any active replacement expression.
+fn subst_simultaneous(e: &FormalExpr, env: &BTreeMap<String, FormalExpr>) -> FormalExpr {
+    if env.is_empty() {
+        return e.clone();
+    }
+    match e {
+        FormalExpr::Ident(id) => env.get(id).cloned().unwrap_or_else(|| e.clone()),
         FormalExpr::Unary { op, expr } => FormalExpr::Unary {
             op: *op,
-            expr: Box::new(subst_var(expr, target, replacement)),
+            expr: Box::new(subst_simultaneous(expr, env)),
         },
         FormalExpr::Binary { op, lhs, rhs } => FormalExpr::Binary {
             op: *op,
-            lhs: Box::new(subst_var(lhs, target, replacement)),
-            rhs: Box::new(subst_var(rhs, target, replacement)),
+            lhs: Box::new(subst_simultaneous(lhs, env)),
+            rhs: Box::new(subst_simultaneous(rhs, env)),
         },
         FormalExpr::If {
             cond,
             then_br,
             else_br,
         } => FormalExpr::If {
-            cond: Box::new(subst_var(cond, target, replacement)),
-            then_br: Box::new(subst_var(then_br, target, replacement)),
-            else_br: Box::new(subst_var(else_br, target, replacement)),
+            cond: Box::new(subst_simultaneous(cond, env)),
+            then_br: Box::new(subst_simultaneous(then_br, env)),
+            else_br: Box::new(subst_simultaneous(else_br, env)),
         },
-        FormalExpr::ListLit(xs) => FormalExpr::ListLit(
-            xs.iter()
-                .map(|x| subst_var(x, target, replacement))
-                .collect(),
-        ),
+        FormalExpr::ListLit(xs) => {
+            FormalExpr::ListLit(xs.iter().map(|x| subst_simultaneous(x, env)).collect())
+        }
         FormalExpr::Field { base, name } => FormalExpr::Field {
-            base: Box::new(subst_var(base, target, replacement)),
+            base: Box::new(subst_simultaneous(base, env)),
             name: name.clone(),
         },
-        FormalExpr::Deref(base) => {
-            FormalExpr::Deref(Box::new(subst_var(base, target, replacement)))
+        FormalExpr::Deref(base) => FormalExpr::Deref(Box::new(subst_simultaneous(base, env))),
+        FormalExpr::Old(inner) => FormalExpr::Old(Box::new(subst_simultaneous(inner, env))),
+        FormalExpr::Final(inner) => FormalExpr::Final(Box::new(subst_simultaneous(inner, env))),
+        FormalExpr::Contribution(inner) => {
+            FormalExpr::Contribution(Box::new(subst_simultaneous(inner, env)))
         }
         FormalExpr::Index { base, index } => FormalExpr::Index {
-            base: Box::new(subst_var(base, target, replacement)),
-            index: Box::new(subst_var(index, target, replacement)),
+            base: Box::new(subst_simultaneous(base, env)),
+            index: Box::new(subst_simultaneous(index, env)),
+        },
+        FormalExpr::Slice { base, start, end } => FormalExpr::Slice {
+            base: Box::new(subst_simultaneous(base, env)),
+            start: start.as_ref().map(|s| Box::new(subst_simultaneous(s, env))),
+            end: end.as_ref().map(|en| Box::new(subst_simultaneous(en, env))),
         },
         FormalExpr::Call { callee, args } => FormalExpr::Call {
             callee: callee.clone(),
-            args: args
-                .iter()
-                .map(|a| subst_var(a, target, replacement))
-                .collect(),
+            args: args.iter().map(|a| subst_simultaneous(a, env)).collect(),
         },
         FormalExpr::MethodCall {
             receiver,
             method,
             args,
         } => FormalExpr::MethodCall {
-            receiver: Box::new(subst_var(receiver, target, replacement)),
+            receiver: Box::new(subst_simultaneous(receiver, env)),
             method: method.clone(),
-            args: args
-                .iter()
-                .map(|a| subst_var(a, target, replacement))
-                .collect(),
+            args: args.iter().map(|a| subst_simultaneous(a, env)).collect(),
         },
         FormalExpr::Lambda { params, body } => {
-            if params.iter().any(|p| p == target) {
-                e.clone()
-            } else {
-                FormalExpr::Lambda {
-                    params: params.clone(),
-                    body: Box::new(subst_var(body, target, replacement)),
+            // Restrict env to variables free in the lambda (remove shadowed params).
+            let mut sub_env = env.clone();
+            for p in params {
+                sub_env.remove(p);
+            }
+            if sub_env.is_empty() {
+                return e.clone();
+            }
+            let mut body_free = BTreeSet::new();
+            let bound: BTreeSet<String> = params.iter().cloned().collect();
+            collect_free_vars(body, &bound, &mut body_free);
+            sub_env.retain(|k, _| body_free.contains(k));
+            if sub_env.is_empty() {
+                return e.clone();
+            }
+            let mut repl_free = BTreeSet::new();
+            let empty_bound = BTreeSet::new();
+            for v in sub_env.values() {
+                collect_free_vars(v, &empty_bound, &mut repl_free);
+            }
+            let mut avoid = repl_free.clone();
+            collect_all_vars(body, &mut avoid);
+            for p in params {
+                avoid.insert(p.clone());
+            }
+            let mut new_params = Vec::with_capacity(params.len());
+            for p in params {
+                if repl_free.contains(p) {
+                    let fresh = fresh_binder_name(p, &avoid);
+                    avoid.insert(fresh.clone());
+                    sub_env.insert(p.clone(), FormalExpr::Ident(fresh.clone()));
+                    new_params.push(fresh);
+                } else {
+                    new_params.push(p.clone());
                 }
+            }
+            FormalExpr::Lambda {
+                params: new_params,
+                body: Box::new(subst_simultaneous(body, &sub_env)),
+            }
+        }
+        FormalExpr::Quant {
+            kind,
+            var,
+            ty,
+            body,
+        } => {
+            let mut sub_env = env.clone();
+            sub_env.remove(var);
+            if sub_env.is_empty() {
+                return e.clone();
+            }
+            let mut body_free = BTreeSet::new();
+            let mut bound = BTreeSet::new();
+            bound.insert(var.clone());
+            collect_free_vars(body, &bound, &mut body_free);
+            sub_env.retain(|k, _| body_free.contains(k));
+            if sub_env.is_empty() {
+                return e.clone();
+            }
+            let mut repl_free = BTreeSet::new();
+            let empty_bound = BTreeSet::new();
+            for v in sub_env.values() {
+                collect_free_vars(v, &empty_bound, &mut repl_free);
+            }
+            let new_var = if repl_free.contains(var) {
+                let mut avoid = repl_free;
+                collect_all_vars(body, &mut avoid);
+                avoid.insert(var.clone());
+                let fresh = fresh_binder_name(var, &avoid);
+                sub_env.insert(var.clone(), FormalExpr::Ident(fresh.clone()));
+                fresh
+            } else {
+                var.clone()
+            };
+            FormalExpr::Quant {
+                kind: *kind,
+                var: new_var,
+                ty: ty.clone(),
+                body: Box::new(subst_simultaneous(body, &sub_env)),
             }
         }
         other => other.clone(),
     }
+}
+
+fn subst_var(e: &FormalExpr, target: &str, replacement: &FormalExpr) -> FormalExpr {
+    let mut env = BTreeMap::new();
+    env.insert(target.to_owned(), replacement.clone());
+    subst_simultaneous(e, &env)
 }
 
 fn expr_key(e: &FormalExpr) -> String {
@@ -1384,6 +1623,119 @@ fn normalize_expr(
         cur = next;
     }
     cur
+}
+
+fn expr_mentions_call(e: &FormalExpr, target: &str) -> bool {
+    match e {
+        FormalExpr::Call { callee, args } => {
+            callee == target || args.iter().any(|a| expr_mentions_call(a, target))
+        }
+        FormalExpr::MethodCall { receiver, args, .. } => {
+            expr_mentions_call(receiver, target)
+                || args.iter().any(|a| expr_mentions_call(a, target))
+        }
+        FormalExpr::Binary { lhs, rhs, .. } => {
+            expr_mentions_call(lhs, target) || expr_mentions_call(rhs, target)
+        }
+        FormalExpr::Unary { expr, .. }
+        | FormalExpr::Field { base: expr, .. }
+        | FormalExpr::Deref(expr)
+        | FormalExpr::Old(expr)
+        | FormalExpr::Final(expr)
+        | FormalExpr::Contribution(expr)
+        | FormalExpr::Lambda { body: expr, .. }
+        | FormalExpr::Quant { body: expr, .. } => expr_mentions_call(expr, target),
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            expr_mentions_call(cond, target)
+                || expr_mentions_call(then_br, target)
+                || expr_mentions_call(else_br, target)
+        }
+        FormalExpr::ListLit(xs) => xs.iter().any(|x| expr_mentions_call(x, target)),
+        FormalExpr::Index { base, index } => {
+            expr_mentions_call(base, target) || expr_mentions_call(index, target)
+        }
+        FormalExpr::Slice { base, start, end } => {
+            expr_mentions_call(base, target)
+                || start
+                    .as_ref()
+                    .is_some_and(|s| expr_mentions_call(s, target))
+                || end
+                    .as_ref()
+                    .is_some_and(|en| expr_mentions_call(en, target))
+        }
+        _ => false,
+    }
+}
+
+/// Unfolds strictly non-recursive `#model fn` calls via simultaneous capture-avoiding
+/// substitution so definitional abbreviations (`f(b) == body[x := b]`) close `ih`/`refl`.
+fn unfold_non_recursive_models(
+    e: &FormalExpr,
+    models: &BTreeMap<String, &ModelFnDecl>,
+) -> FormalExpr {
+    match e {
+        FormalExpr::Call { callee, args } => {
+            let nargs: Vec<FormalExpr> = args
+                .iter()
+                .map(|a| unfold_non_recursive_models(a, models))
+                .collect();
+            if let Some(md) = models.get(callee)
+                && let Some(body) = &md.body
+                && md.params.len() == nargs.len()
+                && !expr_mentions_call(body, callee)
+            {
+                let mut env = BTreeMap::new();
+                for ((pname, _), aval) in md.params.iter().zip(&nargs) {
+                    env.insert(pname.clone(), aval.clone());
+                }
+                return subst_simultaneous(body, &env);
+            }
+            FormalExpr::Call {
+                callee: callee.clone(),
+                args: nargs,
+            }
+        }
+        FormalExpr::Binary { op, lhs, rhs } => FormalExpr::Binary {
+            op: *op,
+            lhs: Box::new(unfold_non_recursive_models(lhs, models)),
+            rhs: Box::new(unfold_non_recursive_models(rhs, models)),
+        },
+        FormalExpr::Unary { op, expr } => FormalExpr::Unary {
+            op: *op,
+            expr: Box::new(unfold_non_recursive_models(expr, models)),
+        },
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => FormalExpr::If {
+            cond: Box::new(unfold_non_recursive_models(cond, models)),
+            then_br: Box::new(unfold_non_recursive_models(then_br, models)),
+            else_br: Box::new(unfold_non_recursive_models(else_br, models)),
+        },
+        FormalExpr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => FormalExpr::MethodCall {
+            receiver: Box::new(unfold_non_recursive_models(receiver, models)),
+            method: method.clone(),
+            args: args
+                .iter()
+                .map(|a| unfold_non_recursive_models(a, models))
+                .collect(),
+        },
+        FormalExpr::ListLit(xs) => FormalExpr::ListLit(
+            xs.iter()
+                .map(|x| unfold_non_recursive_models(x, models))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 fn normalize_once(
@@ -1486,11 +1838,11 @@ fn normalize_once(
                         )
                 });
                 if should_unfold {
-                    let mut unfolded = body.clone();
+                    let mut env = BTreeMap::new();
                     for ((pname, _), aval) in md.params.iter().zip(&nargs) {
-                        unfolded = subst_var(&unfolded, pname, aval);
+                        env.insert(pname.clone(), aval.clone());
                     }
-                    return unfolded;
+                    return subst_simultaneous(body, &env);
                 }
             }
             FormalExpr::Call {
@@ -1859,6 +2211,55 @@ mod tests {
         assert!(
             v.is_empty() && l.is_clean(),
             "valid apply must succeed: {v:?}"
+        );
+    }
+
+    #[test]
+    fn p0_1_simultaneous_capture_avoiding_substitution_rejects_false_theorem() {
+        // GPT-6 exact counterexample: sequential substitution turned `keep([1] ++ b, [])` into `[1] ++ [] == [1]`!
+        let bad_capture = r#"
+#model fn keep(a: Seq<i64>, b: Seq<i64>) -> Seq<i64> {
+    a
+}
+#lemma wrong(b: Seq<i64>) {
+    ensures keep([1] ++ b, []) == [1]
+    #proof { refl }
+}
+"#;
+        let (v1, l1) = run_kernel(bad_capture);
+        assert!(
+            !v1.is_empty() && !l1.is_clean(),
+            "GPT-6 capture counterexample `keep([1] ++ b, []) == [1]` MUST be rejected!"
+        );
+
+        // Alpha-renaming formal parameter `b -> spare` must yield the EXACT same rejection!
+        let bad_renamed = bad_capture.replace("b: Seq<i64>) ->", "spare: Seq<i64>) ->");
+        let (v2, l2) = run_kernel(&bad_renamed);
+        assert!(
+            !v2.is_empty() && !l2.is_clean(),
+            "alpha-renamed `keep` must also reject false theorem"
+        );
+
+        // True theorem `keep([1] ++ b, []) == [1] ++ b` must pass identically under both param names!
+        let good_orig = r#"
+#model fn keep(a: Seq<i64>, b: Seq<i64>) -> Seq<i64> {
+    a
+}
+#lemma ok(b: Seq<i64>) {
+    ensures keep([1] ++ b, []) == [1] ++ b
+    #proof { refl }
+}
+"#;
+        let good_renamed = good_orig.replace("b: Seq<i64>) ->", "spare: Seq<i64>) ->");
+        let (vg1, lg1) = run_kernel(good_orig);
+        let (vg2, lg2) = run_kernel(&good_renamed);
+        assert!(
+            vg1.is_empty() && lg1.is_clean(),
+            "good_orig failed: {vg1:?}"
+        );
+        assert!(
+            vg2.is_empty() && lg2.is_clean(),
+            "good_renamed failed: {vg2:?}"
         );
     }
 }

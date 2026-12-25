@@ -329,6 +329,43 @@ pub fn check_vc(vc: &SmtVc, solver: SmtSolver, strict: bool) -> VcResult {
     }
 }
 
+/// Exact ZIL integer division (truncation toward zero, matching `zil-interp/src/arith.rs`).
+/// Matches `-3 / 2 == -1`, `3 / -2 == -1`, `-3 / -2 == 1` (unlike SMT Euclidean `div`).
+pub fn smt_trunc_div(l: &str, r: &str) -> String {
+    format!(
+        "(ite (>= {l} 0) (ite (> {r} 0) (div {l} {r}) (- (div {l} (- {r})))) (ite (> {r} 0) (- (div (- {l}) {r})) (div (- {l}) (- {r}))))"
+    )
+}
+
+/// Exact ZIL integer remainder of the truncated quotient (`a - b * trunc_div(a, b)`).
+/// Matches `-3 % 2 == -1`, `3 % -2 == 1`, `-3 % -2 == -1`, `i64::MIN % -1 == 0`.
+pub fn smt_trunc_rem(l: &str, r: &str) -> String {
+    let q = smt_trunc_div(l, r);
+    format!("(- {l} (* {r} {q}))")
+}
+
+/// Exact ZIL wrapping arithmetic modulo `2^N` (matching `zil-interp/src/arith.rs` `wrap`).
+pub fn smt_wrap_int(expr: &str, ty: zil_ir::body::IntTy) -> String {
+    let bits = ty.bits(64);
+    let modulus = 1u128 << bits;
+    if ty.signed() {
+        let half = 1u128 << (bits - 1);
+        format!("(- (mod (+ {expr} {half}) {modulus}) {half})")
+    } else {
+        format!("(mod {expr} {modulus})")
+    }
+}
+
+fn smt_sort_for_ty(ty: &str) -> &'static str {
+    if ty == "bool" {
+        "Bool"
+    } else if ty.starts_with("Seq<") {
+        "(Seq Int)"
+    } else {
+        "Int"
+    }
+}
+
 /// Renders a named `FormalExpr` directly to an SMT-LIB2 term string.
 pub fn encode_formal_expr_smt(expr: &FormalExpr) -> String {
     match expr {
@@ -370,8 +407,8 @@ pub fn encode_formal_expr_smt(expr: &FormalExpr) -> String {
                 FormalBinOp::Add => format!("(+ {l} {r})"),
                 FormalBinOp::Sub => format!("(- {l} {r})"),
                 FormalBinOp::Mul => format!("(* {l} {r})"),
-                FormalBinOp::Div => format!("(div {l} {r})"),
-                FormalBinOp::Mod => format!("(mod {l} {r})"),
+                FormalBinOp::Div => smt_trunc_div(&l, &r),
+                FormalBinOp::Mod => smt_trunc_rem(&l, &r),
                 FormalBinOp::Concat => format!("(seq.++ {l} {r})"),
                 FormalBinOp::Eq => format!("(= {l} {r})"),
                 FormalBinOp::Ne => format!("(not (= {l} {r}))"),
@@ -448,8 +485,18 @@ pub fn encode_formal_expr_smt(expr: &FormalExpr) -> String {
         FormalExpr::Final(inner) => format!("final_{}", encode_formal_expr_smt(inner)),
         FormalExpr::Contribution(inner) => format!("contrib_{}", encode_formal_expr_smt(inner)),
         FormalExpr::Lambda { .. } => "true".to_owned(),
-        FormalExpr::Quant { var, body, .. } => {
-            format!("(forall (({var} Int)) {})", encode_formal_expr_smt(body))
+        FormalExpr::Quant {
+            kind,
+            var,
+            ty,
+            body,
+        } => {
+            let q = match kind {
+                zil_syntax::formal::FormalQuant::Forall => "forall",
+                zil_syntax::formal::FormalQuant::Exists => "exists",
+            };
+            let sort = smt_sort_for_ty(ty);
+            format!("({q} (({var} {sort})) {})", encode_formal_expr_smt(body))
         }
     }
 }
