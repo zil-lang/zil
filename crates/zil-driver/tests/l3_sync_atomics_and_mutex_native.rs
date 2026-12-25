@@ -137,32 +137,32 @@ fn l3_b2_atomic_i64_and_usize_native() {
     let dir = temp_dir("atomic_widths");
     let src = r#"
 fn main()->i32 {
-    let init64: i64 = 10000000000
+    let init64: i64 = 10000000000;
     let (ok1, r1) = atomic_scope(init64, (cell: AtomicI64^) -> i32 => {
-        let d: i64 = 5
-        let exp: i64 = 10000000005
-        let des: i64 = 10000000099
-        let old = atomic_fetch_add(cell, d)
-        let (obs, won) = atomic_compare_exchange(cell, exp, des)
-        if old != 10000000000 || obs != 10000000005 || !won { return 2 }
-        if atomic_load(cell) != 10000000099 { return 3 }
-        return 0
-    })
-    if !ok1 || r1 != 0 { return 10 + r1 }
-    let init_u: usize = 42
+        let d: i64 = 5;
+        let exp: i64 = 10000000005;
+        let des: i64 = 10000000099;
+        let old = atomic_fetch_add(cell, d);
+        let (obs, won) = atomic_compare_exchange(cell, exp, des);
+        if old != 10000000000 || obs != 10000000005 || !won { return 2; }
+        if atomic_load(cell) != 10000000099 { return 3; }
+        return 0;
+    });
+    if !ok1 || r1 != 0 { return 10 + r1; }
+    let init_u: usize = 42;
     let (ok2, r2) = atomic_scope(init_u, (cell: AtomicUsize^) -> i32 => {
-        let s: usize = 100
-        let d: usize = 23
-        let bad: usize = 999
-        let one: usize = 1
-        atomic_store(cell, s)
-        let old = atomic_fetch_add(cell, d)
-        let (obs, won) = atomic_compare_exchange(cell, bad, one)
-        if old != 100 || obs != 123 || won { return 4 }
-        return 0
-    })
-    if !ok2 || r2 != 0 { return 20 + r2 }
-    return 0
+        let s: usize = 100;
+        let d: usize = 23;
+        let bad: usize = 999;
+        let one: usize = 1;
+        atomic_store(cell, s);
+        let old = atomic_fetch_add(cell, d);
+        let (obs, won) = atomic_compare_exchange(cell, bad, one);
+        if old != 100 || obs != 123 || won { return 4; }
+        return 0;
+    });
+    if !ok2 || r2 != 0 { return 20 + r2; }
+    return 0;
 }
 "#;
     let entry = write_source(&dir, "widths.zil", src);
@@ -192,51 +192,51 @@ fn l3_a_ordered_atomics_and_acquire_release_contention_native() {
     let dir = temp_dir("ordered_atomics");
     let src = r#"
 fn producer(cell: AtomicI32^) -> i32 {
-    var i = 0
+    var i = 0;
     while i < 200 {
-        atomic_fetch_add_ordered(cell, 1, MemoryOrder.AcqRel)
-        i = i + 1
+        atomic_fetch_add_ordered(cell, 1, MemoryOrder.AcqRel);
+        i = i + 1;
     }
-    return 0
+    return 0;
 }
 fn main() -> i32 {
     let (ok, r) = atomic_scope(0, (cell: AtomicI32^) -> i32 => {
-        atomic_store_ordered(cell, 10, MemoryOrder.Release)
-        let v0 = atomic_load_ordered(cell, MemoryOrder.Acquire)
-        if v0 != 10 { return 1 }
-        let prev = atomic_exchange_ordered(cell, 20, MemoryOrder.AcqRel)
-        if prev != 10 { return 2 }
+        atomic_store_ordered(cell, 10, MemoryOrder.Release);
+        let v0 = atomic_load_ordered(cell, MemoryOrder.Acquire);
+        if v0 != 10 { return 1; }
+        let prev = atomic_exchange_ordered(cell, 20, MemoryOrder.AcqRel);
+        if prev != 10 { return 2; }
         let (obs1, won1) = atomic_compare_exchange_ordered(
             cell,
             20,
             30,
             MemoryOrder.AcqRel,
             MemoryOrder.Acquire,
-        )
-        if obs1 != 20 || !won1 { return 3 }
+        );
+        if obs1 != 20 || !won1 { return 3; }
         let (obs2, won2) = atomic_compare_exchange_ordered(
             cell,
             999,
             40,
             MemoryOrder.Release,
             MemoryOrder.Relaxed,
-        )
-        if obs2 != 30 || won2 { return 4 }
-        atomic_store_ordered(cell, 0, MemoryOrder.SeqCst)
-        let t = go producer(cell)
-        var j = 0
+        );
+        if obs2 != 30 || won2 { return 4; }
+        atomic_store_ordered(cell, 0, MemoryOrder.SeqCst);
+        let t = go producer(cell);
+        var j = 0;
         while j < 200 {
-            atomic_fetch_add_ordered(cell, 1, MemoryOrder.AcqRel)
-            j = j + 1
+            atomic_fetch_add_ordered(cell, 1, MemoryOrder.AcqRel);
+            j = j + 1;
         }
-        let c_ret = t.wait()
-        if c_ret != 0 { return 5 }
-        let final_v = atomic_load_ordered(cell, MemoryOrder.SeqCst)
-        if final_v != 400 { return 6 }
-        return 0
-    })
-    if !ok { return 99 }
-    return r
+        let c_ret = t.wait();
+        if c_ret != 0 { return 5; }
+        let final_v = atomic_load_ordered(cell, MemoryOrder.SeqCst);
+        if final_v != 400 { return 6; }
+        return 0;
+    });
+    if !ok { return 99; }
+    return r;
 }
 "#;
     let entry = write_source(&dir, "ordered_atomics.zil", src);
@@ -320,8 +320,8 @@ fn l3_b2_safety_negatives_rejected() {
             "load_release.zil",
             r#"
 fn main()->i32 {
-    let (ok, r) = atomic_scope(0, (cell: AtomicI32^) -> i32 => atomic_load_ordered(cell, MemoryOrder.Release))
-    if !ok { return 1 } return r
+    let (ok, r) = atomic_scope(0, (cell: AtomicI32^) -> i32 => atomic_load_ordered(cell, MemoryOrder.Release));
+    if !ok { return 1; } return r;
 }
 "#,
             "atomic_load_ordered",
@@ -330,8 +330,8 @@ fn main()->i32 {
             "store_acquire.zil",
             r#"
 fn main()->i32 {
-    let (ok, _) = atomic_scope(0, (cell: AtomicI32^) -> i32 => { atomic_store_ordered(cell, 1, MemoryOrder.Acquire); return 0 })
-    if !ok { return 1 } return 0
+    let (ok, _) = atomic_scope(0, (cell: AtomicI32^) -> i32 => { atomic_store_ordered(cell, 1, MemoryOrder.Acquire); return 0; });
+    if !ok { return 1; } return 0;
 }
 "#,
             "atomic_store_ordered",
@@ -360,10 +360,10 @@ fn main()->i32 {
     let dir_esc = temp_dir("atomic_ref_escape");
     let escape_src = r#"
 fn bad()->AtomicI32^ {
-    let (ok, r) = atomic_scope(0, (cell: AtomicI32^) -> AtomicI32^ => cell)
-    return r
+    let (ok, r) = atomic_scope(0, (cell: AtomicI32^) -> AtomicI32^ => cell);
+    return r;
 }
-fn main()->i32 { return 0 }
+fn main()->i32 { return 0; }
 "#;
     let escape_path = write_source(&dir_esc, "escape.zil", escape_src);
     check_rejected_path(&escape_path);

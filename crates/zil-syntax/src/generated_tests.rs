@@ -7,14 +7,18 @@ fn generated_categories_preserve_exact_token_contexts() {
         (SyntaxCategory::Expr, "x+1", false),
         (SyntaxCategory::Type, "[i32;4]", false),
         (SyntaxCategory::StmtList, "let x=1;work(x);", false),
-        (SyntaxCategory::ItemList, "pub fn f()->i32{return 1}", false),
+        (
+            SyntaxCategory::ItemList,
+            "pub fn f()->i32{return 1;}",
+            false,
+        ),
         (SyntaxCategory::Type, "#(i64)", true),
         (SyntaxCategory::Type, "#splice(t)", true),
-        (SyntaxCategory::Type, "#{yield i64}", true),
+        (SyntaxCategory::Type, "#{i64}", true),
         (SyntaxCategory::Expr, "#(old())", false),
         (SyntaxCategory::StmtList, "let x=#(old());", false),
         (SyntaxCategory::StmtList, "let x:#(i64)=1;", true),
-        (SyntaxCategory::ItemList, "type Word=#(i64)", true),
+        (SyntaxCategory::ItemList, "type Word=#(i64);", true),
     ] {
         let source = SourceUnit::new(FileId(4), ModuleId(2), "generated.zil", text);
         let tokens = lexer::lex(&source).tokens;

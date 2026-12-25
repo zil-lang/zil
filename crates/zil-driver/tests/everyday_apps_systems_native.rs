@@ -411,17 +411,17 @@ fn everyday_apps_paired_nearest_safety_negative_controls() {
         "http_dangling_request_slice.zil",
         r#"
 fn dangling_request_line() -> [u8]^ {
-    var raw: Vec<u8> = Vec.new()
-    raw.push(71u8)
-    raw.push(69u8)
-    raw.push(84u8)
-    return raw.as_slice()
+    var raw: Vec<u8> = Vec.new();
+    raw.push(71u8);
+    raw.push(69u8);
+    raw.push(84u8);
+    return raw.as_slice();
 }
 
 fn main() -> i32 {
-    let line = dangling_request_line()
-    if line.len() == 3 { return 0 }
-    return 1
+    let line = dangling_request_line();
+    if line.len() == 3 { return 0; }
+    return 1;
 }
 "#,
         "E-SAFETY-",
@@ -433,29 +433,29 @@ fn main() -> i32 {
         &work,
         "http_mutex_listener_thread_escape.zil",
         r#"
-import std.net
+import std.net;
 
 struct ServerState {
-    listener: net.TcpListener
+    listener: net.TcpListener,
 }
 
 impl !Send for ServerState {}
 
 fn server_worker(st: ServerState) -> i32 {
     st.listener.local_port() match {
-        .ok(_) => { return 0 },
-        .err(_) => { return 1 }
-    }
+        .ok(_) => { return 0; },
+        .err(_) => { return 1; }
+    };
 }
 
 fn main() -> i32 {
     net.TcpListener.bind(net.localhost(), 0) match {
-        .err(_) => { return 1 },
+        .err(_) => { return 1; },
         .ok(listener) => {
-            let st = ServerState { listener: listener }
-            return blocking(() => server_worker(st))
+            let st = ServerState { listener: listener };
+            return blocking(() => server_worker(st));
         }
-    }
+    };
 }
 "#,
         "E-SAFETY-",
@@ -468,21 +468,21 @@ fn main() -> i32 {
         "file_batch_mutex_guard_thread_escape.zil",
         r#"
 struct BatchQueue {
-    pub work_buf: Vec<u8>;
-    pub next_index: i64
+    pub work_buf: Vec<u8>,
+    pub next_index: i64,
 }
 
 fn bad_worker(guard: MutexGuard<BatchQueue>) -> i32 {
-    return 0
+    return 0;
 }
 
 fn main() -> i32!MutexCreateError {
     let cell = mutex_create(BatchQueue {
         work_buf: Vec.new(),
         next_index: 0
-    })!
-    let guard = mutex_lock(cell^)
-    return blocking(() => bad_worker(guard))
+    })!;
+    let guard = mutex_lock(cell^);
+    return blocking(() => bad_worker(guard));
 }
 "#,
         "E-SAFETY-",
@@ -495,32 +495,32 @@ fn main() -> i32!MutexCreateError {
         &work,
         "graph_vec_borrow_across_push.zil",
         r#"
-import std.string
+import std.string;
 
 fn main() -> i32 {
-    var names: Vec<string.String> = Vec.new()
-    names.reserve(4)
+    var names: Vec<string.String> = Vec.new();
+    names.reserve(4);
     string.from_utf8("core", 64) match {
-        .err(_) => { return 1 },
+        .err(_) => { return 1; },
         .ok(first) => {
             names.try_push(first) match {
-                .err(_) => { return 2 },
+                .err(_) => { return 2; },
                 .ok(_) => {}
             }
         }
-    }
-    let borrowed = names.at(0)
+    };
+    let borrowed = names.at(0);
     string.from_utf8("net", 64) match {
-        .err(_) => { return 3 },
+        .err(_) => { return 3; },
         .ok(second) => {
             names.try_push(second) match {
-                .err(_) => { return 4 },
+                .err(_) => { return 4; },
                 .ok(_) => {}
             }
         }
-    }
-    if string.byte_len(borrowed) == 4 { return 0 }
-    return 5
+    };
+    if string.byte_len(borrowed) == 4 { return 0; }
+    return 5;
 }
 "#,
         "E-SAFETY-",

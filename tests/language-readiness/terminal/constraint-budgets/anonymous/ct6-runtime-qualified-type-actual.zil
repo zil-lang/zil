@@ -1,6 +1,6 @@
-struct Phantom<@s,T:Copy,#N:i32>{n:i32}
-fn leaf<U:Copy>()->i32{return #(7+1)}
+struct Phantom<@s,T:Copy,#N:i32>{n:i32,}
+fn leaf<U:Copy>()->i32{return #(7+1);}
 fn outer<T:Copy,#N:i32,@s>(marker:T,p:i32^s)->i32{
-    return leaf::<Phantom<@s, T, N>>()
+    return leaf::<Phantom<@s, T, N>>();
 }
-fn main()->i32{let n=0;return outer::<bool,7>(true,n^)}
+fn main()->i32{let n=0;return outer::<bool,7>(true,n^);}

@@ -1,4 +1,4 @@
 trait Transfer {}
-struct Point { value: i32 }
+struct Point { value: i32, }
 impl Send for Point {}
-fn main() -> i32 { return 0 }
+fn main() -> i32 { return 0; }

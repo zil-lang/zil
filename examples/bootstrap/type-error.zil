@@ -1,3 +1,3 @@
 fn main() -> i32 {
-    return true
+    return true;
 }

@@ -110,7 +110,7 @@ fn current_os_threads() -> i64 {
             return -1i64;
         }
         .err(_) => { return -2i64; }
-    }
+    };
 }
 "#
     } else {
@@ -149,7 +149,7 @@ fn worker_recv(ch: task.Chan<i64>^, done: AtomicI64^, id: i64) -> i64 {{
     ch.recv() match {{
         Option.Some(n) => {{ v = n; }}
         Option.None() => {{ v = -1000000i64; }}
-    }}
+    }};
     let _ = atomic_fetch_add_ordered(done, 1i64, MemoryOrder.AcqRel);
     return v + (id + 1i64);
 }}
@@ -260,7 +260,7 @@ fn unwrap_or(x: Option<i32>, fallback: i32) -> i32 {
     x match {
         Option.Some(n) => { return n; }
         Option.None() => { return fallback; }
-    }
+    };
 }
 
 fn main() -> i32 {
@@ -392,7 +392,7 @@ fn recv_into_sum(ch: task.Chan<i64>^, sum: AtomicI64^) {
             let _ = atomic_fetch_add_ordered(sum, v, MemoryOrder.AcqRel);
         }
         Option.None() => {}
-    }
+    };
 }
 
 fn main() -> i32 {
@@ -495,7 +495,7 @@ fn unwrap_or(x: Option<i32>, fallback: i32) -> i32 {
     x match {
         Option.Some(n) => { return n; }
         Option.None() => { return fallback; }
-    }
+    };
 }
 
 fn main() -> i32 {
@@ -611,7 +611,7 @@ fn main() -> i32 {
         ch.recv() match {
             Option.Some(v) => { got = v; }
             Option.None() => { got = -1; }
-        }
+        };
         task.sleep_ms(1u64);
         let prev = local_cell.get();
         local_cell.set(prev + got);
@@ -760,7 +760,7 @@ fn main() -> i32 {
                 if v != expected { return 2; }
             }
             Option.None() => { return 3; }
-        }
+        };
         expected += 1i64;
     }
     while i < 537i64 {
@@ -775,7 +775,7 @@ fn main() -> i32 {
                 if v != expected { return 6; }
             }
             Option.None() => { return 7; }
-        }
+        };
         expected += 1i64;
     }
     if ch.len() != 0i64 { return 8; }
@@ -797,7 +797,7 @@ fn main() -> i32 {
                 ch2.recv() match {
                     Option.Some(v) => { got = v; }
                     Option.None() => { got = 0i64; }
-                }
+                };
                 got
             });
             live_tasks.push(go@baton {
@@ -809,7 +809,7 @@ fn main() -> i32 {
                         got = v;
                     }
                     Option.None() => { got = -1i64; }
-                }
+                };
                 got
             });
             k += 1i64;
@@ -823,7 +823,7 @@ fn main() -> i32 {
             canc_tasks.pop() match {
                 Option.Some(t) => { let _ = t.cancel(); }
                 Option.None() => { break; }
-            }
+            };
         }
         var m: i64 = 1i64;
         while m <= 16i64 {
@@ -836,7 +836,7 @@ fn main() -> i32 {
                     if t.wait() <= 0i64 { return 10; }
                 }
                 Option.None() => { break; }
-            }
+            };
         }
     }
     if atomic_load_ordered(cleaned_r^, MemoryOrder.Acquire) != 16i64 { return 11; }
@@ -852,7 +852,7 @@ fn main() -> i32 {
         .err(code) => {
             if code != 77 { return 14; }
         }
-    }
+    };
     if atomic_load_ordered(cleaned_s^, MemoryOrder.Acquire) != 256i64 { return 15; }
     return 0;
 }
@@ -873,7 +873,7 @@ fn batch_cancel_scope(never: task.Signal^, ready: AtomicI64^, cleaned: AtomicI64
         }
         task.sleep_ms(2u64);
         return .err(77);
-    }
+    };
 }
 "#;
     run_dual_native(&dir, "chan_ring_wrap_and_batch_cancel", src, 0);
@@ -886,8 +886,8 @@ fn work_stealing_scope_slab_drop_and_sharded_timers_native() {
 import std.task;
 
 struct DropVal<@c> {
-    counter: AtomicI64^c;
-    weight: i64;
+    counter: AtomicI64^c,
+    weight: i64,
 }
 
 impl<@c> Drop for DropVal<@c> {
@@ -939,7 +939,7 @@ fn spawn_nested_wave<@c>(counter: AtomicI64^c, count: i64) -> i64 {
             handles.pop() match {
                 Option.Some(t) => { acc += t.wait(); }
                 Option.None() => { break; }
-            }
+            };
         }
     }
     return acc;
@@ -960,7 +960,7 @@ fn main() -> i32 {
             waves.pop() match {
                 Option.Some(t) => { total += t.wait(); }
                 Option.None() => { break; }
-            }
+            };
         }
     }
     // Each wave sums 2*(1..=320) = 320*321 = 102720; 4 waves = 410880.
@@ -1009,8 +1009,8 @@ fn lockfree_mpmc_chan_capacities_close_and_drop_stress_native() {
 import std.task;
 
 struct DropPayload<@c> {
-    counter: AtomicI64^c;
-    id: i64;
+    counter: AtomicI64^c,
+    id: i64,
 }
 
 impl<@c> Drop for DropPayload<@c> {
@@ -1039,7 +1039,7 @@ fn cons(ch: task.Chan<i64>^) -> i64 {
         ch.recv() match {
             Option.Some(v) => { sum += v; }
             Option.None() => { break; }
-        }
+        };
     }
     return sum;
 }
@@ -1070,7 +1070,7 @@ fn run_mpmc_case(cap: i64, per_prod: i64) -> bool {
                         sent_total += s;
                     }
                     Option.None() => { break; }
-                }
+                };
             }
         }
         ch.close();
@@ -1078,7 +1078,7 @@ fn run_mpmc_case(cap: i64, per_prod: i64) -> bool {
             consumers.pop() match {
                 Option.Some(t) => { recv_total += t.wait(); }
                 Option.None() => { break; }
-            }
+            };
         }
     }
     let n = 4i64 * per_prod;
@@ -1107,7 +1107,7 @@ fn close_race_cons(ch: task.Chan<i64>^, recv_sum: AtomicI64^) {
                 let _ = atomic_fetch_add_ordered(recv_sum, v, MemoryOrder.AcqRel);
             }
             Option.None() => { return; }
-        }
+        };
     }
 }
 
@@ -1128,7 +1128,7 @@ fn run_drop_case<@c>(drops: AtomicI64^c) -> i32 {
                 if item.id != r { return 7; }
             }
             Option.None() => { return 8; }
-        }
+        };
         r += 1i64;
     }
     if ch_drop.len() != 3i64 { return 9; }

@@ -246,3 +246,264 @@ fn zil_fix_from_09_preserves_match_expression_precedence() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn zil_fix_migrates_all_09_block_and_label_patterns_and_rejects_broken() {
+    let dir = std::env::temp_dir().join(format!("zil-fix-09-full-matrix-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let bin = env!("CARGO_BIN_EXE_zil");
+
+    // Unambiguous 0.9 patterns migrate cleanly in BOTH default `zil fix` and `zil fix --from-09`.
+    let unambiguous_cases: &[(&str, &str, &str)] = &[
+        (
+            "void_type",
+            "fn helper() -> void {\n    return ();\n}\nfn main() -> i32 {\n    helper();\n    return 0;\n}\n",
+            "fn helper() -> ()",
+        ),
+        (
+            "fn_arrow_block",
+            "fn f() -> i32 => {\n    return 42;\n}\nfn main() -> i32 => {\n    return f();\n}\n",
+            "fn f() -> i32 {",
+        ),
+        (
+            "comptime_yield_single_and_multiline",
+            "fn main() -> i32 {\n    let a = #{ yield 20; };\n    let b = #{\n        let k = 22;\n        yield k;\n    };\n    return a + b;\n}\n",
+            "let a = #{ 20 };",
+        ),
+        (
+            "continue_label",
+            "fn main() -> i32 {\n    var i = 0;\n    outer: loop {\n        i += 1;\n        if i < 3 {\n            continue outer;\n        }\n        break;\n    }\n    return i;\n}\n",
+            "continue :outer;",
+        ),
+        (
+            "newline_terminated_stmts_records_and_seps",
+            concat!(
+                "struct Pair {\n",
+                "    a: i32;\n",
+                "    b: i32\n",
+                "}\n",
+                "enum Kind {\n",
+                "    One;\n",
+                "    Two\n",
+                "}\n",
+                "const BASE: i32 = 10\n",
+                "fn make_pair() -> Pair {\n",
+                "    let p: Pair = { a: BASE, b: 32 }\n",
+                "    return p\n",
+                "}\n",
+                "fn main() -> i32 {\n",
+                "    let p = make_pair()\n",
+                "    let k = Kind.One()\n",
+                "    let extra = match k {\n",
+                "        Kind.One() => 0;\n",
+                "        Kind.Two() => 1\n",
+                "    }\n",
+                "    return p.a + p.b + extra\n",
+                "}\n",
+            ),
+            "let p: Pair = .{ a: BASE, b: 32 };",
+        ),
+    ];
+
+    for &(name, src, expected_substr) in unambiguous_cases {
+        for &(mode_tag, use_from_09) in &[("default", false), ("from09", true)] {
+            let file = dir.join(format!("{name}_{mode_tag}.zil"));
+            fs::write(&file, src).expect("write legacy fixture");
+
+            let mut fix_cmd = Command::new(bin);
+            fix_cmd.arg("fix");
+            if use_from_09 {
+                fix_cmd.arg("--from-09");
+            }
+            let fix_out = fix_cmd
+                .arg("--write")
+                .arg(&file)
+                .output()
+                .expect("run zil fix --write");
+            assert!(
+                fix_out.status.success(),
+                "{name} ({mode_tag}): zil fix --write failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&fix_out.stdout),
+                String::from_utf8_lossy(&fix_out.stderr)
+            );
+
+            let migrated = fs::read_to_string(&file).expect("read migrated");
+            assert_ne!(
+                migrated, src,
+                "{name} ({mode_tag}): zil fix --write returned success without changing legacy source"
+            );
+            assert!(
+                migrated.contains(expected_substr),
+                "{name} ({mode_tag}): expected `{expected_substr}` in migrated output:\n{migrated}"
+            );
+
+            // Idempotency check in strict 0.10 mode.
+            let recheck = Command::new(bin)
+                .args(["fix", "--check", "--json"])
+                .arg(&file)
+                .output()
+                .expect("run zil fix --check");
+            assert!(
+                recheck.status.success(),
+                "{name} ({mode_tag}): migrated file not idempotent:\n{migrated}\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&recheck.stdout),
+                String::from_utf8_lossy(&recheck.stderr)
+            );
+
+            // Real compiler check (`zil check` runs full parse + typeck + solve + zil-check!).
+            let check_zil = Command::new(bin)
+                .args(["check"])
+                .arg(&file)
+                .output()
+                .expect("run zil check");
+            assert!(
+                check_zil.status.success(),
+                "{name} ({mode_tag}): zil check failed on migrated source:\n{migrated}\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&check_zil.stdout),
+                String::from_utf8_lossy(&check_zil.stderr)
+            );
+        }
+    }
+
+    // Ambiguous 0.9 `break outer;` is migrated by explicit `--from-09`, while default `zil fix`
+    // does NOT guess label rewrites and `zil check` reports an actionable label hint.
+    let break_label_src = "fn main() -> i32 {\n    outer: loop {\n        loop {\n            break outer;\n        }\n    }\n    return 42;\n}\n";
+    let break_from09 = dir.join("break_label_from09.zil");
+    fs::write(&break_from09, break_label_src).expect("write break_label_from09");
+    let fix_09 = Command::new(bin)
+        .args(["fix", "--from-09", "--write"])
+        .arg(&break_from09)
+        .output()
+        .expect("run zil fix --from-09 --write on break_label");
+    assert!(fix_09.status.success(), "{fix_09:?}");
+    let migrated_break = fs::read_to_string(&break_from09).expect("read migrated break_label");
+    assert!(migrated_break.contains("break :outer;"), "{migrated_break}");
+    let check_09 = Command::new(bin)
+        .args(["check"])
+        .arg(&break_from09)
+        .output()
+        .expect("zil check migrated break_label");
+    assert!(check_09.status.success(), "{check_09:?}");
+
+    let break_default = dir.join("break_label_default.zil");
+    fs::write(&break_default, break_label_src).expect("write break_label_default");
+    let fix_def = Command::new(bin)
+        .args(["fix", "--write"])
+        .arg(&break_default)
+        .output()
+        .expect("run default zil fix on break_label");
+    assert!(fix_def.status.success(), "{fix_def:?}");
+    assert_eq!(
+        fs::read_to_string(&break_default).expect("read break_label_default"),
+        break_label_src,
+        "default zil fix must not guess `break ident;` -> `break :ident;`"
+    );
+    let check_def = Command::new(bin)
+        .args(["check"])
+        .arg(&break_default)
+        .output()
+        .expect("zil check unmigrated break_label");
+    assert!(!check_def.status.success());
+    let diag_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&check_def.stdout),
+        String::from_utf8_lossy(&check_def.stderr)
+    );
+    assert!(
+        diag_text.contains("break :outer;") && diag_text.contains("zil fix --from-09"),
+        "expected actionable label diagnostic, got:\n{diag_text}"
+    );
+
+    // P0 regression: valid 0.10 `break done;` carrying a module-level `const done` MUST NOT be
+    // rewritten by default `zil fix --write` (even when label `done:` is in scope!), and its
+    // native exit status must stay 42 before and after `zil fix --write`.
+    let valid_const_break_src = concat!(
+        "const done: i32 = 7;\n",
+        "fn main() -> i32 {\n",
+        "    var x = 0;\n",
+        "    done: loop {\n",
+        "        loop { break done; };\n",
+        "        x = 42;\n",
+        "        break :done;\n",
+        "    }\n",
+        "    return x;\n",
+        "}\n",
+    );
+    let valid_file = dir.join("valid_const_break.zil");
+    fs::write(&valid_file, valid_const_break_src).expect("write valid_const_break");
+    let before_run = Command::new(bin)
+        .args(["run"])
+        .arg(&valid_file)
+        .output()
+        .expect("run valid_const_break before fix");
+    assert_eq!(before_run.status.code(), Some(42), "{before_run:?}");
+
+    let valid_fix = Command::new(bin)
+        .args(["fix", "--write"])
+        .arg(&valid_file)
+        .output()
+        .expect("run default zil fix on valid_const_break");
+    assert!(valid_fix.status.success(), "{valid_fix:?}");
+    let after_src = fs::read_to_string(&valid_file).expect("read valid_const_break after fix");
+    assert_eq!(
+        after_src, valid_const_break_src,
+        "default zil fix must preserve valid 0.10 `break done;` verbatim"
+    );
+    let after_run = Command::new(bin)
+        .args(["run"])
+        .arg(&valid_file)
+        .output()
+        .expect("run valid_const_break after fix");
+    assert_eq!(after_run.status.code(), Some(42), "{after_run:?}");
+
+    // Even when a file has an unrelated unambiguous 0.9 syntax error (`void`), default `zil fix`
+    // fixes `void` -> `()` without corrupting valid `break done;`.
+    let mixed_src = concat!(
+        "const done: i32 = 7;\n",
+        "fn noop() -> void {}\n",
+        "fn main() -> i32 {\n",
+        "    noop();\n",
+        "    var x = 0;\n",
+        "    done: loop {\n",
+        "        loop { break done; };\n",
+        "        x = 42;\n",
+        "        break :done;\n",
+        "    }\n",
+        "    return x;\n",
+        "}\n",
+    );
+    let mixed_file = dir.join("mixed_void_and_const_break.zil");
+    fs::write(&mixed_file, mixed_src).expect("write mixed_file");
+    let mixed_fix = Command::new(bin)
+        .args(["fix", "--write"])
+        .arg(&mixed_file)
+        .output()
+        .expect("run default zil fix on mixed_file");
+    assert!(mixed_fix.status.success(), "{mixed_fix:?}");
+    let mixed_after = fs::read_to_string(&mixed_file).expect("read mixed_file");
+    assert!(mixed_after.contains("fn noop() -> ()"), "{mixed_after}");
+    assert!(mixed_after.contains("break done;"), "{mixed_after}");
+    let mixed_run = Command::new(bin)
+        .args(["run"])
+        .arg(&mixed_file)
+        .output()
+        .expect("run mixed_file after fix");
+    assert_eq!(mixed_run.status.code(), Some(42), "{mixed_run:?}");
+
+    // Broken un-migratable input MUST fail with non-zero status (never silently succeed).
+    let broken = dir.join("broken.zil");
+    fs::write(&broken, "fn broken( {\n").expect("write broken");
+    let bad_out = Command::new(bin)
+        .args(["fix", "--write"])
+        .arg(&broken)
+        .output()
+        .expect("run zil fix on broken file");
+    assert!(
+        !bad_out.status.success(),
+        "zil fix --write MUST fail on broken syntax, got success: {:?}",
+        bad_out
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

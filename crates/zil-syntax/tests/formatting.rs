@@ -39,7 +39,7 @@ fn closure_transport_markers_do_not_change_syntax_value_equality() {
 
 #[test]
 fn short_closure_annotations_and_tail_discard_survive_trivia_formatting() {
-    let text = "  fn sample() {\r\n\tlet a = move x -> i32 => { x + 1 /* ; */ }\r\n\tlet b = () => { \";\"; }\r\n}\r\n";
+    let text = "  fn sample() {\r\n\tlet a = move x -> i32 => { x + 1 /* ; */ };\r\n\tlet b = () => { \";\"; };\r\n}\r\n";
     let before = zil_syntax::parse(&source(text)).into_result().unwrap();
     let formatted = zil_syntax::format::format(&source(text)).unwrap();
     assert_ne!(formatted, text);
@@ -55,7 +55,7 @@ fn short_closure_annotations_and_tail_discard_survive_trivia_formatting() {
 
 #[test]
 fn formatter_changes_trivia_preserving_bindings_and_ast_shape() {
-    let text = "  struct   Point { x: i32 }  \r\n\timpl Point(self: Self^) {\r\n\tfn make(x: i32) {\r\n\t\tlet   cb = (x: i32) => x + .x;\r\n\t\tlet quoted = \"#[] \\n 字\"; // keep  spaces\r\n\t\treturn\r\n\t\tcb(x)\r\n\t}\r\n}\r\n";
+    let text = "  struct   Point { x: i32 }  \r\n\timpl Point(self: Self^) {\r\n\tfn make(x: i32) {\r\n\t\tlet   cb = (x: i32) => x + .x;\r\n\t\tlet quoted = \"#[] \\n 字\"; // keep  spaces\r\n\t\treturn;\r\n\t\tcb(x);\r\n\t}\r\n}\r\n";
     let before = zil_syntax::parse(&source(text)).into_result().unwrap();
     let output = zil_syntax::format::format(&source(text)).unwrap();
     assert_ne!(
@@ -98,8 +98,17 @@ fn formatter_changes_trivia_preserving_bindings_and_ast_shape() {
         "the inner shadowing binding remains distinct syntax"
     );
     assert!(
-        matches!(block.statements[2].kind, StmtKind::Return(None)),
-        "return must not absorb the next line"
+        matches!(
+            block.statements[2].kind,
+            StmtKind::Expression {
+                expr: Expr {
+                    kind: ExprKind::Return(None),
+                    ..
+                },
+                ..
+            }
+        ),
+        "return; must not absorb the next statement"
     );
 }
 
@@ -107,7 +116,7 @@ fn formatter_changes_trivia_preserving_bindings_and_ast_shape() {
 fn logical_newlines_and_syntax_island_bytes_are_preserved() {
     let island = "{  a\t/* 保留\r\n /* inner */ */ (\r\n  x  ) }";
     let text = format!(
-        "fn f() {{\r\nlet x = 1 +\r\n 2\r\nx\r\n(4)\r\nlet z = #b.tokens {island}\r\n}}\r\n"
+        "fn f() {{\r\nlet x = 1 +\r\n 2;\r\nx;\r\n(4);\r\nlet z = #b.tokens {island};\r\n}}\r\n"
     );
     let before = zil_syntax::parse(&source(&text)).into_result().unwrap();
     let output = zil_syntax::format::format(&source(&text)).unwrap();
@@ -121,22 +130,29 @@ fn logical_newlines_and_syntax_island_bytes_are_preserved() {
         panic!();
     };
     assert_eq!(block.statements.len(), 4);
-    assert!(
-        matches!(&block.statements[1].kind, StmtKind::Expression(Expr { kind: ExprKind::Name(n), .. }) if n == "x")
-    );
+    assert!(matches!(
+        &block.statements[1].kind,
+        StmtKind::Expression {
+            expr: Expr { kind: ExprKind::Name(n), .. },
+            has_semi: true
+        } if n == "x"
+    ));
     assert!(matches!(
         &block.statements[2].kind,
-        StmtKind::Expression(Expr {
-            kind: ExprKind::Group(_),
-            ..
-        })
+        StmtKind::Expression {
+            expr: Expr {
+                kind: ExprKind::Group(_),
+                ..
+            },
+            has_semi: true
+        }
     ));
 }
 
 #[test]
 fn lossless_tokens_and_delimiter_recovery_keep_real_spans() {
     let input = source(
-        "// 保留\r\nfn broken(a: i32) { let value = (1; }\r\n/* nested /* 内 */ */ fn good() -> i32 => 7\r\n",
+        "// 保留\r\nfn broken(a: i32) { let value = (1; }\r\n/* nested /* 内 */ */ fn good() -> i32 => 7;\r\n",
     );
     let parsed = zil_syntax::parse(&input);
     assert!(!parsed.is_ok());
@@ -178,7 +194,7 @@ fn lossless_tokens_and_delimiter_recovery_keep_real_spans() {
         .expect("a later valid declaration must survive recovery");
     assert_eq!(
         &input.text[good.span.start..good.span.end],
-        "fn good() -> i32 => 7\r\n"
+        "fn good() -> i32 => 7;"
     );
     assert!(
         zil_syntax::format::format(&input).is_err(),
@@ -256,7 +272,7 @@ fn ty_shape(ty: &TypeRef) -> String {
     }
 }
 fn block_shape(block: &Block) -> String {
-    block
+    let mut parts: Vec<String> = block
         .statements
         .iter()
         .map(|statement| match &statement.kind {
@@ -275,12 +291,18 @@ fn block_shape(block: &Block) -> String {
                     expr_shape(value)
                 )
             }
-            StmtKind::Return(value) => format!("return:{:?}", value.as_ref().map(expr_shape)),
-            StmtKind::Expression(value) => format!("statement:{}", expr_shape(value)),
+            StmtKind::Expression { expr, has_semi } => {
+                format!("statement({has_semi}):{}", expr_shape(expr))
+            }
+            StmtKind::Discard(value) => format!("discard:{}", expr_shape(value)),
+            StmtKind::Empty => "empty".into(),
             other => panic!("oracle fixture statement {other:?}"),
         })
-        .collect::<Vec<_>>()
-        .join(";")
+        .collect();
+    if let Some(tail) = &block.tail {
+        parts.push(format!("tail:{}", expr_shape(tail)));
+    }
+    parts.join(";")
 }
 fn expr_shape(expr: &Expr) -> String {
     match &expr.kind {
@@ -288,6 +310,8 @@ fn expr_shape(expr: &Expr) -> String {
         ExprKind::Name(n) => format!("name:{n}"),
         ExprKind::ReceiverMember(n) => format!("receiver:{n}"),
         ExprKind::Group(e) => format!("group:{}", expr_shape(e)),
+        ExprKind::Return(value) => format!("return:{:?}", value.as_ref().map(|v| expr_shape(v))),
+        ExprKind::Block { label, block } => format!("block:{label:?}:{}", block_shape(block)),
         ExprKind::Binary { op, left, right } => {
             format!("binary:{op:?}:{}:{}", expr_shape(left), expr_shape(right))
         }
@@ -312,13 +336,7 @@ fn expr_shape(expr: &Expr) -> String {
                 .map(|p| (&p.name, p.ty.as_ref().map(ty_shape)))
                 .collect::<Vec<_>>(),
             return_type.as_ref().map(ty_shape),
-            match body {
-                ArrowBody::Expression(e) => expr_shape(e),
-                ArrowBody::Block(b) => block_shape(b),
-                ArrowBody::ValueBlock { block, tail, .. } => {
-                    format!("vblock:{}:{}", block_shape(block), expr_shape(tail))
-                }
-            }
+            expr_shape(body)
         ),
         ExprKind::SyntaxExt { path, tree } => format!("island:{path:?}:{}", tree_shape(tree)),
         other => panic!("oracle fixture expression {other:?}"),

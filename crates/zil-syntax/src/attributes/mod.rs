@@ -44,6 +44,7 @@ pub enum ArgumentRule {
     Alignment,
     TraitPaths,
     OptionalInline,
+    OptionalString,
     String,
     LintPaths,
     None,
@@ -416,6 +417,9 @@ impl Validator<'_> {
             | ArgumentRule::Representation
             | ArgumentRule::Alignment => count == 1 && !equal_string,
             ArgumentRule::OptionalInline => count <= 1 && !equal_string,
+            ArgumentRule::OptionalString => {
+                (count <= 1 && !equal_string) || (count == 0 && equal_string)
+            }
             ArgumentRule::String => (count == 1 && !equal_string) || (count == 0 && equal_string),
             ArgumentRule::None => count == 0 && !equal_string,
             ArgumentRule::TraitPaths | ArgumentRule::LintPaths => {

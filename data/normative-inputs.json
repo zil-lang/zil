@@ -3,27 +3,27 @@
   "manifest": "spec/authority-manifest.json",
   "algorithm": "sha256 of sorted path + NUL + sha256 + LF entries",
   "tier_hashes": {
-    "language_spec": "783c550f7c7f9231175fbfa348464e34b398a7a1660c399b34d3a8ea2bbab2ef",
+    "language_spec": "c5fce40335c0bd3eba226724e1665a6cad2f1e30ccd0b1bedb31a9c4c187b205",
     "compiler_contracts": "8276ca69bb8e103a600fed73b6f80ce172ee783e5f6383efc8f158899324217b",
     "validation_contracts": "854f3e77804d0dc997ab166dc6e904d55e9ba1a79320a93267c3492955e713d2"
   },
   "files": {
-    "_zil_design.md": "7e75a597a6611777272f0db902d7a354dc3857292e06ae95a81e6e2887bebc12",
+    "_zil_design.md": "40f31680c4de4a542b376e54975d4bb95fb487f52142badb7ad98db780ec2161",
     "docs/architecture/compiler.md": "d8577b571bcbd0cc6b1dc34459e379d59187f90614e0929286b3c1cbad5b70c6",
     "policy/dependencies.json": "6efd6b0e7a3480950b195fafc14794ef9286885acfeae756afde07d184962dc4",
     "spec/README.md": "2d925c991ebccba64ad166063ff9f1578a0b0abe684edbc5076fbc43a11a4032",
     "spec/analysis-inventory-sharing.md": "9a63722d05c4aebc5fba6ef602d33a4573a2250cbeeb2241cfda444239e41a1e",
     "spec/async.md": "b4bd0be11cab88bb91bb56b5350bc6db35100e2653700d0f28b15abdac83be2f",
-    "spec/attributes.json": "cdbde3c23552772eb031a9f8613cd4d7328bf881816d609aca610dc74328ff1e",
+    "spec/attributes.json": "5a76f4a03610ca95b6f3e8458dadab93d5088c0f34d96cd92485f3d7d23712de",
     "spec/authority-manifest.json": "79e46ce858a3c525f3654a48f9a38731c271cc69979136419895230e2da9576f",
-    "spec/diagnostics.json": "cf309ab00642734b7bb488bc089d2c65c405201a80a69ad913fe354de4ac1a17",
-    "spec/grammar.ebnf": "1be098eecefe80c0d9ccca5bc1ce11f962457bf4302d26597f31ceaee2876ede",
+    "spec/diagnostics.json": "cae823b0b9d2c613c4cfc99fdabf62c3d220395ac51c56188be6d399385111d8",
+    "spec/grammar.ebnf": "1bd566ba441118b933a6018a5b767ad6d132c4af34437c2c4c39088a20c0289c",
     "spec/interfaces.json": "c65a6a7561e8e80d1a259903f90ca9716e872e96ab5b1a07743b0e4532fca833",
-    "spec/scope.md": "bf78ceb9866afe363d52f288b398f5e06cb4c904726230754a68398d843c6e8d",
+    "spec/scope.md": "8f264c39a917afb3b21cf85136455559f2a532a5d55315b65f21f64854c44ae4",
     "spec/semantic-kernel.md": "4681626a72ab2785fc57264dc4538e9e7d2a12133cd4442e20fd4e12526b5eee",
     "spec/source-lowering.md": "47ad79613b3d920696f03343e4539065f26cff908b1e1ba395c9ce898bbe8336",
     "spec/traits.md": "fc6382c06d6cd13d840674799ec95e7e1f4aa0e1e3f71b7b49fe5d1b59063f49",
     "validation/product-gates.json": "e9829d6efca138bfdb17152b252047929b72c64fa2e26186217dea1f00d33311"
   },
-  "normative_hash": "229e31a9a68db91e2eca53aa385266c0e8d7f21ced025f9764e4136644644237"
+  "normative_hash": "e7a688b93e4d1efcd92ba80abe8825dadcc5c4f714464ee77e8e7ec06c40fcfb"
 }

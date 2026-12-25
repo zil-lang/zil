@@ -112,126 +112,126 @@ fn u3_nested_reference_patterns_native() {
     let dir = temp_dir("nested-ref-patterns");
     let src = r#"
 struct Point {
-    x: i32
-    y: i32
+    x: i32,
+    y: i32,
 }
 
 enum Entry {
     Val(i32),
     Pair(i32, i32),
-    Empty
+    Empty,
 }
 
 enum Fault {
-    Missing(i32)
+    Missing(i32),
 }
 
 struct BufWrap {
-    buf: Vec<u8>
-    tag: i32
+    buf: Vec<u8>,
+    tag: i32,
 }
 
 fn sum_point_ref(r: Point^) -> i32 {
-    let Point { x: a, y: b }^ = r
-    return a + b
+    let Point { x: a, y: b }^ = r;
+    return a + b;
 }
 
 fn sum_tuple_ref(r: (i32, i32)^) -> i32 {
-    let (a, b)^ = r
-    return a * 10 + b
+    let (a, b)^ = r;
+    return a * 10 + b;
 }
 
 fn bump_entry_mut(r: Entry~) -> i32 {
     r match {
         Entry.Val(x~)~ => {
-            x.* += 7
-            return x.*
+            x.* += 7;
+            return x.*;
         },
         Entry.Pair(a~, b~)~ => {
-            a.* += 1
-            b.* += 2
-            return a.* + b.*
+            a.* += 1;
+            b.* += 2;
+            return a.* + b.*;
         },
         Entry.Empty()~ => {
-            return 0
+            return 0;
         }
-    }
+    };
 }
 
 fn inspect_error_union_ref(r: (BufWrap!Fault)^) -> i32 {
     r match {
         .ok(wrap^)^ => {
-            return i32(wrap.buf.len()) + wrap.tag
+            return i32(wrap.buf.len()) + wrap.tag;
         },
         .err(e^)^ => {
             e match {
                 Fault.Missing(code)^ => {
-                    return code
+                    return code;
                 }
             }
         }
-    }
+    };
 }
 
 fn double_ref_read(r: (i32^)^) -> i32 {
-    let ((v)^)^ = r
-    return v
+    let ((v)^)^ = r;
+    return v;
 }
 
 fn read_wrap_ref(r: BufWrap^) -> i32 {
     r match {
         BufWrap { buf: b^, tag: t }^ => {
-            return i32(b.len()) + t
+            return i32(b.len()) + t;
         }
-    }
+    };
 }
 
 fn main() -> i32 {
     // 1. `Struct{..}^` in `let` and `match` (including temporary `p^`)
-    let p = Point { x: 4, y: 5 }
-    let s1 = sum_point_ref(p^)
-    var s2: i32 = 0
+    let p = Point { x: 4, y: 5 };
+    let s1 = sum_point_ref(p^);
+    var s2: i32 = 0;
     p^ match {
-        Point { x: rx^, y: 5 }^ => { s2 = rx.* },
-        Point { x: _, y: _ }^ => { s2 = 0 }
-    }
+        Point { x: rx^, y: 5 }^ => { s2 = rx.*; },
+        Point { x: _, y: _ }^ => { s2 = 0; }
+    };
 
     // 2. `(a, b)^`
-    let tup: (i32, i32) = (2, 3)
-    let s3 = sum_tuple_ref(tup^)
+    let tup: (i32, i32) = (2, 3);
+    let s3 = sum_tuple_ref(tup^);
 
     // 3. `Enum.Variant(x~)~`
-    var e = Entry.Val(10)
-    let s4 = bump_entry_mut(e~)
+    var e = Entry.Val(10);
+    let s4 = bump_entry_mut(e~);
 
     // 4. `.ok(v^)^` and `.err(e^)^`
-    var buf: Vec<u8> = Vec.new()
-    buf.push(1)
-    buf.push(2)
-    buf.push(3)
-    let ok_res: BufWrap!Fault = BufWrap { buf: buf, tag: 0 }
-    let err_res: BufWrap!Fault = Fault.Missing(6)
-    let s5 = inspect_error_union_ref(ok_res^)
-    let s6 = inspect_error_union_ref(err_res^)
+    var buf: Vec<u8> = Vec.new();
+    buf.push(1);
+    buf.push(2);
+    buf.push(3);
+    let ok_res: BufWrap!Fault = BufWrap { buf: buf, tag: 0 };
+    let err_res: BufWrap!Fault = .err(Fault.Missing(6));
+    let s5 = inspect_error_union_ref(ok_res^);
+    let s6 = inspect_error_union_ref(err_res^);
 
     // 5. `((v)^)^` double deref pattern
-    let n: i32 = 8
-    let rn: i32^ = n^
-    let s7 = double_ref_read(rn^)
+    let n: i32 = 8;
+    let rn: i32^ = n^;
+    let s7 = double_ref_read(rn^);
 
     // 6. `BufWrap { buf: b^, tag: t }^` borrowing owned field without moving
-    var buf2: Vec<u8> = Vec.new()
-    buf2.push(9)
-    let wrap = BufWrap { buf: buf2, tag: 2 }
-    let s8 = read_wrap_ref(wrap^) + read_wrap_ref(wrap^)
+    var buf2: Vec<u8> = Vec.new();
+    buf2.push(9);
+    let wrap = BufWrap { buf: buf2, tag: 2 };
+    let s8 = read_wrap_ref(wrap^) + read_wrap_ref(wrap^);
 
     // 7. Nested `(pa, pb)^` binding mode
-    let pair: (i32, i32) = (1, 4)
-    let (pa, pb)^ = pair
-    let s9 = pa.* + pb.*
+    let pair: (i32, i32) = (1, 4);
+    let (pa, pb)^ = pair;
+    let s9 = pa.* + pb.*;
 
     // Expected: s1=9, s2=4, s3=23, s4=17, s5=3, s6=6, s7=8, s8=6, s9=5 => 81
-    return s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8 + s9
+    return s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8 + s9;
 }
 "#;
     let entry = write_source(&dir, "nested_ref.zil", src);
@@ -247,7 +247,7 @@ fn u3_conditional_partial_move_and_refill_drop_elab_native() {
 extern "C" fn putchar(c: i32) -> i32;
 
 struct Probe {
-    code: i32
+    code: i32,
 }
 
 impl Drop for Probe {
@@ -257,22 +257,22 @@ impl Drop for Probe {
 }
 
 struct PairPkg {
-    a: Probe
-    b: Probe
+    a: Probe,
+    b: Probe,
 }
 
 struct Single {
-    p: Probe
+    p: Probe,
 }
 
 struct PairRec {
-    a: Single
-    b: Single
+    a: Single,
+    b: Single,
 }
 
 struct OuterPkg {
-    inner: PairPkg
-    c: Probe
+    inner: PairPkg,
+    c: Probe,
 }
 
 // 1. Struct conditional partial move WITHOUT refill.
@@ -280,9 +280,9 @@ fn pkg_cond_move(cond: bool) {
     let p = PairPkg {
         a: Probe { code: 65 },
         b: Probe { code: 66 }
-    }
+    };
     if cond {
-        let moved = p.a
+        let moved = p.a;
         // `moved` ('A') drops here; at function exit only `p.b` ('B') drops.
     }
     unsafe { putchar(124); }
@@ -293,12 +293,12 @@ fn pkg_cond_move_cond_refill(do_move: bool, do_refill: bool) {
     var p = PairPkg {
         a: Probe { code: 65 },
         b: Probe { code: 66 }
-    }
+    };
     if do_move {
-        let moved = p.a
+        let moved = p.a;
     }
     if do_refill {
-        p.a = Probe { code: 67 }
+        p.a = Probe { code: 67 };
     }
     unsafe { putchar(124); }
 }
@@ -308,13 +308,13 @@ fn pkg_cond_move_uncond_refill(do_move: bool) -> i32 {
     var p = PairPkg {
         a: Probe { code: 65 },
         b: Probe { code: 66 }
-    }
+    };
     if do_move {
-        let moved = p.a
+        let moved = p.a;
     }
-    p.a = Probe { code: 67 }
+    p.a = Probe { code: 67 };
     unsafe { putchar(124); }
-    return p.a.code + p.b.code
+    return p.a.code + p.b.code;
 }
 
 // 4. Record (`struct`) conditional partial move + refill.
@@ -322,12 +322,12 @@ fn rec_cond_move(do_move: bool, do_refill: bool) {
     var r = PairRec {
         a: Single { p: Probe { code: 88 } },
         b: Single { p: Probe { code: 89 } }
-    }
+    };
     if do_move {
-        let moved = r.a
+        let moved = r.a;
     }
     if do_refill {
-        r.a = Single { p: Probe { code: 90 } }
+        r.a = Single { p: Probe { code: 90 } };
     }
     unsafe { putchar(124); }
 }
@@ -337,12 +337,12 @@ fn tup_cond_move(do_move: bool, do_refill: bool) {
     var t: (Single, Single) = (
         Single { p: Probe { code: 49 } },
         Single { p: Probe { code: 50 } }
-    )
+    );
     if do_move {
-        let moved = t.0
+        let moved = t.0;
     }
     if do_refill {
-        t.0 = Single { p: Probe { code: 51 } }
+        t.0 = Single { p: Probe { code: 51 } };
     }
     unsafe { putchar(124); }
 }
@@ -355,43 +355,43 @@ fn nested_cond_move(do_move: bool) {
             b: Probe { code: 98 }
         },
         c: Probe { code: 99 }
-    }
+    };
     if do_move {
-        let moved = o.inner.a
+        let moved = o.inner.a;
     }
     unsafe { putchar(124); }
 }
 
 // 7. Vec conditional partial move + refill (real heap owners).
 struct StoreHolder {
-    items: Vec<i64>
-    buf: Vec<u8>
+    items: Vec<i64>,
+    buf: Vec<u8>,
 }
 
 fn store_partial_refill(do_move: bool) -> i32 {
-    var s1: Vec<i64> = Vec.new()
-    if !s1.reserve(1) { return -1 }
-    s1.push(10)
-    var b1: Vec<u8> = Vec.new()
-    b1.push(7)
-    var h = StoreHolder { items: s1, buf: b1 }
+    var s1: Vec<i64> = Vec.new();
+    if !s1.reserve(1) { return -1; }
+    s1.push(10);
+    var b1: Vec<u8> = Vec.new();
+    b1.push(7);
+    var h = StoreHolder { items: s1, buf: b1 };
     if do_move {
-        let taken = h.items
-        if taken.len() != 1 { return -2 }
+        let taken = h.items;
+        if taken.len() != 1 { return -2; }
     }
-    var s2: Vec<i64> = Vec.new()
-    if !s2.reserve(1) { return -3 }
-    s2.push(20)
-    h.items = s2
-    return i32(h.items.at(0).*) + i32(h.buf.len())
+    var s2: Vec<i64> = Vec.new();
+    if !s2.reserve(1) { return -3; }
+    s2.push(20);
+    h.items = s2;
+    return i32(h.items.at(0).*) + i32(h.buf.len());
 }
 
 fn main() -> i32 {
     // 1. pkg_cond_move:
     //    true  => A|B
     //    false => |AB
-    pkg_cond_move(true)
-    pkg_cond_move(false)
+    pkg_cond_move(true);
+    pkg_cond_move(false);
     unsafe { putchar(59); }
 
     // 2. pkg_cond_move_cond_refill:
@@ -399,47 +399,47 @@ fn main() -> i32 {
     //    (false, false) => |AB
     //    (true,  true)  => A|CB
     //    (false, true)  => A|CB  (old A dropped on refill before '|', then C and B drop after '|')
-    pkg_cond_move_cond_refill(true, false)
-    pkg_cond_move_cond_refill(false, false)
-    pkg_cond_move_cond_refill(true, true)
-    pkg_cond_move_cond_refill(false, true)
+    pkg_cond_move_cond_refill(true, false);
+    pkg_cond_move_cond_refill(false, false);
+    pkg_cond_move_cond_refill(true, true);
+    pkg_cond_move_cond_refill(false, true);
     unsafe { putchar(59); }
 
     // 3. pkg_cond_move_uncond_refill:
     //    true  => A|CB
     //    false => A|CB
-    let r1 = pkg_cond_move_uncond_refill(true)
-    let r2 = pkg_cond_move_uncond_refill(false)
+    let r1 = pkg_cond_move_uncond_refill(true);
+    let r2 = pkg_cond_move_uncond_refill(false);
     unsafe { putchar(59); }
 
     // 4. rec_cond_move:
     //    (true,  false) => X|Y
     //    (false, true)  => X|ZY
-    rec_cond_move(true, false)
-    rec_cond_move(false, true)
+    rec_cond_move(true, false);
+    rec_cond_move(false, true);
     unsafe { putchar(59); }
 
     // 5. tup_cond_move:
     //    (true,  false) => 1|2
     //    (false, true)  => 1|32
-    tup_cond_move(true, false)
-    tup_cond_move(false, true)
+    tup_cond_move(true, false);
+    tup_cond_move(false, true);
     unsafe { putchar(59); }
 
     // 6. nested_cond_move:
     //    true  => a|bc
     //    false => |abc
-    nested_cond_move(true)
-    nested_cond_move(false)
+    nested_cond_move(true);
+    nested_cond_move(false);
 
     // 7. StoreHolder: both branches return 20 + 1 = 21
-    let sh1 = store_partial_refill(true)
-    let sh2 = store_partial_refill(false)
-    if r1 != 133 { return 2 }
-    if r2 != 133 { return 3 }
-    if sh1 != 21 { return 4 }
-    if sh2 != 21 { return 5 }
-    return 0
+    let sh1 = store_partial_refill(true);
+    let sh2 = store_partial_refill(false);
+    if r1 != 133 { return 2; }
+    if r2 != 133 { return 3; }
+    if sh1 != 21 { return 4; }
+    if sh2 != 21 { return 5; }
+    return 0;
 }
 "#;
     let entry = write_source(&dir, "partial_move_refill.zil", src);
@@ -458,7 +458,7 @@ fn u3_error_union_partial_and_conditional_drop_native() {
 extern "C" fn putchar(c: i32) -> i32;
 
 struct Probe {
-    code: i32
+    code: i32,
 }
 
 impl Drop for Probe {
@@ -468,12 +468,12 @@ impl Drop for Probe {
 }
 
 struct Pair {
-    a: Probe
-    b: Probe
+    a: Probe,
+    b: Probe,
 }
 
 struct ErrOwner {
-    e: Probe
+    e: Probe,
 }
 
 fn make_pair_res(is_ok: bool) -> Pair!ErrOwner {
@@ -481,15 +481,15 @@ fn make_pair_res(is_ok: bool) -> Pair!ErrOwner {
         return Pair {
             a: Probe { code: 65 },
             b: Probe { code: 66 }
-        }
+        };
     }
-    return ErrOwner { e: Probe { code: 69 } }
+    return .err(ErrOwner { e: Probe { code: 69 } });
 }
 
 // 1. Partial destructuring of `.ok(Pair { a, b: _ })`, leaving `b` live on `.ok`
 //    and `ErrOwner` live on `.err`.
 fn partial_ok_destructure(is_ok: bool) {
-    let r: Pair!ErrOwner = make_pair_res(is_ok)
+    let r: Pair!ErrOwner = make_pair_res(is_ok);
     r match {
         .ok(Pair { a: taken_a, b: _ }) => {
             // `taken_a` ('A') drops at end of arm; `r.ok.b` ('B') drops at function exit.
@@ -497,24 +497,24 @@ fn partial_ok_destructure(is_ok: bool) {
         .err(_) => {
             // `r.err` ('E') drops at function exit.
         }
-    }
+    };
     unsafe { putchar(124); }
 }
 
 struct OkOwner {
-    o: Probe
+    o: Probe,
 }
 
 fn make_probe_res(is_ok: bool) -> OkOwner!ErrOwner {
     if is_ok {
-        return OkOwner { o: Probe { code: 79 } }
+        return OkOwner { o: Probe { code: 79 } };
     }
-    return ErrOwner { e: Probe { code: 69 } }
+    return .err(ErrOwner { e: Probe { code: 69 } });
 }
 
 // 2. Move `.ok(v)` only, leave `.err(_)` to be dropped by `ErrorUnionPartialDrop`.
 fn move_ok_only(is_ok: bool) {
-    let r: OkOwner!ErrOwner = make_probe_res(is_ok)
+    let r: OkOwner!ErrOwner = make_probe_res(is_ok);
     r match {
         .ok(p) => {
             // `p` ('O') drops at end of arm.
@@ -522,13 +522,13 @@ fn move_ok_only(is_ok: bool) {
         .err(_) => {
             // `r.err` ('E') drops at function exit.
         }
-    }
+    };
     unsafe { putchar(124); }
 }
 
 // 3. Move both `.ok(v)` and `.err(e)` owning payloads.
 fn move_both_arms(is_ok: bool) {
-    let r: OkOwner!ErrOwner = make_probe_res(is_ok)
+    let r: OkOwner!ErrOwner = make_probe_res(is_ok);
     r match {
         .ok(p) => {
             // `p` ('O') drops at end of arm.
@@ -536,7 +536,7 @@ fn move_both_arms(is_ok: bool) {
         .err(e) => {
             // `e` ('E') drops at end of arm.
         }
-    }
+    };
     unsafe { putchar(124); }
 }
 
@@ -544,23 +544,23 @@ fn main() -> i32 {
     // 1. partial_ok_destructure:
     //    true  => A|B
     //    false => |E
-    partial_ok_destructure(true)
-    partial_ok_destructure(false)
+    partial_ok_destructure(true);
+    partial_ok_destructure(false);
     unsafe { putchar(59); }
 
     // 2. move_ok_only:
     //    true  => O|
     //    false => |E
-    move_ok_only(true)
-    move_ok_only(false)
+    move_ok_only(true);
+    move_ok_only(false);
     unsafe { putchar(59); }
 
     // 3. move_both_arms:
     //    true  => O|
     //    false => E|
-    move_both_arms(true)
-    move_both_arms(false)
-    return 0
+    move_both_arms(true);
+    move_both_arms(false);
+    return 0;
 }
 "#;
     let entry = write_source(&dir, "error_union_drop.zil", src);
@@ -579,16 +579,16 @@ fn u3_safety_negatives_safe_reject() {
         "neg_move_through_shared_ref_pattern",
         r#"
 struct Holder {
-    buf: Vec<u8>
+    buf: Vec<u8>,
 }
 
 fn bad(r: Holder^) -> i32 {
-    let Holder { buf: b }^ = r
-    return i32(b.len())
+    let Holder { buf: b }^ = r;
+    return i32(b.len());
 }
 
 fn main() -> i32 {
-    return 0
+    return 0;
 }
 "#,
         "E-SAFETY",
@@ -600,16 +600,16 @@ fn main() -> i32 {
         "neg_move_through_mut_ref_pattern",
         r#"
 struct Holder {
-    buf: Vec<u8>
+    buf: Vec<u8>,
 }
 
 fn bad(r: Holder~) -> i32 {
-    let Holder { buf: b }~ = r
-    return i32(b.len())
+    let Holder { buf: b }~ = r;
+    return i32(b.len());
 }
 
 fn main() -> i32 {
-    return 0
+    return 0;
 }
 "#,
         "E-SAFETY",
@@ -622,23 +622,23 @@ fn main() -> i32 {
         r#"
 enum Entry {
     Val(i32),
-    Empty
+    Empty,
 }
 
 fn bad(r: Entry^) -> i32 {
     r match {
         Entry.Val(x~)^ => {
-            x.* = 99
-            return x.*
+            x.* = 99;
+            return x.*;
         },
         Entry.Empty()^ => {
-            return 0
+            return 0;
         }
-    }
+    };
 }
 
 fn main() -> i32 {
-    return 0
+    return 0;
 }
 "#,
         "E-SAFETY",
@@ -649,15 +649,15 @@ fn main() -> i32 {
         &dir,
         "neg_amp_mut_on_shared_ref",
         r#"
-struct Point { x: i32, y: i32 }
+struct Point { x: i32, y: i32, }
 
 fn bad(r: Point^) -> i32 {
-    let Point { x: a, y: b }~ = r
-    return a + b
+    let Point { x: a, y: b }~ = r;
+    return a + b;
 }
 
 fn main() -> i32 {
-    return 0
+    return 0;
 }
 "#,
         "E-TYPE",
@@ -669,20 +669,20 @@ fn main() -> i32 {
         "neg_use_maybe_uninit_field",
         r#"
 struct Pair {
-    a: Vec<u8>
-    b: Vec<u8>
+    a: Vec<u8>,
+    b: Vec<u8>,
 }
 
 fn bad(cond: bool) -> i32 {
-    let p = Pair { a: Vec.new(), b: Vec.new() }
+    let p = Pair { a: Vec.new(), b: Vec.new() };
     if cond {
-        let taken = p.a
+        let taken = p.a;
     }
-    return i32(p.a.len())
+    return i32(p.a.len());
 }
 
 fn main() -> i32 {
-    return 0
+    return 0;
 }
 "#,
         "E-SAFETY",
@@ -694,29 +694,29 @@ fn main() -> i32 {
         "neg_partial_move_user_drop",
         r#"
 struct Wrap {
-    buf: Vec<u8>
+    buf: Vec<u8>,
 }
 
 struct Guard {
-    inner: Wrap
+    inner: Wrap,
 }
 
 impl Drop for Guard {
     fn drop(self~) {
-        let _ = self.inner.buf.len()
+        let _ = self.inner.buf.len();
     }
 }
 
 fn bad(cond: bool) -> i32 {
-    let g = Guard { inner: Wrap { buf: Vec.new() } }
+    let g = Guard { inner: Wrap { buf: Vec.new() } };
     if cond {
-        let taken = g.inner
+        let taken = g.inner;
     }
-    return 0
+    return 0;
 }
 
 fn main() -> i32 {
-    return 0
+    return 0;
 }
 "#,
         "E-SAFETY",

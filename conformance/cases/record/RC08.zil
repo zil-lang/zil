@@ -1,3 +1,3 @@
 fn bad() {
-    let p = { x: 1 }
+    let p = .{ x: 1 };
 }

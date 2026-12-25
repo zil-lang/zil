@@ -111,6 +111,7 @@ impl Printer {
                     self.push(" as ");
                     self.push(alias);
                 }
+                self.push(";");
             }
             ItemKind::Function(f) => self.function(f),
             ItemKind::Aggregate(a) => self.aggregate(a),
@@ -158,6 +159,7 @@ impl Printer {
             FunctionBody::Expression(e) => {
                 self.push(" => ");
                 self.expr(e);
+                self.push(";");
             }
             FunctionBody::Declaration => self.push(";"),
         }
@@ -445,6 +447,7 @@ impl Printer {
             self.push(" = ");
             self.ty(val);
         }
+        self.push(";");
     }
 
     fn const_decl(&mut self, c: &ConstDecl) {
@@ -458,6 +461,7 @@ impl Printer {
             self.push(" = ");
             self.expr(val);
         }
+        self.push(";");
     }
 
     fn meta_item(&mut self, m: &MetaItem) {
@@ -512,6 +516,7 @@ impl Printer {
             MetaItem::Emit(e) => {
                 self.push("#emit ");
                 self.expr(e);
+                self.push(";");
             }
         }
     }
@@ -904,6 +909,11 @@ impl Printer {
             self.stmt(s);
             self.push("\n");
         }
+        if let Some(tail) = &b.tail {
+            self.push_indent();
+            self.expr(tail);
+            self.push("\n");
+        }
         self.indent -= 1;
         self.push_indent();
         self.push("}");
@@ -912,6 +922,7 @@ impl Printer {
     fn stmt(&mut self, s: &Stmt) {
         self.push_indent();
         match &s.kind {
+            StmtKind::Empty => self.push(";"),
             StmtKind::Binding {
                 mutable,
                 pattern,
@@ -926,31 +937,12 @@ impl Printer {
                 }
                 self.push(" = ");
                 self.expr(value);
+                self.push(";");
             }
-            StmtKind::Return(val) => {
-                self.push("return");
-                if let Some(v) = val {
-                    self.push(" ");
-                    self.expr(v);
-                }
-            }
-            StmtKind::Yield(val) => {
-                self.push("yield ");
-                self.expr(val);
-            }
-            StmtKind::Break(label) => {
-                self.push("break");
-                if let Some(l) = label {
-                    self.push(" ");
-                    self.push(l);
-                }
-            }
-            StmtKind::Continue(label) => {
-                self.push("continue");
-                if let Some(l) = label {
-                    self.push(" ");
-                    self.push(l);
-                }
+            StmtKind::Discard(value) => {
+                self.push("_ = ");
+                self.expr(value);
+                self.push(";");
             }
             StmtKind::Defer(body) => {
                 self.push("defer ");
@@ -958,87 +950,26 @@ impl Printer {
                 if let [
                     Stmt {
                         kind:
-                            StmtKind::Expression(Expr {
-                                kind:
-                                    ExprKind::Closure {
-                                        body: ArrowBody::Block(inner),
+                            StmtKind::Expression {
+                                expr:
+                                    Expr {
+                                        kind:
+                                            ExprKind::Closure {
+                                                body: inner_expr, ..
+                                            },
                                         ..
                                     },
                                 ..
-                            }),
+                            },
                         ..
                     },
                 ] = body.statements.as_slice()
+                    && let ExprKind::Block { block: inner, .. } = &inner_expr.kind
                 {
                     self.block(inner);
                 } else {
                     self.block(body);
                 }
-            }
-            StmtKind::If {
-                condition,
-                then_body,
-                else_body,
-            } => {
-                self.push("if ");
-                self.condition(condition);
-                self.push(" ");
-                self.block(then_body);
-                if let Some(eb) = else_body {
-                    self.push(" else ");
-                    match eb {
-                        ElseBranch::Block(b) => self.block(b),
-                        ElseBranch::If(nested) => {
-                            let saved = self.indent;
-                            self.indent = 0;
-                            self.stmt(nested);
-                            self.indent = saved;
-                        }
-                    }
-                }
-            }
-            StmtKind::While {
-                label,
-                condition,
-                body,
-            } => {
-                if let Some(lbl) = label {
-                    self.push(lbl);
-                    self.push(": ");
-                }
-                self.push("while ");
-                self.condition(condition);
-                self.push(" ");
-                self.block(body);
-            }
-            StmtKind::For {
-                label,
-                pattern,
-                iterable,
-                body,
-            } => {
-                if let Some(lbl) = label {
-                    self.push(lbl);
-                    self.push(": ");
-                }
-                self.push("for ");
-                self.pattern(pattern);
-                self.push(" in ");
-                self.expr(iterable);
-                self.push(" ");
-                self.block(body);
-            }
-            StmtKind::Loop { label, body } => {
-                if let Some(lbl) = label {
-                    self.push(lbl);
-                    self.push(": ");
-                }
-                self.push("loop ");
-                self.block(body);
-            }
-            StmtKind::Unsafe(b) => {
-                self.push("unsafe ");
-                self.block(b);
             }
             StmtKind::Assign { target, op, value } => {
                 self.expr(target);
@@ -1046,6 +977,7 @@ impl Printer {
                 self.push(surface(assign_op_form(*op)));
                 self.push(" ");
                 self.expr(value);
+                self.push(";");
             }
             StmtKind::CoalesceAssign { target, value } => {
                 self.expr(target);
@@ -1053,6 +985,7 @@ impl Printer {
                 self.push(surface(NodeForm::CoalesceAssign));
                 self.push(" ");
                 self.expr(value);
+                self.push(";");
             }
             StmtKind::XorAssign { target, value } => {
                 self.expr(target);
@@ -1060,8 +993,14 @@ impl Printer {
                 self.push(surface(NodeForm::XorAssign));
                 self.push(" ");
                 self.expr(value);
+                self.push(";");
             }
-            StmtKind::Expression(e) => self.expr(e),
+            StmtKind::Expression { expr, has_semi } => {
+                self.expr(expr);
+                if *has_semi {
+                    self.push(";");
+                }
+            }
             StmtKind::Meta(m) => self.meta_stmt(m),
         }
     }
@@ -1097,6 +1036,7 @@ impl Printer {
             MetaStatement::Emit(e) => {
                 self.push("#emit ");
                 self.expr(e);
+                self.push(";");
             }
         }
     }
@@ -1109,47 +1049,6 @@ impl Printer {
                 self.pattern(pattern);
                 self.push(" = ");
                 self.expr(value);
-            }
-        }
-    }
-
-    fn arrow_body(&mut self, body: &ArrowBody) {
-        match body {
-            ArrowBody::Expression(e) => self.expr(e),
-            ArrowBody::Block(b) => {
-                if matches!(
-                    b.statements.last().map(|s| &s.kind),
-                    Some(StmtKind::Expression(_))
-                ) {
-                    self.push("{\n");
-                    self.indent += 1;
-                    for (i, s) in b.statements.iter().enumerate() {
-                        self.stmt(s);
-                        if i + 1 == b.statements.len() {
-                            self.push(";");
-                        }
-                        self.push("\n");
-                    }
-                    self.indent -= 1;
-                    self.push_indent();
-                    self.push("}");
-                } else {
-                    self.block(b);
-                }
-            }
-            ArrowBody::ValueBlock { block, tail, .. } => {
-                self.push("{\n");
-                self.indent += 1;
-                for stmt in &block.statements {
-                    self.stmt(stmt);
-                    self.push("\n");
-                }
-                self.push_indent();
-                self.expr(tail);
-                self.push("\n");
-                self.indent -= 1;
-                self.push_indent();
-                self.push("}");
             }
         }
     }
@@ -1442,7 +1341,7 @@ impl Printer {
                         self.expr(g);
                     }
                     self.push(" => ");
-                    self.arrow_body(&arm.body);
+                    self.expr(&arm.body);
                     self.push(",\n");
                 }
                 self.indent -= 1;
@@ -1535,20 +1434,64 @@ impl Printer {
                     self.ty(ret);
                 }
                 self.push(" => ");
-                self.arrow_body(body);
+                self.expr(body);
             }
             ExprKind::If {
                 condition,
-                then_value,
-                else_value,
+                then_body,
+                else_body,
             } => {
                 self.push("if ");
-                self.expr(condition);
-                self.push(" { ");
-                self.expr(then_value);
-                self.push(" } else { ");
-                self.expr(else_value);
-                self.push(" }");
+                self.condition(condition);
+                self.push(" ");
+                self.block(then_body);
+                if let Some(eb) = else_body {
+                    self.push(" else ");
+                    self.expr(eb);
+                }
+            }
+            ExprKind::While {
+                label,
+                condition,
+                body,
+            } => {
+                if let Some(lbl) = label {
+                    self.push(lbl);
+                    self.push(": ");
+                }
+                self.push("while ");
+                self.condition(condition);
+                self.push(" ");
+                self.block(body);
+            }
+            ExprKind::For {
+                label,
+                pattern,
+                iterable,
+                body,
+            } => {
+                if let Some(lbl) = label {
+                    self.push(lbl);
+                    self.push(": ");
+                }
+                self.push("for ");
+                self.pattern(pattern);
+                self.push(" in ");
+                self.expr(iterable);
+                self.push(" ");
+                self.block(body);
+            }
+            ExprKind::Loop { label, body } => {
+                if let Some(lbl) = label {
+                    self.push(lbl);
+                    self.push(": ");
+                }
+                self.push("loop ");
+                self.block(body);
+            }
+            ExprKind::Unsafe(b) => {
+                self.push("unsafe ");
+                self.block(b);
             }
             ExprKind::Merge { label, scope, body } => {
                 if let Some(lbl) = label {
@@ -1582,7 +1525,7 @@ impl Printer {
                     self.push(" = ");
                     self.expr(&arm.candidate);
                     self.push(" => ");
-                    self.arrow_body(&arm.handler);
+                    self.expr(&arm.handler);
                     self.push(",\n");
                 }
                 self.indent -= 1;
@@ -1615,17 +1558,21 @@ impl Printer {
                     self.expr(v);
                 }
             }
-            ExprKind::Break(label) => {
+            ExprKind::Break { label, value } => {
                 self.push("break");
                 if let Some(l) = label {
-                    self.push(" ");
+                    self.push(" :");
                     self.push(l);
+                }
+                if let Some(v) = value {
+                    self.push(" ");
+                    self.expr(v);
                 }
             }
             ExprKind::Continue(label) => {
                 self.push("continue");
                 if let Some(l) = label {
-                    self.push(" ");
+                    self.push(" :");
                     self.push(l);
                 }
             }
@@ -1650,9 +1597,13 @@ impl Printer {
                 self.push("> ");
                 self.quote_token_tree(&template.tree, &template.holes);
             }
-            ExprKind::MetaBlock(b) => {
+            ExprKind::MetaBlock { label, block } => {
+                if let Some(lbl) = label {
+                    self.push(lbl);
+                    self.push(": ");
+                }
                 self.push("#");
-                self.block(b);
+                self.block(block);
             }
             ExprKind::SyntaxExt { path, tree } => {
                 self.push(surface(NodeForm::SyntaxExt));
@@ -2055,11 +2006,15 @@ fn strip_block(b: &mut Block, z: Span) {
     for s in &mut b.statements {
         strip_stmt(s, z);
     }
+    if let Some(tail) = &mut b.tail {
+        strip_expr(tail, z);
+    }
 }
 
 fn strip_stmt(s: &mut Stmt, z: Span) {
     s.span = z;
     match &mut s.kind {
+        StmtKind::Empty => {}
         StmtKind::Binding {
             pattern, ty, value, ..
         } => {
@@ -2069,46 +2024,8 @@ fn strip_stmt(s: &mut Stmt, z: Span) {
             }
             strip_expr(value, z);
         }
-        StmtKind::Return(v) => {
-            if let Some(e) = v {
-                strip_expr(e, z);
-            }
-        }
-        StmtKind::Yield(e) | StmtKind::Expression(e) => strip_expr(e, z),
-        StmtKind::Break(_) | StmtKind::Continue(_) => {}
-        StmtKind::Defer(b) | StmtKind::Unsafe(b) | StmtKind::Loop { body: b, .. } => {
-            strip_block(b, z)
-        }
-        StmtKind::If {
-            condition,
-            then_body,
-            else_body,
-        } => {
-            strip_cond(condition, z);
-            strip_block(then_body, z);
-            if let Some(eb) = else_body {
-                match eb {
-                    ElseBranch::Block(b) => strip_block(b, z),
-                    ElseBranch::If(st) => strip_stmt(st, z),
-                }
-            }
-        }
-        StmtKind::While {
-            condition, body, ..
-        } => {
-            strip_cond(condition, z);
-            strip_block(body, z);
-        }
-        StmtKind::For {
-            pattern,
-            iterable,
-            body,
-            ..
-        } => {
-            strip_pat(pattern, z);
-            strip_expr(iterable, z);
-            strip_block(body, z);
-        }
+        StmtKind::Discard(e) | StmtKind::Expression { expr: e, .. } => strip_expr(e, z),
+        StmtKind::Defer(b) => strip_block(b, z),
         StmtKind::Assign { target, value, .. }
         | StmtKind::CoalesceAssign { target, value }
         | StmtKind::XorAssign { target, value } => {
@@ -2146,18 +2063,6 @@ fn strip_cond(c: &mut Condition, z: Span) {
     }
 }
 
-fn strip_arrow(a: &mut ArrowBody, z: Span) {
-    match a {
-        ArrowBody::Expression(e) => strip_expr(e, z),
-        ArrowBody::Block(b) => strip_block(b, z),
-        ArrowBody::ValueBlock { block, tail, span } => {
-            *span = z;
-            strip_block(block, z);
-            strip_expr(tail, z);
-        }
-    }
-}
-
 fn strip_pat(p: &mut Pattern, z: Span) {
     p.span = z;
     match &mut p.kind {
@@ -2186,7 +2091,6 @@ fn strip_expr(e: &mut Expr, z: Span) {
         ExprKind::Literal(_)
         | ExprKind::Name(_)
         | ExprKind::ReceiverMember(_)
-        | ExprKind::Break(_)
         | ExprKind::Continue(_) => {}
         ExprKind::Group(x)
         | ExprKind::Not { expr: x }
@@ -2198,7 +2102,7 @@ fn strip_expr(e: &mut Expr, z: Span) {
         | ExprKind::Propagate { expr: x }
         | ExprKind::MetaEval(x)
         | ExprKind::MetaSplice(x) => strip_expr(x, z),
-        ExprKind::Return(opt) => {
+        ExprKind::Return(opt) | ExprKind::Break { value: opt, .. } => {
             if let Some(x) = opt {
                 strip_expr(x, z);
             }
@@ -2276,7 +2180,7 @@ fn strip_expr(e: &mut Expr, z: Span) {
                 if let Some(g) = &mut arm.guard {
                     strip_expr(g, z);
                 }
-                strip_arrow(&mut arm.body, z);
+                strip_expr(&mut arm.body, z);
             }
         }
         ExprKind::Member { object, member } => {
@@ -2340,22 +2244,42 @@ fn strip_expr(e: &mut Expr, z: Span) {
             if let Some(r) = return_type {
                 strip_ty(r, z);
             }
-            strip_arrow(body, z);
+            strip_expr(body, z);
         }
         ExprKind::If {
             condition,
-            then_value,
-            else_value,
+            then_body,
+            else_body,
         } => {
-            strip_expr(condition, z);
-            strip_expr(then_value, z);
-            strip_expr(else_value, z);
+            strip_cond(condition, z);
+            strip_block(then_body, z);
+            if let Some(eb) = else_body {
+                strip_expr(eb, z);
+            }
         }
-        ExprKind::Merge { body, .. }
+        ExprKind::While {
+            condition, body, ..
+        } => {
+            strip_cond(condition, z);
+            strip_block(body, z);
+        }
+        ExprKind::For {
+            pattern,
+            iterable,
+            body,
+            ..
+        } => {
+            strip_pat(pattern, z);
+            strip_expr(iterable, z);
+            strip_block(body, z);
+        }
+        ExprKind::Loop { body, .. }
+        | ExprKind::Unsafe(body)
+        | ExprKind::Merge { body, .. }
         | ExprKind::SyncBlock { block: body }
         | ExprKind::SerialBlock { body, .. }
         | ExprKind::Block { block: body, .. }
-        | ExprKind::MetaBlock(body) => strip_block(body, z),
+        | ExprKind::MetaBlock { block: body, .. } => strip_block(body, z),
         ExprKind::Go { body, .. } => match body {
             GoBody::Expr(e) => strip_expr(e, z),
             GoBody::Block(b) => strip_block(b, z),
@@ -2365,7 +2289,7 @@ fn strip_expr(e: &mut Expr, z: Span) {
                 arm.span = z;
                 strip_pat(&mut arm.pattern, z);
                 strip_expr(&mut arm.candidate, z);
-                strip_arrow(&mut arm.handler, z);
+                strip_expr(&mut arm.handler, z);
             }
         }
         ExprKind::Quote { template, .. } => {

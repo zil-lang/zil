@@ -1,1 +1,1 @@
-struct R{n:i32}struct P{r:R;n:i32}fn result()->i32{var left=(P{r:R{n:1},n:20},20);var right=(P{r:R{n:2},n:22},22);let a=left^;let b=right~;let f=()->i32^=>{let(_,n^)=a.*;let(p^,_)=b.*;let observed=p.n;return n};let n=f();let(_,k~)=b.*;k.*=22;return n.*+k.*}
+struct R{n:i32,}struct P{r:R,n:i32,}fn result()->i32{var left=(P{r:R{n:1},n:20},20);var right=(P{r:R{n:2},n:22},22);let a=left^;let b=right~;let f=()->i32^=>{let(_,n^)=a.*;let(p^,_)=b.*;let observed=p.n;return n;};let n=f();let(_,k~)=b.*;k.*=22;return n.*+k.*;}

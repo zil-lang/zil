@@ -273,6 +273,7 @@ pub struct CompileReport {
     pub status: ResultCategory,
     pub phase: Phase,
     pub diagnostics: Vec<Diagnostic>,
+    pub warnings: Vec<Diagnostic>,
     pub artifacts: BTreeMap<String, PathBuf>,
     pub input_fingerprint: Fingerprint,
     pub seconds: f64,
@@ -295,6 +296,7 @@ impl CompileReport {
             status: ResultCategory::Success,
             phase: Phase::Parse,
             diagnostics: Vec::new(),
+            warnings: Vec::new(),
             artifacts: BTreeMap::new(),
             input_fingerprint: source.fingerprint(),
             seconds: 0.0,
@@ -314,10 +316,15 @@ impl CompileReport {
 
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"status\":{},\"phase\":{},\"diagnostics\":[{}],\"artifacts\":{{{}}},\"input_fingerprint\":{},\"seconds\":{},\"cache_hit\":{},\"commands\":[{}],\"native_codegen\":{},\"disk_cache\":{},\"query_events\":[{}],\"verification_runs\":{},\"reused_typeck_fns\":{},\"total_typeck_fns\":{},\"reused_cert_fns\":{},\"source_files\":{{{}}},\"async_capacity_report\":{}}}",
+            "{{\"status\":{},\"phase\":{},\"diagnostics\":[{}],\"warnings\":[{}],\"artifacts\":{{{}}},\"input_fingerprint\":{},\"seconds\":{},\"cache_hit\":{},\"commands\":[{}],\"native_codegen\":{},\"disk_cache\":{},\"query_events\":[{}],\"verification_runs\":{},\"reused_typeck_fns\":{},\"total_typeck_fns\":{},\"reused_cert_fns\":{},\"source_files\":{{{}}},\"async_capacity_report\":{}}}",
             json_string(self.status.as_str()),
             json_string(self.phase.as_str()),
             self.diagnostics
+                .iter()
+                .map(Diagnostic::to_json)
+                .collect::<Vec<_>>()
+                .join(","),
+            self.warnings
                 .iter()
                 .map(Diagnostic::to_json)
                 .collect::<Vec<_>>()
@@ -453,13 +460,15 @@ impl ParseCacheKey {
     }
 }
 
+type ParseCacheEntry = Result<(zil_syntax::ast::Module, Vec<Diagnostic>), Vec<Diagnostic>>;
+
 /// Bounded in-memory session caching parse snapshots (keyed by source content,
 /// `FileId`, `ModuleId`, and all parser limits) and trusted-local semantic /
 /// certificate candidates. Fresh verification (`verify_ct_original_definitions`,
 /// `check_fidelity`, and `check_module`, `verification_runs == 1`) always runs.
 pub struct CompilationSession {
     capacity: usize,
-    parse_cache: HashMap<ParseCacheKey, Result<zil_syntax::ast::Module, Vec<Diagnostic>>>,
+    parse_cache: HashMap<ParseCacheKey, ParseCacheEntry>,
     parse_order: VecDeque<ParseCacheKey>,
     semantic_snapshots: VecDeque<SemanticSnapshot>,
     fn_cert_cache: RwLock<HashMap<CertCacheKey, zil_ir::body::FunctionCertificate>>,
@@ -518,7 +527,7 @@ impl CompilationSession {
     fn insert_parse_cache(
         &mut self,
         key: ParseCacheKey,
-        value: Result<zil_syntax::ast::Module, Vec<Diagnostic>>,
+        value: Result<(zil_syntax::ast::Module, Vec<Diagnostic>), Vec<Diagnostic>>,
     ) {
         if self.capacity == 0 {
             return;
@@ -570,6 +579,7 @@ impl CompilationSession {
                     status: diag.category,
                     phase: diag.phase,
                     diagnostics: vec![diag],
+                    warnings: Vec::new(),
                     artifacts: BTreeMap::new(),
                     input_fingerprint: Fingerprint::ZERO,
                     seconds: 0.0,
@@ -614,7 +624,7 @@ impl CompilationSession {
         observer: &mut dyn FnMut(&QueryEvent),
     ) -> Result<zil_syntax::ast::Module, Vec<Diagnostic>> {
         let cache_key = ParseCacheKey::from_source(source, &options.limits);
-        if let Some(cached) = self.parse_cache.get(&cache_key) {
+        let entry = if let Some(cached) = self.parse_cache.get(&cache_key) {
             let ev = QueryEvent {
                 phase: Phase::Parse,
                 disposition: QueryDisposition::Reused,
@@ -624,7 +634,9 @@ impl CompilationSession {
             report.cache_hit = true;
             cached.clone()
         } else {
-            let parsed = parse_with_limits(source, &options.limits).into_result();
+            let raw = parse_with_limits(source, &options.limits);
+            let warnings = raw.warnings.clone();
+            let parsed = raw.into_result().map(|m| (m, warnings));
             let ev = QueryEvent {
                 phase: Phase::Parse,
                 disposition: QueryDisposition::Executed,
@@ -635,6 +647,13 @@ impl CompilationSession {
                 self.insert_parse_cache(cache_key, parsed.clone());
             }
             parsed
+        };
+        match entry {
+            Ok((m, warnings)) => {
+                report.warnings.extend(warnings);
+                Ok(m)
+            }
+            Err(diags) => Err(diags),
         }
     }
 
@@ -971,7 +990,8 @@ impl CompilationSession {
                 use std::sync::Mutex;
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
-                type ParsedModResult = Result<zil_syntax::ast::Module, Vec<Diagnostic>>;
+                type ParsedModResult =
+                    Result<(zil_syntax::ast::Module, Vec<Diagnostic>), Vec<Diagnostic>>;
 
                 let n = units.len();
                 let mut keys: Vec<ParseCacheKey> = Vec::with_capacity(n);
@@ -1005,8 +1025,9 @@ impl CompilationSession {
                                         break;
                                     }
                                     let u = &units[miss_indices[pos]].1;
-                                    let parsed =
-                                        parse_with_limits(u, &options.limits).into_result();
+                                    let raw = parse_with_limits(u, &options.limits);
+                                    let warnings = raw.warnings.clone();
+                                    let parsed = raw.into_result().map(|m| (m, warnings));
                                     if let Ok(mut guard) = slots[pos].lock() {
                                         *guard = Some(parsed);
                                     }
@@ -1035,7 +1056,9 @@ impl CompilationSession {
                         hit
                     } else {
                         let res = parsed_misses[miss_cursor].take().unwrap_or_else(|| {
-                            parse_with_limits(&mod_unit, &options.limits).into_result()
+                            let raw = parse_with_limits(&mod_unit, &options.limits);
+                            let warnings = raw.warnings.clone();
+                            raw.into_result().map(|m| (m, warnings))
                         });
                         miss_cursor += 1;
                         let ev = QueryEvent {
@@ -1050,7 +1073,10 @@ impl CompilationSession {
                         res
                     };
                     let mod_ast = match parsed {
-                        Ok(ast) => ast,
+                        Ok((ast, warnings)) => {
+                            report.warnings.extend(warnings);
+                            ast
+                        }
                         Err(diags) => {
                             report.phase = Phase::Parse;
                             report.status = highest_category(&diags);
@@ -2049,6 +2075,7 @@ pub fn compile_project(project: &ProjectSources, options: &CompileOptions) -> Co
                 None,
                 "project entry module missing",
             )],
+            warnings: Vec::new(),
             artifacts: BTreeMap::new(),
             input_fingerprint: Fingerprint::ZERO,
             seconds: 0.0,

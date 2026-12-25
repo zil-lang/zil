@@ -354,45 +354,45 @@ extern "C" fn obs_record_drop(tag: i32);
 extern "C" fn obs_get_drops() -> i32;
 
 struct Guard {
-    tag: i32;
+    tag: i32,
 }
 
 impl Drop for Guard {
     fn drop(self~) {
-        unsafe { obs_record_drop(self.tag) }
+        unsafe { obs_record_drop(self.tag); }
     }
 }
 
 enum ErrKind {
-    Fail;
+    Fail,
 }
 
 fn run_with_early_error(fail: bool) -> i32!ErrKind {
-    let g = Guard { tag: 10 }
+    let g = Guard { tag: 10 };
     if fail {
-        return ErrKind.Fail
+        return .err(ErrKind.Fail);
     }
-    let _ = g.tag
-    return 5
+    let _ = g.tag;
+    return 5;
 }
 
 fn main() -> i32 {
-    let f = (x: i32) -> i32 => { return x + 7 }
-    let base = f(5)
-    var a: i32 = 0
+    let f = (x: i32) -> i32 => { return x + 7; };
+    let base = f(5);
+    var a: i32 = 0;
     run_with_early_error(true) match {
-        .ok(v) => { a = v }
-        .err(_) => { a = 0 }
-    }
-    var b: i32 = 0
+        .ok(v) => { a = v; }
+        .err(_) => { a = 0; }
+    };
+    var b: i32 = 0;
     run_with_early_error(false) match {
-        .ok(v) => { b = v }
-        .err(_) => { b = 0 }
-    }
-    var drops: i32 = 0
-    unsafe { drops = obs_get_drops() }
+        .ok(v) => { b = v; }
+        .err(_) => { b = 0; }
+    };
+    var drops: i32 = 0;
+    unsafe { drops = obs_get_drops(); }
     // base=12, a=0, b=5, drops=20 (10 from early-error cleanup + 10 from normal cleanup) => 37
-    return base + a + b + drops
+    return base + a + b + drops;
 }
 "#;
 
@@ -427,11 +427,11 @@ fn main() -> i32 {
     fn unused_invalid_ct_declaration_is_rejected_by_ct_original() {
         let src = r#"
 fn never_called(t: Type) -> i32 {
-    return unknown_ct_symbol
+    return unknown_ct_symbol;
 }
 
 fn main() -> i32 {
-    return 0
+    return 0;
 }
 "#;
         let err = verify_body_program(&[("ct_unused", src)])
@@ -463,12 +463,12 @@ extern "C" fn lifo_drop(tag: i32);
 extern "C" fn lifo_seq() -> i32;
 
 struct Item {
-    tag: i32;
+    tag: i32,
 }
 
 impl Drop for Item {
     fn drop(self~) {
-        unsafe { lifo_drop(self.tag) }
+        unsafe { lifo_drop(self.tag); }
     }
 }
 
@@ -519,7 +519,7 @@ fn main() -> i32 {
         .err(_) => {
             msum = 0;
         }
-    }
+    };
     // n=3, seq=312 (Item 3 popped & dropped first, then Store drops remaining 1 then 2 in index order),
     // bsum=30 (10+20), msum=12 (10+2). Return (seq - 300) + bsum + msum + n = 12 + 30 + 12 + 3 = 57.
     return (seq - 300) + bsum + msum + n;

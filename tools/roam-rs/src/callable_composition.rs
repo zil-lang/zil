@@ -107,7 +107,7 @@ fn invocation(
             let param = slot_type(projections);
             let nested = invocation(rest, "root", "", "input", helpers);
             helpers.push(format!(
-                "fn {name}<F:FnMut(i32)->i32!Fault>(root:{param}~,input:i32)->i32!Fault{{return {nested}}}"
+                "fn {name}<F:Fn~(i32)->i32!Fault>(root:{param}~,input:i32)->i32!Fault{{return {nested};}}"
             ));
             format!("{name}({place}{receiver},{input})")
         }
@@ -154,7 +154,7 @@ pub fn source(program: &Value, fault: bool) -> Result<String, String> {
         factory = format!("hold({factory})");
     }
     let slot = if p.shape.contains('p') {
-        "struct SlotTag{marker:i32}\nstruct Slot<F>{marker:SlotTag;callback:F}\nimpl Drop for SlotTag{fn drop(self:Self~){}}\nfn hold<F>(callback:F)->Slot<F>{return Slot::<F>{marker:SlotTag{marker:0},callback:callback}}"
+        "struct SlotTag{marker:i32,}\nstruct Slot<F>{marker:SlotTag,callback:F,}\nimpl Drop for SlotTag{fn drop(self:Self~){}}\nfn hold<F>(callback:F)->Slot<F>{return Slot::<F>{marker:SlotTag{marker:0},callback:callback};}"
     } else {
         ""
     };
@@ -162,33 +162,33 @@ pub fn source(program: &Value, fault: bool) -> Result<String, String> {
         r#"
 extern "C" fn putchar(code:i32)->i32;
 fn emit(code:i32){{unsafe{{putchar(code);}}}}
-enum Fault{{Decode,Prepare}}
-enum OtherFault{{Decode,Prepare}}
-struct Token{{code:i32}}
-struct State{{token:Token}}
+enum Fault{{Decode,Prepare,}}
+enum OtherFault{{Decode,Prepare,}}
+struct Token{{code:i32,}}
+struct State{{token:Token,}}
 impl Drop for Token{{fn drop(self:Self~){{emit(self.code);}}}}
 {slot}
-fn decode(n:i32)->i32!{constructor_error}{{if n==2{{return {constructor_error}.Decode}}return n}}
-fn prepare(n:i32)->i32!{constructor_error}{{if n==3{{return {constructor_error}.Prepare}}return 66}}
-fn make()->impl FnMut(i32)->i32!{constructor_error}{{
-    var state=State{{token:Token{{code:65}}}}
+fn decode(n:i32)->i32!{constructor_error}{{if n==2{{return .err({constructor_error}.Decode);}}return n;}}
+fn prepare(n:i32)->i32!{constructor_error}{{if n==3{{return .err({constructor_error}.Prepare);}}return 66;}}
+fn make()->#Fn~(i32)->i32!{constructor_error}{{
+    var state=State{{token:Token{{code:65}}}};
     return move(n)=>{{
-        if n==0{{return state.token.code}}
-        let command=decode(n)!
-        state.token=Token{{code:prepare(command)!}}
-        return state.token.code
-    }}
+        if n==0{{return state.token.code;}}
+        let command=decode(n)!;
+        state.token=Token{{code:prepare(command)!}};
+        return state.token.code;
+    }};
 }}
 {}
 fn main()->i32{{
-    var selected={factory}
-    let result:i32!Fault={call}
-    match result{{
-        .ok(value)=>{{emit(value);return 0}},
+    var selected={factory};
+    let result:i32!Fault={call};
+    result match {{
+        .ok(value)=>{{emit(value);return 0;}}
         .err(error)=>{{
-            match error{{Fault.Decode()=>{{emit(68);return 2}},Fault.Prepare()=>{{emit(80);return 3}}}}
+            error match {{Fault.Decode()=>{{emit(68);return 2;}}Fault.Prepare()=>{{emit(80);return 3;}}}};
         }}
-    }}
+    }};
 }}
 "#,
         helpers.join("\n")

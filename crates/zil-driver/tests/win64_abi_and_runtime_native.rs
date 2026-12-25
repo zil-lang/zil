@@ -21,25 +21,25 @@ const MULTI_UNIT_WIN64_SRC: &str = r#"
 extern "C" fn zil_glibc_errno_exchange(next: i32) -> i32;
 
 fn step_a(x: i32) -> i32 {
-    return x + 10
+    return x + 10;
 }
 
 fn step_b(x: i32) -> i32 {
-    return step_a(x) * 2
+    return step_a(x) * 2;
 }
 
 fn step_c(x: i32) -> i32 {
-    return step_b(x) + 3
+    return step_b(x) + 3;
 }
 
 fn main() -> i32 {
-    var prev: i32 = 0
+    var prev: i32 = 0;
     unsafe {
-        let _ = zil_glibc_errno_exchange(7)
-        prev = zil_glibc_errno_exchange(0)
+        let _ = zil_glibc_errno_exchange(7);
+        prev = zil_glibc_errno_exchange(0);
     }
     // step_c(5) = ((5 + 10) * 2) + 3 = 33; 33 + 7 = 40
-    return step_c(5) + prev
+    return step_c(5) + prev;
 }
 "#;
 
@@ -57,79 +57,79 @@ fn zil_cb10(
     a0: i64, a1: i64, a2: i64, a3: i64, a4: i64,
     f0: f64, f1: f64, f2: f64, f3: f64, f4: f64,
 ) -> i64 {
-    if f0 + f1 + f2 + f3 + f4 != 15.0f64 { return -1 }
-    return a0 + a1 + a2 + a3 + a4
+    if f0 + f1 + f2 + f3 + f4 != 15.0f64 { return -1; }
+    return a0 + a1 + a2 + a3 + a4;
 }
 
-struct ChunkWords { a: i64; b: i64; c: i64; d: i64; e: i64; f: i64; g: i64; h: i64 }
-struct HalfKiloChunk { s: [ChunkWords; 8] }
-struct PageChunk { s: [HalfKiloChunk; 8] }
-struct LargeStackFrame { p: [PageChunk; 16] }
+struct ChunkWords { a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, }
+struct HalfKiloChunk { s: [ChunkWords; 8], }
+struct PageChunk { s: [HalfKiloChunk; 8], }
+struct LargeStackFrame { p: [PageChunk; 16], }
 
 fn zero_page() -> PageChunk {
-    let w = ChunkWords { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, h: 0 }
-    let half = HalfKiloChunk { s: [w, w, w, w, w, w, w, w] }
-    return PageChunk { s: [half, half, half, half, half, half, half, half] }
+    let w = ChunkWords { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, h: 0 };
+    let half = HalfKiloChunk { s: [w, w, w, w, w, w, w, w] };
+    return PageChunk { s: [half, half, half, half, half, half, half, half] };
 }
 
 // Allocate and touch a 64 KiB stack frame across 16 Windows 4 KiB guard pages
 // to prove LLVM emits and links MSVC __chkstk stack probes properly.
 fn touch_large_stack_frame(seed: i64) -> i64 {
-    let z = zero_page()
-    var big = LargeStackFrame { p: [z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z] }
-    big.p[0].s[0].s[0].a = seed
-    big.p[1].s[0].s[0].a = seed + 1
-    big.p[4].s[3].s[2].d = seed + 2
-    big.p[8].s[4].s[4].e = seed + 3
-    big.p[12].s[6].s[6].g = seed + 4
-    big.p[15].s[7].s[7].h = seed + 5
-    let s0 = big.p[0].s[0].s[0].a + big.p[1].s[0].s[0].a + big.p[4].s[3].s[2].d
-    let s1 = big.p[8].s[4].s[4].e + big.p[12].s[6].s[6].g + big.p[15].s[7].s[7].h
-    return s0 + s1
+    let z = zero_page();
+    var big = LargeStackFrame { p: [z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z] };
+    big.p[0].s[0].s[0].a = seed;
+    big.p[1].s[0].s[0].a = seed + 1;
+    big.p[4].s[3].s[2].d = seed + 2;
+    big.p[8].s[4].s[4].e = seed + 3;
+    big.p[12].s[6].s[6].g = seed + 4;
+    big.p[15].s[7].s[7].h = seed + 5;
+    let s0 = big.p[0].s[0].s[0].a + big.p[1].s[0].s[0].a + big.p[4].s[3].s[2].d;
+    let s1 = big.p[8].s[4].s[4].e + big.p[12].s[6].s[6].g + big.p[15].s[7].s[7].h;
+    return s0 + s1;
 }
 
 fn call_twice<F: Fn~(i64) -> i64>(f: F~, x: i64) -> i64 {
-    let r1 = f(x)
-    let r2 = f(x + 1)
-    return r1 + r2
+    let r1 = f(x);
+    let r2 = f(x + 1);
+    return r1 + r2;
 }
 
 fn main() -> i32 {
-    var s16: i64 = 0
-    var cb_res: i64 = 0
+    var s16: i64 = 0;
+    var cb_res: i64 = 0;
     unsafe {
         s16 = win64_sum16(
             1, 2, 3, 4, 5, 6, 7, 8,
             1.0f64, 2.0f64, 3.0f64, 4.0f64, 5.0f64, 6.0f64, 7.0f64, 8.0f64,
-        )
-        cb_res = win64_invoke_cb10(c_callback(zil_cb10))
+        );
+        cb_res = win64_invoke_cb10(c_callback(zil_cb10));
     }
-    if s16 != 36 { return 1 }
-    if cb_res != 15 { return 2 }
+    if s16 != 36 { return 1; }
+    if cb_res != 15 { return 2; }
 
     // 64 KiB stack probe check: 10 + 11 + 12 + 13 + 14 + 15 = 75
-    if touch_large_stack_frame(10) != 75 { return 3 }
+    if touch_large_stack_frame(10) != 75 { return 3; }
 
     // Large closure environment (>80 bytes) mixing owned ByteBuffer + 8 scalars.
-    var buf: Vec<u8> = Vec.new()
-    buf.reserve(8)
-    buf.push(7u8)
-    let k0: i64 = 10
-    let k1: i64 = 20
-    let k2: i64 = 30
-    let k3: i64 = 40
-    let k4: i64 = 50
-    let k5: i64 = 60
-    let k6: i64 = 70
-    let k7: i64 = 80
-    var acc: i64 = 0
+    var buf: Vec<u8> = Vec.new();
+    buf.reserve(8);
+    buf.push(7u8);
+    let k0: i64 = 10;
+    let k1: i64 = 20;
+    let k2: i64 = 30;
+    let k3: i64 = 40;
+    let k4: i64 = 50;
+    let k5: i64 = 60;
+    let k6: i64 = 70;
+    let k7: i64 = 80;
+    var acc: i64 = 0;
     var large_cb = move (x: i64) -> i64 => {
-        acc = acc + x + k0 + k1 + k2 + k3 + k4 + k5 + k6 + k7 + buf.len()
-        return acc
-    }
-    let total = call_twice(large_cb~, 1)
-    if total != 1087 { return 4 }
-    return 0
+        acc = acc + x + k0 + k1 + k2 + k3 + k4 + k5 + k6 + k7 + buf.len();
+        return acc;
+    };
+    let total = call_twice(large_cb~, 1);
+    if total != 1087 { return 4; }
+    return 0;
 }
 "#;
 
@@ -142,71 +142,71 @@ extern "C" fn sync_close(tok: c_handle)
 extern "C" fn sync_invoke(arg: i32) -> i64
 ;
 
-struct Tag { code: i32 }
+struct Tag { code: i32, }
 impl Drop for Tag {
-    fn drop(self~) { unsafe { putchar(.code) } }
+    fn drop(self~) { unsafe { putchar(.code); } }
 }
 
 fn main() -> i32 {
-    let tag = Tag { code: 65 }
-    var acc: i32 = 10
+    let tag = Tag { code: 65 };
+    var acc: i32 = 10;
     var cb = move (x: i32) -> i32 => {
-        acc = acc + x
-        return acc + tag.code
-    }
-    var ok: bool = false
-    var r: i32 = 12
+        acc = acc + x;
+        return acc + tag.code;
+    };
+    var ok: bool = false;
+    var r: i32 = 12;
     unsafe {
         let (b, code) = c_with_callback(sync_register_ok, sync_close, cb~, () -> i32 => {
             unsafe {
-                let r1 = sync_invoke(5)
-                if r1 != 80 { return 13 }
-                let r2 = sync_invoke(7)
-                if r2 != 87 { return 14 }
-                return 0
+                let r1 = sync_invoke(5);
+                if r1 != 80 { return 13; }
+                let r2 = sync_invoke(7);
+                if r2 != 87 { return 14; }
+                return 0;
             }
-        })
-        ok = b
-        r = code
+        });
+        ok = b;
+        r = code;
     }
-    if !ok { return 12 }
-    return r
+    if !ok { return 12; }
+    return r;
 }
 "#;
 
 const ATOMICS_ORDERED_SRC: &str = r#"
 fn main() -> i32 {
-    let init64: i64 = 10
+    let init64: i64 = 10;
     let (ok1, r1) = atomic_scope(init64, (cell: AtomicI64^) -> i32 => {
-        if atomic_load_ordered(cell, MemoryOrder.Acquire) != 10 { return 1 }
-        atomic_store_ordered(cell, 25, MemoryOrder.Release)
-        let prev = atomic_fetch_add_ordered(cell, 5, MemoryOrder.AcqRel)
-        if prev != 25 { return 2 }
-        let ex = atomic_exchange_ordered(cell, 40, MemoryOrder.SeqCst)
-        if ex != 30 { return 3 }
+        if atomic_load_ordered(cell, MemoryOrder.Acquire) != 10 { return 1; }
+        atomic_store_ordered(cell, 25, MemoryOrder.Release);
+        let prev = atomic_fetch_add_ordered(cell, 5, MemoryOrder.AcqRel);
+        if prev != 25 { return 2; }
+        let ex = atomic_exchange_ordered(cell, 40, MemoryOrder.SeqCst);
+        if ex != 30 { return 3; }
         let (obs, won) = atomic_compare_exchange_ordered(
             cell, 40, 99, MemoryOrder.SeqCst, MemoryOrder.Acquire,
-        )
-        if !won || obs != 40 { return 4 }
-        if atomic_load_ordered(cell, MemoryOrder.Relaxed) != 99 { return 5 }
-        return 0
-    })
-    if !ok1 || r1 != 0 { return 10 + r1 }
+        );
+        if !won || obs != 40 { return 4; }
+        if atomic_load_ordered(cell, MemoryOrder.Relaxed) != 99 { return 5; }
+        return 0;
+    });
+    if !ok1 || r1 != 0 { return 10 + r1; }
 
-    let init_u: usize = 42
+    let init_u: usize = 42;
     let (ok2, r2) = atomic_scope(init_u, (cell: AtomicUsize^) -> i32 => {
-        let s: usize = 100
-        let d: usize = 23
-        let bad: usize = 999
-        let one: usize = 1
-        atomic_store(cell, s)
-        let old = atomic_fetch_add(cell, d)
-        let (obs, won) = atomic_compare_exchange(cell, bad, one)
-        if old != 100 || obs != 123 || won { return 6 }
-        return 0
-    })
-    if !ok2 || r2 != 0 { return 20 + r2 }
-    return 0
+        let s: usize = 100;
+        let d: usize = 23;
+        let bad: usize = 999;
+        let one: usize = 1;
+        atomic_store(cell, s);
+        let old = atomic_fetch_add(cell, d);
+        let (obs, won) = atomic_compare_exchange(cell, bad, one);
+        if old != 100 || obs != 123 || won { return 6; }
+        return 0;
+    });
+    if !ok2 || r2 != 0 { return 20 + r2; }
+    return 0;
 }
 "#;
 
@@ -224,69 +224,69 @@ trait Worker {
 }
 
 struct Item {
-    weight: i64;
+    weight: i64,
 }
 
 impl Drop for Item {
     fn drop(self~) {
-        unsafe { oom_record_drop(self.weight) }
+        unsafe { oom_record_drop(self.weight); }
     }
 }
 
 struct DynItem {
-    item: Item;
+    item: Item,
 }
 
 impl Worker for DynItem {
     fn work(self: Self^) -> i64 {
-        return self.item.weight * 2
+        return self.item.weight * 2;
     }
 }
 
 fn run_workload() -> i64 {
-    var buf: Vec<u8> = Vec.new()
-    if !buf.reserve(16) { return 0 }
-    buf.push(1u8)
-    buf.push(2u8)
+    var buf: Vec<u8> = Vec.new();
+    if !buf.reserve(16) { return 0; }
+    buf.push(1u8);
+    buf.push(2u8);
 
-    var st: Vec<Item> = Vec.new()
-    if !st.reserve(4) { return 0 }
-    st.push(Item { weight: 3 })
-    st.push(Item { weight: 5 })
+    var st: Vec<Item> = Vec.new();
+    if !st.reserve(4) { return 0; }
+    st.push(Item { weight: 3 });
+    st.push(Item { weight: 5 });
 
-    var dyn_val: i64 = 0
-    let third = Item { weight: 7 }
+    var dyn_val: i64 = 0;
+    let third = Item { weight: 7 };
     box_new::<dyn Worker>(DynItem { item: third }) match {
-        .ok(obj) => { dyn_val = obj.work() }
-        .err(_) => { return 0 }
-    }
-    return dyn_val + buf.len() + st.len()
+        .ok(obj) => { dyn_val = obj.work(); }
+        .err(_) => { return 0; }
+    };
+    return dyn_val + buf.len() + st.len();
 }
 
 fn main() -> i32 {
-    var k: i64 = 0
+    var k: i64 = 0;
     while k < 12 {
         unsafe {
-            oom_reset_drops()
-            oom_arm(k)
+            oom_reset_drops();
+            oom_arm(k);
         }
-        let res = run_workload()
-        var live: i64 = 0
-        var df: i64 = 0
-        var drops: i64 = 0
+        let res = run_workload();
+        var live: i64 = 0;
+        var df: i64 = 0;
+        var drops: i64 = 0;
         unsafe {
-            oom_disarm()
-            live = oom_live_count()
-            df = oom_double_frees()
-            drops = oom_drop_count()
+            oom_disarm();
+            live = oom_live_count();
+            df = oom_double_frees();
+            drops = oom_drop_count();
         }
-        if live != 0 { return 10 + i32(k) }
-        if df != 0 { return 40 + i32(k) }
+        if live != 0 { return 10 + i32(k); }
+        if df != 0 { return 40 + i32(k); }
         // On full success (res == 18), all 3 Items (3 + 5 + 7 = 15) must have been dropped cleanly.
-        if res == 18 && drops != 15 { return 70 }
-        k = k + 1
+        if res == 18 && drops != 15 { return 70; }
+        k = k + 1;
     }
-    return 0
+    return 0;
 }
 "#;
 
@@ -353,18 +353,18 @@ fn win64_c_abi_safety_negatives_rejected_before_codegen() {
         (
             "non_pod_resource_in_extern_c",
             r#"
-struct Owned { fd: i32; }
-impl Drop for Owned { fn drop(self~) { let _ = self.fd } }
+struct Owned { fd: i32, }
+impl Drop for Owned { fn drop(self~) { let _ = self.fd; } }
 extern "C" fn bad_ref(p: Owned^) -> i32;
-fn main() -> i32 { return 0 }
+fn main() -> i32 { return 0; }
 "#,
         ),
         (
             "missing_noescape_on_pod_ref",
             r#"
-struct Pod { x: i32; }
+struct Pod { x: i32, }
 extern "C" fn bad_escape(p: Pod^) -> i32;
-fn main() -> i32 { return 0 }
+fn main() -> i32 { return 0; }
 "#,
         ),
         (
@@ -372,9 +372,9 @@ fn main() -> i32 { return 0 }
             r#"
 extern "C" fn take_cb(cb: extern "C" fn(i32) -> i32) -> i32;
 fn main() -> i32 {
-    let bias: i32 = 5
-    let cb = (x: i32) -> i32 => x + bias
-    unsafe { return take_cb(c_callback(cb)) }
+    let bias: i32 = 5;
+    let cb = (x: i32) -> i32 => x + bias;
+    unsafe { return take_cb(c_callback(cb)); }
 }
 "#,
         ),
@@ -495,7 +495,7 @@ mod native_windows {
         let ffi_c = root.join("tests/integers/ffi.c");
         let dir = temp_dir("integers-ffi");
         let mut src = std::fs::read_to_string(&ffi_zil).expect("read ffi.zil");
-        src.push_str("\nfn main()->i32 { return result() }\n");
+        src.push_str("\nfn main()->i32 { return result(); }\n");
         let entry = dir.join("ffi_main.zil");
         std::fs::write(&entry, src).expect("write ffi_main.zil");
         let (code, _) = build_and_run_o0_o2(&dir, &entry, &[ffi_c], None);
@@ -627,7 +627,7 @@ int64_t sync_invoke(int32_t arg) {
             let dir = temp_dir(name);
             let mut src = std::fs::read_to_string(&path).expect("read fixture");
             if !src.contains("fn main(") && src.contains("fn result(") {
-                src.push_str("\nfn main()->i32 { return result() }\n");
+                src.push_str("\nfn main()->i32 { return result(); }\n");
             }
             let entry = dir.join(format!("{name}.zil"));
             std::fs::write(&entry, src).expect("write fixture");

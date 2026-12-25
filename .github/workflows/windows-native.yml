@@ -156,6 +156,7 @@ jobs:
           cargo test --locked -p zil-driver --features llvm-api --test zui_architecture_native
           cargo test --locked -p zil-driver --features llvm-api --test generic_code_sharing_native
           cargo test --locked -p zil-driver --features llvm-api --test incremental_fine_grained_invalidation_native
+          cargo test --locked -p zil-driver --features llvm-api --test unified_block_expr_native
           cargo test --locked -p zil-cli --test backend_default --test single_pipeline_cli --test fix_command
       - name: End-to-end native zil.exe check/build/run/lock/test smoke (LLVM-API default + Clang reference)
         shell: pwsh
@@ -172,14 +173,14 @@ jobs:
 
           fn main() -> i32 {
               unsafe {
-                  let _ = putchar(87)
-                  let _ = putchar(73)
-                  let _ = putchar(78)
-                  let _ = putchar(54)
-                  let _ = putchar(52)
-                  let _ = putchar(10)
+                  _ = putchar(87);
+                  _ = putchar(73);
+                  _ = putchar(78);
+                  _ = putchar(54);
+                  _ = putchar(52);
+                  _ = putchar(10);
               }
-              return 0
+              return 0;
           }
           "@ | Set-Content -Path $hello -Encoding utf8
 
@@ -206,15 +207,15 @@ jobs:
           root = "src/main.zil"
           "@ | Set-Content -Path (Join-Path $proj "Zil.toml") -Encoding utf8
           @"
-          fn add(a: i32, b: i32) -> i32 { return a + b }
+          fn add(a: i32, b: i32) -> i32 { return a + b; }
 
           #[test]
           fn test_add() -> i32 {
-              if add(20, 22) == 42 { return 0 }
-              return 1
+              if add(20, 22) == 42 { return 0; }
+              return 1;
           }
 
-          fn main() -> i32 { return 0 }
+          fn main() -> i32 { return 0; }
           "@ | Set-Content -Path (Join-Path $proj "src\main.zil") -Encoding utf8
           & $zil lock $proj
           & $zil test $proj

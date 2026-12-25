@@ -1,13 +1,13 @@
-import portable
+import portable;
 
-struct Mark { code: i32 }
-impl Drop for Mark { fn drop(self~) { portable.emit(self.code) } }
+struct Mark { code: i32, }
+impl Drop for Mark { fn drop(self~) { portable.emit(self.code); } }
 
 pub struct State<T,F,G> {
-    marker: Mark
-    pub active: F
-    once: G
-    tag: T
+    marker: Mark,
+    pub active: F,
+    once: G,
+    tag: T,
 }
 
 pub fn pack<T: Copy, F: Fn~([u8]~) -> i32, G: Fn() -> i32>(
@@ -15,30 +15,30 @@ pub fn pack<T: Copy, F: Fn~([u8]~) -> i32, G: Fn() -> i32>(
 ) -> State<T,F,G> {
     return State::<T,F,G> {
         marker: Mark { code: marker }, active: active, once: once, tag: tag
-    }
+    };
 }
 
 pub fn invoke<F: Fn~([u8]~) -> i32>(
     callback: F~, values: [u8]~, expected: i32
 ) -> i32 {
-    let result = callback(values)
-    if result < 0 { return 1 }
-    if result != expected { return 8 }
-    return 0
+    let result = callback(values);
+    if result < 0 { return 1; }
+    if result != expected { return 8; }
+    return 0;
 }
 
 pub fn finish<T: Copy, F: Fn~([u8]~) -> i32, G: Fn() -> i32>(
     state: State<T,F,G>, values: [u8]~, expected: i32
 ) -> (i32, T) {
-    let tag = state.tag
-    var last = state
-    portable.emit(80)
-    let consumed = last.once()
-    portable.emit(81)
-    if consumed < 0 { return (1, tag) }
-    if consumed != 1 { return (8, tag) }
-    let result = last.active(values)
-    if result < 0 { return (1, tag) }
-    if result != expected { return (8, tag) }
-    return (0, tag)
+    let tag = state.tag;
+    var last = state;
+    portable.emit(80);
+    let consumed = last.once();
+    portable.emit(81);
+    if consumed < 0 { return (1, tag); }
+    if consumed != 1 { return (8, tag); }
+    let result = last.active(values);
+    if result < 0 { return (1, tag); }
+    if result != expected { return (8, tag); }
+    return (0, tag);
 }

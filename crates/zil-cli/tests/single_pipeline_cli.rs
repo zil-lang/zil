@@ -139,7 +139,7 @@ fn cli_async_deployment_flags_and_capacity_report() {
     let src = dir.0.join("bm.zil");
     fs::write(
         &src,
-        "fn work(x: i32) -> i32 {\n    yield_now()\n    return x + 1\n}\nfn main() -> i32 {\n    let t = go { work(41) }\n    return t.wait()\n}\n",
+        "fn work(x: i32) -> i32 {\n    yield_now();\n    return x + 1;\n}\nfn main() -> i32 {\n    let t = go { work(41) };\n    return t.wait();\n}\n",
     )
     .unwrap();
     let ok = Command::new(env!("CARGO_BIN_EXE_zil"))
@@ -170,7 +170,7 @@ fn cli_async_deployment_flags_and_capacity_report() {
     let blk = dir.0.join("bm_block.zil");
     fs::write(
         &blk,
-        "fn main() -> i32 {\n    return blocking(() -> i32 => 7)\n}\n",
+        "fn main() -> i32 {\n    return blocking(() -> i32 => 7);\n}\n",
     )
     .unwrap();
     let rej = Command::new(env!("CARGO_BIN_EXE_zil"))
@@ -212,52 +212,52 @@ fn cli_separate_process_cross_package_semantic_cache_hit_edit_and_restore() {
 
     let dep_v1 = r#"
 fn priv_run<F: Fn~(i64) -> i64>(_cb: F~, x: i64) -> i64 {
-    return x + 1
+    return x + 1;
 }
 
 pub fn run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
-    return priv_run(cb, x)
+    return priv_run(cb, x);
 }
 "#;
     let dep_v1_arith = r#"
 fn priv_run<F: Fn~(i64) -> i64>(_cb: F~, x: i64) -> i64 {
-    return x + 2
+    return x + 2;
 }
 
 pub fn run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
-    return priv_run(cb, x)
+    return priv_run(cb, x);
 }
 "#;
     let dep_v2_susp = r#"
 fn priv_run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
-    return cb(x)
+    return cb(x);
 }
 
 pub fn run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
-    return priv_run(cb, x)
+    return priv_run(cb, x);
 }
 "#;
     fs::write(dep_dir.join("lib.zil"), dep_v1).unwrap();
     fs::write(
         app_dir.join("peer.zil"),
-        "pub fn helper_a(x: i64) -> i64 { return x * 3 }\npub fn helper_b(x: i64) -> i64 { return helper_a(x) + 7 }\n",
+        "pub fn helper_a(x: i64) -> i64 { return x * 3; }\npub fn helper_b(x: i64) -> i64 { return helper_a(x) + 7; }\n",
     )
     .unwrap();
     fs::write(
         app_dir.join("main.zil"),
         r#"
-import dep
-import peer
+import dep;
+import peer;
 
 fn main() -> i32 {
     var cb = (x: i64) -> i64 => {
-        yield_now()
-        return x + 10
-    }
+        yield_now();
+        return x + 10;
+    };
     let a = sync {
         dep.run(cb~, 5)
-    }
-    return i32(a + peer.helper_b(2))
+    };
+    return i32(a + peer.helper_b(2));
 }
 "#,
     )

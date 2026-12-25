@@ -2,7 +2,7 @@
 // Do not silently edit registry rules in the implementation.
 use super::{ArgumentRule, AttributeTarget, BuiltinAttributeSpec, RepeatRule};
 pub const REGISTRY_SHA256: &str =
-    "cdbde3c23552772eb031a9f8613cd4d7328bf881816d609aca610dc74328ff1e";
+    "5a76f4a03610ca95b6f3e8458dadab93d5088c0f34d96cd92485f3d7d23712de";
 pub const BUILTIN_ATTRIBUTES: &[BuiltinAttributeSpec] = &[
     BuiltinAttributeSpec {
         name: "cfg",
@@ -78,5 +78,16 @@ pub const BUILTIN_ATTRIBUTES: &[BuiltinAttributeSpec] = &[
         targets: &[AttributeTarget::Function],
         repeat: RepeatRule::Error,
         arguments: ArgumentRule::None,
+    },
+    BuiltinAttributeSpec {
+        name: "must_use",
+        phase: 4,
+        targets: &[
+            AttributeTarget::Function,
+            AttributeTarget::Struct,
+            AttributeTarget::Enum,
+        ],
+        repeat: RepeatRule::Error,
+        arguments: ArgumentRule::OptionalString,
     },
 ];

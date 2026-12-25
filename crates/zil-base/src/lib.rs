@@ -268,6 +268,17 @@ impl Diagnostic {
     ) -> Self {
         Self::new(phase, ResultCategory::SafeReject, code, message, span)
     }
+    pub fn warning(
+        phase: Phase,
+        code: impl Into<String>,
+        span: Option<Span>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::new(phase, ResultCategory::Success, code, message, span)
+    }
+    pub fn is_warning(&self) -> bool {
+        self.category == ResultCategory::Success
+    }
     pub fn unsupported(phase: Phase, feature: impl Into<String>, span: Option<Span>) -> Self {
         Self::new(
             phase,

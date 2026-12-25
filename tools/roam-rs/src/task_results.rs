@@ -124,12 +124,12 @@ pub fn property(program: &Value) -> &'static str {
 fn released_inputs(scratch: i32, number: i32, fault: i32) -> String {
     format!(
         r#"
-       scratch_parent.*={scratch}
-       q.*={number}
-       let released=scratch_parent.*
-       let changed=q.*
-       let restored=p.*
-       return released+changed+restored-{scratch}-{number}+{fault}
+       scratch_parent.*={scratch};
+       q.*={number};
+       let released=scratch_parent.*;
+       let changed=q.*;
+       let restored=p.*;
+       return released+changed+restored-{scratch}-{number}+{fault};
     "#
     )
 }
@@ -137,7 +137,7 @@ fn released_inputs(scratch: i32, number: i32, fault: i32) -> String {
 pub fn source(program: &Value, fault: bool) -> Result<String, String> {
     let p = Program::parse(program)?;
     let relay = if p.relay {
-        "fn relay<@s,@b>(t:Task<@s,i32^b>)->Task<@s,i32^b>{return t}"
+        "fn relay<@s,@b>(t:Task<@s,i32^b>)->Task<@s,i32^b>{return t;}"
     } else {
         ""
     };
@@ -154,7 +154,7 @@ pub fn source(program: &Value, fault: bool) -> Result<String, String> {
         "pointer"
     };
     let write = if p.premise == Premise::ActiveInputWrite {
-        "scratch_parent.*=99"
+        "scratch_parent.*=99;"
     } else {
         ""
     };
@@ -167,32 +167,32 @@ pub fn source(program: &Value, fault: bool) -> Result<String, String> {
         Exit::Ready | Exit::AllocationError => format!(
             r#"
     {prefix_use}
-    unsafe{{roam_task_emit(65)}}
-    yield_now()
-    let observed=scratch.*
-    unsafe{{roam_task_emit(66)}}
-    return {result}
+    unsafe{{roam_task_emit(65);}}
+    yield_now();
+    let observed=scratch.*;
+    unsafe{{roam_task_emit(66);}}
+    return {result};
 "#
         ),
         Exit::CancelBeforeStart => format!(
             r#"
     {prefix_use}
-    let _p=pin.get()
-    if is_cancelled() {{ return {result} }}
-    unsafe{{roam_task_emit(65)}}
-    yield_now()
-    unsafe{{roam_task_emit(66)}}
-    return {result}
+    let _p=pin.get();
+    if is_cancelled() {{ return {result}; }}
+    unsafe{{roam_task_emit(65);}}
+    yield_now();
+    unsafe{{roam_task_emit(66);}}
+    return {result};
 "#
         ),
         Exit::CancelAfterPending => format!(
             r#"
     {prefix_use}
-    unsafe{{roam_task_emit(65)}}
-    entered.fire()
-    hold.wait()
-    unsafe{{roam_task_emit(66)}}
-    return {result}
+    unsafe{{roam_task_emit(65);}}
+    entered.fire();
+    hold.wait();
+    unsafe{{roam_task_emit(66);}}
+    return {result};
 "#
         ),
     };
@@ -221,35 +221,35 @@ pub fn source(program: &Value, fault: bool) -> Result<String, String> {
     let main_body = match p.exit {
         Exit::Ready => format!(
             r#"
-    var observed=0
+    var observed=0;
     s:{{
-        unsafe{{roam_task_mark(1)}}
-        let owner={task_expr}
+        unsafe{{roam_task_mark(1);}}
+        let owner={task_expr};
         {write}
-        let ptr_res=owner.wait()
-        observed=ptr_res.*
+        let ptr_res=owner.wait();
+        observed=ptr_res.*;
     }}
-    unsafe{{roam_task_mark(2)}}
-    scratch_parent.*=10
-    let released=scratch_parent.*
-    q.*=43
-    let changed=q.*
-    let restored=p.*
-    return observed+released+changed+restored-96+{fault}
+    unsafe{{roam_task_mark(2);}}
+    scratch_parent.*=10;
+    let released=scratch_parent.*;
+    q.*=43;
+    let changed=q.*;
+    let restored=p.*;
+    return observed+released+changed+restored-96+{fault};
 "#
         ),
         Exit::AllocationError => format!(
             r#"
-    let grp: task.Group = task.Group.new(0i64)
-    match grp.try_reserve(worker){{
+    let grp: task.Group = task.Group.new(0i64);
+    grp.try_reserve(worker) match {{
         Option.Some(start)=>{{
-            let _t=start({start_args})
-            return 92
-        }},
-        Option.None()=>{{
-            unsafe{{roam_task_mark(3)}}
+            let _t=start({start_args});
+            return 92;
         }}
-    }}
+        Option.None()=>{{
+            unsafe{{roam_task_mark(3);}}
+        }}
+    }};
     {failed}
 "#
         ),
@@ -257,13 +257,13 @@ pub fn source(program: &Value, fault: bool) -> Result<String, String> {
             let released = released_inputs(13, 17, fault);
             format!(
                 r#"
-    let pin=Cell.new(0)
+    let pin=Cell.new(0);
     s:{{
-        unsafe{{roam_task_mark(1)}}
-        let owner={task_expr}
-        let _=owner.cancel()
+        unsafe{{roam_task_mark(1);}}
+        let owner={task_expr};
+        let _=owner.cancel();
     }}
-    unsafe{{roam_task_mark(2)}}
+    unsafe{{roam_task_mark(2);}}
     {released}
 "#
             )
@@ -272,15 +272,15 @@ pub fn source(program: &Value, fault: bool) -> Result<String, String> {
             let released = released_inputs(13, 23, fault);
             format!(
                 r#"
-    let entered=task.Signal.new()
-    let hold=task.Signal.new()
+    let entered=task.Signal.new();
+    let hold=task.Signal.new();
     s:{{
-        unsafe{{roam_task_mark(1)}}
-        let owner={task_expr}
-        entered.wait()
-        let _=owner.cancel()
+        unsafe{{roam_task_mark(1);}}
+        let owner={task_expr};
+        entered.wait();
+        let _=owner.cancel();
     }}
-    unsafe{{roam_task_mark(2)}}
+    unsafe{{roam_task_mark(2);}}
     {released}
 "#
             )
@@ -295,11 +295,11 @@ extern "C" fn roam_task_mark(kind:i32);
 {worker_sig}{{{worker_body}}}
 {relay}
 fn main()->i32{{
-    var scratch=9
-    let scratch_parent=scratch~
-    var number=42
-    let p=number~
-    let q=p.*~
+    var scratch=9;
+    let scratch_parent=scratch~;
+    var number=42;
+    let p=number~;
+    let q=p.*~;
     {main_body}
 }}
 "#

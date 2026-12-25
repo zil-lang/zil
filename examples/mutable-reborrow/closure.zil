@@ -1,4 +1,4 @@
-struct Stats { total: i32, count: i32 }
+struct Stats { total: i32, count: i32, }
 fn accumulate(stats: Stats~, amount: i32) {
     stats.total = stats.total + amount;
     stats.count = stats.count + 1;

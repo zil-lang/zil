@@ -172,14 +172,14 @@ fn safety_negatives_reject_at_exact_phase_and_code_through_full_driver() {
     std::fs::write(
         &lin_neg,
         r#"
-struct Lin { id: i32 }
+struct Lin { id: i32, }
 impl Linear for Lin { fn abandon(self) {} }
 fn drop_linear<T: ?Linear>(x: T) {
-    let _ = x
+    let _ = x;
 }
 fn main() -> i32 {
-    drop_linear(Lin { id: 1 })
-    return 0
+    drop_linear(Lin { id: 1 });
+    return 0;
 }
 "#,
     )
@@ -213,12 +213,12 @@ fn main() -> i32 {
     std::fs::write(
         &sync_neg,
         r#"
-fn helper() { yield_now() }
+fn helper() { yield_now(); }
 fn strict() -> i32 with sync {
-    helper()
-    return 0
+    helper();
+    return 0;
 }
-fn main() -> i32 { return strict() }
+fn main() -> i32 { return strict(); }
 "#,
     )
     .expect("write sync_suspend.zil");
@@ -230,12 +230,12 @@ fn main() -> i32 { return strict() }
         &region_neg,
         r#"
 fn escape() -> i32^ {
-    let x: i32 = 7
-    return x^
+    let x: i32 = 7;
+    return x^;
 }
 fn main() -> i32 {
-    let r = escape()
-    return r.*
+    let r = escape();
+    return r.*;
 }
 "#,
     )
@@ -370,38 +370,38 @@ fn task_cancel_pending_unwinds_resources_and_closures_in_reverse_order() {
         r#"
 extern "C" fn putchar(value: i32) -> i32;
 
-struct Guard { tag: i32 }
+struct Guard { tag: i32, }
 impl Drop for Guard {
     fn drop(self~) {
-        unsafe { putchar(self.tag) }
+        unsafe { putchar(self.tag); }
     }
 }
 
 fn worker() -> i32 {
-    let a = Guard { tag: 65 } // 'A'
-    let b = Guard { tag: 66 } // 'B'
-    var i: i32 = 0
-    var out: i32 = 0
+    let a = Guard { tag: 65 }; // 'A'
+    let b = Guard { tag: 66 }; // 'B'
+    var i: i32 = 0;
+    var out: i32 = 0;
     while i < 8 {
-        yield_now()
+        yield_now();
         if is_cancelled() {
-            out = a.tag + b.tag
-            break
+            out = a.tag + b.tag;
+            break;
         }
-        i = i + 1
+        i = i + 1;
     }
     if out == 0 {
-        out = a.tag + b.tag
+        out = a.tag + b.tag;
     }
-    return out
+    return out;
 }
 
 fn main() -> i32 {
-    let t = go worker()
+    let t = go worker();
     t.cancel() match {
-        Option.Some(r) => { if r == 131 { return 0 } return 1 }
-        Option.None() => { return 0 }
-    }
+        Option.Some(r) => { if r == 131 { return 0; } return 1; }
+        Option.None() => { return 0; }
+    };
 }
 "#,
     )
@@ -432,32 +432,32 @@ fn task_cancel_pending_propagates_pending_and_cleans_nested_task() {
         r#"
 extern "C" fn putchar(value: i32) -> i32;
 
-struct Tag { ch: i32 }
+struct Tag { ch: i32, }
 impl Drop for Tag {
     fn drop(self~) {
-        unsafe { putchar(self.ch) }
+        unsafe { putchar(self.ch); }
     }
 }
 
 fn child_worker() -> i32 {
-    let c = Tag { ch: 67 } // 'C'
-    yield_now()
-    return c.ch
+    let c = Tag { ch: 67 }; // 'C'
+    yield_now();
+    return c.ch;
 }
 
 fn parent_worker() -> i32 {
-    let p = Tag { ch: 80 } // 'P'
-    let child = go child_worker()
-    yield_now()
-    let _ = child.wait()
-    return p.ch
+    let p = Tag { ch: 80 }; // 'P'
+    let child = go child_worker();
+    yield_now();
+    let _ = child.wait();
+    return p.ch;
 }
 
 fn main() -> i32 {
-    let parent = go parent_worker()
-    let r = parent.wait()
-    if r == 80 { return 0 }
-    return 1
+    let parent = go parent_worker();
+    let r = parent.wait();
+    if r == 80 { return 0; }
+    return 1;
 }
 "#,
     )
@@ -487,39 +487,39 @@ fn task_concurrent_polling_on_two_os_threads_isolated_tls() {
         &src,
         r#"
 fn step_worker(seed: i32) -> i32 {
-    var acc: i32 = seed
-    var i: i32 = 0
+    var acc: i32 = seed;
+    var i: i32 = 0;
     while i < 5 {
-        acc = acc + i
-        yield_now()
-        i = i + 1
+        acc = acc + i;
+        yield_now();
+        i = i + 1;
     }
-    return acc
+    return acc;
 }
 
 fn blocking_sum(seed: i32) -> i32 with sync {
-    var acc: i32 = seed
-    var i: i32 = 0
+    var acc: i32 = seed;
+    var i: i32 = 0;
     while i < 5 {
-        acc = acc + i
-        i = i + 1
+        acc = acc + i;
+        i = i + 1;
     }
-    return acc
+    return acc;
 }
 
 fn main() -> i32 {
-    let t1 = go step_worker(100)
-    let t2 = go step_worker(200)
-    let b1 = go blocking(() => blocking_sum(10))
-    let b2 = go blocking(() => blocking_sum(20))
-    let r1 = t1.wait()
-    let r2 = t2.wait()
-    let rb1 = b1.wait()
-    let rb2 = b2.wait()
+    let t1 = go step_worker(100);
+    let t2 = go step_worker(200);
+    let b1 = go blocking(() => blocking_sum(10));
+    let b2 = go blocking(() => blocking_sum(20));
+    let r1 = t1.wait();
+    let r2 = t2.wait();
+    let rb1 = b1.wait();
+    let rb2 = b2.wait();
     if r1 == 110 && r2 == 210 && rb1 == 20 && rb2 == 30 {
-        return 0
+        return 0;
     }
-    return 1
+    return 1;
 }
 "#,
     )
@@ -597,18 +597,18 @@ void free(void *p) {
         &src,
         r#"
 fn entry() -> i32!MutexCreateError {
-    let cell = mutex_create(42)!
-    var guard = mutex_lock(cell^)
-    let value = mutex_value(guard~)
-    value.* += 1
-    return 0
+    let cell = mutex_create(42)!;
+    var guard = mutex_lock(cell^);
+    let value = mutex_value(guard~);
+    value.* += 1;
+    return 0;
 }
 
 fn main() -> i32 {
     entry() match {
-        .ok(v) => { return v },
-        .err(_) => { return 10 }
-    }
+        .ok(v) => { return v; },
+        .err(_) => { return 10; }
+    };
 }
 "#,
     )
@@ -646,85 +646,85 @@ fn everyday_const_defer_slice_and_collection_for_in_execute_natively() {
         r#"
 extern "C" fn putchar(value: i32) -> i32;
 
-const BASE: usize = 2
-const LEN: usize = BASE * 2 + 1
-const BONUS: i32 = 10
+const BASE: usize = 2;
+const LEN: usize = BASE * 2 + 1;
+const BONUS: i32 = 10;
 
-struct Tag { code: i32 }
-impl Drop for Tag { fn drop(self~) { unsafe { putchar(self.code) } } }
+struct Tag { code: i32, }
+impl Drop for Tag { fn drop(self~) { unsafe { putchar(self.code); } } }
 
-struct Counter { cur: i32, limit: i32 }
+struct Counter { cur: i32, limit: i32, }
 trait Next { fn next(self: Self~) -> Option<i32>; }
 impl Next for Counter {
     fn next() -> Option<i32> {
         if .cur >= .limit {
-            return Option.None()
+            return Option.None();
         }
-        let v = .cur
-        .cur += 1
-        return Option.Some(v)
+        let v = .cur;
+        .cur += 1;
+        return Option.Some(v);
     }
 }
 
 fn test_defer(early: bool) -> i32 {
-    let t1 = Tag { code: 65 } // 'A'
-    defer { unsafe { putchar(66) } } // 'B'
-    let t2 = Tag { code: 67 } // 'C'
-    defer { unsafe { putchar(68) } } // 'D'
+    let t1 = Tag { code: 65 }; // 'A'
+    defer { unsafe { putchar(66); } } // 'B'
+    let t2 = Tag { code: 67 }; // 'C'
+    defer { unsafe { putchar(68); } } // 'D'
     if early {
-        return t1.code + t2.code
+        return t1.code + t2.code;
     }
-    unsafe { putchar(69) } // 'E'
-    return 0
+    unsafe { putchar(69); } // 'E'
+    return 0;
 }
 
 fn main() -> i32 {
     // 1. Const array length + bare slice expressions + for..in over array & slice
-    let arr: [i32; LEN] = [1, 2, 3, 4, 5]
-    var arr_sum = 0
+    let arr: [i32; LEN] = [1, 2, 3, 4, 5];
+    var arr_sum = 0;
     for x in arr {
-        arr_sum += x
+        arr_sum += x;
     }
-    if arr_sum != 15 { return 1 }
+    if arr_sum != 15 { return 1; }
 
-    let mid = arr[1..4]
-    var mid_sum = 0
+    let mid = arr[1..4];
+    var mid_sum = 0;
     for x in mid {
-        mid_sum += x
+        mid_sum += x;
     }
-    if mid_sum != 9 { return 2 }
+    if mid_sum != 9 { return 2; }
 
-    let head = arr[..2]
-    let tail = arr[3..]
-    let full = arr[..]
-    if head.len() != 2 || tail.len() != 2 || full.len() != 5 { return 3 }
+    let head = arr[..2];
+    let tail = arr[3..];
+    let full = arr[..];
+    if head.len() != 2 || tail.len() != 2 || full.len() != 5 { return 3; }
 
     // 2. for..in over Vec<i32> (non-consuming)
-    var store: Vec<i32> = Vec.new()
-    if !store.reserve(3) { return 4 }
-    store.push(10)
-    store.push(20)
-    store.push(BONUS)
-    var store_sum = 0
+    var store: Vec<i32> = Vec.new();
+    if !store.reserve(3) { return 4; }
+    store.push(10);
+    store.push(20);
+    store.push(BONUS);
+    var store_sum = 0;
     for x in store {
-        store_sum += x
+        store_sum += x;
     }
-    if store_sum != 40 || store.len() != 3 { return 7 }
+    if store_sum != 40 || store.len() != 3 { return 7; }
 
     // 3. for..in over custom iterator with .next() -> Option<i32>
-    let counter = Counter { cur: 1, limit: 5 }
-    var it_sum = 0
+    let counter = Counter { cur: 1, limit: 5 };
+    var it_sum = 0;
     for x in counter {
-        it_sum += x
+        it_sum += x;
     }
-    if it_sum != 10 { return 8 }
+    if it_sum != 10 { return 8; }
 
     // 4. defer LIFO interleaved with resource Drop on early return and normal exit
-    let r = test_defer(true)
-    if r != 132 { return 9 }
-    let r2 = test_defer(false)
-    if r2 != 0 { return 10 }
-    return 0
+    let r = test_defer(true);
+    if r != 132 { return 9; }
+    let r2 = test_defer(false);
+    if r2 != 0 { return 10; }
+    return 0;
 }
 "#,
     )
@@ -790,18 +790,18 @@ fn borrowed_enums_positive_native_and_negative_safety_checks() {
     std::fs::write(
         &neg_escape,
         r#"
-enum Mix<@a, @b> { First(i32^a), Other(i32^b) }
+enum Mix<@a, @b> { First(i32^a), Other(i32^b), }
 fn bad<@a, @b>(m: Mix<@a, @b>) -> i32^a {
     m match {
-        Mix.First(p) => { return p },
-        Mix.Other(q) => { return q }
-    }
+        Mix.First(p) => { return p; },
+        Mix.Other(q) => { return q; }
+    };
 }
 fn main() -> i32 {
-    let x = 1
-    let y = 2
-    let p = bad(Mix::<@_, @_>.Other(y^))
-    return p.* + x - 3
+    let x = 1;
+    let y = 2;
+    let p = bad(Mix::<@_, @_>.Other(y^));
+    return p.* + x - 3;
 }
 "#,
     )
@@ -833,22 +833,22 @@ fn main() -> i32 {
     std::fs::write(
         &neg_conflict,
         r#"
-enum Choice<@a, @b> { Left(i32^a), Right(i32^b) }
+enum Choice<@a, @b> { Left(i32^a), Right(i32^b), }
 fn select_right<@a, @b>(left: i32^a, right: i32^b) -> Choice<@a, @b> {
-    return Choice::<@a, @b>.Right(right)
+    return Choice::<@a, @b>.Right(right);
 }
 fn read<@a, @b>(c: Choice<@a, @b>) -> i32 {
     c match {
-        Choice.Left(p) => { return p.* },
-        Choice.Right(p) => { return p.* }
-    }
+        Choice.Left(p) => { return p.*; },
+        Choice.Right(p) => { return p.*; }
+    };
 }
 fn main() -> i32 {
-    let a = 10
-    var b = 20
-    let c = select_right(a^, b^)
-    b = 99
-    return read(c)
+    let a = 10;
+    var b = 20;
+    let c = select_right(a^, b^);
+    b = 99;
+    return read(c);
 }
 "#,
     )
@@ -886,53 +886,53 @@ fn nested_closures_generic_impl_fn_and_higher_order_task_transport() {
         r#"
 extern "C" fn putchar(value: i32) -> i32;
 
-struct Token { tag: i32 }
-impl Drop for Token { fn drop(self~) { unsafe { putchar(self.tag) } } }
+struct Token { tag: i32, }
+impl Drop for Token { fn drop(self~) { unsafe { putchar(self.tag); } } }
 
 fn make_box<T>(value: T) -> #Fn() -> T {
-    return move () -> T => value
+    return move () -> T => value;
 }
 
 fn drop_uninvoked(code: i32) {
-    let tok = Token { tag: code }
-    let cb = make_box(tok)
+    let tok = Token { tag: code };
+    let cb = make_box(tok);
     // cb is never invoked; leaving scope must drop the captured Token once.
-    let _ = cb
+    let _ = cb;
 }
 
 fn invoke_and_return(code: i32) -> Token {
-    let tok = Token { tag: code }
-    let cb = make_box(tok)
-    return cb()
+    let tok = Token { tag: code };
+    let cb = make_box(tok);
+    return cb();
 }
 
 fn main() -> i32 {
     // Nested closures capturing outer local + outer closure param + mutating outer var
-    let base = 10
-    var acc = 1
+    let base = 10;
+    var acc = 1;
     var outer = (scale: i32) -> i32 => {
         var inner = (delta: i32) -> i32 => {
-            acc += base * scale + delta
-            return acc
-        }
-        let r1 = inner(2)
-        let r2 = inner(3)
-        return r1 + r2
-    }
-    let total = outer(2)
+            acc += base * scale + delta;
+            return acc;
+        };
+        let r1 = inner(2);
+        let r2 = inner(3);
+        return r1 + r2;
+    };
+    let total = outer(2);
     // r1 = 1 + 20 + 2 = 23, r2 = 23 + 20 + 3 = 46, total = 69, acc = 46
-    if total != 69 || acc != 46 { return 1 }
+    if total != 69 || acc != 46 { return 1; }
 
     // Generic impl FnOnce instantiated with i32
-    let get_num = make_box(42)
-    if get_num() != 42 { return 2 }
+    let get_num = make_box(42);
+    if get_num() != 42 { return 2; }
 
     // Generic impl FnOnce instantiated with Managed<Token>:
     // First uninvoked drops 'U' (85), then invoked returns token dropped at end of main 'I' (73).
-    drop_uninvoked(85)
-    let returned = invoke_and_return(73)
-    if returned.tag != 73 { return 3 }
-    return 0
+    drop_uninvoked(85);
+    let returned = invoke_and_return(73);
+    if returned.tag != 73 { return 3; }
+    return 0;
 }
 "#,
     )
@@ -980,12 +980,12 @@ fn main() -> i32 {
     std::fs::write(
         &neg_task,
         r#"
-fn worker(input: i32~) -> i32 { input.* += 5; yield_now(); return input.* }
+fn worker(input: i32~) -> i32 { input.* += 5; yield_now(); return input.*; }
 fn main() -> i32 {
-    var number = 37
-    let t = go worker(number~)
-    number = 9
-    return t.wait()
+    var number = 37;
+    let t = go worker(number~);
+    number = 9;
+    return t.wait();
 }
 "#,
     )
@@ -1112,50 +1112,50 @@ fn ct_first_class_type_and_const_generics_execute_natively() {
         &src,
         r#"
 fn pick(wide: bool) -> Type {
-    if wide { return i64 }
-    return i32
+    if wide { return i64; }
+    return i32;
 }
 
 fn is_i32(t: Type) -> bool {
-    return t == i32
+    return t == i32;
 }
 
 struct FixedBuf<T, #N: usize> {
-    data: [T; N]
+    data: [T; N],
 }
 
 fn sum_arr<#N: usize>(a: [i32; N]^) -> i32 {
-    var total = 0
+    var total = 0;
     for i in 0..N {
-        total += (a.*)[i]
+        total += (a.*)[i];
     }
-    return total
+    return total;
 }
 
 fn buf_first_plus_last<#N: usize>(b: FixedBuf<i32, N>^) -> i32 {
-    return (b.*).data[0] + (b.*).data[N - 1]
+    return (b.*).data[0] + (b.*).data[N - 1];
 }
 
 fn main() -> i32 {
     // First-class Type CT
-    let small: #(pick(false)) = 15
-    let big: #(pick(true)) = 27
-    if !#(is_i32(pick(false))) { return 1 }
-    if #(is_i32(pick(true))) { return 2 }
+    let small: #(pick(false)) = 15;
+    let big: #(pick(true)) = 27;
+    if !#(is_i32(pick(false))) { return 1; }
+    if #(is_i32(pick(true))) { return 2; }
 
     // Const generic function with inferred N and explicit N
-    let a4: [i32; 4] = [1, 2, 3, 4]
-    let a2: [i32; 2] = [10, 20]
-    if sum_arr::<4>(a4^) != 10 { return 3 }
-    if sum_arr(a2^) != 30 { return 4 }
+    let a4: [i32; 4] = [1, 2, 3, 4];
+    let a2: [i32; 2] = [10, 20];
+    if sum_arr::<4>(a4^) != 10 { return 3; }
+    if sum_arr(a2^) != 30 { return 4; }
 
     // Const generic struct with distinct N instantiations
-    let b3 = FixedBuf::<i32, 3> { data: [5, 10, 15] }
-    let b2 = FixedBuf::<i32, 2> { data: [7, 8] }
-    if buf_first_plus_last(b3^) != 20 { return 5 }
-    if buf_first_plus_last(b2^) != 15 { return 6 }
+    let b3 = FixedBuf::<i32, 3> { data: [5, 10, 15] };
+    let b2 = FixedBuf::<i32, 2> { data: [7, 8] };
+    if buf_first_plus_last(b3^) != 20 { return 5; }
+    if buf_first_plus_last(b2^) != 15 { return 6; }
 
-    return small + i32(big) - 42
+    return small + i32(big) - 42;
 }
 "#,
     )
@@ -1190,10 +1190,10 @@ fn main() -> i32 {
     std::fs::write(
         &neg_ct,
         r#"
-fn not_a_type() -> i32 { return 42 }
+fn not_a_type() -> i32 { return 42; }
 fn main() -> i32 {
-    let x: #(not_a_type()) = 1
-    return x
+    let x: #(not_a_type()) = 1;
+    return x;
 }
 "#,
     )
@@ -1238,10 +1238,10 @@ fn defer_control_flow_boundaries_reject_escapes_and_allow_local_control() {
             "defer_return.zil",
             r#"
 fn f() -> i32 {
-    defer { return 1 }
-    return 2
+    defer { return 1; }
+    return 2;
 }
-fn main() -> i32 { return f() }
+fn main() -> i32 { return f(); }
 "#,
             "cannot `return` out of a `defer` block",
         ),
@@ -1250,10 +1250,10 @@ fn main() -> i32 { return f() }
             r#"
 fn main() -> i32 {
     loop {
-        defer { break }
-        break
+        defer { break; }
+        break;
     }
-    return 0
+    return 0;
 }
 "#,
             "outside a loop",
@@ -1263,10 +1263,10 @@ fn main() -> i32 {
             r#"
 fn main() -> i32 {
     loop {
-        defer { continue }
-        break
+        defer { continue; }
+        break;
     }
-    return 0
+    return 0;
 }
 "#,
             "outside a loop",
@@ -1274,15 +1274,15 @@ fn main() -> i32 {
         (
             "defer_try.zil",
             r#"
-fn fail_one() -> i32!i32 { return .err(7) }
+fn fail_one() -> i32!i32 { return .err(7); }
 fn f() -> i32!i32 {
     defer {
-        let _ = fail_one()!
+        let _ = fail_one()!;
     }
-    return .ok(0)
+    return .ok(0);
 }
 fn main() -> i32 {
-    f() match { .ok(v) => { return v }, .err(e) => { return e } }
+    f() match { .ok(v) => { return v; }, .err(e) => { return e; } };
 }
 "#,
             "cannot propagate errors out of a `defer` block",
@@ -1292,9 +1292,9 @@ fn main() -> i32 {
             r#"
 fn main() -> i32 {
     defer {
-        defer { let _ = 1 }
+        defer { let _ = 1; }
     }
-    return 0
+    return 0;
 }
 "#,
             "nested `defer` inside a `defer` block is not allowed",
@@ -1303,10 +1303,10 @@ fn main() -> i32 {
             "defer_yield_now.zil",
             r#"
 fn worker(x: i32) -> i32 {
-    defer { yield_now() }
-    return x
+    defer { yield_now(); }
+    return x;
 }
-fn main() -> i32 { return worker(0) }
+fn main() -> i32 { return worker(0); }
 "#,
             "cannot suspend with `yield_now` inside a `defer` block",
         ),
@@ -1344,27 +1344,27 @@ extern "C" fn putchar(value: i32) -> i32;
 
 fn work() -> i32 {
     defer {
-        var i: i32 = 0
-        var sum: i32 = 0
+        var i: i32 = 0;
+        var sum: i32 = 0;
         loop {
-            i = i + 1
-            if i == 2 { continue }
-            sum = sum + i
-            if i >= 4 { break }
+            i = i + 1;
+            if i == 2 { continue; }
+            sum = sum + i;
+            if i >= 4 { break; }
         }
         // sum = 1 + 3 + 4 = 8
         let f = () -> i32 => {
-            return sum + 57
-        }
+            return sum + 57;
+        };
         // 8 + 57 = 65 ('A')
-        unsafe { putchar(f()) }
+        unsafe { putchar(f()); }
     }
-    unsafe { putchar(66) }
-    return 0
+    unsafe { putchar(66); }
+    return 0;
 }
 
 fn main() -> i32 {
-    return work()
+    return work();
 }
 "#,
     )
@@ -1401,47 +1401,47 @@ trait Other {
     fn read(self: Self^) -> i32;
 }
 
-struct A { v: i32 }
-struct B { v: i32 }
+struct A { v: i32, }
+struct B { v: i32, }
 
 impl Read for A {
-    fn read(self: Self^) -> i32 { return (self.*).v }
+    fn read(self: Self^) -> i32 { return (self.*).v; }
 }
 
 impl Read for B {
-    fn read(self: Self^) -> i32 { return (self.*).v + 10 }
+    fn read(self: Self^) -> i32 { return (self.*).v + 10; }
 }
 
 impl Other for A {
-    fn read(self: Self^) -> i32 { return (self.*).v + 20 }
+    fn read(self: Self^) -> i32 { return (self.*).v + 20; }
 }
 
 fn spoof(a: A^) -> i32 {
-    return (a.*).v + 999
+    return (a.*).v + 999;
 }
 
 fn call_read(x: Box<dyn Read>) -> i32 {
-    return x.read()
+    return x.read();
 }
 
 fn call_other(x: Box<dyn Other>) -> i32 {
-    return x.read()
+    return x.read();
 }
 
 fn run() -> i32!DynCreateError {
-    let a0 = A { v: 1 }
-    let _ = spoof(a0^)
-    let ra = box_new::<dyn Read>(A { v: 1 })!
-    let rb = box_new::<dyn Read>(B { v: 2 })!
-    let oa = box_new::<dyn Other>(A { v: 3 })!
-    return call_read(ra) + call_read(rb) + call_other(oa) - 36
+    let a0 = A { v: 1 };
+    let _ = spoof(a0^);
+    let ra = box_new::<dyn Read>(A { v: 1 })!;
+    let rb = box_new::<dyn Read>(B { v: 2 })!;
+    let oa = box_new::<dyn Other>(A { v: 3 })!;
+    return call_read(ra) + call_read(rb) + call_other(oa) - 36;
 }
 
 fn main() -> i32 {
     run() match {
-        .ok(v) => { return v },
-        .err(_) => { return 99 }
-    }
+        .ok(v) => { return v; },
+        .err(_) => { return 99; }
+    };
 }
 "#;
     let unit = zil_base::SourceUnit {
@@ -1587,7 +1587,7 @@ fn suspend_effect_and_task_context_eligibility_rejects_all_escapes() {
             r#"
 fn main() -> i32 {
     sync { yield_now() }
-    return 0
+    return 0;
 }
 "#,
         ),
@@ -1595,13 +1595,13 @@ fn main() -> i32 {
         (
             "with_sync_indirect_yield.zil",
             r#"
-fn helper() { yield_now() }
+fn helper() { yield_now(); }
 fn strict() -> i32 with sync {
-    helper()
-    return 0
+    helper();
+    return 0;
 }
 fn main() -> i32 {
-    return strict()
+    return strict();
 }
 "#,
         ),
@@ -1609,14 +1609,14 @@ fn main() -> i32 {
         (
             "defer_indirect_yield.zil",
             r#"
-fn helper() { yield_now() }
+fn helper() { yield_now(); }
 fn worker(x: i32) -> i32 {
-    defer { helper() }
-    return x
+    defer { helper(); }
+    return x;
 }
 fn main() -> i32 {
-    let t = go worker(5)
-    return t.wait()
+    let t = go worker(5);
+    return t.wait();
 }
 "#,
         ),
@@ -1624,14 +1624,14 @@ fn main() -> i32 {
         (
             "drop_indirect_yield_in_main.zil",
             r#"
-fn helper() { yield_now() }
-struct Guard { id: i32 }
+fn helper() { yield_now(); }
+struct Guard { id: i32, }
 impl Drop for Guard {
-    fn drop(self~) { helper() }
+    fn drop(self~) { helper(); }
 }
 fn main() -> i32 {
-    let g = Guard { id: 0 }
-    return g.id
+    let g = Guard { id: 0 };
+    return g.id;
 }
 "#,
         ),
@@ -1639,9 +1639,9 @@ fn main() -> i32 {
         (
             "blocking_callback_yield.zil",
             r#"
-fn helper() { yield_now() }
+fn helper() { yield_now(); }
 fn main() -> i32 {
-    return blocking(() => { helper(); return 2 })
+    return blocking(() => { helper(); return 2; });
 }
 "#,
         ),
@@ -1650,17 +1650,17 @@ fn main() -> i32 {
             "sync_trait_method_yield.zil",
             r#"
 trait SyncReader { fn read(self: Self^) -> i32 with sync; }
-struct A { v: i32 }
-fn helper() { yield_now() }
+struct A { v: i32, }
+fn helper() { yield_now(); }
 impl SyncReader for A {
     fn read(self: Self^) -> i32 with sync {
-        helper()
-        return (self.*).v
+        helper();
+        return (self.*).v;
     }
 }
 fn main() -> i32 {
-    let a = A { v: 7 }
-    return a.read()
+    let a = A { v: 7 };
+    return a.read();
 }
 "#,
         ),
@@ -1686,18 +1686,18 @@ fn main() -> i32 {
         &pos_src,
         r#"
 fn helper(x: i32) -> i32 {
-    yield_now()
-    return x + 10
+    yield_now();
+    return x + 10;
 }
 
 fn worker(x: i32) -> i32 {
-    return helper(x) + 2
+    return helper(x) + 2;
 }
 
 fn main() -> i32 {
-    let t = go worker(30)
-    let res = t.wait()
-    return res - 42
+    let t = go worker(30);
+    let res = t.wait();
+    return res - 42;
 }
 "#,
     )

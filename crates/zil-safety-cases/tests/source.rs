@@ -62,31 +62,36 @@ fn reject(src: &str, code: &str) {
 #[test]
 fn scalar_arithmetic_and_comparison() {
     admit(
-        "fn f(x:i32, y:i32)->i32 {\n\
-         let s = x + y\n\
-         if s > 10 && !(x == y) {return s * 2}\n\
-         return s - 1\n\
-         }",
+        r#"fn f(x:i32, y:i32)->i32 {
+let s = x + y;
+if s > 10 && !(x == y) {return s * 2;}
+return s - 1;
+}"#,
     );
 }
 
 #[test]
 fn records_and_fields() {
     admit(
-        "struct P { x:i32; y:u32 }\n\
-         fn f()->u32 {\n\
-         let x = 3\n\
-         let p = P{x, y:4}\n\
-         if p.x != 3 {return 0}\n\
-         return p.y\n\
-         }",
+        r#"struct P { x:i32, y:u32, }
+fn f()->u32 {
+let x = 3;
+let p = P{x, y:4};
+if p.x != 3 {return 0;}
+return p.y;
+}"#,
     );
 }
 
 #[test]
 fn two_variant_match() {
     admit(
-        "enum E { A(i32), B(u32) }\nfn f(e:E)->i32 {\nvar r:i32 = 0\ne match {E.A(x)=>{r=x},E.B(y)=>{r=1}}\nreturn r\n}",
+        r#"enum E { A(i32), B(u32), }
+fn f(e:E)->i32 {
+var r:i32 = 0;
+e match {E.A(x)=>{r=x;},E.B(y)=>{r=1;}};
+return r;
+}"#,
     );
 }
 
@@ -95,79 +100,101 @@ fn three_variant_match_narrows_otherwise() {
     // The last arm is reached through `otherwise`; the kernel must narrow
     // the remaining tag to that one variant before its field is projected.
     admit(
-        "enum C { Small(i8), Wide(u32), Native(isize) }\nfn f(v:C)->u32 {\nvar s:u32 = 0\nv match {C.Small(x)=>{s=u32(x)},C.Wide(x)=>{s=x},C.Native(x)=>{s=u32(x)}}\nreturn s\n}",
+        r#"enum C { Small(i8), Wide(u32), Native(isize), }
+fn f(v:C)->u32 {
+var s:u32 = 0;
+v match {C.Small(x)=>{s=u32(x);},C.Wide(x)=>{s=x;},C.Native(x)=>{s=u32(x);}};
+return s;
+}"#,
     );
 }
 
 #[test]
 fn nested_patterns_and_wildcards() {
     admit(
-        "enum O { Some(i32), None }\nfn f(p:(O, bool))->i32 {\nvar r = 0\np match {(O.Some(x), true)=>{r=x},(O.Some(_), false)=>{r=1},(O.None(), _)=>{r=2}}\nreturn r\n}",
+        r#"enum O { Some(i32), None, }
+fn f(p:(O, bool))->i32 {
+var r = 0;
+p match {(O.Some(x), true)=>{r=x;},(O.Some(_), false)=>{r=1;},(O.None(), _)=>{r=2;}};
+return r;
+}"#,
     );
 }
 
 #[test]
 fn literal_and_bool_match() {
     admit(
-        "fn f(x:i32, b:bool)->i32 {\nvar r = 0\nx match {0=>{r=10},1=>{r=11},_=>{r=12}}\nb match {true=>{r=r+1},false=>{r=r+2}}\nreturn r\n}",
+        r#"fn f(x:i32, b:bool)->i32 {
+var r = 0;
+x match {0=>{r=10;},1=>{r=11;},_=>{r=12;}};
+b match {true=>{r=r+1;},false=>{r=r+2;}};
+return r;
+}"#,
     );
 }
 
 #[test]
 fn loops_and_compound_assignment() {
     admit(
-        "fn f(n:u32)->u32 {\n\
-         var i:u32 = 0\n\
-         var acc:u32 = 0\n\
-         while i < n {acc += i\n i += 1}\n\
-         loop {if acc > 100 {break}\n acc *= 2}\n\
-         return acc\n\
-         }",
+        r#"fn f(n:u32)->u32 {
+var i:u32 = 0;
+var acc:u32 = 0;
+while i < n {acc += i;
+ i += 1;}
+loop {if acc > 100 {break;}
+ acc *= 2;}
+return acc;
+}"#,
     );
 }
 
 #[test]
 fn generic_identity_is_monomorphised() {
     admit(
-        "fn identity<T:Copy>(x:T)->T {return x}\n\
-         fn f()->i32 {\n\
-         let a = identity(3i8)\n\
-         let b = identity(4u32)\n\
-         if a != 3i8 || b != 4u32 {return 1}\n\
-         return identity(0)\n\
-         }",
+        r#"fn identity<T:Copy>(x:T)->T {return x;}
+fn f()->i32 {
+let a = identity(3i8);
+let b = identity(4u32);
+if a != 3i8 || b != 4u32 {return 1;}
+return identity(0);
+}"#,
     );
 }
 
 #[test]
 fn unsigned_index_and_conversions() {
     admit(
-        "fn f()->i16 {\n\
-         let values:[i16;3] = [-32768i16, 42i16, 32767i16]\n\
-         let index:u32 = 1\n\
-         let x = values[index]\n\
-         if i8(f64(42u32)) != 42i8 {return 0}\n\
-         return x\n\
-         }",
+        r#"fn f()->i16 {
+let values:[i16;3] = [-32768i16, 42i16, 32767i16];
+let index:u32 = 1;
+let x = values[index];
+if i8(f64(42u32)) != 42i8 {return 0;}
+return x;
+}"#,
     );
 }
 
 #[test]
 fn minimum_signed_literals_fold() {
     admit(
-        "fn f()->isize {\n\
-         let a:i8 = -128\n\
-         let d:isize = -9223372036854775808\n\
-         if a != -128i8 {return 0}\n\
-         return d\n\
-         }",
+        r#"fn f()->isize {
+let a:i8 = -128;
+let d:isize = -9223372036854775808;
+if a != -128i8 {return 0;}
+return d;
+}"#,
     );
 }
 
 #[test]
 fn nonexhaustive_match_is_rejected() {
     reject(
-        "enum E { A, B, C }\nfn f(e:E)->i32 {\nvar r = 0\ne match {E.A()=>{r=1},E.B()=>{r=2}}\nreturn r\n}",
+        r#"enum E { A, B, C, }
+fn f(e:E)->i32 {
+var r = 0;
+e match {E.A()=>{r=1;},E.B()=>{r=2;}};
+return r;
+}"#,
         "E-MATCH-NONEXHAUSTIVE",
     );
 }
@@ -175,7 +202,11 @@ fn nonexhaustive_match_is_rejected() {
 #[test]
 fn assignment_to_let_is_rejected() {
     reject(
-        "fn f()->i32 {\n let x = 1\n x = 2\n return x\n }",
+        r#"fn f()->i32 {
+ let x = 1;
+ x = 2;
+ return x;
+ }"#,
         "E-ASSIGN-IMMUTABLE",
     );
 }
@@ -183,21 +214,36 @@ fn assignment_to_let_is_rejected() {
 #[test]
 fn type_mismatch_is_rejected() {
     reject(
-        "fn f()->i32 {\n let x:u32 = 1\n return x\n }",
+        r#"fn f()->i32 {
+ let x:u32 = 1;
+ return x;
+ }"#,
         "E-TYPE-MISMATCH",
     );
 }
 
 #[test]
 fn literal_out_of_range_is_rejected() {
-    reject("fn f()->i8 {\n return 128i8\n }", "E-LITERAL-RANGE");
-    reject("fn f()->f32 {\n return 1e39f32\n }", "E-LITERAL-RANGE");
+    reject(
+        r#"fn f()->i8 {
+ return 128i8;
+ }"#,
+        "E-LITERAL-RANGE",
+    );
+    reject(
+        r#"fn f()->f32 {
+ return 1e39f32;
+ }"#,
+        "E-LITERAL-RANGE",
+    );
 }
 
 #[test]
 fn missing_return_is_rejected() {
     reject(
-        "fn f(b:bool)->i32 {\n if b {return 1}\n }",
+        r#"fn f(b:bool)->i32 {
+ if b {return 1;}
+ }"#,
         "E-MISSING-RETURN",
     );
 }
@@ -221,49 +267,70 @@ fn complete_domains_without_ct() {
 
 // ---- addresses -----------------------------------------------------------
 
-const POINT: &str =
-    "struct P { x:i32; y:i32 }\nfn bump(p:P~) {p.x += 1}\nfn read(p:P^)->i32 {return p.x}\n";
+const POINT: &str = r#"struct P { x:i32, y:i32, }
+fn bump(p:P~) {p.x += 1;}
+fn read(p:P^)->i32 {return p.x;}
+"#;
 
 #[test]
 fn exclusive_address_parameters_write_through() {
     admit(&format!(
-        "{POINT}fn f()->i32 {{\n var p = P{{x:1, y:2}}\n bump(p~)\n bump(p~)\n return p.x\n }}"
+        "{POINT}fn f()->i32 {{\n var p = P{{x:1, y:2}};\n bump(p~);\n bump(p~);\n return p.x;\n }}"
     ));
 }
 
 #[test]
 fn an_exclusive_address_is_reborrowed_at_each_call() {
     admit(&format!(
-        "{POINT}fn g(r:P~)->i32 {{\n bump(r)\n bump(r)\n return r.x\n }}"
+        "{POINT}fn g(r:P~)->i32 {{\n bump(r);\n bump(r);\n return r.x;\n }}"
     ));
 }
 
 #[test]
 fn an_exclusive_address_coerces_to_a_shared_one() {
-    admit(&format!("{POINT}fn h(r:P~)->i32 {{\n return read(r)\n }}"));
+    admit(&format!("{POINT}fn h(r:P~)->i32 {{\n return read(r);\n }}"));
 }
 
 #[test]
 fn shared_addresses_index_arrays() {
     admit(
-        "fn sum(a:[i32;3]^)->i32 {return a[0] + a[1] + a[2]}\nfn f()->i32 {\n let v = [1, 2, 3]\n return sum(v^) + sum(v^)\n }",
+        r#"fn sum(a:[i32;3]^)->i32 {return a[0] + a[1] + a[2];}
+fn f()->i32 {
+ let v = [1, 2, 3];
+ return sum(v^) + sum(v^);
+ }"#,
     );
 }
 
 #[test]
 fn explicit_dereference_reads_and_writes() {
-    admit("fn f()->i32 {\n var x = 1\n let r = x~\n r.* = r.* + 1\n return x\n }");
+    admit(
+        r#"fn f()->i32 {
+ var x = 1;
+ let r = x~;
+ r.* = r.* + 1;
+ return x;
+ }"#,
+    );
 }
 
 #[test]
 fn borrowing_a_value_materialises_a_temporary() {
-    admit("fn f()->i32 {\n let r = (1 + 2)^\n return r.*\n }");
+    admit(
+        r#"fn f()->i32 {
+ let r = (1 + 2)^;
+ return r.*;
+ }"#,
+    );
 }
 
 #[test]
 fn returning_the_address_of_a_local_is_unsafe() {
     unsafe_program(
-        "fn bad()->i32^ {\n let x = 1\n return x^\n }",
+        r#"fn bad()->i32^ {
+ let x = 1;
+ return x^;
+ }"#,
         // The scope exit ends `x`'s storage while the returned loan is
         // still live; that conflict comes before the return itself.
         "LoanConflict",
@@ -273,7 +340,13 @@ fn returning_the_address_of_a_local_is_unsafe() {
 #[test]
 fn reading_while_an_exclusive_address_is_live_is_unsafe() {
     unsafe_program(
-        "fn f()->i32 {\n var x = 1\n let a = x~\n let b = x^\n a.* = 2\n return b.*\n }",
+        r#"fn f()->i32 {
+ var x = 1;
+ let a = x~;
+ let b = x^;
+ a.* = 2;
+ return b.*;
+ }"#,
         "LoanConflict",
     );
 }
@@ -281,7 +354,13 @@ fn reading_while_an_exclusive_address_is_live_is_unsafe() {
 #[test]
 fn a_moved_exclusive_address_cannot_be_used() {
     unsafe_program(
-        "fn f()->i32 {\n var x = 1\n let a = x~\n let b = a\n a.* = 2\n return b.*\n }",
+        r#"fn f()->i32 {
+ var x = 1;
+ let a = x~;
+ let b = a;
+ a.* = 2;
+ return b.*;
+ }"#,
         "Uninit",
     );
 }
@@ -289,7 +368,11 @@ fn a_moved_exclusive_address_cannot_be_used() {
 #[test]
 fn exclusive_borrow_of_a_let_binding_is_rejected() {
     reject(
-        "fn f()->i32 {\n let x = 1\n let r = x~\n return r.*\n }",
+        r#"fn f()->i32 {
+ let x = 1;
+ let r = x~;
+ return r.*;
+ }"#,
         "E-ASSIGN-IMMUTABLE",
     );
 }
@@ -297,7 +380,7 @@ fn exclusive_borrow_of_a_let_binding_is_rejected() {
 #[test]
 fn writing_through_a_shared_address_is_rejected() {
     reject(
-        &format!("{POINT}fn w(p:P^) {{p.x = 3}}"),
+        &format!("{POINT}fn w(p:P^) {{p.x = 3;}}"),
         "E-ASSIGN-IMMUTABLE",
     );
 }
@@ -313,39 +396,39 @@ fn owned_option_session_fixture_is_admitted_end_to_end() {
 #[test]
 fn conditional_give_uses_drop_flag_and_is_admitted() {
     admit(
-        "struct Mark { code: i32 }\n\
-         impl Drop for Mark { fn drop(self~) {} }\n\
-         fn consume(m: Mark) {}\n\
-         fn f(c: bool) {\n\
-             let m = Mark { code: 1 }\n\
-             if c { consume(m) }\n\
-         }",
+        r#"struct Mark { code: i32, }
+impl Drop for Mark { fn drop(self~) {} }
+fn consume(m: Mark) {}
+fn f(c: bool) {
+let m = Mark { code: 1 };
+if c { consume(m); }
+}"#,
     );
 }
 
 #[test]
 fn conditional_give_of_parameter_is_admitted() {
     admit(
-        "struct Mark { code: i32 }\n\
-         impl Drop for Mark { fn drop(self~) {} }\n\
-         fn consume(m: Mark) {}\n\
-         fn f(m: Mark, c: bool) {\n\
-             if c { consume(m) }\n\
-         }",
+        r#"struct Mark { code: i32, }
+impl Drop for Mark { fn drop(self~) {} }
+fn consume(m: Mark) {}
+fn f(m: Mark, c: bool) {
+if c { consume(m); }
+}"#,
     );
 }
 
 #[test]
 fn using_a_resource_after_give_is_unsafe() {
     unsafe_program(
-        "struct Mark { code: i32 }\n\
-         impl Drop for Mark { fn drop(self~) {} }\n\
-         fn consume(m: Mark) {}\n\
-         fn f() {\n\
-             let m = Mark { code: 1 }\n\
-             consume(m)\n\
-             consume(m)\n\
-         }",
+        r#"struct Mark { code: i32, }
+impl Drop for Mark { fn drop(self~) {} }
+fn consume(m: Mark) {}
+fn f() {
+let m = Mark { code: 1 };
+consume(m);
+consume(m);
+}"#,
         "UseOfUninit",
     );
 }
@@ -353,10 +436,10 @@ fn using_a_resource_after_give_is_unsafe() {
 #[test]
 fn giving_a_descriptor_is_rejected() {
     unsafe_program(
-        "struct Mark { code: i32 }\n\
-         impl Drop for Mark { fn drop(self~) {} }\n\
-         fn consume(m: Mark) {}\n\
-         fn f(m: Mark^) { consume(m.*) }",
+        r#"struct Mark { code: i32, }
+impl Drop for Mark { fn drop(self~) {} }
+fn consume(m: Mark) {}
+fn f(m: Mark^) { consume(m.*); }"#,
         "MoveFromBorrowed",
     );
 }
@@ -364,8 +447,8 @@ fn giving_a_descriptor_is_rejected() {
 #[test]
 fn extern_c_without_unsafe_is_rejected() {
     reject(
-        "extern \"C\" fn putchar(code: i32) -> i32;\n\
-         fn f() { putchar(65) }",
+        r#"extern "C" fn putchar(code: i32) -> i32;
+fn f() { putchar(65); }"#,
         "E-FFI-UNSAFE",
     );
 }
@@ -373,9 +456,9 @@ fn extern_c_without_unsafe_is_rejected() {
 #[test]
 fn duplicate_impl_drop_is_rejected() {
     reject(
-        "struct Mark { code: i32 }\n\
-         impl Drop for Mark { fn drop(self~) {} }\n\
-         impl Drop for Mark { fn drop(self~) {} }",
+        r#"struct Mark { code: i32, }
+impl Drop for Mark { fn drop(self~) {} }
+impl Drop for Mark { fn drop(self~) {} }"#,
         "E-DROP-DUPLICATE",
     );
 }
@@ -383,22 +466,38 @@ fn duplicate_impl_drop_is_rejected() {
 #[test]
 fn error_union_try_propagates_and_matches_arms() {
     admit(
-        "fn fail_or(ok: bool) -> i32!void {\nif ok { return 42 }\nreturn ()\n}\nfn caller(ok: bool) -> i32!void {\nlet v = fail_or(ok)!\nreturn v + 1\n}\nfn inspect(ok: bool) -> i32 {\ncaller(ok) match {\n.ok(x) => { return x }\n.err(_) => { return -1 }\n}\n}",
+        r#"fn fail_or(ok: bool) -> i32!() {
+if ok { return 42; }
+return .err(());
+}
+fn caller(ok: bool) -> i32!() {
+let v = fail_or(ok)!;
+return v + 1;
+}
+fn inspect(ok: bool) -> i32 {
+caller(ok) match {
+.ok(x) => { return x; }
+.err(_) => { return -1; }
+};
+}"#,
     );
 }
 
 #[test]
-fn ambiguous_error_union_injection_is_rejected() {
+fn bare_error_union_injection_is_rejected() {
+    admit(r#"fn ok_same() -> i32!i32 { return 7; }"#);
     reject(
-        "fn bad() -> i32!i32 { return 7 }",
-        "E-ERROR-INJECTION-AMBIGUOUS",
+        r#"enum Err { Boom }
+fn bad() -> i32!Err { return Err.Boom; }"#,
+        "E-ERROR-INJECTION",
     );
 }
 
 #[test]
 fn try_outside_error_union_return_is_rejected() {
     reject(
-        "fn fail_or() -> i32!void { return () }\nfn bad() -> i32 { return fail_or()! }",
+        r#"fn fail_or() -> i32!() { return .err(()); }
+fn bad() -> i32 { return fail_or()!; }"#,
         "E-TRY-RETURN-TYPE",
     );
 }
@@ -517,7 +616,7 @@ fn ct_eval_cannot_capture_runtime_local() {
     let mut ct = InterpCt;
     let err = zil_typeck::lower_source_with_ct(
         "ct_local.zil",
-        "fn f(x: i32) -> i32 { return #(x + 1) }",
+        r#"fn f(x: i32) -> i32 { return #(x + 1); }"#,
         Some(&mut ct),
     )
     .unwrap_err();
@@ -532,7 +631,7 @@ fn ct_eval_trap_is_rejected_at_compile_time() {
     let mut ct = InterpCt;
     let err = zil_typeck::lower_source_with_ct(
         "ct_trap.zil",
-        "fn f() -> i8 { return #(127i8 + 1i8) }",
+        r#"fn f() -> i8 { return #(127i8 + 1i8); }"#,
         Some(&mut ct),
     )
     .unwrap_err();
@@ -577,11 +676,13 @@ fn private_item_in_imported_module_is_not_visible() {
         &[
             (
                 "helper",
-                "fn secret() -> i32 { return 1 }\npub fn ok() -> i32 { return 2 }",
+                r#"fn secret() -> i32 { return 1; }
+pub fn ok() -> i32 { return 2; }"#,
             ),
             (
                 "main",
-                "import helper\nfn main() -> i32 { return helper.secret() }",
+                r#"import helper;
+fn main() -> i32 { return helper.secret(); }"#,
             ),
         ],
         None,
@@ -599,16 +700,17 @@ fn function_pointer_array_and_indirect_call_execute_in_interp() {
         &[
             (
                 "transform",
-                "pub fn double(v: i32) -> i32 => v * 2\npub fn offset(v: i32) -> i32 => v + 11",
+                r#"pub fn double(v: i32) -> i32 => v * 2;
+pub fn offset(v: i32) -> i32 => v + 11;"#,
             ),
             (
                 "main",
-                "import transform\n\
-                 fn run(i: i32, x: i32) -> i32 {\n\
-                     let cbs: [fn(i32) -> i32; 2] = [transform.double, transform.offset]\n\
-                     let f = cbs[i % 2]\n\
-                     return f(x)\n\
-                 }",
+                r#"import transform;
+fn run(i: i32, x: i32) -> i32 {
+let cbs: [fn(i32) -> i32; 2] = [transform.double, transform.offset];
+let f = cbs[i % 2];
+return f(x);
+}"#,
             ),
         ],
         None,
@@ -712,16 +814,16 @@ fn full_mainline_stream_example_is_admitted_end_to_end() {
 fn fn_mut_closure_mutating_captured_local_executes_in_interp() {
     let lowered = zil_typeck::lower_source(
         "closure_mut.zil",
-        "fn run() -> i32 {\n\
-             var total: i32 = 10\n\
-             let scale: i32 = 3\n\
-             var add = (x: i32) => {\n\
-                 total += x * scale\n\
-             }\n\
-             add(4)\n\
-             add(5)\n\
-             return total\n\
-         }",
+        r#"fn run() -> i32 {
+var total: i32 = 10;
+let scale: i32 = 3;
+var add = (x: i32) => {
+total += x * scale;
+};
+add(4);
+add(5);
+return total;
+}"#,
     )
     .expect("closure lowers");
     let run_id = lowered
@@ -788,10 +890,10 @@ fn full_mainline_draft_foundations_example_is_admitted_end_to_end() {
 #[test]
 fn missing_trait_impl_for_generic_bound_is_rejected() {
     reject(
-        "trait Make { fn make() -> Self; }\n\
-         struct A { x: i32 }\n\
-         fn build<T: Make>() -> T { return T.make() }\n\
-         fn main() -> i32 { let a = build::<A>(); return a.x }",
+        r#"trait Make { fn make() -> Self; }
+struct A { x: i32, }
+fn build<T: Make>() -> T { return T.make(); }
+fn main() -> i32 { let a = build::<A>(); return a.x; }"#,
         "E-GENERIC-ARGUMENT",
     );
 }
@@ -910,20 +1012,20 @@ fn buffered_io_short_io_fixture_is_admitted_end_to_end() {
 #[test]
 fn generic_maybe_linear_overwrite_is_rejected() {
     unsafe_program(
-        "struct Lin { id: i32 }\n\
-         impl Linear for Lin { fn abandon(self) {} }\n\
-         struct Boxed<T: ?Linear> { val: T }\n\
-         fn overwrite<T: ?Linear>(b: Boxed<T>, next: T) -> Boxed<T> {\n\
-             var cur = b\n\
-             cur.val = next\n\
-             return cur\n\
-         }\n\
-         fn consume_lin(x: Lin) { let Lin { id: _ } = x }\n\
-         fn main() -> i32 {\n\
-             let b = overwrite(Boxed { val: Lin { id: 1 } }, Lin { id: 2 })\n\
-             consume_lin(b.val)\n\
-             return 0\n\
-         }",
+        r#"struct Lin { id: i32, }
+impl Linear for Lin { fn abandon(self) {} }
+struct Boxed<T: ?Linear> { val: T, }
+fn overwrite<T: ?Linear>(b: Boxed<T>, next: T) -> Boxed<T> {
+var cur = b;
+cur.val = next;
+return cur;
+}
+fn consume_lin(x: Lin) { let Lin { id: _ } = x; }
+fn main() -> i32 {
+let b = overwrite(Boxed { val: Lin { id: 1 } }, Lin { id: 2 });
+consume_lin(b.val);
+return 0;
+}"#,
         "linear",
     );
 }
@@ -931,15 +1033,15 @@ fn generic_maybe_linear_overwrite_is_rejected() {
 #[test]
 fn generic_maybe_linear_implicit_drop_is_rejected() {
     unsafe_program(
-        "struct Lin { id: i32 }\n\
-         impl Linear for Lin { fn abandon(self) {} }\n\
-         fn discard<T: ?Linear>(x: T) {\n\
-             let _ = x\n\
-         }\n\
-         fn main() -> i32 {\n\
-             discard(Lin { id: 1 })\n\
-             return 0\n\
-         }",
+        r#"struct Lin { id: i32, }
+impl Linear for Lin { fn abandon(self) {} }
+fn discard<T: ?Linear>(x: T) {
+let _ = x;
+}
+fn main() -> i32 {
+discard(Lin { id: 1 });
+return 0;
+}"#,
         "linear",
     );
 }
@@ -1018,18 +1120,18 @@ fn dyn_owned_user_drop_store_is_admitted_end_to_end() {
 fn stackless_async_go_select_and_blocking_admitted_end_to_end() {
     let src = r#"
 fn worker(x: i32) -> i32 {
-    yield_now()
-    return x + 1
+    yield_now();
+    return x + 1;
 }
 fn main() -> i32 {
-    let a = go worker(10)
-    let b = go worker(20)
+    let a = go worker(10);
+    let b = go worker(20);
     let first = select {
         v = a.wait() => v,
         v = b.wait() => v,
-    }
-    let sync_v = blocking(() => first + 1)
-    return sync_v
+    };
+    let sync_v = blocking(() => first + 1);
+    return sync_v;
 }
 "#;
     let lowered =
@@ -1050,7 +1152,7 @@ fn stackless_async_sync_block_and_not_send_blocking_are_rejected() {
     let sync_bad = r#"
 fn main() -> i32 {
     sync { yield_now() }
-    return 0
+    return 0;
 }
 "#;
     let lowered = zil_typeck::lower_source("sync_bad.zil", sync_bad).expect("lowers");
@@ -1061,12 +1163,12 @@ fn main() -> i32 {
     );
 
     let not_send_bad = r#"
-struct Local { v: i32 }
+struct Local { v: i32, }
 impl !Send for Local {}
-fn f(x: Local) -> i32 { return x.v }
+fn f(x: Local) -> i32 { return x.v; }
 fn main() -> i32 {
-    let lo = Local { v: 1 }
-    return blocking(() => f(lo))
+    let lo = Local { v: 1 };
+    return blocking(() => f(lo));
 }
 "#;
     let lowered2 = zil_typeck::lower_source("not_send_bad.zil", not_send_bad).expect("lowers");
@@ -1083,12 +1185,12 @@ fn main() -> i32 {
 fn region_contract_returning_wrong_region_is_rejected() {
     let src = r#"
 fn bad<@a, @b>(x: i32^a, _y: i32^b) -> i32^b {
-    return x.*^
+    return x.*^;
 }
 fn main() -> i32 {
-    let a: i32 = 1
-    let b: i32 = 2
-    return bad(a^, b^).*
+    let a: i32 = 1;
+    let b: i32 = 2;
+    return bad(a^, b^).*;
 }
 "#;
     let lowered = zil_typeck::lower_source("region_bad.zil", src).expect("lowers");
@@ -1104,17 +1206,17 @@ fn region_contract_call_site_propagates_input_regions_and_rejects_mismatch() {
     let src = r#"
 fn choose<@a>(cond: bool, x: i32^a, y: i32^a) -> i32^a {
     if cond {
-        return x.*^
+        return x.*^;
     }
-    return y.*^
+    return y.*^;
 }
 fn bad<@a, @b>(cond: bool, x: i32^a, y: i32^b) -> i32^a {
-    return choose(cond, x, y)
+    return choose(cond, x, y);
 }
 fn main() -> i32 {
-    let a: i32 = 1
-    let b: i32 = 2
-    return bad(true, a^, b^).*
+    let a: i32 = 1;
+    let b: i32 = 2;
+    return bad(true, a^, b^).*;
 }
 "#;
     let lowered = zil_typeck::lower_source("region_choose_bad.zil", src).expect("lowers");
@@ -1129,12 +1231,12 @@ fn main() -> i32 {
 fn region_contract_returning_matching_region_is_accepted() {
     let src = r#"
 fn good<@a, @b>(x: i32^a, _y: i32^b) -> i32^a {
-    return x.*^
+    return x.*^;
 }
 fn main() -> i32 {
-    let a: i32 = 42
-    let b: i32 = 7
-    return good(a^, b^).*
+    let a: i32 = 42;
+    let b: i32 = 7;
+    return good(a^, b^).*;
 }
 "#;
     let lowered = zil_typeck::lower_source("region_good.zil", src).expect("lowers");
@@ -1146,14 +1248,14 @@ fn region_contract_recursive_scc_matching_region_is_accepted() {
     let src = r#"
 fn rec<@a, @b>(n: i32, x: i32^a, y: i32^b) -> i32^a {
     if n <= 0 {
-        return x.*^
+        return x.*^;
     }
-    return rec(n - 1, x, y)
+    return rec(n - 1, x, y);
 }
 fn main() -> i32 {
-    let a: i32 = 9
-    let b: i32 = 3
-    return rec(2, a^, b^).*
+    let a: i32 = 9;
+    let b: i32 = 3;
+    return rec(2, a^, b^).*;
 }
 "#;
     let lowered = zil_typeck::lower_source("region_rec_good.zil", src).expect("lowers");
@@ -1165,14 +1267,14 @@ fn region_contract_recursive_scc_wrong_region_is_rejected() {
     let src = r#"
 fn rec_bad<@a, @b>(n: i32, x: i32^a, y: i32^b) -> i32^a {
     if n <= 0 {
-        return y.*^
+        return y.*^;
     }
-    return rec_bad(n - 1, x, y)
+    return rec_bad(n - 1, x, y);
 }
 fn main() -> i32 {
-    let a: i32 = 9
-    let b: i32 = 3
-    return rec_bad(2, a^, b^).*
+    let a: i32 = 9;
+    let b: i32 = 3;
+    return rec_bad(2, a^, b^).*;
 }
 "#;
     let lowered = zil_typeck::lower_source("region_rec_bad.zil", src).expect("lowers");

@@ -1,3 +1,3 @@
 pub struct Cell {
-    pub value: i32
+    pub value: i32,
 }

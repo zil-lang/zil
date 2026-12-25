@@ -1116,6 +1116,9 @@ impl RefScanner<'_, '_> {
         for stmt in &block.statements {
             self.stmt(stmt);
         }
+        if let Some(tail) = &block.tail {
+            self.expr(tail);
+        }
     }
 
     fn stmt(&mut self, stmt: &ast::Stmt) {
@@ -1129,60 +1132,15 @@ impl RefScanner<'_, '_> {
                 }
                 self.expr(value);
             }
-            ast::StmtKind::Return(opt) => {
-                if let Some(e) = opt {
-                    self.expr(e);
-                }
-            }
-            ast::StmtKind::Yield(e) | ast::StmtKind::Expression(e) => self.expr(e),
-            ast::StmtKind::Defer(b)
-            | ast::StmtKind::Loop { body: b, .. }
-            | ast::StmtKind::Unsafe(b) => self.block(b),
-            ast::StmtKind::If {
-                condition,
-                then_body,
-                else_body,
-            } => {
-                self.cond(condition);
-                self.block(then_body);
-                if let Some(eb) = else_body {
-                    match eb {
-                        ast::ElseBranch::Block(b) => self.block(b),
-                        ast::ElseBranch::If(s) => self.stmt(s),
-                    }
-                }
-            }
-            ast::StmtKind::While {
-                condition, body, ..
-            } => {
-                self.cond(condition);
-                self.block(body);
-            }
-            ast::StmtKind::For {
-                pattern,
-                iterable,
-                body,
-                ..
-            } => {
-                if let Some(&iter_mod) = self.path_to_mod.get("std.iter") {
-                    self.out_targets
-                        .push(ItemTarget::Local(iter_mod, "Iterator".to_string()));
-                    self.out_targets
-                        .push(ItemTarget::Local(iter_mod, "Close".to_string()));
-                }
-                self.out_members.insert("next".to_string());
-                self.out_members.insert("close".to_string());
-                self.pattern(pattern);
-                self.expr(iterable);
-                self.block(body);
-            }
+            ast::StmtKind::Discard(e) | ast::StmtKind::Expression { expr: e, .. } => self.expr(e),
+            ast::StmtKind::Defer(b) => self.block(b),
             ast::StmtKind::Assign { target, value, .. }
             | ast::StmtKind::XorAssign { target, value }
             | ast::StmtKind::CoalesceAssign { target, value } => {
                 self.expr(target);
                 self.expr(value);
             }
-            ast::StmtKind::Break(_) | ast::StmtKind::Continue(_) | ast::StmtKind::Meta(_) => {}
+            ast::StmtKind::Empty | ast::StmtKind::Meta(_) => {}
         }
     }
 
@@ -1295,17 +1253,6 @@ impl RefScanner<'_, '_> {
             ast::Literal::Bool(_) => {
                 self.out_targets
                     .push(ItemTarget::Builtin("bool".to_string()));
-            }
-        }
-    }
-
-    fn arrow(&mut self, body: &ast::ArrowBody) {
-        match body {
-            ast::ArrowBody::Expression(e) => self.expr(e),
-            ast::ArrowBody::Block(b) => self.block(b),
-            ast::ArrowBody::ValueBlock { block, tail, .. } => {
-                self.block(block);
-                self.expr(tail);
             }
         }
     }
@@ -1476,16 +1423,42 @@ impl RefScanner<'_, '_> {
                 if let Some(rt) = return_type {
                     self.tc().type_ref(rt);
                 }
-                self.arrow(body);
+                self.expr(body);
             }
             ast::ExprKind::If {
                 condition,
-                then_value,
-                else_value,
+                then_body,
+                else_body,
             } => {
-                self.expr(condition);
-                self.expr(then_value);
-                self.expr(else_value);
+                self.cond(condition);
+                self.block(then_body);
+                if let Some(eb) = else_body {
+                    self.expr(eb);
+                }
+            }
+            ast::ExprKind::While {
+                condition, body, ..
+            } => {
+                self.cond(condition);
+                self.block(body);
+            }
+            ast::ExprKind::For {
+                pattern,
+                iterable,
+                body,
+                ..
+            } => {
+                if let Some(&iter_mod) = self.path_to_mod.get("std.iter") {
+                    self.out_targets
+                        .push(ItemTarget::Local(iter_mod, "Iterator".to_string()));
+                    self.out_targets
+                        .push(ItemTarget::Local(iter_mod, "Close".to_string()));
+                }
+                self.out_members.insert("next".to_string());
+                self.out_members.insert("close".to_string());
+                self.pattern(pattern);
+                self.expr(iterable);
+                self.block(body);
             }
             ast::ExprKind::Match { value, arms } => {
                 self.expr(value);
@@ -1494,14 +1467,16 @@ impl RefScanner<'_, '_> {
                     if let Some(g) = &a.guard {
                         self.expr(g);
                     }
-                    self.arrow(&a.body);
+                    self.expr(&a.body);
                 }
             }
             ast::ExprKind::Merge { body, .. }
             | ast::ExprKind::SyncBlock { block: body }
             | ast::ExprKind::SerialBlock { body, .. }
             | ast::ExprKind::Block { block: body, .. }
-            | ast::ExprKind::MetaBlock(body) => self.block(body),
+            | ast::ExprKind::Loop { body, .. }
+            | ast::ExprKind::Unsafe(body)
+            | ast::ExprKind::MetaBlock { block: body, .. } => self.block(body),
             ast::ExprKind::Go { body, .. } => match body {
                 ast::GoBody::Expr(ex) => self.expr(ex),
                 ast::GoBody::Block(b) => self.block(b),
@@ -1510,16 +1485,15 @@ impl RefScanner<'_, '_> {
                 for a in arms {
                     self.pattern(&a.pattern);
                     self.expr(&a.candidate);
-                    self.arrow(&a.handler);
+                    self.expr(&a.handler);
                 }
             }
-            ast::ExprKind::Return(opt) => {
+            ast::ExprKind::Return(opt) | ast::ExprKind::Break { value: opt, .. } => {
                 if let Some(x) = opt {
                     self.expr(x);
                 }
             }
-            ast::ExprKind::Break(_)
-            | ast::ExprKind::Continue(_)
+            ast::ExprKind::Continue(_)
             | ast::ExprKind::MetaEval(_)
             | ast::ExprKind::MetaSplice(_)
             | ast::ExprKind::Quote { .. }

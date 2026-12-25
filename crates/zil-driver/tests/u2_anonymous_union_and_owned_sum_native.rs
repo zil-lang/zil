@@ -145,69 +145,69 @@ pub struct Point {
     std::fs::write(
         &entry,
         r#"
-import geom
+import geom;
 
 fn make_ib(flag: bool) -> i32 | bool {
     if flag {
-        return 42
+        return 42;
     }
-    return true
+    return true;
 }
 
 fn consume_bi(v: bool | i32) -> i32 {
     v match {
-        i32(n) => { return n }
+        i32(n) => { return n; }
         bool(b) => {
-            if b { return 7 }
-            return 0
+            if b { return 7; }
+            return 0;
         }
-    }
+    };
 }
 
 fn flatten_test(v: (i32 | bool) | i64) -> i64 {
-    let w: i64 | (bool | i32) = v
+    let w: i64 | (bool | i32) = v;
     w match {
-        i32(n) => { return i64(n) + 100 }
+        i32(n) => { return i64(n) + 100; }
         bool(b) => {
-            if b { return 200 }
-            return 201
+            if b { return 200; }
+            return 201;
         }
-        i64(k) => { return k + 300 }
-    }
+        i64(k) => { return k + 300; }
+    };
 }
 
 fn match_nested_and_ref(v: geom.Point | i32) -> i32 {
-    var local: i32 | geom.Point = v
+    var local: i32 | geom.Point = v;
     local match {
         geom.Point(p~) => {
-            p.x = p.x + 1
+            p.x = p.x + 1;
         }
         _ => {}
-    }
+    };
     local match {
-        geom.Point(geom.Point { x: px, y: py }) => { return px * 10 + py }
-        i32(n) => { return n }
-    }
+        geom.Point(geom.Point { x: px, y: py }) => { return px * 10 + py; }
+        i32(n) => { return n; }
+    };
 }
 
 fn main() -> i32 {
-    let a: i32 | bool = make_ib(true)
-    let b: bool | i32 = make_ib(false)
-    if consume_bi(a) != 42 { return 1 }
-    if consume_bi(b) != 7 { return 2 }
+    let a: i32 | bool = make_ib(true);
+    let b: bool | i32 = make_ib(false);
+    if consume_bi(a) != 42 { return 1; }
+    if consume_bi(b) != 7 { return 2; }
 
-    let f1: (i32 | bool) | i64 = 5i32
-    let f2: i64 | (bool | i32) = false
-    let f3: i32 | (i64 | bool) = 12i64
-    if flatten_test(f1) != 105 { return 3 }
-    if flatten_test(f2) != 201 { return 4 }
-    if flatten_test(f3) != 312 { return 5 }
+    let f1: (i32 | bool) | i64 = 5i32;
+    let f2: i64 | (bool | i32) = false;
+    let f3: i32 | (i64 | bool) = 12i64;
+    if flatten_test(f1) != 105 { return 3; }
+    if flatten_test(f2) != 201 { return 4; }
+    if flatten_test(f3) != 312 { return 5; }
 
-    let p = geom.Point { x: 3, y: 4 }
-    if match_nested_and_ref(p) != 44 { return 6 }
-    if match_nested_and_ref(99) != 99 { return 7 }
+    let p = geom.Point { x: 3, y: 4 };
+    if match_nested_and_ref(p) != 44 { return 6; }
+    if match_nested_and_ref(99) != 99 { return 7; }
 
-    return 0
+    return 0;
 }
 "#,
     )
@@ -229,7 +229,7 @@ fn u2_anonymous_union_owning_drop_trace_native() {
 extern "C" fn putchar(code: i32) -> i32;
 
 fn emit(code: i32) {
-    unsafe { putchar(code) }
+    unsafe { putchar(code); }
 }
 
 struct ResA {
@@ -237,7 +237,7 @@ struct ResA {
 }
 impl Drop for ResA {
     fn drop(self~) {
-        emit(self.code)
+        emit(self.code);
     }
 }
 
@@ -246,15 +246,15 @@ struct ResB {
 }
 impl Drop for ResB {
     fn drop(self~) {
-        emit(self.code)
+        emit(self.code);
     }
 }
 
 fn make_res(pick_a: bool, c: i32) -> ResA | ResB {
     if pick_a {
-        return ResA { code: c }
+        return ResA { code: c };
     }
-    return ResB { code: c }
+    return ResB { code: c };
 }
 
 struct BytesOwner {
@@ -267,41 +267,41 @@ struct IntsOwner {
 
 fn make_buf_or_store(pick_buf: bool) -> BytesOwner | IntsOwner {
     if pick_buf {
-        var b: Vec<u8> = Vec.new()
-        let _ = b.reserve(2)
-        b.push(65u8)
-        b.push(66u8)
-        return BytesOwner { buf: b }
+        var b: Vec<u8> = Vec.new();
+        let _ = b.reserve(2);
+        b.push(65u8);
+        b.push(66u8);
+        return BytesOwner { buf: b };
     }
-    var s: Vec<i64> = Vec.new()
-    let _ = s.reserve(2)
-    s.push(10i64)
-    s.push(32i64)
-    return IntsOwner { items: s }
+    var s: Vec<i64> = Vec.new();
+    let _ = s.reserve(2);
+    s.push(10i64);
+    s.push(32i64);
+    return IntsOwner { items: s };
 }
 
 fn inspect_buf_or_store(u: BytesOwner | IntsOwner) -> i64 {
     u match {
-        BytesOwner(b) => { return b.buf.len() }
-        IntsOwner(s) => { return s.items.len() * 10 }
-    }
+        BytesOwner(b) => { return b.buf.len(); }
+        IntsOwner(s) => { return s.items.len() * 10; }
+    };
 }
 
 fn scope_exit_a() {
-    let u: ResA | ResB = make_res(true, 65)
+    let u: ResA | ResB = make_res(true, 65);
 }
 
 fn scope_exit_b() {
-    let u: ResB | ResA = make_res(false, 66)
+    let u: ResB | ResA = make_res(false, 66);
 }
 
 fn scope_reassign() {
-    var u: ResA | ResB = make_res(true, 67)
-    u = make_res(false, 68)
+    var u: ResA | ResB = make_res(true, 67);
+    u = make_res(false, 68);
 }
 
 fn scope_match_move() {
-    let u: ResA | ResB = make_res(true, 69)
+    let u: ResA | ResB = make_res(true, 69);
     u match {
         ResA(a) => {
             emit(109)
@@ -309,17 +309,17 @@ fn scope_match_move() {
         ResB(b) => {
             emit(120)
         }
-    }
+    };
 }
 
 fn main() -> i32 {
-    scope_exit_a()
-    scope_exit_b()
-    scope_reassign()
-    scope_match_move()
-    if inspect_buf_or_store(make_buf_or_store(true)) != 2 { return 1 }
-    if inspect_buf_or_store(make_buf_or_store(false)) != 20 { return 2 }
-    return 0
+    scope_exit_a();
+    scope_exit_b();
+    scope_reassign();
+    scope_match_move();
+    if inspect_buf_or_store(make_buf_or_store(true)) != 2 { return 1; }
+    if inspect_buf_or_store(make_buf_or_store(false)) != 20 { return 2; }
+    return 0;
 }
 "#,
     )
@@ -337,8 +337,8 @@ fn u2_anonymous_union_safety_negatives_safe_reject() {
     assert_safe_reject(
         "neg_dup_direct",
         r#"
-fn f(x: i32 | i32) -> i32 { return 0 }
-fn main() -> i32 { return 0 }
+fn f(x: i32 | i32) -> i32 { return 0; }
+fn main() -> i32 { return 0; }
 "#,
     );
 
@@ -346,8 +346,8 @@ fn main() -> i32 { return 0 }
     assert_safe_reject(
         "neg_dup_nested",
         r#"
-fn f(x: (i32 | bool) | i32) -> i32 { return 0 }
-fn main() -> i32 { return 0 }
+fn f(x: (i32 | bool) | i32) -> i32 { return 0; }
+fn main() -> i32 { return 0; }
 "#,
     );
 
@@ -357,10 +357,10 @@ fn main() -> i32 { return 0 }
         r#"
 fn f(x: i32 | bool) -> i32 {
     x match {
-        i32(n) => { return n }
-    }
+        i32(n) => { return n; }
+    };
 }
-fn main() -> i32 { return f(1) }
+fn main() -> i32 { return f(1); }
 "#,
     );
 
@@ -368,23 +368,23 @@ fn main() -> i32 { return f(1) }
     assert_safe_reject(
         "neg_double_consume",
         r#"
-struct ResA { code: i32 }
+struct ResA { code: i32, }
 impl Drop for ResA { fn drop(self~) {} }
-struct ResB { code: i32 }
+struct ResB { code: i32, }
 impl Drop for ResB { fn drop(self~) {} }
 
 fn eat(u: ResA | ResB) {
     u match {
         ResA(a) => {}
         ResB(b) => {}
-    }
+    };
 }
 
 fn main() -> i32 {
-    let u: ResA | ResB = ResA { code: 1 }
-    eat(u)
-    eat(u)
-    return 0
+    let u: ResA | ResB = ResA { code: 1 };
+    eat(u);
+    eat(u);
+    return 0;
 }
 "#,
     );
@@ -394,8 +394,8 @@ fn main() -> i32 {
         "neg_invalid_coercion",
         r#"
 fn main() -> i32 {
-    let x: i32 | bool = 3.14f64
-    return 0
+    let x: i32 | bool = 3.14f64;
+    return 0;
 }
 "#,
     );
@@ -405,8 +405,8 @@ fn main() -> i32 {
         "neg_ambiguous_int",
         r#"
 fn main() -> i32 {
-    let x: i32 | i64 = 42
-    return 0
+    let x: i32 | i64 = 42;
+    return 0;
 }
 "#,
     );

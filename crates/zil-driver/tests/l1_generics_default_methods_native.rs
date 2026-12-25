@@ -103,32 +103,32 @@ fn generic_monomorphization_with_reference_args_native_and_safety() {
     let dir = temp_dir("generic-ref-mono");
     let pos_src = r#"
 fn identity<T>(value: T) -> T {
-    return value
+    return value;
 }
 
 fn swap_pair<A, B>(pair: (A, B)) -> (B, A) {
-    let (a, b) = pair
-    return (b, a)
+    let (a, b) = pair;
+    return (b, a);
 }
 
 fn combine<@a, @b>(first: i32^a, second: i32^b) -> i32 {
-    let pair = identity::<(i32^a, i32^b)>((first, second))
-    let (right, left) = swap_pair::<i32^a, i32^b>(pair)
-    return left.* + right.*
+    let pair = identity::<(i32^a, i32^b)>((first, second));
+    let (right, left) = swap_pair::<i32^a, i32^b>(pair);
+    return left.* + right.*;
 }
 
 fn bump<@a>(slot: i32~a) -> i32 {
-    let r = identity::<i32~a>(slot)
-    r.* += 7
-    return r.*
+    let r = identity::<i32~a>(slot);
+    r.* += 7;
+    return r.*;
 }
 
 fn main() -> i32 {
-    var a: i32 = 15
-    var b: i32 = 20
-    let s = combine(a^, b^)
-    let bumped = bump(a~)
-    return s + bumped
+    var a: i32 = 15;
+    var b: i32 = 20;
+    let s = combine(a^, b^);
+    let bumped = bump(a~);
+    return s + bumped;
 }
 "#;
     let entry = write_source(&dir, "pos.zil", pos_src);
@@ -142,16 +142,16 @@ fn main() -> i32 {
         "neg_escape_via_identity",
         r#"
 fn identity<T>(value: T) -> T {
-    return value
+    return value;
 }
 
 fn bad<@a>() -> i32^a {
-    let local: i32 = 9
-    return identity::<i32^a>(local^)
+    let local: i32 = 9;
+    return identity::<i32^a>(local^);
 }
 
 fn main() -> i32 {
-    return 0
+    return 0;
 }
 "#,
         "E-SAFETY",
@@ -163,16 +163,16 @@ fn main() -> i32 {
         "neg_alias_mut_tuple_ref",
         r#"
 fn identity<T>(value: T) -> T {
-    return value
+    return value;
 }
 
 fn main() -> i32 {
-    var x: i32 = 10
-    var y: i32 = 20
-    let pair = identity::<(i32^_, i32^_)>((x^, y^))
-    x = 99
-    let (left, right) = pair
-    return left.* + right.*
+    var x: i32 = 10;
+    var y: i32 = 20;
+    let pair = identity::<(i32^_, i32^_)>((x^, y^));
+    x = 99;
+    let (left, right) = pair;
+    return left.* + right.*;
 }
 "#,
         "E-SAFETY",
@@ -184,15 +184,15 @@ fn inherited_default_trait_methods_native_and_safety() {
     let dir = temp_dir("default-trait-methods");
     let pos_src = r#"
 fn inc(x: i32) -> i32 {
-    return x + 1
+    return x + 1;
 }
 
 trait Factory {
     fn base(self: Self^) -> i32 {
-        return 10
+        return 10;
     }
     fn handler(self: Self^) -> fn(i32) -> i32 {
-        return inc
+        return inc;
     }
 }
 
@@ -202,16 +202,16 @@ impl Factory for DefaultOnly {}
 struct OverrideBase {}
 impl Factory for OverrideBase {
     fn base(self: Self^) -> i32 {
-        return 30
+        return 30;
     }
 }
 
 fn main() -> i32 {
-    let d = DefaultOnly {}
-    let o = OverrideBase {}
-    let f1 = d.handler()
-    let f2 = o.handler()
-    return f1(d.base()) + f2(o.base())
+    let d = DefaultOnly {};
+    let o = OverrideBase {};
+    let f1 = d.handler();
+    let f2 = o.handler();
+    return f1(d.base()) + f2(o.base());
 }
 "#;
     let entry = write_source(&dir, "pos.zil", pos_src);
@@ -226,8 +226,8 @@ fn main() -> i32 {
         r#"
 trait BadTrait {
     fn leak<@a>(self: Self^) -> i32^a {
-        let local: i32 = 5
-        return local^
+        let local: i32 = 5;
+        return local^;
     }
 }
 
@@ -235,9 +235,9 @@ struct S {}
 impl BadTrait for S {}
 
 fn main() -> i32 {
-    let s = S {}
-    let r = s.leak()
-    return r.*
+    let s = S {};
+    let r = s.leak();
+    return r.*;
 }
 "#,
         "E-",
@@ -250,20 +250,20 @@ fn main() -> i32 {
         r#"
 trait Mutator {
     fn touch(self: Self~) -> i32 {
-        return 1
+        return 1;
     }
 }
 
 struct Boxed {
-    v: i32
+    v: i32,
 }
 impl Mutator for Boxed {}
 
 fn main() -> i32 {
-    var b = Boxed { v: 7 }
-    let r = b.v^
-    let _ = b.touch()
-    return r.*
+    var b = Boxed { v: 7 };
+    let r = b.v^;
+    let _ = b.touch();
+    return r.*;
 }
 "#,
         "E-SAFETY",

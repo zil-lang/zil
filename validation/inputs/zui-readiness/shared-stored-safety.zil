@@ -1,4 +1,4 @@
-struct View<@a> { p: i64^a }
+struct View<@a> { p: i64^a, }
 fn make<@a>(p: i64^a) -> View<@a> {
     return View::<@a> { p: p };
 }

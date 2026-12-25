@@ -22,12 +22,12 @@ fn write_dag_fixture(dir: &Path) -> PathBuf {
     fs::write(
         dir.join("core.zil"),
         r#"
-pub struct CoreData { pub a: i64; pub b: i64 }
+pub struct CoreData { pub a: i64, pub b: i64, }
 pub fn make_core(x: i64) -> CoreData {
-    return CoreData { a: x + 1, b: x * 2 }
+    return CoreData { a: x + 1, b: x * 2 };
 }
 pub fn score_core(d: CoreData) -> i64 {
-    return d.a + d.b
+    return d.a + d.b;
 }
 "#,
     )
@@ -36,13 +36,13 @@ pub fn score_core(d: CoreData) -> i64 {
     fs::write(
         dir.join("svc_a.zil"),
         r#"
-import core
+import core;
 fn priv_a(x: i64) -> i64 {
-    return x + 3
+    return x + 3;
 }
 pub fn run_a(x: i64) -> i64 {
-    let d = core.make_core(priv_a(x))
-    return core.score_core(d)
+    let d = core.make_core(priv_a(x));
+    return core.score_core(d);
 }
 "#,
     )
@@ -51,13 +51,13 @@ pub fn run_a(x: i64) -> i64 {
     fs::write(
         dir.join("svc_b.zil"),
         r#"
-import core
+import core;
 fn priv_b(x: i64) -> i64 {
-    return x + 5
+    return x + 5;
 }
 pub fn run_b(x: i64) -> i64 {
-    let d = core.make_core(priv_b(x))
-    return core.score_core(d)
+    let d = core.make_core(priv_b(x));
+    return core.score_core(d);
 }
 "#,
     )
@@ -66,9 +66,9 @@ pub fn run_b(x: i64) -> i64 {
     fs::write(
         dir.join("feat_a.zil"),
         r#"
-import svc_a
+import svc_a;
 pub fn eval_a(x: i64) -> i64 {
-    return svc_a.run_a(x)
+    return svc_a.run_a(x);
 }
 "#,
     )
@@ -77,12 +77,12 @@ pub fn eval_a(x: i64) -> i64 {
     fs::write(
         dir.join("feat_b.zil"),
         r#"
-import svc_b
+import svc_b;
 fn helper_b(x: i64) -> i64 {
-    return x + 1
+    return x + 1;
 }
 pub fn eval_b(x: i64) -> i64 {
-    return svc_b.run_b(helper_b(x))
+    return svc_b.run_b(helper_b(x));
 }
 "#,
     )
@@ -92,10 +92,10 @@ pub fn eval_b(x: i64) -> i64 {
     fs::write(
         &main_path,
         r#"
-import feat_a
-import feat_b
+import feat_a;
+import feat_b;
 fn main() -> i32 {
-    return i32(feat_a.eval_a(2) + feat_b.eval_b(2))
+    return i32(feat_a.eval_a(2) + feat_b.eval_b(2));
 }
 "#,
     )
@@ -137,16 +137,16 @@ fn private_edit_and_new_helper_reuse_untouched_modules_across_cli_sessions() {
     fs::write(
         dir.join("feat_b.zil"),
         r#"
-import svc_b
+import svc_b;
 fn brand_new_helper(z: i64) -> i64 {
-    return z + 2
+    return z + 2;
 }
 fn helper_b(x: i64) -> i64 {
     // extra comment lines shifting pub fn span
-    return brand_new_helper(x)
+    return brand_new_helper(x);
 }
 pub fn eval_b(x: i64) -> i64 {
-    return svc_b.run_b(helper_b(x))
+    return svc_b.run_b(helper_b(x));
 }
 "#,
     )
@@ -200,13 +200,13 @@ fn public_signature_change_invalidates_only_dependents_and_catches_errors() {
     fs::write(
         dir.join("svc_a.zil"),
         r#"
-import core
+import core;
 fn priv_a(x: i64) -> i64 {
-    return x + 3
+    return x + 3;
 }
 pub fn run_a(x: i64, bonus: i64) -> i64 {
-    let d = core.make_core(priv_a(x) + bonus)
-    return core.score_core(d)
+    let d = core.make_core(priv_a(x) + bonus);
+    return core.score_core(d);
 }
 "#,
     )
@@ -224,9 +224,9 @@ pub fn run_a(x: i64, bonus: i64) -> i64 {
     fs::write(
         dir.join("feat_a.zil"),
         r#"
-import svc_a
+import svc_a;
 pub fn eval_a(x: i64) -> i64 {
-    return svc_a.run_a(x, 1)
+    return svc_a.run_a(x, 1);
 }
 "#,
     )
@@ -241,13 +241,13 @@ pub fn eval_a(x: i64) -> i64 {
     fs::write(
         dir.join("svc_a.zil"),
         r#"
-import core
+import core;
 fn priv_a(x: i64) -> i64 {
-    return x + 3
+    return x + 3;
 }
 pub fn run_a(x: i64, bonus: i64, extra: i64) -> i64 {
-    let d = core.make_core(priv_a(x) + bonus + extra)
-    return core.score_core(d)
+    let d = core.make_core(priv_a(x) + bonus + extra);
+    return core.score_core(d);
 }
 "#,
     )
@@ -255,9 +255,9 @@ pub fn run_a(x: i64, bonus: i64, extra: i64) -> i64 {
     fs::write(
         dir.join("feat_a.zil"),
         r#"
-import svc_a
+import svc_a;
 pub fn eval_a(x: i64) -> i64 {
-    return svc_a.run_a(x, 1, 2)
+    return svc_a.run_a(x, 1, 2);
 }
 "#,
     )
@@ -311,12 +311,12 @@ fn corrupted_disk_baseline_auto_heals_cleanly() {
     fs::write(
         dir.join("feat_b.zil"),
         r#"
-import svc_b
+import svc_b;
 fn helper_b(x: i64) -> i64 {
-    return x + 2
+    return x + 2;
 }
 pub fn eval_b(x: i64) -> i64 {
-    return svc_b.run_b(helper_b(x))
+    return svc_b.run_b(helper_b(x));
 }
 "#,
     )
@@ -355,12 +355,12 @@ fn struct_field_change_invalidates_transitive_dependents() {
     fs::write(
         dir.join("core.zil"),
         r#"
-pub struct CoreData { pub a: i64; pub b: i64; pub c: i64 }
+pub struct CoreData { pub a: i64, pub b: i64, pub c: i64, }
 pub fn make_core(x: i64) -> CoreData {
-    return CoreData { a: x + 1, b: x * 2, c: 10 }
+    return CoreData { a: x + 1, b: x * 2, c: 10 };
 }
 pub fn score_core(d: CoreData) -> i64 {
-    return d.a + d.b + d.c
+    return d.a + d.b + d.c;
 }
 "#,
     )
@@ -412,13 +412,13 @@ fn resident_session_multi_edit_sequence_reuses_typeck_and_certs() {
     fs::write(
         dir.join("svc_b.zil"),
         r#"
-import core
+import core;
 fn priv_b(x: i64) -> i64 {
-    return x + 11
+    return x + 11;
 }
 pub fn run_b(x: i64) -> i64 {
-    let d = core.make_core(priv_b(x))
-    return core.score_core(d)
+    let d = core.make_core(priv_b(x));
+    return core.score_core(d);
 }
 "#,
     )
@@ -456,11 +456,11 @@ fn private_const_change_invalidates_public_type_and_const_dependents() {
     fs::write(
         dir.join("cfg.zil"),
         r#"
-const BASE: usize = 3
-pub const DOUBLE: usize = BASE * 2
-pub struct FixedBuf { pub slots: [i64; BASE] }
+const BASE: usize = 3;
+pub const DOUBLE: usize = BASE * 2;
+pub struct FixedBuf { pub slots: [i64; BASE], }
 pub fn make_buf(v: i64) -> FixedBuf {
-    return FixedBuf { slots: [v, v + 1, v + 2] }
+    return FixedBuf { slots: [v, v + 1, v + 2] };
 }
 "#,
     )
@@ -470,10 +470,10 @@ pub fn make_buf(v: i64) -> FixedBuf {
     fs::write(
         &main_path,
         r#"
-import cfg
+import cfg;
 fn main() -> i32 {
-    let b = cfg.make_buf(10)
-    return i32(b.slots[0] + i64(cfg.DOUBLE))
+    let b = cfg.make_buf(10);
+    return i32(b.slots[0] + i64(cfg.DOUBLE));
 }
 "#,
     )
@@ -504,11 +504,11 @@ fn main() -> i32 {
     fs::write(
         dir.join("cfg.zil"),
         r#"
-const BASE: usize = 4
-pub const DOUBLE: usize = BASE * 2
-pub struct FixedBuf { pub slots: [i64; BASE] }
+const BASE: usize = 4;
+pub const DOUBLE: usize = BASE * 2;
+pub struct FixedBuf { pub slots: [i64; BASE], }
 pub fn make_buf(v: i64) -> FixedBuf {
-    return FixedBuf { slots: [v, v + 1, v + 2, v + 3] }
+    return FixedBuf { slots: [v, v + 1, v + 2, v + 3] };
 }
 "#,
     )
@@ -544,10 +544,10 @@ fn private_helper_adding_yield_now_invalidates_transitive_defer_caller() {
         dir.join("leaf.zil"),
         r#"
 fn priv_helper(x: i64) -> i64 {
-    return x + 1
+    return x + 1;
 }
 pub fn api(x: i64) -> i64 {
-    return priv_helper(x)
+    return priv_helper(x);
 }
 "#,
     )
@@ -556,9 +556,9 @@ pub fn api(x: i64) -> i64 {
     fs::write(
         dir.join("mid.zil"),
         r#"
-import leaf
+import leaf;
 pub fn call_api(x: i64) -> i64 {
-    return leaf.api(x)
+    return leaf.api(x);
 }
 "#,
     )
@@ -568,12 +568,12 @@ pub fn call_api(x: i64) -> i64 {
     fs::write(
         &main_path,
         r#"
-import mid
+import mid;
 fn main() -> i32 {
     defer {
-        let _ = mid.call_api(5)
+        let _ = mid.call_api(5);
     }
-    return 0
+    return 0;
 }
 "#,
     )
@@ -601,11 +601,11 @@ fn main() -> i32 {
         dir.join("leaf.zil"),
         r#"
 fn priv_helper(x: i64) -> i64 {
-    yield_now()
-    return x + 1
+    yield_now();
+    return x + 1;
 }
 pub fn api(x: i64) -> i64 {
-    return priv_helper(x)
+    return priv_helper(x);
 }
 "#,
     )
@@ -659,25 +659,25 @@ fn incremental_edit_binary_matches_fresh_build_across_edits() {
         (
             "feat_b.zil",
             r#"
-import svc_b
+import svc_b;
 fn helper_b(x: i64) -> i64 {
-    return x + 7
+    return x + 7;
 }
 pub fn eval_b(x: i64) -> i64 {
-    return svc_b.run_b(helper_b(x))
+    return svc_b.run_b(helper_b(x));
 }
 "#,
         ),
         (
             "svc_a.zil",
             r#"
-import core
+import core;
 fn priv_a(x: i64) -> i64 {
-    return x + 9
+    return x + 9;
 }
 pub fn run_a(x: i64) -> i64 {
-    let d = core.make_core(priv_a(x))
-    return core.score_core(d)
+    let d = core.make_core(priv_a(x));
+    return core.score_core(d);
 }
 "#,
         ),
@@ -733,13 +733,13 @@ fn private_helper_generic_suspend_conditions_invalidate_sync_caller() {
         dir.join("lib.zil"),
         r#"
 fn priv_helper<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
-    return x
+    return x;
 }
 pub fn run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
-    return priv_helper(cb, x)
+    return priv_helper(cb, x);
 }
 pub fn keep_pure(x: i64) -> i64 {
-    return x + 10
+    return x + 10;
 }
 "#,
     )
@@ -747,12 +747,12 @@ pub fn keep_pure(x: i64) -> i64 {
     fs::write(
         dir.join("mid.zil"),
         r#"
-import lib
+import lib;
 pub fn wrap<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
-    return lib.run(cb, x)
+    return lib.run(cb, x);
 }
 pub fn peer_pure(x: i64) -> i64 {
-    return lib.keep_pure(x)
+    return lib.keep_pure(x);
 }
 "#,
     )
@@ -761,16 +761,16 @@ pub fn peer_pure(x: i64) -> i64 {
     fs::write(
         &main_path,
         r#"
-import mid
+import mid;
 fn main() -> i32 {
     var cb = (v: i64) => {
-        yield_now()
-        return v + 1
-    }
+        yield_now();
+        return v + 1;
+    };
     let out = sync {
         mid.wrap(cb~, 5)
-    }
-    return i32(out + mid.peer_pure(1))
+    };
+    return i32(out + mid.peer_pure(1));
 }
 "#,
     )
@@ -797,13 +797,13 @@ fn main() -> i32 {
         dir.join("lib.zil"),
         r#"
 fn priv_helper<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
-    return x + 2
+    return x + 2;
 }
 pub fn run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
-    return priv_helper(cb, x)
+    return priv_helper(cb, x);
 }
 pub fn keep_pure(x: i64) -> i64 {
-    return x + 10
+    return x + 10;
 }
 "#,
     )
@@ -826,13 +826,13 @@ pub fn keep_pure(x: i64) -> i64 {
         dir.join("lib.zil"),
         r#"
 fn priv_helper<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
-    return cb(x)
+    return cb(x);
 }
 pub fn run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
-    return priv_helper(cb, x)
+    return priv_helper(cb, x);
 }
 pub fn keep_pure(x: i64) -> i64 {
-    return x + 10
+    return x + 10;
 }
 "#,
     )
@@ -866,10 +866,10 @@ pub trait Puller {
     fn peek(self~) -> i64 with sync;
 }
 fn priv_drive<S: Puller>(s: S~) -> i64 {
-    return s.peek()
+    return s.peek();
 }
 pub fn drive<S: Puller>(s: S~) -> i64 {
-    return priv_drive(s)
+    return priv_drive(s);
 }
 "#,
     )
@@ -877,9 +877,9 @@ pub fn drive<S: Puller>(s: S~) -> i64 {
     fs::write(
         dir2.join("mid.zil"),
         r#"
-import lib
+import lib;
 pub fn forward_drive<S: lib.Puller>(s: S~) -> i64 {
-    return lib.drive(s)
+    return lib.drive(s);
 }
 "#,
     )
@@ -888,8 +888,8 @@ pub fn forward_drive<S: lib.Puller>(s: S~) -> i64 {
     fs::write(
         &main2_path,
         r#"
-import lib
-import mid
+import lib;
+import mid;
 
 struct AsyncSrc {
     val: i64,
@@ -897,20 +897,20 @@ struct AsyncSrc {
 
 impl lib.Puller for AsyncSrc {
     fn pull(self~) -> i64 {
-        yield_now()
-        return self.val + 1
+        yield_now();
+        return self.val + 1;
     }
     fn peek(self~) -> i64 with sync {
-        return self.val
+        return self.val;
     }
 }
 
 fn main() -> i32 {
-    var src = AsyncSrc { val: 7 }
+    var src = AsyncSrc { val: 7 };
     let r = sync {
         mid.forward_drive(src~)
-    }
-    return i32(r)
+    };
+    return i32(r);
 }
 "#,
     )
@@ -939,10 +939,10 @@ pub trait Puller {
     fn peek(self~) -> i64 with sync;
 }
 fn priv_drive<S: Puller>(s: S~) -> i64 {
-    return s.pull()
+    return s.pull();
 }
 pub fn drive<S: Puller>(s: S~) -> i64 {
-    return priv_drive(s)
+    return priv_drive(s);
 }
 "#,
     )
@@ -989,29 +989,29 @@ fn cross_package_on_disk_semantic_cache_hit_edit_and_restore() {
 
     let dep_v1 = r#"
 fn priv_run<F: Fn~(i64) -> i64>(_cb: F~, x: i64) -> i64 {
-    return x + 1
+    return x + 1;
 }
 
 pub fn run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
-    return priv_run(cb, x)
+    return priv_run(cb, x);
 }
 "#;
     let dep_v1_arith = r#"
 fn priv_run<F: Fn~(i64) -> i64>(_cb: F~, x: i64) -> i64 {
-    return x + 2
+    return x + 2;
 }
 
 pub fn run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
-    return priv_run(cb, x)
+    return priv_run(cb, x);
 }
 "#;
     let dep_v2_susp = r#"
 fn priv_run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
-    return cb(x)
+    return cb(x);
 }
 
 pub fn run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
-    return priv_run(cb, x)
+    return priv_run(cb, x);
 }
 "#;
 
@@ -1019,8 +1019,8 @@ pub fn run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     fs::write(
         app_dir.join("peer.zil"),
         r#"
-pub fn helper_a(x: i64) -> i64 { return x * 3 }
-pub fn helper_b(x: i64) -> i64 { return helper_a(x) + 7 }
+pub fn helper_a(x: i64) -> i64 { return x * 3; }
+pub fn helper_b(x: i64) -> i64 { return helper_a(x) + 7; }
 "#,
     )
     .expect("write peer.zil");
@@ -1028,18 +1028,18 @@ pub fn helper_b(x: i64) -> i64 { return helper_a(x) + 7 }
     fs::write(
         &main_path,
         r#"
-import dep
-import peer
+import dep;
+import peer;
 
 fn main() -> i32 {
     var cb = (x: i64) -> i64 => {
-        yield_now()
-        return x + 10
-    }
+        yield_now();
+        return x + 10;
+    };
     let a = sync {
         dep.run(cb~, 5)
-    }
-    return i32(a + peer.helper_b(2))
+    };
+    return i32(a + peer.helper_b(2));
 }
 "#,
     )
@@ -1159,15 +1159,15 @@ pub struct Counter {
 }
 impl Counter {
     fn step_a(self~) -> i64 {
-        self.n += 1
-        return self.n
+        self.n += 1;
+        return self.n;
     }
     fn step_b(self~) -> i64 {
-        self.n += 2
-        return self.n
+        self.n += 2;
+        return self.n;
     }
     pub fn tick(self~) -> i64 {
-        return self.step_a()
+        return self.step_a();
     }
 }
 "#;
@@ -1177,15 +1177,15 @@ pub struct Counter {
 }
 impl Counter {
     fn step_a(self~) -> i64 {
-        self.n += 1
-        return self.n
+        self.n += 1;
+        return self.n;
     }
     fn step_b(self~) -> i64 {
-        self.n += 2
-        return self.n
+        self.n += 2;
+        return self.n;
     }
     pub fn tick(self~) -> i64 {
-        return self.step_b()
+        return self.step_b();
     }
 }
 "#;
@@ -1195,39 +1195,39 @@ pub struct Counter {
 }
 impl Counter {
     fn step_a(self~) -> i64 {
-        self.n += 1
-        return self.n
+        self.n += 1;
+        return self.n;
     }
     fn step_b(self~) -> i64 {
-        yield_now()
-        self.n += 2
-        return self.n
+        yield_now();
+        self.n += 2;
+        return self.n;
     }
     pub fn tick(self~) -> i64 {
-        return self.step_b()
+        return self.step_b();
     }
 }
 "#;
     fs::write(dir.join("lib.zil"), lib_v1).expect("write lib v1");
     fs::write(
         dir.join("peer.zil"),
-        "pub fn p1(x: i64) -> i64 { return x + 1 }\npub fn p2(x: i64) -> i64 { return p1(x) * 2 }\n",
+        "pub fn p1(x: i64) -> i64 { return x + 1; }\npub fn p2(x: i64) -> i64 { return p1(x) * 2; }\n",
     )
     .expect("write peer");
     let main_path = dir.join("main.zil");
     fs::write(
         &main_path,
         r#"
-import lib
-import peer
+import lib;
+import peer;
 
 fn run_sync(c: lib.Counter~) -> i64 {
-    return sync { c.tick() }
+    return sync { c.tick() };
 }
 
 fn main() -> i32 {
-    var c = lib.Counter { n: 10 }
-    return i32(run_sync(c~) + peer.p2(3))
+    var c = lib.Counter { n: 10 };
+    return i32(run_sync(c~) + peer.p2(3));
 }
 "#,
     )

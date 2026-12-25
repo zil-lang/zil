@@ -1,31 +1,32 @@
 (* ZIL-0.10 normative surface (see _zil_design.md ZIL-SYNTAX). This EBNF fixes productions, not a soundness proof.
-   ZIL-SYNTAX fixes lexical NEWLINE, longest-match tokens, control-head braces and arrow-block priority.
+   ZIL-SYNTAX fixes whitespace-insensitivity (newlines are pure whitespace), strict semicolons,
+   longest-match tokens, adjacent postfix sigils (`^`, `~`, `!`, `@`), and single unified BlockExpr.
    IDENT includes contextual words; self binding is checked by ZIL-RECEIVER.
    A bare identifier or balanced parameter-list followed by => or -> selects Closure, without a type query.
    TUPLEINDEX is an unsigned decimal integer token after a dot, not a float. *)
-Module = { ImportDecl | SyntaxImport | Item | MetaItem | Terminator } ;
-ImportDecl = "import", ModulePath, ["as", IDENT], End ;
-SyntaxImport = "syntax", "use", ModulePath, "as", IDENT, End ;
+Module = { ImportDecl | SyntaxImport | Item | MetaItem | ";" } ;
+ImportDecl = "import", ModulePath, ["as", IDENT], ";" ;
+SyntaxImport = "syntax", "use", ModulePath, "as", IDENT, ";" ;
 ModulePath = IDENT, {".", IDENT} ;
 Qualified = IDENT, {".", IDENT} ;
 Item = {Attribute}, ["pub"], (Function | Struct | Enum | Trait | Impl | TypeAlias | ConstDecl | ExternDecl) ;
-Struct = "struct", ["@"], IDENT, [":", ("u32" | "u16")], [Generics], "{", {Field | Method | Terminator}, "}" ;
+Struct = "struct", ["@"], IDENT, [":", ("u32" | "u16")], [Generics], "{", {Field | Method | Struct | ";"}, "}" ;
 Field = {Attribute}, ["pub"], IDENT, ":", Type, ["=", Expr], FieldEnd ;
-FieldEnd = "," | Terminator | BeforeClose ;
-Enum = "enum", IDENT, [Generics], "{", {Variant | Terminator}, "}" ;
+FieldEnd = "," | BeforeClose ;
+Enum = "enum", IDENT, [Generics], "{", {Variant | ";"}, "}" ;
 Variant = {Attribute}, IDENT, [("(", VariantTypes, ")") | ("{", {Field}, "}")], FieldEnd ;
 VariantTypes = [Type, {",", Type}, [","]] ;
-Trait = "trait", IDENT, [Generics], [":", Bounds], "{", {Method | Associated | Terminator}, "}" ;
+Trait = "trait", IDENT, [Generics], [":", Bounds], "{", {Method | Associated | ";"}, "}" ;
 Impl = InherentImpl | TraitImpl ;
 InherentImpl = "impl", [Generics], Type, [ReceiverDefault], [Where], ImplBody ;
 TraitImpl = "impl", [Generics], Type, "for", Type, [Where], ImplBody ;
 ReceiverDefault = "(", "self", [":" , Type | "^" | "~" | "@", IDENT], ")" ;
-ImplBody = "{", {Method | Associated | Terminator}, "}" ;
-Associated = "type", IDENT, [Generics], [":", Bounds], ["=", Type], End
-           | "const", IDENT, ":", Type, ["=", Expr], End ;
+ImplBody = "{", {Method | Associated | ";"}, "}" ;
+Associated = "type", IDENT, [Generics], [":", Bounds], ["=", Type], ";"
+           | "const", IDENT, ":", Type, ["=", Expr], ";" ;
 Method = {Attribute}, ["pub"], Function ;
 Function = "fn", IDENT, [Generics], "(", [Parameters], ")", ["->", ReturnType], [Where], [Contract], FunctionBody ;
-FunctionBody = Block | "=>", Block | "=>", Expr, End | ";" ;
+FunctionBody = Block | "=>", Expr, ";" | ";" ;
 ExternDecl = "extern", STRING, Function ;
 Parameters = Parameter, {",", Parameter}, [","] ;
 Parameter = {Attribute}, (["var"], IDENT, ":", Type | "self", ["^" | "~" | "@", IDENT]) ;
@@ -58,39 +59,42 @@ TypePrimary = CallableType | AnonymousBound | Qualified, [TypeArgs]
 TupleType = "(", ")" | "(", Type, ")" | "(", Type, ",", [TypeList], ")" ;
 TypeArgs = "<", GenericArg, {",", GenericArg}, [","], ">" ;
 GenericArg = ("@", (Qualified | "_")) | (IDENT, "=", Type) | Type | ["-"], NUMBER | "true" | "false" ;
-TypeAlias = "type", IDENT, [Generics], "=", Type, End ;
-ConstDecl = "const", IDENT, [":", Type], "=", Expr, End ;
+TypeAlias = "type", IDENT, [Generics], "=", Type, ";" ;
+ConstDecl = "const", IDENT, [":", Type], "=", Expr, ";" ;
 Contract = "with", WithContract ;
 WithContract = "sync" | AccessClause, {",", AccessClause} ;
 AccessClause = "@", IDENT, ("^" | "~" | "{", {IDENT, [","]}, "}") | "self", "{", {IDENT, [","]}, "}" ;
-Block = "{", {Statement | MetaStatement | Terminator}, "}" ;
-Statement = Binding | Return | Yield | Break | Continue | Defer | IfStmt | WhileStmt | ForStmt | LoopStmt | UnsafeBlock | (Expr, [AssignOp, Expr], End) ;
-Binding = ("let" | "var"), Pattern, [":", Type], "=", Expr, End ;
+(* Single unified BlockExpr: statements followed by an optional semicolon-less tail expression.
+   In block position, ReturnExpr / BreakExpr / ContinueExpr require a trailing `;`. *)
+Block = "{", {Statement | MetaStatement}, [Expr], "}" ;
+Statement = ";"
+          | Binding
+          | Discard
+          | Defer
+          | BlockExprStmt, [";"]
+          | Expr, [AssignOp, Expr], ";" ;
+Binding = ("let" | "var"), Pattern, [":", Type], "=", Expr, ";" ;
+Discard = "_", "=", Expr, ";" ;
 Pattern = PatternAtom, {"^" | "~" | "?"} ;
 PatternAtom = IDENT | Literal | "_" | ".", ("ok" | "err"), "(", Pattern, ")" | "(", [PatternList], ")" | Qualified, "(", [PatternList], ")" | Qualified, "{", [RecordPatternFields], "}" ;
 RecordPatternFields = IDENT, [":", Pattern], {",", IDENT, [":", Pattern]}, [","], [".."] ;
 PatternList = Pattern, {",", Pattern}, [","] ;
-Return = "return", [Expr], End ;
-Yield = "yield", Expr, End ;
-Break = "break", End ;
-Continue = "continue", End ;
 Defer = "defer", Block ;
-IfStmt = "if", Condition, Block, ["else", (Block | IfStmt)] ;
 Condition = Expr | "let", Pattern, "=", Expr ;
-WhileStmt = "while", Condition, Block ;
-ForStmt = "for", Pattern, "in", Expr, Block ;
-LoopStmt = "loop", Block ;
-MatchBody = "{", {Pattern, ["if", Expr], "=>", (MatchArmBlock | Expr), FieldEnd}, "}" ;
-(* MatchArmBlock permits a semicolon-less tail expression as the arm value without rewriting it to Return. *)
-MatchArmBlock = "{", {Statement | MetaStatement | Terminator}, [Expr], "}" ;
-UnsafeBlock = "unsafe", Block ;
+BlockExprStmt = IfExpr | WhileExpr | ForExpr | LoopExpr | UnsafeExpr | LabeledBlock | MergeBlock | SyncBlock | SerialBlock | MetaBlock | SelectExpr ;
+IfExpr = "if", Condition, Block, ["else", (Block | IfExpr)] ;
+WhileExpr = [IDENT, ":"], "while", Condition, Block ;
+ForExpr = [IDENT, ":"], "for", Pattern, "in", Expr, Block ;
+LoopExpr = [IDENT, ":"], "loop", Block ;
+UnsafeExpr = "unsafe", Block ;
+LabeledBlock = [IDENT, ":"], Block ;
+MatchBody = "{", {Pattern, ["if", Expr], "=>", Expr, [","]}, "}" ;
+(* Non-block match/select arms require a trailing comma unless immediately before `}`. *)
 AssignOp = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "|^=" | "??=" ;
 Expr = Closure | Pipeline ;
-Closure = ["move"], (IDENT | "(", [ClosureParams], ")"), ["->", Type], "=>", (ClosureBlock | Expr) ;
-(* ZIL-CAPTURE normalizes closure tails and final if/else branches to Return; ordinary Block is unchanged. *)
-ClosureBlock = Block ;
+Closure = ["move"], (IDENT | "(", [ClosureParams], ")"), ["->", Type], "=>", Expr ;
 ClosureParams = IDENT, [":", Type], {",", IDENT, [":", Type]}, [","] ;
-Pipeline = Or, { ("|>", Or) | ("match", MatchBody) } ;
+Pipeline = Or, { ("|>", Or) | ("match", MatchBody, {PostfixOp}) } ;
 Or = And, {"||", And} ;
 And = Compare, {"&&", Compare} ;
 Compare = Coalesce, [("==" | "!=" | "<" | "<=" | ">" | ">="), Coalesce] ;
@@ -103,34 +107,35 @@ Shift = Add, {("<<" | ">>"), Add} ;
 Add = Multiply, {("+" | "-" | "+%" | "-%"), Multiply} ;
 Multiply = Prefix, {("*" | "/" | "%" | "*%"), Prefix} ;
 Prefix = ("!" | "-"), Prefix | Postfix ;
-Postfix = Primary, { (".", Member) | (".*") | (".^&") | (".~&") | ("?.", Member) | ("?[", SliceIndex, "]") | ("::", TypeArgs) | ("(", [Arguments], ")") | ("[", SliceIndex, "]") | "^" | "~" | ("@", [ScopeRef]) | "!" } ;
+Postfix = Primary, { PostfixOp } ;
+(* Adjacent postfix sigils `^`, `~`, `!`, `@` require zero preceding whitespace. *)
+PostfixOp = (".", Member) | (".*") | (".^&") | (".~&") | ("?.", Member) | ("?[", SliceIndex, "]") | ("::", TypeArgs) | ("(", [Arguments], ")") | ("[", SliceIndex, "]") | "^" | "~" | ("@", [ScopeRef]) | "!" ;
 Member = IDENT | TUPLEINDEX ;
 SliceIndex = BitOr, [(".." | "..="), [BitOr]] | (".." | "..="), [BitOr] ;
 Arguments = Argument, {",", Argument}, [","] ;
 Argument = ["..."], Expr ;
-Primary = Literal | IDENT | GroupOrTuple | ArrayValue | Construct | ContextRecord | ReceiverMember | ErrorCtor | IfExpr | MergeBlock | GoExpr | SelectExpr | SyncBlock | SerialBlock | MetaEval | MetaBlock | MetaSplice | Quote | SyntaxExt | ReturnExpr | BreakExpr | ContinueExpr ;
+Primary = Literal | IDENT | GroupOrTuple | ArrayValue | Construct | ContextRecord | ReceiverMember | ErrorCtor | LabeledBlock | IfExpr | WhileExpr | ForExpr | LoopExpr | UnsafeExpr | MergeBlock | GoExpr | SelectExpr | SyncBlock | SerialBlock | MetaEval | MetaBlock | MetaSplice | Quote | SyntaxExt | ReturnExpr | BreakExpr | ContinueExpr ;
 ErrorCtor = ".", ("ok" | "err"), "(", Expr, ")" ;
-MergeBlock = [IDENT, ":"], "@", IDENT, Block ;
-GoExpr = "go", ["@", IDENT], Block ;
-SelectExpr = "select", Block ;
+MergeBlock = [IDENT, ":"], "@", ScopeRef, Block ;
+GoExpr = "go", ["@", ScopeRef], (Block | Expr) ;
+SelectExpr = "select", "{", {Pattern, "=", Expr, "=>", Expr, [","]}, "}" ;
 SyncBlock = "sync", Block ;
-SerialBlock = "serial", "@", IDENT, Block ;
+SerialBlock = "serial", "@", ScopeRef, Block ;
 ReturnExpr = "return", [Expr] ;
-BreakExpr = "break" ;
-ContinueExpr = "continue" ;
+BreakExpr = "break", [":", IDENT], [Expr] ;
+ContinueExpr = "continue", [":", IDENT] ;
 Literal = NUMBER | STRING | CHAR | "true" | "false" ;
 GroupOrTuple = "(", ")" | "(", Expr, ")" | "(", Expr, ",", [ExprList], ")" ;
 ExprList = Expr, {",", Expr}, [","] ;
 ArrayValue = "[", [ExprList], "]" ;
 ValueTypePath = IDENT, {(".", IDENT) | ("::", TypeArgs)} ;
 Construct = ValueTypePath, RecordBody ;
-ContextRecord = ["."], RecordBody ;
+ContextRecord = ".", RecordBody ;
 RecordBody = "{", [RecordFields], "}" ;
 RecordFields = "...", Expr, [",", FieldValues] | FieldValues ;
 FieldValues = FieldValue, {",", FieldValue}, [","] ;
 FieldValue = IDENT, [":", Expr] ;
 ReceiverMember = ".", IDENT ;
-IfExpr = "if", Expr, "{", Expr, "}", "else", "{", Expr, "}" ;
 Attribute = "#", "[", Qualified, [("(", [AttrArguments], ")") | ("=", STRING)], "]" ;
 AttrArguments = Expr, {",", Expr}, [","] ;
 MetaEval = "#", "(", Expr, ")" ;
@@ -139,20 +144,18 @@ Quote = "quote", "<", SyntaxCategory, ">", "{", QuoteBody, "}" ;
 SyntaxCategory = "Expr" | "Type" | "StmtList" | "ItemList" ;
 QuoteBody = (* the selected ordinary category with typed QuoteHole slots; nested quotes own their holes *) ;
 QuoteHole = "$", "(", Expr, ")" ;
-MetaBlock = "#", Block ;
+MetaBlock = [IDENT, ":"], "#", Block ;
 MetaItem = MetaIfItems | MetaForItems | MetaEmit ;
 MetaStatement = MetaIfStatements | MetaForStatements | MetaEmit ;
-MetaIfItems = "#", "if", "(", Expr, ")", "{", {Item | MetaItem | Terminator}, "}", ["else", "{", {Item | MetaItem | Terminator}, "}"] ;
+MetaIfItems = "#", "if", "(", Expr, ")", "{", {Item | MetaItem | ";"}, "}", ["else", "{", {Item | MetaItem | ";"}, "}"] ;
 MetaIfStatements = "#", "if", "(", Expr, ")", Block, ["else", Block] ;
-MetaForItems = "#", "for", "(", IDENT, "in", Expr, ")", "{", {Item | MetaItem | Terminator}, "}" ;
+MetaForItems = "#", "for", "(", IDENT, "in", Expr, ")", "{", {Item | MetaItem | ";"}, "}" ;
 MetaForStatements = "#", "for", "(", IDENT, "in", Expr, ")", Block ;
-MetaEmit = "#", "emit", Expr, End ;
+MetaEmit = "#", "emit", Expr, ";" ;
 SyntaxExt = "#", Qualified, TokenTree ;
 TokenTree = "(", {Token | TokenTree}, ")" | "[", {Token | TokenTree}, "]" | "{", {Token | TokenTree}, "}" ;
 Token = NonDelimiterToken ;
-End = Terminator | BeforeClose ;
-Terminator = ";" | NEWLINE ;
-BeforeClose = (* zero-width boundary immediately before '}', after a complete statement *) ;
+BeforeClose = (* zero-width boundary immediately before '}' *) ;
 
 (* Lexical terminals (normatively defined by _zil_design.md ZIL-SYNTAX):
    IDENT             = Unicode XID_Start / "_" followed by XID_Continue characters ;
@@ -160,5 +163,4 @@ BeforeClose = (* zero-width boundary immediately before '}', after a complete st
    TUPLEINDEX        = unsigned decimal integer token immediately following "." ;
    STRING            = UTF-8 double-quoted string literal with escapes ;
    CHAR              = UTF-8 single-quoted scalar character literal ;
-   NEWLINE           = logical line terminator subject to ZIL-SYNTAX continuation rules ;
    NonDelimiterToken = any single lexical token other than "(", ")", "[", "]", "{", "}" . *)

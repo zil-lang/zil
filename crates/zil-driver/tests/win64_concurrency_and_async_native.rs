@@ -24,167 +24,167 @@ extern "C" fn win32_obs_drop(tag: i32);
 extern "C" fn win32_obs_total() -> i32;
 
 struct Vault {
-    val: i32;
+    val: i32,
 }
 
 impl Drop for Vault {
     fn drop(self~) {
-        unsafe { win32_obs_drop(self.val) }
+        unsafe { win32_obs_drop(self.val); }
     }
 }
 
 struct SharedBox {
-    bytes: Vec<u8>;
-    pub count: i32;
+    bytes: Vec<u8>,
+    pub count: i32,
 }
 
 fn worker(m: Mutex<SharedBox>^) -> i32 {
-    var g = mutex_lock(m)
-    let p = mutex_value(g~)
-    p.count = p.count + 15
-    let out = p.count
-    mutex_unlock(g)
-    return out
+    var g = mutex_lock(m);
+    let p = mutex_value(g~);
+    p.count = p.count + 15;
+    let out = p.count;
+    mutex_unlock(g);
+    return out;
 }
 
 fn main() -> i32 {
-    var local_val: i32 = 0
+    var local_val: i32 = 0;
     mutex_create(Vault { val: 11 }) match {
         .ok(mv) => {
-            var gv = mutex_lock(mv^)
-            let pv = mutex_value(gv~)
-            pv.val = pv.val + 11
-            local_val = pv.val
+            var gv = mutex_lock(mv^);
+            let pv = mutex_value(gv~);
+            pv.val = pv.val + 11;
+            local_val = pv.val;
             mutex_unlock(gv)
         }
-        .err(_) => { local_val = 0 }
-    }
+        .err(_) => { local_val = 0; }
+    };
 
-    var sum: i32 = 0
-    let buf: Vec<u8> = Vec.new()
+    var sum: i32 = 0;
+    let buf: Vec<u8> = Vec.new();
     mutex_create(SharedBox { bytes: buf, count: 7 }) match {
         .ok(m) => {
-            let r1 = blocking(() => worker(m^))
-            sum = r1 + 5
+            let r1 = blocking(() => worker(m^));
+            sum = r1 + 5;
         }
-        .err(_) => { sum = 0 }
-    }
+        .err(_) => { sum = 0; }
+    };
 
-    var drops: i32 = 0
-    unsafe { drops = win32_obs_total() }
+    var drops: i32 = 0;
+    unsafe { drops = win32_obs_total(); }
     if drops != local_val {
-        return 1
+        return 1;
     }
-    return sum + drops
+    return sum + drops;
 }
 "#;
 
 const WIN64_MUTEX_SRWLOCK_CONTENTION_PROGRAM: &str = r#"
 fn hammer(cell: Mutex<i32>^) -> i32 {
-    var i: i32 = 0
+    var i: i32 = 0;
     while i < 500 {
-        var g = mutex_lock(cell)
-        let p = mutex_value(g~)
-        p.* = p.* + 1
-        mutex_unlock(g)
-        i = i + 1
+        var g = mutex_lock(cell);
+        let p = mutex_value(g~);
+        p.* = p.* + 1;
+        mutex_unlock(g);
+        i = i + 1;
     }
-    return 0
+    return 0;
 }
 
 fn main() -> i32 {
     mutex_create(0) match {
         .ok(cell) => {
-            let t = go blocking(() => hammer(cell^))
-            let r2 = hammer(cell^)
-            let r1 = t.wait()
+            let t = go blocking(() => hammer(cell^));
+            let r2 = hammer(cell^);
+            let r1 = t.wait();
             if r1 != 0 || r2 != 0 {
-                return 2
+                return 2;
             }
-            var g = mutex_lock(cell^)
-            let p = mutex_value(g~)
-            let total = p.*
-            mutex_unlock(g)
+            var g = mutex_lock(cell^);
+            let p = mutex_value(g~);
+            let total = p.*;
+            mutex_unlock(g);
             if total == 1000 {
-                return 0
+                return 0;
             }
-            return 3
+            return 3;
         }
-        .err(_) => { return 1 }
-    }
+        .err(_) => { return 1; }
+    };
 }
 "#;
 
 const WIN64_STACKLESS_FP_AND_CANCEL_PROGRAM: &str = r#"
 fn compute_fp(seed: f64) -> i32 {
-    var acc: f64 = seed
-    yield_now()
-    acc = acc * 2.0 + 1.5
-    yield_now()
-    acc = acc + 0.5
-    return i32(acc)
+    var acc: f64 = seed;
+    yield_now();
+    acc = acc * 2.0 + 1.5;
+    yield_now();
+    acc = acc + 0.5;
+    return i32(acc);
 }
 
 fn cancellable() -> i32 {
-    var i: i32 = 0
+    var i: i32 = 0;
     while i < 10 {
-        yield_now()
+        yield_now();
         if is_cancelled() {
-            return 7
+            return 7;
         }
-        i = i + 1
+        i = i + 1;
     }
-    return 99
+    return 99;
 }
 
 fn main() -> i32 {
-    let t1 = go compute_fp(10.0)
-    let t2 = go cancellable()
-    let c = t2.cancel()
-    let v1 = t1.wait()
-    var cancelled_ok: bool = false
+    let t1 = go compute_fp(10.0);
+    let t2 = go cancellable();
+    let c = t2.cancel();
+    let v1 = t1.wait();
+    var cancelled_ok: bool = false;
     c match {
-        Option.Some(v) => { cancelled_ok = v == 7 }
-        Option.None() => { cancelled_ok = true }
-    }
+        Option.Some(v) => { cancelled_ok = v == 7; }
+        Option.None() => { cancelled_ok = true; }
+    };
     if v1 == 22 && cancelled_ok {
-        return 0
+        return 0;
     }
-    return 1
+    return 1;
 }
 "#;
 
 const WIN64_STACKLESS_SELECT_AND_STRESS_PROGRAM: &str = r#"
 fn fast_task(x: i32) -> i32 {
-    yield_now()
-    return x + 1
+    yield_now();
+    return x + 1;
 }
 
 fn slow_task(x: i32) -> i32 {
-    yield_now()
-    yield_now()
-    return x + 100
+    yield_now();
+    yield_now();
+    return x + 100;
 }
 
 fn main() -> i32 {
-    var acc: i32 = 0
-    var round: i32 = 0
+    var acc: i32 = 0;
+    var round: i32 = 0;
     while round < 40 {
-        let a = go fast_task(round)
-        let b = go slow_task(round)
+        let a = go fast_task(round);
+        let b = go slow_task(round);
         let won = select {
             v = a.wait() => v,
             v = b.wait() => v,
-        }
+        };
         if won >= 0 {
-            acc = acc + 1
+            acc = acc + 1;
         }
-        round = round + 1
+        round = round + 1;
     }
     if acc == 40 {
-        return 0
+        return 0;
     }
-    return 1
+    return 1;
 }
 "#;
 
@@ -236,28 +236,28 @@ fn win64_concurrency_safety_negatives_rejected_before_codegen() {
             r#"
 fn main() -> i32 {
     sync { yield_now() }
-    return 0
+    return 0;
 }
 "#,
         ),
         (
             "win64_blocking_yield_reject.zil",
             r#"
-fn helper() { yield_now() }
+fn helper() { yield_now(); }
 fn main() -> i32 {
-    return blocking(() => { helper(); return 1 })
+    return blocking(() => { helper(); return 1; });
 }
 "#,
         ),
         (
             "win64_not_send_blocking_reject.zil",
             r#"
-struct LocalOnly { v: i32 }
+struct LocalOnly { v: i32, }
 impl !Send for LocalOnly {}
-fn worker(x: LocalOnly) -> i32 { return x.v }
+fn worker(x: LocalOnly) -> i32 { return x.v; }
 fn main() -> i32 {
-    let lo = LocalOnly { v: 7 }
-    return blocking(() => worker(lo))
+    let lo = LocalOnly { v: 7 };
+    return blocking(() => worker(lo));
 }
 "#,
         ),

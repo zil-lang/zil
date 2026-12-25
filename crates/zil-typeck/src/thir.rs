@@ -400,12 +400,14 @@ pub enum ExprKind {
         arms: Vec<Arm>,
     },
     Block(Vec<Stmt>),
+    /// Labeled block `outer: { ... }` that can be exited with `break :outer [value];`.
+    LabeledBlock(Box<Expr>),
     Loop(Box<Expr>),
     While {
         cond: Box<Expr>,
         body: Box<Expr>,
     },
-    Break(usize),
+    Break(usize, Option<Box<Expr>>),
     Continue(usize),
     Return(Option<Box<Expr>>),
     /// `place = value`, or `place = place op value` for a compound
@@ -499,9 +501,10 @@ pub fn is_place(kind: &ExprKind) -> bool {
         | ExprKind::If { .. }
         | ExprKind::Match { .. }
         | ExprKind::Block(_)
+        | ExprKind::LabeledBlock(_)
         | ExprKind::Loop(_)
         | ExprKind::While { .. }
-        | ExprKind::Break(_)
+        | ExprKind::Break(_, _)
         | ExprKind::Continue(_)
         | ExprKind::Return(_)
         | ExprKind::Assign { .. }

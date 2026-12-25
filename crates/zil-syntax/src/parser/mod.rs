@@ -15,7 +15,7 @@ pub(crate) fn module(
     source: &SourceUnit,
     raw: &[Token],
     limits: &Limits,
-) -> (Module, Vec<Diagnostic>, usize, bool) {
+) -> (Module, Vec<Diagnostic>, Vec<Diagnostic>, usize, bool) {
     let mut parser = make_parser(source, raw, limits, false);
     let items = parser.item_list(false);
     (
@@ -25,18 +25,20 @@ pub(crate) fn module(
             span: source.span(),
         },
         parser.diagnostics,
+        parser.warnings,
         parser.nodes,
         parser.type_meta_candidate,
     )
 }
 
-/// Parse with 0.9 legacy forms (`match expr {}`, `FnMut`/`FnOnce`, `-> impl`)
-/// accepted solely for AST-driven `zil fix` migration (`crate::fix`).
+/// Parse with 0.9 legacy forms (`match expr {}`, `FnMut`/`FnOnce`, `-> impl`,
+/// newline terminators, `void`, bare `{ x: 1 }`) accepted solely for AST-driven
+/// `zil fix` migration (`crate::fix`).
 pub(crate) fn module_for_09_migrate(
     source: &SourceUnit,
     raw: &[Token],
     limits: &Limits,
-) -> (Module, Vec<Diagnostic>, usize, bool) {
+) -> (Module, Vec<Diagnostic>, Vec<Diagnostic>, usize, bool) {
     let mut parser = make_parser(source, raw, limits, true);
     let items = parser.item_list(false);
     (
@@ -46,6 +48,7 @@ pub(crate) fn module_for_09_migrate(
             span: source.span(),
         },
         parser.diagnostics,
+        parser.warnings,
         parser.nodes,
         parser.type_meta_candidate,
     )
@@ -61,9 +64,15 @@ fn make_parser<'a>(
     for token in raw {
         match token.kind {
             TokenKind::Whitespace | TokenKind::LineComment => {}
+            TokenKind::Newline => {
+                // In ZIL-0.10, newlines are pure whitespace. Only legacy 0.9
+                // migration mode retains logical newlines as terminators.
+                if legacy_09_compat {
+                    tokens.push(token.clone());
+                }
+            }
             TokenKind::BlockComment => {
-                // A comment must not accidentally join two complete statements.
-                if let Some(i) = token.text(&source.text).find(['\r', '\n']) {
+                if legacy_09_compat && let Some(i) = token.text(&source.text).find(['\r', '\n']) {
                     let start = token.span.start + i;
                     tokens.push(Token {
                         kind: TokenKind::Newline,
@@ -87,7 +96,8 @@ fn make_parser<'a>(
         pos: 0,
         last: Span::new(source.file_id, 0, 0),
         diagnostics: Vec::new(),
-        soft_newlines: false,
+        warnings: Vec::new(),
+        soft_newlines: !legacy_09_compat,
         depth: 0,
         nodes: 0,
         limits,
@@ -105,6 +115,7 @@ struct Parser<'a> {
     pos: usize,
     last: Span,
     diagnostics: Vec<Diagnostic>,
+    warnings: Vec<Diagnostic>,
     soft_newlines: bool,
     depth: usize,
     nodes: usize,
@@ -197,6 +208,10 @@ impl Parser<'_> {
             .push(Diagnostic::error(Phase::Parse, code, Some(span), message));
         Err(())
     }
+    fn warn(&mut self, code: &str, span: Span, message: impl Into<String>) {
+        self.warnings
+            .push(Diagnostic::warning(Phase::Parse, code, Some(span), message));
+    }
     fn span_from(&self, start: Span) -> Span {
         start.join(self.last)
     }
@@ -210,12 +225,22 @@ impl Parser<'_> {
             self.tokens[self.pos].kind,
             TokenKind::Newline | TokenKind::Symbol(Symbol::Semicolon)
         ) {
+            if !self.legacy_09_compat
+                && self.tokens[self.pos].kind == TokenKind::Symbol(Symbol::Semicolon)
+            {
+                let span = self.tokens[self.pos].span;
+                self.warn(
+                    "W-PARSE-REDUNDANT-SEMICOLON",
+                    span,
+                    "redundant empty semicolon `;`",
+                );
+            }
             self.pos += 1;
         }
     }
     fn scoped<T>(&mut self, soft: bool, f: impl FnOnce(&mut Self) -> P<T>) -> P<T> {
         let saved = self.soft_newlines;
-        self.soft_newlines = soft;
+        self.soft_newlines = if self.legacy_09_compat { soft } else { true };
         let result = f(self);
         self.soft_newlines = saved;
         result
@@ -254,17 +279,40 @@ impl Parser<'_> {
     }
     fn end(&mut self) -> P<()> {
         let kind = self.peek().kind;
-        match kind {
-            TokenKind::Newline | TokenKind::Symbol(Symbol::Semicolon) => { self.bump(); Ok(()) },
-            TokenKind::Symbol(Symbol::RBrace) | TokenKind::Eof => Ok(()),
-            _ => self.fail("E-PARSE-TERMINATOR", "expected a semicolon, logical newline, or closing brace after the complete statement"),
+        if self.legacy_09_compat {
+            match kind {
+                TokenKind::Newline | TokenKind::Symbol(Symbol::Semicolon) => {
+                    self.bump();
+                    Ok(())
+                }
+                TokenKind::Symbol(Symbol::RBrace) | TokenKind::Eof => Ok(()),
+                _ => self.fail(
+                    "E-PARSE-TERMINATOR",
+                    "expected a semicolon, logical newline, or closing brace after the complete statement",
+                ),
+            }
+        } else if kind == TokenKind::Symbol(Symbol::Semicolon) {
+            self.bump();
+            Ok(())
+        } else {
+            self.fail(
+                "E-PARSE-TERMINATOR",
+                "expected `;` after statement or declaration",
+            )
         }
     }
     fn field_end(&mut self) -> P<()> {
         if self.eat(Symbol::Comma) {
             Ok(())
-        } else {
+        } else if self.legacy_09_compat {
             self.end()
+        } else if self.at(Symbol::RBrace) {
+            Ok(())
+        } else {
+            self.fail(
+                "E-PARSE-TERMINATOR",
+                "expected `,` or `}` after field or variant",
+            )
         }
     }
     fn qualified(&mut self) -> P<Vec<String>> {
@@ -423,7 +471,7 @@ mod tests {
     #[test]
     fn real_function_body_and_pratt_precedence() {
         let module = ok(
-            "fn main() -> i32 { let x = 2 + 3 * 4; var y: i32 = x; while y > 0 { y -= 1 }; return x }",
+            "fn main() -> i32 { let x = 2 + 3 * 4; var y: i32 = x; while y > 0 { y -= 1; }; return x; }",
         );
         let ItemKind::Function(function) = &module.items[0].kind else {
             panic!("function AST");
@@ -454,7 +502,7 @@ mod tests {
     #[test]
     fn receivers_records_and_function_types() {
         ok(
-            "struct Point { x: i32, y: i32 }\nimpl Point(self: Self^) { fn sum() -> i32 => .x + .y\n fn shift(self: Self~, n: i32) { .x += n } }\ntrait Read { fn get(self: Self^) -> i32; }\nimpl Read for Point { fn get() -> i32 => .x }\ntype F = (fn(i32) -> i32!E)?\nfn pair() -> Point => ({x: 1, y: 2})",
+            "struct Point { x: i32, y: i32 }\nimpl Point(self: Self^) { fn sum() -> i32 => .x + .y;\n fn shift(self: Self~, n: i32) { .x += n; } }\ntrait Read { fn get(self: Self^) -> i32; }\nimpl Read for Point { fn get() -> i32 => .x; }\ntype F = (fn(i32) -> i32!E)?;\nfn pair() -> Point => (.{x: 1, y: 2});",
         );
     }
     #[test]
@@ -497,13 +545,13 @@ mod tests {
     #[test]
     fn closures_pipelines_and_compile_time_forms() {
         ok(
-            "#[cfg(true)]\nfn f<T, #N: usize>(x: T) -> [T; N] where T: Copy { let cb = move (n: i32) => n + 1; let p = 1 |> ((x) => x + 1); let a = #(1 + 2); let b = #{ yield a }; #if (true) { cb(p) } else { cb(0) } }\n#if (true) { const N = 2 } else { const N = 3 }\nsyntax use build.tokens as b\nfn island() { #b.tokens { fn x ( [a] ) } }",
+            "#[cfg(true)]\nfn f<T, #N: usize>(x: T) -> [T; N] where T: Copy { let cb = move (n: i32) => n + 1; let p = 1 |> ((x) => x + 1); let a = #(1 + 2); let b = #{ a }; #if (true) { cb(p); } else { cb(0); } }\n#if (true) { const N = 2; } else { const N = 3; }\nsyntax use build.tokens as b;\nfn island() { #b.tokens { fn x ( [a] ) }; }",
         );
     }
     #[test]
     fn newlines_are_logical_and_do_not_back_join() {
         let module = ok(
-            "fn f() { return\n(1)\nlet a = 1 +\n2\nlet b = (a\n+ 3)\na\n(4)\na /* break\n here */ (5) }",
+            "fn f() { return;\n(1);\nlet a = 1 +\n2;\nlet b = (a\n+ 3);\na;\n(4);\na /* break\n here */ (5); }",
         );
         let ItemKind::Function(function) = &module.items[0].kind else {
             panic!();
@@ -511,8 +559,17 @@ mod tests {
         let FunctionBody::Block(body) = &function.body else {
             panic!();
         };
-        assert_eq!(body.statements.len(), 8);
-        assert!(matches!(body.statements[0].kind, StmtKind::Return(None)));
+        assert_eq!(body.statements.len(), 7);
+        assert!(matches!(
+            body.statements[0].kind,
+            StmtKind::Expression {
+                expr: Expr {
+                    kind: ExprKind::Return(None),
+                    ..
+                },
+                has_semi: true
+            }
+        ));
     }
     #[test]
     fn frozen_parse_rejections_are_specific() {
@@ -521,19 +578,21 @@ mod tests {
             "E-PARSE-TRAIT-RECEIVER-DEFAULT",
         );
         rejected("fn f() { fn nested() {} }", "E-PARSE-NESTED-NAMED-FN");
-        rejected("fn f() { let x = 1 |> (x) => x }", "E-PARSE-PIPE-LAMBDA");
-        rejected("fn f() -> Point => { x: 1 }", "E-PARSE-RECORD-BLOCK");
+        rejected("fn f() { let x = 1 |> (x) => x; }", "E-PARSE-PIPE-LAMBDA");
+        rejected("fn f() -> Point => { x: 1 };", "E-PARSE-FN-ARROW-BLOCK");
         rejected(
-            "fn f() { let x = { a: 1, ...p } }",
+            "fn f() { let x = .{ a: 1, ...p }; }",
             "E-PARSE-SPREAD-POSITION",
         );
-        rejected("let x = 1", "E-PARSE-MODULE-STATEMENT");
-        rejected("fn f() { let x = 1 < 2 < 3 }", "E-PARSE-COMPARISON-CHAIN");
-        rejected("fn f() { #\n(1) }", "E-PARSE-HASH-DISPATCH");
+        rejected("let x = 1;", "E-PARSE-MODULE-STATEMENT");
+        rejected("fn f() { let x = 1 < 2 < 3; }", "E-PARSE-COMPARISON-CHAIN");
+        rejected("fn f() { #\n(1); }", "E-PARSE-HASH-DISPATCH");
+        rejected("fn f() -> void {}", "E-PARSE-RETIRED-VOID");
+        rejected("fn f() { let x = #{ yield 1; }; }", "E-PARSE-RETIRED-YIELD");
     }
     #[test]
     fn nested_type_closers_do_not_change_shift_tokens() {
-        let result = parse_text("type X = Outer<Inner<u8>>\nfn f(x: i32) -> i32 => x >> 1");
+        let result = parse_text("type X = Outer<Inner<u8>>;\nfn f(x: i32) -> i32 => x >> 1;");
         assert!(result.is_ok(), "{:?}", result.diagnostics);
         assert_eq!(
             result
@@ -547,7 +606,7 @@ mod tests {
     #[test]
     fn dyn_alias_bindings_are_explicit_and_do_not_consume_function_bodies() {
         let result = parse_text(
-            "type Reader = dyn Read<bool> { type Item = i32; const COUNT:usize = 3; fn pick::<i32>; fn pick::<bool>; };\nfn read_it(x:dyn Read^)->dyn Read^ { return x }",
+            "type Reader = dyn Read<bool> { type Item = i32; const COUNT:usize = 3; fn pick::<i32>; fn pick::<bool>; };\nfn read_it(x:dyn Read^)->dyn Read^ { return x; }",
         );
         assert!(result.is_ok(), "{:?}", result.diagnostics);
         let ItemKind::TypeAlias(alias) = &result.module.items[0].kind else {
@@ -572,7 +631,7 @@ mod tests {
     }
     #[test]
     fn malformed_source_recovers_to_later_item() {
-        let result = parse_text("fn broken(x i32) {}\nfn good() -> i32 => 7");
+        let result = parse_text("fn broken(x i32) {}\nfn good() -> i32 => 7;");
         assert!(!result.is_ok());
         assert!(
             result
@@ -588,7 +647,7 @@ mod tests {
             FileId(1),
             ModuleId(1),
             "limit.zil",
-            "fn f() { let x = (((((1))))) }",
+            "fn f() { let x = (((((1))))); }",
         );
         let limits = Limits {
             max_call_depth: 5,
@@ -605,31 +664,31 @@ mod tests {
     #[test]
     fn with_contracts_accept_and_retired_contract_and_give_reject() {
         ok(
-            "pub fn touch<@p>(x: Node@p) -> i32 with @p{x^}, sync { return x.val }\nfn transfer(x: Owned) -> Owned { return x }",
+            "pub fn touch<@p>(x: Node@p) -> i32 with @p{x^}, sync { return x.val; }\nfn transfer(x: Owned) -> Owned { return x; }",
         );
         rejected(
             "fn f() contract { result(give) } {}",
             "E-PARSE-RETIRED-CONTRACT",
         );
         rejected(
-            "fn f(give x: Owned) -> Owned { return x }",
+            "fn f(give x: Owned) -> Owned { return x; }",
             "E-PARSE-RETIRED-GIVE",
         );
         rejected(
-            "fn f(x: Owned) -> Owned { return give x }",
+            "fn f(x: Owned) -> Owned { return give x; }",
             "E-PARSE-RETIRED-GIVE",
         );
     }
     #[test]
     fn syntax_islands_preserve_trivia_inside_each_delimiter() {
-        let module = ok("fn f() { #b.tokens { // line\n a /* nested /* inner */ */ (\n  x\t) } }");
+        let module = ok("fn f() { #b.tokens { // line\n a /* nested /* inner */ */ (\n  x\t) }; }");
         let ItemKind::Function(function) = &module.items[0].kind else {
             panic!();
         };
         let FunctionBody::Block(body) = &function.body else {
             panic!();
         };
-        let StmtKind::Expression(expr) = &body.statements[0].kind else {
+        let StmtKind::Expression { expr, .. } = &body.statements[0].kind else {
             panic!();
         };
         let ExprKind::SyntaxExt { tree, .. } = &expr.kind else {
@@ -662,7 +721,7 @@ mod tests {
             std::iter::repeat_n("1", 600).collect::<Vec<_>>().join("+"),
             format!("x{}", ".x".repeat(600)),
         ] {
-            let result = parse_text(&format!("fn f() {{ let x = {expression} }}"));
+            let result = parse_text(&format!("fn f() {{ let x = {expression}; }}"));
             assert!(
                 result
                     .diagnostics
@@ -674,13 +733,56 @@ mod tests {
     #[test]
     fn control_heads_slices_and_type_arrows_have_one_parse() {
         ok(
-            "fn f(a: [i32], p: Point) { if (Point { x: 1 }).x > 0 { return }\n let b = a[(1 < 2)..]\n let c = a[..]\n let d = a[1 | 2] }\ntype A = fn() -> i32?\ntype B = (fn() -> i32)?\ntype C = (fn() -> i32!E)^",
+            "fn f(a: [i32], p: Point) { if (Point { x: 1 }).x > 0 { return; }\n let b = a[(1 < 2)..];\n let c = a[..];\n let d = a[1 | 2]; }\ntype A = fn() -> i32?;\ntype B = (fn() -> i32)?;\ntype C = (fn() -> i32!E)^;",
         );
-        rejected("fn f(a: [i32]) { let x = a[] }", "E-PARSE-EXPRESSION");
-        rejected("fn f(a: [i32]) { let x = a[1 < 2] }", "E-PARSE-EXPECTED");
-        rejected("type F = &fn() -> i32", "E-PARSE-LEGACY-REF-TYPE");
-        rejected("fn f() { let mut = 1 }", "E-PARSE-IDENTIFIER");
-        rejected("fn f() { let x = 1 := 2 }", "E-PARSE-TERMINATOR");
+        rejected("fn f(a: [i32]) { let x = a[]; }", "E-PARSE-EXPRESSION");
+        rejected("fn f(a: [i32]) { let x = a[1 < 2]; }", "E-PARSE-EXPECTED");
+        rejected("type F = &fn() -> i32;", "E-PARSE-LEGACY-REF-TYPE");
+        rejected("fn f() { let mut = 1; }", "E-PARSE-IDENTIFIER");
+        rejected("fn f() { let x = 1 := 2; }", "E-PARSE-TERMINATOR");
+    }
+    #[test]
+    fn unified_block_expr_strict_semicolons_discard_labels_and_postfix_adjacency() {
+        let parsed = parse_text(
+            "fn f(flag: bool, x: i32) -> i32 {\n\
+                ;;\n\
+                _ = x;\n\
+                let r: Point = .{ x: 1 };\n\
+                let a = outer: {\n\
+                    if flag {\n\
+                        break :outer 10;\n\
+                    }\n\
+                    20\n\
+                };\n\
+                let b = unsafe { x + 1 };\n\
+                let c = x match { 0 => 1, _ => { let t = a + b; t } } |> inc;\n\
+                c\n\
+            }",
+        );
+        assert!(parsed.is_ok(), "{:?}", parsed.diagnostics);
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|w| w.code == "W-PARSE-REDUNDANT-SEMICOLON"),
+            "{:?}",
+            parsed.warnings
+        );
+        let printed = crate::print::print_module(&parsed.module);
+        let reparsed = parse_text(&printed);
+        assert!(
+            reparsed.is_ok(),
+            "printed:\n{printed}\ndiags:{:?}",
+            reparsed.diagnostics
+        );
+        // Spaced postfix `!` / `@` must not attach as postfix operators.
+        let spaced = parse_text("fn g(flag: bool, v: i32) -> bool { if flag { work(); }\n !flag }");
+        assert!(spaced.is_ok(), "{:?}", spaced.diagnostics);
+        let spaced_scope = parse_text("fn h() { if true { work(); }\n @g { work(); } }");
+        assert!(spaced_scope.is_ok(), "{:?}", spaced_scope.diagnostics);
+        // Adjacent `!` attaches as postfix propagate.
+        let adj = parse_text("fn k() -> i32!E { let v = { call() }!; v }");
+        assert!(adj.is_ok(), "{:?}", adj.diagnostics);
     }
 }
 
@@ -689,7 +791,13 @@ pub(crate) fn generated(
     raw: &[Token],
     category: SyntaxCategory,
     limits: &Limits,
-) -> (Option<crate::GeneratedSyntax>, Vec<Diagnostic>, usize, bool) {
+) -> (
+    Option<crate::GeneratedSyntax>,
+    Vec<Diagnostic>,
+    Vec<Diagnostic>,
+    usize,
+    bool,
+) {
     let mut p = make_parser(source, raw, limits, false);
     p.newlines();
     let syntax = match category {
@@ -698,14 +806,23 @@ pub(crate) fn generated(
         SyntaxCategory::ItemList => Ok(crate::GeneratedSyntax::ItemList(p.item_list(false))),
         SyntaxCategory::StmtList => {
             let mut statements = Vec::new();
-            p.separators();
             while p.peek().kind != TokenKind::Eof {
                 let before = p.pos;
-                match p.statement() {
-                    Ok(s) => statements.push(s),
+                match p.parse_stmt_item(false) {
+                    Ok(stmt::BlockItem::Stmt(s)) => statements.push(s),
+                    Ok(stmt::BlockItem::Tail(expr)) => {
+                        let span = expr.span;
+                        statements.push(Stmt {
+                            semantic: Default::default(),
+                            kind: StmtKind::Expression {
+                                expr,
+                                has_semi: false,
+                            },
+                            span,
+                        });
+                    }
                     Err(()) => p.recover(before, false),
                 }
-                p.separators();
             }
             Ok(crate::GeneratedSyntax::StmtList(statements))
         }
@@ -718,7 +835,13 @@ pub(crate) fn generated(
             "generated category must consume its complete input",
         );
     }
-    (syntax, p.diagnostics, p.nodes, p.type_meta_candidate)
+    (
+        syntax,
+        p.diagnostics,
+        p.warnings,
+        p.nodes,
+        p.type_meta_candidate,
+    )
 }
 
 #[cfg(test)]

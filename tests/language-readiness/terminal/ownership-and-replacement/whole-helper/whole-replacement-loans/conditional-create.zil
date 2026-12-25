@@ -1,5 +1,5 @@
-struct R{code:i32}
-struct P{owner:R;n:i32}
-fn reset(flag:bool,target:P~){if flag{target.*=P{owner:R{code:66},n:42}}}
-fn fresh(input:P)->R{var packet=input;reset(false,packet~);return packet.owner}
-fn main()->i32{let next=fresh(P{owner:R{code:65},n:0});return next.code}
+struct R{code:i32,}
+struct P{owner:R,n:i32,}
+fn reset(flag:bool,target:P~){if flag{target.*=P{owner:R{code:66},n:42};}}
+fn fresh(input:P)->R{var packet=input;reset(false,packet~);return packet.owner;}
+fn main()->i32{let next=fresh(P{owner:R{code:65},n:0});return next.code;}

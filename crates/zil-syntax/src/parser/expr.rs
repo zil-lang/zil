@@ -115,11 +115,7 @@ impl Parser<'_> {
         };
         self.expect(Symbol::FatArrow)?;
         self.newlines();
-        let body = if self.at(Symbol::LBrace) {
-            ArrowBody::Block(self.closure_block()?)
-        } else {
-            ArrowBody::Expression(Box::new(self.expr(true)?))
-        };
+        let body = Box::new(self.expr(true)?);
         Ok(Expr {
             semantic: Default::default(),
             kind: ExprKind::Closure {
@@ -132,51 +128,43 @@ impl Parser<'_> {
             span: self.span_from(start),
         })
     }
-    pub(super) fn arrow_body(&mut self) -> P<ArrowBody> {
-        if self.at(Symbol::LBrace) {
-            Ok(ArrowBody::Block(self.block(true)?))
-        } else {
-            Ok(ArrowBody::Expression(Box::new(self.expr(true)?)))
-        }
+    pub(super) fn is_block_ended_expr(expr: &Expr) -> bool {
+        matches!(
+            expr.kind,
+            ExprKind::Block { .. }
+                | ExprKind::If { .. }
+                | ExprKind::While { .. }
+                | ExprKind::For { .. }
+                | ExprKind::Loop { .. }
+                | ExprKind::Unsafe(_)
+                | ExprKind::Merge { .. }
+                | ExprKind::SyncBlock { .. }
+                | ExprKind::SerialBlock { .. }
+                | ExprKind::Select { .. }
+                | ExprKind::MetaBlock { .. }
+        )
     }
-    pub(super) fn match_arm_body(&mut self) -> P<ArrowBody> {
-        if self.at(Symbol::LBrace) {
-            let mut body = self.block(true)?;
-            let block_end = body.span.end;
-            if let Some(Stmt {
-                kind: StmtKind::Expression(tail),
-                ..
-            }) = body.statements.pop_if(|last| {
-                if let StmtKind::Expression(expr) = &last.kind {
-                    let first = self
-                        .tokens
-                        .partition_point(|t| t.span.start < expr.span.end);
-                    !self.tokens[first..]
-                        .iter()
-                        .take_while(|t| t.span.start < block_end)
-                        .any(|t| t.kind == TokenKind::Symbol(Symbol::Semicolon))
-                } else {
-                    false
-                }
-            }) {
-                let span = body.span;
-                return Ok(ArrowBody::ValueBlock {
-                    block: body,
-                    tail: Box::new(tail),
-                    span,
-                });
+    fn parse_arm_expr(&mut self) -> P<Expr> {
+        if self.block_expr_ahead() {
+            let expr = self.parse_block_primary()?;
+            if self.safe_block_continuation_ahead(expr.span.end) {
+                let expr = self.postfix(expr, true)?;
+                self.pratt_tail(expr, 0, true)
+            } else {
+                Ok(expr)
             }
-            Ok(ArrowBody::Block(body))
         } else {
-            Ok(ArrowBody::Expression(Box::new(self.expr(true)?)))
+            self.expr(true)
         }
     }
     pub(super) fn match_body(&mut self) -> P<Vec<MatchArm>> {
         self.expect(Symbol::LBrace)?;
         self.scoped(false, |p| {
             let mut arms = Vec::new();
-            p.separators();
-            while !p.at(Symbol::RBrace) {
+            if p.legacy_09_compat {
+                p.separators();
+            }
+            while !p.at(Symbol::RBrace) && p.peek().kind != TokenKind::Eof {
                 let start = p.peek().span;
                 let pattern = p.pattern()?;
                 let guard = if p.eat_word("if") {
@@ -186,15 +174,23 @@ impl Parser<'_> {
                 };
                 p.expect(Symbol::FatArrow)?;
                 p.newlines();
-                let body = p.match_arm_body()?;
-                p.field_end()?;
+                let body = p.parse_arm_expr()?;
+                if Self::is_block_ended_expr(&body) {
+                    let _ = p.eat(Symbol::Comma);
+                } else if !p.at(Symbol::RBrace) {
+                    p.field_end()?;
+                } else {
+                    let _ = p.eat(Symbol::Comma);
+                }
                 arms.push(MatchArm {
                     pattern,
                     guard,
                     body,
                     span: p.span_from(start),
                 });
-                p.separators();
+                if p.legacy_09_compat {
+                    p.separators();
+                }
             }
             p.expect(Symbol::RBrace)?;
             Ok(arms)
@@ -238,7 +234,7 @@ impl Parser<'_> {
         let left = self.prefix(record)?;
         self.pratt_tail(left, min, record)
     }
-    fn pratt_tail(&mut self, mut left: Expr, min: u8, record: bool) -> P<Expr> {
+    pub(super) fn pratt_tail(&mut self, mut left: Expr, min: u8, record: bool) -> P<Expr> {
         let mut chain_depth = 0usize;
         let pipe_prec = entry(NodeForm::Pipeline).precedence;
         let cmp_prec = entry(NodeForm::Equal).precedence;
@@ -247,7 +243,7 @@ impl Parser<'_> {
             if min <= pipe_prec {
                 let matched_pos = if self.at_word("match") {
                     Some(self.pos)
-                } else if self.peek().kind == TokenKind::Newline {
+                } else if self.legacy_09_compat && self.peek().kind == TokenKind::Newline {
                     self.postfix_match_across_newline()
                 } else {
                     None
@@ -275,6 +271,8 @@ impl Parser<'_> {
                         },
                         span,
                     };
+                    // Allow postfix chaining directly after `match { ... }` (e.g. `.len()`, `!`, `?.f`).
+                    left = self.postfix(left, record)?;
                     continue;
                 }
             }
@@ -438,6 +436,355 @@ impl Parser<'_> {
         let first = self.primary(record)?;
         self.postfix(first, record)
     }
+    pub(super) fn block_expr_ahead(&mut self) -> bool {
+        let tok = self.peek();
+        if tok.kind == TokenKind::Symbol(Symbol::LBrace)
+            || tok.kind == TokenKind::Symbol(Symbol::At)
+        {
+            return true;
+        }
+        if tok.kind == TokenKind::Symbol(Symbol::Hash)
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::LBrace))
+        {
+            return true;
+        }
+        if tok.kind == TokenKind::Identifier {
+            let word = self.text(&tok);
+            if matches!(word, "if" | "while" | "for" | "loop" | "unsafe") {
+                return true;
+            }
+            if word == "sync"
+                && self
+                    .tokens
+                    .get(self.pos + 1)
+                    .is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::LBrace))
+            {
+                return true;
+            }
+            if word == "serial"
+                && self
+                    .tokens
+                    .get(self.pos + 1)
+                    .is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::At))
+            {
+                return true;
+            }
+            if word == "select" && self.select_brace_ahead() {
+                return true;
+            }
+            if self.labeled_block_ahead() {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn select_brace_ahead(&self) -> bool {
+        let mut i = self.pos + 1;
+        while self
+            .tokens
+            .get(i)
+            .is_some_and(|t| t.kind == TokenKind::Newline)
+        {
+            i += 1;
+        }
+        self.tokens
+            .get(i)
+            .is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::LBrace))
+    }
+
+    fn labeled_block_ahead(&self) -> bool {
+        self.tokens
+            .get(self.pos)
+            .is_some_and(|t| t.kind == TokenKind::Identifier && !keyword(self.text(t)))
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::Colon))
+            && self.tokens.get(self.pos + 2).is_some_and(|t| {
+                matches!(t.kind, TokenKind::Symbol(Symbol::LBrace | Symbol::At))
+                    || (t.kind == TokenKind::Symbol(Symbol::Hash)
+                        && self
+                            .tokens
+                            .get(self.pos + 3)
+                            .is_some_and(|n| n.kind == TokenKind::Symbol(Symbol::LBrace)))
+                    || (t.kind == TokenKind::Identifier
+                        && matches!(self.text(t), "loop" | "while" | "for"))
+            })
+    }
+
+    pub(super) fn safe_block_continuation_ahead(&mut self, block_end: usize) -> bool {
+        let tok = self.peek();
+        match tok.kind {
+            TokenKind::Symbol(
+                Symbol::Pipe
+                | Symbol::QuestionDot
+                | Symbol::QuestionLBracket
+                | Symbol::DotStar
+                | Symbol::DotCaretAmp
+                | Symbol::DotTildeAmp
+                | Symbol::ColonColon,
+            ) => true,
+            TokenKind::Identifier if self.text(&tok) == "match" => true,
+            TokenKind::Symbol(Symbol::Dot) => {
+                let next = self.tokens.get(self.pos + 1).map(|t| t.kind);
+                next != Some(TokenKind::Symbol(Symbol::LBrace))
+                    && (next == Some(TokenKind::TupleIndex) || tok.span.start == block_end)
+            }
+            TokenKind::Symbol(
+                Symbol::Caret
+                | Symbol::Tilde
+                | Symbol::Bang
+                | Symbol::At
+                | Symbol::LParen
+                | Symbol::LBracket,
+            ) => tok.span.start == block_end,
+            TokenKind::Symbol(sym) if sym != Symbol::Minus && infix_form(sym).is_some() => true,
+            _ => false,
+        }
+    }
+
+    fn looks_like_legacy_context_record(&self) -> bool {
+        // Only used in `legacy_09_compat` mode (`zil fix --from-09`).
+        let mut i = self.pos + 1;
+        while self
+            .tokens
+            .get(i)
+            .is_some_and(|t| t.kind == TokenKind::Newline)
+        {
+            i += 1;
+        }
+        match self.tokens.get(i) {
+            Some(t) if t.kind == TokenKind::Symbol(Symbol::Ellipsis) => true,
+            Some(t) if t.kind == TokenKind::Identifier && !keyword(self.text(t)) => {
+                self.tokens.get(i + 1).is_some_and(|n| {
+                    matches!(n.kind, TokenKind::Symbol(Symbol::Colon | Symbol::Comma))
+                })
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn parse_block_primary(&mut self) -> P<Expr> {
+        let start = self.peek().span;
+        let kind = if self.labeled_block_ahead() {
+            let label = self.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Binding)?;
+            self.expect(Symbol::Colon)?;
+            if self.eat(Symbol::At) {
+                let path = self.dotted_scope_path()?;
+                self.newlines();
+                let body = self.block()?;
+                ExprKind::Merge {
+                    label: Some(label),
+                    scope: ScopeRef { path },
+                    body,
+                }
+            } else if self.eat_word("loop") {
+                self.newlines();
+                ExprKind::Loop {
+                    label: Some(label),
+                    body: self.block()?,
+                }
+            } else if self.eat_word("while") {
+                let condition = Box::new(self.condition()?);
+                self.newlines();
+                ExprKind::While {
+                    label: Some(label),
+                    condition,
+                    body: self.block()?,
+                }
+            } else if self.eat_word("for") {
+                let pattern = self.pattern()?;
+                self.expect_word("in")?;
+                let iterable = Box::new(self.expr(false)?);
+                self.newlines();
+                ExprKind::For {
+                    label: Some(label),
+                    pattern,
+                    iterable,
+                    body: self.block()?,
+                }
+            } else if self.eat(Symbol::Hash) {
+                ExprKind::MetaBlock {
+                    label: Some(label),
+                    block: self.block()?,
+                }
+            } else {
+                ExprKind::Block {
+                    label: Some(label),
+                    block: self.block()?,
+                }
+            }
+        } else if self.at(Symbol::LBrace) {
+            ExprKind::Block {
+                label: None,
+                block: self.block()?,
+            }
+        } else if self.eat_word("if") {
+            return self.parse_if_expr(start);
+        } else if self.eat_word("while") {
+            let condition = Box::new(self.condition()?);
+            self.newlines();
+            ExprKind::While {
+                label: None,
+                condition,
+                body: self.block()?,
+            }
+        } else if self.eat_word("for") {
+            let pattern = self.pattern()?;
+            self.expect_word("in")?;
+            let iterable = Box::new(self.expr(false)?);
+            self.newlines();
+            ExprKind::For {
+                label: None,
+                pattern,
+                iterable,
+                body: self.block()?,
+            }
+        } else if self.eat_word("loop") {
+            self.newlines();
+            ExprKind::Loop {
+                label: None,
+                body: self.block()?,
+            }
+        } else if self.eat_word("unsafe") {
+            self.newlines();
+            ExprKind::Unsafe(self.block()?)
+        } else if self.eat(Symbol::At) {
+            let path = self.dotted_scope_path()?;
+            self.newlines();
+            ExprKind::Merge {
+                label: None,
+                scope: ScopeRef { path },
+                body: self.block()?,
+            }
+        } else if self.at_word("sync")
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::LBrace))
+        {
+            self.bump();
+            ExprKind::SyncBlock {
+                block: self.block()?,
+            }
+        } else if self.at_word("serial")
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::At))
+        {
+            self.bump();
+            self.expect(Symbol::At)?;
+            let path = self.dotted_scope_path()?;
+            self.newlines();
+            ExprKind::SerialBlock {
+                scope: ScopeRef { path },
+                body: self.block()?,
+            }
+        } else if self.at_word("select") && self.select_brace_ahead() {
+            self.parse_select_expr()?
+        } else if self.at(Symbol::Hash)
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::LBrace))
+        {
+            self.bump();
+            ExprKind::MetaBlock {
+                label: None,
+                block: self.block()?,
+            }
+        } else {
+            return self.fail("E-PARSE-EXPRESSION", "expected a block expression");
+        };
+        Ok(Expr {
+            semantic: Default::default(),
+            kind,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_if_expr(&mut self, start: Span) -> P<Expr> {
+        let condition = Box::new(self.condition()?);
+        self.newlines();
+        let then_body = self.block()?;
+        self.newlines();
+        let else_body = if self.eat_word("else") {
+            self.newlines();
+            let else_start = self.peek().span;
+            Some(Box::new(if self.eat_word("if") {
+                self.parse_if_expr(else_start)?
+            } else {
+                let b = self.block()?;
+                let bspan = b.span;
+                Expr {
+                    semantic: Default::default(),
+                    kind: ExprKind::Block {
+                        label: None,
+                        block: b,
+                    },
+                    span: bspan,
+                }
+            }))
+        } else {
+            None
+        };
+        Ok(Expr {
+            semantic: Default::default(),
+            kind: ExprKind::If {
+                condition,
+                then_body,
+                else_body,
+            },
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_select_expr(&mut self) -> P<ExprKind> {
+        self.bump();
+        self.newlines();
+        self.expect(Symbol::LBrace)?;
+        let arms = self.scoped(false, |p| {
+            let mut arms = Vec::new();
+            if p.legacy_09_compat {
+                p.separators();
+            }
+            while !p.at(Symbol::RBrace) && p.peek().kind != TokenKind::Eof {
+                let arm_start = p.peek().span;
+                let pattern = p.pattern()?;
+                p.expect(Symbol::Eq)?;
+                p.newlines();
+                let candidate = p.expr(false)?;
+                p.expect(Symbol::FatArrow)?;
+                p.newlines();
+                let handler = p.parse_arm_expr()?;
+                if Self::is_block_ended_expr(&handler) {
+                    let _ = p.eat(Symbol::Comma);
+                } else if !p.at(Symbol::RBrace) {
+                    p.field_end()?;
+                } else {
+                    let _ = p.eat(Symbol::Comma);
+                }
+                arms.push(SelectArm {
+                    pattern,
+                    candidate,
+                    handler,
+                    span: p.span_from(arm_start),
+                });
+                if p.legacy_09_compat {
+                    p.separators();
+                }
+            }
+            p.expect(Symbol::RBrace)?;
+            Ok(arms)
+        })?;
+        Ok(ExprKind::Select { arms })
+    }
+
     fn primary(&mut self, record: bool) -> P<Expr> {
         let start = self.peek().span;
         if let Some(literal) = self.literal() {
@@ -454,40 +801,8 @@ impl Parser<'_> {
             self.quote_hole(QuoteHoleKind::Expr)?;
             return Ok(self.quote_dummy(self.span_from(start)));
         }
-        // Labeled block (`name: { ... }`) or labeled merge block (`name: @g { ... }`).
-        if self.peek().kind == TokenKind::Identifier
-            && self
-                .tokens
-                .get(self.pos + 1)
-                .is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::Colon))
-            && self
-                .tokens
-                .get(self.pos + 2)
-                .is_some_and(|t| matches!(t.kind, TokenKind::Symbol(Symbol::LBrace | Symbol::At)))
-        {
-            let label = self.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Binding)?;
-            self.expect(Symbol::Colon)?;
-            let kind = if self.eat(Symbol::At) {
-                let path = self.dotted_scope_path()?;
-                self.newlines();
-                let body = self.block(false)?;
-                ExprKind::Merge {
-                    label: Some(label),
-                    scope: ScopeRef { path },
-                    body,
-                }
-            } else {
-                let block = self.block(false)?;
-                ExprKind::Block {
-                    label: Some(label),
-                    block,
-                }
-            };
-            return Ok(Expr {
-                semantic: Default::default(),
-                kind,
-                span: self.span_from(start),
-            });
+        if self.labeled_block_ahead() {
+            return self.parse_block_primary();
         }
         let kind = if self.eat(Symbol::LParen) {
             return self.parenthesized(start);
@@ -505,7 +820,10 @@ impl Parser<'_> {
             })?;
             ExprKind::Array(values)
         } else if self.at(Symbol::LBrace) && record {
-            return self.record(None);
+            if self.legacy_09_compat && self.looks_like_legacy_context_record() {
+                return self.record(None);
+            }
+            return self.parse_block_primary();
         } else if self.eat(Symbol::Dot) {
             self.newlines();
             if self.at(Symbol::LBrace) {
@@ -516,15 +834,14 @@ impl Parser<'_> {
             ExprKind::ReceiverMember(
                 self.ident_kind(QuoteNameNamespace::Member, QuoteNameRole::Reference)?,
             )
-        } else if self.eat(Symbol::At) {
-            let path = self.dotted_scope_path()?;
-            self.newlines();
-            let body = self.block(false)?;
-            ExprKind::Merge {
-                label: None,
-                scope: ScopeRef { path },
-                body,
-            }
+        } else if self.at(Symbol::At)
+            || self.at_word("if")
+            || self.at_word("while")
+            || self.at_word("for")
+            || self.at_word("loop")
+            || self.at_word("unsafe")
+        {
+            return self.parse_block_primary();
         } else if self.eat_word("go") {
             let scope = if self.eat(Symbol::At) {
                 Some(ScopeRef {
@@ -535,79 +852,26 @@ impl Parser<'_> {
             };
             self.newlines();
             let body = if self.at(Symbol::LBrace) {
-                GoBody::Block(self.block(false)?)
+                GoBody::Block(self.block()?)
             } else {
                 GoBody::Expr(Box::new(self.expr(record)?))
             };
             ExprKind::Go { scope, body }
-        } else if record && self.at_word("select") && {
-            let mut i = self.pos + 1;
-            while self
-                .tokens
-                .get(i)
-                .is_some_and(|t| t.kind == TokenKind::Newline)
-            {
-                i += 1;
-            }
-            self.tokens
-                .get(i)
-                .is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::LBrace))
-        } {
-            self.bump();
-            self.newlines();
-            self.expect(Symbol::LBrace)?;
-            let arms = self.scoped(false, |p| {
-                let mut arms = Vec::new();
-                p.separators();
-                while !p.at(Symbol::RBrace) {
-                    let arm_start = p.peek().span;
-                    let pattern = p.pattern()?;
-                    p.expect(Symbol::Eq)?;
-                    p.newlines();
-                    let candidate = p.expr(false)?;
-                    p.expect(Symbol::FatArrow)?;
-                    p.newlines();
-                    let handler = p.arrow_body()?;
-                    p.field_end()?;
-                    arms.push(SelectArm {
-                        pattern,
-                        candidate,
-                        handler,
-                        span: p.span_from(arm_start),
-                    });
-                    p.separators();
-                }
-                p.expect(Symbol::RBrace)?;
-                Ok(arms)
-            })?;
-            ExprKind::Select { arms }
+        } else if record && self.at_word("select") && self.select_brace_ahead() {
+            self.parse_select_expr()?
         } else if record
-            && self.at_word("sync")
-            && self
-                .tokens
-                .get(self.pos + 1)
-                .is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::LBrace))
+            && ((self.at_word("sync")
+                && self
+                    .tokens
+                    .get(self.pos + 1)
+                    .is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::LBrace)))
+                || (self.at_word("serial")
+                    && self
+                        .tokens
+                        .get(self.pos + 1)
+                        .is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::At))))
         {
-            self.bump();
-            ExprKind::SyncBlock {
-                block: self.block(false)?,
-            }
-        } else if record
-            && self.at_word("serial")
-            && self
-                .tokens
-                .get(self.pos + 1)
-                .is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::At))
-        {
-            self.bump();
-            self.expect(Symbol::At)?;
-            let path = self.dotted_scope_path()?;
-            self.newlines();
-            let body = self.block(false)?;
-            ExprKind::SerialBlock {
-                scope: ScopeRef { path },
-                body,
-            }
+            return self.parse_block_primary();
         } else if self.eat_word("return") {
             let value = if self.control_expr_end_ahead() {
                 None
@@ -616,41 +880,61 @@ impl Parser<'_> {
             };
             ExprKind::Return(value)
         } else if self.eat_word("break") {
-            let label = if self.peek().kind == TokenKind::Identifier {
+            let label = if self.eat(Symbol::Colon) {
                 Some(self.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Reference)?)
+            } else if self.legacy_09_compat {
+                let next = self.peek();
+                let after = self
+                    .tokens
+                    .get(self.pos + 1)
+                    .map(|t| t.kind)
+                    .unwrap_or(TokenKind::Eof);
+                let ends_after_ident = matches!(
+                    after,
+                    TokenKind::Symbol(Symbol::Semicolon | Symbol::RBrace | Symbol::Comma)
+                        | TokenKind::Newline
+                        | TokenKind::Eof
+                );
+                if next.kind == TokenKind::Identifier
+                    && !keyword(self.text(&next))
+                    && ends_after_ident
+                {
+                    Some(self.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Reference)?)
+                } else {
+                    None
+                }
             } else {
                 None
             };
-            ExprKind::Break(label)
+            let value = if self.control_expr_end_ahead() {
+                None
+            } else {
+                Some(Box::new(self.expr(record)?))
+            };
+            ExprKind::Break { label, value }
         } else if self.eat_word("continue") {
-            let label = if self.peek().kind == TokenKind::Identifier {
+            let label = if self.eat(Symbol::Colon) {
+                Some(self.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Reference)?)
+            } else if self.peek().kind == TokenKind::Identifier {
+                if !self.legacy_09_compat {
+                    return self.fail(
+                        "E-PARSE-LEGACY-LABEL-REF",
+                        "label references require a leading colon: write `continue :label;`",
+                    );
+                }
                 Some(self.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Reference)?)
             } else {
                 None
             };
             ExprKind::Continue(label)
-        } else if self.eat_word("if") {
-            let condition = self.expr(false)?;
-            self.newlines();
-            self.expect(Symbol::LBrace)?;
-            self.newlines();
-            let then_value = self.scoped(false, |p| p.expr(true))?;
-            self.newlines();
-            self.expect(Symbol::RBrace)?;
-            self.newlines();
-            self.expect_word("else")?;
-            self.newlines();
-            self.expect(Symbol::LBrace)?;
-            self.newlines();
-            let else_value = self.scoped(false, |p| p.expr(true))?;
-            self.newlines();
-            self.expect(Symbol::RBrace)?;
-            ExprKind::If {
-                condition: Box::new(condition),
-                then_value: Box::new(then_value),
-                else_value: Box::new(else_value),
+        } else if self.at(Symbol::Hash) {
+            let hash_end = self.bump().span.end;
+            if self.peek().span.start != hash_end {
+                return self.fail(
+                    "E-PARSE-HASH-DISPATCH",
+                    "expression `#` must be immediately followed by `(`, `{`, or an extension name `#name { ... }`",
+                );
             }
-        } else if self.eat(Symbol::Hash) {
             if self.at(Symbol::LBracket) {
                 return self.fail(
                     "E-PARSE-ATTRIBUTE-ATTACHMENT",
@@ -673,7 +957,10 @@ impl Parser<'_> {
                 })?;
                 ExprKind::MetaEval(Box::new(value))
             } else if self.at(Symbol::LBrace) {
-                ExprKind::MetaBlock(self.block(false)?)
+                ExprKind::MetaBlock {
+                    label: None,
+                    block: self.block()?,
+                }
             } else if self.peek().kind == TokenKind::Identifier {
                 let path = self.qualified()?;
                 let tree = self.token_tree()?;
@@ -898,7 +1185,10 @@ impl Parser<'_> {
                     arguments,
                     span: self.span_from(step_start),
                 }
-            } else if self.eat(Symbol::Bang) {
+            } else if self.peek().kind == TokenKind::Symbol(Symbol::Bang)
+                && self.peek().span.start == prev_end
+            {
+                self.bump();
                 ChainStep::Propagate {
                     span: self.span_from(step_start),
                 }
@@ -932,7 +1222,10 @@ impl Parser<'_> {
                     unique: true,
                     span: self.span_from(step_start),
                 }
-            } else if self.eat(Symbol::At) {
+            } else if self.peek().kind == TokenKind::Symbol(Symbol::At)
+                && self.peek().span.start == prev_end
+            {
+                self.bump();
                 let sigil_end = self.last.end;
                 let scope = self.adjacent_scope_ref(sigil_end)?;
                 ChainStep::Place {
@@ -954,7 +1247,7 @@ impl Parser<'_> {
             span: self.span_from(start),
         })
     }
-    fn postfix(&mut self, mut object: Expr, record: bool) -> P<Expr> {
+    pub(super) fn postfix(&mut self, mut object: Expr, record: bool) -> P<Expr> {
         let mut chain_depth = 0usize;
         loop {
             if chain_depth >= self.limits.max_call_depth {
@@ -1008,7 +1301,10 @@ impl Parser<'_> {
                     expr: Box::new(object),
                     unique: true,
                 }
-            } else if self.eat(Symbol::At) {
+            } else if self.peek().kind == TokenKind::Symbol(Symbol::At)
+                && self.peek().span.start == obj_end
+            {
+                self.bump();
                 let sigil_end = self.last.end;
                 let scope = self.adjacent_scope_ref(sigil_end)?;
                 ExprKind::Place {
@@ -1041,7 +1337,9 @@ impl Parser<'_> {
                         index: first.expect("non-slice index is parsed"),
                     }
                 }
-            } else if self.at(Symbol::Bang) {
+            } else if self.peek().kind == TokenKind::Symbol(Symbol::Bang)
+                && self.peek().span.start == obj_end
+            {
                 if expression_path(&object).is_some()
                     && self
                         .tokens

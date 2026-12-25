@@ -119,7 +119,8 @@ struct BasicBlock<'t> {
 
 struct LoopFrame {
     break_to: BbId,
-    continue_to: BbId,
+    continue_to: Option<BbId>,
+    dest: Option<SlotId>,
     defer_depth: usize,
 }
 
@@ -897,7 +898,33 @@ impl<'c, 'a, 't> CfgBuilder<'c, 'a, 't> {
                 self.const_slot(ScopeProv::Unassigned)
             }
 
+            ExprKind::LabeledBlock(body) => {
+                let res = self.const_slot(ScopeProv::Unassigned);
+                if self.cur.is_some() {
+                    let exit = self.new_block();
+                    self.loops.push(LoopFrame {
+                        break_to: exit,
+                        continue_to: None,
+                        dest: Some(res),
+                        defer_depth: self.defer_frames.len(),
+                    });
+                    let bv = self.lower_expr(body);
+                    if self.cur.is_some() && !self.types.is_never(body.ty) {
+                        self.emit(CfgOp::Copy { dst: res, src: bv });
+                    }
+                    self.loops.pop();
+                    self.goto(exit);
+                    self.cur = if self.blocks.iter().any(|b| b.succs.contains(&exit)) {
+                        Some(exit)
+                    } else {
+                        None
+                    };
+                }
+                res
+            }
+
             ExprKind::Loop(body) => {
+                let res = self.const_slot(ScopeProv::Unassigned);
                 if self.cur.is_some() {
                     let head = self.new_block();
                     let exit = self.new_block();
@@ -905,7 +932,8 @@ impl<'c, 'a, 't> CfgBuilder<'c, 'a, 't> {
                     self.cur = Some(head);
                     self.loops.push(LoopFrame {
                         break_to: exit,
-                        continue_to: head,
+                        continue_to: Some(head),
+                        dest: Some(res),
                         defer_depth: self.defer_frames.len(),
                     });
                     self.enter_defer_frame();
@@ -919,7 +947,7 @@ impl<'c, 'a, 't> CfgBuilder<'c, 'a, 't> {
                         None
                     };
                 }
-                self.const_slot(ScopeProv::Unassigned)
+                res
             }
 
             ExprKind::While { cond, body } => {
@@ -937,7 +965,8 @@ impl<'c, 'a, 't> CfgBuilder<'c, 'a, 't> {
                     self.cur = Some(body_bb);
                     self.loops.push(LoopFrame {
                         break_to: exit,
-                        continue_to: head,
+                        continue_to: Some(head),
+                        dest: None,
                         defer_depth: self.defer_frames.len(),
                     });
                     self.enter_defer_frame();
@@ -954,13 +983,34 @@ impl<'c, 'a, 't> CfgBuilder<'c, 'a, 't> {
                 self.const_slot(ScopeProv::Unassigned)
             }
 
-            ExprKind::Break(up) | ExprKind::Continue(up) => {
+            ExprKind::Break(up, val_opt) => {
                 if let Some(idx) = self.loops.len().checked_sub(1 + *up) {
-                    let (depth, target) = if matches!(e.kind, ExprKind::Break(_)) {
-                        (self.loops[idx].defer_depth, self.loops[idx].break_to)
-                    } else {
-                        (self.loops[idx].defer_depth, self.loops[idx].continue_to)
-                    };
+                    let (depth, target, dest) = (
+                        self.loops[idx].defer_depth,
+                        self.loops[idx].break_to,
+                        self.loops[idx].dest,
+                    );
+                    if let Some(v) = val_opt {
+                        let vs = self.lower_expr(v);
+                        if let Some(dst) = dest
+                            && self.cur.is_some()
+                        {
+                            self.emit(CfgOp::Copy { dst, src: vs });
+                        }
+                    }
+                    self.unwind_defers_to(depth);
+                    self.goto(target);
+                } else {
+                    self.cur = None;
+                }
+                self.const_slot(ScopeProv::Unassigned)
+            }
+
+            ExprKind::Continue(up) => {
+                if let Some(idx) = self.loops.len().checked_sub(1 + *up)
+                    && let Some(target) = self.loops[idx].continue_to
+                {
+                    let depth = self.loops[idx].defer_depth;
                     self.unwind_defers_to(depth);
                     self.goto(target);
                 } else {
@@ -1711,7 +1761,6 @@ fn writeback_expr(
         | ExprKind::FnRef { .. }
         | ExprKind::ForeignRef(_)
         | ExprKind::ClosureFnRef(_)
-        | ExprKind::Break(_)
         | ExprKind::Continue(_)
         | ExprKind::Trap => {}
 
@@ -1741,9 +1790,12 @@ fn writeback_expr(
         | ExprKind::UnionInject { value: x }
         | ExprKind::Try(x)
         | ExprKind::CtEval(x)
+        | ExprKind::LabeledBlock(x)
         | ExprKind::Loop(x) => writeback_expr(items, x, calls, derefs),
 
-        ExprKind::TaskTryReserve { group: opt, .. } | ExprKind::Return(opt) => {
+        ExprKind::TaskTryReserve { group: opt, .. }
+        | ExprKind::Return(opt)
+        | ExprKind::Break(_, opt) => {
             if let Some(x) = opt {
                 writeback_expr(items, x, calls, derefs);
             }

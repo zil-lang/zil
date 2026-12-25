@@ -358,7 +358,7 @@ impl Parser<'_> {
                 TypeKind::MetaEval(Box::new(value))
             } else if self.at(Symbol::LBrace) {
                 self.type_meta_candidate = true;
-                TypeKind::MetaBlock(self.block(false)?)
+                TypeKind::MetaBlock(self.block()?)
             } else if self.peek().kind == TokenKind::Identifier || self.at(Symbol::Question) {
                 let bounds = self.anonymous_bounds()?;
                 TypeKind::AnonymousBound(bounds)
@@ -375,6 +375,13 @@ impl Parser<'_> {
                 callable_kind
             } else {
                 let args = self.nominal_type_args(&path)?;
+                if !self.legacy_09_compat && path.len() == 1 && path[0] == "void" && args.is_empty()
+                {
+                    return self.fail(
+                        "E-PARSE-RETIRED-VOID",
+                        "`void` type has been replaced by `()` (FFI raw pointers still use `c_void`; run `zil fix` to migrate)",
+                    );
+                }
                 TypeKind::Named { path, args }
             }
         };

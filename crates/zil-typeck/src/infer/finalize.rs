@@ -785,7 +785,6 @@ impl Finalizer<'_, '_> {
             | ExprKind::ClosureFnRef(_)
             | ExprKind::ScopeArenaReset { .. }
             | ExprKind::PoolNew
-            | ExprKind::Break(_)
             | ExprKind::Continue(_)
             | ExprKind::Trap => {}
             ExprKind::ScopeArenaNew { addr } => {
@@ -1088,12 +1087,12 @@ impl Finalizer<'_, '_> {
                     }
                 }
             }
-            ExprKind::Loop(body) => self.expr(body),
+            ExprKind::Loop(body) | ExprKind::LabeledBlock(body) => self.expr(body),
             ExprKind::While { cond, body } => {
                 self.expr(cond);
                 self.expr(body);
             }
-            ExprKind::Return(v) => {
+            ExprKind::Return(v) | ExprKind::Break(_, v) => {
                 if let Some(v) = v {
                     self.expr(v);
                 }
@@ -1156,7 +1155,6 @@ pub(super) fn expr_contains_suspend(e: &Expr) -> bool {
         | ExprKind::ScopeArenaNew { .. }
         | ExprKind::ScopeArenaReset { .. }
         | ExprKind::PoolNew
-        | ExprKind::Break(_)
         | ExprKind::Continue(_)
         | ExprKind::Trap => false,
         ExprKind::Field { base, .. }
@@ -1184,6 +1182,7 @@ pub(super) fn expr_contains_suspend(e: &Expr) -> bool {
         | ExprKind::ErrorInject { value: base, .. }
         | ExprKind::UnionInject { value: base }
         | ExprKind::CtEval(base)
+        | ExprKind::LabeledBlock(base)
         | ExprKind::Loop(base) => expr_contains_suspend(base),
         ExprKind::SliceBorrow {
             place, start, end, ..
@@ -1260,7 +1259,9 @@ pub(super) fn expr_contains_suspend(e: &Expr) -> bool {
             args,
             ..
         } => expr_contains_suspend(callee) || args.iter().any(expr_contains_suspend),
-        ExprKind::Return(v) => v.as_deref().is_some_and(expr_contains_suspend),
+        ExprKind::Return(v) | ExprKind::Break(_, v) => {
+            v.as_deref().is_some_and(expr_contains_suspend)
+        }
         ExprKind::If {
             cond,
             then,
@@ -1356,9 +1357,10 @@ pub(super) fn unwrap_local_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::If { .. }
         | ExprKind::Match { .. }
         | ExprKind::Block(_)
+        | ExprKind::LabeledBlock(_)
         | ExprKind::Loop(_)
         | ExprKind::While { .. }
-        | ExprKind::Break(_)
+        | ExprKind::Break(_, _)
         | ExprKind::Continue(_)
         | ExprKind::Trap
         | ExprKind::Return(_)
@@ -1441,9 +1443,10 @@ pub(super) fn unwrap_local_or_borrow_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::If { .. }
         | ExprKind::Match { .. }
         | ExprKind::Block(_)
+        | ExprKind::LabeledBlock(_)
         | ExprKind::Loop(_)
         | ExprKind::While { .. }
-        | ExprKind::Break(_)
+        | ExprKind::Break(_, _)
         | ExprKind::Continue(_)
         | ExprKind::Trap
         | ExprKind::Return(_)
@@ -1490,7 +1493,6 @@ pub(super) fn expr_any(e: &Expr, pred: &mut impl FnMut(&Expr) -> bool) -> bool {
         | ExprKind::ScopeArenaReset { .. }
         | ExprKind::TaskScopeNew
         | ExprKind::PoolNew
-        | ExprKind::Break(_)
         | ExprKind::Continue(_)
         | ExprKind::Trap => false,
         ExprKind::Go { captures, .. } => captures.iter().any(|c| expr_any(c, pred)),
@@ -1532,6 +1534,7 @@ pub(super) fn expr_any(e: &Expr, pred: &mut impl FnMut(&Expr) -> bool) -> bool {
         | ExprKind::ErrorInject { value: base, .. }
         | ExprKind::UnionInject { value: base }
         | ExprKind::CtEval(base)
+        | ExprKind::LabeledBlock(base)
         | ExprKind::Loop(base) => expr_any(base, pred),
         ExprKind::SliceBorrow {
             place, start, end, ..
@@ -1593,7 +1596,9 @@ pub(super) fn expr_any(e: &Expr, pred: &mut impl FnMut(&Expr) -> bool) -> bool {
             place: base,
             value: index,
         } => expr_any(base, pred) || expr_any(index, pred),
-        ExprKind::Return(v) => v.as_deref().is_some_and(|x| expr_any(x, pred)),
+        ExprKind::Return(v) | ExprKind::Break(_, v) => {
+            v.as_deref().is_some_and(|x| expr_any(x, pred))
+        }
         ExprKind::Adt { fields, .. }
         | ExprKind::Tuple(fields)
         | ExprKind::Array(fields)
@@ -1727,7 +1732,7 @@ pub(super) fn propagate_tainted_locals(
                     walk(eb, tainted, may_suspend);
                 }
             }
-            ExprKind::Loop(body) => walk(body, tainted, may_suspend),
+            ExprKind::Loop(body) | ExprKind::LabeledBlock(body) => walk(body, tainted, may_suspend),
             ExprKind::While { cond, body } => {
                 walk(cond, tainted, may_suspend);
                 walk(body, tainted, may_suspend);
@@ -1795,10 +1800,14 @@ pub(super) fn propagate_tainted_locals(
             | ExprKind::CtEval(_)
             | ExprKind::Tuple(_)
             | ExprKind::Array(_)
-            | ExprKind::Break(_)
             | ExprKind::Continue(_)
             | ExprKind::Trap
             | ExprKind::Return(_) => {}
+            ExprKind::Break(_, opt) => {
+                if let Some(v) = opt {
+                    walk(v, tainted, may_suspend);
+                }
+            }
         }
     }
     walk(e, tainted, &mut may_suspend);
@@ -1883,9 +1892,10 @@ pub(super) fn local_is_called(e: &Expr, target: LocalId) -> bool {
         | ExprKind::If { .. }
         | ExprKind::Match { .. }
         | ExprKind::Block(_)
+        | ExprKind::LabeledBlock(_)
         | ExprKind::Loop(_)
         | ExprKind::While { .. }
-        | ExprKind::Break(_)
+        | ExprKind::Break(_, _)
         | ExprKind::Continue(_)
         | ExprKind::Trap
         | ExprKind::Return(_)
@@ -1964,9 +1974,10 @@ pub(super) fn unwrap_capture_ref(e: &Expr) -> Option<u32> {
         | ExprKind::If { .. }
         | ExprKind::Match { .. }
         | ExprKind::Block(_)
+        | ExprKind::LabeledBlock(_)
         | ExprKind::Loop(_)
         | ExprKind::While { .. }
-        | ExprKind::Break(_)
+        | ExprKind::Break(_, _)
         | ExprKind::Continue(_)
         | ExprKind::Trap
         | ExprKind::Return(_)
@@ -2040,6 +2051,7 @@ pub(super) fn expr_declares_local(e: &Expr, target: LocalId) -> bool {
         }
         ExprKind::TaskScopeNew => false,
         ExprKind::Loop(inner)
+        | ExprKind::LabeledBlock(inner)
         | ExprKind::ScopeMerge { body: inner, .. }
         | ExprKind::ForClose { body: inner, .. }
         | ExprKind::UnsafeBlock(inner)
@@ -2065,7 +2077,8 @@ pub(super) fn expr_declares_local(e: &Expr, target: LocalId) -> bool {
         | ExprKind::UnsizeDyn { expr: inner, .. }
         | ExprKind::Field { base: inner, .. }
         | ExprKind::TupleField { base: inner, .. }
-        | ExprKind::Return(Some(inner)) => expr_declares_local(inner, target),
+        | ExprKind::Return(Some(inner))
+        | ExprKind::Break(_, Some(inner)) => expr_declares_local(inner, target),
         ExprKind::Binary { lhs, rhs, .. }
         | ExprKind::Logical { lhs, rhs, .. }
         | ExprKind::Index {
@@ -2158,7 +2171,7 @@ pub(super) fn expr_declares_local(e: &Expr, target: LocalId) -> bool {
         | ExprKind::ScopeArenaNew { .. }
         | ExprKind::ScopeArenaReset { .. }
         | ExprKind::PoolNew
-        | ExprKind::Break(_)
+        | ExprKind::Break(_, None)
         | ExprKind::Continue(_)
         | ExprKind::Trap
         | ExprKind::Return(None) => false,
@@ -2240,10 +2253,10 @@ pub(super) fn value_is_consumed(
                     || walk(callee, aliases, root_local, root_cap)
                     || args.iter().any(|a| walk(a, aliases, root_local, root_cap))
             }
-            ExprKind::Return(Some(v)) => {
+            ExprKind::Return(Some(v)) | ExprKind::Break(_, Some(v)) => {
                 is_alias(v, aliases) || walk(v, aliases, root_local, root_cap)
             }
-            ExprKind::Return(None) => false,
+            ExprKind::Return(None) | ExprKind::Break(_, None) => false,
             ExprKind::ErrorInject { value, .. }
             | ExprKind::UnionInject { value }
             | ExprKind::ScopePlace { value, .. }
@@ -2342,6 +2355,7 @@ pub(super) fn value_is_consumed(
             }
             ExprKind::TaskScopeNew => false,
             ExprKind::Loop(inner)
+            | ExprKind::LabeledBlock(inner)
             | ExprKind::ScopeMerge { body: inner, .. }
             | ExprKind::ForClose { body: inner, .. }
             | ExprKind::UnsafeBlock(inner)
@@ -2411,7 +2425,6 @@ pub(super) fn value_is_consumed(
             | ExprKind::ScopeArenaNew { .. }
             | ExprKind::ScopeArenaReset { .. }
             | ExprKind::PoolNew
-            | ExprKind::Break(_)
             | ExprKind::Continue(_)
             | ExprKind::Trap => false,
         }
@@ -2646,6 +2659,7 @@ fn expr_suspends_inner(
         | ExprKind::UnionInject { value: x }
         | ExprKind::Try(x)
         | ExprKind::CtEval(x)
+        | ExprKind::LabeledBlock(x)
         | ExprKind::Loop(x) => {
             expr_suspends_inner(x, items, types, fn_susp, cl_susp, include_trait_impls)
         }
@@ -2720,7 +2734,7 @@ fn expr_suspends_inner(
                 expr_suspends_inner(x, items, types, fn_susp, cl_susp, include_trait_impls)
             }
         }),
-        ExprKind::Return(opt) => opt.as_deref().is_some_and(|x| {
+        ExprKind::Return(opt) | ExprKind::Break(_, opt) => opt.as_deref().is_some_and(|x| {
             expr_suspends_inner(x, items, types, fn_susp, cl_susp, include_trait_impls)
         }),
         ExprKind::Lit(_)
@@ -2734,7 +2748,6 @@ fn expr_suspends_inner(
         | ExprKind::ScopeArenaNew { .. }
         | ExprKind::ScopeArenaReset { .. }
         | ExprKind::PoolNew
-        | ExprKind::Break(_)
         | ExprKind::Continue(_)
         | ExprKind::Trap => false,
     }
@@ -2954,6 +2967,7 @@ pub(crate) fn compute_may_suspend_for_cancel_with_seeds(
             | ExprKind::UnionInject { value: x }
             | ExprKind::Try(x)
             | ExprKind::CtEval(x)
+            | ExprKind::LabeledBlock(x)
             | ExprKind::Loop(x) => expr_may_susp(x, items, types, fn_susp, cl_susp),
             ExprKind::SliceBorrow {
                 place, start, end, ..
@@ -3010,7 +3024,7 @@ pub(crate) fn compute_may_suspend_for_cancel_with_seeds(
                 Stmt::Let { init, .. } => expr_may_susp(init, items, types, fn_susp, cl_susp),
                 Stmt::Expr(x) | Stmt::Defer(x) => expr_may_susp(x, items, types, fn_susp, cl_susp),
             }),
-            ExprKind::Return(opt) => opt
+            ExprKind::Return(opt) | ExprKind::Break(_, opt) => opt
                 .as_deref()
                 .is_some_and(|x| expr_may_susp(x, items, types, fn_susp, cl_susp)),
             ExprKind::Lit(_)
@@ -3024,7 +3038,6 @@ pub(crate) fn compute_may_suspend_for_cancel_with_seeds(
             | ExprKind::ScopeArenaNew { .. }
             | ExprKind::ScopeArenaReset { .. }
             | ExprKind::PoolNew
-            | ExprKind::Break(_)
             | ExprKind::Continue(_)
             | ExprKind::Trap => false,
         }
@@ -3292,6 +3305,7 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             | ExprKind::UnionInject { value: x }
             | ExprKind::Try(x)
             | ExprKind::CtEval(x)
+            | ExprKind::LabeledBlock(x)
             | ExprKind::Loop(x) => {
                 check_defer_expr(x, items, types, fn_susp, cl_susp, diags);
             }
@@ -3358,7 +3372,7 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
                     }
                 }
             }
-            ExprKind::Return(opt) => {
+            ExprKind::Return(opt) | ExprKind::Break(_, opt) => {
                 if let Some(x) = opt {
                     check_defer_expr(x, items, types, fn_susp, cl_susp, diags);
                 }
@@ -3374,7 +3388,6 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             | ExprKind::ScopeArenaNew { .. }
             | ExprKind::ScopeArenaReset { .. }
             | ExprKind::PoolNew
-            | ExprKind::Break(_)
             | ExprKind::Continue(_)
             | ExprKind::Trap => {}
         }
@@ -3431,7 +3444,9 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
                     walk_for_defers(&arm.body, items, types, fn_susp, cl_susp, diags);
                 }
             }
-            ExprKind::Loop(x) => walk_for_defers(x, items, types, fn_susp, cl_susp, diags),
+            ExprKind::Loop(x) | ExprKind::LabeledBlock(x) => {
+                walk_for_defers(x, items, types, fn_susp, cl_susp, diags)
+            }
             ExprKind::While { cond, body } => {
                 walk_for_defers(cond, items, types, fn_susp, cl_susp, diags);
                 walk_for_defers(body, items, types, fn_susp, cl_susp, diags);
@@ -3499,13 +3514,17 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             | ExprKind::CtEval(_)
             | ExprKind::Tuple(_)
             | ExprKind::Array(_)
-            | ExprKind::Break(_)
             | ExprKind::Continue(_)
             | ExprKind::Trap
             | ExprKind::Return(_)
             | ExprKind::Assign { .. }
             | ExprKind::Swap { .. }
             | ExprKind::Replace { .. } => {}
+            ExprKind::Break(_, opt) => {
+                if let Some(x) = opt {
+                    walk_for_defers(x, items, types, fn_susp, cl_susp, diags);
+                }
+            }
         }
     }
 

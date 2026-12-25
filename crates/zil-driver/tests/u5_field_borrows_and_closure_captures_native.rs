@@ -141,60 +141,60 @@ struct Pair<@a, @b> {
 }
 
 struct Session<@a, @b> {
-    bytes: Vec<u8>
-    reader: i32^a
-    writer: i32~b
+    bytes: Vec<u8>,
+    reader: i32^a,
+    writer: i32~b,
 }
 
 fn make_session<@a, @b>(reader: i32^a, writer: i32~b) -> Session<@a, @b> {
-    var bytes: Vec<u8> = Vec.new()
-    let _ = bytes.reserve(4)
-    bytes.push(1u8)
-    bytes.push(2u8)
+    var bytes: Vec<u8> = Vec.new();
+    let _ = bytes.reserve(4);
+    bytes.push(1u8);
+    bytes.push(2u8);
     return Session::<@a, @b> {
         bytes: bytes,
         reader: reader,
         writer: writer,
-    }
+    };
 }
 
 fn main() -> i32 {
     // 1. Struct with two independent shared borrows: overwriting `first` releases `x`.
-    var x: i32 = 10
-    let y: i32 = 7
-    let z: i32 = 3
-    var p = Pair::<@_, @_> { first: x^, second: y^ }
-    p.first = z^
+    var x: i32 = 10;
+    let y: i32 = 7;
+    let z: i32 = 3;
+    var p = Pair::<@_, @_> { first: x^, second: y^ };
+    p.first = z^;
     // `x` is no longer borrowed by `p`, while `p.second` still borrows `y`.
-    x += 5
-    let s1 = p.first.* + p.second.* + x // 3 + 7 + 15 = 25
+    x += 5;
+    let s1 = p.first.* + p.second.* + x; // 3 + 7 + 15 = 25
 
     // 2. Struct with owned Vec<u8> + shared & exclusive borrowed fields.
-    var a: i32 = 4
-    var b: i32 = 6
-    let c: i32 = 2
-    var s2: i32 = 0
+    var a: i32 = 4;
+    var b: i32 = 6;
+    let c: i32 = 2;
+    var s2: i32 = 0;
     if true {
-        var sess = make_session(a^, b~)
-        sess.reader = c^
+        var sess = make_session(a^, b~);
+        sess.reader = c^;
         // `a` is released by overwriting `sess.reader`, while `sess.writer` stays live!
-        a += 8
-        sess.writer.* += 3
-        let blen: i32 = if sess.bytes.len() == 2 { 2 } else { 0 }
-        s2 = sess.reader.* + a + blen // 2 + 12 + 2 = 16
+        a += 8;
+        sess.writer.* += 3;
+        let blen: i32 = if sess.bytes.len() == 2 { 2 } else { 0 };
+        s2 = sess.reader.* + a + blen; // 2 + 12 + 2 = 16
     }
 
     // 3. Tuple of two borrows: overwriting `.0` releases `u` while `.1` stays live.
-    var u: i32 = 1
-    let v: i32 = 2
-    let w: i32 = 3
-    var tup = (u^, v^)
-    tup.0 = w^
-    u += 4
-    let s3 = tup.0.* + tup.1.* + u // 3 + 2 + 5 = 10
+    var u: i32 = 1;
+    let v: i32 = 2;
+    let w: i32 = 3;
+    var tup = (u^, v^);
+    tup.0 = w^;
+    u += 4;
+    let s3 = tup.0.* + tup.1.* + u; // 3 + 2 + 5 = 10
 
     // s1 (25) + s2 (16) + b (9) + s3 (10) = 60
-    return s1 + s2 + b + s3
+    return s1 + s2 + b + s3;
 }
 "#;
     let entry = write_source(&dir, "pos.zil", pos_src);
@@ -212,15 +212,15 @@ struct Pair<@a, @b> {
 }
 
 fn bad<@a>(ext: i32^a) -> Pair<@a, @a> {
-    let local_val: i32 = 99
-    let p = Pair::<@_, @_> { first: ext, second: local_val^ }
-    return p
+    let local_val: i32 = 99;
+    let p = Pair::<@_, @_> { first: ext, second: local_val^ };
+    return p;
 }
 
 fn main() -> i32 {
-    let x: i32 = 1
-    let _p = bad(x^)
-    return 0
+    let x: i32 = 1;
+    let _p = bad(x^);
+    return 0;
 }
 "#,
         "E-SAFETY",
@@ -238,13 +238,13 @@ struct Pair<@a, @b> {
 }
 
 fn main() -> i32 {
-    var x: i32 = 10
-    var y: i32 = 20
-    let z: i32 = 30
-    var p = Pair::<@_, @_> { first: x^, second: y^ }
-    p.first = z^
-    y += 1
-    return p.first.* + p.second.*
+    var x: i32 = 10;
+    var y: i32 = 20;
+    let z: i32 = 30;
+    var p = Pair::<@_, @_> { first: x^, second: y^ };
+    p.first = z^;
+    y += 1;
+    return p.first.* + p.second.*;
 }
 "#,
         "E-SAFETY",
@@ -261,109 +261,109 @@ struct DropCounter {
 
 impl Drop for DropCounter {
     fn drop(self~) {
-        let _ = self.delta
+        let _ = self.delta;
     }
 }
 
 struct Token {
-    dc: DropCounter
-    weight: i32
+    dc: DropCounter,
+    weight: i32,
 }
 
 fn consume_bytes(b: Vec<u8>) -> i32 {
     if b.len() == 3 {
-        return 3
+        return 3;
     }
-    return 0
+    return 0;
 }
 
 fn consume_store(s: Vec<Token>) -> i32 {
     if s.len() == 2 {
-        return 2
+        return 2;
     }
-    return 0
+    return 0;
 }
 
 fn consume_token(t: Token) -> i32 {
-    return t.weight
+    return t.weight;
 }
 
 fn consume_dc(d: DropCounter) -> i32 {
-    return d.delta
+    return d.delta;
 }
 
 fn call_fn<F: Fn^() -> i32>(f: F^) -> i32 {
-    return f() + f()
+    return f() + f();
 }
 
 fn call_fn_mut<F: Fn~() -> i32>(f: F~) -> i32 {
-    let a = f()
-    let b = f()
-    return a + b
+    let a = f();
+    let b = f();
+    return a + b;
 }
 
 fn call_fn_once<F: Fn() -> i32>(f: F) -> i32 {
-    return f()
+    return f();
 }
 
 fn main() -> i32 {
     // 1. Read-only capture of `var` outer local: two read-only closures + direct read coexist!
-    var count: i32 = 10
-    let r1 = () -> i32 => count + 1
-    let r2 = () -> i32 => count + 2
-    let ro_sum = count + call_fn(r1^) + call_fn(r2^) // 10 + 22 + 24 = 56
+    var count: i32 = 10;
+    let r1 = () -> i32 => count + 1;
+    let r2 = () -> i32 => count + 2;
+    let ro_sum = count + call_fn(r1^) + call_fn(r2^); // 10 + 22 + 24 = 56
     // After read-only closures end (NLL), `count` can be mutated again.
-    count += 5
+    count += 5;
 
     // 2. Read-only capture of `var` Vec<u8> via `.len()`.
-    var ro_buf: Vec<u8> = Vec.new()
-    let _ = ro_buf.reserve(4)
-    ro_buf.push(10u8)
-    ro_buf.push(20u8)
-    let rb = () -> i32 => if ro_buf.len() == 2 { 2 } else { 0 }
-    let direct_len: i32 = if ro_buf.len() == 2 { 2 } else { 0 }
-    let buf_ro_sum = direct_len + call_fn(rb^) // 2 + 4 = 6
+    var ro_buf: Vec<u8> = Vec.new();
+    let _ = ro_buf.reserve(4);
+    ro_buf.push(10u8);
+    ro_buf.push(20u8);
+    let rb = () -> i32 => if ro_buf.len() == 2 { 2 } else { 0 };
+    let direct_len: i32 = if ro_buf.len() == 2 { 2 } else { 0 };
+    let buf_ro_sum = direct_len + call_fn(rb^); // 2 + 4 = 6
 
     // 3. FnMut closure mutating a `var` outer local.
-    var acc: i32 = 1
+    var acc: i32 = 1;
     var mut_c = () -> i32 => {
-        acc += 3
-        return acc
-    }
-    let mut_sum = call_fn_mut(mut_c~) // 4 + 7 = 11
+        acc += 3;
+        return acc;
+    };
+    let mut_sum = call_fn_mut(mut_c~); // 4 + 7 = 11
 
     // 4. Non-`move` closure consuming an owned `Vec<u8>` (`FnOnce`).
-    var owned_buf: Vec<u8> = Vec.new()
-    let _ = owned_buf.reserve(4)
-    owned_buf.push(1u8)
-    owned_buf.push(2u8)
-    owned_buf.push(3u8)
-    let once_buf = () -> i32 => consume_bytes(owned_buf)
-    let once_buf_val = call_fn_once(once_buf) // 3
+    var owned_buf: Vec<u8> = Vec.new();
+    let _ = owned_buf.reserve(4);
+    owned_buf.push(1u8);
+    owned_buf.push(2u8);
+    owned_buf.push(3u8);
+    let once_buf = () -> i32 => consume_bytes(owned_buf);
+    let once_buf_val = call_fn_once(once_buf); // 3
 
     // 5. Non-`move` closure consuming an owned `Vec<Token>` (`FnOnce`) with deterministic Drop.
-    var owned_store: Vec<Token> = Vec.new()
-    let _ = owned_store.reserve(2)
-    owned_store.push(Token { dc: DropCounter { delta: 1 }, weight: 7 })
-    owned_store.push(Token { dc: DropCounter { delta: 2 }, weight: 8 })
-    let once_store = () -> i32 => consume_store(owned_store)
-    let once_store_val = call_fn_once(once_store) // 2
+    var owned_store: Vec<Token> = Vec.new();
+    let _ = owned_store.reserve(2);
+    owned_store.push(Token { dc: DropCounter { delta: 1 }, weight: 7 });
+    owned_store.push(Token { dc: DropCounter { delta: 2 }, weight: 8 });
+    let once_store = () -> i32 => consume_store(owned_store);
+    let once_store_val = call_fn_once(once_store); // 2
 
     // 6. Nested closure consuming an outer captured owned struct.
-    let tok = Token { dc: DropCounter { delta: 3 }, weight: 9 }
+    let tok = Token { dc: DropCounter { delta: 3 }, weight: 9 };
     let outer_once = () -> i32 => {
-        let inner_once = () -> i32 => consume_token(tok)
-        return call_fn_once(inner_once)
-    }
-    let nested_val = call_fn_once(outer_once) // 9
+        let inner_once = () -> i32 => consume_token(tok);
+        return call_fn_once(inner_once);
+    };
+    let nested_val = call_fn_once(outer_once); // 9
 
     // 7. Non-`move` closure consuming `cap.field` (`FnOnce`).
-    let tok2 = Token { dc: DropCounter { delta: 4 }, weight: 1 }
-    let give_field_once = () -> i32 => consume_dc(tok2.dc)
-    let give_field_val = call_fn_once(give_field_once) // 4
+    let tok2 = Token { dc: DropCounter { delta: 4 }, weight: 1 };
+    let give_field_once = () -> i32 => consume_dc(tok2.dc);
+    let give_field_val = call_fn_once(give_field_once); // 4
 
     // 56 + 15 + 6 + 11 + 3 + 2 + 9 + 4 = 106
-    return ro_sum + count + buf_ro_sum + mut_sum + once_buf_val + once_store_val + nested_val + give_field_val
+    return ro_sum + count + buf_ro_sum + mut_sum + once_buf_val + once_store_val + nested_val + give_field_val;
 }
 "#;
     let entry = write_source(&dir, "pos.zil", pos_src);
@@ -376,10 +376,10 @@ fn main() -> i32 {
         "neg_mutate_var_while_ro_closure_live",
         r#"
 fn main() -> i32 {
-    var x: i32 = 10
-    let c = () -> i32 => x + 1
-    x = 20
-    return c()
+    var x: i32 = 10;
+    let c = () -> i32 => x + 1;
+    x = 20;
+    return c();
 }
 "#,
         "E-SAFETY",
@@ -392,19 +392,19 @@ fn main() -> i32 {
         r#"
 fn consume_bytes(b: Vec<u8>) -> i32 {
     if b.len() == 1 {
-        return 1
+        return 1;
     }
-    return 0
+    return 0;
 }
 
 fn main() -> i32 {
-    var buf: Vec<u8> = Vec.new()
-    let _ = buf.reserve(2)
-    buf.push(1u8)
-    let c = () -> i32 => consume_bytes(buf)
-    let a = c()
-    let b = c()
-    return a + b
+    var buf: Vec<u8> = Vec.new();
+    let _ = buf.reserve(2);
+    buf.push(1u8);
+    let c = () -> i32 => consume_bytes(buf);
+    let a = c();
+    let b = c();
+    return a + b;
 }
 "#,
         "E-SAFETY",
@@ -417,21 +417,21 @@ fn main() -> i32 {
         r#"
 fn consume_bytes(b: Vec<u8>) -> i32 {
     if b.len() == 1 {
-        return 1
+        return 1;
     }
-    return 0
+    return 0;
 }
 
 fn main() -> i32 {
-    var buf: Vec<u8> = Vec.new()
-    let _ = buf.reserve(2)
-    buf.push(1u8)
+    var buf: Vec<u8> = Vec.new();
+    let _ = buf.reserve(2);
+    buf.push(1u8);
     let c = () -> i32 => {
-        let a = consume_bytes(buf)
-        let b = consume_bytes(buf)
-        return a + b
-    }
-    return c()
+        let a = consume_bytes(buf);
+        let b = consume_bytes(buf);
+        return a + b;
+    };
+    return c();
 }
 "#,
         "E-SAFETY",
@@ -833,25 +833,25 @@ fn u5_closure_fnmut_path_sensitive_refill_safereject_and_native() {
         &dir,
         "assign_before_give_not_fnmut",
         r#"
-struct Token { id: i64 }
+struct Token { id: i64, }
 impl Drop for Token {
-    fn drop(self~) { let _ = self.id }
+    fn drop(self~) { let _ = self.id; }
 }
-struct Holder { item: Token }
+struct Holder { item: Token, }
 
 fn call_twice<F: Fn~() -> i64>(f: F~) -> i64 {
-    return f() + f()
+    return f() + f();
 }
 
 fn main() -> i32 {
-    var h = Holder { item: Token { id: 1 } }
+    var h = Holder { item: Token { id: 1 } };
     var f = move () -> i64 => {
-        h.item = Token { id: 2 }
-        let old = h.item
-        return old.id
-    }
-    let total = call_twice(f~)
-    return i32(total)
+        h.item = Token { id: 2 };
+        let old = h.item;
+        return old.id;
+    };
+    let total = call_twice(f~);
+    return i32(total);
 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -863,29 +863,29 @@ fn main() -> i32 {
         &dir,
         "exclusive_branch_give_not_fnmut",
         r#"
-struct Token { id: i64 }
+struct Token { id: i64, }
 impl Drop for Token {
-    fn drop(self~) { let _ = self.id }
+    fn drop(self~) { let _ = self.id; }
 }
-struct Holder { item: Token }
+struct Holder { item: Token, }
 
 fn call_twice<F: Fn~(bool) -> i64>(f: F~) -> i64 {
-    return f(true) + f(false)
+    return f(true) + f(false);
 }
 
 fn main() -> i32 {
-    var h = Holder { item: Token { id: 1 } }
+    var h = Holder { item: Token { id: 1 } };
     var f = move (flag: bool) -> i64 => {
         if flag {
-            let old = h.item
-            return old.id
+            let old = h.item;
+            return old.id;
         } else {
-            h.item = Token { id: 2 }
-            return 0
+            h.item = Token { id: 2 };
+            return 0;
         }
-    }
-    let total = call_twice(f~)
-    return i32(total)
+    };
+    let total = call_twice(f~);
+    return i32(total);
 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -897,28 +897,28 @@ fn main() -> i32 {
         &dir,
         "early_return_before_refill_not_fnmut",
         r#"
-struct Token { id: i64 }
+struct Token { id: i64, }
 impl Drop for Token {
-    fn drop(self~) { let _ = self.id }
+    fn drop(self~) { let _ = self.id; }
 }
-struct Holder { item: Token }
+struct Holder { item: Token, }
 
 fn call_twice<F: Fn~(bool) -> i64>(f: F~) -> i64 {
-    return f(true) + f(false)
+    return f(true) + f(false);
 }
 
 fn main() -> i32 {
-    var h = Holder { item: Token { id: 1 } }
+    var h = Holder { item: Token { id: 1 } };
     var f = move (flag: bool) -> i64 => {
-        let old = h.item
+        let old = h.item;
         if flag {
-            return old.id
+            return old.id;
         }
-        h.item = Token { id: 2 }
-        return old.id + 10
-    }
-    let total = call_twice(f~)
-    return i32(total)
+        h.item = Token { id: 2 };
+        return old.id + 10;
+    };
+    let total = call_twice(f~);
+    return i32(total);
 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -933,35 +933,35 @@ fn main() -> i32 {
 enum Fail {
     Boom,
 }
-struct Token { id: i64 }
+struct Token { id: i64, }
 impl Drop for Token {
-    fn drop(self~) { let _ = self.id }
+    fn drop(self~) { let _ = self.id; }
 }
-struct Holder { item: Token }
+struct Holder { item: Token, }
 
 fn maybe_fail(flag: bool) -> i64!Fail {
     if flag {
-        return Fail.Boom
+        return .err(Fail.Boom);
     }
-    return 5
+    return 5;
 }
 
 fn call_twice<F: Fn~(bool) -> i64!Fail>(f: F~) -> i64 {
-    let _ = f(true)
-    let _ = f(false)
-    return 0
+    let _ = f(true);
+    let _ = f(false);
+    return 0;
 }
 
 fn main() -> i32 {
-    var h = Holder { item: Token { id: 1 } }
+    var h = Holder { item: Token { id: 1 } };
     var f = move (flag: bool) -> i64!Fail => {
-        let old = h.item
-        let v = maybe_fail(flag)!
-        h.item = Token { id: 2 }
-        return old.id + v
-    }
-    let _ = call_twice(f~)
-    return 0
+        let old = h.item;
+        let v = maybe_fail(flag)!;
+        h.item = Token { id: 2 };
+        return old.id + v;
+    };
+    let _ = call_twice(f~);
+    return 0;
 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -978,7 +978,7 @@ struct Token {
 }
 impl Drop for Token {
     fn drop(self~) {
-        unsafe { putchar(self.tag) }
+        unsafe { putchar(self.tag); }
     }
 }
 struct Holder {
@@ -986,26 +986,26 @@ struct Holder {
 }
 
 fn run_twice<F: Fn~(bool) -> i64>(f: F~) -> i64 {
-    let a = f(true)
-    let b = f(false)
-    return a + b
+    let a = f(true);
+    let b = f(false);
+    return a + b;
 }
 
 fn main() -> i32 {
-    var h = Holder { item: Token { tag: 65, val: 10 } }
+    var h = Holder { item: Token { tag: 65, val: 10 } };
     var f = move (flag: bool) -> i64 => {
-        let old = h.item
-        let v = old.val
+        let old = h.item;
+        let v = old.val;
         if flag {
-            h.item = Token { tag: 66, val: 20 }
+            h.item = Token { tag: 66, val: 20 };
         } else {
-            h.item = Token { tag: 67, val: 30 }
+            h.item = Token { tag: 67, val: 30 };
         }
-        return v
-    }
-    let sum = run_twice(f~)
-    if sum != 30 { return 1 }
-    return 0
+        return v;
+    };
+    let sum = run_twice(f~);
+    if sum != 30 { return 1; }
+    return 0;
 }
 "#;
     let entry = write_source(&dir, "all_paths_refill_fnmut.zil", pos_src);
@@ -1240,29 +1240,29 @@ fn u5_match_pattern_implicit_move_three_layer_closure_audit() {
         &dir,
         "match_move_no_refill_not_fnmut",
         r#"
-struct Token { id: i64 }
+struct Token { id: i64, }
 impl Drop for Token {
-    fn drop(self~) { let _ = self.id }
+    fn drop(self~) { let _ = self.id; }
 }
 enum Slot {
     Some(Token),
     None,
 }
-struct Holder { slot: Slot }
+struct Holder { slot: Slot, }
 
 fn call_mut<F: Fn~() -> i64>(f: F~) -> i64 {
-    return f() + f()
+    return f() + f();
 }
 
 fn main() -> i32 {
-    var h = Holder { slot: Slot.Some(Token { id: 7 }) }
+    var h = Holder { slot: Slot.Some(Token { id: 7 }) };
     var f = move () -> i64 => {
         h.slot match {
-            Slot.Some(tok) => { return tok.id }
-            Slot.None() => { return 0 }
+            Slot.Some(tok) => { return tok.id; }
+            Slot.None() => { return 0; }
         }
-    }
-    return i32(call_mut(f~))
+    };
+    return i32(call_mut(f~));
 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -1272,29 +1272,29 @@ fn main() -> i32 {
         &dir,
         "match_move_no_refill_not_fn",
         r#"
-struct Token { id: i64 }
+struct Token { id: i64, }
 impl Drop for Token {
-    fn drop(self~) { let _ = self.id }
+    fn drop(self~) { let _ = self.id; }
 }
 enum Slot {
     Some(Token),
     None,
 }
-struct Holder { slot: Slot }
+struct Holder { slot: Slot, }
 
 fn call_fn<F: Fn^() -> i64>(f: F^) -> i64 {
-    return f() + f()
+    return f() + f();
 }
 
 fn main() -> i32 {
-    var h = Holder { slot: Slot.Some(Token { id: 7 }) }
+    var h = Holder { slot: Slot.Some(Token { id: 7 }) };
     let f = move () -> i64 => {
         h.slot match {
-            Slot.Some(tok) => { return tok.id }
-            Slot.None() => { return 0 }
+            Slot.Some(tok) => { return tok.id; }
+            Slot.None() => { return 0; }
         }
-    }
-    return i32(call_fn(f^))
+    };
+    return i32(call_fn(f^));
 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -1307,29 +1307,29 @@ fn main() -> i32 {
     //   - Forged FnMut mutation on the lowered MIR: rejected by BOTH Solver and zil-check
     //     (with valid cert) with exact UseOfUninit / UseOfMaybeUninit.
     let fnonce_src = r#"
-struct Token { id: i64 }
+struct Token { id: i64, }
 impl Drop for Token {
-    fn drop(self~) { let _ = self.id }
+    fn drop(self~) { let _ = self.id; }
 }
 enum Slot {
     Some(Token),
     None,
 }
-struct Holder { slot: Slot }
+struct Holder { slot: Slot, }
 
 fn call_once<F: Fn() -> i64>(f: F) -> i64 {
-    return f()
+    return f();
 }
 
 fn main() -> i32 {
-    var h = Holder { slot: Slot.Some(Token { id: 7 }) }
+    var h = Holder { slot: Slot.Some(Token { id: 7 }) };
     let f = move () -> i64 => {
         h.slot match {
-            Slot.Some(tok) => { return tok.id }
-            Slot.None() => { return 0 }
+            Slot.Some(tok) => { return tok.id; }
+            Slot.None() => { return 0; }
         }
-    }
-    return i32(call_once(f))
+    };
+    return i32(call_once(f));
 }
 "#;
     let lowered = zil_typeck::lower_source("match_move_fnonce.zil", fnonce_src)
@@ -1455,37 +1455,37 @@ fn main() -> i32 {
         &dir,
         "match_move_partial_refill_not_fnmut",
         r#"
-struct Token { id: i64 }
+struct Token { id: i64, }
 impl Drop for Token {
-    fn drop(self~) { let _ = self.id }
+    fn drop(self~) { let _ = self.id; }
 }
 enum Slot {
     Some(Token),
     None,
 }
-struct Holder { slot: Slot }
+struct Holder { slot: Slot, }
 
 fn call_mut<F: Fn~(bool) -> i64>(f: F~) -> i64 {
-    return f(true) + f(false)
+    return f(true) + f(false);
 }
 
 fn main() -> i32 {
-    var h = Holder { slot: Slot.Some(Token { id: 7 }) }
+    var h = Holder { slot: Slot.Some(Token { id: 7 }) };
     var f = move (refill: bool) -> i64 => {
         h.slot match {
             Slot.Some(tok) => {
-                let v = tok.id
+                let v = tok.id;
                 if refill {
-                    h.slot = Slot.None()
+                    h.slot = Slot.None();
                 }
-                return v
+                return v;
             }
             Slot.None() => {
-                return 0
+                return 0;
             }
         }
-    }
-    return i32(call_mut(f~))
+    };
+    return i32(call_mut(f~));
 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -1503,7 +1503,7 @@ struct Token {
 }
 impl Drop for Token {
     fn drop(self~) {
-        unsafe { putchar(self.tag) }
+        unsafe { putchar(self.tag); }
     }
 }
 struct Holder {
@@ -1511,29 +1511,29 @@ struct Holder {
 }
 
 fn call_twice<F: Fn~(bool) -> i64>(f: F~) -> i64 {
-    let a = f(true)
-    let b = f(false)
-    return a + b
+    let a = f(true);
+    let b = f(false);
+    return a + b;
 }
 
 fn main() -> i32 {
-    var h = Holder { item: Token { tag: 65, val: 10 } }
+    var h = Holder { item: Token { tag: 65, val: 10 } };
     var f = move (first: bool) -> i64 => {
         h match {
             Holder { item: tok } => {
-                let v = tok.val
+                let v = tok.val;
                 if first {
-                    h.item = Token { tag: 66, val: 20 }
+                    h.item = Token { tag: 66, val: 20 };
                 } else {
-                    h.item = Token { tag: 67, val: 30 }
+                    h.item = Token { tag: 67, val: 30 };
                 }
-                return v
+                return v;
             }
         }
-    }
-    let sum = call_twice(f~)
-    if sum != 30 { return 1 }
-    return 0
+    };
+    let sum = call_twice(f~);
+    if sum != 30 { return 1; }
+    return 0;
 }
 "#;
     let refill_entry = write_source(&dir, "match_move_all_refill_fnmut.zil", refill_pos_src);
@@ -1554,7 +1554,7 @@ struct Token {
 }
 impl Drop for Token {
     fn drop(self~) {
-        unsafe { putchar(self.tag) }
+        unsafe { putchar(self.tag); }
     }
 }
 enum Slot {
@@ -1566,20 +1566,20 @@ struct Holder {
 }
 
 fn call_fn_twice<F: Fn^() -> i64>(f: F^) -> i64 {
-    return f() + f()
+    return f() + f();
 }
 
 fn main() -> i32 {
-    let h = Holder { slot: Slot.Some(Token { tag: 65, val: 21 }) }
+    let h = Holder { slot: Slot.Some(Token { tag: 65, val: 21 }) };
     let f = move () -> i64 => {
         h.slot match {
-            Slot.Some(tok^) => { return tok.val }
-            Slot.None() => { return 0 }
+            Slot.Some(tok^) => { return tok.val; }
+            Slot.None() => { return 0; }
         }
-    }
-    let sum = call_fn_twice(f^)
-    if sum != 42 { return 1 }
-    return 0
+    };
+    let sum = call_fn_twice(f^);
+    if sum != 42 { return 1; }
+    return 0;
 }
 "#;
     let ref_entry = write_source(&dir, "match_ref_binding_fn.zil", ref_pat_src);
@@ -1606,7 +1606,7 @@ struct Token {
 }
 impl Drop for Token {
     fn drop(self~) {
-        unsafe { putchar(self.tag) }
+        unsafe { putchar(self.tag); }
     }
 }
 struct Holder {
@@ -1614,27 +1614,27 @@ struct Holder {
 }
 
 fn run_twice<F: Fn~(i32) -> i64>(f: F~) -> i64 {
-    let a = f(66)
-    let b = f(67)
-    return a + b
+    let a = f(66);
+    let b = f(67);
+    return a + b;
 }
 
 fn main() -> i32 {
-    var h = Holder { item: Token { tag: 65, val: 10 } }
+    var h = Holder { item: Token { tag: 65, val: 10 } };
     var f = move (next_tag: i32) -> i64 => {
-        var extracted: i64 = 0
-        var i: i64 = 0
+        var extracted: i64 = 0;
+        var i: i64 = 0;
         while i < 1 {
-            let old = h.item
-            extracted = old.val
-            break
+            let old = h.item;
+            extracted = old.val;
+            break;
         }
-        h.item = Token { tag: next_tag, val: 20 }
-        return extracted
-    }
-    let sum = run_twice(f~)
-    if sum != 30 { return 1 }
-    return 0
+        h.item = Token { tag: next_tag, val: 20 };
+        return extracted;
+    };
+    let sum = run_twice(f~);
+    if sum != 30 { return 1; }
+    return 0;
 }
 "#;
     let pos_entry = write_source(&dir, "break_then_refill_fnmut.zil", pos_src);
@@ -1650,29 +1650,29 @@ fn main() -> i32 {
         &dir,
         "break_without_refill_not_fnmut",
         r#"
-struct Token { id: i64 }
+struct Token { id: i64, }
 impl Drop for Token {
-    fn drop(self~) { let _ = self.id }
+    fn drop(self~) { let _ = self.id; }
 }
-struct Holder { item: Token }
+struct Holder { item: Token, }
 
 fn run_twice<F: Fn~() -> i64>(f: F~) -> i64 {
-    return f() + f()
+    return f() + f();
 }
 
 fn main() -> i32 {
-    var h = Holder { item: Token { id: 1 } }
+    var h = Holder { item: Token { id: 1 } };
     var f = move () -> i64 => {
-        var extracted: i64 = 0
-        var i: i64 = 0
+        var extracted: i64 = 0;
+        var i: i64 = 0;
         while i < 1 {
-            let old = h.item
-            extracted = old.id
-            break
+            let old = h.item;
+            extracted = old.id;
+            break;
         }
-        return extracted
-    }
-    return i32(run_twice(f~))
+        return extracted;
+    };
+    return i32(run_twice(f~));
 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -1689,23 +1689,23 @@ fn u5_let_destructuring_closure_capture_regression() {
         &dir,
         "let_destructure_unrefilled_not_fnmut",
         r#"
-struct Token { id: i64 }
+struct Token { id: i64, }
 impl Drop for Token {
-    fn drop(self~) { let _ = self.id }
+    fn drop(self~) { let _ = self.id; }
 }
-struct Holder { item: Token }
+struct Holder { item: Token, }
 
 fn run_twice<F: Fn~() -> i64>(f: F~) -> i64 {
-    return f() + f()
+    return f() + f();
 }
 
 fn main() -> i32 {
-    var h = Holder { item: Token { id: 7 } }
+    var h = Holder { item: Token { id: 7 } };
     var f = move () -> i64 => {
-        let Holder { item: tok } = h
-        return tok.id
-    }
-    return i32(run_twice(f~))
+        let Holder { item: tok } = h;
+        return tok.id;
+    };
+    return i32(run_twice(f~));
 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -1717,9 +1717,9 @@ fn main() -> i32 {
         &dir,
         "let_destructure_partial_field_refill_not_fnmut",
         r#"
-struct Token { id: i64 }
+struct Token { id: i64, }
 impl Drop for Token {
-    fn drop(self~) { let _ = self.id }
+    fn drop(self~) { let _ = self.id; }
 }
 struct PairHolder {
     first: Token,
@@ -1727,18 +1727,18 @@ struct PairHolder {
 }
 
 fn run_twice<F: Fn~() -> i64>(f: F~) -> i64 {
-    return f() + f()
+    return f() + f();
 }
 
 fn main() -> i32 {
-    var h = PairHolder { first: Token { id: 1 }, second: Token { id: 2 } }
+    var h = PairHolder { first: Token { id: 1 }, second: Token { id: 2 } };
     var f = move () -> i64 => {
-        let PairHolder { first: a, second: b } = h
-        let v = a.id + b.id
-        h.first = Token { id: 3 }
-        return v
-    }
-    return i32(run_twice(f~))
+        let PairHolder { first: a, second: b } = h;
+        let v = a.id + b.id;
+        h.first = Token { id: 3 };
+        return v;
+    };
+    return i32(run_twice(f~));
 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -1755,7 +1755,7 @@ struct Token {
 }
 impl Drop for Token {
     fn drop(self~) {
-        unsafe { putchar(self.tag) }
+        unsafe { putchar(self.tag); }
     }
 }
 struct Holder {
@@ -1763,22 +1763,22 @@ struct Holder {
 }
 
 fn run_twice<F: Fn~(i32) -> i64>(f: F~) -> i64 {
-    let a = f(66)
-    let b = f(67)
-    return a + b
+    let a = f(66);
+    let b = f(67);
+    return a + b;
 }
 
 fn main() -> i32 {
-    var h = Holder { item: Token { tag: 65, val: 10 } }
+    var h = Holder { item: Token { tag: 65, val: 10 } };
     var f = move (next_tag: i32) -> i64 => {
-        let Holder { item: tok } = h
-        let v = tok.val
-        h.item = Token { tag: next_tag, val: 20 }
-        return v
-    }
-    let sum = run_twice(f~)
-    if sum != 30 { return 1 }
-    return 0
+        let Holder { item: tok } = h;
+        let v = tok.val;
+        h.item = Token { tag: next_tag, val: 20 };
+        return v;
+    };
+    let sum = run_twice(f~);
+    if sum != 30 { return 1; }
+    return 0;
 }
 "#;
     let pos_entry = write_source(&dir, "let_destructure_all_refill_fnmut.zil", pos_src);

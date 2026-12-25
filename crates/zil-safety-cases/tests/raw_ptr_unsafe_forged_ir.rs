@@ -27,11 +27,11 @@ fn strip_unsafe_markers(module: &mut Module) {
 fn forged_raw_deref_outside_unsafe_is_rejected_by_checker() {
     let src = r#"
 fn main() -> i32 {
-    let x: i32 = 7
-    let p: i32^& = x.^&
-    var out: i32 = 0
-    unsafe { out = p.* }
-    return out
+    let x: i32 = 7;
+    let p: i32^& = x.^&;
+    var out: i32 = 0;
+    unsafe { out = p.*; }
+    return out;
 }
 "#;
     let mut lowered = zil_typeck::lower_source("forged_raw_deref.zil", src).expect("lowers");
@@ -50,10 +50,10 @@ fn main() -> i32 {
 fn forged_write_through_readonly_raw_ptr_inside_unsafe_is_rejected_by_checker() {
     let src = r#"
 fn main() -> i32 {
-    var x: i32 = 7
-    let p: i32~& = x.~&
-    unsafe { p.* = 9 }
-    return x
+    var x: i32 = 7;
+    let p: i32~& = x.~&;
+    unsafe { p.* = 9; }
+    return x;
 }
 "#;
     let mut lowered = zil_typeck::lower_source("forged_ro_write.zil", src).expect("lowers");
@@ -113,11 +113,11 @@ fn main() -> i32 {
 fn forged_ptr_add_outside_unsafe_is_rejected_by_checker() {
     let src = r#"
 fn main() -> i32 {
-    let arr: [i32; 2] = [1, 2]
-    let p: i32^& = arr[0].^&
-    var q: i32^& = p
-    unsafe { q = p.add(1) }
-    return i32(q.addr())
+    let arr: [i32; 2] = [1, 2];
+    let p: i32^& = arr[0].^&;
+    var q: i32^& = p;
+    unsafe { q = p.add(1); }
+    return i32(q.addr());
 }
 "#;
     let mut lowered = zil_typeck::lower_source("forged_ptr_add.zil", src).expect("lowers");
@@ -136,21 +136,21 @@ fn main() -> i32 {
 fn forged_unsafe_ptr_cast_outside_unsafe_is_rejected_by_checker() {
     let src = r#"
 fn main() -> i32 {
-    let x: i32 = 1
-    let p: i32^& = x.^&
-    var q: i32~& = p.cast_mut()
-    return i32(q.addr())
+    let x: i32 = 1;
+    let p: i32^& = x.^&;
+    var q: i32~& = p.cast_mut();
+    return i32(q.addr());
 }
 "#;
     // Construct valid unsafe source first so it lowers cleanly, then strip UnsafeEnter/UnsafeExit.
     let _ = src;
     let valid_src = r#"
 fn main() -> i32 {
-    var x: i32 = 1
-    let p: i32^& = x.^&
-    var q: i32~& = x.~&
-    unsafe { q = p.cast_mut() }
-    return i32(q.addr())
+    var x: i32 = 1;
+    let p: i32^& = x.^&;
+    var q: i32~& = x.~&;
+    unsafe { q = p.cast_mut(); }
+    return i32(q.addr());
 }
 "#;
     let mut lowered = zil_typeck::lower_source("forged_ptr_cast.zil", valid_src).expect("lowers");
@@ -169,11 +169,11 @@ fn main() -> i32 {
 fn forged_unbalanced_unsafe_enter_is_rejected_by_checker() {
     let src = r#"
 fn main() -> i32 {
-    let x: i32 = 7
-    let p: i32^& = x.^&
-    var out: i32 = 0
-    unsafe { out = p.* }
-    return out
+    let x: i32 = 7;
+    let p: i32^& = x.^&;
+    var out: i32 = 0;
+    unsafe { out = p.*; }
+    return out;
 }
 "#;
     let mut lowered = zil_typeck::lower_source("forged_unbalanced.zil", src).expect("lowers");

@@ -209,16 +209,16 @@ fn stdlib_field_privacy_and_type_negatives_reject_cleanly() {
         "secret.zil",
         r#"
 pub struct Boxed {
-    pub visible: i32
-    hidden: i32
+    pub visible: i32,
+    hidden: i32,
 }
 
 pub fn make(v: i32, h: i32) -> Boxed {
-    return Boxed { visible: v, hidden: h }
+    return Boxed { visible: v, hidden: h };
 }
 
 pub fn hidden_val(b: Boxed^) -> i32 {
-    return b.hidden
+    return b.hidden;
 }
 "#,
     );
@@ -228,14 +228,14 @@ pub fn hidden_val(b: Boxed^) -> i32 {
         &dir,
         "pos_main.zil",
         r#"
-import secret
+import secret;
 
 fn main() -> i32 {
-    var b = secret.make(10, 32)
-    b.visible = b.visible + 1
-    if b.visible != 11 { return 1 }
-    if secret.hidden_val(b^) != 32 { return 2 }
-    return 0
+    var b = secret.make(10, 32);
+    b.visible = b.visible + 1;
+    if b.visible != 11 { return 1; }
+    if secret.hidden_val(b^) != 32 { return 2; }
+    return 0;
 }
 "#,
     );
@@ -246,19 +246,19 @@ fn main() -> i32 {
     let neg_cases = [
         (
             "neg_read.zil",
-            "import secret\nfn main() -> i32 { let b = secret.make(1, 2); return b.hidden }\n",
+            "import secret;\nfn main() -> i32 { let b = secret.make(1, 2); return b.hidden; }\n",
         ),
         (
             "neg_write.zil",
-            "import secret\nfn main() -> i32 { var b = secret.make(1, 2); b.hidden = 9; return 0 }\n",
+            "import secret;\nfn main() -> i32 { var b = secret.make(1, 2); b.hidden = 9; return 0; }\n",
         ),
         (
             "neg_construct.zil",
-            "import secret\nfn main() -> i32 { let b = secret.Boxed { visible: 1, hidden: 2 }; return b.visible }\n",
+            "import secret;\nfn main() -> i32 { let b = secret.Boxed { visible: 1, hidden: 2 }; return b.visible; }\n",
         ),
         (
             "neg_destructure.zil",
-            "import secret\nfn main() -> i32 { let b = secret.make(1, 2); b match { secret.Boxed { visible: v, hidden: h } => { return v + h } } }\n",
+            "import secret;\nfn main() -> i32 { let b = secret.make(1, 2); b match { secret.Boxed { visible: v, hidden: h } => { return v + h; } }; }\n",
         ),
     ];
 
@@ -289,23 +289,23 @@ fn out_of_repo_embedded_stdlib_and_hijack_protection() {
         &dir,
         "out_of_repo_main.zil",
         r#"
-import std.utf8
-import std.string
+import std.utf8;
+import std.string;
 
 fn main() -> i32!string.Error {
-    let bytes = [65u8, 66u8, 67u8]
-    let bounds = utf8.locate(bytes[..]^, 0, 2)
-    if bounds.error >= 0 || bounds.count != 3 { return 1 }
+    let bytes = [65u8, 66u8, 67u8];
+    let bounds = utf8.locate(bytes[..]^, 0, 2);
+    if bounds.error >= 0 || bounds.count != 3 { return 1; }
 
-    let s = string.from_utf8("hello", 32)!
-    if string.byte_len(s^) != 5 { return 2 }
+    let s = string.from_utf8("hello", 32)!;
+    if string.byte_len(s^) != 5 { return 2; }
 
-    var st: Vec<i64> = Vec.new()
-    if !st.reserve(4) { return 3 }
-    st.push(10)
-    st.push(20)
-    if st.len() != 2 { return 4 }
-    return 0
+    var st: Vec<i64> = Vec.new();
+    if !st.reserve(4) { return 3; }
+    st.push(10);
+    st.push(20);
+    if st.len() != 2 { return 4; }
+    return 0;
 }
 "#,
     );
@@ -319,7 +319,7 @@ fn main() -> i32!string.Error {
         "std/utf8.zil",
         r#"
 pub fn hijacked_marker() -> i32 {
-    return 99
+    return 99;
 }
 "#,
     );
@@ -327,9 +327,9 @@ pub fn hijacked_marker() -> i32 {
         &hijack_dir,
         "probe_hijack.zil",
         r#"
-import std.utf8
+import std.utf8;
 fn main() -> i32 {
-    return utf8.hijacked_marker()
+    return utf8.hijacked_marker();
 }
 "#,
     );
@@ -350,12 +350,12 @@ fn main() -> i32 {
         &hijack_dir,
         "canonical_use.zil",
         r#"
-import std.utf8
+import std.utf8;
 fn main() -> i32 {
-    let bytes = [65u8, 66u8]
-    let bounds = utf8.locate(bytes[..]^, 0, 1)
-    if bounds.error >= 0 || bounds.count != 2 { return 1 }
-    return 0
+    let bytes = [65u8, 66u8];
+    let bounds = utf8.locate(bytes[..]^, 0, 1);
+    if bounds.error >= 0 || bounds.count != 2 { return 1; }
+    return 0;
 }
 "#,
     );
@@ -366,12 +366,12 @@ fn main() -> i32 {
     let canonical_utf8 = std::fs::read_to_string(repo_root().join("lib/std/utf8.zil"))
         .expect("read lib/std/utf8.zil");
     let entry_src = r#"
-import std.utf8
+import std.utf8;
 fn main() -> i32 {
-    let bytes = [65u8]
-    let b = utf8.locate(bytes[..]^, 0, 0)
-    if b.error >= 0 { return 1 }
-    return 0
+    let bytes = [65u8];
+    let b = utf8.locate(bytes[..]^, 0, 0);
+    if b.error >= 0 { return 1; }
+    return 0;
 }
 "#;
 
@@ -480,7 +480,7 @@ fn main() -> i32 {
         "lib/std/utf8.zil",
         r#"
 pub fn hijacked_marker() -> i32 {
-    return 99
+    return 99;
 }
 "#,
     );
@@ -489,7 +489,7 @@ pub fn hijacked_marker() -> i32 {
         "lib/std/fake.zil",
         r#"
 pub fn forged_std() -> i32 {
-    return 7
+    return 7;
 }
 "#,
     );
@@ -498,9 +498,9 @@ pub fn forged_std() -> i32 {
             &lib_std_hijack_dir,
             rel,
             r#"
-import std.utf8
+import std.utf8;
 fn main() -> i32 {
-    return utf8.hijacked_marker()
+    return utf8.hijacked_marker();
 }
 "#,
         );
@@ -518,9 +518,9 @@ fn main() -> i32 {
         &lib_std_hijack_dir,
         "nested/sub/probe_fake.zil",
         r#"
-import std.fake
+import std.fake;
 fn main() -> i32 {
-    return fake.forged_std()
+    return fake.forged_std();
 }
 "#,
     );
@@ -538,12 +538,12 @@ fn main() -> i32 {
         &lib_std_hijack_dir,
         "nested/sub/canonical_under_lib_std.zil",
         r#"
-import std.utf8
+import std.utf8;
 fn main() -> i32 {
-    let bytes = [65u8, 66u8, 67u8]
-    let bounds = utf8.locate(bytes[..]^, 0, 2)
-    if bounds.error >= 0 || bounds.count != 3 { return 1 }
-    return 0
+    let bytes = [65u8, 66u8, 67u8];
+    let bounds = utf8.locate(bytes[..]^, 0, 2);
+    if bounds.error >= 0 || bounds.count != 3 { return 1; }
+    return 0;
 }
 "#,
     );

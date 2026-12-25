@@ -102,6 +102,19 @@
       "repeat": "error",
       "args": "none",
       "output": "test-entry"
+    },
+    {
+      "name": "must_use",
+      "kind": "diagnostic",
+      "phase": 4,
+      "targets": [
+        "fn",
+        "struct",
+        "enum"
+      ],
+      "repeat": "error",
+      "args": "optional-string",
+      "output": "must-use-policy"
     }
   ],
   "custom": {

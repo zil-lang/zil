@@ -119,6 +119,7 @@ pub struct TraitMethodDecl<'a> {
     pub result: Ty,
     pub sync_only: bool,
     pub scope_contracts: Vec<zil_ir::body::DynScopeContract>,
+    pub must_use: Option<Option<String>>,
     pub default_ast: Option<&'a ast::Function>,
 }
 
@@ -198,6 +199,8 @@ pub struct FnDecl<'a> {
     /// Scope parameter indices that require a hidden `&mut AsyncTaskScope` argument because
     /// the function (or a callee it invokes) spawns structured tasks into them (`spec/async.md §4.2`).
     pub task_scope_params: Vec<u32>,
+    /// Optional `#[must_use]` policy with optional reason string.
+    pub must_use: Option<Option<String>>,
     pub ast: &'a ast::Function,
 }
 
@@ -219,6 +222,7 @@ pub struct ForeignDeclInfo {
     pub callback_role: Option<zil_ir::body::ForeignCallbackRole>,
     pub thread_async_driver_transfer: bool,
     pub result: Ty,
+    pub must_use: Option<Option<String>>,
     pub span: Span,
 }
 
@@ -270,6 +274,8 @@ pub struct AdtDecl {
     pub implicit_scope_param: bool,
     /// Explicit minimum alignment from `#[align(N)]` (validated power of two).
     pub min_align: Option<u32>,
+    /// Optional `#[must_use]` policy with optional reason string.
+    pub must_use: Option<Option<String>>,
     pub span: Span,
 }
 
@@ -2752,7 +2758,6 @@ pub fn scalar_type(name: &str) -> Option<TyData> {
         "f32" => TyData::Float(FloatTy::F32),
         "f64" => TyData::Float(FloatTy::F64),
         "bool" => TyData::Bool,
-        "void" => TyData::Unit,
         "Type" => TyData::Type,
         "c_handle" => TyData::Opaque(OpaqueKind::ForeignHandle),
         "AtomicI32" => TyData::Opaque(OpaqueKind::SyncCell(zil_ir::body::SyncCellKind::I32)),
@@ -2859,6 +2864,7 @@ pub fn collect_program<'a>(
         scope_addr: None,
         implicit_scope_param: false,
         min_align: None,
+        must_use: None,
         span: Span::default(),
     });
     let dyn_create_error_adt = AdtRef(1);
@@ -2884,6 +2890,7 @@ pub fn collect_program<'a>(
         scope_addr: None,
         implicit_scope_param: false,
         min_align: None,
+        must_use: None,
         span: Span::default(),
     });
     let mutex_create_error_adt = MUTEX_CREATE_ERROR_ADT;
@@ -2909,6 +2916,7 @@ pub fn collect_program<'a>(
         scope_addr: None,
         implicit_scope_param: false,
         min_align: None,
+        must_use: None,
         span: Span::default(),
     });
     let memory_order_adt = AdtRef(3);
@@ -2956,6 +2964,7 @@ pub fn collect_program<'a>(
         scope_addr: None,
         implicit_scope_param: false,
         min_align: None,
+        must_use: None,
         span: Span::default(),
     });
     let alloc_error_adt = ALLOC_ERROR_ADT;
@@ -2995,6 +3004,7 @@ pub fn collect_program<'a>(
         scope_addr: None,
         implicit_scope_param: false,
         min_align: None,
+        must_use: None,
         span: Span::default(),
     });
     items.adt_names = items.adts.iter().map(|a| a.name.clone()).collect();
@@ -3005,8 +3015,9 @@ pub fn collect_program<'a>(
 
     // Pass 1: top-level names, ADT kinds and module imports.
     let mut adt_asts: Vec<(ModIdx, AdtAst<'a>)> = Vec::new();
-    let mut fn_asts: Vec<(ModIdx, &'a ast::Function)> = Vec::new();
-    let mut foreign_asts: Vec<(ModIdx, &str, &'a ast::Function, Span)> = Vec::new();
+    let mut fn_asts: Vec<(ModIdx, &'a [ast::Attribute], &'a ast::Function)> = Vec::new();
+    let mut foreign_asts: Vec<(ModIdx, &str, &'a [ast::Attribute], &'a ast::Function, Span)> =
+        Vec::new();
     let mut impl_asts: Vec<(ModIdx, &'a ast::ImplBlock, Span)> = Vec::new();
     let mut trait_asts: Vec<(ModIdx, &'a ast::TraitDecl, Span)> = Vec::new();
     let mut alias_asts: Vec<(ModIdx, u32, &'a ast::TypeAlias, Span)> = Vec::new();
@@ -3039,7 +3050,7 @@ pub fn collect_program<'a>(
                     continue;
                 }
                 ast::ItemKind::Function(f) => {
-                    fn_asts.push((mid, f));
+                    fn_asts.push((mid, &item.attributes, f));
                     (&f.name, ItemRef::Fn(FnRef(fn_asts.len() as u32 - 1)))
                 }
                 ast::ItemKind::Aggregate(a) => {
@@ -3074,7 +3085,7 @@ pub fn collect_program<'a>(
                     )
                 }
                 ast::ItemKind::Extern { abi, function } => {
-                    foreign_asts.push((mid, abi.as_str(), function, item.span));
+                    foreign_asts.push((mid, abi.as_str(), &item.attributes, function, item.span));
                     (
                         &function.name,
                         ItemRef::Foreign(ForeignRef(foreign_asts.len() as u32 - 1)),
@@ -3365,10 +3376,11 @@ pub fn collect_program<'a>(
         items.adts.push(decl);
     }
     validate_sibling_field_borrows(&agg_field_asts, &items.adts, types, diags);
-    for (fi, (mid, f)) in fn_asts.into_iter().enumerate() {
+    for (fi, (mid, attrs, f)) in fn_asts.into_iter().enumerate() {
         let decl = collect_fn(
             mid,
             FnRef(fi as u32),
+            attrs,
             f,
             &items.modules,
             &items.mod_by_path,
@@ -3380,10 +3392,11 @@ pub fn collect_program<'a>(
         );
         items.fns.push(decl);
     }
-    for (mid, abi, f, span) in foreign_asts {
+    for (mid, abi, attrs, f, span) in foreign_asts {
         let decl = collect_foreign(
             mid,
             abi,
+            attrs,
             f,
             span,
             &items.modules,

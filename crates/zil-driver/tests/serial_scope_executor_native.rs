@@ -148,7 +148,7 @@ fn check_rejected(dir: &Path, name: &str, src: &str, needles: &[&str]) {
 fn positive_1_multi_go_shared_state_and_scalar_without_mutex_dual() {
     let dir = temp_dir("pos1");
     let src = r#"
-import std.task
+import std.task;
 
 struct State {
     count: i32,
@@ -158,58 +158,58 @@ struct State {
 }
 
 fn main() -> i32 {
-    var result = 0
+    var result = 0;
     w: {
         let state = State {
             count: 0,
             loading: false,
             interleaved_hits: 0,
             items: Vec::<i32>.new(),
-        }@w
-        let scalar = 0@w
+        }@w;
+        let scalar = 0@w;
 
         serial @w {
             // Task A: sets loading, suspends on sleep_ms, then resumes and clears loading.
             go {
-                state.loading = true
-                state.count += 10
-                scalar.* += 1
-                state.items.push(10)
-                task.sleep_ms(12)
+                state.loading = true;
+                state.count += 10;
+                scalar.* += 1;
+                state.items.push(10);
+                task.sleep_ms(12);
                 // While sleeping, other tasks should have incremented state.count.
                 if state.count > 10 {
-                    state.interleaved_hits += 1
+                    state.interleaved_hits += 1;
                 }
-                state.loading = false
-                state.count += 5
-                scalar.* += 2
-            }
+                state.loading = false;
+                state.count += 5;
+                scalar.* += 2;
+            };
 
             // Task B: interleaves while Task A is sleeping.
             go {
-                yield_now()
+                yield_now();
                 if state.loading {
-                    state.interleaved_hits += 1
+                    state.interleaved_hits += 1;
                 }
-                state.count += 7
-                scalar.* += 3
-                state.items.push(7)
-                yield_now()
-                state.count += 3
-                scalar.* += 4
-            }
+                state.count += 7;
+                scalar.* += 3;
+                state.items.push(7);
+                yield_now();
+                state.count += 3;
+                scalar.* += 4;
+            };
 
             // Task C: multiple yields mutating both State@w and scalar@w.
             go {
-                var i = 0
+                var i = 0;
                 while i < 5 {
-                    state.count += 1
-                    scalar.* += 1
-                    state.items.push(i)
-                    yield_now()
-                    i += 1
+                    state.count += 1;
+                    scalar.* += 1;
+                    state.items.push(i);
+                    yield_now();
+                    i += 1;
                 }
-            }
+            };
         }
         // Deterministic drain: all 3 fire-and-forget tasks MUST have finished here.
         // state.count = 10 + 5 + 7 + 3 + 5 = 30
@@ -218,21 +218,21 @@ fn main() -> i32 {
         // state.loading == false
         // state.interleaved_hits == 2
         if state.loading {
-            return 101
+            return 101;
         }
         if state.interleaved_hits != 2 {
-            return 102
+            return 102;
         }
         if state.items.len() != 7 {
-            return 103
+            return 103;
         }
         if scalar.* != 15 {
-            return 104
+            return 104;
         }
-        result = state.count + scalar.*
+        result = state.count + scalar.*;
     }
     // 30 + 15 = 45
-    return result
+    return result;
 }
 "#;
     let entry = write_source(&dir, "main.zil", src);
@@ -246,7 +246,7 @@ fn main() -> i32 {
 fn positive_2_lexical_and_instance_and_method_scopes_dual() {
     let dir = temp_dir("pos2");
     let src = r#"
-import std.task
+import std.task;
 
 struct Counter {
     val: i32,
@@ -258,71 +258,71 @@ struct @Window {
 
 impl Window {
     fn run_actions(self~) -> i32 {
-        let c = Counter { val: self.bias }@self
+        let c = Counter { val: self.bias }@self;
         return serial @self {
             go {
-                c.val += 5
-                yield_now()
-                c.val += 3
-            }
+                c.val += 5;
+                yield_now();
+                c.val += 3;
+            };
             go {
-                c.val += 2
-                task.sleep_ms(3)
-                c.val += 4
-            }
-            yield_now()
+                c.val += 2;
+                task.sleep_ms(3);
+                c.val += 4;
+            };
+            yield_now();
             c.val
-        }
+        };
     }
 }
 
 fn main() -> i32 {
     // 1. Lexical scope
-    var a = 0
+    var a = 0;
     lex: {
-        let c = Counter { val: 1 }@lex
+        let c = Counter { val: 1 }@lex;
         serial @lex {
             go {
-                c.val += 4
-                yield_now()
-                c.val += 5
-            }
+                c.val += 4;
+                yield_now();
+                c.val += 5;
+            };
             go {
-                c.val += 10
-            }
+                c.val += 10;
+            };
         }
-        a = c.val
+        a = c.val;
     }
     // a = 1 + 4 + 5 + 10 = 20
 
     // 2. Instance scope `var win = Window {}`
-    var win = Window { bias: 10 }
-    let inst_c = Counter { val: 2 }@win
+    var win = Window { bias: 10 };
+    let inst_c = Counter { val: 2 }@win;
     serial @win {
         go {
-            inst_c.val += 6
-            task.sleep_ms(3)
-            inst_c.val += 2
-        }
+            inst_c.val += 6;
+            task.sleep_ms(3);
+            inst_c.val += 2;
+        };
         go {
-            inst_c.val += 1
-            yield_now()
-            inst_c.val += 1
-        }
+            inst_c.val += 1;
+            yield_now();
+            inst_c.val += 1;
+        };
     }
     // inst_c.val = 2 + 6 + 2 + 1 + 1 = 12
 
     // 3. Method `serial @self {}` (note: value expr runs BEFORE tasks drain, so
     // check `win.run_actions()` via a counter read after serial block too)
-    let m = win.run_actions()
+    let m = win.run_actions();
     // Wait: inside `run_actions`, `c.val` is evaluated before `serial @self` exits
     // (tasks may still be queued/sleeping), so check `m >= 10` and also test
     // post-exit deterministic observation via a separate method!
     if m < 10 {
-        return 99
+        return 99;
     }
     // a (20) + inst_c.val (12) + win.bias (10) = 42
-    return a + inst_c.val + win.bias
+    return a + inst_c.val + win.bias;
 }
 "#;
     let entry = write_source(&dir, "main.zil", src);
@@ -335,7 +335,7 @@ fn main() -> i32 {
 fn positive_3_unannotated_dyn_fn_zui_pattern_dual() {
     let dir = temp_dir("pos3");
     let src = r#"
-import std.task
+import std.task;
 
 struct AppState {
     count: i32,
@@ -345,77 +345,77 @@ struct AppState {
 }
 
 fn trigger<@w>(cb: (dyn Fn^() -> ())@w) {
-    cb()
+    cb();
 }
 
 fn main() -> i32 {
-    var out = 0
+    var out = 0;
     w: {
         let state = AppState {
             count: 0,
             saved_value: 0,
             saving: false,
             saves_completed: 0,
-        }@w
+        }@w;
 
         let on_add: (dyn Fn^() -> ())@w = (() => {
-            state.count += 10
-        })@w
+            state.count += 10;
+        })@w;
 
         let on_save: (dyn Fn^() -> ())@w = (() => {
-            state.saving = true
-            let snapshot = state.count
-            task.sleep_ms(8)
-            state.saved_value = snapshot
-            state.saves_completed += 1
-            state.saving = false
-        })@w
+            state.saving = true;
+            let snapshot = state.count;
+            task.sleep_ms(8);
+            state.saved_value = snapshot;
+            state.saves_completed += 1;
+            state.saving = false;
+        })@w;
 
         let on_reset: (dyn Fn^() -> ())@w = (() => {
-            state.count = 0
-        })@w
+            state.count = 0;
+        })@w;
 
         serial @w {
             // Click add twice -> count = 20
-            trigger(on_add)
-            trigger(on_add)
+            trigger(on_add);
+            trigger(on_add);
             // Trigger async save in background -> snapshots 20, sleeps 8ms
             go {
                 trigger(on_save)
-            }
+            };
             // While save is sleeping, click add again -> count = 30
             go {
-                yield_now()
+                yield_now();
                 trigger(on_add)
-            }
+            };
         }
         // After serial block drains:
         // saved_value == 20, saves_completed == 1, saving == false, count == 30
         if state.saving {
-            return 101
+            return 101;
         }
         if state.saves_completed != 1 {
-            return 102
+            return 102;
         }
         if state.saved_value != 20 {
-            return 103
+            return 103;
         }
         if state.count != 30 {
-            return 104
+            return 104;
         }
         // Reset and verify
         serial @w {
             go {
                 trigger(on_reset)
-            }
+            };
         }
         if state.count != 0 {
-            return 105
+            return 105;
         }
-        out = state.saved_value + 22
+        out = state.saved_value + 22;
     }
     // 20 + 22 = 42
-    return out
+    return out;
 }
 "#;
     let entry = write_source(&dir, "main.zil", src);
@@ -429,37 +429,37 @@ fn main() -> i32 {
 fn positive_4_handle_and_copied_scalar_and_private_borrow_across_suspend_dual() {
     let dir = temp_dir("pos4");
     let src = r#"
-import std.task
+import std.task;
 
 struct State {
     count: i32,
 }
 
 fn main() -> i32 {
-    var ans = 0
+    var ans = 0;
     w: {
-        let state = State { count: 15 }@w
+        let state = State { count: 15 }@w;
         serial @w {
             let t = go {
                 // Copy scalar value before suspend
-                let old = state.count
+                let old = state.count;
                 // Borrow task-private stack local across suspend (does not depend on @w)
-                var priv_val = 12
-                let priv_ref = priv_val^
-                task.sleep_ms(4)
+                var priv_val = 12;
+                let priv_ref = priv_val^;
+                task.sleep_ms(4);
                 // Keep `state` handle across suspend and re-read after resume
-                let now = state.count
-                return old + now + priv_ref.*
-            }
+                let now = state.count;
+                return old + now + priv_ref.*;
+            };
             go {
-                state.count += 5
-            }
-            ans = t.wait()
+                state.count += 5;
+            };
+            ans = t.wait();
         }
     }
     // old (15 or 20 depending on FIFO: t runs first after parent suspends at t.wait(),
     // so old=15, t sleeps, second task sets count=20, t resumes and sees now=20 -> 15+20+12=47).
-    return ans
+    return ans;
 }
 "#;
     let entry = write_source(&dir, "main.zil", src);
@@ -477,7 +477,7 @@ fn negative_1_whole_domain_borrow_barrier_rejected() {
         &dir,
         "hold_mut_elem_borrow_across_suspend",
         r#"
-import std.task
+import std.task;
 
 struct State {
     items: Vec<i32>,
@@ -485,15 +485,15 @@ struct State {
 
 fn main() -> i32 {
     w: {
-        let state = State { items: Vec::<i32>.new() }@w
-        state.items.push(1)
+        let state = State { items: Vec::<i32>.new() }@w;
+        state.items.push(1);
         serial @w {
-            let r = state.items[0]~
-            task.sleep_ms(1)
-            r.* = 99
+            let r = state.items[0]~;
+            task.sleep_ms(1);
+            r.* = 99;
         }
     }
-    return 0
+    return 0;
 }
 "#,
         &["serial", "borrow", "suspend"],
@@ -510,14 +510,14 @@ struct State {
 
 fn main() -> i32 {
     w: {
-        let state = State { count: 7 }@w
+        let state = State { count: 7 }@w;
         serial @w {
-            let s = state.count^
-            yield_now()
-            let _v = s.*
+            let s = state.count^;
+            yield_now();
+            let _v = s.*;
         }
     }
-    return 0
+    return 0;
 }
 "#,
         &["serial", "borrow", "suspend"],
@@ -533,19 +533,19 @@ struct State {
 }
 
 fn process<T>(x: T) {
-    yield_now()
-    let _ = x
+    yield_now();
+    let _ = x;
 }
 
 fn main() -> i32 {
     w: {
-        let state = State { items: Vec::<i32>.new() }@w
-        state.items.push(42)
+        let state = State { items: Vec::<i32>.new() }@w;
+        state.items.push(42);
         serial @w {
             process(state.items[0]^)
         }
     }
-    return 0
+    return 0;
 }
 "#,
         &["serial", "borrow", "suspend"],
@@ -562,16 +562,16 @@ struct State {
 
 fn main() -> i32 {
     w: {
-        let state = State { count: 7 }@w
+        let state = State { count: 7 }@w;
         serial @w {
             let t = go {
-                return state.count^
-            }
-            let r = t.wait()
-            let _v = r.*
+                return state.count^;
+            };
+            let r = t.wait();
+            let _v = r.*;
         }
     }
-    return 0
+    return 0;
 }
 "#,
         &["serial", "borrow", "return", "escape"],
@@ -588,16 +588,16 @@ struct State {
 
 fn main() -> i32 {
     w: {
-        let state = State { count: 7 }@w
+        let state = State { count: 7 }@w;
         serial @w {
             go {
-                let s = state.count^
-                yield_now()
-                let _v = s.*
-            }
+                let s = state.count^;
+                yield_now();
+                let _v = s.*;
+            };
         }
     }
-    return 0
+    return 0;
 }
 "#,
         &["serial", "borrow", "suspend"],
@@ -614,22 +614,22 @@ struct State {
 }
 
 fn trigger<@w>(cb: (dyn Fn^() -> ())@w) {
-    cb()
+    cb();
 }
 
 fn main() -> i32 {
     w: {
-        let state = State { count: 7 }@w
+        let state = State { count: 7 }@w;
         let bad_cb: (dyn Fn^() -> ())@w = (() => {
-            let s = state.count^
-            yield_now()
-            let _v = s.*
-        })@w
+            let s = state.count^;
+            yield_now();
+            let _v = s.*;
+        })@w;
         serial @w {
             trigger(bad_cb)
         }
     }
-    return 0
+    return 0;
 }
 "#,
         &["serial", "borrow", "suspend"],
@@ -648,14 +648,14 @@ fn negative_2_serial_inside_sync_rejected() {
         r#"
 fn main() -> i32 {
     w: {
-        let x = 0@w
+        let x = 0@w;
         sync {
             serial @w {
-                x.* += 1
+                x.* += 1;
             }
         }
     }
-    return 0
+    return 0;
 }
 "#,
         &["serial", "sync"],
@@ -668,16 +668,16 @@ fn main() -> i32 {
         r#"
 fn bad() -> i32 with sync {
     w: {
-        let x = 0@w
+        let x = 0@w;
         serial @w {
-            x.* += 1
+            x.* += 1;
         }
     }
-    return 0
+    return 0;
 }
 
 fn main() -> i32 {
-    return bad()
+    return bad();
 }
 "#,
         &["serial", "sync", "suspend"],
@@ -690,20 +690,20 @@ fn main() -> i32 {
         r#"
 fn helper() -> i32 {
     w: {
-        let x = 0@w
+        let x = 0@w;
         serial @w {
-            x.* += 1
+            x.* += 1;
         }
-        return x.*
-    }
+        return x.*;
+    };
 }
 
 fn main() -> i32 {
-    var r = 0
+    var r = 0;
     sync {
-        r = helper()
+        r = helper();
     }
-    return r
+    return r;
 }
 "#,
         &["sync", "suspend", "serial"],
@@ -724,17 +724,17 @@ fn negative_3_nested_serial_domains_rejected() {
 fn main() -> i32 {
     a: {
         b: {
-            let xa = 0@a
-            let xb = 0@b
+            let xa = 0@a;
+            let xb = 0@b;
             serial @a {
                 serial @b {
-                    xa.* += 1
-                    xb.* += 1
-                }
+                    xa.* += 1;
+                    xb.* += 1;
+                };
             }
         }
     }
-    return 0
+    return 0;
 }
 "#,
         &["nested", "serial"],
@@ -747,22 +747,22 @@ fn main() -> i32 {
         r#"
 fn run_b() {
     b: {
-        let xb = 0@b
+        let xb = 0@b;
         serial @b {
-            xb.* += 1
+            xb.* += 1;
         }
-    }
+    };
 }
 
 fn main() -> i32 {
     a: {
-        let xa = 0@a
+        let xa = 0@a;
         serial @a {
-            xa.* += 1
+            xa.* += 1;
             run_b()
         }
     }
-    return 0
+    return 0;
 }
 "#,
         &["nested", "serial"],
@@ -775,20 +775,20 @@ fn main() -> i32 {
         r#"
 fn main() -> i32 {
     a: {
-        let xa = 0@a
+        let xa = 0@a;
         serial @a {
             go {
                 b: {
-                    let xb = 0@b
+                    let xb = 0@b;
                     serial @b {
-                        xa.* += 1
-                        xb.* += 1
+                        xa.* += 1;
+                        xb.* += 1;
                     }
                 }
-            }
+            };
         }
     }
-    return 0
+    return 0;
 }
 "#,
         &["nested", "serial"],
@@ -807,14 +807,14 @@ struct State {
 
 fn main() -> i32 {
     w: {
-        let state = State { count: 1 }@w
+        let state = State { count: 1 }@w;
         serial @w {
-            state.count += 1
-            yield_now()
-            state.count += 1
+            state.count += 1;
+            yield_now();
+            state.count += 1;
         }
-        return state.count
-    }
+        return state.count;
+    };
 }
 "#;
     let su = SourceUnit::new(FileId(0), ModuleId(0), "main", valid_src);
@@ -914,11 +914,11 @@ struct State {
 
 fn main() -> i32 {
     w: {
-        let state = State { count: 1 }@w
-        let s = state.count^
-        yield_now()
-        return s.*
-    }
+        let state = State { count: 1 }@w;
+        let s = state.count^;
+        yield_now();
+        return s.*;
+    };
 }
 "#;
         let su_ns = SourceUnit::new(FileId(0), ModuleId(0), "main", no_serial_src);
@@ -1045,12 +1045,12 @@ struct State {
 
 fn main() -> i32 {
     w: {
-        let state = State { count: 1 }@w
-        state.count += 1
-        yield_now()
-        state.count += 1
-        return state.count
-    }
+        let state = State { count: 1 }@w;
+        state.count += 1;
+        yield_now();
+        state.count += 1;
+        return state.count;
+    };
 }
 "#;
         let su_fake = SourceUnit::new(FileId(0), ModuleId(0), "main", fake_ast_src);
@@ -1100,7 +1100,7 @@ fn clang_supports_sanitizer(flag: &str) -> bool {
 fn sanitizer_tsan_and_asan_serial_stress_clean() {
     let dir = temp_dir("sanitizers");
     let stress_src = r#"
-import std.task
+import std.task;
 
 struct Shared {
     total: i64,
@@ -1110,88 +1110,88 @@ struct Shared {
 }
 
 fn main() -> i32 {
-    let ch = task.Chan::<i64>.new(8)
+    let ch = task.Chan::<i64>.new(8);
     w: {
         let shared = Shared {
             total: 0,
             ticks: 0,
             next_id: 0,
             log: Vec::<i64>.new(),
-        }@w
-        let zero: i64 = 0
-        let scalar = zero@w
+        }@w;
+        let zero: i64 = 0;
+        let scalar = zero@w;
 
         // External non-serial channel producer wakes serial consumers concurrently.
         let producer = go {
-            var k: i64 = 1
+            var k: i64 = 1;
             while k <= 16 {
                 if k % 4 == 0 {
-                    task.sleep_ms(1)
+                    task.sleep_ms(1);
                 }
-                let _ = ch.send(k)
-                k += 1
+                let _ = ch.send(k);
+                k += 1;
             }
             ch.close()
-        }
+        };
 
         // Round 1: 16 serial tasks contending on `shared` and `scalar` across
         // yield_now(), sleep_ms(1), and cross-thread channel wakeups.
         serial @w {
-            var i: i64 = 0
+            var i: i64 = 0;
             while i < 12 {
                 go {
-                    let id = shared.next_id
-                    shared.next_id += 1
-                    var step: i64 = 0
+                    let id = shared.next_id;
+                    shared.next_id += 1;
+                    var step: i64 = 0;
                     while step < 4 {
-                        shared.total += 1
-                        shared.ticks += 1
-                        scalar.* += 1
-                        shared.log.push(id * 10 + step)
+                        shared.total += 1;
+                        shared.ticks += 1;
+                        scalar.* += 1;
+                        shared.log.push(id * 10 + step);
                         if step == 1 {
-                            task.sleep_ms(1)
+                            task.sleep_ms(1);
                         } else {
-                            yield_now()
+                            yield_now();
                         }
-                        step += 1
+                        step += 1;
                     }
-                }
-                i += 1
+                };
+                i += 1;
             }
 
             // 4 channel-receiving serial tasks woken by the external worker thread.
-            var c = 0
+            var c = 0;
             while c < 4 {
                 go {
                     loop {
                         ch.recv() match {
                             Option.Some(v) => {
-                                shared.total += v
-                                shared.ticks += 1
-                                shared.log.push(v)
+                                shared.total += v;
+                                shared.ticks += 1;
+                                shared.log.push(v);
                                 yield_now()
                             }
                             Option.None() => break,
-                        }
+                        };
                     }
-                }
-                c += 1
-            }
+                };
+                c += 1;
+            };
         }
-        producer.wait()
+        producer.wait();
 
         // Round 2: Re-enter `serial @w` on the same scope to test reuse & clean destroy.
         serial @w {
             go {
-                shared.total += 100
-                yield_now()
-                scalar.* += 2
-            }
+                shared.total += 100;
+                yield_now();
+                scalar.* += 2;
+            };
             go {
-                task.sleep_ms(1)
-                shared.total += 200
-                scalar.* += 3
-            }
+                task.sleep_ms(1);
+                shared.total += 200;
+                scalar.* += 3;
+            };
         }
 
         // Expected:
@@ -1203,19 +1203,19 @@ fn main() -> i32 {
         // Log len: 64
         // Scalar: 48 + 5 = 53
         if shared.total != 484 {
-            return 11
+            return 11;
         }
         if shared.ticks != 64 {
-            return 12
+            return 12;
         }
         if shared.log.len() != 64 {
-            return 13
+            return 13;
         }
         if scalar.* != 53 {
-            return 14
+            return 14;
         }
     }
-    return 0
+    return 0;
 }
 "#;
     let entry = write_source(&dir, "stress.zil", stress_src);
@@ -1428,17 +1428,17 @@ struct State {
 
 fn main() -> i64 {
     w: {
-        let state = State { count: 7 }@w
-        var handles: Vec<State@w> = Vec.new()
-        handles.push(state)
+        let state = State { count: 7 }@w;
+        var handles: Vec<State@w> = Vec.new();
+        handles.push(state);
         serial @w {
-            let h = handles[0]
-            let r = h.count^
-            yield_now()
-            let v = r.*
-            return v
+            let h = handles[0];
+            let r = h.count^;
+            yield_now();
+            let v = r.*;
+            return v;
         }
-    }
+    };
 }
 "#,
         ),
@@ -1451,16 +1451,16 @@ struct State {
 
 fn main() -> i64 {
     w: {
-        let state = State { count: 7 }@w
-        let cell = Cell.new(state)
+        let state = State { count: 7 }@w;
+        let cell = Cell.new(state);
         serial @w {
-            let h = cell.get()
-            let r = h.count^
-            yield_now()
-            let v = r.*
-            return v
+            let h = cell.get();
+            let r = h.count^;
+            yield_now();
+            let v = r.*;
+            return v;
         }
-    }
+    };
 }
 "#,
         ),
@@ -1473,22 +1473,22 @@ struct State {
 
 fn main() -> i64 {
     w: {
-        let state = State { count: 7 }@w
-        var pool: Pool<State@w> = Pool.new()
-        let k = pool.put(state)
+        let state = State { count: 7 }@w;
+        var pool: Pool<State@w> = Pool.new();
+        let k = pool.put(state);
         serial @w {
             pool.get(k) match {
                 Option.Some(h) => {
-                    let r = h.count^
-                    yield_now()
-                    return r.*
+                    let r = h.count^;
+                    yield_now();
+                    return r.*;
                 }
                 Option.None() => {
-                    return 0
+                    return 0;
                 }
-            }
+            };
         }
-    }
+    };
 }
 "#,
         ),
@@ -1501,16 +1501,16 @@ struct State {
 
 fn main() -> i64 {
     w: {
-        let state = State { count: 7 }@w
+        let state = State { count: 7 }@w;
         serial @w {
-            let r = state.count^
-            var refs: Vec<i64^> = Vec.new()
-            refs.push(r)
-            yield_now()
-            let v = refs[0].*
-            return v
+            let r = state.count^;
+            var refs: Vec<i64^> = Vec.new();
+            refs.push(r);
+            yield_now();
+            let v = refs[0].*;
+            return v;
         }
-    }
+    };
 }
 "#,
         ),
@@ -1600,24 +1600,24 @@ fn effective_fn_sig_conditional_domain_borrow_deps_and_compat() {
     // Case 1: Generic `process<T>(x: T)` — dropping `x` before yield vs holding `x` across yield.
     let gen_v1 = r#"
 pub fn process<T>(x: T) -> i64 {
-    let _ = x
-    yield_now()
-    return 1
+    let _ = x;
+    yield_now();
+    return 1;
 }
 "#;
     let gen_v1_private_edit = r#"
 pub fn process<T>(x: T) -> i64 {
-    let _ = x
-    yield_now()
-    let k: i64 = 1
-    return k
+    let _ = x;
+    yield_now();
+    let k: i64 = 1;
+    return k;
 }
 "#;
     let gen_v2 = r#"
 pub fn process<T>(x: T) -> i64 {
-    yield_now()
-    let _ = x
-    return 1
+    yield_now();
+    let _ = x;
+    return 1;
 }
 "#;
     let sig_gen_1 = extract(gen_v1);
@@ -1676,9 +1676,9 @@ pub struct State {
 }
 
 pub fn touch<@w>(s: State@w) -> i64 with @w^ {
-    let v = s.count
-    yield_now()
-    return v
+    let v = s.count;
+    yield_now();
+    return v;
 }
 "#;
     let dom_v2 = r#"
@@ -1687,9 +1687,9 @@ pub struct State {
 }
 
 pub fn touch<@w>(s: State@w) -> i64 with @w^ {
-    let r = s.count^
-    yield_now()
-    return r.*
+    let r = s.count^;
+    yield_now();
+    return r.*;
 }
 "#;
     let sig_dom_1 = extract(dom_v1);
@@ -1722,17 +1722,17 @@ pub fn touch<@w>(s: State@w) -> i64 with @w^ {
     // Case 3: Container + BorrowParam + ResultPayload dependencies.
     let container_src = r#"
 pub fn hold_vec<T>(v: Vec<T>) -> usize {
-    yield_now()
-    return v.len()
+    yield_now();
+    return v.len();
 }
 
 pub fn hold_ref(r: i64^) -> i64 {
-    yield_now()
-    return r.*
+    yield_now();
+    return r.*;
 }
 
 pub fn passthrough<T>(x: T) -> T {
-    return x
+    return x;
 }
 "#;
     let sig_c = extract(container_src);
@@ -1772,13 +1772,13 @@ struct @Boxed {
 }
 
 fn main() -> i64 {
-    var b = Boxed { val: 1 }
+    var b = Boxed { val: 1 };
     serial @b {
-        b.val += 1
-        yield_now()
-        b.val += 1
+        b.val += 1;
+        yield_now();
+        b.val += 1;
     }
-    return b.val
+    return b.val;
 }
 "#;
     let non_serial_src = r#"
@@ -1787,11 +1787,11 @@ struct @Boxed {
 }
 
 fn main() -> i64 {
-    var b = Boxed { val: 1 }
-    b.val += 1
-    yield_now()
-    b.val += 1
-    return b.val
+    var b = Boxed { val: 1 };
+    b.val += 1;
+    yield_now();
+    b.val += 1;
+    return b.val;
 }
 "#;
 
@@ -1804,11 +1804,11 @@ struct @Boxed {
 
 fn enter_serial(b: Boxed~) -> i64 {
     serial @b {
-        b.val += 1
-        yield_now()
-        b.val += 1
+        b.val += 1;
+        yield_now();
+        b.val += 1;
     }
-    return b.val
+    return b.val;
 }
 "#;
     let entry = write_source(&dir, "serial_no_heap.zil", serial_only_no_arena_src);
@@ -1935,17 +1935,17 @@ struct State {
 
 fn main() -> i64 {
     a: {
-        let sa = State { count: 1 }@a
+        let sa = State { count: 1 }@a;
         b: {
-            let sb = State { count: 2 }@b
+            let sb = State { count: 2 }@b;
             serial @a {
-                sa.count += sb.count
-                yield_now()
-                sa.count += 1
+                sa.count += sb.count;
+                yield_now();
+                sa.count += 1;
             }
         }
-        return sa.count
-    }
+        return sa.count;
+    };
 }
 "#;
     let su = SourceUnit::new(FileId(0), ModuleId(0), "main", src);
@@ -2070,128 +2070,128 @@ pub struct State {
 }
 
 fn pause(x: i64) -> i64 {
-    yield_now()
-    return x
+    yield_now();
+    return x;
 }
 
 fn get(x: i64) -> i64 {
-    yield_now()
-    return x
+    yield_now();
+    return x;
 }
 
 fn set(x: i64) -> i64 {
-    yield_now()
-    return x
+    yield_now();
+    return x;
 }
 
 fn pause_ref(r: i64^) -> i64 {
-    yield_now()
-    return r.*
+    yield_now();
+    return r.*;
 }
 
 fn helper_crossing<@w>(s: State@w) -> i64 with @w^ {
-    let r = s.count^
-    let _ = 1i64 |> pause
-    return r.*
+    let r = s.count^;
+    let _ = 1i64 |> pause;
+    return r.*;
 }
 
 fn helper_after<@w>(s: State@w) -> i64 with @w^ {
-    let _ = 1i64 |> pause
-    let r = s.count^
-    return r.*
+    let _ = 1i64 |> pause;
+    let r = s.count^;
+    return r.*;
 }
 
 pub fn touch_direct_call<@w>(s: State@w) -> i64 with @w^ {
-    let r = s.count^
-    let _ = pause(1i64)
-    return r.*
+    let r = s.count^;
+    let _ = pause(1i64);
+    return r.*;
 }
 
 pub fn touch_pipe_call<@w>(s: State@w) -> i64 with @w^ {
-    let r = s.count^
-    let _ = 1i64 |> pause
-    return r.*
+    let r = s.count^;
+    let _ = 1i64 |> pause;
+    return r.*;
 }
 
 pub fn touch_user_get_direct<@w>(s: State@w) -> i64 with @w^ {
-    let r = s.count^
-    let _ = get(1i64)
-    return r.*
+    let r = s.count^;
+    let _ = get(1i64);
+    return r.*;
 }
 
 pub fn touch_user_get_pipe<@w>(s: State@w) -> i64 with @w^ {
-    let r = s.count^
-    let _ = 1i64 |> set
-    return r.*
+    let r = s.count^;
+    let _ = 1i64 |> set;
+    return r.*;
 }
 
 pub fn touch_borrow_after_pause<@w>(s: State@w) -> i64 with @w^ {
-    let _ = pause(1i64)
-    let r = s.count^
-    return r.*
+    let _ = pause(1i64);
+    let r = s.count^;
+    return r.*;
 }
 
 pub fn touch_borrow_dead_before_pause<@w>(s: State@w) -> i64 with @w^ {
-    let r = s.count^
-    let v = r.*
-    let _ = pause(1i64)
-    return v
+    let r = s.count^;
+    let v = r.*;
+    let _ = pause(1i64);
+    return v;
 }
 
 pub fn touch_loop_safe<@w>(s: State@w) -> i64 with @w^ {
-    var sum: i64 = 0
-    var i: i64 = 0
+    var sum: i64 = 0;
+    var i: i64 = 0;
     while i < 3 {
-        let r = s.count^
-        sum = sum + r.*
-        let _ = 1i64 |> pause
-        i = i + 1
+        let r = s.count^;
+        sum = sum + r.*;
+        let _ = 1i64 |> pause;
+        i = i + 1;
     }
-    return sum
+    return sum;
 }
 
 pub fn touch_loop_crossing_outer<@w>(s: State@w) -> i64 with @w^ {
-    let r = s.count^
-    var sum: i64 = 0
-    var i: i64 = 0
+    let r = s.count^;
+    var sum: i64 = 0;
+    var i: i64 = 0;
     while i < 3 {
-        sum = sum + r.*
-        let _ = 1i64 |> pause
-        i = i + 1
+        sum = sum + r.*;
+        let _ = 1i64 |> pause;
+        i = i + 1;
     }
-    return sum
+    return sum;
 }
 
 pub fn touch_pass_borrow_to_suspending<@w>(s: State@w) -> i64 with @w^ {
-    let r = s.count^
-    return pause_ref(r)
+    let r = s.count^;
+    return pause_ref(r);
 }
 
 pub fn touch_interproc_crossing<@w>(s: State@w) -> i64 with @w^ {
-    return helper_crossing(s)
+    return helper_crossing(s);
 }
 
 pub fn touch_interproc_after<@w>(s: State@w) -> i64 with @w^ {
-    return helper_after(s)
+    return helper_after(s);
 }
 
 pub fn touch_generic_pipe<@w, T>(s: State@w, x: T) -> i64 with @w^ {
-    let _ = x
-    let r = s.count^
-    let _ = 1i64 |> pause
-    return r.*
+    let _ = x;
+    let r = s.count^;
+    let _ = 1i64 |> pause;
+    return r.*;
 }
 
 pub fn touch_generic_cb_pipe<@w, F: Fn(i64) -> i64>(s: State@w, cb: F) -> i64 with @w^ {
-    let r = s.count^
-    let _ = 1i64 |> cb
-    return r.*
+    let r = s.count^;
+    let _ = 1i64 |> cb;
+    return r.*;
 }
 
 pub fn touch_generic_cb_after<@w, F: Fn(i64) -> i64>(s: State@w, cb: F) -> i64 with @w^ {
-    let _ = 1i64 |> cb
-    let r = s.count^
-    return r.*
+    let _ = 1i64 |> cb;
+    let r = s.count^;
+    return r.*;
 }
 "#;
     let sig = extract(src);
@@ -2298,13 +2298,13 @@ pub struct State {
     pub count: i64,
 }
 fn pause(x: i64) -> i64 {
-    yield_now()
-    return x
+    yield_now();
+    return x;
 }
 pub fn touch<@w>(s: State@w) -> i64 with @w^ {
-    let _ = 1i64 |> pause
-    let r = s.count^
-    return r.*
+    let _ = 1i64 |> pause;
+    let r = s.count^;
+    return r.*;
 }
 "#;
     let pkg_pipe_crossing = r#"
@@ -2312,13 +2312,13 @@ pub struct State {
     pub count: i64,
 }
 fn pause(x: i64) -> i64 {
-    yield_now()
-    return x
+    yield_now();
+    return x;
 }
 pub fn touch<@w>(s: State@w) -> i64 with @w^ {
-    let r = s.count^
-    let _ = 1i64 |> pause
-    return r.*
+    let r = s.count^;
+    let _ = 1i64 |> pause;
+    return r.*;
 }
 "#;
     let sig_v1 = extract(pkg_non_crossing);
@@ -2367,7 +2367,7 @@ fn serial_verify_unbounded_65_params_and_65_captures_solve_and_check() {
             let _ = write!(s, "p{i}: i64, ");
         }
         let _ = writeln!(s, "s: State@w) -> i64 with @w^ {{");
-        let _ = writeln!(s, "    var acc: i64 = 0");
+        let _ = writeln!(s, "    var acc: i64 = 0;");
         for chunk in 0..8 {
             let _ = write!(s, "    acc += ");
             for j in 0..8 {
@@ -2377,31 +2377,31 @@ fn serial_verify_unbounded_65_params_and_65_captures_solve_and_check() {
                 }
                 let _ = write!(s, "p{i}");
             }
-            let _ = writeln!(s);
+            let _ = writeln!(s, ";");
         }
         if cross_yield {
-            let _ = writeln!(s, "    let r = s.count^");
-            let _ = writeln!(s, "    yield_now()");
-            let _ = writeln!(s, "    return acc + r.*");
+            let _ = writeln!(s, "    let r = s.count^;");
+            let _ = writeln!(s, "    yield_now();");
+            let _ = writeln!(s, "    return acc + r.*;");
         } else {
-            let _ = writeln!(s, "    yield_now()");
-            let _ = writeln!(s, "    let r = s.count^");
-            let _ = writeln!(s, "    return acc + r.*");
+            let _ = writeln!(s, "    yield_now();");
+            let _ = writeln!(s, "    let r = s.count^;");
+            let _ = writeln!(s, "    return acc + r.*;");
         }
         let _ = writeln!(s, "}}");
         let _ = writeln!(s, "fn main() -> i32 {{");
         let _ = writeln!(s, "    w: {{");
-        let _ = writeln!(s, "        let st = State {{ count: 10 }}@w");
-        let _ = writeln!(s, "        var out: i64 = 0");
+        let _ = writeln!(s, "        let st = State {{ count: 10 }}@w;");
+        let _ = writeln!(s, "        var out: i64 = 0;");
         let _ = writeln!(s, "        serial @w {{");
         let _ = write!(s, "            out = f65(");
         for _ in 0..64 {
             let _ = write!(s, "1i64, ");
         }
-        let _ = writeln!(s, "st)");
+        let _ = writeln!(s, "st);");
         let _ = writeln!(s, "        }}");
-        let _ = writeln!(s, "        if out == 74 {{ return 74 }}");
-        let _ = writeln!(s, "        return 1");
+        let _ = writeln!(s, "        if out == 74 {{ return 74; }}");
+        let _ = writeln!(s, "        return 1;");
         let _ = writeln!(s, "    }}");
         let _ = writeln!(s, "}}");
         s
@@ -2477,12 +2477,12 @@ fn serial_verify_unbounded_65_params_and_65_captures_solve_and_check() {
         let _ = writeln!(s, "struct State {{ count: i64, }}");
         let _ = writeln!(s, "fn main() -> i32 {{");
         for i in 0..64 {
-            let _ = writeln!(s, "    let c{i}: i64 = 1");
+            let _ = writeln!(s, "    let c{i}: i64 = 1;");
         }
         let _ = writeln!(s, "    w: {{");
-        let _ = writeln!(s, "        let st = State {{ count: 10 }}@w");
+        let _ = writeln!(s, "        let st = State {{ count: 10 }}@w;");
         let _ = writeln!(s, "        let clo = () => {{");
-        let _ = writeln!(s, "            var acc: i64 = 0");
+        let _ = writeln!(s, "            var acc: i64 = 0;");
         for chunk in 0..8 {
             let _ = write!(s, "            acc += ");
             for j in 0..8 {
@@ -2492,24 +2492,24 @@ fn serial_verify_unbounded_65_params_and_65_captures_solve_and_check() {
                 }
                 let _ = write!(s, "c{i}");
             }
-            let _ = writeln!(s);
+            let _ = writeln!(s, ";");
         }
         if cross_yield {
-            let _ = writeln!(s, "            let r = st.count^");
-            let _ = writeln!(s, "            yield_now()");
-            let _ = writeln!(s, "            return acc + r.*");
+            let _ = writeln!(s, "            let r = st.count^;");
+            let _ = writeln!(s, "            yield_now();");
+            let _ = writeln!(s, "            return acc + r.*;");
         } else {
-            let _ = writeln!(s, "            yield_now()");
-            let _ = writeln!(s, "            let r = st.count^");
-            let _ = writeln!(s, "            return acc + r.*");
+            let _ = writeln!(s, "            yield_now();");
+            let _ = writeln!(s, "            let r = st.count^;");
+            let _ = writeln!(s, "            return acc + r.*;");
         }
-        let _ = writeln!(s, "        }}");
-        let _ = writeln!(s, "        var out: i64 = 0");
+        let _ = writeln!(s, "        }};");
+        let _ = writeln!(s, "        var out: i64 = 0;");
         let _ = writeln!(s, "        serial @w {{");
-        let _ = writeln!(s, "            out = clo()");
+        let _ = writeln!(s, "            out = clo();");
         let _ = writeln!(s, "        }}");
-        let _ = writeln!(s, "        if out == 74 {{ return 74 }}");
-        let _ = writeln!(s, "        return 1");
+        let _ = writeln!(s, "        if out == 74 {{ return 74; }}");
+        let _ = writeln!(s, "        return 1;");
         let _ = writeln!(s, "    }}");
         let _ = writeln!(s, "}}");
         s
@@ -2622,116 +2622,116 @@ pub struct State { pub count: i64, }
 pub struct Err {}
 
 fn pause_ok() -> i64!Err {
-    yield_now()
-    return 1i64
+    yield_now();
+    return 1i64;
 }
 
 pub fn natural_borrow<@w>(s: State@w) -> i64 with @w^ {
-    var result: i64 = 0
+    var result: i64 = 0;
     if true {
-        let r = s.count^
-        defer { result = r.* }
-        yield_now()
+        let r = s.count^;
+        defer { result = r.*; }
+        yield_now();
     }
-    return result
+    return result;
 }
 
 pub fn natural_scalar<@w>(s: State@w) -> i64 with @w^ {
-    var result: i64 = 0
+    var result: i64 = 0;
     if true {
-        let v = s.count
-        defer { result = v }
-        yield_now()
+        let v = s.count;
+        defer { result = v; }
+        yield_now();
     }
-    return result
+    return result;
 }
 
 pub fn break_borrow<@w>(s: State@w) -> i64 with @w^ {
-    var result: i64 = 0
+    var result: i64 = 0;
     loop {
-        let r = s.count^
-        defer { result = r.* }
-        yield_now()
-        break
+        let r = s.count^;
+        defer { result = r.*; }
+        yield_now();
+        break;
     }
-    return result
+    return result;
 }
 
 pub fn break_scalar<@w>(s: State@w) -> i64 with @w^ {
-    var result: i64 = 0
+    var result: i64 = 0;
     loop {
-        let v = s.count
-        defer { result = v }
-        yield_now()
-        break
+        let v = s.count;
+        defer { result = v; }
+        yield_now();
+        break;
     }
-    return result
+    return result;
 }
 
 pub fn continue_borrow<@w>(s: State@w) -> i64 with @w^ {
-    var result: i64 = 0
-    var i: i64 = 0
+    var result: i64 = 0;
+    var i: i64 = 0;
     while i < 1 {
-        i += 1
-        let r = s.count^
-        defer { result = r.* }
-        yield_now()
-        continue
+        i += 1;
+        let r = s.count^;
+        defer { result = r.*; }
+        yield_now();
+        continue;
     }
-    return result
+    return result;
 }
 
 pub fn continue_scalar<@w>(s: State@w) -> i64 with @w^ {
-    var result: i64 = 0
-    var i: i64 = 0
+    var result: i64 = 0;
+    var i: i64 = 0;
     while i < 1 {
-        i += 1
-        let v = s.count
-        defer { result = v }
-        yield_now()
-        continue
+        i += 1;
+        let v = s.count;
+        defer { result = v; }
+        yield_now();
+        continue;
     }
-    return result
+    return result;
 }
 
 pub fn try_borrow<@w>(s: State@w) -> i64!Err with @w^ {
-    var result: i64 = 0
+    var result: i64 = 0;
     if true {
-        let r = s.count^
-        defer { result = r.* }
-        let _ = pause_ok()!
+        let r = s.count^;
+        defer { result = r.*; }
+        let _ = pause_ok()!;
     }
-    return result
+    return result;
 }
 
 pub fn try_scalar<@w>(s: State@w) -> i64!Err with @w^ {
-    var result: i64 = 0
+    var result: i64 = 0;
     if true {
-        let v = s.count
-        defer { result = v }
-        let _ = pause_ok()!
+        let v = s.count;
+        defer { result = v; }
+        let _ = pause_ok()!;
     }
-    return result
+    return result;
 }
 
 pub fn task_scope_then_defer_borrow<@w>(s: State@w) -> i64 with @w^ {
-    var result: i64 = 0
+    var result: i64 = 0;
     ts: {
-        let r = s.count^
-        defer { result = r.* }
-        let _ = go@ts () => { yield_now() }
+        let r = s.count^;
+        defer { result = r.*; }
+        let _ = go@ts () => { yield_now() };
     }
-    return result
+    return result;
 }
 
 pub fn task_scope_then_defer_scalar<@w>(s: State@w) -> i64 with @w^ {
-    var result: i64 = 0
+    var result: i64 = 0;
     ts: {
-        let v = s.count
-        defer { result = v }
-        let _ = go@ts () => { yield_now() }
+        let v = s.count;
+        defer { result = v; }
+        let _ = go@ts () => { yield_now() };
     }
-    return result
+    return result;
 }
 "#;
     let (_, d_nat_b) = extract_deps(lib_src, "natural_borrow");
@@ -2770,22 +2770,22 @@ pub fn task_scope_then_defer_scalar<@w>(s: State@w) -> i64 with @w^ {
     for (tag, scalar_body, borrow_body) in [
         (
             "break",
-            "loop { let v = s.count; defer { result = v }; yield_now(); break }",
-            "loop { let r = s.count^; defer { result = r.* }; yield_now(); break }",
+            "loop { let v = s.count; defer { result = v; } yield_now(); break; }",
+            "loop { let r = s.count^; defer { result = r.*; } yield_now(); break; }",
         ),
         (
             "continue",
-            "var i: i64 = 0; while i < 1 { i += 1; let v = s.count; defer { result = v }; yield_now(); continue }",
-            "var i: i64 = 0; while i < 1 { i += 1; let r = s.count^; defer { result = r.* }; yield_now(); continue }",
+            "var i: i64 = 0; while i < 1 { i += 1; let v = s.count; defer { result = v; } yield_now(); continue; }",
+            "var i: i64 = 0; while i < 1 { i += 1; let r = s.count^; defer { result = r.*; } yield_now(); continue; }",
         ),
     ] {
         let v1 = format!(
             "pub struct State {{ pub count: i64, }}\n\
-             pub fn touch<@w>(s: State@w) -> i64 with @w^ {{ var result: i64 = 0; {scalar_body}; return result }}\n"
+             pub fn touch<@w>(s: State@w) -> i64 with @w^ {{ var result: i64 = 0; {scalar_body} return result; }}\n"
         );
         let v2 = format!(
             "pub struct State {{ pub count: i64, }}\n\
-             pub fn touch<@w>(s: State@w) -> i64 with @w^ {{ var result: i64 = 0; {borrow_body}; return result }}\n"
+             pub fn touch<@w>(s: State@w) -> i64 with @w^ {{ var result: i64 = 0; {borrow_body} return result; }}\n"
         );
         let (sig1, deps1) = extract_deps(&v1, "touch");
         let (sig2, deps2) = extract_deps(&v2, "touch");
@@ -2818,17 +2818,17 @@ pub fn task_scope_then_defer_scalar<@w>(s: State@w) -> i64 with @w^ {
         "{lib_src}\n\
         fn main() -> i32 {{\n\
             w: {{\n\
-                let st = State {{ count: 10 }}@w\n\
-                var sum: i64 = 0\n\
+                let st = State {{ count: 10 }}@w;\n\
+                var sum: i64 = 0;\n\
                 serial @w {{\n\
-                    sum += natural_scalar(st)\n\
-                    sum += break_scalar(st)\n\
-                    sum += continue_scalar(st)\n\
-                    sum += try_scalar(st) ?? 0\n\
-                    sum += task_scope_then_defer_scalar(st)\n\
+                    sum += natural_scalar(st);\n\
+                    sum += break_scalar(st);\n\
+                    sum += continue_scalar(st);\n\
+                    sum += try_scalar(st) ?? 0;\n\
+                    sum += task_scope_then_defer_scalar(st);\n\
                 }}\n\
-                if sum == 50 {{ return 50 }}\n\
-                return 1\n\
+                if sum == 50 {{ return 50; }}\n\
+                return 1;\n\
             }}\n\
         }}\n"
     );
@@ -2838,24 +2838,24 @@ pub fn task_scope_then_defer_scalar<@w>(s: State@w) -> i64 with @w^ {
     // 4. End-to-end borrow negative controls: EVERY path MUST be rejected by driver,
     //    `zil-solve`, AND `zil-check`!
     for (label, call_stmt) in [
-        ("neg_natural_defer", "let _ = natural_borrow(st)"),
-        ("neg_break_defer", "let _ = break_borrow(st)"),
-        ("neg_continue_defer", "let _ = continue_borrow(st)"),
-        ("neg_try_defer", "let _ = try_borrow(st)"),
+        ("neg_natural_defer", "let _ = natural_borrow(st);"),
+        ("neg_break_defer", "let _ = break_borrow(st);"),
+        ("neg_continue_defer", "let _ = continue_borrow(st);"),
+        ("neg_try_defer", "let _ = try_borrow(st);"),
         (
             "neg_task_scope_before_defer",
-            "let _ = task_scope_then_defer_borrow(st)",
+            "let _ = task_scope_then_defer_borrow(st);",
         ),
     ] {
         let neg_src = format!(
             "{lib_src}\n\
             fn main() -> i32 {{\n\
                 w: {{\n\
-                    let st = State {{ count: 10 }}@w\n\
+                    let st = State {{ count: 10 }}@w;\n\
                     serial @w {{\n\
                         {call_stmt}\n\
                     }}\n\
-                    return 0\n\
+                    return 0;\n\
                 }}\n\
             }}\n"
         );
@@ -2882,34 +2882,34 @@ pub struct Out { pub runs: i64, pub seen: i64, }
 pub struct Err {}
 
 fn pause_err() -> i64!Err {
-    yield_now()
-    return .err(Err {})
+    yield_now();
+    return .err(Err {});
 }
 
 pub fn try_err_scalar<@w>(s: State@w, out: Out@w) -> i64!Err with @w~ {
     if true {
-        let v = s.count
+        let v = s.count;
         defer {
-            out.runs += 1
-            out.seen = v
+            out.runs += 1;
+            out.seen = v;
         }
-        let _ = pause_err()!
-        out.runs += 100
+        let _ = pause_err()!;
+        out.runs += 100;
     }
-    return 1i64
+    return 1i64;
 }
 
 pub fn try_err_borrow<@w>(s: State@w, out: Out@w) -> i64!Err with @w~ {
     if true {
-        let r = s.count^
+        let r = s.count^;
         defer {
-            out.runs += 1
-            out.seen = r.*
+            out.runs += 1;
+            out.seen = r.*;
         }
-        let _ = pause_err()!
-        out.runs += 100
+        let _ = pause_err()!;
+        out.runs += 100;
     }
-    return 1i64
+    return 1i64;
 }
 "#;
 
@@ -2948,24 +2948,24 @@ pub fn try_err_borrow<@w>(s: State@w, out: Out@w) -> i64!Err with @w~ {
         "{lib_src}\n\
         fn main() -> i32 {{\n\
             w: {{\n\
-                let st = State {{ count: 10 }}@w\n\
-                let out = Out {{ runs: 0, seen: 0 }}@w\n\
-                var got_err: bool = false\n\
+                let st = State {{ count: 10 }}@w;\n\
+                let out = Out {{ runs: 0, seen: 0 }}@w;\n\
+                var got_err: bool = false;\n\
                 serial @w {{\n\
                     go {{\n\
-                        st.count = 99\n\
-                    }}\n\
-                    let res = try_err_scalar(st, out)\n\
+                        st.count = 99;\n\
+                    }};\n\
+                    let res = try_err_scalar(st, out);\n\
                     res match {{\n\
-                        .ok(_) => {{ return 11 }},\n\
-                        .err(_) => {{ got_err = true }},\n\
-                    }}\n\
+                        .ok(_) => {{ return 11; }},\n\
+                        .err(_) => {{ got_err = true; }},\n\
+                    }};\n\
                 }}\n\
-                if !got_err {{ return 12 }}\n\
-                if out.runs != 1 {{ return 13 }}\n\
-                if out.seen != 10 {{ return 14 }}\n\
-                if st.count != 99 {{ return 15 }}\n\
-                return 42\n\
+                if !got_err {{ return 12; }}\n\
+                if out.runs != 1 {{ return 13; }}\n\
+                if out.seen != 10 {{ return 14; }}\n\
+                if st.count != 99 {{ return 15; }}\n\
+                return 42;\n\
             }}\n\
         }}\n"
     );
@@ -2977,12 +2977,12 @@ pub fn try_err_borrow<@w>(s: State@w, out: Out@w) -> i64!Err with @w~ {
         "{lib_src}\n\
         fn main() -> i32 {{\n\
             w: {{\n\
-                let st = State {{ count: 10 }}@w\n\
-                let out = Out {{ runs: 0, seen: 0 }}@w\n\
+                let st = State {{ count: 10 }}@w;\n\
+                let out = Out {{ runs: 0, seen: 0 }}@w;\n\
                 serial @w {{\n\
-                    let _ = try_err_borrow(st, out)\n\
+                    let _ = try_err_borrow(st, out);\n\
                 }}\n\
-                return 0\n\
+                return 0;\n\
             }}\n\
         }}\n"
     );

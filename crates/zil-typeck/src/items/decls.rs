@@ -35,6 +35,60 @@ pub(super) fn parse_align_attr(
     out
 }
 
+pub(crate) fn decode_attr_string(raw: &str) -> String {
+    let inner = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(raw);
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+pub(crate) fn parse_must_use_attr(
+    attrs: &[ast::Attribute],
+    diags: &mut Vec<Diagnostic>,
+) -> Option<Option<String>> {
+    for attr in attrs {
+        if attr.path.as_slice() == ["must_use"] {
+            if let Some(raw) = &attr.string_value {
+                return Some(Some(decode_attr_string(raw)));
+            }
+            if let Some(arg) = attr.arguments.first() {
+                if let ast::ExprKind::Literal(ast::Literal::String(raw)) = &arg.kind {
+                    return Some(Some(decode_attr_string(raw)));
+                }
+                diags.push(diag::error(
+                    "E-PARSE-ATTRIBUTE-ARGUMENTS",
+                    arg.span,
+                    "`#[must_use(...)]` requires a string literal reason",
+                ));
+                return Some(None);
+            }
+            return Some(None);
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect_adt(
     mid: ModIdx,
@@ -64,6 +118,7 @@ pub(super) fn collect_adt(
         AdtAst::Enum(e, attrs, span) => (&e.name, AdtKind::Enum, &e.generics, attrs, None, span),
     };
     let min_align = parse_align_attr(attrs, mid, modules, mod_by_path, diags);
+    let must_use = parse_must_use_attr(attrs, diags);
     let (generic_info, mut lifetimes) =
         type_generics(mid, generics, modules, mod_by_path, adt_kinds, types, diags);
     let implicit_scope_param = adt_implicit_scope
@@ -210,6 +265,7 @@ pub(super) fn collect_adt(
         scope_addr,
         implicit_scope_param,
         min_align,
+        must_use,
         span,
     }
 }
@@ -438,6 +494,7 @@ pub(super) fn collect_adt_methods<'a>(
                     result_scope_param,
                     placing_scope_params: Vec::new(),
                     task_scope_params: Vec::new(),
+                    must_use: parse_must_use_attr(&member.attributes, diags),
                     ast: f,
                 });
                 items.adts[adt_ref.0 as usize]
@@ -942,6 +999,7 @@ pub(super) fn resolve_with_contract(
 pub(super) fn collect_fn<'a>(
     mid: ModIdx,
     fn_ref: FnRef,
+    attrs: &[ast::Attribute],
     f: &'a ast::Function,
     modules: &[ModuleScope],
     mod_by_path: &HashMap<String, ModIdx>,
@@ -1091,6 +1149,7 @@ pub(super) fn collect_fn<'a>(
         result_scope_param,
         placing_scope_params: Vec::new(),
         task_scope_params: Vec::new(),
+        must_use: parse_must_use_attr(attrs, diags),
         ast: f,
     }
 }
@@ -1122,6 +1181,7 @@ pub(super) fn is_c_abi_param(ty: Ty, types: &Types) -> bool {
 pub(super) fn collect_foreign(
     mid: ModIdx,
     abi: &str,
+    attrs: &[ast::Attribute],
     f: &ast::Function,
     span: Span,
     modules: &[ModuleScope],
@@ -1212,6 +1272,7 @@ pub(super) fn collect_foreign(
         callback_role: None,
         thread_async_driver_transfer: false,
         result,
+        must_use: parse_must_use_attr(attrs, diags),
         span,
     }
 }

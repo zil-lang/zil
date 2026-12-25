@@ -596,9 +596,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ExprKind::If { .. }
             | ExprKind::Match { .. }
             | ExprKind::Block(_)
+            | ExprKind::LabeledBlock(_)
             | ExprKind::Loop(_)
             | ExprKind::While { .. }
-            | ExprKind::Break(_)
+            | ExprKind::Break(_, _)
             | ExprKind::Continue(_)
             | ExprKind::Return(_)
             | ExprKind::Assign { .. }
@@ -649,7 +650,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let saved_ptr_scopes = std::mem::take(&mut self.local_ptr_scopes);
         let saved_override = self.override_target_scope.take();
         let saved_ret = self.ret_ty;
-        let saved_loop = std::mem::take(&mut self.loop_stack);
+        let saved_targets = std::mem::take(&mut self.break_targets);
         let saved_defer = self.defer_depth;
         let saved_unsafe = self.in_unsafe;
         let saved_select_cand = self.in_select_candidate;
@@ -669,8 +670,15 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         self.in_unsafe = 0;
         self.in_select_candidate = false;
 
-        let arrow_body = ast::ArrowBody::Block(block.clone());
-        let usage = scan_closure_usage(&[], &arrow_body);
+        let block_expr_ast = ast::Expr {
+            kind: ast::ExprKind::Block {
+                label: None,
+                block: block.clone(),
+            },
+            span: block.span,
+            semantic: Default::default(),
+        };
+        let usage = scan_closure_usage(&[], &block_expr_ast);
         self.capture_stack.push(CaptureEnv {
             outer,
             move_capture: false,
@@ -681,20 +689,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let result_ty = self.types.fresh(VarKind::General);
         self.ret_ty = result_ty;
 
-        let mut body_expr = self.block_value(block, None);
-        if !self.types.is_never(body_expr.ty) {
-            let bspan = body_expr.span;
-            let val = self.coerce_value(body_expr, result_ty, bspan);
-            let never = self.types.never();
-            body_expr = Expr {
-                kind: ExprKind::Return(Some(Box::new(val))),
-                ty: never,
-                span: bspan,
-            };
-        } else if matches!(
-            self.types.data(self.types.shallow(result_ty)),
-            TyData::Var(_)
-        ) {
+        let mut body_expr = self.fn_block(block, result_ty, false);
+        if !self.types.is_never(body_expr.ty)
+            || matches!(
+                self.types.data(self.types.shallow(result_ty)),
+                TyData::Var(_)
+            )
+        {
             let unit = self.types.unit();
             let _ = self.types.unify(result_ty, unit);
         }
@@ -713,7 +714,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         self.local_ptr_scopes = saved_ptr_scopes;
         self.override_target_scope = saved_override;
         self.ret_ty = saved_ret;
-        self.loop_stack = saved_loop;
+        self.break_targets = saved_targets;
         self.defer_depth = saved_defer;
         self.in_unsafe = saved_unsafe;
         self.in_select_candidate = saved_select_cand;
@@ -746,7 +747,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let saved_ptr_scopes = std::mem::take(&mut self.local_ptr_scopes);
         let saved_override = self.override_target_scope.take();
         let saved_ret = self.ret_ty;
-        let saved_loop = std::mem::take(&mut self.loop_stack);
+        let saved_targets = std::mem::take(&mut self.break_targets);
         let saved_defer = self.defer_depth;
         let saved_unsafe = self.in_unsafe;
         let saved_select_cand = self.in_select_candidate;
@@ -766,8 +767,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         self.in_unsafe = 0;
         self.in_select_candidate = for_select_candidate;
 
-        let arrow_body = ast::ArrowBody::Expression(Box::new(expr.clone()));
-        let usage = scan_closure_usage(&[], &arrow_body);
+        let usage = scan_closure_usage(&[], expr);
         self.capture_stack.push(CaptureEnv {
             outer,
             move_capture: false,
@@ -779,12 +779,16 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         self.ret_ty = result_ty;
 
         let val = self.infer_expected(expr, result_ty);
-        let val = self.coerce_value(val, result_ty, expr.span);
-        let never = self.types.never();
-        let mut body_expr = Expr {
-            kind: ExprKind::Return(Some(Box::new(val))),
-            ty: never,
-            span: expr.span,
+        let mut body_expr = if self.types.is_never(val.ty) {
+            val
+        } else {
+            let val = self.coerce_value(val, result_ty, expr.span);
+            let never = self.types.never();
+            Expr {
+                kind: ExprKind::Return(Some(Box::new(val))),
+                ty: never,
+                span: expr.span,
+            }
         };
         body_expr = self.pop_and_wrap_task_scope(body_expr);
         if let Some(frame) = self.scope_frames.pop()
@@ -801,7 +805,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         self.local_ptr_scopes = saved_ptr_scopes;
         self.override_target_scope = saved_override;
         self.ret_ty = saved_ret;
-        self.loop_stack = saved_loop;
+        self.break_targets = saved_targets;
         self.defer_depth = saved_defer;
         self.in_unsafe = saved_unsafe;
         self.in_select_candidate = saved_select_cand;
@@ -964,20 +968,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     "`select` arm pattern must be irrefutable (`zil_async.md §7`)",
                 );
             }
-            let handler = match &arm.handler {
-                ast::ArrowBody::Expression(e) => {
-                    let h = self.infer_expected(e, out_ty);
-                    self.coerce_value(h, out_ty, e.span)
-                }
-                ast::ArrowBody::Block(b) => {
-                    let h = self.block_value(b, Some(out_ty));
-                    self.coerce_value(h, out_ty, b.span)
-                }
-                ast::ArrowBody::ValueBlock { block, tail, span } => {
-                    let h = self.value_block(block, tail, Some(out_ty), *span);
-                    self.coerce_value(h, out_ty, *span)
-                }
-            };
+            let h = self.infer_expected(&arm.handler, out_ty);
+            let handler = self.coerce_value(h, out_ty, arm.handler.span);
             self.scopes.pop();
             if !self.types.is_never(handler.ty) {
                 all_diverge = false;

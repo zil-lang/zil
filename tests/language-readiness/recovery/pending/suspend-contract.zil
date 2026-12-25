@@ -1,2 +1,2 @@
-fn suspended() -> i32 { return 7 }
-fn main() -> i32 { return 0 }
+fn suspended() -> i32 { return 7; }
+fn main() -> i32 { return 0; }

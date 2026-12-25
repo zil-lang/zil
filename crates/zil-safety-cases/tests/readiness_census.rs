@@ -347,7 +347,7 @@ fn helper_and_readiness_explicit_manifest() {
         // tests/fixtures/error-union-calls (1)
         (
             "tests/fixtures/error-union-calls/definition-selected.zil",
-            Expected::Rejected("typeck", "E-ERROR-INJECTION-AMBIGUOUS"),
+            Expected::Admitted,
         ),
         // tests/fixtures/nested-store (8/8 Admitted)
         (

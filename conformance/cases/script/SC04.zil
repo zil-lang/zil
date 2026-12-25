@@ -1,1 +1,1 @@
-fn main() -> bool => true
+fn main() -> bool => true;

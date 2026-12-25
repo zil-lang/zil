@@ -104,28 +104,28 @@ fn affine_mut_view_struct_native_and_safety() {
     let dir = temp_dir("affine-mut-view");
     let pos_src = r#"
 struct View<@a> {
-    value: i32~a
+    value: i32~a,
 }
 
 fn identity<T>(value: T) -> T {
-    return value
+    return value;
 }
 
 fn update<@a, @b>(first: i32~a, second: i32~b) {
     let pair = identity::<(View<@a>, View<@b>)>((
         View::<@a> { value: first },
         View::<@b> { value: second },
-    ))
-    var (left, right) = pair
-    left.value.* += 3
-    right.value.* += 5
+    ));
+    var (left, right) = pair;
+    left.value.* += 3;
+    right.value.* += 5;
 }
 
 fn main() -> i32 {
-    var a: i32 = 20
-    var b: i32 = 14
-    update(a~, b~)
-    return a + b
+    var a: i32 = 20;
+    var b: i32 = 14;
+    update(a~, b~);
+    return a + b;
 }
 "#;
     let entry = write_source(&dir, "pos.zil", pos_src);
@@ -139,19 +139,19 @@ fn main() -> i32 {
         "neg_view_use_twice",
         r#"
 struct View<@a> {
-    value: i32~a
+    value: i32~a,
 }
 
 fn take<@a>(v: View<@a>) -> i32 {
-    return v.value.*
+    return v.value.*;
 }
 
 fn main() -> i32 {
-    var x: i32 = 10
-    let v = View::<@_> { value: x~ }
-    let a = take(v)
-    let b = take(v)
-    return a + b
+    var x: i32 = 10;
+    let v = View::<@_> { value: x~ };
+    let a = take(v);
+    let b = take(v);
+    return a + b;
 }
 "#,
         "E-SAFETY",
@@ -179,30 +179,30 @@ fn reborrow_mut_field_behind_mut_ref_native_and_safety() {
     let dir = temp_dir("reborrow-mut-field");
     let pos_src = r#"
 struct Session<@a> {
-    bytes: Vec<u8>
-    pointer: i32~a
+    bytes: Vec<u8>,
+    pointer: i32~a,
 }
 
 fn make_session<@a>(pointer: i32~a) -> Session<@a> {
-    var bytes: Vec<u8> = Vec.new()
-    let _ = bytes.reserve(2)
-    bytes.push(65u8)
-    return Session::<@a> { bytes: bytes, pointer: pointer }
+    var bytes: Vec<u8> = Vec.new();
+    let _ = bytes.reserve(2);
+    bytes.push(65u8);
+    return Session::<@a> { bytes: bytes, pointer: pointer };
 }
 
 fn main() -> i32 {
-    var n: i32 = 32
-    var extra: i32 = 0
+    var n: i32 = 32;
+    var extra: i32 = 0;
     if true {
-        var s = make_session(n~)
-        let sref = s~
-        let p = sref.pointer
-        p.* += 10
+        var s = make_session(n~);
+        let sref = s~;
+        let p = sref.pointer;
+        p.* += 10;
         if s.bytes.len() == 1 {
-            extra = 1
+            extra = 1;
         }
     }
-    return n + extra
+    return n + extra;
 }
 "#;
     let entry = write_source(&dir, "pos.zil", pos_src);
@@ -216,16 +216,16 @@ fn main() -> i32 {
         "neg_move_owned_from_borrowed",
         r#"
 struct Session<@a> {
-    bytes: Vec<u8>
-    pointer: i32~a
+    bytes: Vec<u8>,
+    pointer: i32~a,
 }
 
 fn steal<@a>(session: Session<@a>~) -> Vec<u8> {
-    return session.bytes
+    return session.bytes;
 }
 
 fn main() -> i32 {
-    return 0
+    return 0;
 }
 "#,
         "E-SAFETY",
@@ -237,17 +237,17 @@ fn main() -> i32 {
         "neg_mut_reborrow_through_shared",
         r#"
 struct Session<@a> {
-    bytes: Vec<u8>
-    pointer: i32~a
+    bytes: Vec<u8>,
+    pointer: i32~a,
 }
 
 fn bad<@a>(session: Session<@a>^) {
-    let p = session.pointer
-    p.* += 1
+    let p = session.pointer;
+    p.* += 1;
 }
 
 fn main() -> i32 {
-    return 0
+    return 0;
 }
 "#,
         "E-SAFETY",
@@ -259,23 +259,23 @@ fn closure_reborrow_mut_capture_native_and_fnmut_escape_rejection() {
     let dir = temp_dir("closure-reborrow-mut");
     let pos_src = r#"
 struct Packet {
-    data: Vec<u8>
-    n: i32
+    data: Vec<u8>,
+    n: i32,
 }
 
 fn main() -> i32 {
-    var packet = Packet { data: Vec.new(), n: 10 }
-    packet.data.push(1u8)
-    let target = packet~
-    var reset = () -> void => {
-        var fresh: Vec<u8> = Vec.new()
-        fresh.push(2u8)
-        fresh.push(3u8)
-        target.* = Packet { data: fresh, n: 40 }
-    }
-    reset()
-    let extra: i32 = if packet.data.len() == 2 { 2 } else { 0 }
-    return packet.n + extra
+    var packet = Packet { data: Vec.new(), n: 10 };
+    packet.data.push(1u8);
+    let target = packet~;
+    var reset = () -> () => {
+        var fresh: Vec<u8> = Vec.new();
+        fresh.push(2u8);
+        fresh.push(3u8);
+        target.* = Packet { data: fresh, n: 40 };
+    };
+    reset();
+    let extra: i32 = if packet.data.len() == 2 { 2 } else { 0 };
+    return packet.n + extra;
 }
 "#;
     let entry = write_source(&dir, "pos.zil", pos_src);
@@ -289,27 +289,27 @@ fn main() -> i32 {
         "neg_fnmut_exclusive_capture_escape",
         r#"
 struct Holder<@a> {
-    pointer: i32~a
+    pointer: i32~a,
 }
 
 fn hold<@a>(pointer: i32~a) -> Holder<@a> {
-    return Holder::<@a> { pointer: pointer }
+    return Holder::<@a> { pointer: pointer };
 }
 
 fn make<@a>(holder: Holder<@a>~, other: i32~a) -> #Fn~() -> i32 {
     return move () => {
-        holder.pointer = other
-        return 0
-    }
+        holder.pointer = other;
+        return 0;
+    };
 }
 
 fn main() -> i32 {
-    var a: i32 = 20
-    var b: i32 = 22
-    var holder = hold(a~)
-    var f = make(holder~, b~)
-    f()
-    return f()
+    var a: i32 = 20;
+    var b: i32 = 22;
+    var holder = hold(a~);
+    var f = make(holder~, b~);
+    f();
+    return f();
 }
 "#,
         "E-SAFETY",
@@ -321,19 +321,19 @@ fn main() -> i32 {
         "neg_closure_reborrow_conflict",
         r#"
 struct Packet {
-    data: Vec<u8>
-    n: i32
+    data: Vec<u8>,
+    n: i32,
 }
 
 fn main() -> i32 {
-    var packet = Packet { data: Vec.new(), n: 10 }
-    let target = packet~
-    var reset = () -> void => {
-        target.* = Packet { data: Vec.new(), n: 40 }
-    }
-    let conflict = packet.n
-    reset()
-    return conflict
+    var packet = Packet { data: Vec.new(), n: 10 };
+    let target = packet~;
+    var reset = () -> () => {
+        target.* = Packet { data: Vec.new(), n: 40 };
+    };
+    let conflict = packet.n;
+    reset();
+    return conflict;
 }
 "#,
         "E-SAFETY",

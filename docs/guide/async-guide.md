@@ -31,12 +31,12 @@ process(&a[..m], &b[..n]);
 
 ```zil
 fn fetch_fast(c: Client^, a: str^, b: str^) -> Bytes!HttpError {
-    let end = now() + secs(3)
+    let end = now() + secs(3);
     return select {
         _ = sleep_until(end) => HttpError.Timeout,
         r = c.get(a) => r,
         r = c.get(b) => r,
-    }
+    };
 }
 ```
 
@@ -57,10 +57,10 @@ tokio::select! {
 ```zil
 fn first_alert(rows: Cursor) -> Alert?!DbError {
     for r in rows {
-        let a = parse_alert(r!)!
-        if a.critical { return a }
+        let a = parse_alert(r!)!;
+        if a.critical { return a; }
     }
-    return None
+    return None;
 }
 ```
 
@@ -130,17 +130,17 @@ decode(&buf[..n])
 ```zil
 fn enter(s: Stats^) {
     sync {
-        let n = s.inflight.get() + 1
-        s.inflight.set(n)
+        let n = s.inflight.get() + 1;
+        s.inflight.set(n);
         s.peak.set(max(s.peak.get(), n))
-    }
+    };
 }
 
 fn lookup(c: OsMutex<Cache>^, k: Key) -> Val {
-    let g = c.lock()
-    if let v? = g.get(k^) { return v.clone() }
-    drop(g)
-    return fetch(k)
+    let g = c.lock();
+    if let v? = g.get(k^) { return v.clone(); }
+    drop(g);
+    return fetch(k);
 }
 ```
 
@@ -150,11 +150,11 @@ fn lookup(c: OsMutex<Cache>^, k: Key) -> Val {
 
 ```zil
 fn size(p: Path^) -> u64!IoError {
-    let m = meta(p)!
-    if !m.is_dir { return m.len }
-    var total = 0
-    for e in read_dir(p)! { total += size(e!.path^)! }
-    return total
+    let m = meta(p)!;
+    if !m.is_dir { return m.len; }
+    var total = 0;
+    for e in read_dir(p)! { total += size(e!.path^)!; }
+    return total;
 }
 ```
 
@@ -164,10 +164,10 @@ fn size(p: Path^) -> u64!IoError {
 
 ```zil
 fn batch(jobs: Vec<Job>) -> ()!JobError {
-    let set = TaskSet.new()
-    for j in jobs { set.add(go run(j)) }
-    while let r? = set.next() { record(r!) }
-    return ()
+    let set = TaskSet.new();
+    for j in jobs { set.add(go run(j)); }
+    while let r? = set.next() { record(r!); }
+    return ();
 }
 ```
 
@@ -203,9 +203,9 @@ fn sample(rx: Receiver~, stats: Stats~) -> u32!IoError {
 fn serve(rx: Inbox~) {
     while let job? = rx.recv() {
         if let start? = task.try_reserve(handle) {
-            drop(start(job))
+            drop(start(job));
         } else {
-            reject(job)
+            reject(job);
         }
     }
 }

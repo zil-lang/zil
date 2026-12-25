@@ -160,8 +160,8 @@ impl<'a> Checker<'a, '_, '_> {
                 generics: vec![],
                 values: vec![],
                 result: unit(),
-                yielding: None,
-                loops: 0,
+                in_meta_block: false,
+                break_targets: vec![],
             }
         };
         env.owner = id;
@@ -202,8 +202,8 @@ impl<'a> Checker<'a, '_, '_> {
                 generics: vec![],
                 values: vec![],
                 result: unit(),
-                yielding: None,
-                loops: 0,
+                in_meta_block: false,
+                break_targets: vec![],
             }
         };
         env.owner = id;
@@ -380,9 +380,10 @@ impl<'a> Checker<'a, '_, '_> {
             }
             match &function.body {
                 s::FunctionBody::Block(body) => {
-                    let returned = self.block(&mut env, body, depth + 1)?;
+                    let (val, returned) =
+                        self.block_value(&mut env, body, None, Some(&result), depth + 1)?;
                     if !returned {
-                        self.same(&result, &unit(), body.span)?;
+                        self.same(&val.ty, &result, body.span)?;
                     }
                 }
                 s::FunctionBody::Expression(expr) => {
@@ -715,7 +716,8 @@ impl<'a> Checker<'a, '_, '_> {
                 })?
             }
             s::TypeKind::MetaBlock(block) => {
-                let value = self.meta_block(env, block, Some(&Ty::Meta(Meta::Type)), depth + 1)?;
+                let value =
+                    self.meta_block(env, None, block, Some(&Ty::Meta(Meta::Type)), depth + 1)?;
                 value.represented.ok_or_else(|| {
                     bad(
                         source.span,

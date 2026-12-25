@@ -51,6 +51,7 @@ fn registry_matches_frozen_normative_input() {
             ("doc", 1, RepeatRule::Concat),
             ("allow", 4, RepeatRule::Union),
             ("test", 4, RepeatRule::Error),
+            ("must_use", 4, RepeatRule::Error),
         ]
     );
 }
@@ -83,6 +84,7 @@ fn all_builtin_attachment_targets_are_checked() {
         ("#[doc = \"help\"]", all),
         ("#[allow(unused)]", all),
         ("#[test]", &[0, 10, 11]),
+        ("#[must_use]", &[0, 1, 2, 10, 11]),
     ];
     for &(attribute, targets) in cases {
         for (index, template) in templates.iter().enumerate() {
@@ -154,6 +156,7 @@ fn repeat_rules_and_inline_conflicts_are_separate() {
         ("#[align(8)]\n#[align(8)]", "struct S {}"),
         ("#[inline(always)]\n#[inline(always)]", "fn f() {}"),
         ("#[test]\n#[test]", "fn f() {}"),
+        ("#[must_use]\n#[must_use]", "fn f() {}"),
     ] {
         rejected(
             &format!("{attributes}\n{target}"),
@@ -171,10 +174,10 @@ fn repeat_rules_and_inline_conflicts_are_separate() {
         );
     }
     let parsed = accepted(
-        "#[cfg(true)]\n#[cfg(true)]\n#[doc = \"first\"]\n#[doc(\"second\")]\n#[allow(unused)]\n#[allow(unused, style)]\nfn f() {}",
+        "#[cfg(true)]\n#[cfg(true)]\n#[doc = \"first\"]\n#[doc(\"second\")]\n#[allow(unused)]\n#[allow(unused, style)]\n#[must_use = \"check me\"]\nfn f() {}",
     );
     let attrs = &parsed.module.items[0].attributes;
-    assert_eq!(attrs.len(), 6);
+    assert_eq!(attrs.len(), 7);
     assert_eq!(attrs[2].string_value.as_deref(), Some("\"first\""));
     assert_eq!(attrs[3].path, ["doc"]);
     assert!(
@@ -211,6 +214,7 @@ fn registered_argument_structure_is_enforced() {
         ("#[doc]", "fn f() {}"),
         ("#[allow(make_lint())]", "fn f() {}"),
         ("#[test(1)]", "fn f() {}"),
+        ("#[must_use(\"a\", \"b\")]", "fn f() {}"),
     ] {
         rejected(
             &format!("{attribute}\n{target}"),
@@ -218,6 +222,11 @@ fn registered_argument_structure_is_enforced() {
         );
     }
     rejected("#[doc = 42]\nfn f() {}", "E-PARSE-ATTRIBUTE-VALUE");
+    rejected("#[must_use = 42]\nfn f() {}", "E-PARSE-ATTRIBUTE-VALUE");
+    accepted("#[must_use]\nfn a() {}");
+    accepted("#[must_use(\"reason\")]\nfn b() {}");
+    accepted("#[must_use = \"reason\"]\nstruct S {}");
+    accepted("#[must_use]\nenum E { A }");
 }
 
 #[test]

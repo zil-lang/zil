@@ -1,10 +1,10 @@
 fn make<@a>(value:i32~a)->#Fn()->i32~{
- return move()=>value
+ return move()=>value;
 }
 fn main()->i32{
- var value=20
- let f=make(value~)
- let pointer=f()
- pointer.*+=2
- return pointer.*-22
+ var value=20;
+ let f=make(value~);
+ let pointer=f();
+ pointer.*+=2;
+ return pointer.*-22;
 }

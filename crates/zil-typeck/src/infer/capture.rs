@@ -162,9 +162,10 @@ pub(super) fn capture_place_field(expr: &Expr) -> Option<(u32, Option<u32>)> {
             | ExprKind::Block(_)
             | ExprKind::If { .. }
             | ExprKind::Match { .. }
+            | ExprKind::LabeledBlock(_)
             | ExprKind::Loop(_)
             | ExprKind::While { .. }
-            | ExprKind::Break(_)
+            | ExprKind::Break(_, _)
             | ExprKind::Continue(_)
             | ExprKind::Trap
             | ExprKind::Return(_)
@@ -251,9 +252,10 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
             | ExprKind::Block(_)
             | ExprKind::If { .. }
             | ExprKind::Match { .. }
+            | ExprKind::LabeledBlock(_)
             | ExprKind::Loop(_)
             | ExprKind::While { .. }
-            | ExprKind::Break(_)
+            | ExprKind::Break(_, _)
             | ExprKind::Continue(_)
             | ExprKind::Trap
             | ExprKind::Return(_)
@@ -329,9 +331,10 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
             | ExprKind::Block(_)
             | ExprKind::If { .. }
             | ExprKind::Match { .. }
+            | ExprKind::LabeledBlock(_)
             | ExprKind::Loop(_)
             | ExprKind::While { .. }
-            | ExprKind::Break(_)
+            | ExprKind::Break(_, _)
             | ExprKind::Continue(_)
             | ExprKind::Trap
             | ExprKind::Return(_)
@@ -403,9 +406,10 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
         | ExprKind::Block(_)
         | ExprKind::If { .. }
         | ExprKind::Match { .. }
+        | ExprKind::LabeledBlock(_)
         | ExprKind::Loop(_)
         | ExprKind::While { .. }
-        | ExprKind::Break(_)
+        | ExprKind::Break(_, _)
         | ExprKind::Continue(_)
         | ExprKind::Trap
         | ExprKind::Return(_)
@@ -587,9 +591,10 @@ pub(super) fn analyze_capture_moves(
             | ExprKind::Block(_)
             | ExprKind::If { .. }
             | ExprKind::Match { .. }
+            | ExprKind::LabeledBlock(_)
             | ExprKind::Loop(_)
             | ExprKind::While { .. }
-            | ExprKind::Break(_)
+            | ExprKind::Break(_, _)
             | ExprKind::Continue(_)
             | ExprKind::Trap
             | ExprKind::Return(_)
@@ -998,6 +1003,16 @@ pub(super) fn analyze_capture_moves(
                 state.uninit.extend(loop_breaks);
                 false
             }
+            ExprKind::LabeledBlock(body) => {
+                let mut block_breaks = BTreeSet::new();
+                let diverges = walk_expr(ctx, body, state, res, Some(&mut block_breaks));
+                if diverges {
+                    state.uninit = block_breaks;
+                } else {
+                    state.uninit.extend(block_breaks);
+                }
+                false
+            }
             ExprKind::Loop(body) => {
                 let mut body_state = state.clone();
                 let mut loop_breaks = BTreeSet::new();
@@ -1013,7 +1028,10 @@ pub(super) fn analyze_capture_moves(
                 res.escaped_uninit.extend(state.uninit.iter().copied());
                 true
             }
-            ExprKind::Break(up) => {
+            ExprKind::Break(up, opt_v) => {
+                if let Some(v) = opt_v {
+                    let _ = walk_expr(ctx, v, state, res, None);
+                }
                 if *up == 0
                     && let Some(bu) = break_uninit
                 {
@@ -1052,10 +1070,7 @@ pub(super) fn analyze_capture_moves(
 
 /// Pre-scans a non-`move` closure AST body to classify free outer variable
 /// references as read-only, mutated, moved/consumed, or called.
-pub(super) fn scan_closure_usage(
-    params: &[ast::ClosureParam],
-    body: &ast::ArrowBody,
-) -> ClosureUsage {
+pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr) -> ClosureUsage {
     pub(super) fn is_bound(bound: &[Vec<String>], name: &str) -> bool {
         bound.iter().any(|s| s.iter().any(|n| n == name))
     }
@@ -1115,6 +1130,10 @@ pub(super) fn scan_closure_usage(
             | ast::ExprKind::Record { .. }
             | ast::ExprKind::Closure { .. }
             | ast::ExprKind::If { .. }
+            | ast::ExprKind::While { .. }
+            | ast::ExprKind::For { .. }
+            | ast::ExprKind::Loop { .. }
+            | ast::ExprKind::Unsafe(_)
             | ast::ExprKind::Match { .. }
             | ast::ExprKind::Merge { .. }
             | ast::ExprKind::Go { .. }
@@ -1123,12 +1142,12 @@ pub(super) fn scan_closure_usage(
             | ast::ExprKind::SerialBlock { .. }
             | ast::ExprKind::Block { .. }
             | ast::ExprKind::Return(_)
-            | ast::ExprKind::Break(_)
+            | ast::ExprKind::Break { .. }
             | ast::ExprKind::Continue(_)
             | ast::ExprKind::MetaEval(_)
             | ast::ExprKind::MetaSplice(_)
             | ast::ExprKind::Quote { .. }
-            | ast::ExprKind::MetaBlock(_)
+            | ast::ExprKind::MetaBlock { .. }
             | ast::ExprKind::SyntaxExt { .. } => None,
         }
     }
@@ -1186,6 +1205,10 @@ pub(super) fn scan_closure_usage(
             | ast::ExprKind::Record { .. }
             | ast::ExprKind::Closure { .. }
             | ast::ExprKind::If { .. }
+            | ast::ExprKind::While { .. }
+            | ast::ExprKind::For { .. }
+            | ast::ExprKind::Loop { .. }
+            | ast::ExprKind::Unsafe(_)
             | ast::ExprKind::Match { .. }
             | ast::ExprKind::Merge { .. }
             | ast::ExprKind::Go { .. }
@@ -1194,12 +1217,12 @@ pub(super) fn scan_closure_usage(
             | ast::ExprKind::SerialBlock { .. }
             | ast::ExprKind::Block { .. }
             | ast::ExprKind::Return(_)
-            | ast::ExprKind::Break(_)
+            | ast::ExprKind::Break { .. }
             | ast::ExprKind::Continue(_)
             | ast::ExprKind::MetaEval(_)
             | ast::ExprKind::MetaSplice(_)
             | ast::ExprKind::Quote { .. }
-            | ast::ExprKind::MetaBlock(_)
+            | ast::ExprKind::MetaBlock { .. }
             | ast::ExprKind::SyntaxExt { .. } => {
                 scan_expr(expr, false, force_move, bound, out);
             }
@@ -1236,6 +1259,10 @@ pub(super) fn scan_closure_usage(
                 | ast::ExprKind::Record { .. }
                 | ast::ExprKind::Closure { .. }
                 | ast::ExprKind::If { .. }
+                | ast::ExprKind::While { .. }
+                | ast::ExprKind::For { .. }
+                | ast::ExprKind::Loop { .. }
+                | ast::ExprKind::Unsafe(_)
                 | ast::ExprKind::Match { .. }
                 | ast::ExprKind::Merge { .. }
                 | ast::ExprKind::Go { .. }
@@ -1244,12 +1271,12 @@ pub(super) fn scan_closure_usage(
                 | ast::ExprKind::SerialBlock { .. }
                 | ast::ExprKind::Block { .. }
                 | ast::ExprKind::Return(_)
-                | ast::ExprKind::Break(_)
+                | ast::ExprKind::Break { .. }
                 | ast::ExprKind::Continue(_)
                 | ast::ExprKind::MetaEval(_)
                 | ast::ExprKind::MetaSplice(_)
                 | ast::ExprKind::Quote { .. }
-                | ast::ExprKind::MetaBlock(_)
+                | ast::ExprKind::MetaBlock { .. }
                 | ast::ExprKind::SyntaxExt { .. } => return expr,
             }
         }
@@ -1349,6 +1376,10 @@ pub(super) fn scan_closure_usage(
             | ast::ExprKind::Record { .. }
             | ast::ExprKind::Closure { .. }
             | ast::ExprKind::If { .. }
+            | ast::ExprKind::While { .. }
+            | ast::ExprKind::For { .. }
+            | ast::ExprKind::Loop { .. }
+            | ast::ExprKind::Unsafe(_)
             | ast::ExprKind::Match { .. }
             | ast::ExprKind::Merge { .. }
             | ast::ExprKind::Go { .. }
@@ -1357,12 +1388,12 @@ pub(super) fn scan_closure_usage(
             | ast::ExprKind::SerialBlock { .. }
             | ast::ExprKind::Block { .. }
             | ast::ExprKind::Return(_)
-            | ast::ExprKind::Break(_)
+            | ast::ExprKind::Break { .. }
             | ast::ExprKind::Continue(_)
             | ast::ExprKind::MetaEval(_)
             | ast::ExprKind::MetaSplice(_)
             | ast::ExprKind::Quote { .. }
-            | ast::ExprKind::MetaBlock(_)
+            | ast::ExprKind::MetaBlock { .. }
             | ast::ExprKind::SyntaxExt { .. } => {
                 scan_expr(callee, false, force_move, bound, out);
             }
@@ -1528,6 +1559,10 @@ pub(super) fn scan_closure_usage(
                             | ast::ExprKind::Record { .. }
                             | ast::ExprKind::Closure { .. }
                             | ast::ExprKind::If { .. }
+                            | ast::ExprKind::While { .. }
+                            | ast::ExprKind::For { .. }
+                            | ast::ExprKind::Loop { .. }
+                            | ast::ExprKind::Unsafe(_)
                             | ast::ExprKind::Match { .. }
                             | ast::ExprKind::Merge { .. }
                             | ast::ExprKind::Go { .. }
@@ -1536,12 +1571,12 @@ pub(super) fn scan_closure_usage(
                             | ast::ExprKind::SerialBlock { .. }
                             | ast::ExprKind::Block { .. }
                             | ast::ExprKind::Return(_)
-                            | ast::ExprKind::Break(_)
+                            | ast::ExprKind::Break { .. }
                             | ast::ExprKind::Continue(_)
                             | ast::ExprKind::MetaEval(_)
                             | ast::ExprKind::MetaSplice(_)
                             | ast::ExprKind::Quote { .. }
-                            | ast::ExprKind::MetaBlock(_)
+                            | ast::ExprKind::MetaBlock { .. }
                             | ast::ExprKind::SyntaxExt { .. } => break,
                         }
                     }
@@ -1604,12 +1639,48 @@ pub(super) fn scan_closure_usage(
             }
             ast::ExprKind::If {
                 condition,
-                then_value,
-                else_value,
+                then_body,
+                else_body,
             } => {
-                scan_expr(condition, false, force_move, bound, out);
-                scan_expr(then_value, in_value_pos, force_move, bound, out);
-                scan_expr(else_value, in_value_pos, force_move, bound, out);
+                bound.push(Vec::new());
+                scan_condition(condition, force_move, bound, out);
+                scan_block(then_body, in_value_pos, force_move, bound, out);
+                bound.pop();
+                if let Some(eb) = else_body {
+                    scan_expr(eb, in_value_pos, force_move, bound, out);
+                }
+            }
+            ast::ExprKind::While {
+                condition, body, ..
+            } => {
+                bound.push(Vec::new());
+                scan_condition(condition, force_move, bound, out);
+                scan_block(body, false, force_move, bound, out);
+                bound.pop();
+            }
+            ast::ExprKind::For {
+                pattern,
+                iterable,
+                body,
+                ..
+            } => {
+                scan_expr(iterable, true, force_move, bound, out);
+                bound.push(Vec::new());
+                if let Some(scope) = bound.last_mut() {
+                    bind_pattern(pattern, scope);
+                }
+                scan_block(body, false, force_move, bound, out);
+                bound.pop();
+            }
+            ast::ExprKind::Loop { body, .. } => {
+                scan_block(body, false, force_move, bound, out);
+            }
+            ast::ExprKind::Unsafe(block)
+            | ast::ExprKind::Merge { body: block, .. }
+            | ast::ExprKind::SyncBlock { block }
+            | ast::ExprKind::SerialBlock { body: block, .. }
+            | ast::ExprKind::Block { block, .. } => {
+                scan_block(block, in_value_pos, force_move, bound, out);
             }
             ast::ExprKind::Closure {
                 move_capture,
@@ -1618,18 +1689,12 @@ pub(super) fn scan_closure_usage(
                 ..
             } => {
                 bound.push(params.iter().map(|p| p.name.clone()).collect());
-                scan_arrow_body(body, force_move || *move_capture, bound, out);
+                scan_expr(body, true, force_move || *move_capture, bound, out);
                 bound.pop();
-            }
-            ast::ExprKind::Merge { body: block, .. }
-            | ast::ExprKind::SyncBlock { block }
-            | ast::ExprKind::SerialBlock { body: block, .. }
-            | ast::ExprKind::Block { block, .. } => {
-                scan_block(block, force_move, bound, out);
             }
             ast::ExprKind::Go { body, .. } => match body {
                 ast::GoBody::Expr(ex) => scan_expr(ex, true, force_move, bound, out),
-                ast::GoBody::Block(b) => scan_block(b, force_move, bound, out),
+                ast::GoBody::Block(b) => scan_block(b, true, force_move, bound, out),
             },
             ast::ExprKind::Match { value, arms } => {
                 scan_place(value, force_move, bound, out);
@@ -1641,7 +1706,7 @@ pub(super) fn scan_closure_usage(
                     if let Some(g) = &arm.guard {
                         scan_expr(g, false, force_move, bound, out);
                     }
-                    scan_arrow_body(&arm.body, force_move, bound, out);
+                    scan_expr(&arm.body, in_value_pos, force_move, bound, out);
                     bound.pop();
                 }
             }
@@ -1652,20 +1717,22 @@ pub(super) fn scan_closure_usage(
                     if let Some(scope) = bound.last_mut() {
                         bind_pattern(&arm.pattern, scope);
                     }
-                    scan_arrow_body(&arm.handler, force_move, bound, out);
+                    scan_expr(&arm.handler, in_value_pos, force_move, bound, out);
                     bound.pop();
                 }
             }
-            ast::ExprKind::Return(Some(e)) => scan_expr(e, true, force_move, bound, out),
+            ast::ExprKind::Return(Some(e)) | ast::ExprKind::Break { value: Some(e), .. } => {
+                scan_expr(e, true, force_move, bound, out);
+            }
             ast::ExprKind::Return(None)
-            | ast::ExprKind::Break(_)
+            | ast::ExprKind::Break { value: None, .. }
             | ast::ExprKind::Continue(_)
             | ast::ExprKind::Literal(_)
             | ast::ExprKind::ReceiverMember(_)
             | ast::ExprKind::MetaEval(_)
             | ast::ExprKind::MetaSplice(_)
             | ast::ExprKind::Quote { .. }
-            | ast::ExprKind::MetaBlock(_)
+            | ast::ExprKind::MetaBlock { .. }
             | ast::ExprKind::SyntaxExt { .. } => {}
         }
     }
@@ -1694,11 +1761,15 @@ pub(super) fn scan_closure_usage(
         out: &mut ClosureUsage,
     ) {
         match &stmt.kind {
+            ast::StmtKind::Empty | ast::StmtKind::Meta(_) => {}
             ast::StmtKind::Binding { pattern, value, .. } => {
                 scan_expr(value, true, force_move, bound, out);
                 if let Some(scope) = bound.last_mut() {
                     bind_pattern(pattern, scope);
                 }
+            }
+            ast::StmtKind::Discard(e) => {
+                scan_expr(e, true, force_move, bound, out);
             }
             ast::StmtKind::Assign { target, value, .. }
             | ast::StmtKind::XorAssign { target, value }
@@ -1715,57 +1786,10 @@ pub(super) fn scan_closure_usage(
                 scan_place(target, force_move, bound, out);
                 scan_expr(value, true, force_move, bound, out);
             }
-            ast::StmtKind::Return(Some(e)) | ast::StmtKind::Yield(e) => {
-                scan_expr(e, true, force_move, bound, out);
+            ast::StmtKind::Defer(b) => {
+                scan_block(b, false, force_move, bound, out);
             }
-            ast::StmtKind::Return(None)
-            | ast::StmtKind::Break(_)
-            | ast::StmtKind::Continue(_)
-            | ast::StmtKind::Meta(_) => {}
-            ast::StmtKind::Defer(b)
-            | ast::StmtKind::Loop { body: b, .. }
-            | ast::StmtKind::Unsafe(b) => {
-                scan_block(b, force_move, bound, out);
-            }
-            ast::StmtKind::If {
-                condition,
-                then_body,
-                else_body,
-            } => {
-                bound.push(Vec::new());
-                scan_condition(condition, force_move, bound, out);
-                scan_block(then_body, force_move, bound, out);
-                bound.pop();
-                if let Some(eb) = else_body {
-                    match eb {
-                        ast::ElseBranch::Block(b) => scan_block(b, force_move, bound, out),
-                        ast::ElseBranch::If(s) => scan_stmt(s, force_move, bound, out),
-                    }
-                }
-            }
-            ast::StmtKind::While {
-                condition, body, ..
-            } => {
-                bound.push(Vec::new());
-                scan_condition(condition, force_move, bound, out);
-                scan_block(body, force_move, bound, out);
-                bound.pop();
-            }
-            ast::StmtKind::For {
-                pattern,
-                iterable,
-                body,
-                ..
-            } => {
-                scan_expr(iterable, true, force_move, bound, out);
-                bound.push(Vec::new());
-                if let Some(scope) = bound.last_mut() {
-                    bind_pattern(pattern, scope);
-                }
-                scan_block(body, force_move, bound, out);
-                bound.pop();
-            }
-            ast::StmtKind::Expression(e) => {
+            ast::StmtKind::Expression { expr: e, .. } => {
                 scan_expr(e, false, force_move, bound, out);
             }
         }
@@ -1773,6 +1797,7 @@ pub(super) fn scan_closure_usage(
 
     pub(super) fn scan_block(
         block: &ast::Block,
+        in_value_pos: bool,
         force_move: bool,
         bound: &mut Vec<Vec<String>>,
         out: &mut ClosureUsage,
@@ -1781,32 +1806,15 @@ pub(super) fn scan_closure_usage(
         for s in &block.statements {
             scan_stmt(s, force_move, bound, out);
         }
-        bound.pop();
-    }
-
-    pub(super) fn scan_arrow_body(
-        body: &ast::ArrowBody,
-        force_move: bool,
-        bound: &mut Vec<Vec<String>>,
-        out: &mut ClosureUsage,
-    ) {
-        match body {
-            ast::ArrowBody::Block(b) => scan_block(b, force_move, bound, out),
-            ast::ArrowBody::Expression(e) => scan_expr(e, true, force_move, bound, out),
-            ast::ArrowBody::ValueBlock { block, tail, .. } => {
-                bound.push(Vec::new());
-                for s in &block.statements {
-                    scan_stmt(s, force_move, bound, out);
-                }
-                scan_expr(tail, true, force_move, bound, out);
-                bound.pop();
-            }
+        if let Some(tail) = &block.tail {
+            scan_expr(tail, in_value_pos, force_move, bound, out);
         }
+        bound.pop();
     }
 
     let mut out = ClosureUsage::default();
     let mut bound = vec![params.iter().map(|p| p.name.clone()).collect()];
-    scan_arrow_body(body, false, &mut bound, &mut out);
+    scan_expr(body, true, false, &mut bound, &mut out);
     out
 }
 

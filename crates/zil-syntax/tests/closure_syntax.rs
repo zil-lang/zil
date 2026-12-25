@@ -21,7 +21,7 @@ fn function(module: &Module) -> &Function {
 #[test]
 fn move_arrow_and_block_closures_have_distinct_shapes() {
     let module = parsed(
-        "fn f() { let a = move (x: i32) => x + 1; let b = () => { return 2 }; let c = (x) => x |> consume }",
+        "fn f() { let a = move (x: i32) => x + 1; let b = () => { return 2; }; let c = (x) => x |> consume; }",
     );
     let FunctionBody::Block(block) = &function(&module).body else {
         panic!();
@@ -48,20 +48,17 @@ fn move_arrow_and_block_closures_have_distinct_shapes() {
     assert!(*move_capture);
     assert_eq!(params[0].name, "x");
     assert!(params[0].ty.is_some());
-    assert!(matches!(body, ArrowBody::Expression(_)));
-    assert!(matches!(
-        values[1].kind,
-        ExprKind::Closure {
-            move_capture: false,
-            body: ArrowBody::Block(_),
-            ..
-        }
-    ));
+    assert!(matches!(body.kind, ExprKind::Binary { .. }));
     let ExprKind::Closure {
-        body: ArrowBody::Expression(value),
+        move_capture: false,
+        body: block_body,
         ..
-    } = &values[2].kind
+    } = &values[1].kind
     else {
+        panic!();
+    };
+    assert!(matches!(block_body.kind, ExprKind::Block { .. }));
+    let ExprKind::Closure { body: value, .. } = &values[2].kind else {
         panic!();
     };
     assert!(matches!(value.kind, ExprKind::Pipeline { .. }));
@@ -70,7 +67,7 @@ fn move_arrow_and_block_closures_have_distinct_shapes() {
 #[test]
 fn function_pointer_arrow_takes_complete_return_type() {
     let module = parsed(
-        "type First = fn() -> i32?\ntype Second = (fn() -> i32)?\ntype Third = fn(i32) -> E!i32",
+        "type First = fn() -> i32?;\ntype Second = (fn() -> i32)?;\ntype Third = fn(i32) -> i32!E;",
     );
     let aliases: Vec<_> = module
         .items
@@ -102,7 +99,7 @@ fn function_pointer_arrow_takes_complete_return_type() {
 
 #[test]
 fn anonymous_bound_return_and_legacy_impl_rejection() {
-    let module = parsed("fn make(n: i64) -> #Fn^() -> i64 => move () => n");
+    let module = parsed("fn make(n: i64) -> #Fn^() -> i64 => move () => n;");
     let TypeKind::AnonymousBound(bounds) = &function(&module).return_type.as_ref().unwrap().kind
     else {
         panic!();
@@ -119,10 +116,10 @@ fn anonymous_bound_return_and_legacy_impl_rejection() {
         })
     ));
     for invalid in [
-        "fn make(n: i64) -> impl Fn^() -> i64 => move () => n",
+        "fn make(n: i64) -> impl Fn^() -> i64 => move () => n;",
         "fn bad(f: impl Fn^() -> i64) {}",
-        "type Bad = impl Trait",
-        "type Bad = fn() -> impl Trait",
+        "type Bad = impl Trait;",
+        "type Bad = fn() -> impl Trait;",
     ] {
         let result = zil_syntax::parse(&SourceUnit::new(
             FileId(1),
@@ -142,47 +139,34 @@ fn anonymous_bound_return_and_legacy_impl_rejection() {
 }
 
 #[test]
-fn explicit_match_return_paths_do_not_gain_a_dead_unit_return() {
-    for (body, terminates) in [
-        ("flag match {true=>{return 1},false=>{return 2}};", true),
+fn match_statements_and_tail_expressions_stay_distinct_in_closure_blocks() {
+    for (body, has_tail) in [
+        ("flag match {true=>{return 1;},false=>{return 2;}};", false),
+        ("flag match {true=>{return 1;},false=>{return 2;}}", true),
         (
-            "flag match {true=>{if flag {return 1} else if flag {return 2} else {return 3}},false=>{return 4}};",
+            "flag match {true=>{if flag {return 1;} else if flag {return 2;} else {return 3;}},false=>{return 4;}}",
             true,
         ),
         (
-            "flag match {true=>{flag match {_=>{return 1}}},false=>{return 2}};",
-            true,
-        ),
-        ("flag match {true=>{return 1}};", true),
-        ("flag match {};", false),
-        ("flag match {true=>{return 1},false=>{2}};", false),
-        (
-            "flag match {true=>{if flag {return 1}},false=>{return 2}};",
+            "flag match {true=>{flag match {_=>{return 1;}}},false=>{return 2;}};",
             false,
         ),
         ("flag match {true=>1,false=>2};", false),
+        ("flag match {true=>1,false=>2}", true),
     ] {
-        let module = parsed(&format!("fn f() {{let f=(flag:bool)=>{{{body}}}}}"));
+        let module = parsed(&format!("fn f() {{let f=(flag:bool)=>{{{body}}};}}"));
         let FunctionBody::Block(outer) = &function(&module).body else {
             panic!()
         };
         let StmtKind::Binding { value, .. } = &outer.statements[0].kind else {
             panic!()
         };
-        let ExprKind::Closure {
-            body: ArrowBody::Block(closure),
-            ..
-        } = &value.kind
-        else {
+        let ExprKind::Closure { body: cbody, .. } = &value.kind else {
             panic!()
         };
-        assert_eq!(
-            matches!(
-                closure.statements.last().unwrap().kind,
-                StmtKind::Return(None)
-            ),
-            !terminates,
-            "{body}"
-        );
+        let ExprKind::Block { block: closure, .. } = &cbody.kind else {
+            panic!()
+        };
+        assert_eq!(closure.tail.is_some(), has_tail, "{body}");
     }
 }

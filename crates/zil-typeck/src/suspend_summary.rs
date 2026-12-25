@@ -1182,12 +1182,19 @@ impl<'a> CallWalker<'a, '_> {
                 ty_dyn_callable_shape(ty).join(self.expr_dyn_shape(value))
             }
             ast::ExprKind::If {
-                then_value,
-                else_value,
+                then_body,
+                else_body,
                 ..
-            } => self
-                .expr_dyn_shape(then_value)
-                .join(self.expr_dyn_shape(else_value)),
+            } => {
+                let then_shape = then_body
+                    .tail
+                    .as_deref()
+                    .map_or(DynCallableShape::None, |t| self.expr_dyn_shape(t));
+                let else_shape = else_body
+                    .as_deref()
+                    .map_or(DynCallableShape::None, |eb| self.expr_dyn_shape(eb));
+                then_shape.join(else_shape)
+            }
             ast::ExprKind::Coalesce {
                 expr: left,
                 else_expr: right,
@@ -1197,12 +1204,7 @@ impl<'a> CallWalker<'a, '_> {
                 .join(self.expr_dyn_shape(right)),
             ast::ExprKind::Match { arms, .. } => {
                 arms.iter().fold(DynCallableShape::None, |acc, arm| {
-                    let s = match &arm.body {
-                        ast::ArrowBody::Expression(e) => self.expr_dyn_shape(e),
-                        ast::ArrowBody::ValueBlock { tail, .. } => self.expr_dyn_shape(tail),
-                        ast::ArrowBody::Block(_) => DynCallableShape::None,
-                    };
-                    acc.join(s)
+                    acc.join(self.expr_dyn_shape(&arm.body))
                 })
             }
             ast::ExprKind::Call { callee, arguments } => {
@@ -1294,12 +1296,16 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::SyncBlock { .. }
             | ast::ExprKind::SerialBlock { .. }
             | ast::ExprKind::Block { .. }
+            | ast::ExprKind::While { .. }
+            | ast::ExprKind::For { .. }
+            | ast::ExprKind::Loop { .. }
+            | ast::ExprKind::Unsafe(_)
             | ast::ExprKind::Return(_)
-            | ast::ExprKind::Break(_)
+            | ast::ExprKind::Break { .. }
             | ast::ExprKind::Continue(_)
             | ast::ExprKind::MetaEval(_)
             | ast::ExprKind::MetaSplice(_)
-            | ast::ExprKind::MetaBlock(_)
+            | ast::ExprKind::MetaBlock { .. }
             | ast::ExprKind::Quote { .. }
             | ast::ExprKind::SyntaxExt { .. } => DynCallableShape::None,
         }
@@ -1446,7 +1452,7 @@ impl<'a> CallWalker<'a, '_> {
                 direct_param_methods: Vec::new(),
             },
         );
-        self.walk_arrow(body);
+        self.walk_expr(body);
         let cl_info = std::mem::replace(&mut self.info, saved_info);
         self.block_decls = saved_decls;
         self.pending_outer_assigns = saved_assigns;
@@ -1471,11 +1477,21 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::Deref { expr: x }
             | ast::ExprKind::Ascribed { value: x, .. } => self.base_param_indices(x),
             ast::ExprKind::If {
-                then_value,
-                else_value,
+                then_body,
+                else_body,
                 ..
+            } => {
+                let mut out = then_body
+                    .tail
+                    .as_deref()
+                    .map(|t| self.base_param_indices(t))
+                    .unwrap_or_default();
+                if let Some(eb) = else_body {
+                    Self::merge_params(&mut out, self.base_param_indices(eb));
+                }
+                out
             }
-            | ast::ExprKind::Coalesce {
+            ast::ExprKind::Coalesce {
                 expr: then_value,
                 else_expr: else_value,
             } => {
@@ -1486,14 +1502,7 @@ impl<'a> CallWalker<'a, '_> {
             ast::ExprKind::Match { arms, .. } => {
                 let mut out = Vec::new();
                 for arm in arms {
-                    let tail = match &arm.body {
-                        ast::ArrowBody::Expression(ex) => Some(ex.as_ref()),
-                        ast::ArrowBody::ValueBlock { tail, .. } => Some(tail.as_ref()),
-                        ast::ArrowBody::Block(_) => None,
-                    };
-                    if let Some(ex) = tail {
-                        Self::merge_params(&mut out, self.base_param_indices(ex));
-                    }
+                    Self::merge_params(&mut out, self.base_param_indices(&arm.body));
                 }
                 out
             }
@@ -1523,12 +1532,16 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::SyncBlock { .. }
             | ast::ExprKind::SerialBlock { .. }
             | ast::ExprKind::Block { .. }
+            | ast::ExprKind::While { .. }
+            | ast::ExprKind::For { .. }
+            | ast::ExprKind::Loop { .. }
+            | ast::ExprKind::Unsafe(_)
             | ast::ExprKind::Return(_)
-            | ast::ExprKind::Break(_)
+            | ast::ExprKind::Break { .. }
             | ast::ExprKind::Continue(_)
             | ast::ExprKind::MetaEval(_)
             | ast::ExprKind::MetaSplice(_)
-            | ast::ExprKind::MetaBlock(_)
+            | ast::ExprKind::MetaBlock { .. }
             | ast::ExprKind::Quote { .. }
             | ast::ExprKind::SyntaxExt { .. } => Vec::new(),
         }
@@ -1608,12 +1621,16 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::SyncBlock { .. }
             | ast::ExprKind::SerialBlock { .. }
             | ast::ExprKind::Block { .. }
+            | ast::ExprKind::While { .. }
+            | ast::ExprKind::For { .. }
+            | ast::ExprKind::Loop { .. }
+            | ast::ExprKind::Unsafe(_)
             | ast::ExprKind::Return(_)
-            | ast::ExprKind::Break(_)
+            | ast::ExprKind::Break { .. }
             | ast::ExprKind::Continue(_)
             | ast::ExprKind::MetaEval(_)
             | ast::ExprKind::MetaSplice(_)
-            | ast::ExprKind::MetaBlock(_)
+            | ast::ExprKind::MetaBlock { .. }
             | ast::ExprKind::Quote { .. }
             | ast::ExprKind::SyntaxExt { .. } => None,
         }
@@ -1726,12 +1743,16 @@ impl<'a> CallWalker<'a, '_> {
                     | ast::ExprKind::SyncBlock { .. }
                     | ast::ExprKind::SerialBlock { .. }
                     | ast::ExprKind::Block { .. }
+                    | ast::ExprKind::While { .. }
+                    | ast::ExprKind::For { .. }
+                    | ast::ExprKind::Loop { .. }
+                    | ast::ExprKind::Unsafe(_)
                     | ast::ExprKind::Return(_)
-                    | ast::ExprKind::Break(_)
+                    | ast::ExprKind::Break { .. }
                     | ast::ExprKind::Continue(_)
                     | ast::ExprKind::MetaEval(_)
                     | ast::ExprKind::MetaSplice(_)
-                    | ast::ExprKind::MetaBlock(_)
+                    | ast::ExprKind::MetaBlock { .. }
                     | ast::ExprKind::Quote { .. }
                     | ast::ExprKind::SyntaxExt { .. } => None,
                 }
@@ -1761,12 +1782,16 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::SyncBlock { .. }
             | ast::ExprKind::SerialBlock { .. }
             | ast::ExprKind::Block { .. }
+            | ast::ExprKind::While { .. }
+            | ast::ExprKind::For { .. }
+            | ast::ExprKind::Loop { .. }
+            | ast::ExprKind::Unsafe(_)
             | ast::ExprKind::Return(_)
-            | ast::ExprKind::Break(_)
+            | ast::ExprKind::Break { .. }
             | ast::ExprKind::Continue(_)
             | ast::ExprKind::MetaEval(_)
             | ast::ExprKind::MetaSplice(_)
-            | ast::ExprKind::MetaBlock(_)
+            | ast::ExprKind::MetaBlock { .. }
             | ast::ExprKind::Quote { .. }
             | ast::ExprKind::SyntaxExt { .. } => None,
         }
@@ -2026,12 +2051,16 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::SyncBlock { .. }
             | ast::ExprKind::SerialBlock { .. }
             | ast::ExprKind::Block { .. }
+            | ast::ExprKind::While { .. }
+            | ast::ExprKind::For { .. }
+            | ast::ExprKind::Loop { .. }
+            | ast::ExprKind::Unsafe(_)
             | ast::ExprKind::Return(_)
-            | ast::ExprKind::Break(_)
+            | ast::ExprKind::Break { .. }
             | ast::ExprKind::Continue(_)
             | ast::ExprKind::MetaEval(_)
             | ast::ExprKind::MetaSplice(_)
-            | ast::ExprKind::MetaBlock(_)
+            | ast::ExprKind::MetaBlock { .. }
             | ast::ExprKind::Quote { .. }
             | ast::ExprKind::SyntaxExt { .. } => false,
         }
@@ -2060,11 +2089,21 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::Deref { expr: x }
             | ast::ExprKind::Ascribed { value: x, .. } => self.resolve_closure_nodes(x),
             ast::ExprKind::If {
-                then_value,
-                else_value,
+                then_body,
+                else_body,
                 ..
+            } => {
+                let mut out = then_body
+                    .tail
+                    .as_deref()
+                    .map(|t| self.resolve_closure_nodes(t))
+                    .unwrap_or_default();
+                if let Some(eb) = else_body {
+                    Self::merge_closures(&mut out, self.resolve_closure_nodes(eb));
+                }
+                out
             }
-            | ast::ExprKind::Coalesce {
+            ast::ExprKind::Coalesce {
                 expr: then_value,
                 else_expr: else_value,
             } => {
@@ -2075,12 +2114,7 @@ impl<'a> CallWalker<'a, '_> {
             ast::ExprKind::Match { arms, .. } => {
                 let mut out = Vec::new();
                 for arm in arms {
-                    let body_cls = match &arm.body {
-                        ast::ArrowBody::Expression(ex) => self.resolve_closure_nodes(ex),
-                        ast::ArrowBody::ValueBlock { tail, .. } => self.resolve_closure_nodes(tail),
-                        ast::ArrowBody::Block(_) => Vec::new(),
-                    };
-                    Self::merge_closures(&mut out, body_cls);
+                    Self::merge_closures(&mut out, self.resolve_closure_nodes(&arm.body));
                 }
                 out
             }
@@ -2109,12 +2143,16 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::SyncBlock { .. }
             | ast::ExprKind::SerialBlock { .. }
             | ast::ExprKind::Block { .. }
+            | ast::ExprKind::While { .. }
+            | ast::ExprKind::For { .. }
+            | ast::ExprKind::Loop { .. }
+            | ast::ExprKind::Unsafe(_)
             | ast::ExprKind::Return(_)
-            | ast::ExprKind::Break(_)
+            | ast::ExprKind::Break { .. }
             | ast::ExprKind::Continue(_)
             | ast::ExprKind::MetaEval(_)
             | ast::ExprKind::MetaSplice(_)
-            | ast::ExprKind::MetaBlock(_)
+            | ast::ExprKind::MetaBlock { .. }
             | ast::ExprKind::Quote { .. }
             | ast::ExprKind::SyntaxExt { .. } => Vec::new(),
         }
@@ -2252,6 +2290,9 @@ impl<'a> CallWalker<'a, '_> {
             for s in &b.statements {
                 this.walk_stmt(s);
             }
+            if let Some(tail) = &b.tail {
+                this.walk_expr(tail);
+            }
         });
     }
 
@@ -2259,21 +2300,6 @@ impl<'a> CallWalker<'a, '_> {
         match c {
             ast::Condition::Expression(e) => self.walk_expr(e),
             ast::Condition::Let { value, .. } => self.walk_expr(value),
-        }
-    }
-
-    fn walk_arrow(&mut self, a: &'a ast::ArrowBody) {
-        match a {
-            ast::ArrowBody::Expression(e) => self.walk_expr(e),
-            ast::ArrowBody::Block(b) => self.walk_block(b),
-            ast::ArrowBody::ValueBlock { block, tail, .. } => {
-                self.walk_scoped(|this| {
-                    for s in &block.statements {
-                        this.walk_stmt(s);
-                    }
-                    this.walk_expr(tail);
-                });
-            }
         }
     }
 
@@ -2303,77 +2329,11 @@ impl<'a> CallWalker<'a, '_> {
                     self.bind_pattern(pattern, &owner_params, &cls, dyn_shape);
                 }
             }
-            ast::StmtKind::Yield(v) | ast::StmtKind::Expression(v) => self.walk_expr(v),
-            ast::StmtKind::Return(opt) => {
-                if let Some(v) = opt {
-                    self.walk_expr(v);
-                }
+            ast::StmtKind::Discard(v) | ast::StmtKind::Expression { expr: v, .. } => {
+                self.walk_expr(v);
             }
-            ast::StmtKind::Break(_) | ast::StmtKind::Continue(_) | ast::StmtKind::Meta(_) => {}
-            ast::StmtKind::Defer(b)
-            | ast::StmtKind::Unsafe(b)
-            | ast::StmtKind::Loop { body: b, .. } => self.walk_block(b),
-            ast::StmtKind::If {
-                condition,
-                then_body,
-                else_body,
-            } => {
-                self.walk_cond(condition);
-                self.walk_scoped(|this| {
-                    if let ast::Condition::Let { pattern, value } = condition {
-                        let vp = this.base_param_indices(value);
-                        let vc = this.resolve_closure_nodes(value);
-                        let vd = this.expr_dyn_shape(value);
-                        this.bind_pattern(pattern, &vp, &vc, vd);
-                    }
-                    for st in &then_body.statements {
-                        this.walk_stmt(st);
-                    }
-                });
-                if let Some(eb) = else_body {
-                    match eb {
-                        ast::ElseBranch::Block(b) => self.walk_block(b),
-                        ast::ElseBranch::If(st) => self.walk_stmt(st),
-                    }
-                }
-            }
-            ast::StmtKind::While {
-                condition, body, ..
-            } => {
-                self.walk_cond(condition);
-                self.walk_scoped(|this| {
-                    if let ast::Condition::Let { pattern, value } = condition {
-                        let vp = this.base_param_indices(value);
-                        let vc = this.resolve_closure_nodes(value);
-                        let vd = this.expr_dyn_shape(value);
-                        this.bind_pattern(pattern, &vp, &vc, vd);
-                    }
-                    for st in &body.statements {
-                        this.walk_stmt(st);
-                    }
-                });
-            }
-            ast::StmtKind::For {
-                pattern,
-                iterable,
-                body,
-                ..
-            } => {
-                self.walk_expr(iterable);
-                self.record_for_method_call(iterable, "next");
-                // Borrowed iteration (`for x in it~` or `for x in cursor` where `cursor: I~`)
-                // never auto-invokes `close(self)` (`spec/async.md §8`).
-                if !self.expr_is_borrowed(iterable) {
-                    self.record_for_close_call(iterable);
-                }
-                let elem_dyn = self.expr_dyn_shape(iterable).unwrap_container();
-                self.walk_scoped(|this| {
-                    this.bind_pattern(pattern, &[], &[], elem_dyn);
-                    for st in &body.statements {
-                        this.walk_stmt(st);
-                    }
-                });
-            }
+            ast::StmtKind::Empty | ast::StmtKind::Meta(_) => {}
+            ast::StmtKind::Defer(b) => self.walk_block(b),
             ast::StmtKind::Assign { target, value, .. } => {
                 self.walk_expr(target);
                 self.walk_expr(value);
@@ -2449,33 +2409,12 @@ impl<'a> CallWalker<'a, '_> {
                         if let Some(g) = &a.guard {
                             this.walk_expr(g);
                         }
-                        match &a.body {
-                            ast::ArrowBody::Expression(ex) => {
-                                this.walk_expr(ex);
-                                (
-                                    this.base_param_indices(ex),
-                                    this.resolve_closure_nodes(ex),
-                                    this.expr_dyn_shape(ex),
-                                )
-                            }
-                            ast::ArrowBody::ValueBlock { block, tail, .. } => {
-                                for s in &block.statements {
-                                    this.walk_stmt(s);
-                                }
-                                this.walk_expr(tail);
-                                (
-                                    this.base_param_indices(tail),
-                                    this.resolve_closure_nodes(tail),
-                                    this.expr_dyn_shape(tail),
-                                )
-                            }
-                            ast::ArrowBody::Block(b) => {
-                                for s in &b.statements {
-                                    this.walk_stmt(s);
-                                }
-                                (Vec::new(), Vec::new(), DynCallableShape::None)
-                            }
-                        }
+                        this.walk_expr(&a.body);
+                        (
+                            this.base_param_indices(&a.body),
+                            this.resolve_closure_nodes(&a.body),
+                            this.expr_dyn_shape(&a.body),
+                        )
                     });
                     Self::merge_params(&mut merged_params, arm_params);
                     Self::merge_closures(&mut merged_cls, arm_cls);
@@ -2489,7 +2428,7 @@ impl<'a> CallWalker<'a, '_> {
                     self.walk_expr(&a.candidate);
                     self.walk_scoped(|this| {
                         this.bind_pattern(&a.pattern, &[], &[], DynCallableShape::None);
-                        this.walk_arrow(&a.handler);
+                        this.walk_expr(&a.handler);
                     });
                 }
             }
@@ -2618,31 +2557,92 @@ impl<'a> CallWalker<'a, '_> {
             }
             ast::ExprKind::If {
                 condition,
-                then_value,
-                else_value,
+                then_body,
+                else_body,
             } => {
-                self.walk_expr(condition);
+                self.walk_cond(condition);
                 let (mut merged_params, mut merged_cls, mut merged_dyn) =
                     self.walk_scoped(|this| {
-                        this.walk_expr(then_value);
+                        if let ast::Condition::Let { pattern, value } = condition.as_ref() {
+                            let vp = this.base_param_indices(value);
+                            let vc = this.resolve_closure_nodes(value);
+                            let vd = this.expr_dyn_shape(value);
+                            this.bind_pattern(pattern, &vp, &vc, vd);
+                        }
+                        for st in &then_body.statements {
+                            this.walk_stmt(st);
+                        }
+                        if let Some(tail) = &then_body.tail {
+                            this.walk_expr(tail);
+                            (
+                                this.base_param_indices(tail),
+                                this.resolve_closure_nodes(tail),
+                                this.expr_dyn_shape(tail),
+                            )
+                        } else {
+                            (Vec::new(), Vec::new(), DynCallableShape::None)
+                        }
+                    });
+                if let Some(eb) = else_body {
+                    let (ep, ec, ed) = self.walk_scoped(|this| {
+                        this.walk_expr(eb);
                         (
-                            this.base_param_indices(then_value),
-                            this.resolve_closure_nodes(then_value),
-                            this.expr_dyn_shape(then_value),
+                            this.base_param_indices(eb),
+                            this.resolve_closure_nodes(eb),
+                            this.expr_dyn_shape(eb),
                         )
                     });
-                let (ep, ec, ed) = self.walk_scoped(|this| {
-                    this.walk_expr(else_value);
-                    (
-                        this.base_param_indices(else_value),
-                        this.resolve_closure_nodes(else_value),
-                        this.expr_dyn_shape(else_value),
-                    )
-                });
-                Self::merge_params(&mut merged_params, ep);
-                Self::merge_closures(&mut merged_cls, ec);
-                merged_dyn = merged_dyn.join(ed);
+                    Self::merge_params(&mut merged_params, ep);
+                    Self::merge_closures(&mut merged_cls, ec);
+                    merged_dyn = merged_dyn.join(ed);
+                }
                 self.record_expr_sources(e, merged_params, merged_cls, merged_dyn);
+            }
+            ast::ExprKind::While {
+                condition, body, ..
+            } => {
+                self.walk_cond(condition);
+                self.walk_scoped(|this| {
+                    if let ast::Condition::Let { pattern, value } = condition.as_ref() {
+                        let vp = this.base_param_indices(value);
+                        let vc = this.resolve_closure_nodes(value);
+                        let vd = this.expr_dyn_shape(value);
+                        this.bind_pattern(pattern, &vp, &vc, vd);
+                    }
+                    for st in &body.statements {
+                        this.walk_stmt(st);
+                    }
+                    if let Some(tail) = &body.tail {
+                        this.walk_expr(tail);
+                    }
+                });
+            }
+            ast::ExprKind::For {
+                pattern,
+                iterable,
+                body,
+                ..
+            } => {
+                self.walk_expr(iterable);
+                self.record_for_method_call(iterable, "next");
+                // Borrowed iteration (`for x in it~` or `for x in cursor` where `cursor: I~`)
+                // never auto-invokes `close(self)` (`spec/async.md §8`).
+                if !self.expr_is_borrowed(iterable) {
+                    self.record_for_close_call(iterable);
+                }
+                let elem_dyn = self.expr_dyn_shape(iterable).unwrap_container();
+                self.walk_scoped(|this| {
+                    this.bind_pattern(pattern, &[], &[], elem_dyn);
+                    for st in &body.statements {
+                        this.walk_stmt(st);
+                    }
+                    if let Some(tail) = &body.tail {
+                        this.walk_expr(tail);
+                    }
+                });
+            }
+            ast::ExprKind::Loop { body, .. } => {
+                self.walk_block(body);
             }
             ast::ExprKind::Tuple(xs) | ast::ExprKind::Array(xs) => {
                 for x in xs {
@@ -2664,16 +2664,16 @@ impl<'a> CallWalker<'a, '_> {
                     }
                 }
             }
-            ast::ExprKind::SyncBlock { block } | ast::ExprKind::Block { block, .. } => {
+            ast::ExprKind::SyncBlock { block }
+            | ast::ExprKind::Block { block, .. }
+            | ast::ExprKind::Unsafe(block)
+            | ast::ExprKind::Merge { body: block, .. } => {
                 let (params, cls, dyn_shape) = self.walk_scoped(|this| {
                     for s in &block.statements {
                         this.walk_stmt(s);
                     }
-                    if let Some(ast::Stmt {
-                        kind: ast::StmtKind::Expression(tail),
-                        ..
-                    }) = block.statements.last()
-                    {
+                    if let Some(tail) = &block.tail {
+                        this.walk_expr(tail);
                         (
                             this.base_param_indices(tail),
                             this.resolve_closure_nodes(tail),
@@ -2685,15 +2685,30 @@ impl<'a> CallWalker<'a, '_> {
                 });
                 self.record_expr_sources(e, params, cls, dyn_shape);
             }
-            ast::ExprKind::Merge { body: block, .. } | ast::ExprKind::MetaBlock(block) => {
+            ast::ExprKind::MetaBlock { block, .. } => {
                 self.walk_block(block);
             }
             ast::ExprKind::SerialBlock { body: block, .. } => {
                 self.info.direct_suspend = true;
                 self.info.direct_serial = true;
-                self.walk_block(block);
+                let (params, cls, dyn_shape) = self.walk_scoped(|this| {
+                    for s in &block.statements {
+                        this.walk_stmt(s);
+                    }
+                    if let Some(tail) = &block.tail {
+                        this.walk_expr(tail);
+                        (
+                            this.base_param_indices(tail),
+                            this.resolve_closure_nodes(tail),
+                            this.expr_dyn_shape(tail),
+                        )
+                    } else {
+                        (Vec::new(), Vec::new(), DynCallableShape::None)
+                    }
+                });
+                self.record_expr_sources(e, params, cls, dyn_shape);
             }
-            ast::ExprKind::Return(opt) => {
+            ast::ExprKind::Return(opt) | ast::ExprKind::Break { value: opt, .. } => {
                 if let Some(x) = opt {
                     self.walk_expr(x);
                 }
@@ -2701,7 +2716,6 @@ impl<'a> CallWalker<'a, '_> {
             ast::ExprKind::Literal(_)
             | ast::ExprKind::Name(_)
             | ast::ExprKind::ReceiverMember(_)
-            | ast::ExprKind::Break(_)
             | ast::ExprKind::Continue(_)
             | ast::ExprKind::Quote { .. }
             | ast::ExprKind::SyntaxExt { .. } => {}
@@ -3127,169 +3141,169 @@ mod tests {
     #[test]
     fn local_bound_closures_nested_closures_and_for_close_match_execution_semantics() {
         let src = r#"
-import std.iter
+import std.iter;
 
 fn helper_cb<F: Fn() -> i64>(f: F) -> i64 {
-    return f()
+    return f();
 }
 
 fn ignore_cb<F: Fn() -> i64>(_f: F) -> i64 {
-    return 0
+    return 0;
 }
 
 fn wrap_nested_cb<F: Fn() -> i64>(cb: F) -> i64 {
     let g = () => {
-        return cb()
-    }
-    return helper_cb(g)
+        return cb();
+    };
+    return helper_cb(g);
 }
 
 pub fn inline_susp_cb() -> i64 {
     return helper_cb(() => {
-        yield_now()
-        return 3
-    })
+        yield_now();
+        return 3;
+    });
 }
 
 pub fn local_bound_susp_cb() -> i64 {
     let cb = () => {
-        yield_now()
-        return 3
-    }
-    return helper_cb(cb)
+        yield_now();
+        return 3;
+    };
+    return helper_cb(cb);
 }
 
 pub fn local_rebound_susp_cb() -> i64 {
     let cb1 = () => {
-        yield_now()
-        return 3
-    }
-    let cb2 = cb1
-    return helper_cb(cb2)
+        yield_now();
+        return 3;
+    };
+    let cb2 = cb1;
+    return helper_cb(cb2);
 }
 
 pub fn local_direct_call_susp_cb() -> i64 {
     let cb = () => {
-        yield_now()
-        return 3
-    }
-    return cb()
+        yield_now();
+        return 3;
+    };
+    return cb();
 }
 
 pub fn nested_closure_direct_call_susp() -> i64 {
     let inner = () => {
-        yield_now()
-        return 3
-    }
+        yield_now();
+        return 3;
+    };
     let outer = () => {
-        return inner()
-    }
-    return outer()
+        return inner();
+    };
+    return outer();
 }
 
 pub fn nested_closure_passed_to_helper_susp() -> i64 {
     let inner = () => {
-        yield_now()
-        return 3
-    }
+        yield_now();
+        return 3;
+    };
     let outer = () => {
-        return inner()
-    }
-    return helper_cb(outer)
+        return inner();
+    };
+    return helper_cb(outer);
 }
 
 pub fn nested_closure_uninvoked_stays_sync() -> i64 {
     let inner = () => {
-        yield_now()
-        return 3
-    }
+        yield_now();
+        return 3;
+    };
     let outer = () => {
-        return inner()
-    }
-    return ignore_cb(outer)
+        return inner();
+    };
+    return ignore_cb(outer);
 }
 
 pub fn generic_param_captured_in_nested_closure_susp() -> i64 {
     return wrap_nested_cb(() => {
-        yield_now()
-        return 9
-    })
+        yield_now();
+        return 9;
+    });
 }
 
 pub fn generic_param_captured_in_nested_closure_sync() -> i64 {
-    return wrap_nested_cb(() => 9)
+    return wrap_nested_cb(() => 9);
 }
 
 pub fn local_bound_sync_cb() -> i64 {
-    let cb = () => 4
-    return helper_cb(cb)
+    let cb = () => 4;
+    return helper_cb(cb);
 }
 
 pub fn task_captured_in_closure_susp(t: Task<i64>) -> i64 {
     let cb = () => {
-        return t.wait()
-    }
-    return helper_cb(cb)
+        return t.wait();
+    };
+    return helper_cb(cb);
 }
 
 pub struct InherentOnlyCloseIter {
-    cur: i64;
+    cur: i64,
 }
 
 impl InherentOnlyCloseIter {
     pub fn next(self: Self~) -> Option<i64> {
-        return Option.None()
+        return Option.None();
     }
     pub fn close(self: Self) {
-        yield_now()
+        yield_now();
     }
 }
 
 pub fn owned_for_inherent_only_close_is_not_called_and_stays_sync() -> i64 {
-    let it = InherentOnlyCloseIter { cur: 0 }
+    let it = InherentOnlyCloseIter { cur: 0 };
     for x in it {
-        return x
+        return x;
     }
-    return 0
+    return 0;
 }
 
 pub struct TraitCloseIter {
-    cur: i64;
+    cur: i64,
 }
 
 impl TraitCloseIter {
     pub fn next(self: Self~) -> Option<i64> {
-        return Option.None()
+        return Option.None();
     }
 }
 
 impl iter.Close for TraitCloseIter {
     pub fn close(self: Self) {
-        yield_now()
+        yield_now();
     }
 }
 
 pub fn owned_for_trait_close_susp() -> i64 {
-    let it = TraitCloseIter { cur: 0 }
+    let it = TraitCloseIter { cur: 0 };
     for x in it {
-        return x
+        return x;
     }
-    return 0
+    return 0;
 }
 
 pub fn borrowed_for_trait_close_skips_close() -> i64 {
-    var it = TraitCloseIter { cur: 0 }
+    var it = TraitCloseIter { cur: 0 };
     for x in it~ {
-        return x
+        return x;
     }
-    return 0
+    return 0;
 }
 
 pub fn borrowed_param_for_trait_close_skips_close(it: TraitCloseIter~) -> i64 {
     for x in it {
-        return x
+        return x;
     }
-    return 0
+    return 0;
 }
 "#;
         let m = parse_mod(src);
@@ -3372,7 +3386,10 @@ pub fn borrowed_param_for_trait_close_skips_close(it: TraitCloseIter~) -> i64 {
         // or repeated closure AST re-walks.
         let n = 1024usize;
         let mut src = String::with_capacity(n * 96);
-        let _ = writeln!(src, "fn leaf<F: Fn() -> i64>(f: F) -> i64 {{ return f() }}");
+        let _ = writeln!(
+            src,
+            "fn leaf<F: Fn() -> i64>(f: F) -> i64 {{ return f(); }}"
+        );
         for i in 0..n {
             let next = if i == 0 {
                 "leaf".to_string()
@@ -3381,29 +3398,29 @@ pub fn borrowed_param_for_trait_close_skips_close(it: TraitCloseIter~) -> i64 {
             };
             let _ = writeln!(
                 src,
-                "fn fwd_{i}<F: Fn() -> i64>(f: F) -> i64 {{ return {next}(f) }}"
+                "fn fwd_{i}<F: Fn() -> i64>(f: F) -> i64 {{ return {next}(f); }}"
             );
         }
         let top = format!("fwd_{}", n - 1);
         let _ = writeln!(
             src,
-            "pub fn entry_susp() -> i64 {{ let cb = () => {{ yield_now()\n return 1 }}\n return {top}(cb) }}"
+            "pub fn entry_susp() -> i64 {{ let cb = () => {{ yield_now();\n return 1; }};\n return {top}(cb); }}"
         );
         let _ = writeln!(
             src,
-            "pub fn entry_sync() -> i64 {{ let cb = () => 1\n return {top}(cb) }}"
+            "pub fn entry_sync() -> i64 {{ let cb = () => 1;\n return {top}(cb); }}"
         );
 
         let _ = writeln!(src, "pub fn nested_chain_susp() -> i64 {{");
-        let _ = writeln!(src, "    let c0 = () => {{ yield_now()\n return 1 }}");
+        let _ = writeln!(src, "    let c0 = () => {{ yield_now();\n return 1; }};");
         for i in 1..256 {
             let prev = i - 1;
             let _ = writeln!(
                 src,
-                "    let c{i} = () => {{ return c{prev}() + c{prev}() }}"
+                "    let c{i} = () => {{ return c{prev}() + c{prev}(); }};"
             );
         }
-        let _ = writeln!(src, "    return c255()");
+        let _ = writeln!(src, "    return c255();");
         let _ = writeln!(src, "}}");
 
         let m = parse_mod(&src);
@@ -3437,32 +3454,32 @@ pub fn borrowed_param_for_trait_close_skips_close(it: TraitCloseIter~) -> i64 {
         let mut src = String::with_capacity(n * 48);
         let _ = writeln!(
             src,
-            "fn invoke<F: Fn() -> i64>(f: F) -> i64 {{ return f() }}"
+            "fn invoke<F: Fn() -> i64>(f: F) -> i64 {{ return f(); }}"
         );
         let _ = writeln!(
             src,
-            "fn ignore<F: Fn() -> i64>(_f: F) -> i64 {{ return 0 }}"
+            "fn ignore<F: Fn() -> i64>(_f: F) -> i64 {{ return 0; }}"
         );
         let _ = writeln!(src, "trait Src {{ fn pull(self: Self~) -> i64; }}");
         let _ = writeln!(
             src,
-            "pub fn wrap_cb<F: Fn() -> i64>(cb: F) -> i64 {{ let g = () => cb()\n return invoke(g) }}"
+            "pub fn wrap_cb<F: Fn() -> i64>(cb: F) -> i64 {{ let g = () => cb();\n return invoke(g); }}"
         );
         let _ = writeln!(
             src,
-            "pub fn wrap_src<S: Src>(s: S~) -> i64 {{ let g = () => s.pull()\n return invoke(g) }}"
+            "pub fn wrap_src<S: Src>(s: S~) -> i64 {{ let g = () => s.pull();\n return invoke(g); }}"
         );
         let _ = writeln!(
             src,
-            "pub fn lazy_src<S: Src>(s: S~) -> i64 {{ let g = () => s.pull()\n return ignore(g) }}"
+            "pub fn lazy_src<S: Src>(s: S~) -> i64 {{ let g = () => s.pull();\n return ignore(g); }}"
         );
         let _ = writeln!(src, "pub fn many_seq_closures() -> i64 {{");
-        let _ = writeln!(src, "    let c0 = () => {{ yield_now()\n return 1 }}");
+        let _ = writeln!(src, "    let c0 = () => {{ yield_now();\n return 1; }};");
         for i in 1..n {
             let prev = i - 1;
-            let _ = writeln!(src, "    let c{i} = () => c{prev}()");
+            let _ = writeln!(src, "    let c{i} = () => c{prev}();");
         }
-        let _ = writeln!(src, "    return c{}()", n - 1);
+        let _ = writeln!(src, "    return c{}();", n - 1);
         let _ = writeln!(src, "}}");
 
         let m = parse_mod(&src);
@@ -3509,31 +3526,31 @@ pub fn borrowed_param_for_trait_close_skips_close(it: TraitCloseIter~) -> i64 {
     #[test]
     fn parameter_alias_reassignment_and_conditional_for_close_tracked_accurately() {
         let src = r#"
-import std.iter
+import std.iter;
 
 pub fn pick_cb<F: Fn() -> i64>(flag: bool, a: F, b: F) -> i64 {
-    var f = a
+    var f = a;
     if flag {
-        f = b
+        f = b;
     }
-    return f()
+    return f();
 }
 
 pub fn branch_cb<F: Fn() -> i64>(flag: bool, a: F, b: F) -> i64 {
-    let f = if flag { a } else { b }
-    return f()
+    let f = if flag { a } else { b };
+    return f();
 }
 
 pub fn pick_iter<I: iter.Iterator>(flag: bool, a: I, b: I) -> i64 {
-    var cur = a
+    var cur = a;
     if flag {
-        cur = b
+        cur = b;
     }
-    var sum: i64 = 0
+    var sum: i64 = 0;
     for _ in cur {
-        sum += 1
+        sum += 1;
     }
-    return sum
+    return sum;
 }
 "#;
         let m = parse_mod(src);

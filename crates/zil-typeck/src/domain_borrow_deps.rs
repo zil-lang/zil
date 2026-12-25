@@ -1447,8 +1447,9 @@ struct MiniScopeFrame<'a> {
 
 #[derive(Clone, Copy)]
 struct MiniLoopFrame {
-    continue_bb: usize,
+    continue_bb: Option<usize>,
     break_bb: usize,
+    dst: Option<usize>,
     frame_depth: usize,
 }
 
@@ -1769,9 +1770,10 @@ impl<'a, 'c> MiniCfgBuilder<'a, 'c> {
             | ExprKind::If { .. }
             | ExprKind::Match { .. }
             | ExprKind::Block(_)
+            | ExprKind::LabeledBlock(_)
             | ExprKind::Loop(_)
             | ExprKind::While { .. }
-            | ExprKind::Break(_)
+            | ExprKind::Break(_, _)
             | ExprKind::Continue(_)
             | ExprKind::Return(_)
             | ExprKind::Assign { .. }
@@ -3087,17 +3089,52 @@ impl<'a, 'c> MiniCfgBuilder<'a, 'c> {
                 self.frames.pop();
                 res
             }
+            ExprKind::LabeledBlock(body) => {
+                let Some(entry_bb) = self.cur_bb else {
+                    return self.fresh_slot();
+                };
+                let dst = self.fresh_slot();
+                let exit_bb = self.new_block();
+                let frame_depth = self.frames.len();
+                self.loop_stack.push(MiniLoopFrame {
+                    continue_bb: None,
+                    break_bb: exit_bb,
+                    dst: Some(dst),
+                    frame_depth,
+                });
+                self.cur_bb = Some(entry_bb);
+                let bslot = self.lower_expr(body);
+                if let Some(end_body) = self.cur_bb {
+                    self.emit(MiniOp::Assign {
+                        dst,
+                        rhs: MiniRhs::CopyOrigin {
+                            src: bslot,
+                            from_deref: false,
+                            carry_ptr,
+                            carry_borrow,
+                        },
+                        strong: false,
+                    });
+                    self.link(end_body, exit_bb);
+                }
+                self.loop_stack.pop();
+                let exit_reachable = self.blocks.iter().any(|b| b.succs.contains(&exit_bb));
+                self.cur_bb = if exit_reachable { Some(exit_bb) } else { None };
+                dst
+            }
             ExprKind::Loop(body) => {
                 let Some(entry_bb) = self.cur_bb else {
                     return self.fresh_slot();
                 };
+                let dst = self.fresh_slot();
                 let hdr_bb = self.new_block();
                 let exit_bb = self.new_block();
                 self.link(entry_bb, hdr_bb);
                 let frame_depth = self.frames.len();
                 self.loop_stack.push(MiniLoopFrame {
-                    continue_bb: hdr_bb,
+                    continue_bb: Some(hdr_bb),
                     break_bb: exit_bb,
+                    dst: Some(dst),
                     frame_depth,
                 });
                 self.frames.push(MiniScopeFrame::default());
@@ -3112,12 +3149,6 @@ impl<'a, 'c> MiniCfgBuilder<'a, 'c> {
                 }
                 self.loop_stack.pop();
                 self.cur_bb = Some(exit_bb);
-                let dst = self.fresh_slot();
-                self.emit(MiniOp::Assign {
-                    dst,
-                    rhs: MiniRhs::Clear,
-                    strong: true,
-                });
                 dst
             }
             ExprKind::While { cond, body } => {
@@ -3139,8 +3170,9 @@ impl<'a, 'c> MiniCfgBuilder<'a, 'c> {
 
                 let frame_depth = self.frames.len();
                 self.loop_stack.push(MiniLoopFrame {
-                    continue_bb: hdr_bb,
+                    continue_bb: Some(hdr_bb),
                     break_bb: exit_bb,
+                    dst: None,
                     frame_depth,
                 });
                 self.frames.push(MiniScopeFrame::default());
@@ -3164,7 +3196,7 @@ impl<'a, 'c> MiniCfgBuilder<'a, 'c> {
                 });
                 dst
             }
-            ExprKind::Break(depth) => {
+            ExprKind::Break(depth, val_opt) => {
                 if self.cur_bb.is_some() {
                     if let Some(lf) = self
                         .loop_stack
@@ -3173,6 +3205,28 @@ impl<'a, 'c> MiniCfgBuilder<'a, 'c> {
                         .and_then(|i| self.loop_stack.get(i))
                         .copied()
                     {
+                        if let Some(val) = val_opt {
+                            let vslot = self.lower_expr(val);
+                            if let Some(dst) = lf.dst
+                                && self.cur_bb.is_some()
+                            {
+                                let val_carry_ptr = self
+                                    .ty_cache
+                                    .may_carry_scope_ptr(val.ty, self.items, self.types);
+                                let val_carry_borrow =
+                                    self.ty_cache.may_carry_ref(val.ty, self.items, self.types);
+                                self.emit(MiniOp::Assign {
+                                    dst,
+                                    rhs: MiniRhs::CopyOrigin {
+                                        src: vslot,
+                                        from_deref: false,
+                                        carry_ptr: val_carry_ptr,
+                                        carry_borrow: val_carry_borrow,
+                                    },
+                                    strong: false,
+                                });
+                            }
+                        }
                         self.unwind_frames_to(lf.frame_depth);
                         if let Some(from) = self.cur_bb {
                             self.link(from, lf.break_bb);
@@ -3190,10 +3244,11 @@ impl<'a, 'c> MiniCfgBuilder<'a, 'c> {
                         .checked_sub(1 + *depth)
                         .and_then(|i| self.loop_stack.get(i))
                         .copied()
+                        && let Some(cont_bb) = lf.continue_bb
                     {
                         self.unwind_frames_to(lf.frame_depth);
                         if let Some(from) = self.cur_bb {
-                            self.link(from, lf.continue_bb);
+                            self.link(from, cont_bb);
                         }
                     }
                     self.cur_bb = None;
@@ -4187,7 +4242,6 @@ fn collect_thir_call_deps(
         | ExprKind::FnRef { .. }
         | ExprKind::ForeignRef(_)
         | ExprKind::ClosureFnRef(_)
-        | ExprKind::Break(_)
         | ExprKind::Continue(_)
         | ExprKind::Trap => {}
         ExprKind::Field { base, .. }
@@ -4216,6 +4270,7 @@ fn collect_thir_call_deps(
         | ExprKind::UnionInject { value: base }
         | ExprKind::Try(base)
         | ExprKind::CtEval(base)
+        | ExprKind::LabeledBlock(base)
         | ExprKind::Loop(base) => {
             collect_thir_call_deps(base, types, out_callees, out_closure_owners);
         }
@@ -4224,7 +4279,7 @@ fn collect_thir_call_deps(
                 collect_thir_call_deps(g, types, out_callees, out_closure_owners);
             }
         }
-        ExprKind::Return(opt) => {
+        ExprKind::Return(opt) | ExprKind::Break(_, opt) => {
             if let Some(e) = opt {
                 collect_thir_call_deps(e, types, out_callees, out_closure_owners);
             }

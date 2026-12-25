@@ -87,11 +87,11 @@ fn cache_hit_private_body_edit_reuses_downstream_and_updates_binary() {
         dir.join("core.zil"),
         r#"
 fn priv_scale(x: i64) -> i64 {
-    return x * 2 + 1
+    return x * 2 + 1;
 }
 
 pub fn compute(x: i64) -> i64 {
-    return priv_scale(x) + 3
+    return priv_scale(x) + 3;
 }
 "#,
     )
@@ -100,14 +100,14 @@ pub fn compute(x: i64) -> i64 {
     fs::write(
         dir.join("consumer.zil"),
         r#"
-import core
+import core;
 
 pub fn step_a(x: i64) -> i64 {
-    return core.compute(x) + 4
+    return core.compute(x) + 4;
 }
 
 pub fn step_b(x: i64) -> i64 {
-    return step_a(x) + core.compute(x + 1)
+    return step_a(x) + core.compute(x + 1);
 }
 "#,
     )
@@ -117,10 +117,10 @@ pub fn step_b(x: i64) -> i64 {
     fs::write(
         &main_path,
         r#"
-import consumer
+import consumer;
 
 fn main() -> i32 {
-    return i32(consumer.step_b(5))
+    return i32(consumer.step_b(5));
 }
 "#,
     )
@@ -146,15 +146,15 @@ fn main() -> i32 {
         r#"
 // shifted spans by adding private lines
 fn priv_offset() -> i64 {
-    return 10
+    return 10;
 }
 
 fn priv_scale(x: i64) -> i64 {
-    return x * 2 + priv_offset()
+    return x * 2 + priv_offset();
 }
 
 pub fn compute(x: i64) -> i64 {
-    return priv_scale(x) + 3
+    return priv_scale(x) + 3;
 }
 "#,
     )
@@ -216,12 +216,12 @@ pub struct UnrelatedType {
 
 impl UsedTrait for Target {
     fn score(self^) -> i64 with sync {
-        return self.v + 5
+        return self.v + 5;
     }
 }
 
 pub fn make_target(v: i64) -> Target {
-    return Target { v: v }
+    return Target { v: v };
 }
 "#;
 
@@ -229,12 +229,12 @@ pub fn make_target(v: i64) -> Target {
         "{core_v1}\n\
 impl UnrelatedTrait for UnrelatedType {{\n\
     fn noise(self^) -> i64 with sync {{\n\
-        return self.z * 7 + 1\n\
+        return self.z * 7 + 1;\n\
     }}\n\
 }}\n\
 impl UnrelatedType {{\n\
     pub fn helper(self^) -> i64 {{\n\
-        return self.z + 11\n\
+        return self.z + 11;\n\
     }}\n\
 }}\n"
     );
@@ -243,15 +243,15 @@ impl UnrelatedType {{\n\
         "{core_v1}\n\
 impl UnrelatedTrait for UnrelatedType {{\n\
     fn noise(self^) -> i64 with sync {{\n\
-        return self.z * 13 + 9\n\
+        return self.z * 13 + 9;\n\
     }}\n\
 }}\n\
 impl UnrelatedType {{\n\
     pub fn helper(self^) -> i64 {{\n\
-        return self.z + 29\n\
+        return self.z + 29;\n\
     }}\n\
     pub fn extra(self^) -> i64 {{\n\
-        return self.z * 2\n\
+        return self.z * 2;\n\
     }}\n\
 }}\n"
     );
@@ -260,15 +260,15 @@ impl UnrelatedType {{\n\
     fs::write(
         dir.join("consumer.zil"),
         r#"
-import core
+import core;
 
 pub fn eval_target(v: i64) -> i64 {
-    let t = core.make_target(v)
-    return t.score()
+    let t = core.make_target(v);
+    return t.score();
 }
 
 pub fn eval_double(v: i64) -> i64 {
-    return eval_target(v) + eval_target(v + 2)
+    return eval_target(v) + eval_target(v + 2);
 }
 "#,
     )
@@ -278,10 +278,10 @@ pub fn eval_double(v: i64) -> i64 {
     fs::write(
         &main_path,
         r#"
-import consumer
+import consumer;
 
 fn main() -> i32 {
-    return i32(consumer.eval_double(10))
+    return i32(consumer.eval_double(10));
 }
 "#,
     )
@@ -352,7 +352,7 @@ fn soundness_invalidate_suspend_summary_change_rejects_sync_caller() {
         dir.join("core.zil"),
         r#"
 pub fn work(x: i64) -> i64 {
-    return x + 1
+    return x + 1;
 }
 "#,
     )
@@ -361,12 +361,12 @@ pub fn work(x: i64) -> i64 {
     fs::write(
         dir.join("consumer.zil"),
         r#"
-import core
+import core;
 
 pub fn run_sync(x: i64) -> i64 {
     return sync {
         core.work(x)
-    }
+    };
 }
 "#,
     )
@@ -376,10 +376,10 @@ pub fn run_sync(x: i64) -> i64 {
     fs::write(
         &main_path,
         r#"
-import consumer
+import consumer;
 
 fn main() -> i32 {
-    return i32(consumer.run_sync(9))
+    return i32(consumer.run_sync(9));
 }
 "#,
     )
@@ -405,8 +405,8 @@ fn main() -> i32 {
         dir.join("core.zil"),
         r#"
 pub fn work(x: i64) -> i64 {
-    yield_now()
-    return x + 1
+    yield_now();
+    return x + 1;
 }
 "#,
     )
@@ -467,21 +467,21 @@ pub struct State {
 }
 
 fn unrelated_priv(x: i64) -> i64 {
-    return x + 1
+    return x + 1;
 }
 
 pub fn pure_helper(x: i64) -> i64 {
-    return unrelated_priv(x)
+    return unrelated_priv(x);
 }
 
 fn pause() -> i64 {
-    yield_now()
-    return 10
+    yield_now();
+    return 10;
 }
 
 pub fn helper<@w>(s: State@w) -> i64 with @w^ {
-    let v = s.count
-    return pause() + v
+    let v = s.count;
+    return pause() + v;
 }
 "#;
 
@@ -493,21 +493,21 @@ pub struct State {
 }
 
 fn unrelated_priv(x: i64) -> i64 {
-    return x * 3 + 7
+    return x * 3 + 7;
 }
 
 pub fn pure_helper(x: i64) -> i64 {
-    return unrelated_priv(x)
+    return unrelated_priv(x);
 }
 
 fn pause() -> i64 {
-    yield_now()
-    return 10
+    yield_now();
+    return 10;
 }
 
 pub fn helper<@w>(s: State@w) -> i64 with @w^ {
-    let v = s.count
-    return pause() + v
+    let v = s.count;
+    return pause() + v;
 }
 "#;
 
@@ -519,21 +519,21 @@ pub struct State {
 }
 
 fn unrelated_priv(x: i64) -> i64 {
-    return x + 1
+    return x + 1;
 }
 
 pub fn pure_helper(x: i64) -> i64 {
-    return unrelated_priv(x)
+    return unrelated_priv(x);
 }
 
 fn pause() -> i64 {
-    yield_now()
-    return 10
+    yield_now();
+    return 10;
 }
 
 pub fn helper<@w>(s: State@w) -> i64 with @w^ {
-    let r = s.count^
-    return pause() + r.*
+    let r = s.count^;
+    return pause() + r.*;
 }
 "#;
 
@@ -544,22 +544,22 @@ pub struct State {
 }
 
 fn unrelated_priv(x: i64) -> i64 {
-    return x + 1
+    return x + 1;
 }
 
 pub fn pure_helper(x: i64) -> i64 {
-    return unrelated_priv(x)
+    return unrelated_priv(x);
 }
 
 fn pause() -> i64 {
-    yield_now()
-    return 10
+    yield_now();
+    return 10;
 }
 
 pub fn helper<@w>(s: State@w) -> i64 with @w^ {
-    let r = s.count^
-    yield_now()
-    return r.*
+    let r = s.count^;
+    yield_now();
+    return r.*;
 }
 "#;
 
@@ -567,17 +567,17 @@ pub fn helper<@w>(s: State@w) -> i64 with @w^ {
     fs::write(
         dir.join("consumer.zil"),
         r#"
-import core
+import core;
 
 pub fn run_serial() -> i64 {
-    var out: i64 = 0
+    var out: i64 = 0;
     w: {
-        let s = core.State { count: 20 }@w
+        let s = core.State { count: 20 }@w;
         serial @w {
-            out = core.helper(s)
+            out = core.helper(s);
         }
     }
-    return out
+    return out;
 }
 "#,
     )
@@ -587,10 +587,10 @@ pub fn run_serial() -> i64 {
     fs::write(
         &main_path,
         r#"
-import consumer
+import consumer;
 
 fn main() -> i32 {
-    return i32(consumer.run_serial())
+    return i32(consumer.run_serial());
 }
 "#,
     )
@@ -722,12 +722,12 @@ pub struct Target {
 
 impl UsedTrait for Target {
     fn tag(self^) -> i64 with sync {
-        return self.x + 10
+        return self.x + 10;
     }
 }
 
 pub fn make_target(x: i64) -> Target {
-    return Target { x: x }
+    return Target { x: x };
 }
 "#,
     )
@@ -736,11 +736,11 @@ pub fn make_target(x: i64) -> Target {
     fs::write(
         dir.join("consumer.zil"),
         r#"
-import core
+import core;
 
 pub fn read_tag(x: i64) -> i64 {
-    let t = core.make_target(x)
-    return t.tag()
+    let t = core.make_target(x);
+    return t.tag();
 }
 "#,
     )
@@ -750,10 +750,10 @@ pub fn read_tag(x: i64) -> i64 {
     fs::write(
         &main_path,
         r#"
-import consumer
+import consumer;
 
 fn main() -> i32 {
-    return i32(consumer.read_tag(7))
+    return i32(consumer.read_tag(7));
 }
 "#,
     )
@@ -784,7 +784,7 @@ pub struct Target {
 }
 
 pub fn make_target(x: i64) -> Target {
-    return Target { x: x }
+    return Target { x: x };
 }
 "#,
     )
@@ -811,12 +811,12 @@ pub struct Target {
 
 impl<U> UsedTrait for U {
     fn tag(self^) -> i64 with sync {
-        return 33
+        return 33;
     }
 }
 
 pub fn make_target(x: i64) -> Target {
-    return Target { x: x }
+    return Target { x: x };
 }
 "#,
     )
@@ -846,12 +846,12 @@ pub struct Target {
 
 impl<U> UsedTrait for U {
     fn tag(self^) -> i64 with sync {
-        return 41
+        return 41;
     }
 }
 
 pub fn make_target(x: i64) -> Target {
-    return Target { x: x }
+    return Target { x: x };
 }
 "#,
     )
@@ -891,7 +891,7 @@ fn soundness_invalidate_exported_generic_body_edit_updates_instantiation() {
         dir.join("core.zil"),
         r#"
 pub fn pick<T>(first: T, second: T) -> T {
-    return first
+    return first;
 }
 "#,
     )
@@ -900,10 +900,10 @@ pub fn pick<T>(first: T, second: T) -> T {
     fs::write(
         dir.join("consumer.zil"),
         r#"
-import core
+import core;
 
 pub fn choose_num() -> i64 {
-    return core.pick::<i64>(19, 47)
+    return core.pick::<i64>(19, 47);
 }
 "#,
     )
@@ -913,10 +913,10 @@ pub fn choose_num() -> i64 {
     fs::write(
         &main_path,
         r#"
-import consumer
+import consumer;
 
 fn main() -> i32 {
-    return i32(consumer.choose_num())
+    return i32(consumer.choose_num());
 }
 "#,
     )
@@ -938,7 +938,7 @@ fn main() -> i32 {
         dir.join("core.zil"),
         r#"
 pub fn pick<T>(first: T, second: T) -> T {
-    return second
+    return second;
 }
 "#,
     )
@@ -971,11 +971,11 @@ fn linear_time_20_deep_nested_loops_suspending_incremental() {
 
     let make_deep_core = |delta: i64| -> String {
         let mut src = format!(
-            "pub struct State {{ pub count: i64 }}\n\
-             fn priv_delta() -> i64 {{ return {delta} }}\n\
-             pub fn pure_val() -> i64 {{ return priv_delta() }}\n\
+            "pub struct State {{ pub count: i64, }}\n\
+             fn priv_delta() -> i64 {{ return {delta}; }}\n\
+             pub fn pure_val() -> i64 {{ return priv_delta(); }}\n\
              pub fn deep<@w>(s: State@w, n: i64) -> i64 with @w^ {{\n\
-                 var acc: i64 = s.count\n"
+                 var acc: i64 = s.count;\n"
         );
         for d in 0..20 {
             if d % 2 == 0 {
@@ -984,11 +984,11 @@ fn linear_time_20_deep_nested_loops_suspending_incremental() {
                 src.push_str("loop {\n");
             }
         }
-        src.push_str("yield_now()\nacc += 1\nbreak\n");
+        src.push_str("yield_now();\nacc += 1;\nbreak;\n");
         for _ in 0..20 {
-            src.push_str("break\n}\n");
+            src.push_str("break;\n}\n");
         }
-        src.push_str("return acc\n}\n");
+        src.push_str("return acc;\n}\n");
         src
     };
 
@@ -997,15 +997,15 @@ fn linear_time_20_deep_nested_loops_suspending_incremental() {
     fs::write(
         &main_path,
         r#"
-import core
+import core;
 
 fn main() -> i32 {
-    var out: i64 = core.pure_val()
+    var out: i64 = core.pure_val();
     w: {
-        let s = core.State { count: 10 }@w
-        out += core.deep(s, 30)
+        let s = core.State { count: 10 }@w;
+        out += core.deep(s, 30);
     }
-    return i32(out)
+    return i32(out);
 }
 "#,
     )
@@ -1091,26 +1091,26 @@ pub struct UnrelatedItem {{
 
 impl UsedTrait for SharedItem {{
     fn eval_item(self^) -> i64 with sync {{
-        return self.base + 1
+        return self.base + 1;
     }}
 }}
 
 fn priv_mix(x: i64) -> i64 {{
-    var acc: i64 = x + {priv_delta}
-    var i: i64 = 0
+    var acc: i64 = x + {priv_delta};
+    var i: i64 = 0;
     while i < 4 {{
-        acc = acc + i * 2 + 1
-        i += 1
+        acc = acc + i * 2 + 1;
+        i += 1;
     }}
-    return acc
+    return acc;
 }}
 
 pub fn shared_work(x: i64) -> i64 {{
-    return priv_mix(x)
+    return priv_mix(x);
 }}
 
 pub fn make_item(x: i64) -> SharedItem {{
-    return SharedItem {{ base: shared_work(x) }}
+    return SharedItem {{ base: shared_work(x) }};
 }}
 "#
         );
@@ -1119,13 +1119,13 @@ pub fn make_item(x: i64) -> SharedItem {{
                 r#"
 impl UnrelatedTrait for UnrelatedItem {{
     fn unused_op(self^) -> i64 with sync {{
-        return self.flag * {mul} + 3
+        return self.flag * {mul} + 3;
     }}
 }}
 
 impl UnrelatedItem {{
     pub fn unused_inherent(self^) -> i64 {{
-        return self.flag + {mul}
+        return self.flag + {mul};
     }}
 }}
 "#
@@ -1137,40 +1137,40 @@ impl UnrelatedItem {{
     fs::write(dir.join("core.zil"), make_core(1, None)).expect("write core v1");
 
     let mut main_imports = String::new();
-    let mut main_body = String::from("fn main() -> i32 {\n    var acc: i64 = 0\n");
+    let mut main_body = String::from("fn main() -> i32 {\n    var acc: i64 = 0;\n");
     for m in 0..DOWNSTREAM_MODS {
-        let mut mod_src = String::from("import core\n\n");
+        let mut mod_src = String::from("import core;\n\n");
         // Give each downstream module 3 non-trivial root functions so typeck/solve/codegen
         // work is substantial and measurable.
         for k in 0..3 {
             let offset = (m * 3 + k + 1) as i64;
             mod_src.push_str(&format!(
                 r#"pub fn stage_{m}_{k}(x: i64) -> i64 {{
-    let it = core.make_item(x + {offset})
-    var s: i64 = it.eval_item()
-    var j: i64 = 0
+    let it = core.make_item(x + {offset});
+    var s: i64 = it.eval_item();
+    var j: i64 = 0;
     while j < 8 {{
-        s = s + (j * {offset}) - (j / 2)
-        j += 1
+        s = s + (j * {offset}) - (j / 2);
+        j += 1;
     }}
-    return s % 97
+    return s % 97;
 }}
 "#
             ));
         }
         mod_src.push_str(&format!(
             r#"pub fn run_{m}(x: i64) -> i64 {{
-    return (stage_{m}_0(x) + stage_{m}_1(x + 1) + stage_{m}_2(x + 2)) % 100
+    return (stage_{m}_0(x) + stage_{m}_1(x + 1) + stage_{m}_2(x + 2)) % 100;
 }}
 "#
         ));
         fs::write(dir.join(format!("m{m}.zil")), mod_src).expect("write downstream mod");
-        main_imports.push_str(&format!("import m{m}\n"));
+        main_imports.push_str(&format!("import m{m};\n"));
         main_body.push_str(&format!(
-            "    acc = (acc + m{m}.run_{m}(acc + {m})) % 100\n"
+            "    acc = (acc + m{m}.run_{m}(acc + {m})) % 100;\n"
         ));
     }
-    main_body.push_str("    return i32(acc)\n}\n");
+    main_body.push_str("    return i32(acc);\n}\n");
 
     let main_path = dir.join("main.zil");
     fs::write(&main_path, format!("{main_imports}\n{main_body}")).expect("write main");
@@ -1314,24 +1314,24 @@ pub trait Show {
 pub struct Target {
     pub x: i64,
     fn existing_inline_priv(self^) -> i64 {
-        return self.x + 1
+        return self.x + 1;
     }
 }
 
 impl Target {
     fn existing_impl_priv(self^) -> i64 {
-        return self.x + 2
+        return self.x + 2;
     }
 }
 
 impl Show for Target {
     fn tag(self^) -> i64 with sync {
-        return self.x
+        return self.x;
     }
 }
 
 pub fn make_target(v: i64) -> Target {
-    return Target { x: v }
+    return Target { x: v };
 }
 "#;
 
@@ -1343,24 +1343,24 @@ pub trait Show {
 pub struct Target {
     pub x: i64,
     fn existing_inline_priv(self^) -> i64 {
-        return self.x * 5 + 3
+        return self.x * 5 + 3;
     }
 }
 
 impl Target {
     fn existing_impl_priv(self^) -> i64 {
-        return self.x * 7 + 4
+        return self.x * 7 + 4;
     }
 }
 
 impl Show for Target {
     fn tag(self^) -> i64 with sync {
-        return self.x
+        return self.x;
     }
 }
 
 pub fn make_target(v: i64) -> Target {
-    return Target { x: v }
+    return Target { x: v };
 }
 "#;
 
@@ -1372,27 +1372,27 @@ pub trait Show {
 pub struct Target {
     pub x: i64,
     fn existing_inline_priv(self^) -> i64 {
-        return self.x + 1
+        return self.x + 1;
     }
     fn tag(self^) -> i64 {
-        return 99
+        return 99;
     }
 }
 
 impl Target {
     fn existing_impl_priv(self^) -> i64 {
-        return self.x + 2
+        return self.x + 2;
     }
 }
 
 impl Show for Target {
     fn tag(self^) -> i64 with sync {
-        return self.x
+        return self.x;
     }
 }
 
 pub fn make_target(v: i64) -> Target {
-    return Target { x: v }
+    return Target { x: v };
 }
 "#;
 
@@ -1404,27 +1404,27 @@ pub trait Show {
 pub struct Target {
     pub x: i64,
     fn existing_inline_priv(self^) -> i64 {
-        return self.x + 1
+        return self.x + 1;
     }
 }
 
 impl Target {
     fn existing_impl_priv(self^) -> i64 {
-        return self.x + 2
+        return self.x + 2;
     }
     fn tag(self^) -> i64 {
-        return 99
+        return 99;
     }
 }
 
 impl Show for Target {
     fn tag(self^) -> i64 with sync {
-        return self.x
+        return self.x;
     }
 }
 
 pub fn make_target(v: i64) -> Target {
-    return Target { x: v }
+    return Target { x: v };
 }
 "#;
 
@@ -1432,11 +1432,11 @@ pub fn make_target(v: i64) -> Target {
     fs::write(
         dir.join("consumer.zil"),
         r#"
-import core
+import core;
 
 pub fn read_tag() -> i64 {
-    let t = core.make_target(7)
-    return t.tag()
+    let t = core.make_target(7);
+    return t.tag();
 }
 "#,
     )
@@ -1446,10 +1446,10 @@ pub fn read_tag() -> i64 {
     fs::write(
         &main_path,
         r#"
-import consumer
+import consumer;
 
 fn main() -> i32 {
-    return i32(consumer.read_tag())
+    return i32(consumer.read_tag());
 }
 "#,
     )
@@ -1569,7 +1569,7 @@ pub trait Other {
 
 impl Show for u8 {
     fn tag(self^) -> i64 with sync {
-        return 23
+        return 23;
     }
 }
 "#;
@@ -1578,7 +1578,7 @@ impl Show for u8 {
         "{core_v1}\n\
 impl Other for u16 {{\n\
     fn other(self^) -> i64 with sync {{\n\
-        return 44\n\
+        return 44;\n\
     }}\n\
 }}\n"
     );
@@ -1604,8 +1604,8 @@ pub trait Other {
 
 impl Show for u8 {
     fn tag(self^) -> i64 {
-        yield_now()
-        return 23
+        yield_now();
+        return 23;
     }
 }
 "#;
@@ -1621,13 +1621,13 @@ pub trait Other {
 
 impl Show for u8 {
     fn tag(self^) -> i64 with sync {
-        return 23
+        return 23;
     }
 }
 
 impl u8 {
     pub fn tag(self^) -> i64 {
-        return 55
+        return 55;
     }
 }
 "#;
@@ -1637,13 +1637,13 @@ impl u8 {
     fs::write(
         dir.join("consumer.zil"),
         r#"
-import core
+import core;
 
 pub fn read_u8() -> i64 {
     return sync {
-        let x = 7u8
+        let x = 7u8;
         x.tag()
-    }
+    };
 }
 "#,
     )
@@ -1653,10 +1653,10 @@ pub fn read_u8() -> i64 {
     fs::write(
         &main_path,
         r#"
-import consumer
+import consumer;
 
 fn main() -> i32 {
-    return i32(consumer.read_u8())
+    return i32(consumer.read_u8());
 }
 "#,
     )

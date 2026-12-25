@@ -155,42 +155,18 @@ fn collect_block_islands(b: &Block, out: &mut Vec<Span>) {
     for s in &b.statements {
         collect_stmt_islands(s, out);
     }
+    if let Some(tail) = &b.tail {
+        collect_expr_islands(tail, out);
+    }
 }
 
 fn collect_stmt_islands(s: &Stmt, out: &mut Vec<Span>) {
     match &s.kind {
-        StmtKind::Binding { value, .. } | StmtKind::Yield(value) | StmtKind::Expression(value) => {
-            collect_expr_islands(value, out)
-        }
-        StmtKind::Return(Some(v)) => collect_expr_islands(v, out),
-        StmtKind::Return(None) | StmtKind::Break(_) | StmtKind::Continue(_) => {}
-        StmtKind::Defer(b) | StmtKind::Unsafe(b) | StmtKind::Loop { body: b, .. } => {
-            collect_block_islands(b, out)
-        }
-        StmtKind::If {
-            condition,
-            then_body,
-            else_body,
-        } => {
-            collect_cond_islands(condition, out);
-            collect_block_islands(then_body, out);
-            if let Some(eb) = else_body {
-                match eb {
-                    ElseBranch::Block(b) => collect_block_islands(b, out),
-                    ElseBranch::If(nested) => collect_stmt_islands(nested, out),
-                }
-            }
-        }
-        StmtKind::While {
-            condition, body, ..
-        } => {
-            collect_cond_islands(condition, out);
-            collect_block_islands(body, out);
-        }
-        StmtKind::For { iterable, body, .. } => {
-            collect_expr_islands(iterable, out);
-            collect_block_islands(body, out);
-        }
+        StmtKind::Empty => {}
+        StmtKind::Binding { value, .. }
+        | StmtKind::Discard(value)
+        | StmtKind::Expression { expr: value, .. } => collect_expr_islands(value, out),
+        StmtKind::Defer(b) => collect_block_islands(b, out),
         StmtKind::Assign { target, value, .. }
         | StmtKind::CoalesceAssign { target, value }
         | StmtKind::XorAssign { target, value } => {
@@ -224,17 +200,6 @@ fn collect_cond_islands(c: &Condition, out: &mut Vec<Span>) {
     }
 }
 
-fn collect_arrow_islands(body: &ArrowBody, out: &mut Vec<Span>) {
-    match body {
-        ArrowBody::Expression(e) => collect_expr_islands(e, out),
-        ArrowBody::Block(b) => collect_block_islands(b, out),
-        ArrowBody::ValueBlock { block, tail, .. } => {
-            collect_block_islands(block, out);
-            collect_expr_islands(tail, out);
-        }
-    }
-}
-
 fn collect_expr_islands(e: &Expr, out: &mut Vec<Span>) {
     match &e.kind {
         ExprKind::SyntaxExt { tree, .. } => out.push(tree.span),
@@ -251,7 +216,10 @@ fn collect_expr_islands(e: &Expr, out: &mut Vec<Span>) {
         | ExprKind::TypeApply { callee: inner, .. }
         | ExprKind::MetaEval(inner)
         | ExprKind::MetaSplice(inner) => collect_expr_islands(inner, out),
-        ExprKind::Return(Some(inner)) => collect_expr_islands(inner, out),
+        ExprKind::Return(Some(inner))
+        | ExprKind::Break {
+            value: Some(inner), ..
+        } => collect_expr_islands(inner, out),
         ExprKind::Tuple(elems) | ExprKind::Array(elems) => {
             for el in elems {
                 collect_expr_islands(el, out);
@@ -302,7 +270,7 @@ fn collect_expr_islands(e: &Expr, out: &mut Vec<Span>) {
                 if let Some(g) = &arm.guard {
                     collect_expr_islands(g, out);
                 }
-                collect_arrow_islands(&arm.body, out);
+                collect_expr_islands(&arm.body, out);
             }
         }
         ExprKind::Call { callee, arguments } => {
@@ -333,21 +301,35 @@ fn collect_expr_islands(e: &Expr, out: &mut Vec<Span>) {
                 }
             }
         }
-        ExprKind::Closure { body, .. } => collect_arrow_islands(body, out),
+        ExprKind::Closure { body, .. } => collect_expr_islands(body, out),
         ExprKind::If {
             condition,
-            then_value,
-            else_value,
+            then_body,
+            else_body,
         } => {
-            collect_expr_islands(condition, out);
-            collect_expr_islands(then_value, out);
-            collect_expr_islands(else_value, out);
+            collect_cond_islands(condition, out);
+            collect_block_islands(then_body, out);
+            if let Some(eb) = else_body {
+                collect_expr_islands(eb, out);
+            }
         }
-        ExprKind::Merge { body, .. }
+        ExprKind::While {
+            condition, body, ..
+        } => {
+            collect_cond_islands(condition, out);
+            collect_block_islands(body, out);
+        }
+        ExprKind::For { iterable, body, .. } => {
+            collect_expr_islands(iterable, out);
+            collect_block_islands(body, out);
+        }
+        ExprKind::Loop { body, .. }
+        | ExprKind::Unsafe(body)
+        | ExprKind::Merge { body, .. }
         | ExprKind::SyncBlock { block: body }
         | ExprKind::SerialBlock { body, .. }
         | ExprKind::Block { block: body, .. }
-        | ExprKind::MetaBlock(body) => collect_block_islands(body, out),
+        | ExprKind::MetaBlock { block: body, .. } => collect_block_islands(body, out),
         ExprKind::Go { body, .. } => match body {
             GoBody::Expr(inner) => collect_expr_islands(inner, out),
             GoBody::Block(b) => collect_block_islands(b, out),
@@ -355,7 +337,7 @@ fn collect_expr_islands(e: &Expr, out: &mut Vec<Span>) {
         ExprKind::Select { arms } => {
             for arm in arms {
                 collect_expr_islands(&arm.candidate, out);
-                collect_arrow_islands(&arm.handler, out);
+                collect_expr_islands(&arm.handler, out);
             }
         }
         ExprKind::Quote { template, .. } => {
@@ -367,7 +349,7 @@ fn collect_expr_islands(e: &Expr, out: &mut Vec<Span>) {
         | ExprKind::Name(_)
         | ExprKind::ReceiverMember(_)
         | ExprKind::Return(None)
-        | ExprKind::Break(_)
+        | ExprKind::Break { value: None, .. }
         | ExprKind::Continue(_) => {}
     }
 }

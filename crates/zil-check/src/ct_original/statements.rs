@@ -1,21 +1,83 @@
 use super::*;
 
 impl Checker<'_, '_, '_> {
-    pub(super) fn block(&mut self, env: &mut Env, block: &s::Block, depth: usize) -> R<bool> {
+    pub(super) fn block_value(
+        &mut self,
+        env: &mut Env,
+        block: &s::Block,
+        label: Option<&str>,
+        expected: Option<&Ty>,
+        depth: usize,
+    ) -> R<(Value, bool)> {
         self.step(block.span, depth)?;
         let before = env.values.len();
+        let pushed_label = if let Some(lbl) = label {
+            let exp_copy = expected
+                .map(|ty| self.duplicate_type(ty, block.span))
+                .transpose()?;
+            self.append(
+                &mut env.break_targets,
+                BreakTarget {
+                    label: Some(lbl.to_string()),
+                    is_loop: false,
+                    allows_value: true,
+                    value_ty: exp_copy,
+                    broken: false,
+                },
+                block.span,
+            )?;
+            true
+        } else {
+            false
+        };
         let mut terminal = false;
         // Even statements after a terminator remain original source obligations.
         for statement in &block.statements {
             terminal |= self.statement(env, statement, depth + 1)?;
         }
+        let mut value = if let Some(tail) = &block.tail {
+            let tail_expected = if pushed_label {
+                env.break_targets
+                    .last()
+                    .and_then(|t| t.value_ty.as_ref())
+                    .map(|ty| self.duplicate_type(ty, tail.span))
+                    .transpose()?
+            } else {
+                expected
+                    .map(|ty| self.duplicate_type(ty, tail.span))
+                    .transpose()?
+            };
+            let (v, tail_term) =
+                self.expression_flow(env, tail, tail_expected.as_ref(), depth + 1)?;
+            terminal |= tail_term;
+            v
+        } else {
+            Value::typed(unit())
+        };
         env.values.truncate(before);
+        if pushed_label {
+            let target = env.break_targets.pop().expect("pushed break target");
+            if target.broken {
+                let break_ty = target.value_ty.unwrap_or_else(unit);
+                if terminal {
+                    terminal = false;
+                    value = Value::typed(break_ty);
+                } else {
+                    self.same(&value.ty, &break_ty, block.span)?;
+                }
+            }
+        }
+        Ok((value, terminal))
+    }
+    pub(super) fn block(&mut self, env: &mut Env, block: &s::Block, depth: usize) -> R<bool> {
+        let (_, terminal) = self.block_value(env, block, None, None, depth)?;
         Ok(terminal)
     }
     fn statement(&mut self, env: &mut Env, statement: &s::Stmt, depth: usize) -> R<bool> {
         self.step(statement.span, depth)?;
         let span = statement.span;
         match &statement.kind {
+            s::StmtKind::Empty => Ok(false),
             s::StmtKind::Binding {
                 mutable,
                 pattern,
@@ -26,55 +88,18 @@ impl Checker<'_, '_, '_> {
                     .as_ref()
                     .map(|ty| self.ty(env, ty, false, depth + 1))
                     .transpose()?;
-                let value = self.expression(env, value, expected.as_ref(), depth + 1)?;
+                let (value, terminal) =
+                    self.expression_flow(env, value, expected.as_ref(), depth + 1)?;
                 self.pattern(env, pattern, &value, *mutable, depth + 1)?;
-                Ok(false)
+                Ok(terminal)
             }
-            s::StmtKind::Return(expr) => {
-                if env.yielding.is_some() {
-                    return Err(bad(
-                        span,
-                        "original CT return cannot leave a block expression",
-                    ));
-                }
-                let expected = self.duplicate_type(&env.result, span)?;
-                if let Some(expr) = expr {
-                    self.expression(env, expr, Some(&expected), depth + 1)?;
-                } else {
-                    self.same(&expected, &unit(), span)?;
-                }
-                Ok(true)
-            }
-            s::StmtKind::Yield(expr) => {
-                let expected = match &env.yielding {
-                    Some(Some(ty)) => Some(self.duplicate_type(ty, span)?),
-                    Some(None) => None,
-                    None => {
-                        return Err(bad(
-                            span,
-                            "CT yield has no enclosing original block expression",
-                        ));
-                    }
-                };
-                let value = self.expression(env, expr, expected.as_ref(), depth + 1)?;
-                if expected.is_none() {
-                    env.yielding = Some(Some(value.ty));
-                }
-                Ok(true)
-            }
-            s::StmtKind::Expression(expr) => {
-                if let s::ExprKind::Match { value, arms } = &expr.kind {
-                    let (_, terminal) =
-                        self.match_expr(env, value, arms, None, expr.span, depth + 1)?;
-                    Ok(terminal)
-                } else {
-                    self.expression(env, expr, None, depth + 1)?;
-                    Ok(false)
-                }
+            s::StmtKind::Discard(expr) | s::StmtKind::Expression { expr, .. } => {
+                let (_, terminal) = self.expression_flow(env, expr, None, depth + 1)?;
+                Ok(terminal)
             }
             s::StmtKind::Assign { target, op, value } => {
                 let expected = self.mutable_place(env, target, depth + 1)?;
-                self.expression(env, value, Some(&expected), depth + 1)?;
+                let (_, terminal) = self.expression_flow(env, value, Some(&expected), depth + 1)?;
                 if *op != s::AssignOp::Set && !number(&expected) {
                     return Err(bad(
                         span,
@@ -94,11 +119,11 @@ impl Checker<'_, '_, '_> {
                         binding.value.represented = None;
                     }
                 }
-                Ok(false)
+                Ok(terminal)
             }
             s::StmtKind::XorAssign { target, value } => {
                 let expected = self.mutable_place(env, target, depth + 1)?;
-                self.expression(env, value, Some(&expected), depth + 1)?;
+                let (_, terminal) = self.expression_flow(env, value, Some(&expected), depth + 1)?;
                 if !integer(&expected) {
                     return Err(bad(
                         span,
@@ -112,74 +137,7 @@ impl Checker<'_, '_, '_> {
                         binding.value.represented = None;
                     }
                 }
-                Ok(false)
-            }
-            s::StmtKind::If {
-                condition,
-                then_body,
-                else_body,
-            } => {
-                let mut yes = self.environment_copy(env, span)?;
-                self.condition(&mut yes, condition, depth + 1)?;
-                let yes_terminal = self.block(&mut yes, then_body, depth + 1)?;
-                let mut no = self.environment_copy(env, span)?;
-                let no_terminal = match else_body {
-                    Some(s::ElseBranch::Block(block)) => self.block(&mut no, block, depth + 1)?,
-                    Some(s::ElseBranch::If(statement)) => {
-                        self.statement(&mut no, statement, depth + 1)?
-                    }
-                    None => false,
-                };
-                self.merge_yield(env, &yes, span)?;
-                self.merge_yield(env, &no, span)?;
-                self.invalidate_values(env);
-                Ok(yes_terminal && no_terminal)
-            }
-            s::StmtKind::While {
-                condition, body, ..
-            } => {
-                let mut inner = self.environment_copy(env, span)?;
-                self.condition(&mut inner, condition, depth + 1)?;
-                inner.loops += 1;
-                self.block(&mut inner, body, depth + 1)?;
-                self.merge_yield(env, &inner, span)?;
-                self.invalidate_values(env);
-                Ok(false)
-            }
-            s::StmtKind::For {
-                pattern,
-                iterable,
-                body,
-                ..
-            } => {
-                let mut inner = self.environment_copy(env, span)?;
-                let element = self.iterable(env, iterable, depth + 1)?;
-                self.pattern(
-                    &mut inner,
-                    pattern,
-                    &Value::typed(element),
-                    false,
-                    depth + 1,
-                )?;
-                inner.loops += 1;
-                self.block(&mut inner, body, depth + 1)?;
-                self.merge_yield(env, &inner, span)?;
-                self.invalidate_values(env);
-                Ok(false)
-            }
-            s::StmtKind::Loop { body, .. } => {
-                let mut inner = self.environment_copy(env, span)?;
-                inner.loops += 1;
-                self.block(&mut inner, body, depth + 1)?;
-                self.merge_yield(env, &inner, span)?;
-                self.invalidate_values(env);
-                Ok(!Self::has_break(body))
-            }
-            s::StmtKind::Break(_) | s::StmtKind::Continue(_) => {
-                if env.loops == 0 {
-                    return Err(bad(span, "original CT break/continue has no lexical loop"));
-                }
-                Ok(false)
+                Ok(terminal)
             }
             s::StmtKind::Meta(meta) => match meta {
                 s::MetaStatement::If {
@@ -196,8 +154,8 @@ impl Checker<'_, '_, '_> {
                     } else {
                         false
                     };
-                    self.merge_yield(env, &yes, span)?;
-                    self.merge_yield(env, &no, span)?;
+                    self.merge_break_targets(env, &yes, span)?;
+                    self.merge_break_targets(env, &no, span)?;
                     self.invalidate_values(env);
                     Ok(a && b)
                 }
@@ -210,7 +168,7 @@ impl Checker<'_, '_, '_> {
                     let mut inner = self.environment_copy(env, span)?;
                     self.bind(&mut inner, binding, Value::typed(element), false, span)?;
                     self.block(&mut inner, body, depth + 1)?;
-                    self.merge_yield(env, &inner, span)?;
+                    self.merge_break_targets(env, &inner, span)?;
                     self.invalidate_values(env);
                     Ok(false)
                 }
@@ -224,49 +182,316 @@ impl Checker<'_, '_, '_> {
                     Ok(false)
                 }
             },
-            s::StmtKind::Defer(_) | s::StmtKind::CoalesceAssign { .. } | s::StmtKind::Unsafe(_) => {
-                Err(bad(
-                    span,
-                    "pure CT execution cannot acquire runtime resource, defer, coalesce-assign, or unsafe obligations",
-                ))
-            }
+            s::StmtKind::Defer(_) | s::StmtKind::CoalesceAssign { .. } => Err(bad(
+                span,
+                "pure CT execution cannot acquire runtime resource, defer, coalesce-assign, or unsafe obligations",
+            )),
         }
+    }
+    pub(super) fn if_expr(
+        &mut self,
+        env: &mut Env,
+        condition: &s::Condition,
+        then_body: &s::Block,
+        else_body: Option<&s::Expr>,
+        expected: Option<&Ty>,
+        span: Span,
+        depth: usize,
+    ) -> R<(Value, bool)> {
+        let mut yes = self.environment_copy(env, span)?;
+        self.condition(&mut yes, condition, depth + 1)?;
+        let (yes_val, yes_term) =
+            self.block_value(&mut yes, then_body, None, expected, depth + 1)?;
+        let mut no = self.environment_copy(env, span)?;
+        let (no_val, no_term) = match else_body {
+            Some(else_expr) => {
+                let no_expected = if yes_term {
+                    expected
+                } else {
+                    Some(&yes_val.ty)
+                };
+                self.expression_flow(&mut no, else_expr, no_expected, depth + 1)?
+            }
+            None => {
+                if !yes_term {
+                    self.same(&yes_val.ty, &unit(), span)?;
+                }
+                (Value::typed(unit()), false)
+            }
+        };
+        self.merge_break_targets(env, &yes, span)?;
+        self.merge_break_targets(env, &no, span)?;
+        self.invalidate_values(env);
+        let terminal = yes_term && no_term;
+        let result = if terminal {
+            Value::typed(
+                expected
+                    .map(|ty| self.duplicate_type(ty, span))
+                    .transpose()?
+                    .unwrap_or_else(unit),
+            )
+        } else if yes_term {
+            no_val
+        } else if no_term {
+            yes_val
+        } else {
+            self.same(&yes_val.ty, &no_val.ty, span)?;
+            let mut merged = Value::typed(yes_val.ty);
+            if yes_val.represented == no_val.represented {
+                merged.represented = yes_val.represented;
+            }
+            if yes_val.constant == no_val.constant {
+                merged.constant = yes_val.constant;
+            }
+            merged
+        };
+        Ok((result, terminal))
+    }
+    pub(super) fn while_expr(
+        &mut self,
+        env: &mut Env,
+        label: Option<&str>,
+        condition: &s::Condition,
+        body: &s::Block,
+        span: Span,
+        depth: usize,
+    ) -> R<(Value, bool)> {
+        let mut inner = self.environment_copy(env, span)?;
+        self.condition(&mut inner, condition, depth + 1)?;
+        self.append(
+            &mut inner.break_targets,
+            BreakTarget {
+                label: label.map(str::to_string),
+                is_loop: true,
+                allows_value: false,
+                value_ty: Some(unit()),
+                broken: false,
+            },
+            span,
+        )?;
+        let (val, term) = self.block_value(&mut inner, body, None, Some(&unit()), depth + 1)?;
+        if !term {
+            self.same(&val.ty, &unit(), body.span)?;
+        }
+        inner.break_targets.pop();
+        self.merge_break_targets(env, &inner, span)?;
+        self.invalidate_values(env);
+        Ok((Value::typed(unit()), false))
+    }
+    pub(super) fn for_expr(
+        &mut self,
+        env: &mut Env,
+        label: Option<&str>,
+        pattern: &s::Pattern,
+        iterable: &s::Expr,
+        body: &s::Block,
+        span: Span,
+        depth: usize,
+    ) -> R<(Value, bool)> {
+        let mut inner = self.environment_copy(env, span)?;
+        let element = self.iterable(env, iterable, depth + 1)?;
+        self.pattern(
+            &mut inner,
+            pattern,
+            &Value::typed(element),
+            false,
+            depth + 1,
+        )?;
+        self.append(
+            &mut inner.break_targets,
+            BreakTarget {
+                label: label.map(str::to_string),
+                is_loop: true,
+                allows_value: false,
+                value_ty: Some(unit()),
+                broken: false,
+            },
+            span,
+        )?;
+        let (val, term) = self.block_value(&mut inner, body, None, Some(&unit()), depth + 1)?;
+        if !term {
+            self.same(&val.ty, &unit(), body.span)?;
+        }
+        inner.break_targets.pop();
+        self.merge_break_targets(env, &inner, span)?;
+        self.invalidate_values(env);
+        Ok((Value::typed(unit()), false))
+    }
+    pub(super) fn loop_expr(
+        &mut self,
+        env: &mut Env,
+        label: Option<&str>,
+        body: &s::Block,
+        expected: Option<&Ty>,
+        span: Span,
+        depth: usize,
+    ) -> R<(Value, bool)> {
+        let mut inner = self.environment_copy(env, span)?;
+        let exp_copy = expected
+            .map(|ty| self.duplicate_type(ty, span))
+            .transpose()?;
+        self.append(
+            &mut inner.break_targets,
+            BreakTarget {
+                label: label.map(str::to_string),
+                is_loop: true,
+                allows_value: true,
+                value_ty: exp_copy,
+                broken: false,
+            },
+            span,
+        )?;
+        let (val, term) = self.block_value(&mut inner, body, None, Some(&unit()), depth + 1)?;
+        if !term {
+            self.same(&val.ty, &unit(), body.span)?;
+        }
+        let target = inner.break_targets.pop().expect("loop break target");
+        self.merge_break_targets(env, &inner, span)?;
+        self.invalidate_values(env);
+        if target.broken {
+            Ok((Value::typed(target.value_ty.unwrap_or_else(unit)), false))
+        } else {
+            let res_ty = expected
+                .map(|ty| self.duplicate_type(ty, span))
+                .transpose()?
+                .unwrap_or_else(unit);
+            Ok((Value::typed(res_ty), true))
+        }
+    }
+    pub(super) fn return_expr(
+        &mut self,
+        env: &mut Env,
+        expr: Option<&s::Expr>,
+        expected: Option<&Ty>,
+        span: Span,
+        depth: usize,
+    ) -> R<(Value, bool)> {
+        if env.in_meta_block {
+            return Err(bad(
+                span,
+                "original CT return cannot leave a block expression",
+            ));
+        }
+        let ret_ty = self.duplicate_type(&env.result, span)?;
+        if let Some(expr) = expr {
+            self.expression(env, expr, Some(&ret_ty), depth + 1)?;
+        } else {
+            self.same(&ret_ty, &unit(), span)?;
+        }
+        let res_ty = expected
+            .map(|ty| self.duplicate_type(ty, span))
+            .transpose()?
+            .unwrap_or_else(unit);
+        Ok((Value::typed(res_ty), true))
+    }
+    pub(super) fn break_expr(
+        &mut self,
+        env: &mut Env,
+        label: Option<&str>,
+        value: Option<&s::Expr>,
+        expected: Option<&Ty>,
+        span: Span,
+        depth: usize,
+    ) -> R<(Value, bool)> {
+        let target_idx = if let Some(lbl) = label {
+            env.break_targets
+                .iter()
+                .rposition(|t| t.label.as_deref() == Some(lbl))
+        } else {
+            env.break_targets.iter().rposition(|t| t.is_loop)
+        };
+        let Some(idx) = target_idx else {
+            return Err(bad(span, "original CT break has no matching target"));
+        };
+        if value.is_some() && !env.break_targets[idx].allows_value {
+            return Err(bad(
+                span,
+                "original CT break with value cannot target while/for loop",
+            ));
+        }
+        let target_exp = env.break_targets[idx]
+            .value_ty
+            .as_ref()
+            .map(|ty| self.duplicate_type(ty, span))
+            .transpose()?;
+        let val_ty = if let Some(val) = value {
+            self.expression(env, val, target_exp.as_ref(), depth + 1)?
+                .ty
+        } else {
+            if let Some(ref exp) = target_exp {
+                self.same(&unit(), exp, span)?;
+            }
+            unit()
+        };
+        if let Some(ref exp) = env.break_targets[idx].value_ty {
+            self.same(&val_ty, exp, span)?;
+        } else {
+            env.break_targets[idx].value_ty = Some(val_ty);
+        }
+        env.break_targets[idx].broken = true;
+        let res_ty = expected
+            .map(|ty| self.duplicate_type(ty, span))
+            .transpose()?
+            .unwrap_or_else(unit);
+        Ok((Value::typed(res_ty), true))
+    }
+    pub(super) fn continue_expr(
+        &mut self,
+        env: &mut Env,
+        label: Option<&str>,
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> R<(Value, bool)> {
+        let found = if let Some(lbl) = label {
+            env.break_targets
+                .iter()
+                .rev()
+                .any(|t| t.is_loop && t.label.as_deref() == Some(lbl))
+        } else {
+            env.break_targets.iter().rev().any(|t| t.is_loop)
+        };
+        if !found {
+            return Err(bad(span, "original CT continue has no lexical loop"));
+        }
+        let res_ty = expected
+            .map(|ty| self.duplicate_type(ty, span))
+            .transpose()?
+            .unwrap_or_else(unit);
+        Ok((Value::typed(res_ty), true))
     }
     pub(super) fn meta_block(
         &mut self,
         env: &mut Env,
+        label: Option<&str>,
         block: &s::Block,
         expected: Option<&Ty>,
         depth: usize,
     ) -> R<Value> {
         let mut inner = self.environment_copy(env, block.span)?;
-        inner.yielding = Some(
-            expected
+        inner.in_meta_block = true;
+        inner.break_targets.clear();
+        let (val, terminal) = self.block_value(&mut inner, block, label, expected, depth + 1)?;
+        if terminal {
+            let res_ty = expected
                 .map(|ty| self.duplicate_type(ty, block.span))
-                .transpose()?,
-        );
-        inner.loops = 0;
-        let terminal = self.block(&mut inner, block, depth + 1)?;
-        if !terminal {
-            return Err(bad(
-                block.span,
-                "original CT block expression has a path with no yield",
-            ));
+                .transpose()?
+                .unwrap_or_else(unit);
+            return Ok(Value::typed(res_ty));
         }
-        let Some(Some(ty)) = inner.yielding else {
-            return Err(bad(
-                block.span,
-                "original CT block expression has no result type",
-            ));
-        };
-        Ok(Value::typed(ty))
+        Ok(val)
     }
-    fn merge_yield(&mut self, target: &mut Env, branch: &Env, span: Span) -> R<()> {
-        if let Some(Some(ty)) = &branch.yielding {
-            if let Some(Some(expected)) = &target.yielding {
-                self.same(ty, expected, span)?;
-            } else if target.yielding.is_some() {
-                target.yielding = Some(Some(self.duplicate_type(ty, span)?));
+    fn merge_break_targets(&mut self, target: &mut Env, branch: &Env, span: Span) -> R<()> {
+        let n = target.break_targets.len().min(branch.break_targets.len());
+        for i in 0..n {
+            if branch.break_targets[i].broken {
+                target.break_targets[i].broken = true;
+            }
+            if let Some(ty) = &branch.break_targets[i].value_ty {
+                if let Some(expected) = &target.break_targets[i].value_ty {
+                    self.same(ty, expected, span)?;
+                } else {
+                    target.break_targets[i].value_ty = Some(self.duplicate_type(ty, span)?);
+                }
             }
         }
         Ok(())
@@ -562,30 +787,6 @@ impl Checker<'_, '_, '_> {
             )),
         }
     }
-    fn has_break(block: &s::Block) -> bool {
-        block.statements.iter().any(|statement| match &statement.kind {
-            s::StmtKind::Break(_) => true,
-            s::StmtKind::If {
-                then_body,
-                else_body,
-                ..
-            } => {
-                Self::has_break(then_body)
-                    || matches!(else_body, Some(s::ElseBranch::Block(body)) if Self::has_break(body))
-            }
-            s::StmtKind::Expression(s::Expr {
-                kind: s::ExprKind::Match { arms, .. },
-                ..
-            }) => arms.iter().any(|arm| match &arm.body {
-                s::ArrowBody::Block(body) | s::ArrowBody::ValueBlock { block: body, .. } => {
-                    Self::has_break(body)
-                }
-                s::ArrowBody::Expression(_) => false,
-            }),
-            _ => false,
-        })
-    }
-
     pub(super) fn match_expr(
         &mut self,
         env: &mut Env,
@@ -624,26 +825,9 @@ impl Checker<'_, '_, '_> {
                 }
                 _ => {}
             }
-            let (terminal, arm_ty) = match &arm.body {
-                s::ArrowBody::Block(block) => {
-                    let term = self.block(&mut branch, block, depth + 1)?;
-                    (term, unit())
-                }
-                s::ArrowBody::ValueBlock { block, tail, .. } => {
-                    let term = self.block(&mut branch, block, depth + 1)?;
-                    if term {
-                        (true, unit())
-                    } else {
-                        let v =
-                            self.expression(&mut branch, tail, result_ty.as_ref(), depth + 1)?;
-                        (false, v.ty)
-                    }
-                }
-                s::ArrowBody::Expression(expr) => {
-                    let v = self.expression(&mut branch, expr, result_ty.as_ref(), depth + 1)?;
-                    (false, v.ty)
-                }
-            };
+            let (v, terminal) =
+                self.expression_flow(&mut branch, &arm.body, result_ty.as_ref(), depth + 1)?;
+            let arm_ty = v.ty;
             if !terminal {
                 if let Some(ref exp) = result_ty {
                     self.same(&arm_ty, exp, arm.span)?;
@@ -652,7 +836,7 @@ impl Checker<'_, '_, '_> {
                 }
             }
             all &= terminal;
-            self.merge_yield(env, &branch, arm.span)?;
+            self.merge_break_targets(env, &branch, arm.span)?;
         }
         let exhaustive = catch_all
             || match &value.ty {

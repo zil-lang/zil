@@ -128,7 +128,7 @@ fn l4_c_abi_pod_refs_and_c_callback_native() {
     let dir = temp_dir("integers_ffi");
     // `tests/integers/ffi.zil` defines `fn result() -> i32`; append `fn main() -> i32 { return result() }`.
     let mut src = std::fs::read_to_string(&ffi_zil).expect("read ffi.zil");
-    src.push_str("\nfn main()->i32 { return result() }\n");
+    src.push_str("\nfn main()->i32 { return result(); }\n");
     let entry = dir.join("ffi_main.zil");
     std::fs::write(&entry, src).expect("write ffi_main.zil");
     assert_eq!(build_and_run_dual(&dir, &entry, &[ffi_c], &[], ""), 0);
@@ -185,7 +185,7 @@ fn l4_float_roundtrip_status_and_integer_domains_native() {
         let dir = temp_dir(name);
         let mut src = std::fs::read_to_string(&zil_path).expect("read fixture");
         if !src.contains("fn main(") && src.contains("fn result(") {
-            src.push_str("\nfn main()->i32 { return result() }\n");
+            src.push_str("\nfn main()->i32 { return result(); }\n");
         }
         let entry = dir.join(format!("{name}.zil"));
         std::fs::write(&entry, src).expect("write fixture");
@@ -206,48 +206,48 @@ fn many_args(
     a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64,
     f0: f64, f1: f64, f2: f64, f3: f64, f4: f64, f5: f64, f6: f64, f7: f64,
 ) -> i64 {
-    let isum = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7
-    let fsum = f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7
-    if fsum != 36.0f64 { return -1 }
-    return isum
+    let isum = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+    let fsum = f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7;
+    if fsum != 36.0f64 { return -1; }
+    return isum;
 }
 
 fn call_twice<F: Fn~(i64) -> i64>(f: F~, x: i64) -> i64 {
-    let r1 = f(x)
-    let r2 = f(x + 1)
-    return r1 + r2
+    let r1 = f(x);
+    let r2 = f(x + 1);
+    return r1 + r2;
 }
 
 fn main() -> i32 {
     let s = many_args(
         1, 2, 3, 4, 5, 6, 7, 8,
         1.0f64, 2.0f64, 3.0f64, 4.0f64, 5.0f64, 6.0f64, 7.0f64, 8.0f64,
-    )
-    if s != 36 { return 1 }
+    );
+    if s != 36 { return 1; }
 
     // Large capture environment (>80 bytes) mixing owned Vec<u8> + multiple scalars.
-    var buf: Vec<u8> = Vec.new()
-    let _ = buf.reserve(8)
-    buf.push(7u8)
-    let k0: i64 = 10
-    let k1: i64 = 20
-    let k2: i64 = 30
-    let k3: i64 = 40
-    let k4: i64 = 50
-    let k5: i64 = 60
-    let k6: i64 = 70
-    let k7: i64 = 80
-    var acc: i64 = 0
+    var buf: Vec<u8> = Vec.new();
+    let _ = buf.reserve(8);
+    buf.push(7u8);
+    let k0: i64 = 10;
+    let k1: i64 = 20;
+    let k2: i64 = 30;
+    let k3: i64 = 40;
+    let k4: i64 = 50;
+    let k5: i64 = 60;
+    let k6: i64 = 70;
+    let k7: i64 = 80;
+    var acc: i64 = 0;
     var large_cb = move (x: i64) -> i64 => {
-        acc = acc + x + k0 + k1 + k2 + k3 + k4 + k5 + k6 + k7 + buf.len()
-        return acc
-    }
-    let total = call_twice(large_cb~, 1)
+        acc = acc + x + k0 + k1 + k2 + k3 + k4 + k5 + k6 + k7 + buf.len();
+        return acc;
+    };
+    let total = call_twice(large_cb~, 1);
     // Call 1: acc = 1 + 360 + 1 = 362
     // Call 2: acc = 362 + 2 + 360 + 1 = 725
     // total = 362 + 725 = 1087
-    if total != 1087 { return 2 }
-    return 0
+    if total != 1087 { return 2; }
+    return 0;
 }
 "#;
     let entry = dir.join("large_closure.zil");
@@ -265,9 +265,9 @@ fn l4_c_abi_safety_negatives_and_raw_wire_ccallback_rejected() {
             r#"
 extern "C" fn take_cb(cb: extern "C" fn(i32) -> i32) -> i32;
 fn main() -> i32 {
-    let k: i32 = 5
-    let cl = (x: i32) -> i32 => x + k
-    unsafe { return take_cb(c_callback(cl)) }
+    let k: i32 = 5;
+    let cl = (x: i32) -> i32 => x + k;
+    unsafe { return take_cb(c_callback(cl)); }
 }
 "#,
             "E-FFI-DECLARATION",
@@ -275,18 +275,18 @@ fn main() -> i32 {
         (
             "non_pod_package_extern.zil",
             r#"
-struct Owned { b: Vec<u8> }
+struct Owned { b: Vec<u8>, }
 extern "C" fn bad(p: Owned^) -> i32;
-fn main() -> i32 { return 0 }
+fn main() -> i32 { return 0; }
 "#,
             "E-FFI-DECLARATION",
         ),
         (
             "missing_noescape_struct_ref.zil",
             r#"
-struct Pair { a: i32; b: i32 }
+struct Pair { a: i32, b: i32, }
 extern "C" fn bad(p: Pair^) -> i32;
-fn main() -> i32 { return 0 }
+fn main() -> i32 { return 0; }
 "#,
             "E-FFI-DECLARATION",
         ),

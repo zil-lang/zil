@@ -436,6 +436,7 @@ pub struct Attribute {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Block {
     pub statements: Vec<Stmt>,
+    pub tail: Option<Box<Expr>>,
     pub span: Span,
 }
 
@@ -449,54 +450,38 @@ pub struct Stmt {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum StmtKind {
+    /// Redundant standalone/consecutive semicolon (`;`).
+    Empty,
     Binding {
         mutable: bool,
         pattern: Pattern,
         ty: Option<TypeRef>,
         value: Expr,
     },
-    Return(Option<Expr>),
-    Yield(Expr),
-    Break(Option<String>),
-    Continue(Option<String>),
+    /// Canonical explicit discard statement `_ = expr;`.
+    Discard(Expr),
     Defer(Block),
-    If {
-        condition: Condition,
-        then_body: Block,
-        else_body: Option<ElseBranch>,
-    },
-    While {
-        label: Option<String>,
-        condition: Condition,
-        body: Block,
-    },
-    For {
-        label: Option<String>,
-        pattern: Pattern,
-        iterable: Expr,
-        body: Block,
-    },
-    Loop {
-        label: Option<String>,
-        body: Block,
-    },
-    Unsafe(Block),
     Assign {
         target: Expr,
         op: AssignOp,
         value: Expr,
     },
-    /// `CoalesceAssign{target, value}` (`a ??= v`).
+    /// `CoalesceAssign{target, value}` (`a ??= v;`).
     CoalesceAssign {
         target: Expr,
         value: Expr,
     },
-    /// `XorAssign{target, value}` (`a |^= v`).
+    /// `XorAssign{target, value}` (`a |^= v;`).
     XorAssign {
         target: Expr,
         value: Expr,
     },
-    Expression(Expr),
+    /// Expression statement (`expr;` with `has_semi = true`, or block-headed
+    /// mid-block statement without `;` with `has_semi = false`).
+    Expression {
+        expr: Expr,
+        has_semi: bool,
+    },
     Meta(MetaStatement),
 }
 
@@ -507,16 +492,10 @@ pub enum Condition {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum ElseBranch {
-    Block(Block),
-    If(Box<Stmt>),
-}
-
-#[derive(Clone, Debug, PartialEq)]
 pub struct MatchArm {
     pub pattern: Pattern,
     pub guard: Option<Expr>,
-    pub body: ArrowBody,
+    pub body: Expr,
     pub span: Span,
 }
 
@@ -697,7 +676,7 @@ pub enum GoBody {
 pub struct SelectArm {
     pub pattern: Pattern,
     pub candidate: Expr,
-    pub handler: ArrowBody,
+    pub handler: Expr,
     pub span: Span,
 }
 
@@ -806,13 +785,34 @@ pub enum ExprKind {
         move_capture: bool,
         params: Vec<ClosureParam>,
         return_type: Option<TypeRef>,
-        body: ArrowBody,
+        body: Box<Expr>,
     },
+    /// Unified `if` / `if let` expression (`if cond { ... } [else { ... } | else if ...]`).
     If {
-        condition: Box<Expr>,
-        then_value: Box<Expr>,
-        else_value: Box<Expr>,
+        condition: Box<Condition>,
+        then_body: Block,
+        else_body: Option<Box<Expr>>,
     },
+    /// `while` / `while let` expression (evaluates to `()`).
+    While {
+        label: Option<String>,
+        condition: Box<Condition>,
+        body: Block,
+    },
+    /// `for` expression (evaluates to `()`).
+    For {
+        label: Option<String>,
+        pattern: Pattern,
+        iterable: Box<Expr>,
+        body: Block,
+    },
+    /// `loop` expression (evaluates to `!` if no `break`, else join of `break` values).
+    Loop {
+        label: Option<String>,
+        body: Block,
+    },
+    /// `unsafe { ... }` expression.
+    Unsafe(Block),
     /// `Merge{label, scope, body}` (`@g { ... }`, `name: @g { ... }`).
     Merge {
         label: Option<String>,
@@ -837,14 +837,17 @@ pub enum ExprKind {
         scope: ScopeRef,
         body: Block,
     },
-    /// Labeled or value block expression (`name: { ... }`).
+    /// Bare or labeled block expression (`{ ... }`, `outer: { ... }`).
     Block {
         label: Option<String>,
         block: Block,
     },
-    /// Diverging control expressions (used e.g. as RHS of `??`: `m.get(k) ?? continue`).
+    /// Diverging control expressions (`return [expr]`, `break [:label] [expr]`, `continue [:label]`).
     Return(Option<Box<Expr>>),
-    Break(Option<String>),
+    Break {
+        label: Option<String>,
+        value: Option<Box<Expr>>,
+    },
     Continue(Option<String>),
     MetaEval(Box<Expr>),
     MetaSplice(Box<Expr>),
@@ -852,7 +855,10 @@ pub enum ExprKind {
         category: SyntaxCategory,
         template: QuoteTemplate,
     },
-    MetaBlock(Block),
+    MetaBlock {
+        label: Option<String>,
+        block: Block,
+    },
     /// `SyntaxExt{path, tree}` (`#name { ... }`).
     SyntaxExt {
         path: Vec<String>,
@@ -1007,18 +1013,6 @@ pub struct ClosureParam {
     pub name: String,
     pub ty: Option<TypeRef>,
     pub span: Span,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum ArrowBody {
-    Expression(Box<Expr>),
-    Block(Block),
-    /// Match arm `{ stmts; tail_expr }` whose final expression yields the arm value without returning from the enclosing function.
-    ValueBlock {
-        block: Block,
-        tail: Box<Expr>,
-        span: Span,
-    },
 }
 
 #[derive(Clone, Debug, PartialEq)]

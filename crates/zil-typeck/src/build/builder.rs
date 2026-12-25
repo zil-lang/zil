@@ -1314,9 +1314,10 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::If { .. }
             | ExprKind::Match { .. }
             | ExprKind::Block(_)
+            | ExprKind::LabeledBlock(_)
             | ExprKind::Loop(_)
             | ExprKind::While { .. }
-            | ExprKind::Break(_)
+            | ExprKind::Break(_, _)
             | ExprKind::Continue(_)
             | ExprKind::Return(_)
             | ExprKind::Assign { .. }
@@ -1688,6 +1689,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::If { .. }
             | ExprKind::Match { .. }
             | ExprKind::Block(_)
+            | ExprKind::LabeledBlock(_)
             | ExprKind::UnsafeBlock(_)
             | ExprKind::SyncBlock(_)
             | ExprKind::SerialBlock { .. }
@@ -1700,7 +1702,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::Select { .. }
             | ExprKind::Loop(_)
             | ExprKind::While { .. }
-            | ExprKind::Break(_)
+            | ExprKind::Break(_, _)
             | ExprKind::Continue(_)
             | ExprKind::Return(_)
             | ExprKind::Assign { .. }

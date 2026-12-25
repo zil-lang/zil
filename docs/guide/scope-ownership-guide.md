@@ -128,14 +128,14 @@ process(&roots);
 ### 13.3 侵入式多链表
 
 ```zil
-struct Task { run_next: Task@?, wait_next: Task@? }
-struct @Sched { run: Task@?, wait: Task@? }
+struct Task { run_next: Task@?, wait_next: Task@?, }
+struct @Sched { run: Task@?, wait: Task@?, }
 
 impl Sched {
     fn block(self~, t: Task@) {
-        self.unlink_run(t)
-        t.wait_next = self.wait
-        self.wait = t
+        self.unlink_run(t);
+        t.wait_next = self.wait;
+        self.wait = t;
     }
 }
 ```
@@ -160,19 +160,19 @@ impl Sched {
 ### 13.4 多图互连（`World` 作为值）
 
 ```zil
-struct Node { edges: Vec<Node@> }
-struct Graph { roots: Vec<Node@> }
-struct @World { a: Graph, b: Graph }
+struct Node { edges: Vec<Node@>, }
+struct Graph { roots: Vec<Node@>, }
+struct @World { a: Graph, b: Graph, }
 
 impl World {
     fn bridge(self~, x: Node@, y: Node@) {
-        x.edges.push(y)
-        y.edges.push(x)
+        x.edges.push(y);
+        y.edges.push(x);
     }
 
     fn move_to_b(self~, n: Node@) {
-        self.a.roots.retain(r => r != n)
-        self.b.roots.push(n)
+        self.a.roots.retain(r => r != n);
+        self.b.roots.push(n);
     }
 }
 ```
@@ -208,8 +208,8 @@ impl World {
 ```zil
 fn handle(conf: Config^, req: Request) {
     if let root? = conf.root {
-        let top = ReqNode { cfg: root, parent: None }@
-        process(req, top)
+        let top = ReqNode { cfg: root, parent: None }@;
+        process(req, top);
     }
 }
 ```
@@ -230,19 +230,19 @@ fn handle(conf: &Config, req: Request) {
 ### 13.6 遍历、修改与增长
 
 ```zil
-struct Edge { to: Node@, w: i64, label: String }
-struct Node { dist: i64, edges: Vec<Edge>, inbox: Vec<(Node@, usize)> }
+struct Edge { to: Node@, w: i64, label: String, }
+struct Node { dist: i64, edges: Vec<Edge>, inbox: Vec<(Node@, usize)>, }
 
 fn relax(n: Node@) {
     for e in n.edges^ {
-        e.to.dist = min(e.to.dist, n.dist + e.w)
+        e.to.dist = min(e.to.dist, n.dist + e.w);
     }
 }
 
 fn expand(n: Node@) {
     for e in n.edges^ {
-        let fresh = Node.empty()@n
-        e.to.inbox.push((fresh, e.label.len()))
+        let fresh = Node.empty()@n;
+        e.to.inbox.push((fresh, e.label.len()));
     }
 }
 ```
@@ -289,31 +289,31 @@ Rust 下标版 `relax` 能编译，仅限于直接索引裸切片：参数换成
 ### 13.7 固定容量 LRU
 
 ```zil
-struct Entry { key: u32, val: Val, prev: Entry@?, next: Entry@? }
-struct @Lru { cap: usize, map: HashMap<u32, Entry@>, head: Entry@?, tail: Entry@? }
+struct Entry { key: u32, val: Val, prev: Entry@?, next: Entry@?, }
+struct @Lru { cap: usize, map: HashMap<u32, Entry@>, head: Entry@?, tail: Entry@?, }
 
 impl Lru {
     fn get(self~, k: u32) -> Val^self? {
-        let e: Entry@ = self.map.get(k^)!
-        self.touch(e)
-        return e.val^
+        let e: Entry@ = self.map.get(k^)!;
+        self.touch(e);
+        return e.val^;
     }
 
     fn put(self~, k: u32, v: Val) {
-        if self.cap == 0 { return }
+        if self.cap == 0 { return; }
         if let e? = self.map.get(k^) {
-            e.val = v
-            self.touch(e)
+            e.val = v;
+            self.touch(e);
         } else if self.map.len() < self.cap {
-            let e = Entry { key: k, val: v, prev: None, next: None }@
-            self.map.insert(k, e)
-            self.touch(e)
+            let e = Entry { key: k, val: v, prev: None, next: None }@;
+            self.map.insert(k, e);
+            self.touch(e);
         } else if let t? = self.tail {
-            self.map.remove(t.key^)
-            t.key = k
-            t.val = v
-            self.map.insert(k, t)
-            self.touch(t)
+            self.map.remove(t.key^);
+            t.key = k;
+            t.val = v;
+            self.map.insert(k, t);
+            self.touch(t);
         }
     }
 }
@@ -404,23 +404,23 @@ Rust 也可以把注册表与日志拆成两个值，回调签名改为 `Fn(&Hoo
 ### 13.9 借用字段与自引用
 
 ```zil
-struct Parser { src: str^, pos: usize }
+struct Parser { src: str^, pos: usize, }
 
 impl Parser {
     fn word(self~) -> str^self.src? {
-        let rest = self.src[self.pos..].trim_start()
-        let w = rest.split_whitespace().next()!
-        self.pos = self.src.len() - rest.len() + w.len()
-        return w
+        let rest = self.src[self.pos..].trim_start();
+        let w = rest.split_whitespace().next()!;
+        self.pos = self.src.len() - rest.len() + w.len();
+        return w;
     }
 }
 
-struct Doc { text: Box<str>, words: Vec<str^text> }
+struct Doc { text: Box<str>, words: Vec<str^text>, }
 
 fn parse(text: Box<str>) -> Doc {
-    var d = Doc { text, words: [] }
-    for w in d.text.split_whitespace() { d.words.push(w) }
-    return d
+    var d = Doc { text, words: [] };
+    for w in d.text.split_whitespace() { d.words.push(w); }
+    return d;
 }
 ```
 
@@ -491,15 +491,15 @@ Rust 用 `rayon::join` 写法相同。
 ### 13.12 并行构造后互连
 
 ```zil
-struct @Graph { nodes: Vec<Node@> }
+struct @Graph { nodes: Vec<Node@>, }
 
 fn build(g: Graph~, a: Part^, b: Part^) {   // g~ 提供安置权，拆成两个互斥子段随任务转交
-    let l = go { @g { load(a) } }        // load 返回 Vec<Node@>
-    let r = go { @g { load(b) } }
-    let (xs, ys) = (l.wait(), r.wait())  // 子段归还，xs、ys 已是 Vec<Node@g>
-    link(xs^, ys^)
-    g.nodes.extend(xs)
-    g.nodes.extend(ys)
+    let l = go { @g { load(a) } };        // load 返回 Vec<Node@>
+    let r = go { @g { load(b) } };
+    let (xs, ys) = (l.wait(), r.wait());  // 子段归还，xs、ys 已是 Vec<Node@g>
+    link(xs^, ys^);
+    g.nodes.extend(xs);
+    g.nodes.extend(ys);
 }
 ```
 
@@ -518,14 +518,14 @@ Rust 也可以预先划分下标段，或在下标中留一位标明来源段，
 ### 13.13 紧凑图
 
 ```zil
-struct Node { val: i64, prev: Node@?, next: Node@? }   // 普通域 24 字节，紧凑域 16 字节
-struct @Graph: u32 { head: Node@? }
+struct Node { val: i64, prev: Node@?, next: Node@?, }   // 普通域 24 字节，紧凑域 16 字节
+struct @Graph: u32 { head: Node@?, }
 
 fn sum(g: Graph^) -> i64 {
-    var s = 0
-    var cur = g.head
-    while let n? = cur { s += n.val; cur = n.next }
-    return s
+    var s = 0;
+    var cur = g.head;
+    while let n? = cur { s += n.val; cur = n.next; }
+    return s;
 }
 ```
 
@@ -559,14 +559,14 @@ fn sum(g: &Graph) -> i64 {
 
 ```zil
 impl Linear for Txn {
-    fn abandon(self) { self.conn.rollback() }
+    fn abandon(self) { self.conn.rollback(); }
 }
 
 fn transfer(db: Db~, a: Acct, b: Acct) -> ()!DbError {
-    let tx = db.begin()!
-    tx.debit(a, 10)!          // 失败时传播，tx 走 abandon
-    tx.credit(b, 10)!
-    tx.commit()!              // 漏写此行则编译错误
+    let tx = db.begin()!;
+    tx.debit(a, 10)!;          // 失败时传播，tx 走 abandon
+    tx.credit(b, 10)!;
+    tx.commit()!;              // 漏写此行则编译错误
 }
 ```
 

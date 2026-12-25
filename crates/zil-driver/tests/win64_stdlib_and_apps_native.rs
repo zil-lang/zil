@@ -37,126 +37,126 @@ fn repo_root() -> PathBuf {
 }
 
 const WIN64_STD_SURFACE_PROGRAM: &str = r#"
-import std.env
-import std.float
-import std.fs
-import std.io
-import std.net
-import std.path
-import std.time
+import std.env;
+import std.float;
+import std.fs;
+import std.io;
+import std.net;
+import std.path;
+import std.time;
 
 fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
-    if a.len() != b.len() { return false }
-    var i: i64 = 0
+    if a.len() != b.len() { return false; }
+    var i: i64 = 0;
     while i < a.len() {
-        if a[i] != b[i] { return false }
-        i += 1
+        if a[i] != b[i] { return false; }
+        i += 1;
     }
-    return true
+    return true;
 }
 
 fn check_windows_paths() -> i32!io.Error {
-    if !bytes_eq(path.file_name("C:\\Users\\dev\\app.zil"), "app.zil") { return 10 }
-    if !bytes_eq(path.parent("C:\\Users\\dev\\app.zil"), "C:\\Users\\dev") { return 11 }
-    if !bytes_eq(path.extension("C:\\Users\\dev\\app.zil"), "zil") { return 12 }
-    if !bytes_eq(path.file_name("C:\\"), "") { return 13 }
-    if !bytes_eq(path.parent("C:\\"), "") { return 14 }
-    if !bytes_eq(path.parent("C:\\top"), "C:\\") { return 15 }
+    if !bytes_eq(path.file_name("C:\\Users\\dev\\app.zil"), "app.zil") { return 10; }
+    if !bytes_eq(path.parent("C:\\Users\\dev\\app.zil"), "C:\\Users\\dev") { return 11; }
+    if !bytes_eq(path.extension("C:\\Users\\dev\\app.zil"), "zil") { return 12; }
+    if !bytes_eq(path.file_name("C:\\"), "") { return 13; }
+    if !bytes_eq(path.parent("C:\\"), "") { return 14; }
+    if !bytes_eq(path.parent("C:\\top"), "C:\\") { return 15; }
 
-    let n1 = path.normalize("C:\\a\\b\\..\\c//d\\")!
-    if !bytes_eq(n1.as_slice(), "C:/a/c/d") { return 16 }
-    let n2 = path.normalize("C:\\..\\..\\root")!
-    if !bytes_eq(n2.as_slice(), "C:/root") { return 17 }
-    let n3 = path.normalize("\\\\srv\\share\\dir\\..\\file.txt")!
-    if !bytes_eq(n3.as_slice(), "\\\\srv/share/file.txt") { return 18 }
+    let n1 = path.normalize("C:\\a\\b\\..\\c//d\\")!;
+    if !bytes_eq(n1.as_slice(), "C:/a/c/d") { return 16; }
+    let n2 = path.normalize("C:\\..\\..\\root")!;
+    if !bytes_eq(n2.as_slice(), "C:/root") { return 17; }
+    let n3 = path.normalize("\\\\srv\\share\\dir\\..\\file.txt")!;
+    if !bytes_eq(n3.as_slice(), "\\\\srv/share/file.txt") { return 18; }
 
-    let j1 = path.join("C:\\base", "D:\\override\\x.txt")!
-    if !bytes_eq(j1.as_slice(), "D:\\override\\x.txt") { return 19 }
-    let j2 = path.join("C:\\base\\", "child.txt")!
-    if !bytes_eq(j2.as_slice(), "C:\\base\\child.txt") { return 20 }
-    let j3 = path.join("C:\\base", "child.txt")!
-    if !bytes_eq(j3.as_slice(), "C:\\base/child.txt") { return 21 }
-    return 0
+    let j1 = path.join("C:\\base", "D:\\override\\x.txt")!;
+    if !bytes_eq(j1.as_slice(), "D:\\override\\x.txt") { return 19; }
+    let j2 = path.join("C:\\base\\", "child.txt")!;
+    if !bytes_eq(j2.as_slice(), "C:\\base\\child.txt") { return 20; }
+    let j3 = path.join("C:\\base", "child.txt")!;
+    if !bytes_eq(j3.as_slice(), "C:\\base/child.txt") { return 21; }
+    return 0;
 }
 
 fn check_float() -> i32 {
     float.parse_f64("3.5") match {
-        .err(_) => { return 30 }
-        .ok(v) => { if v != 3.5 { return 31 } }
-    }
+        .err(_) => { return 30; }
+        .ok(v) => { if v != 3.5 { return 31; } }
+    };
     float.parse_f64("-12.25e1") match {
-        .err(_) => { return 32 }
-        .ok(v) => { if v != -122.5 { return 33 } }
-    }
+        .err(_) => { return 32; }
+        .ok(v) => { if v != -122.5 { return 33; } }
+    };
     float.parse_f64("bad") match {
-        .ok(_) => { return 34 }
+        .ok(_) => { return 34; }
         .err(_) => {}
-    }
+    };
     float.parse_f32("1.25") match {
-        .err(_) => { return 35 }
-        .ok(v) => { if v != 1.25f32 { return 36 } }
-    }
+        .err(_) => { return 35; }
+        .ok(v) => { if v != 1.25f32 { return 36; } }
+    };
     float.format_f64(12.5) match {
-        .err(_) => { return 37 }
+        .err(_) => { return 37; }
         .ok(dec) => {
-            if !bytes_eq(dec.bytes[0..dec.len]^, "12.5") { return 38 }
+            if !bytes_eq(dec.bytes[0..dec.len]^, "12.5") { return 38; }
         }
-    }
+    };
     float.format_f32(2.5f32) match {
-        .err(_) => { return 39 }
+        .err(_) => { return 39; }
         .ok(dec) => {
-            if !bytes_eq(dec.bytes[0..dec.len]^, "2.5") { return 40 }
+            if !bytes_eq(dec.bytes[0..dec.len]^, "2.5") { return 40; }
         }
-    }
-    return 0
+    };
+    return 0;
 }
 
 fn main() -> i32!io.Error {
-    let p_rc = check_windows_paths()!
-    if p_rc != 0 { return p_rc }
-    let f_rc = check_float()
-    if f_rc != 0 { return f_rc }
+    let p_rc = check_windows_paths()!;
+    if p_rc != 0 { return p_rc; }
+    let f_rc = check_float();
+    if f_rc != 0 { return f_rc; }
 
     // std.time: monotonic clock advances across sleep_ms(15).
-    let t0 = time.monotonic_ns()
-    time.sleep_ms(15u64)
-    let t1 = time.monotonic_ns()
-    if t0 == 0u64 || t1 <= t0 { return 50 }
+    let t0 = time.monotonic_ns();
+    time.sleep_ms(15u64);
+    let t1 = time.monotonic_ns();
+    if t0 == 0u64 || t1 <= t0 { return 50; }
 
     // std.env: args, env.get, current_dir.
-    if env.arg_count() < 2 { return 51 }
-    let cwd = env.current_dir()!
-    if cwd.len() == 0 { return 52 }
+    if env.arg_count() < 2 { return 51; }
+    let cwd = env.current_dir()!;
+    if cwd.len() == 0 { return 52; }
     env.get("ZIL_WIN64_ENV_CHECK") match {
-        Option.None() => { return 53 }
+        Option.None() => { return 53; }
         Option.Some(val) => {
-            if !bytes_eq(val.as_slice(), "ok_win64") { return 54 }
+            if !bytes_eq(val.as_slice(), "ok_win64") { return 54; }
         }
-    }
+    };
 
     // Binary file fidelity: LF, CRLF, NUL (0x00), Ctrl-Z (0x1A), high bytes (0xFF).
     env.arg(1) match {
-        Option.None() => { return 55 }
+        Option.None() => { return 55; }
         Option.Some(bin_path) => {
-            let raw = [65u8, 10u8, 13u8, 10u8, 0u8, 26u8, 255u8, 90u8]
-            fs.write_bytes(bin_path.as_slice(), raw[0..8]^)!
-            let back = fs.read_to_bytes(bin_path.as_slice())!
-            if !bytes_eq(back.as_slice(), raw[0..8]^) { return 56 }
+            let raw = [65u8, 10u8, 13u8, 10u8, 0u8, 26u8, 255u8, 90u8];
+            fs.write_bytes(bin_path.as_slice(), raw[0..8]^)!;
+            let back = fs.read_to_bytes(bin_path.as_slice())!;
+            if !bytes_eq(back.as_slice(), raw[0..8]^) { return 56; }
             fs.remove_file(bin_path.as_slice()) match {
                 .ok(_) => {}
-                .err(_) => { return 57 }
+                .err(_) => { return 57; }
             }
         }
-    }
+    };
 
     // Quick Winsock2 loopback bind/local_port/close check.
-    var listener = net.TcpListener.bind(net.localhost(), 0)!
-    let port = listener.local_port()!
-    if port <= 0 || port > 65535 { return 58 }
-    listener.close()!
+    var listener = net.TcpListener.bind(net.localhost(), 0)!;
+    let port = listener.local_port()!;
+    if port <= 0 || port > 65535 { return 58; }
+    listener.close()!;
 
-    io.println("win64-std-ok")!
-    return 0
+    io.println("win64-std-ok")!;
+    return 0;
 }
 "#;
 
@@ -343,13 +343,13 @@ fn win64_forged_std_module_rejected_with_e_std_reserved() {
                 FileId(1),
                 ModuleId(1),
                 "main.zil",
-                "import std.io\nfn main() -> i32 { return 0 }\n",
+                "import std.io;\nfn main() -> i32 { return 0; }\n",
             ),
             SourceUnit::new(
                 FileId(2),
                 ModuleId(2),
                 "lib/std/io.zil",
-                "pub fn forged() -> i32 { return 1 }\n",
+                "pub fn forged() -> i32 { return 1; }\n",
             ),
         ],
         paths,
@@ -447,164 +447,164 @@ fn win64_native_std_time_env_float_binary_io_and_windows_paths() {
 }
 
 const WIN64_UNICODE_BOUNDARY_PROGRAM: &str = r#"
-import std.env
-import std.fs
-import std.io
-import std.path
+import std.env;
+import std.fs;
+import std.io;
+import std.path;
 
 fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
-    if a.len() != b.len() { return false }
-    var i: i64 = 0
+    if a.len() != b.len() { return false; }
+    var i: i64 = 0;
     while i < a.len() {
-        if a[i] != b[i] { return false }
-        i += 1
+        if a[i] != b[i] { return false; }
+        i += 1;
     }
-    return true
+    return true;
 }
 
 fn ends_with(hay: [u8]^, needle: [u8]^) -> bool {
-    if needle.len() > hay.len() { return false }
-    let off = hay.len() - needle.len()
-    var i: i64 = 0
+    if needle.len() > hay.len() { return false; }
+    let off = hay.len() - needle.len();
+    var i: i64 = 0;
     while i < needle.len() {
-        if hay[off + i] != needle[i] { return false }
-        i += 1
+        if hay[off + i] != needle[i] { return false; }
+        i += 1;
     }
-    return true
+    return true;
 }
 
 fn run_unicode_checks() -> i32!io.Error {
     // 1. Lossless UTF-8 CLI args from Win32 GetCommandLineW() (incl. CJK, emoji, quotes, backslashes, empty arg).
-    if env.arg_count() != 7 { return 10 }
-    let all_args = env.args()!
-    if all_args.len() != 7 { return 11 }
-    let root = all_args.at(1).as_slice()
-    if !bytes_eq(all_args.at(2).as_slice(), "中文参数") { return 12 }
-    if !bytes_eq(all_args.at(3).as_slice(), "emoji 🚀 test") { return 13 }
-    if !bytes_eq(all_args.at(4).as_slice(), "a\"b\\c") { return 14 }
-    if !bytes_eq(all_args.at(5).as_slice(), "") { return 15 }
-    if !bytes_eq(all_args.at(6).as_slice(), "café") { return 16 }
+    if env.arg_count() != 7 { return 10; }
+    let all_args = env.args()!;
+    if all_args.len() != 7 { return 11; }
+    let root = all_args.at(1).as_slice();
+    if !bytes_eq(all_args.at(2).as_slice(), "中文参数") { return 12; }
+    if !bytes_eq(all_args.at(3).as_slice(), "emoji 🚀 test") { return 13; }
+    if !bytes_eq(all_args.at(4).as_slice(), "a\"b\\c") { return 14; }
+    if !bytes_eq(all_args.at(5).as_slice(), "") { return 15; }
+    if !bytes_eq(all_args.at(6).as_slice(), "café") { return 16; }
 
     env.arg(2) match {
-        Option.None() => { return 17 },
+        Option.None() => { return 17; },
         Option.Some(v) => {
-            if !bytes_eq(v.as_slice(), "中文参数") { return 18 }
+            if !bytes_eq(v.as_slice(), "中文参数") { return 18; }
         }
-    }
+    };
     env.arg(99) match {
-        Option.Some(_) => { return 19 },
+        Option.Some(_) => { return 19; },
         Option.None() => {}
-    }
+    };
 
     // 2. Unicode environment variables via Win32 GetEnvironmentVariableW().
     env.get("ZIL_UNICODE_VAR") match {
-        Option.None() => { return 20 },
+        Option.None() => { return 20; },
         Option.Some(v) => {
-            if !bytes_eq(v.as_slice(), "你好世界🚀") { return 21 }
+            if !bytes_eq(v.as_slice(), "你好世界🚀") { return 21; }
         }
-    }
+    };
     env.get("ZIL_UNICODE_UNSET_KEY") match {
-        Option.Some(_) => { return 22 },
+        Option.Some(_) => { return 22; },
         Option.None() => {}
-    }
-    let bad_utf8: [u8; 2] = [255u8, 254u8]
+    };
+    let bad_utf8: [u8; 2] = [255u8, 254u8];
     env.get(bad_utf8[0..2]^) match {
-        Option.Some(_) => { return 23 },
+        Option.Some(_) => { return 23; },
         Option.None() => {}
-    }
+    };
 
     // 3. Unicode current working directory via Win32 GetCurrentDirectoryW().
-    let cwd = env.current_dir()!
-    if !ends_with(cwd.as_slice(), "中文工作_cwd_🚀") { return 24 }
+    let cwd = env.current_dir()!;
+    if !ends_with(cwd.as_slice(), "中文工作_cwd_🚀") { return 24; }
 
     // 4. Unicode filesystem operations via Win32 *W + UCRT _wsopen_s.
-    let sub = path.join(root, "中文目录/子目录_αβγ")!
-    fs.mkdir_all(sub.as_slice())!
-    if !fs.exists(sub.as_slice()) || !fs.is_dir(sub.as_slice()) { return 30 }
+    let sub = path.join(root, "中文目录/子目录_αβγ")!;
+    fs.mkdir_all(sub.as_slice())!;
+    if !fs.exists(sub.as_slice()) || !fs.is_dir(sub.as_slice()) { return 30; }
 
-    let file1 = path.join(sub.as_slice(), "日本語_🎉.txt")!
-    let payload = "你好，世界！🚀\nsecond-line\0end"
-    fs.write_bytes(file1.as_slice(), payload)!
-    if !fs.exists(file1.as_slice()) || !fs.is_file(file1.as_slice()) { return 31 }
-    let meta1 = fs.metadata(file1.as_slice())!
-    if !meta1.is_file || meta1.is_dir || meta1.size != payload.len() { return 32 }
-    if fs.file_size(file1.as_slice())! != payload.len() { return 33 }
-    let read1 = fs.read_to_bytes(file1.as_slice())!
-    if !bytes_eq(read1.as_slice(), payload) { return 34 }
+    let file1 = path.join(sub.as_slice(), "日本語_🎉.txt")!;
+    let payload = "你好，世界！🚀\nsecond-line\0end";
+    fs.write_bytes(file1.as_slice(), payload)!;
+    if !fs.exists(file1.as_slice()) || !fs.is_file(file1.as_slice()) { return 31; }
+    let meta1 = fs.metadata(file1.as_slice())!;
+    if !meta1.is_file || meta1.is_dir || meta1.size != payload.len() { return 32; }
+    if fs.file_size(file1.as_slice())! != payload.len() { return 33; }
+    let read1 = fs.read_to_bytes(file1.as_slice())!;
+    if !bytes_eq(read1.as_slice(), payload) { return 34; }
 
-    let file2 = path.join(sub.as_slice(), "café.dat")!
-    fs.write_bytes(file2.as_slice(), "coffee")!
+    let file2 = path.join(sub.as_slice(), "café.dat")!;
+    fs.write_bytes(file2.as_slice(), "coffee")!;
 
     // Directory traversal must return exact valid UTF-8 filenames via FindFirstFileW/FindNextFileW.
-    var entries = fs.read_dir(sub.as_slice())!
-    if entries.len() != 2 { return 35 }
-    var seen_jp: i32 = 0
-    var seen_cafe: i32 = 0
+    var entries = fs.read_dir(sub.as_slice())!;
+    if entries.len() != 2 { return 35; }
+    var seen_jp: i32 = 0;
+    var seen_cafe: i32 = 0;
     while entries.len() > 0 {
         entries.pop() match {
-            Option.None() => { return 36 },
+            Option.None() => { return 36; },
             Option.Some(item) => {
-                let name = item.as_slice()
-                if bytes_eq(name, "日本語_🎉.txt") { seen_jp += 1 }
-                else if bytes_eq(name, "café.dat") { seen_cafe += 1 }
-                else { return 37 }
+                let name = item.as_slice();
+                if bytes_eq(name, "日本語_🎉.txt") { seen_jp += 1; }
+                else if bytes_eq(name, "café.dat") { seen_cafe += 1; }
+                else { return 37; }
             }
-        }
+        };
     }
-    if seen_jp != 1 || seen_cafe != 1 { return 38 }
+    if seen_jp != 1 || seen_cafe != 1 { return 38; }
 
     // Unicode rename via MoveFileExW.
-    let renamed = path.join(sub.as_slice(), "改名_αβγ.txt")!
-    fs.rename(file1.as_slice(), renamed.as_slice())!
-    if fs.exists(file1.as_slice()) || !fs.is_file(renamed.as_slice()) { return 39 }
-    let read_ren = fs.read_to_bytes(renamed.as_slice())!
-    if !bytes_eq(read_ren.as_slice(), payload) { return 40 }
+    let renamed = path.join(sub.as_slice(), "改名_αβγ.txt")!;
+    fs.rename(file1.as_slice(), renamed.as_slice())!;
+    if fs.exists(file1.as_slice()) || !fs.is_file(renamed.as_slice()) { return 39; }
+    let read_ren = fs.read_to_bytes(renamed.as_slice())!;
+    if !bytes_eq(read_ren.as_slice(), payload) { return 40; }
 
     // 5. Invalid UTF-8 paths must be rejected cleanly without UB.
-    if fs.exists(bad_utf8[0..2]^) { return 41 }
+    if fs.exists(bad_utf8[0..2]^) { return 41; }
     io.open_read(bad_utf8[0..2]^) match {
-        .ok(_) => { return 42 },
+        .ok(_) => { return 42; },
         .err(e) => {
             e match {
                 io.Error.InvalidPath() => {},
-                _ => { return 43 }
+                _ => { return 43; }
             }
         }
-    }
-    let overlong: [u8; 2] = [192u8, 175u8]
+    };
+    let overlong: [u8; 2] = [192u8, 175u8];
     fs.metadata(overlong[0..2]^) match {
-        .ok(_) => { return 44 },
+        .ok(_) => { return 44; },
         .err(e) => {
             e match {
                 io.Error.InvalidPath() => {},
-                _ => { return 45 }
+                _ => { return 45; }
             }
         }
-    }
+    };
 
     // Cleanup via DeleteFileW + RemoveDirectoryW.
     fs.remove_file(renamed.as_slice()) match {
         .ok(_) => {},
-        .err(_) => { return 46 }
-    }
+        .err(_) => { return 46; }
+    };
     fs.remove_file(file2.as_slice()) match {
         .ok(_) => {},
-        .err(_) => { return 47 }
-    }
-    fs.remove_dir(sub.as_slice())!
-    let parent_sub = path.parent(sub.as_slice())
-    fs.remove_dir(parent_sub)!
-    if fs.exists(parent_sub) { return 48 }
+        .err(_) => { return 47; }
+    };
+    fs.remove_dir(sub.as_slice())!;
+    let parent_sub = path.parent(sub.as_slice());
+    fs.remove_dir(parent_sub)!;
+    if fs.exists(parent_sub) { return 48; }
 
-    io.println("win64-unicode-ok")!
-    return 0
+    io.println("win64-unicode-ok")!;
+    return 0;
 }
 
 fn main() -> i32 {
     run_unicode_checks() match {
-        .ok(code) => { return code },
-        .err(_) => { return 99 }
-    }
+        .ok(code) => { return code; },
+        .err(_) => { return 99; }
+    };
 }
 "#;
 
@@ -717,33 +717,33 @@ fn win64_native_unicode_paths_env_and_args_roundtrip() {
 }
 
 const WIN64_ARGV_DUMPER_PROGRAM: &str = r#"
-import std.env
-import std.io
+import std.env;
+import std.io;
 
 fn dump_args() -> i32!io.Error {
-    let n = env.arg_count()
-    var i: i64 = 1
+    let n = env.arg_count();
+    var i: i64 = 1;
     while i < n {
         env.arg(i) match {
-            Option.None() => { return 21 },
+            Option.None() => { return 21; },
             Option.Some(arg) => {
-                let v = arg.as_slice()
-                io.print_i64(v.len())!
-                io.print(":")!
-                io.print(v)!
+                let v = arg.as_slice();
+                io.print_i64(v.len())!;
+                io.print(":")!;
+                io.print(v)!;
                 io.print("\n")!
             }
-        }
-        i += 1
+        };
+        i += 1;
     }
-    return 0
+    return 0;
 }
 
 fn main() -> i32 {
     dump_args() match {
-        .ok(code) => { return code },
-        .err(_) => { return 98 }
-    }
+        .ok(code) => { return code; },
+        .err(_) => { return 98; }
+    };
 }
 "#;
 

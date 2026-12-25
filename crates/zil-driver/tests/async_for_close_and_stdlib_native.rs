@@ -110,19 +110,19 @@ fn expect_safe_reject(dir: &Path, label: &str, src: &str, needle: &str) {
 fn for_auto_close_normal_break_return_err_borrowed_and_cancel_native() {
     let dir = temp_dir("for_close");
     let src = r#"
-import std.iter
+import std.iter;
 
 struct Counter {
-    closed: AtomicI32;
-    dropped: AtomicI32;
-    ret_dropped: AtomicI32;
-    entered_close: AtomicI32;
-    entered_loop: AtomicI32;
+    closed: AtomicI32,
+    dropped: AtomicI32,
+    ret_dropped: AtomicI32,
+    entered_close: AtomicI32,
+    entered_loop: AtomicI32,
 }
 
 struct RetGuard<@c> {
-    ctr: Counter^c;
-    val: i32;
+    ctr: Counter^c,
+    val: i32,
 }
 
 impl<@c> Drop for RetGuard<@c> {
@@ -132,10 +132,10 @@ impl<@c> Drop for RetGuard<@c> {
 }
 
 struct AsyncCursor<@c> {
-    ctr: Counter^c;
-    cur: i32;
-    limit: i32;
-    close_yields: i32;
+    ctr: Counter^c,
+    cur: i32,
+    limit: i32,
+    close_yields: i32,
 }
 
 impl<@c> Drop for AsyncCursor<@c> {
@@ -231,7 +231,7 @@ fn main() -> i32 {
         .err(e) => {
             if e != 9 { return 8; }
         }
-    }
+    };
     if atomic_load_ordered(ctr.closed^, MemoryOrder.SeqCst) != 4 { return 9; }
 
     // 5. Borrowed iteration `for x in it~` does NOT invoke close().
@@ -332,7 +332,7 @@ fn main() -> i32 {
         res match {
             Option.Some(_) => { return 4; }
             Option.None() => {}
-        }
+        };
         let _ = p;
         0
     };
@@ -359,7 +359,7 @@ fn main() -> i32 {
                 acc += v;
             }
             Option.None() => { break; }
-        }
+        };
     }
     if prod.wait() != 1 { return 7; }
     if count != 6 || acc != 210 { return 8; }
@@ -375,7 +375,7 @@ fn main() -> i32 {
             b match {
                 Option.Some(v) => { out = v; }
                 Option.None() => { out = -1; }
-            }
+            };
             out
         },
     };
@@ -386,7 +386,7 @@ fn main() -> i32 {
             if v != 42 { return 10; }
         }
         Option.None() => { return 11; }
-    }
+    };
 
     // 5. `select` where Arm 1 wins on poll 2 while Arm 2 is blocked on empty channel:
     //    When item arrives AFTER Arm 1 already won, losing Arm 2 is cancelled and must not steal it.
@@ -398,7 +398,7 @@ fn main() -> i32 {
             b match {
                 Option.Some(v) => { out = v; }
                 Option.None() => { out = -1; }
-            }
+            };
             out
         },
     };
@@ -409,7 +409,7 @@ fn main() -> i32 {
             if v != 88 { return 13; }
         }
         Option.None() => { return 14; }
-    }
+    };
 
     return 0;
 }
@@ -435,7 +435,7 @@ fn main() -> i32 {
             set.next() match {
                 Option.Some(v) => { total += v; }
                 Option.None() => { break; }
-            }
+            };
         }
         total
     };
@@ -459,7 +459,7 @@ fn main() -> i32 {
             set.next() match {
                 Option.Some(v) => { tot += v; }
                 Option.None() => { break; }
-            }
+            };
         }
         tot
     };
@@ -475,7 +475,7 @@ fn main() -> i32 {
             if a + b != 42 { return 3; }
         }
         .err(_) => return 4,
-    }
+    };
 
     // 4. try_join: error cancels sibling and waits for its cleanup before returning.
     let sibling_cleaned = AtomicI32.new(0);
@@ -497,7 +497,7 @@ fn main() -> i32 {
         .err(e) => {
             if e != 55 { return 6; }
         }
-    }
+    };
     if atomic_load_ordered(sibling_cleaned^, MemoryOrder.SeqCst) != 1 { return 7; }
 
     // 5. timeout_ms: fast work succeeds; slow work times out and cleans up.
@@ -506,7 +506,7 @@ fn main() -> i32 {
             if v != 123 { return 8; }
         }
         Option.None() => return 9,
-    }
+    };
     let slow_cleaned = AtomicI32.new(0);
     task.timeout_ms(10u64, () -> i32 => {
         defer { atomic_store_ordered(slow_cleaned^, 1, MemoryOrder.SeqCst); }
@@ -515,7 +515,7 @@ fn main() -> i32 {
     }) match {
         Option.Some(_) => return 10,
         Option.None() => {}
-    }
+    };
     if atomic_load_ordered(slow_cleaned^, MemoryOrder.SeqCst) != 1 { return 11; }
 
     // 6. task.Mutex<T>: guard crosses suspend points safely across concurrent tasks!
@@ -563,8 +563,8 @@ fn pure_work() -> i32 {
 }
 
 struct OwnedVal {
-    drop_ctr: AtomicI32^;
-    val: i32;
+    drop_ctr: AtomicI32^,
+    val: i32,
 }
 
 impl Drop for OwnedVal {
@@ -601,7 +601,7 @@ fn main() -> i32 {
     res match {
         Option.Some(_) => return 2,
         Option.None() => {}
-    }
+    };
     // Once cancel() returns, the blocking OS thread MUST have finished and its result dropped!
     if atomic_load_ordered(finished^, MemoryOrder.SeqCst) != 1 { return 3; }
     if atomic_load_ordered(res_drops^, MemoryOrder.SeqCst) != 1 { return 4; }
@@ -631,7 +631,7 @@ fn main() -> i32 {
                     let _ = atomic_fetch_add_ordered(completed^, 1, MemoryOrder.SeqCst);
                 }
                 Option.None() => break,
-            }
+            };
         }
         return sum;
     };
@@ -670,9 +670,9 @@ fn negative_for_close_and_blocking_safety_rejections() {
         &dir,
         "neg_for_close_in_sync_block",
         r#"
-import std.iter
+import std.iter;
 
-struct SIter { n: i32; }
+struct SIter { n: i32, }
 impl SIter {
     fn next(self~) -> Option<i32> {
         if self.n <= 0 { return Option.None(); }
@@ -703,9 +703,9 @@ fn main() -> i32 {
         &dir,
         "neg_for_close_in_with_sync",
         r#"
-import std.iter
+import std.iter;
 
-struct SIter { n: i32; }
+struct SIter { n: i32, }
 impl SIter {
     fn next(self~) -> Option<i32> { return Option.None(); }
 }
@@ -727,9 +727,9 @@ fn main() -> i32 { return bad(); }
         &dir,
         "neg_for_close_in_defer",
         r#"
-import std.iter
+import std.iter;
 
-struct SIter { n: i32; }
+struct SIter { n: i32, }
 impl SIter {
     fn next(self~) -> Option<i32> { return Option.None(); }
 }
@@ -818,7 +818,7 @@ fn main() -> i32 {
             return v;
         }
         .err(_) => { return 0; }
-    }
+    };
 }
 "#,
         "synconly",
@@ -892,7 +892,7 @@ fn main() -> i32 {
     ch.recv() match {
         Option.Some(n) => { v = n; }
         Option.None() => { v = 0; }
-    }
+    };
     t.wait();
     let b = blocking(() -> i32 => 3);
     return v + b - 10;

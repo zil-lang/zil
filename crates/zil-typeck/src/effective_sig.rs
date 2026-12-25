@@ -122,6 +122,8 @@ pub struct EffectiveAdtSig {
     pub drop_contracts: Vec<EffectiveScopePerm>,
     /// Pre-expanded declaration-level generic parameter bounds (`spec/traits.md §4`).
     pub generic_bounds: Vec<EffectiveGenericBound>,
+    /// Optional `#[must_use]` policy with optional reason string.
+    pub must_use: Option<Option<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -213,6 +215,8 @@ pub struct EffectiveFnSig {
     /// Explicit and conditional domain-borrow dependencies across suspension/return boundaries
     /// (`spec/semantic-kernel.md §10.6`, `spec/async.md §13.3`).
     pub domain_borrow_deps: Vec<EffectiveDomainBorrowDep>,
+    /// Optional `#[must_use]` policy with optional reason string.
+    pub must_use: Option<Option<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -222,6 +226,8 @@ pub struct EffectiveTraitSig {
     pub method_sync_only: BTreeMap<String, bool>,
     /// Map from trait method name to declared `with @...` scope contracts.
     pub method_scope_contracts: BTreeMap<String, Vec<EffectiveScopePerm>>,
+    /// Map from trait method name to optional `#[must_use]` policy.
+    pub method_must_use: BTreeMap<String, Option<Option<String>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -352,6 +358,14 @@ impl EffectiveModuleSignature {
                 }
             }
         };
+        let hash_must_use = |h: &mut FingerprintBuilder, mu: &Option<Option<String>>| match mu {
+            None => h.update(&[0]),
+            Some(None) => h.update(&[1]),
+            Some(Some(reason)) => {
+                h.update(&[2]);
+                hash_str(h, reason);
+            }
+        };
         h.update(&(self.adts.len() as u64).to_le_bytes());
         for adt in self.adts.values() {
             h.update(b"ADT");
@@ -396,6 +410,7 @@ impl EffectiveModuleSignature {
             for gb in &adt.generic_bounds {
                 hash_generic_bound(&mut h, gb);
             }
+            hash_must_use(&mut h, &adt.must_use);
         }
         h.update(&(self.functions.len() as u64).to_le_bytes());
         for func in self.functions.values() {
@@ -511,6 +526,7 @@ impl EffectiveModuleSignature {
                     }
                 }
             }
+            hash_must_use(&mut h, &func.must_use);
         }
         h.update(&(self.traits.len() as u64).to_le_bytes());
         for tr in self.traits.values() {
@@ -528,6 +544,11 @@ impl EffectiveModuleSignature {
                 for c in perms {
                     hash_scope_perm(&mut h, c);
                 }
+            }
+            h.update(&(tr.method_must_use.len() as u64).to_le_bytes());
+            for (mname, mu) in &tr.method_must_use {
+                hash_str(&mut h, mname);
+                hash_must_use(&mut h, mu);
             }
         }
         h.digest()
@@ -738,6 +759,7 @@ pub fn extract_effective_signature(
                 private_borrows_of_public,
                 drop_contracts,
                 generic_bounds,
+                must_use: adt.must_use.clone(),
             },
         );
     }
@@ -945,6 +967,7 @@ pub fn extract_effective_signature(
                 may_suspend,
                 suspend_conditions,
                 domain_borrow_deps,
+                must_use: fdecl.must_use.clone(),
             },
         );
     }
@@ -962,6 +985,7 @@ pub fn extract_effective_signature(
                 .collect();
             let mut method_sync_only = BTreeMap::new();
             let mut method_scope_contracts = BTreeMap::new();
+            let mut method_must_use = BTreeMap::new();
             for member in &tr.members {
                 if let ast::ItemKind::Function(f) = &member.kind {
                     let is_sync = f.with_contract.as_ref().is_some_and(|c| {
@@ -970,6 +994,11 @@ pub fn extract_effective_signature(
                             .any(|it| matches!(it, ast::ContractItem::Sync(_)))
                     });
                     method_sync_only.insert(f.name.clone(), is_sync);
+                    let mut dummy_diags = Vec::new();
+                    method_must_use.insert(
+                        f.name.clone(),
+                        items::decls::parse_must_use_attr(&member.attributes, &mut dummy_diags),
+                    );
                     let mut full_lifetimes = tr_lifetimes.clone();
                     for gp in &f.generics {
                         if matches!(gp.kind, ast::GenericParamKind::Scope) {
@@ -1010,6 +1039,7 @@ pub fn extract_effective_signature(
                     name: tr.name.clone(),
                     method_sync_only,
                     method_scope_contracts,
+                    method_must_use,
                 },
             );
         }
@@ -1070,6 +1100,12 @@ pub fn check_effective_sig_compat(
             breaks.push(EffectiveSigBreak::GainedObligation {
                 item: name.clone(),
                 obligation: "Drop",
+            });
+        }
+        if old_adt.must_use.is_none() && new_adt.must_use.is_some() {
+            breaks.push(EffectiveSigBreak::GainedObligation {
+                item: name.clone(),
+                obligation: "#[must_use]",
             });
         }
         if old_adt.scope_addr != new_adt.scope_addr {
@@ -1155,6 +1191,12 @@ pub fn check_effective_sig_compat(
             breaks.push(EffectiveSigBreak::SignatureMismatch {
                 item: name.clone(),
                 detail: "parameter or return types changed".to_string(),
+            });
+        }
+        if old_fn.must_use.is_none() && new_fn.must_use.is_some() {
+            breaks.push(EffectiveSigBreak::GainedObligation {
+                item: name.clone(),
+                obligation: "#[must_use]",
             });
         }
         // Contravariant generic parameter bounds (covers named `<T: ...>` and anonymous `#Trait`):
@@ -1419,9 +1461,17 @@ pub fn check_effective_sig_compat(
                 .unwrap_or(&[]);
             if old_perms != new_perms {
                 breaks.push(EffectiveSigBreak::ExpandedContract {
-                    item,
+                    item: item.clone(),
                     detail: "trait method scope contract changed (breaks callers or impls)"
                         .to_string(),
+                });
+            }
+            let old_mu = old_tr.method_must_use.get(mname).and_then(|o| o.as_ref());
+            let new_mu = new_tr.method_must_use.get(mname).and_then(|o| o.as_ref());
+            if old_mu.is_none() && new_mu.is_some() {
+                breaks.push(EffectiveSigBreak::GainedObligation {
+                    item,
+                    obligation: "#[must_use]",
                 });
             }
         }
@@ -2561,7 +2611,7 @@ mod domain_borrow_bench {
 
         // 3. Deep 18-layer iterator / generic pipeline stress
         let iter18_src = r#"
-import std.iter
+import std.iter;
 
 pub struct RangeIter {
     pub cur: i64,
@@ -2572,39 +2622,39 @@ impl iter.Iterator for RangeIter {
     type Item = i64;
     fn next(self~) -> Option<i64> {
         if self.cur < self.end {
-            let v = self.cur
-            self.cur += 1
-            return Option.Some(v)
+            let v = self.cur;
+            self.cur += 1;
+            return Option.Some(v);
         }
-        return Option.None()
+        return Option.None();
     }
 }
 
 pub fn deep_pipeline_sum(n: i64) -> i64 {
-    let d0 = RangeIter { cur: 0, end: n }
-    let d1 = iter.map(d0, (v: i64) => v + 1)
-    let d2 = iter.map(d1, (v: i64) => v + 1)
-    let d3 = iter.map(d2, (v: i64) => v + 1)
-    let d4 = iter.map(d3, (v: i64) => v + 1)
-    let d5 = iter.map(d4, (v: i64) => v + 1)
-    let d6 = iter.map(d5, (v: i64) => v + 1)
-    let d7 = iter.map(d6, (v: i64) => v + 1)
-    let d8 = iter.map(d7, (v: i64) => v + 1)
-    let d9 = iter.map(d8, (v: i64) => v + 1)
-    let d10 = iter.map(d9, (v: i64) => v + 1)
-    let d11 = iter.map(d10, (v: i64) => v + 1)
-    let d12 = iter.map(d11, (v: i64) => v + 1)
-    let d13 = iter.map(d12, (v: i64) => v + 1)
-    let d14 = iter.map(d13, (v: i64) => v + 1)
-    let d15 = iter.map(d14, (v: i64) => v + 1)
-    let d16 = iter.map(d15, (v: i64) => v + 1)
-    let d17 = iter.map(d16, (v: i64) => v + 1)
-    let d18 = iter.map(d17, (v: i64) => v + 1)
-    var acc: i64 = 0
+    let d0 = RangeIter { cur: 0, end: n };
+    let d1 = iter.map(d0, (v: i64) => v + 1);
+    let d2 = iter.map(d1, (v: i64) => v + 1);
+    let d3 = iter.map(d2, (v: i64) => v + 1);
+    let d4 = iter.map(d3, (v: i64) => v + 1);
+    let d5 = iter.map(d4, (v: i64) => v + 1);
+    let d6 = iter.map(d5, (v: i64) => v + 1);
+    let d7 = iter.map(d6, (v: i64) => v + 1);
+    let d8 = iter.map(d7, (v: i64) => v + 1);
+    let d9 = iter.map(d8, (v: i64) => v + 1);
+    let d10 = iter.map(d9, (v: i64) => v + 1);
+    let d11 = iter.map(d10, (v: i64) => v + 1);
+    let d12 = iter.map(d11, (v: i64) => v + 1);
+    let d13 = iter.map(d12, (v: i64) => v + 1);
+    let d14 = iter.map(d13, (v: i64) => v + 1);
+    let d15 = iter.map(d14, (v: i64) => v + 1);
+    let d16 = iter.map(d15, (v: i64) => v + 1);
+    let d17 = iter.map(d16, (v: i64) => v + 1);
+    let d18 = iter.map(d17, (v: i64) => v + 1);
+    var acc: i64 = 0;
     for x in d18 {
-        acc += x
+        acc += x;
     }
-    return acc
+    return acc;
 }
 
 pub struct State {
@@ -2612,32 +2662,32 @@ pub struct State {
 }
 
 pub fn deep_pipeline_scoped<@w>(s: State@w, n: i64) -> i64 with @w^ {
-    let d0 = RangeIter { cur: 0, end: n }
-    let d1 = iter.map(d0, (v: i64) => v + 1)
-    let d2 = iter.map(d1, (v: i64) => v + 1)
-    let d3 = iter.map(d2, (v: i64) => v + 1)
-    let d4 = iter.map(d3, (v: i64) => v + 1)
-    let d5 = iter.map(d4, (v: i64) => v + 1)
-    let d6 = iter.map(d5, (v: i64) => v + 1)
-    let d7 = iter.map(d6, (v: i64) => v + 1)
-    let d8 = iter.map(d7, (v: i64) => v + 1)
-    let d9 = iter.map(d8, (v: i64) => v + 1)
-    let d10 = iter.map(d9, (v: i64) => v + 1)
-    let d11 = iter.map(d10, (v: i64) => v + 1)
-    let d12 = iter.map(d11, (v: i64) => v + 1)
-    let d13 = iter.map(d12, (v: i64) => v + 1)
-    let d14 = iter.map(d13, (v: i64) => v + 1)
-    let d15 = iter.map(d14, (v: i64) => v + 1)
-    let d16 = iter.map(d15, (v: i64) => v + 1)
-    let d17 = iter.map(d16, (v: i64) => v + 1)
-    let d18 = iter.map(d17, (v: i64) => v + 1)
-    let r = s.bias^
-    yield_now()
-    var acc: i64 = r.*
+    let d0 = RangeIter { cur: 0, end: n };
+    let d1 = iter.map(d0, (v: i64) => v + 1);
+    let d2 = iter.map(d1, (v: i64) => v + 1);
+    let d3 = iter.map(d2, (v: i64) => v + 1);
+    let d4 = iter.map(d3, (v: i64) => v + 1);
+    let d5 = iter.map(d4, (v: i64) => v + 1);
+    let d6 = iter.map(d5, (v: i64) => v + 1);
+    let d7 = iter.map(d6, (v: i64) => v + 1);
+    let d8 = iter.map(d7, (v: i64) => v + 1);
+    let d9 = iter.map(d8, (v: i64) => v + 1);
+    let d10 = iter.map(d9, (v: i64) => v + 1);
+    let d11 = iter.map(d10, (v: i64) => v + 1);
+    let d12 = iter.map(d11, (v: i64) => v + 1);
+    let d13 = iter.map(d12, (v: i64) => v + 1);
+    let d14 = iter.map(d13, (v: i64) => v + 1);
+    let d15 = iter.map(d14, (v: i64) => v + 1);
+    let d16 = iter.map(d15, (v: i64) => v + 1);
+    let d17 = iter.map(d16, (v: i64) => v + 1);
+    let d18 = iter.map(d17, (v: i64) => v + 1);
+    let r = s.bias^;
+    yield_now();
+    var acc: i64 = r.*;
     for x in d18 {
-        acc += x
+        acc += x;
     }
-    return acc
+    return acc;
 }
 "#;
         let iter18_g = load_inline_with_std(&std_dir, "iter18_stress", iter18_src);
@@ -2649,106 +2699,106 @@ pub struct State { pub count: i64, }
 pub struct Err {}
 
 fn pause_ok() -> i64!Err {
-    yield_now()
-    return 1i64
+    yield_now();
+    return 1i64;
 }
 
 fn pause_err() -> i64!Err {
-    yield_now()
-    return Err {}
+    yield_now();
+    return .err(Err {});
 }
 
 fn helper_borrow<@w>(s: State@w) -> i64^ with @w^ {
-    return s.count^
+    return s.count^;
 }
 
 fn helper_crossing<@w>(s: State@w) -> i64 with @w^ {
-    let r = helper_borrow(s)
-    yield_now()
-    return r.*
+    let r = helper_borrow(s);
+    yield_now();
+    return r.*;
 }
 
 pub fn natural_borrow<@w>(s: State@w) -> i64 with @w^ {
-    var result: i64 = 0
+    var result: i64 = 0;
     if true {
-        let r = s.count^
-        defer { result = r.* }
-        yield_now()
+        let r = s.count^;
+        defer { result = r.*; }
+        yield_now();
     }
-    return result
+    return result;
 }
 
 pub fn natural_scalar<@w>(s: State@w) -> i64 with @w^ {
-    var result: i64 = 0
+    var result: i64 = 0;
     if true {
-        let v = s.count
-        defer { result = v }
-        yield_now()
+        let v = s.count;
+        defer { result = v; }
+        yield_now();
     }
-    return result
+    return result;
 }
 
 pub fn break_borrow<@w>(s: State@w) -> i64 with @w^ {
-    var result: i64 = 0
+    var result: i64 = 0;
     loop {
-        let r = s.count^
-        defer { result = r.* }
-        yield_now()
-        break
+        let r = s.count^;
+        defer { result = r.*; }
+        yield_now();
+        break;
     }
-    return result
+    return result;
 }
 
 pub fn continue_borrow<@w>(s: State@w) -> i64 with @w^ {
-    var result: i64 = 0
-    var i: i64 = 0
+    var result: i64 = 0;
+    var i: i64 = 0;
     while i < 1 {
-        i += 1
-        let r = s.count^
-        defer { result = r.* }
-        yield_now()
-        continue
+        i += 1;
+        let r = s.count^;
+        defer { result = r.*; }
+        yield_now();
+        continue;
     }
-    return result
+    return result;
 }
 
 pub fn try_borrow<@w>(s: State@w) -> i64!Err with @w^ {
-    var result: i64 = 0
+    var result: i64 = 0;
     if true {
-        let r = s.count^
-        defer { result = r.* }
-        let _ = pause_err()!
+        let r = s.count^;
+        defer { result = r.*; }
+        let _ = pause_err()!;
     }
-    return result
+    return result;
 }
 
 pub fn try_scalar<@w>(s: State@w) -> i64!Err with @w^ {
-    var result: i64 = 0
+    var result: i64 = 0;
     if true {
-        let v = s.count
-        defer { result = v }
-        let _ = pause_ok()!
+        let v = s.count;
+        defer { result = v; }
+        let _ = pause_ok()!;
     }
-    return result
+    return result;
 }
 
 pub fn task_scope_then_defer_borrow<@w>(s: State@w) -> i64 with @w^ {
-    var result: i64 = 0
+    var result: i64 = 0;
     ts: {
-        let r = s.count^
-        defer { result = r.* }
-        let _ = go@ts () => { yield_now() }
+        let r = s.count^;
+        defer { result = r.*; }
+        let _ = go@ts () => { yield_now() };
     }
-    return result
+    return result;
 }
 
 pub fn interproc_crossing<@w>(s: State@w) -> i64 with @w^ {
-    return helper_crossing(s)
+    return helper_crossing(s);
 }
 
 pub fn generic_pass<T>(x: T) {
-    yield_now()
-    let _ = x
+    yield_now();
+    let _ = x;
 }
 "#;
         let serial_g = load_inline_with_std(&std_dir, "serial_corpus", serial_corpus);

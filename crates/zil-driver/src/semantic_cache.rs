@@ -485,7 +485,7 @@ mod tests {
         let cache_dir = dir.join("sem-cache");
         fs::create_dir_all(&cache_dir).expect("create cache dir");
         let src_path = dir.join("main.zil");
-        let src = "fn main() -> i32 {\n    return 7\n}\n";
+        let src = "fn main() -> i32 {\n    return 7;\n}\n";
         fs::write(&src_path, src).expect("write main.zil");
 
         let opts = CompileOptions {

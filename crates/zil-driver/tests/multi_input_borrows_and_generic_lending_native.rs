@@ -100,34 +100,34 @@ fn multi_input_shared_and_selective_lifetime_returns_native() {
     let dir = temp_dir("shared-and-selective");
     let src = r#"
 struct Holder<@a> {
-    buf: Vec<u8>;
-    tag: i32^a;
+    buf: Vec<u8>,
+    tag: i32^a,
 }
 
 fn make_holder<@a>(tag: i32^a, byte: u8) -> Holder<@a> {
-    var b: Vec<u8> = Vec.new()
-    let _ = b.reserve(4)
-    b.push(byte)
-    return Holder::<@a> { buf: b, tag: tag }
+    var b: Vec<u8> = Vec.new();
+    let _ = b.reserve(4);
+    b.push(byte);
+    return Holder::<@a> { buf: b, tag: tag };
 }
 
 fn select_shared<@a>(a: i32^a, b: i32^a, take_a: bool) -> i32^a {
-    if take_a { return a }
-    return b
+    if take_a { return a; }
+    return b;
 }
 
 fn choose_generic<@a, T>(a: T^a, b: T^a, take_a: bool) -> T^a {
-    if take_a { return a }
-    return b
+    if take_a { return a; }
+    return b;
 }
 
 fn pick_slice<@a>(a: [u8]^a, b: [u8]^a, take_a: bool) -> [u8]^a {
-    if take_a { return a }
-    return b
+    if take_a { return a; }
+    return b;
 }
 
 fn pick_first<@a, @b>(a: i32^a, _b: i32^b) -> i32^a {
-    return a
+    return a;
 }
 
 fn choose_holder<@a, @b>(
@@ -135,37 +135,37 @@ fn choose_holder<@a, @b>(
     b: Holder<@b>^a,
     take_a: bool
 ) -> Holder<@b>^a {
-    if take_a { return a }
-    return b
+    if take_a { return a; }
+    return b;
 }
 
 fn main() -> i32 {
-    let x: i32 = 10
-    var y: i32 = 20
+    let x: i32 = 10;
+    var y: i32 = 20;
 
-    let r1 = select_shared(x^, y^, true)
-    let r2 = select_shared(x^, y^, false)
-    let g1 = choose_generic(x^, y^, false)
-    let s1 = pick_slice("hello", "world!", false)
-    let sum1 = r1.* + r2.* + g1.* + i32(s1.len())
+    let r1 = select_shared(x^, y^, true);
+    let r2 = select_shared(x^, y^, false);
+    let g1 = choose_generic(x^, y^, false);
+    let s1 = pick_slice("hello", "world!", false);
+    let sum1 = r1.* + r2.* + g1.* + i32(s1.len());
 
     // Selective lifetime: `r_only_x` depends only on `x` (@a), so `y` (@b) can be mutated while `r_only_x` is live.
-    let r_only_x = pick_first(x^, y^)
-    y += 5
-    let sum2 = r_only_x.* + y
+    let r_only_x = pick_first(x^, y^);
+    y += 5;
+    let sum2 = r_only_x.* + y;
 
     // Multi-input shared return of owning struct holding an external borrow.
-    let h1 = make_holder(x^, 65u8)
-    let h2 = make_holder(x^, 66u8)
-    let picked = choose_holder(h1^, h2^, false)
-    let pv = picked.buf.as_slice()
-    let sum3 = picked.tag.* + i32(pv[0])
+    let h1 = make_holder(x^, 65u8);
+    let h2 = make_holder(x^, 66u8);
+    let picked = choose_holder(h1^, h2^, false);
+    let pv = picked.buf.as_slice();
+    let sum3 = picked.tag.* + i32(pv[0]);
 
     // sum1 = 10 + 20 + 20 + 6 = 56
     // sum2 = 10 + 25 = 35
     // sum3 = 10 + 66 = 76
     // total = 167
-    return sum1 + sum2 + sum3
+    return sum1 + sum2 + sum3;
 }
 "#;
     let entry = write_source(&dir, "pos.zil", src);
@@ -177,16 +177,16 @@ fn main() -> i32 {
         "neg_mutate_second_while_shared_return_live",
         r#"
 fn select_shared<@a>(a: i32^a, b: i32^a, take_a: bool) -> i32^a {
-    if take_a { return a }
-    return b
+    if take_a { return a; }
+    return b;
 }
 
 fn main() -> i32 {
-    let x: i32 = 10
-    var y: i32 = 20
-    let r = select_shared(x^, y^, true)
-    y = 99
-    return r.*
+    let x: i32 = 10;
+    var y: i32 = 20;
+    let r = select_shared(x^, y^, true);
+    y = 99;
+    return r.*;
 }
 "#,
     );
@@ -197,13 +197,13 @@ fn main() -> i32 {
         "neg_wrong_lifetime_param_return",
         r#"
 fn pick_first<@a, @b>(_a: i32^a, b: i32^b) -> i32^a {
-    return b
+    return b;
 }
 
 fn main() -> i32 {
-    let x: i32 = 1
-    let y: i32 = 2
-    return pick_first(x^, y^).*
+    let x: i32 = 1;
+    let y: i32 = 2;
+    return pick_first(x^, y^).*;
 }
 "#,
     );
@@ -216,36 +216,36 @@ fn multi_input_exclusive_return_and_pair_swap_native() {
     let dir = temp_dir("mut-and-pair");
     let src = r#"
 struct Pair<@a, @b> {
-    first: i32^a;
-    second: i32^b;
+    first: i32^a,
+    second: i32^b,
 }
 
 fn select_mut<@a>(a: i32~a, b: i32~a, take_a: bool) -> i32~a {
-    if take_a { return a }
-    return b
+    if take_a { return a; }
+    return b;
 }
 
 fn swap_pair<@a, @b>(p: Pair<@a, @b>) -> Pair<@b, @a> {
-    return Pair::<@b, @a> { first: p.second, second: p.first }
+    return Pair::<@b, @a> { first: p.second, second: p.first };
 }
 
 fn main() -> i32 {
-    var a: i32 = 10
-    var b: i32 = 30
-    let m = select_mut(a~, b~, false)
-    m.* += 7
-    let after_mut = a + b
+    var a: i32 = 10;
+    var b: i32 = 30;
+    let m = select_mut(a~, b~, false);
+    m.* += 7;
+    let after_mut = a + b;
 
-    var x: i32 = 5
-    var y: i32 = 9
-    let p = Pair::<@_, @_> { first: x^, second: y^ }
-    let swapped = swap_pair(p)
-    let first_only = swapped.first
+    var x: i32 = 5;
+    var y: i32 = 9;
+    let p = Pair::<@_, @_> { first: x^, second: y^ };
+    let swapped = swap_pair(p);
+    let first_only = swapped.first;
     // `first_only` borrows from `y` ('b), so `x` ('a) can be mutated once `swapped.second` is unused.
-    let v_y = first_only.*
-    x += 3
+    let v_y = first_only.*;
+    x += 3;
     // after_mut = 10 + 37 = 47, v_y = 9, x = 8 => 64
-    return after_mut + v_y + x
+    return after_mut + v_y + x;
 }
 "#;
     let entry = write_source(&dir, "pos.zil", src);
@@ -257,17 +257,17 @@ fn main() -> i32 {
         "neg_read_input_while_select_mut_live",
         r#"
 fn select_mut<@a>(a: i32~a, b: i32~a, take_a: bool) -> i32~a {
-    if take_a { return a }
-    return b
+    if take_a { return a; }
+    return b;
 }
 
 fn main() -> i32 {
-    var a: i32 = 10
-    var b: i32 = 20
-    let m = select_mut(a~, b~, false)
-    let leak = a
-    m.* += 1
-    return leak + m.*
+    var a: i32 = 10;
+    var b: i32 = 20;
+    let m = select_mut(a~, b~, false);
+    let leak = a;
+    m.* += 1;
+    return leak + m.*;
 }
 "#,
     );
@@ -278,21 +278,21 @@ fn main() -> i32 {
         "neg_mutate_swapped_origin",
         r#"
 struct Pair<@a, @b> {
-    first: i32^a;
-    second: i32^b;
+    first: i32^a,
+    second: i32^b,
 }
 
 fn swap_pair<@a, @b>(p: Pair<@a, @b>) -> Pair<@b, @a> {
-    return Pair::<@b, @a> { first: p.second, second: p.first }
+    return Pair::<@b, @a> { first: p.second, second: p.first };
 }
 
 fn main() -> i32 {
-    let x: i32 = 5
-    var y: i32 = 9
-    let p = Pair::<@_, @_> { first: x^, second: y^ }
-    let swapped = swap_pair(p)
-    y = 99
-    return swapped.first.*
+    let x: i32 = 5;
+    var y: i32 = 9;
+    let p = Pair::<@_, @_> { first: x^, second: y^ };
+    let swapped = swap_pair(p);
+    y = 99;
+    return swapped.first.*;
 }
 "#,
     );
@@ -314,45 +314,45 @@ enum PickErr {
 }
 
 fn find_positive<@a>(a: i32^a, b: i32^a) -> Option<i32^a> {
-    if a.* > 0 { return Option::<i32^a>.Some(a) }
-    if b.* > 0 { return Option::<i32^a>.Some(b) }
-    return Option::<i32^a>.None()
+    if a.* > 0 { return Option::<i32^a>.Some(a); }
+    if b.* > 0 { return Option::<i32^a>.Some(b); }
+    return Option::<i32^a>.None();
 }
 
 fn lookup_pair<@a>(a: [u8]^a, b: [u8]^a, which: i32) -> Lookup<@a> {
-    if which == 1 { return Lookup::<@a>.Hit(a) }
-    if which == 2 { return Lookup::<@a>.Hit(b) }
-    return Lookup::<@a>.Miss()
+    if which == 1 { return Lookup::<@a>.Hit(a); }
+    if which == 2 { return Lookup::<@a>.Hit(b); }
+    return Lookup::<@a>.Miss();
 }
 
 fn pick_nonempty<@a>(a: [u8]^a, b: [u8]^a) -> [u8]^a!PickErr {
-    if a.len() > 0 { return a }
-    if b.len() > 0 { return b }
-    return PickErr.Empty
+    if a.len() > 0 { return a; }
+    if b.len() > 0 { return b; }
+    return .err(PickErr.Empty);
 }
 
 fn main() -> i32 {
-    let neg: i32 = -5
-    let pos: i32 = 17
-    var score: i32 = 0
+    let neg: i32 = -5;
+    let pos: i32 = 17;
+    var score: i32 = 0;
     find_positive(neg^, pos^) match {
-        Option.Some(v) => { score += v.* },
-        Option.None() => { return 1 },
-    }
+        Option.Some(v) => { score += v.*; },
+        Option.None() => { return 1; },
+    };
     lookup_pair("abc", "defg", 2) match {
-        Lookup.Hit(s) => { score += i32(s.len()) },
-        Lookup.Miss() => { return 2 },
-    }
+        Lookup.Hit(s) => { score += i32(s.len()); },
+        Lookup.Miss() => { return 2; },
+    };
     pick_nonempty("", "hello") match {
-        .ok(s) => { score += i32(s.len()) },
-        .err(_) => { return 3 },
-    }
+        .ok(s) => { score += i32(s.len()); },
+        .err(_) => { return 3; },
+    };
     pick_nonempty("", "") match {
-        .ok(_) => { return 4 },
-        .err(_) => { score += 10 },
-    }
+        .ok(_) => { return 4; },
+        .err(_) => { score += 10; },
+    };
     // 17 + 4 + 5 + 10 = 36
-    return score
+    return score;
 }
 "#;
     let entry = write_source(&dir, "pos.zil", src);
@@ -364,20 +364,20 @@ fn main() -> i32 {
         "neg_mutate_while_borrowed_option_live",
         r#"
 fn find_positive<@a>(a: i32^a, b: i32^a) -> Option<i32^a> {
-    if a.* > 0 { return Option::<i32^a>.Some(a) }
-    if b.* > 0 { return Option::<i32^a>.Some(b) }
-    return Option::<i32^a>.None()
+    if a.* > 0 { return Option::<i32^a>.Some(a); }
+    if b.* > 0 { return Option::<i32^a>.Some(b); }
+    return Option::<i32^a>.None();
 }
 
 fn main() -> i32 {
-    var a: i32 = -1
-    var b: i32 = 10
-    let found = find_positive(a^, b^)
-    b = 99
+    var a: i32 = -1;
+    var b: i32 = 10;
+    let found = find_positive(a^, b^);
+    b = 99;
     found match {
-        Option.Some(v) => { return v.* },
-        Option.None() => { return 0 },
-    }
+        Option.Some(v) => { return v.*; },
+        Option.None() => { return 0; },
+    };
 }
 "#,
     );
@@ -394,63 +394,63 @@ trait ByteView {
 }
 
 struct OwnedDoc {
-    buf: Vec<u8>;
+    buf: Vec<u8>,
 }
 
 impl ByteView for OwnedDoc {
     fn view_bytes(self: Self^) -> [u8]^ {
-        return self.buf.as_slice()
+        return self.buf.as_slice();
     }
 }
 
 struct SliceView<@a> {
-    data: [u8]^a;
+    data: [u8]^a,
 }
 
 impl<@a> ByteView for SliceView<@a> {
     fn view_bytes(self: Self^) -> [u8]^ {
-        return self.data
+        return self.data;
     }
 }
 
 fn make_doc(text: [u8]^) -> OwnedDoc {
-    var b: Vec<u8> = Vec.new()
-    let _ = b.reserve(text.len())
-    var i: i64 = 0
+    var b: Vec<u8> = Vec.new();
+    let _ = b.reserve(text.len());
+    var i: i64 = 0;
     while i < text.len() {
-        b.push(text[i])
-        i += 1
+        b.push(text[i]);
+        i += 1;
     }
-    return OwnedDoc { buf: b }
+    return OwnedDoc { buf: b };
 }
 
 fn pick_longer<@a, A: ByteView, B: ByteView>(a: A^a, b: B^a) -> [u8]^a {
-    let va = a.view_bytes()
-    let vb = b.view_bytes()
-    if va.len() >= vb.len() { return va }
-    return vb
+    let va = a.view_bytes();
+    let vb = b.view_bytes();
+    if va.len() >= vb.len() { return va; }
+    return vb;
 }
 
 fn pick_store_elem<T>(items: Vec<T>^, first: i64, second: i64, use_first: bool) -> T^ {
-    if use_first { return items.at(first) }
-    return items.at(second)
+    if use_first { return items.at(first); }
+    return items.at(second);
 }
 
 fn main() -> i32 {
-    let doc = make_doc("zil-generic")
-    let slice = SliceView::<@_> { data: "short" }
-    let longer = pick_longer(doc^, slice^)
-    let len1 = i32(longer.len())
+    let doc = make_doc("zil-generic");
+    let slice = SliceView::<@_> { data: "short" };
+    let longer = pick_longer(doc^, slice^);
+    let len1 = i32(longer.len());
 
-    var docs: Vec<OwnedDoc> = Vec.new()
-    let _ = docs.reserve(4)
-    docs.push(make_doc("one"))
-    docs.push(make_doc("twenty-two"))
-    let picked = pick_store_elem(docs^, 0, 1, false)
-    let len2 = i32(picked.view_bytes().len())
+    var docs: Vec<OwnedDoc> = Vec.new();
+    let _ = docs.reserve(4);
+    docs.push(make_doc("one"));
+    docs.push(make_doc("twenty-two"));
+    let picked = pick_store_elem(docs^, 0, 1, false);
+    let len2 = i32(picked.view_bytes().len());
 
     // 11 + 10 = 21
-    return len1 + len2
+    return len1 + len2;
 }
 "#;
     let entry = write_source(&dir, "pos.zil", src);
@@ -463,26 +463,26 @@ fn main() -> i32 {
         "neg_store_push_while_generic_lending_live",
         r#"
 struct OwnedDoc {
-    buf: Vec<u8>;
+    buf: Vec<u8>,
 }
 
 fn make_doc() -> OwnedDoc {
-    return OwnedDoc { buf: Vec.new() }
+    return OwnedDoc { buf: Vec.new() };
 }
 
 fn pick_store_elem<T>(items: Vec<T>^, first: i64, second: i64, use_first: bool) -> T^ {
-    if use_first { return items.at(first) }
-    return items.at(second)
+    if use_first { return items.at(first); }
+    return items.at(second);
 }
 
 fn main() -> i32 {
-    var docs: Vec<OwnedDoc> = Vec.new()
-    let _ = docs.reserve(4)
-    docs.push(make_doc())
-    docs.push(make_doc())
-    let picked = pick_store_elem(docs^, 0, 1, false)
-    docs.push(make_doc())
-    return i32(picked.buf.len())
+    var docs: Vec<OwnedDoc> = Vec.new();
+    let _ = docs.reserve(4);
+    docs.push(make_doc());
+    docs.push(make_doc());
+    let picked = pick_store_elem(docs^, 0, 1, false);
+    docs.push(make_doc());
+    return i32(picked.buf.len());
 }
 "#,
     );
@@ -497,23 +497,23 @@ trait ByteView {
 }
 
 struct SliceView<@a> {
-    data: [u8]^a;
+    data: [u8]^a,
 }
 
 impl<@a> ByteView for SliceView<@a> {
     fn view_bytes(self: Self^) -> [u8]^ {
-        return self.data
+        return self.data;
     }
 }
 
 fn dangling_view() -> [u8]^ {
-    let local = [1u8, 2u8, 3u8]
-    let sv = SliceView::<@_> { data: local[..]^ }
-    return sv.view_bytes()
+    let local = [1u8, 2u8, 3u8];
+    let sv = SliceView::<@_> { data: local[..]^ };
+    return sv.view_bytes();
 }
 
 fn main() -> i32 {
-    return i32(dangling_view().len())
+    return i32(dangling_view().len());
 }
 "#,
     );
@@ -528,21 +528,21 @@ trait ByteView {
 }
 
 struct SliceView<@a> {
-    data: [u8]^a;
+    data: [u8]^a,
 }
 
 impl<@a> ByteView for SliceView<@a> {
     fn view_bytes(self: Self^) -> [u8]^ {
-        return self.data
+        return self.data;
     }
 }
 
 fn main() -> i32 {
-    var buf = [1u8, 2u8, 3u8]
-    let sv = SliceView::<@_> { data: buf[..]^ }
-    let view = sv.view_bytes()
-    buf[0] = 9u8
-    return i32(view[0])
+    var buf = [1u8, 2u8, 3u8];
+    let sv = SliceView::<@_> { data: buf[..]^ };
+    let view = sv.view_bytes();
+    buf[0] = 9u8;
+    return i32(view[0]);
 }
 "#,
     );
@@ -553,14 +553,14 @@ fn main() -> i32 {
         "neg_mixed_named_and_unannotated_region_sneak",
         r#"
 fn sneak<@a, @b>(x: i32^a, y: i32^b) -> (i32^a, i32^) {
-    return (y, x)
+    return (y, x);
 }
 
 fn main() -> i32 {
-    let a: i32 = 1
-    let b: i32 = 2
-    let (p, _q) = sneak(a^, b^)
-    return p.*
+    let a: i32 = 1;
+    let b: i32 = 2;
+    let (p, _q) = sneak(a^, b^);
+    return p.*;
 }
 "#,
     );
@@ -575,39 +575,39 @@ trait ByteView {
 }
 
 struct OwnedDoc {
-    buf: Vec<u8>;
+    buf: Vec<u8>,
 }
 
 impl ByteView for OwnedDoc {
     fn view_bytes(self: Self^) -> [u8]^ {
-        return self.buf.as_slice()
+        return self.buf.as_slice();
     }
 }
 
 struct SliceView<@a> {
-    data: [u8]^a;
+    data: [u8]^a,
 }
 
 impl<@a> ByteView for SliceView<@a> {
     fn view_bytes(self: Self^) -> [u8]^ {
-        return self.data
+        return self.data;
     }
 }
 
 fn pick_longer<@a, A: ByteView, B: ByteView>(a: A^a, b: B^a) -> [u8]^a {
-    let va = a.view_bytes()
-    let vb = b.view_bytes()
-    if va.len() >= vb.len() { return va }
-    return vb
+    let va = a.view_bytes();
+    let vb = b.view_bytes();
+    if va.len() >= vb.len() { return va; }
+    return vb;
 }
 
 fn main() -> i32 {
-    let doc = OwnedDoc { buf: Vec.new() }
-    var raw = [65u8, 66u8, 67u8]
-    let sv = SliceView::<@_> { data: raw[..]^ }
-    let picked = pick_longer(doc^, sv^)
-    raw[0] = 90u8
-    return i32(picked[0])
+    let doc = OwnedDoc { buf: Vec.new() };
+    var raw = [65u8, 66u8, 67u8];
+    let sv = SliceView::<@_> { data: raw[..]^ };
+    let picked = pick_longer(doc^, sv^);
+    raw[0] = 90u8;
+    return i32(picked[0]);
 }
 "#,
     );
@@ -618,18 +618,18 @@ fn main() -> i32 {
         "neg_unannotated_outer_param_as_named_return",
         r#"
 struct SliceView<@a> {
-    data: [u8]^a;
+    data: [u8]^a,
 }
 
 fn bad_outer<@a>(sv: SliceView<@a>^) -> SliceView<@a>^a {
-    return sv
+    return sv;
 }
 
 fn main() -> i32 {
-    let data = [1u8, 2u8]
-    let sv = SliceView::<@_> { data: data[..]^ }
-    let r = bad_outer(sv^)
-    return i32(r.data[0])
+    let data = [1u8, 2u8];
+    let sv = SliceView::<@_> { data: data[..]^ };
+    let r = bad_outer(sv^);
+    return i32(r.data[0]);
 }
 "#,
     );

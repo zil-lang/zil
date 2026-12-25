@@ -174,11 +174,11 @@ pub struct Metrics {
 
 impl Metrics {
     pub fn new(items: i64, stats: i64) -> Metrics {
-        return Metrics { items: items, stats: stats, hidden: 5 }
+        return Metrics { items: items, stats: stats, hidden: 5 };
     }
 
     pub fn bump_stats(self: Self~) with self{stats~, _^} {
-        self.stats = self.stats + self.hidden
+        self.stats = self.stats + self.hidden;
     }
 }
 "#,
@@ -193,13 +193,13 @@ impl Metrics {
     std::fs::write(
         app_dir.join("main.zil"),
         r#"
-import dep
+import dep;
 
 fn main() -> i32 {
-    var m: dep.Metrics = dep.Metrics.new(30, 7)
-    let r: i64^ = m.items^
-    m.bump_stats()
-    return i32(r.* + m.stats)
+    var m: dep.Metrics = dep.Metrics.new(30, 7);
+    let r: i64^ = m.items^;
+    m.bump_stats();
+    return i32(r.* + m.stats);
 }
 "#,
     )
@@ -257,12 +257,12 @@ pub struct Metrics {
 
 impl Metrics {
     pub fn new(items: i64, stats: i64) -> Metrics {
-        return Metrics { items: items, stats: stats }
+        return Metrics { items: items, stats: stats };
     }
 
     // Exported without `with self{...}` -> treated as touching whole `self` (§12 L518).
     pub fn bump_stats(self: Self~) {
-        self.stats = self.stats + 1
+        self.stats = self.stats + 1;
     }
 }
 "#,
@@ -277,13 +277,13 @@ impl Metrics {
     std::fs::write(
         app_dir.join("main.zil"),
         r#"
-import dep
+import dep;
 
 fn main() -> i32 {
-    var m: dep.Metrics = dep.Metrics.new(30, 7)
-    let r: i64^ = m.items^
-    m.bump_stats()
-    return i32(r.* + m.stats)
+    var m: dep.Metrics = dep.Metrics.new(30, 7);
+    let r: i64^ = m.items^;
+    m.bump_stats();
+    return i32(r.* + m.stats);
 }
 "#,
     )
@@ -323,8 +323,8 @@ pub struct Config {
     internal_tag: i32,
 }
 pub fn bump(c: Config~) -> i64 {
-    c.count = c.count + 1
-    return c.count
+    c.count = c.count + 1;
+    return c.count;
 }
 "#;
     let v2_compat = r#"
@@ -333,8 +333,8 @@ pub struct Config {
     renamed_private: i64,
 }
 pub fn bump(c: Config~) -> i64 {
-    c.count = c.count + 2
-    return c.count + c.renamed_private
+    c.count = c.count + 2;
+    return c.count + c.renamed_private;
 }
 "#;
     let sig1 = extract_sig_from_source("config", v1);
@@ -356,7 +356,7 @@ pub struct Config {
     internal_tag: Cell<i32>,
 }
 pub fn bump(c: Config~) -> i64 {
-    return c.count
+    return c.count;
 }
 "#;
     let sig3 = extract_sig_from_source("config", v3_cell);
@@ -423,12 +423,12 @@ pub struct Doc {
     // §12 L531: narrowing a callback parameter's `with` upper bound in an exported fn.
     let cb_v1 = r#"
 pub fn run<@p>(f: fn() -> () with @p~) {
-    f()
+    f();
 }
 "#;
     let cb_v2_narrow = r#"
 pub fn run<@p>(f: fn() -> () with @p^) {
-    f()
+    f();
 }
 "#;
     let c1 = extract_sig_from_source("cb", cb_v1);
@@ -459,7 +459,7 @@ struct Inner<@p> {
 
 impl<@p> Drop for Inner<@p> {
     fn drop(self: Self~) with @p^ {
-        let _x: i64 = self.node.*.val
+        let _x: i64 = self.node.*.val;
     }
 }
 
@@ -469,18 +469,18 @@ struct Outer<@p> {
 
 impl<@p> Drop for Outer<@p> {
     fn drop(self: Self~) with @p^ {
-        let _y: i64 = self.inner.node.*.val
+        let _y: i64 = self.inner.node.*.val;
     }
 }
 
 fn main() -> i32 {
-    var res: i64 = 0
+    var res: i64 = 0;
     if true {
-        let n: S@ = S { val: 42 }@
-        let _o: Outer<@n> = Outer { inner: Inner { node: n } }
-        res = n.*.val
+        let n: S@ = S { val: 42 }@;
+        let _o: Outer<@n> = Outer { inner: Inner { node: n } };
+        res = n.*.val;
     }
-    return i32(res)
+    return i32(res);
 }
 "#;
     run_dual_native(&dir, "drop_with_ok", src, 42);
@@ -503,7 +503,7 @@ struct Inner<@p> {
 
 impl<@p> Drop for Inner<@p> {
     fn drop(self: Self~) {
-        self.node.*.val = 99
+        self.node.*.val = 99;
     }
 }
 
@@ -513,16 +513,16 @@ struct Outer<@p> {
 
 impl<@p> Drop for Outer<@p> {
     fn drop(self: Self~) with @p^ {
-        let _y: i64 = self.inner.node.*.val
+        let _y: i64 = self.inner.node.*.val;
     }
 }
 
 fn main() -> i32 {
     if true {
-        let n: S@ = S { val: 7 }@
-        let _o: Outer<@n> = Outer { inner: Inner { node: n } }
+        let n: S@ = S { val: 7 }@;
+        let _o: Outer<@n> = Outer { inner: Inner { node: n } };
     }
-    return 0
+    return 0;
 }
 "#;
     expect_safe_reject(&dir, "drop_with_field_write_reject", src, None);
@@ -542,20 +542,20 @@ struct @Node {
 }
 
 fn child<@r>() -> Node@r {
-    return Node { x: 10, y: 20 }@r
+    return Node { x: 10, y: 20 }@r;
 }
 
 fn parent<@r>() -> Node@r {
-    let a: Node@r = child()
-    let b: Node@r = child()
-    a.*.x = 12
-    b.*.y = 30
-    return Node { x: a.*.x, y: b.*.y }@r
+    let a: Node@r = child();
+    let b: Node@r = child();
+    a.*.x = 12;
+    b.*.y = 30;
+    return Node { x: a.*.x, y: b.*.y }@r;
 }
 
 fn main() -> i32 {
-    let n: Node@ = parent()
-    return i32(n.*.x + n.*.y)
+    let n: Node@ = parent();
+    return i32(n.*.x + n.*.y);
 }
 "#;
     run_dual_native(&dir, "result_only_scope_ok", src, 42);
@@ -573,18 +573,18 @@ struct @Node {
 
 fn choose<@p>(a: Node@p, b: Node@p, flag: bool) -> Node@p {
     if flag {
-        return a
+        return a;
     }
-    return b
+    return b;
 }
 
 fn main() -> i32 {
-    let a: Node@ = Node { x: 10 }@
-    let b: Node@ = Node { x: 20 }@
-    let c: Node@a = choose(a, b, true)
-    let r: i64^ = a.*.x^
-    c.*.x = 99
-    return i32(r.*)
+    let a: Node@ = Node { x: 10 }@;
+    let b: Node@ = Node { x: 20 }@;
+    let c: Node@a = choose(a, b, true);
+    let r: i64^ = a.*.x^;
+    c.*.x = 99;
+    return i32(r.*);
 }
 "#;
     expect_safe_reject(&dir, "scope_alias_reject", src, None);
@@ -610,13 +610,13 @@ struct Outer {
 
 // Free pure function on `&mut i64` -> eligible for conservative `noalias`.
 fn add_disjoint(dst: i64~, src_v: i64~) {
-    dst.* = dst.* + src_v.*
+    dst.* = dst.* + src_v.*;
 }
 
 // Nested struct reborrow target -> struct-path TBAA must keep `Outer.pair.x`
 // aliasing `Inner.x` across O2!
 fn set_inner_x(p: Inner~, v: i64) {
-    p.*.x = v
+    p.*.x = v;
 }
 
 // Method with `self~` -> MUST NOT receive `noalias` (§11.1 receiver field summary rule).
@@ -626,47 +626,47 @@ struct Counter {
 }
 impl Counter {
     fn bump_stats(self: Self~) {
-        self.stats = self.stats + 1
+        self.stats = self.stats + 1;
     }
 }
 
 // Function touching raw pointer -> MUST NOT receive `noalias` (v0.14 review item #2).
 fn touch_raw(dst: i64~) -> i64 {
-    let raw: i64~& = dst.*.~&
+    let raw: i64~& = dst.*.~&;
     unsafe {
-        raw.* = raw.* + 5
-        return raw.*
+        raw.* = raw.* + 5;
+        return raw.*;
     }
 }
 
 // Function touching `Cell<i64>` -> MUST NOT receive `noalias` (interior mutability).
 fn bump_cell(c: Cell<i64>^) -> i64 {
-    let prev: i64 = c.get()
-    c.set(prev + 1)
-    return c.get()
+    let prev: i64 = c.get();
+    c.set(prev + 1);
+    return c.get();
 }
 
 fn main() -> i32 {
-    var o: Outer = Outer { a: 2, pair: Inner { x: 10, y: 20 } }
-    let before: i64 = o.pair.x
-    set_inner_x(o.pair~, 25)
-    let after: i64 = o.pair.x
+    var o: Outer = Outer { a: 2, pair: Inner { x: 10, y: 20 } };
+    let before: i64 = o.pair.x;
+    set_inner_x(o.pair~, 25);
+    let after: i64 = o.pair.x;
 
-    var u: i64 = before
-    var v: i64 = 1
-    add_disjoint(u~, v~)
+    var u: i64 = before;
+    var v: i64 = 1;
+    add_disjoint(u~, v~);
 
-    var ctr: Counter = Counter { items: 1, stats: 0 }
-    ctr.bump_stats()
+    var ctr: Counter = Counter { items: 1, stats: 0 };
+    ctr.bump_stats();
 
-    var raw_v: i64 = 0
-    let rv: i64 = touch_raw(raw_v~)
+    var raw_v: i64 = 0;
+    let rv: i64 = touch_raw(raw_v~);
 
-    let cell: Cell<i64> = Cell.new(0)
-    let cv: i64 = bump_cell(cell^)
+    let cell: Cell<i64> = Cell.new(0);
+    let cv: i64 = bump_cell(cell^);
 
     // after (25) + u (11) + ctr.stats (1) + rv (5) + cv (1) - 1 = 42
-    return i32(after + u + ctr.stats + rv + cv - 1)
+    return i32(after + u + ctr.stats + rv + cv - 1);
 }
 "#;
     let ir = emit_and_check_structured_ir("tbaa_noalias_o2", src);
@@ -731,29 +731,29 @@ struct Wrapper<T> {
 }
 
 fn peek<T>(w: Wrapper<T>?) -> T? {
-    return w?.inner
+    return w?.inner;
 }
 
 fn main() -> i32 {
-    let some_none: Wrapper<i32?>? = Option.Some(Wrapper { inner: Option.None })
-    let outer_none: Wrapper<i32?>? = Option.None
-    let r1: i32?? = peek(some_none)
-    let r2: i32?? = peek(outer_none)
-    var score: i32 = 0
+    let some_none: Wrapper<i32?>? = Option.Some(Wrapper { inner: Option.None });
+    let outer_none: Wrapper<i32?>? = Option.None;
+    let r1: i32?? = peek(some_none);
+    let r2: i32?? = peek(outer_none);
+    var score: i32 = 0;
     r1 match {
         Option.Some(inner) => {
             inner match {
-                Option.None() => { score = score + 20 }
-                Option.Some(_) => { score = score + 1 }
+                Option.None() => { score = score + 20; }
+                Option.Some(_) => { score = score + 1; }
             }
         }
-        Option.None() => { score = score + 2 }
-    }
+        Option.None() => { score = score + 2; }
+    };
     r2 match {
-        Option.None() => { score = score + 22 }
-        Option.Some(_) => { score = score + 3 }
-    }
-    return score
+        Option.None() => { score = score + 22; }
+        Option.Some(_) => { score = score + 3; }
+    };
+    return score;
 }
 "#;
     run_dual_native(&dir, "generic_chain_v014", src, 42);
@@ -774,23 +774,23 @@ struct Pair {
 
 fn main() -> i32 {
     // Disjoint field alias + re-initialization after move + loop rounds.
-    var p: Pair = Pair { x: 1, y: 2 }
-    var acc: i64 = 0
-    var i: i64 = 0
+    var p: Pair = Pair { x: 1, y: 2 };
+    var acc: i64 = 0;
+    var i: i64 = 0;
     while i < 4 {
-        let rx: i64~ = p.x~
-        let ry: i64~ = p.y~
-        rx.* = rx.* + 2
-        ry.* = ry.* + 3
-        acc = acc + rx.* + ry.*
-        i = i + 1
+        let rx: i64~ = p.x~;
+        let ry: i64~ = p.y~;
+        rx.* = rx.* + 2;
+        ry.* = ry.* + 3;
+        acc = acc + rx.* + ry.*;
+        i = i + 1;
     }
     // Move `p` and re-initialize `p` cleanly.
-    let moved: Pair = p
-    p = Pair { x: moved.x, y: moved.y }
+    let moved: Pair = p;
+    p = Pair { x: moved.x, y: moved.y };
     // Iteration sums: (3+5)=8, (5+8)=13, (7+11)=18, (9+14)=23 -> acc = 62;
     // p.x = 9, p.y = 14 -> 62 - 9 - 14 + 3 = 42.
-    return i32(acc - p.x - p.y + 3)
+    return i32(acc - p.x - p.y + 3);
 }
 "#;
     run_dual_native(&dir, "formal_v09_pos", src, 42);
@@ -805,14 +805,14 @@ fn formal_v09_negative_safety_laws_all_rejected() {
         &dir,
         "l504_use_after_move",
         r#"
-struct Token { id: i64 }
+struct Token { id: i64, }
 impl Drop for Token {
     fn drop(self: Self~) {}
 }
 fn main() -> i32 {
-    let a: Token = Token { id: 1 }
-    let b: Token = a
-    return i32(a.id + b.id)
+    let a: Token = Token { id: 1 };
+    let b: Token = a;
+    return i32(a.id + b.id);
 }
 "#,
         None,
@@ -824,10 +824,10 @@ fn main() -> i32 {
         "l505_write_through_shared_ref",
         r#"
 fn main() -> i32 {
-    var x: i64 = 1
-    let r: i64^ = x^
-    r.* = 2
-    return i32(x)
+    var x: i64 = 1;
+    let r: i64^ = x^;
+    r.* = 2;
+    return i32(x);
 }
 "#,
         None,
@@ -839,10 +839,10 @@ fn main() -> i32 {
         "l506_write_while_shared_borrow_live",
         r#"
 fn main() -> i32 {
-    var x: i64 = 1
-    let r: i64^ = x^
-    x = 2
-    return i32(r.*)
+    var x: i64 = 1;
+    let r: i64^ = x^;
+    x = 2;
+    return i32(r.*);
 }
 "#,
         None,
@@ -854,12 +854,12 @@ fn main() -> i32 {
         "l507_return_dangling_local_ref",
         r#"
 fn bad() -> i64^ {
-    let x: i64 = 10
-    return x^
+    let x: i64 = 10;
+    return x^;
 }
 fn main() -> i32 {
-    let r: i64^ = bad()
-    return i32(r.*)
+    let r: i64^ = bad();
+    return i32(r.*);
 }
 "#,
         None,
@@ -870,17 +870,17 @@ fn main() -> i32 {
         &dir,
         "l552_scope_ptr_escapes_closed_scope",
         r#"
-struct Node { val: i64 }
+struct Node { val: i64, }
 fn main() -> i32 {
-    var escaped: Node@? = Option.None
+    var escaped: Node@? = Option.None;
     blk: {
-        let n = Node { val: 7 }@blk
-        escaped = Option.Some(n)
+        let n = Node { val: 7 }@blk;
+        escaped = Option.Some(n);
     }
     escaped match {
-        Option.Some(h) => { return i32(h.*.val) }
-        Option.None() => { return 0 }
-    }
+        Option.Some(h) => { return i32(h.*.val); }
+        Option.None() => { return 0; }
+    };
 }
 "#,
         None,
@@ -896,51 +896,51 @@ fn exclusive_slice_if_convert_emits_branchless_select_and_executes_dual_native()
     let dir = temp_dir("excl_slice_if_convert");
     let src = r#"
 fn uppercase_ascii(items: [u8]~) {
-    var i: i64 = 0
+    var i: i64 = 0;
     while i < items.len() {
-        let b = items[i]
+        let b = items[i];
         if b >= u8(97) && b <= u8(122) {
-            items[i] = b - u8(32)
+            items[i] = b - u8(32);
         }
-        i = i + 1
+        i = i + 1;
     }
 }
 
 fn clamp_i64(items: [i64]~, lo: i64, hi: i64) {
-    var i: usize = 0
+    var i: usize = 0;
     while i < usize(items.len()) {
-        let v = items[i]
+        let v = items[i];
         if v < lo {
-            items[i] = lo
+            items[i] = lo;
         }
-        let v2 = items[i]
+        let v2 = items[i];
         if v2 > hi {
-            items[i] = hi
+            items[i] = hi;
         }
-        i = i + 1
+        i = i + 1;
     }
 }
 
 pub fn main() -> i32 {
-    var bytes: Vec<u8> = Vec.new()
-    bytes.push(u8(97))  // 'a' -> 'A' (65)
-    bytes.push(u8(66))  // 'B' -> 'B' (66)
-    bytes.push(u8(122)) // 'z' -> 'Z' (90)
-    bytes.push(u8(48))  // '0' -> '0' (48)
-    uppercase_ascii(bytes.as_mut_slice())
+    var bytes: Vec<u8> = Vec.new();
+    bytes.push(u8(97));  // 'a' -> 'A' (65)
+    bytes.push(u8(66));  // 'B' -> 'B' (66)
+    bytes.push(u8(122)); // 'z' -> 'Z' (90)
+    bytes.push(u8(48));  // '0' -> '0' (48)
+    uppercase_ascii(bytes.as_mut_slice());
     if bytes[0] != u8(65) || bytes[1] != u8(66) || bytes[2] != u8(90) || bytes[3] != u8(48) {
-        return 1
+        return 1;
     }
 
-    var nums: Vec<i64> = Vec.new()
-    nums.push(-5)
-    nums.push(10)
-    nums.push(42)
-    clamp_i64(nums.as_mut_slice(), 0, 20)
+    var nums: Vec<i64> = Vec.new();
+    nums.push(-5);
+    nums.push(10);
+    nums.push(42);
+    clamp_i64(nums.as_mut_slice(), 0, 20);
     if nums[0] != 0 || nums[1] != 10 || nums[2] != 20 {
-        return 2
+        return 2;
     }
-    return 0
+    return 0;
 }
 "#;
     let ir = emit_and_check_structured_ir("excl_slice_if_convert", src);
@@ -972,60 +972,60 @@ fn exclusive_slice_if_convert_guards_non_dominated_bounds_traps_and_unsafe_dual_
 fn guarded_oob(items: [u8]~, flag: bool, idx: i64) {
     // `items[idx]` is NOT dominated by a prior bounds check; must NOT speculate.
     if flag {
-        items[idx] = u8(1)
+        items[idx] = u8(1);
     }
 }
 
 fn guarded_div(items: [i64]~, denom: i64) {
-    var i: i64 = 0
+    var i: i64 = 0;
     while i < items.len() {
-        let v = items[i]
+        let v = items[i];
         // `items[i]` IS dominated, but `/` can trap on denom == 0; must NOT speculate.
         if denom != 0 {
-            items[i] = v / denom
+            items[i] = v / denom;
         }
-        i = i + 1
+        i = i + 1;
     }
 }
 
 fn unsafe_disables_if_convert(items: [u8]~) {
-    var i: i64 = 0
+    var i: i64 = 0;
     while i < items.len() {
-        let b = items[i]
+        let b = items[i];
         unsafe {}
         if b >= u8(97) {
-            items[i] = b - u8(32)
+            items[i] = b - u8(32);
         }
-        i = i + 1
+        i = i + 1;
     }
 }
 
 pub fn main() -> i32 {
-    var bytes: Vec<u8> = Vec.new()
-    bytes.push(u8(97))
-    bytes.push(u8(65))
-    guarded_oob(bytes.as_mut_slice(), false, 9999)
+    var bytes: Vec<u8> = Vec.new();
+    bytes.push(u8(97));
+    bytes.push(u8(65));
+    guarded_oob(bytes.as_mut_slice(), false, 9999);
     if bytes[0] != u8(97) || bytes[1] != u8(65) {
-        return 1
+        return 1;
     }
 
-    var nums: Vec<i64> = Vec.new()
-    nums.push(10)
-    nums.push(20)
-    guarded_div(nums.as_mut_slice(), 0)
+    var nums: Vec<i64> = Vec.new();
+    nums.push(10);
+    nums.push(20);
+    guarded_div(nums.as_mut_slice(), 0);
     if nums[0] != 10 || nums[1] != 20 {
-        return 2
+        return 2;
     }
-    guarded_div(nums.as_mut_slice(), 5)
+    guarded_div(nums.as_mut_slice(), 5);
     if nums[0] != 2 || nums[1] != 4 {
-        return 3
+        return 3;
     }
 
-    unsafe_disables_if_convert(bytes.as_mut_slice())
+    unsafe_disables_if_convert(bytes.as_mut_slice());
     if bytes[0] != u8(65) || bytes[1] != u8(65) {
-        return 4
+        return 4;
     }
-    return 0
+    return 0;
 }
 "#;
     let ir = emit_and_check_structured_ir("excl_slice_if_convert_guards", src);
@@ -1054,24 +1054,24 @@ fn non_escaping_vec_realloc_and_linux_nonlazybind_pass_structured_ir_and_native(
 extern "C" fn abs(x: i32) -> i32;
 
 pub fn main() -> i32 {
-    var v: Vec<u8> = Vec.new()
+    var v: Vec<u8> = Vec.new();
     if !v.reserve(16) {
-        return 1
+        return 1;
     }
-    var i: i64 = 0
+    var i: i64 = 0;
     while i < 40 {
-        v.push(u8(i))
-        i = i + 1
+        v.push(u8(i));
+        i = i + 1;
     }
     if v.len() != 40 || v[39] != u8(39) {
-        return 2
+        return 2;
     }
-    var a: i32 = 0
-    unsafe { a = abs(-7) }
+    var a: i32 = 0;
+    unsafe { a = abs(-7); }
     if a != 7 {
-        return 3
+        return 3;
     }
-    return 0
+    return 0;
 }
 "#;
     let ir = emit_and_check_structured_ir("vec_non_escaping_and_nonlazybind", src);

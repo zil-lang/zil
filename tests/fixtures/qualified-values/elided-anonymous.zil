@@ -1,7 +1,7 @@
-fn identity<T>(value:T)->T{return value}
+fn identity<T>(value:T)->T{return value;}
 fn sum(first:i32^,second:i32^)->i32{
- let pair=identity((first,second))
- let (left,right)=pair
- return left.*+right.*
+ let pair=identity((first,second));
+ let (left,right)=pair;
+ return left.*+right.*;
 }
-fn main()->i32{var first:i32=20;var second:i32=22;return sum(first^,second^)-42}
+fn main()->i32{var first:i32=20;var second:i32=22;return sum(first^,second^)-42;}
