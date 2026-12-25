@@ -51,6 +51,6 @@
 | --- | --- | --- |
 | [`traits.md`](traits.md) | `ZIL-TRAIT` / `ZIL-CAPTURE` / `ZIL-CLEANUP` | `#Trait` 匿名静态泛型与不透明返回、统一闭包协议（`Fn^`/`Fn~`/`Fn`、借用转发与 `var` 形参）、`F.Output` 投影、受限跨包 Implied Bounds、三层方法级 `dyn` 兼容、一等域动态指针 `dyn Trait@p`、借入/拥有动态派发（`dyn Trait^`/`~`、`Box<dyn Trait>`）、Trait 方法 Lending 与保留/标准协议 |
 | [`scope.md`](scope.md) | `ZIL-ACCESS` / `ZIL-CLEANUP` / `ZIL-ORIGIN` | 所有权、借用、域指针（`T@p` / `struct @S` / 紧凑域 / 标量域安置）、并入块、线性类型、跨包有效签名、§11.1 别名规则与 §13 跨阶段语义组合不变量 |
-| [`async.md`](async.md) | `ZIL-ASYNC` / `ZIL-CONCURRENCY` | 非染色无栈异步、挂起推导、双 ABI、稳定帧、任务域、`go`/`select`/`sync`/`with sync`、`for` 自动 `close`、标准库异步原语、运行时与裸机合同以及 §13 词法串行执行器 `serial @w {}` 与不透明返回合同 |
+| [`async.md`](async.md) | `ZIL-ASYNC` / `ZIL-CONCURRENCY` | 无色无栈异步、挂起推导、双 ABI、稳定帧、任务域、`go`/`select`/`sync`/`with sync`、`for` 自动 `close`、标准库异步原语、运行时与裸机合同以及 §13 词法串行执行器 `serial @w {}` 与不透明返回合同 |
 
 > **说明**：原 0.9 时期分散的 11 份零碎细则文件（`syntax.md`、`error-union-construction.md`、`affine-mutex.md`、`reserved-module-trait-names.md`、`closure-receiver-borrows.md`、`returned-capture-provenance.md`、`shared-dyn-dispatch.md`、`owned-dyn-storage.md`、`dyn-implementation-witnesses.md`、`trait-method-lending.md`、`semantic-scopes.md`）已在 `ZIL-0.10` 全部收编至 [`_zil_design.md`](../_zil_design.md)、上述三份专题规范及 [`semantic-kernel.md`](semantic-kernel.md) §10，零语义/核验不变量丢失。

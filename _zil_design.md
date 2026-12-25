@@ -494,10 +494,10 @@ ZIL 的全部源语言类型统一归属以下四类形式（完整定义与安�
 
 <a id="ZIL-ASYNC"></a>
 
-### 10.2 非染色无栈异步、串行执行器、取消与 FFI
+### 10.2 无色无栈异步、串行执行器、取消与 FFI
 
 - **完整规范见 [`spec/async.md`](spec/async.md)（§1–§13）**（示例与 Rust/Go 对照见 [`docs/guide/async-guide.md`](docs/guide/async-guide.md)）：
-  - **无栈非染色异步**：函数不写 `async`/`.await`，编译器按函数体与跨包有效签名自动推导“可能挂起”属性；普通不挂起函数使用直接 ABI（零异步开销），可能挂起函数使用可恢复双 ABI 与编译期定长稳定帧，自动固定且不在宿主路径产生隐式堆装箱。
+  - **无栈无色异步**：函数不写 `async`/`.await`，编译器按函数体与跨包有效签名自动推导“可能挂起”属性；普通不挂起函数使用直接 ABI（零异步开销），可能挂起函数使用可恢复双 ABI 与编译期定长稳定帧，自动固定且不在宿主路径产生隐式堆装箱。
   - **禁止挂起边界**：`sync { ... }` 与 `with sync` 显式禁止挂起（`sync {}` 仅保证不挂起，不阻止同步回调重入亦非事务块）；`Drop`、`Linear.abandon`、`defer`、`blocking(...)` 回调与 `extern "C"` 外部函数及回调均不得挂起；`SyncOnly` 值不得跨挂起点存活。
   - **结构化任务与等待**：`go expr` 与 `go@s expr` 启动归属于词法任务域的任务 `Task<@s, T>`（支持 `t.wait()`、`t.cancel() -> T?`、`t.is_ready()`）；退出任务域前自动取消并等待所有未完成子任务静止。`select { ... }` 对多路就绪事件竞速并取消未中标分支。
   - **词法串行执行器（`serial @w { ... }`）**：为具名实例域或词法域按执行片段交接可变访问权，使同域多异步回调无需 `Rc`/`RefCell`/`Mutex` 即可共享修改同域状态；在所有交权边界（挂起、任务完成交付、取消清理、执行器退出）强制核验全交权点借用不变量（含泛型/闭包/容器/不透明/`dyn` 条件域依赖），详见 [`spec/async.md`](spec/async.md) §13。
@@ -536,7 +536,7 @@ ZIL 的全部源语言类型统一归属以下四类形式（完整定义与安�
 | V11 | 接收者补入、符号表、记录/管道/展开与 Native 入口确定；同义前端保持绑定、求值、清理与错误 | `ZIL-SYNTAX`, `ZIL-RECEIVER`, `ZIL-RECORD`, `ZIL-PIPE`, `ZIL-SCRIPT`, `ZIL-TRAIT` |
 | V12 | 稳定追加、分区地址与精确失效；跨 realloc、变体切换与域销毁的旧窗口拒绝 | `ZIL-ACCESS` |
 | V13 | 一般 `Drop`、`Linear.abandon` 与部分构造准确，drop flag 合法；重入清理与漏失败清理拒绝 | `ZIL-CLEANUP` |
-| V14 | 非染色无栈双 ABI、稳定帧、自动固定与任务域等待；`sync`/`SyncOnly` 违规拒绝 | `ZIL-ASYNC` |
+| V14 | 无色无栈双 ABI、稳定帧、自动固定与任务域等待；`sync`/`SyncOnly` 违规拒绝 | `ZIL-ASYNC` |
 | V15 | `go`/`select`/取消静止与 `for` 自动 `close`；未静止提前销毁拒绝 | `ZIL-ASYNC`, `ZIL-CONCURRENCY` |
 | V16 | 共享读、不交写、真实同步与 `Send`/`Share` 迁移；普通原子不授予额外借用权限 | `ZIL-CONCURRENCY` |
 | V17 | 同一已核 LIR 保持布局、清理、指针与同步；双后端 O0/O2 结果一致 | `ZIL-LOWERING` |

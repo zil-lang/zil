@@ -1,6 +1,6 @@
-# ZIL 非染色异步与任务规范（`spec/async.md`）
+# ZIL 无色异步与任务规范（`spec/async.md`）
 
-> 规范版本：**`ZIL-0.10`** · 权威对应：[`_zil_design.md`](../_zil_design.md)（`ZIL-ASYNC` / `ZIL-CONCURRENCY`）、[`spec/scope.md`](scope.md) 与 [`spec/traits.md`](traits.md)。本附件承载 ZIL 无栈非染色异步、挂起推导、双 ABI、稳定帧、任务域、`go`/`select`/`sync`/`with sync`、`for` 自动 `close`、标准库异步原语、运行时与裸机合同、规范判例以及词法串行执行器 `serial @w {}`（§1–§13）；示例与对照见 [`docs/guide/async-guide.md`](../docs/guide/async-guide.md)。
+> 规范版本：**`ZIL-0.10`** · 权威对应：[`_zil_design.md`](../_zil_design.md)（`ZIL-ASYNC` / `ZIL-CONCURRENCY`）、[`spec/scope.md`](scope.md) 与 [`spec/traits.md`](traits.md)。本附件承载 ZIL 无栈无色异步、挂起推导、双 ABI、稳定帧、任务域、`go`/`select`/`sync`/`with sync`、`for` 自动 `close`、标准库异步原语、运行时与裸机合同、规范判例以及词法串行执行器 `serial @w {}`（§1–§13）；示例与对照见 [`docs/guide/async-guide.md`](../docs/guide/async-guide.md)。
 
 ---
 
