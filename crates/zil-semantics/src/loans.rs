@@ -93,6 +93,11 @@ pub struct Loan {
     /// `PoolPut` / `PoolRemove` / `PoolGet` intrinsic (mutating internal pool slots
     /// without overwriting or replacing the `Pool` instance slot itself).
     pub is_pool_mut_intrinsic_arg0: bool,
+    /// When this loan is a single-use receiver borrow (`Rvalue::Ref`) passed directly
+    /// to `IntrinsicOp::VecBorrow` (`v.at(i)` / `v.at_mut(i)`), records the unmodified
+    /// element index local `i` so two `VecBorrow` loans on the same `Vec` with proven
+    /// `i != j` can coexist while still blocking structural mutations and reservations.
+    pub vec_elem_index: Option<Local>,
 }
 
 #[derive(Clone, Debug)]
@@ -111,6 +116,14 @@ pub struct LoanTable {
     loans_by_capture: Vec<BitSet>,
     /// Bitset of loan ids whose `scope_slot.is_some()`.
     scope_slot_loans: BitSet,
+    /// Same-block pure `Rvalue::Reserve` preludes immediately preceding an activated
+    /// `VecBorrow` `Rvalue::Ref`, mapping the reserve `OpLocation` to the resolved index local.
+    /// The reserve loan itself keeps `LoanKind::Reserved` and `vec_elem_index: None`.
+    vec_borrow_reserve_indices: Vec<(OpLocation, Local)>,
+    /// True iff this body contains any `VecBorrow` loan, any indexed loan place,
+    /// or any `Swap` with dynamic `Projection::Index(_)` — gating on-demand linear
+    /// arithmetic re-solving in O(1).
+    has_index_separation_candidate: bool,
 }
 
 pub fn effective_receiver_fields(sigs: &Sigs<'_>, callee: FnId) -> Option<Vec<FieldAccessSpec>> {
@@ -144,6 +157,10 @@ enum ReceiverUse {
     Other,
     Direct(FnId),
     Pool,
+    VecBorrow {
+        block: usize,
+        raw_idx: Local,
+    },
     Pin {
         keeps: usize,
         last: (usize, usize),
@@ -217,6 +234,20 @@ impl ReceiverUses {
                         | IntrinsicOp::PoolRemove
                         | IntrinsicOp::PoolGet { .. },
                     ) => ReceiverUse::Pool,
+                    Callee::Intrinsic(IntrinsicOp::VecBorrow { .. }) if args.len() == 2 => {
+                        match &args[1] {
+                            Operand::Copy(idx_p) | Operand::Move(idx_p) => {
+                                if let Some(raw_idx) = idx_p.as_local()
+                                    && raw_idx != l
+                                {
+                                    ReceiverUse::VecBorrow { block: bi, raw_idx }
+                                } else {
+                                    ReceiverUse::Other
+                                }
+                            }
+                            Operand::Const(_) | Operand::Pooled(_) => ReceiverUse::Other,
+                        }
+                    }
                     Callee::Indirect(_)
                     | Callee::Closure { .. }
                     | Callee::DynSlot { .. }
@@ -257,6 +288,15 @@ impl ReceiverUses {
 
     fn pool_arg0(&self, tmp: Local) -> bool {
         matches!(self.0.get(tmp.index()), Some((2, ReceiverUse::Pool)))
+    }
+
+    fn vec_borrow_arg0(&self, tmp: Local, block_idx: usize) -> Option<Local> {
+        match self.0.get(tmp.index()) {
+            Some((2, ReceiverUse::VecBorrow { block, raw_idx })) if *block == block_idx => {
+                Some(*raw_idx)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -405,6 +445,151 @@ pub(crate) fn extract_scope_slot(
     })
 }
 
+/// Resolves `raw_idx` (used as `args[1]` of a same-block `VecBorrow` call) through at most one
+/// unmodified same-block copy `raw_idx = Copy/Move(orig)` (either before `ref_inst_idx` under
+/// two-phase lowering or after `ref_inst_idx`) and verifies that neither `resolved` nor `raw_idx`
+/// is modified (directly or via indirect deref/addr-of) between the earlier of its copy and
+/// `ref_inst_idx` through the block terminator.
+fn resolve_vec_borrow_index(
+    block: &zil_ir::body::Block,
+    ref_inst_idx: usize,
+    raw_idx: Local,
+    ref_place_root: PlaceRoot,
+) -> Option<Local> {
+    let is_pure_read = |access: PlaceAccess| {
+        matches!(
+            access,
+            PlaceAccess::Copy
+                | PlaceAccess::InspectTag
+                | PlaceAccess::InspectLen
+                | PlaceAccess::Borrow(Mutability::Shared)
+        )
+    };
+    let mut resolved = raw_idx;
+    let mut def_of_raw: Option<usize> = None;
+    for (ii, inst) in block.instructions.iter().enumerate() {
+        let mut touches_raw_mutably = false;
+        for acc in inst.kind.accesses() {
+            if acc.place.root == PlaceRoot::Local(raw_idx) && !is_pure_read(acc.access) {
+                touches_raw_mutably = true;
+                break;
+            }
+        }
+        if !touches_raw_mutably {
+            continue;
+        }
+        if let InstructionKind::Assign {
+            dest,
+            value: Rvalue::Use(Operand::Copy(src) | Operand::Move(src)),
+        } = &inst.kind
+            && dest.as_local() == Some(raw_idx)
+            && let Some(orig) = src.as_local()
+            && def_of_raw.is_none()
+        {
+            resolved = orig;
+            def_of_raw = Some(ii);
+        } else {
+            return None;
+        }
+    }
+    if PlaceRoot::Local(resolved) == ref_place_root {
+        return None;
+    }
+    let check_start = def_of_raw.map_or(ref_inst_idx + 1, |d| d.min(ref_inst_idx));
+    for (ii, inst) in block.instructions.iter().enumerate().skip(check_start) {
+        for acc in inst.kind.accesses() {
+            // Any indirect write/mut-borrow/addr-of through a Deref (other than the VecBorrow Ref itself)
+            // could alias `resolved`/`raw_idx`.
+            if ii != ref_inst_idx && acc.place.first_deref().is_some() && !is_pure_read(acc.access)
+            {
+                return None;
+            }
+            if acc.place.root == PlaceRoot::Local(resolved) {
+                let allowed_copy_move = def_of_raw == Some(ii)
+                    && matches!(acc.access, PlaceAccess::Copy | PlaceAccess::Move);
+                if !allowed_copy_move && !is_pure_read(acc.access) {
+                    return None;
+                }
+            }
+            if raw_idx != resolved && acc.place.root == PlaceRoot::Local(raw_idx) {
+                let allowed_def = def_of_raw == Some(ii) && matches!(acc.access, PlaceAccess::Init);
+                if !allowed_def && !is_pure_read(acc.access) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(resolved)
+}
+
+/// Identifies a same-block pure two-phase `Rvalue::Reserve` prelude immediately preceding
+/// a `VecBorrow` `Rvalue::Ref` at `ref_inst_idx` whose pin dies strictly before `ref_inst_idx`
+/// and whose intervening instructions perform only storage-lifetime markers, pin keeps, or the
+/// pure copy of `resolved` into `raw_idx`.
+fn find_pure_vec_borrow_reserve_prelude(
+    block: &zil_ir::body::Block,
+    ref_inst_idx: usize,
+    ref_place: &Place,
+    raw_idx: Local,
+    resolved: Local,
+    uses: &ReceiverUses,
+) -> Option<usize> {
+    let mut res_match: Option<(usize, Local)> = None;
+    for ii in (0..ref_inst_idx).rev() {
+        if let InstructionKind::Assign {
+            dest,
+            value: Rvalue::Reserve { place, .. },
+        } = &block.instructions[ii].kind
+            && place == ref_place
+            && let Some(pin) = dest.as_local()
+            && uses.is_ghost(pin)
+            && pin != resolved
+            && pin != raw_idx
+        {
+            res_match = Some((ii, pin));
+            break;
+        }
+    }
+    let (res_idx, pin) = res_match?;
+    let mut pin_dead = false;
+    for inst in &block.instructions[(res_idx + 1)..ref_inst_idx] {
+        match &inst.kind {
+            InstructionKind::StorageLive(_) => {}
+            InstructionKind::StorageDead(l) => {
+                if *l == pin {
+                    pin_dead = true;
+                }
+            }
+            InstructionKind::Assign {
+                dest,
+                value: Rvalue::Use(Operand::Copy(src) | Operand::Move(src)),
+            } => {
+                let is_pin_keep = src.as_local() == Some(pin) && dest.as_local().is_some();
+                let is_idx_copy =
+                    dest.as_local() == Some(raw_idx) && src.as_local() == Some(resolved);
+                if !is_pin_keep && !is_idx_copy {
+                    return None;
+                }
+            }
+            InstructionKind::Assign { .. }
+            | InstructionKind::Drop { .. }
+            | InstructionKind::Abandon { .. }
+            | InstructionKind::Swap { .. }
+            | InstructionKind::Replace { .. }
+            | InstructionKind::ScopeEnter(_)
+            | InstructionKind::ScopeExit { .. }
+            | InstructionKind::UnsafeEnter
+            | InstructionKind::UnsafeExit
+            | InstructionKind::SyncEnter
+            | InstructionKind::SyncExit
+            | InstructionKind::SerialEnter { .. }
+            | InstructionKind::SerialExit { .. }
+            | InstructionKind::RegisterDefer { .. } => return None,
+        }
+    }
+    pin_dead.then_some(res_idx)
+}
+
 impl LoanTable {
     pub fn build(body: &Body, tys: &TyTable, sigs: &Sigs<'_>) -> Self {
         let mut region_count = 0u32;
@@ -427,6 +612,8 @@ impl LoanTable {
         let mut task_keys = Vec::new();
         let mut reservations = Vec::new();
         let mut activations = std::collections::HashMap::new();
+        let mut vec_borrow_reserve_indices = Vec::new();
+        let mut has_index_separation_candidate = false;
         let cx = body.cx(tys);
         let uses = std::cell::LazyCell::new(|| ReceiverUses::new(body));
         for (b, block) in body.blocks.iter().enumerate() {
@@ -450,10 +637,17 @@ impl LoanTable {
             for (i, inst) in block.instructions.iter().enumerate() {
                 let (dest_place, value) = match &inst.kind {
                     InstructionKind::Assign { dest, value } => (dest, value),
+                    InstructionKind::Swap { left, right } => {
+                        if left.index_locals().next().is_some()
+                            || right.index_locals().next().is_some()
+                        {
+                            has_index_separation_candidate = true;
+                        }
+                        continue;
+                    }
                     InstructionKind::Drop { .. }
                     | InstructionKind::Abandon { .. }
                     | InstructionKind::Replace { .. }
-                    | InstructionKind::Swap { .. }
                     | InstructionKind::StorageLive(_)
                     | InstructionKind::StorageDead(_)
                     | InstructionKind::ScopeEnter(_)
@@ -623,6 +817,37 @@ impl LoanTable {
                         .collect();
                     activations.insert(b, (i, loans.len(), reserved));
                 }
+                let vec_elem_index = if matches!(value, Rvalue::Ref { .. })
+                    && let Some(tmp) = dest_place.as_local()
+                    && place_ty.is_some_and(|pt| {
+                        matches!(
+                            tys.get(pt),
+                            Some(TyKind::Opaque(zil_ir::body::OpaqueTy::Vec { .. }))
+                        )
+                    })
+                    && let Some(raw_idx) = uses.vec_borrow_arg0(tmp, b)
+                {
+                    let resolved = resolve_vec_borrow_index(block, i, raw_idx, place.root);
+                    if let Some(res_local) = resolved
+                        && let Some(res_idx) = find_pure_vec_borrow_reserve_prelude(
+                            block, i, place, raw_idx, res_local, &uses,
+                        )
+                    {
+                        vec_borrow_reserve_indices.push((
+                            OpLocation {
+                                block: zil_ir::body::BlockId::from_index(b),
+                                instruction: Some(res_idx as u32),
+                            },
+                            res_local,
+                        ));
+                    }
+                    resolved
+                } else {
+                    None
+                };
+                if vec_elem_index.is_some() || place.index_locals().next().is_some() {
+                    has_index_separation_candidate = true;
+                }
                 loans.push(Some(Loan {
                     origin: OpLocation {
                         block: zil_ir::body::BlockId::from_index(b),
@@ -640,6 +865,7 @@ impl LoanTable {
                     scope_slot,
                     is_ref_slot_reserve,
                     is_pool_mut_intrinsic_arg0,
+                    vec_elem_index,
                 }));
             }
         }
@@ -708,7 +934,34 @@ impl LoanTable {
             anchored_loans_by_local,
             loans_by_capture,
             scope_slot_loans,
+            vec_borrow_reserve_indices,
+            has_index_separation_candidate,
         }
+    }
+
+    /// True iff this body has any `VecBorrow` loan, indexed loan place, or indexed `Swap`.
+    #[inline]
+    pub fn has_index_separation_candidate(&self) -> bool {
+        self.has_index_separation_candidate
+    }
+
+    /// Index local for an incoming `VecBorrow` access at `at` (either the activated `Rvalue::Ref`
+    /// or its strictly pure same-block `Rvalue::Reserve` prelude).
+    #[inline]
+    pub fn incoming_vec_elem_idx(&self, at: OpLocation) -> Option<Local> {
+        if let Some(id) = self.created_at(at)
+            && let Some(idx) = self.get(id).and_then(|l| l.vec_elem_index)
+        {
+            return Some(idx);
+        }
+        if !self.vec_borrow_reserve_indices.is_empty() {
+            for &(loc, idx) in &self.vec_borrow_reserve_indices {
+                if loc == at {
+                    return Some(idx);
+                }
+            }
+        }
+        None
     }
 
     /// Number of loan ids including `EXTERNAL` and region parameter pseudo-loans.

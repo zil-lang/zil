@@ -92,8 +92,11 @@ fn main() -> i32 {
                             ptr_scopes: Vec::new(),
                             live_scopes: Vec::new(),
                             merge_parents: Vec::new(),
+                            lin_facts: Vec::new(),
+                            loan_idx_fresh: Vec::new(),
                         })
                         .collect(),
+                    arith_certs: Vec::new(),
                 }
             })
             .collect(),

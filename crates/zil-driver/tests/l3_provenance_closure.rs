@@ -29,6 +29,7 @@ fn verify_wire_roundtrip(module: &Module) -> Result<(), CheckError> {
                 .map(|i| FunctionCertificate {
                     function: FnId::from_index(i),
                     invariants: Vec::new(),
+                    arith_certs: Vec::new(),
                 })
                 .collect(),
         }
@@ -743,6 +744,7 @@ fn raw_wire_scoped_callback_same_root_alias_conflict_is_rejected_by_checker() {
             .map(|i| FunctionCertificate {
                 function: FnId::from_index(i),
                 invariants: Vec::new(),
+                arith_certs: Vec::new(),
             })
             .collect(),
     };

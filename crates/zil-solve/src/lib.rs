@@ -5,9 +5,10 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use zil_ir::body::{
-    BlockId, BlockInvariant, Body, Certificate, FlagClaim, FnId, FunctionCertificate, InitClaim,
-    LoanClaim, Local, Module, NeqClaim, OpLocation, PlaceInit, PtrScopeClaim, ScopeOwnerClaim,
-    Sigs, TagClaim, VariantClaim,
+    ArithGoal, BlockArithCert, BlockId, BlockInvariant, Body, Certificate, FlagClaim, FnId,
+    FunctionCertificate, InitClaim, InstructionKind, LoanClaim, LoanIdxFreshClaim, LoanOrigin,
+    Local, Module, NeqClaim, OpLocation, Place, PlaceInit, PtrScopeClaim, ScopeOwnerClaim, Sigs,
+    TagClaim, VariantClaim,
 };
 use zil_semantics::{BitSet, Kernel, State, Violation};
 
@@ -415,6 +416,48 @@ pub fn solve_function(
     kernel.check_structure().map_err(violation)?;
     let body = kernel.body;
     let (rpo_blocks, block_to_rpo) = compute_rpo(body);
+
+    // Pass 1 (fast path): ordinary solve with linear arithmetic tracking disabled.
+    match solve_function_fast(kernel, id, &rpo_blocks, &block_to_rpo, remaining) {
+        Ok(cert) => Ok(cert),
+        Err(orig_err) => {
+            let can_retry_arith = matches!(
+                orig_err,
+                SolveError::Violation {
+                    violation: Violation {
+                        kind: zil_semantics::ViolationKind::LoanConflict { .. },
+                        ..
+                    },
+                    ..
+                }
+            ) && kernel.loans.has_index_separation_candidate();
+            if !can_retry_arith {
+                return Err(orig_err);
+            }
+            // Pass 2 (on-demand): clean re-solve from entry with checked linear facts
+            // enabled, sharing the remaining budget. If Pass 2 still fails with a
+            // violation, preserve the original Pass-1 diagnostic.
+            match solve_function_with_lin_facts(kernel, id, &rpo_blocks, &block_to_rpo, remaining) {
+                Ok(cert) => Ok(cert),
+                Err(e @ SolveError::ResourceLimit { .. }) => Err(e),
+                Err(SolveError::Violation { .. }) => Err(orig_err),
+            }
+        }
+    }
+}
+
+fn solve_function_fast(
+    kernel: &Kernel<'_>,
+    id: FnId,
+    rpo_blocks: &[BlockId],
+    block_to_rpo: &[usize],
+    remaining: &mut u64,
+) -> Result<FunctionCertificate, SolveError> {
+    let violation = |violation| SolveError::Violation {
+        function: id,
+        violation,
+    };
+    let body = kernel.body;
     let mut entry: Vec<Option<State>> = vec![None; body.blocks.len()];
     entry[0] = Some(kernel.entry_state());
     let mut queued_rpo = BitSet::new(rpo_blocks.len());
@@ -433,13 +476,14 @@ pub fn solve_function(
                 .checked_sub(1)
                 .ok_or(SolveError::ResourceLimit { function: id })?;
             kernel
-                .instruction(
+                .instruction_with_lin_facts(
                     &mut state,
                     &inst.kind,
                     OpLocation {
                         block: b,
                         instruction: Some(i as u32),
                     },
+                    false,
                 )
                 .map_err(violation)?;
         }
@@ -447,13 +491,14 @@ pub fn solve_function(
             .checked_sub(1)
             .ok_or(SolveError::ResourceLimit { function: id })?;
         let successors = kernel
-            .terminator(
+            .terminator_with_lin_facts(
                 state,
                 &block.terminator,
                 OpLocation {
                     block: b,
                     instruction: None,
                 },
+                false,
             )
             .map_err(violation)?;
         for (_, target, s) in successors {
@@ -490,7 +535,313 @@ pub fn solve_function(
     Ok(FunctionCertificate {
         function: id,
         invariants,
+        arith_certs: Vec::new(),
     })
+}
+
+#[cold]
+#[inline(never)]
+fn solve_function_with_lin_facts(
+    kernel: &Kernel<'_>,
+    id: FnId,
+    rpo_blocks: &[BlockId],
+    block_to_rpo: &[usize],
+    remaining: &mut u64,
+) -> Result<FunctionCertificate, SolveError> {
+    let violation = |violation| SolveError::Violation {
+        function: id,
+        violation,
+    };
+    let body = kernel.body;
+    let mut entry: Vec<Option<State>> = vec![None; body.blocks.len()];
+    entry[0] = Some(kernel.entry_state());
+    let mut queued_rpo = BitSet::new(rpo_blocks.len());
+    if !rpo_blocks.is_empty() {
+        queued_rpo.insert(0);
+    }
+    let mut block_arith_certs: Vec<Vec<BlockArithCert>> = vec![Vec::new(); body.blocks.len()];
+    while let Some(rank) = queued_rpo.first_set() {
+        queued_rpo.remove(rank);
+        let b = rpo_blocks[rank];
+        let Some(mut state) = entry[b.index()].clone() else {
+            continue;
+        };
+        // Replace any stale certificates from an earlier worklist visit of `b`.
+        block_arith_certs[b.index()].clear();
+        let block = &body.blocks[b.index()];
+        for (i, inst) in block.instructions.iter().enumerate() {
+            *remaining = remaining
+                .checked_sub(1)
+                .ok_or(SolveError::ResourceLimit { function: id })?;
+            let loc = OpLocation {
+                block: b,
+                instruction: Some(i as u32),
+            };
+            let pre_state = state.has_lin_facts().then(|| state.clone());
+            if let Err(v) = kernel.instruction_with_lin_facts(&mut state, &inst.kind, loc, true) {
+                if let (
+                    zil_semantics::ViolationKind::LoanConflict { place, loan },
+                    Some(mut clean_state),
+                ) = (&v.kind, pre_state)
+                {
+                    if try_synthesize_disjointness_certs(
+                        kernel,
+                        id,
+                        &mut clean_state,
+                        b,
+                        i as u32,
+                        place,
+                        *loan,
+                        Some(&inst.kind),
+                        &mut block_arith_certs[b.index()],
+                        remaining,
+                    )? {
+                        state = clean_state;
+                        kernel
+                            .instruction_with_lin_facts(&mut state, &inst.kind, loc, true)
+                            .map_err(violation)?;
+                    } else {
+                        return Err(violation(v));
+                    }
+                } else {
+                    return Err(violation(v));
+                }
+            }
+        }
+        *remaining = remaining
+            .checked_sub(1)
+            .ok_or(SolveError::ResourceLimit { function: id })?;
+        let term_loc = OpLocation {
+            block: b,
+            instruction: None,
+        };
+        let pre_term_state = state.has_lin_facts().then(|| state.clone());
+        let successors =
+            match kernel.terminator_with_lin_facts(state, &block.terminator, term_loc, true) {
+                Ok(s) => s,
+                Err(v) => {
+                    if let (
+                        zil_semantics::ViolationKind::LoanConflict { place, loan },
+                        Some(mut clean_state),
+                    ) = (&v.kind, pre_term_state)
+                    {
+                        if try_synthesize_disjointness_certs(
+                            kernel,
+                            id,
+                            &mut clean_state,
+                            b,
+                            block.instructions.len() as u32,
+                            place,
+                            *loan,
+                            None,
+                            &mut block_arith_certs[b.index()],
+                            remaining,
+                        )? {
+                            kernel
+                                .terminator_with_lin_facts(
+                                    clean_state,
+                                    &block.terminator,
+                                    term_loc,
+                                    true,
+                                )
+                                .map_err(violation)?
+                        } else {
+                            return Err(violation(v));
+                        }
+                    } else {
+                        return Err(violation(v));
+                    }
+                }
+            };
+        for (_, target, s) in successors {
+            let Some(s) = s else { continue };
+            let slot = &mut entry[target.index()];
+            let changed = match slot {
+                None => {
+                    *slot = Some(s);
+                    true
+                }
+                Some(old) => old.join_with_changed(&s),
+            };
+            if changed {
+                let target_rank = block_to_rpo[target.index()];
+                if target_rank < rpo_blocks.len() {
+                    queued_rpo.insert(target_rank);
+                }
+            }
+        }
+    }
+    let certified = certified_blocks(body);
+    let invariants = entry
+        .iter()
+        .enumerate()
+        .filter(|(i, s)| certified[*i] && s.is_some())
+        .map(|(i, s)| {
+            invariant(
+                kernel,
+                BlockId::from_index(i),
+                s.as_ref().expect("filtered"),
+            )
+        })
+        .collect();
+    let mut arith_certs = Vec::new();
+    for (bi, certs) in block_arith_certs.into_iter().enumerate() {
+        if entry[bi].is_some() {
+            arith_certs.extend(certs);
+        }
+    }
+    Ok(FunctionCertificate {
+        function: id,
+        invariants,
+        arith_certs,
+    })
+}
+
+/// Lazily synthesizes `BlockArithCert` refutation witnesses for distinct integer
+/// index pairs when a `LoanConflict` occurs in Pass 2 and checked linear facts
+/// are in scope. Prioritizes the exact conflicting index locals first so emitted
+/// certificates are minimal and never miss target pairs under the cap.
+#[allow(clippy::too_many_arguments)]
+fn try_synthesize_disjointness_certs(
+    kernel: &Kernel<'_>,
+    fn_id: FnId,
+    state: &mut State,
+    block: BlockId,
+    instruction: u32,
+    conflict_place: &Place,
+    conflict_loan_loc: OpLocation,
+    inst_kind: Option<&InstructionKind>,
+    out_certs: &mut Vec<BlockArithCert>,
+    remaining: &mut u64,
+) -> Result<bool, SolveError> {
+    let try_pair = |a: Local,
+                    b: Local,
+                    state: &mut State,
+                    out_certs: &mut Vec<BlockArithCert>,
+                    remaining: &mut u64|
+     -> Result<bool, SolveError> {
+        if a == b || out_certs.len() >= 32 {
+            return Ok(false);
+        }
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        if state.neq.get(&(lo, hi)).is_some() {
+            return Ok(false);
+        }
+        *remaining = remaining
+            .checked_sub(1)
+            .ok_or(SolveError::ResourceLimit { function: fn_id })?;
+        let premises = state.sorted_lin_facts();
+        let candidates = [
+            ArithGoal::Lt {
+                left: lo,
+                right: hi,
+            },
+            ArithGoal::Lt {
+                left: hi,
+                right: lo,
+            },
+            ArithGoal::Neq {
+                left: lo,
+                right: hi,
+            },
+        ];
+        for goal in candidates {
+            if let Some(weights) = zil_semantics::synthesize_refutation(&premises, goal) {
+                let cert = BlockArithCert {
+                    block,
+                    instruction,
+                    goal,
+                    weights,
+                };
+                if let Ok(steps) = kernel.apply_arith_cert(state, &cert) {
+                    *remaining = remaining
+                        .checked_sub(steps)
+                        .ok_or(SolveError::ResourceLimit { function: fn_id })?;
+                    out_certs.push(cert);
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    };
+
+    // 1. Targeted priority pairs from the exact conflicting access & loan.
+    let mut lhs_idxs: Vec<Local> = conflict_place.index_locals().collect();
+    let created_loc = OpLocation {
+        block,
+        instruction: inst_kind.map(|_| instruction),
+    };
+    if let Some(idx) = kernel.loans.incoming_vec_elem_idx(created_loc) {
+        lhs_idxs.push(idx);
+    }
+    let mut rhs_idxs: Vec<Local> = Vec::new();
+    if let Some(lid) = kernel.loans.resolve(LoanOrigin::At(conflict_loan_loc))
+        && let Some(loan) = kernel.loans.get(lid)
+    {
+        if let Some(idx) = loan.vec_elem_index {
+            rhs_idxs.push(idx);
+        }
+        rhs_idxs.extend(loan.place.index_locals());
+    }
+    let mut priority_pairs: Vec<(Local, Local)> = Vec::new();
+    for &a in &lhs_idxs {
+        for &b in &rhs_idxs {
+            if a != b {
+                let pair = if a <= b { (a, b) } else { (b, a) };
+                if !priority_pairs.contains(&pair) {
+                    priority_pairs.push(pair);
+                }
+            }
+        }
+    }
+    if let Some(InstructionKind::Swap { left, right }) = inst_kind {
+        for a in left.index_locals() {
+            for b in right.index_locals() {
+                if a != b {
+                    let pair = if a <= b { (a, b) } else { (b, a) };
+                    if !priority_pairs.contains(&pair) {
+                        priority_pairs.push(pair);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut derived_any = false;
+    for (a, b) in priority_pairs {
+        if try_pair(a, b, state, out_certs, remaining)? {
+            derived_any = true;
+        }
+    }
+    if derived_any {
+        return Ok(true);
+    }
+
+    // 2. Fallback: bounded scan over distinct integer locals appearing in `state.arith`.
+    let mut locals: Vec<Local> = Vec::new();
+    if let Some(aux) = state.arith.as_deref() {
+        for (lf, _) in aux.lin_facts.iter() {
+            for t in &lf.terms {
+                if !locals.contains(&t.local) {
+                    locals.push(t.local);
+                }
+            }
+        }
+    }
+    locals.sort();
+    let mut added_here = 0usize;
+    for ai in 0..locals.len() {
+        for bi in (ai + 1)..locals.len() {
+            if added_here >= 8 || out_certs.len() >= 32 {
+                return Ok(derived_any);
+            }
+            if try_pair(locals[ai], locals[bi], state, out_certs, remaining)? {
+                derived_any = true;
+                added_here += 1;
+            }
+        }
+    }
+    Ok(derived_any)
 }
 
 /// Renders a kernel state as claims over IR places. `Maybe` is the default
@@ -508,6 +859,25 @@ pub fn invariant(kernel: &Kernel<'_>, block: BlockId, state: &State) -> BlockInv
             InitClaim::Maybe => {}
         }
     }
+    let (lin_facts, loan_idx_fresh) = if state.arith.is_some() {
+        (
+            state
+                .sorted_lin_facts()
+                .into_iter()
+                .map(|f| f.to_claim())
+                .collect(),
+            state
+                .loan_idx_fresh_entries()
+                .into_iter()
+                .map(|(loan_id, idx)| LoanIdxFreshClaim {
+                    loan: kernel.loans.origin(loan_id),
+                    index: idx,
+                })
+                .collect(),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
     BlockInvariant {
         block,
         init,
@@ -552,6 +922,8 @@ pub fn invariant(kernel: &Kernel<'_>, block: BlockId, state: &State) -> BlockInv
                 right: *right,
             })
             .collect(),
+        lin_facts,
+        loan_idx_fresh,
         scope_owners: state
             .scope_owners
             .iter()

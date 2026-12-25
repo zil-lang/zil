@@ -308,6 +308,14 @@ impl<K: Eq + Clone, V: Eq + Clone> MustFacts<K, V> {
         self.entries.retain(|(k, v)| keep(k, v));
     }
     #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    #[inline]
     pub fn remove(&mut self, key: &K) {
         self.entries.retain(|(k, _)| k != key);
     }
@@ -498,6 +506,14 @@ impl Carries {
     pub fn locals(&self) -> usize {
         self.sets.len()
     }
+    /// Returns `true` iff any local (optionally excluding `skip_local`) currently carries `loan`.
+    #[inline]
+    pub fn carries_loan_except(&self, loan: usize, skip_local: Option<Local>) -> bool {
+        let skip = skip_local.map(Local::index);
+        self.non_empty
+            .iter()
+            .any(|l| Some(l) != skip && self.sets[l].contains(loan))
+    }
     /// Every loan carried by any local.
     pub fn all(&self) -> BitSet {
         let mut out = BitSet::new(self.loans);
@@ -559,6 +575,35 @@ impl Carries {
     }
 }
 
+/// Intra-block boolean linear comparison facts `(on_true_ineqs, on_false_ineqs)`.
+/// Up to two inequalities per branch so equality (`a == b`) records both `a - b <= 0` and `b - a <= 0`.
+pub type LinCondPair = (
+    [Option<crate::arith_cert::LinearIneq>; 2],
+    [Option<crate::arith_cert::LinearIneq>; 2],
+);
+
+/// On-demand checked arithmetic and indexed-loan freshness state, heap-allocated ONLY
+/// when linear arithmetic tracking is active or an indexed loan is live.
+/// Combining both under a single nullable pointer keeps `State` growth to 8 bytes and
+/// reduces every fast-path clone/drop/join/leq check to a single null-pointer test.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ArithAuxState {
+    /// Canonical checked integer linear inequalities (`sum c_k x_k <= rhs`) holding on every path.
+    pub lin_facts: MustFacts<crate::arith_cert::LinearIneq, ()>,
+    /// Intra-block transient boolean comparison facts for linear inequalities.
+    pub lin_conds: MustFacts<Local, LinCondPair>,
+    /// Live indexed loan ids (`VecBorrow` or `Place::Index`) paired with their captured
+    /// index local whose value has NOT been modified since loan creation.
+    pub loan_idx_fresh: MustFacts<(usize, Local), ()>,
+}
+
+impl ArithAuxState {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.lin_facts.is_empty() && self.lin_conds.is_empty() && self.loan_idx_fresh.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct State {
     pub init: InitState,
@@ -573,6 +618,8 @@ pub struct State {
     /// Intra-block boolean comparison facts: `cond` equals `(a != b)` if `on_true`,
     /// or `(a == b)` if `!on_true` (transient; not part of certificate claims).
     pub neq_conds: MustFacts<Local, (Local, Local, bool)>,
+    /// On-demand checked linear arithmetic and indexed-loan freshness (`None` on ordinary fast path).
+    pub arith: Option<Box<ArithAuxState>>,
     /// Flow-sensitive scope ownership: `place` owns compile-time scope identity `rho` (`zil_scope.md §3.4`).
     pub scope_owners: MustFacts<Place, zil_ir::body::ScopeIdentity>,
     /// Flow-sensitive scope pointer / derived-borrow provenance: `local` depends on `rho` (`zil_scope.md §3.4, §4.2`).
@@ -596,6 +643,7 @@ impl State {
             flags: MustFacts::default(),
             neq: MustFacts::default(),
             neq_conds: MustFacts::default(),
+            arith: None,
             scope_owners: MustFacts::default(),
             ptr_scopes: MustFacts::default(),
             live_scopes: MustFacts::default(),
@@ -603,6 +651,107 @@ impl State {
             carries: Carries::empty(locals, loans),
         }
     }
+
+    #[cold]
+    pub fn insert_lin_fact(&mut self, fact: crate::arith_cert::LinearIneq) {
+        let aux = self
+            .arith
+            .get_or_insert_with(|| Box::new(ArithAuxState::default()));
+        if aux.lin_facts.get(&fact).is_some() {
+            return;
+        }
+        if aux.lin_facts.len() < crate::arith_cert::MAX_LIN_FACTS {
+            aux.lin_facts.insert(fact, ());
+        }
+    }
+
+    #[cold]
+    pub fn insert_lin_cond(&mut self, local: Local, cond: LinCondPair) {
+        self.arith
+            .get_or_insert_with(|| Box::new(ArithAuxState::default()))
+            .lin_conds
+            .insert(local, cond);
+    }
+
+    #[inline]
+    pub fn has_lin_facts(&self) -> bool {
+        self.arith
+            .as_deref()
+            .is_some_and(|a| !a.lin_facts.is_empty())
+    }
+
+    pub fn sorted_lin_facts(&self) -> Vec<crate::arith_cert::LinearIneq> {
+        let mut out: Vec<_> = self
+            .arith
+            .as_deref()
+            .map(|a| a.lin_facts.iter().map(|(f, _)| f.clone()).collect())
+            .unwrap_or_default();
+        out.sort();
+        out
+    }
+
+    #[cold]
+    pub fn insert_loan_idx_fresh(&mut self, loan_id: usize, idx: Local) {
+        self.arith
+            .get_or_insert_with(|| Box::new(ArithAuxState::default()))
+            .loan_idx_fresh
+            .insert((loan_id, idx), ());
+    }
+
+    #[inline]
+    pub fn is_loan_idx_fresh(&self, loan_id: usize, idx: Local) -> bool {
+        self.arith
+            .as_deref()
+            .is_some_and(|a| a.loan_idx_fresh.get(&(loan_id, idx)).is_some())
+    }
+
+    pub fn loan_idx_fresh_entries(&self) -> Vec<(usize, Local)> {
+        self.arith
+            .as_deref()
+            .map(|a| {
+                a.loan_idx_fresh
+                    .iter()
+                    .map(|(&(id, idx), _)| (id, idx))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[cold]
+    fn join_arith_cold(&mut self, other: &State) -> bool {
+        let Some(aux_self) = &mut self.arith else {
+            return false;
+        };
+        let mut changed = false;
+        if let Some(aux_other) = &other.arith {
+            changed |= aux_self.lin_facts.meet_with_changed(&aux_other.lin_facts);
+            changed |= aux_self.lin_conds.meet_with_changed(&aux_other.lin_conds);
+            changed |= aux_self
+                .loan_idx_fresh
+                .meet_with_changed(&aux_other.loan_idx_fresh);
+            if aux_self.is_empty() {
+                self.arith = None;
+            }
+        } else {
+            if !aux_self.is_empty() {
+                changed = true;
+            }
+            self.arith = None;
+        }
+        changed
+    }
+
+    #[cold]
+    fn leq_arith_cold(&self, other: &ArithAuxState) -> bool {
+        match self.arith.as_deref() {
+            None => other.lin_facts.is_empty() && other.loan_idx_fresh.is_empty(),
+            Some(a) => {
+                a.lin_facts.covers(&other.lin_facts)
+                    && a.loan_idx_fresh.covers(&other.loan_idx_fresh)
+            }
+        }
+    }
+
     pub fn join_with(&mut self, other: &State) {
         self.join_with_changed(other);
     }
@@ -622,6 +771,9 @@ impl State {
         changed |= self.flags.meet_with_changed(&other.flags);
         changed |= self.neq.meet_with_changed(&other.neq);
         changed |= self.neq_conds.meet_with_changed(&other.neq_conds);
+        if self.arith.is_some() {
+            changed |= self.join_arith_cold(other);
+        }
         changed |= self.scope_owners.meet_with_changed(&other.scope_owners);
         changed |= self.ptr_scopes.meet_with_changed(&other.ptr_scopes);
         changed |= self.live_scopes.meet_with_changed(&other.live_scopes);
@@ -637,6 +789,10 @@ impl State {
             && self.tags.covers(&other.tags)
             && self.flags.covers(&other.flags)
             && self.neq.covers(&other.neq)
+            && match other.arith.as_deref() {
+                None => true,
+                Some(b) => self.leq_arith_cold(b),
+            }
             && self.scope_owners.covers(&other.scope_owners)
             && self.ptr_scopes.covers(&other.ptr_scopes)
             && self.live_scopes.covers(&other.live_scopes)

@@ -874,6 +874,7 @@ fn raw_wire_unannotated_lending_and_region_escape_verified_independently() {
             FunctionCertificate {
                 function: FnId(1),
                 invariants: Vec::new(),
+                arith_certs: Vec::new(),
             },
         ],
     };
@@ -896,6 +897,7 @@ fn raw_wire_unannotated_lending_and_region_escape_verified_independently() {
             functions: vec![FunctionCertificate {
                 function: FnId(0),
                 invariants: Vec::new(),
+                arith_certs: Vec::new(),
             }],
         },
         CheckBudget { steps: 100_000 },

@@ -649,10 +649,12 @@ fn raw_wire_forged_owned_dyn_context_bypass_is_rejected_by_checker() {
             zil_ir::body::FunctionCertificate {
                 function: FnId(0),
                 invariants: Vec::new(),
+                arith_certs: Vec::new(),
             },
             zil_ir::body::FunctionCertificate {
                 function: FnId(1),
                 invariants: Vec::new(),
+                arith_certs: Vec::new(),
             },
         ],
     };
@@ -1079,10 +1081,12 @@ fn raw_wire_valid_cert_forged_exclusive_provider_in_shared_context_rejected() {
             FunctionCertificate {
                 function: FnId(0),
                 invariants: Vec::new(),
+                arith_certs: Vec::new(),
             },
             FunctionCertificate {
                 function: FnId(1),
                 invariants: Vec::new(),
+                arith_certs: Vec::new(),
             },
         ],
     };
@@ -1626,10 +1630,12 @@ fn raw_wire_forged_dyn_lifetime_return_attacks_rejected() {
             FunctionCertificate {
                 function: FnId(0),
                 invariants: Vec::new(),
+                arith_certs: Vec::new(),
             },
             FunctionCertificate {
                 function: FnId(1),
                 invariants: Vec::new(),
+                arith_certs: Vec::new(),
             },
         ],
     };
