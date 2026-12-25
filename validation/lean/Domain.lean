@@ -2,6 +2,7 @@ import Lean.Elab.Command
 import Lean.Util.CollectAxioms
 import Domain.Boundaries
 import Domain.Teardown
+import Domain.Compact
 
 -- 在 validation/lean 中执行 lake build，工具链由 lean-toolchain 固定，无第三方依赖。
 -- 依据 ZIL-0.10 spec/scope.md §§3–5、7–10。模型使用已解析的域身份和显式借用终点。
@@ -12,6 +13,7 @@ import Domain.Teardown
 -- Borrow 证明共享借用期间的字段稳定和独占访问，Teardown 证明分步释放对保留根不可见。
 -- 对照 crates/zil-semantics/src/transfer.rs、borrow.rs。尚未证明 Rust 检查器与本演算的对应。
 -- 证明限于顺序执行。显式清理前须结束任务，用户析构体、异步调度、裸指针和 FFI 不在模型内。
+-- Compact 单独核验紧凑偏移计算，保留基址、分配器实现和 LLVM 降低仍需独立验证。
 open ZIL.Domain
 
 -- Check all imported domain theorems, including private examples, on every clean build.
@@ -33,5 +35,6 @@ run_cmd do
 #print axioms memorySafety
 #print axioms frozen
 #print axioms teardownSafety
+#print axioms Compact.compactSafety
 #print axioms Examples.ringSafe
 #print axioms Examples.nestedSafe
