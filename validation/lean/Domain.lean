@@ -5,6 +5,7 @@ import Domain.Parallel
 import Domain.Quiescence
 import Domain.Finalization
 import Domain.Scoped
+import Domain.ScopedExample
 import Domain.Teardown
 import Domain.Compact
 
@@ -50,6 +51,9 @@ run_cmd do
 #print axioms Scoped.scopeSafety
 #print axioms Scoped.safeCore
 #print axioms Scoped.contractRequired
+#print axioms Scoped.Example.allSchedules
+#print axioms Scoped.Example.earlyReleaseRejected
+#print axioms Scoped.Example.cancellation
 #print axioms Cleanup.exitSafety
 #print axioms Cleanup.duringDrop
 #print axioms Async.suspensionSafety
