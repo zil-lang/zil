@@ -824,6 +824,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                     host_ty,
                                     m.params.clone(),
                                     m.result,
+                                    m.requires_trust,
                                 )
                             })
                         })
@@ -882,14 +883,32 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                     self_ty,
                                     m.params.clone(),
                                     m.result,
+                                    m.requires_trust,
                                 )
                             })
                         })
                     } else {
                         None
                     };
-                    if let Some((tr_ref, tr_args, self_ty, m_params, m_result)) = found_static_trait
+                    if let Some((
+                        tr_ref,
+                        tr_args,
+                        self_ty,
+                        m_params,
+                        m_result,
+                        m_requires_trust,
+                    )) = found_static_trait
                     {
+                        if m_requires_trust && self.in_unsafe == 0 {
+                            self.error(
+                                diag::TRUST_REQUIRED,
+                                span,
+                                format!(
+                                    "`{}.{mname}` requires `with trust` and must be called inside a `trust {{ ... }}` block",
+                                    host_path.join(".")
+                                ),
+                            );
+                        }
                         if arguments.len() != m_params.len() {
                             self.error(
                                 diag::CALL_ARITY,
@@ -939,6 +958,15 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     for entailed in closure {
                         let tr = self.items.trait_decl(entailed.trait_ref);
                         if let Some(m) = tr.methods.iter().find(|m| m.name == *method_name) {
+                            if m.requires_trust && self.in_unsafe == 0 {
+                                self.error(
+                                    diag::TRUST_REQUIRED,
+                                    span,
+                                    format!(
+                                        "`{param_name}.{method_name}` requires `with trust` and must be called inside a `trust {{ ... }}` block"
+                                    ),
+                                );
+                            }
                             if arguments.len() != m.params.len() {
                                 self.error(
                                     diag::CALL_ARITY,

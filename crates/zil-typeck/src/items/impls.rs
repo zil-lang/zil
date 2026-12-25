@@ -560,6 +560,14 @@ pub(super) fn collect_linear_impl<'a>(
         ));
         return;
     }
+    if decls::contract_has_trust(f.with_contract.as_ref()) {
+        diags.push(diag::error(
+            diag::TYPE_MISMATCH,
+            f.span,
+            "`Linear.abandon` cannot declare `with trust` because unwind/abandon cleanup runs implicitly",
+        ));
+    }
+    let sync_only = decls::contract_has_sync(f.with_contract.as_ref());
     items.adts[target_adt.0 as usize].is_linear = true;
     let abandon_name = format!("{}.$abandon", items.adts[target_adt.0 as usize].name);
     items.fns.push(FnDecl {
@@ -581,7 +589,7 @@ pub(super) fn collect_linear_impl<'a>(
         resume_mode: zil_ir::body::ResumeMode::Local,
         state_contracts: Vec::new(),
         requires_trust: false,
-        sync_only: false,
+        sync_only,
         result_scope_param: None,
         placing_scope_params: Vec::new(),
         task_scope_params: Vec::new(),

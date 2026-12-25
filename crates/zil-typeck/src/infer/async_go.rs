@@ -257,7 +257,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     )
             );
             let diag_start = self.diags.len();
+            let saved_unsafe = self.in_unsafe;
+            self.in_unsafe = 0;
             let inferred = self.infer(expr);
+            self.in_unsafe = saved_unsafe;
             if is_wait_call {
                 for d in &mut self.diags[diag_start..] {
                     if d.code == diag::UNKNOWN_FIELD || d.code == "E-UNSUPPORTED" {
@@ -1059,6 +1062,17 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             return self.err_expr(span);
         };
         let f_decl = self.items.func(fn_ref);
+        if f_decl.requires_trust {
+            let fname = f_decl.name.clone();
+            self.error(
+                diag::TRUST_REQUIRED,
+                fn_arg.span,
+                format!(
+                    "`task.try_reserve` cannot reserve `with trust` function `{fname}`; wrap it in a safe function containing an explicit `trust {{ ... }}` block"
+                ),
+            );
+            return self.err_expr(span);
+        }
         let generic_count = f_decl.generics.len();
         let mut type_args = Vec::with_capacity(generic_count);
         if let Some(explicit) = explicit_type_args {
@@ -1148,6 +1162,17 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         arguments: &[ast::Argument],
         span: Span,
     ) -> Expr {
+        if self.items.func(target_fn).requires_trust {
+            let fname = self.items.func(target_fn).name.clone();
+            self.error(
+                diag::TRUST_REQUIRED,
+                span,
+                format!(
+                    "cannot start reserved task targeting `with trust` function `{fname}`; wrap it in a safe function containing an explicit `trust {{ ... }}` block"
+                ),
+            );
+            return self.err_expr(span);
+        }
         if arguments.len() != params.len() {
             self.error(
                 diag::CALL_ARITY,
