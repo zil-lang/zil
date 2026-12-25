@@ -1159,7 +1159,7 @@ impl<'a> FnEmitter<'a> {
                 }
                 Ok(())
             }
-            Rvalue::Ref { place, .. } => {
+            Rvalue::Ref { place, .. } | Rvalue::Reserve { place, .. } => {
                 // Compact `dyn Trait@p` (`{ i32/i16, ptr }`) borrowed as `dyn Trait^`/`~` (`{ ptr, ptr }`):
                 // resolve field 0 (offset) against the compact arena base and preserve field 1 (vtable).
                 if let Some((&Projection::CompactDeref(arena_local), prefix_projs)) =

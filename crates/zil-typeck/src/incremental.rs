@@ -2690,6 +2690,10 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                 mutability: *mutability,
                 place: self.remap_place(place)?,
             },
+            Rvalue::Reserve { region, place } => Rvalue::Reserve {
+                region: *region,
+                place: self.remap_place(place)?,
+            },
             Rvalue::AddrOf { write, place } => Rvalue::AddrOf {
                 write: *write,
                 place: self.remap_place(place)?,

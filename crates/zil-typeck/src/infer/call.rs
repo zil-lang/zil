@@ -1235,6 +1235,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 kind: ExprKind::Borrow {
                                     mutable: false,
                                     place: Box::new(derefed),
+                                    two_phase: false,
                                 },
                                 ty: sh_ty,
                                 span: object.span,
@@ -1255,6 +1256,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             kind: ExprKind::Borrow {
                                 mutable: needs_mut,
                                 place: Box::new(receiver.clone()),
+                                two_phase: needs_mut,
                             },
                             ty: ref_ty,
                             span: object.span,
@@ -1405,6 +1407,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 kind: ExprKind::Borrow {
                                     mutable: needs_mut,
                                     place: Box::new(derefed),
+                                    two_phase: needs_mut,
                                 },
                                 ty: ref_ty,
                                 span: object.span,
@@ -1425,6 +1428,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             kind: ExprKind::Borrow {
                                 mutable: needs_mut,
                                 place: Box::new(receiver.clone()),
+                                two_phase: needs_mut,
                             },
                             ty: ref_ty,
                             span: object.span,
@@ -1666,6 +1670,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                             ty: bt,
                                             span,
                                         }),
+                                        two_phase: false,
                                     },
                                     ty: shared_v_ty,
                                     span,
@@ -1895,6 +1900,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 kind: ExprKind::Borrow {
                                     mutable: needs_mut,
                                     place: Box::new(derefed),
+                                    two_phase: needs_mut,
                                 },
                                 ty: ref_ty,
                                 span: object.span,
@@ -1915,6 +1921,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             kind: ExprKind::Borrow {
                                 mutable: needs_mut,
                                 place: Box::new(receiver.clone()),
+                                two_phase: needs_mut,
                             },
                             ty: ref_ty,
                             span: object.span,
@@ -2017,6 +2024,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                     kind: ExprKind::Borrow {
                                         mutable: false,
                                         place: Box::new(derefed),
+                                        two_phase: false,
                                     },
                                     ty: sh_ty,
                                     span: object.span,
@@ -2087,6 +2095,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 kind: ExprKind::Borrow {
                                     mutable: false,
                                     place: Box::new(derefed),
+                                    two_phase: false,
                                 },
                                 ty: sh_ty,
                                 span: object.span,
@@ -2140,6 +2149,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 kind: ExprKind::Borrow {
                                     mutable: false,
                                     place: Box::new(derefed),
+                                    two_phase: false,
                                 },
                                 ty: sh_ty,
                                 span: object.span,
@@ -2286,6 +2296,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         kind: ExprKind::Borrow {
                             mutable: is_mut,
                             place: Box::new(derefed),
+                            two_phase: false,
                         },
                         ty: seq_ref_ty,
                         span,
@@ -2357,6 +2368,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         kind: ExprKind::Borrow {
                             mutable: is_mut,
                             place: Box::new(elem_place),
+                            two_phase: false,
                         },
                         ty: elem_ref_ty,
                         span,
@@ -3132,6 +3144,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             kind: ExprKind::Borrow {
                                 mutable,
                                 place: Box::new(deref_expr),
+                                two_phase: mutable,
                             },
                             ty: borrow_ty,
                             span: object.span,
@@ -3149,6 +3162,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             kind: ExprKind::Borrow {
                                 mutable,
                                 place: Box::new(receiver),
+                                two_phase: mutable,
                             },
                             ty: borrow_ty,
                             span: object.span,
@@ -3246,6 +3260,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             kind: ExprKind::Borrow {
                                 mutable,
                                 place: Box::new(deref_expr),
+                                two_phase: mutable,
                             },
                             ty: borrow_ty,
                             span: object.span,
@@ -3263,6 +3278,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             kind: ExprKind::Borrow {
                                 mutable,
                                 place: Box::new(receiver),
+                                two_phase: mutable,
                             },
                             ty: borrow_ty,
                             span: object.span,
@@ -3407,7 +3423,16 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 mutable,
                                 pointee: self_ty,
                             });
-                            self.coerce_arg(receiver, want_ref, object.span)
+                            let mut coerced = self.coerce_arg(receiver, want_ref, object.span);
+                            if let ExprKind::Borrow {
+                                mutable: true,
+                                two_phase,
+                                ..
+                            } = &mut coerced.kind
+                            {
+                                *two_phase = true;
+                            }
+                            coerced
                         } else if let TyData::ScopePtr { scope, addr, .. } =
                             *self.types.data(rec_ty)
                         {
@@ -3430,6 +3455,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 kind: ExprKind::Borrow {
                                     mutable,
                                     place: Box::new(deref_expr),
+                                    two_phase: mutable,
                                 },
                                 ty: borrow_ty,
                                 span: object.span,
@@ -3447,6 +3473,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 kind: ExprKind::Borrow {
                                     mutable,
                                     place: Box::new(receiver),
+                                    two_phase: mutable,
                                 },
                                 ty: borrow_ty,
                                 span: object.span,
@@ -3686,6 +3713,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         kind: ExprKind::Borrow {
                             mutable,
                             place: Box::new(receiver),
+                            two_phase: mutable,
                         },
                         ty: borrow_ty,
                         span: object.span,
@@ -3694,7 +3722,16 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     receiver
                 };
                 let mut args = Vec::with_capacity(m_params.len());
-                args.push(self.coerce_arg(rec_expr, expected_self, object.span));
+                let mut coerced_rec = self.coerce_arg(rec_expr, expected_self, object.span);
+                if let ExprKind::Borrow {
+                    mutable: true,
+                    two_phase,
+                    ..
+                } = &mut coerced_rec.kind
+                {
+                    *two_phase = true;
+                }
+                args.push(coerced_rec);
                 for (a, pt) in arguments.iter().zip(&m_params[1..]) {
                     let expected = self.types.subst_with_self(*pt, &full_subst, self_ty);
                     let expected = self.normalize(expected);
@@ -3795,6 +3832,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     kind: ExprKind::Borrow {
                         mutable,
                         place: Box::new(deref_expr),
+                        two_phase: mutable,
                     },
                     ty: borrow_ty,
                     span: cspan,

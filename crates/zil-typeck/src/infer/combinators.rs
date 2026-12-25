@@ -1096,6 +1096,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                                     ty: ok_ty,
                                                     span,
                                                 }),
+                                                two_phase: false,
                                             },
                                             ty: ref_ty,
                                             span,

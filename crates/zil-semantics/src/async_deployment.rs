@@ -1035,6 +1035,7 @@ fn compute_local_group_parent_peak(module: &Module, body: &zil_ir::body::Body) -
                     }
                     Rvalue::Use(_)
                     | Rvalue::Ref { .. }
+                    | Rvalue::Reserve { .. }
                     | Rvalue::SliceRef { .. }
                     | Rvalue::PtrCast { .. }
                     | Rvalue::PtrAdd { .. }

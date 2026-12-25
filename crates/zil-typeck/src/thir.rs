@@ -229,10 +229,14 @@ pub enum ExprKind {
         value: Box<Expr>,
     },
     /// `&place` / `&mut place`. A value operand is materialised in a
-    /// temporary first.
+    /// temporary first. `two_phase` is true only for compiler-inserted mutable
+    /// method-receiver borrows (`spec/scope.md §7.4`), which reserve the receiver
+    /// via `Rvalue::Reserve` across subsequent argument evaluation and activate
+    /// `Rvalue::Ref(Exclusive)` immediately before the call.
     Borrow {
         mutable: bool,
         place: Box<Expr>,
+        two_phase: bool,
     },
     /// `place.^&` / `place.~&`: raw pointer without borrow loan (`zil_scope.md §4.4`).
     AddrOf {

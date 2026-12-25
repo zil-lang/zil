@@ -603,9 +603,9 @@ impl<'m> Machine<'m> {
         let tys = &module.tys;
         Ok(match rvalue {
             Rvalue::Use(o) => self.operand(o)?,
-            Rvalue::Ref { place, .. } | Rvalue::AddrOf { place, .. } => {
-                Cell::Ref(self.resolve(place)?.ptr)
-            }
+            Rvalue::Ref { place, .. }
+            | Rvalue::Reserve { place, .. }
+            | Rvalue::AddrOf { place, .. } => Cell::Ref(self.resolve(place)?.ptr),
             Rvalue::PtrCast { operand, to } => match tys.get(*to) {
                 Some(TyKind::RawPtr { .. }) => self.operand(operand)?,
                 _ => return Err(self.unsupported("raw pointer address conversion in interpreter")),

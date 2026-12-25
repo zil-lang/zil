@@ -626,6 +626,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         ty: cell_ty,
                         span,
                     }),
+                    two_phase: false,
                 },
                 ty: cell_ref_ty,
                 span,
@@ -847,6 +848,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                             ty: guard_ty,
                                             span,
                                         }),
+                                        two_phase: false,
                                     },
                                     ty: guard_mut_ref,
                                     span,
@@ -1941,7 +1943,16 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             };
             let expected = self.types.erase_regions(expected);
             let rec_span = rec.span;
-            args.push(self.coerce_arg(rec, expected, rec_span));
+            let mut coerced_rec = self.coerce_arg(rec, expected, rec_span);
+            if let ExprKind::Borrow {
+                mutable: true,
+                two_phase,
+                ..
+            } = &mut coerced_rec.kind
+            {
+                *two_phase = true;
+            }
+            args.push(coerced_rec);
         }
         let generics = self.items.func(f).generics.clone();
         for (p, a) in param_iter.zip(arguments) {

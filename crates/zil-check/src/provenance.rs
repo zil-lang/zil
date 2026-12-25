@@ -174,6 +174,7 @@ fn compute_task_ops_only_refs(body: &zil_ir::body::Body) -> Vec<bool> {
                             }
                         }
                         Rvalue::Ref { place, .. }
+                        | Rvalue::Reserve { place, .. }
                         | Rvalue::SliceRef { place, .. }
                         | Rvalue::AddrOf { place, .. }
                         | Rvalue::Len(place)
@@ -327,6 +328,7 @@ fn step_provenance_inst(
                 Rvalue::Use(_)
                 | Rvalue::ErrorUnion { .. }
                 | Rvalue::Ref { .. }
+                | Rvalue::Reserve { .. }
                 | Rvalue::SliceRef { .. }
                 | Rvalue::AddrOf { .. }
                 | Rvalue::PtrCast { .. }

@@ -1097,7 +1097,7 @@ impl<'c, 'a, 't> CfgBuilder<'c, 'a, 't> {
                 }
             }
 
-            ExprKind::Borrow { mutable, place } => {
+            ExprKind::Borrow { mutable, place, .. } => {
                 let _ = self.lower_expr(place);
                 if *mutable && let Some(lid) = Self::root_direct_local(place) {
                     self.emit(CfgOp::PoisonLocal { lid });

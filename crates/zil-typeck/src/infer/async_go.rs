@@ -321,6 +321,7 @@ enum GoCapUse {
     None,
     Borrow {
         mutable: bool,
+        two_phase: bool,
         ref_ty: Ty,
         deref_count: usize,
     },
@@ -549,7 +550,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     mark(slot, GoCapUse::Direct);
                 }
             }
-            ExprKind::Borrow { mutable, place } => {
+            ExprKind::Borrow {
+                mutable,
+                place,
+                two_phase,
+            } => {
                 let mut cur = place.as_ref();
                 let mut deref_count = 0usize;
                 while let ExprKind::Deref(inner) = &cur.kind {
@@ -563,6 +568,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         slot,
                         GoCapUse::Borrow {
                             mutable: *mutable,
+                            two_phase: *two_phase,
                             ref_ty: e.ty,
                             deref_count,
                         },
@@ -1310,6 +1316,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             match *use_kind {
                 GoCapUse::Borrow {
                     mutable,
+                    two_phase,
                     ref_ty,
                     deref_count,
                 } => {
@@ -1351,6 +1358,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         kind: ExprKind::Borrow {
                             mutable,
                             place: Box::new(place),
+                            two_phase,
                         },
                         ty: ref_ty,
                         span: cspan,
@@ -1416,6 +1424,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         kind: ExprKind::Borrow {
                             mutable,
                             place: Box::new(place),
+                            two_phase: mutable,
                         },
                         ty: ref_ty,
                         span: cspan,
@@ -1454,6 +1463,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             kind: ExprKind::Borrow {
                                 mutable: true,
                                 place: Box::new(place),
+                                two_phase: true,
                             },
                             ty: orig_ty,
                             span: cspan,
@@ -1775,6 +1785,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 ty: inner,
                                 span,
                             }),
+                            two_phase: false,
                         },
                         ty: cap.field_ty,
                         span,
@@ -1787,6 +1798,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     kind: ExprKind::Borrow {
                         mutable: cap.mutable,
                         place: Box::new(place),
+                        two_phase: false,
                     },
                     ty: cap.field_ty,
                     span,

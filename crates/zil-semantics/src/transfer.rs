@@ -485,11 +485,9 @@ impl<'a> Kernel<'a> {
         // Loans flowing into written places are read from the state before
         // the operation consumes its operands.
         let flows = self.instruction_flows(state, kind, at);
-        let borrow_field_mask = self
-            .loans
-            .created_at(at)
-            .and_then(|id| self.loans.get(id))
-            .and_then(|l| l.field_mask.as_deref());
+        let created_loan = self.loans.created_at(at).and_then(|id| self.loans.get(id));
+        let borrow_field_mask = created_loan.and_then(|l| l.field_mask.as_deref());
+        let allow_reserved_pool_mut = created_loan.is_some_and(|l| l.is_pool_mut_intrinsic_arg0);
         // Capture source inequality facts before `dest` overwrite kills `dest`!
         let int_injective = |from: zil_ir::body::IntTy, to: zil_ir::body::IntTy| -> bool {
             use zil_ir::body::IntTy as I;
@@ -535,6 +533,7 @@ impl<'a> Kernel<'a> {
                 }
                 Rvalue::Use(Operand::Const(_) | Operand::Pooled(_))
                 | Rvalue::Ref { .. }
+                | Rvalue::Reserve { .. }
                 | Rvalue::SliceRef { .. }
                 | Rvalue::AddrOf { .. }
                 | Rvalue::PtrCast { .. }
@@ -696,6 +695,7 @@ impl<'a> Kernel<'a> {
                         ..
                     }
                     | Rvalue::Ref { .. }
+                    | Rvalue::Reserve { .. }
                     | Rvalue::SliceRef { .. }
                     | Rvalue::AddrOf { .. }
                     | Rvalue::PtrCast { .. }
@@ -759,6 +759,7 @@ impl<'a> Kernel<'a> {
                         value: Operand::Const(_) | Operand::Pooled(_),
                         ..
                     }
+                    | Rvalue::Reserve { .. }
                     | Rvalue::AddrOf { .. }
                     | Rvalue::PtrCast { .. }
                     | Rvalue::PtrAdd { .. }
@@ -899,12 +900,10 @@ impl<'a> Kernel<'a> {
                 None
             };
         for access in kind.accesses() {
-            let mask = if matches!(access.access, PlaceAccess::Borrow(_)) {
-                borrow_field_mask
-            } else {
-                None
-            };
-            self.access_with_mask(state, &access, mask).map_err(fail)?;
+            let is_borrow = matches!(access.access, PlaceAccess::Borrow(_));
+            let mask = if is_borrow { borrow_field_mask } else { None };
+            self.access_with_mask(state, &access, mask, is_borrow && allow_reserved_pool_mut)
+                .map_err(fail)?;
         }
         self.apply_flows(state, flows).map_err(fail)?;
         for (ts_l, loans) in abandoned_task_transfers {
@@ -1028,6 +1027,7 @@ impl<'a> Kernel<'a> {
                 }
                 Rvalue::Use(_)
                 | Rvalue::Ref { .. }
+                | Rvalue::Reserve { .. }
                 | Rvalue::SliceRef { .. }
                 | Rvalue::AddrOf { .. }
                 | Rvalue::PtrCast { .. }
@@ -1404,7 +1404,7 @@ impl<'a> Kernel<'a> {
         self.check_store_mutation_conflict(&state, term, at)
             .map_err(fail)?;
         for access in term.accesses() {
-            self.access_with_mask(&mut state, &access, None)
+            self.access_with_mask(&mut state, &access, None, false)
                 .map_err(fail)?;
         }
         self.apply_terminator_flows(&mut state, term, &flows)
@@ -1426,7 +1426,8 @@ impl<'a> Kernel<'a> {
         for (kind, target) in term.edges() {
             let mut s = state.clone();
             for access in term.edge_accesses(kind) {
-                self.access_with_mask(&mut s, &access, None).map_err(fail)?;
+                self.access_with_mask(&mut s, &access, None, false)
+                    .map_err(fail)?;
             }
             self.apply_edge_flows(&mut s, term, kind, &flows)
                 .map_err(fail)?;
@@ -1678,19 +1679,22 @@ impl<'a> Kernel<'a> {
         state: &mut State,
         access: &Access<'_>,
         field_mask: Option<&[(FieldRef, crate::loans::LoanKind)]>,
+        allow_reserved_pool_mut: bool,
     ) -> Result<(), ViolationKind> {
         let place: &Place = &access.place;
         if let Some(fields) = field_mask {
             for (fref, fk) in fields {
                 let fp = place.clone().field(*fref);
                 let fa = PlaceAccess::Borrow(match fk {
-                    crate::loans::LoanKind::Shared => zil_ir::body::Mutability::Shared,
+                    crate::loans::LoanKind::Shared | crate::loans::LoanKind::Reserved => {
+                        zil_ir::body::Mutability::Shared
+                    }
                     crate::loans::LoanKind::Exclusive => zil_ir::body::Mutability::Exclusive,
                 });
-                self.loan_conflict(state, &fp, fa)?;
+                self.loan_conflict(state, &fp, fa, allow_reserved_pool_mut)?;
             }
         } else {
-            self.loan_conflict(state, place, access.access)?;
+            self.loan_conflict(state, place, access.access, allow_reserved_pool_mut)?;
         }
         self.check_scope_ptr_derefs(state, place)?;
         self.check_variant_steps(state, place)?;

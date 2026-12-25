@@ -914,6 +914,7 @@ pub fn verify_stackless_async_contracts(
                             }
                             Rvalue::Use(_)
                             | Rvalue::Ref { .. }
+                            | Rvalue::Reserve { .. }
                             | Rvalue::SliceRef { .. }
                             | Rvalue::AddrOf { .. }
                             | Rvalue::PtrCast { .. }

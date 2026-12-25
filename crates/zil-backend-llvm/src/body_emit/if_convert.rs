@@ -204,6 +204,7 @@ fn body_allows_exclusive_if_convert(body: &Body) -> bool {
                     | Rvalue::ForeignFnRef(_) => return false,
                     Rvalue::Use(_)
                     | Rvalue::Ref { .. }
+                    | Rvalue::Reserve { .. }
                     | Rvalue::SliceRef { .. }
                     | Rvalue::Aggregate { .. }
                     | Rvalue::ErrorUnion { .. }
@@ -409,6 +410,7 @@ fn rvalue_is_pure_non_trapping(rv: &Rvalue, body: &Body, tys: &TyTable) -> bool 
             convert_is_statically_infallible(operand, *to, body, tys)
         }
         Rvalue::Ref { .. }
+        | Rvalue::Reserve { .. }
         | Rvalue::SliceRef { .. }
         | Rvalue::Aggregate { .. }
         | Rvalue::ErrorUnion { .. }
@@ -595,6 +597,7 @@ fn rvalue_mentions_local(rv: &Rvalue, target: Local) -> bool {
             operand_mentions_local(ptr, target) || operand_mentions_local(count, target)
         }
         Rvalue::Ref { place, .. }
+        | Rvalue::Reserve { place, .. }
         | Rvalue::AddrOf { place, .. }
         | Rvalue::Discriminant(place)
         | Rvalue::ErrorArm(place)

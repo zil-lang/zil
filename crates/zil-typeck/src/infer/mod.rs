@@ -1501,6 +1501,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     kind: ExprKind::Borrow {
                         mutable: false,
                         place: Box::new(iter_expr.clone()),
+                        two_phase: false,
                     },
                     ty: vec_ref_ty,
                     span: iterable.span,
@@ -1526,6 +1527,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                     ty: p_ty,
                                     span: iterable.span,
                                 }),
+                                two_phase: false,
                             },
                             ty: vec_ref_ty,
                             span: iterable.span,
@@ -2526,6 +2528,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             kind: ExprKind::Borrow {
                                 mutable: *want_mut,
                                 place: Box::new(target),
+                                two_phase: false,
                             },
                             ty: reborrow_ty,
                             span: vspan,
@@ -2572,6 +2575,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 kind: ExprKind::Borrow {
                     mutable: *want,
                     place: Box::new(target),
+                    two_phase: false,
                 },
                 ty,
                 span: vspan,
@@ -2638,6 +2642,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 ty: got_pt,
                                 span: vspan,
                             }),
+                            two_phase: false,
                         },
                         ty: reborrow_ty,
                         span: vspan,

@@ -417,6 +417,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 kind: ExprKind::Borrow {
                                     mutable: true,
                                     place: Box::new(place),
+                                    two_phase: false,
                                 },
                                 ty: ref_ty,
                                 span: target.span,

@@ -127,6 +127,13 @@ pub enum Rvalue {
         mutability: Mutability,
         place: Place,
     },
+    /// Ghost two-phase receiver/callee reservation on `place`: keeps receiver
+    /// identity pinned across argument evaluation without prematurely activating
+    /// an exclusive borrow, and is never dereferenced or escaped.
+    Reserve {
+        region: Region,
+        place: Place,
+    },
     /// Borrow a slice (`&place[start..end]` / `&mut place[start..end]`) of an
     /// array or slice place.
     SliceRef {

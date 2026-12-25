@@ -1853,6 +1853,7 @@ fn rewrite_failure_linear_abandons(body: &mut Body, tys: &TyTable) {
                                     }
                                     Rvalue::Use(Operand::Const(_) | Operand::Pooled(_))
                                     | Rvalue::Ref { .. }
+                                    | Rvalue::Reserve { .. }
                                     | Rvalue::SliceRef { .. }
                                     | Rvalue::AddrOf { .. }
                                     | Rvalue::PtrCast { .. }

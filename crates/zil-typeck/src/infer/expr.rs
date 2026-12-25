@@ -462,6 +462,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                         ty: pointee,
                                         span: input.span,
                                     }),
+                                    two_phase: false,
                                 },
                                 ty: shared_ty,
                                 span: input.span,
@@ -482,6 +483,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                         ty: pointee,
                                         span: input.span,
                                     }),
+                                    two_phase: false,
                                 },
                                 ty: reborrow_ty,
                                 span: input.span,
@@ -1946,6 +1948,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             ty: pointee,
                             span,
                         }),
+                        two_phase: false,
                     },
                     ty: c.field_ty,
                     span,
@@ -1957,6 +1960,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     kind: ExprKind::Borrow {
                         mutable: c.mutable,
                         place: Box::new(place),
+                        two_phase: false,
                     },
                     ty: c.field_ty,
                     span,
@@ -2381,6 +2385,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             ExprKind::Borrow {
                 mutable,
                 place: Box::new(x),
+                two_phase: false,
             },
             ty,
         )
@@ -3344,7 +3349,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             }
         }
         match &expr.kind {
-            ExprKind::Borrow { mutable, place } => {
+            ExprKind::Borrow { mutable, place, .. } => {
                 if let ExprKind::Deref(inner) = &place.kind
                     && let ExprKind::Local(l) = inner.kind
                     && l == target

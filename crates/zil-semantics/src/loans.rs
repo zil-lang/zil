@@ -22,13 +22,17 @@ pub const EXTERNAL: usize = 0;
 pub enum LoanKind {
     Shared,
     Exclusive,
+    /// Two-phase receiver/callee reservation (`Rvalue::Reserve`): keeps receiver
+    /// identity pinned across argument evaluation without prematurely activating
+    /// an exclusive borrow. Never dereferenced or escaped.
+    Reserved,
 }
 
 impl LoanKind {
     /// Whether the holder may write the borrowed storage.
     pub fn writes(self) -> bool {
         match self {
-            LoanKind::Shared => false,
+            LoanKind::Shared | LoanKind::Reserved => false,
             LoanKind::Exclusive => true,
         }
     }
@@ -81,6 +85,14 @@ pub struct Loan {
     /// When this loan borrows through a `ScopePtr` (`h.f^`/`h.f~`/`h.*^`/`h.*~`),
     /// records the `(type, field_path, ptr_local)` metadata for `(scope, type, field)` conflict checks.
     pub scope_slot: Option<ScopeSlotLoan>,
+    /// True iff `kind == LoanKind::Reserved` and `place` holds a reference or scope
+    /// handle (`Ref` / `ScopePtr`). Accesses strictly behind an extra deref only read
+    /// this pointer slot and cannot overwrite/rebind it.
+    pub is_ref_slot_reserve: bool,
+    /// True iff this exclusive borrow temp is consumed solely as `args[0]` of a
+    /// `PoolPut` / `PoolRemove` / `PoolGet` intrinsic (mutating internal pool slots
+    /// without overwriting or replacing the `Pool` instance slot itself).
+    pub is_pool_mut_intrinsic_arg0: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -189,6 +201,182 @@ fn local_used_only_as_call_arg0(
         }
     }
     target_fn
+}
+
+/// Pure IR check verifying that `pin` (defined at `(block_idx, def_inst_idx)` by
+/// `Rvalue::Reserve`) is strictly a ghost reservation anchor: never dereferenced,
+/// passed to a call, returned, stored into an aggregate/field/pointer, or aliased
+/// into a readable local. Only `StorageLive`/`StorageDead` and dead liveness-anchor
+/// copies (`keep = Copy(pin) | Move(pin)` where `keep` itself is never read) are
+/// permitted. Shared between `LoanTable::build` and `zil-check::structural`.
+pub fn is_ghost_reserve_local(
+    body: &Body,
+    block_idx: usize,
+    def_inst_idx: usize,
+    pin: Local,
+) -> bool {
+    if pin.index() < body.param_count as usize {
+        return false;
+    }
+    let mut anchor_keeps: Vec<(usize, usize, Local)> = Vec::new();
+    for (bi, b) in body.blocks.iter().enumerate() {
+        for (ii, inst) in b.instructions.iter().enumerate() {
+            if bi == block_idx && ii == def_inst_idx {
+                continue;
+            }
+            if matches!(
+                inst.kind,
+                InstructionKind::StorageLive(l) | InstructionKind::StorageDead(l) if l == pin
+            ) {
+                continue;
+            }
+            if let InstructionKind::Assign {
+                dest,
+                value: Rvalue::Use(Operand::Copy(src) | Operand::Move(src)),
+            } = &inst.kind
+                && src.as_local() == Some(pin)
+                && let Some(keep) = dest.as_local()
+                && keep != pin
+                && keep.index() >= body.param_count as usize
+            {
+                anchor_keeps.push((bi, ii, keep));
+                continue;
+            }
+            for acc in inst.kind.accesses() {
+                if acc.place.root == PlaceRoot::Local(pin) {
+                    return false;
+                }
+            }
+        }
+        for acc in b.terminator.accesses() {
+            if acc.place.root == PlaceRoot::Local(pin) {
+                return false;
+            }
+        }
+        for (kind, _) in b.terminator.edges() {
+            for acc in b.terminator.edge_accesses(kind) {
+                if acc.place.root == PlaceRoot::Local(pin) {
+                    return false;
+                }
+            }
+        }
+    }
+    if !anchor_keeps.is_empty() {
+        for (bi, b) in body.blocks.iter().enumerate() {
+            for (ii, inst) in b.instructions.iter().enumerate() {
+                if let InstructionKind::StorageLive(l) | InstructionKind::StorageDead(l) = inst.kind
+                    && anchor_keeps.iter().any(|&(_, _, k)| k == l)
+                {
+                    continue;
+                }
+                if anchor_keeps
+                    .iter()
+                    .any(|&(abi, aii, _)| abi == bi && aii == ii)
+                {
+                    continue;
+                }
+                for acc in inst.kind.accesses() {
+                    if let PlaceRoot::Local(l) = acc.place.root
+                        && anchor_keeps.iter().any(|&(_, _, k)| k == l)
+                    {
+                        return false;
+                    }
+                }
+            }
+            for acc in b.terminator.accesses() {
+                if let PlaceRoot::Local(l) = acc.place.root
+                    && anchor_keeps.iter().any(|&(_, _, k)| k == l)
+                {
+                    return false;
+                }
+            }
+            for (kind, _) in b.terminator.edges() {
+                for acc in b.terminator.edge_accesses(kind) {
+                    if let PlaceRoot::Local(l) = acc.place.root
+                        && anchor_keeps.iter().any(|&(_, _, k)| k == l)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// True iff `tmp` (an exclusive `Rvalue::Ref` destination) is consumed solely as
+/// `args[0]` of a single `PoolPut` / `PoolRemove` / `PoolGet` intrinsic call and
+/// never read, aliased, or passed anywhere else in `body`.
+fn local_used_only_as_pool_mut_arg0(
+    body: &Body,
+    block_idx: usize,
+    def_inst_idx: usize,
+    tmp: Local,
+) -> bool {
+    let mut found_call = false;
+    for (bi, b) in body.blocks.iter().enumerate() {
+        for (ii, inst) in b.instructions.iter().enumerate() {
+            if bi == block_idx && ii == def_inst_idx {
+                continue;
+            }
+            if matches!(
+                inst.kind,
+                InstructionKind::StorageLive(l) | InstructionKind::StorageDead(l) if l == tmp
+            ) {
+                continue;
+            }
+            for acc in inst.kind.accesses() {
+                if acc.place.root == PlaceRoot::Local(tmp) {
+                    return false;
+                }
+            }
+        }
+        let mut matched_call = false;
+        if let Terminator::Call {
+            callee:
+                Callee::Intrinsic(
+                    zil_ir::body::IntrinsicOp::PoolPut
+                    | zil_ir::body::IntrinsicOp::PoolRemove
+                    | zil_ir::body::IntrinsicOp::PoolGet { .. },
+                ),
+            args,
+            dest: call_dest,
+            ..
+        } = &b.terminator
+            && matches!(
+                args.first(),
+                Some(Operand::Copy(p) | Operand::Move(p)) if p.as_local() == Some(tmp)
+            )
+        {
+            if found_call || call_dest.root == PlaceRoot::Local(tmp) {
+                return false;
+            }
+            for arg in args.iter().skip(1) {
+                if let Operand::Copy(p) | Operand::Move(p) = arg
+                    && p.root == PlaceRoot::Local(tmp)
+                {
+                    return false;
+                }
+            }
+            found_call = true;
+            matched_call = true;
+        }
+        if !matched_call {
+            for acc in b.terminator.accesses() {
+                if acc.place.root == PlaceRoot::Local(tmp) {
+                    return false;
+                }
+            }
+        }
+        for (kind, _) in b.terminator.edges() {
+            for acc in b.terminator.edge_accesses(kind) {
+                if acc.place.root == PlaceRoot::Local(tmp) {
+                    return false;
+                }
+            }
+        }
+    }
+    found_call
 }
 
 /// Extracts `ScopeSlotLoan` metadata when `place` dereferences a `TyKind::ScopePtr`.
@@ -300,6 +488,19 @@ impl LoanTable {
                             Mutability::Exclusive => LoanKind::Exclusive,
                         },
                     ),
+                    Rvalue::Reserve { place, .. } => {
+                        let valid_ghost = dest_place
+                            .as_local()
+                            .is_some_and(|pin| is_ghost_reserve_local(body, b, i, pin));
+                        (
+                            place,
+                            if valid_ghost {
+                                LoanKind::Reserved
+                            } else {
+                                LoanKind::Shared
+                            },
+                        )
+                    }
                     Rvalue::Use(_)
                     | Rvalue::AddrOf { .. }
                     | Rvalue::PtrCast { .. }
@@ -360,6 +561,22 @@ impl LoanTable {
                         }
                     });
                 let scope_slot = extract_scope_slot(place, &cx, tys);
+                let is_ref_slot_reserve = kind == LoanKind::Reserved
+                    && place_ty.is_some_and(|pt| {
+                        matches!(
+                            tys.get(pt),
+                            Some(TyKind::Ref { .. } | TyKind::ScopePtr { .. })
+                        )
+                    });
+                let is_pool_mut_intrinsic_arg0 = matches!(
+                    value,
+                    Rvalue::Ref {
+                        mutability: Mutability::Exclusive,
+                        ..
+                    }
+                ) && dest_place
+                    .as_local()
+                    .is_some_and(|tmp| local_used_only_as_pool_mut_arg0(body, b, i, tmp));
                 let field_mask = if matches!(value, Rvalue::Ref { .. })
                     && let Some(tmp) = dest_place.as_local()
                     && let Some(fid) = local_used_only_as_call_arg0(body, b, i, tmp)
@@ -405,6 +622,8 @@ impl LoanTable {
                     deref_region,
                     field_mask,
                     scope_slot,
+                    is_ref_slot_reserve,
+                    is_pool_mut_intrinsic_arg0,
                 }));
             }
         }

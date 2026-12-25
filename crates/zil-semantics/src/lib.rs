@@ -33,7 +33,10 @@ pub use async_verify::{
     compute_stackless_suspend_summary, dyn_slot_suspends, is_stackless_suspend_intrinsic,
     resolve_dyn_id, ty_contains_sync_only, verify_stackless_async_contracts,
 };
-pub use loans::{EXTERNAL, Liveness, Loan, LoanKind, LoanTable, effective_receiver_fields};
+pub use loans::{
+    EXTERNAL, Liveness, Loan, LoanKind, LoanTable, effective_receiver_fields,
+    is_ghost_reserve_local,
+};
 pub use paths::{MovePaths, PathId, tracked_len};
 pub use protocol::{
     HandleProtocolSlot, ProtoHandleInfo, VecProtocolSummary, proto_handle_info,
@@ -318,6 +321,7 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                         }
                         Rvalue::Use(_)
                         | Rvalue::Ref { .. }
+                        | Rvalue::Reserve { .. }
                         | Rvalue::SliceRef { .. }
                         | Rvalue::AddrOf { .. }
                         | Rvalue::PtrCast { .. }
@@ -609,6 +613,7 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                                             Rvalue::Use(_)
                                             | Rvalue::ErrorUnion { .. }
                                             | Rvalue::Ref { .. }
+                                            | Rvalue::Reserve { .. }
                                             | Rvalue::SliceRef { .. }
                                             | Rvalue::AddrOf { .. }
                                             | Rvalue::PtrCast { .. }
@@ -1560,6 +1565,7 @@ fn compute_receiver_field_summaries(
                                 && matches!(place.root, PlaceRoot::Local(src) if aliases[fi].contains(&src))
                         }
                         Rvalue::Use(Operand::Const(_) | Operand::Pooled(_))
+                        | Rvalue::Reserve { .. }
                         | Rvalue::SliceRef { .. }
                         | Rvalue::AddrOf { .. }
                         | Rvalue::PtrCast { .. }
@@ -2286,6 +2292,7 @@ pub fn verify_scope_access_contracts(
                                 operand: Operand::Const(_) | Operand::Pooled(_),
                                 ..
                             }
+                            | zil_ir::body::Rvalue::Reserve { .. }
                             | zil_ir::body::Rvalue::SliceRef { .. }
                             | zil_ir::body::Rvalue::AddrOf { .. }
                             | zil_ir::body::Rvalue::PtrCast { .. }

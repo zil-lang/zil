@@ -96,25 +96,47 @@ pub(crate) fn places_disjoint_in_state(state: &State, a: &Place, b: &Place) -> b
 
 /// Whether an access conflicts with a live loan of `kind` on overlapping
 /// storage. Exhaustive in the access kind.
-fn conflicts(access: PlaceAccess, kind: LoanKind) -> bool {
-    match access {
-        PlaceAccess::AddrOf { .. } => false,
-        PlaceAccess::Copy
-        | PlaceAccess::InspectLen
-        | PlaceAccess::Borrow(Mutability::Shared)
-        | PlaceAccess::CallClosure(zil_ir::body::ClosureCallMode::Shared) => {
-            kind == LoanKind::Exclusive
-        }
-        // A tag read establishes facts; any writer could falsify them.
-        PlaceAccess::InspectTag => kind.writes(),
-        PlaceAccess::Move
-        | PlaceAccess::Drop
-        | PlaceAccess::Init
-        | PlaceAccess::ReplaceInstance
-        | PlaceAccess::Borrow(Mutability::Exclusive)
-        | PlaceAccess::CallClosure(
-            zil_ir::body::ClosureCallMode::Mut | zil_ir::body::ClosureCallMode::Once,
-        ) => true,
+fn conflicts(access: PlaceAccess, kind: LoanKind, allow_reserved_pool_mut: bool) -> bool {
+    match kind {
+        LoanKind::Shared | LoanKind::Exclusive => match access {
+            PlaceAccess::AddrOf { .. } => false,
+            PlaceAccess::Copy
+            | PlaceAccess::InspectLen
+            | PlaceAccess::Borrow(Mutability::Shared)
+            | PlaceAccess::CallClosure(zil_ir::body::ClosureCallMode::Shared) => {
+                kind == LoanKind::Exclusive
+            }
+            // A tag read establishes facts; any writer could falsify them.
+            PlaceAccess::InspectTag => kind.writes(),
+            PlaceAccess::Move
+            | PlaceAccess::Drop
+            | PlaceAccess::Init
+            | PlaceAccess::ReplaceInstance
+            | PlaceAccess::Borrow(Mutability::Exclusive)
+            | PlaceAccess::CallClosure(
+                zil_ir::body::ClosureCallMode::Mut | zil_ir::body::ClosureCallMode::Once,
+            ) => true,
+        },
+        LoanKind::Reserved => match access {
+            // A ghost reservation protects receiver/callee storage identity across
+            // argument evaluation without blocking reads, nested `Fn~` invocations,
+            // or single-use `Pool` slot mutations. Overwrites, moves, drops, swaps,
+            // consuming `Fn` calls, and general exclusive borrows are rejected.
+            PlaceAccess::AddrOf { .. }
+            | PlaceAccess::Copy
+            | PlaceAccess::InspectLen
+            | PlaceAccess::InspectTag
+            | PlaceAccess::Borrow(Mutability::Shared)
+            | PlaceAccess::CallClosure(
+                zil_ir::body::ClosureCallMode::Shared | zil_ir::body::ClosureCallMode::Mut,
+            ) => false,
+            PlaceAccess::Borrow(Mutability::Exclusive) => !allow_reserved_pool_mut,
+            PlaceAccess::Move
+            | PlaceAccess::Drop
+            | PlaceAccess::Init
+            | PlaceAccess::ReplaceInstance
+            | PlaceAccess::CallClosure(zil_ir::body::ClosureCallMode::Once) => true,
+        },
     }
 }
 
@@ -323,6 +345,7 @@ impl Kernel<'_> {
         state: &State,
         place: &Place,
         access: PlaceAccess,
+        allow_reserved_pool_mut: bool,
     ) -> Result<(), ViolationKind> {
         if state.carries.is_empty() {
             return Ok(());
@@ -351,7 +374,7 @@ impl Kernel<'_> {
                 let Some(loan_slot) = &loan.scope_slot else {
                     continue;
                 };
-                if !conflicts(access, loan.kind) {
+                if !conflicts(access, loan.kind, allow_reserved_pool_mut) {
                     continue;
                 }
                 let loan_scope = loan_slot
@@ -412,6 +435,7 @@ impl Kernel<'_> {
         let Some(root_mask) = self.loans.loans_for_root(place.root) else {
             return Ok(());
         };
+        let acc_derefs = deref_count(place);
         for id in state.carries.all_intersecting(root_mask).iter() {
             let Some(loan) = self.loans.get(id) else {
                 continue;
@@ -421,13 +445,20 @@ impl Kernel<'_> {
             if loan.scope_slot.is_some() && place.first_deref().is_none() {
                 continue;
             }
+            // A ghost reservation on a pointer/handle slot (`Ref` / `ScopePtr`) pins the slot
+            // against rebinds (`p = d~`) without blocking accesses strictly behind a deref
+            // through that slot (`(*p).n = 2`), which only read the pointer slot itself.
+            // Target storage behind the deref is protected by its own reservation loan.
+            if loan.is_ref_slot_reserve && acc_derefs > deref_count(&loan.place) {
+                continue;
+            }
             if let Some(fields) = &loan.field_mask {
                 for (fref, fkind) in fields {
                     let fp = loan.place.clone().field(*fref);
                     if places_disjoint_in_state(state, place, &fp) {
                         continue;
                     }
-                    if conflicts(access, *fkind) {
+                    if conflicts(access, *fkind, allow_reserved_pool_mut) {
                         return Err(ViolationKind::LoanConflict {
                             place: place.clone(),
                             loan: loan.origin,
@@ -439,7 +470,7 @@ impl Kernel<'_> {
             if places_disjoint_in_state(state, place, &loan.place) {
                 continue;
             }
-            if conflicts(access, loan.kind) {
+            if conflicts(access, loan.kind, allow_reserved_pool_mut) {
                 return Err(ViolationKind::LoanConflict {
                     place: place.clone(),
                     loan: loan.origin,
@@ -526,7 +557,9 @@ impl Kernel<'_> {
         match kind {
             InstructionKind::Assign { dest, value } => {
                 let loans = match value {
-                    Rvalue::Ref { place, .. } | Rvalue::SliceRef { place, .. } => {
+                    Rvalue::Ref { place, .. }
+                    | Rvalue::Reserve { place, .. }
+                    | Rvalue::SliceRef { place, .. } => {
                         let mut b = self.empty_loans();
                         if let Some(id) = self.loans.created_at(at) {
                             b.insert(id);
@@ -612,6 +645,7 @@ impl Kernel<'_> {
                         Rvalue::Use(_)
                         | Rvalue::ErrorUnion { .. }
                         | Rvalue::Ref { .. }
+                        | Rvalue::Reserve { .. }
                         | Rvalue::SliceRef { .. }
                         | Rvalue::AddrOf { .. }
                         | Rvalue::PtrCast { .. }
@@ -1980,12 +2014,17 @@ impl Kernel<'_> {
 
     fn loans_overlap(&self, a: &BitSet, b: &BitSet) -> Option<OpLocation> {
         for id_a in a.iter() {
+            let Some(la) = self.loans.get(id_a) else {
+                continue;
+            };
+            if la.kind == LoanKind::Reserved {
+                continue;
+            }
             for id_b in b.iter() {
                 if id_a == id_b {
-                    if let Some(la) = self.loans.get(id_a) {
-                        return Some(la.origin);
-                    }
-                } else if let (Some(la), Some(lb)) = (self.loans.get(id_a), self.loans.get(id_b))
+                    return Some(la.origin);
+                } else if let Some(lb) = self.loans.get(id_b)
+                    && lb.kind != LoanKind::Reserved
                     && la.place.root == lb.place.root
                     && la.place.relation(&lb.place) != PlaceRelation::Disjoint
                 {

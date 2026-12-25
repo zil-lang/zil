@@ -769,9 +769,10 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     *mode
                 };
                 // Strict left-to-right evaluation (`_zil_design.md §5.1`, `spec/scope.md §7.4`):
-                // evaluate the closure callee BEFORE evaluating its arguments, keeping a shared
-                // slot pin across effecting arguments unless the call is a legitimate non-invalidating
-                // nested `Fn~` call on the same closure (`c(c(1))`, `f(f(x))`).
+                // evaluate the closure callee BEFORE evaluating its arguments, holding a ghost
+                // `Rvalue::Reserve` loan across effecting arguments so the borrow solver decides
+                // target-invalidation vs disjoint-field/nested-`Fn~` conflicts from real place
+                // and `(scope, type, field)` relations.
                 let args_may_effect = args.iter().any(|a| !self.expr_is_pure_non_moving_read(a));
                 let mut pin_anchors = Vec::new();
                 let place = if deref_count == 0
@@ -802,26 +803,32 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         }
                     }
                 } else {
-                    let allow_nested = effective_mode == zil_ir::body::ClosureCallMode::Mut
-                        && is_place(&closure.kind)
-                        && self.args_allow_nested_mut_access(
-                            closure,
-                            args,
-                            super::builder::NestedMutAccessKind::ClosureCall,
-                        );
-                    let pin_callee = args_may_effect && !allow_nested;
+                    let pin_callee = args_may_effect && is_place(&closure.kind);
                     let mut p =
                         self.place_pinned_with_anchors(closure, pin_callee, &mut pin_anchors);
-                    if pin_callee && is_place(&closure.kind) && !self.is_immutable_local(closure) {
-                        let cty = self.ty(closure.ty, closure.span);
-                        self.pin_slot_shared(&p, cty, closure.span, &mut pin_anchors);
-                    }
-                    for _ in 0..deref_count {
-                        p.projections.push(Projection::Deref);
-                    }
-                    if pin_callee && deref_count > 0 && is_place(&closure.kind) {
-                        let target_ty = self.ty(inner_ty, closure.span);
-                        self.pin_slot_shared(&p, target_ty, closure.span, &mut pin_anchors);
+                    if pin_callee {
+                        if deref_count == 0 {
+                            let cty = self.ty(closure.ty, closure.span);
+                            self.reserve_place(&p, cty, closure.span, &mut pin_anchors);
+                        } else {
+                            if !self.is_immutable_local(closure) {
+                                let cty = self.ty(closure.ty, closure.span);
+                                self.reserve_place(&p, cty, closure.span, &mut pin_anchors);
+                            }
+                            let mut cur_ty = cl_ty;
+                            for _ in 0..deref_count {
+                                p.projections.push(Projection::Deref);
+                                if let TyData::Ref { pointee, .. } = *self.mono.types.data(cur_ty) {
+                                    cur_ty = self.mono.types.shallow(pointee);
+                                }
+                                let step_ty = self.ty(cur_ty, closure.span);
+                                self.reserve_place(&p, step_ty, closure.span, &mut pin_anchors);
+                            }
+                        }
+                    } else {
+                        for _ in 0..deref_count {
+                            p.projections.push(Projection::Deref);
+                        }
                     }
                     p
                 };
@@ -966,8 +973,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     }
                     sync
                 };
-                let obj = self.eval_operand_before(object, args);
-                let operands = self.eval_operands_plain(args);
+                let (obj, operands) = self.eval_receiver_and_args(object, args);
                 let target = self.new_block(span);
                 let cancel = if !self.in_defer_unwind && !slot_sync_only {
                     Some(self.build_cancel_block(span))

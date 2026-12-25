@@ -1,17 +1,5 @@
 use super::*;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum PlaceRootId {
-    Local(LocalId),
-    Capture(u32),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum NestedMutAccessKind {
-    ClosureCall,
-    PoolMut,
-}
-
 impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
     pub(super) fn new(
         mono: &'m mut Mono<'c, 'a, 'e>,
@@ -206,12 +194,46 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             .iter()
             .rposition(|e| !self.expr_is_pure_non_moving_read(e));
         let mut out = Vec::with_capacity(exprs.len());
+        let mut pin_anchors: Vec<Local> = Vec::new();
+        let mut pending_two_phase: Vec<(usize, Place, Region, TyId, Span)> = Vec::new();
         for (i, expr) in exprs.iter().enumerate() {
-            let mut op = self.operand(expr);
             let later_exists = i + 1 < exprs.len();
+            if later_exists
+                && let ExprKind::Borrow {
+                    mutable: true,
+                    place,
+                    two_phase: true,
+                } = &expr.kind
+            {
+                let p = self.place_pinned_with_anchors(place, true, &mut pin_anchors);
+                let place_ty = self.ty(place.ty, place.span);
+                self.reserve_place(&p, place_ty, place.span, &mut pin_anchors);
+                let ref_ty = self.ty(expr.ty, expr.span);
+                let (region, actual_ref_ty) =
+                    if let Some(&TyKind::Ref { pointee, .. }) = self.mono.module.tys.get(ref_ty) {
+                        let static_ref = self.mono.module.tys.intern(TyKind::Ref {
+                            region: Region::Static,
+                            mutability: Mutability::Exclusive,
+                            pointee,
+                        });
+                        (Region::Static, static_ref)
+                    } else {
+                        (Region::Static, ref_ty)
+                    };
+                pending_two_phase.push((i, p, region, actual_ref_ty, expr.span));
+                out.push(Operand::Const(ConstValue::Unit));
+                if let Some(parent_span) = record_span {
+                    self.record_eval(parent_span, i as u32);
+                }
+                continue;
+            }
+            let mut op = self.operand(expr);
             let later_may_effect = last_effect.is_some_and(|m| m > i);
+            let snapshot_for_two_phase = !pending_two_phase.is_empty();
             if is_place(&expr.kind)
-                && (later_may_effect || (later_exists && matches!(op, Operand::Move(_))))
+                && (later_may_effect
+                    || snapshot_for_two_phase
+                    || (later_exists && matches!(op, Operand::Move(_))))
             {
                 op = self.snapshot_operand(expr, op);
             }
@@ -220,7 +242,78 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 self.record_eval(parent_span, i as u32);
             }
         }
+        if !pending_two_phase.is_empty() {
+            let release_span = pending_two_phase
+                .last()
+                .map(|(_, _, _, _, s)| *s)
+                .unwrap_or_default();
+            self.release_pin_anchors(&pin_anchors, release_span);
+            for (idx, place, region, ref_ty, bspan) in pending_two_phase {
+                let tmp = self.temp(ref_ty);
+                self.assign(
+                    Place::local(tmp),
+                    Rvalue::Ref {
+                        region,
+                        mutability: Mutability::Exclusive,
+                        place,
+                    },
+                    bspan,
+                );
+                out[idx] = self.use_place(Place::local(tmp), ref_ty);
+            }
+        }
         out
+    }
+
+    pub(super) fn eval_receiver_and_args(
+        &mut self,
+        receiver: &Expr,
+        args: &[Expr],
+    ) -> (Operand, Vec<Operand>) {
+        if !args.is_empty()
+            && let ExprKind::Borrow {
+                mutable: true,
+                place,
+                two_phase: true,
+            } = &receiver.kind
+        {
+            let mut pin_anchors = Vec::new();
+            let p = self.place_pinned_with_anchors(place, true, &mut pin_anchors);
+            let place_ty = self.ty(place.ty, place.span);
+            self.reserve_place(&p, place_ty, place.span, &mut pin_anchors);
+            let mut arg_ops = self.eval_operands_plain(args);
+            for (arg_expr, arg_op) in args.iter().zip(arg_ops.iter_mut()) {
+                if is_place(&arg_expr.kind) {
+                    *arg_op = self.snapshot_operand(arg_expr, arg_op.clone());
+                }
+            }
+            self.release_pin_anchors(&pin_anchors, receiver.span);
+            let ref_ty = self.ty(receiver.ty, receiver.span);
+            let actual_ref_ty =
+                if let Some(&TyKind::Ref { pointee, .. }) = self.mono.module.tys.get(ref_ty) {
+                    self.mono.module.tys.intern(TyKind::Ref {
+                        region: Region::Static,
+                        mutability: Mutability::Exclusive,
+                        pointee,
+                    })
+                } else {
+                    ref_ty
+                };
+            let tmp = self.temp(actual_ref_ty);
+            self.assign(
+                Place::local(tmp),
+                Rvalue::Ref {
+                    region: Region::Static,
+                    mutability: Mutability::Exclusive,
+                    place: p,
+                },
+                receiver.span,
+            );
+            return (self.use_place(Place::local(tmp), actual_ref_ty), arg_ops);
+        }
+        let rec_op = self.eval_operand_before(receiver, args);
+        let arg_ops = self.eval_operands_plain(args);
+        (rec_op, arg_ops)
     }
 
     /// Evaluates `exprs` in the permutation given by `eval_order`, scattering the resulting
@@ -1384,17 +1477,9 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         }
     }
 
-    fn pool_receiver_place(e: &Expr) -> &Expr {
-        if let ExprKind::Borrow { place, .. } = &e.kind {
-            place.as_ref()
-        } else {
-            e
-        }
-    }
-
     /// Evaluates a `Pool` method receiver BEFORE its argument (`_zil_design.md §5.1`,
-    /// `spec/scope.md §7.4`), keeping receiver identity pinned while deferring write
-    /// borrow activation until right before the call.
+    /// `spec/scope.md §7.4`), keeping receiver identity pinned via `Rvalue::Reserve` while
+    /// deferring write borrow activation until right before the call.
     pub(super) fn eval_pool_receiver_and_arg(
         &mut self,
         pool_expr: &Expr,
@@ -1456,24 +1541,20 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             };
         let mut pin_anchors = Vec::new();
         let p = if is_place(&target_expr.kind) {
-            let allow_nested = mutable
-                && self.args_allow_nested_mut_access(
-                    target_expr,
-                    std::slice::from_ref(arg_expr),
-                    NestedMutAccessKind::PoolMut,
-                );
-            let pin = arg_may_effect && !allow_nested;
-            let base = self.place_pinned_with_anchors(target_expr, pin, &mut pin_anchors);
-            if pin {
-                if !self.is_immutable_local(target_expr) {
-                    let base_ty = self.ty(target_expr.ty, target_expr.span);
-                    self.pin_slot_shared(&base, base_ty, target_expr.span, &mut pin_anchors);
-                }
+            let base =
+                self.place_pinned_with_anchors(target_expr, arg_may_effect, &mut pin_anchors);
+            if arg_may_effect {
                 if deref_target {
-                    let derefed = base.clone().deref();
-                    self.pin_slot_shared(&derefed, pointee_ty, target_expr.span, &mut pin_anchors);
+                    if !self.is_immutable_local(target_expr) {
+                        let base_ty = self.ty(target_expr.ty, target_expr.span);
+                        self.reserve_place(&base, base_ty, target_expr.span, &mut pin_anchors);
+                    }
+                    let derefed = base.deref();
+                    self.reserve_place(&derefed, pointee_ty, target_expr.span, &mut pin_anchors);
                     derefed
                 } else {
+                    let base_ty = self.ty(target_expr.ty, target_expr.span);
+                    self.reserve_place(&base, base_ty, target_expr.span, &mut pin_anchors);
                     base
                 }
             } else if deref_target {
@@ -1486,7 +1567,10 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         } else {
             self.place(target_expr)
         };
-        let arg_op = self.operand(arg_expr);
+        let mut arg_op = self.operand(arg_expr);
+        if is_place(&arg_expr.kind) {
+            arg_op = self.snapshot_operand(arg_expr, arg_op);
+        }
         self.release_pin_anchors(&pin_anchors, span);
         let ref_ty = self.mono.module.tys.intern(TyKind::Ref {
             region,
@@ -1504,501 +1588,6 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             span,
         );
         (self.use_place(Place::local(tmp), ref_ty), arg_op)
-    }
-
-    fn place_root_id(e: &Expr) -> Option<PlaceRootId> {
-        match &e.kind {
-            ExprKind::Local(l) => Some(PlaceRootId::Local(*l)),
-            ExprKind::Capture(c) => Some(PlaceRootId::Capture(*c)),
-            ExprKind::Field { base, .. }
-            | ExprKind::TupleField { base, .. }
-            | ExprKind::Index { base, .. }
-            | ExprKind::Deref(base)
-            | ExprKind::ScopeDeref { ptr: base, .. } => Self::place_root_id(base),
-            ExprKind::Lit(_)
-            | ExprKind::ConstGeneric(_)
-            | ExprKind::StaticUtf(_)
-            | ExprKind::ScopeArenaNew { .. }
-            | ExprKind::ScopeArenaReset { .. }
-            | ExprKind::ScopePlace { .. }
-            | ExprKind::ScopeTryPlace { .. }
-            | ExprKind::UnsizeDyn { .. }
-            | ExprKind::ScopeMerge { .. }
-            | ExprKind::ForClose { .. }
-            | ExprKind::PoolNew
-            | ExprKind::PoolPut { .. }
-            | ExprKind::PoolGet { .. }
-            | ExprKind::PoolRemove { .. }
-            | ExprKind::PoolLen { .. }
-            | ExprKind::CellNew { .. }
-            | ExprKind::CellGet { .. }
-            | ExprKind::CellSet { .. }
-            | ExprKind::CellReplace { .. }
-            | ExprKind::Borrow { .. }
-            | ExprKind::AddrOf { .. }
-            | ExprKind::PtrCast { .. }
-            | ExprKind::PtrAdd { .. }
-            | ExprKind::UnsafeBlock(_)
-            | ExprKind::SyncBlock(_)
-            | ExprKind::SerialBlock { .. }
-            | ExprKind::TaskScopeNew
-            | ExprKind::Go { .. }
-            | ExprKind::TaskWait(_)
-            | ExprKind::TaskCancel(_)
-            | ExprKind::TaskTryReserve { .. }
-            | ExprKind::TaskReserveStart { .. }
-            | ExprKind::Select { .. }
-            | ExprKind::SliceBorrow { .. }
-            | ExprKind::Len(_)
-            | ExprKind::Unary { .. }
-            | ExprKind::Binary { .. }
-            | ExprKind::Logical { .. }
-            | ExprKind::Convert { .. }
-            | ExprKind::FnRef { .. }
-            | ExprKind::ForeignRef(_)
-            | ExprKind::Call { .. }
-            | ExprKind::IndirectCall { .. }
-            | ExprKind::Closure { .. }
-            | ExprKind::ClosureFnRef(_)
-            | ExprKind::ClosureCall { .. }
-            | ExprKind::TraitCall { .. }
-            | ExprKind::DynCall { .. }
-            | ExprKind::ForeignCall { .. }
-            | ExprKind::Intrinsic { .. }
-            | ExprKind::Adt { .. }
-            | ExprKind::ErrorInject { .. }
-            | ExprKind::UnionInject { .. }
-            | ExprKind::Try(_)
-            | ExprKind::CtEval(_)
-            | ExprKind::Tuple(_)
-            | ExprKind::Array(_)
-            | ExprKind::ArrayRepeat(_)
-            | ExprKind::If { .. }
-            | ExprKind::Match { .. }
-            | ExprKind::Block(_)
-            | ExprKind::LabeledBlock(_)
-            | ExprKind::Loop(_)
-            | ExprKind::While { .. }
-            | ExprKind::Break(_, _)
-            | ExprKind::Continue(_)
-            | ExprKind::Return(_)
-            | ExprKind::Assign { .. }
-            | ExprKind::Swap { .. }
-            | ExprKind::Replace { .. }
-            | ExprKind::Trap => None,
-        }
-    }
-
-    fn visit_place_indices(
-        &mut self,
-        place: &Expr,
-        root: PlaceRootId,
-        kind: NestedMutAccessKind,
-        has_nested: &mut bool,
-        has_invalidation: &mut bool,
-    ) {
-        match &place.kind {
-            ExprKind::Index { base, index } => {
-                self.visit_place_indices(base, root, kind, has_nested, has_invalidation);
-                self.visit_nested_mut_expr(index, root, kind, has_nested, has_invalidation);
-            }
-            ExprKind::Field { base, .. }
-            | ExprKind::TupleField { base, .. }
-            | ExprKind::Deref(base)
-            | ExprKind::ScopeDeref { ptr: base, .. } => {
-                self.visit_place_indices(base, root, kind, has_nested, has_invalidation);
-            }
-            ExprKind::Local(_) | ExprKind::Capture(_) => {}
-            ExprKind::Lit(_)
-            | ExprKind::ConstGeneric(_)
-            | ExprKind::StaticUtf(_)
-            | ExprKind::ScopeArenaNew { .. }
-            | ExprKind::ScopeArenaReset { .. }
-            | ExprKind::ScopePlace { .. }
-            | ExprKind::ScopeTryPlace { .. }
-            | ExprKind::UnsizeDyn { .. }
-            | ExprKind::ScopeMerge { .. }
-            | ExprKind::ForClose { .. }
-            | ExprKind::PoolNew
-            | ExprKind::PoolPut { .. }
-            | ExprKind::PoolGet { .. }
-            | ExprKind::PoolRemove { .. }
-            | ExprKind::PoolLen { .. }
-            | ExprKind::CellNew { .. }
-            | ExprKind::CellGet { .. }
-            | ExprKind::CellSet { .. }
-            | ExprKind::CellReplace { .. }
-            | ExprKind::Borrow { .. }
-            | ExprKind::AddrOf { .. }
-            | ExprKind::PtrCast { .. }
-            | ExprKind::PtrAdd { .. }
-            | ExprKind::UnsafeBlock(_)
-            | ExprKind::SyncBlock(_)
-            | ExprKind::SerialBlock { .. }
-            | ExprKind::TaskScopeNew
-            | ExprKind::Go { .. }
-            | ExprKind::TaskWait(_)
-            | ExprKind::TaskCancel(_)
-            | ExprKind::TaskTryReserve { .. }
-            | ExprKind::TaskReserveStart { .. }
-            | ExprKind::Select { .. }
-            | ExprKind::SliceBorrow { .. }
-            | ExprKind::Len(_)
-            | ExprKind::Unary { .. }
-            | ExprKind::Binary { .. }
-            | ExprKind::Logical { .. }
-            | ExprKind::Convert { .. }
-            | ExprKind::FnRef { .. }
-            | ExprKind::ForeignRef(_)
-            | ExprKind::Call { .. }
-            | ExprKind::IndirectCall { .. }
-            | ExprKind::Closure { .. }
-            | ExprKind::ClosureFnRef(_)
-            | ExprKind::ClosureCall { .. }
-            | ExprKind::TraitCall { .. }
-            | ExprKind::DynCall { .. }
-            | ExprKind::ForeignCall { .. }
-            | ExprKind::Intrinsic { .. }
-            | ExprKind::Adt { .. }
-            | ExprKind::ErrorInject { .. }
-            | ExprKind::UnionInject { .. }
-            | ExprKind::Try(_)
-            | ExprKind::CtEval(_)
-            | ExprKind::Tuple(_)
-            | ExprKind::Array(_)
-            | ExprKind::ArrayRepeat(_)
-            | ExprKind::If { .. }
-            | ExprKind::Match { .. }
-            | ExprKind::Block(_)
-            | ExprKind::LabeledBlock(_)
-            | ExprKind::Loop(_)
-            | ExprKind::While { .. }
-            | ExprKind::Break(_, _)
-            | ExprKind::Continue(_)
-            | ExprKind::Return(_)
-            | ExprKind::Assign { .. }
-            | ExprKind::Swap { .. }
-            | ExprKind::Replace { .. }
-            | ExprKind::Trap => {
-                self.visit_nested_mut_expr(place, root, kind, has_nested, has_invalidation);
-            }
-        }
-    }
-
-    fn visit_nested_mut_expr(
-        &mut self,
-        e: &Expr,
-        root: PlaceRootId,
-        kind: NestedMutAccessKind,
-        has_nested: &mut bool,
-        has_invalidation: &mut bool,
-    ) {
-        if *has_invalidation {
-            return;
-        }
-        match &e.kind {
-            ExprKind::ClosureCall {
-                closure,
-                mode,
-                args,
-            } => {
-                if kind == NestedMutAccessKind::ClosureCall
-                    && *mode == zil_ir::body::ClosureCallMode::Mut
-                    && Self::place_root_id(closure) == Some(root)
-                {
-                    *has_nested = true;
-                    self.visit_place_indices(closure, root, kind, has_nested, has_invalidation);
-                } else {
-                    self.visit_nested_mut_expr(closure, root, kind, has_nested, has_invalidation);
-                }
-                for a in args {
-                    self.visit_nested_mut_expr(a, root, kind, has_nested, has_invalidation);
-                }
-            }
-            ExprKind::PoolPut { pool, value } => {
-                let pool_place = Self::pool_receiver_place(pool);
-                if kind == NestedMutAccessKind::PoolMut
-                    && Self::place_root_id(pool_place) == Some(root)
-                {
-                    *has_nested = true;
-                    self.visit_place_indices(pool_place, root, kind, has_nested, has_invalidation);
-                } else {
-                    self.visit_nested_mut_expr(
-                        pool_place,
-                        root,
-                        kind,
-                        has_nested,
-                        has_invalidation,
-                    );
-                }
-                self.visit_nested_mut_expr(value, root, kind, has_nested, has_invalidation);
-            }
-            ExprKind::PoolRemove { pool, key } => {
-                let pool_place = Self::pool_receiver_place(pool);
-                if kind == NestedMutAccessKind::PoolMut
-                    && Self::place_root_id(pool_place) == Some(root)
-                {
-                    *has_nested = true;
-                    self.visit_place_indices(pool_place, root, kind, has_nested, has_invalidation);
-                } else {
-                    self.visit_nested_mut_expr(
-                        pool_place,
-                        root,
-                        kind,
-                        has_nested,
-                        has_invalidation,
-                    );
-                }
-                self.visit_nested_mut_expr(key, root, kind, has_nested, has_invalidation);
-            }
-            ExprKind::PoolGet { pool, key, mutable } => {
-                let pool_place = Self::pool_receiver_place(pool);
-                if *mutable
-                    && kind == NestedMutAccessKind::PoolMut
-                    && Self::place_root_id(pool_place) == Some(root)
-                {
-                    *has_nested = true;
-                    self.visit_place_indices(pool_place, root, kind, has_nested, has_invalidation);
-                } else {
-                    self.visit_place_indices(pool_place, root, kind, has_nested, has_invalidation);
-                }
-                self.visit_nested_mut_expr(key, root, kind, has_nested, has_invalidation);
-            }
-            ExprKind::PoolLen { pool } => {
-                let pool_place = Self::pool_receiver_place(pool);
-                self.visit_place_indices(pool_place, root, kind, has_nested, has_invalidation);
-            }
-            ExprKind::Assign { place, value, .. } | ExprKind::Replace { place, value } => {
-                if Self::place_root_id(place) == Some(root) {
-                    *has_invalidation = true;
-                    return;
-                }
-                self.visit_place_indices(place, root, kind, has_nested, has_invalidation);
-                self.visit_nested_mut_expr(value, root, kind, has_nested, has_invalidation);
-            }
-            ExprKind::Swap { left, right } => {
-                if Self::place_root_id(left) == Some(root)
-                    || Self::place_root_id(right) == Some(root)
-                {
-                    *has_invalidation = true;
-                    return;
-                }
-                self.visit_place_indices(left, root, kind, has_nested, has_invalidation);
-                self.visit_place_indices(right, root, kind, has_nested, has_invalidation);
-            }
-            ExprKind::Borrow { mutable, place } => {
-                if *mutable && Self::place_root_id(place) == Some(root) {
-                    *has_invalidation = true;
-                    return;
-                }
-                self.visit_place_indices(place, root, kind, has_nested, has_invalidation);
-            }
-            ExprKind::AddrOf { write, place } => {
-                if *write && Self::place_root_id(place) == Some(root) {
-                    *has_invalidation = true;
-                    return;
-                }
-                self.visit_place_indices(place, root, kind, has_nested, has_invalidation);
-            }
-            ExprKind::SliceBorrow {
-                mutable,
-                place,
-                start,
-                end,
-                ..
-            } => {
-                if *mutable && Self::place_root_id(place) == Some(root) {
-                    *has_invalidation = true;
-                    return;
-                }
-                self.visit_place_indices(place, root, kind, has_nested, has_invalidation);
-                if let Some(s) = start {
-                    self.visit_nested_mut_expr(s, root, kind, has_nested, has_invalidation);
-                }
-                if let Some(en) = end {
-                    self.visit_nested_mut_expr(en, root, kind, has_nested, has_invalidation);
-                }
-            }
-            ExprKind::Len(inner) => {
-                self.visit_place_indices(inner, root, kind, has_nested, has_invalidation);
-            }
-            ExprKind::Local(_)
-            | ExprKind::Capture(_)
-            | ExprKind::Field { .. }
-            | ExprKind::TupleField { .. }
-            | ExprKind::Index { .. }
-            | ExprKind::Deref(_)
-            | ExprKind::ScopeDeref { .. } => {
-                if Self::place_root_id(e) == Some(root) {
-                    let ty = self.ty(e.ty, e.span);
-                    if self.class(ty) != ValueClass::Copy {
-                        *has_invalidation = true;
-                        return;
-                    }
-                }
-                self.visit_place_indices(e, root, kind, has_nested, has_invalidation);
-            }
-            ExprKind::Block(stmts) => {
-                for s in stmts {
-                    match s {
-                        Stmt::Let { init, .. } | Stmt::Expr(init) | Stmt::Defer(init) => {
-                            self.visit_nested_mut_expr(
-                                init,
-                                root,
-                                kind,
-                                has_nested,
-                                has_invalidation,
-                            );
-                        }
-                    }
-                }
-            }
-            ExprKind::LabeledBlock(inner)
-            | ExprKind::Loop(inner)
-            | ExprKind::UnsafeBlock(inner)
-            | ExprKind::SyncBlock(inner)
-            | ExprKind::ScopeMerge { body: inner, .. }
-            | ExprKind::ForClose { body: inner, .. }
-            | ExprKind::SerialBlock { body: inner, .. }
-            | ExprKind::ScopePlace { value: inner, .. }
-            | ExprKind::ScopeTryPlace { value: inner, .. }
-            | ExprKind::UnsizeDyn { expr: inner, .. }
-            | ExprKind::CellNew { value: inner }
-            | ExprKind::CellGet { cell: inner }
-            | ExprKind::PtrCast { operand: inner }
-            | ExprKind::Unary { operand: inner, .. }
-            | ExprKind::Convert { operand: inner }
-            | ExprKind::ErrorInject { value: inner, .. }
-            | ExprKind::UnionInject { value: inner }
-            | ExprKind::Try(inner)
-            | ExprKind::CtEval(inner)
-            | ExprKind::ArrayRepeat(inner)
-            | ExprKind::TaskWait(inner)
-            | ExprKind::TaskCancel(inner) => {
-                self.visit_nested_mut_expr(inner, root, kind, has_nested, has_invalidation);
-            }
-            ExprKind::CellSet { cell: a, value: b }
-            | ExprKind::CellReplace { cell: a, value: b }
-            | ExprKind::PtrAdd { ptr: a, count: b }
-            | ExprKind::Binary { lhs: a, rhs: b, .. }
-            | ExprKind::Logical { lhs: a, rhs: b, .. }
-            | ExprKind::While { cond: a, body: b } => {
-                self.visit_nested_mut_expr(a, root, kind, has_nested, has_invalidation);
-                self.visit_nested_mut_expr(b, root, kind, has_nested, has_invalidation);
-            }
-            ExprKind::Call { args, .. }
-            | ExprKind::ForeignCall { args, .. }
-            | ExprKind::Intrinsic { args, .. }
-            | ExprKind::TraitCall { args, .. }
-            | ExprKind::Adt { fields: args, .. }
-            | ExprKind::Tuple(args)
-            | ExprKind::Array(args)
-            | ExprKind::Closure { captures: args, .. }
-            | ExprKind::Go { captures: args, .. } => {
-                for a in args {
-                    self.visit_nested_mut_expr(a, root, kind, has_nested, has_invalidation);
-                }
-            }
-            ExprKind::TaskReserveStart {
-                reservation,
-                captures,
-                ..
-            } => {
-                self.visit_nested_mut_expr(reservation, root, kind, has_nested, has_invalidation);
-                for a in captures {
-                    self.visit_nested_mut_expr(a, root, kind, has_nested, has_invalidation);
-                }
-            }
-            ExprKind::IndirectCall { callee, args } => {
-                self.visit_nested_mut_expr(callee, root, kind, has_nested, has_invalidation);
-                for a in args {
-                    self.visit_nested_mut_expr(a, root, kind, has_nested, has_invalidation);
-                }
-            }
-            ExprKind::DynCall { object, args, .. } => {
-                self.visit_nested_mut_expr(object, root, kind, has_nested, has_invalidation);
-                for a in args {
-                    self.visit_nested_mut_expr(a, root, kind, has_nested, has_invalidation);
-                }
-            }
-            ExprKind::If {
-                cond,
-                then,
-                otherwise,
-            } => {
-                self.visit_nested_mut_expr(cond, root, kind, has_nested, has_invalidation);
-                self.visit_nested_mut_expr(then, root, kind, has_nested, has_invalidation);
-                if let Some(o) = otherwise {
-                    self.visit_nested_mut_expr(o, root, kind, has_nested, has_invalidation);
-                }
-            }
-            ExprKind::Match { scrutinee, arms } => {
-                self.visit_nested_mut_expr(scrutinee, root, kind, has_nested, has_invalidation);
-                for arm in arms {
-                    if let Some(g) = &arm.guard {
-                        self.visit_nested_mut_expr(g, root, kind, has_nested, has_invalidation);
-                    }
-                    self.visit_nested_mut_expr(&arm.body, root, kind, has_nested, has_invalidation);
-                }
-            }
-            ExprKind::Select { arms } => {
-                for arm in arms {
-                    for c in &arm.captures {
-                        self.visit_nested_mut_expr(c, root, kind, has_nested, has_invalidation);
-                    }
-                    self.visit_nested_mut_expr(
-                        &arm.handler,
-                        root,
-                        kind,
-                        has_nested,
-                        has_invalidation,
-                    );
-                }
-            }
-            ExprKind::Return(opt) | ExprKind::Break(_, opt) => {
-                if let Some(v) = opt {
-                    self.visit_nested_mut_expr(v, root, kind, has_nested, has_invalidation);
-                }
-            }
-            ExprKind::Lit(_)
-            | ExprKind::ConstGeneric(_)
-            | ExprKind::StaticUtf(_)
-            | ExprKind::ScopeArenaNew { .. }
-            | ExprKind::ScopeArenaReset { .. }
-            | ExprKind::PoolNew
-            | ExprKind::TaskScopeNew
-            | ExprKind::TaskTryReserve { .. }
-            | ExprKind::FnRef { .. }
-            | ExprKind::ForeignRef(_)
-            | ExprKind::ClosureFnRef(_)
-            | ExprKind::Continue(_)
-            | ExprKind::Trap => {}
-        }
-    }
-
-    /// True iff `args` performs a legitimate nested mutable call on `receiver` (such as
-    /// `c(c(1))`, `f(f(x))`, or `pool.remove(pool.put(v))`) without rebinding, overwriting,
-    /// moving, swapping, or taking an exclusive borrow of `receiver` or its root container.
-    /// In all other cases, the caller keeps a shared slot pin live across `args` so any
-    /// rebind or invalidation of the selected receiver is rejected by the borrow solver.
-    pub(super) fn args_allow_nested_mut_access(
-        &mut self,
-        receiver: &Expr,
-        args: &[Expr],
-        kind: NestedMutAccessKind,
-    ) -> bool {
-        let Some(root) = Self::place_root_id(receiver) else {
-            return false;
-        };
-        let mut has_nested = false;
-        let mut has_invalidation = false;
-        for a in args {
-            self.visit_nested_mut_expr(a, root, kind, &mut has_nested, &mut has_invalidation);
-            if has_invalidation {
-                return false;
-            }
-        }
-        has_nested && !has_invalidation
     }
 
     pub(super) fn field_ref(
@@ -2043,7 +1632,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         )
     }
 
-    pub(super) fn pin_slot_shared(
+    pub(super) fn reserve_place(
         &mut self,
         p: &Place,
         place_ty: TyId,
@@ -2058,9 +1647,8 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         let pin_local = self.temp(pin_ref_ty);
         self.assign(
             Place::local(pin_local),
-            Rvalue::Ref {
+            Rvalue::Reserve {
                 region: Region::Static,
-                mutability: Mutability::Shared,
                 place: p.clone(),
             },
             span,
@@ -2138,12 +1726,12 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     p
                 }
             }
-            // Pin the target pointer slot without prematurely taking an exclusive borrow
-            // over the whole dereferenced object: Copy pointers (`RawPtr`, `Ref(Shared)`)
-            // snapshot directly, while mutable `Ref(Exclusive)` slots take a `Shared` slot
-            // pin anchored until right before the final write/access (allowing pure reads
-            // of sibling fields/target like `p.a += f(p.b)` and `p += f(p.*)` while still
-            // rejecting slot rebinds like `p = y~` with `LoanConflict`).
+            // Reserve the target pointer slot without prematurely taking an exclusive
+            // borrow over the whole dereferenced object: Copy pointers (`RawPtr`,
+            // `Ref(Shared)`) snapshot directly, while mutable `Ref(Exclusive)` slots take
+            // a ghost `Rvalue::Reserve` slot pin anchored until right before the final
+            // write/call (allowing reads and disjoint-field accesses through the pointer
+            // while rejecting slot rebinds like `p = y~` with `LoanConflict`).
             ExprKind::Deref(base) => {
                 let p = self.place_pinned_with_anchors(base, pin, anchors);
                 if pin && !self.is_immutable_local(base) {
@@ -2162,7 +1750,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                             mutability: Mutability::Exclusive,
                             ..
                         } => {
-                            self.pin_slot_shared(&p, base_ty, base.span, anchors);
+                            self.reserve_place(&p, base_ty, base.span, anchors);
                             p.deref()
                         }
                         TyKind::Unit
@@ -2494,7 +2082,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     }
                 }
             }
-            ExprKind::Borrow { mutable, place } => {
+            ExprKind::Borrow { mutable, place, .. } => {
                 let place = self.place(place);
                 let mutability = if *mutable {
                     Mutability::Exclusive
