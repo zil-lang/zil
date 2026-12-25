@@ -3324,7 +3324,12 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 for v in 0..count {
                     let expected_member_id = member_ids[v as usize];
                     let mut sub_rows = Vec::new();
+                    let mut pending_rebuilds: Vec<(AdtId, u32, Local)> = Vec::new();
+                    let mut variant_covered = false;
                     for row in &rows {
+                        if variant_covered {
+                            break;
+                        }
                         let mut row = row.clone();
                         match row.cols.iter().position(|(p, _)| *p == test_place) {
                             None => sub_rows.push(row),
@@ -3332,6 +3337,14 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                                 let (_, pat) = row.cols.remove(k);
                                 if let PatKind::UnionArm { member_ty, inner } = &pat.kind {
                                     let m_id = self.ty(*member_ty, pat.span);
+                                    let is_unconditional = row.cols.is_empty()
+                                        && match_arms[row.arm].guard.is_none()
+                                        && matches!(
+                                            inner.kind,
+                                            PatKind::Wild
+                                                | PatKind::Binding(_)
+                                                | PatKind::RefBinding { .. }
+                                        );
                                     if m_id == expected_member_id {
                                         let mut sub = test_place.clone();
                                         sub.projections.push(Projection::Field(FieldRef {
@@ -3342,6 +3355,52 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                                         }));
                                         row.cols.insert(k, (sub, inner.as_ref()));
                                         sub_rows.push(row);
+                                        if is_unconditional {
+                                            variant_covered = true;
+                                        }
+                                    } else {
+                                        let closed_m = self.closed(*member_ty);
+                                        if let TyData::Union {
+                                            members: sub_members,
+                                            dedup: sub_dedup,
+                                        } = self.mono.types.data(closed_m).clone()
+                                            && let Some(UnionLowered::Adt(
+                                                sub_adt,
+                                                sub_member_ids,
+                                            )) = self.mono.lower_union(
+                                                &sub_members,
+                                                sub_dedup,
+                                                pat.span,
+                                            )
+                                            && let Some(sub_v) = sub_member_ids
+                                                .iter()
+                                                .position(|&sm| sm == expected_member_id)
+                                        {
+                                            if !matches!(inner.kind, PatKind::Wild) {
+                                                let sub_tmp = if let Some(&(_, _, existing)) =
+                                                    pending_rebuilds.iter().find(|&&(sa, sv, _)| {
+                                                        sa == sub_adt && sv == sub_v as u32
+                                                    }) {
+                                                    existing
+                                                } else {
+                                                    let tmp = self.temp(m_id);
+                                                    pending_rebuilds.push((
+                                                        sub_adt,
+                                                        sub_v as u32,
+                                                        tmp,
+                                                    ));
+                                                    tmp
+                                                };
+                                                row.cols.insert(
+                                                    k,
+                                                    (Place::local(sub_tmp), inner.as_ref()),
+                                                );
+                                            }
+                                            sub_rows.push(row);
+                                            if is_unconditional {
+                                                variant_covered = true;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -3349,7 +3408,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     }
                     let bb = self.new_block(span);
                     targets.push((u128::from(v), bb));
-                    specialized.push((bb, sub_rows));
+                    specialized.push((bb, v, expected_member_id, pending_rebuilds, sub_rows));
                 }
                 let unreachable = self.new_block(span);
                 self.terminate(
@@ -3360,8 +3419,30 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     },
                     span,
                 );
-                for (bb, sub_rows) in specialized {
+                for (bb, v, expected_member_id, pending_rebuilds, sub_rows) in specialized {
                     self.cur = bb;
+                    for (sub_adt, sub_v, sub_tmp) in pending_rebuilds {
+                        let mut sub_field = test_place.clone();
+                        sub_field.projections.push(Projection::Field(FieldRef {
+                            adt,
+                            variant: VariantIdx(v),
+                            field: FieldIdx(0),
+                            args: empty_args,
+                        }));
+                        let fv = self.use_place(sub_field, expected_member_id);
+                        self.assign(
+                            Place::local(sub_tmp),
+                            Rvalue::Aggregate {
+                                kind: AggregateKind::Adt {
+                                    adt: sub_adt,
+                                    variant: VariantIdx(sub_v),
+                                    args: empty_args,
+                                },
+                                operands: vec![fv],
+                            },
+                            span,
+                        );
+                    }
                     self.decide(sub_rows, match_arms, arm_blocks, arm_bindings, span);
                 }
             }
