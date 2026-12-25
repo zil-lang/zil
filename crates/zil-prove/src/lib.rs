@@ -14,12 +14,14 @@
 
 pub mod alethe;
 pub mod classify;
+pub mod expr;
 pub mod kernel;
 pub mod lean_comparator;
 pub mod ledger;
 pub mod protocol;
 pub mod smt;
 pub mod spec_ir;
+pub mod sym_exec;
 pub mod unsafe_drop;
 pub mod verify;
 
@@ -170,29 +172,22 @@ pub fn prove_module(
 
     let mut auto_proof_lines = 0usize;
 
-    // 3. Generic Body IR classification + L1/L2/L3 functional, effect (`no_alloc`/`no_oom`),
-    //    `no_trap`, and inline `#assert`/`#proof`/`#invariant` verification.
+    // 3. THE ONE Unified Body-IR Symbolic Execution Engine (R1–R10):
+    //    verifies ordinary `#spec` contracts, effect (`no_alloc`/`no_oom`), `no_trap` arithmetic,
+    //    inline `#assert`/`#invariant`/`#proof`/`#ghost assert`, `#protocol` ghost state machines,
+    //    `ensures_cancel` contributions, and type-qualified domain stability over ONE shared
+    //    `SymbolicState`, ONE CFG executor, ONE Hoare loop inductor, and ONE typed expression encoder.
     let vopts = VerifyOptions {
         level: opts.level,
         bounded_steps: opts.bounded_steps,
         solver: opts.solver,
         strict: opts.strict,
     };
-    let profiles =
-        verify::verify_module_body_ir(verified, &spec, &vopts, &mut ledger, &mut auto_proof_lines);
-
-    // 4. Generic `#protocol` Ghost State-Machine & Scoped 2-Step Domain Stability Verification.
-    let popts = ProtocolCheckOptions {
-        solver: opts.solver,
-        strict: opts.strict,
-        bounded_depth: (opts.level == VerificationLevel::Bounded).then_some(opts.bounded_steps),
-        require_empty_catalog_done: opts.require_empty_catalog_done,
-    };
-    let _proto_vcs = protocol::verify_async_protocols(
+    let profiles = sym_exec::verify_module_unified(
         verified,
         ast_mod,
         &spec,
-        &popts,
+        &vopts,
         &mut ledger,
         &mut auto_proof_lines,
     );

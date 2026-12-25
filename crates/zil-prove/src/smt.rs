@@ -4,7 +4,7 @@
 use crate::alethe::{AletheCheckReport, verify_alethe_proof};
 use std::io::Write;
 use std::process::{Command, Stdio};
-use zil_syntax::formal::{FormalBinOp, FormalExpr, FormalUnOp};
+use zil_syntax::formal::FormalExpr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SmtSolver {
@@ -259,17 +259,46 @@ pub fn check_vc(vc: &SmtVc, solver: SmtSolver, strict: bool) -> VcResult {
                                 alethe_report: Some(report),
                                 error: None,
                             },
-                            Err(e) => VcResult {
-                                name: vc.name.clone(),
-                                vacuity,
-                                conclusion: SatStatus::Unsat,
-                                counterexample: None,
-                                alethe_report: None,
-                                error: Some(format!(
-                                    "--strict Alethe proof check failed for `{}`: {}",
-                                    vc.name, e.message
-                                )),
-                            },
+                            Err(e) => {
+                                // If cvc5's default arithmetic equality preprocessor emitted an
+                                // unverified `:rule hole`, retry once with `--no-arith-rewrite-equalities`
+                                // so cvc5 emits a real Farkas (`la_generic`) proof, then STILL enforce
+                                // full independent hole-free Alethe verification!
+                                if e.message.contains(":rule hole")
+                                    && let Ok(out2) = run_solver_raw(
+                                        SmtSolver::Cvc5,
+                                        &script,
+                                        &[
+                                            "--produce-proofs",
+                                            "--proof-format-mode=alethe",
+                                            "--no-arith-rewrite-equalities",
+                                        ],
+                                    )
+                                    && parse_sat_line(&out2) == SatStatus::Unsat
+                                    && let Ok(report2) =
+                                        verify_alethe_proof(&out2, &expected_asserts)
+                                {
+                                    return VcResult {
+                                        name: vc.name.clone(),
+                                        vacuity,
+                                        conclusion: SatStatus::Unsat,
+                                        counterexample: None,
+                                        alethe_report: Some(report2),
+                                        error: None,
+                                    };
+                                }
+                                VcResult {
+                                    name: vc.name.clone(),
+                                    vacuity,
+                                    conclusion: SatStatus::Unsat,
+                                    counterexample: None,
+                                    alethe_report: None,
+                                    error: Some(format!(
+                                        "--strict Alethe proof check failed for `{}`: {}",
+                                        vc.name, e.message
+                                    )),
+                                }
+                            }
                         }
                     }
                     SatStatus::Sat => {
@@ -366,295 +395,18 @@ pub fn smt_wrap_int(expr: &str, ty: zil_ir::body::IntTy) -> String {
     }
 }
 
-fn smt_sort_for_ty(ty: &str) -> &'static str {
-    if ty == "bool" {
-        "Bool"
-    } else if ty.starts_with("Seq<") {
-        "(Seq Int)"
-    } else {
-        "Int"
-    }
-}
-
-/// Renders a named `FormalExpr` directly to an SMT-LIB2 term string.
-pub fn encode_formal_expr_smt(expr: &FormalExpr) -> String {
-    match expr {
-        FormalExpr::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
-        FormalExpr::Int(v) => {
-            if *v < 0 {
-                format!("(- {})", v.unsigned_abs())
-            } else {
-                v.to_string()
-            }
-        }
-        FormalExpr::Str(s) => format!("\"{}\"", s.replace('"', "\"\"")),
-        FormalExpr::Ident(id) => id.clone(),
-        FormalExpr::EmptySeq => "(as seq.empty (Seq Int))".to_owned(),
-        FormalExpr::ListLit(xs) => {
-            if xs.is_empty() {
-                "(as seq.empty (Seq Int))".to_owned()
-            } else if xs.len() == 1 {
-                format!("(seq.unit {})", encode_formal_expr_smt(&xs[0]))
-            } else {
-                let parts: Vec<String> = xs
-                    .iter()
-                    .map(|e| format!("(seq.unit {})", encode_formal_expr_smt(e)))
-                    .collect();
-                format!("(seq.++ {})", parts.join(" "))
-            }
-        }
-        FormalExpr::Unary { op, expr } => {
-            let inner = encode_formal_expr_smt(expr);
-            match op {
-                FormalUnOp::Not => format!("(not {inner})"),
-                FormalUnOp::Neg => format!("(- {inner})"),
-            }
-        }
-        FormalExpr::Binary { op, lhs, rhs } => {
-            let l = encode_formal_expr_smt(lhs);
-            let r = encode_formal_expr_smt(rhs);
-            match op {
-                FormalBinOp::Add => format!("(+ {l} {r})"),
-                FormalBinOp::Sub => format!("(- {l} {r})"),
-                FormalBinOp::Mul => format!("(* {l} {r})"),
-                FormalBinOp::Div => smt_trunc_div(&l, &r),
-                FormalBinOp::Mod => smt_trunc_rem(&l, &r),
-                FormalBinOp::Concat => format!("(seq.++ {l} {r})"),
-                FormalBinOp::Eq => format!("(= {l} {r})"),
-                FormalBinOp::Ne => format!("(not (= {l} {r}))"),
-                FormalBinOp::Lt => format!("(< {l} {r})"),
-                FormalBinOp::Le => format!("(<= {l} {r})"),
-                FormalBinOp::Gt => format!("(> {l} {r})"),
-                FormalBinOp::Ge => format!("(>= {l} {r})"),
-                FormalBinOp::And => format!("(and {l} {r})"),
-                FormalBinOp::Or => format!("(or {l} {r})"),
-                FormalBinOp::Implies => format!("(=> {l} {r})"),
-                FormalBinOp::Iff => format!("(= {l} {r})"),
-            }
-        }
-        FormalExpr::If {
-            cond,
-            then_br,
-            else_br,
-        } => format!(
-            "(ite {} {} {})",
-            encode_formal_expr_smt(cond),
-            encode_formal_expr_smt(then_br),
-            encode_formal_expr_smt(else_br)
-        ),
-        FormalExpr::Field { base, name } => {
-            let b = encode_formal_expr_smt(base);
-            format!("{b}_{name}")
-        }
-        FormalExpr::Deref(base) => encode_formal_expr_smt(base),
-        FormalExpr::Index { base, index } => format!(
-            "(seq.nth {} {})",
-            encode_formal_expr_smt(base),
-            encode_formal_expr_smt(index)
-        ),
-        FormalExpr::Slice { base, start, end } => {
-            let b = encode_formal_expr_smt(base);
-            let s = start
-                .as_ref()
-                .map(|x| encode_formal_expr_smt(x))
-                .unwrap_or_else(|| "0".to_owned());
-            let len = match end {
-                Some(e) => format!("(- {} {s})", encode_formal_expr_smt(e)),
-                None => format!("(- (seq.len {b}) {s})"),
-            };
-            format!("(seq.extract {b} {s} {len})")
-        }
-        FormalExpr::Call { callee, args } => {
-            if args.is_empty() {
-                callee.clone()
-            } else {
-                let rendered: Vec<String> = args.iter().map(encode_formal_expr_smt).collect();
-                format!("({callee} {})", rendered.join(" "))
-            }
-        }
-        FormalExpr::MethodCall {
-            receiver,
-            method,
-            args,
-        } => {
-            let r = encode_formal_expr_smt(receiver);
-            match method.as_str() {
-                "len" => format!("(seq.len {r})"),
-                "seq" | "view" => r,
-                "is_prefix_of" if args.len() == 1 => {
-                    format!("(seq.prefixof {r} {})", encode_formal_expr_smt(&args[0]))
-                }
-                _ => {
-                    let mut all = vec![r];
-                    all.extend(args.iter().map(encode_formal_expr_smt));
-                    format!("({method} {})", all.join(" "))
-                }
-            }
-        }
-        FormalExpr::Old(inner) => format!("old_{}", encode_formal_expr_smt(inner)),
-        FormalExpr::Final(inner) => format!("final_{}", encode_formal_expr_smt(inner)),
-        FormalExpr::Contribution(inner) => format!("contrib_{}", encode_formal_expr_smt(inner)),
-        FormalExpr::Lambda { .. } => "__unsupported_lambda".to_owned(),
-        FormalExpr::Quant {
-            kind,
-            var,
-            ty,
-            body,
-        } => {
-            let q = match kind {
-                zil_syntax::formal::FormalQuant::Forall => "forall",
-                zil_syntax::formal::FormalQuant::Exists => "exists",
-            };
-            let sort = smt_sort_for_ty(ty);
-            format!("({q} (({var} {sort})) {})", encode_formal_expr_smt(body))
-        }
-    }
-}
-
-/// Fail-closed SMT-LIB2 encoder for formal expressions: NEVER silently lowers unsupported
-/// forms (such as bare lambdas) to `"true"`; returns `Err(reason)` instead so callers record
-/// `ObligationStatus::Unsupported`.
+/// Fail-closed SMT-LIB2 encoder delegating directly to the single unified typed encoder
+/// [`crate::expr::eval_standalone_formal_expr`] (including exact machine integer quantifier bounds).
 pub fn try_encode_formal_expr_smt(expr: &FormalExpr) -> Result<String, String> {
-    match expr {
-        FormalExpr::Bool(b) => Ok(if *b { "true" } else { "false" }.to_owned()),
-        FormalExpr::Int(v) => {
-            if *v < 0 {
-                Ok(format!("(- {})", v.unsigned_abs()))
-            } else {
-                Ok(v.to_string())
-            }
-        }
-        FormalExpr::Str(s) => Ok(format!("\"{}\"", s.replace('"', "\"\""))),
-        FormalExpr::Ident(s) => Ok(s.clone()),
-        FormalExpr::EmptySeq => Ok("(as seq.empty (Seq Int))".to_owned()),
-        FormalExpr::ListLit(xs) => {
-            if xs.is_empty() {
-                Ok("(as seq.empty (Seq Int))".to_owned())
-            } else if xs.len() == 1 {
-                Ok(format!(
-                    "(seq.unit {})",
-                    try_encode_formal_expr_smt(&xs[0])?
-                ))
-            } else {
-                let mut parts = Vec::with_capacity(xs.len());
-                for x in xs {
-                    parts.push(format!("(seq.unit {})", try_encode_formal_expr_smt(x)?));
-                }
-                Ok(format!("(seq.++ {})", parts.join(" ")))
-            }
-        }
-        FormalExpr::Unary { op, expr } => {
-            let inner = try_encode_formal_expr_smt(expr)?;
-            match op {
-                FormalUnOp::Not => Ok(format!("(not {inner})")),
-                FormalUnOp::Neg => Ok(format!("(- {inner})")),
-            }
-        }
-        FormalExpr::Binary { op, lhs, rhs } => {
-            let l = try_encode_formal_expr_smt(lhs)?;
-            let r = try_encode_formal_expr_smt(rhs)?;
-            Ok(match op {
-                FormalBinOp::Add => format!("(+ {l} {r})"),
-                FormalBinOp::Sub => format!("(- {l} {r})"),
-                FormalBinOp::Mul => format!("(* {l} {r})"),
-                FormalBinOp::Div => smt_trunc_div(&l, &r),
-                FormalBinOp::Mod => smt_trunc_rem(&l, &r),
-                FormalBinOp::Concat => format!("(seq.++ {l} {r})"),
-                FormalBinOp::Eq => format!("(= {l} {r})"),
-                FormalBinOp::Ne => format!("(not (= {l} {r}))"),
-                FormalBinOp::Lt => format!("(< {l} {r})"),
-                FormalBinOp::Le => format!("(<= {l} {r})"),
-                FormalBinOp::Gt => format!("(> {l} {r})"),
-                FormalBinOp::Ge => format!("(>= {l} {r})"),
-                FormalBinOp::And => format!("(and {l} {r})"),
-                FormalBinOp::Or => format!("(or {l} {r})"),
-                FormalBinOp::Implies => format!("(=> {l} {r})"),
-                FormalBinOp::Iff => format!("(= {l} {r})"),
-            })
-        }
-        FormalExpr::If {
-            cond,
-            then_br,
-            else_br,
-        } => Ok(format!(
-            "(ite {} {} {})",
-            try_encode_formal_expr_smt(cond)?,
-            try_encode_formal_expr_smt(then_br)?,
-            try_encode_formal_expr_smt(else_br)?
-        )),
-        FormalExpr::Field { base, name } => {
-            Ok(format!("{}_{name}", try_encode_formal_expr_smt(base)?))
-        }
-        FormalExpr::Deref(base) => try_encode_formal_expr_smt(base),
-        FormalExpr::Index { base, index } => Ok(format!(
-            "(seq.nth {} {})",
-            try_encode_formal_expr_smt(base)?,
-            try_encode_formal_expr_smt(index)?
-        )),
-        FormalExpr::Slice { base, start, end } => {
-            let b = try_encode_formal_expr_smt(base)?;
-            let s = match start {
-                Some(x) => try_encode_formal_expr_smt(x)?,
-                None => "0".to_owned(),
-            };
-            let len = match end {
-                Some(e) => format!("(- {} {s})", try_encode_formal_expr_smt(e)?),
-                None => format!("(- (seq.len {b}) {s})"),
-            };
-            Ok(format!("(seq.extract {b} {s} {len})"))
-        }
-        FormalExpr::Call { callee, args } => {
-            if args.is_empty() {
-                Ok(callee.clone())
-            } else {
-                let mut rendered = Vec::with_capacity(args.len());
-                for a in args {
-                    rendered.push(try_encode_formal_expr_smt(a)?);
-                }
-                Ok(format!("({callee} {})", rendered.join(" ")))
-            }
-        }
-        FormalExpr::MethodCall {
-            receiver,
-            method,
-            args,
-        } => {
-            let r = try_encode_formal_expr_smt(receiver)?;
-            match method.as_str() {
-                "len" if args.is_empty() => Ok(format!("(seq.len {r})")),
-                "seq" | "view" if args.is_empty() => Ok(r),
-                "is_prefix_of" if args.len() == 1 => Ok(format!(
-                    "(seq.prefixof {r} {})",
-                    try_encode_formal_expr_smt(&args[0])?
-                )),
-                _ => Err(format!(
-                    "unsupported method call `.{method}(...)` in SMT expression lowering"
-                )),
-            }
-        }
-        FormalExpr::Old(inner) => Ok(format!("old_{}", try_encode_formal_expr_smt(inner)?)),
-        FormalExpr::Final(inner) => Ok(format!("final_{}", try_encode_formal_expr_smt(inner)?)),
-        FormalExpr::Contribution(inner) => {
-            Ok(format!("contrib_{}", try_encode_formal_expr_smt(inner)?))
-        }
-        FormalExpr::Lambda { .. } => {
-            Err("lambda expression cannot be directly lowered to an SMT term".to_owned())
-        }
-        FormalExpr::Quant {
-            kind,
-            var,
-            ty,
-            body,
-        } => {
-            let q = match kind {
-                zil_syntax::formal::FormalQuant::Forall => "forall",
-                zil_syntax::formal::FormalQuant::Exists => "exists",
-            };
-            let sort = smt_sort_for_ty(ty);
-            let b = try_encode_formal_expr_smt(body)?;
-            Ok(format!("({q} (({var} {sort})) {b})"))
-        }
-    }
+    crate::expr::eval_standalone_formal_expr(expr)
+}
+
+/// Renders a standalone `FormalExpr` to an SMT-LIB2 term via the unified typed encoder
+/// [`crate::expr::eval_standalone_formal_expr`]. Unsupported constructs fail closed to
+/// an undeclared error symbol rather than `"true"`.
+pub fn encode_formal_expr_smt(expr: &FormalExpr) -> String {
+    crate::expr::eval_standalone_formal_expr(expr)
+        .unwrap_or_else(|_| "__unsupported_formal_expr".to_owned())
 }
 
 #[cfg(test)]

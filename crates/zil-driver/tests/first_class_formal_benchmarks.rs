@@ -3205,3 +3205,858 @@ pub fn settle<@w>(
         "[R4-ADV] ALL GPT-6 Round-4 P0/P1 adversarial counterexamples (P0-1 quantifiers/fail-closed, P0-2 non-idempotent loop, P0-3 protocol loop local state, P0-4 filter+extra-arg models, P0-5 exact cancel delta, P0-6 phase+target binding, P0-7 cross-fn+path-cond inline asserts, P1-1 mixed contracts, Balanced protocol) VERIFIED/REJECTED!"
     );
 }
+
+#[test]
+fn r5_unified_engine_cross_path_and_hoare_induction() {
+    let mut strict_opts = ProveCliOptions::default();
+    strict_opts.prove = ProveOptions {
+        level: VerificationLevel::Smt,
+        bounded_steps: 12,
+        solver: SmtSolver::Cvc5,
+        strict: true,
+        export_lean_dir: None,
+        require_empty_catalog_done: true,
+    };
+    let mut z3_opts = ProveCliOptions::default();
+    z3_opts.prove = ProveOptions {
+        level: VerificationLevel::Smt,
+        bounded_steps: 12,
+        solver: SmtSolver::Z3,
+        strict: false,
+        export_lean_dir: None,
+        require_empty_catalog_done: true,
+    };
+
+    let find_ob = |rep: &zil_driver::ProveReport, needle: &str| -> ObligationStatus {
+        let p = rep
+            .proved
+            .as_ref()
+            .expect("must pass Layer 1 before inspecting TrustLedger");
+        p.trust_ledger
+            .obligations
+            .iter()
+            .find(|o| o.name.contains(needle))
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected obligation matching `{needle}`, available: {:?}",
+                    p.trust_ledger
+                        .obligations
+                        .iter()
+                        .map(|o| (&o.name, o.status))
+                        .collect::<Vec<_>>()
+                )
+            })
+            .status
+    };
+
+    // ------------------------------------------------------------------------
+    // Issue ① (R1 / R4): Shared entry `requires` consistency across ordinary `ensures`,
+    // inline `#assert`, AND `#protocol satisfies` (`echo`)!
+    // ------------------------------------------------------------------------
+    let echo_src = r#"
+pub fn echo<@w>(x: i64, emit: (dyn Fn^(i64) -> bool)@w) -> i64 {
+    #assert x == 0
+    let _ = emit(x)
+    return x
+}
+"#;
+    let echo_zilp_with_req = r#"
+#protocol ZeroOnly() {
+    after[phase=all] emit(v) -> ok {
+        assert v == 0
+    }
+    ensures true
+}
+#spec echo {
+    requires x == 0
+    ensures result == 0
+    ensures emit satisfies ZeroOnly()
+}
+"#;
+    let r_echo_ok = prove_source(
+        "r5_echo_ok",
+        echo_src,
+        Some(echo_zilp_with_req),
+        &strict_opts,
+    );
+    assert!(
+        r_echo_ok.proved.is_some() && r_echo_ok.is_proved(),
+        "R5 ① echo with `requires x == 0` MUST PROVE all 3 paths under --strict! verdict={:?}, failures={:?}",
+        r_echo_ok.verdict(),
+        r_echo_ok.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+    assert_eq!(
+        find_ob(&r_echo_ok, "stmt::echo::assert_0"),
+        ObligationStatus::ProvedAlethe
+    );
+    assert_eq!(
+        find_ob(&r_echo_ok, "spec_clause::echo::ensures_0"),
+        ObligationStatus::ProvedAlethe
+    );
+    assert_eq!(
+        find_ob(&r_echo_ok, "spec_clause::echo::satisfies_emit_ZeroOnly"),
+        ObligationStatus::ProvedAlethe
+    );
+
+    let echo_zilp_no_req = echo_zilp_with_req.replace("requires x == 0\n", "");
+    let r_echo_bad = prove_source(
+        "r5_echo_no_req",
+        echo_src,
+        Some(&echo_zilp_no_req),
+        &strict_opts,
+    );
+    assert!(r_echo_bad.proved.is_some() && r_echo_bad.verdict() == Some(ProveVerdict::Failed));
+    assert_eq!(
+        find_ob(&r_echo_bad, "stmt::echo::assert_0"),
+        ObligationStatus::Failed
+    );
+    assert_eq!(
+        find_ob(&r_echo_bad, "spec_clause::echo::ensures_0"),
+        ObligationStatus::Failed
+    );
+    assert_eq!(
+        find_ob(&r_echo_bad, "spec_clause::echo::satisfies_emit_ZeroOnly"),
+        ObligationStatus::Failed
+    );
+
+    // ------------------------------------------------------------------------
+    // Issue ② (R1 / R3 / R4): Mutated struct field consistency across ALL 3 paths (`mark`)!
+    // ------------------------------------------------------------------------
+    let mark_bad_src = r#"
+pub struct Cell {
+    pub value: i64,
+}
+pub fn mark<@w>(cell: Cell~, emit: (dyn Fn^(i64) -> bool)@w) -> i64 {
+    cell.value = 1
+    #assert cell.value == 0
+    let _ = emit(cell.value)
+    return cell.value
+}
+"#;
+    let mark_bad_zilp = r#"
+#protocol EmitZero() {
+    after[phase=all] emit(v) -> ok {
+        assert v == 0
+    }
+    ensures true
+}
+#spec mark {
+    requires cell.value == 0
+    ensures cell.value == 0
+    ensures emit satisfies EmitZero()
+}
+"#;
+    let r_mark_bad = prove_source(
+        "r5_mark_bad",
+        mark_bad_src,
+        Some(mark_bad_zilp),
+        &strict_opts,
+    );
+    assert!(
+        r_mark_bad.proved.is_some() && r_mark_bad.verdict() == Some(ProveVerdict::Failed),
+        "R5 ② mark asserting old value 0 after `cell.value = 1` MUST FAIL across all 3 paths! verdict={:?}",
+        r_mark_bad.verdict()
+    );
+    assert_eq!(
+        find_ob(&r_mark_bad, "stmt::mark::assert_0"),
+        ObligationStatus::Failed
+    );
+    assert_eq!(
+        find_ob(&r_mark_bad, "spec_clause::mark::ensures_0"),
+        ObligationStatus::Failed
+    );
+    assert_eq!(
+        find_ob(&r_mark_bad, "spec_clause::mark::satisfies_emit_EmitZero"),
+        ObligationStatus::Failed
+    );
+
+    let mark_ok_src = r#"
+pub struct Cell {
+    pub value: i64,
+}
+pub fn mark<@w>(cell: Cell~, emit: (dyn Fn^(i64) -> bool)@w) -> i64 {
+    cell.value = 1
+    #assert cell.value == 1
+    #assert old(cell.value) == 0
+    let _ = emit(cell.value)
+    return cell.value
+}
+"#;
+    let mark_ok_zilp = r#"
+#protocol EmitOne() {
+    after[phase=all] emit(v) -> ok {
+        assert v == 1
+    }
+    ensures true
+}
+#spec mark {
+    requires cell.value == 0
+    ensures cell.value == 1
+    ensures emit satisfies EmitOne()
+}
+"#;
+    let r_mark_ok = prove_source("r5_mark_ok", mark_ok_src, Some(mark_ok_zilp), &strict_opts);
+    assert!(
+        r_mark_ok.proved.is_some() && r_mark_ok.is_proved(),
+        "R5 ② mark asserting updated value 1 & old value 0 MUST PROVE all paths! verdict={:?}, failures={:?}",
+        r_mark_ok.verdict(),
+        r_mark_ok.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+
+    // ------------------------------------------------------------------------
+    // Issue ③ (R2 / R4 / R5): Delayed loop mutation (`roll`) — falsified `#invariant`
+    // MUST FAIL preservation AND MUST NEVER be assumed at loop exit!
+    // ------------------------------------------------------------------------
+    let roll_src = |next_pending: i64| {
+        format!(
+            r#"
+pub struct Cell {{
+    pub value: i64,
+}}
+pub fn roll(cell: Cell~, xs: Vec<i64>^) -> i64 {{
+    var pending: i64 = 0
+    cell.value = 0
+    var i: i64 = 0
+    while i < xs.len() {{
+        #invariant cell.value == 0
+        cell.value = pending
+        pending = {next_pending}
+        i += 1
+    }}
+    #assert cell.value == 0
+    return cell.value
+}}
+"#
+        )
+    };
+    let roll_zilp = r#"
+#spec roll {
+    ensures result == 0
+}
+"#;
+    let r_roll_bad = prove_source("r5_roll_bad", &roll_src(1), Some(roll_zilp), &strict_opts);
+    assert!(
+        r_roll_bad.proved.is_some() && r_roll_bad.verdict() == Some(ProveVerdict::Failed),
+        "R5 ③ roll with `pending = 1` MUST FAIL! verdict={:?}",
+        r_roll_bad.verdict()
+    );
+    assert_eq!(
+        find_ob(&r_roll_bad, "stmt::roll::invariant_0"),
+        ObligationStatus::Failed
+    );
+    assert_eq!(
+        find_ob(&r_roll_bad, "stmt::roll::assert_1"),
+        ObligationStatus::Failed
+    );
+    assert_eq!(
+        find_ob(&r_roll_bad, "spec_clause::roll::ensures_0"),
+        ObligationStatus::Failed
+    );
+
+    let r_roll_ok = prove_source("r5_roll_ok", &roll_src(0), Some(roll_zilp), &strict_opts);
+    assert!(
+        r_roll_ok.proved.is_some() && r_roll_ok.is_proved(),
+        "R5 ③ roll with `pending = 0` MUST PROVE invariant + post-assert + ensures! verdict={:?}, failures={:?}",
+        r_roll_ok.verdict(),
+        r_roll_ok.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+    assert_eq!(
+        find_ob(&r_roll_ok, "stmt::roll::invariant_0"),
+        ObligationStatus::ProvedAlethe
+    );
+    assert_eq!(
+        find_ob(&r_roll_ok, "stmt::roll::assert_1"),
+        ObligationStatus::ProvedAlethe
+    );
+    assert_eq!(
+        find_ob(&r_roll_ok, "spec_clause::roll::ensures_0"),
+        ObligationStatus::ProvedAlethe
+    );
+
+    // ------------------------------------------------------------------------
+    // Issue ④ (R2 / R4): Mutated loop upper bound (`stop = 2`) MUST be havoced at loop head
+    // across BOTH inline `#assert` AND `#protocol` observers!
+    // ------------------------------------------------------------------------
+    let stop_src = |next_stop: i64| {
+        format!(
+            r#"
+pub fn bounded_mut<@w>(emit: (dyn Fn^(i64) -> bool)@w) -> i64 {{
+    var i: i64 = 0
+    var stop: i64 = 1
+    while i < stop {{
+        #assert i == 0
+        let _ = emit(i)
+        stop = {next_stop}
+        i += 1
+    }}
+    return i
+}}
+"#
+        )
+    };
+    let stop_zilp = r#"
+#protocol OnlyZero() {
+    after[phase=all] emit(v) -> ok {
+        assert v == 0
+    }
+    ensures true
+}
+#spec bounded_mut {
+    ensures emit satisfies OnlyZero()
+}
+"#;
+    let r_stop_bad = prove_source("r5_stop_mut_2", &stop_src(2), Some(stop_zilp), &strict_opts);
+    assert!(
+        r_stop_bad.proved.is_some() && r_stop_bad.verdict() == Some(ProveVerdict::Failed),
+        "R5 ④ mutated bound `stop = 2` MUST FAIL both `#assert i == 0` and protocol `assert v == 0`! verdict={:?}",
+        r_stop_bad.verdict()
+    );
+    assert_eq!(
+        find_ob(&r_stop_bad, "stmt::bounded_mut::assert_0"),
+        ObligationStatus::Failed
+    );
+    assert_eq!(
+        find_ob(
+            &r_stop_bad,
+            "spec_clause::bounded_mut::satisfies_emit_OnlyZero"
+        ),
+        ObligationStatus::Failed
+    );
+
+    let r_stop_ok = prove_source(
+        "r5_stop_const_1",
+        &stop_src(1),
+        Some(stop_zilp),
+        &strict_opts,
+    );
+    assert!(
+        r_stop_ok.proved.is_some() && r_stop_ok.is_proved(),
+        "R5 ④ constant bound `stop = 1` MUST PROVE both `#assert i == 0` and protocol `assert v == 0`! verdict={:?}, failures={:?}",
+        r_stop_ok.verdict(),
+        r_stop_ok.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+
+    // ------------------------------------------------------------------------
+    // Issue ⑤ (R7): Independent per-place `contribution(obj.field)` deltas — order-invariant!
+    // ------------------------------------------------------------------------
+    let contrib_src = r#"
+pub struct @Stats {
+    pub stops: i64,
+    pub total: i64,
+}
+pub fn cancel_two<@w>(stats: Stats@w) -> bool {
+    defer {
+        stats.stops += 1
+    }
+    yield_now()
+    return true
+}
+"#;
+    for (label, clause, expect_proved) in [
+        (
+            "bad_stops_first",
+            "ensures_cancel contribution(stats.stops) == 1 && contribution(stats.total) == 1",
+            false,
+        ),
+        (
+            "bad_total_first",
+            "ensures_cancel contribution(stats.total) == 1 && contribution(stats.stops) == 1",
+            false,
+        ),
+        (
+            "ok_stops_first",
+            "ensures_cancel contribution(stats.stops) == 1 && contribution(stats.total) == 0",
+            true,
+        ),
+        (
+            "ok_total_first",
+            "ensures_cancel contribution(stats.total) == 0 && contribution(stats.stops) == 1",
+            true,
+        ),
+    ] {
+        let zilp = format!("#spec cancel_two {{\n    {clause}\n}}\n");
+        let rep = prove_source(
+            &format!("r5_contrib_{label}"),
+            contrib_src,
+            Some(&zilp),
+            &strict_opts,
+        );
+        assert!(
+            rep.proved.is_some(),
+            "R5 ⑤ `{label}` must pass Layer 1; diags={:?}",
+            rep.diagnostics
+        );
+        assert_eq!(
+            rep.is_proved(),
+            expect_proved,
+            "R5 ⑤ `{label}` expected proved={expect_proved}, got verdict={:?}, failures={:?}",
+            rep.verdict(),
+            rep.proved.as_ref().map(|p| &p.trust_ledger.failures)
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Issue ⑥ (R6): Machine-integer quantifier bounds (`u8`) enforced identically across
+    // ALL THREE paths (ordinary `ensures`, inline `#assert`, AND `#protocol ensures`)!
+    // ------------------------------------------------------------------------
+    let quant_cases = [
+        ("exists_u8_7", "exists x: u8, x == 7", true),
+        ("exists_u8_neg", "exists x: u8, x < 0", false),
+        ("exists_u8_256", "exists x: u8, x == 256", false),
+        ("forall_u8_ge0", "forall x: u8, x >= 0", true),
+    ];
+    for (qlabel, qexpr, expect_proved) in quant_cases {
+        // Path A: ordinary `#spec ensures`
+        let src_spec = "pub fn qfn() -> i64 { return 0 }\n";
+        let zilp_spec = format!("#spec qfn {{ ensures {qexpr} }}\n");
+        let rep_spec = prove_source(
+            &format!("r5_q_spec_{qlabel}"),
+            src_spec,
+            Some(&zilp_spec),
+            &z3_opts,
+        );
+        assert!(rep_spec.proved.is_some());
+        assert_eq!(
+            rep_spec.is_proved(),
+            expect_proved,
+            "R5 ⑥ ordinary `#spec` `{qlabel}` expected proved={expect_proved}, got {:?}",
+            rep_spec.verdict()
+        );
+
+        // Path B: inline `#assert`
+        let src_inline = format!("pub fn qfn() -> i64 {{\n    #assert {qexpr}\n    return 0\n}}\n");
+        let rep_inline = prove_source(
+            &format!("r5_q_inline_{qlabel}"),
+            &src_inline,
+            None,
+            &z3_opts,
+        );
+        assert!(rep_inline.proved.is_some());
+        assert_eq!(
+            rep_inline.is_proved(),
+            expect_proved,
+            "R5 ⑥ inline `#assert` `{qlabel}` expected proved={expect_proved}, got {:?}",
+            rep_inline.verdict()
+        );
+
+        // Path C: `#protocol ensures`
+        let src_proto = r#"
+pub fn qping<@w>(ping: (dyn Fn^() -> bool)@w) -> bool {
+    let _ = ping()
+    return true
+}
+"#;
+        let zilp_proto = format!(
+            r#"
+#protocol QProto() {{
+    var calls = 0
+    after[phase=all] ping() -> ok {{
+        calls = calls + 1
+    }}
+    ensures {qexpr}
+}}
+#spec qping {{
+    ensures ping satisfies QProto()
+}}
+"#
+        );
+        let rep_proto = prove_source(
+            &format!("r5_q_proto_{qlabel}"),
+            src_proto,
+            Some(&zilp_proto),
+            &z3_opts,
+        );
+        assert!(rep_proto.proved.is_some());
+        assert_eq!(
+            rep_proto.is_proved(),
+            expect_proved,
+            "R5 ⑥ `#protocol` `{qlabel}` expected proved={expect_proved}, got {:?}",
+            rep_proto.verdict()
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Issue ⑦ (R8): Normal-return `defer { emit(7) }` classified as `NormalCleanup` (`cleanup`),
+    // NOT `body`, while still observed by `phase=all`!
+    // ------------------------------------------------------------------------
+    let finish_src = r#"
+pub trait SyncEmit {
+    fn call(self: Self^, x: i64) -> bool with sync;
+}
+pub fn finish<@w>(emit: (dyn SyncEmit)@w) -> bool {
+    defer {
+        let _ = emit.call(7)
+    }
+    return true
+}
+"#;
+    for (label, phase_str, expected_calls, expect_proved) in [
+        ("all_eq_1", "all", 1, true),
+        ("cleanup_eq_1", "cleanup", 1, true),
+        ("cleanup_eq_0_bad", "cleanup", 0, false),
+        ("body_eq_0", "body", 0, true),
+        ("body_eq_1_bad", "body", 1, false),
+    ] {
+        let zilp = format!(
+            r#"
+#protocol FinishPhase() {{
+    var calls = 0
+    after[phase={phase_str}] emit(x) -> ok {{
+        calls = calls + 1
+    }}
+    ensures calls == {expected_calls}
+}}
+#spec finish {{
+    ensures emit satisfies FinishPhase()
+}}
+"#
+        );
+        let rep = prove_source(
+            &format!("r5_defer_{label}"),
+            finish_src,
+            Some(&zilp),
+            &strict_opts,
+        );
+        assert!(
+            rep.proved.is_some(),
+            "R5 ⑦ `{label}` must pass Layer 1; diags={:?}",
+            rep.diagnostics
+        );
+        assert_eq!(
+            rep.is_proved(),
+            expect_proved,
+            "R5 ⑦ `{label}` expected proved={expect_proved}, got verdict={:?}, failures={:?}",
+            rep.verdict(),
+            rep.proved.as_ref().map(|p| &p.trust_ledger.failures)
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Issue ⑧: Non-callable protocol target (`amount: i64`) AND arity mismatch MUST be REJECTED!
+    // ------------------------------------------------------------------------
+    let quote_src = "pub fn quote(amount: i64) -> i64 { return amount }\n";
+    let quote_zilp = r#"
+#protocol Never() {
+    after[phase=all] amount(x) -> ok {
+        assert false
+    }
+    ensures true
+}
+#spec quote {
+    ensures amount satisfies Never()
+}
+"#;
+    let r_quote = prove_source("r5_non_callable", quote_src, Some(quote_zilp), &strict_opts);
+    assert!(
+        r_quote.proved.is_some() && r_quote.verdict() == Some(ProveVerdict::Failed),
+        "R5 ⑧ non-callable `amount satisfies Never()` MUST be Failed! verdict={:?}",
+        r_quote.verdict()
+    );
+
+    let arity_src = r#"
+pub fn bad_arity<@w>(emit: (dyn Fn^(i64) -> bool)@w) -> bool {
+    let _ = emit(1)
+    return true
+}
+"#;
+    let arity_zilp = r#"
+#protocol TwoArgs() {
+    after[phase=all] emit(a, b) -> ok {
+        assert a == b
+    }
+    ensures true
+}
+#spec bad_arity {
+    ensures emit satisfies TwoArgs()
+}
+"#;
+    let r_arity = prove_source(
+        "r5_arity_mismatch",
+        arity_src,
+        Some(arity_zilp),
+        &strict_opts,
+    );
+    assert!(
+        r_arity.proved.is_some() && r_arity.verdict() == Some(ProveVerdict::Failed),
+        "R5 ⑧ callback arity mismatch MUST be Failed! verdict={:?}",
+        r_arity.verdict()
+    );
+
+    // ------------------------------------------------------------------------
+    // Issue ⑨: Semantic model equivalence (inlined pure predicate fn & `filter(r => true)` == `map`)!
+    // ------------------------------------------------------------------------
+    let sem_map_src = r#"
+pub struct Row {
+    pub seq_no: i64,
+    pub payload: i64,
+}
+pub struct @Table {
+    pub rows: Vec<Row>,
+}
+pub fn pick_row(r: Row^, target: i64) -> bool {
+    return r.seq_no == target
+}
+pub fn stream_unfiltered<@a, @w>(
+    tbl: Table@a,
+    emit_page: (dyn Fn^(Vec<i64>, bool) -> bool)@w,
+) -> bool {
+    let total = tbl.rows.len()
+    if total == 0 {
+        let empty: Vec<i64> = Vec.new()
+        return emit_page(empty, true)
+    }
+    var pos: i64 = 0
+    while pos < total {
+        let limit = if pos + 4 < total { pos + 4 } else { total }
+        var page: Vec<i64> = Vec.new()
+        var j = pos
+        while j < limit {
+            let rec = tbl.rows.at(j)
+            page.push(rec.seq_no)
+            j += 1
+        }
+        let is_eof = limit == total
+        if !emit_page(page, is_eof) {
+            return false
+        }
+        pos = limit
+    }
+    return true
+}
+pub fn stream_filtered_fn<@a, @w>(
+    tbl: Table@a,
+    emit_page: (dyn Fn^(Vec<i64>, bool) -> bool)@w,
+) -> bool {
+    let total = tbl.rows.len()
+    if total == 0 {
+        let empty: Vec<i64> = Vec.new()
+        return emit_page(empty, true)
+    }
+    var pos: i64 = 0
+    while pos < total {
+        let limit = if pos + 4 < total { pos + 4 } else { total }
+        var page: Vec<i64> = Vec.new()
+        var j = pos
+        while j < limit {
+            let rec = tbl.rows.at(j)
+            if pick_row(rec, 1) {
+                page.push(rec.seq_no)
+            }
+            j += 1
+        }
+        let is_eof = limit == total
+        if !emit_page(page, is_eof) {
+            return false
+        }
+        pos = limit
+    }
+    return true
+}
+"#;
+    let sem_true_filter_zilp = r#"
+#model fn all_true(rs: Seq<Row>) -> Seq<i64> {
+    rs.filter(r => true).map(r => r.seq_no)
+}
+#protocol SemStream(expected: Seq<i64>, ok_done: bool) {
+    var received = empty()
+    var closed = false
+    var failed = false
+    after[phase=all] emit_page(pg, eof) -> accepted {
+        assert !closed
+        if accepted {
+            received = received ++ pg
+            assert received.is_prefix_of(expected)
+            if eof {
+                assert received == expected
+                closed = true
+            }
+        } else {
+            failed = true
+        }
+    }
+    ensures ok_done ==> (closed && received == expected)
+    ensures !ok_done ==> (received.is_prefix_of(expected) && failed)
+}
+#spec stream_unfiltered {
+    stable tbl.rows
+    let expected = old(all_true(tbl.rows^))
+    ensures emit_page satisfies SemStream(expected: expected, ok_done: result)
+}
+"#;
+    let r_sem_true = prove_source(
+        "r5_sem_filter_true_equiv",
+        sem_map_src,
+        Some(sem_true_filter_zilp),
+        &strict_opts,
+    );
+    assert!(
+        r_sem_true.proved.is_some() && r_sem_true.is_proved(),
+        "R5 ⑨ `filter(r => true).map(r => r.seq_no)` MUST be semantically equivalent to unfiltered `map`! verdict={:?}, failures={:?}",
+        r_sem_true.verdict(),
+        r_sem_true.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+
+    let sem_inline_pred_zilp = sem_true_filter_zilp
+        .replace(
+            "rs.filter(r => true).map(r => r.seq_no)",
+            "rs.filter(r => r.seq_no == 1).map(r => r.seq_no)",
+        )
+        .replace("#spec stream_unfiltered", "#spec stream_filtered_fn");
+    let r_sem_inline = prove_source(
+        "r5_sem_inlined_pred_equiv",
+        sem_map_src,
+        Some(&sem_inline_pred_zilp),
+        &strict_opts,
+    );
+    assert!(
+        r_sem_inline.proved.is_some() && r_sem_inline.is_proved(),
+        "R5 ⑨ `pick_row(rec, 1)` MUST be semantically equivalent to `r.seq_no == 1`! verdict={:?}, failures={:?}",
+        r_sem_inline.verdict(),
+        r_sem_inline
+            .proved
+            .as_ref()
+            .map(|p| &p.trust_ledger.failures)
+    );
+
+    let sem_inline_pred_bad_zilp = sem_inline_pred_zilp.replace("r.seq_no == 1", "r.seq_no == 2");
+    let r_sem_inline_bad = prove_source(
+        "r5_sem_inlined_pred_mismatch",
+        sem_map_src,
+        Some(&sem_inline_pred_bad_zilp),
+        &strict_opts,
+    );
+    assert!(
+        r_sem_inline_bad.proved.is_some()
+            && r_sem_inline_bad.verdict() == Some(ProveVerdict::Failed),
+        "R5 ⑨ `pick_row(rec, 1)` vs `r.seq_no == 2` MUST be REJECTED! verdict={:?}",
+        r_sem_inline_bad.verdict()
+    );
+
+    // ------------------------------------------------------------------------
+    // Issue ⑩: Type-qualified cross-function domain stability alias (`cat` vs `catalog`)!
+    // ------------------------------------------------------------------------
+    let alias_stab_src = r#"
+pub struct @Catalog {
+    pub items: Vec<i64>,
+}
+pub fn mutate_catalog<@a>(cat: Catalog@a) {
+    cat.items.push(99)
+}
+pub fn scan_catalog<@a, @w>(
+    catalog: Catalog@a,
+    emit: (dyn Fn^(i64) -> bool)@w,
+) -> bool {
+    let n = catalog.items.len()
+    yield_now()
+    let _ = emit(n)
+    return true
+}
+"#;
+    let alias_stab_no_stable = r#"
+#protocol OneEmit() {
+    var calls = 0
+    after[phase=all] emit(n) -> ok {
+        calls = calls + 1
+    }
+    ensures calls == 1
+}
+#spec scan_catalog {
+    ensures emit satisfies OneEmit()
+}
+"#;
+    let r_alias_bad = prove_source(
+        "r5_domain_alias_missing_stable",
+        alias_stab_src,
+        Some(alias_stab_no_stable),
+        &strict_opts,
+    );
+    assert!(
+        r_alias_bad.proved.is_some() && r_alias_bad.verdict() == Some(ProveVerdict::Failed),
+        "R5 ⑩ cross-fn write to `cat.items` (same ADT `Catalog`) MUST fail stability on `catalog.items` without `stable`! verdict={:?}",
+        r_alias_bad.verdict()
+    );
+
+    let alias_stab_with_stable = alias_stab_no_stable.replace(
+        "#spec scan_catalog {\n",
+        "#spec scan_catalog {\n    stable catalog.items\n",
+    );
+    let r_alias_ok = prove_source(
+        "r5_domain_alias_with_stable",
+        alias_stab_src,
+        Some(&alias_stab_with_stable),
+        &strict_opts,
+    );
+    assert!(
+        r_alias_ok.proved.is_some() && r_alias_ok.is_proved(),
+        "R5 ⑩ `stable catalog.items` MUST discharge cross-fn alias stability under --strict! verdict={:?}, failures={:?}",
+        r_alias_ok.verdict(),
+        r_alias_ok.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+
+    // ------------------------------------------------------------------------
+    // Bonus R5 Soundness Checks:
+    // (a) Conditional constant loop field write (`if cond { self.flag = false }`) MUST FAIL!
+    // (b) Contradictory `requires x > 0 && x < 0` MUST FAIL across all 3 paths (anti-vacuity)!
+    // ------------------------------------------------------------------------
+    let cond_flag_src = r#"
+pub struct Toggle {
+    pub flag: bool,
+}
+impl Toggle {
+    pub fn maybe_clear(self~, xs: Vec<i64>^, cond: bool) {
+        var i: i64 = 0
+        while i < xs.len() {
+            if cond {
+                self.flag = false
+            }
+            i += 1
+        }
+    }
+}
+"#;
+    let cond_flag_zilp = r#"
+#spec Toggle.maybe_clear {
+    ensures old(xs.seq()).len() > 0 ==> self.flag == false
+}
+"#;
+    let r_cond_flag = prove_source(
+        "r5_bonus_cond_flag_bad",
+        cond_flag_src,
+        Some(cond_flag_zilp),
+        &strict_opts,
+    );
+    assert!(
+        r_cond_flag.proved.is_some() && r_cond_flag.verdict() == Some(ProveVerdict::Failed),
+        "R5 bonus: conditional `if cond {{ self.flag = false }}` MUST NOT prove `self.flag == false`! verdict={:?}",
+        r_cond_flag.verdict()
+    );
+
+    let vacuous_req_zilp = echo_zilp_with_req.replace("requires x == 0", "requires x > 0 && x < 0");
+    let r_vac = prove_source(
+        "r5_bonus_vacuous_req",
+        echo_src,
+        Some(&vacuous_req_zilp),
+        &strict_opts,
+    );
+    assert!(
+        r_vac.proved.is_some() && r_vac.verdict() == Some(ProveVerdict::Failed),
+        "R5 bonus: vacuous `requires x > 0 && x < 0` MUST FAIL across all 3 paths! verdict={:?}",
+        r_vac.verdict()
+    );
+    assert_eq!(
+        find_ob(&r_vac, "stmt::echo::assert_0"),
+        ObligationStatus::Failed
+    );
+    assert_eq!(
+        find_ob(&r_vac, "spec_clause::echo::ensures_0"),
+        ObligationStatus::Failed
+    );
+    assert_eq!(
+        find_ob(&r_vac, "spec_clause::echo::satisfies_emit_ZeroOnly"),
+        ObligationStatus::Failed
+    );
+
+    println!(
+        "[R5-UNIFIED] ALL 10 GPT-6 Round-5 R1-R10 scenarios + bonus conditional-loop & vacuous-requires gates VERIFIED/REJECTED!"
+    );
+}

@@ -2053,6 +2053,9 @@ fn normalize_alethe_once(e: &SExpr) -> SExpr {
             if a == b {
                 return SExpr::Atom("true".to_owned());
             }
+            if is_complement(a, b) {
+                return SExpr::Atom("false".to_owned());
+            }
             if a.as_atom() == Some("true") {
                 return b.clone();
             }

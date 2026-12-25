@@ -17,9 +17,8 @@ use zil_syntax::ast::{
     StmtKind,
 };
 use zil_syntax::formal::{
-    AxiomDecl, FormalBinOp, FormalDecl, FormalExpr, FormalStmtNode, FormalUnOp, GhostStructDecl,
-    InvDecl, LawDecl, LemmaDecl, ModelFnDecl, ProofDecl, ProtocolDecl, SpecDecl, parse_formal_item,
-    parse_formal_stmt,
+    AxiomDecl, FormalDecl, FormalStmtNode, GhostStructDecl, InvDecl, LawDecl, LemmaDecl,
+    ModelFnDecl, ProofDecl, ProtocolDecl, SpecDecl, parse_formal_item, parse_formal_stmt,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -57,13 +56,77 @@ pub struct ImplBinding {
     pub laws: Vec<LawDecl>,
 }
 
+/// One structural control-flow step enclosing an inline formal statement in the AST,
+/// used solely to bind the formal statement to its exact Body-IR program point (R3)
+/// without performing any AST-level value or path-condition inference.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AstControlStep {
+    IfThen {
+        cond_span: Span,
+        if_span: Span,
+        if_ord: usize,
+    },
+    IfElse {
+        cond_span: Span,
+        if_span: Span,
+        if_ord: usize,
+    },
+    MatchArm {
+        scrut_span: Span,
+        match_ord: usize,
+        arm_idx: usize,
+        arm_span: Span,
+        lit_val: Option<i64>,
+    },
+    WhileBody {
+        loop_span: Span,
+        loop_ord: usize,
+    },
+    Closure {
+        closure_span: Span,
+        closure_ord: usize,
+    },
+}
+
+/// Immediate runtime neighbor statement around an inline formal statement in its enclosing block,
+/// used to pinpoint exact `(BlockId, before_inst)` in Body IR (for both real-span lowered IR
+/// and zero-span synthetic IR).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AstNeighborHint {
+    AssignLocal(String),
+    AssignField { base: String, field: String },
+    CallIdent(String),
+    WhileLoop { loop_span: Span, loop_ord: usize },
+    IfStmt { if_span: Span },
+    Return,
+    Other,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct FnFormalStmtRecord {
     pub node: FormalStmtNode,
+    pub span: Span,
     pub inside_loop: bool,
-    /// Program-point path conditions (from enclosing `if`/`match`/`while` conditions and
-    /// unmutated straight-line `let`/`var` bindings) that hold at this formal statement!
-    pub path_conds: Vec<FormalExpr>,
+    /// Innermost enclosing loop `(loop_span, loop_ord)` if `inside_loop == true`.
+    pub enclosing_loop: Option<(Span, usize)>,
+    /// Enclosing AST control-flow path from function root down to this formal statement.
+    pub control_path: Vec<AstControlStep>,
+    /// Immediately preceding non-formal statement in the same block (span + structural hint).
+    pub prev_stmt: Option<(Span, AstNeighborHint)>,
+    /// Immediately following non-formal statement in the same block (span + structural hint).
+    pub next_stmt: Option<(Span, AstNeighborHint)>,
+}
+
+/// Structural `defer` metadata for a single function/method, used by the unified executor to
+/// classify `ExecutionPhase::NormalCleanup` reliably on normal return & block exit (R8).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FnDeferInfo {
+    /// Source byte spans of every `defer { ... }` block in this function.
+    pub defer_spans: Vec<Span>,
+    /// Callee identifiers invoked inside `defer { ... }` blocks and NEVER in the non-defer body.
+    pub defer_only_callees: BTreeSet<String>,
+    /// Callee identifiers invoked inside `defer { ... }` blocks (even if also in body).
+    pub defer_callees: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -85,6 +148,7 @@ pub struct SpecModule {
     pub ghost_fields: Vec<GhostFieldInfo>,
     pub fn_stmts: BTreeMap<String, Vec<FormalStmtNode>>,
     pub fn_stmt_records: BTreeMap<String, Vec<FnFormalStmtRecord>>,
+    pub fn_defer_info: BTreeMap<String, FnDeferInfo>,
     pub trait_contracts: Vec<TraitContract>,
     pub impl_bindings: Vec<ImplBinding>,
     pub spec_loc: usize,
@@ -103,276 +167,179 @@ fn non_empty_lines(raw: &str) -> usize {
     raw.lines().filter(|l| !l.trim().is_empty()).count().max(1)
 }
 
-#[derive(Clone, Default)]
-struct PathCtx {
-    conds: Vec<FormalExpr>,
-    locals: BTreeMap<String, FormalExpr>,
+#[derive(Default)]
+struct StructuralWalkCtx {
+    loop_count: usize,
+    if_count: usize,
+    match_count: usize,
+    closure_count: usize,
+    control_path: Vec<AstControlStep>,
+    enclosing_loops: Vec<(Span, usize)>,
+    in_defer: bool,
+    defer_spans: Vec<Span>,
+    defer_callees: BTreeSet<String>,
+    body_callees: BTreeSet<String>,
 }
 
-impl PathCtx {
-    fn invalidate_var(&mut self, name: &str) {
-        self.locals.remove(name);
-        self.locals
-            .retain(|_, v| !formal_expr_mentions_ident(v, name));
-        self.conds.retain(|c| !formal_expr_mentions_ident(c, name));
-    }
-
-    fn invalidate_vars(&mut self, names: &BTreeSet<String>) {
-        for n in names {
-            self.invalidate_var(n);
+impl StructuralWalkCtx {
+    fn into_defer_info(self) -> FnDeferInfo {
+        let defer_only_callees: BTreeSet<String> = self
+            .defer_callees
+            .difference(&self.body_callees)
+            .cloned()
+            .collect();
+        FnDeferInfo {
+            defer_spans: self.defer_spans,
+            defer_only_callees,
+            defer_callees: self.defer_callees,
         }
     }
 
-    fn snapshot_conds(&self) -> Vec<FormalExpr> {
-        let mut out = self.conds.clone();
-        for (name, val) in &self.locals {
-            out.push(FormalExpr::Binary {
-                op: FormalBinOp::Eq,
-                lhs: Box::new(FormalExpr::Ident(name.clone())),
-                rhs: Box::new(val.clone()),
-            });
-        }
-        out
-    }
-}
-
-fn formal_expr_mentions_ident(e: &FormalExpr, target: &str) -> bool {
-    match e {
-        FormalExpr::Ident(n) => n == target,
-        FormalExpr::Unary { expr, .. }
-        | FormalExpr::Deref(expr)
-        | FormalExpr::Old(expr)
-        | FormalExpr::Final(expr)
-        | FormalExpr::Contribution(expr)
-        | FormalExpr::Field { base: expr, .. } => formal_expr_mentions_ident(expr, target),
-        FormalExpr::Binary { lhs, rhs, .. }
-        | FormalExpr::Index {
-            base: lhs,
-            index: rhs,
-        } => formal_expr_mentions_ident(lhs, target) || formal_expr_mentions_ident(rhs, target),
-        FormalExpr::If {
-            cond,
-            then_br,
-            else_br,
-        } => {
-            formal_expr_mentions_ident(cond, target)
-                || formal_expr_mentions_ident(then_br, target)
-                || formal_expr_mentions_ident(else_br, target)
-        }
-        FormalExpr::ListLit(xs) | FormalExpr::Call { args: xs, .. } => {
-            xs.iter().any(|x| formal_expr_mentions_ident(x, target))
-        }
-        FormalExpr::MethodCall { receiver, args, .. } => {
-            formal_expr_mentions_ident(receiver, target)
-                || args.iter().any(|a| formal_expr_mentions_ident(a, target))
-        }
-        FormalExpr::Slice { base, start, end } => {
-            formal_expr_mentions_ident(base, target)
-                || start
-                    .as_ref()
-                    .is_some_and(|s| formal_expr_mentions_ident(s, target))
-                || end
-                    .as_ref()
-                    .is_some_and(|en| formal_expr_mentions_ident(en, target))
-        }
-        FormalExpr::Lambda { params, body } => {
-            !params.iter().any(|p| p == target) && formal_expr_mentions_ident(body, target)
-        }
-        FormalExpr::Quant { var, body, .. } => {
-            var != target && formal_expr_mentions_ident(body, target)
-        }
-        FormalExpr::Bool(_) | FormalExpr::Int(_) | FormalExpr::Str(_) | FormalExpr::EmptySeq => {
-            false
+    fn record_call_ident(&mut self, callee: &str) {
+        if self.in_defer {
+            self.defer_callees.insert(callee.to_owned());
+        } else {
+            self.body_callees.insert(callee.to_owned());
         }
     }
 }
 
-fn parse_ast_int_lit(raw: &str) -> Option<i64> {
+fn parse_simple_int_lit(raw: &str) -> Option<i64> {
     let clean: String = raw.chars().filter(|&c| c != '_').collect();
     let trimmed = clean
         .trim_end_matches("i64")
         .trim_end_matches("i32")
         .trim_end_matches("u64")
         .trim_end_matches("u32")
+        .trim_end_matches("u8")
+        .trim_end_matches("i8")
         .trim_end_matches("usize")
         .trim_end_matches("isize");
     trimmed.parse::<i64>().ok()
 }
 
-fn ast_lit_to_formal(lit: &ast::Literal) -> Option<FormalExpr> {
-    match lit {
-        ast::Literal::Bool(b) => Some(FormalExpr::Bool(*b)),
-        ast::Literal::Integer(raw) => parse_ast_int_lit(raw).map(FormalExpr::Int),
-        _ => None,
-    }
-}
-
-fn ast_expr_to_formal_opt(
-    e: &ast::Expr,
-    locals: &BTreeMap<String, FormalExpr>,
-) -> Option<FormalExpr> {
-    use ast::ExprKind;
+fn first_call_ident_in_expr(e: &ast::Expr) -> Option<String> {
     match &e.kind {
-        ExprKind::Literal(lit) => ast_lit_to_formal(lit),
-        ExprKind::Name(n) => Some(
-            locals
-                .get(n)
-                .cloned()
-                .unwrap_or_else(|| FormalExpr::Ident(n.clone())),
-        ),
-        ExprKind::Group(inner)
-        | ExprKind::Deref { expr: inner }
-        | ExprKind::Borrow { expr: inner, .. } => ast_expr_to_formal_opt(inner, locals),
-        ExprKind::Not { expr } => Some(FormalExpr::Unary {
-            op: FormalUnOp::Not,
-            expr: Box::new(ast_expr_to_formal_opt(expr, locals)?),
-        }),
-        ExprKind::Neg { expr } => Some(FormalExpr::Unary {
-            op: FormalUnOp::Neg,
-            expr: Box::new(ast_expr_to_formal_opt(expr, locals)?),
-        }),
-        ExprKind::Member { object, member } => {
-            let name = match member {
+        ast::ExprKind::Call { callee, .. } => match &callee.kind {
+            ast::ExprKind::Name(n) => Some(n.clone()),
+            ast::ExprKind::Member { member, .. } => match member {
                 ast::MemberName::Name(n) | ast::MemberName::Constrained { name: n, .. } => {
-                    n.clone()
+                    Some(n.clone())
                 }
-                ast::MemberName::TupleIndex(i) => i.to_string(),
-            };
-            Some(FormalExpr::Field {
-                base: Box::new(ast_expr_to_formal_opt(object, locals)?),
-                name,
-            })
-        }
-        ExprKind::Binary { op, left, right } => {
-            let fop = match op {
-                ast::BinaryOp::Add => FormalBinOp::Add,
-                ast::BinaryOp::Subtract => FormalBinOp::Sub,
-                ast::BinaryOp::Multiply => FormalBinOp::Mul,
-                ast::BinaryOp::Divide => FormalBinOp::Div,
-                ast::BinaryOp::Remainder => FormalBinOp::Mod,
-                ast::BinaryOp::Equal => FormalBinOp::Eq,
-                ast::BinaryOp::NotEqual => FormalBinOp::Ne,
-                ast::BinaryOp::Less => FormalBinOp::Lt,
-                ast::BinaryOp::LessEqual => FormalBinOp::Le,
-                ast::BinaryOp::Greater => FormalBinOp::Gt,
-                ast::BinaryOp::GreaterEqual => FormalBinOp::Ge,
-                ast::BinaryOp::And => FormalBinOp::And,
-                ast::BinaryOp::Or => FormalBinOp::Or,
-                _ => return None,
-            };
-            Some(FormalExpr::Binary {
-                op: fop,
-                lhs: Box::new(ast_expr_to_formal_opt(left, locals)?),
-                rhs: Box::new(ast_expr_to_formal_opt(right, locals)?),
-            })
-        }
+                ast::MemberName::TupleIndex(_) => None,
+            },
+            _ => first_call_ident_in_expr(callee),
+        },
+        ast::ExprKind::Group(inner)
+        | ast::ExprKind::Not { expr: inner }
+        | ast::ExprKind::Neg { expr: inner }
+        | ast::ExprKind::Propagate { expr: inner } => first_call_ident_in_expr(inner),
         _ => None,
     }
 }
 
-fn collect_assigned_vars_in_stmts(stmts: &[ast::Stmt], out: &mut BTreeSet<String>) {
-    for st in stmts {
-        match &st.kind {
-            StmtKind::Assign { target, .. }
-            | StmtKind::CoalesceAssign { target, .. }
-            | StmtKind::XorAssign { target, .. } => {
-                if let ast::ExprKind::Name(n) = &target.kind {
-                    out.insert(n.clone());
-                } else if let ast::ExprKind::Member { object, .. } = &target.kind
-                    && let ast::ExprKind::Name(n) = &object.kind
-                {
-                    out.insert(n.clone());
-                }
-            }
-            StmtKind::If {
-                then_body,
-                else_body,
-                ..
-            } => {
-                collect_assigned_vars_in_stmts(&then_body.statements, out);
-                if let Some(eb) = else_body {
-                    match eb {
-                        ast::ElseBranch::Block(b) => {
-                            collect_assigned_vars_in_stmts(&b.statements, out);
+fn neighbor_hint_for_stmt(st: &ast::Stmt, loop_ord: Option<usize>) -> AstNeighborHint {
+    match &st.kind {
+        StmtKind::Assign { target, .. }
+        | StmtKind::CoalesceAssign { target, .. }
+        | StmtKind::XorAssign { target, .. } => match &target.kind {
+            ast::ExprKind::Name(n) => AstNeighborHint::AssignLocal(n.clone()),
+            ast::ExprKind::Member { object, member } => {
+                if let ast::ExprKind::Name(base) = &object.kind {
+                    let field = match member {
+                        ast::MemberName::Name(n) | ast::MemberName::Constrained { name: n, .. } => {
+                            n.clone()
                         }
-                        ast::ElseBranch::If(nested) => {
-                            collect_assigned_vars_in_stmts(std::slice::from_ref(nested), out);
-                        }
+                        ast::MemberName::TupleIndex(i) => i.to_string(),
+                    };
+                    AstNeighborHint::AssignField {
+                        base: base.clone(),
+                        field,
                     }
+                } else {
+                    AstNeighborHint::Other
                 }
             }
-            StmtKind::While { body, .. }
-            | StmtKind::For { body, .. }
-            | StmtKind::Loop { body, .. }
-            | StmtKind::Defer(body)
-            | StmtKind::Unsafe(body) => {
-                collect_assigned_vars_in_stmts(&body.statements, out);
+            _ => AstNeighborHint::Other,
+        },
+        StmtKind::Binding { pattern, value, .. } => {
+            if let Some(callee) = first_call_ident_in_expr(value) {
+                AstNeighborHint::CallIdent(callee)
+            } else if let ast::PatternKind::Name(n) = &pattern.kind {
+                AstNeighborHint::AssignLocal(n.clone())
+            } else {
+                AstNeighborHint::Other
             }
-            _ => {}
         }
+        StmtKind::Expression(e) => {
+            if let Some(callee) = first_call_ident_in_expr(e) {
+                AstNeighborHint::CallIdent(callee)
+            } else {
+                AstNeighborHint::Other
+            }
+        }
+        StmtKind::While { .. } | StmtKind::For { .. } | StmtKind::Loop { .. } => {
+            AstNeighborHint::WhileLoop {
+                loop_span: st.span,
+                loop_ord: loop_ord.unwrap_or(0),
+            }
+        }
+        StmtKind::If { .. } => AstNeighborHint::IfStmt { if_span: st.span },
+        StmtKind::Return(_) => AstNeighborHint::Return,
+        _ => AstNeighborHint::Other,
     }
-}
-
-fn block_always_returns(stmts: &[ast::Stmt]) -> bool {
-    stmts
-        .iter()
-        .any(|st| matches!(&st.kind, StmtKind::Return(_)))
 }
 
 fn collect_fn_body_formals(
     body: &FunctionBody,
     out: &mut Vec<FnFormalStmtRecord>,
     proof_loc: &mut usize,
-) -> Result<(), SpecError> {
-    let mut ctx = PathCtx::default();
+) -> Result<FnDeferInfo, SpecError> {
+    let mut ctx = StructuralWalkCtx::default();
     match body {
         FunctionBody::Block(b) => {
-            collect_stmt_formals(&b.statements, false, &mut ctx, out, proof_loc)
+            collect_stmt_formals(&b.statements, &mut ctx, out, proof_loc)?;
         }
-        FunctionBody::Expression(e) => collect_expr_formals(e, false, &ctx, out, proof_loc),
-        FunctionBody::Declaration => Ok(()),
+        FunctionBody::Expression(e) => {
+            collect_expr_formals(e, &mut ctx, out, proof_loc)?;
+        }
+        FunctionBody::Declaration => {}
     }
+    Ok(ctx.into_defer_info())
 }
 
 fn collect_cond_formals(
     cond: &ast::Condition,
-    inside_loop: bool,
-    ctx: &PathCtx,
+    ctx: &mut StructuralWalkCtx,
     out: &mut Vec<FnFormalStmtRecord>,
     proof_loc: &mut usize,
 ) -> Result<(), SpecError> {
     match cond {
         ast::Condition::Expression(e) | ast::Condition::Let { value: e, .. } => {
-            collect_expr_formals(e, inside_loop, ctx, out, proof_loc)
+            collect_expr_formals(e, ctx, out, proof_loc)
         }
     }
 }
 
 fn collect_arrow_body_formals(
     body: &ast::ArrowBody,
-    inside_loop: bool,
-    ctx: &PathCtx,
+    ctx: &mut StructuralWalkCtx,
     out: &mut Vec<FnFormalStmtRecord>,
     proof_loc: &mut usize,
 ) -> Result<(), SpecError> {
     match body {
-        ast::ArrowBody::Expression(e) => collect_expr_formals(e, inside_loop, ctx, out, proof_loc),
-        ast::ArrowBody::Block(b) => {
-            let mut bctx = ctx.clone();
-            collect_stmt_formals(&b.statements, inside_loop, &mut bctx, out, proof_loc)
-        }
+        ast::ArrowBody::Expression(e) => collect_expr_formals(e, ctx, out, proof_loc),
+        ast::ArrowBody::Block(b) => collect_stmt_formals(&b.statements, ctx, out, proof_loc),
         ast::ArrowBody::ValueBlock { block, tail, .. } => {
-            let mut bctx = ctx.clone();
-            collect_stmt_formals(&block.statements, inside_loop, &mut bctx, out, proof_loc)?;
-            collect_expr_formals(tail, inside_loop, &bctx, out, proof_loc)
+            collect_stmt_formals(&block.statements, ctx, out, proof_loc)?;
+            collect_expr_formals(tail, ctx, out, proof_loc)
         }
     }
 }
 
 fn collect_expr_formals(
     expr: &ast::Expr,
-    inside_loop: bool,
-    ctx: &PathCtx,
+    ctx: &mut StructuralWalkCtx,
     out: &mut Vec<FnFormalStmtRecord>,
     proof_loc: &mut usize,
 ) -> Result<(), SpecError> {
@@ -396,16 +363,16 @@ fn collect_expr_formals(
         | ExprKind::Member { object: e, .. }
         | ExprKind::TypeApply { callee: e, .. }
         | ExprKind::MetaEval(e)
-        | ExprKind::MetaSplice(e) => collect_expr_formals(e, inside_loop, ctx, out, proof_loc),
+        | ExprKind::MetaSplice(e) => collect_expr_formals(e, ctx, out, proof_loc),
         ExprKind::Return(opt) => {
             if let Some(e) = opt {
-                collect_expr_formals(e, inside_loop, ctx, out, proof_loc)?;
+                collect_expr_formals(e, ctx, out, proof_loc)?;
             }
             Ok(())
         }
         ExprKind::Tuple(xs) | ExprKind::Array(xs) => {
             for x in xs {
-                collect_expr_formals(x, inside_loop, ctx, out, proof_loc)?;
+                collect_expr_formals(x, ctx, out, proof_loc)?;
             }
             Ok(())
         }
@@ -413,23 +380,23 @@ fn collect_expr_formals(
             expr: base,
             postfix,
         } => {
-            collect_expr_formals(base, inside_loop, ctx, out, proof_loc)?;
+            collect_expr_formals(base, ctx, out, proof_loc)?;
             for step in postfix {
                 match step {
                     ast::ChainStep::Index { index, .. } => {
-                        collect_expr_formals(index, inside_loop, ctx, out, proof_loc)?;
+                        collect_expr_formals(index, ctx, out, proof_loc)?;
                     }
                     ast::ChainStep::Slice { start, end, .. } => {
                         if let Some(s) = start {
-                            collect_expr_formals(s, inside_loop, ctx, out, proof_loc)?;
+                            collect_expr_formals(s, ctx, out, proof_loc)?;
                         }
                         if let Some(en) = end {
-                            collect_expr_formals(en, inside_loop, ctx, out, proof_loc)?;
+                            collect_expr_formals(en, ctx, out, proof_loc)?;
                         }
                     }
                     ast::ChainStep::Call { arguments, .. } => {
                         for a in arguments {
-                            collect_expr_formals(&a.value, inside_loop, ctx, out, proof_loc)?;
+                            collect_expr_formals(&a.value, ctx, out, proof_loc)?;
                         }
                     }
                     ast::ChainStep::Member { .. }
@@ -459,128 +426,136 @@ fn collect_expr_formals(
             object: l,
             index: r,
         } => {
-            collect_expr_formals(l, inside_loop, ctx, out, proof_loc)?;
-            collect_expr_formals(r, inside_loop, ctx, out, proof_loc)
+            collect_expr_formals(l, ctx, out, proof_loc)?;
+            collect_expr_formals(r, ctx, out, proof_loc)
         }
         ExprKind::Slice { object, start, end } => {
-            collect_expr_formals(object, inside_loop, ctx, out, proof_loc)?;
+            collect_expr_formals(object, ctx, out, proof_loc)?;
             if let Some(s) = start {
-                collect_expr_formals(s, inside_loop, ctx, out, proof_loc)?;
+                collect_expr_formals(s, ctx, out, proof_loc)?;
             }
             if let Some(en) = end {
-                collect_expr_formals(en, inside_loop, ctx, out, proof_loc)?;
+                collect_expr_formals(en, ctx, out, proof_loc)?;
             }
             Ok(())
         }
         ExprKind::Call { callee, arguments } => {
-            collect_expr_formals(callee, inside_loop, ctx, out, proof_loc)?;
+            if let ExprKind::Name(n) = &callee.kind {
+                ctx.record_call_ident(n);
+            }
+            collect_expr_formals(callee, ctx, out, proof_loc)?;
             for a in arguments {
-                collect_expr_formals(&a.value, inside_loop, ctx, out, proof_loc)?;
+                collect_expr_formals(&a.value, ctx, out, proof_loc)?;
             }
             Ok(())
         }
         ExprKind::Record { ty, base, fields } => {
             if let Some(t) = ty {
-                collect_expr_formals(t, inside_loop, ctx, out, proof_loc)?;
+                collect_expr_formals(t, ctx, out, proof_loc)?;
             }
             if let Some(b) = base {
-                collect_expr_formals(b, inside_loop, ctx, out, proof_loc)?;
+                collect_expr_formals(b, ctx, out, proof_loc)?;
             }
             for f in fields {
                 if let Some(v) = &f.value {
-                    collect_expr_formals(v, inside_loop, ctx, out, proof_loc)?;
+                    collect_expr_formals(v, ctx, out, proof_loc)?;
                 }
             }
             Ok(())
         }
         ExprKind::Match { value, arms } => {
-            collect_expr_formals(value, inside_loop, ctx, out, proof_loc)?;
-            let scrut_f = ast_expr_to_formal_opt(value, &ctx.locals);
-            let mut prev_arm_negs: Vec<FormalExpr> = Vec::new();
-            for arm in arms {
-                let mut arm_ctx = ctx.clone();
-                arm_ctx.conds.extend(prev_arm_negs.iter().cloned());
-                if let Some(ref sf) = scrut_f
-                    && let ast::PatternKind::Literal(lit) = &arm.pattern.kind
-                    && let Some(lf) = ast_lit_to_formal(lit)
-                {
-                    arm_ctx.conds.push(FormalExpr::Binary {
-                        op: FormalBinOp::Eq,
-                        lhs: Box::new(sf.clone()),
-                        rhs: Box::new(lf.clone()),
-                    });
-                    if arm.guard.is_none() {
-                        prev_arm_negs.push(FormalExpr::Binary {
-                            op: FormalBinOp::Ne,
-                            lhs: Box::new(sf.clone()),
-                            rhs: Box::new(lf),
-                        });
+            collect_expr_formals(value, ctx, out, proof_loc)?;
+            let match_ord = ctx.match_count;
+            ctx.match_count += 1;
+            for (arm_idx, arm) in arms.iter().enumerate() {
+                let lit_val = match &arm.pattern.kind {
+                    ast::PatternKind::Literal(ast::Literal::Integer(raw)) => {
+                        parse_simple_int_lit(raw)
                     }
-                }
+                    ast::PatternKind::Literal(ast::Literal::Bool(b)) => Some(i64::from(*b)),
+                    _ => None,
+                };
+                let arm_span = match &arm.body {
+                    ast::ArrowBody::Expression(e) => e.span,
+                    ast::ArrowBody::Block(b) => b.span,
+                    ast::ArrowBody::ValueBlock { block, .. } => block.span,
+                };
+                ctx.control_path.push(AstControlStep::MatchArm {
+                    scrut_span: value.span,
+                    match_ord,
+                    arm_idx,
+                    arm_span,
+                    lit_val,
+                });
                 if let Some(g) = &arm.guard {
-                    collect_expr_formals(g, inside_loop, &arm_ctx, out, proof_loc)?;
-                    if let Some(gf) = ast_expr_to_formal_opt(g, &arm_ctx.locals) {
-                        arm_ctx.conds.push(gf);
-                    }
+                    collect_expr_formals(g, ctx, out, proof_loc)?;
                 }
-                collect_arrow_body_formals(&arm.body, inside_loop, &arm_ctx, out, proof_loc)?;
+                collect_arrow_body_formals(&arm.body, ctx, out, proof_loc)?;
+                ctx.control_path.pop();
             }
             Ok(())
         }
         ExprKind::Closure { body, .. } => {
-            // Inside a closure body, start fresh (closure params shadow outer scope and
-            // may be invoked under arbitrary call-site arguments).
-            let fresh = PathCtx::default();
-            collect_arrow_body_formals(body, false, &fresh, out, proof_loc)
+            let closure_ord = ctx.closure_count;
+            ctx.closure_count += 1;
+            ctx.control_path.push(AstControlStep::Closure {
+                closure_span: expr.span,
+                closure_ord,
+            });
+            let saved_loops = std::mem::take(&mut ctx.enclosing_loops);
+            let res = collect_arrow_body_formals(body, ctx, out, proof_loc);
+            ctx.enclosing_loops = saved_loops;
+            ctx.control_path.pop();
+            res
         }
         ExprKind::If {
             condition,
             then_value,
             else_value,
         } => {
-            collect_expr_formals(condition, inside_loop, ctx, out, proof_loc)?;
-            let cond_f = ast_expr_to_formal_opt(condition, &ctx.locals);
-            let mut then_ctx = ctx.clone();
-            if let Some(ref cf) = cond_f {
-                then_ctx.conds.push(cf.clone());
-            }
-            collect_expr_formals(then_value, inside_loop, &then_ctx, out, proof_loc)?;
-            let mut else_ctx = ctx.clone();
-            if let Some(cf) = cond_f {
-                else_ctx.conds.push(FormalExpr::Unary {
-                    op: FormalUnOp::Not,
-                    expr: Box::new(cf),
-                });
-            }
-            collect_expr_formals(else_value, inside_loop, &else_ctx, out, proof_loc)
+            collect_expr_formals(condition, ctx, out, proof_loc)?;
+            let if_ord = ctx.if_count;
+            ctx.if_count += 1;
+            ctx.control_path.push(AstControlStep::IfThen {
+                cond_span: condition.span,
+                if_span: expr.span,
+                if_ord,
+            });
+            collect_expr_formals(then_value, ctx, out, proof_loc)?;
+            ctx.control_path.pop();
+            ctx.control_path.push(AstControlStep::IfElse {
+                cond_span: condition.span,
+                if_span: expr.span,
+                if_ord,
+            });
+            collect_expr_formals(else_value, ctx, out, proof_loc)?;
+            ctx.control_path.pop();
+            Ok(())
         }
         ExprKind::Merge { body, .. }
         | ExprKind::SyncBlock { block: body }
         | ExprKind::SerialBlock { body, .. }
         | ExprKind::Block { block: body, .. }
-        | ExprKind::MetaBlock(body) => {
-            let mut bctx = ctx.clone();
-            collect_stmt_formals(&body.statements, inside_loop, &mut bctx, out, proof_loc)
-        }
+        | ExprKind::MetaBlock(body) => collect_stmt_formals(&body.statements, ctx, out, proof_loc),
         ExprKind::Go { body, .. } => {
-            let mut fresh = PathCtx::default();
-            match body {
-                ast::GoBody::Expr(e) => collect_expr_formals(e, false, &fresh, out, proof_loc),
-                ast::GoBody::Block(b) => {
-                    collect_stmt_formals(&b.statements, false, &mut fresh, out, proof_loc)
-                }
-            }
+            let saved_loops = std::mem::take(&mut ctx.enclosing_loops);
+            let res = match body {
+                ast::GoBody::Expr(e) => collect_expr_formals(e, ctx, out, proof_loc),
+                ast::GoBody::Block(b) => collect_stmt_formals(&b.statements, ctx, out, proof_loc),
+            };
+            ctx.enclosing_loops = saved_loops;
+            res
         }
         ExprKind::Select { arms } => {
             for arm in arms {
-                collect_expr_formals(&arm.candidate, inside_loop, ctx, out, proof_loc)?;
-                collect_arrow_body_formals(&arm.handler, inside_loop, ctx, out, proof_loc)?;
+                collect_expr_formals(&arm.candidate, ctx, out, proof_loc)?;
+                collect_arrow_body_formals(&arm.handler, ctx, out, proof_loc)?;
             }
             Ok(())
         }
         ExprKind::Quote { template, .. } => {
             for h in &template.holes {
-                collect_expr_formals(&h.value, inside_loop, ctx, out, proof_loc)?;
+                collect_expr_formals(&h.value, ctx, out, proof_loc)?;
             }
             Ok(())
         }
@@ -589,12 +564,12 @@ fn collect_expr_formals(
 
 fn collect_stmt_formals(
     stmts: &[ast::Stmt],
-    inside_loop: bool,
-    ctx: &mut PathCtx,
+    ctx: &mut StructuralWalkCtx,
     out: &mut Vec<FnFormalStmtRecord>,
     proof_loc: &mut usize,
 ) -> Result<(), SpecError> {
-    for st in stmts {
+    let mut prev_runtime: Option<(Span, AstNeighborHint)> = None;
+    for (idx, st) in stmts.iter().enumerate() {
         match &st.kind {
             StmtKind::Meta(MetaStatement::Formal(fs)) => {
                 *proof_loc += non_empty_lines(&fs.raw);
@@ -602,10 +577,18 @@ fn collect_stmt_formals(
                     message: format!("failed to parse formal statement: {}", e.message),
                     span: Some(e.span),
                 })?;
+                let next_runtime = stmts[idx + 1..]
+                    .iter()
+                    .find(|s| !matches!(s.kind, StmtKind::Meta(MetaStatement::Formal(_))))
+                    .map(|ns| (ns.span, neighbor_hint_for_stmt(ns, Some(ctx.loop_count))));
                 out.push(FnFormalStmtRecord {
                     node: parsed,
-                    inside_loop,
-                    path_conds: ctx.snapshot_conds(),
+                    span: st.span,
+                    inside_loop: !ctx.enclosing_loops.is_empty(),
+                    enclosing_loop: ctx.enclosing_loops.last().copied(),
+                    control_path: ctx.control_path.clone(),
+                    prev_stmt: prev_runtime.clone(),
+                    next_stmt: next_runtime,
                 });
             }
             StmtKind::Meta(MetaStatement::If {
@@ -613,191 +596,161 @@ fn collect_stmt_formals(
                 then_body,
                 else_body,
             }) => {
-                collect_expr_formals(condition, inside_loop, ctx, out, proof_loc)?;
-                let mut tctx = ctx.clone();
-                collect_stmt_formals(
-                    &then_body.statements,
-                    inside_loop,
-                    &mut tctx,
-                    out,
-                    proof_loc,
-                )?;
+                collect_expr_formals(condition, ctx, out, proof_loc)?;
+                collect_stmt_formals(&then_body.statements, ctx, out, proof_loc)?;
                 if let Some(eb) = else_body {
-                    let mut ectx = ctx.clone();
-                    collect_stmt_formals(&eb.statements, inside_loop, &mut ectx, out, proof_loc)?;
+                    collect_stmt_formals(&eb.statements, ctx, out, proof_loc)?;
                 }
             }
             StmtKind::Meta(MetaStatement::For { iterable, body, .. }) => {
-                collect_expr_formals(iterable, inside_loop, ctx, out, proof_loc)?;
-                let mut mutated = BTreeSet::new();
-                collect_assigned_vars_in_stmts(&body.statements, &mut mutated);
-                ctx.invalidate_vars(&mutated);
-                let mut lctx = ctx.clone();
-                collect_stmt_formals(&body.statements, true, &mut lctx, out, proof_loc)?;
+                collect_expr_formals(iterable, ctx, out, proof_loc)?;
+                let loop_ord = ctx.loop_count;
+                ctx.loop_count += 1;
+                ctx.enclosing_loops.push((st.span, loop_ord));
+                collect_stmt_formals(&body.statements, ctx, out, proof_loc)?;
+                ctx.enclosing_loops.pop();
             }
             StmtKind::Meta(MetaStatement::Emit(e)) => {
-                collect_expr_formals(e, inside_loop, ctx, out, proof_loc)?;
+                collect_expr_formals(e, ctx, out, proof_loc)?;
             }
-            StmtKind::Binding { pattern, value, .. } => {
-                collect_expr_formals(value, inside_loop, ctx, out, proof_loc)?;
-                if let ast::PatternKind::Name(name) = &pattern.kind {
-                    let val_f = ast_expr_to_formal_opt(value, &ctx.locals);
-                    ctx.invalidate_var(name);
-                    if let Some(vf) = val_f {
-                        ctx.locals.insert(name.clone(), vf);
-                    }
-                }
+            StmtKind::Binding { value, .. } => {
+                collect_expr_formals(value, ctx, out, proof_loc)?;
+                prev_runtime = Some((st.span, neighbor_hint_for_stmt(st, None)));
             }
             StmtKind::Return(opt) => {
                 if let Some(e) = opt {
-                    collect_expr_formals(e, inside_loop, ctx, out, proof_loc)?;
+                    collect_expr_formals(e, ctx, out, proof_loc)?;
                 }
+                prev_runtime = Some((st.span, AstNeighborHint::Return));
             }
             StmtKind::Yield(e) | StmtKind::Expression(e) => {
-                collect_expr_formals(e, inside_loop, ctx, out, proof_loc)?;
+                collect_expr_formals(e, ctx, out, proof_loc)?;
+                prev_runtime = Some((st.span, neighbor_hint_for_stmt(st, None)));
             }
-            StmtKind::Break(_) | StmtKind::Continue(_) => {}
+            StmtKind::Break(_) | StmtKind::Continue(_) => {
+                prev_runtime = Some((st.span, AstNeighborHint::Other));
+            }
             StmtKind::Assign { target, value, .. }
             | StmtKind::CoalesceAssign { target, value }
             | StmtKind::XorAssign { target, value } => {
-                collect_expr_formals(target, inside_loop, ctx, out, proof_loc)?;
-                collect_expr_formals(value, inside_loop, ctx, out, proof_loc)?;
-                if let ast::ExprKind::Name(name) = &target.kind {
-                    let is_plain_assign = matches!(
-                        &st.kind,
-                        StmtKind::Assign {
-                            op: ast::AssignOp::Set,
-                            ..
-                        }
-                    );
-                    let val_f = if is_plain_assign {
-                        ast_expr_to_formal_opt(value, &ctx.locals)
-                    } else {
-                        None
-                    };
-                    ctx.invalidate_var(name);
-                    if let Some(vf) = val_f
-                        && !formal_expr_mentions_ident(&vf, name)
-                    {
-                        ctx.locals.insert(name.clone(), vf);
-                    }
-                } else if let ast::ExprKind::Member { object, .. } = &target.kind
-                    && let ast::ExprKind::Name(name) = &object.kind
-                {
-                    ctx.invalidate_var(name);
-                }
+                collect_expr_formals(target, ctx, out, proof_loc)?;
+                collect_expr_formals(value, ctx, out, proof_loc)?;
+                prev_runtime = Some((st.span, neighbor_hint_for_stmt(st, None)));
             }
             StmtKind::If {
                 condition,
                 then_body,
                 else_body,
             } => {
-                collect_cond_formals(condition, inside_loop, ctx, out, proof_loc)?;
-                let cond_f = match condition {
-                    ast::Condition::Expression(e) => ast_expr_to_formal_opt(e, &ctx.locals),
-                    ast::Condition::Let { .. } => None,
+                collect_cond_formals(condition, ctx, out, proof_loc)?;
+                let cond_span = match condition {
+                    ast::Condition::Expression(e) | ast::Condition::Let { value: e, .. } => e.span,
                 };
-                let mut then_ctx = ctx.clone();
-                if let Some(ref cf) = cond_f {
-                    then_ctx.conds.push(cf.clone());
-                }
-                collect_stmt_formals(
-                    &then_body.statements,
-                    inside_loop,
-                    &mut then_ctx,
-                    out,
-                    proof_loc,
-                )?;
-                let mut else_ctx = ctx.clone();
-                if let Some(ref cf) = cond_f {
-                    else_ctx.conds.push(FormalExpr::Unary {
-                        op: FormalUnOp::Not,
-                        expr: Box::new(cf.clone()),
-                    });
-                }
+                let if_ord = ctx.if_count;
+                ctx.if_count += 1;
+                ctx.control_path.push(AstControlStep::IfThen {
+                    cond_span,
+                    if_span: st.span,
+                    if_ord,
+                });
+                collect_stmt_formals(&then_body.statements, ctx, out, proof_loc)?;
+                ctx.control_path.pop();
                 if let Some(eb) = else_body {
+                    ctx.control_path.push(AstControlStep::IfElse {
+                        cond_span,
+                        if_span: st.span,
+                        if_ord,
+                    });
                     match eb {
                         ast::ElseBranch::Block(b) => {
-                            collect_stmt_formals(
-                                &b.statements,
-                                inside_loop,
-                                &mut else_ctx,
-                                out,
-                                proof_loc,
-                            )?;
+                            collect_stmt_formals(&b.statements, ctx, out, proof_loc)?;
                         }
                         ast::ElseBranch::If(nested) => {
                             collect_stmt_formals(
                                 std::slice::from_ref(nested),
-                                inside_loop,
-                                &mut else_ctx,
+                                ctx,
                                 out,
                                 proof_loc,
                             )?;
                         }
                     }
+                    ctx.control_path.pop();
                 }
-                // After `if`, havoc any variables mutated in either branch; if `then` unconditionally
-                // returns and there is no `else`, `!cond` holds after the `if`!
-                let mut mutated = BTreeSet::new();
-                collect_assigned_vars_in_stmts(&then_body.statements, &mut mutated);
-                if let Some(eb) = else_body {
-                    match eb {
-                        ast::ElseBranch::Block(b) => {
-                            collect_assigned_vars_in_stmts(&b.statements, &mut mutated);
-                        }
-                        ast::ElseBranch::If(nested) => {
-                            collect_assigned_vars_in_stmts(
-                                std::slice::from_ref(nested),
-                                &mut mutated,
-                            );
-                        }
-                    }
-                }
-                ctx.invalidate_vars(&mutated);
-                if else_body.is_none()
-                    && block_always_returns(&then_body.statements)
-                    && let Some(cf) = cond_f
-                {
-                    ctx.conds.push(FormalExpr::Unary {
-                        op: FormalUnOp::Not,
-                        expr: Box::new(cf),
-                    });
-                }
+                prev_runtime = Some((st.span, AstNeighborHint::IfStmt { if_span: st.span }));
             }
             StmtKind::While {
                 condition, body, ..
             } => {
-                let mut mutated = BTreeSet::new();
-                collect_assigned_vars_in_stmts(&body.statements, &mut mutated);
-                ctx.invalidate_vars(&mutated);
-                collect_cond_formals(condition, inside_loop, ctx, out, proof_loc)?;
-                let mut lctx = ctx.clone();
-                if let ast::Condition::Expression(e) = condition
-                    && let Some(cf) = ast_expr_to_formal_opt(e, &lctx.locals)
-                {
-                    lctx.conds.push(cf);
-                }
-                collect_stmt_formals(&body.statements, true, &mut lctx, out, proof_loc)?;
+                collect_cond_formals(condition, ctx, out, proof_loc)?;
+                let loop_ord = ctx.loop_count;
+                ctx.loop_count += 1;
+                ctx.enclosing_loops.push((st.span, loop_ord));
+                ctx.control_path.push(AstControlStep::WhileBody {
+                    loop_span: st.span,
+                    loop_ord,
+                });
+                collect_stmt_formals(&body.statements, ctx, out, proof_loc)?;
+                ctx.control_path.pop();
+                ctx.enclosing_loops.pop();
+                prev_runtime = Some((
+                    st.span,
+                    AstNeighborHint::WhileLoop {
+                        loop_span: st.span,
+                        loop_ord,
+                    },
+                ));
             }
             StmtKind::For { iterable, body, .. } => {
-                collect_expr_formals(iterable, inside_loop, ctx, out, proof_loc)?;
-                let mut mutated = BTreeSet::new();
-                collect_assigned_vars_in_stmts(&body.statements, &mut mutated);
-                ctx.invalidate_vars(&mutated);
-                let mut lctx = ctx.clone();
-                collect_stmt_formals(&body.statements, true, &mut lctx, out, proof_loc)?;
+                collect_expr_formals(iterable, ctx, out, proof_loc)?;
+                let loop_ord = ctx.loop_count;
+                ctx.loop_count += 1;
+                ctx.enclosing_loops.push((st.span, loop_ord));
+                ctx.control_path.push(AstControlStep::WhileBody {
+                    loop_span: st.span,
+                    loop_ord,
+                });
+                collect_stmt_formals(&body.statements, ctx, out, proof_loc)?;
+                ctx.control_path.pop();
+                ctx.enclosing_loops.pop();
+                prev_runtime = Some((
+                    st.span,
+                    AstNeighborHint::WhileLoop {
+                        loop_span: st.span,
+                        loop_ord,
+                    },
+                ));
             }
             StmtKind::Loop { body, .. } => {
-                let mut mutated = BTreeSet::new();
-                collect_assigned_vars_in_stmts(&body.statements, &mut mutated);
-                ctx.invalidate_vars(&mutated);
-                let mut lctx = ctx.clone();
-                collect_stmt_formals(&body.statements, true, &mut lctx, out, proof_loc)?;
+                let loop_ord = ctx.loop_count;
+                ctx.loop_count += 1;
+                ctx.enclosing_loops.push((st.span, loop_ord));
+                ctx.control_path.push(AstControlStep::WhileBody {
+                    loop_span: st.span,
+                    loop_ord,
+                });
+                collect_stmt_formals(&body.statements, ctx, out, proof_loc)?;
+                ctx.control_path.pop();
+                ctx.enclosing_loops.pop();
+                prev_runtime = Some((
+                    st.span,
+                    AstNeighborHint::WhileLoop {
+                        loop_span: st.span,
+                        loop_ord,
+                    },
+                ));
             }
-            StmtKind::Defer(body) | StmtKind::Unsafe(body) => {
-                let mut bctx = ctx.clone();
-                collect_stmt_formals(&body.statements, inside_loop, &mut bctx, out, proof_loc)?;
+            StmtKind::Defer(body) => {
+                ctx.defer_spans.push(st.span);
+                ctx.defer_spans.push(body.span);
+                let prev_defer = ctx.in_defer;
+                ctx.in_defer = true;
+                let res = collect_stmt_formals(&body.statements, ctx, out, proof_loc);
+                ctx.in_defer = prev_defer;
+                res?;
+            }
+            StmtKind::Unsafe(body) => {
+                collect_stmt_formals(&body.statements, ctx, out, proof_loc)?;
+                prev_runtime = Some((st.span, AstNeighborHint::Other));
             }
         }
     }
@@ -864,10 +817,13 @@ pub fn lower_spec_module(
                 sm.declared_items.insert(f.name.clone());
                 extract_ghost_params(&f.name, f, &mut sm.ghost_params);
                 let mut recs = Vec::new();
-                if let Err(e) =
-                    collect_fn_body_formals(&f.body, &mut recs, &mut sm.manual_proof_loc)
-                {
-                    errs.push(e);
+                match collect_fn_body_formals(&f.body, &mut recs, &mut sm.manual_proof_loc) {
+                    Ok(defer_info) => {
+                        if !defer_info.defer_spans.is_empty() {
+                            sm.fn_defer_info.insert(f.name.clone(), defer_info);
+                        }
+                    }
+                    Err(e) => errs.push(e),
                 }
                 if !recs.is_empty() {
                     let nodes = recs.iter().map(|r| r.node.clone()).collect();
@@ -896,12 +852,17 @@ pub fn lower_spec_module(
                             sm.declared_items.insert(f.name.clone());
                             extract_ghost_params(&qname, f, &mut sm.ghost_params);
                             let mut recs = Vec::new();
-                            if let Err(e) = collect_fn_body_formals(
+                            match collect_fn_body_formals(
                                 &f.body,
                                 &mut recs,
                                 &mut sm.manual_proof_loc,
                             ) {
-                                errs.push(e);
+                                Ok(defer_info) => {
+                                    if !defer_info.defer_spans.is_empty() {
+                                        sm.fn_defer_info.insert(qname.clone(), defer_info);
+                                    }
+                                }
+                                Err(e) => errs.push(e),
                             }
                             if !recs.is_empty() {
                                 let nodes = recs.iter().map(|r| r.node.clone()).collect();
@@ -981,12 +942,17 @@ pub fn lower_spec_module(
                             binding.method_names.push(f.name.clone());
                             extract_ghost_params(&qname, f, &mut sm.ghost_params);
                             let mut recs = Vec::new();
-                            if let Err(e) = collect_fn_body_formals(
+                            match collect_fn_body_formals(
                                 &f.body,
                                 &mut recs,
                                 &mut sm.manual_proof_loc,
                             ) {
-                                errs.push(e);
+                                Ok(defer_info) => {
+                                    if !defer_info.defer_spans.is_empty() {
+                                        sm.fn_defer_info.insert(qname.clone(), defer_info);
+                                    }
+                                }
+                                Err(e) => errs.push(e),
                             }
                             if !recs.is_empty() {
                                 let nodes = recs.iter().map(|r| r.node.clone()).collect();
