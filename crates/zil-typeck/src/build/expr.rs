@@ -2292,10 +2292,16 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 let p = self.place(place);
                 let rv = match op {
                     Some(op) => {
+                        let lhs_tmp = self.temp(ty);
+                        self.assign(
+                            Place::local(lhs_tmp),
+                            Rvalue::Use(Operand::Copy(p.clone())),
+                            place.span,
+                        );
                         let rhs = self.operand(value);
                         Rvalue::Binary {
                             op: *op,
-                            lhs: Operand::Copy(p.clone()),
+                            lhs: Operand::Copy(Place::local(lhs_tmp)),
                             rhs,
                         }
                     }

@@ -65,8 +65,16 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
 
     pub(super) fn eval_operands(&mut self, parent_span: Span, exprs: &[Expr]) -> Vec<Operand> {
         let mut out = Vec::with_capacity(exprs.len());
+        let last = exprs.len().saturating_sub(1);
         for (i, expr) in exprs.iter().enumerate() {
-            out.push(self.operand(expr));
+            let mut op = self.operand(expr);
+            if i < last && matches!(op, Operand::Copy(_)) {
+                let ty = self.ty(expr.ty, expr.span);
+                let t = self.temp(ty);
+                self.assign(Place::local(t), Rvalue::Use(op), expr.span);
+                op = Operand::Copy(Place::local(t));
+            }
+            out.push(op);
             self.record_eval(parent_span, i as u32);
         }
         out
@@ -1333,15 +1341,12 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
     }
 
     /// The `usize` local an index projection reads. A narrower unsigned
-    /// index is converted with the checked conversion.
+    /// index is converted with the checked conversion. Always snapshots into
+    /// a fresh temporary so subsequent side effects (e.g. `a[i] = { i = 1; v }`
+    /// or `a[i..={ i = 1; 1 }]^`) cannot mutate the already-evaluated index.
     pub(super) fn index_local(&mut self, index: &Expr) -> Local {
         let usize_ty = self.mono.module.tys.intern(TyKind::Int(IntTy::Usize));
         let ity = self.ty(index.ty, index.span);
-        if ity == usize_ty
-            && let ExprKind::Local(l) = index.kind
-        {
-            return self.local(l);
-        }
         let value = self.operand(index);
         let t = self.temp(usize_ty);
         let rv = if ity == usize_ty {
@@ -1419,7 +1424,16 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 operand: self.operand(operand),
             },
             ExprKind::Binary { op, lhs, rhs } => {
-                let lhs = self.operand(lhs);
+                let lhs_op = self.operand(lhs);
+                let lhs = match lhs_op {
+                    Operand::Const(_) | Operand::Pooled(_) => lhs_op,
+                    Operand::Copy(_) | Operand::Move(_) => {
+                        let lty = self.ty(lhs.ty, lhs.span);
+                        let t = self.temp(lty);
+                        self.assign(Place::local(t), Rvalue::Use(lhs_op), lhs.span);
+                        self.use_place(Place::local(t), lty)
+                    }
+                };
                 self.record_eval(e.span, 0);
                 let rhs = self.operand(rhs);
                 self.record_eval(e.span, 1);
@@ -1440,7 +1454,16 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 Rvalue::PtrCast { operand, to }
             }
             ExprKind::PtrAdd { ptr, count } => {
-                let ptr = self.operand(ptr);
+                let ptr_op = self.operand(ptr);
+                let ptr = match ptr_op {
+                    Operand::Const(_) | Operand::Pooled(_) => ptr_op,
+                    Operand::Copy(_) | Operand::Move(_) => {
+                        let pty = self.ty(ptr.ty, ptr.span);
+                        let t = self.temp(pty);
+                        self.assign(Place::local(t), Rvalue::Use(ptr_op), ptr.span);
+                        self.use_place(Place::local(t), pty)
+                    }
+                };
                 let count = self.operand(count);
                 Rvalue::PtrAdd { ptr, count }
             }
