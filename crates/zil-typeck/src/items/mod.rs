@@ -139,6 +139,8 @@ pub struct TraitDecl<'a> {
 #[derive(Clone, Debug)]
 pub struct TraitImplDecl {
     pub trait_ref: TraitRef,
+    pub impl_region_count: usize,
+    pub trait_region_args: Vec<Option<u32>>,
     pub generics: Vec<GenericInfo>,
     pub where_bounds: Vec<(Ty, TraitBound)>,
     pub trait_args: Vec<Ty>,

@@ -903,6 +903,35 @@ fn trait_impl_method_signatures_validated_at_definition_time() {
             "pub trait P { type Item; fn get(self^) -> Self.Item; }\npub struct S {}\nimpl P for S { type Item = i32; fn get(self^) -> bool => true; }\nfn main() -> i32 => 0;\n",
         ),
         (
+            "neg_trait_result_origin",
+            r#"trait Pick { fn pick<@a, @b>(self^, x: i32^a, y: i32^b) -> i32^a; }
+struct S {}
+impl Pick for S { fn pick<@u, @v>(self^, x: i32^u, y: i32^v) -> i32^v { y } }
+fn main() -> i32 { 0 }"#,
+        ),
+        (
+            "neg_trait_merged_regions",
+            r#"trait Pick { fn pick<@a, @b>(self^, x: i32^a, y: i32^b) -> i32^a; }
+struct S {}
+impl Pick for S { fn pick<@u>(self^, x: i32^u, y: i32^u) -> i32^u { x } }
+fn main() -> i32 { 0 }"#,
+        ),
+        (
+            "neg_trait_record_origin",
+            r#"struct View<@m> { value: i32^m }
+trait Pick { fn pick<@a, @b>(self^, x: View<@a>, y: View<@b>) -> View<@a>; }
+struct S {}
+impl Pick for S { fn pick<@a, @b>(self^, x: View<@a>, y: View<@b>) -> View<@b> { y } }
+fn main() -> i32 { 0 }"#,
+        ),
+        (
+            "neg_trait_header_origin",
+            r#"trait Read<@a> { fn read(self^) -> i32^a; }
+struct View<@m, @n> { x: i32^m, y: i32^n }
+impl<@m, @n> Read<@n> for View<@m, @n> { fn read(self^) -> i32^m { self.x } }
+fn main() -> i32 { 0 }"#,
+        ),
+        (
             "neg_fn_ptr_effect_mismatch",
             "pub trait T { fn f(self^, cb: fn() -> i32); }\npub struct S {}\nimpl T for S { fn f(self^, cb: fn() -> i32 with trust) { _ = cb; } }\nfn main() -> i32 => 0;\n",
         ),
@@ -957,6 +986,25 @@ fn main() -> i32 {
         "expected Success for matching trait impl, got {:?} ({:?})",
         pos_report.status,
         pos_report.diagnostics
+    );
+
+    let regions = verify(
+        "pos_trait_header_and_method_regions",
+        r#"trait Read<@a> {
+    fn read<@b>(self^, other: i32^b) -> (i32^a, i32^b);
+    fn relay<@c>(self^, arg: i32^c) -> i32^c { arg }
+}
+struct View<@m, @n> { x: i32^m, y: i32^n }
+impl<@m, @n> Read<@n> for View<@m, @n> {
+    fn read<@u>(self^, other: i32^u) -> (i32^n, i32^u) { (self.y, other) }
+}
+fn main() -> i32 { 0 }"#,
+    );
+    assert_eq!(
+        regions.status,
+        ResultCategory::Success,
+        "{:?}",
+        regions.diagnostics
     );
 
     let _ = std::fs::remove_dir_all(&dir);

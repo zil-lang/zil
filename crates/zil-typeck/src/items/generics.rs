@@ -496,28 +496,28 @@ fn trait_impl_tys_match(exp: Ty, act: Ty, types: &Types) -> bool {
         (TyData::ConstU32(x), TyData::ConstU32(y)) => x == y,
         (
             TyData::Ref {
+                region: er,
                 mutable: em,
                 pointee: ep,
-                ..
             },
             TyData::Ref {
+                region: ar,
                 mutable: am,
                 pointee: ap,
-                ..
             },
-        ) => em == am && trait_impl_tys_match(*ep, *ap, types),
+        ) => er == ar && em == am && trait_impl_tys_match(*ep, *ap, types),
         (
             TyData::ScopePtr {
+                scope: er,
                 addr: ea,
                 pointee: ep,
-                ..
             },
             TyData::ScopePtr {
+                scope: ar,
                 addr: aa,
                 pointee: ap,
-                ..
             },
-        ) => scope_addr_specs_compat(*ea, *aa) && trait_impl_tys_match(*ep, *ap, types),
+        ) => er == ar && scope_addr_specs_compat(*ea, *aa) && trait_impl_tys_match(*ep, *ap, types),
         (
             TyData::RawPtr {
                 write: ew,
@@ -572,15 +572,18 @@ fn trait_impl_tys_match(exp: Ty, act: Ty, types: &Types) -> bool {
             TyData::Adt {
                 adt: ea,
                 args: eargs,
+                regions: er,
                 ..
             },
             TyData::Adt {
                 adt: aa,
                 args: aargs,
+                regions: ar,
                 ..
             },
         ) => {
             ea == aa
+                && er == ar
                 && eargs.len() == aargs.len()
                 && eargs
                     .iter()
@@ -616,8 +619,7 @@ fn trait_impl_tys_match(exp: Ty, act: Ty, types: &Types) -> bool {
             | (OpaqueKind::Pool(x), OpaqueKind::Pool(y))
             | (OpaqueKind::Cell(x), OpaqueKind::Cell(y))
             | (OpaqueKind::Vec(x), OpaqueKind::Vec(y))
-            | (OpaqueKind::VecIntoIter(x), OpaqueKind::VecIntoIter(y))
-            | (OpaqueKind::AsyncTask { result: x, .. }, OpaqueKind::AsyncTask { result: y, .. }) => {
+            | (OpaqueKind::VecIntoIter(x), OpaqueKind::VecIntoIter(y)) => {
                 trait_impl_tys_match(*x, *y, types)
             }
             (
@@ -641,28 +643,39 @@ fn trait_impl_tys_match(exp: Ty, act: Ty, types: &Types) -> bool {
             (OpaqueKind::ScopeArena(x), OpaqueKind::ScopeArena(y)) => {
                 scope_addr_specs_compat(*x, *y)
             }
+            (
+                OpaqueKind::AsyncTask {
+                    result: x,
+                    region: er,
+                },
+                OpaqueKind::AsyncTask {
+                    result: y,
+                    region: ar,
+                },
+            ) => er == ar && trait_impl_tys_match(*x, *y, types),
+            (OpaqueKind::PoolKey(er), OpaqueKind::PoolKey(ar))
+            | (OpaqueKind::AsyncTaskScope(er), OpaqueKind::AsyncTaskScope(ar)) => er == ar,
             (OpaqueKind::ForeignHandle, OpaqueKind::ForeignHandle)
             | (OpaqueKind::CVoid, OpaqueKind::CVoid)
-            | (OpaqueKind::PoolKey(_), OpaqueKind::PoolKey(_))
-            | (OpaqueKind::AsyncTaskScope(_), OpaqueKind::AsyncTaskScope(_))
             | (OpaqueKind::AsyncTaskGroup, OpaqueKind::AsyncTaskGroup) => true,
             (
                 OpaqueKind::AsyncTaskReservation {
                     target_fn: ef,
+                    region: es,
                     type_args: eta,
                     params: ep,
                     result: er,
-                    ..
                 },
                 OpaqueKind::AsyncTaskReservation {
                     target_fn: af,
+                    region: as_,
                     type_args: ata,
                     params: ap,
                     result: ar,
-                    ..
                 },
             ) => {
                 ef == af
+                    && es == as_
                     && eta.len() == ata.len()
                     && ep.len() == ap.len()
                     && eta
@@ -681,17 +694,18 @@ fn trait_impl_tys_match(exp: Ty, act: Ty, types: &Types) -> bool {
             TyData::Dyn {
                 trait_ref: etr,
                 trait_args: ea,
+                trait_regions: er,
                 assoc_bindings: eb,
-                ..
             },
             TyData::Dyn {
                 trait_ref: atr,
                 trait_args: aa,
+                trait_regions: ar,
                 assoc_bindings: ab,
-                ..
             },
         ) => {
             etr == atr
+                && er == ar
                 && ea.len() == aa.len()
                 && eb.len() == ab.len()
                 && ea
@@ -727,19 +741,20 @@ fn trait_impl_tys_match(exp: Ty, act: Ty, types: &Types) -> bool {
             TyData::BoxDyn {
                 trait_ref: etr,
                 trait_args: ea,
+                trait_regions: er,
                 assoc_bindings: eb,
                 context: ec,
-                ..
             },
             TyData::BoxDyn {
                 trait_ref: atr,
                 trait_args: aa,
+                trait_regions: ar,
                 assoc_bindings: ab,
                 context: ac,
-                ..
             },
         ) => {
             etr == atr
+                && er == ar
                 && ea.len() == aa.len()
                 && eb.len() == ab.len()
                 && ea
@@ -779,6 +794,19 @@ fn trait_impl_tys_match(exp: Ty, act: Ty, types: &Types) -> bool {
     }
 }
 
+// Map trait regions before substituting Self and types already in the impl namespace.
+pub(super) fn impl_method_regions(
+    header: &[Option<u32>],
+    base: usize,
+    count: usize,
+) -> Vec<Option<u32>> {
+    header
+        .iter()
+        .copied()
+        .chain((base..base + count).map(|i| Some(i as u32)))
+        .collect()
+}
+
 /// Verifies at definition time (even when uncalled) that every method in every
 /// `impl Trait for Target` matches its `TraitMethodDecl` in arity, method generic
 /// count, parameter/receiver types, and return type.
@@ -800,6 +828,20 @@ pub(super) fn check_trait_impl_method_signatures(
             if tm.default_ast.is_some_and(|d| std::ptr::eq(d, fdecl.ast)) {
                 continue;
             }
+            let act_regions = fdecl
+                .region_params
+                .len()
+                .saturating_sub(imp.impl_region_count);
+            if act_regions != tm.region_params.len() {
+                diags.push(diag::error(
+                    diag::TYPE_MISMATCH,
+                    fdecl.ast.span,
+                    format!("method `{mname}` in `impl {tr_name}` has {act_regions} region parameter(s), but trait `{tr_name}` declares {}", tm.region_params.len()),
+                ));
+                continue;
+            }
+            let region_map =
+                impl_method_regions(&imp.trait_region_args, imp.impl_region_count, act_regions);
             let act_mgens = fdecl.generics.len().saturating_sub(imp_len);
             if act_mgens != tm.generics.len() {
                 diags.push(diag::error(
@@ -830,6 +872,7 @@ pub(super) fn check_trait_impl_method_signatures(
             }
             for (idx, (&tm_pty, act_param)) in tm.params.iter().zip(fdecl.params.iter()).enumerate()
             {
+                let tm_pty = types.subst_regions(tm_pty, &region_map);
                 let exp_subst = types.subst_with_self(tm_pty, &subst_vec, imp.target);
                 let exp_assoc = subst_impl_self_assoc(
                     exp_subst,
@@ -858,7 +901,8 @@ pub(super) fn check_trait_impl_method_signatures(
                     ));
                 }
             }
-            let exp_res_subst = types.subst_with_self(tm.result, &subst_vec, imp.target);
+            let tm_result = types.subst_regions(tm.result, &region_map);
+            let exp_res_subst = types.subst_with_self(tm_result, &subst_vec, imp.target);
             let exp_res_assoc = subst_impl_self_assoc(
                 exp_res_subst,
                 imp.target,

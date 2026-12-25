@@ -1315,6 +1315,13 @@ pub(super) fn collect_trait_impl<'a>(
                     .as_single_name()
                     .and_then(|n| impl_lifetimes.iter().rposition(|l| l == n))
                     .map(|i| i as u32);
+                if idx.is_none() {
+                    diags.push(diag::error(
+                        diag::NAME_UNRESOLVED,
+                        trait_ty.span,
+                        "unresolved trait region in impl header",
+                    ));
+                }
                 trait_region_args.push(idx);
             }
             ast::GenericArg::Const(_) | ast::GenericArg::AssociatedBinding(_) => {
@@ -1339,6 +1346,14 @@ pub(super) fn collect_trait_impl<'a>(
         types.error()
     });
     let trait_name = items.traits[trait_ref.0 as usize].name.clone();
+    let trait_region_count = items.traits[trait_ref.0 as usize].region_params.len();
+    if trait_region_args.len() != trait_region_count {
+        diags.push(diag::error(
+            diag::TYPE_MISMATCH,
+            trait_ty.span,
+            format!("trait `{trait_name}` expects {trait_region_count} region argument(s)"),
+        ));
+    }
     let impl_target_label = if let TyData::Adt { adt, .. } = types.data(target) {
         items.adts[adt.0 as usize].name.clone()
     } else {
@@ -1440,7 +1455,13 @@ pub(super) fn collect_trait_impl<'a>(
                         subst_vec
                             .push(types.intern(TyData::Param((impl_generics.len() + j) as u32)));
                     }
-                    let self_param_ty = types.subst_with_self(tm.params[0], &subst_vec, target);
+                    let map = generics::impl_method_regions(
+                        &trait_region_args,
+                        impl_lifetimes.len(),
+                        tm.region_params.len(),
+                    );
+                    let receiver = types.subst_regions(tm.params[0], &map);
+                    let self_param_ty = types.subst_with_self(receiver, &subst_vec, target);
                     params.push(ParamInfo {
                         mutable: false,
                         name: "self".into(),
@@ -1634,10 +1655,16 @@ pub(super) fn collect_trait_impl<'a>(
                 mg, &subst_vec, target, types,
             ));
         }
+        let map = generics::impl_method_regions(
+            &trait_region_args,
+            impl_lifetimes.len(),
+            tm_regions.len(),
+        );
         let mut fn_regions = impl_lifetimes.clone();
         fn_regions.extend(tm_regions);
         let mut params = Vec::with_capacity(tm_params.len());
         for (idx, &pty) in tm_params.iter().enumerate() {
+            let pty = types.subst_regions(pty, &map);
             let subst_ty = types.subst_with_self(pty, &subst_vec, target);
             let (pmutable, pname, pspan) = default_f
                 .params
@@ -1651,6 +1678,7 @@ pub(super) fn collect_trait_impl<'a>(
                 span: pspan,
             });
         }
+        let tm_result = types.subst_regions(tm_result, &map);
         let result = types.subst_with_self(tm_result, &subst_vec, target);
         let fn_ref = FnRef(items.fns.len() as u32);
         let mut state_contracts = Vec::new();
@@ -1696,6 +1724,8 @@ pub(super) fn collect_trait_impl<'a>(
     }
     items.trait_impls.push(TraitImplDecl {
         trait_ref,
+        impl_region_count: impl_lifetimes.len(),
+        trait_region_args,
         generics: impl_generics,
         where_bounds,
         trait_args,
