@@ -600,10 +600,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ExprKind::TaskCancel(inner) => {
                 Self::collect_go_cap_uses_expr(inner, uses);
             }
-            ExprKind::Index {
-                base: a,
-                index: b,
-            }
+            ExprKind::Index { base: a, index: b }
             | ExprKind::PoolPut { pool: a, value: b }
             | ExprKind::PoolGet {
                 pool: a, key: b, ..
@@ -788,10 +785,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ExprKind::TaskCancel(inner) => {
                 Self::rewrite_hoisted_go_caps_expr(inner, hoisted);
             }
-            ExprKind::Index {
-                base: a,
-                index: b,
-            }
+            ExprKind::Index { base: a, index: b }
             | ExprKind::PoolPut { pool: a, value: b }
             | ExprKind::PoolGet {
                 pool: a, key: b, ..
@@ -969,12 +963,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             parent_exprs.insert(Self::peel_ast_groups(&a.value) as *const ast::Expr as usize);
         }
         let callee_no_group = Self::peel_ast_groups(callee);
-        let callee_head = if let ast::ExprKind::TypeApply { callee: inner, .. } = &callee_no_group.kind
-        {
-            Self::peel_ast_groups(inner)
-        } else {
-            callee_no_group
-        };
+        let callee_head =
+            if let ast::ExprKind::TypeApply { callee: inner, .. } = &callee_no_group.kind {
+                Self::peel_ast_groups(inner)
+            } else {
+                callee_no_group
+            };
         match &callee_head.kind {
             ast::ExprKind::Name(n) => {
                 if self.is_parent_const_or_value_name(n) {

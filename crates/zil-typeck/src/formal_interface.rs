@@ -288,7 +288,10 @@ pub fn extract_formal_interface(
         })
     }
 
-    fn collect_type_aliases<'a>(items: &'a [ast::Item], out: &mut HashMap<&'a str, &'a ast::TypeRef>) {
+    fn collect_type_aliases<'a>(
+        items: &'a [ast::Item],
+        out: &mut HashMap<&'a str, &'a ast::TypeRef>,
+    ) {
         for item in items {
             match &item.kind {
                 ast::ItemKind::TypeAlias(ta) => {
