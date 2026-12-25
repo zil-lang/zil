@@ -1,6 +1,6 @@
 import Lean.Elab.Command
 import Lean.Util.CollectAxioms
-import Domain.Monitor
+import Domain.Client
 import Domain.Teardown
 import Domain.Compact
 
@@ -12,6 +12,9 @@ import Domain.Compact
 -- Erasure 将域操作降为无权限标记的槽指令，Monitor 在真实槽地址上检查别名和回收。
 -- Safety 证明通过静态核验的控制流在任意有限执行前缀上满足访问安全，到达终点时所有域均已回收。
 -- Borrow 证明共享借用期间的字段稳定和独占访问，Teardown 证明分步释放对保留根不可见。
+-- Extension.relativeSafety 是相对安全定理。普通系统须满足 BaseSound，两个分配空间隔离。
+-- 保存到容器或闭包的域根单独保活。域对普通存储的共享借用随并入移交，不允许静默失效。
+-- Client 给出具体所有权模型和双向越界的反事实验证。基语言独自安全不足以推出组合安全。
 -- 对照 crates/zil-semantics/src/transfer.rs、borrow.rs。尚未证明 Rust 检查器与本演算的对应。
 -- 证明限于顺序执行。显式清理前须结束任务，用户析构体、异步调度、裸指针和 FFI 不在模型内。
 -- Compact 单独核验紧凑偏移计算，保留基址、分配器实现和 LLVM 降低仍需独立验证。
@@ -33,6 +36,10 @@ run_cmd do
   if checked == 0 then throwError "No domain theorems checked"
   logInfo m!"Axiom audit passed for {checked} theorem declarations"
 
+#print axioms Extension.relativeSafety
+#print axioms Extension.Client.mixedSafe
+#print axioms Extension.Client.hiddenRootRequired
+#print axioms Extension.Client.externalLoanRequired
 #print axioms memorySafety
 #print axioms lowerCorrect
 #print axioms rawReady
