@@ -1,6 +1,6 @@
 # ZIL 实时任务看板与功能全景（Goal）
 
-> 当前版本：**`0.10.0`**（规范 `ZIL-0.10`） · 更新：2026-12-24
+> 当前版本：**`0.10.0`**（规范 `ZIL-0.10`） · 更新：2026-12-25
 >
 > - **规范与源码（`main`）**：[`_zil_design.md`](https://github.com/zil-lang/zil/blob/main/_zil_design.md) · [`spec/README.md`](https://github.com/zil-lang/zil/blob/main/spec/README.md) · [`docs/guide/supported-language.md`](https://github.com/zil-lang/zil/blob/main/docs/guide/supported-language.md) · [`validation/product-gates.json`](https://github.com/zil-lang/zil/blob/main/validation/product-gates.json)
 > - **工作流与协调**：[`workflow.md`](workflow.md) · [`coordination/README.md`](coordination/README.md) · [`AGENTS.md`](AGENTS.md)
@@ -18,10 +18,10 @@
 | **G2** | 泛型、Trait 与闭包协议 | ✅ 已就绪 | 名义 trait/supertrait、关联项、默认/泛型方法、定义期检查、lending、高阶 `for<@a>`、`#Trait` 匿名泛型/一般不透明返回、`Fn^`/`Fn~`/`Fn` + 借用转发 + `var` 形参、`F.Output` 投影与受限跨包 Implied Bounds（**G2.5 / G2.6 已合入**） | 保持稳定 | 一般关联投影与任意 `Self` 常量求值 |
 | **G3** | 所有权、借用与域模型 | ✅ 已就绪 | 隐式移动、`Drop`、`Linear`/`?Linear`、`T@p` + `struct @S`（原生/`: u32`/`: u16`）、并入块 `@g {}`、跨包 `with` 有效签名、`Cell<T>`、TBAA、标量域安置（`0@w`）与 `Pool<T>` 异步静止配合（**G3.6 已合入**） | 保持稳定 | 更深嵌套投影与放宽 Alpha profile 静态上限 |
 | **G4** | 编译期计算与元编程 | 🟠 部分实现 | `#(expr)`、`#{ yield }`、常量泛型 `#N: Type`、`#name { ... }` 语法扩展、冻结上下文与独立 CT 核验 | 随 **G1.6** 统一 `#{}` 为 `BlockExpr`（取消 `yield`） | `#if`/`#for`/`#emit`/`#splice` 完整展开、`#[cfg]`、高级 CT 反射 |
-| **G5** | 动态抽象与异构派发 | ✅ 已就绪 | 借入 `dyn Trait^`/`~`、`Box<dyn Trait>`（`box_new`）、非染色可挂起 `dyn` 派发与实现见证核验、三层方法级 `dyn` 兼容（无 `?Sized`，**G5.4 已合入**）、一等域动态指针 `dyn Trait@p` 与统一 `ScopeAccessContract`（**G5.5 已合入**） | 保持稳定 | `dyn` 常量泛型实参、可挂起薄函数指针 |
+| **G5** | 动态抽象与异构派发 | ✅ 已就绪 | 借入 `dyn Trait^`/`~`、`Box<dyn Trait>`（`box_new`）、无色可挂起 `dyn` 派发与实现见证核验、三层方法级 `dyn` 兼容（无 `?Sized`，**G5.4 已合入**）、一等域动态指针 `dyn Trait@p` 与统一 `ScopeAccessContract`（**G5.5 已合入**） | 保持稳定 | `dyn` 常量泛型实参、可挂起薄函数指针 |
 | **G6** | 语义内核与独立安全核验 | ✅ 已就绪 | `zil-semantics` 单一规则源 + `zil-check` 独立证书/保真/CT 原定义核验；状态协议、`Replace`/`Store`/`Task`/`Cancel`、`dyn Trait@p` 域权限合同与 `serial @w {}` 全交权点借用/THIR 清理展开闭环（**G6.4 / G6.5 已合入**） | 保持稳定 | 放宽 Alpha profile 上限（64 态/4 层路径等） |
 | **G7** | 外部接口、C ABI 与裸指针 | ✅ 已就绪 | `T^&`/`T~&`/`c_void`（含空指针 niche）、`unsafe` 深度核验、Linux SysV & Win64 MSVC C ABI、`c_with_callback`、`AsyncRegistration` | 保持零退化 | 跨线程借入捕获回调、非 x86_64 目标 ABI |
-| **G8** | 非染色无栈异步与并发 | ✅ 已就绪 | 自动挂起推导（含分支作用域、直接表达式回调与 THIR 动态回调）、双 ABI 稳定帧、无锁 Vyukov M:N 调度与统一 Dekker / Waker `in_flight` 回收（**G8.8 已合入**）、`Chan`、`go`/`select`/`sync`/`for` `close`、词法串行执行器 `serial @w {}`（**G8.7 已合入**）、零堆/裸机/RAM 上界、仿射 `Mutex`/原子 | ZUI 真实事件循环集成验证 | 更复杂跨模块无栈组合与泛型并发派生细节 |
+| **G8** | 无色无栈异步与并发 | ✅ 已就绪 | 自动挂起推导（含分支作用域、直接表达式回调与 THIR 动态回调）、双 ABI 稳定帧、无锁 Vyukov M:N 调度与统一 Dekker / Waker `in_flight` 回收（**G8.8 已合入**）、`Chan`、`go`/`select`/`sync`/`for` `close`、词法串行执行器 `serial @w {}`（**G8.7 已合入**）、零堆/裸机/RAM 上界、仿射 `Mutex`/原子 | ZUI 真实事件循环集成验证 | 更复杂跨模块无栈组合与泛型并发派生细节 |
 | **G9** | 标准库与 ZUI | 🔄 0.10 深化 | `Vec`/`Pool`/`Cell`/UTF-8 & `Str<@a>`/`iter`（`Map<I, F>`/`Filter<I, F>`）/`cmp`（`Eq`/`Hash`/`Ord`）/`HashMap`/`HashSet`/`graph`/`buffered_io`/`fs`/`path`/`env`/`time`/异步 `net` TCP+UDP；软件 UI 核（**G9.7**）、`serial @w {}` ZUI 虚拟列表与真实窗口集成（**G9.8-A/B/C/E**）、`ui_font`/`ui_scene`（**G9.9**）与保留式 `WidgetHost` / `paint_dirty`（**G9.10 已合入**） | 保持稳定，待 `v0.10.0` 发版后继续 ZUI 上层组件与应用深化 | `G9.4–G9.6` ZUI（OS 窗口/GPU/字体/IME/应用层）、TLS/Unicode 排版 |
 | **G10** | 工具链、性能与产品交付 | 🔄 0.10 性能 | Linux x86_64 & Win64 双后端（LLVM 23 + Clang）、8 类日常应用、常驻/语义/对象缓存、`domain_borrow_deps`（**G10.9-D**）、精确 `!range`/调度快路径（**G10.9-P**）、细粒度增量失效与 SCC 记忆化（**G10.9**）、域擦除泛型代码共享与 CFG 域来源数据流（**G10.10 已合入**）、双平台 `v0.9.1` 发布 | 待 **G1.6** 合入后切 `release/0.10.0`，执行双平台联合验证、`Alpha Acceptance`、四组基准重采样与 `v0.10.0` 正式发版（**G10.8**） | LSP/格式化器/包生态、macOS/ARM64、`G10.6` 终态产品门（`1.0.0`） |
 
@@ -31,8 +31,8 @@
 
 | 编号 | 事项 | 分支 / PR | 当前状态 | 退出条件 |
 | --- | --- | --- | --- | --- |
-| **G1.6** | 统一块表达式、强分号、显式 `.err(e)`、`_ = expr;` 弃值、`#[must_use]` 与带值 `:lbl` `break`（含 Fixed Projects / Roam 收口） | [`#271`](https://github.com/zil-lang/zil/pull/271)（`cd66cff`） | 🟢 遗留项收口且双平台 CI 绿灯，待审合入 | 规范/语法/解析/类型/核验/双后端/夹具与 Roam 模板全链贯通，双平台 CI 绿灯 |
-| **G1.7** | `0.10` 语法定稿与完整实施（赋值/标量借用穿透、`.<T>`、`:>`、链式与变体投影、`[v; N]`/`b'...'`、组合子、`trust`/`with trust`/`trust extern`、`#spec`/`#proof` 接口锚点） | [`#272`](https://github.com/zil-lang/zil/pull/272)（`5372f45`） | 🟢 全部语义提交、规范文档、吞吐基准、双平台 CI 与 Alpha Acceptance 绿灯，待审合入 | 独立于 `#271` 逐项交付，不自动合入或发版，双平台 CI 与 Alpha Acceptance 绿灯 |
+| **G1.6** | 统一块表达式、强分号、显式 `.err(e)`、`_ = expr;` 弃值、`#[must_use]` 与带值 `:lbl` `break`（含 Fixed Projects / Roam 收口） | [`#271`](https://github.com/zil-lang/zil/pull/271)（`d3a68ea`） | 🟢 复验返工收口且双平台 CI 绿灯，待审合入 | 规范/语法/解析/类型/核验/双后端/夹具与 Roam 模板全链贯通，双平台 CI 绿灯 |
+| **G1.7** | `0.10` 语法定稿与完整实施（赋值/标量借用穿透、`.<T>`、`:>`、链式与变体投影、`[v; N]`/`b'...'`、组合子、`trust`/`with trust`/`trust extern`、`#spec`/`#proof` 接口锚点、无色异步术语统一） | [`#272`](https://github.com/zil-lang/zil/pull/272)（`b79652c`） | 🟢 全部审阅返工、正式回归、Windows 全套扩展覆盖、双平台 CI 与 Alpha Acceptance 绿灯，待审合入 | 独立于 `#271` 逐项交付，不自动合入或发版，双平台 CI 与 Alpha Acceptance 绿灯 |
 | **G10.8** | `v0.10.0` 里程碑联合验收与正式发版 | 待 `#271`/`#272` 合入后切 `release/0.10.0` | ⏸️ 等待 `#271`/`#272` 评审合入 `main` | 双平台全量联合 CI、Alpha Acceptance 与性能重采样全部实测通过，签发双平台 `v0.10.0` |
 
 ---
