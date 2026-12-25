@@ -1351,7 +1351,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         })
     }
 
-    fn is_immutable_local(&self, e: &Expr) -> bool {
+    pub(super) fn is_immutable_local(&self, e: &Expr) -> bool {
         matches!(
             &e.kind,
             ExprKind::Local(l)
@@ -1362,11 +1362,58 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         )
     }
 
-    pub(super) fn place(&mut self, e: &Expr) -> Place {
-        self.place_pinned(e, false)
+    pub(super) fn pin_slot_shared(
+        &mut self,
+        p: &Place,
+        place_ty: TyId,
+        span: Span,
+        anchors: &mut Vec<Local>,
+    ) {
+        let pin_ref_ty = self.mono.module.tys.intern(TyKind::Ref {
+            region: Region::Static,
+            mutability: Mutability::Shared,
+            pointee: place_ty,
+        });
+        let pin_local = self.temp(pin_ref_ty);
+        self.assign(
+            Place::local(pin_local),
+            Rvalue::Ref {
+                region: Region::Static,
+                mutability: Mutability::Shared,
+                place: p.clone(),
+            },
+            span,
+        );
+        anchors.push(pin_local);
     }
 
-    pub(super) fn place_pinned(&mut self, e: &Expr, pin: bool) -> Place {
+    pub(super) fn release_pin_anchors(&mut self, anchors: &[Local], span: Span) {
+        for &pin_local in anchors.iter().rev() {
+            let pin_ty = self.locals[pin_local.index()].ty;
+            let keep = self.temp(pin_ty);
+            self.assign(
+                Place::local(keep),
+                Rvalue::Use(Operand::Copy(Place::local(pin_local))),
+                span,
+            );
+            self.push(InstructionKind::StorageDead(keep), span);
+            self.push(InstructionKind::StorageDead(pin_local), span);
+        }
+    }
+
+    pub(super) fn place(&mut self, e: &Expr) -> Place {
+        let mut anchors = Vec::new();
+        let p = self.place_pinned_with_anchors(e, false, &mut anchors);
+        self.release_pin_anchors(&anchors, e.span);
+        p
+    }
+
+    pub(super) fn place_pinned_with_anchors(
+        &mut self,
+        e: &Expr,
+        pin: bool,
+        anchors: &mut Vec<Local>,
+    ) -> Place {
         match &e.kind {
             ExprKind::Local(l) => Place::local(self.local(*l)),
             ExprKind::Capture(i) => Place::capture(*i),
@@ -1377,7 +1424,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 field,
                 args,
             } => {
-                let mut p = self.place_pinned(base, pin);
+                let mut p = self.place_pinned_with_anchors(base, pin, anchors);
                 match self.field_ref(&p, *adt, *variant, *field, args, e.span) {
                     Some(f) => p.projections.push(Projection::Field(f)),
                     None => self.failed = true,
@@ -1385,22 +1432,39 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 p
             }
             ExprKind::TupleField { base, index } => {
-                let mut p = self.place_pinned(base, pin);
+                let mut p = self.place_pinned_with_anchors(base, pin, anchors);
                 p.projections.push(Projection::TupleField(*index));
                 p
             }
             ExprKind::Index { base, index } => {
-                let pin_base = pin || !Self::expr_is_pure_read(index);
-                let mut p = self.place_pinned(base, pin_base);
-                let i = self.index_local(index);
-                p.projections.push(Projection::Index(i));
-                p
+                let index_may_mutate = !Self::expr_is_pure_read(index);
+                if pin {
+                    let mut p = self.place_pinned_with_anchors(base, true, anchors);
+                    let i = self.index_local(index);
+                    p.projections.push(Projection::Index(i));
+                    p
+                } else if index_may_mutate {
+                    let mut idx_anchors = Vec::new();
+                    let mut p = self.place_pinned_with_anchors(base, true, &mut idx_anchors);
+                    let i = self.index_local(index);
+                    self.release_pin_anchors(&idx_anchors, e.span);
+                    p.projections.push(Projection::Index(i));
+                    p
+                } else {
+                    let mut p = self.place_pinned_with_anchors(base, false, anchors);
+                    let i = self.index_local(index);
+                    p.projections.push(Projection::Index(i));
+                    p
+                }
             }
-            // The address itself is read in place; when a subsequent subexpression
-            // (RHS or index) may mutate a non-immutable pointer slot, pin the
-            // target address before evaluating the later expression.
+            // Pin the target pointer slot without prematurely taking an exclusive borrow
+            // over the whole dereferenced object: Copy pointers (`RawPtr`, `Ref(Shared)`)
+            // snapshot directly, while mutable `Ref(Exclusive)` slots take a `Shared` slot
+            // pin anchored until right before the final write/access (allowing pure reads
+            // of sibling fields/target like `p.a += f(p.b)` and `p += f(p.*)` while still
+            // rejecting slot rebinds like `p = y~` with `LoanConflict`).
             ExprKind::Deref(base) => {
-                let p = self.place_pinned(base, pin);
+                let p = self.place_pinned_with_anchors(base, pin, anchors);
                 if pin && !self.is_immutable_local(base) {
                     let base_ty = self.ty(base.ty, base.span);
                     match self.tys().kind(base_ty).clone() {
@@ -1415,26 +1479,10 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         }
                         TyKind::Ref {
                             mutability: Mutability::Exclusive,
-                            pointee,
                             ..
                         } => {
-                            let derefed = p.deref();
-                            let ref_ty = self.mono.module.tys.intern(TyKind::Ref {
-                                region: Region::Static,
-                                mutability: Mutability::Exclusive,
-                                pointee,
-                            });
-                            let pin_ref = self.temp(ref_ty);
-                            self.assign(
-                                Place::local(pin_ref),
-                                Rvalue::Ref {
-                                    region: Region::Static,
-                                    mutability: Mutability::Exclusive,
-                                    place: derefed,
-                                },
-                                e.span,
-                            );
-                            Place::local(pin_ref).deref()
+                            self.pin_slot_shared(&p, base_ty, base.span, anchors);
+                            p.deref()
                         }
                         TyKind::Unit
                         | TyKind::Bool
@@ -1459,7 +1507,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 }
             }
             ExprKind::ScopeDeref { ptr, arena, addr } => {
-                let mut p = self.place_pinned(ptr, pin);
+                let mut p = self.place_pinned_with_anchors(ptr, pin, anchors);
                 if pin && !self.is_immutable_local(ptr) {
                     let ptr_ty = self.ty(ptr.ty, ptr.span);
                     let t = self.temp(ptr_ty);
@@ -1794,7 +1842,9 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             } => {
                 let bounds_may_mutate = start.as_ref().is_some_and(|s| !Self::expr_is_pure_read(s))
                     || end.as_ref().is_some_and(|e| !Self::expr_is_pure_read(e));
-                let place = self.place_pinned(place, bounds_may_mutate);
+                let mut pin_anchors = Vec::new();
+                let place =
+                    self.place_pinned_with_anchors(place, bounds_may_mutate, &mut pin_anchors);
                 let start = start
                     .as_ref()
                     .map(|s| Operand::Copy(Place::local(self.index_local(s))));
@@ -1849,6 +1899,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     end.as_ref()
                         .map(|e| Operand::Copy(Place::local(self.index_local(e))))
                 };
+                self.release_pin_anchors(&pin_anchors, e.span);
                 Rvalue::SliceRef {
                     region: Region::Static,
                     mutability: if *mutable {

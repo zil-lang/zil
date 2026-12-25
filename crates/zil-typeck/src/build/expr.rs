@@ -690,7 +690,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     let mut target_fn = if deref_count == 0 {
                         self.eval_operand_before(closure, args)
                     } else {
-                        let mut place = self.place_pinned(closure, args_may_mutate);
+                        let mut place = self.place(closure);
                         for _ in 0..deref_count {
                             place.projections.push(Projection::Deref);
                         }
@@ -771,7 +771,10 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     *mode
                 };
                 // Strict left-to-right evaluation (`_zil_design.md`): evaluate the closure
-                // callee BEFORE evaluating its arguments.
+                // callee BEFORE evaluating its arguments, pinning mutable callee slots
+                // with a shared pin across impure arguments.
+                let args_may_mutate = args.iter().any(|a| !Self::expr_is_pure_read(a));
+                let mut pin_anchors = Vec::new();
                 let mut place = if deref_count == 0
                     && effective_mode == zil_ir::body::ClosureCallMode::Once
                     && is_place(&closure.kind)
@@ -781,23 +784,44 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         Operand::Const(c) => {
                             let cty = self.ty(closure.ty, closure.span);
                             let t = self.temp(cty);
-                            self.assign(Place::local(t), Rvalue::Use(Operand::Const(c)), closure.span);
+                            self.assign(
+                                Place::local(t),
+                                Rvalue::Use(Operand::Const(c)),
+                                closure.span,
+                            );
                             Place::local(t)
                         }
                         Operand::Pooled(c) => {
                             let cty = self.ty(closure.ty, closure.span);
                             let t = self.temp(cty);
-                            self.assign(Place::local(t), Rvalue::Use(Operand::Pooled(c)), closure.span);
+                            self.assign(
+                                Place::local(t),
+                                Rvalue::Use(Operand::Pooled(c)),
+                                closure.span,
+                            );
                             Place::local(t)
                         }
                     }
                 } else {
-                    self.place(closure)
+                    let p = self.place_pinned_with_anchors(
+                        closure,
+                        args_may_mutate,
+                        &mut pin_anchors,
+                    );
+                    if args_may_mutate
+                        && is_place(&closure.kind)
+                        && !self.is_immutable_local(closure)
+                    {
+                        let cty = self.ty(closure.ty, closure.span);
+                        self.pin_slot_shared(&p, cty, closure.span, &mut pin_anchors);
+                    }
+                    p
                 };
                 for _ in 0..deref_count {
                     place.projections.push(Projection::Deref);
                 }
                 let operands = self.eval_operands_plain(args);
+                self.release_pin_anchors(&pin_anchors, span);
                 let target = self.new_block(span);
                 let closure_suspends = resolve_closure_for_suspend(self.mono.types, cl_ty)
                     .is_some_and(|(o, i)| {
@@ -1745,10 +1769,16 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             }
             ExprKind::Replace { place, value } => {
                 let ty = self.ty(place.ty, place.span);
-                let p = self.place_pinned(place, !Self::expr_is_pure_read(value));
+                let mut pin_anchors = Vec::new();
+                let p = self.place_pinned_with_anchors(
+                    place,
+                    !Self::expr_is_pure_read(value),
+                    &mut pin_anchors,
+                );
                 let rv = self.rvalue(value);
                 let v = self.temp(ty);
                 self.assign(Place::local(v), rv, span);
+                self.release_pin_anchors(&pin_anchors, span);
                 if let Some(dl) = dest.as_local() {
                     self.push(
                         InstructionKind::Replace {
@@ -2433,7 +2463,8 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             ExprKind::Assign { place, op, value } => {
                 let ty = self.ty(place.ty, place.span);
                 let rhs_may_mutate = !Self::expr_is_pure_read(value);
-                let p = self.place_pinned(place, rhs_may_mutate);
+                let mut pin_anchors = Vec::new();
+                let p = self.place_pinned_with_anchors(place, rhs_may_mutate, &mut pin_anchors);
                 let rv = match op {
                     Some(op) => {
                         let lhs_tmp = self.temp(ty);
@@ -2451,6 +2482,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     }
                     None => self.rvalue(value),
                 };
+                self.release_pin_anchors(&pin_anchors, span);
                 if !self.needs_cleanup(ty) {
                     self.assign(p, rv, span);
                 } else if p.first_deref().is_some() {
@@ -2481,8 +2513,14 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 }
             }
             ExprKind::Swap { left, right } => {
-                let lp = self.place_pinned(left, !Self::expr_is_pure_read(right));
+                let mut pin_anchors = Vec::new();
+                let lp = self.place_pinned_with_anchors(
+                    left,
+                    !Self::expr_is_pure_read(right),
+                    &mut pin_anchors,
+                );
                 let rp = self.place(right);
+                self.release_pin_anchors(&pin_anchors, span);
                 self.push(
                     InstructionKind::Swap {
                         left: lp,
