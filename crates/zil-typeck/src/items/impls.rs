@@ -1368,6 +1368,7 @@ pub(super) fn collect_trait_impl<'a>(
     let trait_assoc_names = items.traits[trait_ref.0 as usize].assoc_types.clone();
     let mut assoc_types = Vec::new();
     let mut methods = Vec::new();
+    let mut provided = HashSet::new();
     for m in &imp.members {
         match &m.kind {
             ast::ItemKind::TypeAlias(ta) => {
@@ -1392,6 +1393,14 @@ pub(super) fn collect_trait_impl<'a>(
                 }
             }
             ast::ItemKind::Function(f) => {
+                if !provided.insert(f.name.as_str()) {
+                    diags.push(diag::error(
+                        diag::NAME_DUPLICATE,
+                        f.span,
+                        format!("duplicate method `{}` in `impl {trait_name}`", f.name),
+                    ));
+                    continue;
+                }
                 let (m_generics, m_lifetimes) = type_generics_in_scope(
                     mid,
                     &f.generics,
@@ -1629,10 +1638,20 @@ pub(super) fn collect_trait_impl<'a>(
         .methods
         .iter()
         .filter_map(|tm| {
-            let default_f = tm.default_ast?;
-            if methods.iter().any(|(n, _)| n == &tm.name) {
+            if provided.contains(tm.name.as_str()) {
                 return None;
             }
+            let Some(default_f) = tm.default_ast else {
+                diags.push(diag::error(
+                    diag::TYPE_MISMATCH,
+                    span,
+                    format!(
+                        "missing required method `{}` in `impl {trait_name}`",
+                        tm.name
+                    ),
+                ));
+                return None;
+            };
             Some((tm.clone(), default_f))
         })
         .collect();

@@ -903,6 +903,13 @@ fn trait_impl_method_signatures_validated_at_definition_time() {
             "pub trait P { type Item; fn get(self^) -> Self.Item; }\npub struct S {}\nimpl P for S { type Item = i32; fn get(self^) -> bool => true; }\nfn main() -> i32 => 0;\n",
         ),
         (
+            "neg_missing_trait_method",
+            r#"trait T { fn required(self^); fn defaulted(self^) {} }
+struct S {}
+impl T for S { fn defaulted(self^) {} }
+fn main() -> i32 { 0 }"#,
+        ),
+        (
             "neg_trait_result_origin",
             r#"trait Pick { fn pick<@a, @b>(self^, x: i32^a, y: i32^b) -> i32^a; }
 struct S {}
@@ -986,6 +993,21 @@ fn main() -> i32 {
         "expected Success for matching trait impl, got {:?} ({:?})",
         pos_report.status,
         pos_report.diagnostics
+    );
+
+    let duplicate = verify(
+        "neg_duplicate_trait_method",
+        r#"trait T { fn f(self^) -> i32; }
+struct S {}
+impl T for S { fn f(self^) -> i32 { 1 } fn f(self^) -> i32 { 2 } }
+fn main() -> i32 { 0 }"#,
+    );
+    assert_eq!(duplicate.status, ResultCategory::SafeReject);
+    assert!(
+        duplicate
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E-NAME-DUPLICATE")
     );
 
     let regions = verify(
