@@ -11,9 +11,14 @@ pub mod body_pipeline;
 #[allow(dead_code)]
 mod project_manifest;
 mod semantic_cache;
+mod verified_program;
 
 pub use body_pipeline::{BodyCompileError, build_body_source_native, verify_body_program};
 pub use project_manifest::ProjectManifest;
+pub use verified_program::{
+    ContextKey, DeploymentResult, FrontendResult, SourceModuleSnapshot, SourceSnapshot,
+    VerifiedProgram,
+};
 pub use zil_backend_llvm::{
     CodegenOptions, CodegenSummary, FunctionMerging, NativeBackend, Optimization,
     WindowsLinkOptions,
@@ -282,7 +287,20 @@ pub struct CompileReport {
     pub native_codegen: Option<CodegenSummary>,
     pub disk_cache: DiskCacheStatus,
     pub query_events: Vec<QueryEvent>,
+    /// Number of terminal successful `zil_check::check_module` runs in this request.
     pub verification_runs: usize,
+    /// Total number of `zil_check::check_module` invocations attempted (including rejected candidates).
+    pub verification_attempts: usize,
+    /// Number of cached or incremental candidates rejected before terminal acceptance.
+    pub candidate_rejections: usize,
+    /// Number of active async deployment policy checks executed.
+    pub deployment_checks: usize,
+    /// Number of full clean fallback rebuilds triggered after incremental/cached failure.
+    pub full_fallback_rebuilds: usize,
+    /// Number of Layer-2 formal prover calls invoked (always 0 for ordinary check/build).
+    pub prover_calls: usize,
+    /// Number of external SMT/Lean solver processes invoked (always 0 for ordinary check/build).
+    pub external_solver_invocations: usize,
     pub reused_typeck_fns: usize,
     pub total_typeck_fns: usize,
     pub reused_cert_fns: usize,
@@ -306,6 +324,12 @@ impl CompileReport {
             disk_cache: DiskCacheStatus::Disabled,
             query_events: Vec::new(),
             verification_runs: 0,
+            verification_attempts: 0,
+            candidate_rejections: 0,
+            deployment_checks: 0,
+            full_fallback_rebuilds: 0,
+            prover_calls: 0,
+            external_solver_invocations: 0,
             reused_typeck_fns: 0,
             total_typeck_fns: 0,
             reused_cert_fns: 0,
@@ -316,7 +340,7 @@ impl CompileReport {
 
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"status\":{},\"phase\":{},\"diagnostics\":[{}],\"warnings\":[{}],\"artifacts\":{{{}}},\"input_fingerprint\":{},\"seconds\":{},\"cache_hit\":{},\"commands\":[{}],\"native_codegen\":{},\"disk_cache\":{},\"query_events\":[{}],\"verification_runs\":{},\"reused_typeck_fns\":{},\"total_typeck_fns\":{},\"reused_cert_fns\":{},\"source_files\":{{{}}},\"async_capacity_report\":{}}}",
+            "{{\"status\":{},\"phase\":{},\"diagnostics\":[{}],\"warnings\":[{}],\"artifacts\":{{{}}},\"input_fingerprint\":{},\"seconds\":{},\"cache_hit\":{},\"commands\":[{}],\"native_codegen\":{},\"disk_cache\":{},\"query_events\":[{}],\"verification_runs\":{},\"verification_attempts\":{},\"candidate_rejections\":{},\"deployment_checks\":{},\"full_fallback_rebuilds\":{},\"prover_calls\":{},\"external_solver_invocations\":{},\"reused_typeck_fns\":{},\"total_typeck_fns\":{},\"reused_cert_fns\":{},\"source_files\":{{{}}},\"async_capacity_report\":{}}}",
             json_string(self.status.as_str()),
             json_string(self.phase.as_str()),
             self.diagnostics
@@ -367,6 +391,12 @@ impl CompileReport {
                 .collect::<Vec<_>>()
                 .join(","),
             self.verification_runs,
+            self.verification_attempts,
+            self.candidate_rejections,
+            self.deployment_checks,
+            self.full_fallback_rebuilds,
+            self.prover_calls,
+            self.external_solver_invocations,
             self.reused_typeck_fns,
             self.total_typeck_fns,
             self.reused_cert_fns,
@@ -390,13 +420,15 @@ fn apply_async_deployment_check(
     verified: &VerifiedModule,
     options: &CompileOptions,
     report: &mut CompileReport,
-) -> Result<Option<zil_base::NoHeapAsyncStoragePlan>, ()> {
+) -> Result<DeploymentResult, ()> {
     if !options.async_policy.is_active() {
-        return Ok(None);
+        return Ok(DeploymentResult::default());
     }
+    report.deployment_checks += 1;
     match check_async_deployment(verified.module(), &options.async_policy) {
         Ok(cap_report) => {
             let no_heap_storage = cap_report.no_heap_storage;
+            let mut recorded_report = None;
             if options.async_policy.emit_capacity_report {
                 if let Some(dir) = options.emit_dir.as_deref()
                     && fs::create_dir_all(dir).is_ok()
@@ -408,9 +440,13 @@ fn apply_async_deployment_check(
                             .insert("async_capacity_report".into(), report_path);
                     }
                 }
-                report.async_capacity_report = Some(cap_report);
+                report.async_capacity_report = Some(cap_report.clone());
+                recorded_report = Some(cap_report);
             }
-            Ok(no_heap_storage)
+            Ok(DeploymentResult {
+                no_heap_async_storage: no_heap_storage,
+                capacity_report: recorded_report,
+            })
         }
         Err(violation) => {
             report.phase = Phase::Verify;
@@ -589,6 +625,12 @@ impl CompilationSession {
                     disk_cache: DiskCacheStatus::Disabled,
                     query_events: Vec::new(),
                     verification_runs: 0,
+                    verification_attempts: 0,
+                    candidate_rejections: 0,
+                    deployment_checks: 0,
+                    full_fallback_rebuilds: 0,
+                    prover_calls: 0,
+                    external_solver_invocations: 0,
                     reused_typeck_fns: 0,
                     total_typeck_fns: 0,
                     reused_cert_fns: 0,
@@ -605,6 +647,74 @@ impl CompilationSession {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
         self.compile_units_with_observer(&entry, Some(&entry_dir), options, &mut |_| {})
+    }
+
+    /// Runs the shared Layer-1 verified frontend from a filesystem path.
+    ///
+    /// Pass `retain_sources = true` when the downstream consumer (such as Layer-2
+    /// `prove`) requires the frozen unstripped source snapshot and `SourceMap`
+    /// bound to the same `VerifiedModule`.
+    pub fn prepare_verified_path(
+        &mut self,
+        path: &Path,
+        options: &CompileOptions,
+        retain_sources: bool,
+    ) -> FrontendResult {
+        let entry = match read_source_unit(path, FileId(0), ModuleId(0), &options.limits) {
+            Ok(source) => source,
+            Err(diag) => {
+                return FrontendResult::Stopped(CompileReport {
+                    status: diag.category,
+                    phase: diag.phase,
+                    diagnostics: vec![diag],
+                    warnings: Vec::new(),
+                    artifacts: BTreeMap::new(),
+                    input_fingerprint: Fingerprint::ZERO,
+                    seconds: 0.0,
+                    cache_hit: false,
+                    commands: Vec::new(),
+                    native_codegen: None,
+                    disk_cache: DiskCacheStatus::Disabled,
+                    query_events: Vec::new(),
+                    verification_runs: 0,
+                    verification_attempts: 0,
+                    candidate_rejections: 0,
+                    deployment_checks: 0,
+                    full_fallback_rebuilds: 0,
+                    prover_calls: 0,
+                    external_solver_invocations: 0,
+                    reused_typeck_fns: 0,
+                    total_typeck_fns: 0,
+                    reused_cert_fns: 0,
+                    source_files: BTreeMap::from([(
+                        FileId(0),
+                        path.to_string_lossy().into_owned(),
+                    )]),
+                    async_capacity_report: None,
+                });
+            }
+        };
+        let entry_dir = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        self.prepare_verified(
+            &entry,
+            Some(&entry_dir),
+            options,
+            retain_sources,
+            &mut |_| {},
+        )
+    }
+
+    pub fn prepare_verified_source_with_observer(
+        &mut self,
+        source: &SourceUnit,
+        options: &CompileOptions,
+        retain_sources: bool,
+        observer: &mut dyn FnMut(&QueryEvent),
+    ) -> FrontendResult {
+        self.prepare_verified(source, None, options, retain_sources, observer)
     }
 
     pub fn compile_source_with_observer(
@@ -665,6 +775,38 @@ impl CompilationSession {
         observer: &mut dyn FnMut(&QueryEvent),
     ) -> CompileReport {
         let start = Instant::now();
+        match self.prepare_verified(source, search_root, options, false, observer) {
+            FrontendResult::Stopped(report) => report,
+            FrontendResult::Ready {
+                program,
+                mut report,
+            } => {
+                if options.stop_after <= Stage::Lower {
+                    report.phase = Phase::Verify;
+                    report.seconds = start.elapsed().as_secs_f64();
+                    return report;
+                }
+                build_verified(&program, options, &mut report);
+                report.seconds = start.elapsed().as_secs_f64();
+                report
+            }
+        }
+    }
+
+    /// Runs the shared Layer-1 compilation pipeline (`Syntax -> CT -> Typeck ->
+    /// SourceFidelity -> Solve -> Check -> Deployment`) and returns a private
+    /// [`VerifiedProgram`] capability on full verification, or [`FrontendResult::Stopped`]
+    /// on any error, cancellation, unsupported option, deployment rejection, or
+    /// early-stop request (`stop_after <= Stage::Analyze`).
+    pub fn prepare_verified(
+        &mut self,
+        source: &SourceUnit,
+        search_root: Option<&Path>,
+        options: &CompileOptions,
+        retain_sources: bool,
+        observer: &mut dyn FnMut(&QueryEvent),
+    ) -> FrontendResult {
+        let start = Instant::now();
         let mut report = CompileReport::new(source);
 
         if options.profile == ExecutionProfile::Managed {
@@ -676,7 +818,7 @@ impl CompilationSession {
                 None,
             ));
             report.seconds = start.elapsed().as_secs_f64();
-            return report;
+            return FrontendResult::Stopped(report);
         }
 
         if options.cancellation.is_cancelled() {
@@ -690,7 +832,7 @@ impl CompilationSession {
                 None,
             ));
             report.seconds = start.elapsed().as_secs_f64();
-            return report;
+            return FrontendResult::Stopped(report);
         }
 
         if source.text.len() > options.limits.max_source_bytes {
@@ -702,7 +844,7 @@ impl CompilationSession {
                 None,
             ));
             report.seconds = start.elapsed().as_secs_f64();
-            return report;
+            return FrontendResult::Stopped(report);
         }
 
         let entry_ast = match self.parse_cached(source, options, &mut report, observer) {
@@ -712,21 +854,21 @@ impl CompilationSession {
                 report.status = highest_category(&diags);
                 report.diagnostics = diags;
                 report.seconds = start.elapsed().as_secs_f64();
-                return report;
+                return FrontendResult::Stopped(report);
             }
         };
 
         if options.stop_after <= Stage::Parse {
             report.phase = Phase::Parse;
             report.seconds = start.elapsed().as_secs_f64();
-            return report;
+            return FrontendResult::Stopped(report);
         }
 
         if options.cancellation.is_cancelled() {
             report.status = ResultCategory::Cancelled;
             report.phase = Phase::Types;
             report.seconds = start.elapsed().as_secs_f64();
-            return report;
+            return FrontendResult::Stopped(report);
         }
 
         // Recursively discover imported modules when compiling from a filesystem path.
@@ -826,7 +968,7 @@ impl CompilationSession {
                                     None,
                                 )];
                                 report.seconds = start.elapsed().as_secs_f64();
-                                return report;
+                                return FrontendResult::Stopped(report);
                             }
                             PendingSource::Embedded(SourceUnit::new(
                                 FileId(next_id),
@@ -953,7 +1095,7 @@ impl CompilationSession {
                         report.status = diag.category;
                         report.diagnostics = vec![diag];
                         report.seconds = start.elapsed().as_secs_f64();
-                        return report;
+                        return FrontendResult::Stopped(report);
                     }
                 }
             }
@@ -972,7 +1114,7 @@ impl CompilationSession {
                             report.status = highest_category(&diags);
                             report.diagnostics = diags;
                             report.seconds = start.elapsed().as_secs_f64();
-                            return report;
+                            return FrontendResult::Stopped(report);
                         }
                     };
                     let mod_fs_path = fs::canonicalize(&mod_unit.path).ok();
@@ -1082,7 +1224,7 @@ impl CompilationSession {
                             report.status = highest_category(&diags);
                             report.diagnostics = diags;
                             report.seconds = start.elapsed().as_secs_f64();
-                            return report;
+                            return FrontendResult::Stopped(report);
                         }
                     };
                     let mod_fs_path = fs::canonicalize(&mod_unit.path).ok();
@@ -1118,7 +1260,7 @@ impl CompilationSession {
                         "Option is a reserved built-in type family",
                     ));
                     report.seconds = start.elapsed().as_secs_f64();
-                    return report;
+                    return FrontendResult::Stopped(report);
                 }
             }
         }
@@ -1161,7 +1303,7 @@ impl CompilationSession {
             report.status = highest_category(&ct_diags);
             report.diagnostics = ct_diags;
             report.seconds = start.elapsed().as_secs_f64();
-            return report;
+            return FrontendResult::Stopped(report);
         }
 
         let mod_fps: Vec<(&str, Fingerprint)> = loaded
@@ -1177,7 +1319,10 @@ impl CompilationSession {
         // (in-memory session first, then explicit `--semantic-cache DIR`). Any cached
         // candidate MUST pass fresh `verify_ct_original_definitions` (above), fresh
         // `check_fidelity`, AND fresh `check_module` (`verification_runs == 1`).
-        let mut verified_from_semantic_cache: Option<zil_check::VerifiedModule> = None;
+        let mut verified_from_semantic_cache: Option<(
+            zil_check::VerifiedModule,
+            Option<zil_ir::body::SourceMap>,
+        )> = None;
         let mut semantic_cache_poisoned = false;
         if options.stop_after >= Stage::Verify {
             let mem_candidate = self
@@ -1204,6 +1349,7 @@ impl CompilationSession {
                 let fidelity_ok =
                     check_fidelity_with_modules(&cand_mod, &cand_smap, &ast_pairs).is_ok();
                 if fidelity_ok {
+                    report.verification_attempts += 1;
                     match check_module(
                         cand_mod,
                         &cand_cert,
@@ -1212,11 +1358,13 @@ impl CompilationSession {
                         },
                     ) {
                         Ok(v) => {
+                            report.verification_runs += 1;
                             let fn_cnt = v.module().functions.len();
                             report.reused_typeck_fns = fn_cnt;
                             report.total_typeck_fns = fn_cnt;
                             report.reused_cert_fns = fn_cnt;
-                            if from_disk && self.capacity > 0 {
+                            let retained_smap = if from_disk && self.capacity > 0 {
+                                let smap_for_prog = retain_sources.then(|| cand_smap.clone());
                                 self.store_semantic_snapshot(
                                     program_sem_key,
                                     inc_scope_key,
@@ -1225,7 +1373,10 @@ impl CompilationSession {
                                     cand_smap,
                                     cand_cert,
                                 );
-                            }
+                                smap_for_prog
+                            } else {
+                                retain_sources.then_some(cand_smap)
+                            };
                             let types_ev = QueryEvent {
                                 phase: Phase::Types,
                                 disposition: QueryDisposition::Reused,
@@ -1239,9 +1390,10 @@ impl CompilationSession {
                             observer(&analyze_ev);
                             report.query_events.push(analyze_ev);
                             report.cache_hit = true;
-                            verified_from_semantic_cache = Some(v);
+                            verified_from_semantic_cache = Some((v, retained_smap));
                         }
                         Err(_) => {
+                            report.candidate_rejections += 1;
                             semantic_cache_poisoned = true;
                             self.semantic_snapshots.retain(|s| {
                                 s.key != program_sem_key && s.scope_key != inc_scope_key
@@ -1259,6 +1411,7 @@ impl CompilationSession {
                         }
                     }
                 } else {
+                    report.candidate_rejections += 1;
                     semantic_cache_poisoned = true;
                     self.semantic_snapshots
                         .retain(|s| s.key != program_sem_key && s.scope_key != inc_scope_key);
@@ -1270,8 +1423,8 @@ impl CompilationSession {
             }
         }
 
-        let verified = if let Some(v) = verified_from_semantic_cache {
-            v
+        let (verified, retained_smap) = if let Some(pair) = verified_from_semantic_cache {
+            pair
         } else {
             let mut ct = body_pipeline::InterpCtEvaluator;
             let mod_inputs: Vec<ModuleInput<'_>> = loaded
@@ -1374,6 +1527,8 @@ impl CompilationSession {
                             Err(_) => {
                                 // Fail-closed: if incremental lowering errored, purge baseline
                                 // and run full fresh `lower_program` for exact diagnostics.
+                                report.candidate_rejections += 1;
+                                report.full_fallback_rebuilds += 1;
                                 self.semantic_snapshots
                                     .retain(|s| s.scope_key != inc_scope_key);
                                 if let Some(dir) = options.semantic_cache.as_deref() {
@@ -1389,7 +1544,7 @@ impl CompilationSession {
                                         report.status = highest_category(&diags);
                                         report.diagnostics = diags;
                                         report.seconds = start.elapsed().as_secs_f64();
-                                        return report;
+                                        return FrontendResult::Stopped(report);
                                     }
                                 }
                             }
@@ -1402,7 +1557,7 @@ impl CompilationSession {
                                 report.status = highest_category(&diags);
                                 report.diagnostics = diags;
                                 report.seconds = start.elapsed().as_secs_f64();
-                                return report;
+                                return FrontendResult::Stopped(report);
                             }
                         }
                     }
@@ -1414,7 +1569,7 @@ impl CompilationSession {
                             report.status = highest_category(&diags);
                             report.diagnostics = diags;
                             report.seconds = start.elapsed().as_secs_f64();
-                            return report;
+                            return FrontendResult::Stopped(report);
                         }
                     }
                 };
@@ -1424,7 +1579,7 @@ impl CompilationSession {
                 report.total_typeck_fns = lowered.total_root_fns;
                 report.phase = Phase::Types;
                 report.seconds = start.elapsed().as_secs_f64();
-                return report;
+                return FrontendResult::Stopped(report);
             }
 
             if let Err(e) =
@@ -1433,6 +1588,8 @@ impl CompilationSession {
                 if used_incremental {
                     // Fail-closed fallback: purge baseline and re-lower freshly.
                     used_incremental = false;
+                    report.candidate_rejections += 1;
+                    report.full_fallback_rebuilds += 1;
                     self.semantic_snapshots
                         .retain(|s| s.scope_key != inc_scope_key);
                     if let Some(dir) = options.semantic_cache.as_deref() {
@@ -1445,7 +1602,7 @@ impl CompilationSession {
                             report.status = highest_category(&diags);
                             report.diagnostics = diags;
                             report.seconds = start.elapsed().as_secs_f64();
-                            return report;
+                            return FrontendResult::Stopped(report);
                         }
                     };
                     if let Err(e2) = check_fidelity_with_modules(
@@ -1462,7 +1619,7 @@ impl CompilationSession {
                             format!("fidelity check failed in {:?}: {}", e2.function, e2.reason),
                         ));
                         report.seconds = start.elapsed().as_secs_f64();
-                        return report;
+                        return FrontendResult::Stopped(report);
                     }
                 } else {
                     report.phase = Phase::Verify;
@@ -1474,7 +1631,7 @@ impl CompilationSession {
                         format!("fidelity check failed in {:?}: {}", e.function, e.reason),
                     ));
                     report.seconds = start.elapsed().as_secs_f64();
-                    return report;
+                    return FrontendResult::Stopped(report);
                 }
             }
 
@@ -1506,6 +1663,8 @@ impl CompilationSession {
                 Err(e) => {
                     if used_incremental {
                         used_incremental = false;
+                        report.candidate_rejections += 1;
+                        report.full_fallback_rebuilds += 1;
                         cert_cache.purge_all();
                         self.semantic_snapshots
                             .retain(|s| s.scope_key != inc_scope_key);
@@ -1519,9 +1678,28 @@ impl CompilationSession {
                                 report.status = highest_category(&diags);
                                 report.diagnostics = diags;
                                 report.seconds = start.elapsed().as_secs_f64();
-                                return report;
+                                return FrontendResult::Stopped(report);
                             }
                         };
+                        if let Err(ef) = check_fidelity_with_modules(
+                            &lowered.module,
+                            &lowered.source_map,
+                            &ast_pairs,
+                        ) {
+                            report.phase = Phase::Verify;
+                            report.status = ResultCategory::SafeReject;
+                            report.diagnostics.push(Diagnostic::error(
+                                Phase::Verify,
+                                "E-SOURCE-FIDELITY",
+                                None,
+                                format!(
+                                    "fidelity check failed in {:?}: {}",
+                                    ef.function, ef.reason
+                                ),
+                            ));
+                            report.seconds = start.elapsed().as_secs_f64();
+                            return FrontendResult::Stopped(report);
+                        }
                         match solve_module(
                             &lowered.module,
                             SolveBudget {
@@ -1539,7 +1717,7 @@ impl CompilationSession {
                                     format!("solver rejected: {se:?}"),
                                 ));
                                 report.seconds = start.elapsed().as_secs_f64();
-                                return report;
+                                return FrontendResult::Stopped(report);
                             }
                         }
                     } else {
@@ -1552,7 +1730,7 @@ impl CompilationSession {
                             format!("solver rejected: {e:?}"),
                         ));
                         report.seconds = start.elapsed().as_secs_f64();
-                        return report;
+                        return FrontendResult::Stopped(report);
                     }
                 }
             };
@@ -1563,7 +1741,7 @@ impl CompilationSession {
                 report.reused_cert_fns = cert_hits;
                 report.phase = Phase::Analyze;
                 report.seconds = start.elapsed().as_secs_f64();
-                return report;
+                return FrontendResult::Stopped(report);
             }
 
             let lowered_for_fallback = if cert_hits > 0 || used_incremental {
@@ -1571,6 +1749,7 @@ impl CompilationSession {
             } else {
                 None
             };
+            report.verification_attempts += 1;
             let verified = match check_module(
                 lowered.module,
                 &cert,
@@ -1578,11 +1757,16 @@ impl CompilationSession {
                     steps: analysis_steps,
                 },
             ) {
-                Ok(v) => v,
+                Ok(v) => {
+                    report.verification_runs += 1;
+                    v
+                }
                 Err(e) => {
                     if let Some(fallback_mod) = lowered_for_fallback {
+                        report.candidate_rejections += 1;
                         cert_cache.purge_all();
                         let fresh_mod = if used_incremental {
+                            report.full_fallback_rebuilds += 1;
                             self.semantic_snapshots
                                 .retain(|s| s.scope_key != inc_scope_key);
                             if let Some(dir) = options.semantic_cache.as_deref() {
@@ -1591,20 +1775,39 @@ impl CompilationSession {
                                     inc_scope_key,
                                 );
                             }
-                            match lower_program(&mod_inputs, typeck_limits, Some(&mut ct)) {
-                                Ok(l) => {
-                                    lowered.source_map = l.source_map;
-                                    lowered.reused_fns = 0;
-                                    l.module
-                                }
-                                Err(diags) => {
-                                    report.phase = Phase::Types;
-                                    report.status = highest_category(&diags);
-                                    report.diagnostics = diags;
-                                    report.seconds = start.elapsed().as_secs_f64();
-                                    return report;
-                                }
+                            let fresh =
+                                match lower_program(&mod_inputs, typeck_limits, Some(&mut ct)) {
+                                    Ok(l) => l,
+                                    Err(diags) => {
+                                        report.phase = Phase::Types;
+                                        report.status = highest_category(&diags);
+                                        report.diagnostics = diags;
+                                        report.seconds = start.elapsed().as_secs_f64();
+                                        return FrontendResult::Stopped(report);
+                                    }
+                                };
+                            if let Err(ef) = check_fidelity_with_modules(
+                                &fresh.module,
+                                &fresh.source_map,
+                                &ast_pairs,
+                            ) {
+                                report.phase = Phase::Verify;
+                                report.status = ResultCategory::SafeReject;
+                                report.diagnostics.push(Diagnostic::error(
+                                    Phase::Verify,
+                                    "E-SOURCE-FIDELITY",
+                                    None,
+                                    format!(
+                                        "fidelity check failed in {:?}: {}",
+                                        ef.function, ef.reason
+                                    ),
+                                ));
+                                report.seconds = start.elapsed().as_secs_f64();
+                                return FrontendResult::Stopped(report);
                             }
+                            lowered.source_map = fresh.source_map;
+                            lowered.reused_fns = 0;
+                            fresh.module
                         } else {
                             fallback_mod
                         };
@@ -1617,6 +1820,7 @@ impl CompilationSession {
                         ) {
                             Ok(fresh_cert) => {
                                 cert = fresh_cert;
+                                report.verification_attempts += 1;
                                 match check_module(
                                     fresh_mod,
                                     &cert,
@@ -1624,7 +1828,10 @@ impl CompilationSession {
                                         steps: analysis_steps,
                                     },
                                 ) {
-                                    Ok(v) => v,
+                                    Ok(v) => {
+                                        report.verification_runs += 1;
+                                        v
+                                    }
                                     Err(e2) => {
                                         report.phase = Phase::Verify;
                                         report.status = ResultCategory::SafeReject;
@@ -1635,7 +1842,7 @@ impl CompilationSession {
                                             format!("checker rejected: {e2:?}"),
                                         ));
                                         report.seconds = start.elapsed().as_secs_f64();
-                                        return report;
+                                        return FrontendResult::Stopped(report);
                                     }
                                 }
                             }
@@ -1649,7 +1856,7 @@ impl CompilationSession {
                                     format!("solver rejected: {se:?}"),
                                 ));
                                 report.seconds = start.elapsed().as_secs_f64();
-                                return report;
+                                return FrontendResult::Stopped(report);
                             }
                         }
                     } else {
@@ -1662,7 +1869,7 @@ impl CompilationSession {
                             format!("checker rejected: {e:?}"),
                         ));
                         report.seconds = start.elapsed().as_secs_f64();
-                        return report;
+                        return FrontendResult::Stopped(report);
                     }
                 }
             };
@@ -1693,7 +1900,8 @@ impl CompilationSession {
             }
             // Populate in-memory session snapshot & function certs for subsequent
             // resident/session compilations.
-            if self.capacity > 0 {
+            let retained_smap = if self.capacity > 0 {
+                let smap_for_prog = retain_sources.then(|| lowered.source_map.clone());
                 self.store_semantic_snapshot(
                     program_sem_key,
                     inc_scope_key,
@@ -1702,10 +1910,13 @@ impl CompilationSession {
                     lowered.source_map,
                     cert,
                 );
-            }
-            verified
+                smap_for_prog
+            } else {
+                retain_sources.then_some(lowered.source_map)
+            };
+            (verified, retained_smap)
         };
-        report.verification_runs = 1;
+
         let verify_ev = QueryEvent {
             phase: Phase::Verify,
             disposition: QueryDisposition::Executed,
@@ -1713,117 +1924,169 @@ impl CompilationSession {
         observer(&verify_ev);
         report.query_events.push(verify_ev);
 
-        let Ok(no_heap_async_storage) =
-            apply_async_deployment_check(&verified, options, &mut report)
-        else {
+        let Ok(deployment) = apply_async_deployment_check(&verified, options, &mut report) else {
             report.seconds = start.elapsed().as_secs_f64();
-            return report;
+            return FrontendResult::Stopped(report);
         };
 
-        if options.stop_after <= Stage::Lower {
-            report.phase = Phase::Verify;
-            report.seconds = start.elapsed().as_secs_f64();
-            return report;
-        }
+        let sources = if retain_sources {
+            let modules = loaded
+                .into_iter()
+                .enumerate()
+                .map(|(idx, m)| SourceModuleSnapshot {
+                    logical_path: m.logical_path,
+                    fs_path: m.fs_path,
+                    file_id: FileId(m.file_id),
+                    module_id: ModuleId(idx as u32),
+                    fingerprint: m.fingerprint,
+                    text: m.text,
+                    ast: m.ast,
+                })
+                .collect();
+            Some(SourceSnapshot::new(modules, report.input_fingerprint))
+        } else {
+            drop(loaded);
+            None
+        };
 
-        if options.backend == NativeBackend::LlvmApi && !cfg!(feature = "llvm-api") {
-            report.phase = Phase::Codegen;
-            report.status = ResultCategory::Unsupported;
-            report.diagnostics.push(Diagnostic::new(
-                Phase::Codegen,
-                ResultCategory::Unsupported,
-                "E-LLVM-API-UNAVAILABLE",
-                "llvm-api backend is not enabled in this build",
-                None,
-            ));
-            report.seconds = start.elapsed().as_secs_f64();
-            return report;
-        }
-        let out_path = options.output.clone().unwrap_or_else(|| {
-            PathBuf::from(if options.target.triple.contains("windows") {
-                "a.exe"
-            } else {
-                "a.out"
-            })
-        });
-        match build_verified_body(
-            &verified,
-            &BodyBuildOptions {
-                output: out_path.clone(),
-                optimization: options.optimization,
-                backend: options.backend,
-                target: options.target.clone(),
-                windows: options.windows.clone(),
-                clang: options.clang.clone(),
-                extra_c_sources: options.extra_c_sources.clone(),
-                emit_c_main: true,
-                entry: options.entry.clone(),
-                codegen_units: options.codegen.units,
-                codegen_jobs: options.codegen.jobs,
-                object_cache: options.object_cache.clone(),
-                object_cache_max_bytes: options.object_cache_max_bytes,
-                emit_ir_file: options.emit_dir.is_some() || options.object_cache.is_none(),
-                no_heap_async_storage,
-            },
-        ) {
-            Ok(built) => {
-                report.phase = Phase::Codegen;
-                report.commands = built.commands;
-                if options.emit_dir.is_some()
-                    || options.object_cache.is_none()
-                    || options.backend == NativeBackend::Clang
-                {
-                    report.artifacts.insert("llvm".into(), built.ir_path);
-                }
-                report.artifacts.insert("executable".into(), out_path);
-                if options.object_cache.is_some() {
-                    report.disk_cache = if built.cache_misses == 0 && built.cache_hits > 0 {
-                        DiskCacheStatus::Hit
-                    } else {
-                        DiskCacheStatus::Rebuilt
-                    };
-                }
-                report.native_codegen = Some(CodegenSummary {
-                    backend: options.backend,
-                    object_reports: built.object_reports,
-                    requested_units: options.codegen.units,
-                    actual_units: built.actual_units,
-                    jobs: options.codegen.jobs,
-                    fallback: None,
-                    cache_hits: built.cache_hits,
-                    cache_misses: built.cache_misses,
-                    cache_evicted_entries: built.cache_evicted_entries,
-                    cache_evicted_bytes: built.cache_evicted_bytes,
-                    cache_evict_ns: built.cache_evict_ns,
-                    emit_ns: built.emit_ns,
-                    link_ns: built.link_ns,
-                    link_skipped: built.link_skipped,
-                });
-            }
-            Err(e) => {
-                report.phase = Phase::Codegen;
-                if e.unsupported {
-                    report.status = ResultCategory::Unsupported;
-                    report.diagnostics.push(Diagnostic::new(
-                        Phase::Codegen,
-                        ResultCategory::Unsupported,
-                        "E-TARGET-UNSUPPORTED",
-                        e.message,
-                        None,
-                    ));
-                } else {
-                    report.status = ResultCategory::SafeReject;
-                    report.diagnostics.push(Diagnostic::error(
-                        Phase::Codegen,
-                        "E-CODEGEN",
-                        None,
-                        e.message,
-                    ));
-                }
-            }
-        }
+        let context = ContextKey {
+            target: options.target.clone(),
+            limits: options.limits.clone(),
+            async_policy: options.async_policy.clone(),
+            build_inputs: options.build_inputs,
+            syntax_lock: options.syntax_lock.clone(),
+        };
+
+        report.phase = Phase::Verify;
         report.seconds = start.elapsed().as_secs_f64();
-        report
+        FrontendResult::Ready {
+            program: Box::new(VerifiedProgram::new(
+                verified,
+                sources,
+                retained_smap,
+                context,
+                deployment,
+            )),
+            report,
+        }
+    }
+}
+
+/// Emits native code for an already-verified [`VerifiedProgram`] within the same
+/// request, recording artifacts, commands, and diagnostics into `report`.
+pub fn build_verified(
+    program: &VerifiedProgram,
+    options: &CompileOptions,
+    report: &mut CompileReport,
+) {
+    build_verified_module(
+        program.verified_module(),
+        program.deployment().no_heap_async_storage,
+        options,
+        report,
+    );
+}
+
+fn build_verified_module(
+    verified: &VerifiedModule,
+    no_heap_async_storage: Option<zil_base::NoHeapAsyncStoragePlan>,
+    options: &CompileOptions,
+    report: &mut CompileReport,
+) {
+    if options.backend == NativeBackend::LlvmApi && !cfg!(feature = "llvm-api") {
+        report.phase = Phase::Codegen;
+        report.status = ResultCategory::Unsupported;
+        report.diagnostics.push(Diagnostic::new(
+            Phase::Codegen,
+            ResultCategory::Unsupported,
+            "E-LLVM-API-UNAVAILABLE",
+            "llvm-api backend is not enabled in this build",
+            None,
+        ));
+        return;
+    }
+    let out_path = options.output.clone().unwrap_or_else(|| {
+        PathBuf::from(if options.target.triple.contains("windows") {
+            "a.exe"
+        } else {
+            "a.out"
+        })
+    });
+    match build_verified_body(
+        verified,
+        &BodyBuildOptions {
+            output: out_path.clone(),
+            optimization: options.optimization,
+            backend: options.backend,
+            target: options.target.clone(),
+            windows: options.windows.clone(),
+            clang: options.clang.clone(),
+            extra_c_sources: options.extra_c_sources.clone(),
+            emit_c_main: true,
+            entry: options.entry.clone(),
+            codegen_units: options.codegen.units,
+            codegen_jobs: options.codegen.jobs,
+            object_cache: options.object_cache.clone(),
+            object_cache_max_bytes: options.object_cache_max_bytes,
+            emit_ir_file: options.emit_dir.is_some() || options.object_cache.is_none(),
+            no_heap_async_storage,
+        },
+    ) {
+        Ok(built) => {
+            report.phase = Phase::Codegen;
+            report.commands = built.commands;
+            if options.emit_dir.is_some()
+                || options.object_cache.is_none()
+                || options.backend == NativeBackend::Clang
+            {
+                report.artifacts.insert("llvm".into(), built.ir_path);
+            }
+            report.artifacts.insert("executable".into(), out_path);
+            if options.object_cache.is_some() {
+                report.disk_cache = if built.cache_misses == 0 && built.cache_hits > 0 {
+                    DiskCacheStatus::Hit
+                } else {
+                    DiskCacheStatus::Rebuilt
+                };
+            }
+            report.native_codegen = Some(CodegenSummary {
+                backend: options.backend,
+                object_reports: built.object_reports,
+                requested_units: options.codegen.units,
+                actual_units: built.actual_units,
+                jobs: options.codegen.jobs,
+                fallback: None,
+                cache_hits: built.cache_hits,
+                cache_misses: built.cache_misses,
+                cache_evicted_entries: built.cache_evicted_entries,
+                cache_evicted_bytes: built.cache_evicted_bytes,
+                cache_evict_ns: built.cache_evict_ns,
+                emit_ns: built.emit_ns,
+                link_ns: built.link_ns,
+                link_skipped: built.link_skipped,
+            });
+        }
+        Err(e) => {
+            report.phase = Phase::Codegen;
+            if e.unsupported {
+                report.status = ResultCategory::Unsupported;
+                report.diagnostics.push(Diagnostic::new(
+                    Phase::Codegen,
+                    ResultCategory::Unsupported,
+                    "E-TARGET-UNSUPPORTED",
+                    e.message,
+                    None,
+                ));
+            } else {
+                report.status = ResultCategory::SafeReject;
+                report.diagnostics.push(Diagnostic::error(
+                    Phase::Codegen,
+                    "E-CODEGEN",
+                    None,
+                    e.message,
+                ));
+            }
+        }
     }
 }
 
@@ -2085,6 +2348,12 @@ pub fn compile_project(project: &ProjectSources, options: &CompileOptions) -> Co
             disk_cache: DiskCacheStatus::Disabled,
             query_events: Vec::new(),
             verification_runs: 0,
+            verification_attempts: 0,
+            candidate_rejections: 0,
+            deployment_checks: 0,
+            full_fallback_rebuilds: 0,
+            prover_calls: 0,
+            external_solver_invocations: 0,
             reused_typeck_fns: 0,
             total_typeck_fns: 0,
             reused_cert_fns: 0,
@@ -2111,98 +2380,21 @@ pub fn compile_project(project: &ProjectSources, options: &CompileOptions) -> Co
         .collect();
     match verify_body_program(&inputs) {
         Ok(verified) => {
-            report.verification_runs = 1;
+            report.verification_attempts += 1;
+            report.verification_runs += 1;
             report.phase = Phase::Verify;
-            let Ok(no_heap_async_storage) =
-                apply_async_deployment_check(&verified, options, &mut report)
+            let Ok(deployment) = apply_async_deployment_check(&verified, options, &mut report)
             else {
                 report.seconds = start.elapsed().as_secs_f64();
                 return report;
             };
             if options.stop_after >= Stage::Build {
-                let out_path = options.output.clone().unwrap_or_else(|| {
-                    PathBuf::from(if options.target.triple.contains("windows") {
-                        "a.exe"
-                    } else {
-                        "a.out"
-                    })
-                });
-                match build_verified_body(
+                build_verified_module(
                     &verified,
-                    &BodyBuildOptions {
-                        output: out_path.clone(),
-                        optimization: options.optimization,
-                        backend: options.backend,
-                        target: options.target.clone(),
-                        windows: options.windows.clone(),
-                        clang: options.clang.clone(),
-                        extra_c_sources: options.extra_c_sources.clone(),
-                        emit_c_main: true,
-                        entry: options.entry.clone(),
-                        codegen_units: options.codegen.units,
-                        codegen_jobs: options.codegen.jobs,
-                        object_cache: options.object_cache.clone(),
-                        object_cache_max_bytes: options.object_cache_max_bytes,
-                        emit_ir_file: options.emit_dir.is_some() || options.object_cache.is_none(),
-                        no_heap_async_storage,
-                    },
-                ) {
-                    Ok(built) => {
-                        report.phase = Phase::Codegen;
-                        report.commands = built.commands;
-                        if options.emit_dir.is_some()
-                            || options.object_cache.is_none()
-                            || options.backend == NativeBackend::Clang
-                        {
-                            report.artifacts.insert("llvm".into(), built.ir_path);
-                        }
-                        report.artifacts.insert("executable".into(), out_path);
-                        if options.object_cache.is_some() {
-                            report.disk_cache = if built.cache_misses == 0 && built.cache_hits > 0 {
-                                DiskCacheStatus::Hit
-                            } else {
-                                DiskCacheStatus::Rebuilt
-                            };
-                        }
-                        report.native_codegen = Some(CodegenSummary {
-                            backend: options.backend,
-                            object_reports: built.object_reports,
-                            requested_units: options.codegen.units,
-                            actual_units: built.actual_units,
-                            jobs: options.codegen.jobs,
-                            fallback: None,
-                            cache_hits: built.cache_hits,
-                            cache_misses: built.cache_misses,
-                            cache_evicted_entries: built.cache_evicted_entries,
-                            cache_evicted_bytes: built.cache_evicted_bytes,
-                            cache_evict_ns: built.cache_evict_ns,
-                            emit_ns: built.emit_ns,
-                            link_ns: built.link_ns,
-                            link_skipped: built.link_skipped,
-                        });
-                    }
-                    Err(e) => {
-                        report.phase = Phase::Codegen;
-                        if e.unsupported {
-                            report.status = ResultCategory::Unsupported;
-                            report.diagnostics.push(Diagnostic::new(
-                                Phase::Codegen,
-                                ResultCategory::Unsupported,
-                                "E-TARGET-UNSUPPORTED",
-                                e.message,
-                                None,
-                            ));
-                        } else {
-                            report.status = ResultCategory::SafeReject;
-                            report.diagnostics.push(Diagnostic::error(
-                                Phase::Codegen,
-                                "E-CODEGEN",
-                                None,
-                                e.message,
-                            ));
-                        }
-                    }
-                }
+                    deployment.no_heap_async_storage,
+                    options,
+                    &mut report,
+                );
             }
         }
         Err(e) => {
