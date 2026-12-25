@@ -257,3 +257,81 @@ fn main() -> i32 {
         "{diags:?}"
     );
 }
+
+#[test]
+fn postfix_variant_projection_drop_payload_hit_and_miss_exact_count_native() {
+    let dir = temp_dir("vproj_drop_counts");
+
+    let src = r#"
+struct Guard {
+    id: i32,
+    counter: i32~&,
+}
+
+impl Drop for Guard {
+    fn drop(self: Self~) {
+        trust {
+            self.counter.* += self.id;
+        }
+    }
+}
+
+enum Msg {
+    A(Guard),
+    B(Guard),
+}
+
+fn main() -> i32 {
+    var drops = 0;
+    let ptr = drops.~&;
+
+    // 1. Statically-known miss: `E.A(Guard)` projected as `.B` MUST drop the A payload immediately.
+    let m1 = Msg.A(Guard { id: 10, counter: ptr });
+    _ = m1.B;
+    let after_miss = drops; // must be 10 (dropped before next statement!)
+
+    // 2. Statically-known hit: `E.B(Guard)` projected as `.B` extracts payload, drops once on discard.
+    let m2 = Msg.B(Guard { id: 20, counter: ptr });
+    let hit_val = m2.B match {
+        Some(g) => g.id,
+        None => 0,
+    }; // g drops at arm exit -> drops becomes 30
+    let after_hit = drops; // must be 30
+
+    // 3. Dynamic miss & hit (branch not known at compile time).
+    var flag = true;
+    let m3 = if flag {
+        Msg.A(Guard { id: 5, counter: ptr })
+    } else {
+        Msg.B(Guard { id: 99, counter: ptr })
+    };
+    _ = m3.B;
+    let after_dyn_miss = drops; // must be 35
+
+    flag = false;
+    let m4 = if flag {
+        Msg.A(Guard { id: 99, counter: ptr })
+    } else {
+        Msg.B(Guard { id: 7, counter: ptr })
+    };
+    let dyn_hit_val = m4.B match {
+        Some(g) => g.id,
+        None => 0,
+    }; // drops becomes 42
+    let after_dyn_hit = drops; // must be 42
+
+    if after_miss == 10
+        && hit_val == 20
+        && after_hit == 30
+        && after_dyn_miss == 35
+        && dyn_hit_val == 7
+        && after_dyn_hit == 42
+    {
+        42
+    } else {
+        1
+    }
+}
+"#;
+    assert_eq!(build_and_run(&dir, "pos_vproj_drop_counts", src), 42);
+}

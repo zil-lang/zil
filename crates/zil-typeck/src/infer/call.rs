@@ -52,7 +52,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     self.error(
                         diag::TYPE_ARGUMENT,
                         object.span,
-                        "`Pool::<T>.new()` requires 1 type argument",
+                        "`Pool.<T>.new()` requires 1 type argument",
                     );
                     return self.err_expr(span);
                 }
@@ -88,7 +88,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     self.error(
                         diag::TYPE_ARGUMENT,
                         object.span,
-                        "`Vec::<T>.new()` requires 1 type argument",
+                        "`Vec.<T>.new()` requires 1 type argument",
                     );
                     return self.err_expr(span);
                 }
@@ -127,7 +127,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     self.error(
                         diag::TYPE_ARGUMENT,
                         object.span,
-                        "`Cell::<T>.new(v)` requires 1 type argument",
+                        "`Cell.<T>.new(v)` requires 1 type argument",
                     );
                     return self.err_expr(span);
                 }
@@ -890,14 +890,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     } else {
                         None
                     };
-                    if let Some((
-                        tr_ref,
-                        tr_args,
-                        self_ty,
-                        m_params,
-                        m_result,
-                        m_requires_trust,
-                    )) = found_static_trait
+                    if let Some((tr_ref, tr_args, self_ty, m_params, m_result, m_requires_trust)) =
+                        found_static_trait
                     {
                         if m_requires_trust && self.in_unsafe == 0 {
                             self.error(

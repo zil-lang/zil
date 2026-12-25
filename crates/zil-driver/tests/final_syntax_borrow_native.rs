@@ -493,3 +493,51 @@ fn main() -> i32 {
         assert_rejected_with(&dir, tag, src, phase, code, None);
     }
 }
+
+#[test]
+fn eval_order_and_domain_handle_slot_writes_native() {
+    let dir = temp_dir("eval_order_and_domain_slot");
+
+    let pos_eval = r#"
+struct Node { x: i32, }
+
+fn main() -> i32 {
+    // 1. Plain index assignment snapshots LHS index before RHS mutates it.
+    var a = [1, 2];
+    var i = 0usize;
+    a[i] = { i = 1usize; 9 };
+    let r1 = a[0usize] * 10 + a[1usize]; // 92
+
+    // 2. Compound assignment on ref array snapshots index before RHS mutates it.
+    var x = 10;
+    var y = 20;
+    let refs = [x~, y~];
+    var j = 0usize;
+    refs[j] += { j = 1usize; 2 };
+    let r2 = x * 100 + y; // 1220
+
+    // 3. Binary scalar read snapshots LHS before RHS mutates the same borrow.
+    var sx = 10;
+    let sp = sx~;
+    let r3 = sp + { sp += 2; 0 }; // 10 (and sx == 12)
+
+    // 4. Domain handle slot exclusive borrow write (`r.* = Node{...}@s`).
+    let r4 = s: {
+        var h = Node { x: 10 }@s;
+        let r = h~;
+        r.* = Node { x: 42 }@s;
+        h.x
+    }; // 42
+
+    if r1 == 92 && r2 == 1220 && r3 == 10 && sx == 12 && r4 == 42 {
+        42
+    } else {
+        1
+    }
+}
+"#;
+    assert_eq!(
+        build_and_run_dual(&dir, "pos_eval_order_domain_slot", pos_eval),
+        42
+    );
+}

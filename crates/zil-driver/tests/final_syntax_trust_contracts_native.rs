@@ -472,3 +472,122 @@ fn trust_and_contract_rejections_and_migration() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn trust_contract_static_dispatch_task_reserve_go_and_linear_regressions() {
+    let dir = temp_dir("trust_audit_regressions");
+
+    // 1. Static trait dispatch `S.f(s^)` without `trust {}` MUST be rejected.
+    let d_static = check_rejected(
+        &dir,
+        "neg_static_trait_trust",
+        r#"
+trait Danger {
+    fn f(self^) -> i32 with trust;
+}
+struct S { v: i32, }
+impl Danger for S {
+    fn f(self^) -> i32 with trust => self.v;
+}
+fn main() -> i32 {
+    let s = S { v: 42 };
+    S.f(s^)
+}
+"#,
+    );
+    assert!(
+        d_static.iter().any(|d| d.code == "E-UNSAFE-REQUIRED"),
+        "expected E-UNSAFE-REQUIRED on static trait dispatch, got: {d_static:#?}"
+    );
+
+    // 2. Generic static trait dispatch `T.f(x^)` without `trust {}` MUST be rejected.
+    let d_gen_static = check_rejected(
+        &dir,
+        "neg_generic_static_trait_trust",
+        r#"
+trait Danger {
+    fn f(self^) -> i32 with trust;
+}
+fn run<T: Danger>(x: T^) -> i32 => T.f(x);
+fn main() -> i32 => 0;
+"#,
+    );
+    assert!(
+        d_gen_static.iter().any(|d| d.code == "E-UNSAFE-REQUIRED"),
+        "expected E-UNSAFE-REQUIRED on generic static trait dispatch, got: {d_gen_static:#?}"
+    );
+
+    // 3. Authorized `trust { S.f(s^) }` succeeds and runs to 42.
+    let ok_static = r#"
+trait Danger {
+    fn f(self^) -> i32 with trust;
+}
+struct S { v: i32, }
+impl Danger for S {
+    fn f(self^) -> i32 with trust => self.v;
+}
+fn main() -> i32 {
+    let s = S { v: 42 };
+    trust { S.f(s^) }
+}
+"#;
+    assert_eq!(build_and_run(&dir, "pos_static_trait_trust", ok_static), 42);
+
+    // 4. `task.try_reserve(compute)` MUST reject `with trust` function outside `trust {}`.
+    let d_reserve = check_rejected(
+        &dir,
+        "neg_task_try_reserve_trust",
+        r#"
+fn compute(a: i32, b: i32) -> i32 with trust => a + b;
+fn main() -> i32 {
+    if let Some(res) = task.try_reserve(compute) {
+        let t = res.start(40, 2);
+        return t.wait();
+    }
+    0
+}
+"#,
+    );
+    assert!(
+        d_reserve.iter().any(|d| d.code == "E-UNSAFE-REQUIRED"),
+        "expected E-UNSAFE-REQUIRED on task.try_reserve, got: {d_reserve:#?}"
+    );
+
+    // 5. Outer `trust { go danger() }` MUST NOT authorize the spawned task body.
+    let d_go = check_rejected(
+        &dir,
+        "neg_go_does_not_inherit_trust",
+        r#"
+fn danger() -> i32 with trust => 42;
+fn main() -> i32 {
+    trust {
+        let t = go danger();
+        t.wait()
+    }
+}
+"#,
+    );
+    assert!(
+        d_go.iter().any(|d| d.code == "E-UNSAFE-REQUIRED"),
+        "expected E-UNSAFE-REQUIRED on go danger(), got: {d_go:#?}"
+    );
+
+    // 6. `impl Linear` `abandon` cannot require `with trust`.
+    let d_linear = check_rejected(
+        &dir,
+        "neg_linear_abandon_with_trust",
+        r#"
+struct Ticket { n: i32, }
+impl Linear for Ticket {
+    fn abandon(self: Self) with trust {}
+}
+fn main() -> i32 => 0;
+"#,
+    );
+    assert!(
+        d_linear.iter().any(|d| d.code == "E-TYPE-MISMATCH"),
+        "expected E-TYPE-MISMATCH on Linear abandon with trust, got: {d_linear:#?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -364,3 +364,63 @@ fn option_and_error_union_combinator_rejections() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn consuming_fn_closures_and_untaken_drop_counts_native() {
+    let dir = temp_dir("combinators_fn_once_drops");
+
+    let src = r#"
+struct Guard {
+    id: i32,
+    counter: i32~&,
+}
+
+impl Drop for Guard {
+    fn drop(self: Self~) {
+        trust {
+            self.counter.* += self.id;
+        }
+    }
+}
+
+fn consume(g: Guard) -> i32 => g.id;
+
+fn main() -> i32 {
+    var drops = 0;
+    let ptr = drops.~&;
+
+    // 1. Taken `Some(1).map(f)` moves captured `Guard` into `consume(g)` and drops once.
+    let g1 = Guard { id: 4, counter: ptr };
+    let f1 = move (x: i32) -> i32 => consume(g1) + x;
+    let r1 = Some(1).map(f1) ?? 0; // 5, drops == 4
+    let d1 = drops;
+
+    // 2. Untaken `None.map(f)` MUST drop the uncalled consuming closure's captured `Guard` once!
+    let g2 = Guard { id: 10, counter: ptr };
+    let f2 = move (x: i32) -> i32 => consume(g2) + x;
+    let none_i: i32? = None;
+    let r2 = none_i.map(f2) ?? 99; // 99, drops == 14
+    let d2 = drops;
+
+    // 3. Untaken `Some(7).or_else(f)` MUST drop captured `Guard` once!
+    let g3 = Guard { id: 8, counter: ptr };
+    let f3 = move () -> i32? => Some(consume(g3));
+    let r3 = Some(7).or_else(f3) ?? 0; // 7, drops == 22
+    let d3 = drops;
+
+    // 4. Untaken `Some(7).ok_or_else(f)` MUST drop captured `Guard` once!
+    let g4 = Guard { id: 20, counter: ptr };
+    let f4 = move () -> i32 => consume(g4);
+    let r4 = Some(7).ok_or_else(f4) ?? 0; // 7, drops == 42
+    let d4 = drops;
+
+    if r1 == 5 && d1 == 4 && r2 == 99 && d2 == 14 && r3 == 7 && d3 == 22 && r4 == 7 && d4 == 42 {
+        42
+    } else {
+        1
+    }
+}
+"#;
+    assert_eq!(build_and_run(&dir, "pos_combinators_fn_once", src), 42);
+    let _ = std::fs::remove_dir_all(&dir);
+}

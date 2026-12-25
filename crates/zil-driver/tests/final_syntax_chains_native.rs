@@ -270,3 +270,124 @@ fn main() -> i32 {
         "expected borrow conflict rejection, got: {diags:?}"
     );
 }
+
+#[test]
+fn chain_hygiene_guard_pipe_pipe_borrows_and_optional_must_use_regressions() {
+    let dir = temp_dir("chains_audit_regressions");
+
+    let pos = r#"
+struct Boxed { v: u32, }
+struct S { x: i32, }
+impl S {
+    #[must_use]
+    fn get(self^) -> i32 => self.x;
+}
+fn is_even(v: i32^) -> bool => (v % 2) == 0;
+fn read_ref(p: i32^) -> i32 => p.*;
+
+fn main() -> i32 {
+    // 1. Optional chain internal temps MUST NOT shadow user variables `__chain_v_0` / `__chain_assign_0`.
+    let __chain_v_0 = [1usize];
+    let a: [usize; 2]? = Some([0usize, 42usize]);
+    let r1 = (a?[__chain_v_0[0usize]] ?? 99usize):>i32; // 42
+
+    let __chain_assign_0 = 9;
+    var ob: Boxed? = Some(Boxed { v: 1u32 });
+    ob?.v = __chain_assign_0:>u32;
+    let r2 = (ob?.v ?? 0u32):>i32; // 9
+
+    // 2. Optional chain `|^=` bitwise xor assignment.
+    var ob2: Boxed? = Some(Boxed { v: 1u32 });
+    ob2?.v |^= 3u32;
+    let r3 = (ob2?.v ?? 0u32):>i32; // 2
+
+    // 3. Match guard containing `|>` parses cleanly (not as pipe lambda).
+    let r4 = 42 match {
+        v if v |> is_even => v,
+        _ => 0,
+    }; // 42
+
+    // 4. `p |> read_ref` and `p |> i64` on `p: i32~` coexist with an active shared reborrow `q = p.*^`.
+    var x = 10;
+    let p = x~;
+    let q = p.*^;
+    let r5 = (p |> read_ref) + q.*; // 20
+    let r6 = ((p |> i64) + i64(q)):>i32; // 20
+
+    // 5. Explicit discard `_ = s?.get();` satisfies `#[must_use]`.
+    let opt_s: S? = Some(S { x: 7 });
+    _ = opt_s?.get();
+
+    if r1 == 42 && r2 == 9 && r3 == 2 && r4 == 42 && r5 == 20 && r6 == 20 {
+        42
+    } else {
+        1
+    }
+}
+"#;
+    assert_eq!(build_and_run(&dir, "pos_chains_audit", pos), 42);
+
+    // 6. `p |> consume` with generic `fn consume<T>(v: T)` truly moves/consumes exclusive borrow;
+    //    subsequent use MUST fail E-SAFETY-SOLVE.
+    let d_consume = check_rejected(
+        &dir,
+        "neg_pipe_consume_moves_ref",
+        r#"
+fn consume<T>(v: T) { _ = v; }
+fn main() -> i32 {
+    var x = 1;
+    let p = x~;
+    p |> consume;
+    p += 1;
+    x
+}
+"#,
+    );
+    assert!(
+        d_consume.iter().any(|d| d.code == "E-SAFETY-SOLVE"),
+        "expected E-SAFETY-SOLVE after `p |> consume`, got: {d_consume:#?}"
+    );
+
+    // 7. `s?.get();` and `s?.get();;` MUST enforce `#[must_use]`.
+    let d_mu1 = check_rejected(
+        &dir,
+        "neg_opt_chain_must_use",
+        r#"
+struct S { x: i32, }
+impl S {
+    #[must_use]
+    fn get(self^) -> i32 => self.x;
+}
+fn main() -> i32 {
+    let s: S? = Some(S { x: 1 });
+    s?.get();
+    0
+}
+"#,
+    );
+    assert!(
+        d_mu1.iter().any(|d| d.code == "E-MUST-USE"),
+        "expected E-MUST-USE on `s?.get();`, got: {d_mu1:#?}"
+    );
+
+    let d_mu2 = check_rejected(
+        &dir,
+        "neg_opt_chain_must_use_double_semi",
+        r#"
+struct S { x: i32, }
+impl S {
+    #[must_use]
+    fn get(self^) -> i32 => self.x;
+}
+fn main() -> i32 {
+    let s: S? = Some(S { x: 1 });
+    s?.get();;
+    0
+}
+"#,
+    );
+    assert!(
+        d_mu2.iter().any(|d| d.code == "E-MUST-USE"),
+        "expected E-MUST-USE on `s?.get();;`, got: {d_mu2:#?}"
+    );
+}

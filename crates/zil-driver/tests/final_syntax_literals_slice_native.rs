@@ -259,4 +259,66 @@ fn repeat_array_byte_char_and_inclusive_slice_rejections_and_traps() {
         "fn main() -> i32 { let _ = b'\\u{41}'; 0 }\n",
     );
     assert!(diags.iter().any(|d| d.phase == Phase::Lex), "{diags:?}");
+
+    // 7. Local parameter `n` shadowing module `const n` MUST be rejected with E-ARRAY-LENGTH.
+    let diags = check_rejected(
+        &dir,
+        "neg_repeat_shadowed_const_param",
+        "const n: usize = 3;\nfn f(n: usize) -> i32 { let a = [4i32; n]; a.len():>i32 + n:>i32 }\nfn main() -> i32 => f(8usize);\n",
+    );
+    assert!(
+        diags.iter().any(|d| d.code == "E-ARRAY-LENGTH"),
+        "expected E-ARRAY-LENGTH when local param shadows module const, got: {diags:?}"
+    );
+}
+
+#[test]
+fn repeat_array_inference_const_generic_and_slice_eval_order_native() {
+    let dir = temp_dir("repeat_infer_const_slice_order");
+
+    let src = r#"
+const N: usize = 99;
+
+fn fill_const<#N: usize>(v: i32) -> [i32; N] { [v; N] }
+fn uninstantiated_const<#N: usize>() -> [i32; N] { [4; N] }
+fn side_const<#N: usize>(cnt: i32~) -> [i32; N] { [{ cnt += 1; 7 }; N] }
+
+fn main() -> i32 {
+    // 1. Unannotated integer literal in `[0; 3]` defaults to `i32` before `Copy` check.
+    let a = [0; 3];
+    let r1 = a.len():>i32; // 3
+
+    // 2. Nested/tuple literal inference in `[(0, 1); 2]`.
+    let pairs = [(0, 1); 2];
+    let r2 = pairs[1usize].1; // 1
+
+    // 3. Const-generic repeat array `[v; N]` shadows module `const N` and instantiates cleanly.
+    let filled = fill_const.<5>(4);
+    var sum = 0;
+    var k = 0usize;
+    while k < filled.len():>usize {
+        sum += filled[k];
+        k += 1usize;
+    } // 20
+
+    // 4. Const-generic zero-length repeat evaluates initializer strictly once.
+    var cnt = 0;
+    let z = side_const.<0>(cnt~);
+    let _ = z; // cnt == 1
+
+    // 5. Slice lower bound snapshots index before upper bound mutates it.
+    let nums = [10, 20];
+    var i = 0usize;
+    let sl = nums[i..={ i = 1usize; 1usize }]^;
+    let r5 = sl[0usize]; // 10
+
+    // Total: 3 + 1 + 20 + 1 + 10 + 7 = 42
+    if r1 == 3 && r2 == 1 && sum == 20 && cnt == 1 && r5 == 10 {
+        42
+    } else {
+        1
+    }
+}
+"#;
+    assert_eq!(build_and_run(&dir, "pos_repeat_infer_const_slice", src), 42);
 }

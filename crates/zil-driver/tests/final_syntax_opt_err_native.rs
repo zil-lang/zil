@@ -293,3 +293,60 @@ fn optional_call_syntax_error_union_dup_and_immut_chain_borrow_rejections() {
         "{diags:?}"
     );
 }
+
+#[test]
+fn conditional_fn_mut_option_ref_reborrow_and_generic_error_dedup_native() {
+    let dir = temp_dir("opt_err_audit_regressions");
+
+    let pos = r#"
+struct ErrA {}
+struct BoxS { x: i32, }
+impl BoxS {
+    fn read(self^) -> i32!ErrA => self.x;
+}
+
+fn wrap_ok<T>(v: T) -> T!ErrA => v;
+
+fn read_generic<E>(v: BoxS!E) -> i32 => v?.read() ?? 0;
+
+fn call_gen_mut<F: Fn~(i32) -> i32>(f: F?) -> i32 {
+    var g = f;
+    g?(5) ?? 0
+}
+
+fn main() -> i32 {
+    // 1. Conditional call on `Option<Fn~>` mutating captured state.
+    var c1 = 0;
+    var cb1 = Some((x: i32) -> i32 => { c1 += x; c1 });
+    let r1 = cb1?(9) ?? 0; // 9
+
+    // 2. Conditional call on `Fn~!ErrA`.
+    var c2 = 0;
+    var cb2 = wrap_ok((x: i32) -> i32 => { c2 += x; c2 });
+    let r2 = cb2?(9) ?? 0; // 9
+
+    // 3. Generic `F: Fn~` wrapped in `Option`.
+    var c3 = 4;
+    let r3 = call_gen_mut(Some((x: i32) -> i32 => { c3 += x; c3 })); // 9
+
+    // 4. `Option<S~>` reborrow via `p?.x~` keeps `p` usable afterwards.
+    var s = BoxS { x: 1 };
+    let p: BoxS~? = Some(s~);
+    if let Some(q) = p?.x~ {
+        q += 8;
+    }
+    let r4 = p?.x ?? 0; // 9
+
+    // 5. Generic error union deduplication (`ErrA | ErrA` after instantiation collapses cleanly).
+    let sb: BoxS!ErrA = BoxS { x: 42 };
+    let r5 = read_generic(sb); // 42
+
+    if r1 == 9 && r2 == 9 && r3 == 9 && r4 == 9 && r5 == 42 {
+        42
+    } else {
+        1
+    }
+}
+"#;
+    assert_eq!(build_and_run(&dir, "pos_opt_err_audit", pos), 42);
+}
