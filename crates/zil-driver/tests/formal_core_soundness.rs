@@ -558,3 +558,291 @@ pub fn main() -> i64 { return 0; }
     );
     assert_eq!(rep_sidecar_ax.status, ResultCategory::SafeReject);
 }
+
+#[test]
+fn loop_header_call_condition_never_proves_vacuous_exit() {
+    // Regression: `while flip(a)` must allocate fresh symbols on every header evaluation,
+    // never reusing the pre-loop condition symbol to produce vacuous `v && !v`.
+    let src = r#"
+pub fn flip(a: i64) -> bool {
+    return a > 0;
+}
+pub fn loop_with_call_cond(a0: i64) -> i64 {
+    var a: i64 = a0;
+    var x: i64 = 0;
+    while flip(a) {
+        x = 1;
+        a = a - 1;
+    }
+    return x;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let bad_spec = "#spec loop_with_call_cond { ensures result == 0 }";
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        let rep = prove_source("loop_call_cond_false", src, Some(bad_spec), &opts);
+        assert_eq!(
+            rep.verdict(),
+            Some(ProveVerdict::Failed),
+            "while flip(a) must NOT vacuously prove ensures result == 0 on {:?} (strict={})",
+            opts.prove.solver,
+            opts.prove.strict
+        );
+    }
+}
+
+#[test]
+fn lemma_smt_isolates_user_params_from_quantifier_binders() {
+    // Regression: `#lemma bad(qv0: i64)` must NOT capture the internal `qv0` quantifier binder.
+    let src = r#"
+#lemma bad_qv0(qv0: i64) {
+    ensures forall k: i64, qv0 == k
+    #proof { smt }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep = prove_source("lemma_qv0_capture", src, None, &opts_z3());
+    assert_eq!(
+        rep.verdict(),
+        Some(ProveVerdict::Failed),
+        "lemma with param literally named qv0 must NOT prove forall k, qv0 == k"
+    );
+
+    let src2 = r#"
+#lemma bad_qvar(__qvar_0_k: i64) {
+    ensures forall k: i64, __qvar_0_k == k
+    #proof { smt }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep2 = prove_source("lemma_qvar_capture", src2, None, &opts_z3());
+    assert_eq!(
+        rep2.verdict(),
+        Some(ProveVerdict::Failed),
+        "lemma with param literally named __qvar_0_k must NOT prove forall k, __qvar_0_k == k"
+    );
+}
+
+#[test]
+fn mutable_callee_writes_havoc_local_structs_scalars_and_scope_ptrs() {
+    // 1. `&mut local_struct` passed to a callee in straight-line code AND inside a loop.
+    let src_local_struct = r#"
+pub struct Counter { pub value: i64, }
+pub fn inc(c: Counter~) {
+    c.value = c.value + 1;
+}
+pub fn straight_line() -> i64 {
+    var s: Counter = Counter { value: 0 };
+    inc(s~);
+    return s.value;
+}
+pub fn in_loop(n: i64) -> i64 {
+    var s: Counter = Counter { value: 0 };
+    var i: i64 = 0;
+    while i < n {
+        inc(s~);
+        i = i + 1;
+    }
+    return s.value;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        let rep1 = prove_source(
+            "local_struct_straight",
+            src_local_struct,
+            Some("#spec straight_line { ensures result == 0 }"),
+            &opts,
+        );
+        assert_eq!(
+            rep1.verdict(),
+            Some(ProveVerdict::Failed),
+            "inc(s~) must havoc local struct field s.value in straight-line code"
+        );
+        let rep2 = prove_source(
+            "local_struct_loop",
+            src_local_struct,
+            Some("#spec in_loop { requires n >= 0\n ensures result == 0 }"),
+            &opts,
+        );
+        assert_eq!(
+            rep2.verdict(),
+            Some(ProveVerdict::Failed),
+            "inc(s~) inside loop must havoc local struct field s.value"
+        );
+    }
+
+    // 2. Direct `ScopePtr` callee mutation and `ScopePtr` copy-alias mutation.
+    let src_scope_ptr = r#"
+pub struct @Catalog { pub value: i64, }
+pub fn bump<@w>(c: Catalog@w) {
+    c.value = c.value + 1;
+}
+pub fn via_alias<@w>(catalog: Catalog@w) -> i64 {
+    let saved = catalog.value;
+    let alias = catalog;
+    bump(alias);
+    return saved;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        let rep = prove_source(
+            "scope_ptr_alias_callee",
+            src_scope_ptr,
+            Some("#spec via_alias { ensures result == catalog.value }"),
+            &opts,
+        );
+        assert_eq!(
+            rep.verdict(),
+            Some(ProveVerdict::Failed),
+            "bump(alias) via ScopePtr copy alias must havoc catalog.value"
+        );
+    }
+}
+
+#[test]
+fn multi_region_stability_and_header_suspend_fail_closed() {
+    // Unqualified `stable Catalog.value` must NOT stabilize a second region `@b` in multi-region fn.
+    let src_multi_reg = r#"
+pub struct @Catalog { pub value: i64, }
+pub fn two_regions<@a, @b>(x: Catalog@a, y: Catalog@b) -> i64 {
+    let saved = y.value;
+    yield_now();
+    return saved;
+}
+pub fn writer<@r>(c: Catalog@r) {
+    c.value = 99;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_multi = prove_source(
+        "multi_region_unqualified_stable",
+        src_multi_reg,
+        Some("#spec two_regions { stable Catalog.value\n ensures result == y.value }"),
+        &opts_z3(),
+    );
+    assert_eq!(
+        rep_multi.verdict(),
+        Some(ProveVerdict::Failed),
+        "unqualified type-scope stable must NOT stabilize multi-region ScopePtrs"
+    );
+
+    // Loop header suspension must havoc non-stable domain fields.
+    let src_hdr_susp = r#"
+pub struct @Catalog { pub value: i64, }
+pub fn poll_step<@w>(c: Catalog@w) -> bool {
+    yield_now();
+    return c.value > 0;
+}
+pub fn wait_loop<@w>(catalog: Catalog@w) -> i64 {
+    let saved = catalog.value;
+    while poll_step(catalog) {
+        let _ = 0;
+    }
+    return saved;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_hdr = prove_source(
+        "loop_header_suspend",
+        src_hdr_susp,
+        Some("#spec wait_loop { ensures result == catalog.value }"),
+        &opts_z3(),
+    );
+    assert_eq!(
+        rep_hdr.verdict(),
+        Some(ProveVerdict::Failed),
+        "suspension inside loop header call must havoc non-stable catalog.value"
+    );
+}
+
+#[test]
+fn vec_copy_loop_with_no_trap_checks_body_traps() {
+    let src = r#"
+pub struct BoxVec { pub dst: Vec<i64>, }
+pub fn copy_div(out: BoxVec~, src: Vec<i64>^, d: i64) -> i64 {
+    var i: i64 = 0;
+    while i < src.len() {
+        let q = 10 / d;
+        let elem = src[i];
+        out.dst.push(elem);
+        let _ = q;
+        i = i + 1;
+    }
+    return 0;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep = prove_source(
+        "vec_copy_no_trap_div",
+        src,
+        Some("#spec copy_div { no_trap }"),
+        &opts_z3(),
+    );
+    assert_eq!(
+        rep.verdict(),
+        Some(ProveVerdict::Failed),
+        "Vec copy loop with unchecked `10 / d` must fail `no_trap`: diags={:?}",
+        rep.diagnostics
+    );
+}
+
+#[test]
+fn multi_module_rejects_duplicate_protocols_and_cross_module_sidecars() {
+    let dir = unique_temp_dir("multi_mod_collisions");
+    fs::write(
+        dir.join("a.zil"),
+        r#"
+#protocol Shared(x: i64) {
+    ensures x == x
+}
+pub fn read() -> i64 { return 1; }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("b.zil"),
+        r#"
+#protocol Shared(x: i64) {
+    ensures x == x
+}
+pub fn read() -> i64 { return 2; }
+"#,
+    )
+    .unwrap();
+    let entry = dir.join("main.zil");
+    fs::write(
+        &entry,
+        r#"
+import a;
+import b;
+pub fn main() -> i64 { return a.read() + b.read(); }
+"#,
+    )
+    .unwrap();
+
+    let rep = prove_path(&entry, &opts_z3());
+    assert_eq!(
+        rep.verdict(),
+        Some(ProveVerdict::Failed),
+        "duplicate #protocol Shared across modules a and b must fail closed"
+    );
+
+    // Now test cross-module sidecar bypass (`a.zilp` trying to specify `#spec b.read`).
+    fs::write(dir.join("a.zil"), "pub fn read() -> i64 { return 1; }\n").unwrap();
+    fs::write(dir.join("b.zil"), "pub fn read() -> i64 { return 2; }\n").unwrap();
+    fs::write(dir.join("a.zilp"), "#spec b.read { ensures result == 2 }\n").unwrap();
+    let bypass_rep = prove_path(&entry, &opts_z3());
+    assert_eq!(bypass_rep.status, ResultCategory::SafeReject);
+    assert!(
+        bypass_rep
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E-PROVE-SIDECAR"),
+        "cross-module sidecar `#spec b.read` inside `a.zilp` must be rejected: {:?}",
+        bypass_rep.diagnostics
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

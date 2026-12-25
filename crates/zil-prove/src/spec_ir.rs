@@ -155,13 +155,15 @@ pub struct SpecModule {
     pub manual_proof_loc: usize,
     /// Non-empty lines of formal blocks inside primary `.zil` files ONLY (excludes `.zilp` sidecars).
     pub inline_formal_loc: usize,
+    /// Cross-module name collision errors detected during `merge_from` (fail-closed).
+    pub merge_collisions: Vec<String>,
 }
 
 impl SpecModule {
-    /// Qualifies module-owned targets (`specs`, `fn_stmts`, `fn_stmt_records`, `fn_defer_info`,
-    /// `extern_fns`, `declared_items`) with `logical_path` (e.g. `"a"` or `"pkg.sub"`) so
-    /// functions with identical short names in distinct modules (`a.read` vs `b.read`) never
-    /// collide during Layer-2 verification.
+    /// Qualifies module-owned targets (`specs`, `invs`, `lemmas`, `laws`, `proofs`, `axioms`,
+    /// `fn_stmts`, `fn_stmt_records`, `fn_defer_info`, `extern_fns`, `declared_items`) with
+    /// `logical_path` (e.g. `"a"` or `"pkg.sub"`) so items with identical short names in distinct
+    /// modules (`a.read` vs `b.read`) never collide during Layer-2 verification.
     pub fn qualify_for_module(&mut self, logical_path: &str) {
         let prefix_segs: Vec<String> = logical_path
             .split('.')
@@ -201,6 +203,29 @@ impl SpecModule {
                 sp.target = q;
             }
         }
+        for inv in &mut self.invs {
+            if !inv.target.starts_with(&prefix_segs) {
+                let mut q = prefix_segs.clone();
+                q.extend(std::mem::take(&mut inv.target));
+                inv.target = q;
+            }
+        }
+        for lm in &mut self.lemmas {
+            lm.name = qualify_name(std::mem::take(&mut lm.name));
+        }
+        for lw in &mut self.laws {
+            lw.name = qualify_name(std::mem::take(&mut lw.name));
+        }
+        for pf in &mut self.proofs {
+            if !pf.target.starts_with(&prefix_segs) {
+                let mut q = prefix_segs.clone();
+                q.extend(std::mem::take(&mut pf.target));
+                pf.target = q;
+            }
+        }
+        for ax in &mut self.axioms {
+            ax.name = qualify_name(std::mem::take(&mut ax.name));
+        }
         for gp in &mut self.ghost_params {
             gp.fn_name = qualify_name(std::mem::take(&mut gp.fn_name));
         }
@@ -221,8 +246,30 @@ impl SpecModule {
             .collect();
     }
 
-    /// Merges an already-lowered, already-qualified per-module `SpecModule` into `self`.
+    /// Merges an already-lowered, already-qualified per-module `SpecModule` into `self`,
+    /// recording fail-closed collisions if two modules define identically named `#protocol` or
+    /// `#model` declarations.
     pub fn merge_from(&mut self, other: SpecModule) {
+        for md in &other.models {
+            if self.models.iter().any(|existing| existing.name == md.name) {
+                self.merge_collisions.push(format!(
+                    "duplicate `#model {}` declared across multiple modules (module `{}`)",
+                    md.name, other.module_name
+                ));
+            }
+        }
+        for pr in &other.protocols {
+            if self
+                .protocols
+                .iter()
+                .any(|existing| existing.name == pr.name)
+            {
+                self.merge_collisions.push(format!(
+                    "duplicate `#protocol {}` declared across multiple modules (module `{}`)",
+                    pr.name, other.module_name
+                ));
+            }
+        }
         self.declared_items.extend(other.declared_items);
         self.extern_fns.extend(other.extern_fns);
         self.extern_fn_params.extend(other.extern_fn_params);
@@ -251,6 +298,7 @@ impl SpecModule {
         self.spec_loc += other.spec_loc;
         self.manual_proof_loc += other.manual_proof_loc;
         self.inline_formal_loc += other.inline_formal_loc;
+        self.merge_collisions.extend(other.merge_collisions);
     }
 }
 
@@ -1097,12 +1145,13 @@ pub fn lower_spec_module_with_source(
         match parse_formal_item(fi) {
             Ok(FormalDecl::Proof(pf)) => {
                 let target_key = pf.target.join(".");
-                if !sm.declared_items.contains(&target_key)
-                    && !pf
-                        .target
-                        .last()
-                        .is_some_and(|t| sm.declared_items.contains(t))
-                {
+                let declared = sm.declared_items.contains(&target_key)
+                    || (pf.target.len() == 1
+                        && pf
+                            .target
+                            .last()
+                            .is_some_and(|t| sm.declared_items.contains(t)));
+                if !declared {
                     errs.push(SpecError {
                         message: format!(
                             "orphan `.zilp` proof for `{target_key}`: target item is not declared in module `{}`",
@@ -1117,12 +1166,13 @@ pub fn lower_spec_module_with_source(
             }
             Ok(FormalDecl::Spec(sp)) => {
                 let target_key = sp.target.join(".");
-                if !sm.declared_items.contains(&target_key)
-                    && !sp
-                        .target
-                        .last()
-                        .is_some_and(|t| sm.declared_items.contains(t))
-                {
+                let declared = sm.declared_items.contains(&target_key)
+                    || (sp.target.len() == 1
+                        && sp
+                            .target
+                            .last()
+                            .is_some_and(|t| sm.declared_items.contains(t)));
+                if !declared {
                     errs.push(SpecError {
                         message: format!(
                             "orphan `.zilp` spec for `{target_key}`: target item is not declared in module `{}`",
@@ -1335,7 +1385,7 @@ pub fn check_spec_fidelity_with_source(
 /// Pre-registers EVERY formal verification obligation parsed into `SpecIR` as
 /// `ObligationStatus::Unproved` in `TrustLedger` BEFORE any verifier pass runs.
 ///
-/// Soundness guarantee (P0-2): no parsed `#spec` clause (`no_trap`, `no_alloc`, `no_oom`,
+/// Soundness guarantee: no parsed `#spec` clause (`no_trap`, `no_alloc`, `no_oom`,
 /// `ensures`, `ensures_cancel`, `satisfies`, `after`, `decreases`), `#lemma`, `#protocol`,
 /// `#law`, `#inv`, or function-body formal statement (`#assert`, `#proof`, `#invariant`,
 /// `#decreases`, `#ghost { assert ... }`) can EVER be silently dropped to yield `Proved`.

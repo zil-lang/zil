@@ -711,7 +711,7 @@ pub(super) fn find_after_call_ident_point(
 }
 
 // ============================================================================
-// Part 3: Callable Validation (Issue ⑧) & Semantic Model Equivalence (Issue ⑨)
+// Part 3: Callable Validation & Semantic Model Equivalence
 // ============================================================================
 
 /// Returns `Some(arity)` iff `ty` is genuinely callable (`Dyn`, `BoxDyn`, `FnPtr`, `Closure`
@@ -897,8 +897,8 @@ pub(super) fn find_closure_ir_fn(
     closures.get(closure_ord).copied()
 }
 
-/// Computes the transitive set of fields of `&mut` parameter `param_idx` written by `callee`
-/// (up to call depth 3), returning `None` if `callee` may write arbitrary/unknown fields.
+/// Computes the transitive set of fields of `&mut` / `ScopePtr` parameter `param_idx` written by
+/// `callee` (up to call depth 3), returning `None` if `callee` may write arbitrary/unknown fields.
 pub(super) fn callee_param_written_fields(
     ir: &IrModule,
     fid: zil_ir::body::FnId,
@@ -909,6 +909,9 @@ pub(super) fn callee_param_written_fields(
         return None;
     }
     let callee_fn = ir.functions.get(fid.index())?;
+    if callee_fn.body.blocks.is_empty() {
+        return None;
+    }
     if param_idx >= callee_fn.body.param_count as usize {
         return Some(BTreeSet::new());
     }
@@ -917,65 +920,91 @@ pub(super) fn callee_param_written_fields(
     let mut field_aliases: BTreeMap<Local, FieldIdx> = BTreeMap::new();
     base_aliases.insert(target_loc);
 
+    // Fixpoint alias collection so out-of-order CFG blocks cannot miss an alias.
+    for _ in 0..4 {
+        let prev_len = base_aliases.len() + field_aliases.len();
+        for blk in &callee_fn.body.blocks {
+            for inst in &blk.instructions {
+                if let InstructionKind::Assign { dest, value } = &inst.kind
+                    && let Some(dl) = dest.as_local()
+                {
+                    match value {
+                        Rvalue::Ref { place, .. } => {
+                            if let PlaceRoot::Local(base) = place.root
+                                && base_aliases.contains(&base)
+                            {
+                                if let Some(fi) = first_field_proj(place) {
+                                    field_aliases.insert(dl, fi);
+                                } else {
+                                    base_aliases.insert(dl);
+                                }
+                            }
+                        }
+                        Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) => {
+                            if let Some(sl) = p.as_local() {
+                                if base_aliases.contains(&sl) {
+                                    base_aliases.insert(dl);
+                                } else if let Some(&fi) = field_aliases.get(&sl) {
+                                    field_aliases.insert(dl, fi);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if base_aliases.len() + field_aliases.len() == prev_len {
+            break;
+        }
+    }
+
     let mut written: BTreeSet<FieldIdx> = BTreeSet::new();
+    let record_place_write =
+        |place: &zil_ir::body::Place, written: &mut BTreeSet<FieldIdx>| -> Option<()> {
+            if place.as_local().is_some() {
+                return Some(());
+            }
+            if let PlaceRoot::Local(base) = place.root {
+                if base_aliases.contains(&base) {
+                    let fi = first_field_proj(place)?;
+                    written.insert(fi);
+                } else if let Some(&fi) = field_aliases.get(&base) {
+                    written.insert(fi);
+                }
+            }
+            Some(())
+        };
+
     for blk in &callee_fn.body.blocks {
         for inst in &blk.instructions {
             match &inst.kind {
-                InstructionKind::Assign { dest, value } => {
-                    if let Some(dl) = dest.as_local() {
-                        match value {
-                            Rvalue::Ref {
-                                mutability: zil_ir::body::Mutability::Exclusive,
-                                place,
-                                ..
-                            } => {
-                                if let PlaceRoot::Local(base) = place.root
-                                    && base_aliases.contains(&base)
-                                {
-                                    if let Some(fi) = first_field_proj(place) {
-                                        field_aliases.insert(dl, fi);
-                                    } else {
-                                        base_aliases.insert(dl);
-                                    }
-                                }
-                            }
-                            Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) => {
-                                if let Some(sl) = p.as_local() {
-                                    if base_aliases.contains(&sl) {
-                                        base_aliases.insert(dl);
-                                    } else if let Some(&fi) = field_aliases.get(&sl) {
-                                        field_aliases.insert(dl, fi);
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                        continue;
-                    }
-                    if let PlaceRoot::Local(base) = dest.root {
-                        if base_aliases.contains(&base) {
-                            let fi = first_field_proj(dest)?;
-                            written.insert(fi);
-                        } else if let Some(&fi) = field_aliases.get(&base) {
-                            written.insert(fi);
-                        }
-                    }
+                InstructionKind::Assign { dest, .. } => {
+                    record_place_write(dest, &mut written)?;
                 }
                 InstructionKind::Replace { place, .. } => {
-                    if let PlaceRoot::Local(base) = place.root {
-                        if base_aliases.contains(&base) {
-                            let fi = first_field_proj(place)?;
-                            written.insert(fi);
-                        } else if let Some(&fi) = field_aliases.get(&base) {
-                            written.insert(fi);
-                        }
-                    }
+                    record_place_write(place, &mut written)?;
+                }
+                InstructionKind::Swap { left, right } => {
+                    record_place_write(left, &mut written)?;
+                    record_place_write(right, &mut written)?;
                 }
                 _ => {}
             }
         }
-        if let Terminator::Call { callee, args, .. } = &blk.terminator {
+        if let Terminator::Call {
+            callee, args, dest, ..
+        } = &blk.terminator
+        {
+            record_place_write(dest, &mut written)?;
             match callee {
+                Callee::Intrinsic(
+                    IntrinsicOp::VecLen
+                    | IntrinsicOp::VecBorrow {
+                        mutability: zil_ir::body::Mutability::Shared,
+                    }
+                    | IntrinsicOp::AsyncIsCancelled,
+                ) => {}
                 Callee::Intrinsic(
                     IntrinsicOp::VecPush
                     | IntrinsicOp::VecTryPush
@@ -1018,16 +1047,24 @@ pub(super) fn callee_param_written_fields(
                         }
                     }
                 }
-                Callee::Foreign(_) | Callee::DynSlot { .. } | Callee::Indirect(_)
-                    if args.iter().any(|a| {
-                        matches!(a, Operand::Copy(p) | Operand::Move(p)
-                            if matches!(p.root, PlaceRoot::Local(b)
-                                if base_aliases.contains(&b) || field_aliases.contains_key(&b)))
-                    }) =>
-                {
-                    return None;
+                Callee::Foreign(_)
+                | Callee::DynSlot { .. }
+                | Callee::Indirect(_)
+                | Callee::Closure { .. }
+                | Callee::Intrinsic(_) => {
+                    for a in args {
+                        if let Operand::Copy(p) | Operand::Move(p) = a
+                            && let PlaceRoot::Local(b) = p.root
+                        {
+                            if base_aliases.contains(&b) {
+                                return None;
+                            }
+                            if let Some(&fi) = field_aliases.get(&b) {
+                                written.insert(fi);
+                            }
+                        }
+                    }
                 }
-                _ => {}
             }
         }
     }

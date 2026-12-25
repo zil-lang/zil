@@ -103,16 +103,145 @@ impl<'a> UnifiedExecutor<'a> {
         }
     }
 
+    /// Returns `true` when call operand `op` has an exclusive-reference (`&mut` / `T~`) or
+    /// domain-pointer (`T@s`) type, checked on the operand's own local declaration (NOT on the
+    /// resolved `ref_alias` root, which may be a by-value local struct or scalar).
+    pub(super) fn operand_is_mutable_arg(&self, op: &Operand) -> bool {
+        let (Operand::Copy(p) | Operand::Move(p)) = op else {
+            return false;
+        };
+        let PlaceRoot::Local(base) = p.root else {
+            return false;
+        };
+        matches!(
+            self.func
+                .body
+                .locals
+                .get(base.index())
+                .and_then(|l| self.ir.tys.get(l.ty)),
+            Some(
+                TyKind::Ref {
+                    mutability: zil_ir::body::Mutability::Exclusive,
+                    ..
+                } | TyKind::ScopePtr { .. }
+            )
+        )
+    }
+
+    pub(super) fn invalidate_slot_caches(st: &mut SymbolicState, slot: (Local, Option<FieldIdx>)) {
+        st.len_of_slot.retain(|_, s| *s != slot);
+        st.slice_vec_info.retain(|_, (s, _, _, _)| *s != slot);
+        st.borrowed_elem.retain(|_, (s, _)| *s != slot);
+    }
+
+    /// Havocs every `&mut` and `ScopePtr` argument passed to a non-inlined call across
+    /// field-ref aliases (`&mut s.field`), struct locals (`&mut local_s`), `ScopePtr` structs,
+    /// and non-ADT locals (`&mut x`, `Vec<T>@w`, `i64@w`).
+    pub(super) fn havoc_mutable_call_args(
+        &self,
+        callee: &Callee,
+        args: &[Operand],
+        st: &mut SymbolicState,
+    ) {
+        for (ai, a) in args.iter().enumerate() {
+            if !self.operand_is_mutable_arg(a) {
+                continue;
+            }
+            let (Operand::Copy(p) | Operand::Move(p)) = a else {
+                continue;
+            };
+            let PlaceRoot::Local(arg_loc) = p.root else {
+                continue;
+            };
+            if let Some(&(root, Some(fi))) = st.env.ref_alias.get(&arg_loc) {
+                st.env.havoc_field(root, fi);
+                Self::invalidate_slot_caches(st, (root, Some(fi)));
+                continue;
+            }
+            let root = st
+                .env
+                .ref_alias
+                .get(&arg_loc)
+                .map(|(r, _)| *r)
+                .unwrap_or(arg_loc);
+            if st.env.local_adt.contains_key(&root) {
+                if let Callee::Direct(fid) = callee
+                    && let Some(written) = callee_param_written_fields(self.ir, *fid, ai, 0)
+                {
+                    for fi in written {
+                        st.env.havoc_field(root, fi);
+                        Self::invalidate_slot_caches(st, (root, Some(fi)));
+                    }
+                } else {
+                    let keys: Vec<FieldIdx> = st
+                        .env
+                        .field_expr
+                        .keys()
+                        .filter_map(|(b, fi)| (*b == root).then_some(*fi))
+                        .collect();
+                    for fi in keys {
+                        st.env.havoc_field(root, fi);
+                        Self::invalidate_slot_caches(st, (root, Some(fi)));
+                    }
+                }
+            } else {
+                st.env.fresh_sym_for_local(root);
+                Self::invalidate_slot_caches(st, (root, None));
+                if arg_loc != root && st.env.local_is_scope_ptr.contains(&arg_loc) {
+                    st.env.fresh_sym_for_local(arg_loc);
+                    Self::invalidate_slot_caches(st, (arg_loc, None));
+                }
+            }
+        }
+    }
+
+    pub(super) fn havoc_call_dest(&self, dest: &zil_ir::body::Place, st: &mut SymbolicState) {
+        if let Some(dl) = dest.as_local() {
+            st.env.fresh_sym_for_local(dl);
+            if st.env.local_adt.contains_key(&dl)
+                && !st.env.local_is_ref.contains(&dl)
+                && !st.env.local_is_scope_ptr.contains(&dl)
+            {
+                st.env.havoc_all_fields_of(dl);
+            }
+            Self::invalidate_slot_caches(st, (dl, None));
+        } else if let PlaceRoot::Local(base) = dest.root {
+            if let Some(fi) = first_field_proj(dest) {
+                let root = st.env.ref_alias.get(&base).map(|(r, _)| *r).unwrap_or(base);
+                st.env.havoc_field(root, fi);
+                Self::invalidate_slot_caches(st, (root, Some(fi)));
+            } else if dest
+                .projections
+                .iter()
+                .any(|pr| matches!(pr, zil_ir::body::Projection::Deref))
+            {
+                let (root, opt_fi) = st.env.ref_alias.get(&base).copied().unwrap_or((base, None));
+                match opt_fi {
+                    Some(fi) => {
+                        st.env.havoc_field(root, fi);
+                        Self::invalidate_slot_caches(st, (root, Some(fi)));
+                    }
+                    None => {
+                        st.env.fresh_sym_for_local(root);
+                        if st.env.local_adt.contains_key(&root) {
+                            st.env.havoc_all_fields_of(root);
+                        }
+                        Self::invalidate_slot_caches(st, (root, None));
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn apply_suspend_havoc(&self, st: &mut SymbolicState) {
-        let havoced =
+        let (havoced_fields, havoced_locals) =
             st.env
                 .advance_heap_version_at_suspend(self.func, self.ir, &self.work.explicit_stables);
-        for (base, fi) in havoced {
-            st.len_of_slot.retain(|_, slot| *slot != (base, Some(fi)));
-            st.slice_vec_info
-                .retain(|_, (slot, _, _, _)| *slot != (base, Some(fi)));
-            st.borrowed_elem
-                .retain(|_, (slot, _)| *slot != (base, Some(fi)));
+        for (base, fi) in havoced_fields {
+            Self::invalidate_slot_caches(st, (base, Some(fi)));
+        }
+        for loc in havoced_locals {
+            Self::invalidate_slot_caches(st, (loc, None));
         }
     }
 
@@ -620,7 +749,7 @@ impl<'a> UnifiedExecutor<'a> {
 
     /// Checks ALL `proto.ensures_cancel` AND `spec.ensures_cancel` at a suspension/cancel edge,
     /// computing an INDEPENDENT arithmetic delta `(- post_val pre_val)` for EVERY distinct
-    /// `contribution(obj.field)` target (R7 — fixes GPT-6 Issue ⑤!).
+    /// `contribution(obj.field)` target.
     pub(super) fn check_cancel_edge(&mut self, st: &SymbolicState, cancel_bb: Option<usize>) {
         let has_proto_cancel = self
             .work

@@ -1478,7 +1478,7 @@ struct Rat {
     den: i128, // always > 0
 }
 
-fn gcd_i128(mut a: i128, mut b: i128) -> i128 {
+fn gcd_signed(mut a: i128, mut b: i128) -> i128 {
     a = a.saturating_abs();
     b = b.saturating_abs();
     while b != 0 {
@@ -1502,7 +1502,7 @@ impl Rat {
         } else {
             (num, den)
         };
-        let g = gcd_i128(n, d);
+        let g = gcd_signed(n, d);
         Some(Self {
             num: n / g,
             den: d / g,
@@ -1524,15 +1524,15 @@ impl Rat {
         })
     }
     fn add(self, other: Self) -> Option<Self> {
-        let g = gcd_i128(self.den, other.den);
+        let g = gcd_signed(self.den, other.den);
         let a = self.num.checked_mul(other.den / g)?;
         let b = other.num.checked_mul(self.den / g)?;
         let den = (self.den / g).checked_mul(other.den)?;
         Self::new(a.checked_add(b)?, den)
     }
     fn mul(self, other: Self) -> Option<Self> {
-        let g1 = gcd_i128(self.num, other.den);
-        let g2 = gcd_i128(other.num, self.den);
+        let g1 = gcd_signed(self.num, other.den);
+        let g2 = gcd_signed(other.num, self.den);
         let n = (self.num / g1).checked_mul(other.num / g2)?;
         let d = (self.den / g2).checked_mul(other.den / g1)?;
         Self::new(n, d)
@@ -2699,7 +2699,7 @@ unsat
         assert_eq!(rep.assumptions, 2);
         assert_eq!(rep.steps, 1);
 
-        // GPT-6 exact P0-3 counterexample: `x = 1` and `x >= 0` do NOT resolve to `(cl)`!
+        // Counterexample: `x = 1` and `x >= 0` do NOT resolve to `(cl)`!
         let invalid_res = r#"
 (assume a0 (= x 1))
 (assume a1 (>= x 0))
@@ -2708,7 +2708,7 @@ unsat
         assert!(
             verify_alethe_proof(invalid_res, &["(= x 1)".to_owned(), "(>= x 0)".to_owned()])
                 .is_err(),
-            "P0-3: invalid resolution `(= x 1), (>= x 0) => (cl)` MUST be rejected!"
+            "invalid resolution `(= x 1), (>= x 0) => (cl)` MUST be rejected!"
         );
 
         // Forged assumption content (same count = 2, wrong formula!) MUST be rejected!

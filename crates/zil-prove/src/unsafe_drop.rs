@@ -1,6 +1,6 @@
 //! Path-Sensitive Sequential `unsafe` + `ghost linear` + `Drop`/`Abandon` + Sound FFI Verifier.
 //!
-//! Enforces V4+ rules (P0-5):
+//! Enforces linear-ghost drop and FFI wrapper rules:
 //! 1. **Path-Sensitive One-Shot Drop Settlement**: walks EVERY control-flow path (`if`/`else`,
 //!    `match`, early `return`, `defer` LIFO unwind, `while`/`for` 0/1/2-iteration check) in
 //!    `FnRole::Drop` / `FnRole::Abandon` / `close` methods on structs holding `#ghost linear`
@@ -705,8 +705,9 @@ fn audit_extern_ffi_assumptions(
 ) -> BTreeMap<String, ExternFfiContract> {
     let mut out = BTreeMap::new();
     for sp in &spec.specs {
+        let target = sp.target.join(".");
         let short = sp.target.last().cloned().unwrap_or_default();
-        if !spec.extern_fns.contains(&short) {
+        if !spec.extern_fns.contains(&target) && !spec.extern_fns.contains(&short) {
             continue;
         }
         let mut requires = Vec::new();
@@ -725,7 +726,7 @@ fn audit_extern_ffi_assumptions(
         let decls = collect_ffi_smt_decls(&all_exprs);
         let hyps: Vec<String> = all_exprs.iter().map(encode_formal_expr_smt).collect();
         let consistency_vc = SmtVc {
-            name: format!("ffi_assumption_sat::{short}"),
+            name: format!("ffi_assumption_sat::{target}"),
             logic: "QF_UFLIA".to_owned(),
             declarations: decls,
             hypotheses: hyps,
@@ -735,17 +736,17 @@ fn audit_extern_ffi_assumptions(
         let sat_res = check_vc(&consistency_vc, solver, false);
         if sat_res.vacuity == VacuityStatus::Vacuous {
             let reason = format!(
-                "inconsistent `extern \"C\"` FFI specification for `{short}`: `requires ∧ ensures` is unsatisfiable"
+                "inconsistent `extern \"C\"` FFI specification for `{target}`: `requires ∧ ensures` is unsatisfiable"
             );
             ledger.record_obligation(
-                format!("ffi_assumption::{short}"),
+                format!("ffi_assumption::{target}"),
                 "unsafe-ffi",
                 ObligationStatus::Failed,
                 reason.clone(),
                 None,
             );
             ledger.failures.push(FailureRecord {
-                obligation: format!("ffi_assumption::{short}"),
+                obligation: format!("ffi_assumption::{target}"),
                 phase: "unsafe-ffi".to_owned(),
                 reason,
                 counterexample: None,
@@ -754,18 +755,20 @@ fn audit_extern_ffi_assumptions(
         }
 
         ledger.axioms.push(AxiomEntry {
-            name: format!("ffi_assumption::{short}"),
-            reason: format!("external C ABI contract assumed for `extern \"C\" fn {short}`"),
+            name: format!("ffi_assumption::{target}"),
+            reason: format!("external C ABI contract assumed for `extern \"C\" fn {target}`"),
             module: spec.module_name.clone(),
         });
         ledger.record_obligation(
-            format!("ffi_assumption::{short}"),
+            format!("ffi_assumption::{target}"),
             "unsafe-ffi",
             ObligationStatus::TrustedAxiom,
-            format!("external C ABI contract assumed for `extern \"C\" fn {short}`"),
+            format!("external C ABI contract assumed for `extern \"C\" fn {target}`"),
             None,
         );
-        out.insert(short, ExternFfiContract { requires, ensures });
+        let contract = ExternFfiContract { requires, ensures };
+        out.insert(short, contract.clone());
+        out.insert(target, contract);
     }
     out
 }
@@ -785,14 +788,22 @@ fn verify_ffi_and_raw_buf_obligations(
     let has_foreign = !called_foreigns.is_empty();
     let dot_norm = func.name.replace("::", ".");
     let short_name = dot_norm.rsplit('.').next().unwrap_or(&dot_norm);
-    let matching_spec = spec.specs.iter().find(|s| {
-        let joined = s.target.join(".");
-        joined == func.name || joined == dot_norm || joined == short_name
-    });
+    let matching_spec = spec
+        .specs
+        .iter()
+        .find(|s| {
+            let joined = s.target.join(".");
+            joined == func.name || joined == dot_norm
+        })
+        .or_else(|| {
+            (!dot_norm.contains('.'))
+                .then(|| spec.specs.iter().find(|s| s.target.join(".") == short_name))
+                .flatten()
+        });
 
     let Some(sp) = matching_spec else {
-        // Fail-closed (P0-5): unannotated user `unsafe`/FFI block MUST register
-        // `ObligationStatus::Unproved` so `TrustLedger::verdict` is `Incomplete` (NEVER clean!).
+        // Fail-closed: unannotated user `unsafe`/FFI block MUST register
+        // `ObligationStatus::Unproved` so `TrustLedger::verdict` is `Incomplete`.
         let detail = format!(
             "`{}` performs unsafe/FFI operations without a `#spec` safety contract",
             func.name
@@ -876,22 +887,28 @@ fn verify_ffi_and_raw_buf_obligations(
         .collect();
 
     let mut base_env = crate::verify::SymEnv::from_function(func, ir);
-    // Ensure all identifiers mentioned in wrapper requires/ensures exist in `base_env`.
-    for d in collect_ffi_smt_decls(&all_exprs) {
-        if let Some(rest) = d.strip_prefix("(declare-const ")
-            && let Some((name, sort_part)) = rest.split_once(' ')
-        {
-            let sort = sort_part.trim_end_matches(')');
-            base_env
-                .declared
-                .entry(name.to_owned())
-                .or_insert_with(|| sort.to_owned());
-        }
-    }
+    let entry_env = base_env.clone();
+    let empty_extra: BTreeMap<String, String> = BTreeMap::new();
 
     let mut base_hyps = base_env.type_domain_hyps();
     for r in &requires {
-        base_hyps.push(encode_formal_expr_smt(r));
+        let cur_snap = base_env.clone();
+        let mut ctx = crate::expr::FormalEvalCtx {
+            cur: &cur_snap,
+            entry: &entry_env,
+            func: Some(func),
+            ir: Some(ir),
+            extra: &empty_extra,
+            contrib_deltas: None,
+            declared: &mut base_env.declared,
+            bound_vars: BTreeMap::new(),
+            qvar_counter: 0,
+            allow_standalone_idents: true,
+        };
+        let encoded = ctx
+            .lower_and_emit(r)
+            .unwrap_or_else(|_| encode_formal_expr_smt(r));
+        base_hyps.push(encoded);
     }
 
     let mut all_ok = true;
@@ -904,6 +921,7 @@ fn verify_ffi_and_raw_buf_obligations(
     fn walk_ffi_cfg(
         func: &Function,
         ir: &IrModule,
+        entry_env: &crate::verify::SymEnv,
         bi: usize,
         mut env: crate::verify::SymEnv,
         mut hyps: Vec<String>,
@@ -952,7 +970,18 @@ fn verify_ffi_and_raw_buf_obligations(
                 *call_site_counter += 1;
 
                 let arg_smts: Vec<String> = args.iter().map(|a| env.operand_smt(a)).collect();
-                let ext_params = spec.extern_fn_params.get(&sym).cloned().unwrap_or_default();
+                let ext_params = spec
+                    .extern_fn_params
+                    .get(&sym)
+                    .or_else(|| {
+                        let suffix = format!(".{sym}");
+                        spec.extern_fn_params
+                            .iter()
+                            .find(|(k, _)| k.ends_with(&suffix))
+                            .map(|(_, v)| v)
+                    })
+                    .cloned()
+                    .unwrap_or_default();
 
                 if let Some(ext) = extern_specs.get(&sym) {
                     let mut pmap: BTreeMap<String, String> = BTreeMap::new();
@@ -1031,6 +1060,7 @@ fn verify_ffi_and_raw_buf_obligations(
                 walk_ffi_cfg(
                     func,
                     ir,
+                    entry_env,
                     target.index(),
                     env,
                     hyps,
@@ -1056,6 +1086,7 @@ fn verify_ffi_and_raw_buf_obligations(
                 walk_ffi_cfg(
                     func,
                     ir,
+                    entry_env,
                     target.index(),
                     env,
                     hyps,
@@ -1078,6 +1109,7 @@ fn verify_ffi_and_raw_buf_obligations(
                 walk_ffi_cfg(
                     func,
                     ir,
+                    entry_env,
                     target.index(),
                     env,
                     hyps,
@@ -1117,6 +1149,7 @@ fn verify_ffi_and_raw_buf_obligations(
                     walk_ffi_cfg(
                         func,
                         ir,
+                        entry_env,
                         tgt.index(),
                         env.clone(),
                         bh,
@@ -1150,6 +1183,7 @@ fn verify_ffi_and_raw_buf_obligations(
                 walk_ffi_cfg(
                     func,
                     ir,
+                    entry_env,
                     otherwise.index(),
                     env,
                     eh,
@@ -1177,19 +1211,37 @@ fn verify_ffi_and_raw_buf_obligations(
                     let (lo, hi) = int_bounds_smt(*ity);
                     ret_hyps.push(format!("(and (<= {lo} result) (<= result {hi}))"));
                 }
-                let mut decls = env.declarations();
-                decls.extend(pred_decls.iter().cloned());
-                decls.push("(declare-const result Int)".to_owned());
-                decls.sort();
-                decls.dedup();
+                let mut ret_extra: BTreeMap<String, String> = BTreeMap::new();
+                ret_extra.insert("result".to_owned(), "result".to_owned());
 
                 for (ei, ens) in ensures.iter().enumerate() {
+                    let cur_snap = env.clone();
+                    let mut ctx = crate::expr::FormalEvalCtx {
+                        cur: &cur_snap,
+                        entry: entry_env,
+                        func: Some(func),
+                        ir: Some(ir),
+                        extra: &ret_extra,
+                        contrib_deltas: None,
+                        declared: &mut env.declared,
+                        bound_vars: BTreeMap::new(),
+                        qvar_counter: 0,
+                        allow_standalone_idents: true,
+                    };
+                    let concl = ctx
+                        .lower_and_emit(ens)
+                        .unwrap_or_else(|_| encode_formal_expr_smt(ens));
+                    let mut decls = env.declarations();
+                    decls.extend(pred_decls.iter().cloned());
+                    decls.push("(declare-const result Int)".to_owned());
+                    decls.sort();
+                    decls.dedup();
                     let vc = SmtVc {
                         name: format!("unsafe_spec::{}::bb{bi}_ensures_{ei}", func.name),
                         logic: "QF_UFLIA".to_owned(),
-                        declarations: decls.clone(),
+                        declarations: decls,
                         hypotheses: ret_hyps.clone(),
-                        conclusion: encode_formal_expr_smt(ens),
+                        conclusion: concl,
                         allow_vacuous: false,
                     };
                     let res = check_vc(&vc, solver, strict);
@@ -1269,6 +1321,7 @@ fn verify_ffi_and_raw_buf_obligations(
     walk_ffi_cfg(
         func,
         ir,
+        &entry_env,
         0,
         base_env,
         base_hyps,

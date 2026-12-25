@@ -92,12 +92,6 @@ pub(crate) fn stable_clause_covers_scope(stable_clause: &str, scope: &str) -> bo
     if cl_segs.len() < sc_segs.len() && sc_segs[..cl_segs.len()] == cl_segs[..] {
         return true;
     }
-    if cl_segs.len() >= 2
-        && sc_segs.len() > cl_segs.len()
-        && sc_segs[sc_segs.len() - cl_segs.len()..] == cl_segs[..]
-    {
-        return true;
-    }
     false
 }
 
@@ -739,7 +733,7 @@ fn collect_domain_reads_normative(
     (has_suspend, out)
 }
 
-/// Type-aware cross-function domain stability check (P0-3 + Issue ⑩):
+/// Type-aware cross-function domain stability check:
 /// Reuses Body IR's normative `accesses()` & `effects()` + CFG cross-suspend reachability,
 /// catching writes to the same `(AdtName, field_name)` across functions regardless of
 /// expression shape (`catalog.value + 0`), parameter names (`cat` vs `catalog`), or region
@@ -1433,27 +1427,30 @@ pub(crate) fn audit_protocol_spec_clauses(
         };
 
         let mut audit_err: Option<(ObligationStatus, String)> = None;
-        let mut decls = Vec::new();
+        let mut audit_env = SymEnv::default();
         let mut base_env = BTreeMap::new();
         let mut base_sorts = BTreeMap::new();
         for (pn, pt) in &machine.params {
             let sort = resolve_formal_ty(pt, ir)
                 .map(|t| t.smt_sort().to_owned())
                 .unwrap_or_else(|_| smt_sort_from_ty_or_init(pt, None));
-            decls.push(format!("(declare-const {pn} {sort})"));
-            base_env.insert(pn.clone(), pn.clone());
-            base_sorts.insert(pn.clone(), sort);
+            let sym = audit_env.alloc_sym(&sort, format!("proto_param_{pn}"));
+            base_env.insert(pn.clone(), sym.clone());
+            base_sorts.insert(pn.clone(), sort.clone());
+            base_sorts.insert(sym, sort);
         }
         for (gn, gs, _init_s) in &machine.ghost_vars {
-            decls.push(format!("(declare-const {gn} {gs})"));
-            base_env.insert(gn.clone(), gn.clone());
+            let sym = audit_env.alloc_sym(gs, format!("proto_ghost_{gn}"));
+            base_env.insert(gn.clone(), sym.clone());
             base_sorts.insert(gn.clone(), gs.clone());
+            base_sorts.insert(sym, gs.clone());
         }
+        let mut decls = audit_env.declarations();
 
         // 1. Audit EVERY `after` handler: its assertions must be well-typed and jointly satisfiable.
         for (hi, ah) in machine.after_handlers.iter().enumerate() {
+            let mut h_env = audit_env.clone();
             let mut h_decls = decls.clone();
-            let mut h_decl_map = base_sorts.clone();
             let mut arg_smts = Vec::new();
             for (ai, an) in ah.args.iter().enumerate() {
                 let sort =
@@ -1471,19 +1468,18 @@ pub(crate) fn audit_protocol_spec_clauses(
                             "Int"
                         }
                     });
-                let asym = format!("arg_{hi}_{ai}_{an}");
+                let asym = h_env.alloc_sym(sort, format!("arg_{hi}_{ai}_{an}"));
                 h_decls.push(format!("(declare-const {asym} {sort})"));
-                h_decl_map.insert(asym.clone(), sort.to_owned());
                 arg_smts.push(asym);
             }
             let ret_sym = ah.ret.as_ref().map(|r| {
                 let rsort =
                     infer_ident_sort_from_stmts(&ah.stmts, r, &base_sorts).unwrap_or("Bool");
-                let s = format!("ret_{hi}_{r}");
+                let s = h_env.alloc_sym(rsort, format!("ret_{hi}_{r}"));
                 h_decls.push(format!("(declare-const {s} {rsort})"));
-                h_decl_map.insert(s.clone(), rsort.to_owned());
                 s
             });
+            let mut h_decl_map = h_env.declared.clone();
             let tr = match compile_after_transition(
                 ah,
                 &empty_env,

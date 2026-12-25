@@ -23,7 +23,7 @@
 //!   Trait method contracts / `#law` obligations.
 
 use crate::ledger::{AxiomEntry, FailureRecord, ObligationStatus, ProofRecord, TrustLedger};
-use crate::smt::{SmtSolver, SmtVc, check_vc, encode_formal_expr_smt};
+use crate::smt::{SmtSolver, SmtVc, check_vc};
 use crate::spec_ir::SpecModule;
 use std::collections::{BTreeMap, BTreeSet};
 use zil_check::VerifiedModule;
@@ -1261,7 +1261,8 @@ fn build_lemma_smt_vc(
     requires: &[FormalExpr],
     goal: &FormalExpr,
 ) -> SmtVc {
-    let mut decls = Vec::new();
+    let mut env = crate::verify::SymEnv::default();
+    let mut param_map: BTreeMap<String, String> = BTreeMap::new();
     let mut uses_seq = false;
     for (p, ty) in params {
         let smt_ty = if ty.starts_with("Seq<") {
@@ -1272,17 +1273,50 @@ fn build_lemma_smt_vc(
         } else {
             "Int"
         };
-        decls.push(format!("(declare-const {p} {smt_ty})"));
+        let sym = env.alloc_sym(smt_ty, p.clone());
+        param_map.insert(p.clone(), sym);
     }
-    let concl = encode_formal_expr_smt(goal);
-    if concl.contains("seq.") {
+    let empty_env = crate::verify::SymEnv::default();
+    let mut encode_in_lemma = |e: &FormalExpr| -> String {
+        let mut ctx = crate::expr::FormalEvalCtx {
+            cur: &empty_env,
+            entry: &empty_env,
+            func: None,
+            ir: None,
+            extra: &param_map,
+            contrib_deltas: None,
+            declared: &mut env.declared,
+            bound_vars: BTreeMap::new(),
+            qvar_counter: 0,
+            allow_standalone_idents: true,
+        };
+        ctx.lower_and_emit(e)
+            .unwrap_or_else(|_| "__unsupported_formal_expr".to_owned())
+    };
+    let concl = encode_in_lemma(goal);
+    let hyps: Vec<String> = requires.iter().map(&mut encode_in_lemma).collect();
+    let uses_quant = concl.contains("(forall ")
+        || concl.contains("(exists ")
+        || hyps
+            .iter()
+            .any(|h| h.contains("(forall ") || h.contains("(exists "));
+    if concl.contains("seq.")
+        || hyps.iter().any(|h| h.contains("seq."))
+        || env.declared.values().any(|s| s.contains("Seq"))
+    {
         uses_seq = true;
     }
-    let hyps: Vec<String> = requires.iter().map(encode_formal_expr_smt).collect();
+    let logic = if uses_quant {
+        "ALL"
+    } else if uses_seq {
+        "QF_SLIA"
+    } else {
+        "QF_LIA"
+    };
     SmtVc {
         name: name.to_owned(),
-        logic: if uses_seq { "QF_SLIA" } else { "QF_LIA" }.to_owned(),
-        declarations: decls,
+        logic: logic.to_owned(),
+        declarations: env.declarations(),
         hypotheses: hyps,
         conclusion: concl,
         allow_vacuous: false,
@@ -2149,8 +2183,8 @@ mod tests {
     }
 
     #[test]
-    fn p0_2_cannot_prove_false_using_unrelated_lemma_or_rw_or_calc_or_second_ensures() {
-        // GPT-6 exact counterexample: `apply identity(x)` MUST NOT prove `ensures false`!
+    fn cannot_prove_false_using_unrelated_lemma_or_rw_or_calc_or_second_ensures() {
+        // Soundness counterexample: `apply identity(x)` MUST NOT prove `ensures false`!
         let bad_apply = r#"
 #lemma identity(x: i64) {
     ensures x == x
@@ -2215,8 +2249,8 @@ mod tests {
     }
 
     #[test]
-    fn p0_1_simultaneous_capture_avoiding_substitution_rejects_false_theorem() {
-        // GPT-6 exact counterexample: sequential substitution turned `keep([1] ++ b, [])` into `[1] ++ [] == [1]`!
+    fn simultaneous_capture_avoiding_substitution_rejects_false_theorem() {
+        // Soundness counterexample: sequential substitution turned `keep([1] ++ b, [])` into `[1] ++ [] == [1]`!
         let bad_capture = r#"
 #model fn keep(a: Seq<i64>, b: Seq<i64>) -> Seq<i64> {
     a
@@ -2229,7 +2263,7 @@ mod tests {
         let (v1, l1) = run_kernel(bad_capture);
         assert!(
             !v1.is_empty() && !l1.is_clean(),
-            "GPT-6 capture counterexample `keep([1] ++ b, []) == [1]` MUST be rejected!"
+            "capture counterexample `keep([1] ++ b, []) == [1]` MUST be rejected!"
         );
 
         // Alpha-renaming formal parameter `b -> spare` must yield the EXACT same rejection!

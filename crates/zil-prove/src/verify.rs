@@ -324,6 +324,8 @@ pub(crate) struct SymEnv {
     pub(crate) local_is_bool: BTreeSet<Local>,
     pub(crate) local_is_int: BTreeSet<Local>,
     pub(crate) local_is_seq: BTreeSet<Local>,
+    pub(crate) local_is_ref: BTreeSet<Local>,
+    pub(crate) local_is_scope_ptr: BTreeSet<Local>,
     pub(crate) local_int_ty: BTreeMap<Local, IntTy>,
     pub(crate) local_adt: BTreeMap<Local, zil_ir::body::AdtId>,
     pub(crate) local_bounds: BTreeMap<Local, (String, String)>,
@@ -372,6 +374,12 @@ impl SymEnv {
             let label = decl.name.clone().unwrap_or_else(|| format!("local_{i}"));
             if let Some(name) = &decl.name {
                 env.name_to_local.entry(name.clone()).or_insert(loc);
+            }
+            if matches!(tys.get(decl.ty), Some(TyKind::Ref { .. })) {
+                env.local_is_ref.insert(loc);
+            }
+            if matches!(tys.get(decl.ty), Some(TyKind::ScopePtr { .. })) {
+                env.local_is_scope_ptr.insert(loc);
             }
             if is_vec_ty(tys, decl.ty) {
                 env.local_is_seq.insert(loc);
@@ -480,14 +488,15 @@ impl SymEnv {
         }
     }
 
-    /// Returns every environment-accessible (domain/scope-pointer/reference-backed) `(Local, FieldIdx)`
-    /// in `self.field_expr` that is NOT explicitly covered by `explicit_stables`.
+    /// Returns every environment-accessible (`ScopePtr`) `(Local, FieldIdx)` in `self.field_expr`
+    /// that is NOT explicitly covered by `explicit_stables`.
     pub(crate) fn non_stable_domain_fields(
         &self,
         func: &Function,
         ir: &IrModule,
         explicit_stables: &[String],
     ) -> Vec<(Local, FieldIdx)> {
+        let multi_region = func.sig.region_params > 1;
         let mut out = Vec::new();
         for &(base, fi) in self.field_expr.keys() {
             let Some(local_decl) = func.body.locals.get(base.index()) else {
@@ -500,10 +509,15 @@ impl SymEnv {
                 _ => None,
             };
             let Some(reg) = region_prefix else {
-                // Value-owned stack struct local cannot be modified by concurrent domain tasks.
                 continue;
             };
-            let param_name = local_decl.name.as_deref().unwrap_or("param");
+            let root = self.ref_alias.get(&base).map(|(r, _)| *r).unwrap_or(base);
+            let named_param = local_decl.name.as_deref().or_else(|| {
+                func.body
+                    .locals
+                    .get(root.index())
+                    .and_then(|d| d.name.as_deref())
+            });
             let adt_name = self
                 .local_adt
                 .get(&base)
@@ -516,12 +530,16 @@ impl SymEnv {
                 .and_then(|v| v.fields.get(fi.0 as usize))
                 .map(|f| f.name.as_str())
                 .unwrap_or("");
-            let param_scope = format!("{reg}.{param_name}.{fname}");
+            let param_scope = named_param.map(|pn| format!("{reg}.{pn}.{fname}"));
             let typed_scope = format!("{reg}.{adt_name}.{fname}");
             let is_stable = explicit_stables.iter().any(|cl| {
-                crate::protocol::stable_clause_covers_scope(cl, &param_scope)
-                    || (!adt_name.is_empty()
-                        && crate::protocol::stable_clause_covers_scope(cl, &typed_scope))
+                let by_param = param_scope
+                    .as_deref()
+                    .is_some_and(|ps| crate::protocol::stable_clause_covers_scope(cl, ps));
+                let by_type = !adt_name.is_empty()
+                    && (!multi_region || cl.trim_start().starts_with('@'))
+                    && crate::protocol::stable_clause_covers_scope(cl, &typed_scope);
+                by_param || by_type
             });
             if !is_stable {
                 out.push((base, fi));
@@ -530,21 +548,65 @@ impl SymEnv {
         out
     }
 
+    /// Returns every non-ADT `ScopePtr` local (e.g. `Vec<T>@s` or `i64@s`) NOT covered by
+    /// `explicit_stables`.
+    pub(crate) fn non_stable_domain_locals(
+        &self,
+        func: &Function,
+        ir: &IrModule,
+        explicit_stables: &[String],
+    ) -> Vec<Local> {
+        let mut out = Vec::new();
+        for &loc in &self.local_is_scope_ptr {
+            if self.local_adt.contains_key(&loc) {
+                continue;
+            }
+            let Some(local_decl) = func.body.locals.get(loc.index()) else {
+                continue;
+            };
+            let Some(TyKind::ScopePtr { region, .. }) = ir.tys.get(local_decl.ty) else {
+                continue;
+            };
+            let reg = crate::protocol::format_ir_region(*region);
+            let root = self.ref_alias.get(&loc).map(|(r, _)| *r).unwrap_or(loc);
+            let named_param = local_decl.name.as_deref().or_else(|| {
+                func.body
+                    .locals
+                    .get(root.index())
+                    .and_then(|d| d.name.as_deref())
+            });
+            let is_stable = named_param.is_some_and(|pn| {
+                let scope = format!("{reg}.{pn}");
+                explicit_stables
+                    .iter()
+                    .any(|cl| crate::protocol::stable_clause_covers_scope(cl, &scope))
+            });
+            if !is_stable {
+                out.push(loc);
+            }
+        }
+        out
+    }
+
     /// Advances `heap_version` at a suspension point and havocs every environment-accessible
-    /// (domain/scope-pointer/reference-backed) field NOT explicitly covered by `explicit_stables`.
-    /// Returns the list of `(Local, FieldIdx)` slots whose version changed.
+    /// (`ScopePtr`) field and non-ADT `ScopePtr` local NOT explicitly covered by `explicit_stables`.
+    /// Returns `(havoced_fields, havoced_locals)`.
     pub(crate) fn advance_heap_version_at_suspend(
         &mut self,
         func: &Function,
         ir: &IrModule,
         explicit_stables: &[String],
-    ) -> Vec<(Local, FieldIdx)> {
+    ) -> (Vec<(Local, FieldIdx)>, Vec<Local>) {
         self.heap_version = HeapVersion(self.heap_version.0.saturating_add(1));
-        let targets = self.non_stable_domain_fields(func, ir, explicit_stables);
-        for &(base, fi) in &targets {
+        let fields = self.non_stable_domain_fields(func, ir, explicit_stables);
+        for &(base, fi) in &fields {
             self.havoc_field(base, fi);
         }
-        targets
+        let locals = self.non_stable_domain_locals(func, ir, explicit_stables);
+        for &loc in &locals {
+            self.fresh_sym_for_local(loc);
+        }
+        (fields, locals)
     }
 
     pub(crate) fn resolve_struct_base(&self, p: &Place) -> Option<Local> {
@@ -675,6 +737,13 @@ impl SymEnv {
                         self.field_expr.get(&(root, fi)).cloned()
                     } else if let Some(&(root, Some(fi))) = self.ref_alias.get(&base) {
                         self.field_expr.get(&(root, fi)).cloned()
+                    } else if p
+                        .projections
+                        .iter()
+                        .any(|pr| matches!(pr, Projection::Deref))
+                        && let Some(&(root, None)) = self.ref_alias.get(&base)
+                    {
+                        self.local_expr.get(&root).cloned()
                     } else {
                         self.local_expr.get(&base).cloned()
                     };
@@ -700,11 +769,40 @@ impl SymEnv {
     pub(crate) fn step_assign(&mut self, dest: &Place, rvalue: &Rvalue) {
         if dest.as_local().is_none()
             && let PlaceRoot::Local(base) = dest.root
-            && let Some(fi) = first_field_proj(dest)
         {
-            let root = self.ref_alias.get(&base).map(|(b, _)| *b).unwrap_or(base);
-            let val = self.eval_rvalue_smt(rvalue, None);
-            self.field_expr.insert((root, fi), val);
+            if let Some(fi) = first_field_proj(dest) {
+                let root = self.ref_alias.get(&base).map(|(b, _)| *b).unwrap_or(base);
+                let val = self.eval_rvalue_smt(rvalue, None);
+                self.field_expr.insert((root, fi), val);
+                return;
+            }
+            if dest
+                .projections
+                .iter()
+                .any(|pr| matches!(pr, Projection::Deref))
+            {
+                let (root, opt_fi) = self.ref_alias.get(&base).copied().unwrap_or((base, None));
+                let val = self.eval_rvalue_smt(rvalue, None);
+                match opt_fi {
+                    Some(fi) => {
+                        self.field_expr.insert((root, fi), val);
+                    }
+                    None => {
+                        self.local_expr.insert(root, val);
+                        if self.local_adt.contains_key(&root) {
+                            if let Rvalue::Aggregate { operands, .. } = rvalue {
+                                for (i, op) in operands.iter().enumerate() {
+                                    let fv = self.operand_smt(op);
+                                    self.field_expr.insert((root, FieldIdx(i as u32)), fv);
+                                }
+                            } else {
+                                self.havoc_all_fields_of(root);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             return;
         }
 
@@ -726,8 +824,101 @@ impl SymEnv {
             }
             return;
         }
+        if let Rvalue::Aggregate { operands, .. } = rvalue
+            && self.local_adt.contains_key(&d)
+        {
+            for (i, op) in operands.iter().enumerate() {
+                let fv = self.operand_smt(op);
+                self.field_expr.insert((d, FieldIdx(i as u32)), fv);
+            }
+        } else if let Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) = rvalue
+            && self.local_adt.contains_key(&d)
+            && !self.local_is_ref.contains(&d)
+            && !self.local_is_scope_ptr.contains(&d)
+        {
+            let copy_from_root = if let Some(sl) = p.as_local()
+                && !self.local_is_ref.contains(&sl)
+                && !self.local_is_scope_ptr.contains(&sl)
+            {
+                Some(sl)
+            } else if let PlaceRoot::Local(base) = p.root
+                && p.projections
+                    .iter()
+                    .any(|pr| matches!(pr, Projection::Deref))
+                && first_field_proj(p).is_none()
+            {
+                Some(self.ref_alias.get(&base).map(|(b, _)| *b).unwrap_or(base))
+            } else {
+                None
+            };
+            if let Some(src_root) = copy_from_root {
+                let src_fields: Vec<(FieldIdx, String)> = self
+                    .field_expr
+                    .iter()
+                    .filter_map(|(&(b, fi), v)| (b == src_root).then_some((fi, v.clone())))
+                    .collect();
+                if src_fields.is_empty() {
+                    self.havoc_all_fields_of(d);
+                } else {
+                    for (fi, v) in src_fields {
+                        self.field_expr.insert((d, fi), v);
+                    }
+                }
+            } else {
+                self.havoc_all_fields_of(d);
+            }
+        }
         let expr = self.eval_rvalue_smt(rvalue, Some(d));
         self.local_expr.insert(d, expr);
+    }
+
+    pub(crate) fn step_replace(&mut self, place: &Place, value: &Operand, old: Local) {
+        let old_place = Place {
+            root: PlaceRoot::Local(old),
+            projections: Vec::new(),
+        };
+        self.step_assign(&old_place, &Rvalue::Use(Operand::Move(place.clone())));
+        self.step_assign(place, &Rvalue::Use(value.clone()));
+    }
+
+    pub(crate) fn step_swap(&mut self, left: &Place, right: &Place) {
+        let left_val = self.operand_smt(&Operand::Copy(left.clone()));
+        let right_val = self.operand_smt(&Operand::Copy(right.clone()));
+        let write_expr = |env: &mut SymEnv, p: &Place, val: String| {
+            if let Some(dl) = p.as_local() {
+                env.local_expr.insert(dl, val);
+                if env.local_adt.contains_key(&dl)
+                    && !env.local_is_ref.contains(&dl)
+                    && !env.local_is_scope_ptr.contains(&dl)
+                {
+                    env.havoc_all_fields_of(dl);
+                }
+            } else if let PlaceRoot::Local(base) = p.root {
+                if let Some(fi) = first_field_proj(p) {
+                    let root = env.ref_alias.get(&base).map(|(b, _)| *b).unwrap_or(base);
+                    env.field_expr.insert((root, fi), val);
+                } else if p
+                    .projections
+                    .iter()
+                    .any(|pr| matches!(pr, Projection::Deref))
+                {
+                    let (root, opt_fi) = env.ref_alias.get(&base).copied().unwrap_or((base, None));
+                    match opt_fi {
+                        Some(fi) => {
+                            env.field_expr.insert((root, fi), val);
+                        }
+                        None => {
+                            env.local_expr.insert(root, val);
+                            if env.local_adt.contains_key(&root) {
+                                env.havoc_all_fields_of(root);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        write_expr(self, left, right_val);
+        write_expr(self, right, left_val);
     }
 
     fn eval_rvalue_smt(&mut self, rvalue: &Rvalue, dest_local: Option<Local>) -> String {
@@ -735,9 +926,16 @@ impl SymEnv {
             Rvalue::Use(op) | Rvalue::Convert { operand: op, .. } => {
                 if let (Operand::Copy(p) | Operand::Move(p), Some(dl)) = (op, dest_local)
                     && let Some(sl) = p.as_local()
-                    && let Some(&aliased) = self.ref_alias.get(&sl)
                 {
-                    self.ref_alias.insert(dl, aliased);
+                    if let Some(&aliased) = self.ref_alias.get(&sl) {
+                        self.ref_alias.insert(dl, aliased);
+                    } else if self.local_is_scope_ptr.contains(&sl) {
+                        self.ref_alias.insert(dl, (sl, None));
+                        self.local_is_scope_ptr.insert(dl);
+                    } else if self.local_is_ref.contains(&sl) {
+                        self.ref_alias.insert(dl, (sl, None));
+                        self.local_is_ref.insert(dl);
+                    }
                 }
                 self.operand_smt(op)
             }

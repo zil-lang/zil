@@ -588,6 +588,25 @@ impl Parser<'_> {
                     });
                 } else if p.formal_item_kind_ahead().is_some() {
                     let meta = p.meta_item()?;
+                    let pub_allowed = matches!(&meta, MetaItem::Spec { .. })
+                        || matches!(
+                            &meta,
+                            MetaItem::Formal(f)
+                                if matches!(
+                                    f.kind,
+                                    FormalItemKind::Spec
+                                        | FormalItemKind::Model
+                                        | FormalItemKind::Protocol
+                                        | FormalItemKind::Inv
+                                        | FormalItemKind::GhostStruct
+                                )
+                        );
+                    if public && !pub_allowed {
+                        return p.fail(
+                            "E-PARSE-META-MODIFIER",
+                            "`pub` is only valid on `#spec` declarations, not on `#proof` or other `#` items",
+                        );
+                    }
                     p.has_formal_or_ghost = true;
                     methods.push(Item {
                         kind: ItemKind::Meta(meta),

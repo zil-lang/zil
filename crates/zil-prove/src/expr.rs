@@ -1,4 +1,4 @@
-//! Unified Typed Logic IR, Name/Type Checker, & Pure Body-IR Inliner (R6 / Round-6 Rule 2).
+//! Unified Typed Logic IR, Name/Type Checker, & Pure Body-IR Inliner.
 //!
 //! Single source of truth for lowering `FormalExpr` into a name-resolved, type-checked
 //! [`LogicExpr`] IR and then emitting SMT-LIB across:
@@ -150,7 +150,7 @@ impl ExprError {
 }
 
 /// Name-resolved, type-checked, capture-free Typed Logic IR lowered from `FormalExpr`
-/// BEFORE SMT-LIB emission (Round-6 Long-Term Rule 2).
+/// before SMT-LIB emission.
 #[derive(Clone, Debug)]
 pub enum LogicExpr {
     Bool(bool),
@@ -723,14 +723,30 @@ impl<'a> FormalEvalCtx<'a> {
         }
     }
 
-    /// Computes a deterministic, injective, length-prefixed SMT symbol for projecting
-    /// `field_name` off a non-local expression `base_smt` (e.g. a quantified ADT variable).
-    /// Because all program locals/fields live in `v0, v1, ...`, `fp_*` can never collide
+    /// Computes a deterministic, strictly injective SMT symbol for projecting
+    /// `field_name` off a non-local expression `base_smt`. Hex-encoding both strings
+    /// guarantees injectivity across arbitrary S-expressions (`(+ v0 1)` vs `(- v0 1)`),
+    /// and because program locals/fields live in `v0, v1, ...`, `fp_*` never collides
     /// with any user parameter or local regardless of identifier spelling.
     fn injective_field_proj_sym(base_smt: &str, field_name: &str) -> String {
-        let sb = sanitize_smt_ident(base_smt);
-        let sf = sanitize_smt_ident(field_name);
-        format!("fp_{}_{}_{}_{}", sb.len(), sb, sf.len(), sf)
+        fn hex_encode(s: &str) -> String {
+            let mut out = String::with_capacity(s.len() * 2);
+            for b in s.as_bytes() {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "{b:02x}");
+            }
+            out
+        }
+        format!("fp_{}__{}", hex_encode(base_smt), hex_encode(field_name))
+    }
+
+    fn smt_mentions_bound_qvar(&self, smt: &str) -> bool {
+        self.bound_vars.values().any(|(qsym, _)| {
+            smt == qsym
+                || smt
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .any(|tok| tok == qsym)
+        })
     }
 
     /// Lowers `expr` into the Typed Logic IR ([`LogicExpr`]) and emits capture-free SMT-LIB.
@@ -886,31 +902,31 @@ impl<'a> FormalEvalCtx<'a> {
                 }
                 // Allow protocol/model param field projection (`req.gen`) ONLY if `base` itself resolves!
                 let base_logic = self.lower_inner(base, use_entry)?;
-                if !self.allow_standalone_idents && matches!(base_logic, LogicExpr::BoundVar { .. })
+                let b = base_logic.emit_smt();
+                if matches!(base_logic, LogicExpr::BoundVar { .. })
+                    || self.smt_mentions_bound_qvar(&b)
                 {
-                    // Field access on a quantified ADT variable (e.g. `r.seq_no`) is valid only if ADT has field.
+                    // Validate unknown fields on quantified ADT first for clear diagnostics.
                     if let LogicTy::Adt(adt_name) = base_logic.ty()
                         && let Some(ir) = self.ir
                     {
-                        let found_ty = (0..ir.tys.adt_count())
+                        let exists = (0..ir.tys.adt_count())
                             .map(|idx| ir.tys.adt(zil_ir::body::AdtId(idx as u32)))
                             .find(|a| a.name == adt_name)
                             .and_then(|a| a.variants.first())
-                            .and_then(|v| v.fields.iter().find(|f| f.name == *name))
-                            .map(|f| logic_ty_from_ir(ir, f.ty));
-                        let Some(ft) = found_ty else {
+                            .is_some_and(|v| v.fields.iter().any(|f| f.name == *name));
+                        if !exists {
                             return Err(ExprError::NameOrType(format!(
                                 "unknown field `{name}` on quantified `{adt_name}`"
                             )));
-                        };
-                        let sym = Self::injective_field_proj_sym(&base_logic.emit_smt(), name);
-                        self.declared
-                            .entry(sym.clone())
-                            .or_insert_with(|| ft.smt_sort().to_owned());
-                        return Ok(LogicExpr::Term { smt: sym, ty: ft });
+                        }
                     }
+                    // Fail closed instead of emitting an unsound top-level free constant for a
+                    // field projection depending on a quantifier-bound variable.
+                    return Err(ExprError::Unsupported(format!(
+                        "field projection `.{name}` on quantifier-bound expression `{b}` is not yet supported"
+                    )));
                 }
-                let b = base_logic.emit_smt();
                 let sym = Self::injective_field_proj_sym(&b, name);
                 self.declared
                     .entry(sym.clone())

@@ -1,6 +1,6 @@
 //! Machine-audited, fail-closed `TrustLedger` and mandatory 8-metric scorecard.
 //!
-//! Core soundness invariant (P0-2):
+//! Core soundness invariant:
 //! - NEVER treat "zero failures recorded" as "proved".
 //! - Every proof obligation MUST be explicitly registered with an exhaustive
 //!   [`ObligationStatus`]. Any `Failed`, `Unknown`, `Truncated`, `Unsupported`,
@@ -210,7 +210,7 @@ pub struct TrustLedger {
     pub failures: Vec<FailureRecord>,
 }
 
-/// The mandatory 8-metric scorecard (GPT-6 / V4+ specification).
+/// The mandatory 8-metric proof scorecard.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProveMetrics {
     /// 1. Ordinary program lines of code (non-blank `.zil` runtime source ONLY; never subtracts `.zilp`).

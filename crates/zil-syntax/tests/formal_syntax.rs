@@ -240,3 +240,68 @@ fn zilp_sidecar_rejects_runtime_functions() {
     let err = parse_zilp_source(&bad).expect_err("runtime fn in .zilp must be rejected");
     assert_eq!(err[0].code, "E-PROVE-SIDECAR-ITEM");
 }
+
+#[test]
+fn enum_record_variant_ghost_fields_are_erased() {
+    let code = r#"
+enum Packet {
+    Empty,
+    Payload {
+        len: i64,
+        ghost witness: i64,
+    },
+}
+"#;
+    let parsed = zil_syntax::parse(&src(code));
+    assert!(parsed.is_ok(), "{:#?}", parsed.diagnostics);
+    assert!(
+        parsed.module.has_formal_or_ghost,
+        "enum record variant with ghost field must set has_formal_or_ghost"
+    );
+
+    let stripped = strip_formal_and_ghost(&parsed.module);
+    assert!(!stripped.has_formal_or_ghost);
+    let enum_decl = stripped
+        .items
+        .iter()
+        .find_map(|it| match &it.kind {
+            ItemKind::Enum(e) if e.name == "Packet" => Some(e),
+            _ => None,
+        })
+        .expect("Packet enum");
+    let payload = enum_decl
+        .variants
+        .iter()
+        .find(|v| v.name == "Payload")
+        .expect("Payload variant");
+    match &payload.fields {
+        zil_syntax::ast::VariantFields::Record(fields) => {
+            assert_eq!(fields.len(), 1, "ghost field must be stripped from variant");
+            assert_eq!(fields[0].name, "len");
+        }
+        other => panic!("expected record variant fields, got {other:?}"),
+    }
+}
+
+#[test]
+fn struct_body_rejects_public_formal_meta_items() {
+    let code = r#"
+struct Broken {
+    x: i64,
+    pub #proof { smt }
+}
+"#;
+    let parsed = zil_syntax::parse(&src(code));
+    assert!(
+        !parsed.is_ok(),
+        "pub #proof inside struct body must be rejected"
+    );
+    assert!(
+        parsed
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E-PARSE-META-MODIFIER"),
+        "expected E-PARSE-META-MODIFIER, got: {:#?}",
+        parsed.diagnostics
+    );
+}

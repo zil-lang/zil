@@ -396,7 +396,7 @@ pub(super) enum ModelEquivOutcome {
     SmtChecked(Box<(SmtVc, VcResult)>),
 }
 
-/// Semantic predicate equivalence check (Issue ⑨ / Round-6 P0-4 & Rule 3):
+/// Semantic predicate equivalence check:
 /// enforces `strict` (requiring Alethe proof verification when `--strict` is active) and returns
 /// the `(SmtVc, VcResult)` so EVERY relied-upon SMT equivalence proof is logged in `TrustLedger`!
 pub(super) fn transforms_semantically_equivalent(

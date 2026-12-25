@@ -141,14 +141,26 @@ impl<'a> UnifiedExecutor<'a> {
         for &bi in header_blocks {
             let blk = self.func.body.blocks.get(bi)?;
             for inst in &blk.instructions {
-                if let InstructionKind::Assign { dest, value } = &inst.kind {
-                    st.env.step_assign(dest, value);
-                    if matches!(value, Rvalue::Len(_))
-                        && let Some(l) = dest.as_local()
-                        && let Some(sym) = st.env.local_expr.get(&l)
-                    {
-                        st.facts.push(format!("(>= {sym} 0)"));
+                match &inst.kind {
+                    InstructionKind::Assign { dest, value } => {
+                        st.env.step_assign(dest, value);
+                        if matches!(value, Rvalue::Len(_))
+                            && let Some(l) = dest.as_local()
+                            && let Some(sym) = st.env.local_expr.get(&l)
+                        {
+                            st.facts.push(format!("(>= {sym} 0)"));
+                        }
                     }
+                    InstructionKind::Replace { place, value, old } => {
+                        st.env.step_replace(place, value, *old);
+                    }
+                    InstructionKind::Swap { left, right } => {
+                        st.env.step_swap(left, right);
+                    }
+                    _ => {}
+                }
+                if inst.kind.effects().contains(Effect::Suspend) {
+                    self.apply_suspend_havoc(st);
                 }
             }
             match &blk.terminator {
@@ -169,7 +181,30 @@ impl<'a> UnifiedExecutor<'a> {
                                 st.seq_len_eqs.push((sym, seq_s));
                             }
                         }
+                    } else {
+                        self.havoc_call_dest(dest, st);
                     }
+                }
+                Terminator::Call {
+                    callee, args, dest, ..
+                } => {
+                    let is_susp = blk.terminator.effects().contains(Effect::Suspend)
+                        || self.is_suspend_call(callee);
+                    self.havoc_mutable_call_args(callee, args, st);
+                    self.havoc_call_dest(dest, st);
+                    if matches!(callee, Callee::Intrinsic(IntrinsicOp::AsyncIsCancelled))
+                        && let Some(dl) = dest.as_local()
+                    {
+                        st.cancel_check_locals.insert(dl);
+                    }
+                    if is_susp {
+                        self.apply_suspend_havoc(st);
+                    }
+                }
+                Terminator::Assert { cond, expected, .. } => {
+                    let c = st.env.operand_smt(cond);
+                    st.facts
+                        .push(if *expected { c } else { format!("(not {c})") });
                 }
                 Terminator::Switch {
                     discr,
@@ -192,7 +227,10 @@ impl<'a> UnifiedExecutor<'a> {
                     }
                     return Some(d_smt);
                 }
-                _ => {}
+                Terminator::Goto { .. } => {}
+                Terminator::Return { .. } | Terminator::Unreachable | Terminator::Trap(_) => {
+                    return None;
+                }
             }
         }
         None
@@ -241,7 +279,7 @@ impl<'a> UnifiedExecutor<'a> {
     }
 
     /// Computes COMPLETE write-set `(written_locals, written_fields)` over `blocks`, resolving
-    /// `ref_alias` so writes through `&mut` / `VecPush` are NEVER missed!
+    /// `ref_alias` so writes through `&mut` / `ScopePtr` / derefs / `VecPush` are NEVER missed!
     pub(super) fn compute_write_set(
         &self,
         blocks: &BTreeSet<usize>,
@@ -265,25 +303,77 @@ impl<'a> UnifiedExecutor<'a> {
         let mut w_locals = BTreeSet::new();
         let mut w_fields = BTreeSet::new();
         let mut has_suspend = false;
+        let record_place = |place: &zil_ir::body::Place,
+                            w_locals: &mut BTreeSet<Local>,
+                            w_fields: &mut BTreeSet<(Local, FieldIdx)>| {
+            if let Some(dl) = place.as_local() {
+                w_locals.insert(dl);
+                if alias_env.local_adt.contains_key(&dl)
+                    && !alias_env.local_is_ref.contains(&dl)
+                    && !alias_env.local_is_scope_ptr.contains(&dl)
+                {
+                    for &(b, fi) in alias_env.field_expr.keys() {
+                        if b == dl {
+                            w_fields.insert((dl, fi));
+                        }
+                    }
+                }
+            } else if let PlaceRoot::Local(base) = place.root {
+                if let Some(fi) = first_field_proj(place) {
+                    let root = alias_env
+                        .ref_alias
+                        .get(&base)
+                        .map(|(b, _)| *b)
+                        .unwrap_or(base);
+                    w_fields.insert((root, fi));
+                } else if place
+                    .projections
+                    .iter()
+                    .any(|pr| matches!(pr, zil_ir::body::Projection::Deref))
+                {
+                    let (root, opt_fi) = alias_env
+                        .ref_alias
+                        .get(&base)
+                        .copied()
+                        .unwrap_or((base, None));
+                    match opt_fi {
+                        Some(fi) => {
+                            w_fields.insert((root, fi));
+                        }
+                        None => {
+                            w_locals.insert(root);
+                            if alias_env.local_adt.contains_key(&root) {
+                                for &(b, fi) in alias_env.field_expr.keys() {
+                                    if b == root {
+                                        w_fields.insert((root, fi));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
         for &bi in blocks {
             let blk = &self.func.body.blocks[bi];
             for inst in &blk.instructions {
                 if inst.kind.effects().contains(Effect::Suspend) {
                     has_suspend = true;
                 }
-                if let InstructionKind::Assign { dest, .. } = &inst.kind {
-                    if let Some(dl) = dest.as_local() {
-                        w_locals.insert(dl);
-                    } else if let PlaceRoot::Local(base) = dest.root
-                        && let Some(fi) = first_field_proj(dest)
-                    {
-                        let root = alias_env
-                            .ref_alias
-                            .get(&base)
-                            .map(|(b, _)| *b)
-                            .unwrap_or(base);
-                        w_fields.insert((root, fi));
+                match &inst.kind {
+                    InstructionKind::Assign { dest, .. } => {
+                        record_place(dest, &mut w_locals, &mut w_fields);
                     }
+                    InstructionKind::Replace { place, old, .. } => {
+                        w_locals.insert(*old);
+                        record_place(place, &mut w_locals, &mut w_fields);
+                    }
+                    InstructionKind::Swap { left, right } => {
+                        record_place(left, &mut w_locals, &mut w_fields);
+                        record_place(right, &mut w_locals, &mut w_fields);
+                    }
+                    _ => {}
                 }
             }
             if blk.terminator.effects().contains(Effect::Suspend) {
@@ -296,9 +386,7 @@ impl<'a> UnifiedExecutor<'a> {
                 if self.is_suspend_call(callee) {
                     has_suspend = true;
                 }
-                if let Some(dl) = dest.as_local() {
-                    w_locals.insert(dl);
-                }
+                record_place(dest, &mut w_locals, &mut w_fields);
                 if matches!(
                     callee,
                     Callee::Intrinsic(
@@ -318,35 +406,57 @@ impl<'a> UnifiedExecutor<'a> {
                             w_locals.insert(r);
                         }
                     }
+                    continue;
                 }
-                if let Callee::Direct(fid) = callee {
-                    for (ai, a) in args.iter().enumerate() {
-                        if let Operand::Copy(p) | Operand::Move(p) = a
-                            && let Some(r) = alias_env.resolve_struct_base(p)
-                            && matches!(
-                                self.func
-                                    .body
-                                    .locals
-                                    .get(r.index())
-                                    .and_then(|l| self.ir.tys.get(l.ty)),
-                                Some(TyKind::Ref {
-                                    mutability: zil_ir::body::Mutability::Exclusive,
-                                    ..
-                                })
-                            )
+                if matches!(
+                    callee,
+                    Callee::Intrinsic(
+                        IntrinsicOp::VecLen
+                            | IntrinsicOp::VecBorrow {
+                                mutability: zil_ir::body::Mutability::Shared
+                            }
+                            | IntrinsicOp::AsyncIsCancelled
+                    )
+                ) {
+                    continue;
+                }
+                for (ai, a) in args.iter().enumerate() {
+                    if !self.operand_is_mutable_arg(a) {
+                        continue;
+                    }
+                    let (Operand::Copy(p) | Operand::Move(p)) = a else {
+                        continue;
+                    };
+                    let PlaceRoot::Local(arg_loc) = p.root else {
+                        continue;
+                    };
+                    if let Some(&(root, Some(fi))) = alias_env.ref_alias.get(&arg_loc) {
+                        w_fields.insert((root, fi));
+                        continue;
+                    }
+                    let root = alias_env
+                        .ref_alias
+                        .get(&arg_loc)
+                        .map(|(r, _)| *r)
+                        .unwrap_or(arg_loc);
+                    if alias_env.local_adt.contains_key(&root) {
+                        if let Callee::Direct(fid) = callee
+                            && let Some(written) = callee_param_written_fields(self.ir, *fid, ai, 0)
                         {
-                            if let Some(written) = callee_param_written_fields(self.ir, *fid, ai, 0)
-                            {
-                                for fi in written {
-                                    w_fields.insert((r, fi));
-                                }
-                            } else {
-                                for &(b, fi) in alias_env.field_expr.keys() {
-                                    if b == r {
-                                        w_fields.insert((r, fi));
-                                    }
+                            for fi in written {
+                                w_fields.insert((root, fi));
+                            }
+                        } else {
+                            for &(b, fi) in alias_env.field_expr.keys() {
+                                if b == root {
+                                    w_fields.insert((root, fi));
                                 }
                             }
+                        }
+                    } else {
+                        w_locals.insert(root);
+                        if arg_loc != root && alias_env.local_is_scope_ptr.contains(&arg_loc) {
+                            w_locals.insert(arg_loc);
                         }
                     }
                 }
@@ -357,6 +467,11 @@ impl<'a> UnifiedExecutor<'a> {
                 base_env.non_stable_domain_fields(self.func, self.ir, &self.work.explicit_stables)
             {
                 w_fields.insert(pair);
+            }
+            for loc in
+                base_env.non_stable_domain_locals(self.func, self.ir, &self.work.explicit_stables)
+            {
+                w_locals.insert(loc);
             }
         }
         (w_locals, w_fields)
@@ -616,7 +731,7 @@ impl<'a> UnifiedExecutor<'a> {
         }
 
         // Explicitly discharge the Hoare inductive step VC under `self.opts.strict` so
-        // `VecCopySummary` is NEVER an unverified/unlogged shortcut (Round-6 Rule 1 & Rule 3)!
+        // `VecCopySummary` is never an unverified or unlogged shortcut.
         let mut step_st = inv_st.clone();
         step_st
             .env
@@ -700,12 +815,8 @@ impl<'a> UnifiedExecutor<'a> {
         let body_blocks: BTreeSet<usize> = loop_blocks.difference(&header_set).copied().collect();
         let (modified_locals, _) = self.compute_write_set(&body_blocks, &st.env);
 
-        let iter_k_sym = format!("__inner_k_{hdr}");
         let mut init_ist = st.clone();
-        init_ist
-            .env
-            .declared
-            .insert(iter_k_sym.clone(), "Int".to_owned());
+        let iter_k_sym = init_ist.env.alloc_sym("Int", format!("inner_k_{hdr}"));
         init_ist.env.local_expr.insert(idx_loc, iter_k_sym.clone());
 
         #[derive(Clone)]
@@ -1115,8 +1226,9 @@ impl<'a> UnifiedExecutor<'a> {
         let all_body_blocks: BTreeSet<usize> =
             loop_blocks.difference(&header_set).copied().collect();
 
-        // Fast verified sub-case A: Pure inner slice-building loop inside an outer loop (no protocols/invariants).
+        // Fast verified sub-case A: Pure inner slice-building loop inside an outer loop (no protocols/invariants/no_trap).
         if outer_loop.is_some()
+            && !self.work.check_no_trap
             && !has_nested_loop
             && !has_after_in_loop
             && user_invs.is_empty()
@@ -1165,8 +1277,10 @@ impl<'a> UnifiedExecutor<'a> {
         }
 
         // Fast verified sub-case B: Pure Vec-copy loop (`while i < src.len() { dst.push(src.at(i)); i += 1 }`)
-        // with NO protocols, NO user `#invariant`, NO nested loops, NO early returns, NO inline asserts!
-        if !has_nested_loop
+        // with NO protocols, NO user `#invariant`, NO nested loops, NO early returns, NO inline asserts,
+        // and NO `no_trap` obligation (which requires per-instruction overflow/div-by-zero checks).
+        if !self.work.check_no_trap
+            && !has_nested_loop
             && !has_after_in_loop
             && !has_early_return_in_loop
             && user_invs.is_empty()
@@ -1203,7 +1317,13 @@ impl<'a> UnifiedExecutor<'a> {
                 st0.facts.push(format!("(= (seq.len {src_seq}) 0)"));
                 st0.facts
                     .push(format!("(= {src_seq} (as seq.empty (Seq Int)))"));
-                self.walk_cfg(vcsum.exit_bb, st0, depth + 1, outer_loop, None);
+                self.walk_cfg(
+                    vcsum.exit_bb,
+                    st0,
+                    depth + 1,
+                    outer_loop,
+                    outer_collector.as_deref_mut(),
+                );
             }
             // Branch 1: non-empty source (`src.len() > 0`): `dst = pre_dst ++ src`, untouched framed!
             {
@@ -1226,7 +1346,7 @@ impl<'a> UnifiedExecutor<'a> {
         }
 
         // ====================================================================
-        // General Unified 4-Step Hoare Loop Inductor (R2 / R4 / R5 / Rule 1)
+        // General Unified 4-Step Hoare Loop Inductor
         // ZERO unverified auto-derived loop invariants: EVERY candidate auto-invariant
         // (`cursor_lb`, `local_framed`, `idempotent_fields`, `proto_int_lbs`,
         // `proto_bool_framed`, `proto_seq_targets`) is verified under `self.opts.strict`
@@ -1307,9 +1427,21 @@ impl<'a> UnifiedExecutor<'a> {
         }
 
         // Step 3: Compute COMPLETE loop write-sets (`W_cycle` for inductive head, `W_all` for fallback exit)
-        // across ordinary locals, struct fields, AND protocol ghost variables!
-        let (w_cycle_locals, w_cycle_fields) = self.compute_write_set(&cycle_body_blocks, &st.env);
-        let (w_all_locals, w_all_fields) = self.compute_write_set(&all_body_blocks, &st.env);
+        // across ordinary locals, struct fields, header side-effects/suspends, AND protocol ghost variables!
+        let (mut w_cycle_locals, mut w_cycle_fields) =
+            self.compute_write_set(&cycle_body_blocks, &st.env);
+        let (mut w_all_locals, mut w_all_fields) =
+            self.compute_write_set(&all_body_blocks, &st.env);
+        let (w_hdr_locals, w_hdr_fields) = self.compute_write_set(&header_set, &st.env);
+        w_cycle_fields.extend(w_hdr_fields.iter().copied());
+        w_all_fields.extend(w_hdr_fields.iter().copied());
+        for loc in w_hdr_locals {
+            if Some(loc) == bound_loc && entry_hdr_st.len_of_slot.contains_key(&loc) {
+                continue;
+            }
+            w_cycle_locals.insert(loc);
+            w_all_locals.insert(loc);
+        }
 
         let mut loop_alias_env = st.env.clone();
         for _ in 0..3 {
@@ -1388,7 +1520,16 @@ impl<'a> UnifiedExecutor<'a> {
 
         // Pre-compute candidate auto-invariants (ALL will be checked on EVERY back-edge and
         // retracted with full rollback if preservation fails!).
-        let bound_mutated = bound_loc.is_some_and(|bl| w_cycle_locals.contains(&bl));
+        let bound_mutated = bound_loc.is_some_and(|bl| {
+            w_cycle_locals.contains(&bl)
+                || entry_hdr_st
+                    .len_of_slot
+                    .get(&bl)
+                    .is_some_and(|slot| match slot {
+                        (r, Some(fi)) => w_cycle_fields.contains(&(*r, *fi)),
+                        (r, None) => w_cycle_locals.contains(r),
+                    })
+        });
         let mut use_cursor_lb = cursor_loc.is_some();
 
         let mut cand_local_framed: BTreeMap<Local, String> = BTreeMap::new();

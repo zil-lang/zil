@@ -125,7 +125,7 @@ impl ObsFlags {
 type VecSlot = (Local, Option<FieldIdx>);
 type SliceVecInfo = (VecSlot, String, String, ModelTransform);
 
-/// Semantic model transform over a source sequence (R9/Issue ⑨): carries the REAL SMT
+/// Semantic model transform over a source sequence: carries the REAL SMT
 /// element predicate `pred_smt` over canonical element fields (`__elem_<field>`), NOT
 /// just an opaque AST hash!
 #[derive(Clone, Debug)]
@@ -259,28 +259,8 @@ impl<'a> UnifiedExecutor<'a> {
         if let Some(lp) = active_loop
             && bi == lp.hdr
         {
-            let mut eval_st = st.clone();
-            let next_pos_opt = lp
-                .cursor_loc
-                .and_then(|cl| eval_st.env.local_expr.get(&cl).cloned());
-            let next_cond_opt =
-                self.eval_header_cond(&lp.header_blocks, lp.body_start, &mut eval_st);
-            let next_cond = if lp.header_is_positive_lt
-                && !lp.bound_mutated
-                && let (Some(np), Some(b_head)) = (&next_pos_opt, &lp.bound_smt_at_head)
-            {
-                format!("(< {np} {b_head})")
-            } else if lp.header_is_positive_lt
-                && let (Some(np), Some(bl)) = (&next_pos_opt, lp.bound_loc)
-                && let Some(nb) = eval_st.env.local_expr.get(&bl)
-            {
-                format!("(< {np} {nb})")
-            } else {
-                next_cond_opt.unwrap_or_else(|| "true".to_owned())
-            };
-
             // 1. Unconditional Hoare Preservation (`{I ∧ B} S {I}`) for explicit user `#invariant`s
-            //    BEFORE branching on `next_cond` (holds on BOTH continuing AND final iterations!).
+            //    BEFORE re-evaluating header condition/side-effects!
             {
                 let empty_extra = BTreeMap::new();
                 for inv in &lp.user_invariants {
@@ -316,13 +296,37 @@ impl<'a> UnifiedExecutor<'a> {
                 }
             }
 
-            // Branch A: Continuing iteration (`next_cond` holds) -> VERIFY EVERY ACTIVE
-            // AUTO-INVARIANT CANDIDATE UNDER `self.opts.strict` (Round-6 Rule 1)!
+            let next_pos_opt = lp
+                .cursor_loc
+                .and_then(|cl| st.env.local_expr.get(&cl).cloned());
+            let mut eval_st = st;
+            let Some(next_cond_raw) =
+                self.eval_header_cond(&lp.header_blocks, lp.body_start, &mut eval_st)
+            else {
+                self.truncated = true;
+                return;
+            };
+            let next_cond = if lp.header_is_positive_lt
+                && !lp.bound_mutated
+                && let (Some(np), Some(b_head)) = (&next_pos_opt, &lp.bound_smt_at_head)
             {
-                let mut cont_st = st.clone();
+                format!("(< {np} {b_head})")
+            } else if lp.header_is_positive_lt
+                && let (Some(np), Some(bl)) = (&next_pos_opt, lp.bound_loc)
+                && let Some(nb) = eval_st.env.local_expr.get(&bl)
+            {
+                format!("(< {np} {nb})")
+            } else {
+                next_cond_raw
+            };
+
+            // Branch A: Continuing iteration (`next_cond` holds) -> verify every active
+            // auto-invariant candidate under `self.opts.strict`.
+            {
+                let mut cont_st = eval_st.clone();
                 cont_st.facts.push(next_cond.clone());
 
-                // A1. Cursor lower-bound candidate (`c_entry <= next_pos`) — fixes GPT-6 P0-1!
+                // A1. Cursor lower-bound candidate (`c_entry <= next_pos`).
                 if let Some(c_entry) = &lp.cursor_lb {
                     if let Some(np) = &next_pos_opt {
                         let ob = format!(
@@ -480,7 +484,7 @@ impl<'a> UnifiedExecutor<'a> {
 
             // Branch B: Loop terminates (`¬next_cond`) -> collect exit state for Step 5!
             {
-                let mut exit_st = st;
+                let mut exit_st = eval_st;
                 exit_st.facts.push(format!("(not {next_cond})"));
                 if lp.header_is_positive_lt
                     && !lp.bound_mutated
@@ -521,46 +525,55 @@ impl<'a> UnifiedExecutor<'a> {
         let blk = &self.func.body.blocks[bi];
         for (ii, inst) in blk.instructions.iter().enumerate() {
             self.check_anchored_inline_stmts(bi, ii, &mut st);
-            if let InstructionKind::Assign { dest, value } = &inst.kind {
-                self.check_arith_no_trap_inst(bi, ii, dest, value, &st);
-                if let Some(dl) = dest.as_local() {
-                    if let Rvalue::Unary {
-                        op: UnOp::Not,
-                        operand: Operand::Copy(p) | Operand::Move(p),
-                    } = value
-                        && let Some(sl) = p.as_local()
-                    {
-                        st.neg_of_local.insert(dl, sl);
-                    } else {
-                        st.neg_of_local.remove(&dl);
+            match &inst.kind {
+                InstructionKind::Assign { dest, value } => {
+                    self.check_arith_no_trap_inst(bi, ii, dest, value, &st);
+                    if let Some(dl) = dest.as_local() {
+                        if let Rvalue::Unary {
+                            op: UnOp::Not,
+                            operand: Operand::Copy(p) | Operand::Move(p),
+                        } = value
+                            && let Some(sl) = p.as_local()
+                        {
+                            st.neg_of_local.insert(dl, sl);
+                        } else {
+                            st.neg_of_local.remove(&dl);
+                        }
+                        if let Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) = value
+                            && let Some(sl) = p.as_local()
+                        {
+                            if let Some(&ls) = st.len_of_slot.get(&sl) {
+                                st.len_of_slot.insert(dl, ls);
+                            }
+                            if let Some(sv) = st.slice_vec_info.get(&sl).cloned() {
+                                st.slice_vec_info.insert(dl, sv);
+                            }
+                            if st.cancel_check_locals.contains(&sl) {
+                                st.cancel_check_locals.insert(dl);
+                            }
+                            if let Some(ga) = st.guard_check_locals.get(&sl).cloned() {
+                                st.guard_check_locals.insert(dl, ga);
+                            }
+                            if st.cb_result_locals.contains(&sl) {
+                                st.cb_result_locals.insert(dl);
+                            }
+                        }
                     }
-                    if let Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) = value
-                        && let Some(sl) = p.as_local()
+                    st.env.step_assign(dest, value);
+                    if matches!(value, Rvalue::Len(_))
+                        && let Some(l) = dest.as_local()
+                        && let Some(sym) = st.env.local_expr.get(&l)
                     {
-                        if let Some(&ls) = st.len_of_slot.get(&sl) {
-                            st.len_of_slot.insert(dl, ls);
-                        }
-                        if let Some(sv) = st.slice_vec_info.get(&sl).cloned() {
-                            st.slice_vec_info.insert(dl, sv);
-                        }
-                        if st.cancel_check_locals.contains(&sl) {
-                            st.cancel_check_locals.insert(dl);
-                        }
-                        if let Some(ga) = st.guard_check_locals.get(&sl).cloned() {
-                            st.guard_check_locals.insert(dl, ga);
-                        }
-                        if st.cb_result_locals.contains(&sl) {
-                            st.cb_result_locals.insert(dl);
-                        }
+                        st.facts.push(format!("(>= {sym} 0)"));
                     }
                 }
-                st.env.step_assign(dest, value);
-                if matches!(value, Rvalue::Len(_))
-                    && let Some(l) = dest.as_local()
-                    && let Some(sym) = st.env.local_expr.get(&l)
-                {
-                    st.facts.push(format!("(>= {sym} 0)"));
+                InstructionKind::Replace { place, value, old } => {
+                    st.env.step_replace(place, value, *old);
                 }
+                InstructionKind::Swap { left, right } => {
+                    st.env.step_swap(left, right);
+                }
+                _ => {}
             }
             if inst.kind.effects().contains(Effect::Suspend) {
                 self.apply_suspend_havoc(&mut st);
@@ -987,54 +1000,25 @@ impl<'a> UnifiedExecutor<'a> {
                             }
                         }
                         if !handled {
-                            // Precisely havoc ONLY the fields of each `&mut` struct arg that
-                            // `callee` transitively writes (falling back to full havoc if opaque).
-                            for (ai, a) in args.iter().enumerate() {
-                                if let Operand::Copy(p) | Operand::Move(p) = a
-                                    && let Some(r) = st.env.resolve_struct_base(p)
-                                    && matches!(
-                                        self.func
-                                            .body
-                                            .locals
-                                            .get(r.index())
-                                            .and_then(|l| self.ir.tys.get(l.ty)),
-                                        Some(TyKind::Ref {
-                                            mutability: zil_ir::body::Mutability::Exclusive,
-                                            ..
-                                        })
-                                    )
-                                {
-                                    if let Some(written) =
-                                        callee_param_written_fields(self.ir, *fid, ai, 0)
-                                    {
-                                        for fi in written {
-                                            st.env.havoc_field(r, fi);
-                                        }
-                                    } else {
-                                        st.env.havoc_all_fields_of(r);
-                                    }
-                                }
-                            }
-                            if let Some(dl) = dest.as_local() {
-                                st.env.fresh_sym_for_local(dl);
-                            }
+                            self.havoc_mutable_call_args(callee, args, &mut st);
+                            self.havoc_call_dest(dest, &mut st);
                         }
                     }
                     _ if (0..self.work.protocols.len())
                         .any(|pi| self.is_guard_cb_call(pi, callee, &st.env)) =>
                     {
-                        if let Some(dl) = dest.as_local() {
-                            st.env.fresh_sym_for_local(dl);
-                            if let Some(a0) = args.first() {
-                                let ga = st.env.operand_smt(a0);
-                                st.guard_check_locals.insert(dl, ga);
-                            }
+                        self.havoc_mutable_call_args(callee, args, &mut st);
+                        self.havoc_call_dest(dest, &mut st);
+                        if let Some(dl) = dest.as_local()
+                            && let Some(a0) = args.first()
+                        {
+                            let ga = st.env.operand_smt(a0);
+                            st.guard_check_locals.insert(dl, ga);
                         }
                     }
                     _ => {
-                        if let Some(dl) = dest.as_local() {
-                            st.env.fresh_sym_for_local(dl);
-                        }
+                        self.havoc_mutable_call_args(callee, args, &mut st);
+                        self.havoc_call_dest(dest, &mut st);
                     }
                 }
                 if is_susp {
@@ -1399,7 +1383,7 @@ pub fn verify_module_unified_spec(
             }
         }
 
-        // Validate and bind EVERY `ensures <cb> satisfies <Proto>(...)` (Issue ⑧ strict callable check!).
+        // Validate and bind EVERY `ensures <cb> satisfies <Proto>(...)` with strict callable check.
         for cl in &sp.clauses {
             let FormalClause::Satisfies {
                 target: cb_name,
@@ -1458,8 +1442,8 @@ pub fn verify_module_unified_spec(
                 .map(|h| h.callee.as_str())
                 .collect();
 
-            // Issue ⑧: Strictly check that `cb_name` is a CALLABLE parameter or IR function
-            // (NEVER a plain `i64`/`bool`/struct!) and matches `after` handler arity!
+            // Strictly check that `cb_name` is a callable parameter or IR function
+            // (never a plain `i64`/`bool`/struct) and matches `after` handler arity.
             let param_match = func
                 .body
                 .locals

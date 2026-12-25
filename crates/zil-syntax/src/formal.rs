@@ -14,7 +14,7 @@
 use crate::ast::{
     self, Aggregate, Argument, Block, EnumDecl, Expr, ExprKind, Field, Function, FunctionBody,
     ImplBlock, Item, ItemKind, MetaItem, MetaStatement, Module, Param, RecordField, Stmt, StmtKind,
-    TraitDecl,
+    TraitDecl, Variant, VariantFields,
 };
 use zil_base::Span;
 
@@ -470,7 +470,38 @@ fn strip_aggregate(a: &Aggregate) -> Aggregate {
 }
 
 fn strip_enum(e: &EnumDecl) -> EnumDecl {
-    e.clone()
+    let variants = e
+        .variants
+        .iter()
+        .map(|v| Variant {
+            name: v.name.clone(),
+            fields: match &v.fields {
+                VariantFields::Unit => VariantFields::Unit,
+                VariantFields::Tuple(ts) => VariantFields::Tuple(ts.clone()),
+                VariantFields::Record(fs) => VariantFields::Record(
+                    fs.iter()
+                        .filter(|f| !f.ghost)
+                        .map(|f| Field {
+                            name: f.name.clone(),
+                            ty: f.ty.clone(),
+                            default: f.default.as_ref().map(strip_expr),
+                            public: f.public,
+                            ghost: false,
+                            attributes: f.attributes.clone(),
+                            span: f.span,
+                        })
+                        .collect(),
+                ),
+            },
+            attributes: v.attributes.clone(),
+            span: v.span,
+        })
+        .collect();
+    EnumDecl {
+        name: e.name.clone(),
+        generics: e.generics.clone(),
+        variants,
+    }
 }
 
 fn strip_trait(t: &TraitDecl) -> TraitDecl {

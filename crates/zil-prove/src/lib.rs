@@ -217,6 +217,23 @@ pub fn prove_program(
         spec.merge_from(mod_spec);
     }
 
+    for (ci, reason) in spec.merge_collisions.iter().enumerate() {
+        let ob = format!("spec_collision::{module_name}::{ci}");
+        ledger.record_obligation(
+            ob.clone(),
+            "spec-lower",
+            ObligationStatus::Failed,
+            reason.clone(),
+            None,
+        );
+        ledger.failures.push(FailureRecord {
+            obligation: ob,
+            phase: "spec-lower".to_owned(),
+            reason: reason.clone(),
+            counterexample: None,
+        });
+    }
+
     // 1b. Pre-register EVERY parsed formal obligation from SpecIR as `Unproved` BEFORE any
     //     verifier runs so NO formal clause or inline statement can ever be silently dropped!
     preregister_spec_obligations(&spec, &mut ledger);

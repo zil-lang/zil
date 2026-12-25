@@ -921,7 +921,7 @@ fn run_prove_cli(_args: &[String], json: bool) -> ExitCode {
     } else {
         eprintln!("error[{}]: {}", diag.code, diag.message);
     }
-    ExitCode::from(1)
+    ExitCode::from(3)
 }
 
 #[cfg(feature = "formal")]
