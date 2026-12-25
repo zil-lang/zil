@@ -267,6 +267,16 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 )
             }
             ast::StmtKind::XorAssign { target, value } => {
+                if let ast::ExprKind::OptionalChain { expr, postfix } = &target.kind {
+                    let assigned = self.infer_optional_chain_assign(
+                        expr,
+                        postfix,
+                        Some(BinOp::BitXor),
+                        value,
+                        span,
+                    );
+                    return Some(Stmt::Expr(assigned));
+                }
                 let place = self.infer(target);
                 let place = self.scalar_compound_target(place);
                 self.check_assignable(&place);
@@ -562,9 +572,27 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             } => self
                 .callee_must_use(then)
                 .or_else(|| otherwise.as_deref().and_then(|o| self.callee_must_use(o))),
-            ExprKind::Match { arms, .. } => {
-                arms.iter().find_map(|arm| self.callee_must_use(&arm.body))
-            }
+            ExprKind::Match { scrutinee, arms } => arms
+                .iter()
+                .find_map(|arm| self.callee_must_use(&arm.body))
+                .or_else(|| {
+                    let forwards = arms.iter().any(|arm| {
+                        Self::pat_single_binding(&arm.pattern)
+                            .is_some_and(|b| Self::expr_forwards_local(&arm.body, b))
+                    });
+                    if forwards {
+                        self.callee_must_use(scrutinee)
+                    } else {
+                        None
+                    }
+                }),
+            ExprKind::Adt {
+                adt: AdtRef(0),
+                variant: 1,
+                fields,
+                ..
+            } if fields.len() == 1 => self.callee_must_use(&fields[0]),
+            ExprKind::ErrorInject { ok: true, value } => self.callee_must_use(value),
             ExprKind::Select { arms } => arms
                 .iter()
                 .find_map(|arm| self.callee_must_use(&arm.handler)),
@@ -635,6 +663,46 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ExprKind::Swap { .. }
             | ExprKind::Replace { .. }
             | ExprKind::Trap => None,
+        }
+    }
+
+    fn pat_single_binding(pat: &Pat) -> Option<LocalId> {
+        match &pat.kind {
+            PatKind::Binding(id) => Some(*id),
+            PatKind::Adt {
+                adt: AdtRef(0),
+                variant: 1,
+                fields,
+                ..
+            } if fields.len() == 1 => Self::pat_single_binding(&fields[0]),
+            PatKind::ErrorArm { ok: true, inner } => Self::pat_single_binding(inner),
+            PatKind::Wild
+            | PatKind::RefBinding { .. }
+            | PatKind::Deref(_)
+            | PatKind::Lit(_)
+            | PatKind::Tuple(_)
+            | PatKind::Adt { .. }
+            | PatKind::UnionArm { .. }
+            | PatKind::ErrorArm { ok: false, .. } => None,
+        }
+    }
+
+    fn expr_forwards_local(expr: &Expr, target: LocalId) -> bool {
+        if let ExprKind::Local(id) = &expr.kind {
+            *id == target
+        } else if let ExprKind::Adt {
+            adt: AdtRef(0),
+            variant: 1,
+            fields,
+            ..
+        } = &expr.kind
+            && fields.len() == 1
+        {
+            Self::expr_forwards_local(&fields[0], target)
+        } else if let ExprKind::ErrorInject { ok: true, value } = &expr.kind {
+            Self::expr_forwards_local(value, target)
+        } else {
+            false
         }
     }
 

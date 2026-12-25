@@ -470,14 +470,26 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             _ => None,
         };
         let mut frames: Vec<ChainFrame> = Vec::with_capacity(segments.len());
+        let mut hidden_restores: Vec<(String, Option<LocalId>)> = Vec::with_capacity(segments.len());
         let mut saw_opt = false;
         let mut err_tys: Vec<Ty> = Vec::new();
         let mut cur_expr = self.infer(base_ast);
 
-        for (seg_idx, seg) in segments.iter().enumerate() {
+        let restore_hidden = |this: &mut Self, restores: Vec<(String, Option<LocalId>)>| {
+            for (k, prev) in restores.into_iter().rev() {
+                if let Some(old) = prev {
+                    this.hidden_pipe_locals.insert(k, old);
+                } else {
+                    this.hidden_pipe_locals.remove(&k);
+                }
+            }
+        };
+
+        for seg in &segments {
             let step_span = cur_expr.span;
             let mut scrut = cur_expr;
             let mut ref_mut: Option<bool> = None;
+            let mut local_mut = false;
             let mut scrut_ty = self.types.shallow(scrut.ty);
             if let TyData::Ref {
                 mutable, pointee, ..
@@ -497,28 +509,37 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     ref_mut = Some(mutable);
                 }
             }
+            // Extract inner unwrapped payload for borrow-chain & conditional-call mode checks.
+            let inner_payload_ty: Option<Ty> = match self.types.data(scrut_ty).clone() {
+                TyData::Adt {
+                    adt: AdtRef(0),
+                    args,
+                    ..
+                } if args.len() == 1 => Some(self.types.shallow(args[0])),
+                TyData::ErrorUnion { ok, .. } => {
+                    let ok_s = self.types.shallow(ok);
+                    if let TyData::Adt {
+                        adt: AdtRef(0),
+                        args,
+                        ..
+                    } = self.types.data(ok_s).clone()
+                        && args.len() == 1
+                    {
+                        Some(self.types.shallow(args[0]))
+                    } else {
+                        Some(ok_s)
+                    }
+                }
+                _ => None,
+            };
             // When the chain projects a borrow/raw-addr (`a?.x^`, `a?.x~`), borrow real storage
             // from place scrutinees instead of moving into a temporary copy.
             if ref_mut.is_none()
                 && let Some(want_mut) = borrow_chain_mode
                 && is_place(&scrut.kind)
-                && matches!(
-                    self.types.data(scrut_ty),
-                    TyData::Adt { adt: AdtRef(0), .. } | TyData::ErrorUnion { .. }
-                )
+                && let Some(inner_pt) = inner_payload_ty
             {
-                let inner_is_ref = if let TyData::Adt { args, .. } = self.types.data(scrut_ty)
-                    && args.len() == 1
-                {
-                    matches!(
-                        self.types.data(self.types.shallow(args[0])),
-                        TyData::Ref { .. }
-                    )
-                } else if let TyData::ErrorUnion { ok, .. } = self.types.data(scrut_ty) {
-                    matches!(self.types.data(self.types.shallow(*ok)), TyData::Ref { .. })
-                } else {
-                    false
-                };
+                let inner_is_ref = matches!(self.types.data(inner_pt), TyData::Ref { .. });
                 if !inner_is_ref {
                     if want_mut {
                         self.check_mutable_place(&scrut, "borrowed exclusively");
@@ -526,9 +547,33 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     ref_mut = Some(want_mut);
                 }
             }
-            let bind_name = format!("__chain_v_{seg_idx}");
+            // When a segment invokes a conditional callable `cb?(args)` on an `Fn~` or `Fn^`
+            // payload, borrow place scrutinees in-place (enforcing `var` for `Fn~`) or allow
+            // mutable temp locals for rvalue `Fn~` callables.
+            if ref_mut.is_none()
+                && matches!(seg.first(), Some(ast::ChainStep::Call { .. }))
+                && let Some(inner_pt) = inner_payload_ty
+                && let Some((kind, _, _, _)) = self.callable_view(inner_pt)
+            {
+                match kind {
+                    ClosureKind::FnMut => {
+                        if is_place(&scrut.kind) {
+                            self.check_mutable_place(&scrut, "called as a mutable closure");
+                            ref_mut = Some(true);
+                        } else {
+                            local_mut = true;
+                        }
+                    }
+                    ClosureKind::Fn => {
+                        if is_place(&scrut.kind) {
+                            ref_mut = Some(false);
+                        }
+                    }
+                    ClosureKind::FnOnce => {}
+                }
+            }
             let scrut_data = self.types.data(scrut_ty).clone();
-            let (frame, bind_ty) = if let TyData::Adt {
+            let (frame, bind_name) = if let TyData::Adt {
                 adt: AdtRef(0),
                 ref args,
                 ..
@@ -545,8 +590,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     }),
                     None => payload_ty,
                 };
-                self.scopes.push(Vec::new());
-                let local = self.declare(&bind_name, bty, false, step_span);
+                let local = self.declare_hidden("__chain_v", bty, local_mut, step_span);
+                let bind_name = format!("\0chain_v_{}", local.0);
+                let prev = self.hidden_pipe_locals.insert(bind_name.clone(), local);
+                hidden_restores.push((bind_name.clone(), prev));
                 (
                     ChainFrame::Opt {
                         scrut,
@@ -557,7 +604,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         local,
                         span: step_span,
                     },
-                    bty,
+                    bind_name,
                 )
             } else if let TyData::ErrorUnion { ok, err } = scrut_data {
                 err_tys.push(err);
@@ -579,8 +626,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         }),
                         None => payload_ty,
                     };
-                    self.scopes.push(Vec::new());
-                    let local = self.declare(&bind_name, bty, false, step_span);
+                    let local = self.declare_hidden("__chain_v", bty, local_mut, step_span);
+                    let bind_name = format!("\0chain_v_{}", local.0);
+                    let prev = self.hidden_pipe_locals.insert(bind_name.clone(), local);
+                    hidden_restores.push((bind_name.clone(), prev));
                     (
                         ChainFrame::ErrOpt {
                             scrut,
@@ -593,7 +642,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             local,
                             span: step_span,
                         },
-                        bty,
+                        bind_name,
                     )
                 } else {
                     let bty = match ref_mut {
@@ -604,8 +653,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         }),
                         None => ok_s,
                     };
-                    self.scopes.push(Vec::new());
-                    let local = self.declare(&bind_name, bty, false, step_span);
+                    let local = self.declare_hidden("__chain_v", bty, local_mut, step_span);
+                    let bind_name = format!("\0chain_v_{}", local.0);
+                    let prev = self.hidden_pipe_locals.insert(bind_name.clone(), local);
+                    hidden_restores.push((bind_name.clone(), prev));
                     (
                         ChainFrame::Err {
                             scrut,
@@ -616,13 +667,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             local,
                             span: step_span,
                         },
-                        bty,
+                        bind_name,
                     )
                 }
             } else if matches!(scrut_data, TyData::Error) {
-                for _ in 0..frames.len() {
-                    self.scopes.pop();
-                }
+                restore_hidden(self, hidden_restores);
                 return self.err_expr(span);
             } else {
                 self.error(
@@ -630,21 +679,16 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     step_span,
                     "optional chaining requires an optional `T?` or error union `T!E` operand",
                 );
-                for _ in 0..frames.len() {
-                    self.scopes.pop();
-                }
+                restore_hidden(self, hidden_restores);
                 return self.err_expr(span);
             };
-            let _ = bind_ty;
             frames.push(frame);
             let seg_ast = Self::build_chain_segment_ast(&bind_name, seg, step_span);
             cur_expr = self.infer(&seg_ast);
         }
 
-        // Pop all chain binding scopes now that all segments have been inferred.
-        for _ in 0..frames.len() {
-            self.scopes.pop();
-        }
+        // Remove all hidden chain bindings now that all segments have been inferred.
+        restore_hidden(self, hidden_restores);
 
         // Statically flatten leaf Option / ErrorUnion layers ONLY (never peel TyData::Param).
         enum LeafKind {
@@ -1329,8 +1373,18 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
 
         let mut frames: Vec<AssignFrame> = Vec::with_capacity(segments.len());
+        let mut hidden_restores: Vec<(String, Option<LocalId>)> = Vec::with_capacity(segments.len());
+        let restore_hidden = |this: &mut Self, restores: Vec<(String, Option<LocalId>)>| {
+            for (k, prev) in restores.into_iter().rev() {
+                if let Some(old) = prev {
+                    this.hidden_pipe_locals.insert(k, old);
+                } else {
+                    this.hidden_pipe_locals.remove(&k);
+                }
+            }
+        };
         let mut cur_place = self.infer(base_ast);
-        for (seg_idx, seg) in segments.iter().enumerate() {
+        for seg in &segments {
             let fspan = cur_place.span;
             let cur_deref = self.auto_deref(cur_place);
             let scrut_ty = self.types.shallow(cur_deref.ty);
@@ -1347,15 +1401,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         "optional assignment target requires an optional `T?` intermediate value",
                     );
                 }
-                for _ in 0..frames.len() {
-                    self.scopes.pop();
-                }
+                restore_hidden(self, hidden_restores);
                 return self.err_expr(span);
             };
             if args.len() != 1 {
-                for _ in 0..frames.len() {
-                    self.scopes.pop();
-                }
+                restore_hidden(self, hidden_restores);
                 return self.err_expr(span);
             }
             let payload_ty = args[0];
@@ -1377,9 +1427,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     true,
                 )
             };
-            let bind_name = format!("__chain_assign_{seg_idx}");
-            self.scopes.push(Vec::new());
-            let local = self.declare(&bind_name, bind_ty, false, fspan);
+            let local = self.declare_hidden("__chain_assign", bind_ty, false, fspan);
+            let bind_name = format!("\0chain_assign_{}", local.0);
+            let prev = self.hidden_pipe_locals.insert(bind_name.clone(), local);
+            hidden_restores.push((bind_name.clone(), prev));
             let _ = use_mut_ref_pat;
             frames.push(AssignFrame {
                 scrut: cur_deref,
@@ -1409,9 +1460,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             self.coerce(&v, cur_place.ty, value.span);
             v
         };
-        for _ in 0..frames.len() {
-            self.scopes.pop();
-        }
+        restore_hidden(self, hidden_restores);
         let mut body = Expr {
             kind: ExprKind::Assign {
                 place: Box::new(cur_place),
