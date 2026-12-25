@@ -116,6 +116,8 @@ pub struct EffectiveAdtSig {
     pub type_variances: Vec<Variance>,
     pub region_variances: Vec<Variance>,
     pub public_fields: Vec<(String, String)>,
+    /// Structural canonical type-tree digests parallel to `public_fields`.
+    pub public_field_type_digests: Vec<Fingerprint>,
     /// Public fields referenced as borrow sources (`T^pub_f` / `T~pub_f`) by
     /// private fields of this struct, with `true` if any private field takes an
     /// exclusive borrow (`§7.3, §12 L528–L529`).
@@ -181,7 +183,9 @@ pub enum EffectiveCallableKind {
 pub struct EffectiveCallableBound {
     pub kind: EffectiveCallableKind,
     pub params: Vec<String>,
+    pub param_type_digests: Vec<Fingerprint>,
     pub result: String,
+    pub result_type_digest: Fingerprint,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -191,9 +195,12 @@ pub struct EffectiveGenericBound {
     pub send: bool,
     pub share: bool,
     pub const_ty: Option<String>,
+    pub const_ty_digest: Option<Fingerprint>,
     pub callable: Option<EffectiveCallableBound>,
     /// Canonical trait bounds (sorted and deduplicated, module-qualified).
     pub traits: Vec<String>,
+    /// Sorted structural digests of canonical trait bounds.
+    pub trait_digests: Vec<Fingerprint>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -203,8 +210,10 @@ pub struct EffectiveFnSig {
     pub region_params: usize,
     pub param_names: Vec<String>,
     pub param_types: Vec<String>,
+    pub param_type_digests: Vec<Fingerprint>,
     pub param_is_exclusive_ref: Vec<bool>,
     pub result_type: String,
+    pub result_type_digest: Fingerprint,
     /// Positional generic parameter bounds (covering both named `<T: ...>` and anonymous `#Trait`).
     pub generic_bounds: Vec<EffectiveGenericBound>,
     /// Declared capability bounds for opaque `#Trait` / `#Fn...` return types.
@@ -234,10 +243,14 @@ pub struct EffectiveTraitSig {
     pub method_scope_contracts: BTreeMap<String, Vec<EffectiveScopePerm>>,
     /// Map from trait method name to optional `#[must_use]` policy.
     pub method_must_use: BTreeMap<String, Option<Option<String>>>,
-    /// Map from trait method name to canonical resolved parameter types.
+    /// Map from trait method name to canonical resolved parameter types (display).
     pub method_param_types: BTreeMap<String, Vec<String>>,
-    /// Map from trait method name to canonical resolved result type.
+    /// Map from trait method name to structural canonical parameter type digests.
+    pub method_param_type_digests: BTreeMap<String, Vec<Fingerprint>>,
+    /// Map from trait method name to canonical resolved result type (display).
     pub method_result_types: BTreeMap<String, String>,
+    /// Map from trait method name to structural canonical result type digest.
+    pub method_result_type_digests: BTreeMap<String, Fingerprint>,
 }
 
 /// Compiler-resolved declaration signature keyed by AST declaration span
@@ -250,8 +263,10 @@ pub struct ResolvedDeclSig {
     pub canonical_name: String,
     pub param_names: Vec<String>,
     pub param_types: Vec<String>,
+    pub param_type_digests: Vec<Fingerprint>,
     pub param_is_exclusive_ref: Vec<bool>,
     pub result_type: String,
+    pub result_type_digest: Fingerprint,
     pub requires_trust: bool,
     pub is_public_trait_impl: bool,
 }
@@ -335,7 +350,7 @@ impl EffectiveModuleSignature {
     /// preserve all derived facts (`zil_scope.md §7.3, §12 L520`).
     pub fn fingerprint(&self) -> Fingerprint {
         let mut h = FingerprintBuilder::new();
-        h.update(b"zil-effective-sig-v1\0");
+        h.update(b"zil-effective-sig-v2\0");
         hash_str(&mut h, &self.module_path);
         let hash_generic_bound = |h: &mut FingerprintBuilder, gb: &EffectiveGenericBound| {
             h.update(&[
@@ -344,11 +359,11 @@ impl EffectiveModuleSignature {
                 u8::from(gb.send),
                 u8::from(gb.share),
             ]);
-            match &gb.const_ty {
+            match &gb.const_ty_digest {
                 None => h.update(&[0]),
                 Some(ct) => {
                     h.update(&[1]);
-                    hash_str(h, ct);
+                    h.update(&ct.0);
                 }
             }
             match &gb.callable {
@@ -361,16 +376,16 @@ impl EffectiveModuleSignature {
                         EffectiveCallableKind::Shared => 2u8,
                     };
                     h.update(&[kind_tag]);
-                    h.update(&(cb.params.len() as u64).to_le_bytes());
-                    for cp in &cb.params {
-                        hash_str(h, cp);
+                    h.update(&(cb.param_type_digests.len() as u64).to_le_bytes());
+                    for cp in &cb.param_type_digests {
+                        h.update(&cp.0);
                     }
-                    hash_str(h, &cb.result);
+                    h.update(&cb.result_type_digest.0);
                 }
             }
-            h.update(&(gb.traits.len() as u64).to_le_bytes());
-            for tr in &gb.traits {
-                hash_str(h, tr);
+            h.update(&(gb.trait_digests.len() as u64).to_le_bytes());
+            for tr in &gb.trait_digests {
+                h.update(&tr.0);
             }
         };
         let hash_scope_perm = |h: &mut FingerprintBuilder, c: &EffectiveScopePerm| {
@@ -430,9 +445,13 @@ impl EffectiveModuleSignature {
                 h.update(&[v.tag()]);
             }
             h.update(&(adt.public_fields.len() as u64).to_le_bytes());
-            for (fname, fty) in &adt.public_fields {
+            for ((fname, _), fdig) in adt
+                .public_fields
+                .iter()
+                .zip(adt.public_field_type_digests.iter())
+            {
                 hash_str(&mut h, fname);
-                hash_str(&mut h, fty);
+                h.update(&fdig.0);
             }
             h.update(&(adt.private_borrows_of_public.len() as u64).to_le_bytes());
             for (fname, &excl) in &adt.private_borrows_of_public {
@@ -455,11 +474,11 @@ impl EffectiveModuleSignature {
             hash_str(&mut h, &func.name);
             h.update(&(func.type_params as u64).to_le_bytes());
             h.update(&(func.region_params as u64).to_le_bytes());
-            h.update(&(func.param_types.len() as u64).to_le_bytes());
-            for p in &func.param_types {
-                hash_str(&mut h, p);
+            h.update(&(func.param_type_digests.len() as u64).to_le_bytes());
+            for pd in &func.param_type_digests {
+                h.update(&pd.0);
             }
-            hash_str(&mut h, &func.result_type);
+            h.update(&func.result_type_digest.0);
             h.update(&(func.generic_bounds.len() as u64).to_le_bytes());
             for gb in &func.generic_bounds {
                 hash_generic_bound(&mut h, gb);
@@ -592,18 +611,18 @@ impl EffectiveModuleSignature {
                 hash_str(&mut h, mname);
                 hash_must_use(&mut h, mu);
             }
-            h.update(&(tr.method_param_types.len() as u64).to_le_bytes());
-            for (mname, pts) in &tr.method_param_types {
+            h.update(&(tr.method_param_type_digests.len() as u64).to_le_bytes());
+            for (mname, pds) in &tr.method_param_type_digests {
                 hash_str(&mut h, mname);
-                h.update(&(pts.len() as u64).to_le_bytes());
-                for pt in pts {
-                    hash_str(&mut h, pt);
+                h.update(&(pds.len() as u64).to_le_bytes());
+                for pd in pds {
+                    h.update(&pd.0);
                 }
             }
-            h.update(&(tr.method_result_types.len() as u64).to_le_bytes());
-            for (mname, rty) in &tr.method_result_types {
+            h.update(&(tr.method_result_type_digests.len() as u64).to_le_bytes());
+            for (mname, rdig) in &tr.method_result_type_digests {
                 hash_str(&mut h, mname);
-                hash_str(&mut h, rty);
+                h.update(&rdig.0);
             }
         }
         h.digest()
@@ -757,25 +776,20 @@ pub fn extract_effective_signature(
             }
         }
 
-        let public_fields = if adt.kind == AdtKind::Enum {
-            Vec::new()
-        } else {
-            adt.variants
-                .first()
-                .map(|v| {
-                    v.fields
-                        .iter()
-                        .filter(|f| f.public)
-                        .map(|f| {
-                            (
-                                f.name.clone(),
-                                format_ty_canonical(f.ty, &collected, &types),
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
+        let mut public_fields = Vec::new();
+        let mut public_field_type_digests = Vec::new();
+        if adt.kind != AdtKind::Enum
+            && let Some(v) = adt.variants.first()
+        {
+            for f in v.fields.iter().filter(|f| f.public) {
+                let norm_fty = collected.normalize_ty(f.ty, &mut types);
+                public_fields.push((
+                    f.name.clone(),
+                    format_ty_canonical(norm_fty, &collected, &types),
+                ));
+                public_field_type_digests.push(canonical_ty_digest(norm_fty, &collected, &types));
+            }
+        }
 
         let mut drop_contracts = Vec::new();
         for fdecl in &collected.fns {
@@ -794,7 +808,7 @@ pub fn extract_effective_signature(
         let generic_bounds: Vec<EffectiveGenericBound> = adt
             .generic_bounds
             .iter()
-            .map(|g| extract_generic_bound(g, &collected, &types))
+            .map(|g| extract_generic_bound(g, &collected, &mut types))
             .collect();
 
         adts.insert(
@@ -811,6 +825,7 @@ pub fn extract_effective_signature(
                 type_variances,
                 region_variances,
                 public_fields,
+                public_field_type_digests,
                 private_borrows_of_public,
                 drop_contracts,
                 generic_bounds,
@@ -918,6 +933,10 @@ pub fn extract_effective_signature(
             .iter()
             .map(|&t| format_ty_canonical(t, &collected, &types))
             .collect();
+        let param_type_digests: Vec<Fingerprint> = norm_param_tys
+            .iter()
+            .map(|&t| canonical_ty_digest(t, &collected, &types))
+            .collect();
         let param_is_exclusive_ref: Vec<bool> = norm_param_tys
             .iter()
             .map(|&t| {
@@ -929,36 +948,51 @@ pub fn extract_effective_signature(
             .collect();
         let norm_result = collected.normalize_ty(fdecl.result, &mut types);
         let result_type = format_ty_canonical(norm_result, &collected, &types);
+        let result_type_digest = canonical_ty_digest(norm_result, &collected, &types);
         let generic_bounds: Vec<EffectiveGenericBound> = fdecl
             .generics
             .iter()
-            .map(|g| extract_generic_bound(g, &collected, &types))
+            .map(|g| extract_generic_bound(g, &collected, &mut types))
             .collect();
         let opaque_return_bounds = match types.data(fdecl.result).clone() {
             TyData::OpaqueReturn { owner, owner_args } => collected
                 .opaque_return_bounds(owner, &owner_args, &mut types)
-                .map(|g| extract_generic_bound(&g, &collected, &types)),
+                .map(|g| extract_generic_bound(&g, &collected, &mut types)),
             TyData::ImplCallable {
                 kind,
                 params,
                 result,
                 ..
-            } => Some(EffectiveGenericBound {
-                copy: false,
-                maybe_linear: false,
-                send: false,
-                share: false,
-                const_ty: None,
-                callable: Some(EffectiveCallableBound {
-                    kind: callable_kind_rank(kind),
-                    params: params
-                        .iter()
-                        .map(|p| format_ty_canonical(*p, &collected, &types))
-                        .collect(),
-                    result: format_ty_canonical(result, &collected, &types),
-                }),
-                traits: Vec::new(),
-            }),
+            } => {
+                let norm_ps: Vec<Ty> = params
+                    .iter()
+                    .map(|&p| collected.normalize_ty(p, &mut types))
+                    .collect();
+                let norm_r = collected.normalize_ty(result, &mut types);
+                Some(EffectiveGenericBound {
+                    copy: false,
+                    maybe_linear: false,
+                    send: false,
+                    share: false,
+                    const_ty: None,
+                    const_ty_digest: None,
+                    callable: Some(EffectiveCallableBound {
+                        kind: callable_kind_rank(kind),
+                        params: norm_ps
+                            .iter()
+                            .map(|&p| format_ty_canonical(p, &collected, &types))
+                            .collect(),
+                        param_type_digests: norm_ps
+                            .iter()
+                            .map(|&p| canonical_ty_digest(p, &collected, &types))
+                            .collect(),
+                        result: format_ty_canonical(norm_r, &collected, &types),
+                        result_type_digest: canonical_ty_digest(norm_r, &collected, &types),
+                    }),
+                    traits: Vec::new(),
+                    trait_digests: Vec::new(),
+                })
+            }
             TyData::Unit
             | TyData::Bool
             | TyData::Never
@@ -1029,8 +1063,10 @@ pub fn extract_effective_signature(
                 region_params: fdecl.region_params.len(),
                 param_names,
                 param_types,
+                param_type_digests,
                 param_is_exclusive_ref,
                 result_type,
+                result_type_digest,
                 generic_bounds,
                 opaque_return_bounds,
                 receiver_contract,
@@ -1067,7 +1103,9 @@ pub fn extract_effective_signature(
             let mut method_scope_contracts = BTreeMap::new();
             let mut method_must_use = BTreeMap::new();
             let mut method_param_types = BTreeMap::new();
+            let mut method_param_type_digests = BTreeMap::new();
             let mut method_result_types = BTreeMap::new();
+            let mut method_result_type_digests = BTreeMap::new();
             for member in &tr.members {
                 if let ast::ItemKind::Function(f) = &member.kind {
                     let is_sync = f.with_contract.as_ref().is_some_and(|c| {
@@ -1131,6 +1169,10 @@ pub fn extract_effective_signature(
                             .iter()
                             .map(|&pt| format_ty_canonical(pt, &collected, &types))
                             .collect();
+                        let pdigs: Vec<Fingerprint> = norm_params
+                            .iter()
+                            .map(|&pt| canonical_ty_digest(pt, &collected, &types))
+                            .collect();
                         let pexcl: Vec<bool> = norm_params
                             .iter()
                             .map(|&pt| {
@@ -1142,16 +1184,21 @@ pub fn extract_effective_signature(
                             .collect();
                         let norm_res = collected.normalize_ty(tmd.result, &mut types);
                         let rty = format_ty_canonical(norm_res, &collected, &types);
+                        let rdig = canonical_ty_digest(norm_res, &collected, &types);
                         method_param_types.insert(f.name.clone(), ptys.clone());
+                        method_param_type_digests.insert(f.name.clone(), pdigs.clone());
                         method_result_types.insert(f.name.clone(), rty.clone());
+                        method_result_type_digests.insert(f.name.clone(), rdig);
                         resolved_decls.insert(
                             (f.span.start, f.span.end),
                             ResolvedDeclSig {
                                 canonical_name: format!("{}::{}", tr.name, f.name),
                                 param_names: f.params.iter().map(|p| p.name.clone()).collect(),
                                 param_types: ptys,
+                                param_type_digests: pdigs,
                                 param_is_exclusive_ref: pexcl,
                                 result_type: rty,
+                                result_type_digest: rdig,
                                 requires_trust: tmd.requires_trust,
                                 is_public_trait_impl: false,
                             },
@@ -1168,7 +1215,9 @@ pub fn extract_effective_signature(
                     method_scope_contracts,
                     method_must_use,
                     method_param_types,
+                    method_param_type_digests,
                     method_result_types,
+                    method_result_type_digests,
                 },
             );
         }
@@ -1198,6 +1247,10 @@ pub fn extract_effective_signature(
             .iter()
             .map(|&t| format_ty_canonical(t, &collected, &types))
             .collect();
+        let param_type_digests: Vec<Fingerprint> = norm_param_tys
+            .iter()
+            .map(|&t| canonical_ty_digest(t, &collected, &types))
+            .collect();
         let param_is_exclusive_ref: Vec<bool> = norm_param_tys
             .iter()
             .map(|&t| {
@@ -1209,6 +1262,7 @@ pub fn extract_effective_signature(
             .collect();
         let norm_res = collected.normalize_ty(fdecl.result, &mut types);
         let result_type = format_ty_canonical(norm_res, &collected, &types);
+        let result_type_digest = canonical_ty_digest(norm_res, &collected, &types);
 
         let (canonical_name, is_public_trait_impl) =
             if let Some(&imp_idx) = trait_impl_by_fn.get(&fidx) {
@@ -1298,8 +1352,10 @@ pub fn extract_effective_signature(
                 canonical_name,
                 param_names,
                 param_types,
+                param_type_digests,
                 param_is_exclusive_ref,
                 result_type,
+                result_type_digest,
                 requires_trust: fdecl.requires_trust,
                 is_public_trait_impl,
             },
@@ -1337,6 +1393,10 @@ pub fn extract_effective_signature(
                                     .iter()
                                     .map(|&pt| format_ty_canonical(pt, collected, types))
                                     .collect();
+                                let pdigs: Vec<Fingerprint> = norm_params
+                                    .iter()
+                                    .map(|&pt| canonical_ty_digest(pt, collected, types))
+                                    .collect();
                                 let pexcl: Vec<bool> = norm_params
                                     .iter()
                                     .map(|&pt| {
@@ -1348,6 +1408,7 @@ pub fn extract_effective_signature(
                                     .collect();
                                 let norm_res = collected.normalize_ty(tmd.result, types);
                                 let rty = format_ty_canonical(norm_res, collected, types);
+                                let rdig = canonical_ty_digest(norm_res, collected, types);
                                 resolved_decls.insert(
                                     (f.span.start, f.span.end),
                                     ResolvedDeclSig {
@@ -1358,8 +1419,10 @@ pub fn extract_effective_signature(
                                             .map(|p| p.name.clone())
                                             .collect(),
                                         param_types: ptys,
+                                        param_type_digests: pdigs,
                                         param_is_exclusive_ref: pexcl,
                                         result_type: rty,
+                                        result_type_digest: rdig,
                                         requires_trust: tmd.requires_trust,
                                         is_public_trait_impl: false,
                                     },
@@ -1383,6 +1446,10 @@ pub fn extract_effective_signature(
                             .iter()
                             .map(|&pt| format_ty_canonical(pt, collected, types))
                             .collect();
+                        let pdigs: Vec<Fingerprint> = norm_params
+                            .iter()
+                            .map(|&pt| canonical_ty_digest(pt, collected, types))
+                            .collect();
                         let pexcl: Vec<bool> = norm_params
                             .iter()
                             .map(|&pt| {
@@ -1394,6 +1461,7 @@ pub fn extract_effective_signature(
                             .collect();
                         let norm_res = collected.normalize_ty(fd.result, types);
                         let rty = format_ty_canonical(norm_res, collected, types);
+                        let rdig = canonical_ty_digest(norm_res, collected, types);
                         resolved_decls.insert(
                             (function.span.start, function.span.end),
                             ResolvedDeclSig {
@@ -1404,8 +1472,10 @@ pub fn extract_effective_signature(
                                     .map(|p| p.name.clone())
                                     .collect(),
                                 param_types: ptys,
+                                param_type_digests: pdigs,
                                 param_is_exclusive_ref: pexcl,
                                 result_type: rty,
+                                result_type_digest: rdig,
                                 requires_trust: fd.requires_trust || !fd.trusted,
                                 is_public_trait_impl: false,
                             },
@@ -1578,12 +1648,17 @@ pub fn check_effective_sig_compat(
                 });
             }
         }
-        // Check public fields compatibility.
-        for (pf, pty) in &old_adt.public_fields {
+        // Check public fields compatibility using structural type-tree digests.
+        for ((pf, pty), pdig) in old_adt
+            .public_fields
+            .iter()
+            .zip(old_adt.public_field_type_digests.iter())
+        {
             if !new_adt
                 .public_fields
                 .iter()
-                .any(|(nf, nty)| nf == pf && nty == pty)
+                .zip(new_adt.public_field_type_digests.iter())
+                .any(|((nf, _), ndig)| nf == pf && ndig == pdig)
             {
                 breaks.push(EffectiveSigBreak::SignatureMismatch {
                     item: format!("{name}.{pf}"),
@@ -1609,8 +1684,8 @@ pub fn check_effective_sig_compat(
             continue;
         };
         if old_fn.type_params != new_fn.type_params
-            || old_fn.param_types != new_fn.param_types
-            || old_fn.result_type != new_fn.result_type
+            || old_fn.param_type_digests != new_fn.param_type_digests
+            || old_fn.result_type_digest != new_fn.result_type_digest
         {
             breaks.push(EffectiveSigBreak::SignatureMismatch {
                 item: name.clone(),
@@ -1641,19 +1716,20 @@ pub fn check_effective_sig_compat(
                 || (!ob.send && nb.send)
                 || (!ob.share && nb.share)
                 || (ob.maybe_linear && !nb.maybe_linear)
-                || ob.const_ty != nb.const_ty
+                || ob.const_ty_digest != nb.const_ty_digest
             {
                 breaks.push(EffectiveSigBreak::SignatureMismatch {
                     item: name.clone(),
                     detail: format!("generic parameter T{pi} tightened capability or const bound"),
                 });
             }
-            for tr in &nb.traits {
-                if !ob.traits.contains(tr) {
+            for (ti, tdig) in nb.trait_digests.iter().enumerate() {
+                if !ob.trait_digests.contains(tdig) {
+                    let tr_disp = nb.traits.get(ti).map(String::as_str).unwrap_or("<trait>");
                     breaks.push(EffectiveSigBreak::SignatureMismatch {
                         item: name.clone(),
                         detail: format!(
-                            "generic parameter T{pi} added or changed trait bound `{tr}`"
+                            "generic parameter T{pi} added or changed trait bound `{tr_disp}`"
                         ),
                     });
                 }
@@ -1668,7 +1744,10 @@ pub fn check_effective_sig_compat(
                     });
                 }
                 (Some(oc), Some(nc)) => {
-                    if oc.params != nc.params || oc.result != nc.result || nc.kind > oc.kind {
+                    if oc.param_type_digests != nc.param_type_digests
+                        || oc.result_type_digest != nc.result_type_digest
+                        || nc.kind > oc.kind
+                    {
                         breaks.push(EffectiveSigBreak::SignatureMismatch {
                             item: name.clone(),
                             detail: format!(
@@ -1694,18 +1773,22 @@ pub fn check_effective_sig_compat(
                         detail: "opaque return type dropped capability bound".to_string(),
                     });
                 }
-                for tr in &ob.traits {
-                    if !nb.traits.contains(tr) {
+                for (ti, tdig) in ob.trait_digests.iter().enumerate() {
+                    if !nb.trait_digests.contains(tdig) {
+                        let tr_disp = ob.traits.get(ti).map(String::as_str).unwrap_or("<trait>");
                         breaks.push(EffectiveSigBreak::SignatureMismatch {
                             item: name.clone(),
-                            detail: format!("opaque return type dropped trait bound `{tr}`"),
+                            detail: format!("opaque return type dropped trait bound `{tr_disp}`"),
                         });
                     }
                 }
                 match (&ob.callable, &nb.callable) {
                     (None, None) => {}
                     (Some(oc), Some(nc)) => {
-                        if oc.params != nc.params || oc.result != nc.result || nc.kind < oc.kind {
+                        if oc.param_type_digests != nc.param_type_digests
+                            || oc.result_type_digest != nc.result_type_digest
+                            || nc.kind < oc.kind
+                        {
                             breaks.push(EffectiveSigBreak::SignatureMismatch {
                                 item: name.clone(),
                                 detail: "opaque return callable signature changed or weakened"
@@ -1916,8 +1999,18 @@ pub fn check_effective_sig_compat(
             let new_mu = new_tr.method_must_use.get(mname).and_then(|o| o.as_ref());
             if old_mu.is_none() && new_mu.is_some() {
                 breaks.push(EffectiveSigBreak::GainedObligation {
-                    item,
+                    item: item.clone(),
                     obligation: "#[must_use]",
+                });
+            }
+            if old_tr.method_param_type_digests.get(mname)
+                != new_tr.method_param_type_digests.get(mname)
+                || old_tr.method_result_type_digests.get(mname)
+                    != new_tr.method_result_type_digests.get(mname)
+            {
+                breaks.push(EffectiveSigBreak::SignatureMismatch {
+                    item,
+                    detail: "trait method parameter or return types changed".to_string(),
                 });
             }
         }
@@ -2556,7 +2649,544 @@ fn ty_needs_drop(ty: Ty, items: &Items<'_>, types: &Types, seen: &mut Vec<AdtRef
     }
 }
 
+fn needs_postfix_parens(ty: Ty, types: &Types) -> bool {
+    matches!(
+        types.data(types.shallow(ty)),
+        TyData::ErrorUnion { .. }
+            | TyData::FnPtr { .. }
+            | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
+    )
+}
+
+fn format_ty_postfix_base(ty: Ty, items: &Items<'_>, types: &Types) -> String {
+    let s = format_ty_canonical(ty, items, types);
+    if needs_postfix_parens(ty, types) {
+        format!("({s})")
+    } else {
+        s
+    }
+}
+
+fn format_ty_error_operand(ty: Ty, items: &Items<'_>, types: &Types) -> String {
+    let s = format_ty_canonical(ty, items, types);
+    if matches!(
+        types.data(types.shallow(ty)),
+        TyData::ErrorUnion { .. }
+            | TyData::FnPtr { .. }
+            | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
+    ) {
+        format!("({s})")
+    } else {
+        s
+    }
+}
+
+fn qualified_adt_name(adt: AdtRef, items: &Items<'_>) -> String {
+    let decl = items.adt(adt);
+    if adt.0 <= 4 {
+        return decl.name.clone();
+    }
+    let mod_path = &items.modules[decl.module.0 as usize].path;
+    if mod_path.is_empty() || decl.name.contains('.') {
+        decl.name.clone()
+    } else {
+        format!("{mod_path}.{}", decl.name)
+    }
+}
+
+fn encode_opt_u32(val: Option<u32>, h: &mut FingerprintBuilder) {
+    match val {
+        None => h.update(&[0]),
+        Some(v) => {
+            h.update(&[1]);
+            h.update(&v.to_le_bytes());
+        }
+    }
+}
+
+fn encode_scope_addr(addr: ScopeAddr, h: &mut FingerprintBuilder) {
+    let tag = match addr {
+        ScopeAddr::Native => 0u8,
+        ScopeAddr::U32 => 1u8,
+        ScopeAddr::U16 => 2u8,
+    };
+    h.update(&[tag]);
+}
+
+fn encode_scope_addr_spec(spec: crate::ty::ScopeAddrSpec, h: &mut FingerprintBuilder) {
+    match spec {
+        crate::ty::ScopeAddrSpec::Concrete(a) => {
+            h.update(&[0]);
+            encode_scope_addr(a, h);
+        }
+        crate::ty::ScopeAddrSpec::Param(i) => {
+            h.update(&[1]);
+            h.update(&i.to_le_bytes());
+        }
+        crate::ty::ScopeAddrSpec::Var(v) => {
+            h.update(&[2]);
+            hash_str(h, &format!("{v:?}"));
+        }
+    }
+}
+
+fn encode_closure_kind(kind: zil_ir::body::ClosureKind, h: &mut FingerprintBuilder) {
+    let tag = match kind {
+        zil_ir::body::ClosureKind::FnOnce => 0u8,
+        zil_ir::body::ClosureKind::FnMut => 1u8,
+        zil_ir::body::ClosureKind::Fn => 2u8,
+    };
+    h.update(&[tag]);
+}
+
+fn encode_trait_ref_structural(
+    tr: TraitRef,
+    trait_args: &[Ty],
+    trait_regions: &[Option<u32>],
+    assoc_bindings: &[(String, Ty)],
+    items: &Items<'_>,
+    types: &Types,
+    h: &mut FingerprintBuilder,
+) {
+    h.update(&[0xE0]);
+    hash_str(h, &qualified_trait_name(tr, items));
+    h.update(&(trait_regions.len() as u64).to_le_bytes());
+    for &r in trait_regions {
+        encode_opt_u32(r, h);
+    }
+    h.update(&(trait_args.len() as u64).to_le_bytes());
+    for &a in trait_args {
+        encode_ty_structural(a, items, types, h);
+    }
+    let mut sorted_assoc: Vec<(&str, Fingerprint)> = assoc_bindings
+        .iter()
+        .map(|(n, t)| (n.as_str(), canonical_ty_digest(*t, items, types)))
+        .collect();
+    sorted_assoc.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.0.cmp(&b.1.0)));
+    h.update(&(sorted_assoc.len() as u64).to_le_bytes());
+    for (n, dig) in sorted_assoc {
+        hash_str(h, n);
+        h.update(&dig.0);
+    }
+}
+
+fn canonical_trait_ref_digest(
+    tr: TraitRef,
+    trait_args: &[Ty],
+    trait_regions: &[Option<u32>],
+    assoc_bindings: &[(String, Ty)],
+    items: &Items<'_>,
+    types: &Types,
+) -> Fingerprint {
+    let mut h = FingerprintBuilder::new();
+    h.update(b"zil-trait-ref-struct-v1\0");
+    encode_trait_ref_structural(
+        tr,
+        trait_args,
+        trait_regions,
+        assoc_bindings,
+        items,
+        types,
+        &mut h,
+    );
+    h.digest()
+}
+
+/// Computes a collision-resistant structural digest of the resolved canonical type tree.
+/// Every constructor tag, child count/boundary, permission (`^`/`~`/`^&`/`~&`), region,
+/// nominal identity, and function effect (`with sync, trust`) is encoded in prefix order
+/// so distinct type trees never collapse (for example `(i32!E)^` vs `i32!E^`,
+/// `(i32!E)!F` vs `i32!(E!F)`, and `(fn()->i32)^` vs `fn()->i32^`).
+pub(crate) fn canonical_ty_digest(ty: Ty, items: &Items<'_>, types: &Types) -> Fingerprint {
+    let mut h = FingerprintBuilder::new();
+    h.update(b"zil-ty-struct-v1\0");
+    encode_ty_structural(ty, items, types, &mut h);
+    h.digest()
+}
+
+fn encode_ty_structural(ty: Ty, items: &Items<'_>, types: &Types, h: &mut FingerprintBuilder) {
+    let ty = types.shallow(ty);
+    match types.data(ty) {
+        TyData::Unit => h.update(&[0x01]),
+        TyData::Bool => h.update(&[0x02]),
+        TyData::Never => h.update(&[0x03]),
+        TyData::Int(i) => {
+            let tag = match i {
+                zil_ir::body::IntTy::I8 => 0u8,
+                zil_ir::body::IntTy::I16 => 1,
+                zil_ir::body::IntTy::I32 => 2,
+                zil_ir::body::IntTy::I64 => 3,
+                zil_ir::body::IntTy::Isize => 4,
+                zil_ir::body::IntTy::U8 => 5,
+                zil_ir::body::IntTy::U16 => 6,
+                zil_ir::body::IntTy::U32 => 7,
+                zil_ir::body::IntTy::U64 => 8,
+                zil_ir::body::IntTy::Usize => 9,
+            };
+            h.update(&[0x04, tag]);
+        }
+        TyData::Float(f) => {
+            let tag = match f {
+                zil_ir::body::FloatTy::F32 => 0u8,
+                zil_ir::body::FloatTy::F64 => 1,
+            };
+            h.update(&[0x05, tag]);
+        }
+        TyData::Param(i) => {
+            h.update(&[0x06]);
+            h.update(&i.to_le_bytes());
+        }
+        TyData::SelfParam => h.update(&[0x07]),
+        TyData::Ref {
+            region,
+            mutable,
+            pointee,
+        } => {
+            h.update(&[0x08]);
+            encode_opt_u32(*region, h);
+            h.update(&[u8::from(*mutable)]);
+            encode_ty_structural(*pointee, items, types, h);
+        }
+        TyData::ScopePtr {
+            scope,
+            addr,
+            pointee,
+        } => {
+            h.update(&[0x09]);
+            encode_opt_u32(*scope, h);
+            encode_scope_addr_spec(*addr, h);
+            encode_ty_structural(*pointee, items, types, h);
+        }
+        TyData::RawPtr { write, pointee } => {
+            h.update(&[0x0A, u8::from(*write)]);
+            encode_ty_structural(*pointee, items, types, h);
+        }
+        TyData::Tuple(elems) => {
+            h.update(&[0x0B]);
+            h.update(&(elems.len() as u64).to_le_bytes());
+            for &e in elems {
+                encode_ty_structural(e, items, types, h);
+            }
+        }
+        TyData::ErrorUnion { ok, err } => {
+            h.update(&[0x0C]);
+            encode_ty_structural(*ok, items, types, h);
+            encode_ty_structural(*err, items, types, h);
+        }
+        TyData::Adt {
+            adt,
+            args,
+            regions,
+            scope_addrs,
+        } => {
+            h.update(&[0x0D, u8::from(adt.0 > 4)]);
+            hash_str(h, &qualified_adt_name(*adt, items));
+            h.update(&(regions.len() as u64).to_le_bytes());
+            for (ri, &r) in regions.iter().enumerate() {
+                encode_opt_u32(r, h);
+                let sa = scope_addrs
+                    .get(ri)
+                    .copied()
+                    .unwrap_or(crate::ty::ScopeAddrSpec::NATIVE);
+                encode_scope_addr_spec(sa, h);
+            }
+            h.update(&(args.len() as u64).to_le_bytes());
+            for &a in args {
+                encode_ty_structural(a, items, types, h);
+            }
+        }
+        TyData::Opaque(k) => {
+            h.update(&[0x0E]);
+            match k {
+                OpaqueKind::Mutex(t) => {
+                    h.update(&[0]);
+                    encode_ty_structural(*t, items, types, h);
+                }
+                OpaqueKind::MutexGuard(t) => {
+                    h.update(&[1]);
+                    encode_ty_structural(*t, items, types, h);
+                }
+                OpaqueKind::ForeignHandle => h.update(&[2]),
+                OpaqueKind::CVoid => h.update(&[3]),
+                OpaqueKind::ForeignCallback { params, result } => {
+                    h.update(&[4]);
+                    h.update(&(params.len() as u64).to_le_bytes());
+                    for &p in params {
+                        encode_ty_structural(p, items, types, h);
+                    }
+                    encode_ty_structural(*result, items, types, h);
+                }
+                OpaqueKind::SyncCell(sc) => {
+                    let sct = match sc {
+                        zil_ir::body::SyncCellKind::I32 => 0u8,
+                        zil_ir::body::SyncCellKind::I64 => 1,
+                        zil_ir::body::SyncCellKind::Usize => 2,
+                    };
+                    h.update(&[5, sct]);
+                }
+                OpaqueKind::ScopeArena(addr) => {
+                    h.update(&[6]);
+                    encode_scope_addr_spec(*addr, h);
+                }
+                OpaqueKind::Pool(t) => {
+                    h.update(&[7]);
+                    encode_ty_structural(*t, items, types, h);
+                }
+                OpaqueKind::PoolKey(r) => {
+                    h.update(&[8]);
+                    encode_opt_u32(*r, h);
+                }
+                OpaqueKind::Cell(t) => {
+                    h.update(&[9]);
+                    encode_ty_structural(*t, items, types, h);
+                }
+                OpaqueKind::Vec(t) => {
+                    h.update(&[10]);
+                    encode_ty_structural(*t, items, types, h);
+                }
+                OpaqueKind::VecIntoIter(t) => {
+                    h.update(&[11]);
+                    encode_ty_structural(*t, items, types, h);
+                }
+                OpaqueKind::AsyncTaskScope(r) => {
+                    h.update(&[12]);
+                    encode_opt_u32(*r, h);
+                }
+                OpaqueKind::AsyncTask { region, result } => {
+                    h.update(&[13]);
+                    encode_opt_u32(*region, h);
+                    encode_ty_structural(*result, items, types, h);
+                }
+                OpaqueKind::AsyncTaskGroup => h.update(&[14]),
+                OpaqueKind::AsyncTaskReservation {
+                    region,
+                    target_fn,
+                    type_args,
+                    params,
+                    result,
+                } => {
+                    h.update(&[15]);
+                    encode_opt_u32(*region, h);
+                    hash_str(h, &items.fns[target_fn.0 as usize].name);
+                    h.update(&(type_args.len() as u64).to_le_bytes());
+                    for &a in type_args {
+                        encode_ty_structural(a, items, types, h);
+                    }
+                    h.update(&(params.len() as u64).to_le_bytes());
+                    for &p in params {
+                        encode_ty_structural(p, items, types, h);
+                    }
+                    encode_ty_structural(*result, items, types, h);
+                }
+            }
+        }
+        TyData::FnPtr {
+            params,
+            result,
+            requires_trust,
+            sync_only,
+        } => {
+            h.update(&[0x0F, u8::from(*requires_trust), u8::from(*sync_only)]);
+            h.update(&(params.len() as u64).to_le_bytes());
+            for &p in params {
+                encode_ty_structural(p, items, types, h);
+            }
+            encode_ty_structural(*result, items, types, h);
+        }
+        TyData::OpaqueReturn { owner, owner_args } => {
+            h.update(&[0x10]);
+            hash_str(h, &items.fns[owner.0 as usize].name);
+            h.update(&(owner_args.len() as u64).to_le_bytes());
+            for &a in owner_args {
+                encode_ty_structural(a, items, types, h);
+            }
+        }
+        TyData::ImplCallable {
+            owner,
+            owner_args,
+            owner_scope_addrs,
+            owner_scope_eq,
+            kind,
+            params,
+            result,
+        } => {
+            h.update(&[0x11]);
+            hash_str(h, &items.fns[owner.0 as usize].name);
+            encode_closure_kind(*kind, h);
+            h.update(&(owner_args.len() as u64).to_le_bytes());
+            for &a in owner_args {
+                encode_ty_structural(a, items, types, h);
+            }
+            h.update(&(owner_scope_addrs.len() as u64).to_le_bytes());
+            for &a in owner_scope_addrs {
+                encode_scope_addr(a, h);
+            }
+            h.update(&(owner_scope_eq.len() as u64).to_le_bytes());
+            for &eq in owner_scope_eq {
+                h.update(&eq.to_le_bytes());
+            }
+            h.update(&(params.len() as u64).to_le_bytes());
+            for &p in params {
+                encode_ty_structural(p, items, types, h);
+            }
+            encode_ty_structural(*result, items, types, h);
+        }
+        TyData::Closure {
+            owner,
+            id,
+            owner_args,
+            owner_scope_addrs,
+            owner_scope_eq,
+            kind,
+            params,
+            result,
+        } => {
+            h.update(&[0x12]);
+            hash_str(h, &items.fns[owner.0 as usize].name);
+            h.update(&id.0.to_le_bytes());
+            encode_closure_kind(*kind, h);
+            h.update(&(owner_args.len() as u64).to_le_bytes());
+            for &a in owner_args {
+                encode_ty_structural(a, items, types, h);
+            }
+            h.update(&(owner_scope_addrs.len() as u64).to_le_bytes());
+            for &a in owner_scope_addrs {
+                encode_scope_addr(a, h);
+            }
+            h.update(&(owner_scope_eq.len() as u64).to_le_bytes());
+            for &eq in owner_scope_eq {
+                h.update(&eq.to_le_bytes());
+            }
+            h.update(&(params.len() as u64).to_le_bytes());
+            for &p in params {
+                encode_ty_structural(p, items, types, h);
+            }
+            encode_ty_structural(*result, items, types, h);
+        }
+        TyData::Array { element, length } => {
+            h.update(&[0x13]);
+            h.update(&length.to_le_bytes());
+            encode_ty_structural(*element, items, types, h);
+        }
+        TyData::ArrayConst { element, length } => {
+            h.update(&[0x14]);
+            encode_ty_structural(*length, items, types, h);
+            encode_ty_structural(*element, items, types, h);
+        }
+        TyData::Slice(element) => {
+            h.update(&[0x15]);
+            encode_ty_structural(*element, items, types, h);
+        }
+        TyData::Union { members, dedup: _ } => {
+            h.update(&[0x16]);
+            let mut mdigs: Vec<[u8; 32]> = members
+                .iter()
+                .map(|&m| canonical_ty_digest(m, items, types).0)
+                .collect();
+            mdigs.sort();
+            h.update(&(mdigs.len() as u64).to_le_bytes());
+            for d in mdigs {
+                h.update(&d);
+            }
+        }
+        TyData::Dyn {
+            trait_ref,
+            trait_args,
+            trait_regions,
+            assoc_bindings,
+        } => {
+            h.update(&[0x17]);
+            encode_trait_ref_structural(
+                *trait_ref,
+                trait_args,
+                trait_regions,
+                assoc_bindings,
+                items,
+                types,
+                h,
+            );
+        }
+        TyData::DynCallable {
+            kind,
+            params,
+            result,
+        } => {
+            h.update(&[0x18]);
+            encode_closure_kind(*kind, h);
+            h.update(&(params.len() as u64).to_le_bytes());
+            for &p in params {
+                encode_ty_structural(p, items, types, h);
+            }
+            encode_ty_structural(*result, items, types, h);
+        }
+        TyData::BoxDyn {
+            trait_ref,
+            trait_args,
+            trait_regions,
+            assoc_bindings,
+            context,
+        } => {
+            h.update(&[0x19]);
+            encode_trait_ref_structural(
+                *trait_ref,
+                trait_args,
+                trait_regions,
+                assoc_bindings,
+                items,
+                types,
+                h,
+            );
+            match context {
+                None => h.update(&[0]),
+                Some(c) => {
+                    h.update(&[1]);
+                    encode_ty_structural(*c, items, types, h);
+                }
+            }
+        }
+        TyData::Assoc {
+            base,
+            trait_ref,
+            name,
+        } => {
+            h.update(&[0x1A]);
+            encode_ty_structural(*base, items, types, h);
+            match trait_ref {
+                None => h.update(&[0]),
+                Some(tr) => {
+                    h.update(&[1]);
+                    hash_str(h, &qualified_trait_name(*tr, items));
+                }
+            }
+            hash_str(h, name);
+        }
+        TyData::ConstParam(i) => {
+            h.update(&[0x1B]);
+            h.update(&i.to_le_bytes());
+        }
+        TyData::ConstU32(n) => {
+            h.update(&[0x1C]);
+            h.update(&n.to_le_bytes());
+        }
+        TyData::Type => h.update(&[0x1D]),
+        TyData::Var(v) => {
+            h.update(&[0x1E]);
+            hash_str(h, &format!("{v:?}"));
+        }
+        TyData::Error => h.update(&[0x1F]),
+    }
+}
+
 fn format_ty_canonical(ty: Ty, items: &Items<'_>, types: &Types) -> String {
+    let ty = types.shallow(ty);
     match types.data(ty) {
         TyData::Unit => "()".to_string(),
         TyData::Bool => "bool".to_string(),
@@ -2572,7 +3202,10 @@ fn format_ty_canonical(ty: Ty, items: &Items<'_>, types: &Types) -> String {
         } => {
             let sigil = if *mutable { "~" } else { "^" };
             let r = region.map(|i| format!("r{i}")).unwrap_or_default();
-            format!("{}{sigil}{r}", format_ty_canonical(*pointee, items, types))
+            format!(
+                "{}{sigil}{r}",
+                format_ty_postfix_base(*pointee, items, types)
+            )
         }
         TyData::ScopePtr {
             scope,
@@ -2582,12 +3215,12 @@ fn format_ty_canonical(ty: Ty, items: &Items<'_>, types: &Types) -> String {
             let r = scope.map(|i| format!("r{i}")).unwrap_or_default();
             format!(
                 "{}@{r}:{addr:?}",
-                format_ty_canonical(*pointee, items, types)
+                format_ty_postfix_base(*pointee, items, types)
             )
         }
         TyData::RawPtr { write, pointee } => {
             let sigil = if *write { "~&" } else { "^&" };
-            format!("{}{sigil}", format_ty_canonical(*pointee, items, types))
+            format!("{}{sigil}", format_ty_postfix_base(*pointee, items, types))
         }
         TyData::Tuple(elems) => {
             let parts: Vec<String> = elems
@@ -2598,8 +3231,8 @@ fn format_ty_canonical(ty: Ty, items: &Items<'_>, types: &Types) -> String {
         }
         TyData::ErrorUnion { ok, err } => format!(
             "{}!{}",
-            format_ty_canonical(*ok, items, types),
-            format_ty_canonical(*err, items, types)
+            format_ty_error_operand(*ok, items, types),
+            format_ty_error_operand(*err, items, types)
         ),
         TyData::Adt {
             adt, args, regions, ..
@@ -2616,7 +3249,63 @@ fn format_ty_canonical(ty: Ty, items: &Items<'_>, types: &Types) -> String {
                 format!("{name}<{}>", parts.join(","))
             }
         }
-        TyData::Opaque(k) => format!("Opaque({k:?})"),
+        TyData::Opaque(k) => match k {
+            OpaqueKind::Mutex(t) => format!("Mutex<{}>", format_ty_canonical(*t, items, types)),
+            OpaqueKind::MutexGuard(t) => {
+                format!("MutexGuard<{}>", format_ty_canonical(*t, items, types))
+            }
+            OpaqueKind::ForeignHandle => "c_handle".to_string(),
+            OpaqueKind::CVoid => "c_void".to_string(),
+            OpaqueKind::ForeignCallback { params, result } => {
+                let ps: Vec<String> = params
+                    .iter()
+                    .map(|p| format_ty_canonical(*p, items, types))
+                    .collect();
+                format!(
+                    "extern_fn({})->{}",
+                    ps.join(","),
+                    format_ty_canonical(*result, items, types)
+                )
+            }
+            OpaqueKind::SyncCell(sc) => format!("Atomic{sc:?}"),
+            OpaqueKind::ScopeArena(addr) => format!("ScopeArena<{addr:?}>"),
+            OpaqueKind::Pool(t) => format!("Pool<{}>", format_ty_canonical(*t, items, types)),
+            OpaqueKind::PoolKey(r) => match r {
+                Some(i) => format!("Key<@r{i}>"),
+                None => "Key".to_string(),
+            },
+            OpaqueKind::Cell(t) => format!("Cell<{}>", format_ty_canonical(*t, items, types)),
+            OpaqueKind::Vec(t) => format!("Vec<{}>", format_ty_canonical(*t, items, types)),
+            OpaqueKind::VecIntoIter(t) => {
+                format!("VecIntoIter<{}>", format_ty_canonical(*t, items, types))
+            }
+            OpaqueKind::AsyncTaskScope(r) => match r {
+                Some(i) => format!("TaskScope<@r{i}>"),
+                None => "TaskScope".to_string(),
+            },
+            OpaqueKind::AsyncTask { region, result } => {
+                let r = region.map(|i| format!("@r{i},")).unwrap_or_default();
+                format!("Task<{r}{}>", format_ty_canonical(*result, items, types))
+            }
+            OpaqueKind::AsyncTaskGroup => "TaskGroup".to_string(),
+            OpaqueKind::AsyncTaskReservation {
+                region,
+                params,
+                result,
+                ..
+            } => {
+                let r = region.map(|i| format!("@r{i},")).unwrap_or_default();
+                let ps: Vec<String> = params
+                    .iter()
+                    .map(|p| format_ty_canonical(*p, items, types))
+                    .collect();
+                format!(
+                    "TaskReservation<{r}({})->{}>",
+                    ps.join(","),
+                    format_ty_canonical(*result, items, types)
+                )
+            }
+        },
         TyData::FnPtr {
             params,
             result,
@@ -2653,10 +3342,11 @@ fn format_ty_canonical(ty: Ty, items: &Items<'_>, types: &Types) -> String {
         }
         TyData::Slice(element) => format!("[{}]", format_ty_canonical(*element, items, types)),
         TyData::Union { members: ts, .. } => {
-            let parts: Vec<String> = ts
+            let mut parts: Vec<String> = ts
                 .iter()
                 .map(|t| format_ty_canonical(*t, items, types))
                 .collect();
+            parts.sort();
             format!("({})", parts.join("|"))
         }
         TyData::Dyn {
@@ -2729,11 +3419,17 @@ fn format_ty_canonical(ty: Ty, items: &Items<'_>, types: &Types) -> String {
                     tr_name = qualified_trait_name(*tr, items)
                 )
             } else {
-                format!("{}.{name}", format_ty_canonical(*base, items, types))
+                format!("{}.{name}", format_ty_postfix_base(*base, items, types))
             }
         }
+        TyData::ArrayConst { element, length } => {
+            format!(
+                "[{};{}]",
+                format_ty_canonical(*element, items, types),
+                format_ty_canonical(*length, items, types)
+            )
+        }
         other @ (TyData::Closure { .. }
-        | TyData::ArrayConst { .. }
         | TyData::ConstParam(_)
         | TyData::ConstU32(_)
         | TyData::Type
@@ -2794,43 +3490,77 @@ fn format_trait_ref_canonical(
 fn extract_generic_bound(
     g: &items::GenericInfo,
     items: &Items<'_>,
-    types: &Types,
+    types: &mut Types,
 ) -> EffectiveGenericBound {
-    let mut traits: Vec<String> = g
+    let mut trait_pairs: Vec<(Fingerprint, String)> = g
         .traits
         .iter()
         .map(|tb| {
-            format_trait_ref_canonical(
+            let norm_args: Vec<Ty> = tb
+                .trait_args
+                .iter()
+                .map(|&a| items.normalize_ty(a, types))
+                .collect();
+            let norm_assoc: Vec<(String, Ty)> = tb
+                .assoc_bindings
+                .iter()
+                .map(|(n, t)| (n.clone(), items.normalize_ty(*t, types)))
+                .collect();
+            let dig = canonical_trait_ref_digest(
                 tb.trait_ref,
-                &tb.trait_args,
+                &norm_args,
                 &[],
-                &tb.assoc_bindings,
+                &norm_assoc,
                 items,
                 types,
-            )
+            );
+            let disp = format_trait_ref_canonical(
+                tb.trait_ref,
+                &norm_args,
+                &[],
+                &norm_assoc,
+                items,
+                types,
+            );
+            (dig, disp)
         })
         .collect();
-    traits.sort();
-    traits.dedup();
-    let callable = g
-        .callable
-        .as_ref()
-        .map(|(kind, params, result)| EffectiveCallableBound {
+    trait_pairs.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.0.cmp(&b.0.0)));
+    trait_pairs.dedup_by(|a, b| a.0 == b.0);
+    let traits: Vec<String> = trait_pairs.iter().map(|(_, s)| s.clone()).collect();
+    let mut trait_digests: Vec<Fingerprint> = trait_pairs.iter().map(|(d, _)| *d).collect();
+    trait_digests.sort_by_key(|a| a.0);
+    let callable = g.callable.as_ref().map(|(kind, params, result)| {
+        let norm_ps: Vec<Ty> = params
+            .iter()
+            .map(|&p| items.normalize_ty(p, types))
+            .collect();
+        let norm_r = items.normalize_ty(*result, types);
+        EffectiveCallableBound {
             kind: callable_kind_rank(*kind),
-            params: params
+            params: norm_ps
                 .iter()
-                .map(|p| format_ty_canonical(*p, items, types))
+                .map(|&p| format_ty_canonical(p, items, types))
                 .collect(),
-            result: format_ty_canonical(*result, items, types),
-        });
+            param_type_digests: norm_ps
+                .iter()
+                .map(|&p| canonical_ty_digest(p, items, types))
+                .collect(),
+            result: format_ty_canonical(norm_r, items, types),
+            result_type_digest: canonical_ty_digest(norm_r, items, types),
+        }
+    });
+    let norm_const = g.const_ty.map(|t| items.normalize_ty(t, types));
     EffectiveGenericBound {
         copy: g.copy,
         maybe_linear: g.maybe_linear,
         send: g.send,
         share: g.share,
-        const_ty: g.const_ty.map(|t| format_ty_canonical(t, items, types)),
+        const_ty: norm_const.map(|t| format_ty_canonical(t, items, types)),
+        const_ty_digest: norm_const.map(|t| canonical_ty_digest(t, items, types)),
         callable,
         traits,
+        trait_digests,
     }
 }
 

@@ -31,7 +31,9 @@ pub struct ModifiableRange {
 pub struct FormalFnSummary {
     pub name: String,
     pub param_types: Vec<String>,
+    pub param_type_digests: Vec<Fingerprint>,
     pub result_type: String,
+    pub result_type_digest: Fingerprint,
     pub requires_trust: bool,
     pub sync_only: bool,
     pub modifiable_ranges: Vec<ModifiableRange>,
@@ -108,18 +110,18 @@ impl FormalModuleInterface {
     /// editing private proofs never invalidates downstream caches or changes runtime ABI.
     pub fn public_interface_fingerprint(&self) -> Fingerprint {
         let mut h = FingerprintBuilder::new();
-        h.update(b"ZIL-FORMAL-IFACE-V1");
+        h.update(b"ZIL-FORMAL-IFACE-V2");
         hash_str(&mut h, &self.module_path);
 
         h.update(&(self.public_functions.len() as u64).to_le_bytes());
         for f in self.public_functions.values() {
             h.update(b"FN");
             hash_str(&mut h, &f.name);
-            h.update(&(f.param_types.len() as u64).to_le_bytes());
-            for pt in &f.param_types {
-                hash_str(&mut h, pt);
+            h.update(&(f.param_type_digests.len() as u64).to_le_bytes());
+            for pd in &f.param_type_digests {
+                h.update(&pd.0);
             }
-            hash_str(&mut h, &f.result_type);
+            h.update(&f.result_type_digest.0);
             h.update(&[u8::from(f.requires_trust), u8::from(f.sync_only)]);
             h.update(&(f.modifiable_ranges.len() as u64).to_le_bytes());
             for mr in &f.modifiable_ranges {
@@ -300,14 +302,18 @@ pub fn extract_formal_interface(
         let (
             key,
             param_types,
+            param_type_digests,
             result_type,
+            result_type_digest,
             eff_requires_trust,
             (mut modifiable_ranges, mut read_ranges),
         ) = if let Some(resolved) = eff_sig.resolved_decls.get(&(f.span.start, f.span.end)) {
             (
                 resolved.canonical_name.clone(),
                 resolved.param_types.clone(),
+                resolved.param_type_digests.clone(),
                 resolved.result_type.clone(),
+                resolved.result_type_digest,
                 resolved.requires_trust,
                 collect_access_ranges(
                     f,
@@ -320,7 +326,9 @@ pub fn extract_formal_interface(
             (
                 ef.name.clone(),
                 ef.param_types.clone(),
+                ef.param_type_digests.clone(),
                 ef.result_type.clone(),
+                ef.result_type_digest,
                 ef.requires_trust,
                 collect_access_ranges(
                     f,
@@ -342,6 +350,8 @@ pub fn extract_formal_interface(
                 .iter()
                 .map(|p| slice_span(source_text, p.ty.span).trim().to_string())
                 .collect();
+            let pdigs: Vec<Fingerprint> =
+                pts.iter().map(|s| Fingerprint::of(s.as_bytes())).collect();
             let pexcl: Vec<bool> = effective_params
                 .iter()
                 .map(|p| matches!(p.ty.kind, ast::TypeKind::Ref { unique: true, .. }))
@@ -351,8 +361,17 @@ pub fn extract_formal_interface(
                 .as_ref()
                 .map(|r| slice_span(source_text, r.span).trim().to_string())
                 .unwrap_or_else(|| "()".to_string());
+            let rdig = Fingerprint::of(ret.as_bytes());
             let ranges = collect_access_ranges(f, &pnames, &pts, &pexcl);
-            (fallback_key, pts, ret, has_trust_contract(f), ranges)
+            (
+                fallback_key,
+                pts,
+                pdigs,
+                ret,
+                rdig,
+                has_trust_contract(f),
+                ranges,
+            )
         };
         modifiable_ranges.sort();
         modifiable_ranges.dedup();
@@ -363,7 +382,9 @@ pub fn extract_formal_interface(
             FormalFnSummary {
                 name: key,
                 param_types,
+                param_type_digests,
                 result_type,
+                result_type_digest,
                 requires_trust: force_requires_trust || eff_requires_trust || has_trust_contract(f),
                 sync_only: has_sync_contract(f),
                 modifiable_ranges,

@@ -746,3 +746,106 @@ fn formal_interface_generic_aliases_traits_generic_impls_and_canonical_identity(
         iface_direct_impl.public_interface_fingerprint()
     );
 }
+
+#[test]
+fn structural_canonical_type_digests_distinguish_compound_groupings() {
+    let analyze = |src: &str| {
+        let u = SourceUnit::new(FileId(0), ModuleId(0), "formal.zil", src);
+        let p = zil_syntax::parse(&u);
+        assert!(p.is_ok(), "parse failed for `{src}`: {:?}", p.diagnostics);
+        let eff = extract_effective_signature(
+            &[zil_typeck::ModuleInput {
+                path: "formal".into(),
+                ast: &p.module,
+            }],
+            0,
+            src,
+        )
+        .expect("effective signature");
+        let iface = extract_formal_interface("formal", &p.module, src, &eff);
+        (eff, iface)
+    };
+
+    let defs = "pub struct E { pub c: i32, }\npub struct F { pub c: i32, }\n";
+    let pairs = [
+        ("err_ref", "(i32!E)^", "i32!E^"),
+        ("nested_err", "(i32!E)!F", "i32!(E!F)"),
+        ("fn_ref", "(fn() -> i32)^", "fn() -> i32^"),
+        ("fn_err", "(fn() -> i32)!E", "fn() -> i32!E"),
+        ("vec_err_ref", "Vec<(i32!E)^>", "Vec<i32!E^>"),
+        ("fn_effects", "fn() -> i32", "fn() -> i32 with trust"),
+    ];
+
+    for (label, ty_a, ty_b) in pairs {
+        // 1. Free public function parameter & return positions
+        let (eff_a, iface_a) = analyze(&format!("{defs}pub fn f(p: {ty_a}) {{ _ = p; }}\n"));
+        let (eff_b, iface_b) = analyze(&format!("{defs}pub fn f(p: {ty_b}) {{ _ = p; }}\n"));
+        assert_ne!(
+            eff_a.fingerprint(),
+            eff_b.fingerprint(),
+            "[{label}] free fn effective signature fingerprint must distinguish `{ty_a}` vs `{ty_b}`"
+        );
+        assert_ne!(
+            iface_a.public_interface_fingerprint(),
+            iface_b.public_interface_fingerprint(),
+            "[{label}] free fn formal interface fingerprint must distinguish `{ty_a}` vs `{ty_b}`"
+        );
+        assert!(
+            !zil_typeck::check_effective_sig_compat(&eff_a, &eff_b).is_empty(),
+            "[{label}] free fn compat check must flag `{ty_a}` -> `{ty_b}`"
+        );
+
+        // 2. Public trait method parameter position
+        let (teff_a, tiface_a) = analyze(&format!(
+            "{defs}pub trait Tr {{ fn m(self^, p: {ty_a}); }}\n"
+        ));
+        let (teff_b, tiface_b) = analyze(&format!(
+            "{defs}pub trait Tr {{ fn m(self^, p: {ty_b}); }}\n"
+        ));
+        assert_ne!(
+            teff_a.fingerprint(),
+            teff_b.fingerprint(),
+            "[{label}] trait method effective signature fingerprint must distinguish `{ty_a}` vs `{ty_b}`"
+        );
+        assert_ne!(
+            tiface_a.public_interface_fingerprint(),
+            tiface_b.public_interface_fingerprint(),
+            "[{label}] trait method formal interface fingerprint must distinguish `{ty_a}` vs `{ty_b}`"
+        );
+        assert!(
+            !zil_typeck::check_effective_sig_compat(&teff_a, &teff_b).is_empty(),
+            "[{label}] trait method compat check must flag `{ty_a}` -> `{ty_b}`"
+        );
+
+        // 3. Generic inherent impl method parameter position
+        let (geff_a, giface_a) = analyze(&format!(
+            "{defs}pub struct Boxed<T> {{ pub v: T, }}\nimpl<T> Boxed<T> {{ pub fn m(self^, p: {ty_a}) {{ _ = p; }} }}\n"
+        ));
+        let (geff_b, giface_b) = analyze(&format!(
+            "{defs}pub struct Boxed<T> {{ pub v: T, }}\nimpl<T> Boxed<T> {{ pub fn m(self^, p: {ty_b}) {{ _ = p; }} }}\n"
+        ));
+        assert_ne!(
+            geff_a.fingerprint(),
+            geff_b.fingerprint(),
+            "[{label}] generic impl effective signature fingerprint must distinguish `{ty_a}` vs `{ty_b}`"
+        );
+        assert_ne!(
+            giface_a.public_interface_fingerprint(),
+            giface_b.public_interface_fingerprint(),
+            "[{label}] generic impl formal interface fingerprint must distinguish `{ty_a}` vs `{ty_b}`"
+        );
+    }
+
+    // Alias equivalence must still hold identically for compound types.
+    let (eff_alias, iface_alias) = analyze(&format!(
+        "{defs}pub type Id<T> = T;\npub type A = Id<(i32!E)^>;\npub fn f(p: A) {{ _ = p; }}\n"
+    ));
+    let (eff_direct, iface_direct) = analyze(&format!(
+        "{defs}pub type Id<T> = T;\npub type A = Id<(i32!E)^>;\npub fn f(p: (i32!E)^) {{ _ = p; }}\n"
+    ));
+    assert_eq!(eff_alias.fingerprint(), eff_direct.fingerprint());
+    assert_eq!(
+        iface_alias.public_interface_fingerprint(),
+        iface_direct.public_interface_fingerprint()
+    );
+}
