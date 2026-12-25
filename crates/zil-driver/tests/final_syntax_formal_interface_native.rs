@@ -383,3 +383,117 @@ fn formal_interface_covers_trait_defaults_and_public_impl_methods() {
     );
     assert!(!rep_m2.all_verified());
 }
+
+#[test]
+fn formal_interface_field_defaults_const_extern_read_contracts_and_private_proof_independence() {
+    let analyze = |src: &str| {
+        let u = SourceUnit::new(FileId(0), ModuleId(0), "formal.zil", src);
+        let p = zil_syntax::parse(&u);
+        assert!(p.is_ok(), "parse failed for `{src}`: {:?}", p.diagnostics);
+        let eff = extract_effective_signature(
+            &[zil_typeck::ModuleInput {
+                path: "formal".into(),
+                ast: &p.module,
+            }],
+            0,
+            src,
+        )
+        .expect("effective signature");
+        let iface = extract_formal_interface("formal", &p.module, src, &eff);
+        let rep = verify_formal_interface(
+            &iface,
+            FormalVerifyMode::Strict,
+            &UnavailableProofBackend,
+        );
+        (iface, rep)
+    };
+
+    // 1. Struct field default containing `trust { ... }` must be collected and reported unverified.
+    let (iface_fc, rep_fc) = analyze(
+        r#"
+extern "C" fn abs(v: i32) -> i32;
+struct S { n: i32 = trust { abs(-42) }, }
+fn main() -> i32 { let s = S {}; s.n }
+"#,
+    );
+    assert_eq!(iface_fc.trust_obligations.len(), 1);
+    assert_eq!(rep_fc.outcomes.len(), 1);
+    assert!(!rep_fc.all_verified());
+
+    // 2. Module `const` initializer containing `trust { ... }` must be collected and unverified.
+    let (iface_const, rep_const) = analyze(
+        r#"
+const n: i32 = trust { 42 };
+fn main() -> i32 { n }
+"#,
+    );
+    assert_eq!(iface_const.trust_obligations.len(), 1);
+    assert_eq!(rep_const.outcomes.len(), 1);
+    assert!(!rep_const.all_verified());
+
+    // 3. Ordinary `pub extern "C" fn` must report `requires_trust = true` in public summary;
+    //    `pub trust extern "C" fn` reports `requires_trust = false` + TrustExtern assumption.
+    let (iface_ext, _) = analyze(
+        r#"
+pub extern "C" fn abs(x: i32) -> i32;
+fn main() -> i32 { 42 }
+"#,
+    );
+    let abs_summary = iface_ext
+        .public_functions
+        .get("abs")
+        .expect("public extern abs summary");
+    assert!(
+        abs_summary.requires_trust,
+        "ordinary pub extern must have requires_trust = true"
+    );
+    let (iface_text, _) = analyze(
+        r#"
+pub trust extern "C" fn abs(x: i32) -> i32;
+fn main() -> i32 { 42 }
+"#,
+    );
+    let abs_trust_summary = iface_text
+        .public_functions
+        .get("abs")
+        .expect("public trust extern abs summary");
+    assert!(!abs_trust_summary.requires_trust);
+    assert_eq!(iface_text.named_external_assumptions.len(), 1);
+
+    // 4. Editing preceding private `#proof` length must NOT alter `public_interface_fingerprint`
+    //    even when followed by an anonymous `pub #spec { ... }`.
+    let (iface_pa, _) = analyze("#proof p { trivial } pub #spec { true } fn main() -> i32 { 42 }");
+    let (iface_pb, _) =
+        analyze("#proof p { trivial extra } pub #spec { true } fn main() -> i32 { 42 }");
+    assert_eq!(
+        iface_pa.public_interface_fingerprint(),
+        iface_pb.public_interface_fingerprint(),
+        "private #proof length must not shift anonymous pub #spec identity in public fingerprint"
+    );
+
+    // 5. Read-only field contract changes (`with self{x^}` vs `with self{y^}`) and write field
+    //    contract changes (`with self{x~}` vs `with self{y~}`) must both change public fingerprint.
+    let (iface_rx, _) = analyze(
+        "pub struct S { pub x: i32, pub y: i32, } impl S { pub fn inspect(self: Self^) -> i32 with self{x^} { 42 } } fn main() -> i32 { 42 }",
+    );
+    let (iface_ry, _) = analyze(
+        "pub struct S { pub x: i32, pub y: i32, } impl S { pub fn inspect(self: Self^) -> i32 with self{y^} { 42 } } fn main() -> i32 { 42 }",
+    );
+    assert_ne!(
+        iface_rx.public_interface_fingerprint(),
+        iface_ry.public_interface_fingerprint(),
+        "read-only field contract change must alter public_interface_fingerprint"
+    );
+    let (iface_wx, _) = analyze(
+        "pub struct S { pub x: i32, pub y: i32, } impl S { pub fn inspect(self: Self~) -> i32 with self{x~} { 42 } } fn main() -> i32 { 42 }",
+    );
+    let (iface_wy, _) = analyze(
+        "pub struct S { pub x: i32, pub y: i32, } impl S { pub fn inspect(self: Self~) -> i32 with self{y~} { 42 } } fn main() -> i32 { 42 }",
+    );
+    assert_ne!(
+        iface_wx.public_interface_fingerprint(),
+        iface_wy.public_interface_fingerprint(),
+        "write field contract change must alter public_interface_fingerprint"
+    );
+}
+
