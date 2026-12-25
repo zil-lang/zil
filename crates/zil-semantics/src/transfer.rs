@@ -83,6 +83,11 @@ pub struct Violation {
 /// One successor of a block: `None` state means the edge is infeasible.
 pub type Successor = (EdgeKind, BlockId, Option<State>);
 
+struct PropagatedLin {
+    facts: Vec<crate::arith_cert::LinearIneq>,
+    cond: Option<(Local, crate::state::LinCondPair)>,
+}
+
 pub struct Kernel<'a> {
     pub body: &'a Body,
     pub tys: &'a TyTable,
@@ -91,6 +96,9 @@ pub struct Kernel<'a> {
     pub paths: MovePaths,
     pub loans: LoanTable,
     pub live: Liveness,
+    /// Enables checked integer linear arithmetic tracking (`State::lin`).
+    /// Disabled by default (`false`) for zero overhead on ordinary functions.
+    pub track_lin_facts: bool,
 }
 
 impl<'a> Kernel<'a> {
@@ -103,11 +111,17 @@ impl<'a> Kernel<'a> {
             paths: MovePaths::build(body),
             loans: LoanTable::build(body, tys, &sigs),
             live: Liveness::compute(body),
+            track_lin_facts: false,
         }
     }
 
     pub fn with_role(mut self, role: zil_ir::body::FnRole) -> Self {
         self.role = role;
+        self
+    }
+
+    pub fn with_lin_facts(mut self, enabled: bool) -> Self {
+        self.track_lin_facts = enabled;
         self
     }
 
@@ -354,6 +368,7 @@ impl<'a> Kernel<'a> {
             flags: MustFacts::default(),
             neq: MustFacts::default(),
             neq_conds: MustFacts::default(),
+            arith: None,
             scope_owners,
             ptr_scopes,
             live_scopes,
@@ -364,11 +379,22 @@ impl<'a> Kernel<'a> {
         state
     }
 
+    #[inline]
     pub fn instruction(
         &self,
         state: &mut State,
         kind: &InstructionKind,
         at: OpLocation,
+    ) -> Result<(), Violation> {
+        self.instruction_with_lin_facts(state, kind, at, self.track_lin_facts)
+    }
+
+    pub fn instruction_with_lin_facts(
+        &self,
+        state: &mut State,
+        kind: &InstructionKind,
+        at: OpLocation,
+        track_lin_facts: bool,
     ) -> Result<(), Violation> {
         let fail = |kind| Violation { at, kind };
         match kind {
@@ -486,9 +512,15 @@ impl<'a> Kernel<'a> {
         // Loans flowing into written places are read from the state before
         // the operation consumes its operands.
         let flows = self.instruction_flows(state, kind, at);
-        let created_loan = self.loans.created_at(at).and_then(|id| self.loans.get(id));
+        let created_loan_id = self.loans.created_at(at);
+        let created_loan = created_loan_id.and_then(|id| self.loans.get(id));
         let borrow_field_mask = created_loan.and_then(|l| l.field_mask.as_deref());
         let allow_reserved_pool_mut = created_loan.is_some_and(|l| l.is_pool_mut_intrinsic_arg0);
+        let borrow_vec_elem_idx = if self.loans.has_index_separation_candidate() {
+            self.loans.incoming_vec_elem_idx(at)
+        } else {
+            None
+        };
         // Capture source inequality facts before `dest` overwrite kills `dest`!
         let int_injective = |from: zil_ir::body::IntTy, to: zil_ir::body::IntTy| -> bool {
             use zil_ir::body::IntTy as I;
@@ -562,6 +594,10 @@ impl<'a> Kernel<'a> {
                     .neq
                     .iter()
                     .filter_map(|((a, b), _)| {
+                        // Exclude any old `neq` pair mentioning `d_old` (would alias `d != d`!).
+                        if *a == d || *b == d {
+                            return None;
+                        }
                         if *a == s {
                             Some(if d <= *b { (d, *b) } else { (*b, d) })
                         } else if *b == s {
@@ -575,7 +611,14 @@ impl<'a> Kernel<'a> {
             .unwrap_or_default();
         let propagated_cond = copy_convert_src
             .filter(|(d, s)| d != s)
-            .and_then(|(d, s)| state.neq_conds.get(&s).copied().map(|v| (d, v)))
+            .and_then(|(d, s)| {
+                state
+                    .neq_conds
+                    .get(&s)
+                    .copied()
+                    .filter(|(lo, hi, _)| *lo != d && *hi != d)
+                    .map(|v| (d, v))
+            })
             .or_else(|| {
                 if let InstructionKind::Assign {
                     dest,
@@ -587,12 +630,19 @@ impl<'a> Kernel<'a> {
                 } = kind
                     && let (Some(d), Some(s)) = (dest.as_local(), p.as_local())
                     && let Some((lo, hi, on_true)) = state.neq_conds.get(&s).copied()
+                    && lo != d
+                    && hi != d
                 {
                     Some((d, (lo, hi, !on_true)))
                 } else {
                     None
                 }
             });
+        let propagated_lin = if track_lin_facts {
+            self.collect_propagated_lin_cold(state, kind)
+        } else {
+            None
+        };
         let pool_result = if let InstructionKind::Assign {
             value:
                 Rvalue::Aggregate {
@@ -956,10 +1006,36 @@ impl<'a> Kernel<'a> {
         for access in kind.accesses() {
             let is_borrow = matches!(access.access, PlaceAccess::Borrow(_));
             let mask = if is_borrow { borrow_field_mask } else { None };
-            self.access_with_mask(state, &access, mask, is_borrow && allow_reserved_pool_mut)
+            if let Some(vec_idx) = borrow_vec_elem_idx
+                && is_borrow
+            {
+                self.access_with_mask_and_vec_idx(
+                    state,
+                    &access,
+                    mask,
+                    allow_reserved_pool_mut,
+                    Some(vec_idx),
+                )
                 .map_err(fail)?;
+            } else {
+                self.access_with_mask(state, &access, mask, is_borrow && allow_reserved_pool_mut)
+                    .map_err(fail)?;
+            }
         }
+        let loan_already_live_elsewhere = if self.loans.has_index_separation_candidate()
+            && let Some(loan_id) = created_loan_id
+        {
+            self.check_indexed_loan_already_live_cold(state, kind, loan_id, created_loan)
+        } else {
+            false
+        };
         self.apply_flows(state, flows).map_err(fail)?;
+        if self.loans.has_index_separation_candidate()
+            && let Some(loan_id) = created_loan_id
+            && !loan_already_live_elsewhere
+        {
+            self.record_loan_idx_fresh_cold(state, loan_id, created_loan);
+        }
         for (ts_l, loans) in abandoned_task_transfers {
             state.carries.add(ts_l, &loans);
         }
@@ -969,6 +1045,9 @@ impl<'a> Kernel<'a> {
         }
         if let Some((d, cond)) = propagated_cond {
             state.neq_conds.insert(d, cond);
+        }
+        if let Some(plin) = propagated_lin {
+            Self::apply_propagated_lin_cold(state, *plin);
         }
         // Apply flow-sensitive scope ownership and pointer provenance updates.
         if let Some((dropped_ids, drop_place)) = pre_scope_action {
@@ -1096,17 +1175,31 @@ impl<'a> Kernel<'a> {
                 | Rvalue::ForeignFnRef(_)
                 | Rvalue::StaticUtf(_) => {}
             }
+            if track_lin_facts {
+                self.record_assign_lin_facts_cold(state, dest, value);
+            }
         }
         self.prune(state, self.live.after(at));
         Ok(())
     }
 
     /// Applies the terminator and returns every successor with its state.
+    #[inline]
     pub fn terminator(
+        &self,
+        state: State,
+        term: &Terminator,
+        at: OpLocation,
+    ) -> Result<Vec<Successor>, Violation> {
+        self.terminator_with_lin_facts(state, term, at, self.track_lin_facts)
+    }
+
+    pub fn terminator_with_lin_facts(
         &self,
         mut state: State,
         term: &Terminator,
         at: OpLocation,
+        track_lin_facts: bool,
     ) -> Result<Vec<Successor>, Violation> {
         let fail = |kind| Violation { at, kind };
         // Facts read by edge conditions are taken before operands are used.
@@ -1152,6 +1245,11 @@ impl<'a> Kernel<'a> {
             | Terminator::Assert { .. }
             | Terminator::Unreachable
             | Terminator::Trap(_) => None,
+        };
+        let discr_lin = if track_lin_facts {
+            Self::extract_discr_lin_cold(&state, term)
+        } else {
+            None
         };
         // Pre-capture scope identities for call arguments before moves consume them.
         let call_arg0_scope: Option<zil_ir::body::ScopeIdentity> =
@@ -1725,6 +1823,9 @@ impl<'a> Kernel<'a> {
                     | Terminator::Trap(_) => {}
                 }
             }
+            if let Some(boxed) = &discr_lin {
+                Self::apply_discr_lin_cold(&mut s, term, kind, boxed);
+            }
             let feasible = match (&discr_tag, kind) {
                 (Some(q), EdgeKind::SwitchArm(v)) => {
                     let v = u32::try_from(v).ok();
@@ -1794,6 +1895,546 @@ impl<'a> Kernel<'a> {
         Ok(out)
     }
 
+    // ---- checked integer linear facts (cold on-demand helpers) --------------
+
+    #[cold]
+    #[inline(never)]
+    fn collect_propagated_lin_cold(
+        &self,
+        state: &State,
+        kind: &InstructionKind,
+    ) -> Option<Box<PropagatedLin>> {
+        let int_value_preserving = |from: zil_ir::body::IntTy, to: zil_ir::body::IntTy| -> bool {
+            use zil_ir::body::IntTy as I;
+            if from == to {
+                return true;
+            }
+            matches!(
+                (from, to),
+                (I::I8, I::I16 | I::I32 | I::I64 | I::Isize)
+                    | (I::I16, I::I32 | I::I64 | I::Isize)
+                    | (I::I32, I::I64 | I::Isize)
+                    | (
+                        I::U8,
+                        I::U16 | I::U32 | I::U64 | I::Usize | I::I16 | I::I32 | I::I64 | I::Isize
+                    )
+                    | (
+                        I::U16,
+                        I::U32 | I::U64 | I::Usize | I::I32 | I::I64 | I::Isize
+                    )
+                    | (I::U32, I::U64 | I::Usize | I::I64)
+            )
+        };
+        let copy_lin_src = if let InstructionKind::Assign { dest, value } = kind {
+            match value {
+                Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) => {
+                    dest.as_local().zip(p.as_local())
+                }
+                Rvalue::Convert {
+                    operand: Operand::Copy(p) | Operand::Move(p),
+                    to,
+                } => {
+                    let src_int = p
+                        .as_local()
+                        .and_then(|sl| self.body.locals.get(sl.index()))
+                        .and_then(|d| match self.tys.get(d.ty) {
+                            Some(TyKind::Int(it)) => Some(*it),
+                            _ => None,
+                        });
+                    let dst_int = match self.tys.get(*to) {
+                        Some(TyKind::Int(it)) => Some(*it),
+                        _ => None,
+                    };
+                    if let (Some(si), Some(di)) = (src_int, dst_int)
+                        && int_value_preserving(si, di)
+                    {
+                        dest.as_local().zip(p.as_local())
+                    } else {
+                        None
+                    }
+                }
+                Rvalue::Use(Operand::Const(_) | Operand::Pooled(_))
+                | Rvalue::Ref { .. }
+                | Rvalue::Reserve { .. }
+                | Rvalue::SliceRef { .. }
+                | Rvalue::AddrOf { .. }
+                | Rvalue::PtrCast { .. }
+                | Rvalue::PtrAdd { .. }
+                | Rvalue::UnsizeDyn { .. }
+                | Rvalue::Aggregate { .. }
+                | Rvalue::ErrorUnion { .. }
+                | Rvalue::Unary { .. }
+                | Rvalue::Binary { .. }
+                | Rvalue::Convert { .. }
+                | Rvalue::Discriminant(_)
+                | Rvalue::ErrorArm(_)
+                | Rvalue::Len(_)
+                | Rvalue::FnRef(_)
+                | Rvalue::ForeignFnRef(_)
+                | Rvalue::StaticUtf(_) => None,
+            }
+        } else {
+            None
+        };
+        let facts: Vec<crate::arith_cert::LinearIneq> = copy_lin_src
+            .filter(|(d, s)| d != s)
+            .map(|(d, s)| {
+                let mut out = Vec::new();
+                if let Some(aux) = state.arith.as_deref() {
+                    for (f, _) in aux.lin_facts.iter() {
+                        // NEVER substitute `s -> d` into a pre-assignment fact mentioning `d_old`!
+                        if !f.mentions(d)
+                            && let Some(rewritten) = f.substitute(s, d)
+                        {
+                            out.push(rewritten);
+                        }
+                    }
+                }
+                let s_is_int = self
+                    .body
+                    .locals
+                    .get(s.index())
+                    .is_some_and(|decl| matches!(self.tys.get(decl.ty), Some(TyKind::Int(_))));
+                if s_is_int {
+                    if let Some(f1) = crate::arith_cert::LinearIneq::diff(d, s, 0) {
+                        out.push(f1);
+                    }
+                    if let Some(f2) = crate::arith_cert::LinearIneq::diff(s, d, 0) {
+                        out.push(f2);
+                    }
+                }
+                out
+            })
+            .unwrap_or_default();
+        let filter_branch = |arr: [Option<crate::arith_cert::LinearIneq>; 2], d: Local| {
+            [
+                arr[0].clone().filter(|lf| !lf.mentions(d)),
+                arr[1].clone().filter(|lf| !lf.mentions(d)),
+            ]
+        };
+        let cond = copy_lin_src
+            .filter(|(d, s)| d != s)
+            .and_then(|(d, s)| {
+                state.arith.as_deref()?.lin_conds.get(&s).map(|(t, f)| {
+                    (
+                        d,
+                        (filter_branch(t.clone(), d), filter_branch(f.clone(), d)),
+                    )
+                })
+            })
+            .or_else(|| {
+                if let InstructionKind::Assign {
+                    dest,
+                    value:
+                        Rvalue::Unary {
+                            op: zil_ir::body::UnOp::Not,
+                            operand: Operand::Copy(p) | Operand::Move(p),
+                        },
+                } = kind
+                    && let (Some(d), Some(s)) = (dest.as_local(), p.as_local())
+                    && let Some((on_t, on_f)) =
+                        state.arith.as_deref().and_then(|a| a.lin_conds.get(&s))
+                {
+                    Some((
+                        d,
+                        (
+                            filter_branch(on_f.clone(), d),
+                            filter_branch(on_t.clone(), d),
+                        ),
+                    ))
+                } else {
+                    None
+                }
+            });
+        if facts.is_empty() && cond.is_none() {
+            None
+        } else {
+            Some(Box::new(PropagatedLin { facts, cond }))
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_propagated_lin_cold(state: &mut State, plin: PropagatedLin) {
+        for lf in plin.facts {
+            state.insert_lin_fact(lf);
+        }
+        if let Some((d, lcond)) = plin.cond {
+            state.insert_lin_cond(d, lcond);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_indexed_loan_already_live_cold(
+        &self,
+        state: &State,
+        kind: &InstructionKind,
+        loan_id: usize,
+        created_loan: Option<&crate::loans::Loan>,
+    ) -> bool {
+        let Some(loan) = created_loan else {
+            return false;
+        };
+        if loan.vec_elem_index.is_none() && loan.place.index_locals().next().is_none() {
+            return false;
+        }
+        let overwrite_dest = if let InstructionKind::Assign { dest, .. } = kind
+            && dest.projections.is_empty()
+        {
+            dest.as_local()
+                .filter(|d| loan.place.root != PlaceRoot::Local(*d))
+        } else {
+            None
+        };
+        state.carries.carries_loan_except(loan_id, overwrite_dest)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_loan_idx_fresh_cold(
+        &self,
+        state: &mut State,
+        loan_id: usize,
+        created_loan: Option<&crate::loans::Loan>,
+    ) {
+        let Some(loan) = created_loan else {
+            return;
+        };
+        if let Some(idx_local) = loan.vec_elem_index {
+            state.insert_loan_idx_fresh(loan_id, idx_local);
+        }
+        for idx_local in loan.place.index_locals() {
+            state.insert_loan_idx_fresh(loan_id, idx_local);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_assign_lin_facts_cold(&self, state: &mut State, dest: &Place, value: &Rvalue) {
+        match value {
+            Rvalue::Use(Operand::Const(c @ zil_ir::body::ConstValue::Int { .. })) => {
+                if let (Some(d), Some(val)) = (dest.as_local(), Self::const_int_i64(c)) {
+                    state.insert_lin_fact(crate::arith_cert::LinearIneq::upper(d, val));
+                    if let Some(lo) = crate::arith_cert::LinearIneq::lower(d, val) {
+                        state.insert_lin_fact(lo);
+                    }
+                }
+            }
+            Rvalue::Binary { op, lhs, rhs } => {
+                if let Some(d) = dest.as_local() {
+                    self.record_checked_linear_binary(state, d, *op, lhs, rhs);
+                }
+            }
+            Rvalue::Use(_)
+            | Rvalue::Ref { .. }
+            | Rvalue::Reserve { .. }
+            | Rvalue::SliceRef { .. }
+            | Rvalue::AddrOf { .. }
+            | Rvalue::PtrCast { .. }
+            | Rvalue::PtrAdd { .. }
+            | Rvalue::UnsizeDyn { .. }
+            | Rvalue::Aggregate { .. }
+            | Rvalue::ErrorUnion { .. }
+            | Rvalue::Unary { .. }
+            | Rvalue::Convert { .. }
+            | Rvalue::Discriminant(_)
+            | Rvalue::ErrorArm(_)
+            | Rvalue::Len(_)
+            | Rvalue::FnRef(_)
+            | Rvalue::ForeignFnRef(_)
+            | Rvalue::StaticUtf(_) => {}
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn extract_discr_lin_cold(
+        state: &State,
+        term: &Terminator,
+    ) -> Option<Box<crate::state::LinCondPair>> {
+        match term {
+            Terminator::Switch {
+                discr: Operand::Copy(p) | Operand::Move(p),
+                ..
+            }
+            | Terminator::Assert {
+                cond: Operand::Copy(p) | Operand::Move(p),
+                ..
+            } => p
+                .as_local()
+                .and_then(|d| state.arith.as_deref()?.lin_conds.get(&d).cloned())
+                .map(Box::new),
+            Terminator::Switch { .. }
+            | Terminator::Goto { .. }
+            | Terminator::Return { .. }
+            | Terminator::Call { .. }
+            | Terminator::Assert { .. }
+            | Terminator::Unreachable
+            | Terminator::Trap(_) => None,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_discr_lin_cold(
+        s: &mut State,
+        term: &Terminator,
+        kind: EdgeKind,
+        boxed: &crate::state::LinCondPair,
+    ) {
+        let (on_true_ineqs, on_false_ineqs) = boxed;
+        let edge_bool = match term {
+            Terminator::Switch { arms, .. } => match kind {
+                EdgeKind::SwitchArm(0) => Some(false),
+                EdgeKind::SwitchArm(1) => Some(true),
+                EdgeKind::SwitchOtherwise => {
+                    let covered = |v: u128| arms.iter().any(|(a, _)| *a == v);
+                    match (covered(0), covered(1)) {
+                        (true, false) => Some(true),
+                        (false, true) => Some(false),
+                        (true, true) | (false, false) => None,
+                    }
+                }
+                EdgeKind::SwitchArm(_)
+                | EdgeKind::Goto
+                | EdgeKind::CallReturn
+                | EdgeKind::CallCancel
+                | EdgeKind::AssertOk => None,
+            },
+            Terminator::Assert { expected, .. } => Some(*expected),
+            Terminator::Goto { .. }
+            | Terminator::Return { .. }
+            | Terminator::Call { .. }
+            | Terminator::Unreachable
+            | Terminator::Trap(_) => None,
+        };
+        if let Some(is_true) = edge_bool {
+            let chosen = if is_true {
+                on_true_ineqs
+            } else {
+                on_false_ineqs
+            };
+            for ineq in chosen.iter().flatten() {
+                s.insert_lin_fact(ineq.clone());
+            }
+        }
+    }
+
+    fn const_int_i64(c: &zil_ir::body::ConstValue) -> Option<i64> {
+        use zil_ir::body::{ConstValue, IntTy as I};
+        let ConstValue::Int { ty, bits } = *c else {
+            return None;
+        };
+        match ty {
+            I::I8 => Some(i64::from(bits as i8)),
+            I::I16 => Some(i64::from(bits as i16)),
+            I::I32 => Some(i64::from(bits as i32)),
+            I::I64 | I::Isize => Some(bits as i64),
+            I::U8 => Some(i64::from(bits as u8)),
+            I::U16 => Some(i64::from(bits as u16)),
+            I::U32 => Some(i64::from(bits as u32)),
+            I::U64 | I::Usize => i64::try_from(bits as u64).ok(),
+        }
+    }
+
+    fn operand_int_local(&self, op: &Operand) -> Option<Local> {
+        match op {
+            Operand::Copy(p) | Operand::Move(p) => {
+                let l = p.as_local()?;
+                let decl = self.body.locals.get(l.index())?;
+                matches!(self.tys.get(decl.ty), Some(TyKind::Int(_))).then_some(l)
+            }
+            Operand::Const(_) | Operand::Pooled(_) => None,
+        }
+    }
+
+    fn operand_int_const(op: &Operand) -> Option<i64> {
+        match op {
+            Operand::Const(c) => Self::const_int_i64(c),
+            Operand::Copy(_) | Operand::Move(_) | Operand::Pooled(_) => None,
+        }
+    }
+
+    fn operand_int_ty(&self, op: &Operand) -> Option<zil_ir::body::IntTy> {
+        match op {
+            Operand::Copy(p) | Operand::Move(p) => {
+                let l = p.as_local()?;
+                let decl = self.body.locals.get(l.index())?;
+                match self.tys.get(decl.ty) {
+                    Some(TyKind::Int(it)) => Some(*it),
+                    _ => None,
+                }
+            }
+            Operand::Const(zil_ir::body::ConstValue::Int { ty, .. }) => Some(*ty),
+            Operand::Const(_) | Operand::Pooled(_) => None,
+        }
+    }
+
+    /// Records exact mathematical-integer (`Z`) linear inequalities from integer
+    /// comparisons (`<`, `<=`, `>`, `>=`, `==`).
+    ///
+    /// Arithmetic ops (`Add`, `Sub`, `Mul`, `WrappingAdd`, `WrappingSub`, `WrappingMul`,
+    /// `Div`, `Rem`), bitwise ops, shifts, and floats NEVER produce `Z` linear facts:
+    /// `zil-backend-llvm` currently lowers `Add`/`Sub`/`Mul` as plain wrapping LLVM
+    /// `add`/`sub`/`mul` without overflow traps, so assuming non-wrapping `Z` equalities
+    /// would be unsound under native execution.
+    fn record_checked_linear_binary(
+        &self,
+        state: &mut State,
+        dest: Local,
+        op: zil_ir::body::BinOp,
+        lhs: &Operand,
+        rhs: &Operand,
+    ) {
+        use crate::arith_cert::LinearIneq;
+        use zil_ir::body::BinOp as B;
+
+        match op {
+            B::Lt | B::Le | B::Gt | B::Ge | B::Eq => {
+                let Some(l_ty) = self.operand_int_ty(lhs) else {
+                    return;
+                };
+                let Some(r_ty) = self.operand_int_ty(rhs) else {
+                    return;
+                };
+                if l_ty != r_ty {
+                    return;
+                }
+                let (l_loc, l_const) = (self.operand_int_local(lhs), Self::operand_int_const(lhs));
+                let (r_loc, r_const) = (self.operand_int_local(rhs), Self::operand_int_const(rhs));
+                let pair: crate::state::LinCondPair = match (l_loc, l_const, r_loc, r_const) {
+                    (Some(a), _, Some(b), _) if a != b => match op {
+                        B::Lt => (
+                            [LinearIneq::diff(a, b, -1), None],
+                            [LinearIneq::diff(b, a, 0), None],
+                        ),
+                        B::Le => (
+                            [LinearIneq::diff(a, b, 0), None],
+                            [LinearIneq::diff(b, a, -1), None],
+                        ),
+                        B::Gt => (
+                            [LinearIneq::diff(b, a, -1), None],
+                            [LinearIneq::diff(a, b, 0), None],
+                        ),
+                        B::Ge => (
+                            [LinearIneq::diff(b, a, 0), None],
+                            [LinearIneq::diff(a, b, -1), None],
+                        ),
+                        B::Eq => (
+                            [LinearIneq::diff(a, b, 0), LinearIneq::diff(b, a, 0)],
+                            [None, None],
+                        ),
+                        B::Add
+                        | B::Sub
+                        | B::Mul
+                        | B::Div
+                        | B::Rem
+                        | B::WrappingAdd
+                        | B::WrappingSub
+                        | B::WrappingMul
+                        | B::BitAnd
+                        | B::BitOr
+                        | B::BitXor
+                        | B::Shl
+                        | B::Shr
+                        | B::Ne => ([None, None], [None, None]),
+                    },
+                    (Some(a), _, None, Some(c)) => match op {
+                        B::Lt => (
+                            [c.checked_sub(1).map(|v| LinearIneq::upper(a, v)), None],
+                            [LinearIneq::lower(a, c), None],
+                        ),
+                        B::Le => (
+                            [Some(LinearIneq::upper(a, c)), None],
+                            [c.checked_add(1).and_then(|v| LinearIneq::lower(a, v)), None],
+                        ),
+                        B::Gt => (
+                            [c.checked_add(1).and_then(|v| LinearIneq::lower(a, v)), None],
+                            [Some(LinearIneq::upper(a, c)), None],
+                        ),
+                        B::Ge => (
+                            [LinearIneq::lower(a, c), None],
+                            [c.checked_sub(1).map(|v| LinearIneq::upper(a, v)), None],
+                        ),
+                        B::Eq => (
+                            [Some(LinearIneq::upper(a, c)), LinearIneq::lower(a, c)],
+                            [None, None],
+                        ),
+                        B::Add
+                        | B::Sub
+                        | B::Mul
+                        | B::Div
+                        | B::Rem
+                        | B::WrappingAdd
+                        | B::WrappingSub
+                        | B::WrappingMul
+                        | B::BitAnd
+                        | B::BitOr
+                        | B::BitXor
+                        | B::Shl
+                        | B::Shr
+                        | B::Ne => ([None, None], [None, None]),
+                    },
+                    (None, Some(c), Some(b), _) => match op {
+                        B::Lt => (
+                            [c.checked_add(1).and_then(|v| LinearIneq::lower(b, v)), None],
+                            [Some(LinearIneq::upper(b, c)), None],
+                        ),
+                        B::Le => (
+                            [LinearIneq::lower(b, c), None],
+                            [c.checked_sub(1).map(|v| LinearIneq::upper(b, v)), None],
+                        ),
+                        B::Gt => (
+                            [c.checked_sub(1).map(|v| LinearIneq::upper(b, v)), None],
+                            [LinearIneq::lower(b, c), None],
+                        ),
+                        B::Ge => (
+                            [Some(LinearIneq::upper(b, c)), None],
+                            [c.checked_add(1).and_then(|v| LinearIneq::lower(b, v)), None],
+                        ),
+                        B::Eq => (
+                            [Some(LinearIneq::upper(b, c)), LinearIneq::lower(b, c)],
+                            [None, None],
+                        ),
+                        B::Add
+                        | B::Sub
+                        | B::Mul
+                        | B::Div
+                        | B::Rem
+                        | B::WrappingAdd
+                        | B::WrappingSub
+                        | B::WrappingMul
+                        | B::BitAnd
+                        | B::BitOr
+                        | B::BitXor
+                        | B::Shl
+                        | B::Shr
+                        | B::Ne => ([None, None], [None, None]),
+                    },
+                    _ => ([None, None], [None, None]),
+                };
+                if pair.0.iter().any(Option::is_some) || pair.1.iter().any(Option::is_some) {
+                    state.insert_lin_cond(dest, pair);
+                }
+            }
+            B::Add
+            | B::Sub
+            | B::Mul
+            | B::WrappingAdd
+            | B::WrappingSub
+            | B::WrappingMul
+            | B::Div
+            | B::Rem
+            | B::BitAnd
+            | B::BitOr
+            | B::BitXor
+            | B::Shl
+            | B::Shr
+            | B::Ne => {}
+        }
+    }
+
     // ---- access rule ---------------------------------------------------------
 
     fn access_with_mask(
@@ -1802,6 +2443,17 @@ impl<'a> Kernel<'a> {
         access: &Access<'_>,
         field_mask: Option<&[(FieldRef, crate::loans::LoanKind)]>,
         allow_reserved_pool_mut: bool,
+    ) -> Result<(), ViolationKind> {
+        self.access_with_mask_and_vec_idx(state, access, field_mask, allow_reserved_pool_mut, None)
+    }
+
+    fn access_with_mask_and_vec_idx(
+        &self,
+        state: &mut State,
+        access: &Access<'_>,
+        field_mask: Option<&[(FieldRef, crate::loans::LoanKind)]>,
+        allow_reserved_pool_mut: bool,
+        incoming_vec_elem_idx: Option<Local>,
     ) -> Result<(), ViolationKind> {
         let place: &Place = &access.place;
         if let Some(fields) = field_mask {
@@ -1816,7 +2468,13 @@ impl<'a> Kernel<'a> {
                 self.loan_conflict(state, &fp, fa, allow_reserved_pool_mut)?;
             }
         } else {
-            self.loan_conflict(state, place, access.access, allow_reserved_pool_mut)?;
+            self.loan_conflict_with_vec_idx(
+                state,
+                place,
+                access.access,
+                allow_reserved_pool_mut,
+                incoming_vec_elem_idx,
+            )?;
         }
         self.check_scope_ptr_derefs(state, place)?;
         self.check_variant_steps(state, place)?;
@@ -2036,6 +2694,9 @@ impl<'a> Kernel<'a> {
         state
             .neq_conds
             .retain(|k, (a, b, _)| !key_written(k) && !key_written(a) && !key_written(b));
+        if state.arith.is_some() {
+            Self::invalidate_arith_inner_cold(state, &key_written);
+        }
         state.ptr_scopes.retain(|l, _| {
             if !key_written(l) {
                 return true;
@@ -2048,6 +2709,47 @@ impl<'a> Kernel<'a> {
                     )
                 })
         });
+    }
+
+    #[cold]
+    fn invalidate_arith_inner_cold(state: &mut State, key_written: &impl Fn(&Local) -> bool) {
+        let Some(aux) = &mut state.arith else {
+            return;
+        };
+        aux.lin_facts
+            .retain(|lf, _| !lf.terms.iter().any(|t| key_written(&t.local)));
+        aux.lin_conds.retain(|k, (on_t, on_f)| {
+            !key_written(k)
+                && on_t
+                    .iter()
+                    .flatten()
+                    .all(|lf| !lf.terms.iter().any(|t| key_written(&t.local)))
+                && on_f
+                    .iter()
+                    .flatten()
+                    .all(|lf| !lf.terms.iter().any(|t| key_written(&t.local)))
+        });
+        aux.loan_idx_fresh.retain(|(_, idx), _| !key_written(idx));
+        if aux.is_empty() {
+            state.arith = None;
+        }
+    }
+
+    #[cold]
+    fn invalidate_arith_root_cold(state: &mut State, rl: Local) {
+        let Some(aux) = &mut state.arith else {
+            return;
+        };
+        aux.lin_facts.retain(|lf, _| !lf.mentions(rl));
+        aux.lin_conds.retain(|k, (on_t, on_f)| {
+            *k != rl
+                && on_t.iter().flatten().all(|lf| !lf.mentions(rl))
+                && on_f.iter().flatten().all(|lf| !lf.mentions(rl))
+        });
+        aux.loan_idx_fresh.retain(|(_, idx), _| *idx != rl);
+        if aux.is_empty() {
+            state.arith = None;
+        }
     }
 
     fn invalidate_root(&self, state: &mut State, root: PlaceRoot) {
@@ -2064,8 +2766,83 @@ impl<'a> Kernel<'a> {
             state
                 .neq_conds
                 .retain(|k, (a, b, _)| *k != rl && *a != rl && *b != rl);
+            if state.arith.is_some() {
+                Self::invalidate_arith_root_cold(state, rl);
+            }
             state.ptr_scopes.remove(&rl);
         }
+    }
+
+    /// Independently verifies and applies a Layer-1 `BlockArithCert` against
+    /// `state.lin` premises ONLY (never trusting certificate-supplied premises).
+    /// Returns the number of budget steps consumed.
+    pub fn apply_arith_cert(
+        &self,
+        state: &mut State,
+        cert: &zil_ir::body::BlockArithCert,
+    ) -> Result<u64, &'static str> {
+        use zil_ir::body::ArithGoal;
+        let check_int_local = |l: Local| -> Result<(), &'static str> {
+            let decl = self
+                .body
+                .locals
+                .get(l.index())
+                .ok_or("arithmetic certificate references unknown local")?;
+            if !matches!(self.tys.get(decl.ty), Some(TyKind::Int(_))) {
+                return Err("arithmetic certificate goal must reference integer local");
+            }
+            Ok(())
+        };
+        match cert.goal {
+            ArithGoal::Lt { left, right } | ArithGoal::Neq { left, right } => {
+                check_int_local(left)?;
+                check_int_local(right)?;
+                if left == right {
+                    return Err("reflexive strict arithmetic certificate goal");
+                }
+            }
+            ArithGoal::Le { left, right } => {
+                check_int_local(left)?;
+                check_int_local(right)?;
+            }
+            ArithGoal::NonNeg { value } => check_int_local(value)?,
+            ArithGoal::Unreachable => {}
+        }
+        let premises = state.sorted_lin_facts();
+        let steps = crate::arith_cert::verify_refutation(&premises, cert.goal, &cert.weights)?;
+        match cert.goal {
+            ArithGoal::Lt { left, right } => {
+                let pair = if left <= right {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                state.neq.insert(pair, ());
+                if let Some(ineq) = crate::arith_cert::LinearIneq::diff(left, right, -1) {
+                    state.insert_lin_fact(ineq);
+                }
+            }
+            ArithGoal::Neq { left, right } => {
+                let pair = if left <= right {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                state.neq.insert(pair, ());
+            }
+            ArithGoal::Le { left, right } => {
+                if let Some(ineq) = crate::arith_cert::LinearIneq::diff(left, right, 0) {
+                    state.insert_lin_fact(ineq);
+                }
+            }
+            ArithGoal::NonNeg { value } => {
+                if let Some(ineq) = crate::arith_cert::LinearIneq::lower(value, 0) {
+                    state.insert_lin_fact(ineq);
+                }
+            }
+            ArithGoal::Unreachable => {}
+        }
+        Ok(steps)
     }
 
     /// Walks `state.merge_parents` to find the outermost target scope of a merge lane (`zil_scope.md §8.2.2`).

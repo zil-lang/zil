@@ -2294,9 +2294,28 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
 
     /// Evaluates a boolean and returns the (true, false) successor blocks.
     pub(super) fn branch(&mut self, cond: &Expr) -> (BlockId, BlockId) {
-        let c = self.operand(cond);
         let t = self.new_block(cond.span);
         let f = self.new_block(cond.span);
+        self.branch_to(cond, t, f);
+        (t, f)
+    }
+
+    fn branch_to(&mut self, cond: &Expr, t: BlockId, f: BlockId) {
+        if let ExprKind::Logical { and, lhs, rhs } = &cond.kind {
+            if *and {
+                let lhs_t = self.new_block(cond.span);
+                self.branch_to(lhs, lhs_t, f);
+                self.cur = lhs_t;
+                self.branch_to(rhs, t, f);
+            } else {
+                let lhs_f = self.new_block(cond.span);
+                self.branch_to(lhs, t, lhs_f);
+                self.cur = lhs_f;
+                self.branch_to(rhs, t, f);
+            }
+            return;
+        }
+        let c = self.operand(cond);
         self.terminate(
             Terminator::Switch {
                 discr: c,
@@ -2305,7 +2324,6 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             },
             cond.span,
         );
-        (t, f)
     }
 
     // ---- statements --------------------------------------------------------

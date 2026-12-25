@@ -14,9 +14,12 @@
 //!    calls arrive with P4.
 
 use zil_ir::body::{
-    BlockId, Body, FnId, FunctionCertificate, OpLocation, PlaceTypes, Sigs, TyTable, type_place,
+    BlockArithCert, BlockId, Body, FnId, FunctionCertificate, OpLocation, PlaceTypes, Sigs, TyKind,
+    TyTable, type_place,
 };
-use zil_semantics::{Kernel, State, Violation};
+use zil_semantics::{Kernel, LinearIneq, MAX_LIN_FACTS, State, Violation};
+
+const MAX_ARITH_CERTS_PER_FN: usize = 64;
 
 #[derive(Clone, Copy, Debug)]
 pub struct CheckBudget {
@@ -44,6 +47,8 @@ pub enum CheckErrorKind {
     Violation(Violation),
     /// A malformed `impl Drop` binding.
     DropBinding(&'static str),
+    /// An arithmetic refutation certificate failed independent TCB verification.
+    InvalidArithCert(&'static str),
     ResourceLimit,
 }
 
@@ -67,7 +72,11 @@ pub fn check_function(
         .get(id.index())
         .map(|s| s.role)
         .unwrap_or(zil_ir::body::FnRole::Normal);
-    let kernel = Kernel::new(body, tys, sigs).with_role(role);
+    let needs_lin =
+        !cert.arith_certs.is_empty() || cert.invariants.iter().any(|inv| !inv.lin_facts.is_empty());
+    let kernel = Kernel::new(body, tys, sigs)
+        .with_role(role)
+        .with_lin_facts(needs_lin);
     kernel
         .check_structure()
         .map_err(|v| err(CheckErrorKind::Violation(v)))?;
@@ -80,6 +89,30 @@ pub fn check_function(
         Ok(())
     };
     charge(cert.invariants.len() as u64)?;
+    if cert.arith_certs.len() > MAX_ARITH_CERTS_PER_FN {
+        return Err(err(CheckErrorKind::InvalidArithCert(
+            "too many arithmetic certificates in function",
+        )));
+    }
+    let arith_by_block: Vec<Vec<&BlockArithCert>> = if cert.arith_certs.is_empty() {
+        Vec::new()
+    } else {
+        charge(cert.arith_certs.len() as u64)?;
+        let mut grouped: Vec<Vec<&BlockArithCert>> = vec![Vec::new(); n];
+        for ac in &cert.arith_certs {
+            if ac.block.index() >= n {
+                return Err(err(CheckErrorKind::UnknownBlock(ac.block)));
+            }
+            let max_inst = body.blocks[ac.block.index()].instructions.len() as u32;
+            if ac.instruction > max_inst {
+                return Err(err(CheckErrorKind::InvalidArithCert(
+                    "arithmetic certificate instruction index out of bounds",
+                )));
+            }
+            grouped[ac.block.index()].push(ac);
+        }
+        grouped
+    };
 
     // Decode invariants into kernel states; unknown places are rejected.
     let mut invariant: Vec<Option<State>> = vec![None; n];
@@ -97,6 +130,8 @@ pub fn check_function(
                 + inv.flags.len()
                 + inv.loans.len()
                 + inv.neq.len()
+                + inv.lin_facts.len()
+                + inv.loan_idx_fresh.len()
                 + inv.scope_owners.len()
                 + inv.ptr_scopes.len()
                 + inv.live_scopes.len()
@@ -165,6 +200,61 @@ pub fn check_function(
             };
             state.neq.insert(pair, ());
         }
+        if inv.lin_facts.len() > MAX_LIN_FACTS {
+            return Err(err(CheckErrorKind::InvalidArithCert(
+                "invariant linear facts exceed limit",
+            )));
+        }
+        let mut prev_lin: Option<LinearIneq> = None;
+        for lf in &inv.lin_facts {
+            let parsed = LinearIneq::from_claim(lf).ok_or(err(
+                CheckErrorKind::InvalidArithCert("malformed linear inequality claim"),
+            ))?;
+            if let Some(prev) = &prev_lin
+                && prev >= &parsed
+            {
+                return Err(err(CheckErrorKind::InvalidArithCert(
+                    "invariant linear facts must be strictly sorted and unique",
+                )));
+            }
+            for term in &parsed.terms {
+                let ty = cx
+                    .local_ty(term.local)
+                    .ok_or(err(CheckErrorKind::UnknownPlace))?;
+                if !matches!(tys.get(ty), Some(TyKind::Int(_))) {
+                    return Err(err(CheckErrorKind::InvalidArithCert(
+                        "linear inequality claim references non-integer local",
+                    )));
+                }
+            }
+            prev_lin = Some(parsed.clone());
+            state.insert_lin_fact(parsed);
+        }
+        for claim in &inv.loan_idx_fresh {
+            cx.local_ty(claim.index)
+                .ok_or(err(CheckErrorKind::UnknownPlace))?;
+            let loan_id = kernel
+                .loans
+                .resolve(claim.loan)
+                .ok_or(err(CheckErrorKind::UnknownLoan))?;
+            let loan = kernel
+                .loans
+                .get(loan_id)
+                .ok_or(err(CheckErrorKind::UnknownLoan))?;
+            let matches_loan_idx = loan.vec_elem_index == Some(claim.index)
+                || loan.place.index_locals().any(|l| l == claim.index);
+            if !matches_loan_idx {
+                return Err(err(CheckErrorKind::CertificateShape(
+                    "loan index freshness claim does not match loan index",
+                )));
+            }
+            if state.is_loan_idx_fresh(loan_id, claim.index) {
+                return Err(err(CheckErrorKind::CertificateShape(
+                    "duplicate loan index freshness claim",
+                )));
+            }
+            state.insert_loan_idx_fresh(loan_id, claim.index);
+        }
         for o in &inv.scope_owners {
             type_place(&o.place, &cx).map_err(|_| err(CheckErrorKind::UnknownPlace))?;
             state.scope_owners.insert(o.place.clone(), o.identity);
@@ -220,8 +310,22 @@ pub fn check_function(
         }
         visited[b.index()] = true;
         let block = &body.blocks[b.index()];
+        let block_certs: &[&BlockArithCert] = arith_by_block
+            .get(b.index())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         charge(block.instructions.len() as u64 + 1)?;
         for (i, inst) in block.instructions.iter().enumerate() {
+            if !block_certs.is_empty() {
+                for ac in block_certs {
+                    if ac.instruction == i as u32 {
+                        let steps = kernel
+                            .apply_arith_cert(&mut state, ac)
+                            .map_err(|reason| err(CheckErrorKind::InvalidArithCert(reason)))?;
+                        charge(steps)?;
+                    }
+                }
+            }
             kernel
                 .instruction(
                     &mut state,
@@ -232,6 +336,17 @@ pub fn check_function(
                     },
                 )
                 .map_err(|v| err(CheckErrorKind::Violation(v)))?;
+        }
+        if !block_certs.is_empty() {
+            let term_idx = block.instructions.len() as u32;
+            for ac in block_certs {
+                if ac.instruction == term_idx {
+                    let steps = kernel
+                        .apply_arith_cert(&mut state, ac)
+                        .map_err(|reason| err(CheckErrorKind::InvalidArithCert(reason)))?;
+                    charge(steps)?;
+                }
+            }
         }
         let successors = kernel
             .terminator(
@@ -263,6 +378,12 @@ pub fn check_function(
                 }
             }
         }
+    }
+    if !cert.arith_certs.is_empty() && cert.arith_certs.iter().any(|ac| !visited[ac.block.index()])
+    {
+        return Err(err(CheckErrorKind::InvalidArithCert(
+            "arithmetic certificate targets unvisited block",
+        )));
     }
     Ok(())
 }

@@ -1394,6 +1394,7 @@ fn raw_wire_valid_cert_owned_dyn_double_byval_consume_rejected() {
         functions: vec![FunctionCertificate {
             function: FnId(0),
             invariants: Vec::new(),
+            arith_certs: Vec::new(),
         }],
     };
     let check_err = check_module(decoded, &valid_cert, CheckBudget { steps: 200_000 })

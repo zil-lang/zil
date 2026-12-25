@@ -1549,6 +1549,7 @@ fn main() -> i64 {
                 .map(|(i, _)| zil_ir::body::FunctionCertificate {
                     function: zil_ir::body::FnId(i as u32),
                     invariants: Vec::new(),
+                    arith_certs: Vec::new(),
                 })
                 .collect(),
         };
@@ -2451,6 +2452,7 @@ fn serial_verify_unbounded_65_params_and_65_captures_solve_and_check() {
                 .map(|(i, _)| zil_ir::body::FunctionCertificate {
                     function: zil_ir::body::FnId(i as u32),
                     invariants: Vec::new(),
+                    arith_certs: Vec::new(),
                 })
                 .collect(),
         };
@@ -2598,6 +2600,7 @@ fn effective_fn_sig_and_serial_verify_unwind_defer_break_continue_try_task_scope
                 .map(|(i, _)| zil_ir::body::FunctionCertificate {
                     function: zil_ir::body::FnId(i as u32),
                     invariants: Vec::new(),
+                    arith_certs: Vec::new(),
                 })
                 .collect(),
         };
@@ -3020,6 +3023,7 @@ pub fn try_err_borrow<@w>(s: State@w, out: Out@w) -> i64!Err with @w~ {
             .map(|(i, _)| zil_ir::body::FunctionCertificate {
                 function: zil_ir::body::FnId(i as u32),
                 invariants: Vec::new(),
+                arith_certs: Vec::new(),
             })
             .collect(),
     };

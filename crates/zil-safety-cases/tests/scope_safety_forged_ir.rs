@@ -86,6 +86,8 @@ fn guarded(arr: [i32; 4]~, i: usize, j: usize, flag: bool) -> i32 {
                 ptr_scopes: Vec::new(),
                 live_scopes: Vec::new(),
                 merge_parents: Vec::new(),
+                lin_facts: Vec::new(),
+                loan_idx_fresh: Vec::new(),
             });
         }
     }
@@ -94,6 +96,7 @@ fn guarded(arr: [i32; 4]~, i: usize, j: usize, flag: bool) -> i32 {
         functions: vec![FunctionCertificate {
             function: FnId(0),
             invariants: forged_invs,
+            arith_certs: Vec::new(),
         }],
     };
     let err = check_module(lowered.module, &forged_cert, CheckBudget { steps: 100_000 })
@@ -274,6 +277,7 @@ fn forged_swap_escaping_local_borrow_is_rejected_by_checker() {
         functions: vec![FunctionCertificate {
             function: FnId(0),
             invariants: Vec::new(),
+            arith_certs: Vec::new(),
         }],
     };
     let err = check_module(module, &empty_cert, CheckBudget { steps: 100_000 })
@@ -378,6 +382,7 @@ fn forged_swap_deref_after_index_may_overlap_is_rejected_by_checker() {
         functions: vec![FunctionCertificate {
             function: FnId(0),
             invariants: Vec::new(),
+            arith_certs: Vec::new(),
         }],
     };
     let err = check_module(module2, &cert2, CheckBudget { steps: 100_000 })
@@ -588,6 +593,7 @@ fn forged_compact_deref_wrong_arena_is_rejected_by_checker() {
         functions: vec![FunctionCertificate {
             function: FnId(0),
             invariants: Vec::new(),
+            arith_certs: Vec::new(),
         }],
     };
     let err = check_module(module, &cert, CheckBudget { steps: 100_000 })
@@ -660,6 +666,8 @@ fn bad_after_join(flag: bool) -> i32 {
                 }],
                 live_scopes: vec![forged_scope],
                 merge_parents: Vec::new(),
+                lin_facts: Vec::new(),
+                loan_idx_fresh: Vec::new(),
             });
         }
     }
@@ -668,6 +676,7 @@ fn bad_after_join(flag: bool) -> i32 {
         functions: vec![FunctionCertificate {
             function: FnId(0),
             invariants: forged_invs,
+            arith_certs: Vec::new(),
         }],
     };
     let err = check_module(lowered.module, &forged_cert, CheckBudget { steps: 100_000 })
@@ -822,10 +831,12 @@ fn forged_linear_drop_is_rejected_by_checker() {
             FunctionCertificate {
                 function: FnId(0),
                 invariants: Vec::new(),
+                arith_certs: Vec::new(),
             },
             FunctionCertificate {
                 function: FnId(1),
                 invariants: Vec::new(),
+                arith_certs: Vec::new(),
             },
         ],
     };
@@ -979,10 +990,12 @@ fn forged_linear_abandon_on_normal_return_is_rejected_by_checker() {
             FunctionCertificate {
                 function: FnId(0),
                 invariants: Vec::new(),
+                arith_certs: Vec::new(),
             },
             FunctionCertificate {
                 function: FnId(1),
                 invariants: Vec::new(),
+                arith_certs: Vec::new(),
             },
         ],
     };
@@ -1228,6 +1241,7 @@ fn forged_merge_commit_wrong_parent_is_rejected_by_checker() {
         functions: vec![FunctionCertificate {
             function: FnId(0),
             invariants: Vec::new(),
+            arith_certs: Vec::new(),
         }],
     };
     let err = check_module(module, &cert, CheckBudget { steps: 100_000 })

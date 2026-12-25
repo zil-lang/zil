@@ -420,6 +420,7 @@ fn main() -> i32 { return 0; }
         functions: vec![FunctionCertificate {
             function: FnId(0),
             invariants: Vec::new(),
+            arith_certs: Vec::new(),
         }],
     };
     let err = zil_check::check_module(decoded, &cert, zil_check::CheckBudget { steps: 200_000 })

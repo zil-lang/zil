@@ -500,6 +500,7 @@ fn raw_wire_vec_borrow_conflict_rejected_and_disjoint_accepted_by_zil_check() {
         functions: vec![FunctionCertificate {
             function: FnId(0),
             invariants: Vec::new(),
+            arith_certs: Vec::new(),
         }],
     };
     let forged_bytes = encode_certificate(&forged);

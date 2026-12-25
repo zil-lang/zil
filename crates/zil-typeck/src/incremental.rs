@@ -3117,6 +3117,8 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                 flags,
                 loans: inv.loans.clone(),
                 neq: inv.neq.clone(),
+                lin_facts: inv.lin_facts.clone(),
+                loan_idx_fresh: inv.loan_idx_fresh.clone(),
                 scope_owners,
                 ptr_scopes: inv.ptr_scopes.clone(),
                 live_scopes: inv.live_scopes.clone(),
@@ -3126,6 +3128,7 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
         Some(FunctionCertificate {
             function: curr_fn_id,
             invariants,
+            arith_certs: prev_cert.arith_certs.clone(),
         })
     }
 }

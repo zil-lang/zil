@@ -58,16 +58,37 @@ fn deref_count(place: &Place) -> usize {
         .count()
 }
 
-/// Whether `a` and `b` are proven disjoint in `state`, combining structural
+/// Whether `a` and `b` are proven disjoint in `state` when both places are
+/// evaluated at the same program point (e.g., `Swap(a, b)`), combining structural
 /// disjointness (`Place::relation`) with flow-sensitive guarded index
 /// inequalities (`i != j`, `i < j`, etc., `zil_scope.md §12 L508–L509`).
 /// Any `Projection::Deref` or `CompactDeref` after the differing `Index` prevents proving
 /// disjointness because distinct element slots may hold aliasing references.
 pub(crate) fn places_disjoint_in_state(state: &State, a: &Place, b: &Place) -> bool {
+    places_disjoint_inner(state, a, None, b)
+}
+
+/// Whether incoming access place `access_place` and live loan place `loan_place`
+/// (from loan `loan_id`) are proven disjoint in `state`.
+///
+/// Unlike same-point `places_disjoint_in_state`, proving disjointness through
+/// `Projection::Index(ib)` of an existing loan additionally requires
+/// `state.is_loan_idx_fresh(loan_id, ib)` so mutating `ib` after loan creation
+/// can never falsely prove disjointness against a newly established `neq`.
+pub(crate) fn places_disjoint_for_loan(
+    state: &State,
+    access_place: &Place,
+    loan_id: usize,
+    loan_place: &Place,
+) -> bool {
+    places_disjoint_inner(state, access_place, Some(loan_id), loan_place)
+}
+
+fn places_disjoint_inner(state: &State, a: &Place, loan_id: Option<usize>, b: &Place) -> bool {
     if a.relation(b) == PlaceRelation::Disjoint {
         return true;
     }
-    if a.root != b.root || state.neq.iter().next().is_none() {
+    if a.root != b.root || state.neq.is_empty() {
         return false;
     }
     for (idx, (pa, pb)) in a.projections.iter().zip(&b.projections).enumerate() {
@@ -77,6 +98,11 @@ pub(crate) fn places_disjoint_in_state(state: &State, a: &Place, b: &Place) -> b
         if let (Projection::Index(ia), Projection::Index(ib)) = (pa, pb)
             && ia != ib
         {
+            if let Some(lid) = loan_id
+                && !state.is_loan_idx_fresh(lid, *ib)
+            {
+                return false;
+            }
             let pair = if *ia <= *ib { (*ia, *ib) } else { (*ib, *ia) };
             if state.neq.get(&pair).is_some()
                 && !a.projections[idx + 1..]
@@ -347,6 +373,17 @@ impl Kernel<'_> {
         access: PlaceAccess,
         allow_reserved_pool_mut: bool,
     ) -> Result<(), ViolationKind> {
+        self.loan_conflict_with_vec_idx(state, place, access, allow_reserved_pool_mut, None)
+    }
+
+    pub(crate) fn loan_conflict_with_vec_idx(
+        &self,
+        state: &State,
+        place: &Place,
+        access: PlaceAccess,
+        allow_reserved_pool_mut: bool,
+        incoming_vec_elem_idx: Option<Local>,
+    ) -> Result<(), ViolationKind> {
         if state.carries.is_empty() {
             return Ok(());
         }
@@ -407,7 +444,7 @@ impl Kernel<'_> {
                     projections: loan_slot.suffix.clone(),
                 };
                 if !either_dyn
-                    && places_disjoint_in_state(state, &acc_suffix_place, &loan_suffix_place)
+                    && places_disjoint_for_loan(state, &acc_suffix_place, id, &loan_suffix_place)
                 {
                     continue;
                 }
@@ -415,9 +452,10 @@ impl Kernel<'_> {
                     && let Some(fields) = &loan.field_mask
                     && fields.iter().all(|(field, kind)| {
                         !conflicts(access, *kind, allow_reserved_pool_mut)
-                            || places_disjoint_in_state(
+                            || places_disjoint_for_loan(
                                 state,
                                 &acc_suffix_place,
+                                id,
                                 &loan_suffix_place.clone().field(*field),
                             )
                     })
@@ -465,10 +503,33 @@ impl Kernel<'_> {
             if loan.is_ref_slot_reserve && acc_derefs > deref_count(&loan.place) {
                 continue;
             }
+            // Disjoint `VecBorrow` element borrows (`v.at_mut(i)` + `v.at_mut(j)` or `v.at(j)`):
+            // valid ONLY when BOTH loans are activated `VecBorrow`s on the exact same `Vec` place
+            // (never an unactivated `LoanKind::Reserved`), the earlier loan's index local has NOT
+            // been modified since loan creation (`state.is_loan_idx_fresh(id, idx_old)`), and
+            // `state.neq` proves `idx_old != idx_new` (via direct branch guard or verified
+            // Layer-1 `ArithCert`). Structural mutations (`push`/`reserve`/`pop`/`truncate`/move/slice)
+            // have `incoming_vec_elem_idx == None` and remain strictly blocked.
+            if let (Some(idx_new), Some(idx_old)) = (incoming_vec_elem_idx, loan.vec_elem_index)
+                && loan.kind != LoanKind::Reserved
+                && matches!(access, PlaceAccess::Borrow(_))
+                && loan.place == *place
+                && idx_new != idx_old
+                && state.is_loan_idx_fresh(id, idx_old)
+            {
+                let pair = if idx_new <= idx_old {
+                    (idx_new, idx_old)
+                } else {
+                    (idx_old, idx_new)
+                };
+                if state.neq.get(&pair).is_some() {
+                    continue;
+                }
+            }
             if let Some(fields) = &loan.field_mask {
                 for (fref, fkind) in fields {
                     let fp = loan.place.clone().field(*fref);
-                    if places_disjoint_in_state(state, place, &fp) {
+                    if places_disjoint_for_loan(state, place, id, &fp) {
                         continue;
                     }
                     if conflicts(access, *fkind, allow_reserved_pool_mut) {
@@ -480,7 +541,7 @@ impl Kernel<'_> {
                 }
                 continue;
             }
-            if places_disjoint_in_state(state, place, &loan.place) {
+            if places_disjoint_for_loan(state, place, id, &loan.place) {
                 continue;
             }
             if conflicts(access, loan.kind, allow_reserved_pool_mut) {
@@ -1979,6 +2040,7 @@ impl Kernel<'_> {
     pub(crate) fn prune(&self, state: &mut State, live: &BitSet) {
         if !state.carries.has_fields() && state.carries.all_non_empty_in(live) {
             state.ptr_scopes.retain(|l, _| live.contains(l.index()));
+            Self::prune_dead_loan_idx_fresh(state);
             return;
         }
         let n = state.carries.locals();
@@ -2023,6 +2085,33 @@ impl Kernel<'_> {
             state.carries.clear(Local::from_index(l));
         }
         state.ptr_scopes.retain(|l, _| keep.contains(l.index()));
+        Self::prune_dead_loan_idx_fresh(state);
+    }
+
+    #[inline]
+    fn prune_dead_loan_idx_fresh(state: &mut State) {
+        if state.arith.is_some() {
+            Self::prune_dead_loan_idx_fresh_cold(state);
+        }
+    }
+
+    #[cold]
+    fn prune_dead_loan_idx_fresh_cold(state: &mut State) {
+        let Some(aux) = &mut state.arith else {
+            return;
+        };
+        if aux.loan_idx_fresh.is_empty() {
+            return;
+        }
+        aux.loan_idx_fresh.retain(|(loan_id, _), _| {
+            state
+                .carries
+                .non_empty_locals()
+                .any(|l| state.carries.of(Local::from_index(l)).contains(*loan_id))
+        });
+        if aux.is_empty() {
+            state.arith = None;
+        }
     }
 
     fn loans_overlap(&self, a: &BitSet, b: &BitSet) -> Option<OpLocation> {
