@@ -6,7 +6,7 @@
 //! end. `finalize` then zonks every type and applies the typing rules that
 //! need closed types (operator domains, literal ranges, bounds).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::diag;
 use crate::items::{
@@ -34,7 +34,7 @@ pub(crate) mod finalize;
 mod scope_prov;
 mod stmt;
 
-use async_go::TaskScopeFrame;
+use async_go::{GoParentCallFrame, TaskScopeFrame};
 use capture::*;
 use chain::*;
 use finalize::*;
@@ -163,6 +163,8 @@ pub struct FnCx<'c, 'a, 'e> {
     /// Deferred `Copy` checks for `[v; N]` array repeat element types (checked after unification,
     /// including when `N == 0` or `N == 1`).
     array_repeat_copy_checks: Vec<(Ty, Span)>,
+    /// Stack of active `go <call>` parent/child evaluation frames (`spec/async.md §65`).
+    go_parent_frames: Vec<GoParentCallFrame>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,6 +273,7 @@ pub fn infer_fn<'a>(
         task_scope_frames: Vec::new(),
         in_select_candidate: false,
         hidden_pipe_locals: HashMap::new(),
+        go_parent_frames: Vec::new(),
         array_repeat_copy_checks: Vec::new(),
     };
     let mut params = Vec::new();
@@ -3024,6 +3027,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     .iter()
                     .rev()
                     .any(|env| env.outer.iter().any(|(name, ..)| name == n))
+                || self
+                    .go_parent_frames
+                    .last()
+                    .and_then(|f| f.parent_state.as_ref())
+                    .is_some_and(|ps| ps.has_value_name(n))
         })
     }
 

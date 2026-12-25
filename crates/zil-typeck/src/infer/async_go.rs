@@ -239,606 +239,974 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             span,
         }
     }
+}
 
-    /// Evaluates `go f(a, b)` callee and arguments in the parent task (`zil_async.md §4.1`),
-    /// lifting them into the spawned closure's captures so `f`, `a`, `b` execute in the parent
-    /// before the task is created.
-    fn infer_go_expr(&mut self, expr: &ast::Expr, span: Span) -> (ClosureRef, Vec<Expr>, Ty) {
-        if matches!(expr.kind, ast::ExprKind::Call { .. }) {
-            let is_wait_call = matches!(
-                &expr.kind,
-                ast::ExprKind::Call { callee, .. }
-                    if matches!(
-                        &callee.kind,
-                        ast::ExprKind::Member {
-                            member: ast::MemberName::Name(m),
-                            ..
-                        } if m == "wait"
-                    )
-            );
-            let diag_start = self.diags.len();
-            // Per `spec/async.md §65`, `go f(a, b)` evaluates the callee and arguments
-            // in the parent task, so they inherit the parent's `trust { ... }` scope.
-            // Crossing into the spawned task cuts `trust` authorization: `lift_call_to_go_closure`
-            // enforces that the spawned call target itself does not require `trust`.
-            let inferred = self.infer(expr);
-            if is_wait_call {
-                for d in &mut self.diags[diag_start..] {
-                    if d.code == diag::UNKNOWN_FIELD || d.code == "E-UNSUPPORTED" {
-                        d.notes.push(
-                            "prefix `go` covers the entire following expression (`go (f().wait())`); write `(go f()).wait()` to spawn `f()` and wait on the task handle".to_string(),
-                        );
+/// Saved parent-task inference context while evaluating the outer syntactic call of `go <call>`.
+pub(super) struct GoParentSavedState {
+    locals: Vec<LocalInfo>,
+    scopes: Vec<Vec<(String, LocalId)>>,
+    scope_frames: Vec<ScopeFrame>,
+    named_block_scopes: Vec<ScopeFrame>,
+    task_scope_frames: Vec<TaskScopeFrame>,
+    local_ptr_scopes: HashMap<LocalId, LocalScopeProv>,
+    explicit_scope_overrides: HashMap<LocalId, ResolvedScope>,
+    override_target_scope: Option<ResolvedScope>,
+    ret_ty: Ty,
+    break_targets: Vec<BreakTarget>,
+    defer_depth: u32,
+    in_unsafe: u32,
+    in_select_candidate: bool,
+    capture_stack: Vec<CaptureEnv>,
+    hidden_pipe_locals: HashMap<String, LocalId>,
+}
+
+/// Active `go <call>` pre-desugar evaluation bridge (`spec/async.md §65`):
+/// fixes the parent/child boundary at the syntactic call before any desugaring
+/// (constructors, numeric casts, built-in methods like `Option.unwrap_or`/`map`/`.len()`,
+/// traits, dyn, closures, fn pointers, and parenthesized calls).
+pub(super) struct GoParentCallFrame {
+    parent_exprs: HashSet<usize>,
+    pub(super) parent_state: Option<GoParentSavedState>,
+    captures: Vec<Expr>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GoCapUse {
+    None,
+    Borrow { mutable: bool, ref_ty: Ty },
+    ClosureCall { mutable: bool },
+    Direct,
+}
+
+impl GoParentSavedState {
+    pub(super) fn has_value_name(&self, name: &str) -> bool {
+        self.hidden_pipe_locals.contains_key(name)
+            || self
+                .scopes
+                .iter()
+                .rev()
+                .any(|s| s.iter().any(|(n, _)| n == name))
+            || self
+                .capture_stack
+                .iter()
+                .rev()
+                .any(|env| env.outer.iter().any(|(n, ..)| n == name))
+    }
+}
+
+impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
+    fn swap_go_task_state(&mut self, next: GoParentSavedState) -> GoParentSavedState {
+        GoParentSavedState {
+            locals: std::mem::replace(&mut self.locals, next.locals),
+            scopes: std::mem::replace(&mut self.scopes, next.scopes),
+            scope_frames: std::mem::replace(&mut self.scope_frames, next.scope_frames),
+            named_block_scopes: std::mem::replace(
+                &mut self.named_block_scopes,
+                next.named_block_scopes,
+            ),
+            task_scope_frames: std::mem::replace(
+                &mut self.task_scope_frames,
+                next.task_scope_frames,
+            ),
+            local_ptr_scopes: std::mem::replace(&mut self.local_ptr_scopes, next.local_ptr_scopes),
+            explicit_scope_overrides: std::mem::replace(
+                &mut self.explicit_scope_overrides,
+                next.explicit_scope_overrides,
+            ),
+            override_target_scope: std::mem::replace(
+                &mut self.override_target_scope,
+                next.override_target_scope,
+            ),
+            ret_ty: std::mem::replace(&mut self.ret_ty, next.ret_ty),
+            break_targets: std::mem::replace(&mut self.break_targets, next.break_targets),
+            defer_depth: std::mem::replace(&mut self.defer_depth, next.defer_depth),
+            in_unsafe: std::mem::replace(&mut self.in_unsafe, next.in_unsafe),
+            in_select_candidate: std::mem::replace(
+                &mut self.in_select_candidate,
+                next.in_select_candidate,
+            ),
+            capture_stack: std::mem::replace(&mut self.capture_stack, next.capture_stack),
+            hidden_pipe_locals: std::mem::replace(
+                &mut self.hidden_pipe_locals,
+                next.hidden_pipe_locals,
+            ),
+        }
+    }
+
+    /// If `e` is one of the pre-desugar parent-task expressions (receiver, value callee,
+    /// or argument) of an enclosing `go <call>`, evaluates `e` inside the parent task
+    /// context (preserving parent `ret_ty`, `in_unsafe`, `break_targets`, `?`/`!`, and
+    /// borrows), appends it to the spawned closure's captures, and returns `Capture(idx)`.
+    pub(super) fn maybe_eval_go_parent_expr(
+        &mut self,
+        e: &ast::Expr,
+        expected: Option<Ty>,
+    ) -> Option<Expr> {
+        let key = e as *const ast::Expr as usize;
+        let top = self.go_parent_frames.last_mut()?;
+        if top.parent_state.is_none() || !top.parent_exprs.remove(&key) {
+            return None;
+        }
+        let parent_state = top.parent_state.take()?;
+        let child_state = self.swap_go_task_state(parent_state);
+        let parent_val = match expected {
+            Some(exp) => self.infer_expected(e, exp),
+            None => self.infer(e),
+        };
+        let updated_parent_state = self.swap_go_task_state(child_state);
+        let cap_ty = parent_val.ty;
+        let top = self
+            .go_parent_frames
+            .last_mut()
+            .expect("go_parent_frame balanced");
+        top.parent_state = Some(updated_parent_state);
+        let idx = top.captures.len() as u32;
+        top.captures.push(parent_val);
+        Some(Expr {
+            kind: ExprKind::Capture(idx),
+            ty: cap_ty,
+            span: e.span,
+        })
+    }
+
+    fn peel_ast_groups(mut e: &ast::Expr) -> &ast::Expr {
+        while let ast::ExprKind::Group(inner) = &e.kind {
+            e = inner.as_ref();
+        }
+        e
+    }
+
+    fn is_parent_value_name(&self, name: &str) -> bool {
+        self.lookup_local(name).is_some()
+            || self.hidden_pipe_locals.contains_key(name)
+            || self
+                .capture_stack
+                .iter()
+                .any(|env| env.outer.iter().any(|(n, _, _, _)| n == name))
+    }
+
+    fn is_parent_const_or_value_name(&self, name: &str) -> bool {
+        if self.is_parent_value_name(name) || name == "None" {
+            return true;
+        }
+        if self
+            .decl
+            .generics
+            .iter()
+            .any(|g| g.name == name && g.const_ty.is_some())
+        {
+            return true;
+        }
+        matches!(
+            self.items
+                .lookup_item(self.current_module, &[name.to_string()]),
+            Some(ItemRef::Const(_))
+        )
+    }
+
+    /// Returns `true` if `obj` is purely a static qualifier path (`Option`, `S`, `T`,
+    /// `Vec.<u8>`, `std.io`, `task`, etc.) rather than a runtime value receiver.
+    fn is_static_go_qualifier(&self, obj: &ast::Expr) -> bool {
+        let mut cur = Self::peel_ast_groups(obj);
+        if let ast::ExprKind::TypeApply { callee, .. } = &cur.kind {
+            cur = Self::peel_ast_groups(callee);
+        }
+        let first = loop {
+            match &cur.kind {
+                ast::ExprKind::Name(n) => break n.as_str(),
+                ast::ExprKind::Member {
+                    object,
+                    member: ast::MemberName::Name(_),
+                } => {
+                    cur = Self::peel_ast_groups(object);
+                    if let ast::ExprKind::TypeApply { callee, .. } = &cur.kind {
+                        cur = Self::peel_ast_groups(callee);
                     }
                 }
+                ast::ExprKind::Member { .. }
+                | ast::ExprKind::Literal(_)
+                | ast::ExprKind::ReceiverMember(_)
+                | ast::ExprKind::Group(_)
+                | ast::ExprKind::Ascribed { .. }
+                | ast::ExprKind::Tuple(_)
+                | ast::ExprKind::Array(_)
+                | ast::ExprKind::ArrayRepeat { .. }
+                | ast::ExprKind::Record { .. }
+                | ast::ExprKind::Call { .. }
+                | ast::ExprKind::TypeApply { .. }
+                | ast::ExprKind::NumericCast { .. }
+                | ast::ExprKind::Index { .. }
+                | ast::ExprKind::Slice { .. }
+                | ast::ExprKind::OptionalChain { .. }
+                | ast::ExprKind::Borrow { .. }
+                | ast::ExprKind::Deref { .. }
+                | ast::ExprKind::Place { .. }
+                | ast::ExprKind::AddrOf { .. }
+                | ast::ExprKind::Propagate { .. }
+                | ast::ExprKind::Coalesce { .. }
+                | ast::ExprKind::Xor { .. }
+                | ast::ExprKind::Not { .. }
+                | ast::ExprKind::Neg { .. }
+                | ast::ExprKind::Binary { .. }
+                | ast::ExprKind::Pipeline { .. }
+                | ast::ExprKind::Block { .. }
+                | ast::ExprKind::Unsafe(_)
+                | ast::ExprKind::SyncBlock { .. }
+                | ast::ExprKind::SerialBlock { .. }
+                | ast::ExprKind::Merge { .. }
+                | ast::ExprKind::If { .. }
+                | ast::ExprKind::Match { .. }
+                | ast::ExprKind::Loop { .. }
+                | ast::ExprKind::While { .. }
+                | ast::ExprKind::For { .. }
+                | ast::ExprKind::Return(_)
+                | ast::ExprKind::Break { .. }
+                | ast::ExprKind::Continue(_)
+                | ast::ExprKind::Closure { .. }
+                | ast::ExprKind::Go { .. }
+                | ast::ExprKind::Select { .. }
+                | ast::ExprKind::MetaEval(_)
+                | ast::ExprKind::MetaSplice(_)
+                | ast::ExprKind::MetaBlock { .. }
+                | ast::ExprKind::Quote { .. }
+                | ast::ExprKind::SyntaxExt { .. } => return false,
             }
-            let res_ty = inferred.ty;
-            if let Some((closure_id, captures)) = self.lift_call_to_go_closure(inferred, span) {
-                return (closure_id, captures, res_ty);
-            }
-            // Fallback for compound / desugared call expressions: compile as a zero-arg closure
-            // under `in_unsafe = 0` so nothing in the spawned body inherits parent trust.
-        }
-        self.infer_async_closure_expr(expr, span, false)
+        };
+        !self.is_parent_const_or_value_name(first)
     }
 
-    /// Returns `true` if `slot` on dyn object `obj_ty` targets a `with trust` trait method.
-    fn dyn_call_requires_trust(&mut self, obj_ty: Ty, slot: u32) -> bool {
-        let mut cur = self.types.shallow(obj_ty);
-        loop {
-            match self.types.data(cur).clone() {
-                TyData::Ref { pointee, .. } | TyData::ScopePtr { pointee, .. } => {
-                    cur = self.types.shallow(pointee);
-                }
-                TyData::Dyn {
-                    trait_ref,
-                    trait_args,
-                    assoc_bindings,
-                    ..
-                }
-                | TyData::BoxDyn {
-                    trait_ref,
-                    trait_args,
-                    assoc_bindings,
-                    ..
-                } => {
-                    let dispatchable = self.items.dyn_dispatchable_methods(
-                        trait_ref,
-                        &trait_args,
-                        &assoc_bindings,
-                        self.types,
-                    );
-                    return dispatchable
-                        .get(slot as usize)
-                        .and_then(|&raw_idx| self.items.trait_decl(trait_ref).methods.get(raw_idx))
-                        .is_some_and(|m| m.requires_trust);
-                }
-                TyData::Unit
-                | TyData::Type
-                | TyData::Bool
-                | TyData::Never
-                | TyData::Int(_)
-                | TyData::Float(_)
-                | TyData::Adt { .. }
-                | TyData::Tuple(_)
-                | TyData::Union { .. }
-                | TyData::Array { .. }
-                | TyData::ArrayConst { .. }
-                | TyData::Slice(_)
-                | TyData::RawPtr { .. }
-                | TyData::Opaque(_)
-                | TyData::ErrorUnion { .. }
-                | TyData::FnPtr { .. }
-                | TyData::Closure { .. }
-                | TyData::ImplCallable { .. }
-                | TyData::OpaqueReturn { .. }
-                | TyData::DynCallable { .. }
-                | TyData::Param(_)
-                | TyData::ConstParam(_)
-                | TyData::ConstU32(_)
-                | TyData::SelfParam
-                | TyData::Assoc { .. }
-                | TyData::Var(_)
-                | TyData::Error => return false,
-            }
+    fn collect_go_cap_uses_expr(e: &Expr, uses: &mut [GoCapUse]) {
+        fn mark(slot: &mut GoCapUse, next: GoCapUse) {
+            *slot = match (*slot, next) {
+                (GoCapUse::None, n) => n,
+                (a, b) if a == b => a,
+                _ => GoCapUse::Direct,
+            };
         }
-    }
-
-    /// Lifts a parent-evaluated call THIR expression into a zero-argument `FnOnce` closure
-    /// whose captures are the evaluated callee/receiver/arguments.
-    fn lift_call_to_go_closure(
-        &mut self,
-        inferred: Expr,
-        span: Span,
-    ) -> Option<(ClosureRef, Vec<Expr>)> {
-        let res_ty = inferred.ty;
-        let ret_never = self.types.never();
-        match inferred.kind {
-            ExprKind::Call {
-                callee,
-                type_args,
-                scope_addrs,
-                scope_args,
-                scope_alias_unknown: _,
-                task_scope_args,
-                args,
-            } => {
-                if self.in_unsafe > 0 && self.items.func(callee).requires_trust {
-                    let fname = self.items.func(callee).name.clone();
-                    self.error(
-                        diag::TRUST_REQUIRED,
-                        span,
-                        format!(
-                            "calling `with trust` function `{fname}` inside a spawned task requires an explicit `trust {{ ... }}` block inside `go {{ ... }}`"
-                        ),
-                    );
+        match &e.kind {
+            ExprKind::Capture(idx) => {
+                if let Some(slot) = uses.get_mut(*idx as usize) {
+                    mark(slot, GoCapUse::Direct);
                 }
-                if !scope_args.is_empty() || !task_scope_args.is_empty() {
-                    self.error(
-                        diag::TYPE_MISMATCH,
-                        span,
-                        "cannot pass implicit parent scope arguments directly to `go f(...)`; use `go { @scope { ... } }` (`zil_async.md §2, §5.2`)",
-                    );
-                    return None;
-                }
-                let capture_tys: Vec<Ty> = args.iter().map(|a| a.ty).collect();
-                let body_args: Vec<Expr> = capture_tys
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &ty)| Expr {
-                        kind: ExprKind::Capture(i as u32),
-                        ty,
-                        span,
-                    })
-                    .collect();
-                let call_expr = Expr {
-                    kind: ExprKind::Call {
-                        callee,
-                        type_args,
-                        scope_addrs,
-                        scope_args: Vec::new(),
-                        scope_alias_unknown: Vec::new(),
-                        task_scope_args: Vec::new(),
-                        args: body_args,
-                    },
-                    ty: res_ty,
-                    span,
-                };
-                let cid = self.push_synthetic_async_closure(
-                    capture_tys,
-                    res_ty,
-                    Expr {
-                        kind: ExprKind::Return(Some(Box::new(call_expr))),
-                        ty: ret_never,
-                        span,
-                    },
-                );
-                Some((cid, args))
             }
-            ExprKind::TraitCall {
-                trait_ref,
-                trait_args,
-                method_args,
-                self_ty,
-                method,
-                args,
-            } => {
-                if self.in_unsafe > 0
-                    && self
-                        .items
-                        .trait_decl(trait_ref)
-                        .methods
-                        .iter()
-                        .find(|m| m.name == method)
-                        .is_some_and(|m| m.requires_trust)
+            ExprKind::Borrow { mutable, place } => {
+                if let ExprKind::Capture(idx) = place.kind
+                    && let Some(slot) = uses.get_mut(idx as usize)
                 {
-                    self.error(
-                        diag::TRUST_REQUIRED,
-                        span,
-                        format!(
-                            "calling `with trust` trait method `{method}` inside a spawned task requires an explicit `trust {{ ... }}` block inside `go {{ ... }}`"
-                        ),
+                    mark(
+                        slot,
+                        GoCapUse::Borrow {
+                            mutable: *mutable,
+                            ref_ty: e.ty,
+                        },
                     );
+                } else {
+                    Self::collect_go_cap_uses_expr(place, uses);
                 }
-                let capture_tys: Vec<Ty> = args.iter().map(|a| a.ty).collect();
-                let body_args: Vec<Expr> = capture_tys
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &ty)| Expr {
-                        kind: ExprKind::Capture(i as u32),
-                        ty,
-                        span,
-                    })
-                    .collect();
-                let call_expr = Expr {
-                    kind: ExprKind::TraitCall {
-                        trait_ref,
-                        trait_args,
-                        method_args,
-                        self_ty,
-                        method,
-                        args: body_args,
-                    },
-                    ty: res_ty,
-                    span,
-                };
-                let cid = self.push_synthetic_async_closure(
-                    capture_tys,
-                    res_ty,
-                    Expr {
-                        kind: ExprKind::Return(Some(Box::new(call_expr))),
-                        ty: ret_never,
-                        span,
-                    },
-                );
-                Some((cid, args))
-            }
-            ExprKind::IndirectCall { callee, args } => {
-                let ct = self.types.shallow(callee.ty);
-                if self.in_unsafe > 0
-                    && matches!(
-                        self.types.data(ct),
-                        TyData::FnPtr {
-                            requires_trust: true,
-                            ..
-                        }
-                    )
-                {
-                    self.error(
-                        diag::TRUST_REQUIRED,
-                        span,
-                        "calling a `with trust` function pointer inside a spawned task requires an explicit `trust { ... }` block inside `go { ... }`",
-                    );
-                }
-                let mut captures = Vec::with_capacity(args.len() + 1);
-                captures.push(*callee);
-                captures.extend(args);
-                let capture_tys: Vec<Ty> = captures.iter().map(|c| c.ty).collect();
-                let callee_cap = Expr {
-                    kind: ExprKind::Capture(0),
-                    ty: capture_tys[0],
-                    span,
-                };
-                let arg_caps: Vec<Expr> = capture_tys[1..]
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &ty)| Expr {
-                        kind: ExprKind::Capture((i + 1) as u32),
-                        ty,
-                        span,
-                    })
-                    .collect();
-                let call_expr = Expr {
-                    kind: ExprKind::IndirectCall {
-                        callee: Box::new(callee_cap),
-                        args: arg_caps,
-                    },
-                    ty: res_ty,
-                    span,
-                };
-                let cid = self.push_synthetic_async_closure(
-                    capture_tys,
-                    res_ty,
-                    Expr {
-                        kind: ExprKind::Return(Some(Box::new(call_expr))),
-                        ty: ret_never,
-                        span,
-                    },
-                );
-                Some((cid, captures))
             }
             ExprKind::ClosureCall {
                 closure,
                 mode,
                 args,
             } => {
-                let ct = self.types.shallow(closure.ty);
-                if self.in_unsafe > 0
+                if let ExprKind::Capture(idx) = closure.kind
                     && matches!(
-                        self.types.data(ct),
-                        TyData::FnPtr {
-                            requires_trust: true,
-                            ..
-                        }
-                    )
-                {
-                    self.error(
-                        diag::TRUST_REQUIRED,
-                        span,
-                        "calling a `with trust` function pointer inside a spawned task requires an explicit `trust { ... }` block inside `go { ... }`",
-                    );
-                }
-                let mut captures = Vec::with_capacity(args.len() + 1);
-                captures.push(*closure);
-                captures.extend(args);
-                let capture_tys: Vec<Ty> = captures.iter().map(|c| c.ty).collect();
-                let callee_cap = Expr {
-                    kind: ExprKind::Capture(0),
-                    ty: capture_tys[0],
-                    span,
-                };
-                let arg_caps: Vec<Expr> = capture_tys[1..]
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &ty)| Expr {
-                        kind: ExprKind::Capture((i + 1) as u32),
-                        ty,
-                        span,
-                    })
-                    .collect();
-                let call_expr = Expr {
-                    kind: ExprKind::ClosureCall {
-                        closure: Box::new(callee_cap),
                         mode,
-                        args: arg_caps,
-                    },
-                    ty: res_ty,
-                    span,
-                };
-                let cid = self.push_synthetic_async_closure(
-                    capture_tys,
-                    res_ty,
-                    Expr {
-                        kind: ExprKind::Return(Some(Box::new(call_expr))),
-                        ty: ret_never,
-                        span,
-                    },
-                );
-                Some((cid, captures))
-            }
-            ExprKind::DynCall { object, slot, args } => {
-                if self.in_unsafe > 0 && self.dyn_call_requires_trust(object.ty, slot) {
-                    self.error(
-                        diag::TRUST_REQUIRED,
-                        span,
-                        "calling a `with trust` dyn trait method inside a spawned task requires an explicit `trust { ... }` block inside `go { ... }`",
-                    );
-                }
-                let mut captures = Vec::with_capacity(args.len() + 1);
-                captures.push(*object);
-                captures.extend(args);
-                let capture_tys: Vec<Ty> = captures.iter().map(|c| c.ty).collect();
-                let recv_cap = Expr {
-                    kind: ExprKind::Capture(0),
-                    ty: capture_tys[0],
-                    span,
-                };
-                let arg_caps: Vec<Expr> = capture_tys[1..]
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &ty)| Expr {
-                        kind: ExprKind::Capture((i + 1) as u32),
-                        ty,
-                        span,
-                    })
-                    .collect();
-                let call_expr = Expr {
-                    kind: ExprKind::DynCall {
-                        object: Box::new(recv_cap),
+                        zil_ir::body::ClosureCallMode::Shared | zil_ir::body::ClosureCallMode::Mut
+                    )
+                    && let Some(slot) = uses.get_mut(idx as usize)
+                {
+                    mark(
                         slot,
-                        args: arg_caps,
-                    },
-                    ty: res_ty,
-                    span,
-                };
-                let cid = self.push_synthetic_async_closure(
-                    capture_tys,
-                    res_ty,
-                    Expr {
-                        kind: ExprKind::Return(Some(Box::new(call_expr))),
-                        ty: ret_never,
-                        span,
-                    },
-                );
-                Some((cid, captures))
-            }
-            ExprKind::ForeignCall { callee, args } => {
-                let fdecl = self.items.foreign(callee);
-                if self.in_unsafe > 0 && (!fdecl.trusted || fdecl.requires_trust) {
-                    let fname = fdecl.name.clone();
-                    self.error(
-                        diag::FFI_UNSAFE,
-                        span,
-                        format!(
-                            "calling foreign function `{fname}` inside a spawned task requires an explicit `trust {{ ... }}` block inside `go {{ ... }}`"
-                        ),
+                        GoCapUse::ClosureCall {
+                            mutable: *mode == zil_ir::body::ClosureCallMode::Mut,
+                        },
                     );
+                } else {
+                    Self::collect_go_cap_uses_expr(closure, uses);
                 }
-                let capture_tys: Vec<Ty> = args.iter().map(|a| a.ty).collect();
-                let arg_caps: Vec<Expr> = capture_tys
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &ty)| Expr {
-                        kind: ExprKind::Capture(i as u32),
-                        ty,
-                        span,
-                    })
-                    .collect();
-                let call_expr = Expr {
-                    kind: ExprKind::ForeignCall {
-                        callee,
-                        args: arg_caps,
-                    },
-                    ty: res_ty,
-                    span,
-                };
-                let cid = self.push_synthetic_async_closure(
-                    capture_tys,
-                    res_ty,
-                    Expr {
-                        kind: ExprKind::Return(Some(Box::new(call_expr))),
-                        ty: ret_never,
-                        span,
-                    },
-                );
-                Some((cid, args))
-            }
-            ExprKind::Intrinsic { op, args } => {
-                if self.in_unsafe > 0 && matches!(op, IntrinsicOp::ScopedCallback) {
-                    self.error(
-                        diag::FFI_UNSAFE,
-                        span,
-                        "calling `c_with_callback` inside a spawned task requires an explicit `trust { ... }` block inside `go { ... }`",
-                    );
+                for a in args {
+                    Self::collect_go_cap_uses_expr(a, uses);
                 }
-                let capture_tys: Vec<Ty> = args.iter().map(|a| a.ty).collect();
-                let arg_caps: Vec<Expr> = capture_tys
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &ty)| Expr {
-                        kind: ExprKind::Capture(i as u32),
-                        ty,
-                        span,
-                    })
-                    .collect();
-                let call_expr = Expr {
-                    kind: ExprKind::Intrinsic { op, args: arg_caps },
-                    ty: res_ty,
-                    span,
-                };
-                let cid = self.push_synthetic_async_closure(
-                    capture_tys,
-                    res_ty,
-                    Expr {
-                        kind: ExprKind::Return(Some(Box::new(call_expr))),
-                        ty: ret_never,
-                        span,
-                    },
-                );
-                Some((cid, args))
             }
-            ExprKind::TaskWait(inner) => {
-                let cap_ty = inner.ty;
-                let call_expr = Expr {
-                    kind: ExprKind::TaskWait(Box::new(Expr {
-                        kind: ExprKind::Capture(0),
-                        ty: cap_ty,
-                        span,
-                    })),
-                    ty: res_ty,
-                    span,
-                };
-                let cid = self.push_synthetic_async_closure(
-                    vec![cap_ty],
-                    res_ty,
-                    Expr {
-                        kind: ExprKind::Return(Some(Box::new(call_expr))),
-                        ty: ret_never,
-                        span,
-                    },
-                );
-                Some((cid, vec![*inner]))
+            ExprKind::Call { args, .. }
+            | ExprKind::ForeignCall { args, .. }
+            | ExprKind::Intrinsic { args, .. }
+            | ExprKind::TraitCall { args, .. }
+            | ExprKind::Adt { fields: args, .. }
+            | ExprKind::Tuple(args)
+            | ExprKind::Array(args)
+            | ExprKind::Closure { captures: args, .. }
+            | ExprKind::Go { captures: args, .. } => {
+                for a in args {
+                    Self::collect_go_cap_uses_expr(a, uses);
+                }
             }
-            ExprKind::TaskCancel(inner) => {
-                let cap_ty = inner.ty;
-                let call_expr = Expr {
-                    kind: ExprKind::TaskCancel(Box::new(Expr {
-                        kind: ExprKind::Capture(0),
-                        ty: cap_ty,
-                        span,
-                    })),
-                    ty: res_ty,
-                    span,
-                };
-                let cid = self.push_synthetic_async_closure(
-                    vec![cap_ty],
-                    res_ty,
-                    Expr {
-                        kind: ExprKind::Return(Some(Box::new(call_expr))),
-                        ty: ret_never,
-                        span,
-                    },
-                );
-                Some((cid, vec![*inner]))
+            ExprKind::TaskReserveStart {
+                reservation,
+                captures,
+                ..
+            } => {
+                Self::collect_go_cap_uses_expr(reservation, uses);
+                for a in captures {
+                    Self::collect_go_cap_uses_expr(a, uses);
+                }
+            }
+            ExprKind::IndirectCall { callee, args } => {
+                Self::collect_go_cap_uses_expr(callee, uses);
+                for a in args {
+                    Self::collect_go_cap_uses_expr(a, uses);
+                }
+            }
+            ExprKind::DynCall { object, args, .. } => {
+                Self::collect_go_cap_uses_expr(object, uses);
+                for a in args {
+                    Self::collect_go_cap_uses_expr(a, uses);
+                }
+            }
+            ExprKind::Block(stmts) => {
+                for s in stmts {
+                    Self::collect_go_cap_uses_stmt(s, uses);
+                }
+            }
+            ExprKind::LabeledBlock(inner)
+            | ExprKind::Loop(inner)
+            | ExprKind::UnsafeBlock(inner)
+            | ExprKind::SyncBlock(inner)
+            | ExprKind::ScopeMerge { body: inner, .. }
+            | ExprKind::ForClose { body: inner, .. }
+            | ExprKind::SerialBlock { body: inner, .. }
+            | ExprKind::Field { base: inner, .. }
+            | ExprKind::TupleField { base: inner, .. }
+            | ExprKind::Deref(inner)
+            | ExprKind::ScopeDeref { ptr: inner, .. }
+            | ExprKind::ScopePlace { value: inner, .. }
+            | ExprKind::ScopeTryPlace { value: inner, .. }
+            | ExprKind::UnsizeDyn { expr: inner, .. }
+            | ExprKind::PoolLen { pool: inner }
+            | ExprKind::CellNew { value: inner }
+            | ExprKind::CellGet { cell: inner }
+            | ExprKind::AddrOf { place: inner, .. }
+            | ExprKind::PtrCast { operand: inner }
+            | ExprKind::Len(inner)
+            | ExprKind::Unary { operand: inner, .. }
+            | ExprKind::Convert { operand: inner }
+            | ExprKind::ErrorInject { value: inner, .. }
+            | ExprKind::UnionInject { value: inner }
+            | ExprKind::Try(inner)
+            | ExprKind::CtEval(inner)
+            | ExprKind::ArrayRepeat(inner)
+            | ExprKind::TaskWait(inner)
+            | ExprKind::TaskCancel(inner) => {
+                Self::collect_go_cap_uses_expr(inner, uses);
+            }
+            ExprKind::Index {
+                base: a,
+                index: b,
+            }
+            | ExprKind::PoolPut { pool: a, value: b }
+            | ExprKind::PoolGet {
+                pool: a, key: b, ..
+            }
+            | ExprKind::PoolRemove { pool: a, key: b }
+            | ExprKind::CellSet { cell: a, value: b }
+            | ExprKind::CellReplace { cell: a, value: b }
+            | ExprKind::PtrAdd { ptr: a, count: b }
+            | ExprKind::Binary { lhs: a, rhs: b, .. }
+            | ExprKind::Logical { lhs: a, rhs: b, .. }
+            | ExprKind::While { cond: a, body: b }
+            | ExprKind::Assign {
+                place: a, value: b, ..
+            }
+            | ExprKind::Swap { left: a, right: b }
+            | ExprKind::Replace { place: a, value: b } => {
+                Self::collect_go_cap_uses_expr(a, uses);
+                Self::collect_go_cap_uses_expr(b, uses);
+            }
+            ExprKind::SliceBorrow {
+                place, start, end, ..
+            } => {
+                Self::collect_go_cap_uses_expr(place, uses);
+                if let Some(s) = start {
+                    Self::collect_go_cap_uses_expr(s, uses);
+                }
+                if let Some(en) = end {
+                    Self::collect_go_cap_uses_expr(en, uses);
+                }
+            }
+            ExprKind::If {
+                cond,
+                then,
+                otherwise,
+            } => {
+                Self::collect_go_cap_uses_expr(cond, uses);
+                Self::collect_go_cap_uses_expr(then, uses);
+                if let Some(o) = otherwise {
+                    Self::collect_go_cap_uses_expr(o, uses);
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                Self::collect_go_cap_uses_expr(scrutinee, uses);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        Self::collect_go_cap_uses_expr(g, uses);
+                    }
+                    Self::collect_go_cap_uses_expr(&arm.body, uses);
+                }
+            }
+            ExprKind::Select { arms } => {
+                for arm in arms {
+                    for c in &arm.captures {
+                        Self::collect_go_cap_uses_expr(c, uses);
+                    }
+                    Self::collect_go_cap_uses_expr(&arm.handler, uses);
+                }
+            }
+            ExprKind::Return(opt) | ExprKind::Break(_, opt) => {
+                if let Some(v) = opt {
+                    Self::collect_go_cap_uses_expr(v, uses);
+                }
             }
             ExprKind::Lit(_)
+            | ExprKind::ConstGeneric(_)
+            | ExprKind::StaticUtf(_)
+            | ExprKind::Local(_)
+            | ExprKind::ScopeArenaNew { .. }
+            | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::PoolNew
+            | ExprKind::TaskScopeNew
             | ExprKind::TaskTryReserve { .. }
-            | ExprKind::TaskReserveStart { .. }
+            | ExprKind::FnRef { .. }
+            | ExprKind::ForeignRef(_)
+            | ExprKind::ClosureFnRef(_)
+            | ExprKind::Continue(_)
+            | ExprKind::Trap => {}
+        }
+    }
+
+    fn collect_go_cap_uses_stmt(s: &Stmt, uses: &mut [GoCapUse]) {
+        match s {
+            Stmt::Let { init, .. } | Stmt::Expr(init) => {
+                Self::collect_go_cap_uses_expr(init, uses);
+            }
+            Stmt::Defer(body) => Self::collect_go_cap_uses_expr(body, uses),
+        }
+    }
+
+    fn rewrite_hoisted_go_caps_expr(e: &mut Expr, hoisted: &[Option<(bool, Ty)>]) {
+        match &mut e.kind {
+            ExprKind::Borrow { place, .. } => {
+                if let ExprKind::Capture(idx) = place.kind
+                    && let Some(Some((false, ref_ty))) = hoisted.get(idx as usize)
+                {
+                    e.kind = ExprKind::Capture(idx);
+                    e.ty = *ref_ty;
+                    return;
+                }
+                Self::rewrite_hoisted_go_caps_expr(place, hoisted);
+            }
+            ExprKind::ClosureCall { closure, args, .. } => {
+                if let ExprKind::Capture(idx) = closure.kind
+                    && let Some(Some((true, ref_ty))) = hoisted.get(idx as usize)
+                {
+                    closure.ty = *ref_ty;
+                } else {
+                    Self::rewrite_hoisted_go_caps_expr(closure, hoisted);
+                }
+                for a in args {
+                    Self::rewrite_hoisted_go_caps_expr(a, hoisted);
+                }
+            }
+            ExprKind::Call { args, .. }
+            | ExprKind::ForeignCall { args, .. }
+            | ExprKind::Intrinsic { args, .. }
+            | ExprKind::TraitCall { args, .. }
+            | ExprKind::Adt { fields: args, .. }
+            | ExprKind::Tuple(args)
+            | ExprKind::Array(args)
+            | ExprKind::Closure { captures: args, .. }
+            | ExprKind::Go { captures: args, .. } => {
+                for a in args {
+                    Self::rewrite_hoisted_go_caps_expr(a, hoisted);
+                }
+            }
+            ExprKind::TaskReserveStart {
+                reservation,
+                captures,
+                ..
+            } => {
+                Self::rewrite_hoisted_go_caps_expr(reservation, hoisted);
+                for a in captures {
+                    Self::rewrite_hoisted_go_caps_expr(a, hoisted);
+                }
+            }
+            ExprKind::IndirectCall { callee, args } => {
+                Self::rewrite_hoisted_go_caps_expr(callee, hoisted);
+                for a in args {
+                    Self::rewrite_hoisted_go_caps_expr(a, hoisted);
+                }
+            }
+            ExprKind::DynCall { object, args, .. } => {
+                Self::rewrite_hoisted_go_caps_expr(object, hoisted);
+                for a in args {
+                    Self::rewrite_hoisted_go_caps_expr(a, hoisted);
+                }
+            }
+            ExprKind::Block(stmts) => {
+                for s in stmts {
+                    Self::rewrite_hoisted_go_caps_stmt(s, hoisted);
+                }
+            }
+            ExprKind::LabeledBlock(inner)
+            | ExprKind::Loop(inner)
+            | ExprKind::UnsafeBlock(inner)
+            | ExprKind::SyncBlock(inner)
+            | ExprKind::ScopeMerge { body: inner, .. }
+            | ExprKind::ForClose { body: inner, .. }
+            | ExprKind::SerialBlock { body: inner, .. }
+            | ExprKind::Field { base: inner, .. }
+            | ExprKind::TupleField { base: inner, .. }
+            | ExprKind::Deref(inner)
+            | ExprKind::ScopeDeref { ptr: inner, .. }
+            | ExprKind::ScopePlace { value: inner, .. }
+            | ExprKind::ScopeTryPlace { value: inner, .. }
+            | ExprKind::UnsizeDyn { expr: inner, .. }
+            | ExprKind::PoolLen { pool: inner }
+            | ExprKind::CellNew { value: inner }
+            | ExprKind::CellGet { cell: inner }
+            | ExprKind::AddrOf { place: inner, .. }
+            | ExprKind::PtrCast { operand: inner }
+            | ExprKind::Len(inner)
+            | ExprKind::Unary { operand: inner, .. }
+            | ExprKind::Convert { operand: inner }
+            | ExprKind::ErrorInject { value: inner, .. }
+            | ExprKind::UnionInject { value: inner }
+            | ExprKind::Try(inner)
+            | ExprKind::CtEval(inner)
+            | ExprKind::ArrayRepeat(inner)
+            | ExprKind::TaskWait(inner)
+            | ExprKind::TaskCancel(inner) => {
+                Self::rewrite_hoisted_go_caps_expr(inner, hoisted);
+            }
+            ExprKind::Index {
+                base: a,
+                index: b,
+            }
+            | ExprKind::PoolPut { pool: a, value: b }
+            | ExprKind::PoolGet {
+                pool: a, key: b, ..
+            }
+            | ExprKind::PoolRemove { pool: a, key: b }
+            | ExprKind::CellSet { cell: a, value: b }
+            | ExprKind::CellReplace { cell: a, value: b }
+            | ExprKind::PtrAdd { ptr: a, count: b }
+            | ExprKind::Binary { lhs: a, rhs: b, .. }
+            | ExprKind::Logical { lhs: a, rhs: b, .. }
+            | ExprKind::While { cond: a, body: b }
+            | ExprKind::Assign {
+                place: a, value: b, ..
+            }
+            | ExprKind::Swap { left: a, right: b }
+            | ExprKind::Replace { place: a, value: b } => {
+                Self::rewrite_hoisted_go_caps_expr(a, hoisted);
+                Self::rewrite_hoisted_go_caps_expr(b, hoisted);
+            }
+            ExprKind::SliceBorrow {
+                place, start, end, ..
+            } => {
+                Self::rewrite_hoisted_go_caps_expr(place, hoisted);
+                if let Some(s) = start {
+                    Self::rewrite_hoisted_go_caps_expr(s, hoisted);
+                }
+                if let Some(en) = end {
+                    Self::rewrite_hoisted_go_caps_expr(en, hoisted);
+                }
+            }
+            ExprKind::If {
+                cond,
+                then,
+                otherwise,
+            } => {
+                Self::rewrite_hoisted_go_caps_expr(cond, hoisted);
+                Self::rewrite_hoisted_go_caps_expr(then, hoisted);
+                if let Some(o) = otherwise {
+                    Self::rewrite_hoisted_go_caps_expr(o, hoisted);
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                Self::rewrite_hoisted_go_caps_expr(scrutinee, hoisted);
+                for arm in arms {
+                    if let Some(g) = &mut arm.guard {
+                        Self::rewrite_hoisted_go_caps_expr(g, hoisted);
+                    }
+                    Self::rewrite_hoisted_go_caps_expr(&mut arm.body, hoisted);
+                }
+            }
+            ExprKind::Select { arms } => {
+                for arm in arms {
+                    for c in &mut arm.captures {
+                        Self::rewrite_hoisted_go_caps_expr(c, hoisted);
+                    }
+                    Self::rewrite_hoisted_go_caps_expr(&mut arm.handler, hoisted);
+                }
+            }
+            ExprKind::Return(opt) | ExprKind::Break(_, opt) => {
+                if let Some(v) = opt {
+                    Self::rewrite_hoisted_go_caps_expr(v, hoisted);
+                }
+            }
+            ExprKind::Lit(_)
             | ExprKind::ConstGeneric(_)
             | ExprKind::StaticUtf(_)
             | ExprKind::Local(_)
             | ExprKind::Capture(_)
-            | ExprKind::Field { .. }
-            | ExprKind::TupleField { .. }
-            | ExprKind::Index { .. }
-            | ExprKind::Deref(_)
-            | ExprKind::ScopeDeref { .. }
             | ExprKind::ScopeArenaNew { .. }
             | ExprKind::ScopeArenaReset { .. }
-            | ExprKind::ScopePlace { .. }
-            | ExprKind::ScopeTryPlace { .. }
-            | ExprKind::UnsizeDyn { .. }
             | ExprKind::PoolNew
-            | ExprKind::PoolPut { .. }
-            | ExprKind::PoolGet { .. }
-            | ExprKind::PoolRemove { .. }
-            | ExprKind::PoolLen { .. }
-            | ExprKind::ScopeMerge { .. }
-            | ExprKind::ForClose { .. }
-            | ExprKind::CellNew { .. }
-            | ExprKind::CellGet { .. }
-            | ExprKind::CellSet { .. }
-            | ExprKind::CellReplace { .. }
-            | ExprKind::Borrow { .. }
-            | ExprKind::AddrOf { .. }
-            | ExprKind::PtrCast { .. }
-            | ExprKind::PtrAdd { .. }
-            | ExprKind::UnsafeBlock(_)
-            | ExprKind::SyncBlock(_)
-            | ExprKind::SerialBlock { .. }
             | ExprKind::TaskScopeNew
-            | ExprKind::Go { .. }
-            | ExprKind::Select { .. }
-            | ExprKind::SliceBorrow { .. }
-            | ExprKind::Len(_)
-            | ExprKind::Unary { .. }
-            | ExprKind::Binary { .. }
-            | ExprKind::Logical { .. }
-            | ExprKind::Convert { .. }
+            | ExprKind::TaskTryReserve { .. }
             | ExprKind::FnRef { .. }
             | ExprKind::ForeignRef(_)
-            | ExprKind::Closure { .. }
             | ExprKind::ClosureFnRef(_)
-            | ExprKind::Adt { .. }
-            | ExprKind::ErrorInject { .. }
-            | ExprKind::UnionInject { .. }
-            | ExprKind::Try(_)
-            | ExprKind::CtEval(_)
-            | ExprKind::Tuple(_)
-            | ExprKind::Array(_)
-            | ExprKind::ArrayRepeat(_)
-            | ExprKind::If { .. }
-            | ExprKind::Match { .. }
-            | ExprKind::Block(_)
-            | ExprKind::LabeledBlock(_)
-            | ExprKind::Loop(_)
-            | ExprKind::While { .. }
-            | ExprKind::Break(_, _)
             | ExprKind::Continue(_)
-            | ExprKind::Return(_)
-            | ExprKind::Assign { .. }
-            | ExprKind::Swap { .. }
-            | ExprKind::Replace { .. }
-            | ExprKind::Trap => None,
+            | ExprKind::Trap => {}
         }
     }
 
-    fn push_synthetic_async_closure(
-        &mut self,
-        capture_tys: Vec<Ty>,
-        result: Ty,
-        body: Expr,
-    ) -> ClosureRef {
-        let id = ClosureRef(self.closures.len() as u32);
+    fn rewrite_hoisted_go_caps_stmt(s: &mut Stmt, hoisted: &[Option<(bool, Ty)>]) {
+        match s {
+            Stmt::Let { init, .. } | Stmt::Expr(init) => {
+                Self::rewrite_hoisted_go_caps_expr(init, hoisted);
+            }
+            Stmt::Defer(body) => Self::rewrite_hoisted_go_caps_expr(body, hoisted),
+        }
+    }
+
+    /// Evaluates `go f(a, b)` callee/receiver and arguments in the parent task (`spec/async.md §65`)
+    /// by fixing the parent/child boundary on the syntactic call BEFORE any desugaring
+    /// (including parenthesized calls, constructors, numeric casts, and built-in methods).
+    fn infer_go_expr(&mut self, expr: &ast::Expr, span: Span) -> (ClosureRef, Vec<Expr>, Ty) {
+        let unwrapped = Self::peel_ast_groups(expr);
+        let ast::ExprKind::Call {
+            callee, arguments, ..
+        } = &unwrapped.kind
+        else {
+            return self.infer_async_closure_expr(expr, span, false);
+        };
+
+        // Handle implicit method receiver `.m(...)` inside `impl` by desugaring to `self.m(...)`
+        // so `self` is captured cleanly from the parent task.
+        let synthetic_call: Option<ast::Expr> = {
+            let mut c = Self::peel_ast_groups(callee);
+            let mut type_args: Option<Vec<ast::GenericArg>> = None;
+            if let ast::ExprKind::TypeApply {
+                callee: inner,
+                arguments: targs,
+            } = &c.kind
+            {
+                type_args = Some(targs.clone());
+                c = Self::peel_ast_groups(inner);
+            }
+            if let ast::ExprKind::ReceiverMember(mname) = &c.kind
+                && self.is_parent_value_name("self")
+            {
+                let self_expr = ast::Expr {
+                    kind: ast::ExprKind::Name("self".to_string()),
+                    span: c.span,
+                    semantic: Default::default(),
+                };
+                let mem_expr = ast::Expr {
+                    kind: ast::ExprKind::Member {
+                        object: Box::new(self_expr),
+                        member: ast::MemberName::Name(mname.clone()),
+                    },
+                    span: c.span,
+                    semantic: Default::default(),
+                };
+                let new_callee = match type_args {
+                    Some(targs) => ast::Expr {
+                        kind: ast::ExprKind::TypeApply {
+                            callee: Box::new(mem_expr),
+                            arguments: targs,
+                        },
+                        span: callee.span,
+                        semantic: Default::default(),
+                    },
+                    None => mem_expr,
+                };
+                Some(ast::Expr {
+                    kind: ast::ExprKind::Call {
+                        callee: Box::new(new_callee),
+                        arguments: arguments.clone(),
+                    },
+                    span: unwrapped.span,
+                    semantic: unwrapped.semantic,
+                })
+            } else {
+                None
+            }
+        };
+        let call_ast = synthetic_call.as_ref().unwrap_or(unwrapped);
+        let ast::ExprKind::Call {
+            callee, arguments, ..
+        } = &call_ast.kind
+        else {
+            unreachable!();
+        };
+
+        let is_wait_call = matches!(
+            &Self::peel_ast_groups(callee).kind,
+            ast::ExprKind::Member {
+                member: ast::MemberName::Name(m),
+                ..
+            } if m == "wait"
+        );
+
+        // Identify all syntactic parent-evaluated subexpressions BEFORE switching to child context.
+        let mut parent_exprs = HashSet::new();
+        for a in arguments {
+            parent_exprs.insert(&a.value as *const ast::Expr as usize);
+            parent_exprs.insert(Self::peel_ast_groups(&a.value) as *const ast::Expr as usize);
+        }
+        let callee_no_group = Self::peel_ast_groups(callee);
+        let callee_head = if let ast::ExprKind::TypeApply { callee: inner, .. } = &callee_no_group.kind
+        {
+            Self::peel_ast_groups(inner)
+        } else {
+            callee_no_group
+        };
+        match &callee_head.kind {
+            ast::ExprKind::Name(n) => {
+                if self.is_parent_const_or_value_name(n) {
+                    parent_exprs.insert(callee.as_ref() as *const ast::Expr as usize);
+                    parent_exprs.insert(callee_no_group as *const ast::Expr as usize);
+                    parent_exprs.insert(callee_head as *const ast::Expr as usize);
+                }
+            }
+            ast::ExprKind::Member { object, .. } => {
+                if !self.is_static_go_qualifier(object) {
+                    if matches!(callee.kind, ast::ExprKind::Group(_)) {
+                        parent_exprs.insert(callee.as_ref() as *const ast::Expr as usize);
+                        parent_exprs.insert(callee_no_group as *const ast::Expr as usize);
+                        parent_exprs.insert(callee_head as *const ast::Expr as usize);
+                    } else {
+                        parent_exprs.insert(object.as_ref() as *const ast::Expr as usize);
+                        parent_exprs
+                            .insert(Self::peel_ast_groups(object) as *const ast::Expr as usize);
+                    }
+                }
+            }
+            ast::ExprKind::Literal(_)
+            | ast::ExprKind::ReceiverMember(_)
+            | ast::ExprKind::Group(_)
+            | ast::ExprKind::Ascribed { .. }
+            | ast::ExprKind::Tuple(_)
+            | ast::ExprKind::Array(_)
+            | ast::ExprKind::ArrayRepeat { .. }
+            | ast::ExprKind::Record { .. }
+            | ast::ExprKind::Call { .. }
+            | ast::ExprKind::TypeApply { .. }
+            | ast::ExprKind::NumericCast { .. }
+            | ast::ExprKind::Index { .. }
+            | ast::ExprKind::Slice { .. }
+            | ast::ExprKind::OptionalChain { .. }
+            | ast::ExprKind::Borrow { .. }
+            | ast::ExprKind::Deref { .. }
+            | ast::ExprKind::Place { .. }
+            | ast::ExprKind::AddrOf { .. }
+            | ast::ExprKind::Propagate { .. }
+            | ast::ExprKind::Coalesce { .. }
+            | ast::ExprKind::Xor { .. }
+            | ast::ExprKind::Not { .. }
+            | ast::ExprKind::Neg { .. }
+            | ast::ExprKind::Binary { .. }
+            | ast::ExprKind::Pipeline { .. }
+            | ast::ExprKind::Block { .. }
+            | ast::ExprKind::Unsafe(_)
+            | ast::ExprKind::SyncBlock { .. }
+            | ast::ExprKind::SerialBlock { .. }
+            | ast::ExprKind::Merge { .. }
+            | ast::ExprKind::If { .. }
+            | ast::ExprKind::Match { .. }
+            | ast::ExprKind::Loop { .. }
+            | ast::ExprKind::While { .. }
+            | ast::ExprKind::For { .. }
+            | ast::ExprKind::Return(_)
+            | ast::ExprKind::Break { .. }
+            | ast::ExprKind::Continue(_)
+            | ast::ExprKind::Closure { .. }
+            | ast::ExprKind::Go { .. }
+            | ast::ExprKind::Select { .. }
+            | ast::ExprKind::MetaEval(_)
+            | ast::ExprKind::MetaSplice(_)
+            | ast::ExprKind::MetaBlock { .. }
+            | ast::ExprKind::Quote { .. }
+            | ast::ExprKind::SyntaxExt { .. } => {
+                parent_exprs.insert(callee.as_ref() as *const ast::Expr as usize);
+                parent_exprs.insert(callee_no_group as *const ast::Expr as usize);
+                parent_exprs.insert(callee_head as *const ast::Expr as usize);
+            }
+        }
+
+        // Switch into an isolated child-task inference context (`in_unsafe = 0`, fresh scopes,
+        // fresh locals, fresh `ret_ty`) so the spawned call itself never inherits parent `trust`,
+        // `return`, `break`, or parent scope arenas, while parent_exprs bridge back to the parent.
+        let child_ret_ty = self.types.fresh(VarKind::General);
+        let child_init = GoParentSavedState {
+            locals: Vec::new(),
+            scopes: vec![Vec::new()],
+            scope_frames: vec![ScopeFrame {
+                label: None,
+                target: None,
+                lazy_arena_local: None,
+                region: None,
+                addr: ScopeAddrSpec::NATIVE,
+                is_loop_iter: false,
+                is_closure_scope: true,
+            }],
+            named_block_scopes: Vec::new(),
+            task_scope_frames: vec![TaskScopeFrame {
+                label: None,
+                lazy_scope_local: None,
+                is_boundary: true,
+                is_default_target: true,
+            }],
+            local_ptr_scopes: HashMap::new(),
+            explicit_scope_overrides: HashMap::new(),
+            override_target_scope: None,
+            ret_ty: child_ret_ty,
+            break_targets: Vec::new(),
+            defer_depth: 0,
+            in_unsafe: 0,
+            in_select_candidate: false,
+            capture_stack: Vec::new(),
+            hidden_pipe_locals: HashMap::new(),
+        };
+        let parent_state = self.swap_go_task_state(child_init);
+        self.go_parent_frames.push(GoParentCallFrame {
+            parent_exprs,
+            parent_state: Some(parent_state),
+            captures: Vec::new(),
+        });
+
+        let diag_start = self.diags.len();
+        let mut body_expr = self.infer(call_ast);
+        if is_wait_call {
+            for d in &mut self.diags[diag_start..] {
+                if d.code == diag::UNKNOWN_FIELD || d.code == "E-UNSUPPORTED" {
+                    d.notes.push(
+                        "prefix `go` covers the entire following expression (`go (f().wait())`); write `(go f()).wait()` to spawn `f()` and wait on the task handle".to_string(),
+                    );
+                }
+            }
+        }
+
+        let res_ty = body_expr.ty;
+        body_expr = self.pop_and_wrap_task_scope(body_expr);
+        if let Some(frame) = self.scope_frames.pop()
+            && let Some(aid) = frame.lazy_arena_local
+        {
+            body_expr = self.wrap_with_arena_init(aid, frame.addr, body_expr);
+        }
+
+        let frame = self
+            .go_parent_frames
+            .pop()
+            .expect("go_parent_frame balanced");
+        let saved_parent = frame.parent_state.expect("go parent state restored");
+        let child_state = self.swap_go_task_state(saved_parent);
+        let child_locals = child_state.locals;
+        let mut captures = frame.captures;
+
+        // Hoist receiver/closure borrows (`s.run(...)`, `cb(...)`) from `Capture(i)` out into the
+        // parent capture expression when `captures[i]` is a real place, so `go s.run(x)` borrows
+        // `s` (`s^` / `s~`) rather than moving `s` by value.
+        let mut uses = vec![GoCapUse::None; captures.len()];
+        Self::collect_go_cap_uses_expr(&body_expr, &mut uses);
+        let mut hoisted: Vec<Option<(bool, Ty)>> = vec![None; captures.len()];
+        let mut any_hoisted = false;
+        for (i, use_kind) in uses.iter().enumerate() {
+            if !is_place(&captures[i].kind) {
+                continue;
+            }
+            match *use_kind {
+                GoCapUse::Borrow { mutable, ref_ty } => {
+                    if mutable {
+                        self.check_mutable_place(&captures[i], "mutated");
+                    }
+                    let cspan = captures[i].span;
+                    let old = std::mem::replace(
+                        &mut captures[i],
+                        Expr {
+                            kind: ExprKind::Trap,
+                            ty: ref_ty,
+                            span: cspan,
+                        },
+                    );
+                    captures[i] = Expr {
+                        kind: ExprKind::Borrow {
+                            mutable,
+                            place: Box::new(old),
+                        },
+                        ty: ref_ty,
+                        span: cspan,
+                    };
+                    hoisted[i] = Some((false, ref_ty));
+                    any_hoisted = true;
+                }
+                GoCapUse::ClosureCall { mutable } => {
+                    if mutable {
+                        self.check_mutable_place(&captures[i], "mutated");
+                    }
+                    let cspan = captures[i].span;
+                    let ref_ty = self.types.intern(TyData::Ref {
+                        region: None,
+                        mutable,
+                        pointee: captures[i].ty,
+                    });
+                    let old = std::mem::replace(
+                        &mut captures[i],
+                        Expr {
+                            kind: ExprKind::Trap,
+                            ty: ref_ty,
+                            span: cspan,
+                        },
+                    );
+                    captures[i] = Expr {
+                        kind: ExprKind::Borrow {
+                            mutable,
+                            place: Box::new(old),
+                        },
+                        ty: ref_ty,
+                        span: cspan,
+                    };
+                    hoisted[i] = Some((true, ref_ty));
+                    any_hoisted = true;
+                }
+                GoCapUse::None | GoCapUse::Direct => {}
+            }
+        }
+        if any_hoisted {
+            Self::rewrite_hoisted_go_caps_expr(&mut body_expr, &hoisted);
+        }
+
+        let capture_tys: Vec<Ty> = captures.iter().map(|c| c.ty).collect();
+        let ret_never = self.types.never();
+        let cid = ClosureRef(self.closures.len() as u32);
         self.closures.push(ThirClosure {
             kind: ClosureKind::FnOnce,
             capture_tys,
-            locals: Vec::new(),
+            locals: child_locals,
             params: Vec::new(),
             param_tys: Vec::new(),
-            result,
-            body,
+            result: res_ty,
+            body: Expr {
+                kind: ExprKind::Return(Some(Box::new(body_expr))),
+                ty: ret_never,
+                span,
+            },
         });
-        id
+        (cid, captures, res_ty)
     }
 
     /// Infers a `go { ... }` block as a zero-argument `FnOnce` closure that accepts
@@ -1379,6 +1747,17 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             let v = self.infer_expected(&a.value, *p);
             checked_args.push(self.coerce_arg(v, *p, a.span));
         }
+        let captures = checked_args;
+        let capture_tys: Vec<Ty> = captures.iter().map(|c| c.ty).collect();
+        let cap_args: Vec<Expr> = captures
+            .iter()
+            .enumerate()
+            .map(|(i, c)| Expr {
+                kind: ExprKind::Capture(i as u32),
+                ty: c.ty,
+                span: c.span,
+            })
+            .collect();
         let synth_call = Expr {
             kind: ExprKind::Call {
                 callee: target_fn,
@@ -1387,14 +1766,26 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 scope_args: Vec::new(),
                 scope_alias_unknown: Vec::new(),
                 task_scope_args: Vec::new(),
-                args: checked_args,
+                args: cap_args,
             },
             ty: result,
             span,
         };
-        let Some((closure_id, captures)) = self.lift_call_to_go_closure(synth_call, span) else {
-            return self.err_expr(span);
-        };
+        let ret_never = self.types.never();
+        let closure_id = ClosureRef(self.closures.len() as u32);
+        self.closures.push(ThirClosure {
+            kind: ClosureKind::FnOnce,
+            capture_tys,
+            locals: Vec::new(),
+            params: Vec::new(),
+            param_tys: Vec::new(),
+            result,
+            body: Expr {
+                kind: ExprKind::Return(Some(Box::new(synth_call))),
+                ty: ret_never,
+                span,
+            },
+        });
         let scope_target = self.ensure_default_task_scope(span);
         let task_ty = self
             .types

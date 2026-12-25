@@ -77,6 +77,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     }
 
     pub fn infer(&mut self, e: &ast::Expr) -> Expr {
+        if let Some(cap) = self.maybe_eval_go_parent_expr(e, None) {
+            return cap;
+        }
         let span = e.span;
         let mk = |kind, ty| Expr { kind, ty, span };
         match &e.kind {
@@ -1281,6 +1284,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     }
 
     pub(super) fn infer_expected(&mut self, expr: &ast::Expr, expected: Ty) -> Expr {
+        if let Some(cap) = self.maybe_eval_go_parent_expr(expr, Some(expected)) {
+            return cap;
+        }
         let et = self.normalize(expected);
         let ed = self.types.data(et).clone();
         match &expr.kind {
