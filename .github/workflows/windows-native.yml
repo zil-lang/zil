@@ -157,6 +157,7 @@ jobs:
           cargo test --locked -p zil-driver --features llvm-api --test generic_code_sharing_native
           cargo test --locked -p zil-driver --features llvm-api --test incremental_fine_grained_invalidation_native
           cargo test --locked -p zil-driver --features llvm-api --test unified_block_expr_native
+          cargo test --locked -p zil-driver --features llvm-api --test final_syntax_borrow_native --test final_syntax_cast_native --test final_syntax_chains_native --test final_syntax_combinators_native --test final_syntax_formal_interface_native --test final_syntax_literals_slice_native --test final_syntax_opt_err_native --test final_syntax_option_enum_native --test final_syntax_trust_contracts_native --test final_syntax_variant_proj_native
           cargo test --locked -p zil-cli --test backend_default --test single_pipeline_cli --test fix_command
       - name: End-to-end native zil.exe check/build/run/lock/test smoke (LLVM-API default + Clang reference)
         shell: pwsh
