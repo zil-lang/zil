@@ -470,7 +470,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             _ => None,
         };
         let mut frames: Vec<ChainFrame> = Vec::with_capacity(segments.len());
-        let mut hidden_restores: Vec<(String, Option<LocalId>)> = Vec::with_capacity(segments.len());
+        let mut hidden_restores: Vec<(String, Option<LocalId>)> =
+            Vec::with_capacity(segments.len());
         let mut saw_opt = false;
         let mut err_tys: Vec<Ty> = Vec::new();
         let mut cur_expr = self.infer(base_ast);
@@ -1409,7 +1410,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
 
         let mut frames: Vec<AssignFrame> = Vec::with_capacity(segments.len());
-        let mut hidden_restores: Vec<(String, Option<LocalId>)> = Vec::with_capacity(segments.len());
+        let mut hidden_restores: Vec<(String, Option<LocalId>)> =
+            Vec::with_capacity(segments.len());
         let restore_hidden = |this: &mut Self, restores: Vec<(String, Option<LocalId>)>| {
             for (k, prev) in restores.into_iter().rev() {
                 if let Some(old) = prev {

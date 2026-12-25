@@ -2375,8 +2375,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
 
     fn expr_references_local_or_generic(&self, expr: &ast::Expr) -> bool {
         if let ast::ExprKind::Name(name) = &expr.kind {
-            self.lookup_local(name).is_some()
-                || self.decl.generics.iter().any(|g| g.name == *name)
+            self.lookup_local(name).is_some() || self.decl.generics.iter().any(|g| g.name == *name)
         } else if let ast::ExprKind::Group(inner) = &expr.kind {
             self.expr_references_local_or_generic(inner)
         } else if let ast::ExprKind::Binary { left, right, .. } = &expr.kind {
@@ -3441,9 +3440,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
                 u
             }
-            ExprKind::TaskTryReserve { group, .. } => group
-                .as_deref()
-                .map_or(PipeLocalUse::Unused, |g| Self::classify_pipe_local_use(g, target)),
+            ExprKind::TaskTryReserve { group, .. } => {
+                group.as_deref().map_or(PipeLocalUse::Unused, |g| {
+                    Self::classify_pipe_local_use(g, target)
+                })
+            }
             ExprKind::TaskReserveStart {
                 reservation,
                 captures,
@@ -3460,10 +3461,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ExprKind::Tuple(args)
             | ExprKind::Array(args)
             | ExprKind::Closure { captures: args, .. }
-            | ExprKind::Go { captures: args, .. } => args.iter().fold(
-                PipeLocalUse::Unused,
-                |acc, a| combine(acc, Self::classify_pipe_local_use(a, target)),
-            ),
+            | ExprKind::Go { captures: args, .. } => {
+                args.iter().fold(PipeLocalUse::Unused, |acc, a| {
+                    combine(acc, Self::classify_pipe_local_use(a, target))
+                })
+            }
             ExprKind::IndirectCall { callee, args }
             | ExprKind::ClosureCall {
                 closure: callee,
@@ -3474,13 +3476,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 object: callee,
                 args,
                 ..
-            } => args.iter().fold(
-                Self::classify_pipe_local_use(callee, target),
-                |acc, a| combine(acc, Self::classify_pipe_local_use(a, target)),
-            ),
-            ExprKind::Block(stmts) => stmts
+            } => args
                 .iter()
-                .fold(PipeLocalUse::Unused, |acc, s| combine(acc, walk_stmt(s, target))),
+                .fold(Self::classify_pipe_local_use(callee, target), |acc, a| {
+                    combine(acc, Self::classify_pipe_local_use(a, target))
+                }),
+            ExprKind::Block(stmts) => stmts.iter().fold(PipeLocalUse::Unused, |acc, s| {
+                combine(acc, walk_stmt(s, target))
+            }),
             ExprKind::If {
                 cond,
                 then,
@@ -3515,9 +3518,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
                 u
             }
-            ExprKind::Break(_, val) | ExprKind::Return(val) => val
-                .as_deref()
-                .map_or(PipeLocalUse::Unused, |v| Self::classify_pipe_local_use(v, target)),
+            ExprKind::Break(_, val) | ExprKind::Return(val) => {
+                val.as_deref().map_or(PipeLocalUse::Unused, |v| {
+                    Self::classify_pipe_local_use(v, target)
+                })
+            }
             ExprKind::Lit(_)
             | ExprKind::ConstGeneric(_)
             | ExprKind::StaticUtf(_)
@@ -3750,4 +3755,3 @@ pub(super) enum PipeLocalUse {
     ExclusiveReborrow,
     Move,
 }
-

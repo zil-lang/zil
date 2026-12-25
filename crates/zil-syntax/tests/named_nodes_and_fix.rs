@@ -658,8 +658,7 @@ fn main() -> i32 {
         migrate_15_to_20(&source_unit(user_error_ok)).expect("default fix"),
         user_error_ok
     );
-    let user_error_ok_inline =
-        "fn error_ok(x:i32)->i32!i32 { .ok(x+1) }\nfn main()->i32 { let r:i32!i32 = error_ok(41); r ?? 0 }\n";
+    let user_error_ok_inline = "fn error_ok(x:i32)->i32!i32 { .ok(x+1) }\nfn main()->i32 { let r:i32!i32 = error_ok(41); r ?? 0 }\n";
     assert_eq!(
         zil_syntax::fix::migrate_from_zero_nine(&source_unit(user_error_ok_inline))
             .expect("--from-09 fix"),
@@ -708,4 +707,3 @@ fn run<T: Transfer>(v: T^) -> i32 { v.id() }
         "expected E-FIX-AMBIGUOUS-NONE, got {decl_err:?}"
     );
 }
-

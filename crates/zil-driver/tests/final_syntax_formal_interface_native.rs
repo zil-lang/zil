@@ -383,4 +383,3 @@ fn formal_interface_covers_trait_defaults_and_public_impl_methods() {
     );
     assert!(!rep_m2.all_verified());
 }
-

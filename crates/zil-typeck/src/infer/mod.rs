@@ -408,7 +408,9 @@ pub fn infer_fn<'a>(
     }
     .function(&mut thir);
     for (elem_ty, sp) in array_repeat_copy_checks {
-        let resolved = types.zonk(elem_ty).unwrap_or_else(|| types.shallow(elem_ty));
+        let resolved = types
+            .zonk(elem_ty)
+            .unwrap_or_else(|| types.shallow(elem_ty));
         if !matches!(types.data(resolved), TyData::Error | TyData::Var(_))
             && !items.is_copy_in_env(resolved, &decl.generics, types)
         {

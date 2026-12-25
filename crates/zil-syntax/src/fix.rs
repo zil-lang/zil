@@ -257,9 +257,8 @@ fn collect_module_item_decls(
                 collect_module_item_decls(items, vals, tys);
             }
             ItemKind::Impl(_)
-            | ItemKind::Meta(
-                MetaItem::Emit(_) | MetaItem::Spec { .. } | MetaItem::Proof { .. },
-            ) => {}
+            | ItemKind::Meta(MetaItem::Emit(_) | MetaItem::Spec { .. } | MetaItem::Proof { .. }) => {
+            }
         }
     }
 }
@@ -293,7 +292,12 @@ impl<'a> Migrator<'a> {
             .any(|s| s.contains(name))
     }
 
-    fn with_scopes<R>(&self, vals: HashSet<String>, tys: HashSet<String>, f: impl FnOnce() -> R) -> R {
+    fn with_scopes<R>(
+        &self,
+        vals: HashSet<String>,
+        tys: HashSet<String>,
+        f: impl FnOnce() -> R,
+    ) -> R {
         self.value_scopes.borrow_mut().push(vals);
         self.type_scopes.borrow_mut().push(tys);
         let res = f();
@@ -623,7 +627,8 @@ impl<'a> Migrator<'a> {
                         let bytes = self.src.as_bytes();
                         let (del_start, del_end) = if bytes.get(prev.span.end) == Some(&b' ') {
                             (prev.span.start, prev.span.end + 1)
-                        } else if prev.span.start > 0 && bytes.get(prev.span.start - 1) == Some(&b' ')
+                        } else if prev.span.start > 0
+                            && bytes.get(prev.span.start - 1) == Some(&b' ')
                         {
                             (prev.span.start - 1, prev.span.end)
                         } else {
