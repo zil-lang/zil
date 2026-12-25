@@ -3482,6 +3482,7 @@ pub fn collect_program<'a>(
     }
     propagate_implied_bounds(&mut items, types, diags);
     check_trait_impl_supertraits(&items, types, diags);
+    check_trait_impl_method_signatures(&items, types, diags);
     compute_fn_placing_scopes(&mut items, types);
     compute_fn_task_scopes(&mut items, types);
     items
