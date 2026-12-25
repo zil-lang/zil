@@ -1124,6 +1124,31 @@ fn main() -> i32 {
             42,
         ),
         (
+            "pos_reserved_method_field_footprint",
+            r#"
+struct S { n: i32, m: i32 }
+impl S {
+    fn add(self~, delta: i32) -> i32 { self.n += delta; self.n }
+    fn bump(self~) -> i32 { self.m += 2; self.m }
+}
+fn main() -> i32 {
+    var s = S { n: 40, m: 0 };
+    let a = s.add({ s.m = 2; s.m });
+    let b = s.add(s.bump());
+    let p = s~;
+    let r = p.m~;
+    let c = p.add(r.*) + r.*;
+    let d = arena: {
+        let x = S { n: 40, m: 0 }@arena;
+        let y = x;
+        x.add({ y.m = 2; y.m })
+    };
+    if a == 42 && b == 46 && c == 54 && d == 42 { 42 } else { 0 }
+}
+"#,
+            42,
+        ),
+        (
             "pos_bounded_receiver_field_summary_with_two_phase_helper",
             r#"
 struct State {
@@ -1179,6 +1204,43 @@ fn main() -> i32 {
         let y = x;
         x.cb.remove({ let key = x.cb.put(42); y.cb = Pool.<i32>.new(); key }) ?? 0
     }
+}
+"#,
+        ),
+        (
+            "neg_reserved_method_live_exclusive_field",
+            r#"
+struct S { n: i32, m: i32 }
+impl S { fn add(self~, v: i32) -> i32 { self.n += v; self.n } }
+fn main() -> i32 {
+    var s = S { n: 40, m: 2 };
+    let r = s.n~;
+    s.add(r.*) + r.*
+}
+"#,
+        ),
+        (
+            "neg_reserved_method_overlapping_field",
+            r#"
+struct S { n: i32, m: i32 }
+impl S { fn add(self~, v: i32) -> i32 { self.n += v; self.n } }
+fn main() -> i32 {
+    d: {
+        let x = S { n: 40, m: 0 }@d;
+        let y = x;
+        x.add({ y.n = 2; y.m })
+    }
+}
+"#,
+        ),
+        (
+            "neg_reserved_unused_receiver_replaced",
+            r#"
+struct S { n: i32 }
+impl S { fn accept(self~, v: i32) -> i32 { v } }
+fn main() -> i32 {
+    var s = S { n: 1 };
+    s.accept({ s = S { n: 2 }; 42 })
 }
 "#,
         ),

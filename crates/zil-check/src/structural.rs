@@ -621,22 +621,24 @@ pub(crate) fn check_unsafe_raw_pointer_ops(module: &Module) -> Result<(), CheckE
 }
 
 /// Forged-IR soundness check: every `Rvalue::Reserve` must write to a local that is
-/// strictly a ghost reservation anchor (`zil_semantics::is_ghost_reserve_local`),
+/// strictly a ghost reservation anchor (`zil_semantics::ReceiverUses`),
 /// never dereferenced, escaped, or passed to any call/return/aggregate.
 pub(crate) fn check_ghost_reserve_anchors(module: &Module) -> Result<(), CheckError> {
     use zil_ir::body::{InstructionKind, Rvalue};
     for (fi, func) in module.functions.iter().enumerate() {
         let fid = FnId::from_index(fi);
         let body = &func.body;
-        for (bi, block) in body.blocks.iter().enumerate() {
-            for (ii, inst) in block.instructions.iter().enumerate() {
+        let mut uses = None;
+        for block in &body.blocks {
+            for inst in &block.instructions {
                 if let InstructionKind::Assign {
                     dest,
                     value: Rvalue::Reserve { .. },
                 } = &inst.kind
                 {
                     let valid = dest.as_local().is_some_and(|pin| {
-                        zil_semantics::is_ghost_reserve_local(body, bi, ii, pin)
+                        uses.get_or_insert_with(|| zil_semantics::ReceiverUses::new(body))
+                            .is_ghost(pin)
                     });
                     if !valid {
                         return Err(CheckError {

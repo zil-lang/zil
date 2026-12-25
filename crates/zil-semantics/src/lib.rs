@@ -34,8 +34,7 @@ pub use async_verify::{
     resolve_dyn_id, ty_contains_sync_only, verify_stackless_async_contracts,
 };
 pub use loans::{
-    EXTERNAL, Liveness, Loan, LoanKind, LoanTable, effective_receiver_fields,
-    is_ghost_reserve_local,
+    EXTERNAL, Liveness, Loan, LoanKind, LoanTable, ReceiverUses, effective_receiver_fields,
 };
 pub use paths::{MovePaths, PathId, tracked_len};
 pub use protocol::{
@@ -2431,15 +2430,18 @@ pub fn verify_scope_access_contracts(
                 }
             };
 
-        for (bi, block) in func.body.blocks.iter().enumerate() {
-            for (ii, inst) in block.instructions.iter().enumerate() {
+        let mut receiver_uses = None;
+        for block in &func.body.blocks {
+            for inst in &block.instructions {
                 if let InstructionKind::Assign {
                     dest,
                     value: zil_ir::body::Rvalue::Reserve { .. },
                 } = &inst.kind
-                    && dest
-                        .as_local()
-                        .is_some_and(|pin| crate::is_ghost_reserve_local(&func.body, bi, ii, pin))
+                    && dest.as_local().is_some_and(|pin| {
+                        receiver_uses
+                            .get_or_insert_with(|| ReceiverUses::new(&func.body))
+                            .is_ghost(pin)
+                    })
                 {
                     continue;
                 }

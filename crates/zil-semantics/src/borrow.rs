@@ -411,6 +411,19 @@ impl Kernel<'_> {
                 {
                     continue;
                 }
+                if !either_dyn
+                    && let Some(fields) = &loan.field_mask
+                    && fields.iter().all(|(field, kind)| {
+                        !conflicts(access, *kind, allow_reserved_pool_mut)
+                            || places_disjoint_in_state(
+                                state,
+                                &acc_suffix_place,
+                                &loan_suffix_place.clone().field(*field),
+                            )
+                    })
+                {
+                    continue;
+                }
                 // Built-in `a != b` disjointness on same-scope `T@p` (`zil_scope.md §4.3`),
                 // valid only when neither path traverses another deref after `a` / `b` and
                 // neither side is type-erased `dyn Trait@p` (whose erased methods may access

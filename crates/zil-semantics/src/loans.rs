@@ -136,247 +136,126 @@ pub fn effective_receiver_fields(sigs: &Sigs<'_>, callee: FnId) -> Option<Vec<Fi
         .and_then(|s| s.receiver_fields.clone())
 }
 
-fn local_used_only_as_call_arg0(
-    body: &Body,
-    block_idx: usize,
-    def_inst_idx: usize,
-    tmp: Local,
-) -> Option<FnId> {
-    let mut target_fn: Option<FnId> = None;
-    for (bi, b) in body.blocks.iter().enumerate() {
-        for (ii, inst) in b.instructions.iter().enumerate() {
-            if bi == block_idx && ii == def_inst_idx {
-                continue;
-            }
-            if matches!(
-                inst.kind,
-                InstructionKind::StorageLive(l) | InstructionKind::StorageDead(l) if l == tmp
-            ) {
-                continue;
-            }
-            for acc in inst.kind.accesses() {
-                if acc.place.root == PlaceRoot::Local(tmp) {
-                    return None;
-                }
-            }
-        }
-        let mut matched_call = false;
-        if let Terminator::Call {
-            callee: Callee::Direct(fid),
-            args,
-            dest: call_dest,
-            ..
-        } = &b.terminator
-            && matches!(
-                args.first(),
-                Some(Operand::Copy(p) | Operand::Move(p)) if p.as_local() == Some(tmp)
-            )
-        {
-            if target_fn.is_some() || call_dest.root == PlaceRoot::Local(tmp) {
-                return None;
-            }
-            for arg in args.iter().skip(1) {
-                if let Operand::Copy(p) | Operand::Move(p) = arg
-                    && p.root == PlaceRoot::Local(tmp)
-                {
-                    return None;
-                }
-            }
-            target_fn = Some(*fid);
-            matched_call = true;
-        }
-        if !matched_call {
-            for acc in b.terminator.accesses() {
-                if acc.place.root == PlaceRoot::Local(tmp) {
-                    return None;
-                }
-            }
-        }
-        for (kind, _) in b.terminator.edges() {
-            for acc in b.terminator.edge_accesses(kind) {
-                if acc.place.root == PlaceRoot::Local(tmp) {
-                    return None;
-                }
-            }
-        }
-    }
-    target_fn
+#[derive(Clone, Copy, Default)]
+enum ReceiverUse {
+    #[default]
+    Other,
+    Direct(FnId),
+    Pool,
+    Pin {
+        keeps: usize,
+        last: (usize, usize),
+    },
 }
 
-/// Pure IR check verifying that `pin` (defined at `(block_idx, def_inst_idx)` by
-/// `Rvalue::Reserve`) is strictly a ghost reservation anchor: never dereferenced,
-/// passed to a call, returned, stored into an aggregate/field/pointer, or aliased
-/// into a readable local. Only `StorageLive`/`StorageDead` and dead liveness-anchor
-/// copies (`keep = Copy(pin) | Move(pin)` where `keep` itself is never read) are
-/// permitted. Shared between `LoanTable::build` and `zil-check::structural`.
-pub fn is_ghost_reserve_local(
-    body: &Body,
-    block_idx: usize,
-    def_inst_idx: usize,
-    pin: Local,
-) -> bool {
-    if pin.index() < body.param_count as usize {
-        return false;
-    }
-    let mut anchor_keeps: Vec<(usize, usize, Local)> = Vec::new();
-    for (bi, b) in body.blocks.iter().enumerate() {
-        for (ii, inst) in b.instructions.iter().enumerate() {
-            if bi == block_idx && ii == def_inst_idx {
-                continue;
-            }
-            if matches!(
-                inst.kind,
-                InstructionKind::StorageLive(l) | InstructionKind::StorageDead(l) if l == pin
-            ) {
-                continue;
-            }
-            if let InstructionKind::Assign {
-                dest,
-                value: Rvalue::Use(Operand::Copy(src) | Operand::Move(src)),
-            } = &inst.kind
-                && src.as_local() == Some(pin)
-                && let Some(keep) = dest.as_local()
-                && keep != pin
-                && keep.index() >= body.param_count as usize
+/// Index the uses of automatic receiver temporaries once per body.
+/// Counts include definitions, projected uses, indices and return-edge writes.
+pub struct ReceiverUses(Vec<(usize, ReceiverUse)>);
+
+impl ReceiverUses {
+    pub fn new(body: &Body) -> Self {
+        use zil_ir::body::IntrinsicOp;
+        let mut slots = vec![(0, ReceiverUse::Other); body.locals.len()];
+        let mut copies = Vec::new();
+        let count = |slots: &mut [(usize, ReceiverUse)], p: &Place| {
+            if let PlaceRoot::Local(l) = p.root
+                && let Some((n, _)) = slots.get_mut(l.index())
             {
-                anchor_keeps.push((bi, ii, keep));
-                continue;
+                *n += 1;
             }
-            for acc in inst.kind.accesses() {
-                if acc.place.root == PlaceRoot::Local(pin) {
-                    return false;
+        };
+        for (bi, block) in body.blocks.iter().enumerate() {
+            for (ii, inst) in block.instructions.iter().enumerate() {
+                for access in inst.kind.accesses() {
+                    count(&mut slots, &access.place);
                 }
-            }
-        }
-        for acc in b.terminator.accesses() {
-            if acc.place.root == PlaceRoot::Local(pin) {
-                return false;
-            }
-        }
-        for (kind, _) in b.terminator.edges() {
-            for acc in b.terminator.edge_accesses(kind) {
-                if acc.place.root == PlaceRoot::Local(pin) {
-                    return false;
-                }
-            }
-        }
-    }
-    if !anchor_keeps.is_empty() {
-        for (bi, b) in body.blocks.iter().enumerate() {
-            for (ii, inst) in b.instructions.iter().enumerate() {
-                if let InstructionKind::StorageLive(l) | InstructionKind::StorageDead(l) = inst.kind
-                    && anchor_keeps.iter().any(|&(_, _, k)| k == l)
-                {
+                let InstructionKind::Assign { dest, value } = &inst.kind else {
                     continue;
-                }
-                if anchor_keeps
-                    .iter()
-                    .any(|&(abi, aii, _)| abi == bi && aii == ii)
-                {
+                };
+                let Some(d) = dest
+                    .as_local()
+                    .filter(|l| l.index() >= body.param_count as usize && l.index() < slots.len())
+                else {
                     continue;
-                }
-                for acc in inst.kind.accesses() {
-                    if let PlaceRoot::Local(l) = acc.place.root
-                        && anchor_keeps.iter().any(|&(_, _, k)| k == l)
-                    {
-                        return false;
-                    }
-                }
-            }
-            for acc in b.terminator.accesses() {
-                if let PlaceRoot::Local(l) = acc.place.root
-                    && anchor_keeps.iter().any(|&(_, _, k)| k == l)
+                };
+                if matches!(value, Rvalue::Reserve { .. }) {
+                    slots[d.index()].1 = ReceiverUse::Pin {
+                        keeps: 0,
+                        last: (0, 0),
+                    };
+                } else if let Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) = value
+                    && let Some(pin) = src.as_local()
+                    && pin != d
                 {
-                    return false;
+                    copies.push((pin, d, (bi, ii)));
                 }
             }
-            for (kind, _) in b.terminator.edges() {
-                for acc in b.terminator.edge_accesses(kind) {
-                    if let PlaceRoot::Local(l) = acc.place.root
-                        && anchor_keeps.iter().any(|&(_, _, k)| k == l)
-                    {
-                        return false;
-                    }
+            let term = &block.terminator;
+            for access in term.accesses() {
+                count(&mut slots, &access.place);
+            }
+            for (kind, _) in term.edges() {
+                for access in term.edge_accesses(kind) {
+                    count(&mut slots, &access.place);
                 }
+            }
+            if let Terminator::Call {
+                callee, args, dest, ..
+            } = term
+                && let Some(Operand::Copy(p) | Operand::Move(p)) = args.first()
+                && let Some(l) = p.as_local()
+                && let Some((_, usage)) = slots.get_mut(l.index())
+                && dest.root != p.root
+                && !matches!(usage, ReceiverUse::Pin { .. })
+            {
+                *usage = match callee {
+                    Callee::Direct(fid) => ReceiverUse::Direct(*fid),
+                    Callee::Intrinsic(
+                        IntrinsicOp::PoolPut
+                        | IntrinsicOp::PoolRemove
+                        | IntrinsicOp::PoolGet { .. },
+                    ) => ReceiverUse::Pool,
+                    Callee::Indirect(_)
+                    | Callee::Closure { .. }
+                    | Callee::DynSlot { .. }
+                    | Callee::Foreign(_)
+                    | Callee::Intrinsic(_) => ReceiverUse::Other,
+                };
             }
         }
+        // A keep only extends liveness if its destination is never read or reassigned.
+        for (pin, dest, loc) in copies {
+            if slots[dest.index()].0 == 1
+                && let Some((_, ReceiverUse::Pin { keeps, last })) = slots.get_mut(pin.index())
+            {
+                *keeps += 1;
+                *last = loc;
+            }
+        }
+        Self(slots)
     }
-    true
-}
 
-/// True iff `tmp` (an exclusive `Rvalue::Ref` destination) is consumed solely as
-/// `args[0]` of a single `PoolPut` / `PoolRemove` / `PoolGet` intrinsic call and
-/// never read, aliased, or passed anywhere else in `body`.
-fn local_used_only_as_pool_mut_arg0(
-    body: &Body,
-    block_idx: usize,
-    def_inst_idx: usize,
-    tmp: Local,
-) -> bool {
-    let mut found_call = false;
-    for (bi, b) in body.blocks.iter().enumerate() {
-        for (ii, inst) in b.instructions.iter().enumerate() {
-            if bi == block_idx && ii == def_inst_idx {
-                continue;
-            }
-            if matches!(
-                inst.kind,
-                InstructionKind::StorageLive(l) | InstructionKind::StorageDead(l) if l == tmp
-            ) {
-                continue;
-            }
-            for acc in inst.kind.accesses() {
-                if acc.place.root == PlaceRoot::Local(tmp) {
-                    return false;
-                }
-            }
-        }
-        let mut matched_call = false;
-        if let Terminator::Call {
-            callee:
-                Callee::Intrinsic(
-                    zil_ir::body::IntrinsicOp::PoolPut
-                    | zil_ir::body::IntrinsicOp::PoolRemove
-                    | zil_ir::body::IntrinsicOp::PoolGet { .. },
-                ),
-            args,
-            dest: call_dest,
-            ..
-        } = &b.terminator
-            && matches!(
-                args.first(),
-                Some(Operand::Copy(p) | Operand::Move(p)) if p.as_local() == Some(tmp)
-            )
-        {
-            if found_call || call_dest.root == PlaceRoot::Local(tmp) {
-                return false;
-            }
-            for arg in args.iter().skip(1) {
-                if let Operand::Copy(p) | Operand::Move(p) = arg
-                    && p.root == PlaceRoot::Local(tmp)
-                {
-                    return false;
-                }
-            }
-            found_call = true;
-            matched_call = true;
-        }
-        if !matched_call {
-            for acc in b.terminator.accesses() {
-                if acc.place.root == PlaceRoot::Local(tmp) {
-                    return false;
-                }
-            }
-        }
-        for (kind, _) in b.terminator.edges() {
-            for acc in b.terminator.edge_accesses(kind) {
-                if acc.place.root == PlaceRoot::Local(tmp) {
-                    return false;
-                }
-            }
+    pub fn is_ghost(&self, pin: Local) -> bool {
+        matches!(self.0.get(pin.index()), Some((n, ReceiverUse::Pin { keeps, .. })) if *n == keeps + 1)
+    }
+
+    fn unique_keep(&self, pin: Local) -> Option<(usize, usize)> {
+        match self.0.get(pin.index()) {
+            Some((2, ReceiverUse::Pin { keeps: 1, last })) => Some(*last),
+            _ => None,
         }
     }
-    found_call
+
+    fn call_arg0(&self, tmp: Local) -> Option<FnId> {
+        match self.0.get(tmp.index()) {
+            Some((2, ReceiverUse::Direct(fid))) => Some(*fid),
+            _ => None,
+        }
+    }
+
+    fn pool_arg0(&self, tmp: Local) -> bool {
+        matches!(self.0.get(tmp.index()), Some((2, ReceiverUse::Pool)))
+    }
 }
 
 /// Extracts `ScopeSlotLoan` metadata when `place` dereferences a `TyKind::ScopePtr`.
@@ -454,7 +333,10 @@ impl LoanTable {
             region_count = region_count.max(r + 1);
         }
         let mut loans = vec![None; 1 + region_count as usize];
+        let mut reservations = Vec::new();
+        let mut activations = std::collections::HashMap::new();
         let cx = body.cx(tys);
+        let uses = std::cell::LazyCell::new(|| ReceiverUses::new(body));
         for (b, block) in body.blocks.iter().enumerate() {
             for (i, inst) in block.instructions.iter().enumerate() {
                 let (dest_place, value) = match &inst.kind {
@@ -489,9 +371,8 @@ impl LoanTable {
                         },
                     ),
                     Rvalue::Reserve { place, .. } => {
-                        let valid_ghost = dest_place
-                            .as_local()
-                            .is_some_and(|pin| is_ghost_reserve_local(body, b, i, pin));
+                        let valid_ghost =
+                            dest_place.as_local().is_some_and(|pin| uses.is_ghost(pin));
                         (
                             place,
                             if valid_ghost {
@@ -568,18 +449,17 @@ impl LoanTable {
                             Some(TyKind::Ref { .. } | TyKind::ScopePtr { .. })
                         )
                     });
-                let is_pool_mut_intrinsic_arg0 = matches!(
-                    value,
-                    Rvalue::Ref {
-                        mutability: Mutability::Exclusive,
-                        ..
-                    }
-                ) && dest_place
-                    .as_local()
-                    .is_some_and(|tmp| local_used_only_as_pool_mut_arg0(body, b, i, tmp));
+                let is_pool_mut_intrinsic_arg0 =
+                    matches!(
+                        value,
+                        Rvalue::Ref {
+                            mutability: Mutability::Exclusive,
+                            ..
+                        }
+                    ) && dest_place.as_local().is_some_and(|tmp| uses.pool_arg0(tmp));
                 let field_mask = if matches!(value, Rvalue::Ref { .. })
                     && let Some(tmp) = dest_place.as_local()
-                    && let Some(fid) = local_used_only_as_call_arg0(body, b, i, tmp)
+                    && let Some(fid) = uses.call_arg0(tmp)
                     && let Some(pt) = place_ty
                     && let Some(&TyKind::Adt { adt, args }) = tys.get(pt)
                     && tys.adt(adt).kind == AdtKind::Record
@@ -608,6 +488,23 @@ impl LoanTable {
                 } else {
                     None
                 };
+                if kind == LoanKind::Reserved
+                    && let Some(pin) = dest_place.as_local()
+                    && let Some((block, keep)) = uses.unique_keep(pin)
+                {
+                    reservations.push((loans.len(), block, keep));
+                }
+                if kind == LoanKind::Exclusive
+                    && field_mask.as_ref().is_some_and(|fields| !fields.is_empty())
+                    && let Terminator::Call {
+                        callee: Callee::Direct(_),
+                        args,
+                        ..
+                    } = &block.terminator
+                    && matches!(args.first(), Some(Operand::Copy(p) | Operand::Move(p)) if p == dest_place)
+                {
+                    activations.insert(b, (i, loans.len()));
+                }
                 loans.push(Some(Loan {
                     origin: OpLocation {
                         block: zil_ir::body::BlockId::from_index(b),
@@ -625,6 +522,23 @@ impl LoanTable {
                     is_ref_slot_reserve,
                     is_pool_mut_intrinsic_arg0,
                 }));
+            }
+        }
+        // Only inherit the footprint of a later activation on the identical receiver.
+        for (pin, block, keep) in reservations {
+            if let Some(&(activation, id)) = activations.get(&block)
+                && keep < activation
+                && let Some(active) = &loans[id]
+                && let Some(fields) = &active.field_mask
+                && loans[pin].as_ref().is_some_and(|r| r.place == active.place)
+            {
+                let mask = fields
+                    .iter()
+                    .map(|&(f, _)| (f, LoanKind::Reserved))
+                    .collect();
+                if let Some(reservation) = &mut loans[pin] {
+                    reservation.field_mask = Some(mask);
+                }
             }
         }
         let loan_len = loans.len();
