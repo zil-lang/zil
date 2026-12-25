@@ -1,8 +1,9 @@
 //! Shared Layer-1 verified program snapshot for `check`, `build`, and `prove`.
 //!
 //! `VerifiedProgram` can only be constructed inside `zil-driver` from a real
-//! `zil_check::VerifiedModule` returned by `zil_check::check_module` after all
-//! applicable CT, source-fidelity, and deployment policy checks have passed.
+//! `zil_check::VerifiedModule` returned by `zil_check::check_module` or
+//! `zil_check::check_module_shared` after all applicable CT, source-fidelity,
+//! and deployment policy checks have passed.
 //! External callers cannot manufacture a `VerifiedProgram` from raw bytes,
 //! diagnostics, or cached query metadata.
 

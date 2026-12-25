@@ -1362,7 +1362,7 @@ impl CompilationSession {
                 if fidelity_ok {
                     report.verification_attempts += 1;
                     match check_module_shared(
-                        Arc::clone(&cand_mod),
+                        cand_mod,
                         &cand_cert,
                         CheckBudget {
                             steps: analysis_steps,

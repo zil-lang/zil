@@ -705,7 +705,27 @@ mod tests {
         assert_eq!(dec_recs2, recs2);
         assert!(read_disk_semantic_candidate(&dir, sem_key).is_some());
 
-        // Verify no leftover temp files remain in cache directory.
+        // Verify atomic_write_file cleans up its temp file when rename fails (e.g. target is a directory).
+        let dir_target = dir.join("blocked-dir");
+        fs::create_dir(&dir_target).expect("create blocking directory target");
+        assert!(
+            !atomic_write_file(&dir, ".fail.tmp", &dir_target, b"payload"),
+            "renaming a file onto a directory must fail cleanly"
+        );
+        assert!(dir_target.is_dir(), "blocking target must remain intact");
+
+        let missing_dir = dir.join("missing-subdir");
+        assert!(
+            !atomic_write_file(
+                &missing_dir,
+                ".fail.tmp",
+                &missing_dir.join("out"),
+                b"payload"
+            ),
+            "writing into a missing directory must fail cleanly"
+        );
+
+        // Verify no leftover temp files remain in cache directory after both success and failure.
         let tmp_leftovers: Vec<_> = fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -713,7 +733,7 @@ mod tests {
             .collect();
         assert!(
             tmp_leftovers.is_empty(),
-            "atomic write must not leave stray temp files: {tmp_leftovers:?}"
+            "atomic write must not leave stray temp files on success or failure: {tmp_leftovers:?}"
         );
 
         let _ = fs::remove_dir_all(&dir);
@@ -752,9 +772,16 @@ mod tests {
         bad_wire[8..12].copy_from_slice(&(WIRE_VERSION + 1).to_le_bytes());
         assert!(decode_incremental_baseline(&bad_wire).is_none());
 
-        // Truncated header & truncated payload
+        // Truncated header & truncated payload (both raw and with recomputed valid outer SHA-256)
         assert!(decode_incremental_baseline(&valid[..10]).is_none());
         assert!(decode_incremental_baseline(&valid[..valid.len() - 5]).is_none());
+        let mut trunc_rehashed = valid[..valid.len() - 5].to_vec();
+        let fp_trunc = Fingerprint::of(&trunc_rehashed[44..]);
+        trunc_rehashed[12..44].copy_from_slice(&fp_trunc.0);
+        assert!(
+            decode_incremental_baseline(&trunc_rehashed).is_none(),
+            "truncated payload must fail inner EOF checks even with valid outer SHA-256"
+        );
 
         // Trailing garbage with recomputed valid outer SHA-256
         let mut with_trailing = valid.clone();
@@ -769,6 +796,13 @@ mod tests {
         assert!(
             decode_incremental_baseline(&bad_inner).is_none(),
             "corrupt inner .zsem must be rejected even with valid outer ZBAS hash"
+        );
+
+        // Encoder rejects record counts exceeding BASELINE_MAX_RECORDS
+        let too_many = vec![records[0].clone(); BASELINE_MAX_RECORDS + 1];
+        assert!(
+            encode_incremental_baseline_with_zsem(&too_many, b"").is_none(),
+            "encoder must reject dep_records exceeding BASELINE_MAX_RECORDS"
         );
 
         // On-disk corrupt baseline is purged on read and returns None
