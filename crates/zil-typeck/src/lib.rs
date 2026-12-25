@@ -28,7 +28,8 @@ pub use effective_sig::{
     EffectiveAdtSig, EffectiveCallableBound, EffectiveCallableKind, EffectiveCallbackBound,
     EffectiveDomainBorrowDep, EffectiveFnSig, EffectiveGenericBound, EffectiveModuleSignature,
     EffectiveReceiverContract, EffectiveScopePerm, EffectiveSigBreak, EffectiveSuspendCondition,
-    EffectiveTraitSig, Variance, check_effective_sig_compat, extract_effective_signature,
+    EffectiveTraitSig, ResolvedDeclSig, Variance, check_effective_sig_compat,
+    extract_effective_signature,
 };
 pub use formal_interface::{
     ExternalAssumption, ExternalAssumptionKind, FormalFnSummary, FormalModuleInterface,

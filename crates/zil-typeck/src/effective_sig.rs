@@ -234,14 +234,45 @@ pub struct EffectiveTraitSig {
     pub method_scope_contracts: BTreeMap<String, Vec<EffectiveScopePerm>>,
     /// Map from trait method name to optional `#[must_use]` policy.
     pub method_must_use: BTreeMap<String, Option<Option<String>>>,
+    /// Map from trait method name to canonical resolved parameter types.
+    pub method_param_types: BTreeMap<String, Vec<String>>,
+    /// Map from trait method name to canonical resolved result type.
+    pub method_result_types: BTreeMap<String, String>,
 }
 
+/// Compiler-resolved declaration signature keyed by AST declaration span
+/// `(span.start, span.end)` for the single-source-of-truth formal interface
+/// extractor (free functions, inherent/generic impls, trait methods, trait impls,
+/// and externs). Excluded from `EffectiveModuleSignature`'s `PartialEq` and
+/// `fingerprint()` so cross-package signatures remain span-invariant.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedDeclSig {
+    pub canonical_name: String,
+    pub param_names: Vec<String>,
+    pub param_types: Vec<String>,
+    pub param_is_exclusive_ref: Vec<bool>,
+    pub result_type: String,
+    pub requires_trust: bool,
+    pub is_public_trait_impl: bool,
+}
+
+#[derive(Clone, Debug, Eq)]
 pub struct EffectiveModuleSignature {
     pub module_path: String,
     pub adts: BTreeMap<String, EffectiveAdtSig>,
     pub functions: BTreeMap<String, EffectiveFnSig>,
     pub traits: BTreeMap<String, EffectiveTraitSig>,
+    /// Span-keyed resolved declaration signatures `(fn_span.start, fn_span.end)`.
+    pub resolved_decls: BTreeMap<(usize, usize), ResolvedDeclSig>,
+}
+
+impl PartialEq for EffectiveModuleSignature {
+    fn eq(&self, other: &Self) -> bool {
+        self.module_path == other.module_path
+            && self.adts == other.adts
+            && self.functions == other.functions
+            && self.traits == other.traits
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -561,6 +592,19 @@ impl EffectiveModuleSignature {
                 hash_str(&mut h, mname);
                 hash_must_use(&mut h, mu);
             }
+            h.update(&(tr.method_param_types.len() as u64).to_le_bytes());
+            for (mname, pts) in &tr.method_param_types {
+                hash_str(&mut h, mname);
+                h.update(&(pts.len() as u64).to_le_bytes());
+                for pt in pts {
+                    hash_str(&mut h, pt);
+                }
+            }
+            h.update(&(tr.method_result_types.len() as u64).to_le_bytes());
+            for (mname, rty) in &tr.method_result_types {
+                hash_str(&mut h, mname);
+                hash_str(&mut h, rty);
+            }
         }
         h.digest()
     }
@@ -865,22 +909,26 @@ pub fn extract_effective_signature(
         };
 
         let param_names: Vec<String> = fdecl.params.iter().map(|p| p.name.clone()).collect();
-        let param_types: Vec<String> = fdecl
+        let norm_param_tys: Vec<Ty> = fdecl
             .params
             .iter()
-            .map(|p| format_ty_canonical(p.ty, &collected, &types))
+            .map(|p| collected.normalize_ty(p.ty, &mut types))
             .collect();
-        let param_is_exclusive_ref: Vec<bool> = fdecl
-            .params
+        let param_types: Vec<String> = norm_param_tys
             .iter()
-            .map(|p| {
+            .map(|&t| format_ty_canonical(t, &collected, &types))
+            .collect();
+        let param_is_exclusive_ref: Vec<bool> = norm_param_tys
+            .iter()
+            .map(|&t| {
                 matches!(
-                    types.data(types.shallow(p.ty)),
+                    types.data(types.shallow(t)),
                     TyData::Ref { mutable: true, .. }
                 )
             })
             .collect();
-        let result_type = format_ty_canonical(fdecl.result, &collected, &types);
+        let norm_result = collected.normalize_ty(fdecl.result, &mut types);
+        let result_type = format_ty_canonical(norm_result, &collected, &types);
         let generic_bounds: Vec<EffectiveGenericBound> = fdecl
             .generics
             .iter()
@@ -998,6 +1046,7 @@ pub fn extract_effective_signature(
     }
 
     let mut traits = BTreeMap::new();
+    let mut resolved_decls: BTreeMap<(usize, usize), ResolvedDeclSig> = BTreeMap::new();
     for item in &target.ast.items {
         if item.public
             && let ast::ItemKind::Trait(tr) = &item.kind
@@ -1008,10 +1057,17 @@ pub fn extract_effective_signature(
                 .filter(|gp| matches!(gp.kind, ast::GenericParamKind::Scope))
                 .map(|gp| gp.name.as_str())
                 .collect();
+            let tdecl = collected.traits.iter().find(|t| {
+                t.module == target_mid
+                    && (t.span == item.span
+                        || strip_module_prefix(&t.name, &target.path) == tr.name)
+            });
             let mut method_sync_only = BTreeMap::new();
             let mut method_requires_trust = BTreeMap::new();
             let mut method_scope_contracts = BTreeMap::new();
             let mut method_must_use = BTreeMap::new();
+            let mut method_param_types = BTreeMap::new();
+            let mut method_result_types = BTreeMap::new();
             for member in &tr.members {
                 if let ast::ItemKind::Function(f) = &member.kind {
                     let is_sync = f.with_contract.as_ref().is_some_and(|c| {
@@ -1063,6 +1119,44 @@ pub fn extract_effective_signature(
                         perms.dedup();
                     }
                     method_scope_contracts.insert(f.name.clone(), perms);
+                    if let Some(tmd) =
+                        tdecl.and_then(|td| td.methods.iter().find(|m| m.name == f.name))
+                    {
+                        let norm_params: Vec<Ty> = tmd
+                            .params
+                            .iter()
+                            .map(|&pt| collected.normalize_ty(pt, &mut types))
+                            .collect();
+                        let ptys: Vec<String> = norm_params
+                            .iter()
+                            .map(|&pt| format_ty_canonical(pt, &collected, &types))
+                            .collect();
+                        let pexcl: Vec<bool> = norm_params
+                            .iter()
+                            .map(|&pt| {
+                                matches!(
+                                    types.data(types.shallow(pt)),
+                                    TyData::Ref { mutable: true, .. }
+                                )
+                            })
+                            .collect();
+                        let norm_res = collected.normalize_ty(tmd.result, &mut types);
+                        let rty = format_ty_canonical(norm_res, &collected, &types);
+                        method_param_types.insert(f.name.clone(), ptys.clone());
+                        method_result_types.insert(f.name.clone(), rty.clone());
+                        resolved_decls.insert(
+                            (f.span.start, f.span.end),
+                            ResolvedDeclSig {
+                                canonical_name: format!("{}::{}", tr.name, f.name),
+                                param_names: f.params.iter().map(|p| p.name.clone()).collect(),
+                                param_types: ptys,
+                                param_is_exclusive_ref: pexcl,
+                                result_type: rty,
+                                requires_trust: tmd.requires_trust,
+                                is_public_trait_impl: false,
+                            },
+                        );
+                    }
                 }
             }
             traits.insert(
@@ -1073,16 +1167,313 @@ pub fn extract_effective_signature(
                     method_requires_trust,
                     method_scope_contracts,
                     method_must_use,
+                    method_param_types,
+                    method_result_types,
                 },
             );
         }
     }
+
+    // Populate span-keyed compiler-resolved signatures for every function, inherent/generic impl
+    // method, trait impl method, trait method, and extern in `target_mid` so the formal interface
+    // uses the compiler's resolved types (expanding generic aliases & default receivers) instead
+    // of fragile AST source-text matching.
+    let mut trait_impl_by_fn: BTreeMap<usize, usize> = BTreeMap::new();
+    for (imp_idx, imp) in collected.trait_impls.iter().enumerate() {
+        for (_, fref) in &imp.methods {
+            trait_impl_by_fn.insert(fref.0 as usize, imp_idx);
+        }
+    }
+    for (fidx, fdecl) in collected.fns.iter().enumerate() {
+        if fdecl.module != target_mid {
+            continue;
+        }
+        let norm_param_tys: Vec<Ty> = fdecl
+            .params
+            .iter()
+            .map(|p| collected.normalize_ty(p.ty, &mut types))
+            .collect();
+        let param_names: Vec<String> = fdecl.params.iter().map(|p| p.name.clone()).collect();
+        let param_types: Vec<String> = norm_param_tys
+            .iter()
+            .map(|&t| format_ty_canonical(t, &collected, &types))
+            .collect();
+        let param_is_exclusive_ref: Vec<bool> = norm_param_tys
+            .iter()
+            .map(|&t| {
+                matches!(
+                    types.data(types.shallow(t)),
+                    TyData::Ref { mutable: true, .. }
+                )
+            })
+            .collect();
+        let norm_res = collected.normalize_ty(fdecl.result, &mut types);
+        let result_type = format_ty_canonical(norm_res, &collected, &types);
+
+        let (canonical_name, is_public_trait_impl) =
+            if let Some(&imp_idx) = trait_impl_by_fn.get(&fidx) {
+                let imp = &collected.trait_impls[imp_idx];
+                let target_norm = collected.normalize_ty(imp.target, &mut types);
+                let target_str = strip_module_prefix(
+                    &format_ty_canonical(target_norm, &collected, &types),
+                    &target.path,
+                );
+                let tr_decl = collected.trait_decl(imp.trait_ref);
+                let tr_base = strip_module_prefix(&tr_decl.name, &target.path);
+                let tr_full = if imp.trait_args.is_empty() {
+                    tr_base
+                } else {
+                    let args_str: Vec<String> = imp
+                        .trait_args
+                        .iter()
+                        .map(|&a| {
+                            let an = collected.normalize_ty(a, &mut types);
+                            strip_module_prefix(
+                                &format_ty_canonical(an, &collected, &types),
+                                &target.path,
+                            )
+                        })
+                        .collect();
+                    format!("{tr_base}<{}>", args_str.join(","))
+                };
+                let method_name = fdecl.name.rsplit("::").next().unwrap_or(&fdecl.name);
+                let trait_is_pub = tr_decl.module != target_mid
+                    || traits.contains_key(&strip_module_prefix(&tr_decl.name, &target.path));
+                let target_is_pub = match types.data(types.shallow(target_norm)) {
+                    TyData::Adt { adt, .. } => {
+                        let ad = collected.adt(*adt);
+                        ad.module != target_mid
+                            || adts.contains_key(&strip_module_prefix(&ad.name, &target.path))
+                    }
+                    TyData::Unit
+                    | TyData::Bool
+                    | TyData::Never
+                    | TyData::Int(_)
+                    | TyData::Float(_)
+                    | TyData::Tuple(_)
+                    | TyData::Union { .. }
+                    | TyData::Array { .. }
+                    | TyData::Slice(_)
+                    | TyData::Ref { .. }
+                    | TyData::ScopePtr { .. }
+                    | TyData::RawPtr { .. }
+                    | TyData::Opaque(_)
+                    | TyData::ErrorUnion { .. }
+                    | TyData::FnPtr { .. }
+                    | TyData::Closure { .. }
+                    | TyData::ImplCallable { .. }
+                    | TyData::OpaqueReturn { .. }
+                    | TyData::Dyn { .. }
+                    | TyData::DynCallable { .. }
+                    | TyData::BoxDyn { .. }
+                    | TyData::Param(_)
+                    | TyData::SelfParam
+                    | TyData::Assoc { .. }
+                    | TyData::ArrayConst { .. }
+                    | TyData::ConstParam(_)
+                    | TyData::ConstU32(_)
+                    | TyData::Type
+                    | TyData::Var(_)
+                    | TyData::Error => true,
+                };
+                (
+                    format!("<{target_str} as {tr_full}>::{method_name}"),
+                    trait_is_pub && target_is_pub,
+                )
+            } else if let Some(self_ty) = fdecl.self_ty {
+                let self_norm = collected.normalize_ty(self_ty, &mut types);
+                let method_name = fdecl.name.rsplit("::").next().unwrap_or(&fdecl.name);
+                let host_ty = strip_module_prefix(
+                    &format_ty_canonical(self_norm, &collected, &types),
+                    &target.path,
+                );
+                (format!("{host_ty}::{method_name}"), false)
+            } else {
+                (strip_module_prefix(&fdecl.name, &target.path), false)
+            };
+
+        resolved_decls.insert(
+            (fdecl.ast.span.start, fdecl.ast.span.end),
+            ResolvedDeclSig {
+                canonical_name,
+                param_names,
+                param_types,
+                param_is_exclusive_ref,
+                result_type,
+                requires_trust: fdecl.requires_trust,
+                is_public_trait_impl,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_resolved_traits_and_externs(
+        items: &[ast::Item],
+        target_mid: ModIdx,
+        target_path: &str,
+        collected: &Items<'_>,
+        types: &mut Types,
+        resolved_decls: &mut BTreeMap<(usize, usize), ResolvedDeclSig>,
+    ) {
+        for item in items {
+            match &item.kind {
+                ast::ItemKind::Trait(tr) => {
+                    if let Some(tdecl) = collected.traits.iter().find(|t| {
+                        t.module == target_mid
+                            && (t.span == item.span
+                                || strip_module_prefix(&t.name, target_path) == tr.name)
+                    }) {
+                        for member in &tr.members {
+                            if let ast::ItemKind::Function(f) = &member.kind
+                                && !resolved_decls.contains_key(&(f.span.start, f.span.end))
+                                && let Some(tmd) = tdecl.methods.iter().find(|m| m.name == f.name)
+                            {
+                                let norm_params: Vec<Ty> = tmd
+                                    .params
+                                    .iter()
+                                    .map(|&pt| collected.normalize_ty(pt, types))
+                                    .collect();
+                                let ptys: Vec<String> = norm_params
+                                    .iter()
+                                    .map(|&pt| format_ty_canonical(pt, collected, types))
+                                    .collect();
+                                let pexcl: Vec<bool> = norm_params
+                                    .iter()
+                                    .map(|&pt| {
+                                        matches!(
+                                            types.data(types.shallow(pt)),
+                                            TyData::Ref { mutable: true, .. }
+                                        )
+                                    })
+                                    .collect();
+                                let norm_res = collected.normalize_ty(tmd.result, types);
+                                let rty = format_ty_canonical(norm_res, collected, types);
+                                resolved_decls.insert(
+                                    (f.span.start, f.span.end),
+                                    ResolvedDeclSig {
+                                        canonical_name: format!("{}::{}", tr.name, f.name),
+                                        param_names: f
+                                            .params
+                                            .iter()
+                                            .map(|p| p.name.clone())
+                                            .collect(),
+                                        param_types: ptys,
+                                        param_is_exclusive_ref: pexcl,
+                                        result_type: rty,
+                                        requires_trust: tmd.requires_trust,
+                                        is_public_trait_impl: false,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                ast::ItemKind::Extern { function, .. } => {
+                    if let Some(fd) = collected.foreigns.iter().find(|fd| {
+                        fd.span == item.span
+                            || fd.span == function.span
+                            || strip_module_prefix(&fd.name, target_path) == function.name
+                    }) {
+                        let norm_params: Vec<Ty> = fd
+                            .params
+                            .iter()
+                            .map(|&pt| collected.normalize_ty(pt, types))
+                            .collect();
+                        let ptys: Vec<String> = norm_params
+                            .iter()
+                            .map(|&pt| format_ty_canonical(pt, collected, types))
+                            .collect();
+                        let pexcl: Vec<bool> = norm_params
+                            .iter()
+                            .map(|&pt| {
+                                matches!(
+                                    types.data(types.shallow(pt)),
+                                    TyData::Ref { mutable: true, .. }
+                                )
+                            })
+                            .collect();
+                        let norm_res = collected.normalize_ty(fd.result, types);
+                        let rty = format_ty_canonical(norm_res, collected, types);
+                        resolved_decls.insert(
+                            (function.span.start, function.span.end),
+                            ResolvedDeclSig {
+                                canonical_name: function.name.clone(),
+                                param_names: function
+                                    .params
+                                    .iter()
+                                    .map(|p| p.name.clone())
+                                    .collect(),
+                                param_types: ptys,
+                                param_is_exclusive_ref: pexcl,
+                                result_type: rty,
+                                requires_trust: fd.requires_trust || !fd.trusted,
+                                is_public_trait_impl: false,
+                            },
+                        );
+                    }
+                }
+                ast::ItemKind::Meta(ast::MetaItem::If {
+                    then_items,
+                    else_items,
+                    ..
+                }) => {
+                    collect_resolved_traits_and_externs(
+                        then_items,
+                        target_mid,
+                        target_path,
+                        collected,
+                        types,
+                        resolved_decls,
+                    );
+                    collect_resolved_traits_and_externs(
+                        else_items,
+                        target_mid,
+                        target_path,
+                        collected,
+                        types,
+                        resolved_decls,
+                    );
+                }
+                ast::ItemKind::Meta(ast::MetaItem::For { items: sub, .. }) => {
+                    collect_resolved_traits_and_externs(
+                        sub,
+                        target_mid,
+                        target_path,
+                        collected,
+                        types,
+                        resolved_decls,
+                    );
+                }
+                ast::ItemKind::Import(_)
+                | ast::ItemKind::Function(_)
+                | ast::ItemKind::Aggregate(_)
+                | ast::ItemKind::Enum(_)
+                | ast::ItemKind::Impl(_)
+                | ast::ItemKind::TypeAlias(_)
+                | ast::ItemKind::Const(_)
+                | ast::ItemKind::Meta(
+                    ast::MetaItem::Spec { .. }
+                    | ast::MetaItem::Proof { .. }
+                    | ast::MetaItem::Emit(_),
+                ) => {}
+            }
+        }
+    }
+    collect_resolved_traits_and_externs(
+        &target.ast.items,
+        target_mid,
+        &target.path,
+        &collected,
+        &mut types,
+        &mut resolved_decls,
+    );
 
     Ok(EffectiveModuleSignature {
         module_path: target.path.clone(),
         adts,
         functions,
         traits,
+        resolved_decls,
     })
 }
 
