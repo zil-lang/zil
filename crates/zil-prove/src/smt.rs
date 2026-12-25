@@ -193,20 +193,17 @@ fn parse_sat_line(out: &str) -> SatStatus {
 /// When `strict == true`, uses `cvc5 --produce-proofs --proof-format-mode=alethe` and
 /// independently verifies the emitted Alethe proof object!
 pub fn check_vc(vc: &SmtVc, solver: SmtSolver, strict: bool) -> VcResult {
-    // Step 1: Graded anti-vacuity check `SAT(H)`.
-    let vacuity = if vc.hypotheses.is_empty() {
+    // Step 1: Graded anti-vacuity check `SAT(H)` (required whenever `allow_vacuous == false`).
+    // When `allow_vacuous == true` (path-conditioned CFG branch VCs where infeasible branches are
+    // legitimately vacuous), both `Sat` and `Unsat` map to `Satisfiable`, so spawning a separate
+    // premise-only solver process is pure overhead.
+    let vacuity = if vc.hypotheses.is_empty() || vc.allow_vacuous {
         VacuityStatus::Satisfiable
     } else {
         match run_solver_raw(solver, &vc.render_premise_script(), &[]) {
             Ok(out) => match parse_sat_line(&out) {
                 SatStatus::Sat => VacuityStatus::Satisfiable,
-                SatStatus::Unsat => {
-                    if vc.allow_vacuous {
-                        VacuityStatus::Satisfiable
-                    } else {
-                        VacuityStatus::Vacuous
-                    }
-                }
+                SatStatus::Unsat => VacuityStatus::Vacuous,
                 SatStatus::Unknown => VacuityStatus::Unknown,
             },
             Err(e) => {

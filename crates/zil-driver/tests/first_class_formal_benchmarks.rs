@@ -4060,3 +4060,679 @@ impl Toggle {
         "[R5-UNIFIED] ALL 10 GPT-6 Round-5 R1-R10 scenarios + bonus conditional-loop & vacuous-requires gates VERIFIED/REJECTED!"
     );
 }
+
+#[test]
+fn r6_gpt6_soundness_and_typed_logic_ir() {
+    let mut strict_opts = ProveCliOptions::default();
+    strict_opts.prove = ProveOptions {
+        level: VerificationLevel::Smt,
+        bounded_steps: 12,
+        solver: SmtSolver::Cvc5,
+        strict: true,
+        export_lean_dir: None,
+        require_empty_catalog_done: true,
+    };
+    let mut z3_opts = ProveCliOptions::default();
+    z3_opts.prove = ProveOptions {
+        level: VerificationLevel::Smt,
+        bounded_steps: 12,
+        solver: SmtSolver::Z3,
+        strict: false,
+        export_lean_dir: None,
+        require_empty_catalog_done: true,
+    };
+
+    let find_ob = |rep: &zil_driver::ProveReport, key: &str| -> ObligationStatus {
+        rep.proved
+            .as_ref()
+            .expect("must pass Layer 1")
+            .trust_ledger
+            .obligations
+            .iter()
+            .find(|o| o.name == key)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected obligation `{key}`, got {:?}",
+                    rep.proved
+                        .as_ref()
+                        .unwrap()
+                        .trust_ledger
+                        .obligations
+                        .iter()
+                        .map(|o| (&o.name, o.status))
+                        .collect::<Vec<_>>()
+                )
+            })
+            .status
+    };
+
+    // =========================================================================
+    // P0-1 + Rule 1: ZERO unverified auto-derived loop invariants!
+    // GPT-6's exact cursor-resetting counterexample (`var i = 1; while i < stop { ...; i = 0 }`)
+    // MUST FAIL on ALL THREE paths (#assert, #protocol, ensures) — both combined AND isolated!
+    // =========================================================================
+    let p0_1_combined_src = r#"
+pub fn reset_loop<@w>(emit: (dyn Fn^(i64) -> bool)@w) -> i64 {
+    var i: i64 = 1
+    let stop: i64 = 2
+    while i < stop {
+        #assert i == 1
+        let _ = emit(i)
+        if i == 0 {
+            return 0
+        }
+        i = 0
+    }
+    return 7
+}
+pub fn main() -> i64 { return 0 }
+"#;
+    let p0_1_combined_zilp = r#"
+#protocol OnlyOne() {
+    after[phase=all] emit(v) -> ok {
+        assert v == 1
+    }
+    ensures true
+}
+#spec reset_loop {
+    ensures emit satisfies OnlyOne()
+    ensures result == 7
+}
+"#;
+    for (tag, opts) in [("z3", &z3_opts), ("strict_cvc5", &strict_opts)] {
+        let rep = prove_source(
+            &format!("r6_p01_combined_{tag}"),
+            p0_1_combined_src,
+            Some(p0_1_combined_zilp),
+            opts,
+        );
+        assert_eq!(
+            rep.verdict(),
+            Some(ProveVerdict::Failed),
+            "R6 P0-1 ({tag}): cursor-resetting loop MUST FAIL! report={:?}",
+            rep.verdict()
+        );
+        assert_eq!(
+            find_ob(&rep, "stmt::reset_loop::assert_0"),
+            ObligationStatus::Failed,
+            "R6 P0-1 ({tag}): `#assert i == 1` MUST FAIL!"
+        );
+        assert_eq!(
+            find_ob(&rep, "spec_clause::reset_loop::satisfies_emit_OnlyOne"),
+            ObligationStatus::Failed,
+            "R6 P0-1 ({tag}): `#protocol OnlyOne` `assert v == 1` MUST FAIL!"
+        );
+        assert_eq!(
+            find_ob(&rep, "spec_clause::reset_loop::ensures_0"),
+            ObligationStatus::Failed,
+            "R6 P0-1 ({tag}): `ensures result == 7` MUST FAIL!"
+        );
+    }
+
+    // Isolated checks: each of the three obligations alone MUST fail!
+    let p0_1_assert_only = r#"
+pub fn reset_assert() -> i64 {
+    var i: i64 = 1
+    let stop: i64 = 2
+    while i < stop {
+        #assert i == 1
+        i = 0
+    }
+    return 7
+}
+pub fn main() -> i64 { return 0 }
+"#;
+    assert_eq!(
+        prove_source("r6_p01_assert_only", p0_1_assert_only, None, &strict_opts).verdict(),
+        Some(ProveVerdict::Failed),
+        "R6 P0-1 isolated `#assert i == 1` MUST FAIL!"
+    );
+
+    let p0_1_ensures_only = r#"
+pub fn reset_ensures() -> i64 {
+    var i: i64 = 1
+    let stop: i64 = 2
+    while i < stop {
+        if i == 0 {
+            return 0
+        }
+        i = 0
+    }
+    return 7
+}
+pub fn main() -> i64 { return 0 }
+"#;
+    assert_eq!(
+        prove_source(
+            "r6_p01_ensures_only",
+            p0_1_ensures_only,
+            Some("#spec reset_ensures { ensures result == 7 }"),
+            &strict_opts,
+        )
+        .verdict(),
+        Some(ProveVerdict::Failed),
+        "R6 P0-1 isolated `ensures result == 7` MUST FAIL!"
+    );
+
+    // Valid cursor-resetting loop: rollback + retraction of `cursor_lb` MUST still PROVE!
+    let p0_1_valid_reset = r#"
+pub fn reset_valid() -> i64 {
+    var i: i64 = 1
+    let stop: i64 = 2
+    while i < stop {
+        #assert i < 2
+        if i == 0 {
+            return 0
+        }
+        i = 0
+    }
+    return 7
+}
+pub fn main() -> i64 { return 0 }
+"#;
+    let r_valid_reset = prove_source(
+        "r6_p01_valid_reset",
+        p0_1_valid_reset,
+        Some("#spec reset_valid { ensures result == 0 || result == 7 }"),
+        &strict_opts,
+    );
+    assert_eq!(
+        r_valid_reset.verdict(),
+        Some(ProveVerdict::Proved),
+        "R6 P0-1 valid cursor-resetting loop MUST PROVE after retracting cursor_lb! failures={:?}",
+        r_valid_reset
+            .proved
+            .as_ref()
+            .map(|p| &p.trust_ledger.failures)
+    );
+
+    // Monotonic loop: `cursor_lb` MUST actually be verified and logged in `TrustLedger`!
+    let p0_1_mono_src = r#"
+pub fn mono_loop() -> i64 {
+    var i: i64 = 1
+    let stop: i64 = 5
+    while i < stop {
+        #assert i >= 1
+        i += 1
+    }
+    return i
+}
+pub fn main() -> i64 { return 0 }
+"#;
+    let r_mono = prove_source(
+        "r6_p01_mono_logged",
+        p0_1_mono_src,
+        Some("#spec mono_loop { ensures result >= 1 }"),
+        &strict_opts,
+    );
+    assert_eq!(
+        r_mono.verdict(),
+        Some(ProveVerdict::Proved),
+        "R6 P0-1 monotonic loop MUST PROVE under --strict! failures={:?}",
+        r_mono.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+    let mono_ledger = &r_mono.proved.as_ref().unwrap().trust_ledger;
+    assert!(
+        mono_ledger.obligations.iter().any(|o| {
+            o.name.contains("loop_auto_inv::mono_loop::")
+                && o.name.contains("::cursor_lb")
+                && o.status == ObligationStatus::ProvedAlethe
+        }),
+        "R6 Rule 1: proved `cursor_lb` auto-invariant MUST be recorded as ProvedAlethe in TrustLedger! obs={:?}",
+        mono_ledger
+            .obligations
+            .iter()
+            .map(|o| (&o.name, o.status))
+            .collect::<Vec<_>>()
+    );
+
+    // =========================================================================
+    // P0-2 + Rule 2: True Typed Logic IR — Quantifier Capture Isolation & Strict Name/Type Check!
+    // =========================================================================
+    let mirror_src = r#"
+pub fn mirror(x: i64) -> i64 { return x }
+pub fn main() -> i64 { return mirror(0) }
+"#;
+    for (label, zilp, expect_proved, run_strict) in [
+        (
+            "fresh_qvar_false",
+            "#spec mirror { ensures forall q: i64, result == q }",
+            false,
+            true,
+        ),
+        (
+            "shadow_param_x_false",
+            "#spec mirror { ensures forall x: i64, result == x }",
+            false,
+            true,
+        ),
+        (
+            "non_capturing_true",
+            "#spec mirror { ensures forall y: i64, (y == x) ==> (result == y) }",
+            true,
+            false,
+        ),
+        (
+            "lexical_shadow_restores_outer_x",
+            "#spec mirror { ensures (forall x: i64, x == x) && (result == x) }",
+            true,
+            false,
+        ),
+        (
+            "unresolved_ident_ensures",
+            "#spec mirror { ensures missing == missing }",
+            false,
+            true,
+        ),
+        (
+            "unknown_quant_type",
+            "#spec mirror { ensures forall z: UnlistedType, z == z }",
+            false,
+            true,
+        ),
+    ] {
+        let configs: Vec<(&str, &ProveCliOptions)> = if run_strict {
+            vec![("z3", &z3_opts), ("strict", &strict_opts)]
+        } else {
+            vec![("z3", &z3_opts)]
+        };
+        for (tag, opts) in configs {
+            let rep = prove_source(
+                &format!("r6_p02_mirror_{label}_{tag}"),
+                mirror_src,
+                Some(zilp),
+                opts,
+            );
+            let expected = if expect_proved {
+                ProveVerdict::Proved
+            } else {
+                ProveVerdict::Failed
+            };
+            assert_eq!(
+                rep.verdict(),
+                Some(expected),
+                "R6 P0-2 `{label}` ({tag}) expected {expected:?}, got {:?}, obs={:?}",
+                rep.verdict(),
+                rep.proved.as_ref().map(|p| &p.trust_ledger.obligations)
+            );
+            if !expect_proved {
+                assert_eq!(
+                    find_ob(&rep, "spec_clause::mirror::ensures_0"),
+                    ObligationStatus::Failed,
+                    "R6 P0-2 `{label}` ({tag}) MUST be `Failed` (not Unsupported/Proved)!"
+                );
+            }
+        }
+    }
+
+    // Internal field symbol capture (`forall cell_value: i64, result == cell_value`) MUST FAIL!
+    let cell_src = r#"
+pub struct Cell { pub value: i64 }
+pub fn get_val(cell: Cell^) -> i64 { return cell.value }
+pub fn main() -> i64 {
+    let c = Cell { value: 1 }
+    return get_val(c^)
+}
+"#;
+    let r_cell_cap = prove_source(
+        "r6_p02_field_capture",
+        cell_src,
+        Some("#spec get_val { ensures forall cell_value: i64, result == cell_value }"),
+        &strict_opts,
+    );
+    assert_eq!(
+        r_cell_cap.verdict(),
+        Some(ProveVerdict::Failed),
+        "R6 P0-2 `forall cell_value: i64, result == cell_value` MUST FAIL (no field capture)!"
+    );
+
+    // Inline `#assert` unresolved ident, unknown type, and type mismatch MUST ALL FAIL!
+    for (label, assert_expr) in [
+        ("missing_ident", "missing == missing"),
+        ("unknown_type", "forall x: UnlistedType, x == x"),
+        ("type_mismatch", "true + 1 == 2"),
+    ] {
+        let src = format!(
+            "pub fn bad_inline() -> i64 {{\n    #assert {assert_expr}\n    return 0\n}}\npub fn main() -> i64 {{ return 0 }}\n"
+        );
+        let rep = prove_source(&format!("r6_p02_inline_{label}"), &src, None, &strict_opts);
+        assert_eq!(
+            rep.verdict(),
+            Some(ProveVerdict::Failed),
+            "R6 P0-2 inline `#assert {assert_expr}` MUST FAIL!"
+        );
+        assert_eq!(
+            find_ob(&rep, "stmt::bad_inline::assert_0"),
+            ObligationStatus::Failed,
+            "R6 P0-2 inline `{label}` obligation status MUST be `Failed`!"
+        );
+    }
+
+    // Protocol unresolved ident & unknown parameter type MUST FAIL!
+    let proto_host_src = r#"
+pub fn p_run<@w>(emit: (dyn Fn^(i64) -> bool)@w) -> bool {
+    let _ = emit(1)
+    return true
+}
+pub fn main() -> i64 { return 0 }
+"#;
+    let r_bad_proto_ident = prove_source(
+        "r6_p02_proto_missing_ident",
+        proto_host_src,
+        Some(
+            "#protocol BadIdent() { ensures missing == missing }\n#spec p_run { ensures emit satisfies BadIdent() }",
+        ),
+        &strict_opts,
+    );
+    assert_eq!(
+        r_bad_proto_ident.verdict(),
+        Some(ProveVerdict::Failed),
+        "R6 P0-2 protocol with `missing == missing` MUST FAIL!"
+    );
+    let r_bad_proto_ty = prove_source(
+        "r6_p02_proto_unknown_ty",
+        proto_host_src,
+        Some(
+            "#protocol BadTy(x: UnlistedType) { ensures true }\n#spec p_run { ensures emit satisfies BadTy(1) }",
+        ),
+        &strict_opts,
+    );
+    assert_eq!(
+        r_bad_proto_ty.verdict(),
+        Some(ProveVerdict::Failed),
+        "R6 P0-2 protocol with `UnlistedType` param MUST FAIL!"
+    );
+
+    // =========================================================================
+    // P0-3: Normative Body IR `accesses()` / `effects()` Domain Stability!
+    // Direct arithmetic expression read (`catalog.value + 0`) AND alias copy (`let c = catalog`)
+    // across `yield_now()` MUST be caught; `stable catalog.value` MUST allow proof!
+    // =========================================================================
+    let p0_3_direct_src = r#"
+pub struct @Catalog {
+    pub value: i64,
+}
+pub fn host_mutate<@w>(cat: Catalog@w) {
+    cat.value = 99
+}
+pub fn reader_direct<@w>(catalog: Catalog@w, emit: (dyn Fn^(i64) -> bool)@w) -> i64 {
+    let saved = catalog.value + 0
+    yield_now()
+    let _ = emit(saved)
+    return saved
+}
+pub fn main() -> i64 { return 0 }
+"#;
+    let p0_3_nostable_zilp = r#"
+#spec reader_direct {
+    ensures result == old(catalog.value)
+}
+"#;
+    let p0_3_stable_zilp = r#"
+#spec reader_direct {
+    stable catalog.value
+    ensures result == old(catalog.value)
+}
+"#;
+    let r_p03_fail = prove_source(
+        "r6_p03_direct_no_stable",
+        p0_3_direct_src,
+        Some(p0_3_nostable_zilp),
+        &strict_opts,
+    );
+    assert_eq!(
+        r_p03_fail.verdict(),
+        Some(ProveVerdict::Failed),
+        "R6 P0-3: `let saved = catalog.value + 0; yield_now(); emit(saved)` WITHOUT `stable` MUST FAIL!"
+    );
+    assert_eq!(
+        find_ob(&r_p03_fail, "stability::reader_direct"),
+        ObligationStatus::Failed
+    );
+
+    let r_p03_ok = prove_source(
+        "r6_p03_direct_with_stable",
+        p0_3_direct_src,
+        Some(p0_3_stable_zilp),
+        &strict_opts,
+    );
+    assert_eq!(
+        r_p03_ok.verdict(),
+        Some(ProveVerdict::Proved),
+        "R6 P0-3: with `stable catalog.value` MUST PROVE under --strict! failures={:?}",
+        r_p03_ok.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+
+    // Local alias copy (`let c = catalog; let saved = c.value + 0; yield_now(); return saved`)
+    let p0_3_alias_src = r#"
+pub struct @Catalog {
+    pub value: i64,
+}
+pub fn host_mutate<@w>(cat: Catalog@w) {
+    cat.value = 99
+}
+pub fn reader_alias<@w>(catalog: Catalog@w) -> i64 {
+    let c = catalog
+    let saved = c.value + 0
+    yield_now()
+    return saved
+}
+pub fn main() -> i64 { return 0 }
+"#;
+    let r_p03_alias_fail = prove_source(
+        "r6_p03_alias_no_stable",
+        p0_3_alias_src,
+        Some("#spec reader_alias { ensures result == old(catalog.value) }"),
+        &strict_opts,
+    );
+    assert_eq!(
+        r_p03_alias_fail.verdict(),
+        Some(ProveVerdict::Failed),
+        "R6 P0-3: aliased `let c = catalog; let saved = c.value + 0; yield_now()` WITHOUT `stable` MUST FAIL!"
+    );
+    assert_eq!(
+        find_ob(&r_p03_alias_fail, "stability::reader_alias"),
+        ObligationStatus::Failed
+    );
+
+    // =========================================================================
+    // P0-4 + Rule 3: ZERO unstrict / unlogged SMT reasoning in `--strict` mode!
+    // Non-identical semantically equivalent filter predicates (`r.seq_no == 1` vs `1 == r.seq_no`)
+    // MUST verify under `--strict` AND record a `ProvedAlethe` `model_equiv::` entry in TrustLedger!
+    // =========================================================================
+    let p0_4_src = r#"
+pub struct Row {
+    pub seq_no: i64,
+}
+pub struct @Table {
+    pub rows: Vec<Row>,
+}
+pub fn stream_equiv<@w>(
+    tbl: Table@w,
+    emit_page: (dyn Fn^(Vec<i64>, bool) -> bool)@w,
+) -> bool {
+    let total = tbl.rows.len()
+    if total == 0 {
+        var empty: Vec<i64> = Vec.new()
+        if !emit_page(empty, true) { return false }
+        return true
+    }
+    var pos = 0
+    while pos < total {
+        let limit = if pos + 4 < total { pos + 4 } else { total }
+        var page: Vec<i64> = Vec.new()
+        var j = pos
+        while j < limit {
+            let rec = tbl.rows.at(j)
+            if rec.seq_no == 1 {
+                page.push(rec.seq_no)
+            }
+            j += 1
+        }
+        let is_eof = limit == total
+        if !emit_page(page, is_eof) { return false }
+        pos = limit
+        if pos < total { yield_now() }
+    }
+    return true
+}
+pub fn main() -> i64 { return 0 }
+"#;
+    let p0_4_zilp = r#"
+#model fn wanted_equiv(rs: Seq<Row>) -> Seq<i64> {
+    rs.filter(r => 1 == r.seq_no).map(r => r.seq_no)
+}
+#protocol EquivStream(expected: Seq<i64>, ok_done: bool) {
+    var received = Seq.empty()
+    var closed = false
+    after[phase=body] emit_page(pg, eof) -> accepted {
+        assert !closed
+        if accepted {
+            received = received ++ pg
+            assert received.is_prefix_of(expected)
+            if eof {
+                assert received == expected
+                closed = true
+            }
+        }
+    }
+    ensures ok_done ==> (closed && received == expected)
+}
+#spec stream_equiv {
+    stable tbl.rows
+    let exp = old(wanted_equiv(tbl.rows^))
+    ensures emit_page satisfies EquivStream(expected: exp, ok_done: result)
+}
+"#;
+    let r_p04 = prove_source(
+        "r6_p04_strict_model_equiv",
+        p0_4_src,
+        Some(p0_4_zilp),
+        &strict_opts,
+    );
+    assert_eq!(
+        r_p04.verdict(),
+        Some(ProveVerdict::Proved),
+        "R6 P0-4: symmetric filter (`r.seq_no == 1` vs `1 == r.seq_no`) MUST PROVE under --strict! failures={:?}",
+        r_p04.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+    let p04_ledger = &r_p04.proved.as_ref().unwrap().trust_ledger;
+    assert_eq!(
+        p04_ledger.smt_trusted_vcs.len(),
+        0,
+        "R6 Rule 3: ZERO trusted-SMT VCs permitted under --strict!"
+    );
+    assert!(
+        p04_ledger
+            .obligations
+            .iter()
+            .any(|o| o.name.starts_with("model_equiv::stream_equiv::")
+                && o.status == ObligationStatus::ProvedAlethe),
+        "R6 P0-4: `model_equiv::stream_equiv::...` MUST be logged as ProvedAlethe in TrustLedger! obs={:?}",
+        p04_ledger
+            .obligations
+            .iter()
+            .map(|o| (&o.name, o.status))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        p04_ledger
+            .smt_checked_proofs
+            .iter()
+            .any(|p| p.obligation.starts_with("model_equiv::stream_equiv::")),
+        "R6 P0-4: `model_equiv` MUST have an Alethe proof record in smt_checked_proofs!"
+    );
+
+    // =========================================================================
+    // VecCopySummary hardening: prior `.len()` call MUST still prove & log VC,
+    // while mutated cached bound (`var n = batch.len(); ... n -= 1`) MUST FAIL!
+    // =========================================================================
+    let veccopy_valid_src = r#"
+pub struct Sink {
+    pub matches: Vec<i64>;
+    pub prev_count: i64;
+}
+impl Sink {
+    pub fn append_with_prior_len(self~, batch: Vec<i64>) -> i64 {
+        self.prev_count = self.matches.len()
+        var i: i64 = 0
+        while i < batch.len() {
+            let id: i64 = batch.at(i).*
+            self.matches.push(id)
+            i += 1
+        }
+        return self.prev_count
+    }
+}
+pub fn main() -> i64 { return 0 }
+"#;
+    let veccopy_zilp = r#"
+#spec Sink.append_with_prior_len {
+    ensures self.matches.seq() == old(self.matches.seq()) ++ old(batch.seq())
+}
+"#;
+    let r_vc_ok = prove_source(
+        "r6_veccopy_prior_len_ok",
+        veccopy_valid_src,
+        Some(veccopy_zilp),
+        &strict_opts,
+    );
+    assert_eq!(
+        r_vc_ok.verdict(),
+        Some(ProveVerdict::Proved),
+        "R6 VecCopy with prior `self.matches.len()` MUST PROVE under --strict! diags={:?}, failures={:?}",
+        r_vc_ok.diagnostics,
+        r_vc_ok.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+    let vc_ledger = &r_vc_ok.proved.as_ref().unwrap().trust_ledger;
+    assert!(
+        vc_ledger
+            .obligations
+            .iter()
+            .any(|o| o.name.starts_with("vec_copy_summary::")
+                && o.status == ObligationStatus::ProvedAlethe),
+        "R6 Rule 1: `vec_copy_summary` MUST be logged as ProvedAlethe in TrustLedger! obs={:?}",
+        vc_ledger
+            .obligations
+            .iter()
+            .map(|o| (&o.name, o.status))
+            .collect::<Vec<_>>()
+    );
+
+    let veccopy_bad_bound_src = r#"
+pub struct Sink {
+    pub matches: Vec<i64>;
+}
+impl Sink {
+    pub fn append_mut_bound(self~, batch: Vec<i64>) {
+        var n: i64 = batch.len()
+        var i: i64 = 0
+        while i < n {
+            let id: i64 = batch.at(i).*
+            self.matches.push(id)
+            i += 1
+            n -= 1
+        }
+    }
+}
+pub fn main() -> i64 { return 0 }
+"#;
+    let r_vc_bad = prove_source(
+        "r6_veccopy_mutated_bound_bad",
+        veccopy_bad_bound_src,
+        Some(
+            "#spec Sink.append_mut_bound { ensures self.matches.seq() == old(self.matches.seq()) ++ old(batch.seq()) }",
+        ),
+        &strict_opts,
+    );
+    assert_eq!(
+        r_vc_bad.verdict(),
+        Some(ProveVerdict::Failed),
+        "R6 VecCopy with mutated cached bound `n -= 1` MUST FAIL! diags={:?}",
+        r_vc_bad.diagnostics
+    );
+
+    println!(
+        "[R6-SOUNDNESS] ALL GPT-6 Round-6 P0-1..P0-4, Rules 1..3, R8 Closure Arity, & VecCopySummary checks VERIFIED/REJECTED!"
+    );
+}

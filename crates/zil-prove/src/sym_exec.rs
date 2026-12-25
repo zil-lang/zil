@@ -27,8 +27,9 @@
 
 use crate::classify::{FnSemanticProfile, classify_function};
 use crate::expr::{
-    FormalEvalCtx, collect_all_contribution_targets, expr_has_contribution, field_name_for_adt_idx,
-    find_adt_field_idx, inline_pure_fn_with_args, resolve_vec_source_slot, sanitize_smt_ident,
+    ExprError, FormalEvalCtx, collect_all_contribution_targets, expr_has_contribution,
+    field_name_for_adt_idx, find_adt_field_idx, inline_pure_fn_with_args, resolve_vec_source_slot,
+    sanitize_smt_ident,
 };
 use crate::ledger::{FailureRecord, ObligationStatus, ProofRecord, TrustLedger, VerificationLevel};
 use crate::protocol::{
@@ -917,8 +918,8 @@ fn find_after_call_ident_point(
 // Part 3: Callable Validation (Issue ⑧) & Semantic Model Equivalence (Issue ⑨)
 // ============================================================================
 
-/// Returns `Some(arity)` (or `Some(None)` if closure arity isn't stored in `TyKind`) iff `ty`
-/// is genuinely callable (`Dyn`, `BoxDyn`, `FnPtr`, `Closure` after peeling refs/scope ptrs).
+/// Returns `Some(arity)` iff `ty` is genuinely callable (`Dyn`, `BoxDyn`, `FnPtr`, `Closure`
+/// after peeling refs/scope ptrs), using exact `ClosureDef` arity from `TyTable` (R8!).
 /// Returns `None` for non-callable types such as `i64`, `bool`, or plain structs!
 fn callable_ty_info(tys: &zil_ir::body::TyTable, mut ty: TyId) -> Option<Option<usize>> {
     for _ in 0..4 {
@@ -933,14 +934,17 @@ fn callable_ty_info(tys: &zil_ir::body::TyTable, mut ty: TyId) -> Option<Option<
                 return Some(arity);
             }
             Some(TyKind::FnPtr { params, .. }) => return Some(Some(params.len())),
-            Some(TyKind::Closure { .. }) => return Some(None),
+            Some(TyKind::Closure { def, .. }) => {
+                return Some(tys.closure(*def).map(|c| c.params.len()));
+            }
             _ => return None,
         }
     }
     None
 }
 
-/// Checks if `ty` is a 1-arg callable returning `Bool` (for explicit `inactive` guard callbacks).
+/// Checks if `ty` is a 1-arg callable returning `Bool` (for explicit `inactive` guard callbacks),
+/// including exact `ClosureDef` arity & return type inspection (R8!).
 fn is_bool_guard_callable_ty(tys: &zil_ir::body::TyTable, mut ty: TyId) -> bool {
     for _ in 0..4 {
         match tys.get(ty) {
@@ -957,7 +961,11 @@ fn is_bool_guard_callable_ty(tys: &zil_ir::body::TyTable, mut ty: TyId) -> bool 
             Some(TyKind::FnPtr { params, result }) => {
                 return params.len() == 1 && matches!(tys.get(*result), Some(TyKind::Bool));
             }
-            Some(TyKind::Closure { .. }) => return true,
+            Some(TyKind::Closure { def, .. }) => {
+                return tys.closure(*def).is_some_and(|c| {
+                    c.params.len() == 1 && matches!(tys.get(c.result), Some(TyKind::Bool))
+                });
+            }
             _ => return false,
         }
     }
@@ -1265,10 +1273,11 @@ fn eval_elem_pred_expr(
                     extra: &empty_extra,
                     contrib_deltas: None,
                     declared: decls,
-                    bound_vars: BTreeSet::new(),
-                    allow_standalone_idents: true,
+                    bound_vars: BTreeMap::new(),
+                    qvar_counter: 0,
+                    allow_standalone_idents: false,
                 };
-                extra_smts.push(ctx.eval(a).ok()?);
+                extra_smts.push(ctx.lower_and_emit(a).ok()?);
             }
             // Try pure Body-IR inlining first (e.g. `pick_row(r, 1)` -> `(= __elem_seq_no 1)`)!
             let matching_fns: Vec<&Function> = ir
@@ -1308,10 +1317,11 @@ fn eval_elem_pred_expr(
                 extra: &empty_extra,
                 contrib_deltas: None,
                 declared: decls,
-                bound_vars: BTreeSet::new(),
-                allow_standalone_idents: true,
+                bound_vars: BTreeMap::new(),
+                qvar_counter: 0,
+                allow_standalone_idents: false,
             };
-            ctx.eval(expr).ok()
+            ctx.lower_and_emit(expr).ok()
         }
     }
 }
@@ -1421,25 +1431,34 @@ fn extract_model_transform(
     }
 }
 
-/// Semantic predicate equivalence check (Issue ⑨): returns `true` iff `a` and `b` project the
-/// same field AND their element predicates are provably equivalent (syntactically or via SMT!).
+enum ModelEquivOutcome {
+    NotEquivalent,
+    SyntacticEqual,
+    SmtChecked(Box<(SmtVc, VcResult)>),
+}
+
+/// Semantic predicate equivalence check (Issue ⑨ / Round-6 P0-4 & Rule 3):
+/// enforces `strict` (requiring Alethe proof verification when `--strict` is active) and returns
+/// the `(SmtVc, VcResult)` so EVERY relied-upon SMT equivalence proof is logged in `TrustLedger`!
 fn transforms_semantically_equivalent(
+    fn_name: &str,
     a: &ModelTransform,
     b: &ModelTransform,
     solver: SmtSolver,
-) -> bool {
+    strict: bool,
+) -> ModelEquivOutcome {
     if a.map_field != b.map_field {
-        return false;
+        return ModelEquivOutcome::NotEquivalent;
     }
     if a.pred_smt == b.pred_smt {
-        return true;
+        return ModelEquivOutcome::SyntacticEqual;
     }
     // Uninterpreted predicates with different names or extra args are distinct unless proved equal.
     if a.pred_smt.contains("(pred_") || b.pred_smt.contains("(pred_") {
-        return false;
+        return ModelEquivOutcome::NotEquivalent;
     }
     if a.pred_smt.starts_with("__custom_") || b.pred_smt.starts_with("__custom_") {
-        return false;
+        return ModelEquivOutcome::NotEquivalent;
     }
     let mut decls = BTreeMap::new();
     for (k, v) in &a.pred_decls {
@@ -1448,8 +1467,9 @@ fn transforms_semantically_equivalent(
     for (k, v) in &b.pred_decls {
         decls.entry(k.clone()).or_insert_with(|| v.clone());
     }
+    let tag = fnv1a_64_hex(&format!("{}=={}", a.pred_smt, b.pred_smt));
     let vc = SmtVc {
-        name: "model_pred_equiv".to_owned(),
+        name: format!("model_equiv::{fn_name}::{tag}"),
         logic: "QF_LIA".to_owned(),
         declarations: decls
             .into_iter()
@@ -1459,7 +1479,12 @@ fn transforms_semantically_equivalent(
         conclusion: format!("(= {} {})", a.pred_smt, b.pred_smt),
         allow_vacuous: false,
     };
-    check_vc(&vc, solver, false).is_proved(false)
+    let res = check_vc(&vc, solver, strict);
+    if res.is_proved(strict) {
+        ModelEquivOutcome::SmtChecked(Box::new((vc, res)))
+    } else {
+        ModelEquivOutcome::NotEquivalent
+    }
 }
 
 fn slot_key_name(func: &Function, ir: &IrModule, slot: VecSlot) -> String {
@@ -1516,14 +1541,43 @@ fn slot_elem_ty(func: &Function, ir: &IrModule, slot: VecSlot) -> Option<TyId> {
 // Part 4: THE Unified Symbolic Executor & Unified Hoare Loop Inductor (R1–R8)
 // ============================================================================
 
+fn replace_smt_token(expr: &str, token: &str, replacement: &str) -> String {
+    if token.is_empty() {
+        return expr.to_owned();
+    }
+    let bytes = expr.as_bytes();
+    let tbytes = token.as_bytes();
+    let mut out = String::with_capacity(expr.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(tbytes) {
+            let left_ok = i == 0 || matches!(bytes[i - 1], b'(' | b')' | b' ' | b'\t' | b'\n');
+            let end = i + tbytes.len();
+            let right_ok =
+                end == bytes.len() || matches!(bytes[end], b'(' | b')' | b' ' | b'\t' | b'\n');
+            if left_ok && right_ok {
+                out.push_str(replacement);
+                i = end;
+                continue;
+            }
+        }
+        let ch = expr[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 struct ActiveLoopFrame {
     hdr: usize,
     body_start: usize,
     header_blocks: Vec<usize>,
     cursor_loc: Option<Local>,
+    cursor_lb: Option<String>,
     bound_loc: Option<Local>,
     bound_mutated: bool,
     bound_smt_at_head: Option<String>,
+    header_is_positive_lt: bool,
     user_invariants: Vec<LoopInvariantCheck>,
     local_framed: Vec<(Local, String)>,
     idempotent_fields: Vec<(Local, FieldIdx, String, String)>,
@@ -1532,9 +1586,26 @@ struct ActiveLoopFrame {
     proto_seq_targets: Vec<(usize, String, VecSlot, ModelTransform)>,
 }
 
+#[derive(Default)]
 struct LoopRunCollector {
     any_user_inv_pres_failed: bool,
+    cursor_lb_failed: bool,
+    failed_local_framed: BTreeSet<Local>,
+    failed_idempotent_fields: BTreeSet<(Local, FieldIdx)>,
+    failed_proto_int_lbs: BTreeSet<(usize, String)>,
+    failed_proto_bool_framed: BTreeSet<(usize, String)>,
+    proved_auto_checks: Vec<(String, &'static str, SmtVc, VcResult)>,
     exit_states: Vec<SymbolicState>,
+}
+
+impl LoopRunCollector {
+    fn any_auto_failed(&self) -> bool {
+        self.cursor_lb_failed
+            || !self.failed_local_framed.is_empty()
+            || !self.failed_idempotent_fields.is_empty()
+            || !self.failed_proto_int_lbs.is_empty()
+            || !self.failed_proto_bool_framed.is_empty()
+    }
 }
 
 struct InnerSliceLoopSummary {
@@ -1545,6 +1616,7 @@ struct InnerSliceLoopSummary {
     hi_smt: String,
     verified_transform: Option<ModelTransform>,
     modified_locals: BTreeSet<Local>,
+    equiv_proofs: Vec<(SmtVc, VcResult)>,
 }
 
 struct VecCopySummary {
@@ -1554,6 +1626,7 @@ struct VecCopySummary {
     const_fields_on_nonempty: Vec<(Local, FieldIdx, String)>,
     havoc_fields: Vec<(Local, FieldIdx)>,
     modified_locals: BTreeSet<Local>,
+    summary_vc: (SmtVc, VcResult),
 }
 
 struct EmittedVc {
@@ -1576,11 +1649,12 @@ struct UnifiedExecutor<'a> {
     loop_invariants: BTreeMap<usize, Vec<LoopInvariantCheck>>,
     visited_inline_obs: BTreeSet<String>,
     emitted_vcs: Vec<EmittedVc>,
-    /// Immediate SMT results for obligations checked inline (e.g. loop invariant Init/Preservation).
+    /// Immediate SMT results for obligations checked inline (loop invariants, auto-invariants, model_equiv).
     immediate_results: Vec<(String, &'static str, SmtVc, VcResult)>,
     checked_trap_sites: BTreeSet<(usize, usize)>,
     failed_trap_sites: BTreeSet<(usize, usize)>,
     unsupported_obs: BTreeMap<String, String>,
+    failed_expr_obs: BTreeMap<String, String>,
     vc_counter: usize,
     truncated: bool,
     max_depth: usize,
@@ -1766,7 +1840,18 @@ impl<'a> UnifiedExecutor<'a> {
         });
     }
 
-    /// Evaluates a `FormalExpr` in the UNIFIED typed expression evaluator (`expr::FormalEvalCtx`)
+    fn record_expr_err(&mut self, ob: String, err: ExprError) {
+        match err {
+            ExprError::NameOrType(msg) => {
+                self.failed_expr_obs.entry(ob).or_insert(msg);
+            }
+            ExprError::Unsupported(msg) => {
+                self.unsupported_obs.entry(ob).or_insert(msg);
+            }
+        }
+    }
+
+    /// Evaluates a `FormalExpr` in the UNIFIED Typed Logic IR (`expr::FormalEvalCtx`)
     /// using the live `SymbolicState`, entry snapshot `entry_env`, and optional extra bindings.
     fn eval_in_state(
         &self,
@@ -1774,7 +1859,7 @@ impl<'a> UnifiedExecutor<'a> {
         st: &mut SymbolicState,
         extra: &BTreeMap<String, String>,
         contrib_deltas: Option<&BTreeMap<(Local, FieldIdx), String>>,
-    ) -> Result<String, String> {
+    ) -> Result<String, ExprError> {
         // Resolve `#spec` `let` bindings bound to `#model fn` transforms into canonical total slice symbols.
         let mut full_extra = extra.clone();
         for mb in &self.work.model_bindings {
@@ -1795,10 +1880,11 @@ impl<'a> UnifiedExecutor<'a> {
             extra: &full_extra,
             contrib_deltas,
             declared: &mut st.env.declared,
-            bound_vars: BTreeSet::new(),
-            allow_standalone_idents: true,
+            bound_vars: BTreeMap::new(),
+            qvar_counter: 0,
+            allow_standalone_idents: false,
         };
-        ctx.eval(expr)
+        ctx.lower_and_emit(expr)
     }
 
     /// Builds the unified `extra` map for protocol `proto_idx` at live state `st`!
@@ -1807,7 +1893,7 @@ impl<'a> UnifiedExecutor<'a> {
         proto_idx: usize,
         st: &mut SymbolicState,
         ret_smt: Option<&str>,
-    ) -> Result<BTreeMap<String, String>, String> {
+    ) -> Result<BTreeMap<String, String>, ExprError> {
         let pb = &self.work.protocols[proto_idx];
         let mut base = BTreeMap::new();
         base.insert(
@@ -1848,6 +1934,11 @@ impl<'a> UnifiedExecutor<'a> {
         }
         let mut out = base.clone();
         for (pn, aexpr) in &pb.proto_arg_exprs {
+            // Arguments referencing `result` (e.g. `success: result`, `replied: result`) are
+            // postcondition-only bindings and are not yet in scope during mid-body `after` hooks!
+            if ret_smt.is_none() && formal_expr_mentions_ident(aexpr, "result") {
+                continue;
+            }
             let val = self.eval_in_state(aexpr, st, &base, None)?;
             out.insert(pn.clone(), val);
         }
@@ -1880,7 +1971,7 @@ impl<'a> UnifiedExecutor<'a> {
                     );
                 }
                 Err(err) => {
-                    self.unsupported_obs.insert(chk.obligation, err);
+                    self.record_expr_err(chk.obligation, err);
                 }
             }
         }
@@ -2095,8 +2186,10 @@ impl<'a> UnifiedExecutor<'a> {
                         let mut pextra = match self.build_proto_extra(pi, &mut cst, None) {
                             Ok(p) => p,
                             Err(err) => {
-                                self.unsupported_obs
-                                    .insert(self.work.protocols[pi].sat_obligation.clone(), err);
+                                self.record_expr_err(
+                                    self.work.protocols[pi].sat_obligation.clone(),
+                                    err,
+                                );
                                 return exits;
                             }
                         };
@@ -2115,7 +2208,7 @@ impl<'a> UnifiedExecutor<'a> {
                             ) {
                                 Ok(t) => t,
                                 Err(err) => {
-                                    self.unsupported_obs.insert(
+                                    self.record_expr_err(
                                         self.work.protocols[pi].sat_obligation.clone(),
                                         err,
                                     );
@@ -2187,7 +2280,7 @@ impl<'a> UnifiedExecutor<'a> {
         });
 
         // Collect EVERY distinct `contribution(obj.field)` target across ALL `ensures_cancel` clauses!
-        let mut all_targets: Vec<(Local, FieldIdx)> = Vec::new();
+        let mut all_targets: BTreeSet<(Local, FieldIdx)> = BTreeSet::new();
         for (_, ce) in &self.work.ensures_cancel {
             collect_all_contribution_targets(ce, self.func, self.ir, &mut all_targets);
         }
@@ -2234,8 +2327,7 @@ impl<'a> UnifiedExecutor<'a> {
                 let pextra = match self.build_proto_extra(pi, &mut exit_st, None) {
                     Ok(p) => p,
                     Err(err) => {
-                        self.unsupported_obs
-                            .insert(self.work.protocols[pi].sat_obligation.clone(), err);
+                        self.record_expr_err(self.work.protocols[pi].sat_obligation.clone(), err);
                         continue;
                     }
                 };
@@ -2251,8 +2343,7 @@ impl<'a> UnifiedExecutor<'a> {
                     }
                 }
                 if let Some(err) = err_opt {
-                    self.unsupported_obs
-                        .insert(self.work.protocols[pi].sat_obligation.clone(), err);
+                    self.record_expr_err(self.work.protocols[pi].sat_obligation.clone(), err);
                     continue;
                 }
                 let concl = if parts.len() == 1 {
@@ -2293,7 +2384,7 @@ impl<'a> UnifiedExecutor<'a> {
                         );
                     }
                     Err(err) => {
-                        self.unsupported_obs.insert(ob.clone(), err);
+                        self.record_expr_err(ob.clone(), err);
                     }
                 }
             }
@@ -2320,7 +2411,7 @@ impl<'a> UnifiedExecutor<'a> {
                         );
                     }
                     Err(err) => {
-                        self.unsupported_obs.insert(ob.clone(), err);
+                        self.record_expr_err(ob.clone(), err);
                     }
                 }
             }
@@ -2331,8 +2422,7 @@ impl<'a> UnifiedExecutor<'a> {
             let pextra = match self.build_proto_extra(pi, st, Some(ret_smt)) {
                 Ok(p) => p,
                 Err(err) => {
-                    self.unsupported_obs
-                        .insert(self.work.protocols[pi].sat_obligation.clone(), err);
+                    self.record_expr_err(self.work.protocols[pi].sat_obligation.clone(), err);
                     continue;
                 }
             };
@@ -2361,7 +2451,7 @@ impl<'a> UnifiedExecutor<'a> {
                 }
             }
             if let Some(err) = err_opt {
-                self.unsupported_obs.insert(ob.clone(), err);
+                self.record_expr_err(ob.clone(), err);
                 continue;
             }
             let concl = if parts.len() == 1 {
@@ -2622,7 +2712,8 @@ impl<'a> UnifiedExecutor<'a> {
     /// Soundly summarizes a pure Vec-copy loop (`while i < src.len() { dst.push(src.at(i)); i += 1 }`)
     /// by executing 1 iteration from a FULLY HAVOCED inductive head (so delayed/non-idempotent field
     /// mutations like `roll` or `flag = !flag` can NEVER sneak through!) and discharging Hoare
-    /// Init + Preservation VCs!
+    /// Verifies a pure `Vec`-copy loop (`while i < src.len() { dst.push(src.at(i)); i += 1 }`)
+    /// with bound-slot lookup, havoced header re-evaluation, and an explicit strict Hoare step VC!
     #[allow(clippy::too_many_arguments)]
     fn try_verify_vec_copy_loop(
         &mut self,
@@ -2631,6 +2722,7 @@ impl<'a> UnifiedExecutor<'a> {
         body_start: usize,
         exit_bb: usize,
         c_loc: Local,
+        bound_loc: Option<Local>,
         loop_blocks: &BTreeSet<usize>,
         body_blocks: &BTreeSet<usize>,
         st: &SymbolicState,
@@ -2644,15 +2736,19 @@ impl<'a> UnifiedExecutor<'a> {
             return None;
         }
 
-        // Check header bound is `(seq.len <src_slot>)`!
+        // Check header bound is `(seq.len <src_slot>)` via the EXACT `bound_loc` (never `.next()`!).
         let mut hdr_probe = st.clone();
         let mut b_cond = self.eval_header_cond(header_blocks, body_start, &mut hdr_probe)?;
         for (len_sym, seq_s) in &hdr_probe.seq_len_eqs {
-            let needle = format!(" {len_sym})");
-            let repl = format!(" (seq.len {seq_s}))");
-            b_cond = b_cond.replace(&needle, &repl);
+            b_cond = replace_smt_token(&b_cond, len_sym, &format!("(seq.len {seq_s})"));
         }
-        let src_slot = hdr_probe.len_of_slot.values().next().copied()?;
+        let src_slot = bound_loc
+            .and_then(|bl| hdr_probe.len_of_slot.get(&bl).copied())
+            .or_else(|| {
+                (hdr_probe.len_of_slot.len() == 1)
+                    .then(|| hdr_probe.len_of_slot.values().next().copied())
+                    .flatten()
+            })?;
         let src_seq_smt = st.env.read_vec_slot(src_slot)?;
         if b_cond != format!("(< 0 (seq.len {src_seq_smt}))") {
             return None;
@@ -2670,11 +2766,28 @@ impl<'a> UnifiedExecutor<'a> {
             } else {
                 let s = inv_st.env.fresh_sym_for_local(ml);
                 havoced_syms.insert(s);
+                inv_st.len_of_slot.remove(&ml);
             }
         }
         for &(r, fi) in &w_fields {
             let s = inv_st.env.havoc_field(r, fi);
             havoced_syms.insert(s);
+        }
+
+        // Re-evaluate header condition ON THE HAVOCED `inv_st`!
+        // Rejects any loop that mutates the cached bound `n` (`let n = batch.len(); n -= 1`)
+        // OR mutates `src_slot`!
+        if inv_st.env.read_vec_slot(src_slot).as_deref() != Some(src_seq_smt.as_str()) {
+            return None;
+        }
+        let mut inv_hdr_probe = inv_st.clone();
+        let mut inv_b_cond =
+            self.eval_header_cond(header_blocks, body_start, &mut inv_hdr_probe)?;
+        for (len_sym, seq_s) in &inv_hdr_probe.seq_len_eqs {
+            inv_b_cond = replace_smt_token(&inv_b_cond, len_sym, &format!("(seq.len {seq_s})"));
+        }
+        if inv_b_cond != format!("(< {iter_k} (seq.len {src_seq_smt}))") {
+            return None;
         }
 
         // Symbolically walk ONE iteration from `body_start` back to `hdr`, collecting pushes!
@@ -2756,6 +2869,9 @@ impl<'a> UnifiedExecutor<'a> {
             return None;
         }
         let (dst_slot, pushed_val) = &pushes[0];
+        if *dst_slot == src_slot {
+            return None;
+        }
         if *pushed_val != format!("(seq.nth {src_seq_smt} {iter_k})") {
             return None;
         }
@@ -2778,6 +2894,50 @@ impl<'a> UnifiedExecutor<'a> {
             }
         }
 
+        // Explicitly discharge the Hoare inductive step VC under `self.opts.strict` so
+        // `VecCopySummary` is NEVER an unverified/unlogged shortcut (Round-6 Rule 1 & Rule 3)!
+        let mut step_st = inv_st.clone();
+        step_st
+            .env
+            .declared
+            .entry(src_seq_smt.clone())
+            .or_insert_with(|| "(Seq Int)".to_owned());
+        step_st
+            .env
+            .declared
+            .insert("__vc_src_len".to_owned(), "Int".to_owned());
+        step_st
+            .env
+            .declared
+            .insert("__vc_pre_dst".to_owned(), "(Seq Int)".to_owned());
+        step_st
+            .env
+            .declared
+            .insert("__vc_pref_k".to_owned(), "(Seq Int)".to_owned());
+        step_st
+            .env
+            .declared
+            .insert("__vc_dst_k".to_owned(), "(Seq Int)".to_owned());
+        step_st.facts.push(format!("(<= 0 {iter_k})"));
+        step_st.facts.push(format!("(< {iter_k} __vc_src_len)"));
+        step_st
+            .facts
+            .push("(= __vc_dst_k (seq.++ __vc_pre_dst __vc_pref_k))".to_owned());
+        let step_concl = format!(
+            "(and (= {next_k} (+ {iter_k} 1)) (<= 0 {next_k}) (<= {next_k} __vc_src_len) (= (seq.++ __vc_dst_k (seq.unit {pushed_val})) (seq.++ __vc_pre_dst (seq.++ __vc_pref_k (seq.unit (seq.nth {src_seq_smt} {iter_k}))))))"
+        );
+        let summary_vc = self.make_vc(
+            format!("vec_copy_summary::{}::hdr_{hdr}", self.func.name),
+            &step_st,
+            &[],
+            step_concl,
+            false,
+        );
+        let summary_res = check_vc(&summary_vc, self.opts.solver, self.opts.strict);
+        if !summary_res.is_proved(self.opts.strict) {
+            return None;
+        }
+
         Some(VecCopySummary {
             exit_bb,
             dst_slot: *dst_slot,
@@ -2785,6 +2945,7 @@ impl<'a> UnifiedExecutor<'a> {
             const_fields_on_nonempty,
             havoc_fields,
             modified_locals: w_locals,
+            summary_vc: (summary_vc, summary_res),
         })
     }
 
@@ -2987,6 +3148,27 @@ impl<'a> UnifiedExecutor<'a> {
                             {
                                 let idx_smt = ist.env.operand_smt(a1);
                                 ist.borrowed_elem.insert(dl, (ss, idx_smt));
+                                if let Some(ety) = slot_elem_ty(self.func, self.ir, ss)
+                                    && let Some(adt_id) = peel_adt_id(&self.ir.tys, ety)
+                                    && let Some(v) = self.ir.tys.adt(adt_id).variants.first()
+                                {
+                                    for (fi, f) in v.fields.iter().enumerate() {
+                                        let sym = format!("__elem_{}", sanitize_smt_ident(&f.name));
+                                        let sort = if matches!(
+                                            self.ir.tys.get(f.ty),
+                                            Some(TyKind::Bool)
+                                        ) {
+                                            "Bool"
+                                        } else {
+                                            "Int"
+                                        };
+                                        ist.env
+                                            .declared
+                                            .entry(sym.clone())
+                                            .or_insert_with(|| sort.to_owned());
+                                        ist.env.field_expr.insert((dl, FieldIdx(fi as u32)), sym);
+                                    }
+                                }
                             }
                         }
                         Callee::Intrinsic(IntrinsicOp::VecPush) => {
@@ -3135,12 +3317,28 @@ impl<'a> UnifiedExecutor<'a> {
             }
         }
 
-        // Unify `verified`'s `op_tag` with any semantically SMT-equivalent `#spec` model binding!
+        // Unify `verified`'s `op_tag` with any semantically SMT-equivalent `#spec` model binding
+        // under `self.opts.strict` AND log every relied-upon SMT equivalence proof in `TrustLedger`!
+        let mut equiv_proofs = Vec::new();
         if let Some(ref mut tr) = verified {
             for mb in &self.work.model_bindings {
-                if transforms_semantically_equivalent(tr, &mb.transform, self.opts.solver) {
-                    tr.op_tag = mb.transform.op_tag.clone();
-                    break;
+                match transforms_semantically_equivalent(
+                    &self.func.name,
+                    tr,
+                    &mb.transform,
+                    self.opts.solver,
+                    self.opts.strict,
+                ) {
+                    ModelEquivOutcome::NotEquivalent => {}
+                    ModelEquivOutcome::SyntacticEqual => {
+                        tr.op_tag = mb.transform.op_tag.clone();
+                        break;
+                    }
+                    ModelEquivOutcome::SmtChecked(pair) => {
+                        equiv_proofs.push(*pair);
+                        tr.op_tag = mb.transform.op_tag.clone();
+                        break;
+                    }
                 }
             }
         }
@@ -3153,6 +3351,7 @@ impl<'a> UnifiedExecutor<'a> {
             hi_smt,
             verified_transform: verified,
             modified_locals,
+            equiv_proofs,
         })
     }
 
@@ -3215,6 +3414,10 @@ impl<'a> UnifiedExecutor<'a> {
             && !has_inline_in_loop
             && let Some(summary) = self.try_summarize_inner_slice_loop(hdr, &st)
         {
+            for (vc, res) in summary.equiv_proofs {
+                self.immediate_results
+                    .push((vc.name.clone(), "model-equiv", vc, res));
+            }
             let mut next_st = st;
             for &ml in &summary.modified_locals {
                 next_st.env.fresh_sym_for_local(ml);
@@ -3266,11 +3469,16 @@ impl<'a> UnifiedExecutor<'a> {
                 body_start,
                 exit_bb,
                 c_loc,
+                bound_loc,
                 &loop_blocks,
                 &cycle_body_blocks,
                 &st,
             )
         {
+            let (sum_vc, sum_res) = vcsum.summary_vc;
+            self.immediate_results
+                .push((sum_vc.name.clone(), "loop-auto-inv", sum_vc, sum_res));
+
             let pre_dst = st
                 .env
                 .read_vec_slot(vcsum.dst_slot)
@@ -3309,10 +3517,11 @@ impl<'a> UnifiedExecutor<'a> {
         }
 
         // ====================================================================
-        // General Unified 4-Step Hoare Loop Inductor (R2 / R4 / R5)
-        // Handles ALL user `#invariant` loops (`roll`), protocol loops (`OrderedChunks`,
-        // `PagedStream`, `CountPages`, `OpenUseClose`, `OnlyZero`, mutated-bound `stop = 2`),
-        // `Toggle.clear_all` / `Toggle.flip_all`, and `has_item_prefix_digits` (`no_trap`)!
+        // General Unified 4-Step Hoare Loop Inductor (R2 / R4 / R5 / Rule 1)
+        // ZERO unverified auto-derived loop invariants: EVERY candidate auto-invariant
+        // (`cursor_lb`, `local_framed`, `idempotent_fields`, `proto_int_lbs`,
+        // `proto_bool_framed`, `proto_seq_targets`) is verified under `self.opts.strict`
+        // on EVERY back-edge; any failing candidate is rolled back, retracted, and re-run!
         // ====================================================================
 
         // Step 1: Verify Init (`P => I`) for EVERY user `#invariant` at loop entry `st`!
@@ -3342,7 +3551,7 @@ impl<'a> UnifiedExecutor<'a> {
                 }
                 Err(err) => {
                     user_invs_init_ok.push(false);
-                    self.unsupported_obs.insert(inv.obligation.clone(), err);
+                    self.record_expr_err(inv.obligation.clone(), err);
                 }
             }
         }
@@ -3426,7 +3635,8 @@ impl<'a> UnifiedExecutor<'a> {
         }
 
         // Probe whether `loop_blocks` contains an inner slice-building loop for sequence protocols!
-        let inner_slice_info: Option<(VecSlot, ModelTransform)> = if let Some(c_loc) = cursor_loc {
+        type InnerSliceProbe = (VecSlot, ModelTransform, Vec<(SmtVc, VcResult)>);
+        let inner_slice_probe: Option<InnerSliceProbe> = if let Some(c_loc) = cursor_loc {
             loop_blocks
                 .iter()
                 .filter(|&&bi| bi != hdr && self.natural_loops.contains_key(&bi))
@@ -3455,61 +3665,29 @@ impl<'a> UnifiedExecutor<'a> {
                         }
                     }
                     let s = self.try_summarize_inner_slice_loop(sub_hdr, &probe_st)?;
-                    Some((s.src_slot, s.verified_transform?))
+                    Some((s.src_slot, s.verified_transform?, s.equiv_proofs))
                 })
         } else {
             None
         };
+        let inner_slice_info = inner_slice_probe
+            .as_ref()
+            .map(|(ss, tr, _)| (*ss, tr.clone()));
+        let inner_slice_equiv_proofs = inner_slice_probe
+            .map(|(_, _, proofs)| proofs)
+            .unwrap_or_default();
 
-        // Construct sound inductive loop-head state `inv_st`:
-        // HAVOC EVERY location in `W_cycle` unless it has a verifiable inductive invariant!
-        let mut inv_st = st.clone();
-        for (k, v) in &entry_hdr_st.env.declared {
-            inv_st
-                .env
-                .declared
-                .entry(k.clone())
-                .or_insert_with(|| v.clone());
-        }
-        for pair in &entry_hdr_st.seq_len_eqs {
-            if !inv_st.seq_len_eqs.contains(pair) {
-                inv_st.seq_len_eqs.push(pair.clone());
-            }
-        }
-        for f in entry_hdr_st.facts.iter().skip(st.facts.len()) {
-            inv_st.facts.push(f.clone());
-        }
-        inv_st.facts.push(entry_cond_smt);
-
+        // Pre-compute candidate auto-invariants (ALL will be checked on EVERY back-edge and
+        // retracted with full rollback if preservation fails!).
         let bound_mutated = bound_loc.is_some_and(|bl| w_cycle_locals.contains(&bl));
-        let mut pos_sym_opt = None;
-        if let Some(c_loc) = cursor_loc {
-            let c_entry = st
-                .env
-                .local_expr
-                .get(&c_loc)
-                .cloned()
-                .unwrap_or_else(|| "0".to_owned());
-            let pos_sym = format!("__pos_{hdr}");
-            inv_st
-                .env
-                .declared
-                .insert(pos_sym.clone(), "Int".to_owned());
-            inv_st.env.local_expr.insert(c_loc, pos_sym.clone());
-            inv_st.facts.push(format!("(<= {c_entry} {pos_sym})"));
-            pos_sym_opt = Some(pos_sym);
-        }
+        let mut use_cursor_lb = cursor_loc.is_some();
 
-        // Soundly havoc ALL written ordinary locals in `W_cycle` (including mutated loop bounds `stop`!),
-        // except provably self-preserving locals (`token = 0` when entry is `0`), which are STILL
-        // verified on every back-edge!
-        let mut inv_local_framed: Vec<(Local, String)> = Vec::new();
+        let mut cand_local_framed: BTreeMap<Local, String> = BTreeMap::new();
         for &ml in &w_cycle_locals {
             if Some(ml) == cursor_loc {
                 continue;
             }
-            let entry_val = st.env.local_expr.get(&ml).cloned();
-            let self_preserving = if let Some(ref ev) = entry_val {
+            if let Some(ev) = st.env.local_expr.get(&ml).cloned() {
                 let mut all_match = true;
                 for &bi in &cycle_body_blocks {
                     let blk = &self.func.body.blocks[bi];
@@ -3518,14 +3696,12 @@ impl<'a> UnifiedExecutor<'a> {
                             && dest.as_local() == Some(ml)
                         {
                             let matches_ev = match value {
-                                Rvalue::Use(op @ Operand::Const(_)) => {
-                                    st.env.operand_smt(op) == *ev
-                                }
+                                Rvalue::Use(op @ Operand::Const(_)) => st.env.operand_smt(op) == ev,
                                 Rvalue::Use(op @ (Operand::Copy(p) | Operand::Move(p))) => {
                                     p.as_local().is_some_and(|sl| {
                                         Some(sl) != cursor_loc
                                             && !w_cycle_locals.contains(&sl)
-                                            && st.env.operand_smt(op) == *ev
+                                            && st.env.operand_smt(op) == ev
                                     })
                                 }
                                 _ => false,
@@ -3545,91 +3721,59 @@ impl<'a> UnifiedExecutor<'a> {
                         break;
                     }
                 }
-                all_match
-            } else {
-                false
-            };
-
-            if self_preserving && let Some(ev) = entry_val {
-                inv_st.env.local_expr.insert(ml, ev.clone());
-                inv_local_framed.push((ml, ev));
-            } else {
-                inv_st.env.fresh_sym_for_local(ml);
-                inv_st.len_of_slot.remove(&ml);
-                inv_st.borrowed_elem.remove(&ml);
-                inv_st.cancel_check_locals.remove(&ml);
-                inv_st.guard_check_locals.remove(&ml);
-                inv_st.neg_of_local.remove(&ml);
-                inv_st.cb_result_locals.remove(&ml);
-                inv_st.slice_vec_info.remove(&ml);
+                if all_match {
+                    cand_local_framed.insert(ml, ev);
+                }
             }
         }
 
-        // Soundly havoc ALL written struct fields in `W_cycle`!
-        let mut idempotent_fields: Vec<(Local, FieldIdx, String, String)> = Vec::new();
-        for &(root, fi) in &w_cycle_fields {
-            // Check if EVERY write to `(root, fi)` in `cycle_body_blocks` assigns the exact same
-            // literal constant (e.g. `self.flag = false`).
-            let mut const_val: Option<String> = None;
-            let mut all_same_const = true;
-            for &bi in &cycle_body_blocks {
-                let blk = &self.func.body.blocks[bi];
-                for inst in &blk.instructions {
-                    if let InstructionKind::Assign { dest, value } = &inst.kind
-                        && let PlaceRoot::Local(b) = dest.root
-                        && first_field_proj(dest) == Some(fi)
-                    {
-                        let r = loop_alias_env
-                            .ref_alias
-                            .get(&b)
-                            .map(|(orig, _)| *orig)
-                            .unwrap_or(b);
-                        if r == root {
-                            if let Rvalue::Use(op @ Operand::Const(_)) = value {
-                                let v = st.env.operand_smt(op);
-                                match &const_val {
-                                    None => const_val = Some(v),
-                                    Some(prev) if prev == &v => {}
-                                    Some(_) => all_same_const = false,
+        let mut cand_idempotent_fields: BTreeMap<(Local, FieldIdx), (String, String)> =
+            BTreeMap::new();
+        if let Some(c_loc) = cursor_loc {
+            let c_entry = st
+                .env
+                .local_expr
+                .get(&c_loc)
+                .cloned()
+                .unwrap_or_else(|| "0".to_owned());
+            for &(root, fi) in &w_cycle_fields {
+                let mut const_val: Option<String> = None;
+                let mut all_same_const = true;
+                for &bi in &cycle_body_blocks {
+                    let blk = &self.func.body.blocks[bi];
+                    for inst in &blk.instructions {
+                        if let InstructionKind::Assign { dest, value } = &inst.kind
+                            && let PlaceRoot::Local(b) = dest.root
+                            && first_field_proj(dest) == Some(fi)
+                        {
+                            let r = loop_alias_env
+                                .ref_alias
+                                .get(&b)
+                                .map(|(orig, _)| *orig)
+                                .unwrap_or(b);
+                            if r == root {
+                                if let Rvalue::Use(op @ Operand::Const(_)) = value {
+                                    let v = st.env.operand_smt(op);
+                                    match &const_val {
+                                        None => const_val = Some(v),
+                                        Some(prev) if prev == &v => {}
+                                        Some(_) => all_same_const = false,
+                                    }
+                                } else {
+                                    all_same_const = false;
                                 }
-                            } else {
-                                all_same_const = false;
                             }
                         }
                     }
                 }
-            }
-            let fsym = inv_st.env.havoc_field(root, fi);
-            if all_same_const
-                && let Some(cv) = const_val
-                && let (Some(pos_s), Some(c_loc)) = (&pos_sym_opt, cursor_loc)
-            {
-                let c_entry = st
-                    .env
-                    .local_expr
-                    .get(&c_loc)
-                    .cloned()
-                    .unwrap_or_else(|| "0".to_owned());
-                inv_st
-                    .facts
-                    .push(format!("(=> (> {pos_s} {c_entry}) (= {fsym} {cv}))"));
-                idempotent_fields.push((root, fi, cv, c_entry));
+                if all_same_const && let Some(cv) = const_val {
+                    cand_idempotent_fields.insert((root, fi), (cv, c_entry.clone()));
+                }
             }
         }
 
-        // Evaluate the header condition ON THE HAVOCED `inv_st` (fixes Issue ④ `stop = 2`!!):
-        let Some(head_cond_smt) = self.eval_header_cond(&header_blocks, body_start, &mut inv_st)
-        else {
-            self.truncated = true;
-            return;
-        };
-        inv_st.facts.push(head_cond_smt);
-        let bound_smt_at_head = bound_loc.and_then(|bl| inv_st.env.local_expr.get(&bl).cloned());
-
-        // Set up sound inductive invariants for written protocol ghost variables!
-        let mut proto_int_lbs = Vec::new();
-        let mut proto_bool_framed = Vec::new();
-        let mut proto_seq_targets = Vec::new();
+        let mut cand_proto_int_lbs: BTreeSet<(usize, String)> = BTreeSet::new();
+        let mut cand_proto_bool_framed: BTreeSet<(usize, String)> = BTreeSet::new();
         for pi in 0..self.work.protocols.len() {
             let gw = &proto_ghost_written[pi];
             let pb = &self.work.protocols[pi];
@@ -3637,97 +3781,277 @@ impl<'a> UnifiedExecutor<'a> {
                 if !gw.contains(gn) {
                     continue;
                 }
-                let entry_val = st.proto_ghosts[pi]
-                    .get(gn)
-                    .cloned()
-                    .unwrap_or_else(|| gn.clone());
                 match gs.as_str() {
                     "Int" => {
-                        let g_inv = format!("__inv_p{pi}_{gn}_{hdr}");
-                        inv_st.env.declared.insert(g_inv.clone(), "Int".to_owned());
-                        inv_st.proto_ghosts[pi].insert(gn.clone(), g_inv.clone());
-                        inv_st.facts.push(format!("(>= {g_inv} {entry_val})"));
-                        proto_int_lbs.push((pi, gn.clone(), entry_val));
+                        cand_proto_int_lbs.insert((pi, gn.clone()));
                     }
                     "Bool" => {
-                        inv_st.proto_ghosts[pi].insert(gn.clone(), entry_val.clone());
-                        proto_bool_framed.push((pi, gn.clone(), entry_val));
-                    }
-                    "(Seq Int)" => {
-                        if let (Some((src_slot, tr)), Some(c_loc), Some(pos_sym)) =
-                            (&inner_slice_info, cursor_loc, &pos_sym_opt)
-                            && st.env.local_expr.get(&c_loc).map(String::as_str) == Some("0")
-                            && entry_val == "(as seq.empty (Seq Int))"
-                        {
-                            let sk = slot_key_name(self.func, self.ir, *src_slot);
-                            let pos_k = sanitize_smt_ident(pos_sym);
-                            let prefix_sym = tr.slice_sym(&sk, "0", &pos_k);
-                            let tail_sym = tr.slice_sym(&sk, &pos_k, "total");
-                            let total_sym = tr.slice_sym(&sk, "0", "total");
-                            for s in [&prefix_sym, &tail_sym, &total_sym] {
-                                inv_st
-                                    .env
-                                    .declared
-                                    .entry(s.clone())
-                                    .or_insert_with(|| "(Seq Int)".to_owned());
-                            }
-                            inv_st
-                                .facts
-                                .push(format!("(= {total_sym} (seq.++ {prefix_sym} {tail_sym}))"));
-                            inv_st.proto_ghosts[pi].insert(gn.clone(), prefix_sym);
-                            proto_seq_targets.push((pi, gn.clone(), *src_slot, tr.clone()));
-                        } else {
-                            let g_inv = format!("__inv_p{pi}_{gn}_{hdr}");
-                            inv_st
-                                .env
-                                .declared
-                                .insert(g_inv.clone(), "(Seq Int)".to_owned());
-                            inv_st.proto_ghosts[pi].insert(gn.clone(), g_inv);
-                        }
+                        cand_proto_bool_framed.insert((pi, gn.clone()));
                     }
                     _ => {}
                 }
             }
         }
 
-        // Assume ONLY user `#invariant`s whose Init actually PASSED!
-        for (inv, &init_ok) in user_invs.iter().zip(user_invs_init_ok.iter()) {
-            if init_ok
-                && let Ok(inv_smt) = self.eval_in_state(&inv.expr, &mut inv_st, &empty_extra, None)
-            {
-                inv_st.facts.push(inv_smt);
+        // Step 4: Verified auto-invariant refinement loop with clean rollback on ANY candidate failure!
+        let mut final_collector: Option<LoopRunCollector> = None;
+        let mut used_proto_seq_targets = false;
+
+        for _attempt in 0..16 {
+            let snap_emitted_len = self.emitted_vcs.len();
+            let snap_immediate_len = self.immediate_results.len();
+            let snap_visited_inline = self.visited_inline_obs.clone();
+            let snap_checked_traps = self.checked_trap_sites.clone();
+            let snap_failed_traps = self.failed_trap_sites.clone();
+            let snap_unsupported = self.unsupported_obs.clone();
+            let snap_failed_expr = self.failed_expr_obs.clone();
+            let snap_truncated = self.truncated;
+
+            // Construct inductive loop-head state `inv_st` with ONLY currently-active candidates!
+            let mut inv_st = st.clone();
+            for (k, v) in &entry_hdr_st.env.declared {
+                inv_st
+                    .env
+                    .declared
+                    .entry(k.clone())
+                    .or_insert_with(|| v.clone());
             }
+            for pair in &entry_hdr_st.seq_len_eqs {
+                if !inv_st.seq_len_eqs.contains(pair) {
+                    inv_st.seq_len_eqs.push(pair.clone());
+                }
+            }
+            for f in entry_hdr_st.facts.iter().skip(st.facts.len()) {
+                inv_st.facts.push(f.clone());
+            }
+            inv_st.facts.push(entry_cond_smt.clone());
+
+            let mut pos_sym_opt = None;
+            let mut cursor_lb_opt = None;
+            if let Some(c_loc) = cursor_loc {
+                let c_entry = st
+                    .env
+                    .local_expr
+                    .get(&c_loc)
+                    .cloned()
+                    .unwrap_or_else(|| "0".to_owned());
+                let pos_sym = format!("__pos_{hdr}");
+                inv_st
+                    .env
+                    .declared
+                    .insert(pos_sym.clone(), "Int".to_owned());
+                inv_st.env.local_expr.insert(c_loc, pos_sym.clone());
+                if use_cursor_lb {
+                    inv_st.facts.push(format!("(<= {c_entry} {pos_sym})"));
+                    cursor_lb_opt = Some(c_entry);
+                }
+                pos_sym_opt = Some(pos_sym);
+            }
+
+            let mut inv_local_framed: Vec<(Local, String)> = Vec::new();
+            for &ml in &w_cycle_locals {
+                if Some(ml) == cursor_loc {
+                    continue;
+                }
+                if let Some(ev) = cand_local_framed.get(&ml).cloned() {
+                    inv_st.env.local_expr.insert(ml, ev.clone());
+                    inv_local_framed.push((ml, ev));
+                } else {
+                    inv_st.env.fresh_sym_for_local(ml);
+                    inv_st.len_of_slot.remove(&ml);
+                    inv_st.borrowed_elem.remove(&ml);
+                    inv_st.cancel_check_locals.remove(&ml);
+                    inv_st.guard_check_locals.remove(&ml);
+                    inv_st.neg_of_local.remove(&ml);
+                    inv_st.cb_result_locals.remove(&ml);
+                    inv_st.slice_vec_info.remove(&ml);
+                }
+            }
+
+            let mut idempotent_fields: Vec<(Local, FieldIdx, String, String)> = Vec::new();
+            for &(root, fi) in &w_cycle_fields {
+                let fsym = inv_st.env.havoc_field(root, fi);
+                if use_cursor_lb
+                    && let Some(pos_s) = &pos_sym_opt
+                    && let Some((cv, c_entry)) = cand_idempotent_fields.get(&(root, fi)).cloned()
+                {
+                    inv_st
+                        .facts
+                        .push(format!("(=> (> {pos_s} {c_entry}) (= {fsym} {cv}))"));
+                    idempotent_fields.push((root, fi, cv, c_entry));
+                }
+            }
+
+            // Evaluate the header condition ON THE HAVOCED `inv_st`!
+            let Some(head_cond_smt) =
+                self.eval_header_cond(&header_blocks, body_start, &mut inv_st)
+            else {
+                self.truncated = true;
+                return;
+            };
+            let header_is_positive_lt = head_cond_smt.starts_with("(< ");
+            inv_st.facts.push(head_cond_smt);
+            let bound_smt_at_head =
+                bound_loc.and_then(|bl| inv_st.env.local_expr.get(&bl).cloned());
+
+            let mut proto_int_lbs = Vec::new();
+            let mut proto_bool_framed = Vec::new();
+            let mut proto_seq_targets = Vec::new();
+            for pi in 0..self.work.protocols.len() {
+                let gw = &proto_ghost_written[pi];
+                let pb = &self.work.protocols[pi];
+                for (gn, gs, _) in &pb.machine.ghost_vars {
+                    if !gw.contains(gn) {
+                        continue;
+                    }
+                    let entry_val = st.proto_ghosts[pi]
+                        .get(gn)
+                        .cloned()
+                        .unwrap_or_else(|| gn.clone());
+                    match gs.as_str() {
+                        "Int" => {
+                            let g_inv = format!("__inv_p{pi}_{gn}_{hdr}");
+                            inv_st.env.declared.insert(g_inv.clone(), "Int".to_owned());
+                            inv_st.proto_ghosts[pi].insert(gn.clone(), g_inv.clone());
+                            if cand_proto_int_lbs.contains(&(pi, gn.clone())) {
+                                inv_st.facts.push(format!("(>= {g_inv} {entry_val})"));
+                                proto_int_lbs.push((pi, gn.clone(), entry_val));
+                            }
+                        }
+                        "Bool" => {
+                            if cand_proto_bool_framed.contains(&(pi, gn.clone())) {
+                                inv_st.proto_ghosts[pi].insert(gn.clone(), entry_val.clone());
+                                proto_bool_framed.push((pi, gn.clone(), entry_val));
+                            } else {
+                                let g_inv = format!("__inv_p{pi}_{gn}_{hdr}");
+                                inv_st.env.declared.insert(g_inv.clone(), "Bool".to_owned());
+                                inv_st.proto_ghosts[pi].insert(gn.clone(), g_inv);
+                            }
+                        }
+                        "(Seq Int)" => {
+                            if use_cursor_lb
+                                && let (Some((src_slot, tr)), Some(c_loc), Some(pos_sym)) =
+                                    (&inner_slice_info, cursor_loc, &pos_sym_opt)
+                                && st.env.local_expr.get(&c_loc).map(String::as_str) == Some("0")
+                                && entry_val == "(as seq.empty (Seq Int))"
+                            {
+                                let sk = slot_key_name(self.func, self.ir, *src_slot);
+                                let pos_k = sanitize_smt_ident(pos_sym);
+                                let prefix_sym = tr.slice_sym(&sk, "0", &pos_k);
+                                let tail_sym = tr.slice_sym(&sk, &pos_k, "total");
+                                let total_sym = tr.slice_sym(&sk, "0", "total");
+                                for s in [&prefix_sym, &tail_sym, &total_sym] {
+                                    inv_st
+                                        .env
+                                        .declared
+                                        .entry(s.clone())
+                                        .or_insert_with(|| "(Seq Int)".to_owned());
+                                }
+                                inv_st.facts.push(format!(
+                                    "(= {total_sym} (seq.++ {prefix_sym} {tail_sym}))"
+                                ));
+                                inv_st.proto_ghosts[pi].insert(gn.clone(), prefix_sym);
+                                proto_seq_targets.push((pi, gn.clone(), *src_slot, tr.clone()));
+                            } else {
+                                let g_inv = format!("__inv_p{pi}_{gn}_{hdr}");
+                                inv_st
+                                    .env
+                                    .declared
+                                    .insert(g_inv.clone(), "(Seq Int)".to_owned());
+                                inv_st.proto_ghosts[pi].insert(gn.clone(), g_inv);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            // Assume ONLY user `#invariant`s whose Init actually PASSED!
+            for (inv, &init_ok) in user_invs.iter().zip(user_invs_init_ok.iter()) {
+                if init_ok
+                    && let Ok(inv_smt) =
+                        self.eval_in_state(&inv.expr, &mut inv_st, &empty_extra, None)
+                {
+                    inv_st.facts.push(inv_smt);
+                }
+            }
+
+            let loop_frame = ActiveLoopFrame {
+                hdr,
+                body_start,
+                header_blocks: header_blocks.clone(),
+                cursor_loc,
+                cursor_lb: cursor_lb_opt,
+                bound_loc,
+                bound_mutated,
+                bound_smt_at_head,
+                header_is_positive_lt,
+                user_invariants: user_invs.clone(),
+                local_framed: inv_local_framed,
+                idempotent_fields,
+                proto_int_lbs,
+                proto_bool_framed,
+                proto_seq_targets,
+            };
+            let mut collector = LoopRunCollector::default();
+
+            self.walk_cfg(
+                body_start,
+                inv_st,
+                depth + 1,
+                Some(&loop_frame),
+                Some(&mut collector),
+            );
+
+            if collector.any_auto_failed() {
+                // ROLLBACK all VCs & executor state emitted under unverified candidate assumptions!
+                self.emitted_vcs.truncate(snap_emitted_len);
+                self.immediate_results.truncate(snap_immediate_len);
+                self.visited_inline_obs = snap_visited_inline;
+                self.checked_trap_sites = snap_checked_traps;
+                self.failed_trap_sites = snap_failed_traps;
+                self.unsupported_obs = snap_unsupported;
+                self.failed_expr_obs = snap_failed_expr;
+                self.truncated = snap_truncated;
+
+                if collector.cursor_lb_failed {
+                    use_cursor_lb = false;
+                }
+                for ml in collector.failed_local_framed {
+                    cand_local_framed.remove(&ml);
+                }
+                for rf in collector.failed_idempotent_fields {
+                    cand_idempotent_fields.remove(&rf);
+                }
+                for pg in collector.failed_proto_int_lbs {
+                    cand_proto_int_lbs.remove(&pg);
+                }
+                for pg in collector.failed_proto_bool_framed {
+                    cand_proto_bool_framed.remove(&pg);
+                }
+                continue;
+            }
+
+            used_proto_seq_targets = !loop_frame.proto_seq_targets.is_empty();
+            final_collector = Some(collector);
+            break;
         }
 
-        let loop_frame = ActiveLoopFrame {
-            hdr,
-            body_start,
-            header_blocks: header_blocks.clone(),
-            cursor_loc,
-            bound_loc,
-            bound_mutated,
-            bound_smt_at_head,
-            user_invariants: user_invs,
-            local_framed: inv_local_framed,
-            idempotent_fields,
-            proto_int_lbs,
-            proto_bool_framed,
-            proto_seq_targets,
-        };
-        let mut collector = LoopRunCollector {
-            any_user_inv_pres_failed: false,
-            exit_states: Vec::new(),
+        let Some(mut collector) = final_collector else {
+            self.truncated = true;
+            return;
         };
 
-        // Step 4: Execute loop body from `body_start` (checking ALL inline asserts, protocols,
-        // no_trap, early returns, cancel edges, AND back-edge Preservation)!
-        self.walk_cfg(
-            body_start,
-            inv_st,
-            depth + 1,
-            Some(&loop_frame),
-            Some(&mut collector),
-        );
+        // Commit EVERY verified auto-invariant preservation VC & inner-slice model-equiv VC
+        // to `immediate_results` -> `TrustLedger`!
+        self.immediate_results
+            .append(&mut collector.proved_auto_checks);
+        if used_proto_seq_targets {
+            for (vc, res) in inner_slice_equiv_proofs {
+                self.immediate_results
+                    .push((vc.name.clone(), "model-equiv", vc, res));
+            }
+        }
 
         // Step 5: Soundly flow to `exit_bb`!
         // CRITICAL SOUNDNESS (R5): if ANY user `#invariant` failed Init or Preservation,
@@ -3774,6 +4098,11 @@ impl<'a> UnifiedExecutor<'a> {
         if bi >= self.func.body.blocks.len() {
             return;
         }
+        // Abort remaining exploration of a doomed loop attempt immediately once any
+        // candidate auto-invariant failed preservation (the attempt will roll back anyway).
+        if loop_collector.as_ref().is_some_and(|c| c.any_auto_failed()) {
+            return;
+        }
         if depth > self.max_depth || self.emitted_vcs.len() > self.max_vcs {
             self.truncated = true;
             return;
@@ -3789,11 +4118,13 @@ impl<'a> UnifiedExecutor<'a> {
                 .and_then(|cl| eval_st.env.local_expr.get(&cl).cloned());
             let next_cond_opt =
                 self.eval_header_cond(&lp.header_blocks, lp.body_start, &mut eval_st);
-            let next_cond = if let (Some(np), Some(b_head)) = (&next_pos_opt, &lp.bound_smt_at_head)
+            let next_cond = if lp.header_is_positive_lt
                 && !lp.bound_mutated
+                && let (Some(np), Some(b_head)) = (&next_pos_opt, &lp.bound_smt_at_head)
             {
                 format!("(< {np} {b_head})")
-            } else if let (Some(np), Some(bl)) = (&next_pos_opt, lp.bound_loc)
+            } else if lp.header_is_positive_lt
+                && let (Some(np), Some(bl)) = (&next_pos_opt, lp.bound_loc)
                 && let Some(nb) = eval_st.env.local_expr.get(&bl)
             {
                 format!("(< {np} {nb})")
@@ -3801,8 +4132,8 @@ impl<'a> UnifiedExecutor<'a> {
                 next_cond_opt.unwrap_or_else(|| "true".to_owned())
             };
 
-            // 1. Unconditional Hoare Preservation (`{I ∧ B} S {I}`) BEFORE branching on `next_cond`!
-            //    Must hold on BOTH continuing iterations AND the final terminating iteration (R5).
+            // 1. Unconditional Hoare Preservation (`{I ∧ B} S {I}`) for explicit user `#invariant`s
+            //    BEFORE branching on `next_cond` (holds on BOTH continuing AND final iterations!).
             {
                 let empty_extra = BTreeMap::new();
                 for inv in &lp.user_invariants {
@@ -3832,103 +4163,168 @@ impl<'a> UnifiedExecutor<'a> {
                             if let Some(ref mut col) = loop_collector {
                                 col.any_user_inv_pres_failed = true;
                             }
-                            self.unsupported_obs.insert(inv.obligation.clone(), err);
-                        }
-                    }
-                }
-
-                for (ml, expected_val) in &lp.local_framed {
-                    if let Some(lv) = st.env.local_expr.get(ml).cloned() {
-                        let ob = format!("loop_frame::{}::local_{}", self.func.name, ml.0);
-                        let vc = self.make_vc(
-                            ob.clone(),
-                            &st,
-                            &[],
-                            format!("(= {lv} {expected_val})"),
-                            true,
-                        );
-                        let res = check_vc(&vc, self.opts.solver, self.opts.strict);
-                        if !res.is_proved(self.opts.strict)
-                            && let Some(ref mut col) = loop_collector
-                        {
-                            col.any_user_inv_pres_failed = true;
-                        }
-                        self.immediate_results.push((ob, "loop-invariant", vc, res));
-                    }
-                }
-
-                // Verify idempotent constant-field hypothesis (`pos' > c_entry => field == cv`)!
-                if let Some(np) = &next_pos_opt {
-                    for (root, fi, cv, c_entry) in &lp.idempotent_fields {
-                        if let Some(fv) = st.env.field_expr.get(&(*root, *fi)).cloned() {
-                            let vc = self.make_vc(
-                                format!("loop_idem::{}::{}_{}", self.func.name, root.0, fi.0),
-                                &st,
-                                &[],
-                                format!("(=> (> {np} {c_entry}) (= {fv} {cv}))"),
-                                true,
-                            );
-                            let res = check_vc(&vc, self.opts.solver, self.opts.strict);
-                            if !res.is_proved(self.opts.strict)
-                                && let Some(ref mut col) = loop_collector
-                            {
-                                col.any_user_inv_pres_failed = true;
-                            }
+                            self.record_expr_err(inv.obligation.clone(), err);
                         }
                     }
                 }
             }
 
-            // Branch A: Continues looping (`next_cond` holds) -> CHECK PROTOCOL PRESERVATION!
+            // Branch A: Continuing iteration (`next_cond` holds) -> VERIFY EVERY ACTIVE
+            // AUTO-INVARIANT CANDIDATE UNDER `self.opts.strict` (Round-6 Rule 1)!
             {
                 let mut cont_st = st.clone();
                 cont_st.facts.push(next_cond.clone());
 
-                // 3. Protocol ghost invariant preservation!
-                for pi in 0..self.work.protocols.len() {
-                    let mut pconcls = Vec::new();
-                    for (p, gn, lb) in &lp.proto_int_lbs {
-                        if *p == pi
-                            && let Some(gv) = cont_st.proto_ghosts[pi].get(gn)
-                        {
-                            pconcls.push(format!("(>= {gv} {lb})"));
+                // A1. Cursor lower-bound candidate (`c_entry <= next_pos`) — fixes GPT-6 P0-1!
+                if let Some(c_entry) = &lp.cursor_lb {
+                    if let Some(np) = &next_pos_opt {
+                        let ob = format!(
+                            "loop_auto_inv::{}::hdr_{}::cursor_lb",
+                            self.func.name, lp.hdr
+                        );
+                        let vc = self.make_vc(
+                            ob.clone(),
+                            &cont_st,
+                            &[],
+                            format!("(<= {c_entry} {np})"),
+                            true,
+                        );
+                        let res = check_vc(&vc, self.opts.solver, self.opts.strict);
+                        if res.is_proved(self.opts.strict) {
+                            if let Some(ref mut col) = loop_collector {
+                                col.proved_auto_checks.push((ob, "loop-auto-inv", vc, res));
+                            }
+                        } else if let Some(ref mut col) = loop_collector {
+                            col.cursor_lb_failed = true;
                         }
+                    } else if let Some(ref mut col) = loop_collector {
+                        col.cursor_lb_failed = true;
                     }
-                    for (p, gn, eb) in &lp.proto_bool_framed {
-                        if *p == pi
-                            && let Some(gv) = cont_st.proto_ghosts[pi].get(gn)
-                        {
-                            pconcls.push(format!("(= {gv} {eb})"));
+                }
+
+                // A2. Self-preserving local frame candidates (`lv == expected_val`)!
+                for (ml, expected_val) in &lp.local_framed {
+                    if let Some(lv) = cont_st.env.local_expr.get(ml).cloned() {
+                        let ob = format!(
+                            "loop_auto_inv::{}::hdr_{}::local_{}",
+                            self.func.name, lp.hdr, ml.0
+                        );
+                        let vc = self.make_vc(
+                            ob.clone(),
+                            &cont_st,
+                            &[],
+                            format!("(= {lv} {expected_val})"),
+                            true,
+                        );
+                        let res = check_vc(&vc, self.opts.solver, self.opts.strict);
+                        if res.is_proved(self.opts.strict) {
+                            if let Some(ref mut col) = loop_collector {
+                                col.proved_auto_checks.push((ob, "loop-auto-inv", vc, res));
+                            }
+                        } else if let Some(ref mut col) = loop_collector {
+                            col.failed_local_framed.insert(*ml);
                         }
+                    } else if let Some(ref mut col) = loop_collector {
+                        col.failed_local_framed.insert(*ml);
                     }
-                    for (p, gn, src_slot, tr) in &lp.proto_seq_targets {
-                        if *p == pi
-                            && let Some(gv) = cont_st.proto_ghosts[pi].get(gn).cloned()
-                            && let Some(np) = &next_pos_opt
-                        {
-                            let sk = slot_key_name(self.func, self.ir, *src_slot);
-                            let target_sym = tr.slice_sym(&sk, "0", &sanitize_smt_ident(np));
-                            cont_st
-                                .env
-                                .declared
-                                .entry(target_sym.clone())
-                                .or_insert_with(|| "(Seq Int)".to_owned());
-                            pconcls.push(format!("(= {gv} {target_sym})"));
+                }
+
+                // A3. Idempotent constant-field candidates (`next_pos > c_entry => fv == cv`)!
+                for (root, fi, cv, c_entry) in &lp.idempotent_fields {
+                    if let (Some(np), Some(fv)) = (
+                        &next_pos_opt,
+                        cont_st.env.field_expr.get(&(*root, *fi)).cloned(),
+                    ) {
+                        let ob = format!(
+                            "loop_auto_inv::{}::hdr_{}::idem_{}_{}",
+                            self.func.name, lp.hdr, root.0, fi.0
+                        );
+                        let vc = self.make_vc(
+                            ob.clone(),
+                            &cont_st,
+                            &[],
+                            format!("(=> (> {np} {c_entry}) (= {fv} {cv}))"),
+                            true,
+                        );
+                        let res = check_vc(&vc, self.opts.solver, self.opts.strict);
+                        if res.is_proved(self.opts.strict) {
+                            if let Some(ref mut col) = loop_collector {
+                                col.proved_auto_checks.push((ob, "loop-auto-inv", vc, res));
+                            }
+                        } else if let Some(ref mut col) = loop_collector {
+                            col.failed_idempotent_fields.insert((*root, *fi));
                         }
+                    } else if let Some(ref mut col) = loop_collector {
+                        col.failed_idempotent_fields.insert((*root, *fi));
                     }
-                    if !pconcls.is_empty() {
-                        let concl = if pconcls.len() == 1 {
-                            pconcls[0].clone()
-                        } else {
-                            format!("(and {})", pconcls.join(" "))
-                        };
+                }
+
+                // A4. Protocol ghost lower-bound, boolean-frame, and sequence-slice candidates!
+                for (p, gn, lb) in &lp.proto_int_lbs {
+                    if let Some(gv) = cont_st.proto_ghosts[*p].get(gn).cloned() {
+                        let ob = format!(
+                            "loop_auto_inv::{}::hdr_{}::proto_{p}_{gn}_lb",
+                            self.func.name, lp.hdr
+                        );
+                        let vc = self.make_vc(
+                            ob.clone(),
+                            &cont_st,
+                            &[],
+                            format!("(>= {gv} {lb})"),
+                            true,
+                        );
+                        let res = check_vc(&vc, self.opts.solver, self.opts.strict);
+                        if res.is_proved(self.opts.strict) {
+                            if let Some(ref mut col) = loop_collector {
+                                col.proved_auto_checks.push((ob, "loop-auto-inv", vc, res));
+                            }
+                        } else if let Some(ref mut col) = loop_collector {
+                            col.failed_proto_int_lbs.insert((*p, gn.clone()));
+                        }
+                    } else if let Some(ref mut col) = loop_collector {
+                        col.failed_proto_int_lbs.insert((*p, gn.clone()));
+                    }
+                }
+
+                for (p, gn, eb) in &lp.proto_bool_framed {
+                    if let Some(gv) = cont_st.proto_ghosts[*p].get(gn).cloned() {
+                        let ob = format!(
+                            "loop_auto_inv::{}::hdr_{}::proto_{p}_{gn}_frame",
+                            self.func.name, lp.hdr
+                        );
+                        let vc =
+                            self.make_vc(ob.clone(), &cont_st, &[], format!("(= {gv} {eb})"), true);
+                        let res = check_vc(&vc, self.opts.solver, self.opts.strict);
+                        if res.is_proved(self.opts.strict) {
+                            if let Some(ref mut col) = loop_collector {
+                                col.proved_auto_checks.push((ob, "loop-auto-inv", vc, res));
+                            }
+                        } else if let Some(ref mut col) = loop_collector {
+                            col.failed_proto_bool_framed.insert((*p, gn.clone()));
+                        }
+                    } else if let Some(ref mut col) = loop_collector {
+                        col.failed_proto_bool_framed.insert((*p, gn.clone()));
+                    }
+                }
+
+                for (p, gn, src_slot, tr) in &lp.proto_seq_targets {
+                    if let (Some(gv), Some(np)) =
+                        (cont_st.proto_ghosts[*p].get(gn).cloned(), &next_pos_opt)
+                    {
+                        let sk = slot_key_name(self.func, self.ir, *src_slot);
+                        let target_sym = tr.slice_sym(&sk, "0", &sanitize_smt_ident(np));
+                        cont_st
+                            .env
+                            .declared
+                            .entry(target_sym.clone())
+                            .or_insert_with(|| "(Seq Int)".to_owned());
                         self.push_vc(
-                            &self.work.protocols[pi].sat_obligation,
+                            &self.work.protocols[*p].sat_obligation,
                             "async-protocol",
                             "loop_preservation",
                             &cont_st,
                             &[],
-                            concl,
+                            format!("(= {gv} {target_sym})"),
                             true,
                         );
                     }
@@ -3939,8 +4335,9 @@ impl<'a> UnifiedExecutor<'a> {
             {
                 let mut exit_st = st;
                 exit_st.facts.push(format!("(not {next_cond})"));
-                if let (Some(np), Some(b_head)) = (&next_pos_opt, &lp.bound_smt_at_head)
+                if lp.header_is_positive_lt
                     && !lp.bound_mutated
+                    && let (Some(np), Some(b_head)) = (&next_pos_opt, &lp.bound_smt_at_head)
                 {
                     for (_, _, src_slot, tr) in &lp.proto_seq_targets {
                         let sk = slot_key_name(self.func, self.ir, *src_slot);
@@ -4256,7 +4653,7 @@ impl<'a> UnifiedExecutor<'a> {
                             let mut pextra = match self.build_proto_extra(*pi, &mut bst, None) {
                                 Ok(p) => p,
                                 Err(err) => {
-                                    self.unsupported_obs.insert(
+                                    self.record_expr_err(
                                         self.work.protocols[*pi].sat_obligation.clone(),
                                         err,
                                     );
@@ -4279,7 +4676,7 @@ impl<'a> UnifiedExecutor<'a> {
                                 ) {
                                     Ok(t) => t,
                                     Err(err) => {
-                                        self.unsupported_obs.insert(
+                                        self.record_expr_err(
                                             self.work.protocols[*pi].sat_obligation.clone(),
                                             err,
                                         );
@@ -4688,8 +5085,8 @@ pub fn verify_module_unified(
         .map(|f| classify_function(f, &ir.tys))
         .collect();
 
-    // 1. Audit `#protocol` declarations for basic satisfiability.
-    let _ = audit_protocol_spec_clauses(spec, opts.solver, ledger);
+    // 1. Audit `#protocol` declarations for typed name/type resolution & SAT consistency.
+    let _ = audit_protocol_spec_clauses(spec, Some(ir), opts.solver, ledger);
 
     // 2. Collect module-wide host-written scopes (both param-named & type-qualified).
     let (host_written_named, host_written_typed) = collect_host_written_scopes(ir);
@@ -4744,7 +5141,6 @@ pub fn verify_module_unified(
         let mut has_no_oom = false;
         let mut has_no_trap = false;
         let mut explicit_stables = Vec::new();
-        let mut has_satisfies = false;
         let mut ensures_idx = 0usize;
         let mut cancel_idx = 0usize;
 
@@ -4794,7 +5190,6 @@ pub fn verify_module_unified(
                         });
                     }
                 }
-                FormalClause::Satisfies { .. } => has_satisfies = true,
                 _ => {}
             }
         }
@@ -4888,7 +5283,9 @@ pub fn verify_module_unified(
         }
 
         // Scoped 2-Step Domain Stability (with real IR Region + type-qualified cross-fn alias check!).
-        if has_satisfies || !explicit_stables.is_empty() {
+        // Runs on EVERY `#spec`-annotated function (returns Ok immediately when `!fp.has_suspend_point`),
+        // so suspending ordinary `#spec` functions ALSO require `stable` for host-written cross-suspend reads!
+        {
             let fp = extract_domain_read_footprint(func, ir, explicit_stables);
             if let Err(err) = check_domain_stability_with_type_aliases(
                 func,
@@ -4943,20 +5340,24 @@ pub fn verify_module_unified(
                 });
                 continue;
             };
-            let machine = match compile_protocol_machine(proto) {
+            let machine = match compile_protocol_machine(proto, Some(ir)) {
                 Ok(m) => m,
                 Err(err) => {
+                    let (status, reason) = match err {
+                        ExprError::NameOrType(m) => (ObligationStatus::Failed, m),
+                        ExprError::Unsupported(m) => (ObligationStatus::Unsupported, m),
+                    };
                     ledger.record_obligation(
                         sat_ob.clone(),
                         "async-protocol",
-                        ObligationStatus::Unsupported,
-                        err.clone(),
+                        status,
+                        reason.clone(),
                         None,
                     );
                     ledger.failures.push(FailureRecord {
                         obligation: sat_ob,
                         phase: "async-protocol".to_owned(),
-                        reason: err,
+                        reason,
                         counterexample: None,
                     });
                     continue;
@@ -5099,10 +5500,11 @@ pub fn verify_module_unified(
                     extra: &empty_extra,
                     contrib_deltas: None,
                     declared: &mut tmp_decls,
-                    bound_vars: BTreeSet::new(),
-                    allow_standalone_idents: true,
+                    bound_vars: BTreeMap::new(),
+                    qvar_counter: 0,
+                    allow_standalone_idents: false,
                 };
-                ctx.eval(aexpr).ok()
+                ctx.lower_and_emit(aexpr).ok()
             });
 
             work.protocols.push(ProtocolBinding {
@@ -5477,65 +5879,85 @@ pub fn verify_module_unified(
         };
 
         // Encode EVERY `#spec` `requires` ONCE into the shared entry state `init_st.facts`!
-        let mut req_encode_err: Option<String> = None;
+        // Skip FFI/unsafe-only wrappers whose contracts (e.g. `requires has_nul(buf)`) are owned
+        // by `unsafe_drop.rs` when there are no protocols or inline assertions on the function.
+        let mut req_encode_err: Option<ExprError> = None;
+        let encode_reqs = !work.uses_unsafe_or_ffi
+            || !work.protocols.is_empty()
+            || !expected_inline_obs.is_empty();
         let empty_extra = BTreeMap::new();
-        for req in &work.requires {
-            let cur_snap = init_st.env.clone();
-            let mut ctx = FormalEvalCtx {
-                cur: &cur_snap,
-                entry: &entry_env,
-                func: Some(func),
-                ir: Some(ir),
-                extra: &empty_extra,
-                contrib_deltas: None,
-                declared: &mut init_st.env.declared,
-                bound_vars: BTreeSet::new(),
-                allow_standalone_idents: true,
-            };
-            match ctx.eval(req) {
-                Ok(r_smt) => init_st.facts.push(r_smt),
-                Err(err) => {
-                    req_encode_err = Some(err);
-                    break;
+        if encode_reqs {
+            for req in &work.requires {
+                let cur_snap = init_st.env.clone();
+                let mut ctx = FormalEvalCtx {
+                    cur: &cur_snap,
+                    entry: &entry_env,
+                    func: Some(func),
+                    ir: Some(ir),
+                    extra: &empty_extra,
+                    contrib_deltas: None,
+                    declared: &mut init_st.env.declared,
+                    bound_vars: BTreeMap::new(),
+                    qvar_counter: 0,
+                    allow_standalone_idents: false,
+                };
+                match ctx.lower_and_emit(req) {
+                    Ok(r_smt) => init_st.facts.push(r_smt),
+                    Err(err) => {
+                        req_encode_err = Some(err);
+                        break;
+                    }
                 }
             }
         }
         if let Some(err) = req_encode_err {
-            for (ob, _) in &work.ensures {
-                ledger.record_obligation(
-                    ob.clone(),
-                    "spec-verify",
+            let (status, phase, label) = match &err {
+                ExprError::NameOrType(_) => (
+                    ObligationStatus::Failed,
+                    "typed-logic-ir",
+                    "invalid `requires` expression",
+                ),
+                ExprError::Unsupported(_) => (
                     ObligationStatus::Unsupported,
-                    format!(
-                        "unsupported `requires` expression in `{}`: {err}",
-                        func.name
-                    ),
-                    None,
-                );
+                    "spec-verify",
+                    "unsupported `requires` expression",
+                ),
+            };
+            let msg = format!("{label} in `{}`: {}", func.name, err.message());
+            if !work.uses_unsafe_or_ffi {
+                for (ob, _) in &work.ensures {
+                    ledger.record_obligation(ob.clone(), phase, status, msg.clone(), None);
+                    ledger.failures.push(FailureRecord {
+                        obligation: ob.clone(),
+                        phase: phase.to_owned(),
+                        reason: msg.clone(),
+                        counterexample: None,
+                    });
+                }
             }
             for pb in &work.protocols {
                 ledger.record_obligation(
                     pb.sat_obligation.clone(),
-                    "async-protocol",
-                    ObligationStatus::Unsupported,
-                    format!(
-                        "unsupported `requires` expression in `{}`: {err}",
-                        func.name
-                    ),
+                    phase,
+                    status,
+                    msg.clone(),
                     None,
                 );
+                ledger.failures.push(FailureRecord {
+                    obligation: pb.sat_obligation.clone(),
+                    phase: phase.to_owned(),
+                    reason: msg.clone(),
+                    counterexample: None,
+                });
             }
             for ob in &expected_inline_obs {
-                ledger.record_obligation(
-                    ob.clone(),
-                    "inline-stmt",
-                    ObligationStatus::Unsupported,
-                    format!(
-                        "unsupported `requires` expression in `{}`: {err}",
-                        func.name
-                    ),
-                    None,
-                );
+                ledger.record_obligation(ob.clone(), phase, status, msg.clone(), None);
+                ledger.failures.push(FailureRecord {
+                    obligation: ob.clone(),
+                    phase: phase.to_owned(),
+                    reason: msg.clone(),
+                    counterexample: None,
+                });
             }
             continue;
         }
@@ -5644,6 +6066,7 @@ pub fn verify_module_unified(
             checked_trap_sites: BTreeSet::new(),
             failed_trap_sites: BTreeSet::new(),
             unsupported_obs: BTreeMap::new(),
+            failed_expr_obs: BTreeMap::new(),
             vc_counter: 0,
             truncated: false,
             max_depth,
@@ -5667,7 +6090,11 @@ pub fn verify_module_unified(
                 .or_insert(st);
         };
 
+        let mut seen_immediate_vcs: BTreeSet<String> = BTreeSet::new();
         for (ob, phase, vc, res) in &exec.immediate_results {
+            if !seen_immediate_vcs.insert(vc.name.clone()) {
+                continue;
+            }
             let st = record_vc_outcome(opts, &vc.name, phase, vc, res, ledger, auto_proof_lines);
             merge_status(ob, st);
         }
@@ -5686,8 +6113,29 @@ pub fn verify_module_unified(
             merge_status(&item.obligation_key, st);
         }
 
-        // Record unsupported obligations cleanly (fail-closed!).
+        // Record Typed Logic IR name/type errors as `Failed` (NEVER `Unsupported` or `Proved`!).
+        for (ob, reason) in &exec.failed_expr_obs {
+            ledger.record_obligation(
+                ob.clone(),
+                "typed-logic-ir",
+                ObligationStatus::Failed,
+                reason.clone(),
+                None,
+            );
+            ledger.failures.push(FailureRecord {
+                obligation: ob.clone(),
+                phase: "typed-logic-ir".to_owned(),
+                reason: reason.clone(),
+                counterexample: None,
+            });
+            merge_status(ob, ObligationStatus::Failed);
+        }
+
+        // Record genuinely unsupported constructs cleanly (fail-closed!).
         for (ob, reason) in &exec.unsupported_obs {
+            if exec.failed_expr_obs.contains_key(ob) {
+                continue;
+            }
             ledger.record_obligation(
                 ob.clone(),
                 "unified-verify",
@@ -5707,7 +6155,7 @@ pub fn verify_module_unified(
         // Summarize every ordinary `ensures` obligation!
         if !work.uses_unsafe_or_ffi {
             for (ob, _) in &work.ensures {
-                if exec.unsupported_obs.contains_key(ob) {
+                if exec.failed_expr_obs.contains_key(ob) || exec.unsupported_obs.contains_key(ob) {
                     continue;
                 }
                 if exec.truncated {
@@ -5742,7 +6190,7 @@ pub fn verify_module_unified(
         // Summarize every `#protocol` `satisfies` obligation!
         for pb in &work.protocols {
             let ob = &pb.sat_obligation;
-            if exec.unsupported_obs.contains_key(ob) {
+            if exec.failed_expr_obs.contains_key(ob) || exec.unsupported_obs.contains_key(ob) {
                 continue;
             }
             if exec.truncated {
@@ -5784,7 +6232,7 @@ pub fn verify_module_unified(
 
         // Summarize every `#spec` `ensures_cancel` obligation!
         for (ob, _) in &work.ensures_cancel {
-            if exec.unsupported_obs.contains_key(ob) {
+            if exec.failed_expr_obs.contains_key(ob) || exec.unsupported_obs.contains_key(ob) {
                 continue;
             }
             if exec.truncated {
@@ -5823,7 +6271,7 @@ pub fn verify_module_unified(
 
         // Summarize every anchored inline `#assert` / `#invariant` / `#proof` obligation!
         for ob in &expected_inline_obs {
-            if exec.unsupported_obs.contains_key(ob) {
+            if exec.failed_expr_obs.contains_key(ob) || exec.unsupported_obs.contains_key(ob) {
                 continue;
             }
             if let Some(&st) = ob_worst_status.get(ob) {
@@ -6046,4 +6494,71 @@ fn callee_param_written_fields(
         }
     }
     Some(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zil_ir::body::{ClosureDef, ClosureKind, GenericArgs, IntTy, TyTable};
+
+    #[test]
+    fn r6_r8_closure_arity_and_guard_return_ty_enforced() {
+        let mut tys = TyTable::new();
+        let ty_i64 = tys.intern(TyKind::Int(IntTy::I64));
+        let ty_bool = tys.intern(TyKind::Bool);
+        let empty_args = tys.intern_args(GenericArgs {
+            tys: Vec::new(),
+            regions: Vec::new(),
+        });
+
+        let c1_bool = tys.add_closure(ClosureDef {
+            kind: ClosureKind::Fn,
+            type_params: 0,
+            captures: Vec::new(),
+            params: vec![ty_i64],
+            result: ty_bool,
+        });
+        let c1_i64 = tys.add_closure(ClosureDef {
+            kind: ClosureKind::Fn,
+            type_params: 0,
+            captures: Vec::new(),
+            params: vec![ty_i64],
+            result: ty_i64,
+        });
+        let c2_bool = tys.add_closure(ClosureDef {
+            kind: ClosureKind::Fn,
+            type_params: 0,
+            captures: Vec::new(),
+            params: vec![ty_i64, ty_i64],
+            result: ty_bool,
+        });
+
+        let ty_c1_bool = tys.intern(TyKind::Closure {
+            def: c1_bool,
+            args: empty_args,
+        });
+        let ty_c1_i64 = tys.intern(TyKind::Closure {
+            def: c1_i64,
+            args: empty_args,
+        });
+        let ty_c2_bool = tys.intern(TyKind::Closure {
+            def: c2_bool,
+            args: empty_args,
+        });
+
+        assert_eq!(callable_ty_info(&tys, ty_c1_bool), Some(Some(1)));
+        assert_eq!(callable_ty_info(&tys, ty_c1_i64), Some(Some(1)));
+        assert_eq!(callable_ty_info(&tys, ty_c2_bool), Some(Some(2)));
+        assert_eq!(callable_ty_info(&tys, ty_i64), None);
+
+        assert!(is_bool_guard_callable_ty(&tys, ty_c1_bool));
+        assert!(
+            !is_bool_guard_callable_ty(&tys, ty_c1_i64),
+            "1-arg i64-returning closure MUST NOT pass Bool guard check"
+        );
+        assert!(
+            !is_bool_guard_callable_ty(&tys, ty_c2_bool),
+            "2-arg closure MUST NOT pass 1-arg Bool guard check"
+        );
+    }
 }
