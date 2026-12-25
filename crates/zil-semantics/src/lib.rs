@@ -287,6 +287,7 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
         .iter()
         .map(|f| ReturnSummary {
             closure: f.body.closure,
+            forwarded_receiver: loans::forwarded_receiver(&f.body),
             ..ReturnSummary::default()
         })
         .collect();

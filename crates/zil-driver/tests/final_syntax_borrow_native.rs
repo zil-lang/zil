@@ -1143,7 +1143,10 @@ fn main() -> i32 {
         let y = x;
         x.add({ y.m = 2; y.m })
     };
-    if a == 42 && b == 46 && c == 54 && d == 42 { 42 } else { 0 }
+    var dispatched = S { n: 40, m: 0 };
+    let task = go dispatched.add({ dispatched.m = 2; dispatched.m });
+    let e = task.wait();
+    if a == 42 && b == 46 && c == 54 && d == 42 && e == 42 { 42 } else { 0 }
 }
 "#,
             42,
@@ -1230,6 +1233,18 @@ fn main() -> i32 {
         let y = x;
         x.add({ y.n = 2; y.m })
     }
+}
+"#,
+        ),
+        (
+            "neg_task_receiver_write_during_args",
+            r#"
+struct S { n: i32, m: i32 }
+impl S { fn add(self~, v: i32) -> i32 { self.n += v; self.n } }
+fn main() -> i32 {
+    var s = S { n: 40, m: 2 };
+    let task = go s.add({ s.n = 2; s.m });
+    task.wait()
 }
 "#,
         ),

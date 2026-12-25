@@ -951,6 +951,8 @@ pub struct ForeignDecl {
 pub struct ReturnSummary {
     /// If this function is the body of a closure, its `ClosureId`.
     pub closure: Option<ClosureId>,
+    /// Capture forwarded exclusively to a direct method as its receiver.
+    pub forwarded_receiver: Option<(u32, FnId)>,
     /// Parameter indices (`0..64`) that may flow into the return value.
     pub param_mask: u64,
     /// Closure capture indices (`0..64`) that may flow into the return value.
