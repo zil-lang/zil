@@ -44,6 +44,7 @@ pub use incremental::{
 };
 
 use std::collections::HashSet;
+use std::rc::Rc;
 use zil_base::{Diagnostic, FileId, ModuleId, SourceUnit, Span};
 use zil_ir::body::{FloatTy, FnId, FunctionCertificate, IntTy, Module, SourceMap};
 use zil_syntax::ast;
@@ -82,6 +83,25 @@ pub trait ConstEvaluator {
     fn eval(&mut self, module: Module, entry: FnId, span: Span) -> Result<CtValue, Diagnostic>;
 }
 
+/// Granular accounting for incremental root reuse and monomorphic instance lowering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IncrementalReuseStats {
+    /// Non-generic root functions in reusable modules eligible for incremental remapping.
+    pub eligible_roots: usize,
+    /// Eligible root functions that had a unique candidate body and source map in the baseline.
+    pub candidate_roots: usize,
+    /// Candidate root functions committed into the new module via transactional remapping.
+    pub committed_roots: usize,
+    /// Functions whose THIR had to be lazily re-inferred on demand during monomorphization.
+    pub reinferred_roots: usize,
+    /// Monomorphic function/closure instances newly lowered from THIR in this build.
+    pub rebuilt_instances: usize,
+    /// Function instances populated via transactional IR remapping.
+    pub remapped_instances: usize,
+    /// Queued instances that lacked THIR or failed to emit a body/source map.
+    pub missing_maps: usize,
+}
+
 /// The lowered program: candidate IR plus its source evidence.
 #[derive(Debug)]
 pub struct Lowered {
@@ -101,6 +121,8 @@ pub struct Lowered {
     pub mono_shared_hits: usize,
     /// Number of distinct generic or scope-parameterized function instances emitted.
     pub mono_distinct_instances: usize,
+    /// Detailed root vs instance incremental reuse telemetry.
+    pub incremental_stats: IncrementalReuseStats,
 }
 
 /// One parsed source module in a multi-module program.
@@ -176,20 +198,22 @@ pub fn lower_program_incremental(
     }
 
     let mut ct = ct;
-    let mut thir: Vec<Option<thir::ThirFn>> = vec![None; items.fns.len()];
+    let mut thir: Vec<Option<Rc<thir::ThirFn>>> = vec![None; items.fns.len()];
     // Pass 1: infer compile-time Type-using functions first so `#(...)`
     // expressions in ordinary functions can evaluate them.
+    let mut empty_ct_thir: [Option<Rc<thir::ThirFn>>; 0] = [];
     for (i, _) in items.fns.iter().enumerate() {
         if is_ct_flags[i] {
             thir[i] = infer::infer_fn(
                 &items,
                 &mut types,
                 &mut diags,
-                &[],
+                &mut empty_ct_thir,
                 None,
                 limits,
                 thir::FnRef(i as u32),
-            );
+            )
+            .map(Rc::new);
         }
     }
     // Pass 2: infer all remaining functions with access to completed CT-Type THIR.
@@ -203,12 +227,12 @@ pub fn lower_program_incremental(
                 &items,
                 &mut types,
                 &mut diags,
-                &thir,
+                &mut thir,
                 ct_ref,
                 limits,
                 thir::FnRef(i as u32),
             );
-            thir[i] = done;
+            thir[i] = done.map(Rc::new);
         }
     }
     if !diags.is_empty() {
@@ -242,6 +266,11 @@ pub fn lower_program_incremental(
     let source_map = std::mem::take(&mut mono.source_map);
     let mono_shared_hits = mono.mono_shared_hits;
     let mono_distinct_instances = mono.mono_distinct_instances;
+    let incremental_stats = IncrementalReuseStats {
+        rebuilt_instances: mono.rebuilt_instances,
+        missing_maps: mono.missing_maps,
+        ..IncrementalReuseStats::default()
+    };
     drop(mono);
     if !diags.is_empty() {
         return Err(diags);
@@ -255,6 +284,7 @@ pub fn lower_program_incremental(
         reused_certs: Vec::new(),
         mono_shared_hits,
         mono_distinct_instances,
+        incremental_stats,
     })
 }
 
@@ -272,10 +302,10 @@ fn lower_program_with_baseline(
 
     // Phase A: pre-register all non-generic ADTs, foreigns, and root functions,
     // and reuse lowered bodies for clean modules BEFORE running `infer_fn`.
-    let empty_thir: [Option<thir::ThirFn>; 0] = [];
+    let empty_thir: [Option<Rc<thir::ThirFn>>; 0] = [];
     let mut pre_mono = build::Mono::new(&items, &mut types, &empty_thir, &mut diags, limits, None);
     pre_mono.lower_foreigns();
-    let pre = incremental::pre_register_non_generic_items(&mut pre_mono, &is_ct_flags);
+    let mut pre = incremental::pre_register_non_generic_items(&mut pre_mono, &is_ct_flags);
 
     let fn_count = items.fns.len();
     let mut reused = vec![false; fn_count];
@@ -284,14 +314,21 @@ fn lower_program_with_baseline(
         vec![None; pre_mono.module.functions.len()];
     let mut reused_fns = 0usize;
     let mut total_root_fns = 0usize;
+    let mut eligible_roots = 0usize;
+    let mut candidate_roots = 0usize;
+    let mut committed_roots = 0usize;
 
     for (i, f) in items.fns.iter().enumerate() {
         let Some(curr_fn_id) = pre.root_fn_ids[i] else {
             continue;
         };
         total_root_fns += 1;
-        if base.reusable_modules.contains(&(f.module.0 as usize))
-            && let Some(remapped_cert) = incremental::try_reuse_root_fn(
+        if base.reusable_modules.contains(&(f.module.0 as usize)) {
+            eligible_roots += 1;
+            if prev_idx.has_unique_candidate(&f.name) {
+                candidate_roots += 1;
+            }
+            if let Some(remapped_cert) = incremental::try_reuse_root_fn(
                 &prev_idx,
                 &f.name,
                 curr_fn_id,
@@ -299,19 +336,26 @@ fn lower_program_with_baseline(
                 &pre.adt_by_name,
                 &pre.foreign_by_sym,
                 &mut pre_mono,
-            )
-        {
-            reused[i] = true;
-            reused_fns += 1;
-            if let Some(slot) = reused_certs.get_mut(curr_fn_id.index()) {
-                *slot = remapped_cert;
-            }
-            let func = &pre_mono.module.functions[curr_fn_id.index()];
-            if incremental::body_contains_suspend(&func.body) {
-                seeded_fn_susp[i] = true;
+            ) {
+                reused[i] = true;
+                reused_fns += 1;
+                committed_roots += 1;
+                if let Some(slot) = reused_certs.get_mut(curr_fn_id.index()) {
+                    *slot = remapped_cert;
+                }
+                let func = &pre_mono.module.functions[curr_fn_id.index()];
+                if incremental::body_contains_suspend(&func.body) {
+                    seeded_fn_susp[i] = true;
+                }
             }
         }
     }
+    incremental::close_reused_fn_suspends(
+        &pre_mono.module,
+        &pre.root_fn_ids,
+        &reused,
+        &mut seeded_fn_susp,
+    );
 
     let pre_parts = pre_mono.into_pre_parts();
     if !diags.is_empty() {
@@ -343,19 +387,22 @@ fn lower_program_with_baseline(
     }
 
     // Phase B: run `infer_fn` ONLY on non-reused functions (and generic templates
-    // reachable from dirty modules).
-    let mut thir: Vec<Option<thir::ThirFn>> = vec![None; fn_count];
+    // reachable from dirty modules). Any reused root or untouched generic template
+    // whose THIR is later demanded during monomorphization is inferred lazily on demand.
+    let mut thir: Vec<Option<Rc<thir::ThirFn>>> = vec![None; fn_count];
+    let mut empty_ct_thir: [Option<Rc<thir::ThirFn>>; 0] = [];
     for i in 0..fn_count {
         if is_ct_flags[i] {
             thir[i] = infer::infer_fn(
                 &items,
                 &mut types,
                 &mut diags,
-                &[],
+                &mut empty_ct_thir,
                 None,
                 limits,
                 thir::FnRef(i as u32),
-            );
+            )
+            .map(Rc::new);
         }
     }
     for i in 0..fn_count {
@@ -377,11 +424,12 @@ fn lower_program_with_baseline(
             &items,
             &mut types,
             &mut diags,
-            &thir,
+            &mut thir,
             ct_ref,
             limits,
             thir::FnRef(i as u32),
-        );
+        )
+        .map(Rc::new);
     }
     if !diags.is_empty() {
         return Err(diags);
@@ -401,23 +449,39 @@ fn lower_program_with_baseline(
         return Err(diags);
     }
 
-    // Phase C: resume `Mono` with the pre-populated module and lower ONLY the
-    // dirty non-reused roots (plus any closures/generic instances they demand).
+    let phase_b_reinferred = reused
+        .iter()
+        .enumerate()
+        .filter(|&(i, &was_reused)| was_reused && thir[i].is_some())
+        .count();
+
+    // Phase C: resume `Mono` with the full pre-populated interning tables and queues,
+    // and lower ONLY the dirty non-reused roots (plus any closures, `dyn` vtable slots,
+    // or generic/scoped instances demanded during lowering).
     let mut mono = build::Mono::resume_from_pre_parts(
         pre_parts,
         &items,
         &mut types,
-        &thir,
-        &seeded_fn_susp,
+        &mut thir,
+        seeded_fn_susp.clone(),
+        reused.clone(),
         &mut diags,
         limits,
         ct,
     );
-    for (i, root_id_opt) in pre.root_fn_ids.iter().enumerate() {
-        if let Some(id) = *root_id_opt
-            && !reused[i]
+    for (i, f) in items.fns.iter().enumerate() {
+        if let Some(id) = pre.root_fn_ids[i] {
+            if !reused[i] {
+                mono.enqueue_registered_root(thir::FnRef(i as u32), id);
+            }
+        } else if f.generics.is_empty()
+            && !is_ct_flags[i]
+            && let Some(id) = mono.instance(thir::FnRef(i as u32), Vec::new(), f.ast.span)
         {
-            mono.enqueue_registered_root(thir::FnRef(i as u32), id);
+            total_root_fns += 1;
+            if f.role == items::FnRoleSpec::Normal {
+                pre.roots.push((f.name.clone(), id));
+            }
         }
     }
     mono.run();
@@ -425,11 +489,38 @@ fn lower_program_with_baseline(
     let source_map = std::mem::take(&mut mono.source_map);
     let mono_shared_hits = mono.mono_shared_hits;
     let mono_distinct_instances = mono.mono_distinct_instances;
+    let phase_c_reinferred = mono.reinferred_roots;
+    let reinferred_roots = phase_b_reinferred + phase_c_reinferred;
+    let rebuilt_instances = mono.rebuilt_instances;
+    let missing_maps = mono.missing_maps;
+    let pruned_cancel_fns = std::mem::take(&mut mono.pruned_cancel_fns);
     drop(mono);
+
     if !diags.is_empty() {
         return Err(diags);
     }
+    if phase_c_reinferred > 0 {
+        infer::check_opaque_return_cycles(&items, &types, &thir, &mut diags);
+        if !diags.is_empty() {
+            return Err(diags);
+        }
+        infer::check_defer_suspend_effects_with_seeds(
+            &items,
+            &types,
+            &thir,
+            &seeded_fn_susp,
+            &mut diags,
+        );
+        if !diags.is_empty() {
+            return Err(diags);
+        }
+    }
     reused_certs.resize(module.functions.len(), None);
+    for fn_id in pruned_cancel_fns {
+        if let Some(slot) = reused_certs.get_mut(fn_id.index()) {
+            *slot = None;
+        }
+    }
     Ok(Lowered {
         module,
         source_map,
@@ -439,6 +530,15 @@ fn lower_program_with_baseline(
         reused_certs,
         mono_shared_hits,
         mono_distinct_instances,
+        incremental_stats: IncrementalReuseStats {
+            eligible_roots,
+            candidate_roots,
+            committed_roots,
+            reinferred_roots,
+            rebuilt_instances,
+            remapped_instances: committed_roots,
+            missing_maps,
+        },
     })
 }
 

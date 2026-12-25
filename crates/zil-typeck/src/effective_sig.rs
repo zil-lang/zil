@@ -840,7 +840,8 @@ pub fn extract_effective_signature(
     // matches typed THIR regardless of optional local type annotations.
     let mut thir_diags = Vec::new();
     let thir_limits = crate::Limits::default();
-    let mut thir_fns: Vec<Option<crate::thir::ThirFn>> = vec![None; collected.fns.len()];
+    let mut thir_fns: Vec<Option<std::rc::Rc<crate::thir::ThirFn>>> =
+        vec![None; collected.fns.len()];
     for (i, fdecl) in collected.fns.iter().enumerate() {
         let uses_ct = fdecl
             .params
@@ -852,12 +853,12 @@ pub fn extract_effective_signature(
                 &collected,
                 &mut types,
                 &mut thir_diags,
-                &thir_fns,
+                &mut thir_fns,
                 None,
                 thir_limits,
                 crate::thir::FnRef(i as u32),
             );
-            thir_fns[i] = res;
+            thir_fns[i] = res.map(std::rc::Rc::new);
         }
     }
     let thir_uncond_susp = crate::infer::finalize::compute_thir_unconditional_dyn_suspend(
@@ -878,6 +879,7 @@ pub fn extract_effective_signature(
             &types,
             &thir_fns,
             &fn_uncond_susp,
+            None,
         );
     let target_pub_fns: Vec<usize> = collected
         .fns

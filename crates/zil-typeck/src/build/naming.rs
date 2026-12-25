@@ -170,7 +170,7 @@ pub(super) fn build_fn_source_map(
 pub fn eval_ct_type_expr<'a>(
     items: &Items<'a>,
     types: &mut Types,
-    thir: &[Option<ThirFn>],
+    thir: &mut [Option<Rc<ThirFn>>],
     owner_fn: FnRef,
     locals: &[LocalInfo],
     inner: &Expr,
@@ -179,8 +179,18 @@ pub fn eval_ct_type_expr<'a>(
     ct: &mut dyn ConstEvaluator,
     span: Span,
 ) -> Option<Ty> {
-    let mut ct_mono = Mono::new(items, types, thir, diags, limits, None);
+    let mut ct_mono = Mono::new_with_store(
+        items,
+        types,
+        ThirStore::Mutable(thir),
+        Vec::new(),
+        None,
+        diags,
+        limits,
+        None,
+    );
     ct_mono.is_ct_eval = true;
+    ct_mono.reinferring.push(owner_fn);
     ct_mono.lower_foreigns();
     let result = ct_mono.lower_ty(inner.ty, span)?;
     let sig = FnSig {

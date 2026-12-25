@@ -16,6 +16,7 @@ use crate::thir::*;
 use crate::ty::{AdtRef, ClosureRef, OpaqueKind, ScopeAddrSpec, TraitRef, Ty, TyData, Types};
 use crate::{ConstEvaluator, CtValue, diag};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 use zil_base::{Diagnostic, NodeId, Span};
 use zil_ir::body::{
     AdtDef, AdtId, AdtKind, AggregateKind, ArgsId, Block, BlockId, Body, Callee, ClosureDef,
@@ -289,10 +290,31 @@ fn max_region_param_count(tys: &zil_ir::body::TyTable, params: &[TyId], result: 
     out
 }
 
+pub(super) enum ThirStore<'c> {
+    ReadOnly(&'c [Option<Rc<ThirFn>>]),
+    Mutable(&'c mut [Option<Rc<ThirFn>>]),
+}
+
+impl<'c> ThirStore<'c> {
+    pub(super) fn as_slice(&self) -> &[Option<Rc<ThirFn>>] {
+        match self {
+            Self::ReadOnly(s) => s,
+            Self::Mutable(s) => s,
+        }
+    }
+
+    pub(super) fn reborrow(&mut self) -> ThirStore<'_> {
+        match self {
+            Self::ReadOnly(s) => ThirStore::ReadOnly(s),
+            Self::Mutable(s) => ThirStore::Mutable(s),
+        }
+    }
+}
+
 pub struct Mono<'c, 'a, 'e> {
     pub(crate) items: &'c Items<'a>,
     types: &'c mut Types,
-    thir: &'c [Option<ThirFn>],
+    thir: ThirStore<'c>,
     diags: &'c mut Vec<Diagnostic>,
     limits: Limits,
     ct: Option<&'e mut dyn ConstEvaluator>,
@@ -311,8 +333,11 @@ pub struct Mono<'c, 'a, 'e> {
     closure_fns: HashMap<MonoClosureKey, FnId>,
     closure_fn_queue: VecDeque<(MonoClosureKey, FnId)>,
     ensured: HashSet<TyId>,
-    fn_susp: Vec<bool>,
-    cl_susp: Vec<Vec<bool>>,
+    pub(super) seeded_fn_susp: Vec<bool>,
+    pub(super) reused_fns: Option<Vec<bool>>,
+    pub(super) fn_susp: Vec<bool>,
+    pub(super) cl_susp: Vec<Vec<bool>>,
+    pub(super) reinferring: Vec<FnRef>,
     /// Active owner scope context `(owner_fn, scope_addrs, scope_eq)` while lowering
     /// a function/closure signature or body so nested `lower_ty(TyData::Closure)`
     /// inherits the enclosing owner's scope addressing and aliasing partition.
@@ -322,18 +347,35 @@ pub struct Mono<'c, 'a, 'e> {
     pub mono_shared_hits: usize,
     /// Number of distinct generic or scope-parameterized function instances emitted.
     pub mono_distinct_instances: usize,
+    /// Number of functions whose THIR was lazily inferred on demand during monomorphization.
+    pub(crate) reinferred_roots: usize,
+    /// Number of monomorphic function/closure instances newly lowered from THIR.
+    pub(crate) rebuilt_instances: usize,
+    /// Number of queued instances that could not be lowered due to missing THIR.
+    pub(crate) missing_maps: usize,
+    /// Functions whose CFG blocks were modified by `prune_non_suspending_cancel_edges`.
+    pub(crate) pruned_cancel_fns: Vec<FnId>,
 }
 
 /// Owned pre-registered state extracted from `Mono` before running `infer_fn` on
 /// dirty functions during incremental lowering.
 pub(crate) struct MonoPreParts {
-    pub(crate) module: Module,
-    pub(crate) source_map: SourceMap,
-    pub(crate) instances: HashMap<MonoFnKey, FnId>,
-    pub(crate) adts: HashMap<(AdtRef, Vec<u32>, Vec<ScopeAddr>), AdtId>,
-    pub(crate) ensured: HashSet<TyId>,
-    pub(crate) mono_shared_hits: usize,
-    pub(crate) mono_distinct_instances: usize,
+    module: Module,
+    source_map: SourceMap,
+    instances: HashMap<MonoFnKey, FnId>,
+    queue: VecDeque<(MonoFnKey, FnId)>,
+    adts: HashMap<(AdtRef, Vec<u32>, Vec<ScopeAddr>), AdtId>,
+    unions: HashMap<Vec<TyId>, AdtId>,
+    select_outcomes: HashMap<Vec<TyId>, AdtId>,
+    dyns: HashMap<DynKey, DynId>,
+    dyn_callables: HashMap<(zil_ir::body::ClosureKind, Vec<TyId>, TyId), DynId>,
+    closures: HashMap<MonoClosureKey, ClosureId>,
+    closure_queue: VecDeque<(MonoClosureKey, ClosureId)>,
+    closure_fns: HashMap<MonoClosureKey, FnId>,
+    closure_fn_queue: VecDeque<(MonoClosureKey, FnId)>,
+    ensured: HashSet<TyId>,
+    mono_shared_hits: usize,
+    mono_distinct_instances: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -347,15 +389,44 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
     pub fn new(
         items: &'c Items<'a>,
         types: &'c mut Types,
-        thir: &'c [Option<ThirFn>],
+        thir: &'c [Option<Rc<ThirFn>>],
         diags: &'c mut Vec<Diagnostic>,
         limits: Limits,
         ct: Option<&'e mut dyn ConstEvaluator>,
     ) -> Self {
-        let (fn_susp, cl_susp) = if thir.is_empty() {
+        Self::new_with_store(
+            items,
+            types,
+            ThirStore::ReadOnly(thir),
+            Vec::new(),
+            None,
+            diags,
+            limits,
+            ct,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_with_store(
+        items: &'c Items<'a>,
+        types: &'c mut Types,
+        thir: ThirStore<'c>,
+        seeded_fn_susp: Vec<bool>,
+        reused_fns: Option<Vec<bool>>,
+        diags: &'c mut Vec<Diagnostic>,
+        limits: Limits,
+        ct: Option<&'e mut dyn ConstEvaluator>,
+    ) -> Self {
+        let (fn_susp, cl_susp) = if thir.as_slice().is_empty() {
             (Vec::new(), Vec::new())
         } else {
-            crate::infer::compute_may_suspend_for_cancel_with_seeds(items, types, thir, &[])
+            crate::infer::compute_may_suspend_for_cancel_with_seeds(
+                items,
+                types,
+                thir.as_slice(),
+                &seeded_fn_susp,
+                reused_fns.as_deref(),
+            )
         };
         Mono {
             items,
@@ -379,11 +450,18 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             closure_fns: HashMap::new(),
             closure_fn_queue: VecDeque::new(),
             ensured: HashSet::new(),
+            seeded_fn_susp,
+            reused_fns,
             fn_susp,
             cl_susp,
+            reinferring: Vec::new(),
             active_scope_ctx: None,
             mono_shared_hits: 0,
             mono_distinct_instances: 0,
+            reinferred_roots: 0,
+            rebuilt_instances: 0,
+            missing_maps: 0,
+            pruned_cancel_fns: Vec::new(),
         }
     }
 
@@ -392,7 +470,16 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             module: self.module,
             source_map: self.source_map,
             instances: self.instances,
+            queue: self.queue,
             adts: self.adts,
+            unions: self.unions,
+            select_outcomes: self.select_outcomes,
+            dyns: self.dyns,
+            dyn_callables: self.dyn_callables,
+            closures: self.closures,
+            closure_queue: self.closure_queue,
+            closure_fns: self.closure_fns,
+            closure_fn_queue: self.closure_fn_queue,
             ensured: self.ensured,
             mono_shared_hits: self.mono_shared_hits,
             mono_distinct_instances: self.mono_distinct_instances,
@@ -404,8 +491,9 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
         parts: MonoPreParts,
         items: &'c Items<'a>,
         types: &'c mut Types,
-        thir: &'c [Option<ThirFn>],
-        seeded_fn_susp: &[bool],
+        thir: &'c mut [Option<Rc<ThirFn>>],
+        seeded_fn_susp: Vec<bool>,
+        reused_fns: Vec<bool>,
         diags: &'c mut Vec<Diagnostic>,
         limits: Limits,
         ct: Option<&'e mut dyn ConstEvaluator>,
@@ -417,13 +505,14 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 items,
                 types,
                 thir,
-                seeded_fn_susp,
+                &seeded_fn_susp,
+                Some(&reused_fns),
             )
         };
         Mono {
             items,
             types,
-            thir,
+            thir: ThirStore::Mutable(thir),
             diags,
             limits,
             ct,
@@ -431,23 +520,82 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             module: parts.module,
             source_map: parts.source_map,
             instances: parts.instances,
-            queue: VecDeque::new(),
+            queue: parts.queue,
             adts: parts.adts,
-            unions: HashMap::new(),
-            select_outcomes: HashMap::new(),
-            dyns: HashMap::new(),
-            dyn_callables: HashMap::new(),
-            closures: HashMap::new(),
-            closure_queue: VecDeque::new(),
-            closure_fns: HashMap::new(),
-            closure_fn_queue: VecDeque::new(),
+            unions: parts.unions,
+            select_outcomes: parts.select_outcomes,
+            dyns: parts.dyns,
+            dyn_callables: parts.dyn_callables,
+            closures: parts.closures,
+            closure_queue: parts.closure_queue,
+            closure_fns: parts.closure_fns,
+            closure_fn_queue: parts.closure_fn_queue,
             ensured: parts.ensured,
+            seeded_fn_susp,
+            reused_fns: Some(reused_fns),
             fn_susp,
             cl_susp,
+            reinferring: Vec::new(),
             active_scope_ctx: None,
             mono_shared_hits: parts.mono_shared_hits,
             mono_distinct_instances: parts.mono_distinct_instances,
+            reinferred_roots: 0,
+            rebuilt_instances: 0,
+            missing_maps: 0,
+            pruned_cancel_fns: Vec::new(),
         }
+    }
+
+    /// Returns cached THIR for `f`, lazily running `infer_fn` on demand when
+    /// monomorphization requires a body (for example, a new scoped instantiation,
+    /// `dyn` vtable slot, closure, or opaque return) of a root or generic template
+    /// skipped during incremental inference.
+    fn ensure_thir(&mut self, f: FnRef) -> Option<Rc<ThirFn>> {
+        let idx = f.0 as usize;
+        if let Some(existing) = self.thir.as_slice().get(idx).and_then(Option::as_ref) {
+            return Some(Rc::clone(existing));
+        }
+        if !matches!(self.thir, ThirStore::Mutable(_)) || idx >= self.thir.as_slice().len() {
+            return None;
+        }
+        if self.reinferring.contains(&f) {
+            return None;
+        }
+        self.reinferring.push(f);
+        let inferred = match &mut self.thir {
+            ThirStore::Mutable(slice) => {
+                let ct_ref: Option<&mut dyn ConstEvaluator> = match &mut self.ct {
+                    Some(c) => Some(&mut **c),
+                    None => None,
+                };
+                crate::infer::infer_fn(
+                    self.items,
+                    self.types,
+                    self.diags,
+                    slice,
+                    ct_ref,
+                    self.limits,
+                    f,
+                )
+            }
+            ThirStore::ReadOnly(_) => None,
+        };
+        self.reinferring.pop();
+        let rc = Rc::new(inferred?);
+        if let ThirStore::Mutable(slice) = &mut self.thir {
+            slice[idx] = Some(Rc::clone(&rc));
+        }
+        self.reinferred_roots += 1;
+        let (fn_susp, cl_susp) = crate::infer::compute_may_suspend_for_cancel_with_seeds(
+            self.items,
+            self.types,
+            self.thir.as_slice(),
+            &self.seeded_fn_susp,
+            self.reused_fns.as_deref(),
+        );
+        self.fn_susp = fn_susp;
+        self.cl_susp = cl_susp;
+        Some(rc)
     }
 
     pub(crate) fn adt_id_pub(&mut self, adt: AdtRef, span: Span) -> Option<AdtId> {
@@ -852,7 +1000,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             }
             return Some(id);
         }
-        let thir = self.thir.get(owner.0 as usize).and_then(Option::as_ref)?;
+        let thir = self.ensure_thir(owner)?;
         let c = thir.closures.get(cid.0 as usize)?;
         let addr_len = (owner_region_count as usize).max(key.scope_addrs.len());
         let addr_specs: Vec<ScopeAddrSpec> = (0..addr_len)
@@ -961,7 +1109,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 .push(diag::limit("too many function instances", span));
             return None;
         }
-        let thir = self.thir.get(owner.0 as usize).and_then(Option::as_ref)?;
+        let thir = self.ensure_thir(owner)?;
         let c = thir.closures.get(cid.0 as usize)?;
         let addr_len = (owner_region_count as usize).max(key.scope_addrs.len());
         let addr_specs: Vec<ScopeAddrSpec> = (0..addr_len)
@@ -1048,7 +1196,8 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
         {
             while let Some((key, id)) = self.queue.pop_front() {
                 let f = key.fn_ref;
-                let Some(thir) = self.thir.get(f.0 as usize).and_then(Option::as_ref) else {
+                let Some(thir) = self.ensure_thir(f) else {
+                    self.missing_maps += 1;
                     continue;
                 };
                 let sig = self.module.functions[id.index()].sig.clone();
@@ -1058,8 +1207,8 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                     key.scope_eq.clone(),
                 ));
                 let mut b =
-                    Builder::new(self, f, thir, key.args, key.scope_addrs, key.scope_eq, sig);
-                b.function(thir);
+                    Builder::new(self, f, &thir, key.args, key.scope_addrs, key.scope_eq, sig);
+                b.function(&thir);
                 let (body, eval_rels) = b.finish();
                 self.active_scope_ctx = prev_scope_ctx;
                 let decl_span = self.items.func(f).ast.span;
@@ -1067,14 +1216,17 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                     .functions
                     .push(build_fn_source_map(id, decl_span, &body, eval_rels));
                 self.module.functions[id.index()].body = body;
+                self.rebuilt_instances += 1;
             }
             while let Some((key, def_id)) = self.closure_queue.pop_front() {
                 let owner = key.owner;
                 let cid = key.cid;
-                let Some(thir) = self.thir.get(owner.0 as usize).and_then(Option::as_ref) else {
+                let Some(thir) = self.ensure_thir(owner) else {
+                    self.missing_maps += 1;
                     continue;
                 };
                 let Some(c) = thir.closures.get(cid.0 as usize) else {
+                    self.missing_maps += 1;
                     continue;
                 };
                 let def = self
@@ -1150,14 +1302,17 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                     sig: csig,
                     body: cbody,
                 });
+                self.rebuilt_instances += 1;
             }
             while let Some((key, fn_id)) = self.closure_fn_queue.pop_front() {
                 let owner = key.owner;
                 let cid = key.cid;
-                let Some(thir) = self.thir.get(owner.0 as usize).and_then(Option::as_ref) else {
+                let Some(thir) = self.ensure_thir(owner) else {
+                    self.missing_maps += 1;
                     continue;
                 };
                 let Some(c) = thir.closures.get(cid.0 as usize) else {
+                    self.missing_maps += 1;
                     continue;
                 };
                 let sig = self.module.functions[fn_id.index()].sig.clone();
@@ -1191,6 +1346,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                     .functions
                     .push(build_fn_source_map(fn_id, decl_span, &cbody, ceval_rels));
                 self.module.functions[fn_id.index()].body = cbody;
+                self.rebuilt_instances += 1;
             }
         }
         self.prune_non_suspending_cancel_edges();
@@ -1345,6 +1501,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             if strip_blocks.is_empty() {
                 continue;
             }
+            self.pruned_cancel_fns.push(FnId::from_index(fi));
             let body = &mut self.module.functions[fi].body;
             for bi in strip_blocks {
                 if let Terminator::Call { cancel, .. } = &mut body.blocks[bi].terminator {
@@ -2043,6 +2200,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             concrete_ty,
             methods: vec![fn_id],
         });
+        self.rebuilt_instances += 1;
     }
 
     fn ensure_dyn_impl(
@@ -2166,12 +2324,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                     .iter()
                     .map(|a| self.resolve_opaque_ty_depth(*a, depth + 1))
                     .collect();
-                if let Some(concrete) = self
-                    .thir
-                    .get(owner.0 as usize)
-                    .and_then(Option::as_ref)
-                    .and_then(|t| t.opaque_return_ty)
-                {
+                if let Some(concrete) = self.ensure_thir(owner).and_then(|t| t.opaque_return_ty) {
                     let sub = self.types.subst(concrete, &resolved_args);
                     self.resolve_opaque_ty_depth(sub, depth + 1)
                 } else {
@@ -2498,11 +2651,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 owner_scope_eq,
                 ..
             } => {
-                let cid = self
-                    .thir
-                    .get(owner.0 as usize)
-                    .and_then(Option::as_ref)
-                    .and_then(|t| t.opaque_return)?;
+                let cid = self.ensure_thir(owner).and_then(|t| t.opaque_return)?;
                 let (sa, seq) = if !owner_scope_addrs.is_empty() || !owner_scope_eq.is_empty() {
                     (owner_scope_addrs, owner_scope_eq)
                 } else {
@@ -2518,13 +2667,15 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 TyKind::Closure { def, args }
             }
             TyData::OpaqueReturn { owner, owner_args } => {
-                let concrete = self
-                    .thir
-                    .get(owner.0 as usize)
-                    .and_then(Option::as_ref)
-                    .and_then(|t| t.opaque_return_ty)?;
+                let concrete = self.ensure_thir(owner).and_then(|t| t.opaque_return_ty)?;
                 let resolved = self.types.subst(concrete, &owner_args);
                 let resolved = self.resolve_opaque_ty(resolved);
+                if matches!(
+                    self.types.data(self.types.shallow(resolved)),
+                    TyData::OpaqueReturn { .. }
+                ) {
+                    return None;
+                }
                 return self.lower_ty(resolved, span);
             }
             TyData::Dyn {
