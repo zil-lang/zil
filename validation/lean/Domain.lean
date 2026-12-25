@@ -1,0 +1,37 @@
+import Lean.Elab.Command
+import Lean.Util.CollectAxioms
+import Domain.Boundaries
+import Domain.Teardown
+
+-- 在 validation/lean 中执行 lake build，工具链由 lean-toolchain 固定，无第三方依赖。
+-- 依据 ZIL-0.10 spec/scope.md §§3–5、7–10。模型使用已解析的域身份和显式借用终点。
+-- Model 给出静态规则 Check 与独立的按地址执行语义 run。via 为所有者名，none 表示经已有借用访问。
+-- 一个域共用一种指针字段布局，字段按不相交叶子建模。按域和字段保守排斥冲突，不依赖对象互异。
+-- 跨域边指向较早建立的域，活的类型依赖阻止目标域先结束。并入时存活的本段指针组成结果。
+-- Safety 证明通过静态核验的控制流在任意有限执行前缀上满足访问安全，到达终点时所有域均已回收。
+-- Borrow 证明共享借用期间的字段稳定和独占访问，Teardown 证明分步释放对保留根不可见。
+-- 对照 crates/zil-semantics/src/transfer.rs、borrow.rs。尚未证明 Rust 检查器与本演算的对应。
+-- 证明限于顺序执行。显式清理前须结束任务，用户析构体、异步调度、裸指针和 FFI 不在模型内。
+open ZIL.Domain
+
+-- Check all imported domain theorems, including private examples, on every clean build.
+open Lean in
+run_cmd do
+  let hdr := (← getEnv).header
+  let mut checked := 0
+  for name in hdr.moduleNames, mod in hdr.moduleData do
+    if (`Domain).isPrefixOf name then
+      for decl in mod.constants do
+        if decl.isTheorem then
+          for dep in ← collectAxioms decl.name do
+            unless #[`propext, `Quot.sound, `Classical.choice].contains dep do
+              throwError "Unexpected dependency {dep} in {decl.name}"
+          checked := checked + 1
+  if checked == 0 then throwError "No domain theorems checked"
+  logInfo m!"Axiom audit passed for {checked} theorem declarations"
+
+#print axioms memorySafety
+#print axioms frozen
+#print axioms teardownSafety
+#print axioms Examples.ringSafe
+#print axioms Examples.nestedSafe
