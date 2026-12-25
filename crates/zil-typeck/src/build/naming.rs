@@ -170,7 +170,7 @@ pub(super) fn build_fn_source_map(
 pub fn eval_ct_type_expr<'a>(
     items: &Items<'a>,
     types: &mut Types,
-    thir: &[Option<ThirFn>],
+    thir: &[Option<Rc<ThirFn>>],
     owner_fn: FnRef,
     locals: &[LocalInfo],
     inner: &Expr,

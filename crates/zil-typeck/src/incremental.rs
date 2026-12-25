@@ -2225,7 +2225,8 @@ fn expr_has_comptime(e: &ast::Expr) -> bool {
 
 pub(crate) struct PrevModuleIndex<'b> {
     prev_module: &'b Module,
-    prev_fn_by_name: HashMap<&'b str, FnId>,
+    /// `Some(id)` when `name` is unique in `prev_module.functions`; `None` when duplicated/ambiguous.
+    prev_fn_by_name: HashMap<&'b str, Option<FnId>>,
     prev_smap_by_fn: HashMap<FnId, &'b FunctionSourceMap>,
     prev_cert_by_fn: HashMap<FnId, &'b FunctionCertificate>,
 }
@@ -2236,9 +2237,13 @@ impl<'b> PrevModuleIndex<'b> {
         prev_source_map: &'b SourceMap,
         prev_cert: Option<&'b Certificate>,
     ) -> Self {
-        let mut prev_fn_by_name = HashMap::with_capacity(prev_module.functions.len());
+        let mut prev_fn_by_name: HashMap<&'b str, Option<FnId>> =
+            HashMap::with_capacity(prev_module.functions.len());
         for (i, f) in prev_module.functions.iter().enumerate() {
-            prev_fn_by_name.insert(f.name.as_str(), FnId::from_index(i));
+            prev_fn_by_name
+                .entry(f.name.as_str())
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(FnId::from_index(i)));
         }
         let mut prev_smap_by_fn = HashMap::with_capacity(prev_source_map.functions.len());
         for sm in &prev_source_map.functions {
@@ -2257,6 +2262,13 @@ impl<'b> PrevModuleIndex<'b> {
             prev_smap_by_fn,
             prev_cert_by_fn,
         }
+    }
+
+    pub(crate) fn has_unique_candidate(&self, fn_name: &str) -> bool {
+        let Some(Some(prev_fn_id)) = self.prev_fn_by_name.get(fn_name) else {
+            return false;
+        };
+        self.prev_smap_by_fn.contains_key(prev_fn_id)
     }
 }
 
@@ -2290,6 +2302,53 @@ pub(crate) fn body_contains_suspend(body: &Body) -> bool {
     false
 }
 
+/// Transitively closes `seeded_fn_susp` across reused root functions in `module`
+/// so a reused function with no live scopes (whose direct call has `cancel: None`)
+/// still inherits suspension from a suspending reused callee.
+pub(crate) fn close_reused_fn_suspends(
+    module: &Module,
+    root_fn_ids: &[Option<FnId>],
+    reused: &[bool],
+    seeded_fn_susp: &mut [bool],
+) {
+    let mut fn_id_to_ref: HashMap<FnId, usize> = HashMap::new();
+    for (i, id_opt) in root_fn_ids.iter().enumerate() {
+        if reused.get(i).copied().unwrap_or(false)
+            && let Some(id) = *id_opt
+        {
+            fn_id_to_ref.insert(id, i);
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (i, id_opt) in root_fn_ids.iter().enumerate() {
+            if !reused.get(i).copied().unwrap_or(false) || seeded_fn_susp[i] {
+                continue;
+            }
+            let Some(id) = *id_opt else { continue };
+            let body = &module.functions[id.index()].body;
+            let calls_susp = body.blocks.iter().any(|blk| {
+                if let Terminator::Call {
+                    callee: Callee::Direct(target),
+                    ..
+                } = &blk.terminator
+                {
+                    fn_id_to_ref
+                        .get(target)
+                        .is_some_and(|&ti| seeded_fn_susp[ti])
+                } else {
+                    false
+                }
+            });
+            if calls_susp {
+                seeded_fn_susp[i] = true;
+                changed = true;
+            }
+        }
+    }
+}
+
 /// Attempts to reuse `prev_module`'s lowered `Body`, `FunctionSourceMap`, and
 /// optional candidate `FunctionCertificate` for root function `curr_fn_id`
 /// (canonical name `fn_name`) in `mono`.
@@ -2301,12 +2360,14 @@ pub(crate) fn try_reuse_root_fn(
     prev_idx: &PrevModuleIndex<'_>,
     fn_name: &str,
     curr_fn_id: FnId,
-    curr_root_by_name: &HashMap<String, FnId>,
-    curr_adt_by_name: &HashMap<String, AdtId>,
-    curr_foreign_by_sym: &HashMap<String, ForeignId>,
+    curr_root_by_name: &HashMap<String, Option<FnId>>,
+    curr_adt_by_name: &HashMap<String, Option<AdtId>>,
+    curr_foreign_by_sym: &HashMap<String, Option<ForeignId>>,
     mono: &mut Mono<'_, '_, '_>,
 ) -> Option<Option<FunctionCertificate>> {
-    let &prev_fn_id = prev_idx.prev_fn_by_name.get(fn_name)?;
+    let &Some(prev_fn_id) = prev_idx.prev_fn_by_name.get(fn_name)? else {
+        return None;
+    };
     let prev_smap = prev_idx.prev_smap_by_fn.get(&prev_fn_id)?;
     let prev_fn = &prev_idx.prev_module.functions[prev_fn_id.index()];
     if prev_fn.body.closure.is_some() || !prev_fn.body.captures.is_empty() {
@@ -2324,6 +2385,7 @@ pub(crate) fn try_reuse_root_fn(
         ty_map: HashMap::new(),
         args_map: HashMap::new(),
         adt_verified: HashMap::new(),
+        deferred_ensure_tys: Vec::new(),
         mono,
     };
 
@@ -2348,6 +2410,11 @@ pub(crate) fn try_reuse_root_fn(
         .get(&prev_fn_id)
         .and_then(|prev_fc| remapper.remap_fn_cert(prev_fc, curr_fn_id));
 
+    // Commit transactional side effects only after signature, body, and source map succeed.
+    let deferred = std::mem::take(&mut remapper.deferred_ensure_tys);
+    for ty in deferred {
+        remapper.mono.ensure_instance_pub(ty);
+    }
     remapper.mono.module.functions[curr_fn_id.index()].body = remapped_body;
     remapper.mono.source_map.functions.push(remapped_smap);
     Some(remapped_cert)
@@ -2355,17 +2422,19 @@ pub(crate) fn try_reuse_root_fn(
 
 struct FnRemapper<'m, 'c, 'a, 'e, 'b> {
     prev: &'b Module,
-    curr_root_by_name: &'b HashMap<String, FnId>,
-    curr_adt_by_name: &'b HashMap<String, AdtId>,
-    curr_foreign_by_sym: &'b HashMap<String, ForeignId>,
+    curr_root_by_name: &'b HashMap<String, Option<FnId>>,
+    curr_adt_by_name: &'b HashMap<String, Option<AdtId>>,
+    curr_foreign_by_sym: &'b HashMap<String, Option<ForeignId>>,
     ty_map: HashMap<TyId, TyId>,
     args_map: HashMap<ArgsId, ArgsId>,
     adt_verified: HashMap<AdtId, AdtId>,
+    deferred_ensure_tys: Vec<TyId>,
     mono: &'m mut Mono<'c, 'a, 'e>,
 }
 
 impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
     fn rollback(&mut self, checkpoint_statics: usize, checkpoint_smaps: usize) {
+        self.deferred_ensure_tys.clear();
         self.mono.module.statics.truncate(checkpoint_statics);
         self.mono.source_map.functions.truncate(checkpoint_smaps);
     }
@@ -2375,7 +2444,9 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
             return Some(mapped);
         }
         let prev_def: &AdtDef = self.prev.tys.adt(prev_id);
-        let &curr_id = self.curr_adt_by_name.get(&prev_def.name)?;
+        let &Some(curr_id) = self.curr_adt_by_name.get(&prev_def.name)? else {
+            return None;
+        };
         // Tentatively insert before checking fields to handle recursive ADT references cleanly.
         self.adt_verified.insert(prev_id, curr_id);
         let curr_def = self.mono.module.tys.adt(curr_id).clone();
@@ -2383,6 +2454,10 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
             || prev_def.type_params != curr_def.type_params
             || prev_def.region_params != curr_def.region_params
             || prev_def.user_drop != curr_def.user_drop
+            || prev_def.is_linear != curr_def.is_linear
+            || prev_def.not_send != curr_def.not_send
+            || prev_def.not_share != curr_def.not_share
+            || prev_def.scope_addr != curr_def.scope_addr
             || prev_def.variants.len() != curr_def.variants.len()
         {
             self.adt_verified.remove(&prev_id);
@@ -2560,7 +2635,7 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
             }
         };
         let curr_ty = self.mono.module.tys.intern(kind);
-        self.mono.ensure_instance_pub(curr_ty);
+        self.deferred_ensure_tys.push(curr_ty);
         self.ty_map.insert(prev_ty, curr_ty);
         Some(curr_ty)
     }
@@ -2591,7 +2666,9 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
 
     fn remap_fn_id(&mut self, prev_id: FnId) -> Option<FnId> {
         let prev_fn = self.prev.functions.get(prev_id.index())?;
-        let &curr_id = self.curr_root_by_name.get(&prev_fn.name)?;
+        let &Some(curr_id) = self.curr_root_by_name.get(&prev_fn.name)? else {
+            return None;
+        };
         let remapped_sig = self.remap_fn_sig(&prev_fn.sig)?;
         if remapped_sig != self.mono.module.functions[curr_id.index()].sig {
             return None;
@@ -2601,7 +2678,9 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
 
     fn remap_foreign_id(&mut self, prev_id: ForeignId) -> Option<ForeignId> {
         let prev_f = self.prev.foreigns.get(prev_id.index())?;
-        let &curr_id = self.curr_foreign_by_sym.get(&prev_f.symbol)?;
+        let &Some(curr_id) = self.curr_foreign_by_sym.get(&prev_f.symbol)? else {
+            return None;
+        };
         let curr_f = self.mono.module.foreigns.get(curr_id.index())?.clone();
         if prev_f.abi != curr_f.abi
             || prev_f.params.len() != curr_f.params.len()
@@ -3055,9 +3134,9 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
 /// root functions and ADTs in `mono` so reused bodies can resolve callees & ADTs.
 pub(crate) struct PreRegistered {
     pub(crate) root_fn_ids: Vec<Option<FnId>>,
-    pub(crate) root_by_name: HashMap<String, FnId>,
-    pub(crate) adt_by_name: HashMap<String, AdtId>,
-    pub(crate) foreign_by_sym: HashMap<String, ForeignId>,
+    pub(crate) root_by_name: HashMap<String, Option<FnId>>,
+    pub(crate) adt_by_name: HashMap<String, Option<AdtId>>,
+    pub(crate) foreign_by_sym: HashMap<String, Option<ForeignId>>,
     pub(crate) roots: Vec<(String, FnId)>,
 }
 
@@ -3065,21 +3144,27 @@ pub(crate) fn pre_register_non_generic_items(
     mono: &mut Mono<'_, '_, '_>,
     is_ct_type: &[bool],
 ) -> PreRegistered {
-    let mut adt_by_name = HashMap::new();
+    let mut adt_by_name: HashMap<String, Option<AdtId>> = HashMap::new();
     for i in 0..mono.items.adts.len() {
         let decl = &mono.items.adts[i];
         if decl.generics.is_empty()
             && let Some(id) = mono.adt_id_pub(crate::ty::AdtRef(i as u32), Span::default())
         {
-            adt_by_name.insert(mono.module.tys.adt(id).name.clone(), id);
+            adt_by_name
+                .entry(mono.module.tys.adt(id).name.clone())
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(id));
         }
     }
-    let mut foreign_by_sym = HashMap::new();
+    let mut foreign_by_sym: HashMap<String, Option<ForeignId>> = HashMap::new();
     for (i, f) in mono.module.foreigns.iter().enumerate() {
-        foreign_by_sym.insert(f.symbol.clone(), ForeignId(i as u32));
+        foreign_by_sym
+            .entry(f.symbol.clone())
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(ForeignId(i as u32)));
     }
     let mut root_fn_ids = vec![None; mono.items.fns.len()];
-    let mut root_by_name = HashMap::new();
+    let mut root_by_name: HashMap<String, Option<FnId>> = HashMap::new();
     let mut roots = Vec::new();
     for i in 0..mono.items.fns.len() {
         let is_non_generic = mono.items.fns[i].generics.is_empty();
@@ -3092,7 +3177,10 @@ pub(crate) fn pre_register_non_generic_items(
             && let Some(id) = mono.register_root_without_queue(FnRef(i as u32), span)
         {
             root_fn_ids[i] = Some(id);
-            root_by_name.insert(name.clone(), id);
+            root_by_name
+                .entry(name.clone())
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(id));
             if role == FnRoleSpec::Normal {
                 roots.push((name, id));
             }
@@ -4314,6 +4402,166 @@ impl Show for u8 {
             h1.digest(),
             h2.digest(),
             "editing `f_499` body must transitively change `f_0`'s memoized SCC callee digest"
+        );
+    }
+
+    #[test]
+    fn prev_module_index_marks_duplicate_function_names_ambiguous() {
+        let mut m = Module::default();
+        let unit_ty = m.tys.intern(TyKind::Unit);
+        let mk_fn = |name: &str| Function {
+            name: name.to_string(),
+            sig: FnSig {
+                params: Vec::new(),
+                result: unit_ty,
+                type_params: 0,
+                region_params: 0,
+                role: FnRole::Normal,
+                resume_mode: zil_ir::body::ResumeMode::Local,
+                state_contracts: Vec::new(),
+            },
+            body: Body {
+                param_count: 0,
+                locals: Vec::new(),
+                captures: Vec::new(),
+                closure: None,
+                result: unit_ty,
+                param_env: zil_ir::body::ParamEnv::default(),
+                drop_flags: Vec::new(),
+                blocks: Vec::new(),
+            },
+        };
+        m.functions.push(mk_fn("unique_fn"));
+        m.functions.push(mk_fn("dup_fn"));
+        m.functions.push(mk_fn("dup_fn"));
+
+        let mut sm = SourceMap::default();
+        for i in 0..3 {
+            sm.functions.push(FunctionSourceMap {
+                function: FnId::from_index(i),
+                declaration: zil_base::NodeId(i as u32),
+                relations: Vec::new(),
+                spans: Vec::new(),
+            });
+        }
+
+        let idx = PrevModuleIndex::new(&m, &sm, None);
+        assert!(
+            idx.has_unique_candidate("unique_fn"),
+            "unique function with source map must be eligible"
+        );
+        assert!(
+            !idx.has_unique_candidate("dup_fn"),
+            "duplicate function names must be conservatively marked ambiguous"
+        );
+        assert!(!idx.has_unique_candidate("missing_fn"));
+    }
+
+    #[test]
+    fn incremental_lowering_lazily_reinfers_reused_root_for_dyn_slot_and_opaque_return() {
+        let lib_src = r#"
+pub trait Render {
+    fn score(self^) -> i64 with sync;
+}
+
+pub struct Card {
+    pub value: i64,
+}
+
+impl Render for Card {
+    fn score(self^) -> i64 with sync {
+        return self.value * 2;
+    }
+}
+
+pub fn make_card(v: i64) -> Card {
+    return Card { value: v };
+}
+
+pub fn hidden_card(v: i64) -> #Render {
+    return Card { value: v + 1 };
+}
+"#;
+        let app_v1 = r#"
+import lib;
+fn main() -> i32 {
+    let c = lib.make_card(10);
+    let r: dyn lib.Render^ = c^;
+    let h = lib.hidden_card(5);
+    return i32(r.score() + h.score());
+}
+"#;
+        let app_v2 = r#"
+import lib;
+fn main() -> i32 {
+    let c = lib.make_card(20);
+    let r: dyn lib.Render^ = c^;
+    let h = lib.hidden_card(7);
+    return i32(r.score() + h.score());
+}
+"#;
+        let lib_ast = parse_mod(lib_src);
+        let app1_ast = parse_mod(app_v1);
+        let app2_ast = parse_mod(app_v2);
+
+        let cold = crate::lower_program(
+            &[
+                ModuleInput {
+                    path: "lib".into(),
+                    ast: &lib_ast,
+                },
+                ModuleInput {
+                    path: "main".into(),
+                    ast: &app1_ast,
+                },
+            ],
+            crate::Limits::default(),
+            None,
+        )
+        .expect("cold lower");
+
+        let reusable: std::collections::HashSet<usize> = std::collections::HashSet::from([0usize]);
+        let inc = crate::lower_program_incremental(
+            &[
+                ModuleInput {
+                    path: "lib".into(),
+                    ast: &lib_ast,
+                },
+                ModuleInput {
+                    path: "main".into(),
+                    ast: &app2_ast,
+                },
+            ],
+            crate::Limits::default(),
+            None,
+            Some(IncrementalBaseline {
+                prev_module: &cold.module,
+                prev_source_map: &cold.source_map,
+                prev_cert: None,
+                reusable_modules: &reusable,
+            }),
+        )
+        .expect("incremental lower with dyn slot + opaque return");
+
+        assert!(
+            inc.incremental_stats.committed_roots >= 2,
+            "expected clean lib roots to commit via remapping: {:?}",
+            inc.incremental_stats
+        );
+        assert!(
+            inc.incremental_stats.reinferred_roots >= 1,
+            "expected demand-driven THIR recovery for dyn slot method on reused root: {:?}",
+            inc.incremental_stats
+        );
+        assert_eq!(
+            inc.incremental_stats.missing_maps, 0,
+            "no queued instance may lack a source map: {:?}",
+            inc.incremental_stats
+        );
+        assert_eq!(
+            inc.module.functions.len(),
+            inc.source_map.functions.len(),
+            "every emitted function must have a corresponding source map entry"
         );
     }
 }

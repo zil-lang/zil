@@ -2771,7 +2771,7 @@ fn expr_suspends_inner(
 pub(crate) fn compute_thir_unconditional_dyn_suspend(
     items: &Items<'_>,
     types: &Types,
-    thir: &[Option<ThirFn>],
+    thir: &[Option<Rc<ThirFn>>],
 ) -> Vec<bool> {
     let mut fn_susp = vec![false; thir.len()];
     let mut cl_susp: Vec<Vec<bool>> = thir
@@ -2805,7 +2805,7 @@ pub(crate) fn compute_thir_unconditional_dyn_suspend(
 pub(crate) fn compute_suspend_flags_with_seeds(
     items: &Items<'_>,
     types: &Types,
-    thir: &[Option<ThirFn>],
+    thir: &[Option<Rc<ThirFn>>],
     seeded_fn_susp: &[bool],
 ) -> (Vec<bool>, Vec<Vec<bool>>) {
     let mut fn_susp = vec![false; thir.len()];
@@ -2847,7 +2847,7 @@ pub(crate) fn compute_suspend_flags_with_seeds(
 pub(crate) fn compute_may_suspend_for_cancel_with_seeds(
     items: &Items<'_>,
     types: &Types,
-    thir: &[Option<ThirFn>],
+    thir: &[Option<Rc<ThirFn>>],
     seeded_fn_susp: &[bool],
 ) -> (Vec<bool>, Vec<Vec<bool>>) {
     fn expr_may_susp(
@@ -3093,7 +3093,7 @@ pub(crate) fn compute_may_suspend_for_cancel_with_seeds(
 pub fn check_defer_suspend_effects(
     items: &Items<'_>,
     types: &Types,
-    thir: &[Option<ThirFn>],
+    thir: &[Option<Rc<ThirFn>>],
     diags: &mut Vec<Diagnostic>,
 ) {
     check_defer_suspend_effects_with_seeds(items, types, thir, &[], diags);
@@ -3102,7 +3102,7 @@ pub fn check_defer_suspend_effects(
 pub(crate) fn check_defer_suspend_effects_with_seeds(
     items: &Items<'_>,
     types: &Types,
-    thir: &[Option<ThirFn>],
+    thir: &[Option<Rc<ThirFn>>],
     seeded_fn_susp: &[bool],
     diags: &mut Vec<Diagnostic>,
 ) {

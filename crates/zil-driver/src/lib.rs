@@ -304,6 +304,8 @@ pub struct CompileReport {
     pub reused_typeck_fns: usize,
     pub total_typeck_fns: usize,
     pub reused_cert_fns: usize,
+    pub incremental_reuse: zil_typeck::IncrementalReuseStats,
+    pub fallback_reason: Option<String>,
     pub source_files: BTreeMap<FileId, String>,
     pub async_capacity_report: Option<AsyncCapacityReport>,
 }
@@ -333,6 +335,8 @@ impl CompileReport {
             reused_typeck_fns: 0,
             total_typeck_fns: 0,
             reused_cert_fns: 0,
+            incremental_reuse: zil_typeck::IncrementalReuseStats::default(),
+            fallback_reason: None,
             source_files: BTreeMap::from([(source.file_id, source.path.clone())]),
             async_capacity_report: None,
         }
@@ -340,7 +344,7 @@ impl CompileReport {
 
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"status\":{},\"phase\":{},\"diagnostics\":[{}],\"warnings\":[{}],\"artifacts\":{{{}}},\"input_fingerprint\":{},\"seconds\":{},\"cache_hit\":{},\"commands\":[{}],\"native_codegen\":{},\"disk_cache\":{},\"query_events\":[{}],\"verification_runs\":{},\"verification_attempts\":{},\"candidate_rejections\":{},\"deployment_checks\":{},\"full_fallback_rebuilds\":{},\"prover_calls\":{},\"external_solver_invocations\":{},\"reused_typeck_fns\":{},\"total_typeck_fns\":{},\"reused_cert_fns\":{},\"source_files\":{{{}}},\"async_capacity_report\":{}}}",
+            "{{\"status\":{},\"phase\":{},\"diagnostics\":[{}],\"warnings\":[{}],\"artifacts\":{{{}}},\"input_fingerprint\":{},\"seconds\":{},\"cache_hit\":{},\"commands\":[{}],\"native_codegen\":{},\"disk_cache\":{},\"query_events\":[{}],\"verification_runs\":{},\"verification_attempts\":{},\"candidate_rejections\":{},\"deployment_checks\":{},\"full_fallback_rebuilds\":{},\"prover_calls\":{},\"external_solver_invocations\":{},\"reused_typeck_fns\":{},\"total_typeck_fns\":{},\"reused_cert_fns\":{},\"incremental_reuse\":{{\"eligible_roots\":{},\"candidate_roots\":{},\"committed_roots\":{},\"reinferred_roots\":{},\"rebuilt_instances\":{},\"remapped_instances\":{},\"missing_maps\":{}}},\"fallback_reason\":{},\"source_files\":{{{}}},\"async_capacity_report\":{}}}",
             json_string(self.status.as_str()),
             json_string(self.phase.as_str()),
             self.diagnostics
@@ -400,6 +404,16 @@ impl CompileReport {
             self.reused_typeck_fns,
             self.total_typeck_fns,
             self.reused_cert_fns,
+            self.incremental_reuse.eligible_roots,
+            self.incremental_reuse.candidate_roots,
+            self.incremental_reuse.committed_roots,
+            self.incremental_reuse.reinferred_roots,
+            self.incremental_reuse.rebuilt_instances,
+            self.incremental_reuse.remapped_instances,
+            self.incremental_reuse.missing_maps,
+            self.fallback_reason
+                .as_deref()
+                .map_or_else(|| "null".into(), json_string),
             self.source_files
                 .iter()
                 .map(|(file, path)| format!(
@@ -634,6 +648,8 @@ impl CompilationSession {
                     reused_typeck_fns: 0,
                     total_typeck_fns: 0,
                     reused_cert_fns: 0,
+                    incremental_reuse: zil_typeck::IncrementalReuseStats::default(),
+                    fallback_reason: None,
                     source_files: BTreeMap::from([(
                         FileId(0),
                         path.to_string_lossy().into_owned(),
@@ -686,6 +702,8 @@ impl CompilationSession {
                     reused_typeck_fns: 0,
                     total_typeck_fns: 0,
                     reused_cert_fns: 0,
+                    incremental_reuse: zil_typeck::IncrementalReuseStats::default(),
+                    fallback_reason: None,
                     source_files: BTreeMap::from([(
                         FileId(0),
                         path.to_string_lossy().into_owned(),
@@ -1395,6 +1413,8 @@ impl CompilationSession {
                         Err(_) => {
                             report.candidate_rejections += 1;
                             report.full_fallback_rebuilds += 1;
+                            report.fallback_reason =
+                                Some("cached_candidate_check_rejected".to_string());
                             semantic_cache_poisoned = true;
                             if let Ok(mut g) = self.fn_cert_cache.write() {
                                 g.clear();
@@ -1417,6 +1437,7 @@ impl CompilationSession {
                 } else {
                     report.candidate_rejections += 1;
                     report.full_fallback_rebuilds += 1;
+                    report.fallback_reason = Some("cached_candidate_fidelity_rejected".to_string());
                     semantic_cache_poisoned = true;
                     if let Ok(mut g) = self.fn_cert_cache.write() {
                         g.clear();
@@ -1533,20 +1554,26 @@ impl CompilationSession {
                                 l
                             }
                             Err(_) => {
-                                // Fail-closed: if incremental lowering errored, purge baseline
-                                // and run full fresh `lower_program` for exact diagnostics.
-                                report.candidate_rejections += 1;
-                                report.full_fallback_rebuilds += 1;
-                                self.semantic_snapshots
-                                    .retain(|s| s.scope_key != inc_scope_key);
-                                if let Some(dir) = options.semantic_cache.as_deref() {
-                                    semantic_cache::remove_disk_incremental_baseline(
-                                        dir,
-                                        inc_scope_key,
-                                    );
-                                }
+                                // Fail-closed: run a fresh `lower_program` for exact diagnostics.
+                                // Only treat this as an incremental candidate rejection (and purge
+                                // the baseline) when the fresh build succeeds; genuine user type
+                                // errors must NOT destroy a valid baseline.
                                 match lower_program(&mod_inputs, typeck_limits, Some(&mut ct)) {
-                                    Ok(l) => l,
+                                    Ok(l) => {
+                                        report.candidate_rejections += 1;
+                                        report.full_fallback_rebuilds += 1;
+                                        report.fallback_reason =
+                                            Some("incremental_typeck_error".to_string());
+                                        self.semantic_snapshots
+                                            .retain(|s| s.scope_key != inc_scope_key);
+                                        if let Some(dir) = options.semantic_cache.as_deref() {
+                                            semantic_cache::remove_disk_incremental_baseline(
+                                                dir,
+                                                inc_scope_key,
+                                            );
+                                        }
+                                        l
+                                    }
                                     Err(diags) => {
                                         report.phase = Phase::Types;
                                         report.status = highest_category(&diags);
@@ -1585,6 +1612,7 @@ impl CompilationSession {
             if options.stop_after <= Stage::Types {
                 report.reused_typeck_fns = lowered.reused_fns;
                 report.total_typeck_fns = lowered.total_root_fns;
+                report.incremental_reuse = lowered.incremental_stats;
                 report.phase = Phase::Types;
                 report.seconds = start.elapsed().as_secs_f64();
                 return FrontendResult::Stopped(report);
@@ -1598,6 +1626,7 @@ impl CompilationSession {
                     used_incremental = false;
                     report.candidate_rejections += 1;
                     report.full_fallback_rebuilds += 1;
+                    report.fallback_reason = Some(format!("fidelity_mismatch:{:?}", e.reason));
                     self.semantic_snapshots
                         .retain(|s| s.scope_key != inc_scope_key);
                     if let Some(dir) = options.semantic_cache.as_deref() {
@@ -1671,14 +1700,6 @@ impl CompilationSession {
                 Err(e) => {
                     if used_incremental {
                         used_incremental = false;
-                        report.candidate_rejections += 1;
-                        report.full_fallback_rebuilds += 1;
-                        cert_cache.purge_all();
-                        self.semantic_snapshots
-                            .retain(|s| s.scope_key != inc_scope_key);
-                        if let Some(dir) = options.semantic_cache.as_deref() {
-                            semantic_cache::remove_disk_incremental_baseline(dir, inc_scope_key);
-                        }
                         lowered = match lower_program(&mod_inputs, typeck_limits, Some(&mut ct)) {
                             Ok(l) => l,
                             Err(diags) => {
@@ -1714,8 +1735,27 @@ impl CompilationSession {
                                 steps: analysis_steps,
                             },
                         ) {
-                            Ok(fresh_cert) => (fresh_cert, 0),
+                            Ok(fresh_cert) => {
+                                // Fresh build solved cleanly while the incremental candidate failed:
+                                // purge the defective baseline and record the fallback.
+                                report.candidate_rejections += 1;
+                                report.full_fallback_rebuilds += 1;
+                                report.fallback_reason =
+                                    Some("solver_rejected_incremental".to_string());
+                                cert_cache.purge_all();
+                                self.semantic_snapshots
+                                    .retain(|s| s.scope_key != inc_scope_key);
+                                if let Some(dir) = options.semantic_cache.as_deref() {
+                                    semantic_cache::remove_disk_incremental_baseline(
+                                        dir,
+                                        inc_scope_key,
+                                    );
+                                }
+                                (fresh_cert, 0)
+                            }
                             Err(se) => {
+                                // Genuine safety rejection on the user's edited program; preserve
+                                // the previous verified baseline so fixing the error still reuses it.
                                 report.phase = Phase::Analyze;
                                 report.status = ResultCategory::SafeReject;
                                 report.diagnostics.push(Diagnostic::error(
@@ -1747,6 +1787,7 @@ impl CompilationSession {
                 report.reused_typeck_fns = lowered.reused_fns;
                 report.total_typeck_fns = lowered.total_root_fns;
                 report.reused_cert_fns = cert_hits;
+                report.incremental_reuse = lowered.incremental_stats;
                 report.phase = Phase::Analyze;
                 report.seconds = start.elapsed().as_secs_f64();
                 return FrontendResult::Stopped(report);
@@ -1771,18 +1812,8 @@ impl CompilationSession {
                 }
                 Err(e) => {
                     if let Some(fallback_mod) = lowered_for_fallback {
-                        report.candidate_rejections += 1;
                         cert_cache.purge_all();
-                        let fresh_mod = if used_incremental {
-                            report.full_fallback_rebuilds += 1;
-                            self.semantic_snapshots
-                                .retain(|s| s.scope_key != inc_scope_key);
-                            if let Some(dir) = options.semantic_cache.as_deref() {
-                                semantic_cache::remove_disk_incremental_baseline(
-                                    dir,
-                                    inc_scope_key,
-                                );
-                            }
+                        let (fresh_mod, fresh_meta) = if used_incremental {
                             let fresh =
                                 match lower_program(&mod_inputs, typeck_limits, Some(&mut ct)) {
                                     Ok(l) => l,
@@ -1813,12 +1844,16 @@ impl CompilationSession {
                                 report.seconds = start.elapsed().as_secs_f64();
                                 return FrontendResult::Stopped(report);
                             }
-                            lowered.source_map = fresh.source_map;
-                            lowered.reused_fns = 0;
-                            lowered.total_root_fns = fresh.total_root_fns;
-                            fresh.module
+                            (
+                                fresh.module,
+                                Some((
+                                    fresh.source_map,
+                                    fresh.total_root_fns,
+                                    fresh.incremental_stats,
+                                )),
+                            )
                         } else {
-                            fallback_mod
+                            (fallback_mod, None)
                         };
                         cert_hits = 0;
                         match solve_module(
@@ -1838,6 +1873,29 @@ impl CompilationSession {
                                     },
                                 ) {
                                     Ok(v) => {
+                                        report.candidate_rejections += 1;
+                                        if let Some((fresh_smap, fresh_total, fresh_stats)) =
+                                            fresh_meta
+                                        {
+                                            report.full_fallback_rebuilds += 1;
+                                            report.fallback_reason =
+                                                Some("checker_rejected_incremental".to_string());
+                                            self.semantic_snapshots
+                                                .retain(|s| s.scope_key != inc_scope_key);
+                                            if let Some(dir) = options.semantic_cache.as_deref() {
+                                                semantic_cache::remove_disk_incremental_baseline(
+                                                    dir,
+                                                    inc_scope_key,
+                                                );
+                                            }
+                                            lowered.source_map = fresh_smap;
+                                            lowered.reused_fns = 0;
+                                            lowered.total_root_fns = fresh_total;
+                                            lowered.incremental_stats = fresh_stats;
+                                        } else {
+                                            report.fallback_reason =
+                                                Some("cert_cache_rejected".to_string());
+                                        }
                                         report.verification_runs += 1;
                                         v
                                     }
@@ -1886,6 +1944,7 @@ impl CompilationSession {
             report.reused_typeck_fns = lowered.reused_fns;
             report.total_typeck_fns = lowered.total_root_fns;
             report.reused_cert_fns = cert_hits;
+            report.incremental_reuse = lowered.incremental_stats;
             if lowered.reused_fns > 0 {
                 report.cache_hit = true;
             }
@@ -2409,6 +2468,8 @@ pub fn compile_project(project: &ProjectSources, options: &CompileOptions) -> Co
             reused_typeck_fns: 0,
             total_typeck_fns: 0,
             reused_cert_fns: 0,
+            incremental_reuse: zil_typeck::IncrementalReuseStats::default(),
+            fallback_reason: None,
             source_files: BTreeMap::new(),
             async_capacity_report: None,
         };

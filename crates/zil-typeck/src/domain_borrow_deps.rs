@@ -4514,7 +4514,7 @@ impl ProgramDomainBorrowAnalysis {
     pub(crate) fn compute(
         items: &Items<'_>,
         types: &Types,
-        thir_fns: &[Option<ThirFn>],
+        thir_fns: &[Option<std::rc::Rc<ThirFn>>],
         summaries: &[ModuleSuspendSummary],
         fn_uncond_susp: &[bool],
         cl_may_susp: &[Vec<bool>],

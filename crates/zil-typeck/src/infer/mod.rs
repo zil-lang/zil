@@ -7,6 +7,7 @@
 //! need closed types (operator domains, literal ranges, bounds).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::diag;
 use crate::items::{
@@ -120,7 +121,7 @@ pub struct FnCx<'c, 'a, 'e> {
     items: &'c Items<'a>,
     types: &'c mut Types,
     diags: &'c mut Vec<Diagnostic>,
-    completed_thir: &'c [Option<ThirFn>],
+    completed_thir: &'c [Option<Rc<ThirFn>>],
     ct: Option<&'e mut dyn crate::ConstEvaluator>,
     limits: crate::build::Limits,
     fn_ref: FnRef,
@@ -233,7 +234,7 @@ pub fn infer_fn<'a>(
     items: &Items<'a>,
     types: &mut Types,
     diags: &mut Vec<Diagnostic>,
-    completed_thir: &[Option<ThirFn>],
+    completed_thir: &[Option<Rc<ThirFn>>],
     ct: Option<&mut dyn crate::ConstEvaluator>,
     limits: crate::build::Limits,
     f: FnRef,
@@ -3143,7 +3144,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
 pub(crate) fn check_opaque_return_cycles(
     items: &Items<'_>,
     types: &Types,
-    thir: &[Option<ThirFn>],
+    thir: &[Option<Rc<ThirFn>>],
     diags: &mut Vec<Diagnostic>,
 ) {
     fn collect_opaque_deps(
@@ -3301,7 +3302,7 @@ pub(crate) fn check_opaque_return_cycles(
         u: usize,
         items: &Items<'_>,
         types: &Types,
-        thir: &[Option<ThirFn>],
+        thir: &[Option<Rc<ThirFn>>],
         state: &mut [u8],
         reported: &mut [bool],
         diags: &mut Vec<Diagnostic>,
