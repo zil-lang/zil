@@ -1,7 +1,7 @@
 import Domain.Relative
 import Domain.Client
 
--- Fork with a fixed set of loans, join before resuming the parent.
+-- Fork with fixed loans or a guarded pair of roots, join before resuming the parent.
 -- Workers can observe fields and install edges. They do not retain new roots.
 namespace ZIL.Domain.Parallel
 open Extension
@@ -20,18 +20,40 @@ def Assigned (o : Assignment) (q : Watch) (e : Touch) :=
   ∃ g, q e.x = some g ∧ g.hits e.f ∧ (e.write = true → g.write = true) ∧
     (g.write = true → o e.x = e.task)
 
-def Allowed (L : Layout) (c : Ctx) (o : Assignment) (e : Touch) :=
-  Assigned o (observe c) e ∧
-  if e.write then Check L c (.store none e.x e.f e.value) (fun _ => c)
-  else ∃ d, Access L c e.x d e.f false none
+-- A built-in identity test applies to two current register contents only.
+def distinct (s : Flat) (x y : Reg) : Bool :=
+  match s.reg x, s.reg y with
+  | some a, some b => a != b
+  | _, _ => false
 
-variable {L : Layout} {c : Ctx} {o : Assignment} {x y : Touch} {a : Addr}
+inductive Dispatch where
+  | loans (o : Assignment)
+  | split (owner x y : Reg)
+
+def Dispatch.enabled (s : Flat) : Dispatch → Prop
+  | .loans _ => True
+  | .split _ x y => distinct s x y = true
+
+def Dispatch.via : Dispatch → Option Reg
+  | .loans _ => none
+  | .split owner _ _ => some owner
+
+def route (q : Watch) (e : Touch) : Dispatch → Prop
+  | .loans o => Assigned o q e
+  | .split _ x y => (e.task = 0 ∧ e.x = x) ∨ (e.task = 1 ∧ e.x = y)
+
+def Allowed (L : Layout) (c : Ctx) (o : Dispatch) (e : Touch) :=
+  route (observe c) e o ∧
+  if e.write then Check L c (.store o.via e.x e.f e.value) (fun _ => c)
+  else ∃ d, Access L c e.x d e.f false o.via
+
+variable {L : Layout} {o : Dispatch} {x y : Touch} {a : Addr}
 variable {H : Host} {s u v : State H} {t : Static H} {m : Mem}
 
 def act (s : State H) (e : Touch) :=
   if e.write then execute s (.graph (.store e.x e.f e.value)) else s
 
-inductive Interleave (L : Layout) (c : Ctx) (o : Assignment) (s : State H) : State H → Prop
+inductive Interleave (L : Layout) (c : Ctx) (o : Dispatch) (s : State H) : State H → Prop
   | start : Interleave L c o s s
   | step {u e} (pre : Interleave L c o s u) (ok : Allowed L c o e) :
       Interleave L c o s (act u e)
@@ -55,26 +77,37 @@ theorem stable (i : Match L t s m) (run : Interleave L t.ctx o s u) :
       exact ⟨reg, n, sim⟩
 
 -- Compare actions even at different prefixes, on concrete addresses and leaf fields.
-theorem noRace (i : Match L t s m) (p : Interleave L t.ctx o s u) (r : Interleave L t.ctx o s v)
+theorem noRace (i : Match L t s m) (enabled : o.enabled s.graph)
+    (p : Interleave L t.ctx o s u) (r : Interleave L t.ctx o s v)
     (one : Allowed L t.ctx o x) (two : Allowed L t.ctx o y) (tasks : x.task ≠ y.task)
     (field : x.f = y.f) (rx : u.graph.reg x.x = some a) (ry : v.graph.reg y.x = some a) :
     x.write = false ∧ y.write = false := by
-  rw [(stable i p).1, i.rep] at rx
-  rw [(stable i r).1, i.rep] at ry
-  obtain ⟨g, gx, fx, wx, ox⟩ := one.1
-  obtain ⟨h, hy, fy, wy, oy⟩ := two.1
-  rw [field] at fx
-  have shared : g.write = false ∧ h.write = false := by
-    by_cases eq : x.x = y.x
-    · rw [eq, hy] at gx
-      cases gx
-      rw [eq] at ox
-      have ro := Bool.eq_false_iff.mpr (fun w => tasks ((ox w).symm.trans (oy w)))
-      exact ⟨ro, ro⟩
-    · exact (rawAlias i.inv).2 _ _ _ _ _ _ eq gx hy rx ry fx fy
-  simp [shared.1] at wx
-  simp [shared.2] at wy
-  exact ⟨wx, wy⟩
+  rw [(stable i p).1] at rx
+  rw [(stable i r).1] at ry
+  cases o with
+  | split owner l rr =>
+    change distinct s.graph l rr = true at enabled
+    rcases one.1 with ⟨tx, xx⟩ | ⟨tx, xx⟩ <;> rcases two.1 with ⟨ty, yy⟩ | ⟨ty, yy⟩
+    · exact (tasks (tx.trans ty.symm)).elim
+    · rw [xx] at rx; rw [yy] at ry; simp [distinct, rx, ry] at enabled
+    · rw [xx] at rx; rw [yy] at ry; simp [distinct, rx, ry] at enabled
+    · exact (tasks (tx.trans ty.symm)).elim
+  | loans o =>
+    rw [i.rep] at rx ry
+    obtain ⟨g, gx, fx, wx, ox⟩ := one.1
+    obtain ⟨h, hy, fy, wy, oy⟩ := two.1
+    rw [field] at fx
+    have shared : g.write = false ∧ h.write = false := by
+      by_cases eq : x.x = y.x
+      · rw [eq, hy] at gx
+        cases gx
+        rw [eq] at ox
+        have ro := Bool.eq_false_iff.mpr (fun w => tasks ((ox w).symm.trans (oy w)))
+        exact ⟨ro, ro⟩
+      · exact (rawAlias i.inv).2 _ _ _ _ _ _ eq gx hy rx ry fx fy
+    simp [shared.1] at wx
+    simp [shared.2] at wy
+    exact ⟨wx, wy⟩
 
 def ReadyAt (s : State H) (q : Watch) (e : Touch) :=
   if e.write then NoFault s.graph q (.store e.x e.f e.value)
@@ -102,7 +135,7 @@ theorem workerReady (i : Match L t s m) (ok : Allowed L t.ctx o x) :
 -- the parent's next-step guarantee, including the state of both boundary tables.
 theorem parallelSafety {src : Program (Source H)} {cert : Cert H} {past pc}
     (h : BaseSound H) (checked : Extension.Verified L src cert)
-    (toFork : Runs (emit src) past pc s) (owner : Assignment) :
+    (toFork : Runs (emit src) past pc s) (owner : Dispatch) (enabled : owner.enabled s.graph) :
     ∃ ctx, observe ctx = audit src past ∧
       (∀ u, Interleave L ctx owner s u →
         Extension.Safe (emit src) pc u (audit src past) ∧
@@ -112,7 +145,7 @@ theorem parallelSafety {src : Program (Source H)} {cert : Cert H} {past pc}
         u.graph.reg x.x = some a → v.graph.reg y.x = some a →
         x.write = false ∧ y.write = false := by
   obtain ⟨t, m, typed, sim, q⟩ := simulate h checked toFork
-  refine ⟨t.ctx, q.symm, ?_, fun _ _ _ _ _ => noRace sim⟩
+  refine ⟨t.ctx, q.symm, ?_, fun _ _ _ _ _ => noRace sim enabled⟩
   intro u workers
   obtain ⟨_, _, joined⟩ := stable sim workers
   rw [q]
@@ -132,7 +165,7 @@ def right : Touch := ⟨2,2,1,true,some 0⟩
 -- Two tasks write self-edges to disjoint fields of the same node.
 theorem disjointWrites :
     (∃ m, Match Examples.graph {Extension.initial localHost with ctx := splitCtx} (eval setup) m) ∧
-    Interleave Examples.graph splitCtx id (eval setup) (act (act (eval setup) left) right) ∧
+    Interleave Examples.graph splitCtx (.loans id) (eval setup) (act (act (eval setup) left) right) ∧
     (act (act (eval setup) left) right).graph.load 0 0 = some 7 ∧
     (act (act (eval setup) left) right).graph.load 0 1 = some 7 ∧
     ¬ Assigned id (observe splitCtx) {left with task := 2} := by
@@ -167,6 +200,37 @@ theorem disjointWrites :
         (by rintro _ h; cases h; rfl) (fun _ => Nat.le_refl _)⟩
   · rintro ⟨g, _, _, w, owned⟩
     exact absurd (show 1 = 2 from owned (w rfl)) (by decide)
+
+def pair : List A := [.graph (.enter 0 0), .graph (.place 0 0 0 7), .graph (.place 0 0 1 8)]
+def pairCtx := ((start.openAt 0).bind 0 (some (ptr 0))).bind 1 (some (ptr 0))
+def point (task : Nat) : Touch := ⟨task, task, 0, true, some 0⟩
+def joined := act (act (eval pair) (point 0)) (point 1)
+
+-- Two nodes, same field, same domain, different addresses. Both now point to slot 7.
+-- The two loaded handles do not inherit the separation of their sources.
+theorem guardedWrites :
+    (∃ m, Match Examples.graph {Extension.initial localHost with ctx := pairCtx} (eval pair) m) ∧
+    (Dispatch.split 0 0 1).enabled (eval pair).graph ∧
+    Interleave Examples.graph pairCtx (.split 0 0 1) (eval pair) joined ∧
+    distinct joined.graph 0 1 = true ∧
+    let afterLoads := exec (exec joined.graph (.load 0 0 2)) (.load 1 0 3)
+    afterLoads.reg 2 = some 7 ∧ afterLoads.reg 3 = some 7 ∧
+    ¬ (Dispatch.split 0 2 3).enabled afterLoads := by
+  have guard : CanHold Examples.graph pairCtx ⟨0, some ⟨some 0, true⟩⟩ := by
+    intro x t h
+    simp only [pairCtx, Ctx.bind, Ctx.openAt, start, put] at h
+    repeat' split at h
+    all_goals first | contradiction | (cases h; simp [ptr, Compatible])
+  refine ⟨?_, rfl, .step (.step .start ?_) ?_, rfl, rfl, rfl, by change ¬ (false = true); decide⟩
+  · have i := beginMatch localSound Examples.graph
+    have j := graphStep i (.enter 0 (by simp [Ctx.free, Extension.initial, start]) (by simp [Examples.graph]))
+      (by simp [PreserveRoots, Extension.initial])
+    have k := graphStep j (.place 0 0 0 7 rfl rfl) (by simp [PreserveRoots, Extension.initial])
+    exact ⟨_, graphStep k (.place 0 0 1 8 rfl rfl) (by simp [PreserveRoots, Extension.initial])⟩
+  · exact ⟨.inl ⟨rfl,rfl⟩, Check.store 0 0 0 (some 0) (.direct 0 rfl rfl guard)
+      (by rintro _ h; cases h; rfl) (fun _ => Nat.le_refl _)⟩
+  · exact ⟨.inr ⟨rfl,rfl⟩, Check.store 1 0 0 (some 0) (.direct 0 rfl rfl guard)
+      (by rintro _ h; cases h; rfl) (fun _ => Nat.le_refl _)⟩
 
 end Example
 end ZIL.Domain.Parallel

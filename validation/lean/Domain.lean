@@ -19,6 +19,7 @@ import Domain.Compact
 -- Decision.Backend.compilerSafety 由直线域程序的自动核验成功推出目标安全。两条可空后继均须通过。
 -- 对照 crates/zil-semantics/src/transfer.rs、borrow.rs。尚未证明 Rust 检查器与本演算的对应。
 -- Parallel 证明固定借用集合下的读写交错无冲突，子任务结束后父程序可恢复。
+-- 内建不等判断允许按两个稳定根拆分写权。跟随边后必须重新判断目标是否分离。
 -- 显式清理前须结束任务。用户析构体、异步调度、裸指针和 FFI 不在模型内。
 -- Compact 单独核验紧凑偏移计算，保留基址、分配器实现和 LLVM 降低仍需独立验证。
 open ZIL.Domain
@@ -41,6 +42,7 @@ run_cmd do
 
 #print axioms Parallel.parallelSafety
 #print axioms Parallel.Example.disjointWrites
+#print axioms Parallel.Example.guardedWrites
 #print axioms Decision.Backend.compilerSafety
 #print axioms Decision.ringCompiledSafe
 #print axioms Decision.rejected
