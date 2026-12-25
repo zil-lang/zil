@@ -101,6 +101,8 @@ pub struct LoanTable {
     region_count: u32,
     loans: Vec<Option<Loan>>,
     by_origin: std::collections::HashMap<OpLocation, usize>,
+    // Trailing pseudo-loans mark task-returned keys without keeping the pool borrowed.
+    task_keys: Vec<OpLocation>,
     /// Per-local bitset of loan ids whose `place.root == PlaceRoot::Local(l)`.
     loans_by_local: Vec<BitSet>,
     /// Per-local bitset of anchored loan ids whose `place.root == PlaceRoot::Local(l)`.
@@ -422,11 +424,28 @@ impl LoanTable {
             region_count = region_count.max(r + 1);
         }
         let mut loans = vec![None; 1 + region_count as usize];
+        let mut task_keys = Vec::new();
         let mut reservations = Vec::new();
         let mut activations = std::collections::HashMap::new();
         let cx = body.cx(tys);
         let uses = std::cell::LazyCell::new(|| ReceiverUses::new(body));
         for (b, block) in body.blocks.iter().enumerate() {
+            if let Terminator::Call {
+                callee: Callee::Intrinsic(zil_ir::body::IntrinsicOp::TaskWait),
+                dest,
+                ..
+            } = &block.terminator
+                && let Ok(t) = type_place(dest, &cx)
+                && matches!(
+                    tys.get(t.ty()),
+                    Some(TyKind::Opaque(zil_ir::body::OpaqueTy::PoolKey { .. }))
+                )
+            {
+                task_keys.push(OpLocation {
+                    block: zil_ir::body::BlockId::from_index(b),
+                    instruction: None,
+                });
+            }
             let forwarded = std::cell::LazyCell::new(|| task_receiver(block, sigs, &uses));
             for (i, inst) in block.instructions.iter().enumerate() {
                 let (dest_place, value) = match &inst.kind {
@@ -635,10 +654,15 @@ impl LoanTable {
                 reservation.field_mask = Some(fields.clone());
             }
         }
+        let first_key = loans.len();
+        loans.resize(first_key + task_keys.len(), None);
         let loan_len = loans.len();
         let mut by_origin = std::collections::HashMap::with_capacity(
             loan_len.saturating_sub(1 + region_count as usize),
         );
+        for (i, &origin) in task_keys.iter().enumerate() {
+            by_origin.insert(origin, first_key + i);
+        }
         let mut loans_by_local = vec![BitSet::new(loan_len); body.locals.len()];
         let mut anchored_loans_by_local = vec![BitSet::new(loan_len); body.locals.len()];
         let mut scope_slot_loans = BitSet::new(loan_len);
@@ -679,6 +703,7 @@ impl LoanTable {
             region_count,
             loans,
             by_origin,
+            task_keys,
             loans_by_local,
             anchored_loans_by_local,
             loans_by_capture,
@@ -733,7 +758,14 @@ impl LoanTable {
             LoanOrigin::At(at) => self.by_origin.get(&at).copied(),
         }
     }
+    pub(crate) fn task_key_origin(&self, id: usize) -> Option<OpLocation> {
+        let i = id.checked_sub(self.loans.len() - self.task_keys.len())?;
+        self.task_keys.get(i).copied()
+    }
     pub fn origin(&self, id: usize) -> LoanOrigin {
+        if let Some(at) = self.task_key_origin(id) {
+            return LoanOrigin::At(at);
+        }
         if let Some(r) = self.loan_region(id) {
             return LoanOrigin::Region(r);
         }

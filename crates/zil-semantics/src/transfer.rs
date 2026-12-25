@@ -1437,8 +1437,13 @@ impl<'a> Kernel<'a> {
                         (Some(pid), Some(kid)) => {
                             pid != kid && !self.checked_pool_captures(pid, kid)
                         }
-                        _ => call_arg1_local
-                            .is_some_and(|k| state.carries.of(k).contains(crate::loans::EXTERNAL)),
+                        _ => call_arg1_local.is_some_and(|k| {
+                            state
+                                .carries
+                                .of(k)
+                                .iter()
+                                .any(|id| self.loans.task_key_origin(id).is_some())
+                        }),
                     }
                 {
                     return Err(fail(Self::pool_mismatch()));
@@ -1488,8 +1493,13 @@ impl<'a> Kernel<'a> {
                 && let Some(Operand::Move(task) | Operand::Copy(task)) = args.first()
             {
                 key_result = state.scope_owners.get(task).copied();
-                // Carry the external key identity through joins without keeping the task's exclusive loan.
-                flows.ret_loans = self.external();
+                // A join may erase the pool identity, but it must retain the key's origin.
+                let id = self
+                    .loans
+                    .created_at(at)
+                    .ok_or_else(|| fail(Self::pool_mismatch()))?;
+                flows.ret_loans = crate::state::BitSet::new(self.loans.len());
+                flows.ret_loans.insert(id);
             }
         }
         self.check_store_mutation_conflict(&state, term, at)
