@@ -929,7 +929,7 @@ pub(super) fn callee_param_written_fields(
                     && let Some(dl) = dest.as_local()
                 {
                     match value {
-                        Rvalue::Ref { place, .. } => {
+                        Rvalue::Ref { place, .. } | Rvalue::AddrOf { place, .. } => {
                             if let PlaceRoot::Local(base) = place.root
                                 && base_aliases.contains(&base)
                             {
@@ -940,7 +940,15 @@ pub(super) fn callee_param_written_fields(
                                 }
                             }
                         }
-                        Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) => {
+                        Rvalue::Use(Operand::Copy(p) | Operand::Move(p))
+                        | Rvalue::PtrCast {
+                            operand: Operand::Copy(p) | Operand::Move(p),
+                            ..
+                        }
+                        | Rvalue::PtrAdd {
+                            ptr: Operand::Copy(p) | Operand::Move(p),
+                            ..
+                        } => {
                             if let Some(sl) = p.as_local() {
                                 if base_aliases.contains(&sl) {
                                     base_aliases.insert(dl);
@@ -958,6 +966,18 @@ pub(super) fn callee_param_written_fields(
             break;
         }
     }
+
+    let local_is_shared_ref = |loc: Local| -> bool {
+        callee_fn.body.locals.get(loc.index()).is_some_and(|d| {
+            matches!(
+                ir.tys.get(d.ty),
+                Some(zil_ir::body::TyKind::Ref {
+                    mutability: zil_ir::body::Mutability::Shared,
+                    ..
+                })
+            )
+        })
+    };
 
     let mut written: BTreeSet<FieldIdx> = BTreeSet::new();
     let record_place_write =
@@ -1029,6 +1049,9 @@ pub(super) fn callee_param_written_fields(
                         if let Operand::Copy(p) | Operand::Move(p) = arg
                             && let PlaceRoot::Local(base) = p.root
                         {
+                            if p.projections.is_empty() && local_is_shared_ref(base) {
+                                continue;
+                            }
                             if base_aliases.contains(&base) {
                                 if let Some(fi) = first_field_proj(p) {
                                     written.insert(fi);
@@ -1052,10 +1075,14 @@ pub(super) fn callee_param_written_fields(
                 | Callee::Indirect(_)
                 | Callee::Closure { .. }
                 | Callee::Intrinsic(_) => {
+                    let is_foreign = matches!(callee, Callee::Foreign(_));
                     for a in args {
                         if let Operand::Copy(p) | Operand::Move(p) = a
                             && let PlaceRoot::Local(b) = p.root
                         {
+                            if !is_foreign && p.projections.is_empty() && local_is_shared_ref(b) {
+                                continue;
+                            }
                             if base_aliases.contains(&b) {
                                 return None;
                             }

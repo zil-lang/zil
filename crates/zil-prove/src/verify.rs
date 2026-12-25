@@ -214,6 +214,32 @@ pub(crate) fn resolve_ir_function<'a>(
                 names.join(", ")
             ));
         }
+        // Module-scoped unique method match: a `#spec method` written inside module `m` is
+        // qualified to `m.method`, while Body IR names methods `m.Type.method`. Match ONLY
+        // within the exact module prefix (`segs[..n-1] == t_refs[..n-1]`) and fail on ambiguity.
+        let mod_prefix = &t_refs[..t_refs.len() - 1];
+        let leaf = t_refs[t_refs.len() - 1];
+        let mod_method: Vec<(usize, &Function)> = ir
+            .functions
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| {
+                let segs = split_path_segments(&f.name);
+                segs.len() == t_refs.len() + 1
+                    && &segs[..mod_prefix.len()] == mod_prefix
+                    && segs.last().copied() == Some(leaf)
+            })
+            .collect();
+        if mod_method.len() == 1 {
+            return Ok(mod_method[0]);
+        }
+        if mod_method.len() > 1 {
+            let names: Vec<&str> = mod_method.iter().map(|(_, f)| f.name.as_str()).collect();
+            return Err(format!(
+                "ambiguous module-qualified `#spec {target_str}` matches multiple methods: {}",
+                names.join(", ")
+            ));
+        }
         return Err(format!(
             "qualified `#spec {target_str}` not found in Body IR"
         ));
@@ -251,7 +277,11 @@ fn is_vec_ty(tys: &TyTable, mut ty: TyId) -> bool {
                 | TyKind::ScopePtr { pointee, .. }
                 | TyKind::RawPtr { pointee, .. },
             ) => ty = *pointee,
-            Some(TyKind::Opaque(zil_ir::body::OpaqueTy::Vec { .. })) => return true,
+            Some(
+                TyKind::Opaque(zil_ir::body::OpaqueTy::Vec { .. })
+                | TyKind::Slice(_)
+                | TyKind::Array { .. },
+            ) => return true,
             _ => return false,
         }
     }
@@ -749,13 +779,19 @@ impl SymEnv {
                     };
                     let mut expr = base_expr.unwrap_or_else(|| format!("l_{}", base.0));
                     for proj in &p.projections {
-                        if let Projection::Index(idx_loc) = proj {
-                            let idx_s = self
-                                .local_expr
-                                .get(idx_loc)
-                                .cloned()
-                                .unwrap_or_else(|| format!("l_{}", idx_loc.0));
-                            expr = format!("(seq.nth {expr} {idx_s})");
+                        match proj {
+                            Projection::Index(idx_loc) => {
+                                let idx_s = self
+                                    .local_expr
+                                    .get(idx_loc)
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("l_{}", idx_loc.0));
+                                expr = format!("(seq.nth {expr} {idx_s})");
+                            }
+                            Projection::ConstIndex(c) => {
+                                expr = format!("(seq.nth {expr} {c})");
+                            }
+                            _ => {}
                         }
                     }
                     return expr;

@@ -246,16 +246,22 @@ fn parse_sexprs(input: &str) -> Result<Vec<SExpr>, AletheError> {
 
 /// Expands `(! term :named @p_k)` sharing binders and canonicalizes `str.*` <-> `seq.*`
 /// aliases emitted by cvc5's sequence theory printer.
-fn expand_named(expr: &SExpr, named: &mut BTreeMap<String, SExpr>, depth: usize) -> SExpr {
+fn expand_named(
+    expr: &SExpr,
+    named: &mut BTreeMap<String, SExpr>,
+    depth: usize,
+) -> Result<SExpr, AletheError> {
     if depth > 96 {
-        return expr.clone();
+        return Err(AletheError {
+            message: "Alethe named-term expansion exceeded recursion depth limit".to_owned(),
+        });
     }
     match expr {
         SExpr::Atom(s) => {
             if let Some(target) = named.get(s).cloned() {
                 expand_named(&target, named, depth + 1)
             } else {
-                SExpr::Atom(canon_smt_atom(s).to_owned())
+                Ok(SExpr::Atom(canon_smt_atom(s).to_owned()))
             }
         }
         SExpr::List(items) => {
@@ -264,16 +270,15 @@ fn expand_named(expr: &SExpr, named: &mut BTreeMap<String, SExpr>, depth: usize)
                 && items[2].as_atom() == Some(":named")
                 && let Some(alias) = items[3].as_atom()
             {
-                let expanded = expand_named(&items[1], named, depth + 1);
+                let expanded = expand_named(&items[1], named, depth + 1)?;
                 named.insert(alias.to_owned(), expanded.clone());
-                return expanded;
+                return Ok(expanded);
             }
-            SExpr::List(
-                items
-                    .iter()
-                    .map(|x| expand_named(x, named, depth + 1))
-                    .collect(),
-            )
+            let mut out = Vec::with_capacity(items.len());
+            for x in items {
+                out.push(expand_named(x, named, depth + 1)?);
+            }
+            Ok(SExpr::List(out))
         }
     }
 }
@@ -299,7 +304,7 @@ fn parse_expected_asserts(expected_asserts: &[String]) -> Result<BTreeSet<SExpr>
                 message: format!("expected single S-expr assertion, got `{raw}`"),
             });
         }
-        let expanded = expand_named(&parsed.pop().expect("len 1"), &mut dummy_named, 0);
+        let expanded = expand_named(&parsed.pop().expect("len 1"), &mut dummy_named, 0)?;
         set.insert(expanded);
     }
     Ok(set)
@@ -365,7 +370,7 @@ pub fn verify_alethe_proof(
                         message: format!("duplicate Alethe step/assume id `{id}`"),
                     });
                 }
-                let formula = expand_named(&items[2], &mut named_terms, 0);
+                let formula = expand_named(&items[2], &mut named_terms, 0)?;
                 if let Some(frame) = anchor_stack.last_mut() {
                     frame.assumptions.push((id.to_owned(), formula.clone()));
                     frame.local_ids.push(id.to_owned());
@@ -436,10 +441,10 @@ pub fn verify_alethe_proof(
                         message: format!("step `{id}` clause must begin with `cl`"),
                     });
                 }
-                let clause: Vec<SExpr> = cl_list[1..]
-                    .iter()
-                    .map(|lit| expand_named(lit, &mut named_terms, 0))
-                    .collect();
+                let mut clause: Vec<SExpr> = Vec::with_capacity(cl_list.len().saturating_sub(1));
+                for lit in &cl_list[1..] {
+                    clause.push(expand_named(lit, &mut named_terms, 0)?);
+                }
 
                 let mut rule_name: Option<&str> = None;
                 let mut premises: Vec<&str> = Vec::new();
@@ -475,7 +480,7 @@ pub fn verify_alethe_proof(
                                 });
                             };
                             for a in alist {
-                                rule_args.push(expand_named(a, &mut named_terms, 0));
+                                rule_args.push(expand_named(a, &mut named_terms, 0)?);
                             }
                             idx += 2;
                         }
@@ -1996,12 +2001,22 @@ fn normalize_alethe_once(e: &SExpr) -> SExpr {
                         };
                         return SExpr::Atom(if holds { "true" } else { "false" }.to_owned());
                     }
-                    let ge_expr = SExpr::List(vec![
-                        SExpr::Atom(">=".to_owned()),
-                        poly_to_canonical_sexpr(&diff),
-                        SExpr::Atom("0".to_owned()),
-                    ]);
-                    return if strict_int { mk_not(ge_expr) } else { ge_expr };
+                    if strict_int {
+                        let mut neg_diff = LinPoly::from_const(Rat::from_int(0));
+                        if neg_diff.add_scaled(&diff, Rat::from_int(-1)).is_some() {
+                            return mk_not(SExpr::List(vec![
+                                SExpr::Atom(">=".to_owned()),
+                                poly_to_canonical_sexpr(&neg_diff),
+                                SExpr::Atom("0".to_owned()),
+                            ]));
+                        }
+                    } else {
+                        return SExpr::List(vec![
+                            SExpr::Atom(">=".to_owned()),
+                            poly_to_canonical_sexpr(&diff),
+                            SExpr::Atom("0".to_owned()),
+                        ]);
+                    }
                 }
             }
             SExpr::List(vec![
@@ -2805,7 +2820,54 @@ unsat
         // `hole` and `trust` MUST be rejected!
         let hole = "(assume a0 (= x 1))\n(step t1 (cl) :rule hole :premises (a0))\n";
         assert!(verify_alethe_proof(hole, &["(= x 1)".to_owned()]).is_err());
+        let hole_eq = "(assume a0 (= x 1))\n(step t1 (cl (= x y)) :rule hole)\n";
+        assert!(verify_alethe_proof(hole_eq, &["(= x 1)".to_owned()]).is_err());
         let trust = "(assume a0 (= x 1))\n(step t1 (cl) :rule trust :premises (a0))\n";
         assert!(verify_alethe_proof(trust, &["(= x 1)".to_owned()]).is_err());
+
+        // Missing/undefined premise step ID MUST be rejected!
+        let missing_prem = r#"
+(assume a0 (= x 1))
+(step t1 (cl) :rule resolution :premises (a0 missing_step))
+"#;
+        assert!(verify_alethe_proof(missing_prem, &["(= x 1)".to_owned()]).is_err());
+
+        // Unknown rule MUST be rejected!
+        let unknown_rule = r#"
+(assume a0 (= x 1))
+(assume a1 (not (= x 1)))
+(step t1 (cl) :rule invented_magic_rule :premises (a0 a1))
+"#;
+        assert!(
+            verify_alethe_proof(
+                unknown_rule,
+                &["(= x 1)".to_owned(), "(not (= x 1))".to_owned()]
+            )
+            .is_err()
+        );
+
+        // Unclosed anchor MUST be rejected!
+        let unclosed_anchor = r#"
+(assume a0 (= x 1))
+(anchor :step t2)
+(assume h0 (= y 2))
+(step t1 (cl (= y 2)) :rule refl)
+"#;
+        assert!(verify_alethe_proof(unclosed_anchor, &["(= x 1)".to_owned()]).is_err());
+
+        // Non-empty final clause (missing top-level `(cl)`) MUST be rejected!
+        let no_empty_clause = r#"
+(assume a0 (= x 1))
+(step t1 (cl (= x x)) :rule refl)
+"#;
+        assert!(verify_alethe_proof(no_empty_clause, &["(= x 1)".to_owned()]).is_err());
+
+        // Rational strict inequality sign preservation: `(< (/ 1 2) x)` MUST NOT equal `(not (>= (- x (/ 1 2)) 0))`!
+        let flipped_rat_lt = r#"
+(assume a0 true)
+(step t1 (cl (= (< (/ 1 2) x) (not (>= (- x (/ 1 2)) 0)))) :rule all_simplify)
+(step t2 (cl) :rule resolution :premises (t1 a0))
+"#;
+        assert!(verify_alethe_proof(flipped_rat_lt, &["true".to_owned()]).is_err());
     }
 }

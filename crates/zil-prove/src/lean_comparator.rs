@@ -111,6 +111,46 @@ impl std::fmt::Display for ComparatorError {
     }
 }
 
+/// Sanitizes a ZIL declaration name (possibly module-qualified like `mod_a.split`)
+/// into a single valid Lean 4 identifier.
+fn lean_decl_name(name: &str) -> String {
+    name.replace("::", "_").replace('.', "_")
+}
+
+fn is_prop_expr(e: &FormalExpr) -> bool {
+    matches!(
+        e,
+        FormalExpr::Binary {
+            op: FormalBinOp::Eq
+                | FormalBinOp::Ne
+                | FormalBinOp::Lt
+                | FormalBinOp::Le
+                | FormalBinOp::Gt
+                | FormalBinOp::Ge
+                | FormalBinOp::And
+                | FormalBinOp::Or
+                | FormalBinOp::Implies
+                | FormalBinOp::Iff,
+            ..
+        } | FormalExpr::Quant { .. }
+    )
+}
+
+fn render_lean_bool_expr(e: &FormalExpr) -> String {
+    if is_prop_expr(e) {
+        format!("(decide {})", render_lean_expr(e))
+    } else if let FormalExpr::Unary {
+        op: FormalUnOp::Not,
+        expr,
+    } = e
+        && is_prop_expr(expr)
+    {
+        format!("(!({}))", render_lean_bool_expr(expr))
+    } else {
+        render_lean_expr(e)
+    }
+}
+
 /// Renders a named `FormalExpr` into clean, idiomatic Lean 4 syntax.
 pub fn render_lean_expr(e: &FormalExpr) -> String {
     match e {
@@ -132,7 +172,13 @@ pub fn render_lean_expr(e: &FormalExpr) -> String {
         FormalExpr::Unary { op, expr } => {
             let inner = render_lean_expr(expr);
             match op {
-                FormalUnOp::Not => format!("(!({inner}))"),
+                FormalUnOp::Not => {
+                    if is_prop_expr(expr) {
+                        format!("(¬ {inner})")
+                    } else {
+                        format!("(!({inner}))")
+                    }
+                }
                 FormalUnOp::Neg => format!("(-({inner}))"),
             }
         }
@@ -186,11 +232,12 @@ pub fn render_lean_expr(e: &FormalExpr) -> String {
             format!("({}.drop {s}).take ({e_str} - {s})", render_lean_expr(base))
         }
         FormalExpr::Call { callee, args } => {
+            let fn_name = lean_decl_name(callee);
             if args.is_empty() {
-                callee.clone()
+                fn_name
             } else {
                 let parts: Vec<String> = args.iter().map(render_lean_expr).collect();
-                format!("({callee} {})", parts.join(" "))
+                format!("({fn_name} {})", parts.join(" "))
             }
         }
         FormalExpr::MethodCall {
@@ -201,7 +248,17 @@ pub fn render_lean_expr(e: &FormalExpr) -> String {
             let r = render_lean_expr(receiver);
             match method.as_str() {
                 "filter" if args.len() == 1 => {
-                    format!("(List.filter ({}) {r})", render_lean_expr(&args[0]))
+                    let pred = match &args[0] {
+                        FormalExpr::Lambda { params, body } => {
+                            format!(
+                                "(fun {} => {})",
+                                params.join(" "),
+                                render_lean_bool_expr(body)
+                            )
+                        }
+                        other => render_lean_expr(other),
+                    };
+                    format!("(List.filter ({pred}) {r})")
                 }
                 "map" if args.len() == 1 => {
                     format!("(List.map ({}) {r})", render_lean_expr(&args[0]))
@@ -272,7 +329,11 @@ fn render_lean_model(m: &ModelFnDecl) -> String {
         .as_ref()
         .map(render_lean_expr)
         .unwrap_or_else(|| "[]".to_owned());
-    format!("def {} {} : {ret} :=\n  {body}", m.name, params.join(" "))
+    format!(
+        "def {} {} : {ret} :=\n  {body}",
+        lean_decl_name(&m.name),
+        params.join(" ")
+    )
 }
 
 fn render_lean_theorem_stmt(lemma: &LemmaDecl) -> String {
@@ -294,7 +355,11 @@ fn render_lean_theorem_stmt(lemma: &LemmaDecl) -> String {
     for req in lemma.requires.iter().rev() {
         full = format!("({} → {full})", render_lean_expr(req));
     }
-    format!("theorem {} {} : {full}", lemma.name, params.join(" "))
+    format!(
+        "theorem {} {} : {full}",
+        lean_decl_name(&lemma.name),
+        params.join(" ")
+    )
 }
 
 /// Exports all `#model` definitions and `#lemma` theorems of `spec` into standalone
@@ -311,14 +376,27 @@ pub fn export_lean_module(
     })?;
 
     let mut defs_block = String::new();
+    let mut simp_lemmas: Vec<String> = Vec::new();
     for m in &spec.models {
         defs_block.push_str(&render_lean_model(m));
         defs_block.push_str("\n\n");
+        simp_lemmas.push(lean_decl_name(&m.name));
     }
+    for std_rule in [
+        "List.filter_append",
+        "List.map_append",
+        "List.append_assoc",
+        "List.nil_append",
+        "List.append_nil",
+    ] {
+        simp_lemmas.push(std_rule.to_owned());
+    }
+    let simp_list = simp_lemmas.join(", ");
     let transitive_defs_fp = Fingerprint::of(defs_block.as_bytes()).to_hex();
 
     let mut exported = Vec::new();
     for lemma in &spec.lemmas {
+        let lean_name = lean_decl_name(&lemma.name);
         let canonical_statement = render_lean_theorem_stmt(lemma);
         let statement_fp = Fingerprint::of(canonical_statement.as_bytes()).to_hex();
         let lean_source = format!(
@@ -326,19 +404,21 @@ pub fn export_lean_module(
                 "-- Auto-exported by `zil prove --export-lean`\n",
                 "-- Statement-FP: {stmt_fp}\n",
                 "-- Transitive-Defs-FP: {defs_fp}\n\n",
+                "set_option linter.unusedSimpArgs false\n\n",
                 "{defs}",
                 "{stmt} := by\n",
-                "  simp [List.filter_append, List.map_append]\n\n",
-                "#print axioms {name}\n"
+                "  first | rfl | simp [{simp_list}] | omega\n\n",
+                "#print axioms {lean_name}\n"
             ),
             stmt_fp = statement_fp,
             defs_fp = transitive_defs_fp,
             defs = defs_block,
             stmt = canonical_statement,
-            name = lemma.name
+            simp_list = simp_list,
+            lean_name = lean_name,
         );
         let lean_source_sha256 = Fingerprint::of(lean_source.as_bytes()).to_hex();
-        let file_path = out_dir.join(format!("{}.lean", lemma.name));
+        let file_path = out_dir.join(format!("{lean_name}.lean"));
         fs::write(&file_path, &lean_source)
             .map_err(|e| format!("failed writing {}: {e}", file_path.display()))?;
         exported.push(ExportedLeanTheorem {
@@ -352,6 +432,39 @@ pub fn export_lean_module(
         });
     }
     Ok(exported)
+}
+
+/// Resolves the external `lean` 4 binary path without mutating environment state.
+///
+/// Lookup order:
+/// 1. `ZIL_LEAN_BIN` environment variable (if set and non-empty).
+/// 2. `lean` (or `lean.exe` on Windows) on `PATH`.
+/// 3. `$HOME/.elan/bin/lean` and `$HOME/.local/bin/lean` if present as files.
+pub fn resolve_lean_binary() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("ZIL_LEAN_BIN")
+        && !explicit.is_empty()
+    {
+        return Some(PathBuf::from(explicit));
+    }
+    let exe_name = if cfg!(windows) { "lean.exe" } else { "lean" };
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(exe_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let home_dir = PathBuf::from(home);
+        for rel in [".elan/bin", ".local/bin"] {
+            let cand = home_dir.join(rel).join(exe_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
 }
 
 /// Parses `#print axioms <name>` output lines emitted by real Lean 4 execution.
@@ -385,10 +498,18 @@ fn parse_lean_printed_axioms(
 /// Actually executes the external `lean` 4 binary on `exported.file_path`, parses its
 /// `#print axioms` output, builds a verified [`LeanProofReceipt`], and runs all Comparator checks.
 ///
-/// If `lean` is NOT installed on `PATH`, returns `Err(ComparatorError::LeanBinaryNotFound)`
-/// (NEVER faking a passing external Lean proof!).
+/// If `lean` is NOT installed, returns `Err(ComparatorError::LeanBinaryNotFound)`
+/// (NEVER faking `proof_object_checked = true` without executing Lean!).
 pub fn run_lean_verifier(
     exported: &ExportedLeanTheorem,
+) -> Result<(LeanProofReceipt, ProofRecord), ComparatorError> {
+    run_lean_verifier_with_bin(exported, None)
+}
+
+/// Executes the external Lean 4 verifier using `bin_override` if provided, or [`resolve_lean_binary`].
+pub fn run_lean_verifier_with_bin(
+    exported: &ExportedLeanTheorem,
+    bin_override: Option<&Path>,
 ) -> Result<(LeanProofReceipt, ProofRecord), ComparatorError> {
     if !exported.file_path.is_file() {
         return Err(ComparatorError::ExportedFileMissing {
@@ -407,25 +528,39 @@ pub fn run_lean_verifier(
         });
     }
 
-    let output = Command::new("lean")
+    let lean_bin = match bin_override {
+        Some(p) => p.to_path_buf(),
+        None => resolve_lean_binary().ok_or_else(|| ComparatorError::LeanBinaryNotFound {
+            detail: "`lean` executable not found on PATH, ~/.elan/bin, or ~/.local/bin".to_owned(),
+        })?,
+    };
+
+    let output = Command::new(&lean_bin)
         .arg(&exported.file_path)
         .output()
         .map_err(|e| {
             if e.kind() == ErrorKind::NotFound {
                 ComparatorError::LeanBinaryNotFound {
-                    detail: "`lean` executable not found on PATH".to_owned(),
+                    detail: format!("`{}` executable not found", lean_bin.display()),
                 }
             } else {
                 ComparatorError::LeanBinaryNotFound {
-                    detail: format!("failed executing `lean`: {e}"),
+                    detail: format!("failed executing `{}`: {e}", lean_bin.display()),
                 }
             }
         })?;
 
     let exit_code = output.status.code().unwrap_or(1);
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stdout.contains("uses 'sorry'") || stderr.contains("uses 'sorry'") {
+        return Err(ComparatorError::ForbiddenAxiom {
+            axiom: "sorryAx".to_owned(),
+        });
+    }
+    let lean_name = lean_decl_name(&exported.name);
     let used_axioms = if exit_code == 0 {
-        parse_lean_printed_axioms(&stdout, &exported.name)?
+        parse_lean_printed_axioms(&stdout, &lean_name)?
     } else {
         Vec::new()
     };
@@ -523,10 +658,17 @@ pub fn verify_lean_receipt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use zil_base::{FileId, ModuleId, SourceUnit};
 
+    fn test_temp_dir(tag: &str) -> PathBuf {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("zil_lean_{tag}_{}_{id}", std::process::id()))
+    }
+
     #[test]
-    fn p1_lean_comparator_checks_name_file_hash_execution_axioms_and_statement() {
+    fn lean_comparator_checks_name_file_hash_execution_axioms_and_statement() {
         let src = r#"
 #model fn wanted(xs: Seq<i64>, q: i64) -> Seq<i64> {
     xs.filter(it => matches(it, q)).map(it => it.id)
@@ -541,7 +683,7 @@ mod tests {
         assert!(parsed.is_ok());
         let spec = crate::spec_ir::lower_spec_module("lean_test", &parsed.module, &[])
             .expect("spec lowers");
-        let tmp = std::env::temp_dir().join("zil_lean_comp_p1_test");
+        let tmp = test_temp_dir("comp_checks");
         let exported = export_lean_module(&spec, &tmp).expect("export works");
         assert_eq!(exported.len(), 1);
         let thm = &exported[0];
@@ -557,6 +699,12 @@ mod tests {
             executed_lean_binary: true,
         };
         assert!(verify_lean_receipt(thm, &good).is_ok());
+
+        // Missing Lean binary fails closed cleanly via `run_lean_verifier_with_bin`.
+        assert!(matches!(
+            run_lean_verifier_with_bin(thm, Some(Path::new("/nonexistent/zil-lean-bin"))),
+            Err(ComparatorError::LeanBinaryNotFound { .. })
+        ));
 
         // Attack 0a: Mismatched theorem name MUST be rejected!
         let wrong_name = LeanProofReceipt {
@@ -623,5 +771,77 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn real_lean_verifier_proves_valid_and_rejects_false_or_sorry() {
+        if resolve_lean_binary().is_none() {
+            return;
+        }
+        let valid_src = r#"
+#model fn positives(xs: Seq<i64>) -> Seq<i64> {
+    xs.filter(x => x > 0)
+}
+#lemma positives_split(a: Seq<i64>, b: Seq<i64>) {
+    ensures positives(a ++ b) == positives(a) ++ positives(b)
+    #proof { smt }
+}
+#lemma add_comm_int(a: i64, b: i64) {
+    ensures a + b == b + a
+    #proof { smt }
+}
+"#;
+        let su = SourceUnit::new(FileId(2), ModuleId(2), "lean_real.zil", valid_src);
+        let parsed = zil_syntax::parse(&su);
+        assert!(parsed.is_ok(), "parse: {:?}", parsed.diagnostics);
+        let spec = crate::spec_ir::lower_spec_module("lean_real", &parsed.module, &[])
+            .expect("spec lowers");
+        let tmp = test_temp_dir("real_lean");
+        let exported = export_lean_module(&spec, &tmp).expect("export works");
+        assert_eq!(exported.len(), 2);
+
+        for thm in &exported {
+            let (receipt, rec) = run_lean_verifier(thm).unwrap_or_else(|e| {
+                panic!(
+                    "real lean failed on `{}`: {e}\n{}",
+                    thm.name, thm.lean_source
+                )
+            });
+            assert!(receipt.executed_lean_binary);
+            assert_eq!(receipt.exit_code, 0);
+            assert!(rec.proof_object_checked);
+        }
+
+        // False theorem MUST fail real Lean checking with NonZeroExit.
+        let false_src = r#"
+#lemma false_arith(a: i64, b: i64) {
+    ensures a + b == a - b
+    #proof { smt }
+}
+"#;
+        let fsu = SourceUnit::new(FileId(3), ModuleId(3), "lean_false.zil", false_src);
+        let fparsed = zil_syntax::parse(&fsu);
+        assert!(fparsed.is_ok());
+        let fspec = crate::spec_ir::lower_spec_module("lean_false", &fparsed.module, &[])
+            .expect("spec lowers");
+        let ftmp = test_temp_dir("real_lean_false");
+        let fexported = export_lean_module(&fspec, &ftmp).expect("export works");
+        assert!(matches!(
+            run_lean_verifier(&fexported[0]),
+            Err(ComparatorError::NonZeroExit { .. })
+        ));
+
+        // Direct `sorry` proof MUST be rejected as ForbiddenAxiom (`sorryAx`).
+        let mut sorry_thm = fexported[0].clone();
+        sorry_thm.lean_source = "theorem false_arith (a : Int) (b : Int) : ((a + b) = (a - b)) := by\n  sorry\n\n#print axioms false_arith\n".to_owned();
+        sorry_thm.lean_source_sha256 = Fingerprint::of(sorry_thm.lean_source.as_bytes()).to_hex();
+        fs::write(&sorry_thm.file_path, &sorry_thm.lean_source).expect("write sorry file");
+        assert!(matches!(
+            run_lean_verifier(&sorry_thm),
+            Err(ComparatorError::ForbiddenAxiom { .. })
+        ));
+
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&ftmp);
     }
 }

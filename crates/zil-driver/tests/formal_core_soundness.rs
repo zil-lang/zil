@@ -1095,3 +1095,106 @@ pub fn main() -> i64 { return 0; }
         );
     }
 }
+
+#[test]
+fn module_scoped_method_resolution_and_shared_vs_exclusive_field_borrows() {
+    // 1. Ambiguous unqualified method in an imported module MUST fail closed rather than picking arbitrarily.
+    let dir = unique_temp_dir("mod_method_ambig");
+    fs::write(
+        dir.join("m.zil"),
+        r#"
+pub struct First { pub v: i64, }
+pub struct Second { pub v: i64, }
+impl First {
+    pub fn score(self^) -> i64 { return self.v; }
+}
+impl Second {
+    pub fn score(self^) -> i64 { return self.v + 1; }
+}
+"#,
+    )
+    .expect("write m.zil");
+    fs::write(
+        dir.join("m.zilp"),
+        "#spec score { ensures result == self.v }\n",
+    )
+    .expect("write m.zilp");
+    let entry = dir.join("main.zil");
+    fs::write(
+        &entry,
+        r#"
+import m;
+pub fn main() -> i64 {
+    let a = m.First { v: 1 };
+    let b = m.Second { v: 1 };
+    return a.score() + b.score();
+}
+"#,
+    )
+    .expect("write main.zil");
+    let rep_ambig = prove_path(&entry, &opts_z3());
+    assert_eq!(
+        rep_ambig.verdict(),
+        Some(ProveVerdict::Failed),
+        "ambiguous module-scoped `#spec score` across First/Second must fail closed!"
+    );
+
+    // 2. Helper passing `self.xs^` (Shared borrow) preserves `self.xs`, whereas passing `self.xs~`
+    //    (Exclusive borrow) to a mutating helper MUST havoc `self.xs`!
+    let src_borrows = r#"
+fn inspect_vec(v: Vec<i64>^) -> i64 {
+    return v.len();
+}
+fn mutate_vec(v: Vec<i64>~) {
+    v.push(99);
+}
+pub struct Holder {
+    pub xs: Vec<i64>,
+    pub tag: i64,
+}
+impl Holder {
+    fn helper_shared(self~) -> i64 {
+        self.tag = 1;
+        return inspect_vec(self.xs^);
+    }
+    fn helper_exclusive(self~) {
+        self.tag = 2;
+        mutate_vec(self.xs~);
+    }
+    pub fn keep_xs(self~) -> i64 {
+        return self.helper_shared();
+    }
+    pub fn clobber_xs(self~) -> i64 {
+        self.helper_exclusive();
+        return self.tag;
+    }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_keep = prove_source(
+        "shared_field_borrow_preserved",
+        src_borrows,
+        Some("#spec Holder.keep_xs { ensures self.xs.seq() == old(self.xs.seq()) }"),
+        &opts_cvc5_strict(),
+    );
+    assert_eq!(
+        rep_keep.verdict(),
+        Some(ProveVerdict::Proved),
+        "Shared borrow `self.xs^` in safe helper must preserve `self.xs`: {:?}",
+        rep_keep.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+
+    let rep_clobber = prove_source(
+        "exclusive_field_borrow_havoced",
+        src_borrows,
+        Some("#spec Holder.clobber_xs { ensures self.xs.seq() == old(self.xs.seq()) }"),
+        &opts_cvc5_strict(),
+    );
+    assert_eq!(
+        rep_clobber.verdict(),
+        Some(ProveVerdict::Failed),
+        "Exclusive borrow `self.xs~` passed to mutating helper MUST havoc `self.xs`!"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
