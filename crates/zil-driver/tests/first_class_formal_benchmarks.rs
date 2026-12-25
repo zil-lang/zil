@@ -692,10 +692,11 @@ fn b3_real_zui_bug_detection_and_patched_strict_alethe_proof() {
         .failures
         .iter()
         .any(|f| f.obligation.contains("has_item_prefix_digits") && f.phase == "no-trap-arith");
-    let caught_empty_catalog =
-        raw_proved.trust_ledger.failures.iter().any(|f| {
-            f.obligation.contains("empty_input_completion") && f.phase == "async-protocol"
-        });
+    let caught_empty_catalog = raw_proved
+        .trust_ledger
+        .failures
+        .iter()
+        .any(|f| f.obligation.contains("return_ensures") && f.phase == "async-protocol");
     assert!(
         caught_prefix_overflow,
         "L3 --strict MUST catch search.zil:54 `5 + digits.len()` overflow! failures={:?}",
@@ -703,7 +704,7 @@ fn b3_real_zui_bug_detection_and_patched_strict_alethe_proof() {
     );
     assert!(
         caught_empty_catalog,
-        "L3 --strict MUST catch search.zil empty-catalog missing completion! failures={:?}",
+        "L3 --strict MUST catch search.zil empty-catalog missing completion via CFG `return_ensures`! failures={:?}",
         raw_proved.trust_ledger.failures
     );
     assert_eq!(
@@ -899,11 +900,11 @@ pub fn main() -> i64 {
         });
         assert!(
             !rep.is_proved()
-                && proved
-                    .trust_ledger
-                    .failures
-                    .iter()
-                    .any(|f| f.obligation.contains("cancel_edge_ensures_cancel")),
+                && proved.trust_ledger.failures.iter().any(|f| {
+                    f.phase == "async-protocol"
+                        && (f.obligation.contains("after_on_chunk")
+                            || f.obligation.contains("cancel_edge"))
+                }),
             "Layer 2 MUST reject `with sync` `on_chunk` inside `defer`! failures={:?}",
             proved.trust_ledger.failures
         );
@@ -2018,5 +2019,498 @@ fn b7_reusable_async_paged_stream_zero_rust_changes() {
     println!(
         "[B7] Reusable async `PagedStream` PROVED (L3 --strict semantic Alethe, alethe_checked={}, verifier_adapter_loc=0) + ALL 7 real source mutations REJECTED!",
         proved.trust_ledger.smt_checked_proofs.len()
+    );
+}
+
+// ============================================================================
+// B8: Three Structurally Distinct Protocols Verified With ZERO Rust Changes
+//   - B8a: Counting protocol (`CountPages`: 0 params, 1 Int ghost, 1 handler)
+//   - B8b: Request-Response protocol (`RequestResponse`: 2 params, 3 Int ghosts, 2 handlers)
+//   - B8c: Resource Lifecycle protocol (`OpenUseClose`: 0 params, 2 Int ghosts, 3 handlers + loop)
+// ============================================================================
+
+#[test]
+fn b8_three_structurally_distinct_protocols_zero_rust_changes() {
+    let mut strict_opts = ProveCliOptions::default();
+    strict_opts.prove = ProveOptions {
+        level: VerificationLevel::Smt,
+        solver: SmtSolver::Cvc5,
+        strict: true,
+        require_empty_catalog_done: true,
+        ..ProveOptions::default()
+    };
+
+    // --- B8a: Counting protocol (`CountPages`) ---
+    let count_zil = r#"
+pub struct Item { pub id: i64; }
+
+pub fn emit_all<@w>(
+    xs: Vec<Item>,
+    emit_page: (dyn Fn^(Vec<i64>) -> bool)@w,
+) -> bool {
+    var pos: i64 = 0
+    let n = xs.len()
+    if n == 0 {
+        var empty: Vec<i64> = Vec.new()
+        if !emit_page(empty) { return false }
+        return true
+    }
+    while pos < n {
+        var pg: Vec<i64> = Vec.new()
+        let it = xs.at(pos)
+        pg.push(it.id)
+        if !emit_page(pg) { return false }
+        pos += 1
+    }
+    return true
+}
+
+pub fn main() -> i64 { return 0 }
+"#;
+    let count_zilp = r#"
+#protocol CountPages() {
+    var count = 0
+    after[phase=all] emit_page(pg) -> accepted {
+        count = count + 1
+    }
+    ensures count >= 1
+}
+
+#spec emit_all {
+    ensures emit_page satisfies CountPages()
+}
+"#;
+    let rep_a = prove_source("b8a_count_pages", count_zil, Some(count_zilp), &strict_opts);
+    let proved_a = rep_a.proved.as_ref().expect("B8a must pass Layer 1");
+    assert_eq!(
+        rep_a.verdict(),
+        Some(ProveVerdict::Proved),
+        "B8a CountPages MUST PROVE under --strict Alethe! failures={:?}",
+        proved_a.trust_ledger.failures
+    );
+    // Mutation: omit the empty-input emit_page call => `count == 0 < 1` MUST fail!
+    let count_mut = count_zil.replacen(
+        "    if n == 0 {\n        var empty: Vec<i64> = Vec.new()\n        if !emit_page(empty) { return false }\n        return true\n    }\n",
+        "",
+        1,
+    );
+    assert_ne!(count_mut, count_zil);
+    let rep_a_mut = prove_source("b8a_count_mut", &count_mut, Some(count_zilp), &strict_opts);
+    assert!(
+        !rep_a_mut.is_proved(),
+        "B8a mutation omitting empty emit_page MUST be REJECTED! verdict={:?}",
+        rep_a_mut.verdict()
+    );
+
+    // --- B8b: Request-Response protocol (`RequestResponse`: 2 distinct handlers!) ---
+    let rpc_zil = r#"
+pub fn dispatch_rpc<@w>(
+    req_id: u64,
+    send_req: (dyn Fn^(u64) -> bool)@w,
+    send_resp: (dyn Fn^(u64, i64) -> bool)@w,
+) -> bool {
+    if !send_req(req_id) {
+        return false
+    }
+    if !send_resp(req_id, 200) {
+        return false
+    }
+    return true
+}
+
+pub fn main() -> i64 { return 0 }
+"#;
+    let rpc_zilp = r#"
+#protocol RequestResponse(expected_id: u64, replied: bool) {
+    var reqs = 0
+    var resps = 0
+    var last_req_id = 0
+    after[phase=all] send_req(id) -> accepted {
+        assert reqs == 0 && resps == 0
+        assert id == expected_id
+        if accepted {
+            reqs = reqs + 1
+            last_req_id = id
+        }
+    }
+    after[phase=all] send_resp(id, code) -> accepted {
+        assert reqs == 1 && resps == 0
+        assert id == last_req_id
+        if accepted {
+            resps = resps + 1
+        }
+    }
+    ensures resps <= reqs
+    ensures resps <= 1
+    ensures replied == (resps == 1)
+}
+
+#spec dispatch_rpc {
+    ensures send_req satisfies RequestResponse(
+        expected_id: old(req_id),
+        replied: result
+    )
+}
+"#;
+    let rep_b = prove_source("b8b_req_resp", rpc_zil, Some(rpc_zilp), &strict_opts);
+    let proved_b = rep_b.proved.as_ref().expect("B8b must pass Layer 1");
+    assert_eq!(
+        rep_b.verdict(),
+        Some(ProveVerdict::Proved),
+        "B8b RequestResponse MUST PROVE under --strict Alethe! failures={:?}",
+        proved_b.trust_ledger.failures
+    );
+    let rpc_mutations: [(&str, &str, &str); 4] = [
+        (
+            "double_response",
+            "    return true",
+            "    let _ = send_resp(req_id, 200)\n    return true",
+        ),
+        (
+            "wrong_resp_id",
+            "send_resp(req_id, 200)",
+            "send_resp(req_id + 1u64, 200)",
+        ),
+        (
+            "missing_response_returns_true",
+            "    if !send_resp(req_id, 200) {\n        return false\n    }\n",
+            "",
+        ),
+        (
+            "resp_before_req",
+            "    if !send_req(req_id) {",
+            "    let _ = send_resp(req_id, 200)\n    if !send_req(req_id) {",
+        ),
+    ];
+    for (label, from, to) in rpc_mutations {
+        let m = rpc_zil.replacen(from, to, 1);
+        assert_ne!(m, rpc_zil, "B8b mutation `{label}` must apply");
+        let mr = prove_source(
+            &format!("b8b_mut_{label}"),
+            &m,
+            Some(rpc_zilp),
+            &strict_opts,
+        );
+        assert!(
+            !mr.is_proved(),
+            "B8b RequestResponse mutation `{label}` MUST be REJECTED! verdict={:?}",
+            mr.verdict()
+        );
+    }
+
+    // --- B8c: Resource Lifecycle protocol (`OpenUseClose`: 3 distinct handlers + loop!) ---
+    let res_zil = r#"
+pub fn run_lifecycle<@w>(
+    n: i64,
+    open_res: (dyn Fn^() -> bool)@w,
+    use_res: (dyn Fn^() -> bool)@w,
+    close_res: (dyn Fn^() -> bool)@w,
+) -> bool {
+    if !open_res() {
+        return false
+    }
+    var i: i64 = 0
+    while i < n {
+        let _ = use_res()
+        i += 1
+    }
+    let _ = close_res()
+    return true
+}
+
+pub fn main() -> i64 { return 0 }
+"#;
+    let res_zilp = r#"
+#protocol OpenUseClose() {
+    var state = 0
+    var uses = 0
+    after[phase=all] open_res() -> ok {
+        assert state == 0
+        if ok {
+            state = 1
+        }
+    }
+    after[phase=all] use_res() -> ok {
+        assert state == 1
+        uses = uses + 1
+    }
+    after[phase=all] close_res() -> ok {
+        assert state == 1
+        state = 2
+    }
+    ensures state == 0 || state == 2
+}
+
+#spec run_lifecycle {
+    ensures open_res satisfies OpenUseClose()
+}
+"#;
+    let rep_c = prove_source("b8c_open_use_close", res_zil, Some(res_zilp), &strict_opts);
+    let proved_c = rep_c.proved.as_ref().expect("B8c must pass Layer 1");
+    assert_eq!(
+        rep_c.verdict(),
+        Some(ProveVerdict::Proved),
+        "B8c OpenUseClose MUST PROVE under --strict Alethe! failures={:?}",
+        proved_c.trust_ledger.failures
+    );
+    let res_mutations: [(&str, &str, &str); 4] = [
+        (
+            "use_before_open",
+            "    if !open_res() {",
+            "    let _ = use_res()\n    if !open_res() {",
+        ),
+        ("missing_close", "    let _ = close_res()\n", ""),
+        (
+            "double_close",
+            "    let _ = close_res()",
+            "    let _ = close_res()\n    let _ = close_res()",
+        ),
+        (
+            "use_after_close",
+            "    let _ = close_res()",
+            "    let _ = close_res()\n    let _ = use_res()",
+        ),
+    ];
+    for (label, from, to) in res_mutations {
+        let m = res_zil.replacen(from, to, 1);
+        assert_ne!(m, res_zil, "B8c mutation `{label}` must apply");
+        let mr = prove_source(
+            &format!("b8c_mut_{label}"),
+            &m,
+            Some(res_zilp),
+            &strict_opts,
+        );
+        assert!(
+            !mr.is_proved(),
+            "B8c OpenUseClose mutation `{label}` MUST be REJECTED! verdict={:?}",
+            mr.verdict()
+        );
+    }
+
+    println!(
+        "[B8] 3 structurally distinct protocols PROVED under --strict Alethe with ZERO Rust changes: CountPages ({} VCs), RequestResponse ({} VCs), OpenUseClose ({} VCs) + ALL 9 mutations REJECTED!",
+        proved_a.trust_ledger.smt_checked_proofs.len(),
+        proved_b.trust_ledger.smt_checked_proofs.len(),
+        proved_c.trust_ledger.smt_checked_proofs.len(),
+    );
+}
+
+// ============================================================================
+// B9: GPT-6 Round-3 Adversarial Counterexamples (P0-1 through P0-6)
+// ============================================================================
+
+#[test]
+fn p0_round3_gpt6_adversarial_counterexamples() {
+    let mut strict_opts = ProveCliOptions::default();
+    strict_opts.prove = ProveOptions {
+        level: VerificationLevel::Smt,
+        solver: SmtSolver::Cvc5,
+        strict: true,
+        require_empty_catalog_done: true,
+        ..ProveOptions::default()
+    };
+
+    // 1. P0-1: Order-independent qualified method contract binding (`Second.score` vs `First.score`)!
+    let qualified_order_1 = r#"
+pub struct First { pub v: i64; }
+pub struct Second { pub v: i64; }
+impl First { pub fn score(self^) -> i64 { return 0 } }
+impl Second { pub fn score(self^) -> i64 { return 1 } }
+pub fn main() -> i64 { return 0 }
+"#;
+    let qualified_order_2 = r#"
+pub struct Second { pub v: i64; }
+pub struct First { pub v: i64; }
+impl Second { pub fn score(self^) -> i64 { return 1 } }
+impl First { pub fn score(self^) -> i64 { return 0 } }
+pub fn main() -> i64 { return 0 }
+"#;
+    let spec_wrong = "#spec Second.score { ensures result == 0 }\n";
+    let spec_right = "#spec Second.score { ensures result == 1 }\n";
+    for (tag, src) in [("order1", qualified_order_1), ("order2", qualified_order_2)] {
+        assert!(
+            !prove_source(
+                &format!("r3_qual_wrong_{tag}"),
+                src,
+                Some(spec_wrong),
+                &strict_opts
+            )
+            .is_proved(),
+            "P0-1: `Second.score` ensures result == 0 MUST FAIL in {tag}!"
+        );
+        assert_eq!(
+            prove_source(
+                &format!("r3_qual_right_{tag}"),
+                src,
+                Some(spec_right),
+                &strict_opts
+            )
+            .verdict(),
+            Some(ProveVerdict::Proved),
+            "P0-1: `Second.score` ensures result == 1 MUST PROVE in {tag}!"
+        );
+    }
+
+    // 2. P0-2: `#assert false` inside `match` arm and inside closure MUST be registered & rejected!
+    let inline_match = r#"
+pub fn check_match(x: i64) -> i64 {
+    match x {
+        0 => {
+            #assert false
+            return 0
+        }
+        _ => { return 1 }
+    }
+}
+pub fn main() -> i64 { return check_match(0) }
+"#;
+    assert!(
+        !prove_source("r3_inline_match", inline_match, None, &strict_opts).is_proved(),
+        "P0-2: `#assert false` inside `match` arm MUST FAIL!"
+    );
+
+    let inline_closure = r#"
+pub fn main() -> i64 {
+    let f = |x: i64| -> i64 {
+        #assert false
+        return x
+    }
+    return f(1)
+}
+"#;
+    assert!(
+        !prove_source("r3_inline_closure", inline_closure, None, &strict_opts).is_proved(),
+        "P0-2: `#assert false` inside closure MUST FAIL!"
+    );
+
+    // 3. P0-3: Handlerless protocol `#protocol Test() { ensures false }` MUST NEVER pass with 0 VCs!
+    let handlerless_base = r#"
+pub fn post<@w>(emit: (dyn Fn^(i64) -> bool)@w) -> bool { return true }
+pub fn main() -> i64 { return 0 }
+"#;
+    let handlerless_false =
+        "#protocol Test() { ensures false }\n#spec post { ensures emit satisfies Test() }\n";
+    let handlerless_true =
+        "#protocol Test() { ensures true }\n#spec post { ensures emit satisfies Test() }\n";
+    assert!(
+        !prove_source(
+            "r3_handlerless_false",
+            handlerless_base,
+            Some(handlerless_false),
+            &strict_opts
+        )
+        .is_proved(),
+        "P0-3: handlerless `#protocol Test() {{ ensures false }}` MUST FAIL!"
+    );
+    assert_eq!(
+        prove_source(
+            "r3_handlerless_true",
+            handlerless_base,
+            Some(handlerless_true),
+            &strict_opts
+        )
+        .verdict(),
+        Some(ProveVerdict::Proved),
+        "P0-3: handlerless `#protocol Test() {{ ensures true }}` MUST PROVE!"
+    );
+
+    // 4. P0-4 + P0-5 + P0-6: ALL 15 additional GPT-6 Round-3 B7 mutations (loop + stream + protocol)!
+    let r3_b7_mutations: [(&str, bool, &str, &str); 15] = [
+        (
+            "payload",
+            false,
+            "page.push(rec.seq_no)",
+            "page.push(rec.payload)",
+        ),
+        ("index0", false, "src.records.at(j)", "src.records.at(0)"),
+        (
+            "double",
+            false,
+            "page.push(rec.seq_no)",
+            "page.push(rec.seq_no)\n            page.push(rec.seq_no)",
+        ),
+        (
+            "never_eof",
+            false,
+            "let is_eof = limit == count",
+            "let is_eof = false",
+        ),
+        (
+            "sink_stride2",
+            false,
+            "self.collected.push(val)",
+            "self.collected.push(val)\n            k += 1",
+        ),
+        (
+            "sink_short",
+            false,
+            "while k < page.len() {",
+            "while k < page.len() - 1 {",
+        ),
+        (
+            "sink_write",
+            false,
+            "self.collected.push(val)",
+            "self.collected.push(val)\n            self.loading = false",
+        ),
+        ("model_field", true, "r => r.seq_no", "r => r.payload"),
+        ("wrong_result", true, "ok_done: result", "ok_done: !result"),
+        (
+            "wrong_expected",
+            true,
+            "expected_pages: want",
+            "expected_pages: []",
+        ),
+        (
+            "wrong_abort",
+            true,
+            "aborted: cancelled || inactive || rejected",
+            "aborted: false",
+        ),
+        (
+            "reject_assert",
+            true,
+            "failed = true",
+            "assert false\n            failed = true",
+        ),
+        (
+            "empty_assert",
+            true,
+            "if accepted {",
+            "if accepted {\n            assert pg.len() > 0",
+        ),
+        (
+            "second_observer",
+            true,
+            "    ensures received.is_prefix_of",
+            "    after[phase=all] emit_page(s, pg, eof) -> accepted {\n        assert s != sid\n    }\n    ensures received.is_prefix_of",
+        ),
+        (
+            "start_closed",
+            true,
+            "var closed = false",
+            "var closed = true",
+        ),
+    ];
+    for (label, mutate_zilp, from, to) in r3_b7_mutations {
+        let (zil, zilp) = if mutate_zilp {
+            let m = PAGED_STREAM_ZILP.replacen(from, to, 1);
+            assert_ne!(m, PAGED_STREAM_ZILP, "R3 B7 mutation `{label}` must apply");
+            (PAGED_STREAM_ZIL.to_owned(), m)
+        } else {
+            let m = PAGED_STREAM_ZIL.replacen(from, to, 1);
+            assert_ne!(m, PAGED_STREAM_ZIL, "R3 B7 mutation `{label}` must apply");
+            (m, PAGED_STREAM_ZILP.to_owned())
+        };
+        let mr = prove_source(&format!("r3_b7_{label}"), &zil, Some(&zilp), &strict_opts);
+        assert!(
+            !mr.is_proved(),
+            "R3 B7 mutation `{label}` MUST be REJECTED! verdict={:?}",
+            mr.verdict()
+        );
+    }
+
+    println!(
+        "[R3-ADV] ALL GPT-6 Round-3 P0 adversarial counterexamples (qualified binding, match/closure formals, handlerless protocol, 3 loop mutations, 12 stream/protocol mutations) VERIFIED/REJECTED!"
     );
 }

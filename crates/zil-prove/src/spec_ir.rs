@@ -99,6 +99,222 @@ fn non_empty_lines(raw: &str) -> usize {
     raw.lines().filter(|l| !l.trim().is_empty()).count().max(1)
 }
 
+fn collect_fn_body_formals(
+    body: &FunctionBody,
+    out: &mut Vec<FnFormalStmtRecord>,
+    proof_loc: &mut usize,
+) -> Result<(), SpecError> {
+    match body {
+        FunctionBody::Block(b) => collect_stmt_formals(&b.statements, false, out, proof_loc),
+        FunctionBody::Expression(e) => collect_expr_formals(e, false, out, proof_loc),
+        FunctionBody::Declaration => Ok(()),
+    }
+}
+
+fn collect_cond_formals(
+    cond: &ast::Condition,
+    inside_loop: bool,
+    out: &mut Vec<FnFormalStmtRecord>,
+    proof_loc: &mut usize,
+) -> Result<(), SpecError> {
+    match cond {
+        ast::Condition::Expression(e) | ast::Condition::Let { value: e, .. } => {
+            collect_expr_formals(e, inside_loop, out, proof_loc)
+        }
+    }
+}
+
+fn collect_arrow_body_formals(
+    body: &ast::ArrowBody,
+    inside_loop: bool,
+    out: &mut Vec<FnFormalStmtRecord>,
+    proof_loc: &mut usize,
+) -> Result<(), SpecError> {
+    match body {
+        ast::ArrowBody::Expression(e) => collect_expr_formals(e, inside_loop, out, proof_loc),
+        ast::ArrowBody::Block(b) => {
+            collect_stmt_formals(&b.statements, inside_loop, out, proof_loc)
+        }
+        ast::ArrowBody::ValueBlock { block, tail, .. } => {
+            collect_stmt_formals(&block.statements, inside_loop, out, proof_loc)?;
+            collect_expr_formals(tail, inside_loop, out, proof_loc)
+        }
+    }
+}
+
+fn collect_expr_formals(
+    expr: &ast::Expr,
+    inside_loop: bool,
+    out: &mut Vec<FnFormalStmtRecord>,
+    proof_loc: &mut usize,
+) -> Result<(), SpecError> {
+    use ast::ExprKind;
+    match &expr.kind {
+        ExprKind::Literal(_)
+        | ExprKind::Name(_)
+        | ExprKind::ReceiverMember(_)
+        | ExprKind::Break(_)
+        | ExprKind::Continue(_)
+        | ExprKind::SyntaxExt { .. } => Ok(()),
+        ExprKind::Group(e)
+        | ExprKind::Ascribed { value: e, .. }
+        | ExprKind::Not { expr: e }
+        | ExprKind::Neg { expr: e }
+        | ExprKind::Borrow { expr: e, .. }
+        | ExprKind::Deref { expr: e }
+        | ExprKind::Place { expr: e, .. }
+        | ExprKind::AddrOf { expr: e, .. }
+        | ExprKind::Propagate { expr: e }
+        | ExprKind::Member { object: e, .. }
+        | ExprKind::TypeApply { callee: e, .. }
+        | ExprKind::MetaEval(e)
+        | ExprKind::MetaSplice(e) => collect_expr_formals(e, inside_loop, out, proof_loc),
+        ExprKind::Return(opt) => {
+            if let Some(e) = opt {
+                collect_expr_formals(e, inside_loop, out, proof_loc)?;
+            }
+            Ok(())
+        }
+        ExprKind::Tuple(xs) | ExprKind::Array(xs) => {
+            for x in xs {
+                collect_expr_formals(x, inside_loop, out, proof_loc)?;
+            }
+            Ok(())
+        }
+        ExprKind::OptionalChain {
+            expr: base,
+            postfix,
+        } => {
+            collect_expr_formals(base, inside_loop, out, proof_loc)?;
+            for step in postfix {
+                match step {
+                    ast::ChainStep::Index { index, .. } => {
+                        collect_expr_formals(index, inside_loop, out, proof_loc)?;
+                    }
+                    ast::ChainStep::Slice { start, end, .. } => {
+                        if let Some(s) = start {
+                            collect_expr_formals(s, inside_loop, out, proof_loc)?;
+                        }
+                        if let Some(en) = end {
+                            collect_expr_formals(en, inside_loop, out, proof_loc)?;
+                        }
+                    }
+                    ast::ChainStep::Call { arguments, .. } => {
+                        for a in arguments {
+                            collect_expr_formals(&a.value, inside_loop, out, proof_loc)?;
+                        }
+                    }
+                    ast::ChainStep::Member { .. }
+                    | ast::ChainStep::TypeApply { .. }
+                    | ast::ChainStep::Propagate { .. }
+                    | ast::ChainStep::Deref { .. }
+                    | ast::ChainStep::Borrow { .. }
+                    | ast::ChainStep::AddrOf { .. }
+                    | ast::ChainStep::Place { .. } => {}
+                }
+            }
+            Ok(())
+        }
+        ExprKind::Coalesce {
+            expr: l,
+            else_expr: r,
+        }
+        | ExprKind::Xor { left: l, right: r }
+        | ExprKind::Binary {
+            left: l, right: r, ..
+        }
+        | ExprKind::Pipeline {
+            input: l,
+            target: r,
+        }
+        | ExprKind::Index {
+            object: l,
+            index: r,
+        } => {
+            collect_expr_formals(l, inside_loop, out, proof_loc)?;
+            collect_expr_formals(r, inside_loop, out, proof_loc)
+        }
+        ExprKind::Slice { object, start, end } => {
+            collect_expr_formals(object, inside_loop, out, proof_loc)?;
+            if let Some(s) = start {
+                collect_expr_formals(s, inside_loop, out, proof_loc)?;
+            }
+            if let Some(en) = end {
+                collect_expr_formals(en, inside_loop, out, proof_loc)?;
+            }
+            Ok(())
+        }
+        ExprKind::Call { callee, arguments } => {
+            collect_expr_formals(callee, inside_loop, out, proof_loc)?;
+            for a in arguments {
+                collect_expr_formals(&a.value, inside_loop, out, proof_loc)?;
+            }
+            Ok(())
+        }
+        ExprKind::Record { ty, base, fields } => {
+            if let Some(t) = ty {
+                collect_expr_formals(t, inside_loop, out, proof_loc)?;
+            }
+            if let Some(b) = base {
+                collect_expr_formals(b, inside_loop, out, proof_loc)?;
+            }
+            for f in fields {
+                if let Some(v) = &f.value {
+                    collect_expr_formals(v, inside_loop, out, proof_loc)?;
+                }
+            }
+            Ok(())
+        }
+        ExprKind::Match { value, arms } => {
+            collect_expr_formals(value, inside_loop, out, proof_loc)?;
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_expr_formals(g, inside_loop, out, proof_loc)?;
+                }
+                collect_arrow_body_formals(&arm.body, inside_loop, out, proof_loc)?;
+            }
+            Ok(())
+        }
+        ExprKind::Closure { body, .. } => {
+            // Inside a closure body, loop nesting resets unless the closure itself contains a loop.
+            collect_arrow_body_formals(body, false, out, proof_loc)
+        }
+        ExprKind::If {
+            condition,
+            then_value,
+            else_value,
+        } => {
+            collect_expr_formals(condition, inside_loop, out, proof_loc)?;
+            collect_expr_formals(then_value, inside_loop, out, proof_loc)?;
+            collect_expr_formals(else_value, inside_loop, out, proof_loc)
+        }
+        ExprKind::Merge { body, .. }
+        | ExprKind::SyncBlock { block: body }
+        | ExprKind::SerialBlock { body, .. }
+        | ExprKind::Block { block: body, .. }
+        | ExprKind::MetaBlock(body) => {
+            collect_stmt_formals(&body.statements, inside_loop, out, proof_loc)
+        }
+        ExprKind::Go { body, .. } => match body {
+            ast::GoBody::Expr(e) => collect_expr_formals(e, false, out, proof_loc),
+            ast::GoBody::Block(b) => collect_stmt_formals(&b.statements, false, out, proof_loc),
+        },
+        ExprKind::Select { arms } => {
+            for arm in arms {
+                collect_expr_formals(&arm.candidate, inside_loop, out, proof_loc)?;
+                collect_arrow_body_formals(&arm.handler, inside_loop, out, proof_loc)?;
+            }
+            Ok(())
+        }
+        ExprKind::Quote { template, .. } => {
+            for h in &template.holes {
+                collect_expr_formals(&h.value, inside_loop, out, proof_loc)?;
+            }
+            Ok(())
+        }
+    }
+}
+
 fn collect_stmt_formals(
     stmts: &[ast::Stmt],
     inside_loop: bool,
@@ -118,11 +334,48 @@ fn collect_stmt_formals(
                     inside_loop,
                 });
             }
-            StmtKind::If {
+            StmtKind::Meta(MetaStatement::If {
+                condition,
                 then_body,
                 else_body,
-                ..
+            }) => {
+                collect_expr_formals(condition, inside_loop, out, proof_loc)?;
+                collect_stmt_formals(&then_body.statements, inside_loop, out, proof_loc)?;
+                if let Some(eb) = else_body {
+                    collect_stmt_formals(&eb.statements, inside_loop, out, proof_loc)?;
+                }
+            }
+            StmtKind::Meta(MetaStatement::For { iterable, body, .. }) => {
+                collect_expr_formals(iterable, inside_loop, out, proof_loc)?;
+                collect_stmt_formals(&body.statements, true, out, proof_loc)?;
+            }
+            StmtKind::Meta(MetaStatement::Emit(e)) => {
+                collect_expr_formals(e, inside_loop, out, proof_loc)?;
+            }
+            StmtKind::Binding { value, .. } => {
+                collect_expr_formals(value, inside_loop, out, proof_loc)?;
+            }
+            StmtKind::Return(opt) => {
+                if let Some(e) = opt {
+                    collect_expr_formals(e, inside_loop, out, proof_loc)?;
+                }
+            }
+            StmtKind::Yield(e) | StmtKind::Expression(e) => {
+                collect_expr_formals(e, inside_loop, out, proof_loc)?;
+            }
+            StmtKind::Break(_) | StmtKind::Continue(_) => {}
+            StmtKind::Assign { target, value, .. }
+            | StmtKind::CoalesceAssign { target, value }
+            | StmtKind::XorAssign { target, value } => {
+                collect_expr_formals(target, inside_loop, out, proof_loc)?;
+                collect_expr_formals(value, inside_loop, out, proof_loc)?;
+            }
+            StmtKind::If {
+                condition,
+                then_body,
+                else_body,
             } => {
+                collect_cond_formals(condition, inside_loop, out, proof_loc)?;
                 collect_stmt_formals(&then_body.statements, inside_loop, out, proof_loc)?;
                 if let Some(eb) = else_body {
                     match eb {
@@ -140,28 +393,22 @@ fn collect_stmt_formals(
                     }
                 }
             }
-            StmtKind::While { body, .. }
-            | StmtKind::For { body, .. }
-            | StmtKind::Loop { body, .. } => {
+            StmtKind::While {
+                condition, body, ..
+            } => {
+                collect_cond_formals(condition, inside_loop, out, proof_loc)?;
+                collect_stmt_formals(&body.statements, true, out, proof_loc)?;
+            }
+            StmtKind::For { iterable, body, .. } => {
+                collect_expr_formals(iterable, inside_loop, out, proof_loc)?;
+                collect_stmt_formals(&body.statements, true, out, proof_loc)?;
+            }
+            StmtKind::Loop { body, .. } => {
                 collect_stmt_formals(&body.statements, true, out, proof_loc)?;
             }
             StmtKind::Defer(body) | StmtKind::Unsafe(body) => {
-                // Also unwrap parser-wrapped defer closure bodies.
-                if let [only] = body.statements.as_slice()
-                    && let StmtKind::Expression(expr) = &only.kind
-                    && let ast::ExprKind::Closure {
-                        body:
-                            ast::ArrowBody::Block(inner)
-                            | ast::ArrowBody::ValueBlock { block: inner, .. },
-                        ..
-                    } = &expr.kind
-                {
-                    collect_stmt_formals(&inner.statements, inside_loop, out, proof_loc)?;
-                } else {
-                    collect_stmt_formals(&body.statements, inside_loop, out, proof_loc)?;
-                }
+                collect_stmt_formals(&body.statements, inside_loop, out, proof_loc)?;
             }
-            _ => {}
         }
     }
     Ok(())
@@ -226,21 +473,16 @@ pub fn lower_spec_module(
             ItemKind::Function(f) => {
                 sm.declared_items.insert(f.name.clone());
                 extract_ghost_params(&f.name, f, &mut sm.ghost_params);
-                if let FunctionBody::Block(b) = &f.body {
-                    let mut recs = Vec::new();
-                    if let Err(e) = collect_stmt_formals(
-                        &b.statements,
-                        false,
-                        &mut recs,
-                        &mut sm.manual_proof_loc,
-                    ) {
-                        errs.push(e);
-                    }
-                    if !recs.is_empty() {
-                        let nodes = recs.iter().map(|r| r.node.clone()).collect();
-                        sm.fn_stmts.insert(f.name.clone(), nodes);
-                        sm.fn_stmt_records.insert(f.name.clone(), recs);
-                    }
+                let mut recs = Vec::new();
+                if let Err(e) =
+                    collect_fn_body_formals(&f.body, &mut recs, &mut sm.manual_proof_loc)
+                {
+                    errs.push(e);
+                }
+                if !recs.is_empty() {
+                    let nodes = recs.iter().map(|r| r.node.clone()).collect();
+                    sm.fn_stmts.insert(f.name.clone(), nodes);
+                    sm.fn_stmt_records.insert(f.name.clone(), recs);
                 }
             }
             ItemKind::Aggregate(a) => {
@@ -263,21 +505,18 @@ pub fn lower_spec_module(
                             sm.declared_items.insert(qname.clone());
                             sm.declared_items.insert(f.name.clone());
                             extract_ghost_params(&qname, f, &mut sm.ghost_params);
-                            if let FunctionBody::Block(b) = &f.body {
-                                let mut recs = Vec::new();
-                                if let Err(e) = collect_stmt_formals(
-                                    &b.statements,
-                                    false,
-                                    &mut recs,
-                                    &mut sm.manual_proof_loc,
-                                ) {
-                                    errs.push(e);
-                                }
-                                if !recs.is_empty() {
-                                    let nodes = recs.iter().map(|r| r.node.clone()).collect();
-                                    sm.fn_stmts.insert(qname.clone(), nodes);
-                                    sm.fn_stmt_records.insert(qname, recs);
-                                }
+                            let mut recs = Vec::new();
+                            if let Err(e) = collect_fn_body_formals(
+                                &f.body,
+                                &mut recs,
+                                &mut sm.manual_proof_loc,
+                            ) {
+                                errs.push(e);
+                            }
+                            if !recs.is_empty() {
+                                let nodes = recs.iter().map(|r| r.node.clone()).collect();
+                                sm.fn_stmts.insert(qname.clone(), nodes);
+                                sm.fn_stmt_records.insert(qname, recs);
                             }
                         }
                         ItemKind::Meta(MetaItem::Formal(fi)) => {
@@ -351,21 +590,18 @@ pub fn lower_spec_module(
                             sm.declared_items.insert(f.name.clone());
                             binding.method_names.push(f.name.clone());
                             extract_ghost_params(&qname, f, &mut sm.ghost_params);
-                            if let FunctionBody::Block(b) = &f.body {
-                                let mut recs = Vec::new();
-                                if let Err(e) = collect_stmt_formals(
-                                    &b.statements,
-                                    false,
-                                    &mut recs,
-                                    &mut sm.manual_proof_loc,
-                                ) {
-                                    errs.push(e);
-                                }
-                                if !recs.is_empty() {
-                                    let nodes = recs.iter().map(|r| r.node.clone()).collect();
-                                    sm.fn_stmts.insert(qname.clone(), nodes);
-                                    sm.fn_stmt_records.insert(qname, recs);
-                                }
+                            let mut recs = Vec::new();
+                            if let Err(e) = collect_fn_body_formals(
+                                &f.body,
+                                &mut recs,
+                                &mut sm.manual_proof_loc,
+                            ) {
+                                errs.push(e);
+                            }
+                            if !recs.is_empty() {
+                                let nodes = recs.iter().map(|r| r.node.clone()).collect();
+                                sm.fn_stmts.insert(qname.clone(), nodes);
+                                sm.fn_stmt_records.insert(qname, recs);
                             }
                         }
                         ItemKind::Meta(MetaItem::Formal(fi)) => match parse_formal_item(fi) {

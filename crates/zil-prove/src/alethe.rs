@@ -1262,6 +1262,33 @@ fn verify_rule_semantically<'a>(
                 })
             }
         }
+        "la_disequality" => {
+            // Exact antisymmetry of `<=`: `(cl (or (= a b) (not (<= a b)) (not (<= b a))))`
+            // or `(cl (= a b) (not (<= a b)) (not (<= b a)))`.
+            let lits: &[SExpr] = if clause.len() == 1
+                && let Some((SmtOp::Or, args)) = sexpr_head_op(&clause[0])
+            {
+                args
+            } else {
+                clause
+            };
+            if lits.len() == 3
+                && let Some((ea, eb)) = as_eq(&lits[0])
+                && let Some(n1) = as_not(&lits[1])
+                && let Some(n2) = as_not(&lits[2])
+                && let Some((SmtOp::Le, [a1, b1])) = sexpr_head_op(n1)
+                && let Some((SmtOp::Le, [a2, b2])) = sexpr_head_op(n2)
+                && a1 == b2
+                && b1 == a2
+                && ((ea == a1 && eb == b1) || (ea == b1 && eb == a1))
+            {
+                Ok(rule)
+            } else {
+                Err(AletheError {
+                    message: format!("step `{id}` `la_disequality` failed structural check"),
+                })
+            }
+        }
         "la_generic" => {
             verify_la_generic(id, clause, rule_args)?;
             Ok(rule)
@@ -1700,8 +1727,9 @@ fn verify_la_generic(id: &str, clause: &[SExpr], rule_args: &[SExpr]) -> Result<
             ),
         });
     }
-    let mut sum = LinPoly::zero();
+    let mut base_sum = LinPoly::zero();
     let mut any_strict = false;
+    let mut eq_terms: Vec<(LinPoly, Rat)> = Vec::new();
     for (lit, arg) in clause.iter().zip(rule_args) {
         let Some((poly, kind)) = negate_linear_lit(lit) else {
             return Err(AletheError {
@@ -1717,10 +1745,17 @@ fn verify_la_generic(id: &str, clause: &[SExpr], rule_args: &[SExpr]) -> Result<
             continue;
         }
         let mut poly = poly;
-        let weight = match kind {
-            NegRelKind::Le => c.abs().ok_or_else(|| AletheError {
-                message: format!("step `{id}` `la_generic` arithmetic overflow"),
-            })?,
+        match kind {
+            NegRelKind::Le => {
+                let weight = c.abs().ok_or_else(|| AletheError {
+                    message: format!("step `{id}` `la_generic` arithmetic overflow"),
+                })?;
+                base_sum
+                    .add_scaled(&poly, weight)
+                    .ok_or_else(|| AletheError {
+                        message: format!("step `{id}` `la_generic` arithmetic overflow"),
+                    })?;
+            }
             NegRelKind::Lt => {
                 // Over integer variables (all ZIL SMT VCs use `Int`), an integral strict
                 // inequality `P < 0` is mathematically equivalent to `P + 1 <= 0`.
@@ -1734,29 +1769,73 @@ fn verify_la_generic(id: &str, clause: &[SExpr], rule_args: &[SExpr]) -> Result<
                 } else {
                     any_strict = true;
                 }
-                c.abs().ok_or_else(|| AletheError {
+                let weight = c.abs().ok_or_else(|| AletheError {
                     message: format!("step `{id}` `la_generic` arithmetic overflow"),
-                })?
+                })?;
+                base_sum
+                    .add_scaled(&poly, weight)
+                    .ok_or_else(|| AletheError {
+                        message: format!("step `{id}` `la_generic` arithmetic overflow"),
+                    })?;
             }
-            NegRelKind::Eq => c,
-        };
-        sum.add_scaled(&poly, weight).ok_or_else(|| AletheError {
-            message: format!("step `{id}` `la_generic` arithmetic overflow"),
-        })?;
+            NegRelKind::Eq => {
+                // Because `P == 0` holds for ANY rational multiplier `±c` (positive or negative),
+                // store equality terms separately so we handle both `c` and `-c` when cvc5 has
+                // pre-scaled an equality via `la_mult_neg`.
+                eq_terms.push((poly, c));
+            }
+        }
     }
-    // Contradiction check: `0 + const_sum <= 0` is false iff `const_sum > 0`
-    // (or `const_sum == 0` when `any_strict` yields `0 < 0`).
-    let is_contradiction =
-        sum.coeffs.is_empty() && (sum.constant.num > 0 || (sum.constant.num == 0 && any_strict));
-    if is_contradiction {
-        Ok(())
+
+    // Check exact Farkas contradiction: `Σ w_i P_i + Σ (±c_j) E_j = K > 0` (or `K == 0 && any_strict`).
+    // Inequalities strictly use `w_i >= 0`; equalities may use `+c_j` or `-c_j`.
+    let check_sum = |sum: &LinPoly| -> bool {
+        sum.coeffs.is_empty() && (sum.constant.num > 0 || (sum.constant.num == 0 && any_strict))
+    };
+
+    if eq_terms.len() <= 6 {
+        let combos = 1usize << eq_terms.len();
+        for mask in 0..combos {
+            let mut sum = base_sum.clone();
+            let mut overflowed = false;
+            for (idx, (poly, c)) in eq_terms.iter().enumerate() {
+                let w = if (mask & (1 << idx)) == 0 {
+                    *c
+                } else {
+                    match c.neg() {
+                        Some(nw) => nw,
+                        None => {
+                            overflowed = true;
+                            break;
+                        }
+                    }
+                };
+                if sum.add_scaled(poly, w).is_none() {
+                    overflowed = true;
+                    break;
+                }
+            }
+            if !overflowed && check_sum(&sum) {
+                return Ok(());
+            }
+        }
     } else {
-        Err(AletheError {
-            message: format!(
-                "step `{id}` `la_generic` Farkas linear combination does not yield a contradiction"
-            ),
-        })
+        let mut sum = base_sum;
+        for (poly, c) in &eq_terms {
+            sum.add_scaled(poly, *c).ok_or_else(|| AletheError {
+                message: format!("step `{id}` `la_generic` arithmetic overflow"),
+            })?;
+        }
+        if check_sum(&sum) {
+            return Ok(());
+        }
     }
+
+    Err(AletheError {
+        message: format!(
+            "step `{id}` `la_generic` Farkas linear combination does not yield a contradiction"
+        ),
+    })
 }
 
 // ---- Sound Algebraic & Boolean Normalizer for `*_simplify` Rules ------------

@@ -172,14 +172,95 @@ pub struct VerifyOptions {
     pub strict: bool,
 }
 
-/// Resolves a `#spec` target against the module's Body IR functions.
-fn find_ir_function<'a>(ir: &'a IrModule, target: &str) -> Option<(usize, &'a Function)> {
-    let short = target.rsplit('.').next().unwrap_or(target);
-    ir.functions.iter().enumerate().find(|(_, f)| {
-        let dot_norm = f.name.replace("::", ".");
-        let fshort = dot_norm.rsplit('.').next().unwrap_or(&dot_norm);
-        f.name == target || dot_norm == target || fshort == short
-    })
+/// Splits a ZIL function/method name (`mod.Struct::method`, `Struct.method`, `fn_name`) into
+/// its non-empty path segments.
+fn split_path_segments(name: &str) -> Vec<&str> {
+    name.split(['.', ':']).filter(|s| !s.is_empty()).collect()
+}
+
+/// Strictly resolves a `#spec` target path (`["Second", "score"]` or `["apply_search_update"]`)
+/// against Body IR functions with ZERO IR-order dependence:
+/// 1. Exact full segment match (`ir_segs == target_segs`);
+/// 2. Qualified suffix match (`target_segs.len() >= 2 && ir_segs.ends_with(target_segs)`);
+///    NEVER falls back to short-name matching when the user qualified the receiver/module!
+/// 3. Unique unqualified short-name match (`target_segs.len() == 1`); fails on ambiguity!
+pub(crate) fn resolve_ir_function<'a>(
+    ir: &'a IrModule,
+    target_segs: &[String],
+) -> Result<(usize, &'a Function), String> {
+    let target_str = target_segs.join(".");
+    if target_segs.is_empty() {
+        return Err("empty `#spec` target path".to_owned());
+    }
+    let t_refs: Vec<&str> = target_segs
+        .iter()
+        .flat_map(|s| split_path_segments(s))
+        .collect();
+
+    // Pass 1: exact full segment equality.
+    let exact: Vec<(usize, &Function)> = ir
+        .functions
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| split_path_segments(&f.name) == t_refs)
+        .collect();
+    if exact.len() == 1 {
+        return Ok(exact[0]);
+    }
+    if exact.len() > 1 {
+        return Err(format!(
+            "`#spec {target_str}` matches {} functions identically in Body IR",
+            exact.len()
+        ));
+    }
+
+    // Pass 2: qualified suffix match (`Struct.method` matches `mod.Struct::method`, NEVER `Other::method`!).
+    if t_refs.len() >= 2 {
+        let suffix: Vec<(usize, &Function)> = ir
+            .functions
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| {
+                let segs = split_path_segments(&f.name);
+                segs.len() >= t_refs.len() && segs[segs.len() - t_refs.len()..] == t_refs[..]
+            })
+            .collect();
+        if suffix.len() == 1 {
+            return Ok(suffix[0]);
+        }
+        if suffix.len() > 1 {
+            let names: Vec<&str> = suffix.iter().map(|(_, f)| f.name.as_str()).collect();
+            return Err(format!(
+                "ambiguous qualified `#spec {target_str}` matches multiple functions: {}",
+                names.join(", ")
+            ));
+        }
+        return Err(format!(
+            "qualified `#spec {target_str}` not found in Body IR"
+        ));
+    }
+
+    // Pass 3: unqualified single-segment name — MUST be unique across the module!
+    let short = t_refs[0];
+    let by_short: Vec<(usize, &Function)> = ir
+        .functions
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| split_path_segments(&f.name).last().copied() == Some(short))
+        .collect();
+    match by_short.as_slice() {
+        [only] => Ok(*only),
+        [] => Err(format!(
+            "`#spec {target_str}` refers to a function not found in Body IR"
+        )),
+        many => {
+            let names: Vec<&str> = many.iter().map(|(_, f)| f.name.as_str()).collect();
+            Err(format!(
+                "ambiguous unqualified `#spec {target_str}` matches multiple functions ({}); qualify with `Type.{short}`",
+                names.join(", ")
+            ))
+        }
+    }
 }
 
 /// Verifies all `#spec` obligations (`no_trap`, `no_alloc`, `no_oom`, `requires => ensures`),
@@ -207,23 +288,25 @@ pub fn verify_module_body_ir(
         if spec.extern_fns.contains(&target) || spec.extern_fns.contains(&short) {
             continue;
         }
-        let Some((fi, func)) = find_ir_function(ir, &target) else {
-            // Unresolved `#spec` target MUST fail closed!
-            let reason = format!("`#spec {target}` refers to a function not found in Body IR");
-            ledger.record_obligation(
-                format!("spec_target::{target}"),
-                "spec-verify",
-                ObligationStatus::Failed,
-                reason.clone(),
-                None,
-            );
-            ledger.failures.push(FailureRecord {
-                obligation: format!("spec_target::{target}"),
-                phase: "spec-verify".to_owned(),
-                reason,
-                counterexample: None,
-            });
-            continue;
+        let (fi, func) = match resolve_ir_function(ir, &sp.target) {
+            Ok(resolved) => resolved,
+            Err(reason) => {
+                // Unresolved or ambiguous `#spec` target MUST fail closed!
+                ledger.record_obligation(
+                    format!("spec_target::{target}"),
+                    "spec-verify",
+                    ObligationStatus::Failed,
+                    reason.clone(),
+                    None,
+                );
+                ledger.failures.push(FailureRecord {
+                    obligation: format!("spec_target::{target}"),
+                    phase: "spec-verify".to_owned(),
+                    reason,
+                    counterexample: None,
+                });
+                continue;
+            }
         };
 
         let profile = &profiles[fi];
@@ -414,13 +497,19 @@ fn verify_inline_function_statements(
     auto_proof_lines: &mut usize,
 ) {
     for (fn_name, recs) in &spec.fn_stmt_records {
-        let ir_fn = find_ir_function(ir, fn_name).map(|(_, f)| f);
+        let segs: Vec<String> = split_path_segments(fn_name)
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        let ir_fn = resolve_ir_function(ir, &segs).ok().map(|(_, f)| f);
         let requires: Vec<FormalExpr> = spec
             .specs
             .iter()
             .filter(|s| {
                 let t = s.target.join(".");
-                t == *fn_name || s.target.last().is_some_and(|l| l == fn_name)
+                t == *fn_name
+                    || (s.target.len() == 1
+                        && split_path_segments(fn_name).last() == Some(&s.target[0].as_str()))
             })
             .flat_map(|s| s.clauses.iter())
             .filter_map(|c| match c {
@@ -1498,21 +1587,23 @@ fn callee_param0_written_fields(
     Some(written)
 }
 
-/// Generic Vec-copy counting loop detector & 1-iteration symbolic summarizer:
-/// Detects `while i < src.len() { ...; i += 1 }` (starting at `i == 0`), executes one symbolic
-/// iteration at `i = k` (`0 <= k < src.len()`), and records the exact sequence update for
-/// every `Vec` pushed inside the loop!
-///
-/// - 1 unconditional push of `src[k]` => exact inductive `dst' = (seq.++ dst src)`
-/// - `m >= 2` pushes per iteration => fresh `dst'` with exact length `len(dst') == len(dst) + m * len(src)`
-///   (so double-push bugs are IMMEDIATELY refuted by SMT!)
-/// - 1 push of wrong expression `val != src[k]` => fresh `dst'` with `len(dst') == len(dst) + len(src)`
-///   and `len(src) > 0 => dst'[len(dst)] == val` (so `push(0)` bugs are IMMEDIATELY refuted by SMT!)
+/// Sound Hoare-logic inductive summary of a straight-line counting loop `while counter < bound`:
+/// - `bound_smt`: EXACT SMT expression for the upper bound compared against `counter` (e.g.,
+///   `(seq.len batch)` vs `(- (seq.len batch) 1)` — NEVER assumed equal to `src.len()`!);
+/// - `counter_step_exact_plus_1`: verified directly from 1-iteration symbolic execution of the
+///   actual loop body (`step_env[counter] == (+ k 1)` — immediately catches `i += 1; i += 1;`!);
+/// - `pushes`: exact `(dst_slot, Vec<pushed_val_smt>)` observed in 1 iteration;
+/// - `extra_field_writes`: EVERY struct field `(base, field_idx)` modified during the iteration
+///   outside `pushes` (immediately catches `self.searching = false` inside the loop!).
 struct VecCopyLoopSummary {
     exit_bb: usize,
     /// `(dst_target, push_vals_in_one_iter)`
     pushes: BTreeMap<(Local, Option<FieldIdx>), Vec<String>>,
+    /// Exact extra struct field writes `((base, field_idx), new_val_smt)` inside loop body.
+    extra_field_writes: Vec<((Local, FieldIdx), String)>,
     src_seq_smt: String,
+    bound_smt: String,
+    counter_step_exact_plus_1: bool,
     iter_k_sym: String,
     loop_modified_locals: BTreeSet<Local>,
 }
@@ -1555,19 +1646,30 @@ fn summarize_vec_counting_loop(
         }
     }
 
-    // Inspect header chain (`VecLen(src)` -> `counter < len` -> `Switch`) to find `src_seq_smt`,
-    // `body_bb`, and `exit_bb`.
+    // Inspect header chain (`VecLen(src)` -> arithmetic -> `counter < bound` -> `Switch`) to find
+    // `src_seq_smt`, exact `bound_smt`, `body_bb`, and `exit_bb`.
     let mut cur = hdr;
     let mut src_seq_smt: Option<String> = None;
-    let mut len_local: Option<Local> = None;
+    let mut bound_smt: Option<String> = None;
     let mut body_bb: Option<usize> = None;
     let mut exit_bb: Option<usize> = None;
     let mut hdr_env = env.clone();
+    let iter_k_sym = format!("__loop_k_{hdr}");
+    hdr_env.local_expr.insert(counter, iter_k_sym.clone());
 
-    for _ in 0..4 {
+    for _ in 0..6 {
         let blk = func.body.blocks.get(cur)?;
         for inst in &blk.instructions {
             if let InstructionKind::Assign { dest, value } = &inst.kind {
+                if let Rvalue::Binary {
+                    op: BinOp::Lt,
+                    lhs,
+                    rhs,
+                } = value
+                    && hdr_env.operand_smt(lhs) == iter_k_sym
+                {
+                    bound_smt = Some(hdr_env.operand_smt(rhs));
+                }
                 hdr_env.step_assign(dest, value);
             }
         }
@@ -1582,8 +1684,12 @@ fn summarize_vec_counting_loop(
                 if let Some(a0) = args.first()
                     && let Some(seq_expr) = hdr_env.vec_operand_smt(a0)
                 {
+                    if let Some(dl) = dest.as_local() {
+                        hdr_env
+                            .local_expr
+                            .insert(dl, format!("(seq.len {seq_expr})"));
+                    }
                     src_seq_smt = Some(seq_expr);
-                    len_local = dest.as_local();
                 }
                 cur = target.index();
             }
@@ -1611,15 +1717,15 @@ fn summarize_vec_counting_loop(
         }
     }
 
-    let (src_seq_smt, body_start, exit_bb) = (src_seq_smt?, body_bb?, exit_bb?);
-    let _ = len_local;
+    let (src_seq_smt, bound_smt, body_start, exit_bb) =
+        (src_seq_smt?, bound_smt?, body_bb?, exit_bb?);
 
     // Symbolically execute ONE straight-line iteration from `body_start` back to `hdr`
-    // with `counter = iter_k_sym`. Reject (return None) if body has internal branching or calls
-    // other than `VecBorrow`/`VecPush`/`VecLen`.
+    // with `counter = iter_k_sym`. Track exact pushes, exact counter step, AND exact
+    // extra struct-field writes!
     let mut iter_env = hdr_env;
-    let iter_k_sym = format!("__loop_k_{hdr}");
     iter_env.local_expr.insert(counter, iter_k_sym.clone());
+    let pre_field_expr = iter_env.field_expr.clone();
     let mut pushes: BTreeMap<(Local, Option<FieldIdx>), Vec<String>> = BTreeMap::new();
 
     let mut bb = body_start;
@@ -1630,8 +1736,22 @@ fn summarize_vec_counting_loop(
         }
         let blk = func.body.blocks.get(bb)?;
         for inst in &blk.instructions {
-            if let InstructionKind::Assign { dest, value } = &inst.kind {
-                iter_env.step_assign(dest, value);
+            match &inst.kind {
+                InstructionKind::Assign { dest, value } => {
+                    iter_env.step_assign(dest, value);
+                }
+                InstructionKind::Replace { place, .. } => {
+                    if let PlaceRoot::Local(base) = place.root {
+                        let root = iter_env
+                            .ref_alias
+                            .get(&base)
+                            .map(|(b, _)| *b)
+                            .unwrap_or(base);
+                        let fi = first_field_proj(place)?;
+                        iter_env.havoc_field(root, fi);
+                    }
+                }
+                _ => {}
             }
         }
         match &blk.terminator {
@@ -1679,10 +1799,33 @@ fn summarize_vec_counting_loop(
         }
     }
 
+    // Verify exact counter increment `counter' == (+ __loop_k 1)`!
+    let step_expr = iter_env
+        .local_expr
+        .get(&counter)
+        .map(String::as_str)
+        .unwrap_or("");
+    let counter_step_exact_plus_1 =
+        step_expr == format!("(+ {iter_k_sym} 1)") || step_expr == format!("(+ 1 {iter_k_sym})");
+
+    // Record EVERY struct field mutated during the iteration (excluding Vec slots already in `pushes`).
+    let mut extra_field_writes = Vec::new();
+    for (&(base, fi), post_val) in &iter_env.field_expr {
+        if pushes.contains_key(&(base, Some(fi))) {
+            continue;
+        }
+        if pre_field_expr.get(&(base, fi)) != Some(post_val) {
+            extra_field_writes.push(((base, fi), post_val.clone()));
+        }
+    }
+
     Some(VecCopyLoopSummary {
         exit_bb,
         pushes,
+        extra_field_writes,
         src_seq_smt,
+        bound_smt,
+        counter_step_exact_plus_1,
         iter_k_sym,
         loop_modified_locals: modified_locals,
     })
@@ -1906,7 +2049,8 @@ fn verify_function_spec_body_ir(
 }
 
 /// Evaluates a pure single-return `with sync` helper method (such as `self.is_gen_active(gen)`)
-/// directly from its Body IR into an SMT expression bound to `recv_loc`'s fields in `env`!
+/// directly from its Body IR into an SMT expression bound to `recv_loc`'s fields in `env`,
+/// resolving the callee strictly by the receiver's compiler-resolved `AdtId`!
 fn inline_pure_method_smt(
     ir: &IrModule,
     method_name: &str,
@@ -1915,11 +2059,33 @@ fn inline_pure_method_smt(
     state_env: &SymEnv,
     decl_env: &mut SymEnv,
 ) -> Option<String> {
-    let callee = ir.functions.iter().find(|f| {
-        let dot = f.name.replace("::", ".");
-        let short = dot.rsplit('.').next().unwrap_or(&dot);
-        short == method_name && f.body.param_count as usize == 1 + arg_smts.len()
-    })?;
+    let recv_adt = state_env.local_adt.get(&recv_local).copied();
+    let candidates: Vec<&Function> = ir
+        .functions
+        .iter()
+        .filter(|f| {
+            if f.body.param_count as usize != 1 + arg_smts.len() {
+                return false;
+            }
+            if split_path_segments(&f.name).last().copied() != Some(method_name) {
+                return false;
+            }
+            if let Some(expected_adt) = recv_adt {
+                let param0_adt = f
+                    .body
+                    .locals
+                    .first()
+                    .and_then(|l| peel_adt_id(&ir.tys, l.ty));
+                param0_adt == Some(expected_adt)
+            } else {
+                true
+            }
+        })
+        .collect();
+    if candidates.len() != 1 {
+        return None;
+    }
+    let callee = candidates[0];
     // Only inline acyclic, pure single-receiver helpers (no loops, no mutations to self).
     let mut sub_env = SymEnv::from_function(callee, ir);
     // Bind callee param 0 (`self`) fields to caller's `recv_local` fields in `state_env`!
@@ -2196,55 +2362,116 @@ fn collect_symbolic_return_paths(
         return;
     }
 
-    // Attempt sound inductive Vec-copy counting-loop summarization when entering a loop header!
+    // Sound Hoare-logic inductive counting-loop summarization:
+    // Splits cleanly on 0-iteration (`bound <= 0`) vs >=1-iteration (`bound > 0`),
+    // verifying exact step (`k' == k + 1`), exact upper bound (`bound == len(src)` vs prefix),
+    // and exact loop write-set (never silently preserving extra mutated fields like `self.searching = false`!).
     if let Some(summary) = summarize_vec_counting_loop(func, block_idx, &env) {
-        for ml in summary.loop_modified_locals {
-            env.fresh_sym_for_local(ml);
-        }
-        let expected_elem = format!("(seq.nth {} {})", summary.src_seq_smt, summary.iter_k_sym);
-        for (slot, push_vals) in summary.pushes {
-            let old_dst = env
-                .read_vec_slot(slot)
-                .unwrap_or_else(|| "(as seq.empty (Seq Int))".to_owned());
-            if push_vals.len() == 1 && push_vals[0] == expected_elem {
-                // Exact copy loop (`dst.push(src.at(i).*)` once per step):
-                // inductive postcondition is `dst' == dst ++ src`!
-                let new_dst = format!("(seq.++ {old_dst} {})", summary.src_seq_smt);
-                env.write_vec_slot(slot, new_dst);
-            } else {
-                // Non-copy push (e.g., double-push `m >= 2` OR wrong element `push(0)`!):
-                // introduce fresh `dst_post` with exact length `len(dst) + m * len(src)` and
-                // first-element witness when `m == 1` so SMT refutes both mutations!
-                let fresh_dst = env.fresh_seq_sym("loop_dst");
-                let m = push_vals.len();
-                let added_len = if m == 1 {
-                    format!("(seq.len {})", summary.src_seq_smt)
-                } else {
-                    format!("(* {m} (seq.len {}))", summary.src_seq_smt)
-                };
-                hyps.push(format!(
-                    "(= (seq.len {fresh_dst}) (+ (seq.len {old_dst}) {added_len}))"
+        let len_src = format!("(seq.len {})", summary.src_seq_smt);
+        let bound_is_full_len = summary.bound_smt == len_src;
+
+        // Branch A: 0 iterations (`bound <= 0`): all pre-loop fields & Vecs unchanged!
+        {
+            let mut hyps0 = hyps.clone();
+            hyps0.push(format!("(<= {} 0)", summary.bound_smt));
+            if bound_is_full_len {
+                // `len(src) <= 0` => `src == seq.empty` (helps Alethe close `dst ++ [] == dst` cleanly).
+                hyps0.push(format!(
+                    "(= {} (as seq.empty (Seq Int)))",
+                    summary.src_seq_smt
                 ));
-                if m == 1 && !push_vals[0].contains(&summary.iter_k_sym) {
-                    hyps.push(format!(
-                        "(=> (> (seq.len {}) 0) (= (seq.nth {fresh_dst} (seq.len {old_dst})) {}))",
-                        summary.src_seq_smt, push_vals[0]
-                    ));
-                }
-                env.write_vec_slot(slot, fresh_dst);
             }
+            collect_symbolic_return_paths(
+                func,
+                ir,
+                summary.exit_bb,
+                env.clone(),
+                hyps0,
+                depth + 1,
+                max_depth,
+                out,
+                truncated,
+            );
         }
-        collect_symbolic_return_paths(
-            func,
-            ir,
-            summary.exit_bb,
-            env,
-            hyps,
-            depth + 1,
-            max_depth,
-            out,
-            truncated,
-        );
+
+        // Branch B: >= 1 iterations (`bound > 0`): apply verified inductive postcondition + extra writes!
+        {
+            let mut env1 = env;
+            let mut hyps1 = hyps;
+            hyps1.push(format!("(> {} 0)", summary.bound_smt));
+            for ml in summary.loop_modified_locals {
+                env1.fresh_sym_for_local(ml);
+            }
+            let expected_elem = format!("(seq.nth {} {})", summary.src_seq_smt, summary.iter_k_sym);
+            for (slot, push_vals) in summary.pushes {
+                let old_dst = env1
+                    .read_vec_slot(slot)
+                    .unwrap_or_else(|| "(as seq.empty (Seq Int))".to_owned());
+                if summary.counter_step_exact_plus_1
+                    && push_vals.len() == 1
+                    && push_vals[0] == expected_elem
+                {
+                    if bound_is_full_len {
+                        // Exact Hoare inductive invariant:
+                        // Init: `i = 0, dst = dst_pre ++ src[0..0]`
+                        // Step: `i' = i + 1, dst' = dst ++ [src[i]] = dst_pre ++ src[0..i+1]`
+                        // Exit (`i = len(src)`): `dst = dst_pre ++ src`!
+                        let new_dst = format!("(seq.++ {old_dst} {})", summary.src_seq_smt);
+                        env1.write_vec_slot(slot, new_dst);
+                    } else {
+                        // Exact prefix copy (`0 <= i <= bound`, e.g. `while i < batch.len() - 1`!):
+                        // Exit (`i = bound`): `len(dst') == len(dst_pre) + bound` (refutes full copy!).
+                        let fresh_dst = env1.fresh_seq_sym("loop_prefix_dst");
+                        hyps1.push(format!(
+                            "(= (seq.len {fresh_dst}) (+ (seq.len {old_dst}) {}))",
+                            summary.bound_smt
+                        ));
+                        env1.write_vec_slot(slot, fresh_dst);
+                    }
+                } else {
+                    // Non-1-step stride (`i += 1; i += 1;`), multi-push (`m >= 2`), or wrong element (`push(0)`):
+                    // NEVER claim `dst' == dst_pre ++ src`!
+                    let fresh_dst = env1.fresh_seq_sym("loop_dst");
+                    if summary.counter_step_exact_plus_1 {
+                        let m = push_vals.len();
+                        let added_len = if m == 1 {
+                            summary.bound_smt.clone()
+                        } else {
+                            format!("(* {m} {})", summary.bound_smt)
+                        };
+                        hyps1.push(format!(
+                            "(= (seq.len {fresh_dst}) (+ (seq.len {old_dst}) {added_len}))"
+                        ));
+                        if m == 1 && !push_vals[0].contains(&summary.iter_k_sym) {
+                            hyps1.push(format!(
+                                "(= (seq.nth {fresh_dst} (seq.len {old_dst})) {})",
+                                push_vals[0]
+                            ));
+                        }
+                    }
+                    env1.write_vec_slot(slot, fresh_dst);
+                }
+            }
+            // Apply EVERY extra struct field written during the loop body (e.g. `self.searching = false`)!
+            for ((base, fi), post_val) in summary.extra_field_writes {
+                if post_val.contains(&summary.iter_k_sym) {
+                    env1.havoc_field(base, fi);
+                } else {
+                    env1.field_expr.insert((base, fi), post_val);
+                }
+            }
+            collect_symbolic_return_paths(
+                func,
+                ir,
+                summary.exit_bb,
+                env1,
+                hyps1,
+                depth + 1,
+                max_depth,
+                out,
+                truncated,
+            );
+        }
         return;
     }
 
@@ -2548,6 +2775,21 @@ fn first_field_proj(p: &Place) -> Option<FieldIdx> {
     None
 }
 
+pub(crate) fn peel_adt_id(tys: &TyTable, mut ty: TyId) -> Option<zil_ir::body::AdtId> {
+    for _ in 0..4 {
+        match tys.get(ty) {
+            Some(
+                TyKind::Ref { pointee, .. }
+                | TyKind::ScopePtr { pointee, .. }
+                | TyKind::RawPtr { pointee, .. },
+            ) => ty = *pointee,
+            Some(TyKind::Adt { adt, .. }) => return Some(*adt),
+            _ => return None,
+        }
+    }
+    None
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SymEnv {
     pub(crate) local_expr: BTreeMap<Local, String>,
@@ -2555,6 +2797,7 @@ pub(crate) struct SymEnv {
     pub(crate) local_is_int: BTreeSet<Local>,
     pub(crate) local_is_seq: BTreeSet<Local>,
     pub(crate) local_int_ty: BTreeMap<Local, IntTy>,
+    pub(crate) local_adt: BTreeMap<Local, zil_ir::body::AdtId>,
     pub(crate) local_bounds: BTreeMap<Local, (String, String)>,
     pub(crate) sym_bounds: BTreeMap<String, (String, String)>,
     pub(crate) field_expr: BTreeMap<(Local, FieldIdx), String>,
@@ -2623,35 +2866,26 @@ impl SymEnv {
         env
     }
 
-    fn init_adt_fields(&mut self, loc: Local, base_sym: &str, mut ty: TyId, tys: &TyTable) {
-        for _ in 0..4 {
-            match tys.get(ty) {
-                Some(
-                    TyKind::Ref { pointee, .. }
-                    | TyKind::ScopePtr { pointee, .. }
-                    | TyKind::RawPtr { pointee, .. },
-                ) => ty = *pointee,
-                Some(TyKind::Adt { adt: adt_id, .. }) => {
-                    let adt = tys.adt(*adt_id);
-                    if let Some(v) = adt.variants.first() {
-                        for (fi, f) in v.fields.iter().enumerate() {
-                            let fidx = FieldIdx(fi as u32);
-                            let fsym = format!("{base_sym}_{}", f.name);
-                            let sort = smt_sort_for_ir_ty(tys, f.ty).to_owned();
-                            self.adt_field_names.insert((loc, f.name.clone()), fidx);
-                            self.field_sort.insert((loc, fidx), sort.clone());
-                            self.field_expr.insert((loc, fidx), fsym.clone());
-                            self.declared.insert(fsym.clone(), sort);
-                            if let Some(TyKind::Int(ity)) = tys.get(f.ty) {
-                                let b = int_ty_bounds(*ity);
-                                self.field_bounds.insert((loc, fidx), b.clone());
-                                self.sym_bounds.insert(fsym, b);
-                            }
-                        }
-                    }
-                    return;
+    fn init_adt_fields(&mut self, loc: Local, base_sym: &str, ty: TyId, tys: &TyTable) {
+        let Some(adt_id) = peel_adt_id(tys, ty) else {
+            return;
+        };
+        self.local_adt.insert(loc, adt_id);
+        let adt = tys.adt(adt_id);
+        if let Some(v) = adt.variants.first() {
+            for (fi, f) in v.fields.iter().enumerate() {
+                let fidx = FieldIdx(fi as u32);
+                let fsym = format!("{base_sym}_{}", f.name);
+                let sort = smt_sort_for_ir_ty(tys, f.ty).to_owned();
+                self.adt_field_names.insert((loc, f.name.clone()), fidx);
+                self.field_sort.insert((loc, fidx), sort.clone());
+                self.field_expr.insert((loc, fidx), fsym.clone());
+                self.declared.insert(fsym.clone(), sort);
+                if let Some(TyKind::Int(ity)) = tys.get(f.ty) {
+                    let b = int_ty_bounds(*ity);
+                    self.field_bounds.insert((loc, fidx), b.clone());
+                    self.sym_bounds.insert(fsym, b);
                 }
-                _ => return,
             }
         }
     }
@@ -2674,7 +2908,7 @@ impl SymEnv {
         sym
     }
 
-    fn fresh_seq_sym(&mut self, prefix: &str) -> String {
+    pub(crate) fn fresh_seq_sym(&mut self, prefix: &str) -> String {
         self.counter += 1;
         let sym = format!("{prefix}_{}", self.counter);
         self.declared.insert(sym.clone(), "(Seq Int)".to_owned());
@@ -2717,7 +2951,7 @@ impl SymEnv {
         Some(base)
     }
 
-    fn resolve_vec_slot(&self, op: &Operand) -> Option<(Local, Option<FieldIdx>)> {
+    pub(crate) fn resolve_vec_slot(&self, op: &Operand) -> Option<(Local, Option<FieldIdx>)> {
         let (Operand::Copy(p) | Operand::Move(p)) = op else {
             return None;
         };
