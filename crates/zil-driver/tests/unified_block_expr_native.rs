@@ -480,7 +480,10 @@ fn main() -> i32 {
     ] {
         let src = format!(
             r#"
-linear struct Ticket {{ id: i32, }}
+struct Ticket {{ id: i32, }}
+impl Linear for Ticket {{
+    fn abandon(self) {{}}
+}}
 fn make_lin() -> Ticket => Ticket {{ id: 1 }};
 fn main() -> i32 {{
     {stmt}
@@ -488,7 +491,7 @@ fn main() -> i32 {{
 }}
 "#
         );
-        assert_rejected(&dir, tag, &src, None, "E-");
+        assert_rejected(&dir, tag, &src, Some(Phase::Analyze), "E-SAFETY-SOLVE");
     }
 }
 

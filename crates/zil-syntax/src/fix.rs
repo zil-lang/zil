@@ -7,7 +7,9 @@
 use crate::ast::*;
 use crate::syntax_table::{NodeForm, surface};
 use crate::token::{Symbol, Token, TokenKind};
-use zil_base::{CompileResult, Limits, SourceUnit, Span};
+use std::cell::RefCell;
+use std::collections::HashSet;
+use zil_base::{CompileResult, Diagnostic, Limits, Phase, SourceUnit, Span};
 
 /// Migrate a ZIL 1.5 / 0.9 source unit into ZIL 0.10 surface syntax using the
 /// parser AST and `crate::syntax_table`.
@@ -60,6 +62,10 @@ fn migrate_with_09_parser(
         explicit_from_09,
     );
     migrator.collect_module(&parsed.module, &mut edits);
+    let diags = migrator.diagnostics.into_inner();
+    if !diags.is_empty() {
+        return Err(diags);
+    }
     let out = apply_edits(&source.text, 0, source.text.len(), &edits);
     verify_migrated_source(source, out, limits)
 }
@@ -70,6 +76,10 @@ pub fn migrate_15_to_20_with_limits(source: &SourceUnit, limits: &Limits) -> Com
         let mut edits = Vec::new();
         let migrator = Migrator::new(&source.text, lex_code_tokens(source, limits), false, false);
         migrator.collect_module(&parsed.module, &mut edits);
+        let diags = migrator.diagnostics.into_inner();
+        if !diags.is_empty() {
+            return Err(diags);
+        }
         let out = apply_edits(&source.text, 0, source.text.len(), &edits);
         if out == source.text {
             return Ok(out);
@@ -155,6 +165,103 @@ struct Migrator<'a> {
     tokens: Vec<Token>,
     migrate_09: bool,
     rewrite_break_labels: bool,
+    value_scopes: RefCell<Vec<HashSet<String>>>,
+    type_scopes: RefCell<Vec<HashSet<String>>>,
+    diagnostics: RefCell<Vec<Diagnostic>>,
+}
+
+fn collect_pattern_bindings(pat: &Pattern, out: &mut HashSet<String>) {
+    match &pat.kind {
+        PatternKind::Name(n) => {
+            out.insert(n.clone());
+        }
+        PatternKind::BindRef { pattern, .. }
+        | PatternKind::BindSome { pattern }
+        | PatternKind::Deref { pattern, .. }
+        | PatternKind::ErrorArm { pattern, .. } => collect_pattern_bindings(pattern, out),
+        PatternKind::Tuple(ps) | PatternKind::Constructor { arguments: ps, .. } => {
+            for p in ps {
+                collect_pattern_bindings(p, out);
+            }
+        }
+        PatternKind::RecordConstructor { fields, .. } => {
+            for f in fields {
+                collect_pattern_bindings(&f.pattern, out);
+            }
+        }
+        PatternKind::Wildcard | PatternKind::Literal(_) => {}
+    }
+}
+
+fn collect_generic_bindings(
+    generics: &[GenericParam],
+    vals: &mut HashSet<String>,
+    tys: &mut HashSet<String>,
+) {
+    for g in generics {
+        match g.kind {
+            GenericParamKind::Type(_) => {
+                tys.insert(g.name.clone());
+            }
+            GenericParamKind::Const(_) => {
+                vals.insert(g.name.clone());
+            }
+            GenericParamKind::Scope => {}
+        }
+    }
+}
+
+fn collect_module_item_decls(
+    items: &[Item],
+    vals: &mut HashSet<String>,
+    tys: &mut HashSet<String>,
+) {
+    for item in items {
+        match &item.kind {
+            ItemKind::Import(imp) => {
+                if let Some(name) = imp.alias.as_ref().or_else(|| imp.path.last()) {
+                    vals.insert(name.clone());
+                    tys.insert(name.clone());
+                }
+            }
+            ItemKind::Function(f) => {
+                vals.insert(f.name.clone());
+            }
+            ItemKind::Extern { function, .. } => {
+                vals.insert(function.name.clone());
+            }
+            ItemKind::Const(c) => {
+                vals.insert(c.name.clone());
+            }
+            ItemKind::Aggregate(a) => {
+                tys.insert(a.name.clone());
+            }
+            ItemKind::Enum(e) => {
+                tys.insert(e.name.clone());
+            }
+            ItemKind::Trait(t) => {
+                tys.insert(t.name.clone());
+            }
+            ItemKind::TypeAlias(ta) => {
+                tys.insert(ta.name.clone());
+            }
+            ItemKind::Meta(MetaItem::If {
+                then_items,
+                else_items,
+                ..
+            }) => {
+                collect_module_item_decls(then_items, vals, tys);
+                collect_module_item_decls(else_items, vals, tys);
+            }
+            ItemKind::Meta(MetaItem::For { items, .. }) => {
+                collect_module_item_decls(items, vals, tys);
+            }
+            ItemKind::Impl(_)
+            | ItemKind::Meta(
+                MetaItem::Emit(_) | MetaItem::Spec { .. } | MetaItem::Proof { .. },
+            ) => {}
+        }
+    }
 }
 
 impl<'a> Migrator<'a> {
@@ -164,6 +271,53 @@ impl<'a> Migrator<'a> {
             tokens,
             migrate_09,
             rewrite_break_labels,
+            value_scopes: RefCell::new(Vec::new()),
+            type_scopes: RefCell::new(Vec::new()),
+            diagnostics: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn is_value_bound(&self, name: &str) -> bool {
+        self.value_scopes
+            .borrow()
+            .iter()
+            .rev()
+            .any(|s| s.contains(name))
+    }
+
+    fn is_type_bound(&self, name: &str) -> bool {
+        self.type_scopes
+            .borrow()
+            .iter()
+            .rev()
+            .any(|s| s.contains(name))
+    }
+
+    fn with_scopes<R>(&self, vals: HashSet<String>, tys: HashSet<String>, f: impl FnOnce() -> R) -> R {
+        self.value_scopes.borrow_mut().push(vals);
+        self.type_scopes.borrow_mut().push(tys);
+        let res = f();
+        self.value_scopes.borrow_mut().pop();
+        self.type_scopes.borrow_mut().pop();
+        res
+    }
+
+    fn bind_value_in_top_scope(&self, pat: &Pattern) {
+        if let Some(top) = self.value_scopes.borrow_mut().last_mut() {
+            collect_pattern_bindings(pat, top);
+        }
+    }
+
+    fn check_from_09_prelude_decl(&self, name: &str, span: Span, what: &str) {
+        if self.rewrite_break_labels && (name == "None" || name == "Some") {
+            self.diagnostics.borrow_mut().push(Diagnostic::error(
+                Phase::Parse,
+                "E-FIX-AMBIGUOUS-NONE",
+                Some(span),
+                format!(
+                    "{what} `{name}` conflicts with pre-imported `Option.{name}` in ZIL 0.10; rename it or qualify `Option.{name}` explicitly to avoid silent semantic change"
+                ),
+            ));
         }
     }
 
@@ -245,9 +399,14 @@ impl<'a> Migrator<'a> {
     }
 
     fn collect_module(&self, module: &Module, edits: &mut Vec<Edit>) {
-        for item in &module.items {
-            self.collect_item(item, edits);
-        }
+        let mut vals = HashSet::new();
+        let mut tys = HashSet::new();
+        collect_module_item_decls(&module.items, &mut vals, &mut tys);
+        self.with_scopes(vals, tys, || {
+            for item in &module.items {
+                self.collect_item(item, edits);
+            }
+        });
     }
 
     fn collect_item(&self, item: &Item, edits: &mut Vec<Edit>) {
@@ -257,12 +416,16 @@ impl<'a> Migrator<'a> {
             }
         }
         match &item.kind {
-            ItemKind::Import(_) => {
+            ItemKind::Import(imp) => {
+                if let Some(name) = imp.alias.as_ref().or_else(|| imp.path.last()) {
+                    self.check_from_09_prelude_decl(name, item.span, "import");
+                }
                 if self.migrate_09 {
                     self.ensure_semi(item.span, edits);
                 }
             }
             ItemKind::Function(f) => {
+                self.check_from_09_prelude_decl(&f.name, f.span, "function");
                 self.collect_fn(f, edits);
                 if self.migrate_09
                     && matches!(
@@ -274,84 +437,114 @@ impl<'a> Migrator<'a> {
                 }
             }
             ItemKind::Aggregate(a) => {
-                self.collect_generics(&a.generics, edits);
-                for f in &a.fields {
-                    self.collect_field(f, edits);
-                    if self.migrate_09 {
-                        self.ensure_comma_sep(f.span, false, edits);
+                self.check_from_09_prelude_decl(&a.name, item.span, "type");
+                let mut vals = HashSet::new();
+                let mut tys = HashSet::new();
+                collect_generic_bindings(&a.generics, &mut vals, &mut tys);
+                self.with_scopes(vals, tys, || {
+                    self.collect_generics(&a.generics, edits);
+                    for f in &a.fields {
+                        self.collect_field(f, edits);
+                        if self.migrate_09 {
+                            self.ensure_comma_sep(f.span, false, edits);
+                        }
                     }
-                }
-                for m in &a.methods {
-                    self.collect_item(m, edits);
-                }
+                    for m in &a.methods {
+                        self.collect_item(m, edits);
+                    }
+                });
             }
             ItemKind::Enum(e) => {
-                self.collect_generics(&e.generics, edits);
-                for v in &e.variants {
-                    for attr in &v.attributes {
-                        for arg in &attr.arguments {
-                            self.collect_expr(arg, edits);
-                        }
-                    }
-                    match &v.fields {
-                        VariantFields::Unit => {}
-                        VariantFields::Tuple(fs) => {
-                            for f in fs {
-                                self.collect_ty(&f.ty, edits);
+                self.check_from_09_prelude_decl(&e.name, item.span, "enum");
+                let mut vals = HashSet::new();
+                let mut tys = HashSet::new();
+                collect_generic_bindings(&e.generics, &mut vals, &mut tys);
+                self.with_scopes(vals, tys, || {
+                    self.collect_generics(&e.generics, edits);
+                    for v in &e.variants {
+                        for attr in &v.attributes {
+                            for arg in &attr.arguments {
+                                self.collect_expr(arg, edits);
                             }
                         }
-                        VariantFields::Record(fs) => {
-                            for f in fs {
-                                self.collect_field(f, edits);
-                                if self.migrate_09 {
-                                    self.ensure_comma_sep(f.span, false, edits);
+                        match &v.fields {
+                            VariantFields::Unit => {}
+                            VariantFields::Tuple(fs) => {
+                                for f in fs {
+                                    self.collect_ty(&f.ty, edits);
+                                }
+                            }
+                            VariantFields::Record(fs) => {
+                                for f in fs {
+                                    self.collect_field(f, edits);
+                                    if self.migrate_09 {
+                                        self.ensure_comma_sep(f.span, false, edits);
+                                    }
                                 }
                             }
                         }
+                        if self.migrate_09 {
+                            self.ensure_comma_sep(v.span, false, edits);
+                        }
                     }
-                    if self.migrate_09 {
-                        self.ensure_comma_sep(v.span, false, edits);
-                    }
-                }
+                });
             }
             ItemKind::Trait(t) => {
-                self.collect_generics(&t.generics, edits);
-                for b in &t.bounds {
-                    self.collect_bound_ty(b, edits);
-                }
-                for m in &t.members {
-                    self.collect_item(m, edits);
-                }
+                self.check_from_09_prelude_decl(&t.name, item.span, "trait");
+                let mut vals = HashSet::new();
+                let mut tys = HashSet::new();
+                collect_generic_bindings(&t.generics, &mut vals, &mut tys);
+                self.with_scopes(vals, tys, || {
+                    self.collect_generics(&t.generics, edits);
+                    for b in &t.bounds {
+                        self.collect_bound_ty(b, edits);
+                    }
+                    for m in &t.members {
+                        self.collect_item(m, edits);
+                    }
+                });
             }
             ItemKind::Impl(i) => {
-                self.collect_generics(&i.generics, edits);
-                if let Some(tr) = &i.trait_type {
-                    self.collect_bound_ty(tr, edits);
-                }
-                self.collect_ty(&i.target, edits);
-                if let Some(p) = &i.receiver_default {
-                    self.collect_param(p, edits);
-                }
-                for w in &i.where_clause {
-                    self.collect_where(w, edits);
-                }
-                for m in &i.members {
-                    self.collect_item(m, edits);
-                }
+                let mut vals = HashSet::new();
+                let mut tys = HashSet::new();
+                collect_generic_bindings(&i.generics, &mut vals, &mut tys);
+                self.with_scopes(vals, tys, || {
+                    self.collect_generics(&i.generics, edits);
+                    if let Some(tr) = &i.trait_type {
+                        self.collect_bound_ty(tr, edits);
+                    }
+                    self.collect_ty(&i.target, edits);
+                    if let Some(p) = &i.receiver_default {
+                        self.collect_param(p, edits);
+                    }
+                    for w in &i.where_clause {
+                        self.collect_where(w, edits);
+                    }
+                    for m in &i.members {
+                        self.collect_item(m, edits);
+                    }
+                });
             }
             ItemKind::TypeAlias(ta) => {
-                self.collect_generics(&ta.generics, edits);
-                for b in &ta.bounds {
-                    self.collect_bound_ty(b, edits);
-                }
-                if let Some(v) = &ta.value {
-                    self.collect_ty(v, edits);
-                }
+                self.check_from_09_prelude_decl(&ta.name, item.span, "type alias");
+                let mut vals = HashSet::new();
+                let mut tys = HashSet::new();
+                collect_generic_bindings(&ta.generics, &mut vals, &mut tys);
+                self.with_scopes(vals, tys, || {
+                    self.collect_generics(&ta.generics, edits);
+                    for b in &ta.bounds {
+                        self.collect_bound_ty(b, edits);
+                    }
+                    if let Some(v) = &ta.value {
+                        self.collect_ty(v, edits);
+                    }
+                });
                 if self.migrate_09 {
                     self.ensure_semi(item.span, edits);
                 }
             }
             ItemKind::Const(c) => {
+                self.check_from_09_prelude_decl(&c.name, item.span, "const");
                 if let Some(t) = &c.ty {
                     self.collect_ty(t, edits);
                 }
@@ -363,6 +556,7 @@ impl<'a> Migrator<'a> {
                 }
             }
             ItemKind::Extern { function, .. } => {
+                self.check_from_09_prelude_decl(&function.name, function.span, "extern function");
                 self.collect_fn(function, edits);
                 if self.migrate_09 {
                     self.ensure_semi(item.span, edits);
@@ -402,45 +596,55 @@ impl<'a> Migrator<'a> {
     }
 
     fn collect_fn(&self, f: &Function, edits: &mut Vec<Edit>) {
-        self.collect_generics(&f.generics, edits);
+        let mut vals = HashSet::new();
+        let mut tys = HashSet::new();
+        collect_generic_bindings(&f.generics, &mut vals, &mut tys);
         for p in &f.params {
-            self.collect_param(p, edits);
+            vals.insert(p.name.clone());
         }
-        if let Some(ret) = &f.return_type {
-            self.collect_ty(ret, edits);
-        }
-        for w in &f.where_clause {
-            self.collect_where(w, edits);
-        }
-        match &f.body {
-            FunctionBody::Block(b) => {
-                if self.migrate_09
-                    && let Some(prev) = self.tok_before(b.span.start)
-                    && prev.span.start >= f.span.start
-                    && prev.kind == TokenKind::Symbol(Symbol::FatArrow)
-                {
-                    let bytes = self.src.as_bytes();
-                    let (del_start, del_end) = if bytes.get(prev.span.end) == Some(&b' ') {
-                        (prev.span.start, prev.span.end + 1)
-                    } else if prev.span.start > 0 && bytes.get(prev.span.start - 1) == Some(&b' ') {
-                        (prev.span.start - 1, prev.span.end)
-                    } else {
-                        (prev.span.start, prev.span.end)
-                    };
-                    edits.push(Edit {
-                        start: del_start,
-                        end: del_end,
-                        replacement: String::new(),
-                    });
-                }
-                self.collect_block(b, edits);
+        self.with_scopes(vals, tys, || {
+            self.collect_generics(&f.generics, edits);
+            for p in &f.params {
+                self.collect_param(p, edits);
             }
-            FunctionBody::Expression(e) => self.collect_expr(e, edits),
-            FunctionBody::Declaration => {}
-        }
+            if let Some(ret) = &f.return_type {
+                self.collect_ty(ret, edits);
+            }
+            for w in &f.where_clause {
+                self.collect_where(w, edits);
+            }
+            match &f.body {
+                FunctionBody::Block(b) => {
+                    if self.migrate_09
+                        && let Some(prev) = self.tok_before(b.span.start)
+                        && prev.span.start >= f.span.start
+                        && prev.kind == TokenKind::Symbol(Symbol::FatArrow)
+                    {
+                        let bytes = self.src.as_bytes();
+                        let (del_start, del_end) = if bytes.get(prev.span.end) == Some(&b' ') {
+                            (prev.span.start, prev.span.end + 1)
+                        } else if prev.span.start > 0 && bytes.get(prev.span.start - 1) == Some(&b' ')
+                        {
+                            (prev.span.start - 1, prev.span.end)
+                        } else {
+                            (prev.span.start, prev.span.end)
+                        };
+                        edits.push(Edit {
+                            start: del_start,
+                            end: del_end,
+                            replacement: String::new(),
+                        });
+                    }
+                    self.collect_block(b, edits);
+                }
+                FunctionBody::Expression(e) => self.collect_expr(e, edits),
+                FunctionBody::Declaration => {}
+            }
+        });
     }
 
     fn collect_param(&self, p: &Param, edits: &mut Vec<Edit>) {
+        self.check_from_09_prelude_decl(&p.name, p.span, "parameter");
         for attr in &p.attributes {
             for arg in &attr.arguments {
                 self.collect_expr(arg, edits);
@@ -513,7 +717,7 @@ impl<'a> Migrator<'a> {
             && args.is_empty()
         {
             match path[0].as_str() {
-                "Transfer" => {
+                "Transfer" if !self.is_type_bound("Transfer") => {
                     edits.push(Edit {
                         start: ty.span.start,
                         end: ty.span.end,
@@ -521,7 +725,7 @@ impl<'a> Migrator<'a> {
                     });
                     return;
                 }
-                "Sync" => {
+                "Sync" if !self.is_type_bound("Sync") => {
                     edits.push(Edit {
                         start: ty.span.start,
                         end: ty.span.end,
@@ -847,54 +1051,57 @@ impl<'a> Migrator<'a> {
     }
 
     fn collect_block(&self, b: &Block, edits: &mut Vec<Edit>) {
-        for s in &b.statements {
-            self.collect_stmt(s, edits);
-        }
-        if let Some(tail) = &b.tail {
-            if self.migrate_09 {
-                if let Some(prev) = self.tok_before(tail.span.start)
-                    && prev.span.start >= b.span.start
-                    && prev.kind == TokenKind::Identifier
-                    && prev.text(self.src) == "yield"
-                {
-                    let del_end = if self.src.as_bytes().get(prev.span.end) == Some(&b' ') {
-                        prev.span.end + 1
-                    } else {
-                        prev.span.end
-                    };
-                    edits.push(Edit {
-                        start: prev.span.start,
-                        end: del_end,
-                        replacement: String::new(),
-                    });
-                    if let Some(after) = self.tok_after(tail.span.end)
-                        && after.span.end <= b.span.end
-                        && after.kind == TokenKind::Symbol(Symbol::Semicolon)
+        self.with_scopes(HashSet::new(), HashSet::new(), || {
+            for s in &b.statements {
+                self.collect_stmt(s, edits);
+            }
+            if let Some(tail) = &b.tail {
+                if self.migrate_09 {
+                    if let Some(prev) = self.tok_before(tail.span.start)
+                        && prev.span.start >= b.span.start
+                        && prev.kind == TokenKind::Identifier
+                        && prev.text(self.src) == "yield"
                     {
+                        let del_end = if self.src.as_bytes().get(prev.span.end) == Some(&b' ') {
+                            prev.span.end + 1
+                        } else {
+                            prev.span.end
+                        };
                         edits.push(Edit {
-                            start: after.span.start,
-                            end: after.span.end,
+                            start: prev.span.start,
+                            end: del_end,
                             replacement: String::new(),
                         });
-                    }
-                } else if matches!(
-                    tail.kind,
-                    ExprKind::Return(_) | ExprKind::Break { .. } | ExprKind::Continue(_)
-                ) {
-                    let has_semi = self.tok_after(tail.span.end).is_some_and(|t| {
-                        t.span.end <= b.span.end && t.kind == TokenKind::Symbol(Symbol::Semicolon)
-                    });
-                    if !has_semi {
-                        edits.push(Edit {
-                            start: tail.span.end,
-                            end: tail.span.end,
-                            replacement: ";".to_owned(),
+                        if let Some(after) = self.tok_after(tail.span.end)
+                            && after.span.end <= b.span.end
+                            && after.kind == TokenKind::Symbol(Symbol::Semicolon)
+                        {
+                            edits.push(Edit {
+                                start: after.span.start,
+                                end: after.span.end,
+                                replacement: String::new(),
+                            });
+                        }
+                    } else if matches!(
+                        tail.kind,
+                        ExprKind::Return(_) | ExprKind::Break { .. } | ExprKind::Continue(_)
+                    ) {
+                        let has_semi = self.tok_after(tail.span.end).is_some_and(|t| {
+                            t.span.end <= b.span.end
+                                && t.kind == TokenKind::Symbol(Symbol::Semicolon)
                         });
+                        if !has_semi {
+                            edits.push(Edit {
+                                start: tail.span.end,
+                                end: tail.span.end,
+                                replacement: ";".to_owned(),
+                            });
+                        }
                     }
                 }
+                self.collect_expr(tail, edits);
             }
-            self.collect_expr(tail, edits);
-        }
+        });
     }
 
     fn collect_stmt(&self, s: &Stmt, edits: &mut Vec<Edit>) {
@@ -908,6 +1115,7 @@ impl<'a> Migrator<'a> {
                     self.collect_ty(t, edits);
                 }
                 self.collect_expr(value, edits);
+                self.bind_value_in_top_scope(pattern);
                 if self.migrate_09 {
                     self.ensure_semi(s.span, edits);
                 }
@@ -1012,7 +1220,19 @@ impl<'a> Migrator<'a> {
 
     fn collect_pattern(&self, p: &Pattern, edits: &mut Vec<Edit>) {
         match &p.kind {
-            PatternKind::Name(_) | PatternKind::Wildcard | PatternKind::Literal(_) => {}
+            PatternKind::Name(n) => {
+                if self.rewrite_break_labels && (n == "None" || n == "Some") {
+                    self.diagnostics.borrow_mut().push(Diagnostic::error(
+                        Phase::Parse,
+                        "E-FIX-AMBIGUOUS-NONE",
+                        Some(p.span),
+                        format!(
+                            "bare pattern `{n}` in ZIL 0.9 was an irrefutable variable binding, whereas ZIL 0.10 pre-imports `Option.{n}`; rename the binding or write `Option.{n}` explicitly to avoid silent semantic change"
+                        ),
+                    ));
+                }
+            }
+            PatternKind::Wildcard | PatternKind::Literal(_) => {}
             PatternKind::BindRef { unique, pattern } => {
                 let raw = self.slice(p.span);
                 if raw.starts_with("ref") {
@@ -1280,10 +1500,14 @@ impl<'a> Migrator<'a> {
                         |ed| {
                             for arm in arms {
                                 self.collect_pattern(&arm.pattern, ed);
-                                if let Some(g) = &arm.guard {
-                                    self.collect_expr(g, ed);
-                                }
-                                self.collect_expr(&arm.body, ed);
+                                let mut arm_vals = HashSet::new();
+                                collect_pattern_bindings(&arm.pattern, &mut arm_vals);
+                                self.with_scopes(arm_vals, HashSet::new(), || {
+                                    if let Some(g) = &arm.guard {
+                                        self.collect_expr(g, ed);
+                                    }
+                                    self.collect_expr(&arm.body, ed);
+                                });
                                 if self.migrate_09 {
                                     self.ensure_comma_sep(
                                         arm.span,
@@ -1310,10 +1534,14 @@ impl<'a> Migrator<'a> {
                     self.collect_expr_in(value, false, edits);
                     for arm in arms {
                         self.collect_pattern(&arm.pattern, edits);
-                        if let Some(g) = &arm.guard {
-                            self.collect_expr(g, edits);
-                        }
-                        self.collect_expr(&arm.body, edits);
+                        let mut arm_vals = HashSet::new();
+                        collect_pattern_bindings(&arm.pattern, &mut arm_vals);
+                        self.with_scopes(arm_vals, HashSet::new(), || {
+                            if let Some(g) = &arm.guard {
+                                self.collect_expr(g, edits);
+                            }
+                            self.collect_expr(&arm.body, edits);
+                        });
                         if self.migrate_09 {
                             self.ensure_comma_sep(arm.span, is_block_ended_expr(&arm.body), edits);
                         }
@@ -1330,15 +1558,22 @@ impl<'a> Migrator<'a> {
                 }
             }
             ExprKind::Call { callee, arguments } => {
-                // Rewrite legacy `error_ok::<E, T>(v)` / `error_err::<E, T>(e)` to `.ok(v)` / `.err(e)`.
+                // Rewrite legacy `error_ok::<E, T>(v)` / `error_err::<E, T>(e)` to `.ok(v)` / `.err(e)`,
+                // ONLY when `error_ok` / `error_err` is not declared/imported/shadowed in scope.
                 let legacy_err_ctor = match &callee.kind {
                     ExprKind::TypeApply { callee: inner, .. } => match &inner.kind {
-                        ExprKind::Name(n) if n == "error_ok" => Some(".ok"),
-                        ExprKind::Name(n) if n == "error_err" => Some(".err"),
+                        ExprKind::Name(n) if n == "error_ok" && !self.is_value_bound(n) => {
+                            Some(".ok")
+                        }
+                        ExprKind::Name(n) if n == "error_err" && !self.is_value_bound(n) => {
+                            Some(".err")
+                        }
                         _ => None,
                     },
-                    ExprKind::Name(n) if n == "error_ok" => Some(".ok"),
-                    ExprKind::Name(n) if n == "error_err" => Some(".err"),
+                    ExprKind::Name(n) if n == "error_ok" && !self.is_value_bound(n) => Some(".ok"),
+                    ExprKind::Name(n) if n == "error_err" && !self.is_value_bound(n) => {
+                        Some(".err")
+                    }
                     _ => None,
                 };
                 if let Some(ctor) = legacy_err_ctor
@@ -1404,15 +1639,20 @@ impl<'a> Migrator<'a> {
                 body,
                 ..
             } => {
+                let mut vals = HashSet::new();
                 for p in params {
+                    self.check_from_09_prelude_decl(&p.name, p.span, "closure parameter");
                     if let Some(t) = &p.ty {
                         self.collect_ty(t, edits);
                     }
+                    vals.insert(p.name.clone());
                 }
                 if let Some(r) = return_type {
                     self.collect_ty(r, edits);
                 }
-                self.collect_expr(body, edits);
+                self.with_scopes(vals, HashSet::new(), || {
+                    self.collect_expr(body, edits);
+                });
             }
             ExprKind::If {
                 condition,
@@ -1420,7 +1660,13 @@ impl<'a> Migrator<'a> {
                 else_body,
             } => {
                 self.collect_cond(condition, edits);
-                self.collect_block(then_body, edits);
+                let mut then_vals = HashSet::new();
+                if let Condition::Let { pattern, .. } = condition.as_ref() {
+                    collect_pattern_bindings(pattern, &mut then_vals);
+                }
+                self.with_scopes(then_vals, HashSet::new(), || {
+                    self.collect_block(then_body, edits);
+                });
                 if let Some(eb) = else_body {
                     self.collect_expr(eb, edits);
                 }
@@ -1429,7 +1675,13 @@ impl<'a> Migrator<'a> {
                 condition, body, ..
             } => {
                 self.collect_cond(condition, edits);
-                self.collect_block(body, edits);
+                let mut loop_vals = HashSet::new();
+                if let Condition::Let { pattern, .. } = condition.as_ref() {
+                    collect_pattern_bindings(pattern, &mut loop_vals);
+                }
+                self.with_scopes(loop_vals, HashSet::new(), || {
+                    self.collect_block(body, edits);
+                });
             }
             ExprKind::For {
                 pattern,
@@ -1439,7 +1691,11 @@ impl<'a> Migrator<'a> {
             } => {
                 self.collect_pattern(pattern, edits);
                 self.collect_expr(iterable, edits);
-                self.collect_block(body, edits);
+                let mut loop_vals = HashSet::new();
+                collect_pattern_bindings(pattern, &mut loop_vals);
+                self.with_scopes(loop_vals, HashSet::new(), || {
+                    self.collect_block(body, edits);
+                });
             }
             ExprKind::Loop { body, .. }
             | ExprKind::Merge { body, .. }
@@ -1465,7 +1721,11 @@ impl<'a> Migrator<'a> {
                 for arm in arms {
                     self.collect_pattern(&arm.pattern, edits);
                     self.collect_expr(&arm.candidate, edits);
-                    self.collect_expr(&arm.handler, edits);
+                    let mut arm_vals = HashSet::new();
+                    collect_pattern_bindings(&arm.pattern, &mut arm_vals);
+                    self.with_scopes(arm_vals, HashSet::new(), || {
+                        self.collect_expr(&arm.handler, edits);
+                    });
                     if self.migrate_09 {
                         self.ensure_comma_sep(arm.span, is_block_ended_expr(&arm.handler), edits);
                     }

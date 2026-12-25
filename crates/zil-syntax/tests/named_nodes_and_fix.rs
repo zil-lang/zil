@@ -645,3 +645,67 @@ fn opt_call_and_chain(cb: (fn(i32) -> i32)?, pair: (i32, i32)?) -> i32 {
     assert!(upgraded.contains("trust { v }"), "{upgraded}");
     assert!(upgraded.contains("\n        out\n    };"), "{upgraded}");
 }
+
+#[test]
+fn fix_preserves_user_names_and_diagnoses_ambiguous_from_09_none() {
+    let user_error_ok = r#"fn error_ok(x: i32) -> i32!i32 { .ok(x + 1) }
+fn main() -> i32 {
+    let r: i32!i32 = error_ok(41);
+    r ?? 0
+}
+"#;
+    assert_eq!(
+        migrate_15_to_20(&source_unit(user_error_ok)).expect("default fix"),
+        user_error_ok
+    );
+    let user_error_ok_inline =
+        "fn error_ok(x:i32)->i32!i32 { .ok(x+1) }\nfn main()->i32 { let r:i32!i32 = error_ok(41); r ?? 0 }\n";
+    assert_eq!(
+        zil_syntax::fix::migrate_from_zero_nine(&source_unit(user_error_ok_inline))
+            .expect("--from-09 fix"),
+        user_error_ok_inline
+    );
+
+    let user_error_ok_plain = r#"fn error_ok(x: i32) -> i32 { x + 1 }
+fn main() -> i32 { error_ok(41) }
+"#;
+    assert_eq!(
+        migrate_15_to_20(&source_unit(user_error_ok_plain)).expect("default fix"),
+        user_error_ok_plain
+    );
+
+    let user_trait_transfer = r#"trait Transfer { fn id(self^) -> i32; }
+fn run<T: Transfer>(v: T^) -> i32 { v.id() }
+"#;
+    assert_eq!(
+        migrate_15_to_20(&source_unit(user_trait_transfer)).expect("default fix"),
+        user_trait_transfer
+    );
+
+    // Valid 0.10 code with `if let None = x` is preserved by default `zil fix`,
+    // while explicit `zil fix --from-09` diagnoses the silent 0.9 catch-all binding shift.
+    let old_none = r#"fn main() -> i32 {
+    let x: i32? = Option.Some(1);
+    if let None = x { 7 } else { 9 }
+}
+"#;
+    assert_eq!(
+        migrate_15_to_20(&source_unit(old_none)).expect("default fix keeps valid 0.10"),
+        old_none
+    );
+    let err = zil_syntax::fix::migrate_from_zero_nine(&source_unit(old_none))
+        .expect_err("--from-09 must diagnose bare None pattern");
+    assert!(
+        err.iter().any(|d| d.code == "E-FIX-AMBIGUOUS-NONE"),
+        "expected E-FIX-AMBIGUOUS-NONE, got {err:?}"
+    );
+
+    let decl_none = "fn None() -> i32 { 1 }\n";
+    let decl_err = zil_syntax::fix::migrate_from_zero_nine(&source_unit(decl_none))
+        .expect_err("--from-09 must diagnose declaration named None");
+    assert!(
+        decl_err.iter().any(|d| d.code == "E-FIX-AMBIGUOUS-NONE"),
+        "expected E-FIX-AMBIGUOUS-NONE, got {decl_err:?}"
+    );
+}
+
