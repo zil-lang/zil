@@ -944,19 +944,24 @@ fn diamond_fresh_only(v: Vec<i64>~, flag: bool, i: i64, k: i64, j: i64) -> i64 {
         let fresh_idx_local =
             fresh_cert.functions[fresh_fi].invariants[join_inv_idx].loan_idx_fresh[0].index;
 
-        // First strip `lin_facts` from the join invariant (leaving only `loan_idx_fresh` and
-        // non-arithmetic claims). The unmodified IR MUST still pass `check_module`, proving that
-        // `lin_facts` on the join invariant play no part in the subsequent rejection.
+        // First strip both `lin_facts` and `neq` from the join invariant (leaving `loan_idx_fresh`
+        // and non-arithmetic/non-neq claims). The unmodified IR MUST still pass `check_module`,
+        // proving neither `lin_facts` nor `neq` on the join invariant causes the rejection below.
         let mut stripped_cert = fresh_cert.clone();
         stripped_cert.functions[fresh_fi].invariants[join_inv_idx]
             .lin_facts
+            .clear();
+        stripped_cert.functions[fresh_fi].invariants[join_inv_idx]
+            .neq
             .clear();
         check_module(
             fresh_lowered.module.clone(),
             &stripped_cert,
             CheckBudget { steps: 200_000 },
         )
-        .expect("unmodified diamond_fresh_only with empty join lin_facts must still verify");
+        .expect(
+            "unmodified diamond_fresh_only with empty join lin_facts and neq must still verify",
+        );
 
         // Now redirect `bonus = 1` inside the `if flag` arm to write `fresh_idx_local`,
         // invalidating `loan_idx_fresh` on that arm while keeping the honest certificate's
@@ -990,12 +995,26 @@ fn diamond_fresh_only(v: Vec<i64>~, flag: bool, i: i64, k: i64, j: i64) -> i64 {
             mutated_any,
             "expected to find `bonus = 1` arm to mutate index local"
         );
-        let err = check_module(mutated_mod, &stripped_cert, CheckBudget { steps: 200_000 })
-            .expect_err("forged real-origin loan_idx_fresh after index mutation must be rejected");
+        let err = check_module(
+            mutated_mod.clone(),
+            &stripped_cert,
+            CheckBudget { steps: 200_000 },
+        )
+        .expect_err("forged real-origin loan_idx_fresh after index mutation must be rejected");
         assert!(
             matches!(err.kind, CheckErrorKind::EdgeNotCovered { .. }),
             "expected EdgeNotCovered on forged real-origin loan_idx_fresh, got {:?}",
             err
+        );
+
+        // Causal control: clearing `loan_idx_fresh` on the join invariant makes `mutated_mod`
+        // verify cleanly, proving `loan_idx_fresh.covers` alone triggered `EdgeNotCovered`.
+        let mut no_fresh_cert = stripped_cert.clone();
+        no_fresh_cert.functions[fresh_fi].invariants[join_inv_idx]
+            .loan_idx_fresh
+            .clear();
+        check_module(mutated_mod, &no_fresh_cert, CheckBudget { steps: 200_000 }).expect(
+            "mutated diamond_fresh_only must verify once forged join loan_idx_fresh is removed",
         );
     }
 
