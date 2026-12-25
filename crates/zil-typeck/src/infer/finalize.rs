@@ -168,7 +168,7 @@ impl Finalizer<'_, '_> {
                     self.check_adt_linear_args(arg, span, depth + 1);
                 }
             }
-            TyData::Tuple(elems) | TyData::Union(elems) => {
+            TyData::Tuple(elems) | TyData::Union { members: elems, .. } => {
                 for e in elems {
                     self.check_adt_linear_args(e, span, depth + 1);
                 }
@@ -363,7 +363,7 @@ impl Finalizer<'_, '_> {
             return false;
         }
         match self.data(ty) {
-            TyData::Tuple(xs) | TyData::Union(xs) => xs
+            TyData::Tuple(xs) | TyData::Union { members: xs, .. } => xs
                 .iter()
                 .any(|&x| self.ty_owns_task_or_async_reg(x, depth + 1)),
             TyData::Array { element, .. } | TyData::ArrayConst { element, .. } => {
@@ -430,7 +430,7 @@ impl Finalizer<'_, '_> {
             | TyData::Array { .. }
             | TyData::ArrayConst { .. }
             | TyData::ErrorUnion { .. }
-            | TyData::Union(_)
+            | TyData::Union { .. }
             | TyData::Adt { .. } => self.ty_owns_task_or_async_reg(ty, 0),
             TyData::Unit
             | TyData::Type
@@ -718,7 +718,7 @@ impl Finalizer<'_, '_> {
             TyData::ErrorUnion { ok, err } => self
                 .type_min_align(ok, depth + 1)
                 .max(self.type_min_align(err, depth + 1)),
-            TyData::Union(members) => members
+            TyData::Union { members, .. } => members
                 .into_iter()
                 .map(|t| self.type_min_align(t, depth + 1))
                 .max()
@@ -2463,7 +2463,7 @@ pub(crate) fn resolve_closure_for_suspend(types: &Types, mut ty: Ty) -> Option<(
             | TyData::ScopePtr { .. }
             | TyData::Opaque(_)
             | TyData::ErrorUnion { .. }
-            | TyData::Union(_)
+            | TyData::Union { .. }
             | TyData::FnPtr { .. }
             | TyData::ImplCallable { .. }
             | TyData::OpaqueReturn { .. }

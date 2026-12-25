@@ -1542,7 +1542,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::Float(_)
             | TyData::Adt { .. }
             | TyData::Tuple(_)
-            | TyData::Union(_)
+            | TyData::Union { .. }
             | TyData::Array { .. }
             | TyData::Slice(_)
             | TyData::ScopePtr { .. }
@@ -2086,7 +2086,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::Float(_)
             | TyData::Adt { .. }
             | TyData::Tuple(_)
-            | TyData::Union(_)
+            | TyData::Union { .. }
             | TyData::Array { .. }
             | TyData::Slice(_)
             | TyData::ScopePtr { .. }
@@ -2677,7 +2677,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             let matches_err = self.types.can_unify(value.ty, err)
                 || matches!(
                     self.types.data(err_norm).clone(),
-                    TyData::Union(members)
+                    TyData::Union { members, .. }
                         if members.iter().any(|&m| self.types.can_unify(value.ty, m))
                 );
             if matches_err {
@@ -2697,8 +2697,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
 
         // 4. Implicit anonymous-union injection: `A | B`.
-        if let TyData::Union(members) = ed
-            && !matches!(vd, TyData::Union(_) | TyData::Error | TyData::Never)
+        if let TyData::Union { members, .. } = ed
+            && !matches!(vd, TyData::Union { .. } | TyData::Error | TyData::Never)
         {
             let mut matched = Vec::new();
             for &m in &members {
@@ -3162,7 +3162,7 @@ pub(crate) fn check_opaque_return_cycles(
             | TyData::ArrayConst {
                 element: pointee, ..
             } => collect_opaque_deps(*pointee, types, visited, out),
-            TyData::Tuple(ts) | TyData::Union(ts) => {
+            TyData::Tuple(ts) | TyData::Union { members: ts, .. } => {
                 for &t in ts {
                     collect_opaque_deps(t, types, visited, out);
                 }

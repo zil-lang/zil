@@ -1560,7 +1560,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
     fn flatten_closed_union_members(&self, members: &[Ty], out: &mut Vec<Ty>) {
         for &m in members {
             let cm = self.types.shallow(m);
-            if let TyData::Union(inner) = self.types.data(cm).clone() {
+            if let TyData::Union { members: inner, .. } = self.types.data(cm).clone() {
                 self.flatten_closed_union_members(&inner, out);
             } else {
                 out.push(cm);
@@ -1568,7 +1568,12 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
         }
     }
 
-    fn lower_union(&mut self, members: &[Ty], span: Span) -> Option<UnionLowered> {
+    pub(super) fn lower_union(
+        &mut self,
+        members: &[Ty],
+        dedup: bool,
+        span: Span,
+    ) -> Option<UnionLowered> {
         let mut flat = Vec::with_capacity(members.len());
         self.flatten_closed_union_members(members, &mut flat);
         let mut lowered = Vec::with_capacity(flat.len());
@@ -1576,17 +1581,36 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             lowered.push(self.lower_ty(m, span)?);
         }
         lowered.sort_unstable();
-        lowered.dedup();
-        if lowered.is_empty() {
-            self.diags.push(diag::error(
-                diag::TYPE_MISMATCH,
-                span,
-                "anonymous union requires at least one member type",
-            ));
-            return None;
-        }
-        if lowered.len() == 1 {
-            return Some(UnionLowered::Single(lowered[0]));
+        if !dedup {
+            if lowered.windows(2).any(|w| w[0] == w[1]) {
+                self.diags.push(diag::error(
+                    diag::TYPE_MISMATCH,
+                    span,
+                    "anonymous union contains duplicate member types",
+                ));
+                return None;
+            }
+            if lowered.len() < 2 {
+                self.diags.push(diag::error(
+                    diag::TYPE_MISMATCH,
+                    span,
+                    "anonymous union requires at least two distinct member types",
+                ));
+                return None;
+            }
+        } else {
+            lowered.dedup();
+            if lowered.is_empty() {
+                self.diags.push(diag::error(
+                    diag::TYPE_MISMATCH,
+                    span,
+                    "anonymous union requires at least one member type",
+                ));
+                return None;
+            }
+            if lowered.len() == 1 {
+                return Some(UnionLowered::Single(lowered[0]));
+            }
         }
         if let Some(&id) = self.unions.get(&lowered) {
             return Some(UnionLowered::Adt(id, lowered));
@@ -2205,7 +2229,10 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                     self.types.intern(TyData::Tuple(next))
                 }
             }
-            TyData::Union(elems) => {
+            TyData::Union {
+                members: elems,
+                dedup,
+            } => {
                 let next: Vec<Ty> = elems
                     .iter()
                     .map(|e| self.resolve_opaque_ty_depth(*e, depth + 1))
@@ -2213,7 +2240,10 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 if next == elems {
                     ty
                 } else {
-                    self.types.intern(TyData::Union(next))
+                    self.types.intern(TyData::Union {
+                        members: next,
+                        dedup,
+                    })
                 }
             }
             TyData::Array { element, length } => {
@@ -2418,7 +2448,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                     result: self.lower_ty(result, span)?,
                 })
             }
-            TyData::Union(members) => match self.lower_union(&members, span)? {
+            TyData::Union { members, dedup } => match self.lower_union(&members, dedup, span)? {
                 UnionLowered::Single(single) => return Some(single),
                 UnionLowered::Adt(adt, _) => {
                     let args = self.args_id(&[], span)?;

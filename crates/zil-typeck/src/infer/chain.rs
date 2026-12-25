@@ -354,8 +354,16 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let dst_s = self.types.shallow(final_err_ty);
         let injected = if src_s == dst_s {
             err_expr
-        } else if let TyData::Union(dst_members) = self.types.data(dst_s).clone() {
-            if let TyData::Union(src_members) = self.types.data(src_s).clone() {
+        } else if let TyData::Union {
+            members: dst_members,
+            ..
+        } = self.types.data(dst_s).clone()
+        {
+            if let TyData::Union {
+                members: src_members,
+                ..
+            } = self.types.data(src_s).clone()
+            {
                 let mut arms = Vec::with_capacity(src_members.len());
                 for &sm in &src_members {
                     self.scopes.push(Vec::new());
@@ -538,7 +546,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 | TyData::Float(_)
                 | TyData::Adt { .. }
                 | TyData::Tuple(_)
-                | TyData::Union(_)
+                | TyData::Union { .. }
                 | TyData::Array { .. }
                 | TyData::Slice(_)
                 | TyData::Ref { .. }

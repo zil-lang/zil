@@ -42,7 +42,7 @@ pub(super) fn ty_is_non_copy(items: &Items, types: &mut crate::ty::Types, ty: Ty
                     }
                 }
             }
-            TyData::Tuple(xs) | TyData::Union(xs) => {
+            TyData::Tuple(xs) | TyData::Union { members: xs, .. } => {
                 xs.iter().any(|x| walk(items, types, *x, depth + 1))
             }
             TyData::Array { element, .. } => walk(items, types, element, depth + 1),

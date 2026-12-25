@@ -140,7 +140,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 | TyData::Float(_)
                 | TyData::Adt { .. }
                 | TyData::Tuple(_)
-                | TyData::Union(_)
+                | TyData::Union { .. }
                 | TyData::Array { .. }
                 | TyData::Slice(_)
                 | TyData::RawPtr { .. }

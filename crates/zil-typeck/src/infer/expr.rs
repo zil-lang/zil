@@ -9,7 +9,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::Never
             | TyData::Adt { .. }
             | TyData::Tuple(_)
-            | TyData::Union(_)
+            | TyData::Union { .. }
             | TyData::Array { .. }
             | TyData::Slice(_)
             | TyData::Ref { .. }
@@ -287,7 +287,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     | TyData::ScopePtr { .. }
                     | TyData::Opaque(_)
                     | TyData::ErrorUnion { .. }
-                    | TyData::Union(_)
+                    | TyData::Union { .. }
                     | TyData::FnPtr { .. }
                     | TyData::Closure { .. }
                     | TyData::ImplCallable { .. }
@@ -620,10 +620,16 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         let matched = if self.types.can_unify(err_s, ret_err_s) {
                             let _ = self.types.unify(err_s, ret_err_s);
                             true
-                        } else if let TyData::Union(ret_members) =
-                            self.types.data(ret_err_s).clone()
+                        } else if let TyData::Union {
+                            members: ret_members,
+                            ..
+                        } = self.types.data(ret_err_s).clone()
                         {
-                            if let TyData::Union(src_members) = self.types.data(err_s).clone() {
+                            if let TyData::Union {
+                                members: src_members,
+                                ..
+                            } = self.types.data(err_s).clone()
+                            {
                                 src_members.iter().all(|&sm| {
                                     ret_members.iter().any(|&rm| self.types.can_unify(sm, rm))
                                 })
@@ -1071,7 +1077,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         | TyData::Array { .. }
                         | TyData::Slice(_)
                         | TyData::ErrorUnion { .. }
-                        | TyData::Union(_)
+                        | TyData::Union { .. }
                         | TyData::FnPtr { .. }
                         | TyData::Closure { .. }
                         | TyData::ImplCallable { .. }
@@ -1137,7 +1143,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             | TyData::Never
                             | TyData::Int(_)
                             | TyData::Float(_)
-                            | TyData::Union(_)
+                            | TyData::Union { .. }
                             | TyData::Array { .. }
                             | TyData::Slice(_)
                             | TyData::Ref { .. }
@@ -1385,7 +1391,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     | TyData::Float(_)
                     | TyData::Adt { .. }
                     | TyData::Tuple(_)
-                    | TyData::Union(_)
+                    | TyData::Union { .. }
                     | TyData::Slice(_)
                     | TyData::Ref { .. }
                     | TyData::ScopePtr { .. }
@@ -2022,7 +2028,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::Float(_)
             | TyData::Adt { .. }
             | TyData::Tuple(_)
-            | TyData::Union(_)
+            | TyData::Union { .. }
             | TyData::Array { .. }
             | TyData::Slice(_)
             | TyData::Ref { .. }
@@ -2125,7 +2131,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::Slice(_)
             | TyData::Opaque(_)
             | TyData::ErrorUnion { .. }
-            | TyData::Union(_)
+            | TyData::Union { .. }
             | TyData::FnPtr { .. }
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
@@ -2172,7 +2178,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     | TyData::Float(_)
                     | TyData::Adt { .. }
                     | TyData::Tuple(_)
-                    | TyData::Union(_)
+                    | TyData::Union { .. }
                     | TyData::Array { .. }
                     | TyData::Slice(_)
                     | TyData::Ref { .. }

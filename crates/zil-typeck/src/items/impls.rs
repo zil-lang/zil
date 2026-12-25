@@ -610,7 +610,7 @@ pub(super) fn inherent_target_adt(ty: Ty, types: &Types) -> Option<AdtRef> {
         | TyData::Int(_)
         | TyData::Float(_)
         | TyData::Tuple(_)
-        | TyData::Union(_)
+        | TyData::Union { .. }
         | TyData::Array { .. }
         | TyData::ArrayConst { .. }
         | TyData::Slice(_)
@@ -649,7 +649,7 @@ pub(super) fn inherent_targets_overlap(a: Ty, b: Ty, types: &Types) -> bool {
         | TyData::Float(_)
         | TyData::Adt { .. }
         | TyData::Tuple(_)
-        | TyData::Union(_)
+        | TyData::Union { .. }
         | TyData::Array { .. }
         | TyData::ArrayConst { .. }
         | TyData::Slice(_)
@@ -682,7 +682,7 @@ pub(super) fn inherent_targets_overlap(a: Ty, b: Ty, types: &Types) -> bool {
         | TyData::Float(_)
         | TyData::Adt { .. }
         | TyData::Tuple(_)
-        | TyData::Union(_)
+        | TyData::Union { .. }
         | TyData::Array { .. }
         | TyData::ArrayConst { .. }
         | TyData::Slice(_)
@@ -762,7 +762,7 @@ pub(super) fn inherent_target_label(ty: Ty, items: &Items<'_>, types: &Types) ->
         | TyData::SelfParam
         | TyData::Assoc { .. }
         | TyData::Var(_)
-        | TyData::Union(_)
+        | TyData::Union { .. }
         | TyData::Error => "impl".to_string(),
     }
 }
@@ -948,7 +948,7 @@ pub(super) fn collect_inherent_impl<'a>(
         | TyData::SelfParam
         | TyData::Assoc { .. }
         | TyData::Var(_)
-        | TyData::Union(_) => {
+        | TyData::Union { .. } => {
             diags.push(diag::unsupported(
                 "inherent impl for this target type",
                 imp.target.span,

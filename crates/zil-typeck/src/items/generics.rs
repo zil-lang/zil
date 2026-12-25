@@ -290,7 +290,7 @@ fn collect_implied_bounds_from_ty(
                 changed = true;
             }
         }
-        TyData::Tuple(ts) | TyData::Union(ts) => {
+        TyData::Tuple(ts) | TyData::Union { members: ts, .. } => {
             for t in ts {
                 if collect_implied_bounds_from_ty(
                     t,

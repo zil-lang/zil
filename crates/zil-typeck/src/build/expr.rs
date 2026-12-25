@@ -742,7 +742,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         | TyData::Float(_)
                         | TyData::Adt { .. }
                         | TyData::Tuple(_)
-                        | TyData::Union(_)
+                        | TyData::Union { .. }
                         | TyData::Array { .. }
                         | TyData::Slice(_)
                         | TyData::Ref { .. }
@@ -1780,7 +1780,6 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::Closure { .. }
             | ExprKind::ClosureFnRef(_)
             | ExprKind::ErrorInject { .. }
-            | ExprKind::UnionInject { .. }
             | ExprKind::Unary { .. }
             | ExprKind::Binary { .. }
             | ExprKind::Convert { .. }
@@ -1790,6 +1789,119 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::ArrayRepeat(_) => {
                 let rv = self.rvalue(e);
                 self.assign(dest, rv, span);
+            }
+            ExprKind::UnionInject { value } => {
+                let union_ty = self.closed(e.ty);
+                let src_closed = self.closed(value.ty);
+                let val_ty = self.ty(value.ty, value.span);
+                let TyData::Union { members, dedup } = self.mono.types.data(union_ty).clone()
+                else {
+                    self.failed = true;
+                    return;
+                };
+                let Some(lowered) = self.mono.lower_union(&members, dedup, span) else {
+                    self.failed = true;
+                    return;
+                };
+                match lowered {
+                    UnionLowered::Single(single_ty) if single_ty == val_ty => {
+                        self.into(dest, value);
+                    }
+                    UnionLowered::Adt(dst_adt, dst_member_ids) => {
+                        let union_ir_ty = self.ty(e.ty, span);
+                        if val_ty == union_ir_ty {
+                            self.into(dest, value);
+                        } else if let Some(variant) =
+                            dst_member_ids.iter().position(|&m| m == val_ty)
+                            && let Some(args) = self.mono.args_id(&[], span)
+                        {
+                            let op = self.operand(value);
+                            self.assign(
+                                dest,
+                                Rvalue::Aggregate {
+                                    kind: AggregateKind::Adt {
+                                        adt: dst_adt,
+                                        variant: VariantIdx(variant as u32),
+                                        args,
+                                    },
+                                    operands: vec![op],
+                                },
+                                span,
+                            );
+                        } else if let TyData::Union {
+                            members: src_members,
+                            dedup: src_dedup,
+                        } = self.mono.types.data(src_closed).clone()
+                            && let Some(UnionLowered::Adt(src_adt, src_member_ids)) =
+                                self.mono.lower_union(&src_members, src_dedup, value.span)
+                            && let Some(empty_args) = self.mono.args_id(&[], span)
+                        {
+                            // Widen a sub-union (e.g. `E = B | C` into `A | B | C`) by switching
+                            // on the source discriminant and re-tagging each variant payload.
+                            let src_place = self.place(value);
+                            let i32_ty = self.mono.module.tys.intern(TyKind::Int(IntTy::I32));
+                            let tag = self.temp(i32_ty);
+                            self.assign(
+                                Place::local(tag),
+                                Rvalue::Discriminant(src_place.clone()),
+                                span,
+                            );
+                            let join = self.new_block(span);
+                            let unreachable = self.new_block(span);
+                            let mut switch_arms = Vec::with_capacity(src_member_ids.len());
+                            let mut arm_info = Vec::with_capacity(src_member_ids.len());
+                            for (src_v, &src_member_ty) in src_member_ids.iter().enumerate() {
+                                let Some(dst_v) =
+                                    dst_member_ids.iter().position(|&m| m == src_member_ty)
+                                else {
+                                    self.failed = true;
+                                    return;
+                                };
+                                let bb = self.new_block(span);
+                                switch_arms.push((src_v as u128, bb));
+                                arm_info.push((bb, src_v as u32, dst_v as u32, src_member_ty));
+                            }
+                            self.terminate(
+                                Terminator::Switch {
+                                    discr: Operand::Copy(Place::local(tag)),
+                                    arms: switch_arms,
+                                    otherwise: unreachable,
+                                },
+                                span,
+                            );
+                            for (bb, src_v, dst_v, src_member_ty) in arm_info {
+                                self.cur = bb;
+                                let mut sub = src_place.clone();
+                                sub.projections.push(Projection::Field(FieldRef {
+                                    adt: src_adt,
+                                    variant: VariantIdx(src_v),
+                                    field: FieldIdx(0),
+                                    args: empty_args,
+                                }));
+                                let op = self.use_place(sub, src_member_ty);
+                                self.assign(
+                                    dest.clone(),
+                                    Rvalue::Aggregate {
+                                        kind: AggregateKind::Adt {
+                                            adt: dst_adt,
+                                            variant: VariantIdx(dst_v),
+                                            args: empty_args,
+                                        },
+                                        operands: vec![op],
+                                    },
+                                    span,
+                                );
+                                self.goto(join, span);
+                            }
+                            self.cur = join;
+                        } else {
+                            self.failed = true;
+                        }
+                    }
+                    UnionLowered::Single(_) => {
+                        self.failed = true;
+                    }
+                }
             }
         }
     }
@@ -1834,7 +1946,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | TyData::ScopePtr { .. }
             | TyData::RawPtr { .. }
             | TyData::Opaque(_)
-            | TyData::Union(_)
+            | TyData::Union { .. }
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
             | TyData::OpaqueReturn { .. }
@@ -3111,12 +3223,13 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             }
             PatKind::UnionArm { .. } => {
                 let union_ty = self.closed(test_pat.ty);
-                let TyData::Union(members) = self.mono.types.data(union_ty).clone() else {
+                let TyData::Union { members, dedup } = self.mono.types.data(union_ty).clone()
+                else {
                     self.failed = true;
                     self.terminate(Terminator::Unreachable, span);
                     return;
                 };
-                let Some(lowered) = self.mono.lower_union(&members, span) else {
+                let Some(lowered) = self.mono.lower_union(&members, dedup, span) else {
                     self.failed = true;
                     self.terminate(Terminator::Unreachable, span);
                     return;

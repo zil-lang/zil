@@ -1801,9 +1801,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 end,
                 inclusive,
             } => {
-                let bounds_may_mutate = start
-                    .as_ref()
-                    .is_some_and(|s| !Self::expr_is_pure_read(s))
+                let bounds_may_mutate = start.as_ref().is_some_and(|s| !Self::expr_is_pure_read(s))
                     || end.as_ref().is_some_and(|e| !Self::expr_is_pure_read(e));
                 let place = self.place_pinned(place, bounds_may_mutate);
                 let start = start
@@ -1939,48 +1937,6 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     ty,
                 }
             }
-            ExprKind::UnionInject { value } => {
-                let union_ty = self.closed(e.ty);
-                let val_ty = self.ty(value.ty, value.span);
-                if let TyData::Union(members) = self.mono.types.data(union_ty).clone()
-                    && let Some(lowered) = self.mono.lower_union(&members, e.span)
-                {
-                    match lowered {
-                        UnionLowered::Single(single_ty) if single_ty == val_ty => {
-                            Rvalue::Use(self.operand(value))
-                        }
-                        UnionLowered::Adt(adt, member_ids) => {
-                            let union_ir_ty = self.ty(e.ty, e.span);
-                            if val_ty == union_ir_ty {
-                                Rvalue::Use(self.operand(value))
-                            } else if let Some(variant) =
-                                member_ids.iter().position(|&m| m == val_ty)
-                                && let Some(args) = self.mono.args_id(&[], e.span)
-                            {
-                                let op = self.operand(value);
-                                Rvalue::Aggregate {
-                                    kind: AggregateKind::Adt {
-                                        adt,
-                                        variant: VariantIdx(variant as u32),
-                                        args,
-                                    },
-                                    operands: vec![op],
-                                }
-                            } else {
-                                self.failed = true;
-                                Rvalue::Use(Operand::Const(ConstValue::Unit))
-                            }
-                        }
-                        UnionLowered::Single(_) => {
-                            self.failed = true;
-                            Rvalue::Use(Operand::Const(ConstValue::Unit))
-                        }
-                    }
-                } else {
-                    self.failed = true;
-                    Rvalue::Use(Operand::Const(ConstValue::Unit))
-                }
-            }
             ExprKind::StaticUtf(bytes) => {
                 let id = StaticId(self.mono.module.statics.len() as u32);
                 self.mono.module.statics.push(bytes.clone());
@@ -1988,6 +1944,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             }
             ExprKind::Lit(_)
             | ExprKind::Len(_)
+            | ExprKind::UnionInject { .. }
             | ExprKind::ForeignCall { .. }
             | ExprKind::Intrinsic { .. }
             | ExprKind::Try(_)

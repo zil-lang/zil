@@ -527,7 +527,7 @@ impl<'a> Items<'a> {
             | TyData::Int(_)
             | TyData::Float(_)
             | TyData::Error => true,
-            TyData::Tuple(items) | TyData::Union(items) => items
+            TyData::Tuple(items) | TyData::Union { members: items, .. } => items
                 .iter()
                 .all(|t| self.is_copy_depth(*t, env_generics, types, depth + 1)),
             TyData::Array { element, .. } | TyData::ArrayConst { element, .. } => {
@@ -628,7 +628,7 @@ impl<'a> Items<'a> {
                     self.is_linear_depth(t, env_generics, types, depth + 1)
                 })
             }
-            TyData::Tuple(elems) | TyData::Union(elems) => elems
+            TyData::Tuple(elems) | TyData::Union { members: elems, .. } => elems
                 .into_iter()
                 .any(|e| self.is_linear_depth(e, env_generics, types, depth + 1)),
             TyData::Array { element, .. }
@@ -732,7 +732,7 @@ impl<'a> Items<'a> {
                     self.is_send_depth(t, env_generics, types, depth + 1)
                 })
             }
-            TyData::Tuple(elems) | TyData::Union(elems) => elems
+            TyData::Tuple(elems) | TyData::Union { members: elems, .. } => elems
                 .into_iter()
                 .all(|e| self.is_send_depth(e, env_generics, types, depth + 1)),
             TyData::Array { element, .. }
@@ -841,7 +841,7 @@ impl<'a> Items<'a> {
                     self.is_share_depth(t, env_generics, types, depth + 1)
                 })
             }
-            TyData::Tuple(elems) | TyData::Union(elems) => elems
+            TyData::Tuple(elems) | TyData::Union { members: elems, .. } => elems
                 .into_iter()
                 .all(|e| self.is_share_depth(e, env_generics, types, depth + 1)),
             TyData::Array { element, .. }
@@ -1204,7 +1204,7 @@ impl<'a> Items<'a> {
             | TyData::Float(_)
             | TyData::Adt { .. }
             | TyData::Tuple(_)
-            | TyData::Union(_)
+            | TyData::Union { .. }
             | TyData::Array { .. }
             | TyData::Slice(_)
             | TyData::Ref { .. }
@@ -1391,7 +1391,7 @@ impl<'a> Items<'a> {
                 types,
                 depth + 1,
             ),
-            TyData::Tuple(ts) | TyData::Union(ts) => ts.iter().any(|t| {
+            TyData::Tuple(ts) | TyData::Union { members: ts, .. } => ts.iter().any(|t| {
                 self.ty_contains_unbound_self(*t, tr, trait_args, assoc_bindings, types, depth + 1)
             }),
             TyData::ErrorUnion { ok, err } => {
@@ -1610,7 +1610,7 @@ impl<'a> Items<'a> {
             | TyData::ScopePtr { .. }
             | TyData::Opaque(_)
             | TyData::ErrorUnion { .. }
-            | TyData::Union(_)
+            | TyData::Union { .. }
             | TyData::FnPtr { .. }
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
@@ -1834,7 +1834,7 @@ impl<'a> Items<'a> {
             | TyData::Float(_)
             | TyData::Adt { .. }
             | TyData::Tuple(_)
-            | TyData::Union(_)
+            | TyData::Union { .. }
             | TyData::Array { .. }
             | TyData::Slice(_)
             | TyData::ScopePtr { .. }
@@ -2044,7 +2044,7 @@ impl<'a> Items<'a> {
                             | TyData::Float(_)
                             | TyData::Adt { .. }
                             | TyData::Tuple(_)
-                            | TyData::Union(_)
+                            | TyData::Union { .. }
                             | TyData::Array { .. }
                             | TyData::Slice(_)
                             | TyData::Ref { .. }
@@ -2408,7 +2408,10 @@ impl<'a> Items<'a> {
                 | OpaqueKind::AsyncTaskScope(_)
                 | OpaqueKind::AsyncTaskGroup,
             ) => ty,
-            TyData::Union(items) => {
+            TyData::Union {
+                members: items,
+                dedup,
+            } => {
                 let items = items
                     .into_iter()
                     .map(|a| {
@@ -2422,7 +2425,7 @@ impl<'a> Items<'a> {
                         )
                     })
                     .collect();
-                types.canonicalize_union_raw(items)
+                types.canonicalize_union_raw(items, dedup)
             }
             TyData::ErrorUnion { ok, err } => {
                 let ok = self.normalize_ty_depth(

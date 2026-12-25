@@ -362,7 +362,7 @@ fn collect_param_domain_profile(
             }
             out.merge_from(&inner_prof);
         }
-        TyData::Tuple(elems) | TyData::Union(elems) => {
+        TyData::Tuple(elems) | TyData::Union { members: elems, .. } => {
             for &e in elems {
                 collect_param_domain_profile(
                     e, fdecl, items, types, ty_subst, reg_subst, out, seen,
@@ -568,7 +568,7 @@ impl TyCarryCache {
             | TyData::Type
             | TyData::Var(_)
             | TyData::Error => false,
-            TyData::Tuple(elems) | TyData::Union(elems) => elems
+            TyData::Tuple(elems) | TyData::Union { members: elems, .. } => elems
                 .iter()
                 .any(|&e| self.may_carry_ref_in(e, items, types, ty_subst, seen, &mut sub_cycle)),
             TyData::Array { element, .. }
@@ -709,7 +709,7 @@ impl TyCarryCache {
                 | OpaqueKind::AsyncTaskScope(_)
                 | OpaqueKind::AsyncTaskGroup => false,
             },
-            TyData::Tuple(elems) | TyData::Union(elems) => elems.iter().any(|&e| {
+            TyData::Tuple(elems) | TyData::Union { members: elems, .. } => elems.iter().any(|&e| {
                 self.may_carry_scope_ptr_in(e, items, types, ty_subst, seen, &mut sub_cycle)
             }),
             TyData::Array { element, .. }
@@ -797,7 +797,7 @@ fn thir_ty_is_scope_owner(ty: Ty, items: &Items<'_>, types: &Types) -> bool {
             | TyData::Int(_)
             | TyData::Float(_)
             | TyData::Tuple(_)
-            | TyData::Union(_)
+            | TyData::Union { .. }
             | TyData::Array { .. }
             | TyData::ArrayConst { .. }
             | TyData::Slice(_)
@@ -828,7 +828,7 @@ fn thir_ty_is_scope_owner(ty: Ty, items: &Items<'_>, types: &Types) -> bool {
         | TyData::Int(_)
         | TyData::Float(_)
         | TyData::Tuple(_)
-        | TyData::Union(_)
+        | TyData::Union { .. }
         | TyData::Array { .. }
         | TyData::ArrayConst { .. }
         | TyData::Slice(_)

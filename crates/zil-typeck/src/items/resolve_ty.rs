@@ -221,12 +221,15 @@ pub(super) fn qualify_self_assoc(
                 sync_only,
             })
         }
-        TyData::Union(items) => {
+        TyData::Union {
+            members: items,
+            dedup,
+        } => {
             let items = items
                 .into_iter()
                 .map(|a| qualify_self_assoc(a, self_ty, trait_ref, local_assoc_types, types))
                 .collect();
-            types.canonicalize_union_raw(items)
+            types.canonicalize_union_raw(items, dedup)
         }
         TyData::Unit
         | TyData::Type
@@ -1268,7 +1271,7 @@ pub(super) fn collect_scope_ptr_regions_only(ty: Ty, types: &Types, out: &mut Ha
                 collect_scope_ptr_regions_only(a, types, out);
             }
         }
-        TyData::Tuple(xs) | TyData::Union(xs) => {
+        TyData::Tuple(xs) | TyData::Union { members: xs, .. } => {
             for &x in xs {
                 collect_scope_ptr_regions_only(x, types, out);
             }

@@ -878,7 +878,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::Int(_)
             | TyData::Float(_)
             | TyData::Tuple(_)
-            | TyData::Union(_)
+            | TyData::Union { .. }
             | TyData::Array { .. }
             | TyData::Slice(_)
             | TyData::Ref { .. }
@@ -1670,7 +1670,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             } => {
                 let et = self.types.shallow(expected);
                 let et_norm = self.items.normalize_ty(et, self.types);
-                if let TyData::Union(members) = self.types.data(et_norm).clone() {
+                if let TyData::Union { members, .. } = self.types.data(et_norm).clone() {
                     if arguments.len() != 1 {
                         self.error(
                             diag::MATCH_ARITY,
@@ -2065,7 +2065,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 TyData::Adt { adt, .. } => target_adt == Some(*adt),
                 TyData::Never
                 | TyData::Tuple(_)
-                | TyData::Union(_)
+                | TyData::Union { .. }
                 | TyData::Array { .. }
                 | TyData::Slice(_)
                 | TyData::Ref { .. }

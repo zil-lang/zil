@@ -393,7 +393,7 @@ pub(super) fn hash_canonical_ty(
                 hash_canonical_ty(types, items, *e, h, next);
             }
         }
-        TyData::Union(elems) => {
+        TyData::Union { members: elems, .. } => {
             h.update(&[8]);
             h.update(&(elems.len() as u32).to_le_bytes());
             for e in elems {
@@ -798,7 +798,7 @@ pub(super) fn format_mono_ty(
             }
             out.push(')');
         }
-        TyData::Union(elems) => {
+        TyData::Union { members: elems, .. } => {
             out.push_str("union(");
             for (i, e) in elems.iter().enumerate() {
                 if i > 0 {

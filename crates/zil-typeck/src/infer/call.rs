@@ -759,7 +759,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             | TyData::SelfParam
                             | TyData::Assoc { .. }
                             | TyData::Var(_)
-                            | TyData::Union(_)
+                            | TyData::Union { .. }
                             | TyData::Error => false,
                         };
                         if !target_matches {
@@ -860,7 +860,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 | TyData::SelfParam
                                 | TyData::Assoc { .. }
                                 | TyData::Var(_)
-                                | TyData::Union(_)
+                                | TyData::Union { .. }
                                 | TyData::Error => false,
                             };
                             if !target_matches {
@@ -3520,7 +3520,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 | TyData::Float(_)
                 | TyData::Adt { .. }
                 | TyData::Tuple(_)
-                | TyData::Union(_)
+                | TyData::Union { .. }
                 | TyData::Array { .. }
                 | TyData::Slice(_)
                 | TyData::Ref { .. }

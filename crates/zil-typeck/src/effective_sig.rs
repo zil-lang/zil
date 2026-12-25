@@ -905,7 +905,7 @@ pub fn extract_effective_signature(
             | TyData::Float(_)
             | TyData::Adt { .. }
             | TyData::Tuple(_)
-            | TyData::Union(_)
+            | TyData::Union { .. }
             | TyData::Array { .. }
             | TyData::Slice(_)
             | TyData::Ref { .. }
@@ -1938,7 +1938,7 @@ fn accumulate_variances(
         ) => {
             accumulate_variances(*inner, pos, types, ty_vars, reg_vars);
         }
-        TyData::Tuple(elems) | TyData::Union(elems) => {
+        TyData::Tuple(elems) | TyData::Union { members: elems, .. } => {
             for e in elems {
                 accumulate_variances(*e, pos, types, ty_vars, reg_vars);
             }
@@ -2019,7 +2019,7 @@ fn ty_is_copy_simple(ty: Ty, items: &Items<'_>, types: &Types) -> bool {
         TyData::Slice(_)
         | TyData::Opaque(_)
         | TyData::ErrorUnion { .. }
-        | TyData::Union(_)
+        | TyData::Union { .. }
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
         | TyData::OpaqueReturn { .. }
@@ -2055,7 +2055,7 @@ fn ty_is_stable_addr(ty: Ty, items: &Items<'_>, types: &Types) -> bool {
         | TyData::Int(_)
         | TyData::Float(_)
         | TyData::Tuple(_)
-        | TyData::Union(_)
+        | TyData::Union { .. }
         | TyData::Array { .. }
         | TyData::ArrayConst { .. }
         | TyData::Slice(_)
@@ -2096,7 +2096,7 @@ fn ty_needs_drop(ty: Ty, items: &Items<'_>, types: &Types, seen: &mut Vec<AdtRef
             | OpaqueKind::AsyncTaskReservation { .. },
         ) => true,
         TyData::Opaque(OpaqueKind::Cell(inner)) => ty_needs_drop(*inner, items, types, seen),
-        TyData::Tuple(elems) | TyData::Union(elems) => {
+        TyData::Tuple(elems) | TyData::Union { members: elems, .. } => {
             elems.iter().any(|e| ty_needs_drop(*e, items, types, seen))
         }
         TyData::Array { element, .. } | TyData::ArrayConst { element, .. } => {
@@ -2246,7 +2246,7 @@ fn format_ty_canonical(ty: Ty, items: &Items<'_>, types: &Types) -> String {
             format!("[{};{length}]", format_ty_canonical(*element, items, types))
         }
         TyData::Slice(element) => format!("[{}]", format_ty_canonical(*element, items, types)),
-        TyData::Union(ts) => {
+        TyData::Union { members: ts, .. } => {
             let parts: Vec<String> = ts
                 .iter()
                 .map(|t| format_ty_canonical(*t, items, types))

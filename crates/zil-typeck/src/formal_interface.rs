@@ -296,28 +296,32 @@ pub fn extract_formal_interface(
         eff_sig: &EffectiveModuleSignature,
         public_functions: &mut BTreeMap<String, FormalFnSummary>,
     ) {
-        let (param_types, result_type, eff_requires_trust, (mut modifiable_ranges, mut read_ranges)) =
-            if let Some(ef) = eff_sig.functions.get(&key) {
-                (
-                    ef.param_types.clone(),
-                    ef.result_type.clone(),
-                    ef.requires_trust,
-                    collect_access_ranges(f, &ef.param_types),
-                )
-            } else {
-                let pts: Vec<String> = f
-                    .params
-                    .iter()
-                    .map(|p| slice_span(source_text, p.ty.span).trim().to_string())
-                    .collect();
-                let ret = f
-                    .return_type
-                    .as_ref()
-                    .map(|r| slice_span(source_text, r.span).trim().to_string())
-                    .unwrap_or_else(|| "()".to_string());
-                let ranges = collect_access_ranges(f, &pts);
-                (pts, ret, has_trust_contract(f), ranges)
-            };
+        let (
+            param_types,
+            result_type,
+            eff_requires_trust,
+            (mut modifiable_ranges, mut read_ranges),
+        ) = if let Some(ef) = eff_sig.functions.get(&key) {
+            (
+                ef.param_types.clone(),
+                ef.result_type.clone(),
+                ef.requires_trust,
+                collect_access_ranges(f, &ef.param_types),
+            )
+        } else {
+            let pts: Vec<String> = f
+                .params
+                .iter()
+                .map(|p| slice_span(source_text, p.ty.span).trim().to_string())
+                .collect();
+            let ret = f
+                .return_type
+                .as_ref()
+                .map(|r| slice_span(source_text, r.span).trim().to_string())
+                .unwrap_or_else(|| "()".to_string());
+            let ranges = collect_access_ranges(f, &pts);
+            (pts, ret, has_trust_contract(f), ranges)
+        };
         modifiable_ranges.sort();
         modifiable_ranges.dedup();
         read_ranges.sort();

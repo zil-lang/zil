@@ -572,7 +572,7 @@ pub(crate) fn is_stable_addr(ty: Ty, types: &Types, adts: &[AdtDecl]) -> bool {
         | TyData::ScopePtr { .. }
         | TyData::RawPtr { .. }
         | TyData::ErrorUnion { .. }
-        | TyData::Union(_)
+        | TyData::Union { .. }
         | TyData::FnPtr { .. }
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
