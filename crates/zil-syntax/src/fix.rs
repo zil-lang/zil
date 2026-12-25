@@ -60,6 +60,7 @@ fn migrate_with_09_parser(
         lex_code_tokens(source, limits),
         migrate_09,
         explicit_from_09,
+        true,
     );
     migrator.collect_module(&parsed.module, &mut edits);
     let diags = migrator.diagnostics.into_inner();
@@ -74,7 +75,13 @@ pub fn migrate_15_to_20_with_limits(source: &SourceUnit, limits: &Limits) -> Com
     let parsed = crate::parse_with_limits(source, limits);
     if parsed.is_ok() {
         let mut edits = Vec::new();
-        let migrator = Migrator::new(&source.text, lex_code_tokens(source, limits), false, false);
+        let migrator = Migrator::new(
+            &source.text,
+            lex_code_tokens(source, limits),
+            false,
+            false,
+            false,
+        );
         migrator.collect_module(&parsed.module, &mut edits);
         let diags = migrator.diagnostics.into_inner();
         if !diags.is_empty() {
@@ -88,12 +95,18 @@ pub fn migrate_15_to_20_with_limits(source: &SourceUnit, limits: &Limits) -> Com
     }
     // First attempt unambiguous legacy upgrades (`unsafe` -> `trust`, `::<T>` -> `.<T>`,
     // `x?` -> `x!`, `FnMut`/`FnOnce`, prefix `match`, etc.) without mutating valid 0.10
-    // block tail expressions or `Fn(...)` consuming callables.
-    if let Ok(out) = migrate_with_09_parser(source, limits, false, false) {
-        return Ok(out);
+    // block tail expressions or `Fn(...)` consuming callables. Any bare `None`/`Some`
+    // ambiguity detected in legacy-parsed input MUST fail closed without modifying the file.
+    match migrate_with_09_parser(source, limits, false, false) {
+        Ok(out) => return Ok(out),
+        Err(diags) if diags.iter().any(|d| d.code == "E-FIX-AMBIGUOUS-NONE") => {
+            return Err(diags);
+        }
+        Err(_) => {}
     }
     match migrate_with_09_parser(source, limits, true, false) {
         Ok(out) => Ok(out),
+        Err(diags) if diags.iter().any(|d| d.code == "E-FIX-AMBIGUOUS-NONE") => Err(diags),
         Err(_) => Err(parsed.diagnostics),
     }
 }
@@ -165,6 +178,7 @@ struct Migrator<'a> {
     tokens: Vec<Token>,
     migrate_09: bool,
     rewrite_break_labels: bool,
+    check_legacy_none: bool,
     value_scopes: RefCell<Vec<HashSet<String>>>,
     type_scopes: RefCell<Vec<HashSet<String>>>,
     diagnostics: RefCell<Vec<Diagnostic>>,
@@ -264,12 +278,19 @@ fn collect_module_item_decls(
 }
 
 impl<'a> Migrator<'a> {
-    fn new(src: &'a str, tokens: Vec<Token>, migrate_09: bool, rewrite_break_labels: bool) -> Self {
+    fn new(
+        src: &'a str,
+        tokens: Vec<Token>,
+        migrate_09: bool,
+        rewrite_break_labels: bool,
+        check_legacy_none: bool,
+    ) -> Self {
         Self {
             src,
             tokens,
             migrate_09,
             rewrite_break_labels,
+            check_legacy_none,
             value_scopes: RefCell::new(Vec::new()),
             type_scopes: RefCell::new(Vec::new()),
             diagnostics: RefCell::new(Vec::new()),
@@ -313,7 +334,7 @@ impl<'a> Migrator<'a> {
     }
 
     fn check_from_09_prelude_decl(&self, name: &str, span: Span, what: &str) {
-        if self.rewrite_break_labels && (name == "None" || name == "Some") {
+        if self.check_legacy_none && (name == "None" || name == "Some") {
             self.diagnostics.borrow_mut().push(Diagnostic::error(
                 Phase::Parse,
                 "E-FIX-AMBIGUOUS-NONE",
@@ -414,6 +435,10 @@ impl<'a> Migrator<'a> {
     }
 
     fn collect_item(&self, item: &Item, edits: &mut Vec<Edit>) {
+        self.collect_item_in(item, false, edits);
+    }
+
+    fn collect_item_in(&self, item: &Item, is_member: bool, edits: &mut Vec<Edit>) {
         for attr in &item.attributes {
             for arg in &attr.arguments {
                 self.collect_expr(arg, edits);
@@ -429,7 +454,9 @@ impl<'a> Migrator<'a> {
                 }
             }
             ItemKind::Function(f) => {
-                self.check_from_09_prelude_decl(&f.name, f.span, "function");
+                if !is_member {
+                    self.check_from_09_prelude_decl(&f.name, f.span, "function");
+                }
                 self.collect_fn(f, edits);
                 if self.migrate_09
                     && matches!(
@@ -454,7 +481,7 @@ impl<'a> Migrator<'a> {
                         }
                     }
                     for m in &a.methods {
-                        self.collect_item(m, edits);
+                        self.collect_item_in(m, true, edits);
                     }
                 });
             }
@@ -504,7 +531,7 @@ impl<'a> Migrator<'a> {
                         self.collect_bound_ty(b, edits);
                     }
                     for m in &t.members {
-                        self.collect_item(m, edits);
+                        self.collect_item_in(m, true, edits);
                     }
                 });
             }
@@ -525,7 +552,7 @@ impl<'a> Migrator<'a> {
                         self.collect_where(w, edits);
                     }
                     for m in &i.members {
-                        self.collect_item(m, edits);
+                        self.collect_item_in(m, true, edits);
                     }
                 });
             }
@@ -804,14 +831,30 @@ impl<'a> Migrator<'a> {
             self.collect_generic_args(args, edits);
             return;
         }
-        // Rewrite `'a` lifetime actuals inside `<...>` to `@a` by locating the
-        // `<` after the path and rebuilding the argument list cleanly from AST nodes.
-        let slice = self.slice(span);
-        let Some(lt_rel) = slice.find('<') else {
+        // Only rewrite `<...>` when a legacy `'a` lifetime token actually appears inside the
+        // code token stream; modern `@a` arguments preserve all inline comments untouched.
+        let start_idx = self.tokens.partition_point(|t| t.span.start < span.start);
+        let mut lt_abs = None;
+        let mut has_legacy_quote = false;
+        for tok in &self.tokens[start_idx..] {
+            if tok.span.start >= span.end {
+                break;
+            }
+            if lt_abs.is_none() && tok.kind == TokenKind::Symbol(Symbol::Lt) {
+                lt_abs = Some(tok.span.start);
+                continue;
+            }
+            if lt_abs.is_some()
+                && !matches!(tok.kind, TokenKind::Char | TokenKind::ByteChar)
+                && self.slice(tok.span).starts_with('\'')
+            {
+                has_legacy_quote = true;
+            }
+        }
+        let Some(lt_abs) = lt_abs.filter(|_| has_legacy_quote) else {
             self.collect_generic_args(args, edits);
             return;
         };
-        let lt_abs = span.start + lt_rel;
         let mut parts = Vec::with_capacity(args.len());
         for a in args {
             match a {
@@ -1170,16 +1213,21 @@ impl<'a> Migrator<'a> {
                 }
             }
             StmtKind::XorAssign { target, value } => {
-                let between = &self.src[target.span.end..value.span.start];
-                if let Some(pos) = between.find("^=")
-                    && !between[..pos].ends_with('|')
-                {
-                    let abs = target.span.end + pos;
-                    edits.push(Edit {
-                        start: abs,
-                        end: abs + 2,
-                        replacement: surface(NodeForm::XorAssign).to_owned(),
-                    });
+                let start_idx = self
+                    .tokens
+                    .partition_point(|t| t.span.start < target.span.end);
+                for tok in &self.tokens[start_idx..] {
+                    if tok.span.end > value.span.start {
+                        break;
+                    }
+                    if tok.kind == TokenKind::Symbol(Symbol::CaretEq) {
+                        edits.push(Edit {
+                            start: tok.span.start,
+                            end: tok.span.end,
+                            replacement: surface(NodeForm::XorAssign).to_owned(),
+                        });
+                        break;
+                    }
                 }
                 self.collect_expr(target, edits);
                 self.collect_expr(value, edits);
@@ -1226,7 +1274,7 @@ impl<'a> Migrator<'a> {
     fn collect_pattern(&self, p: &Pattern, edits: &mut Vec<Edit>) {
         match &p.kind {
             PatternKind::Name(n) => {
-                if self.rewrite_break_labels && (n == "None" || n == "Some") {
+                if self.check_legacy_none && (n == "None" || n == "Some") {
                     self.diagnostics.borrow_mut().push(Diagnostic::error(
                         Phase::Parse,
                         "E-FIX-AMBIGUOUS-NONE",
@@ -1456,16 +1504,19 @@ impl<'a> Migrator<'a> {
                 self.collect_expr_in(else_expr, true, edits);
             }
             ExprKind::Xor { left, right } => {
-                let between = &self.src[left.span.end..right.span.start];
-                if let Some(pos) = between.find('^')
-                    && !between[..pos].ends_with('|')
-                {
-                    let abs = left.span.end + pos;
-                    edits.push(Edit {
-                        start: abs,
-                        end: abs + 1,
-                        replacement: surface(NodeForm::Xor).to_owned(),
-                    });
+                let start_idx = self.tokens.partition_point(|t| t.span.start < left.span.end);
+                for tok in &self.tokens[start_idx..] {
+                    if tok.span.end > right.span.start {
+                        break;
+                    }
+                    if tok.kind == TokenKind::Symbol(Symbol::Caret) {
+                        edits.push(Edit {
+                            start: tok.span.start,
+                            end: tok.span.end,
+                            replacement: surface(NodeForm::Xor).to_owned(),
+                        });
+                        break;
+                    }
                 }
                 self.collect_expr_in(left, true, edits);
                 self.collect_expr_in(right, true, edits);
