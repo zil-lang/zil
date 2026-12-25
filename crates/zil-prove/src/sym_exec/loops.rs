@@ -132,17 +132,23 @@ impl<'a> UnifiedExecutor<'a> {
 
     /// Evaluates the loop header block chain `header_blocks` on a given `SymbolicState`,
     /// returning the SMT Bool expression `B` for entering the loop body!
+    /// When `check_effects` is true, also checks arithmetic `no_trap` obligations and
+    /// `ensures_cancel` edges on instructions/calls executed inside the header.
     pub(super) fn eval_header_cond(
-        &self,
+        &mut self,
         header_blocks: &[usize],
         body_start: usize,
         st: &mut SymbolicState,
+        check_effects: bool,
     ) -> Option<String> {
         for &bi in header_blocks {
             let blk = self.func.body.blocks.get(bi)?;
-            for inst in &blk.instructions {
+            for (ii, inst) in blk.instructions.iter().enumerate() {
                 match &inst.kind {
                     InstructionKind::Assign { dest, value } => {
+                        if check_effects {
+                            self.check_arith_no_trap_inst(bi, ii, dest, value, st);
+                        }
                         st.env.step_assign(dest, value);
                         if matches!(value, Rvalue::Len(_))
                             && let Some(l) = dest.as_local()
@@ -160,6 +166,9 @@ impl<'a> UnifiedExecutor<'a> {
                     _ => {}
                 }
                 if inst.kind.effects().contains(Effect::Suspend) {
+                    if check_effects {
+                        self.check_cancel_edge(st, None);
+                    }
                     self.apply_suspend_havoc(st);
                 }
             }
@@ -186,10 +195,17 @@ impl<'a> UnifiedExecutor<'a> {
                     }
                 }
                 Terminator::Call {
-                    callee, args, dest, ..
+                    callee,
+                    args,
+                    dest,
+                    cancel,
+                    ..
                 } => {
                     let is_susp = blk.terminator.effects().contains(Effect::Suspend)
                         || self.is_suspend_call(callee);
+                    if check_effects && (is_susp || cancel.is_some()) {
+                        self.check_cancel_edge(st, cancel.map(|c| c.index()));
+                    }
                     self.havoc_mutable_call_args(callee, args, st);
                     self.havoc_call_dest(dest, st);
                     if matches!(callee, Callee::Intrinsic(IntrinsicOp::AsyncIsCancelled))
@@ -512,6 +528,23 @@ impl<'a> UnifiedExecutor<'a> {
         if st.env.local_expr.get(&c_loc).map(String::as_str) != Some("0") {
             return None;
         }
+        // Reject loops whose header suspends (would mutate unrelated ScopePtrs or trigger cancel).
+        for &hbi in header_blocks {
+            let hblk = self.func.body.blocks.get(hbi)?;
+            if hblk
+                .instructions
+                .iter()
+                .any(|i| i.kind.effects().contains(Effect::Suspend))
+                || hblk.terminator.effects().contains(Effect::Suspend)
+                || matches!(
+                    &hblk.terminator,
+                    Terminator::Call { callee, cancel, .. }
+                        if cancel.is_some() || self.is_suspend_call(callee)
+                )
+            {
+                return None;
+            }
+        }
         let (w_locals, w_fields) = self.compute_write_set(body_blocks, &st.env);
         if w_locals.is_empty() && w_fields.is_empty() {
             return None;
@@ -519,7 +552,7 @@ impl<'a> UnifiedExecutor<'a> {
 
         // Check header bound is `(seq.len <src_slot>)` via the EXACT `bound_loc` (never `.next()`!).
         let mut hdr_probe = st.clone();
-        let mut b_cond = self.eval_header_cond(header_blocks, body_start, &mut hdr_probe)?;
+        let mut b_cond = self.eval_header_cond(header_blocks, body_start, &mut hdr_probe, false)?;
         for (len_sym, seq_s) in &hdr_probe.seq_len_eqs {
             b_cond = replace_smt_token(&b_cond, len_sym, &format!("(seq.len {seq_s})"));
         }
@@ -562,7 +595,7 @@ impl<'a> UnifiedExecutor<'a> {
         }
         let mut inv_hdr_probe = inv_st.clone();
         let mut inv_b_cond =
-            self.eval_header_cond(header_blocks, body_start, &mut inv_hdr_probe)?;
+            self.eval_header_cond(header_blocks, body_start, &mut inv_hdr_probe, false)?;
         for (len_sym, seq_s) in &inv_hdr_probe.seq_len_eqs {
             inv_b_cond = replace_smt_token(&inv_b_cond, len_sym, &format!("(seq.len {seq_s})"));
         }
@@ -777,12 +810,12 @@ impl<'a> UnifiedExecutor<'a> {
     /// `after` calls, NO nested loops, NO user `#invariant`) using REAL semantic predicate extraction
     /// (inlining pure predicate functions like `pick_row(rec, 1)` -> `(= __elem_seq_no 1)`!).
     pub(super) fn try_summarize_inner_slice_loop(
-        &self,
+        &mut self,
         hdr: usize,
         st: &SymbolicState,
     ) -> Option<InnerSliceLoopSummary> {
-        let loop_blocks = self.natural_loops.get(&hdr)?;
-        for &bi in loop_blocks {
+        let loop_blocks = self.natural_loops.get(&hdr)?.clone();
+        for &bi in &loop_blocks {
             if bi != hdr && self.natural_loops.contains_key(&bi) {
                 return None;
             }
@@ -798,11 +831,11 @@ impl<'a> UnifiedExecutor<'a> {
             }
         }
         let (header_blocks, body_start, exit_bb, idx_local_opt, _) =
-            self.inspect_loop_header(hdr, loop_blocks)?;
+            self.inspect_loop_header(hdr, &loop_blocks)?;
         let idx_loc = idx_local_opt?;
 
         let mut hdr_probe = st.clone();
-        let cond_smt = self.eval_header_cond(&header_blocks, body_start, &mut hdr_probe)?;
+        let cond_smt = self.eval_header_cond(&header_blocks, body_start, &mut hdr_probe, false)?;
         // Parse `(< idx_val hi_smt)` from `cond_smt`.
         let lo_smt = st.env.local_expr.get(&idx_loc)?.clone();
         let prefix = format!("(< {lo_smt} ");
@@ -1385,10 +1418,10 @@ impl<'a> UnifiedExecutor<'a> {
             }
         }
 
-        // Evaluate entry header condition `B(st)`!
+        // Evaluate entry header condition `B(st)` (checking header traps and cancel edges)!
         let mut entry_hdr_st = st.clone();
         let Some(entry_cond_smt) =
-            self.eval_header_cond(&header_blocks, body_start, &mut entry_hdr_st)
+            self.eval_header_cond(&header_blocks, body_start, &mut entry_hdr_st, true)
         else {
             self.truncated = true;
             return;
@@ -1478,36 +1511,46 @@ impl<'a> UnifiedExecutor<'a> {
         // Probe whether `loop_blocks` contains an inner slice-building loop for sequence protocols!
         type InnerSliceProbe = (VecSlot, ModelTransform, Vec<(SmtVc, VcResult)>);
         let inner_slice_probe: Option<InnerSliceProbe> = if let Some(c_loc) = cursor_loc {
-            loop_blocks
+            let sub_hdrs: Vec<usize> = loop_blocks
                 .iter()
-                .filter(|&&bi| bi != hdr && self.natural_loops.contains_key(&bi))
-                .find_map(|&sub_hdr| {
-                    let inner_blocks = self.natural_loops.get(&sub_hdr)?;
-                    let mut probe_st = st.clone();
-                    probe_st.env.local_expr.insert(c_loc, "pos_inv".to_owned());
-                    let mut q = VecDeque::new();
-                    let mut seen = BTreeSet::new();
-                    q.push_back(body_start);
-                    seen.insert(body_start);
-                    while let Some(bi) = q.pop_front() {
-                        if inner_blocks.contains(&bi) || !loop_blocks.contains(&bi) {
-                            continue;
-                        }
-                        let blk = &self.func.body.blocks[bi];
-                        for inst in &blk.instructions {
-                            if let InstructionKind::Assign { dest, value } = &inst.kind {
-                                probe_st.env.step_assign(dest, value);
-                            }
-                        }
-                        for (ek, tgt) in blk.terminator.edges() {
-                            if ek != EdgeKind::CallCancel && seen.insert(tgt.index()) {
-                                q.push_back(tgt.index());
-                            }
+                .copied()
+                .filter(|&bi| bi != hdr && self.natural_loops.contains_key(&bi))
+                .collect();
+            let mut found = None;
+            for sub_hdr in sub_hdrs {
+                let Some(inner_blocks) = self.natural_loops.get(&sub_hdr).cloned() else {
+                    continue;
+                };
+                let mut probe_st = st.clone();
+                probe_st.env.local_expr.insert(c_loc, "pos_inv".to_owned());
+                let mut q = VecDeque::new();
+                let mut seen = BTreeSet::new();
+                q.push_back(body_start);
+                seen.insert(body_start);
+                while let Some(bi) = q.pop_front() {
+                    if inner_blocks.contains(&bi) || !loop_blocks.contains(&bi) {
+                        continue;
+                    }
+                    let blk = &self.func.body.blocks[bi];
+                    for inst in &blk.instructions {
+                        if let InstructionKind::Assign { dest, value } = &inst.kind {
+                            probe_st.env.step_assign(dest, value);
                         }
                     }
-                    let s = self.try_summarize_inner_slice_loop(sub_hdr, &probe_st)?;
-                    Some((s.src_slot, s.verified_transform?, s.equiv_proofs))
-                })
+                    for (ek, tgt) in blk.terminator.edges() {
+                        if ek != EdgeKind::CallCancel && seen.insert(tgt.index()) {
+                            q.push_back(tgt.index());
+                        }
+                    }
+                }
+                if let Some(s) = self.try_summarize_inner_slice_loop(sub_hdr, &probe_st)
+                    && let Some(tr) = s.verified_transform
+                {
+                    found = Some((s.src_slot, tr, s.equiv_proofs));
+                    break;
+                }
+            }
+            found
         } else {
             None
         };
@@ -1749,7 +1792,7 @@ impl<'a> UnifiedExecutor<'a> {
 
             // Evaluate the header condition ON THE HAVOCED `inv_st`!
             let Some(head_cond_smt) =
-                self.eval_header_cond(&header_blocks, body_start, &mut inv_st)
+                self.eval_header_cond(&header_blocks, body_start, &mut inv_st, false)
             else {
                 self.truncated = true;
                 return;
@@ -1943,7 +1986,7 @@ impl<'a> UnifiedExecutor<'a> {
                 havoc_exit.env.havoc_field(r, fi);
             }
             if let Some(exit_cond) =
-                self.eval_header_cond(&header_blocks, body_start, &mut havoc_exit)
+                self.eval_header_cond(&header_blocks, body_start, &mut havoc_exit, false)
             {
                 havoc_exit.facts.push(format!("(not {exit_cond})"));
             }

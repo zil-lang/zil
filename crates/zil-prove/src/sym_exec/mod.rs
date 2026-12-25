@@ -301,7 +301,7 @@ impl<'a> UnifiedExecutor<'a> {
                 .and_then(|cl| st.env.local_expr.get(&cl).cloned());
             let mut eval_st = st;
             let Some(next_cond_raw) =
-                self.eval_header_cond(&lp.header_blocks, lp.body_start, &mut eval_st)
+                self.eval_header_cond(&lp.header_blocks, lp.body_start, &mut eval_st, true)
             else {
                 self.truncated = true;
                 return;
@@ -1575,6 +1575,7 @@ pub fn verify_module_unified_spec(
                     bound_vars: BTreeMap::new(),
                     qvar_counter: 0,
                     allow_standalone_idents: false,
+                    allow_uninterpreted_calls: false,
                 };
                 ctx.lower_and_emit(aexpr).ok()
             });
@@ -1972,6 +1973,7 @@ pub fn verify_module_unified_spec(
                     bound_vars: BTreeMap::new(),
                     qvar_counter: 0,
                     allow_standalone_idents: false,
+                    allow_uninterpreted_calls: false,
                 };
                 match ctx.lower_and_emit(req) {
                     Ok(r_smt) => init_st.facts.push(r_smt),

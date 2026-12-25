@@ -749,6 +749,7 @@ pub(crate) fn check_domain_stability_with_type_aliases(
     if !fp.has_suspend_point {
         return Ok(());
     }
+    let multi_region = func.sig.region_params > 1;
     let (_has_susp, reads) = collect_domain_reads_normative(func, ir);
     for (param_scope, adt_name_opt, fname, reg) in reads {
         if let Some(adt_name) = adt_name_opt
@@ -757,7 +758,8 @@ pub(crate) fn check_domain_stability_with_type_aliases(
             let typed_scope = format!("{reg}.{adt_name}.{fname}");
             let covered = fp.explicit_stable_clauses.iter().any(|cl| {
                 stable_clause_covers_scope(cl, &param_scope)
-                    || stable_clause_covers_scope(cl, &typed_scope)
+                    || ((!multi_region || cl.trim_start().starts_with('@'))
+                        && stable_clause_covers_scope(cl, &typed_scope))
             });
             if !covered {
                 return Err(DomainStabilityError {
@@ -934,6 +936,7 @@ pub(crate) fn compile_protocol_machine(
                     bound_vars: BTreeMap::new(),
                     qvar_counter: 0,
                     allow_standalone_idents: false,
+                    allow_uninterpreted_calls: false,
                 };
                 let init_smt = ctx.lower_and_emit(value)?;
                 let sort = smt_sort_from_ty_or_init("", Some(value));
@@ -992,6 +995,7 @@ fn compile_ghost_stmts(
                     bound_vars: BTreeMap::new(),
                     qvar_counter: 0,
                     allow_standalone_idents: false,
+                    allow_uninterpreted_calls: false,
                 };
                 let es = ctx.lower_and_emit(e)?;
                 asserts.push((guard.to_owned(), es));
@@ -1013,6 +1017,7 @@ fn compile_ghost_stmts(
                     bound_vars: BTreeMap::new(),
                     qvar_counter: 0,
                     allow_standalone_idents: false,
+                    allow_uninterpreted_calls: false,
                 };
                 let vs = ctx.lower_and_emit(value)?;
                 let prev = state.get(target).cloned().unwrap_or_else(|| target.clone());
@@ -1040,6 +1045,7 @@ fn compile_ghost_stmts(
                     bound_vars: BTreeMap::new(),
                     qvar_counter: 0,
                     allow_standalone_idents: false,
+                    allow_uninterpreted_calls: false,
                 };
                 let vs = ctx.lower_and_emit(value)?;
                 let prev = state
@@ -1071,6 +1077,7 @@ fn compile_ghost_stmts(
                     bound_vars: BTreeMap::new(),
                     qvar_counter: 0,
                     allow_standalone_idents: false,
+                    allow_uninterpreted_calls: false,
                 };
                 let vs = ctx.lower_and_emit(value)?;
                 let prev = state.get(target).cloned().unwrap_or_else(|| "0".to_owned());
@@ -1099,6 +1106,7 @@ fn compile_ghost_stmts(
                         bound_vars: BTreeMap::new(),
                         qvar_counter: 0,
                         allow_standalone_idents: false,
+                        allow_uninterpreted_calls: false,
                     };
                     ctx.lower_and_emit(cond)?
                 };
@@ -1548,27 +1556,21 @@ pub(crate) fn audit_protocol_spec_clauses(
 
         // 2. Audit `proto.ensures`: postconditions must be well-typed and jointly satisfiable.
         if audit_err.is_none() && !machine.ensures.is_empty() {
-            let mut post_env = BTreeMap::new();
-            for (pn, _) in &machine.params {
-                post_env.insert(pn.clone(), pn.clone());
-            }
-            for (gn, _, _) in &machine.ghost_vars {
-                post_env.insert(gn.clone(), gn.clone());
-            }
             let mut ens_hyps = Vec::new();
-            let mut post_decls = base_sorts.clone();
+            let mut post_decls = audit_env.declared.clone();
             for e in &machine.ensures {
                 let mut ctx = FormalEvalCtx {
                     cur: &empty_env,
                     entry: &empty_env,
                     func: None,
                     ir,
-                    extra: &post_env,
+                    extra: &base_env,
                     contrib_deltas: None,
                     declared: &mut post_decls,
                     bound_vars: BTreeMap::new(),
                     qvar_counter: 0,
                     allow_standalone_idents: false,
+                    allow_uninterpreted_calls: false,
                 };
                 match ctx.lower_and_emit(e) {
                     Ok(s) => ens_hyps.push(s),
@@ -1624,26 +1626,20 @@ pub(crate) fn audit_protocol_spec_clauses(
         // 3. Audit `proto.ensures_cancel`: cancel postconditions must also be well-typed and
         //    name-resolved (no unresolved names or unknown types!).
         if audit_err.is_none() && !machine.ensures_cancel.is_empty() {
-            let mut cancel_env = BTreeMap::new();
-            for (pn, _) in &machine.params {
-                cancel_env.insert(pn.clone(), pn.clone());
-            }
-            for (gn, _, _) in &machine.ghost_vars {
-                cancel_env.insert(gn.clone(), gn.clone());
-            }
-            let mut cancel_decls = base_sorts.clone();
+            let mut cancel_decls = audit_env.declared.clone();
             for e in &machine.ensures_cancel {
                 let mut ctx = FormalEvalCtx {
                     cur: &empty_env,
                     entry: &empty_env,
                     func: None,
                     ir,
-                    extra: &cancel_env,
+                    extra: &base_env,
                     contrib_deltas: None,
                     declared: &mut cancel_decls,
                     bound_vars: BTreeMap::new(),
                     qvar_counter: 0,
                     allow_standalone_idents: false,
+                    allow_uninterpreted_calls: false,
                 };
                 if let Err(err) = ctx.lower_and_emit(e) {
                     audit_err = Some(expr_err_to_status(err));

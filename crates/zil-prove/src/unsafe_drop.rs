@@ -642,50 +642,93 @@ struct ExternFfiContract {
     ensures: Vec<FormalExpr>,
 }
 
-fn collect_ffi_smt_decls(exprs: &[FormalExpr]) -> Vec<String> {
+fn collect_ffi_free_idents_and_preds(
+    exprs: &[FormalExpr],
+) -> (BTreeSet<String>, BTreeMap<String, usize>) {
     let mut idents = BTreeSet::new();
     let mut preds: BTreeMap<String, usize> = BTreeMap::new();
-    fn visit(e: &FormalExpr, idents: &mut BTreeSet<String>, preds: &mut BTreeMap<String, usize>) {
+    fn visit(
+        e: &FormalExpr,
+        bound: &mut BTreeSet<String>,
+        idents: &mut BTreeSet<String>,
+        preds: &mut BTreeMap<String, usize>,
+    ) {
         match e {
             FormalExpr::Ident(s) => {
-                idents.insert(s.clone());
+                if !bound.contains(s) {
+                    idents.insert(s.clone());
+                }
+            }
+            FormalExpr::Quant { var, body, .. } => {
+                let inserted = bound.insert(var.clone());
+                visit(body, bound, idents, preds);
+                if inserted {
+                    bound.remove(var);
+                }
             }
             FormalExpr::Call { callee, args } => {
                 preds.insert(callee.clone(), args.len());
                 for a in args {
-                    visit(a, idents, preds);
+                    visit(a, bound, idents, preds);
                 }
             }
             FormalExpr::Unary { expr, .. }
             | FormalExpr::Deref(expr)
             | FormalExpr::Old(expr)
             | FormalExpr::Final(expr)
-            | FormalExpr::Contribution(expr) => visit(expr, idents, preds),
+            | FormalExpr::Contribution(expr)
+            | FormalExpr::Field { base: expr, .. } => visit(expr, bound, idents, preds),
             FormalExpr::Binary { lhs, rhs, .. } => {
-                visit(lhs, idents, preds);
-                visit(rhs, idents, preds);
+                visit(lhs, bound, idents, preds);
+                visit(rhs, bound, idents, preds);
             }
             FormalExpr::If {
                 cond,
                 then_br,
                 else_br,
             } => {
-                visit(cond, idents, preds);
-                visit(then_br, idents, preds);
-                visit(else_br, idents, preds);
+                visit(cond, bound, idents, preds);
+                visit(then_br, bound, idents, preds);
+                visit(else_br, bound, idents, preds);
+            }
+            FormalExpr::ListLit(xs) => {
+                for x in xs {
+                    visit(x, bound, idents, preds);
+                }
+            }
+            FormalExpr::Index { base, index } => {
+                visit(base, bound, idents, preds);
+                visit(index, bound, idents, preds);
+            }
+            FormalExpr::Slice { base, start, end } => {
+                visit(base, bound, idents, preds);
+                if let Some(s) = start {
+                    visit(s, bound, idents, preds);
+                }
+                if let Some(en) = end {
+                    visit(en, bound, idents, preds);
+                }
+            }
+            FormalExpr::MethodCall { receiver, args, .. } => {
+                visit(receiver, bound, idents, preds);
+                for a in args {
+                    visit(a, bound, idents, preds);
+                }
             }
             _ => {}
         }
     }
+    let mut bound = BTreeSet::new();
     for e in exprs {
-        visit(e, &mut idents, &mut preds);
+        visit(e, &mut bound, &mut idents, &mut preds);
     }
     idents.insert("result".to_owned());
+    (idents, preds)
+}
 
+fn collect_ffi_pred_decls(exprs: &[FormalExpr]) -> Vec<String> {
+    let (_idents, preds) = collect_ffi_free_idents_and_preds(exprs);
     let mut decls = Vec::new();
-    for id in idents {
-        decls.push(format!("(declare-const {id} Int)"));
-    }
     for (p, arity) in preds {
         let arg_sorts = vec!["Int"; arity].join(" ");
         decls.push(format!("(declare-fun {p} ({arg_sorts}) Bool)"));
@@ -697,7 +740,8 @@ fn collect_ffi_smt_decls(exprs: &[FormalExpr]) -> Vec<String> {
 
 /// Audits `#spec` declarations attached to `extern "C"` functions:
 /// - Records each as an explicit `TrustedAxiom` in `TrustLedger.axioms` & `obligations`;
-/// - Verifies `SAT(requires ∧ ensures)` so contradictory FFI specs (e.g. `ensures false`) are REJECTED!
+/// - Verifies `SAT(requires ∧ ensures)` using isolated `SymEnv` symbols so contradictory FFI
+///   specs (e.g. `ensures false`) and malformed expressions are REJECTED!
 fn audit_extern_ffi_assumptions(
     spec: &SpecModule,
     solver: SmtSolver,
@@ -723,21 +767,86 @@ fn audit_extern_ffi_assumptions(
         // Anti-vacuity consistency check: `SAT(requires ∧ ensures)` MUST hold!
         let mut all_exprs = requires.clone();
         all_exprs.extend(ensures.iter().cloned());
-        let decls = collect_ffi_smt_decls(&all_exprs);
-        let hyps: Vec<String> = all_exprs.iter().map(encode_formal_expr_smt).collect();
+        let (free_idents, preds) = collect_ffi_free_idents_and_preds(&all_exprs);
+        let mut sym_env = crate::verify::SymEnv::default();
+        let empty_env = crate::verify::SymEnv::default();
+        let mut extra = BTreeMap::new();
+        for id in free_idents {
+            let sym = sym_env.alloc_sym("Int", format!("ffi_{target}_{id}"));
+            extra.insert(id, sym);
+        }
+        let mut hyps = Vec::with_capacity(all_exprs.len());
+        let mut encode_err: Option<String> = None;
+        for expr in &all_exprs {
+            let mut ctx = crate::expr::FormalEvalCtx {
+                cur: &empty_env,
+                entry: &empty_env,
+                func: None,
+                ir: None,
+                extra: &extra,
+                contrib_deltas: None,
+                declared: &mut sym_env.declared,
+                bound_vars: BTreeMap::new(),
+                qvar_counter: 0,
+                allow_standalone_idents: false,
+                allow_uninterpreted_calls: true,
+            };
+            match ctx.lower_and_emit(expr) {
+                Ok(s) => hyps.push(s),
+                Err(err) => {
+                    encode_err = Some(err.into_string());
+                    break;
+                }
+            }
+        }
+        if let Some(err) = encode_err {
+            let reason = format!("invalid `extern \"C\"` FFI specification for `{target}`: {err}");
+            ledger.record_obligation(
+                format!("ffi_assumption::{target}"),
+                "unsafe-ffi",
+                ObligationStatus::Failed,
+                reason.clone(),
+                None,
+            );
+            ledger.failures.push(FailureRecord {
+                obligation: format!("ffi_assumption::{target}"),
+                phase: "unsafe-ffi".to_owned(),
+                reason,
+                counterexample: None,
+            });
+            continue;
+        }
+        let mut decls = sym_env.declarations();
+        for (p, arity) in preds {
+            let arg_sorts = vec!["Int"; arity].join(" ");
+            decls.push(format!("(declare-fun {p} ({arg_sorts}) Bool)"));
+        }
+        decls.sort();
+        decls.dedup();
+        let uses_quant = hyps
+            .iter()
+            .any(|h| h.contains("(forall ") || h.contains("(exists "));
+        let uses_seq = hyps.iter().any(|h| h.contains("seq."));
+        let logic = if uses_quant || uses_seq {
+            "ALL"
+        } else {
+            "QF_UFLIA"
+        };
         let consistency_vc = SmtVc {
             name: format!("ffi_assumption_sat::{target}"),
-            logic: "QF_UFLIA".to_owned(),
+            logic: logic.to_owned(),
             declarations: decls,
             hypotheses: hyps,
             conclusion: "true".to_owned(),
             allow_vacuous: false,
         };
         let sat_res = check_vc(&consistency_vc, solver, false);
-        if sat_res.vacuity == VacuityStatus::Vacuous {
-            let reason = format!(
-                "inconsistent `extern \"C\"` FFI specification for `{target}`: `requires ∧ ensures` is unsatisfiable"
-            );
+        if sat_res.vacuity == VacuityStatus::Vacuous || sat_res.error.is_some() {
+            let reason = sat_res.error.unwrap_or_else(|| {
+                format!(
+                    "inconsistent `extern \"C\"` FFI specification for `{target}`: `requires ∧ ensures` is unsatisfiable"
+                )
+            });
             ledger.record_obligation(
                 format!("ffi_assumption::{target}"),
                 "unsafe-ffi",
@@ -881,10 +990,7 @@ fn verify_ffi_and_raw_buf_obligations(
             all_exprs.extend(ext.ensures.iter().cloned());
         }
     }
-    let pred_decls: Vec<String> = collect_ffi_smt_decls(&all_exprs)
-        .into_iter()
-        .filter(|d| d.starts_with("(declare-fun "))
-        .collect();
+    let pred_decls: Vec<String> = collect_ffi_pred_decls(&all_exprs);
 
     let mut base_env = crate::verify::SymEnv::from_function(func, ir);
     let entry_env = base_env.clone();
@@ -903,12 +1009,34 @@ fn verify_ffi_and_raw_buf_obligations(
             declared: &mut base_env.declared,
             bound_vars: BTreeMap::new(),
             qvar_counter: 0,
-            allow_standalone_idents: true,
+            allow_standalone_idents: false,
+            allow_uninterpreted_calls: true,
         };
-        let encoded = ctx
-            .lower_and_emit(r)
-            .unwrap_or_else(|_| encode_formal_expr_smt(r));
-        base_hyps.push(encoded);
+        match ctx.lower_and_emit(r) {
+            Ok(encoded) => base_hyps.push(encoded),
+            Err(err) => {
+                let reason = format!(
+                    "failed to lower `requires` on unsafe/FFI function `{}`: {}",
+                    func.name,
+                    err.message()
+                );
+                let ob = format!("unsafe_spec::{}::requires", func.name);
+                ledger.record_obligation(
+                    ob.clone(),
+                    "unsafe-ffi",
+                    ObligationStatus::Failed,
+                    reason.clone(),
+                    None,
+                );
+                ledger.failures.push(FailureRecord {
+                    obligation: ob,
+                    phase: "unsafe-ffi".to_owned(),
+                    reason,
+                    counterexample: None,
+                });
+                return;
+            }
+        }
     }
 
     let mut all_ok = true;
@@ -1226,19 +1354,50 @@ fn verify_ffi_and_raw_buf_obligations(
                         declared: &mut env.declared,
                         bound_vars: BTreeMap::new(),
                         qvar_counter: 0,
-                        allow_standalone_idents: true,
+                        allow_standalone_idents: false,
+                        allow_uninterpreted_calls: true,
                     };
-                    let concl = ctx
-                        .lower_and_emit(ens)
-                        .unwrap_or_else(|_| encode_formal_expr_smt(ens));
+                    let concl = match ctx.lower_and_emit(ens) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            *all_ok = false;
+                            ensures_all_ok[ei] = false;
+                            let ob = format!("unsafe_spec::{}::bb{bi}_ensures_{ei}", func.name);
+                            let reason = format!(
+                                "failed to lower `ensures` on unsafe/FFI function `{}`: {}",
+                                func.name,
+                                err.message()
+                            );
+                            ledger.record_obligation(
+                                ob.clone(),
+                                "unsafe-ffi",
+                                ObligationStatus::Failed,
+                                reason.clone(),
+                                None,
+                            );
+                            ledger.failures.push(FailureRecord {
+                                obligation: ob,
+                                phase: "unsafe-ffi".to_owned(),
+                                reason,
+                                counterexample: None,
+                            });
+                            continue;
+                        }
+                    };
                     let mut decls = env.declarations();
                     decls.extend(pred_decls.iter().cloned());
                     decls.push("(declare-const result Int)".to_owned());
                     decls.sort();
                     decls.dedup();
+                    let uses_quant = concl.contains("(forall ")
+                        || concl.contains("(exists ")
+                        || ret_hyps
+                            .iter()
+                            .any(|h| h.contains("(forall ") || h.contains("(exists "));
+                    let logic = if uses_quant { "ALL" } else { "QF_UFLIA" };
                     let vc = SmtVc {
                         name: format!("unsafe_spec::{}::bb{bi}_ensures_{ei}", func.name),
-                        logic: "QF_UFLIA".to_owned(),
+                        logic: logic.to_owned(),
                         declarations: decls,
                         hypotheses: ret_hyps.clone(),
                         conclusion: concl,

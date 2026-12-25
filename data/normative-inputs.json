@@ -4,13 +4,13 @@
   "algorithm": "sha256 of sorted path + NUL + sha256 + LF entries",
   "tier_hashes": {
     "language_spec": "70a824a52ade15d6bb631244a66067e37bc97d6c5e301f2aa09677dfbca37894",
-    "compiler_contracts": "8276ca69bb8e103a600fed73b6f80ce172ee783e5f6383efc8f158899324217b",
+    "compiler_contracts": "832125c3e0d80c514ba98e1c701c0e0752d2d8eea25ec565165e9639aa8439ed",
     "validation_contracts": "854f3e77804d0dc997ab166dc6e904d55e9ba1a79320a93267c3492955e713d2"
   },
   "files": {
     "_zil_design.md": "cc1a95ca43d3e191e07fb49c44e85a277a14cc27110d8f0b096bb79391199f8f",
     "docs/architecture/compiler.md": "d8577b571bcbd0cc6b1dc34459e379d59187f90614e0929286b3c1cbad5b70c6",
-    "policy/dependencies.json": "6efd6b0e7a3480950b195fafc14794ef9286885acfeae756afde07d184962dc4",
+    "policy/dependencies.json": "19698b8d0425a8f38858d4ed4baf8646df2fe89b80bc0f7844c16a37365aaa62",
     "spec/README.md": "695426d079d757c2fca86ca9290a78ecee5f3a189a87e29b56894fc0d1ec9b55",
     "spec/analysis-inventory-sharing.md": "9a63722d05c4aebc5fba6ef602d33a4573a2250cbeeb2241cfda444239e41a1e",
     "spec/async.md": "df7c5a77c28184981a0f851c2fb8a6a217b2a7730ce43162e2f434997ac91ef9",
@@ -25,5 +25,5 @@
     "spec/traits.md": "6f7f90b13995f6934bc7ba3bf14e29aed095a23050c36f48caaf2e0c747d8a17",
     "validation/product-gates.json": "e9829d6efca138bfdb17152b252047929b72c64fa2e26186217dea1f00d33311"
   },
-  "normative_hash": "689a2bb93c291362f2616213d4525455bc8e26b949b4b561a27d0788d18e20d5"
+  "normative_hash": "93dc5398a3abd9a1d4a76ad3329afe6e772969aa0ec146b0ed85b8512b6b8a76"
 }

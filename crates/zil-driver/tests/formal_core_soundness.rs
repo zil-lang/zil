@@ -846,3 +846,117 @@ pub fn main() -> i64 { return a.read() + b.read(); }
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn undeclared_qv0_in_lemma_and_loop_header_no_trap_fail_closed() {
+    // 1. Undeclared `qv0` inside a quantifier body MUST fail closed (NOT capture binder `qv0`).
+    let src_undecl_qv0 = r#"
+#lemma sneak() {
+    ensures forall k: i64, qv0 == k
+    #proof { smt }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_qv0 = prove_source("lemma_undecl_qv0", src_undecl_qv0, None, &opts_z3());
+    assert_eq!(
+        rep_qv0.verdict(),
+        Some(ProveVerdict::Failed),
+        "undeclared `qv0` inside `#lemma` quantifier must fail closed instead of capturing `qv0`"
+    );
+
+    // 2. Trapping division inside `while (10 / d) > 0` header MUST fail `no_trap`.
+    let src_hdr_trap = r#"
+pub fn bad_loop_cond(d: i64) -> i64 {
+    while (10 / d) > 0 {
+        return 1;
+    }
+    return 0;
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    for opts in [opts_z3(), opts_cvc5_strict()] {
+        let rep = prove_source(
+            "loop_header_div_no_trap",
+            src_hdr_trap,
+            Some("#spec bad_loop_cond { no_trap }"),
+            &opts,
+        );
+        assert_eq!(
+            rep.verdict(),
+            Some(ProveVerdict::Failed),
+            "trapping `10 / d` in `while` header must fail `no_trap` on {:?} (strict={})",
+            opts.prove.solver,
+            opts.prove.strict
+        );
+    }
+
+    // 3. Protocol `ensures` audit with SMT-keyword param/ghost names must remain isolated.
+    let src_proto_kw = r#"
+#protocol KwProto(assert: i64) {
+    var check = 0
+    ensures assert == assert && check >= 0
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_kw = prove_source("proto_smt_kw_ensures", src_proto_kw, None, &opts_z3());
+    assert_eq!(
+        rep_kw.verdict(),
+        Some(ProveVerdict::Proved),
+        "protocol with SMT-keyword param/ghost names must audit cleanly: {:?}",
+        rep_kw.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+}
+
+#[test]
+fn imported_module_extern_ffi_spec_resolves_preregistered_obligation() {
+    let dir = unique_temp_dir("imported_extern_ffi");
+    fs::write(
+        dir.join("a.zil"),
+        r#"
+extern "C" fn c_abs(x: i64) -> i64;
+#spec c_abs {
+    requires x >= 0
+    ensures result >= 0
+}
+pub fn call_abs(x: i64) -> i64 {
+    trust {
+        return c_abs(x);
+    }
+}
+#spec call_abs {
+    requires x >= 0
+    ensures result >= 0
+}
+"#,
+    )
+    .unwrap();
+    let entry = dir.join("main.zil");
+    fs::write(
+        &entry,
+        r#"
+import a;
+pub fn main() -> i64 { return a.call_abs(5); }
+"#,
+    )
+    .unwrap();
+
+    let rep = prove_path(&entry, &opts_z3());
+    assert_eq!(
+        rep.verdict(),
+        Some(ProveVerdict::Proved),
+        "imported module extern \"C\" #spec must resolve cleanly (not Incomplete): diags={:?} obs={:?}",
+        rep.diagnostics,
+        rep.proved.as_ref().map(|p| &p.trust_ledger.obligations)
+    );
+    let ledger = &rep.proved.as_ref().expect("proved").trust_ledger;
+    assert!(
+        ledger
+            .obligations
+            .iter()
+            .any(|o| o.name == "ffi_assumption::a.c_abs"
+                && o.status == ObligationStatus::TrustedAxiom),
+        "expected TrustedAxiom obligation `ffi_assumption::a.c_abs`, got: {:?}",
+        ledger.obligations
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

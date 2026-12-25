@@ -384,6 +384,7 @@ impl<'a> UnifiedExecutor<'a> {
             bound_vars: BTreeMap::new(),
             qvar_counter: 0,
             allow_standalone_idents: false,
+            allow_uninterpreted_calls: false,
         };
         ctx.lower_and_emit(expr)
     }

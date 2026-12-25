@@ -868,6 +868,7 @@ impl SymEnv {
                 self.havoc_all_fields_of(d);
             }
         }
+        self.ref_alias.remove(&d);
         let expr = self.eval_rvalue_smt(rvalue, Some(d));
         self.local_expr.insert(d, expr);
     }

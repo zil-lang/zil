@@ -1288,7 +1288,8 @@ fn build_lemma_smt_vc(
             declared: &mut env.declared,
             bound_vars: BTreeMap::new(),
             qvar_counter: 0,
-            allow_standalone_idents: true,
+            allow_standalone_idents: false,
+            allow_uninterpreted_calls: true,
         };
         ctx.lower_and_emit(e)
             .unwrap_or_else(|_| "__unsupported_formal_expr".to_owned())

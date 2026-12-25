@@ -1431,9 +1431,9 @@ pub fn preregister_spec_obligations(spec: &SpecModule, ledger: &mut crate::ledge
         let short = sp.target.last().cloned().unwrap_or_else(|| target.clone());
         if spec.extern_fns.contains(&target) || spec.extern_fns.contains(&short) {
             ledger.preregister_obligation(
-                format!("ffi_assumption::{short}"),
+                format!("ffi_assumption::{target}"),
                 "unsafe-ffi",
-                format!("pre-registered extern FFI `#spec {short}`"),
+                format!("pre-registered extern FFI `#spec {target}`"),
             );
             continue;
         }

@@ -235,6 +235,7 @@ pub(super) fn eval_elem_pred_expr(
                     bound_vars: BTreeMap::new(),
                     qvar_counter: 0,
                     allow_standalone_idents: false,
+                    allow_uninterpreted_calls: false,
                 };
                 extra_smts.push(ctx.lower_and_emit(a).ok()?);
             }
@@ -279,6 +280,7 @@ pub(super) fn eval_elem_pred_expr(
                 bound_vars: BTreeMap::new(),
                 qvar_counter: 0,
                 allow_standalone_idents: false,
+                allow_uninterpreted_calls: false,
             };
             ctx.lower_and_emit(expr).ok()
         }

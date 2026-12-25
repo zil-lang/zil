@@ -701,6 +701,7 @@ pub(crate) struct FormalEvalCtx<'a> {
     pub bound_vars: BTreeMap<String, (String, LogicTy)>,
     pub qvar_counter: usize,
     pub allow_standalone_idents: bool,
+    pub allow_uninterpreted_calls: bool,
 }
 
 impl<'a> FormalEvalCtx<'a> {
@@ -805,6 +806,7 @@ impl<'a> FormalEvalCtx<'a> {
                     return Ok(LogicExpr::Term { smt: v.clone(), ty });
                 }
                 // 5. Truly standalone mode ONLY (`eval_standalone_formal_expr`, no function scope).
+                //    Never emit a symbol colliding with an active quantifier binder (`qv<N>`).
                 if self.allow_standalone_idents {
                     if name == "result" {
                         self.declared
@@ -815,11 +817,20 @@ impl<'a> FormalEvalCtx<'a> {
                             ty: LogicTy::Unknown,
                         });
                     }
+                    let collides_qvar = self.bound_vars.values().any(|(s, _)| s == name)
+                        || (name.starts_with("qv")
+                            && name.len() > 2
+                            && name[2..].bytes().all(|b| b.is_ascii_digit()));
+                    let smt = if collides_qvar {
+                        Self::injective_field_proj_sym("standalone", name)
+                    } else {
+                        name.clone()
+                    };
                     self.declared
-                        .entry(name.clone())
+                        .entry(smt.clone())
                         .or_insert_with(|| "Int".to_owned());
                     return Ok(LogicExpr::Term {
-                        smt: name.clone(),
+                        smt,
                         ty: LogicTy::Unknown,
                     });
                 }
@@ -1153,7 +1164,7 @@ impl<'a> FormalEvalCtx<'a> {
                         let ty = self.infer_extra_ty(callee, v, env);
                         return Ok(LogicExpr::Term { smt: v.clone(), ty });
                     }
-                    if self.allow_standalone_idents {
+                    if self.allow_standalone_idents || self.allow_uninterpreted_calls {
                         return Ok(LogicExpr::Term {
                             smt: callee.clone(),
                             ty: LogicTy::Unknown,
@@ -1163,7 +1174,7 @@ impl<'a> FormalEvalCtx<'a> {
                         "unresolved zero-arg call `{callee}()` in formal expression"
                     )));
                 }
-                if self.allow_standalone_idents {
+                if self.allow_standalone_idents || self.allow_uninterpreted_calls {
                     let mut rendered = Vec::with_capacity(args.len());
                     for a in args {
                         rendered.push(self.lower_inner(a, use_entry)?.emit_smt());
@@ -1409,6 +1420,7 @@ pub fn eval_standalone_formal_expr(expr: &FormalExpr) -> Result<String, String> 
         bound_vars: BTreeMap::new(),
         qvar_counter: 0,
         allow_standalone_idents: true,
+        allow_uninterpreted_calls: true,
     };
     ctx.eval(expr)
 }
@@ -1667,6 +1679,7 @@ mod tests {
             bound_vars: BTreeMap::new(),
             qvar_counter: 0,
             allow_standalone_idents: false,
+            allow_uninterpreted_calls: false,
         };
         let capture_expr = FormalExpr::Quant {
             kind: FormalQuant::Forall,
@@ -1712,6 +1725,7 @@ mod tests {
             bound_vars: BTreeMap::new(),
             qvar_counter: 0,
             allow_standalone_idents: false,
+            allow_uninterpreted_calls: false,
         };
         let collide_expr = FormalExpr::Quant {
             kind: FormalQuant::Forall,
