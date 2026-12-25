@@ -1604,6 +1604,7 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                             },
                             Rvalue::Use(_)
                             | Rvalue::Ref { .. }
+                            | Rvalue::Reserve { .. }
                             | Rvalue::SliceRef { .. }
                             | Rvalue::AddrOf { .. }
                             | Rvalue::PtrAdd { .. }

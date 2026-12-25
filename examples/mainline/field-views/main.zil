@@ -3,7 +3,7 @@ import callbacks;
 import collection;
 
 extern "C" fn getchar() -> i32;
-fn input() -> i32 { unsafe { return getchar() - 48; } }
+fn input() -> i32 { trust { return getchar() - 48; } }
 
 struct Batch { items: Vec<model.Item>, bytes: Vec<u8>, }
 struct State<F> {
@@ -15,7 +15,7 @@ struct State<F> {
 fn batch() -> Batch => Batch { items: collection.empty(), bytes: Vec.new() };
 fn pack<F: Fn~() -> i32>(callback: F) -> State<F> {
     let prepared = batch();
-    return State::<F> { items: prepared.items, callback: callback, hits: 0, bytes: prepared.bytes };
+    return State.<F> { items: prepared.items, callback: callback, hits: 0, bytes: prepared.bytes };
 }
 
 fn main() -> i32 {

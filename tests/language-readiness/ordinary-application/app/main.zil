@@ -11,16 +11,16 @@ fn run()->i32!() {
     number.parse_u32(text[..]^) match {.ok(value)=>{expected=value;},.err(_)=>{return 1;}};
     let offset=records.echo(21u32);
     let read=relay(make(offset^));
-    var map=owning_hash_map.new::<records.Key,records.Packet>();
+    var map=owning_hash_map.new.<records.Key,records.Packet>();
     var next=20u32;
     while next<23u32 {
         let value=records.packet(next)!;
-        let entry=owning_entries.Entry::<records.Key,records.Packet>{key:records.Key{id:next},value:value};
-        owning_hash_map.insert::<records.Key,records.Packet>(map~,entry) match {.ok(_)=>{},.err(_)=>{return 2;}};
+        let entry=owning_entries.Entry.<records.Key,records.Packet>{key:records.Key{id:next},value:value};
+        owning_hash_map.insert.<records.Key,records.Packet>(map~,entry) match {.ok(_)=>{},.err(_)=>{return 2;}};
         next+=1u32;
     }
     let query=records.Key{id:read()};
-    owning_hash_map.get::<records.Key,records.Packet>(map^,query^) match {Option.Some(found)=>{if records.amount(found)!=21u32{return 3;}},Option.None()=>{return 4;}};
+    owning_hash_map.get.<records.Key,records.Packet>(map^,query^) match {Option.Some(found)=>{if records.amount(found)!=21u32{return 3;}},Option.None()=>{return 4;}};
     let entries=owning_hash_map.into_entries(map);
     let input=iter.into_iter(entries);
     let minimum=21u32;

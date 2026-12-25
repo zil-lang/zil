@@ -952,16 +952,16 @@ impl<@w> ListViewWidget<@w> {
 
     pub fn row_label_bytes<@a>(self^a, row_idx: i64) -> Option<[u8]^a> {
         if row_idx >= 0 && row_idx < self.bound_labels.len() {
-            return Option::<[u8]^a>.Some(string.as_bytes(self.bound_labels.at(row_idx)));
+            return Option.<[u8]^a>.Some(string.as_bytes(self.bound_labels.at(row_idx)));
         }
-        return Option::<[u8]^a>.None();
+        return Option.<[u8]^a>.None();
     }
 
     pub fn row_label<@a>(self^a, row_idx: i64) -> Option<string.Str<@a>> {
         if row_idx >= 0 && row_idx < self.bound_labels.len() {
-            return Option::<string.Str<@a>>.Some(string.as_str(self.bound_labels.at(row_idx)));
+            return Option.<string.Str<@a>>.Some(string.as_str(self.bound_labels.at(row_idx)));
         }
-        return Option::<string.Str<@a>>.None();
+        return Option.<string.Str<@a>>.None();
     }
 
     pub fn selected_item_id(self^) -> i64 {
@@ -2247,7 +2247,7 @@ impl<@w> WidgetHost<@w> {
                         Option.Some(fid) => {
                             let idx = host.find_widget_index(fid);
                             if idx >= 0 && host.is_widget_enabled(idx) {
-                                WidgetHost::<@w>.get_widget_scoped(host, idx) match {
+                                WidgetHost.<@w>.get_widget_scoped(host, idx) match {
                                     Option.Some(w) => {
                                         let out = w.handle_event(input.InputEvent.KeyDown(key, mods), true);
                                         if out.handled {
@@ -2280,7 +2280,7 @@ impl<@w> WidgetHost<@w> {
                 };
                 if host.captured_id >= 0 && host.captured_id != hit_id {
                     let prev_cap_idx = host.find_widget_index(host.captured_id);
-                    WidgetHost::<@w>.get_widget_scoped(host, prev_cap_idx) match {
+                    WidgetHost.<@w>.get_widget_scoped(host, prev_cap_idx) match {
                         Option.Some(prev_w) => {
                             let prev_foc = host.focus.is_focused(host.captured_id);
                             let cancel_out = prev_w.handle_event(
@@ -2299,7 +2299,7 @@ impl<@w> WidgetHost<@w> {
                 if hit_id != host.hovered_id {
                     if host.hovered_id >= 0 {
                         let old_idx = host.find_widget_index(host.hovered_id);
-                        WidgetHost::<@w>.get_widget_scoped(host, old_idx) match {
+                        WidgetHost.<@w>.get_widget_scoped(host, old_idx) match {
                             Option.Some(old_w) => {
                                 let old_foc = host.focus.is_focused(host.hovered_id);
                                 let leave_out = old_w.handle_event(
@@ -2321,7 +2321,7 @@ impl<@w> WidgetHost<@w> {
                 hit_opt match {
                     Option.Some(hid) => {
                         let idx = host.find_widget_index(hid);
-                        WidgetHost::<@w>.get_widget_scoped(host, idx) match {
+                        WidgetHost.<@w>.get_widget_scoped(host, idx) match {
                             Option.Some(w) => {
                                 if w.is_focusable() && host.is_widget_enabled(idx) {
                                     let _ = host.focus.set_focus(hid);
@@ -2368,7 +2368,7 @@ impl<@w> WidgetHost<@w> {
                 if hit_id != host.hovered_id {
                     if host.hovered_id >= 0 {
                         let old_idx = host.find_widget_index(host.hovered_id);
-                        WidgetHost::<@w>.get_widget_scoped(host, old_idx) match {
+                        WidgetHost.<@w>.get_widget_scoped(host, old_idx) match {
                             Option.Some(old_w) => {
                                 let old_foc = host.focus.is_focused(host.hovered_id);
                                 let leave_out = old_w.handle_event(
@@ -2391,7 +2391,7 @@ impl<@w> WidgetHost<@w> {
                 }
                 if hit_id >= 0 {
                     let hit_idx = host.find_widget_index(hit_id);
-                    WidgetHost::<@w>.get_widget_scoped(host, hit_idx) match {
+                    WidgetHost.<@w>.get_widget_scoped(host, hit_idx) match {
                         Option.Some(hit_w) => {
                             let hit_foc = host.focus.is_focused(hit_id);
                             let out = hit_w.handle_event(input.InputEvent.PointerMove(x, y), hit_foc);
@@ -2416,7 +2416,7 @@ impl<@w> WidgetHost<@w> {
                 host.captured_id = -1;
                 if cap_id >= 0 {
                     let idx = host.find_widget_index(cap_id);
-                    WidgetHost::<@w>.get_widget_scoped(host, idx) match {
+                    WidgetHost.<@w>.get_widget_scoped(host, idx) match {
                         Option.Some(w) => {
                             let is_foc = host.focus.is_focused(cap_id);
                             let up_ev = if host.is_point_inside_widget_hit_region(idx, x, y) {
@@ -2450,7 +2450,7 @@ impl<@w> WidgetHost<@w> {
                 if next_hit != host.hovered_id {
                     if host.hovered_id >= 0 {
                         let old_idx = host.find_widget_index(host.hovered_id);
-                        WidgetHost::<@w>.get_widget_scoped(host, old_idx) match {
+                        WidgetHost.<@w>.get_widget_scoped(host, old_idx) match {
                             Option.Some(old_w) => {
                                 let old_foc = host.focus.is_focused(host.hovered_id);
                                 let leave_out = old_w.handle_event(
@@ -2469,7 +2469,7 @@ impl<@w> WidgetHost<@w> {
                     host.hovered_id = next_hit;
                     if next_hit >= 0 {
                         let next_idx = host.find_widget_index(next_hit);
-                        WidgetHost::<@w>.get_widget_scoped(host, next_idx) match {
+                        WidgetHost.<@w>.get_widget_scoped(host, next_idx) match {
                             Option.Some(next_w) => {
                                 let next_foc = host.focus.is_focused(next_hit);
                                 let enter_out = next_w.handle_event(
@@ -2500,7 +2500,7 @@ impl<@w> WidgetHost<@w> {
                     Option.Some(tid) => {
                         let idx = host.find_widget_index(tid);
                         if idx >= 0 && host.is_widget_enabled(idx) {
-                            WidgetHost::<@w>.get_widget_scoped(host, idx) match {
+                            WidgetHost.<@w>.get_widget_scoped(host, idx) match {
                                 Option.Some(w) => {
                                     let is_foc = host.focus.is_focused(tid);
                                     let out = w.handle_event(input.InputEvent.Wheel(x, y, delta_y), is_foc);
@@ -2532,7 +2532,7 @@ impl<@w> WidgetHost<@w> {
     }
 
     pub fn dispatch_scoped(host: WidgetHost<@w>@w, event: input.InputEvent) -> bool {
-        let out = WidgetHost::<@w>.route_scoped(host, event);
+        let out = WidgetHost.<@w>.route_scoped(host, event);
         let _ = out.run_callback();
         return out.handled;
     }

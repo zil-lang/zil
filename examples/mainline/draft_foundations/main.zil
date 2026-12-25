@@ -1,1 +1,1 @@
-import model;import usecase;import operations;fn main()->i32{var rows:Vec<model.Row>=Vec.new();if !rows.reserve(1){return -1;}rows.push(usecase.make::<model.Row>(40));let view=rows.at_mut(0);operations.bump(view);return view.value;}
+import model;import usecase;import operations;fn main()->i32{var rows:Vec<model.Row>=Vec.new();if !rows.reserve(1){return -1;}rows.push(usecase.make.<model.Row>(40));let view=rows.at_mut(0);operations.bump(view);return view.value;}

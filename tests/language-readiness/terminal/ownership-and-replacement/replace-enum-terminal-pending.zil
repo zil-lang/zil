@@ -1,7 +1,7 @@
 extern "C" fn putchar(code:i32)->i32;
 extern "C" fn getchar()->i32;
 struct R{code:i32,}
-impl Drop for R{fn drop(self~) {unsafe{putchar(self.code);}}}
+impl Drop for R{fn drop(self~) {trust{putchar(self.code);}}}
 enum E{Left(R,i32),Right(i32,R),Empty,}
 fn initial(left:bool)->E{
     if left{return E.Left(R{code:65},1);}
@@ -9,7 +9,7 @@ fn initial(left:bool)->E{
 }
 fn main()->i32{
     var input=0;
-    unsafe{input=getchar();}
+    trust{input=getchar();}
     let left=input==76;
     var value=initial(left);
     let target=value~;

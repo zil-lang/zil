@@ -267,7 +267,7 @@ extern "C" fn take_cb(cb: extern "C" fn(i32) -> i32) -> i32;
 fn main() -> i32 {
     let k: i32 = 5;
     let cl = (x: i32) -> i32 => x + k;
-    unsafe { return take_cb(c_callback(cl)); }
+    trust { return take_cb(c_callback(cl)); }
 }
 "#,
             "E-FFI-DECLARATION",

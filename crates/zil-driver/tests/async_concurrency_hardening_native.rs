@@ -114,7 +114,7 @@ fn cons_i64(ch: task.Chan<i64>^) -> i64 {
 }
 
 fn run_mpmc(np: i64, nc: i64, cap: i64, per_p: i64) -> bool {
-    let ch = task.Chan::<i64>.new(cap);
+    let ch = task.Chan.<i64>.new(cap);
     var sent: i64 = 0i64;
     var recvd: i64 = 0i64;
     grp: {
@@ -180,7 +180,7 @@ fn close_cons(ch: task.Chan<i64>^, recv_sum: AtomicI64^) {
 }
 
 fn run_drop_chan<@c>(drops: AtomicI64^c) -> bool {
-    let ch = task.Chan::<DropItem<@c>>.new(3i64);
+    let ch = task.Chan.<DropItem<@c>>.new(3i64);
     var i: i64 = 0i64;
     while i < 3i64 {
         if !ch.send(DropItem { drops: drops, val: i }) { return false; }
@@ -229,7 +229,7 @@ fn main() -> i32 {
     if !run_mpmc(4i64, 4i64, 3i64, 1000i64) { return 2; }
     if !run_mpmc(8i64, 8i64, 16i64, 1000i64) { return 3; }
 
-    let ch_c = task.Chan::<i64>.new(3i64);
+    let ch_c = task.Chan.<i64>.new(3i64);
     let ssum = AtomicI64.new(0i64);
     let rsum = AtomicI64.new(0i64);
     cgrp: {
@@ -260,7 +260,7 @@ fn main() -> i32 {
     if atomic_load_ordered(drops^, MemoryOrder.Acquire) != 323i64 { return 7; }
 
     let local_cell = Cell.new(0i64);
-    let p_ch = task.Chan::<i64>.new(3i64);
+    let p_ch = task.Chan.<i64>.new(3i64);
     var p_sum: i64 = 0i64;
     p_blk: {
         let ts = go@p_blk pinned_sender(local_cell^, p_ch^, 200i64);
@@ -343,7 +343,7 @@ fn timer_race_worker(sig: task.Signal^, ch: task.Chan<i64>^, ms: u64, cleaned: A
 }
 
 fn main() -> i32 {
-    let mtx = task.Mutex::<i64>.new(0i64);
+    let mtx = task.Mutex.<i64>.new(0i64);
     m_grp: {
         var i: i64 = 0i64;
         while i < 8i64 {
@@ -393,7 +393,7 @@ fn main() -> i32 {
     if tree_res <= 0i64 { return 5; }
 
     let r_sig = task.Signal.new();
-    let r_ch = task.Chan::<i64>.new(8i64);
+    let r_ch = task.Chan.<i64>.new(8i64);
     let r_clean = AtomicI64.new(0i64);
     r_grp: {
         var handles: Vec<Task<@r_grp, i64>> = Vec.new();

@@ -170,7 +170,7 @@ impl Compute for AsyncCalc {
         let sig = task.Signal.new();
         let w = go {
             task.sleep_ms(self.wait_ms);
-            sig.fire()
+            sig.fire();
         };
         sig.wait();
         w.wait();
@@ -187,9 +187,9 @@ impl Compute for AsyncCalc {
 
 fn make_compute(kind: i64, init: i64) -> Box<dyn Compute>!DynCreateError {
     if kind == 0i64 {
-        return box_new::<dyn Compute>(SyncCalc { total: init });
+        return box_new.<dyn Compute>(SyncCalc { total: init });
     }
-    return box_new::<dyn Compute>(AsyncCalc { total: init, wait_ms: 1u64 });
+    return box_new.<dyn Compute>(AsyncCalc { total: init, wait_ms: 1u64 });
 }
 
 fn dispatch_shared(w: Box<dyn Compute>^, x: i64) -> i64 {
@@ -299,8 +299,8 @@ fn run() -> i64!DynCreateError {
     // 3. Owned by-value `self` consuming `Box<dyn Consumer, CounterCtx<@c>>`
     // (both sync & suspending), verifying concrete payload is dropped EXACTLY ONCE each.
     let drops = AtomicI64.new(0i64);
-    let c1 = box_new::<dyn Consumer, CounterCtx<@_>>(SyncCons { drops: drops^, val: 7i64 })!;
-    let c2 = box_new::<dyn Consumer, CounterCtx<@_>>(AsyncCons { drops: drops^, val: 8i64 })!;
+    let c1 = box_new.<dyn Consumer, CounterCtx<@_>>(SyncCons { drops: drops^, val: 7i64 })!;
+    let c2 = box_new.<dyn Consumer, CounterCtx<@_>>(AsyncCons { drops: drops^, val: 8i64 })!;
     let v1 = run_consumer(c1);
     let v2 = run_consumer(c2);
     let d_cnt = atomic_load_ordered(drops^, MemoryOrder.Acquire);
@@ -470,8 +470,8 @@ fn run_owned_cancel<@c>(c: Box<dyn CancelConsumer, BorrowCtx<@c>>) -> i64 {
 
 fn run() -> i64!DynCreateError {
     // 1. Nested dyn -> dyn -> suspending FnMut callback.
-    let inner_box = box_new::<dyn Inner>(FastInner { bias: 3i64 })!;
-    var outer_box = box_new::<dyn Outer>(NestOuter { inner: inner_box })!;
+    let inner_box = box_new.<dyn Inner>(FastInner { bias: 3i64 })!;
+    var outer_box = box_new.<dyn Outer>(NestOuter { inner: inner_box })!;
     var cb_calls = 0i64;
     var cb = (v: i64) => {
         yield_now();
@@ -489,7 +489,7 @@ fn run() -> i64!DynCreateError {
     let never_sig = task.Signal.new();
     let guard_drops = AtomicI64.new(0i64);
     let touched = AtomicI64.new(0i64);
-    var bi = box_new::<dyn Inner, BorrowCtx<@_>>(BlockingInner {
+    var bi = box_new.<dyn Inner, BorrowCtx<@_>>(BlockingInner {
         sig: never_sig^,
         guard_drops: guard_drops^,
         touched: touched^,
@@ -509,7 +509,7 @@ fn run() -> i64!DynCreateError {
     // 3. Task.cancel() on a spawned task blocked inside a by-value `Box<dyn CancelConsumer>`:
     // concrete payload must be dropped EXACTLY ONCE on cancel quiescence.
     let owned_drops = AtomicI64.new(0i64);
-    let waiter = box_new::<dyn CancelConsumer, BorrowCtx<@_>>(OwnedWaiter {
+    let waiter = box_new.<dyn CancelConsumer, BorrowCtx<@_>>(OwnedWaiter {
         sig: never_sig^,
         drops: owned_drops^,
     })!;
@@ -587,8 +587,8 @@ impl iface.Job for LocalAsync {
 }
 
 fn run_all() -> i64!DynCreateError {
-    var a = box_new::<dyn iface.Job>(LocalSync { n: 5i64 })!;
-    var b = box_new::<dyn iface.Job>(LocalAsync { n: 5i64 })!;
+    var a = box_new.<dyn iface.Job>(LocalSync { n: 5i64 })!;
+    var b = box_new.<dyn iface.Job>(LocalAsync { n: 5i64 })!;
     let r1 = iface.execute_job(a~);
     let r2 = iface.execute_job(b~);
     let ids = iface.job_id(a^) + iface.job_id(b^);
@@ -725,8 +725,8 @@ fn call_fast(op: Box<dyn FastOp>^, x: i64) -> i64 with sync {
 }
 
 fn run() -> i64!DynCreateError {
-    let a = box_new::<dyn FastOp>(Add { k: 5i64 })!;
-    let m = box_new::<dyn FastOp>(Mul { k: 3i64 })!;
+    let a = box_new.<dyn FastOp>(Add { k: 5i64 })!;
+    let m = box_new.<dyn FastOp>(Mul { k: 3i64 })!;
     let r = call_fast(a^, 4i64) + call_fast(m^, 4i64);
     if r == 21i64 { return .ok(0i64); }
     return .ok(1i64);
@@ -770,8 +770,8 @@ impl MixedOp for AsyncW {
 fn run_w(w: Box<dyn MixedOp>~, x: i64) -> i64 { return w.work(x); }
 fn run_t(w: Box<dyn MixedOp>^) -> i64 with sync { return sync { w.tag() }; }
 fn run() -> i64!DynCreateError {
-    var a = box_new::<dyn MixedOp>(SyncW { n: 1i64 })!;
-    var b = box_new::<dyn MixedOp>(AsyncW { n: 2i64 })!;
+    var a = box_new.<dyn MixedOp>(SyncW { n: 1i64 })!;
+    var b = box_new.<dyn MixedOp>(AsyncW { n: 2i64 })!;
     return .ok(run_w(a~, 3i64) + run_w(b~, 4i64) + run_t(a^) + run_t(b^));
 }
 fn main() -> i32 {
@@ -810,7 +810,7 @@ struct S {}
 impl Op for S { fn run(self: Self^) -> i64 { return 1i64; } }
 fn f(o: Box<dyn Op>^) -> i64 { return sync { o.run() }; }
 fn main() -> i32 {
-    box_new::<dyn Op>(S {}) match {
+    box_new.<dyn Op>(S {}) match {
         .ok(b) => { return i32(f(b^)); }
         .err(_) => { return 1; }
     };
@@ -833,7 +833,7 @@ struct S {}
 impl Op for S { fn run(self: Self^) -> i64 { return 1i64; } }
 fn f(o: Box<dyn Op>^) -> i64 with sync { return o.run(); }
 fn main() -> i32 {
-    box_new::<dyn Op>(S {}) match {
+    box_new.<dyn Op>(S {}) match {
         .ok(b) => { return i32(f(b^)); }
         .err(_) => { return 1; }
     };
@@ -859,7 +859,7 @@ fn f(o: Box<dyn Op>^) -> i64 {
     return 0i64;
 }
 fn main() -> i32 {
-    box_new::<dyn Op>(S {}) match {
+    box_new.<dyn Op>(S {}) match {
         .ok(b) => { return i32(f(b^)); }
         .err(_) => { return 1; }
     };
@@ -885,7 +885,7 @@ impl Drop for Holder {
     fn drop(self~) { let _ = self.op.run(); }
 }
 fn main() -> i32 {
-    box_new::<dyn Op>(S {}) match {
+    box_new.<dyn Op>(S {}) match {
         .ok(b) => { let _h = Holder { op: b }; return 0; }
         .err(_) => { return 1; }
     };
@@ -960,7 +960,7 @@ fn f(o: Box<dyn Op>^) -> i64 {
     };
 }
 fn main() -> i32 {
-    box_new::<dyn Op>(S {}) match {
+    box_new.<dyn Op>(S {}) match {
         .ok(b) => { return i32(f(b^)); }
         .err(_) => { return 1; }
     };
@@ -994,7 +994,7 @@ fn f(o: Box<dyn SyncOp>^) -> i64 {
     };
 }
 fn main() -> i32 {
-    box_new::<dyn SyncOp>(S {}) match {
+    box_new.<dyn SyncOp>(S {}) match {
         .ok(b) => {
             if f(b^) == 42i64 { return 0; }
             return 1;
@@ -1020,19 +1020,19 @@ impl Op for S {
         return self.v
     }
 }
-fn call_op(o: Box<dyn Op>~) -> i64 { return o.step() }
+fn call_op(o: Box<dyn Op>~) -> i64 { return o.step(); }
 fn run() -> i64!DynCreateError {
-    var b = box_new::<dyn Op>(S { v: 0i64 })!
+    var b = box_new.<dyn Op>(S { v: 0i64 })!;
     let r = select {
         a = call_op(b~) => a,
         c = {
-            let nb = box_new::<dyn Op>(S { v: 99i64 })!
-            b = nb
-            yield_now()
+            let nb = box_new.<dyn Op>(S { v: 99i64 })!;
+            b = nb;
+            yield_now();
             1i64
         } => c,
-    }
-    return .ok(r)
+    };
+    return .ok(r);
 }
 fn main() -> i32 {
     match run() {
@@ -1060,7 +1060,7 @@ struct S {}
 impl Op for S { fn run(self: Self^) -> i64 { return 1i64; } }
 fn call_op(o: Box<dyn Op>^) -> i64 { return o.run(); }
 fn main() -> i32 {
-    box_new::<dyn Op>(S {}) match {
+    box_new.<dyn Op>(S {}) match {
         .ok(b) => { return i32(call_op(b^)); }
         .err(_) => { return 1; }
     };
@@ -1129,8 +1129,8 @@ fn plain_sync(x: i64) -> i64 { return x; }
 fn call_op(o: Box<dyn Op>^) -> i64 { return o.run(); }
 
 fn run() -> i64!DynCreateError {
-    let a = box_new::<dyn Op>(SyncS { v: 1i64 })!;
-    let b = box_new::<dyn Op>(SuspS { v: 2i64 })!;
+    let a = box_new.<dyn Op>(SyncS { v: 1i64 })!;
+    let b = box_new.<dyn Op>(SuspS { v: 2i64 })!;
     let fp: fn(i64) -> i64 = plain_sync;
     let _ = fp(1i64);
     return .ok(call_op(a^) + call_op(b^));
@@ -1176,7 +1176,7 @@ impl Op for SyncS {
 }
 fn call_op(o: Box<dyn Op>^) -> i64 { return o.run(); }
 fn main() -> i32 {
-    box_new::<dyn Op>(SyncS { v: 1i64 }) match {
+    box_new.<dyn Op>(SyncS { v: 1i64 }) match {
         .ok(b) => { return i32(call_op(b^)); }
         .err(_) => { return 99; }
     };

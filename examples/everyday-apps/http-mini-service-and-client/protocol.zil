@@ -152,9 +152,9 @@ fn parse_content_length_header(headers_block: [u8]^) -> Option<i64>!ProtocolErro
         }
     }
     if found {
-        return Option::<i64>.Some(content_length);
+        return Option.<i64>.Some(content_length);
     }
-    return Option::<i64>.None();
+    return Option.<i64>.None();
 }
 
 pub fn make_response(status: i32, reason: [u8]^, body: [u8]^) -> HttpResponse!ProtocolError {
@@ -358,10 +358,10 @@ pub fn query_param(query: [u8]^, key: [u8]^) -> Option<Vec<u8>>!ProtocolError {
             let v = pair[eq + 1..pair.len()]^;
             if bytes_eq(k, key) {
                 let copied = copy_slice(v)!;
-                return Option::<Vec<u8>>.Some(copied);
+                return Option.<Vec<u8>>.Some(copied);
             }
         }
         pos = amp + 1;
     }
-    return Option::<Vec<u8>>.None();
+    return Option.<Vec<u8>>.None();
 }

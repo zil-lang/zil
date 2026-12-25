@@ -456,7 +456,7 @@ fn write_phase(path: [u8]^) -> i32!io.Error {{
     let payload = "hello-eintr-retry";
     let wf = io.create_write(path, 420)!;
     // 2 EINTR before short write of 3 bytes, then 2 EINTR before finishing.
-    unsafe {{ eintr_arm_write(2, 1, 2); }}
+    trust {{ eintr_arm_write(2, 1, 2); }}
     io.write_all(wf^, payload)!;
 
     // 2 EINTR before write_chunk succeeds.
@@ -466,12 +466,12 @@ fn write_phase(path: [u8]^) -> i32!io.Error {{
     tail[2] = 65u8; // 'A'
     tail[3] = 73u8; // 'I'
     tail[4] = 76u8; // 'L'
-    unsafe {{ eintr_arm_write(2, 0, 0); }}
+    trust {{ eintr_arm_write(2, 0, 0); }}
     let wrote = io.write_chunk(wf^, tail^, 5)!;
     if wrote != 5 {{ return 1; }}
 
     // Non-EINTR error (EIO) must return Error.Write instead of retrying.
-    unsafe {{ eintr_arm_write_eio(); }}
+    trust {{ eintr_arm_write_eio(); }}
     io.write_chunk(wf^, tail^, 1) match {{
         .ok(_) => {{ return 2; }},
         .err(e) => {{
@@ -488,7 +488,7 @@ fn read_phase(path: [u8]^) -> i32!io.Error {{
     let expected = "hello-eintr-retry!TAIL";
     let rf = io.open_read(path)!;
     var rbuf = io.empty_buffer();
-    unsafe {{ eintr_arm_read(2); }}
+    trust {{ eintr_arm_read(2); }}
     let res = io.read_chunk(rf^, rbuf~)!;
     if res.eof {{ return 4; }}
     if res.count != expected.len() {{ return 5; }}
@@ -499,7 +499,7 @@ fn read_phase(path: [u8]^) -> i32!io.Error {{
     }}
 
     // Non-EINTR error (EIO) must return Error.Read instead of retrying.
-    unsafe {{ eintr_arm_read_eio(); }}
+    trust {{ eintr_arm_read_eio(); }}
     io.read_chunk(rf^, rbuf~) match {{
         .ok(_) => {{ return 7; }},
         .err(e) => {{
@@ -521,7 +521,7 @@ fn main() -> i32!io.Error {{
 
     var w_hits: i32 = 0;
     var r_hits: i32 = 0;
-    unsafe {{
+    trust {{
         w_hits = eintr_write_hits();
         r_hits = eintr_read_hits();
     }}

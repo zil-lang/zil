@@ -1,7 +1,7 @@
 extern "C" fn getchar() -> i32;
 extern "C" fn putchar(value: i32) -> i32;
-pub fn read() -> i32 { unsafe { return getchar(); } }
-pub fn emit(value: i32) { unsafe { putchar(value); } }
+pub fn read() -> i32 { trust { return getchar(); } }
+pub fn emit(value: i32) { trust { putchar(value); } }
 fn digits(value: i32) {
     if value <= -10 || value >= 10 { digits(value / 10); }
     var digit = value % 10;

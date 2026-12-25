@@ -2,7 +2,7 @@ import rules;
 import data;
 extern "C" fn putchar(code: i32) -> i32;
 struct Ticket { code: i32, }
-impl Drop for Ticket { fn drop(self~) { unsafe { putchar(self.code); } } }
+impl Drop for Ticket { fn drop(self~) { trust { putchar(self.code); } } }
 struct Leaf { ticket: Ticket, value: data.Counter, }
 struct Item { child: Leaf, }
 fn main() -> i32 {

@@ -373,7 +373,7 @@ extern "C" fn putchar(value: i32) -> i32;
 struct Guard { tag: i32, }
 impl Drop for Guard {
     fn drop(self~) {
-        unsafe { putchar(self.tag); }
+        trust { putchar(self.tag); }
     }
 }
 
@@ -435,7 +435,7 @@ extern "C" fn putchar(value: i32) -> i32;
 struct Tag { ch: i32, }
 impl Drop for Tag {
     fn drop(self~) {
-        unsafe { putchar(self.ch); }
+        trust { putchar(self.ch); }
     }
 }
 
@@ -651,7 +651,7 @@ const LEN: usize = BASE * 2 + 1;
 const BONUS: i32 = 10;
 
 struct Tag { code: i32, }
-impl Drop for Tag { fn drop(self~) { unsafe { putchar(self.code); } } }
+impl Drop for Tag { fn drop(self~) { trust { putchar(self.code); } } }
 
 struct Counter { cur: i32, limit: i32, }
 trait Next { fn next(self: Self~) -> Option<i32>; }
@@ -668,13 +668,13 @@ impl Next for Counter {
 
 fn test_defer(early: bool) -> i32 {
     let t1 = Tag { code: 65 }; // 'A'
-    defer { unsafe { putchar(66); } } // 'B'
+    defer { trust { putchar(66); } } // 'B'
     let t2 = Tag { code: 67 }; // 'C'
-    defer { unsafe { putchar(68); } } // 'D'
+    defer { trust { putchar(68); } } // 'D'
     if early {
         return t1.code + t2.code;
     }
-    unsafe { putchar(69); } // 'E'
+    trust { putchar(69); } // 'E'
     return 0;
 }
 
@@ -800,7 +800,7 @@ fn bad<@a, @b>(m: Mix<@a, @b>) -> i32^a {
 fn main() -> i32 {
     let x = 1;
     let y = 2;
-    let p = bad(Mix::<@_, @_>.Other(y^));
+    let p = bad(Mix.<@_, @_>.Other(y^));
     return p.* + x - 3;
 }
 "#,
@@ -835,7 +835,7 @@ fn main() -> i32 {
         r#"
 enum Choice<@a, @b> { Left(i32^a), Right(i32^b), }
 fn select_right<@a, @b>(left: i32^a, right: i32^b) -> Choice<@a, @b> {
-    return Choice::<@a, @b>.Right(right);
+    return Choice.<@a, @b>.Right(right);
 }
 fn read<@a, @b>(c: Choice<@a, @b>) -> i32 {
     c match {
@@ -887,7 +887,7 @@ fn nested_closures_generic_impl_fn_and_higher_order_task_transport() {
 extern "C" fn putchar(value: i32) -> i32;
 
 struct Token { tag: i32, }
-impl Drop for Token { fn drop(self~) { unsafe { putchar(self.tag); } } }
+impl Drop for Token { fn drop(self~) { trust { putchar(self.tag); } } }
 
 fn make_box<T>(value: T) -> #Fn() -> T {
     return move () -> T => value;
@@ -1146,12 +1146,12 @@ fn main() -> i32 {
     // Const generic function with inferred N and explicit N
     let a4: [i32; 4] = [1, 2, 3, 4];
     let a2: [i32; 2] = [10, 20];
-    if sum_arr::<4>(a4^) != 10 { return 3; }
+    if sum_arr.<4>(a4^) != 10 { return 3; }
     if sum_arr(a2^) != 30 { return 4; }
 
     // Const generic struct with distinct N instantiations
-    let b3 = FixedBuf::<i32, 3> { data: [5, 10, 15] };
-    let b2 = FixedBuf::<i32, 2> { data: [7, 8] };
+    let b3 = FixedBuf.<i32, 3> { data: [5, 10, 15] };
+    let b2 = FixedBuf.<i32, 2> { data: [7, 8] };
     if buf_first_plus_last(b3^) != 20 { return 5; }
     if buf_first_plus_last(b2^) != 15 { return 6; }
 
@@ -1357,9 +1357,9 @@ fn work() -> i32 {
             return sum + 57;
         };
         // 8 + 57 = 65 ('A')
-        unsafe { putchar(f()); }
+        trust { putchar(f()); }
     }
-    unsafe { putchar(66); }
+    trust { putchar(66); }
     return 0;
 }
 
@@ -1431,9 +1431,9 @@ fn call_other(x: Box<dyn Other>) -> i32 {
 fn run() -> i32!DynCreateError {
     let a0 = A { v: 1 };
     let _ = spoof(a0^);
-    let ra = box_new::<dyn Read>(A { v: 1 })!;
-    let rb = box_new::<dyn Read>(B { v: 2 })!;
-    let oa = box_new::<dyn Other>(A { v: 3 })!;
+    let ra = box_new.<dyn Read>(A { v: 1 })!;
+    let rb = box_new.<dyn Read>(B { v: 2 })!;
+    let oa = box_new.<dyn Other>(A { v: 3 })!;
     return call_read(ra) + call_read(rb) + call_other(oa) - 36;
 }
 

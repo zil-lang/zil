@@ -1,6 +1,6 @@
 extern "C" fn putchar(value: i32) -> i32;
 struct Marker { code: i32, }
-impl Drop for Marker { fn drop(self~) { unsafe { putchar(self.code); } } }
+impl Drop for Marker { fn drop(self~) { trust { putchar(self.code); } } }
 struct Item { pad: u8, marker: Marker, wide: i64, tail: [u16; 3], }
 fn make(code: i32) -> Item {
     return Item { pad: u8(7), marker: Marker { code: code }, wide: i64(code),

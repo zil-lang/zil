@@ -1,5 +1,5 @@
 struct ReadHold<@a> { at:i32^a, }
-fn hold<@a>(at:i32^a)->ReadHold<@a> { return ReadHold::<@a>{at:at}; }
+fn hold<@a>(at:i32^a)->ReadHold<@a> { return ReadHold.<@a>{at:at}; }
 struct Reply { data:Vec<u8>, tag:i64, }
 fn main()->i32 {
     let number=7;

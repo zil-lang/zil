@@ -1,6 +1,6 @@
 struct Session<@a>{bytes:Vec<u8>,pointer:i32~a,}
 fn make<@a>(pointer:i32~a)->Session<@a>{
- return Session::<@a>{bytes:Vec.new(),pointer:pointer};
+ return Session.<@a>{bytes:Vec.new(),pointer:pointer};
 }
 fn exchange<@a>(session:Session<@a>~,next:i32~a)->i32~a{
  let previous=move_out(session.pointer);

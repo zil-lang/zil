@@ -19,7 +19,7 @@ fn run()->i32!Fault{
     var f=(x:i32)->i32=>x+1;
     let event=prepare()!;
     let body=make_body(event);
-    unsafe{let result=c_with_callback(reg,close,f~,body);if !result.0{return no_memory();};return result.1;}
+    trust{let result=c_with_callback(reg,close,f~,body);if !result.0{return no_memory();};return result.1;}
 }
 fn main()->i32!Fault{
     var f=(x:i32)->i32=>x+1;

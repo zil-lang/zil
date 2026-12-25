@@ -52,7 +52,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     self.error(
                         diag::TYPE_ARGUMENT,
                         object.span,
-                        "`Pool::<T>.new()` requires 1 type argument",
+                        "`Pool.<T>.new()` requires 1 type argument",
                     );
                     return self.err_expr(span);
                 }
@@ -88,7 +88,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     self.error(
                         diag::TYPE_ARGUMENT,
                         object.span,
-                        "`Vec::<T>.new()` requires 1 type argument",
+                        "`Vec.<T>.new()` requires 1 type argument",
                     );
                     return self.err_expr(span);
                 }
@@ -127,7 +127,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     self.error(
                         diag::TYPE_ARGUMENT,
                         object.span,
-                        "`Cell::<T>.new(v)` requires 1 type argument",
+                        "`Cell.<T>.new(v)` requires 1 type argument",
                     );
                     return self.err_expr(span);
                 }
@@ -293,6 +293,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     variant: v_idx,
                     args,
                     fields,
+                    eval_order: Vec::new(),
                 },
                 ty,
                 span,
@@ -398,7 +399,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     );
                 }
                 if explicit.is_none()
-                    && let Some((tr_ref, tr_args, m_params, m_result)) =
+                    && let Some((tr_ref, tr_args, m_params, m_result, m_requires_trust)) =
                         self.items.trait_impls.iter().find_map(|imp| {
                             let impl_args = self.items.match_impl(imp, host_ty, self.types)?;
                             let tr = self.items.trait_decl(imp.trait_ref);
@@ -408,10 +409,25 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                     .iter()
                                     .map(|t| self.types.subst(*t, &impl_args))
                                     .collect();
-                                (imp.trait_ref, resolved_targs, m.params.clone(), m.result)
+                                (
+                                    imp.trait_ref,
+                                    resolved_targs,
+                                    m.params.clone(),
+                                    m.result,
+                                    m.requires_trust,
+                                )
                             })
                         })
                 {
+                    if m_requires_trust && self.in_unsafe == 0 {
+                        self.error(
+                            diag::TRUST_REQUIRED,
+                            span,
+                            format!(
+                                "calling `with trust` trait method `{mname}` requires a `trust {{ ... }}` block"
+                            ),
+                        );
+                    }
                     if arguments.len() != m_params.len() {
                         self.error(
                             diag::CALL_ARITY,
@@ -462,6 +478,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     return self.err_expr(span);
                 };
                 let operand = self.infer(&arg.value);
+                let operand = self.scalar_read(operand);
                 return Expr {
                     kind: ExprKind::Convert {
                         operand: Box::new(operand),
@@ -498,6 +515,74 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         return self.err_expr(span);
                     }
                 }
+            }
+            // Pre-imported `Some(v)` / `Some.<T>(v)` / `None()` Option constructors.
+            if path.len() == 1 && (path[0] == "Some" || path[0] == "None") {
+                let v_idx = if path[0] == "Some" { 1u32 } else { 0u32 };
+                let expected_arity = if v_idx == 1 { 1usize } else { 0usize };
+                if arguments.len() != expected_arity {
+                    self.error(
+                        diag::ENUM_ARITY,
+                        span,
+                        "the arguments do not match the variant's fields",
+                    );
+                    return self.err_expr(span);
+                }
+                let mut args = if let Some(exp_g) = explicit {
+                    if exp_g.len() != 1 {
+                        self.error(
+                            diag::TYPE_ARGUMENT,
+                            span,
+                            "`Option` constructor expects 1 type argument",
+                        );
+                        self.fresh_args(AdtRef(0))
+                    } else {
+                        match &exp_g[0] {
+                            ast::GenericArg::Type(t) => vec![self.resolve_written(t)],
+                            ast::GenericArg::Scope(_)
+                            | ast::GenericArg::Const(_)
+                            | ast::GenericArg::AssociatedBinding(_) => {
+                                self.unsupported("non-type generic arguments", span);
+                                vec![self.types.error()]
+                            }
+                        }
+                    }
+                } else {
+                    self.fresh_args(AdtRef(0))
+                };
+                if explicit.is_none()
+                    && let Some(exp) = expected
+                {
+                    let exp_norm = self.normalize(exp);
+                    if let TyData::Adt {
+                        adt: AdtRef(0),
+                        args: exp_args,
+                        ..
+                    } = self.types.data(exp_norm).clone()
+                        && exp_args.len() == 1
+                    {
+                        args = exp_args;
+                    }
+                }
+                let mut fields = Vec::with_capacity(arguments.len());
+                for (i, a) in arguments.iter().enumerate() {
+                    let ft = self.field_ty(AdtRef(0), v_idx, i as u32, &args);
+                    let value = self.infer_expected(&a.value, ft);
+                    let value = self.coerce_value(value, ft, a.span);
+                    fields.push(value);
+                }
+                let ty = self.adt_ty(AdtRef(0), &args);
+                return Expr {
+                    kind: ExprKind::Adt {
+                        adt: AdtRef(0),
+                        variant: v_idx,
+                        args,
+                        fields,
+                        eval_order: Vec::new(),
+                    },
+                    ty,
+                    span,
+                };
             }
             if path.len() >= 2 && explicit.is_none() {
                 let (enum_path, variant) = (&path[..path.len() - 1], &path[path.len() - 1]);
@@ -554,6 +639,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             variant: v_idx,
                             args,
                             fields,
+                            eval_order: Vec::new(),
                         },
                         ty,
                         span,
@@ -676,7 +762,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             | TyData::SelfParam
                             | TyData::Assoc { .. }
                             | TyData::Var(_)
-                            | TyData::Union(_)
+                            | TyData::Union { .. }
                             | TyData::Error => false,
                         };
                         if !target_matches {
@@ -741,6 +827,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                     host_ty,
                                     m.params.clone(),
                                     m.result,
+                                    m.requires_trust,
                                 )
                             })
                         })
@@ -776,7 +863,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 | TyData::SelfParam
                                 | TyData::Assoc { .. }
                                 | TyData::Var(_)
-                                | TyData::Union(_)
+                                | TyData::Union { .. }
                                 | TyData::Error => false,
                             };
                             if !target_matches {
@@ -799,14 +886,26 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                     self_ty,
                                     m.params.clone(),
                                     m.result,
+                                    m.requires_trust,
                                 )
                             })
                         })
                     } else {
                         None
                     };
-                    if let Some((tr_ref, tr_args, self_ty, m_params, m_result)) = found_static_trait
+                    if let Some((tr_ref, tr_args, self_ty, m_params, m_result, m_requires_trust)) =
+                        found_static_trait
                     {
+                        if m_requires_trust && self.in_unsafe == 0 {
+                            self.error(
+                                diag::TRUST_REQUIRED,
+                                span,
+                                format!(
+                                    "`{}.{mname}` requires `with trust` and must be called inside a `trust {{ ... }}` block",
+                                    host_path.join(".")
+                                ),
+                            );
+                        }
                         if arguments.len() != m_params.len() {
                             self.error(
                                 diag::CALL_ARITY,
@@ -856,6 +955,15 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     for entailed in closure {
                         let tr = self.items.trait_decl(entailed.trait_ref);
                         if let Some(m) = tr.methods.iter().find(|m| m.name == *method_name) {
+                            if m.requires_trust && self.in_unsafe == 0 {
+                                self.error(
+                                    diag::TRUST_REQUIRED,
+                                    span,
+                                    format!(
+                                        "`{param_name}.{method_name}` requires `with trust` and must be called inside a `trust {{ ... }}` block"
+                                    ),
+                                );
+                            }
                             if arguments.len() != m.params.len() {
                                 self.error(
                                     diag::CALL_ARITY,
@@ -1048,7 +1156,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 self.error(
                                     diag::CALL_ARITY,
                                     span,
-                                    "raw pointer `.cast::<U>()` takes 0 arguments",
+                                    "raw pointer `.cast.<U>()` takes 0 arguments",
                                 );
                                 return self.err_expr(span);
                             }
@@ -1057,7 +1165,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 self.error(
                                     diag::TYPE_ARGUMENT,
                                     span,
-                                    "raw pointer `.cast::<U>()` requires 1 type argument",
+                                    "raw pointer `.cast.<U>()` requires 1 type argument",
                                 );
                                 return self.err_expr(span);
                             };
@@ -1079,7 +1187,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 self.error(
                                     "E-UNSAFE-REQUIRED",
                                     span,
-                                    "raw pointer `.cast::<U>()` requires an `unsafe` block",
+                                    "raw pointer `.cast.<U>()` requires an `unsafe` block",
                                 );
                             }
                             let dst = self.types.intern(TyData::RawPtr {
@@ -1127,6 +1235,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 kind: ExprKind::Borrow {
                                     mutable: false,
                                     place: Box::new(derefed),
+                                    two_phase: false,
                                 },
                                 ty: sh_ty,
                                 span: object.span,
@@ -1147,6 +1256,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             kind: ExprKind::Borrow {
                                 mutable: needs_mut,
                                 place: Box::new(receiver.clone()),
+                                two_phase: needs_mut,
                             },
                             ty: ref_ty,
                             span: object.span,
@@ -1253,6 +1363,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         | "clear"
                         | "at"
                         | "at_mut"
+                        | "get"
+                        | "get_mut"
                         | "as_slice"
                         | "as_mut_slice"
                 )
@@ -1269,6 +1381,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             | "truncate"
                             | "clear"
                             | "at_mut"
+                            | "get_mut"
                             | "as_mut_slice"
                     );
                     let vec_ref = if let TyData::Ref {
@@ -1294,6 +1407,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 kind: ExprKind::Borrow {
                                     mutable: needs_mut,
                                     place: Box::new(derefed),
+                                    two_phase: needs_mut,
                                 },
                                 ty: ref_ty,
                                 span: object.span,
@@ -1314,6 +1428,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             kind: ExprKind::Borrow {
                                 mutable: needs_mut,
                                 place: Box::new(receiver.clone()),
+                                two_phase: needs_mut,
                             },
                             ty: ref_ty,
                             span: object.span,
@@ -1514,6 +1629,185 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 span,
                             };
                         }
+                        "get" | "get_mut" => {
+                            let [i_arg] = arguments else {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    format!("`Vec.{mname}` expects 1 argument"),
+                                );
+                                return self.err_expr(span);
+                            };
+                            let idx = self.infer_expected(&i_arg.value, i64_ty);
+                            let idx = self.scalar_read(idx);
+                            let idx = self.coerce_value(idx, i64_ty, i_arg.span);
+                            let is_mut = mname == "get_mut";
+                            let ref_ty = self.types.intern(TyData::Ref {
+                                region: None,
+                                mutable: is_mut,
+                                pointee: elem_ty,
+                            });
+                            let opt_ty = self.adt_ty(AdtRef(0), &[ref_ty]);
+                            let bool_ty = self.types.bool();
+                            let v_ty = vec_ref.ty;
+                            let v_local = self.declare_hidden("__vec_get_v", v_ty, false, span);
+                            let i_local = self.declare_hidden("__vec_get_i", i64_ty, false, span);
+                            let v_for_len = if is_mut {
+                                let shared_v_ty = self.types.intern(TyData::Ref {
+                                    region: None,
+                                    mutable: false,
+                                    pointee: bt,
+                                });
+                                Expr {
+                                    kind: ExprKind::Borrow {
+                                        mutable: false,
+                                        place: Box::new(Expr {
+                                            kind: ExprKind::Deref(Box::new(Expr {
+                                                kind: ExprKind::Local(v_local),
+                                                ty: v_ty,
+                                                span,
+                                            })),
+                                            ty: bt,
+                                            span,
+                                        }),
+                                        two_phase: false,
+                                    },
+                                    ty: shared_v_ty,
+                                    span,
+                                }
+                            } else {
+                                Expr {
+                                    kind: ExprKind::Local(v_local),
+                                    ty: v_ty,
+                                    span,
+                                }
+                            };
+                            let len_expr = Expr {
+                                kind: ExprKind::Intrinsic {
+                                    op: IntrinsicOp::VecLen,
+                                    args: vec![v_for_len],
+                                },
+                                ty: i64_ty,
+                                span,
+                            };
+                            let ge_zero = Expr {
+                                kind: ExprKind::Binary {
+                                    op: BinOp::Ge,
+                                    lhs: Box::new(Expr {
+                                        kind: ExprKind::Local(i_local),
+                                        ty: i64_ty,
+                                        span,
+                                    }),
+                                    rhs: Box::new(Expr {
+                                        kind: ExprKind::Lit(Lit::Int(0)),
+                                        ty: i64_ty,
+                                        span,
+                                    }),
+                                },
+                                ty: bool_ty,
+                                span,
+                            };
+                            let lt_len = Expr {
+                                kind: ExprKind::Binary {
+                                    op: BinOp::Lt,
+                                    lhs: Box::new(Expr {
+                                        kind: ExprKind::Local(i_local),
+                                        ty: i64_ty,
+                                        span,
+                                    }),
+                                    rhs: Box::new(len_expr),
+                                },
+                                ty: bool_ty,
+                                span,
+                            };
+                            let cond = Expr {
+                                kind: ExprKind::Logical {
+                                    and: true,
+                                    lhs: Box::new(ge_zero),
+                                    rhs: Box::new(lt_len),
+                                },
+                                ty: bool_ty,
+                                span,
+                            };
+                            let elem_ref = Expr {
+                                kind: ExprKind::Intrinsic {
+                                    op: IntrinsicOp::VecBorrow {
+                                        mutability: if is_mut {
+                                            Mutability::Exclusive
+                                        } else {
+                                            Mutability::Shared
+                                        },
+                                    },
+                                    args: vec![
+                                        Expr {
+                                            kind: ExprKind::Local(v_local),
+                                            ty: v_ty,
+                                            span,
+                                        },
+                                        Expr {
+                                            kind: ExprKind::Local(i_local),
+                                            ty: i64_ty,
+                                            span,
+                                        },
+                                    ],
+                                },
+                                ty: ref_ty,
+                                span,
+                            };
+                            let some_e = Expr {
+                                kind: ExprKind::Adt {
+                                    adt: AdtRef(0),
+                                    variant: 1,
+                                    args: vec![ref_ty],
+                                    fields: vec![elem_ref],
+                                    eval_order: Vec::new(),
+                                },
+                                ty: opt_ty,
+                                span,
+                            };
+                            let none_e = Expr {
+                                kind: ExprKind::Adt {
+                                    adt: AdtRef(0),
+                                    variant: 0,
+                                    args: vec![ref_ty],
+                                    fields: Vec::new(),
+                                    eval_order: Vec::new(),
+                                },
+                                ty: opt_ty,
+                                span,
+                            };
+                            return Expr {
+                                kind: ExprKind::Block(vec![
+                                    Stmt::Let {
+                                        pattern: Pat {
+                                            kind: PatKind::Binding(v_local),
+                                            ty: v_ty,
+                                            span,
+                                        },
+                                        init: vec_ref,
+                                    },
+                                    Stmt::Let {
+                                        pattern: Pat {
+                                            kind: PatKind::Binding(i_local),
+                                            ty: i64_ty,
+                                            span,
+                                        },
+                                        init: idx,
+                                    },
+                                    Stmt::Expr(Expr {
+                                        kind: ExprKind::If {
+                                            cond: Box::new(cond),
+                                            then: Box::new(some_e),
+                                            otherwise: Some(Box::new(none_e)),
+                                        },
+                                        ty: opt_ty,
+                                        span,
+                                    }),
+                                ]),
+                                ty: opt_ty,
+                                span,
+                            };
+                        }
                         "as_slice" | "as_mut_slice" => {
                             if !arguments.is_empty() {
                                 self.error(
@@ -1606,6 +1900,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 kind: ExprKind::Borrow {
                                     mutable: needs_mut,
                                     place: Box::new(derefed),
+                                    two_phase: needs_mut,
                                 },
                                 ty: ref_ty,
                                 span: object.span,
@@ -1626,6 +1921,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             kind: ExprKind::Borrow {
                                 mutable: needs_mut,
                                 place: Box::new(receiver.clone()),
+                                two_phase: needs_mut,
                             },
                             ty: ref_ty,
                             span: object.span,
@@ -1728,6 +2024,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                     kind: ExprKind::Borrow {
                                         mutable: false,
                                         place: Box::new(derefed),
+                                        two_phase: false,
                                     },
                                     ty: sh_ty,
                                     span: object.span,
@@ -1798,6 +2095,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 kind: ExprKind::Borrow {
                                     mutable: false,
                                     place: Box::new(derefed),
+                                    two_phase: false,
                                 },
                                 ty: sh_ty,
                                 span: object.span,
@@ -1851,6 +2149,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 kind: ExprKind::Borrow {
                                     mutable: false,
                                     place: Box::new(derefed),
+                                    two_phase: false,
                                 },
                                 ty: sh_ty,
                                 span: object.span,
@@ -1936,7 +2235,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             if explicit.is_none() && mname == "len" && arguments.is_empty() {
                 let derefed = self.auto_deref(receiver.clone());
                 let bt = self.types.shallow(derefed.ty);
-                if matches!(self.types.data(bt), TyData::Array { .. } | TyData::Slice(_)) {
+                if matches!(
+                    self.types.data(bt),
+                    TyData::Array { .. } | TyData::ArrayConst { .. } | TyData::Slice(_)
+                ) {
                     let i64_ty = self.types.int(IntTy::I64);
                     return Expr {
                         kind: ExprKind::Len(Box::new(derefed)),
@@ -1944,6 +2246,201 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         span,
                     };
                 }
+            }
+            if explicit.is_none() && matches!(mname.as_str(), "get" | "get_mut") {
+                let is_mut = mname == "get_mut";
+                let derefed = self.auto_deref(receiver.clone());
+                let bt = self.types.shallow(derefed.ty);
+                if let TyData::Array {
+                    element: elem_ty, ..
+                }
+                | TyData::ArrayConst {
+                    element: elem_ty, ..
+                }
+                | TyData::Slice(elem_ty) = *self.types.data(bt)
+                {
+                    let [i_arg] = arguments else {
+                        self.error(
+                            diag::CALL_ARITY,
+                            span,
+                            format!("`{mname}` expects 1 index argument"),
+                        );
+                        return self.err_expr(span);
+                    };
+                    if is_mut {
+                        if let TyData::Ref { mutable: false, .. } = *self.types.data(rec_ty) {
+                            self.error(
+                                diag::ASSIGN_IMMUTABLE,
+                                span,
+                                "`get_mut` requires an exclusive reference `~`",
+                            );
+                        } else if is_place(&derefed.kind) {
+                            self.check_mutable_place(&derefed, "borrowed exclusively");
+                        }
+                    }
+                    let usize_ty = self.types.int(IntTy::Usize);
+                    let idx_raw = self.infer_expected(&i_arg.value, usize_ty);
+                    let idx_raw = self.scalar_read(idx_raw);
+                    let idx = if matches!(
+                        self.types.data(self.types.shallow(idx_raw.ty)),
+                        TyData::Var(_)
+                    ) {
+                        self.unify(idx_raw.ty, usize_ty, i_arg.span);
+                        idx_raw
+                    } else {
+                        self.coerce_value(idx_raw, usize_ty, i_arg.span)
+                    };
+                    let seq_ref_ty = self.types.intern(TyData::Ref {
+                        region: None,
+                        mutable: is_mut,
+                        pointee: bt,
+                    });
+                    let seq_ref = Expr {
+                        kind: ExprKind::Borrow {
+                            mutable: is_mut,
+                            place: Box::new(derefed),
+                            two_phase: false,
+                        },
+                        ty: seq_ref_ty,
+                        span,
+                    };
+                    let seq_local = self.declare_hidden("__seq_get_base", seq_ref_ty, false, span);
+                    let idx_local = self.declare_hidden("__seq_get_idx", usize_ty, false, span);
+                    let i64_ty = self.types.int(IntTy::I64);
+                    let bool_ty = self.types.bool();
+                    let len_i64 = Expr {
+                        kind: ExprKind::Len(Box::new(Expr {
+                            kind: ExprKind::Deref(Box::new(Expr {
+                                kind: ExprKind::Local(seq_local),
+                                ty: seq_ref_ty,
+                                span,
+                            })),
+                            ty: bt,
+                            span,
+                        })),
+                        ty: i64_ty,
+                        span,
+                    };
+                    let len_usize = Expr {
+                        kind: ExprKind::Convert {
+                            operand: Box::new(len_i64),
+                        },
+                        ty: usize_ty,
+                        span,
+                    };
+                    let in_bounds = Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::Lt,
+                            lhs: Box::new(Expr {
+                                kind: ExprKind::Local(idx_local),
+                                ty: usize_ty,
+                                span,
+                            }),
+                            rhs: Box::new(len_usize),
+                        },
+                        ty: bool_ty,
+                        span,
+                    };
+                    let elem_ref_ty = self.types.intern(TyData::Ref {
+                        region: None,
+                        mutable: is_mut,
+                        pointee: elem_ty,
+                    });
+                    let opt_ty = self.adt_ty(AdtRef(0), &[elem_ref_ty]);
+                    let elem_place = Expr {
+                        kind: ExprKind::Index {
+                            base: Box::new(Expr {
+                                kind: ExprKind::Deref(Box::new(Expr {
+                                    kind: ExprKind::Local(seq_local),
+                                    ty: seq_ref_ty,
+                                    span,
+                                })),
+                                ty: bt,
+                                span,
+                            }),
+                            index: Box::new(Expr {
+                                kind: ExprKind::Local(idx_local),
+                                ty: usize_ty,
+                                span,
+                            }),
+                        },
+                        ty: elem_ty,
+                        span,
+                    };
+                    let elem_ref = Expr {
+                        kind: ExprKind::Borrow {
+                            mutable: is_mut,
+                            place: Box::new(elem_place),
+                            two_phase: false,
+                        },
+                        ty: elem_ref_ty,
+                        span,
+                    };
+                    let some_e = Expr {
+                        kind: ExprKind::Adt {
+                            adt: AdtRef(0),
+                            variant: 1,
+                            args: vec![elem_ref_ty],
+                            fields: vec![elem_ref],
+                            eval_order: Vec::new(),
+                        },
+                        ty: opt_ty,
+                        span,
+                    };
+                    let none_e = Expr {
+                        kind: ExprKind::Adt {
+                            adt: AdtRef(0),
+                            variant: 0,
+                            args: vec![elem_ref_ty],
+                            fields: Vec::new(),
+                            eval_order: Vec::new(),
+                        },
+                        ty: opt_ty,
+                        span,
+                    };
+                    return Expr {
+                        kind: ExprKind::Block(vec![
+                            Stmt::Let {
+                                pattern: Pat {
+                                    kind: PatKind::Binding(seq_local),
+                                    ty: seq_ref_ty,
+                                    span,
+                                },
+                                init: seq_ref,
+                            },
+                            Stmt::Let {
+                                pattern: Pat {
+                                    kind: PatKind::Binding(idx_local),
+                                    ty: usize_ty,
+                                    span,
+                                },
+                                init: idx,
+                            },
+                            Stmt::Expr(Expr {
+                                kind: ExprKind::If {
+                                    cond: Box::new(in_bounds),
+                                    then: Box::new(some_e),
+                                    otherwise: Some(Box::new(none_e)),
+                                },
+                                ty: opt_ty,
+                                span,
+                            }),
+                        ]),
+                        ty: opt_ty,
+                        span,
+                    };
+                }
+            }
+            if explicit.is_none()
+                && let Some(comb_expr) = self.try_option_or_error_combinator(
+                    &receiver,
+                    mname.as_str(),
+                    arguments,
+                    expected,
+                    span,
+                )
+            {
+                return comb_expr;
             }
             if explicit.is_none()
                 && matches!(
@@ -2572,6 +3069,19 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             if let Some((adt, adt_args)) = inherent_adt
                 && let Some(method) = self.items.adt(adt).method_named(mname).cloned()
             {
+                if self.items.adt(adt).kind == AdtKind::Enum
+                    && self.items.adt(adt).variant_named(mname).is_some()
+                {
+                    let adt_name = self.items.adt(adt).name.clone();
+                    self.error(
+                        diag::UNKNOWN_FIELD,
+                        span,
+                        format!(
+                            "ambiguous member `.{mname}` on enum `{adt_name}`: both a variant and a method share this name"
+                        ),
+                    );
+                    return self.err_expr(span);
+                }
                 if !method.public && self.decl.module != self.items.adt(adt).module {
                     self.error(
                         "E-VISIBILITY",
@@ -2637,6 +3147,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             kind: ExprKind::Borrow {
                                 mutable,
                                 place: Box::new(deref_expr),
+                                two_phase: mutable,
                             },
                             ty: borrow_ty,
                             span: object.span,
@@ -2654,6 +3165,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             kind: ExprKind::Borrow {
                                 mutable,
                                 place: Box::new(receiver),
+                                two_phase: mutable,
                             },
                             ty: borrow_ty,
                             span: object.span,
@@ -2679,6 +3191,20 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     .map(|m| (m, impl_args, false))
             });
             if let Some((method, impl_args, _is_managed)) = found_inherent_method {
+                if let TyData::Adt { adt, .. } = *self.types.data(self_ty)
+                    && self.items.adt(adt).kind == AdtKind::Enum
+                    && self.items.adt(adt).variant_named(mname).is_some()
+                {
+                    let adt_name = self.items.adt(adt).name.clone();
+                    self.error(
+                        diag::UNKNOWN_FIELD,
+                        span,
+                        format!(
+                            "ambiguous member `.{mname}` on enum `{adt_name}`: both a variant and a method share this name"
+                        ),
+                    );
+                    return self.err_expr(span);
+                }
                 if !method.public && self.decl.module != method.module {
                     self.error("E-VISIBILITY", span, format!("method `{mname}` is private"));
                     return self.err_expr(span);
@@ -2737,6 +3263,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             kind: ExprKind::Borrow {
                                 mutable,
                                 place: Box::new(deref_expr),
+                                two_phase: mutable,
                             },
                             ty: borrow_ty,
                             span: object.span,
@@ -2754,6 +3281,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             kind: ExprKind::Borrow {
                                 mutable,
                                 place: Box::new(receiver),
+                                two_phase: mutable,
                             },
                             ty: borrow_ty,
                             span: object.span,
@@ -2826,6 +3354,16 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     };
                     let m_params = m.params.clone();
                     let m_result = m.result;
+                    let m_requires_trust = m.requires_trust;
+                    if m_requires_trust && self.in_unsafe == 0 {
+                        self.error(
+                            diag::TRUST_REQUIRED,
+                            span,
+                            format!(
+                                "calling `with trust` dyn trait method `{mname}` requires a `trust {{ ... }}` block"
+                            ),
+                        );
+                    }
                     if arguments.len() + 1 != m_params.len() {
                         self.error(
                             diag::CALL_ARITY,
@@ -2888,7 +3426,16 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 mutable,
                                 pointee: self_ty,
                             });
-                            self.coerce_arg(receiver, want_ref, object.span)
+                            let mut coerced = self.coerce_arg(receiver, want_ref, object.span);
+                            if let ExprKind::Borrow {
+                                mutable: true,
+                                two_phase,
+                                ..
+                            } = &mut coerced.kind
+                            {
+                                *two_phase = true;
+                            }
+                            coerced
                         } else if let TyData::ScopePtr { scope, addr, .. } =
                             *self.types.data(rec_ty)
                         {
@@ -2911,6 +3458,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 kind: ExprKind::Borrow {
                                     mutable,
                                     place: Box::new(deref_expr),
+                                    two_phase: mutable,
                                 },
                                 ty: borrow_ty,
                                 span: object.span,
@@ -2928,6 +3476,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 kind: ExprKind::Borrow {
                                     mutable,
                                     place: Box::new(receiver),
+                                    two_phase: mutable,
                                 },
                                 ty: borrow_ty,
                                 span: object.span,
@@ -3008,7 +3557,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 | TyData::Float(_)
                 | TyData::Adt { .. }
                 | TyData::Tuple(_)
-                | TyData::Union(_)
+                | TyData::Union { .. }
                 | TyData::Array { .. }
                 | TyData::Slice(_)
                 | TyData::Ref { .. }
@@ -3050,6 +3599,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 m.generics.len(),
                                 m.params.clone(),
                                 m.result,
+                                m.requires_trust,
                             ));
                             break 'search_bounds;
                         }
@@ -3078,6 +3628,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                     m.generics.len(),
                                     m.params.clone(),
                                     m.result,
+                                    m.requires_trust,
                                 )
                             })
                     });
@@ -3106,6 +3657,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                     m.generics.len(),
                                     m.params.clone(),
                                     m.result,
+                                    m.requires_trust,
                                 )
                             })
                     })
@@ -3113,7 +3665,18 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 try_lookup(self_ty, self.types)
             };
             let self_ty = resolved_self_ty;
-            if let Some((tr_ref, tr_args, m_generics_len, m_params, m_result)) = found_trait {
+            if let Some((tr_ref, tr_args, m_generics_len, m_params, m_result, m_requires_trust)) =
+                found_trait
+            {
+                if m_requires_trust && self.in_unsafe == 0 {
+                    self.error(
+                        diag::TRUST_REQUIRED,
+                        span,
+                        format!(
+                            "calling `with trust` trait method `{mname}` requires a `trust {{ ... }}` block"
+                        ),
+                    );
+                }
                 if arguments.len() + 1 != m_params.len() {
                     self.error(
                         diag::CALL_ARITY,
@@ -3153,6 +3716,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         kind: ExprKind::Borrow {
                             mutable,
                             place: Box::new(receiver),
+                            two_phase: mutable,
                         },
                         ty: borrow_ty,
                         span: object.span,
@@ -3161,7 +3725,16 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     receiver
                 };
                 let mut args = Vec::with_capacity(m_params.len());
-                args.push(self.coerce_arg(rec_expr, expected_self, object.span));
+                let mut coerced_rec = self.coerce_arg(rec_expr, expected_self, object.span);
+                if let ExprKind::Borrow {
+                    mutable: true,
+                    two_phase,
+                    ..
+                } = &mut coerced_rec.kind
+                {
+                    *two_phase = true;
+                }
+                args.push(coerced_rec);
                 for (a, pt) in arguments.iter().zip(&m_params[1..]) {
                     let expected = self.types.subst_with_self(*pt, &full_subst, self_ty);
                     let expected = self.normalize(expected);
@@ -3262,6 +3835,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     kind: ExprKind::Borrow {
                         mutable,
                         place: Box::new(deref_expr),
+                        two_phase: mutable,
                     },
                     ty: borrow_ty,
                     span: cspan,
@@ -3348,7 +3922,20 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
         let callee_expr = self.auto_deref(callee_expr);
         let ct = self.types.shallow(callee_expr.ty);
-        if let TyData::FnPtr { params, result } = self.types.data(ct).clone() {
+        if let TyData::FnPtr {
+            params,
+            result,
+            requires_trust,
+            ..
+        } = self.types.data(ct).clone()
+        {
+            if requires_trust && self.in_unsafe == 0 {
+                self.error(
+                    diag::TRUST_REQUIRED,
+                    span,
+                    "calling a `with trust` function pointer requires a `trust { ... }` block",
+                );
+            }
             if arguments.len() != params.len() {
                 self.error(
                     diag::CALL_ARITY,
@@ -3386,6 +3973,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             let fn_ptr = self.types.intern(TyData::FnPtr {
                 params: param_tys,
                 result,
+                requires_trust: false,
+                sync_only: false,
             });
             self.unify(ct, fn_ptr, span);
             Expr {
@@ -3426,6 +4015,31 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     && is_place(&callee_expr.kind)
                 {
                     self.check_mutable_place(&callee_expr, "called as a mutable closure");
+                }
+                if mode == ClosureCallMode::Once {
+                    let mut cur = &callee_expr;
+                    while let ExprKind::Field { base, .. }
+                    | ExprKind::TupleField { base, .. }
+                    | ExprKind::Index { base, .. } = &cur.kind
+                    {
+                        cur = base;
+                    }
+                    if let ExprKind::Deref(base) = &cur.kind {
+                        let bt = self.types.shallow(base.ty);
+                        if matches!(self.types.data(bt), TyData::Ref { .. }) {
+                            self.error(
+                                diag::ASSIGN_IMMUTABLE,
+                                span,
+                                "cannot call a consuming `Fn` closure behind a borrowed reference",
+                            );
+                        }
+                    } else if matches!(cur.kind, ExprKind::ScopeDeref { .. }) {
+                        self.error(
+                            diag::ASSIGN_IMMUTABLE,
+                            span,
+                            "cannot call a consuming `Fn` closure behind a scope pointer",
+                        );
+                    }
                 }
                 if arguments.len() != params.len() {
                     self.error(

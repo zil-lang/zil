@@ -1,5 +1,5 @@
 extern "C" fn putchar(c:i32)->i32;
-fn emit(c:i32){unsafe{putchar(c);}}
+fn emit(c:i32){trust{putchar(c);}}
 struct R{n:i32,}
 impl Drop for R{fn drop(self~) {emit(self.n);}}
 struct Leaf{buffer:Vec<u8>,marker:R,value:i32,}

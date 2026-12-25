@@ -180,7 +180,7 @@ fn unwrap_wrapper_opt<T: Copy>(w: Wrapper<T>?) -> T? {
 
 // §12 case 6: x! on T!A inside fn returning U!(A | B) auto-injects ErrA
 fn propagate_sub_error(fail_a: bool, fail_b: bool) -> i32!(ErrA | ErrB) {
-    let n = Node { leaf: Option::<Leaf>.None(), items: [10, 20, 30] };
+    let n = Node { leaf: Option.<Leaf>.None(), items: [10, 20, 30] };
     let leaf = n.fallible_val(fail_a)!;
     if fail_b {
         return .err(ErrB.FailB(9));
@@ -232,24 +232,24 @@ fn main() -> i32 {
                 ErrA(a) => {
                     a match {
                         ErrA.FailA(code) => { r1_err = code; }
-                    }
+                    };
                 },
                 ErrB(_) => { return 4; },
-            }
+            };
         }
     };
     if r1_err != 7 { return 5; }
 
     // 2. a?.b()!.c short-circuits when a == None without invoking b() (§12 case 7)
-    let none_node: Node? = Option::<Node>.None();
+    let none_node: Node? = Option.<Node>.None();
     chain_skip_call_when_none(none_node, true) match {
         .ok(opt_v) => {
             if opt_v.is_some() { return 6; }
         },
         .err(_) => { return 7; },
     };
-    let some_node: Node? = Option::<Node>.Some(Node {
-        leaf: Option::<Leaf>.Some(Leaf { val: 33 }),
+    let some_node: Node? = Option.<Node>.Some(Node {
+        leaf: Option.<Leaf>.Some(Leaf { val: 33 }),
         items: [4, 5, 6],
     });
     chain_skip_call_when_none(some_node, false) match {
@@ -266,8 +266,8 @@ fn main() -> i32 {
     if idx_v != 5 { return 11; }
     let none_idx = none_node?.items[1] ?? 99;
     if none_idx != 99 { return 12; }
-    let some_arr: [i32; 3]? = Option::<[i32; 3]>.Some([7, 8, 9]);
-    let none_arr: [i32; 3]? = Option::<[i32; 3]>.None();
+    let some_arr: [i32; 3]? = Option.<[i32; 3]>.Some([7, 8, 9]);
+    let none_arr: [i32; 3]? = Option.<[i32; 3]>.None();
     if (some_arr?[2] ?? 0) != 9 || (none_arr?[2] ?? 44) != 44 { return 27; }
 
     // 4. Coalesce on T!E discarding error (§12 case 8) + right-associativity
@@ -278,10 +278,10 @@ fn main() -> i32 {
 
     // 5. Coalesce with diverging RHS `continue` (§12 case 9)
     let table: [i32?; 4] = [
-        Option::<i32>.Some(3),
-        Option::<i32>.None(),
-        Option::<i32>.Some(7),
-        Option::<i32>.None(),
+        Option.<i32>.Some(3),
+        Option.<i32>.None(),
+        Option.<i32>.Some(7),
+        Option.<i32>.None(),
     ];
     var sum: i32 = 0;
     for i in 0..4 {
@@ -291,31 +291,31 @@ fn main() -> i32 {
     if sum != 10 { return 14; }
 
     // 6. Coalesce assign `??=` (single eval, lazy RHS)
-    var slot: i32? = Option::<i32>.None();
+    var slot: i32? = Option.<i32>.None();
     var evals: i32 = 0;
     slot ??= bump_val(evals~, 55);
     slot ??= bump_val(evals~, 99);
     if evals != 1 || slot.unwrap() != 55 { return 15; }
 
     // 7. Optional-chain assignment `a?.f = rhs` (lazy RHS skipped when None)
-    var maybe_leaf: Leaf? = Option::<Leaf>.None();
+    var maybe_leaf: Leaf? = Option.<Leaf>.None();
     var side_eff: i32 = 0;
     maybe_leaf?.val = bump_val(side_eff~, 77);
     if side_eff != 0 { return 16; }
-    maybe_leaf = Option::<Leaf>.Some(Leaf { val: 1 });
+    maybe_leaf = Option.<Leaf>.Some(Leaf { val: 1 });
     maybe_leaf?.val = bump_val(side_eff~, 77);
     if side_eff != 1 || maybe_leaf.unwrap().val != 77 { return 17; }
 
     // 8. Generic parametricity: Wrapper<i32?>? -> (i32?)? (NOT flattened to i32?)
-    let wrapped_none: Wrapper<i32?>? = Option::<Wrapper<i32?>>.Some(Wrapper::<i32?> {
-        inner: Option::<i32>.None(),
+    let wrapped_none: Wrapper<i32?>? = Option.<Wrapper<i32?>>.Some(Wrapper.<i32?> {
+        inner: Option.<i32>.None(),
     });
-    let res_nested: i32?? = unwrap_wrapper_opt::<i32?>(wrapped_none);
+    let res_nested: i32?? = unwrap_wrapper_opt.<i32?>(wrapped_none);
     if !res_nested.is_some() { return 18; }
     if res_nested.unwrap().is_some() { return 19; }
 
     // 9. Patterns `t?`, `t^?`, `t~?`
-    var num_opt: i32? = Option::<i32>.Some(10);
+    var num_opt: i32? = Option.<i32>.Some(10);
     num_opt match {
         v~? => { v.* += 5; },
         _ => { return 20; },
@@ -367,7 +367,7 @@ fn main() -> i32 {
     x = 2;
     let mut_p: i32~& = x.~&;
     var read_back: i32 = 0;
-    unsafe {
+    trust {
         read_back = p_ro.*;
         mut_p.* = 42;
     }
@@ -386,7 +386,7 @@ fn main() -> i32 {
     var arr: [i32; 4] = [10, 20, 30, 40];
     let base: i32~& = arr[0].~&;
     var sum: i32 = 0;
-    unsafe {
+    trust {
         let p2: i32~& = base.add(2);
         p2.* = 35;
         let p3_ro: i32^& = base.cast_const().add(3);
@@ -397,11 +397,11 @@ fn main() -> i32 {
     if sum != 110 { return 4; }
 
     // Option<RawPtr> null-niche representation
-    let none_ptr: i32^&? = Option::<i32^&>.None();
-    let some_ptr: i32^&? = Option::<i32^&>.Some(x.^&);
+    let none_ptr: i32^&? = Option.<i32^&>.None();
+    let some_ptr: i32^&? = Option.<i32^&>.Some(x.^&);
     if none_ptr.is_some() || !some_ptr.is_some() { return 5; }
     var niche_val: i32 = 0;
-    unsafe {
+    trust {
         niche_val = some_ptr.unwrap().*;
     }
     if niche_val != 42 { return 6; }
@@ -449,13 +449,13 @@ fn main() -> i32 {
     var null_flag: i32 = 0;
     var nonnull_flag: i32 = 0;
     var roundtrip_ok: bool = false;
-    unsafe {
+    trust {
         res = c_read_and_bump(a.^&, b.~&);
-        null_flag = c_is_null_ptr(Option::<i32^&>.None());
-        nonnull_flag = c_is_null_ptr(Option::<i32^&>.Some(a.^&));
+        null_flag = c_is_null_ptr(Option.<i32^&>.None());
+        nonnull_flag = c_is_null_ptr(Option.<i32^&>.Some(a.^&));
         let op: c_void~& = b.~&;
         let echoed: c_void~& = c_echo_opaque(op);
-        let back: i32~& = echoed.cast::<i32>();
+        let back: i32~& = echoed.cast.<i32>();
         roundtrip_ok = (back.* == 42);
     }
     if res != 42 || b != 42 { return 1; }
@@ -479,7 +479,7 @@ fn chaining_raw_ptr_and_reserved_trait_negatives_rejected() {
 fn main() -> i32 {
     var x: i32 = 1;
     let p: i32^& = x.^&;
-    unsafe { p.* = 2; }
+    trust { p.* = 2; }
     return x;
 }
 "#,
@@ -579,7 +579,7 @@ fn main() -> i32 { return 0; }
         r#"
 enum E { Fail, }
 fn bad() -> i32!E {
-    return error_ok::<E, i32>(1);
+    return error_ok(1);
 }
 fn main() -> i32 { return 0; }
 "#,
@@ -624,7 +624,7 @@ fn main() -> i32 { return 0; }
         r#"
 struct S { x: i32, }
 fn main() -> i32 {
-    let opt: S? = Option::<S>.Some(S { x: 1 });
+    let opt: S? = Option.<S>.Some(S { x: 1 });
     opt?.x = 2;
     return 0;
 }

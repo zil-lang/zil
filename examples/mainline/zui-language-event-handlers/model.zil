@@ -2,7 +2,7 @@ extern "C" fn putchar(value: i32) -> i32;
 
 pub enum Fault { Memory, Prepare, }
 pub struct Ticket { pub code: i32, }
-impl Drop for Ticket { fn drop(self~) { unsafe { putchar(self.code); } } }
+impl Drop for Ticket { fn drop(self~) { trust { putchar(self.code); } } }
 pub struct Item { ticket: Ticket, data: Vec<u8>, pub code: i32, }
 
 pub struct Controller { pub count: i32, }

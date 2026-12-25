@@ -362,7 +362,7 @@ fn collect_param_domain_profile(
             }
             out.merge_from(&inner_prof);
         }
-        TyData::Tuple(elems) | TyData::Union(elems) => {
+        TyData::Tuple(elems) | TyData::Union { members: elems, .. } => {
             for &e in elems {
                 collect_param_domain_profile(
                     e, fdecl, items, types, ty_subst, reg_subst, out, seen,
@@ -568,7 +568,7 @@ impl TyCarryCache {
             | TyData::Type
             | TyData::Var(_)
             | TyData::Error => false,
-            TyData::Tuple(elems) | TyData::Union(elems) => elems
+            TyData::Tuple(elems) | TyData::Union { members: elems, .. } => elems
                 .iter()
                 .any(|&e| self.may_carry_ref_in(e, items, types, ty_subst, seen, &mut sub_cycle)),
             TyData::Array { element, .. }
@@ -709,7 +709,7 @@ impl TyCarryCache {
                 | OpaqueKind::AsyncTaskScope(_)
                 | OpaqueKind::AsyncTaskGroup => false,
             },
-            TyData::Tuple(elems) | TyData::Union(elems) => elems.iter().any(|&e| {
+            TyData::Tuple(elems) | TyData::Union { members: elems, .. } => elems.iter().any(|&e| {
                 self.may_carry_scope_ptr_in(e, items, types, ty_subst, seen, &mut sub_cycle)
             }),
             TyData::Array { element, .. }
@@ -797,7 +797,7 @@ fn thir_ty_is_scope_owner(ty: Ty, items: &Items<'_>, types: &Types) -> bool {
             | TyData::Int(_)
             | TyData::Float(_)
             | TyData::Tuple(_)
-            | TyData::Union(_)
+            | TyData::Union { .. }
             | TyData::Array { .. }
             | TyData::ArrayConst { .. }
             | TyData::Slice(_)
@@ -828,7 +828,7 @@ fn thir_ty_is_scope_owner(ty: Ty, items: &Items<'_>, types: &Types) -> bool {
         | TyData::Int(_)
         | TyData::Float(_)
         | TyData::Tuple(_)
-        | TyData::Union(_)
+        | TyData::Union { .. }
         | TyData::Array { .. }
         | TyData::ArrayConst { .. }
         | TyData::Slice(_)
@@ -1745,6 +1745,7 @@ impl<'a, 'c> MiniCfgBuilder<'a, 'c> {
             | ExprKind::Select { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Len(_)
+            | ExprKind::ArrayRepeat(_)
             | ExprKind::Unary { .. }
             | ExprKind::Binary { .. }
             | ExprKind::Logical { .. }
@@ -2861,6 +2862,30 @@ impl<'a, 'c> MiniCfgBuilder<'a, 'c> {
                     for s in srcs {
                         self.emit(MiniOp::Use(s));
                     }
+                    self.emit(MiniOp::Assign {
+                        dst,
+                        rhs: MiniRhs::Clear,
+                        strong: true,
+                    });
+                }
+                dst
+            }
+            ExprKind::ArrayRepeat(x) => {
+                let src = self.lower_expr(x);
+                let dst = self.fresh_slot();
+                if carry_ptr || carry_borrow {
+                    self.emit(MiniOp::Assign {
+                        dst,
+                        rhs: MiniRhs::Aggregate {
+                            srcs: vec![src],
+                            closure_id: None,
+                            carry_ptr,
+                            carry_borrow,
+                        },
+                        strong: true,
+                    });
+                } else {
+                    self.emit(MiniOp::Use(src));
                     self.emit(MiniOp::Assign {
                         dst,
                         rhs: MiniRhs::Clear,
@@ -4264,6 +4289,7 @@ fn collect_thir_call_deps(
         | ExprKind::TaskWait(base)
         | ExprKind::TaskCancel(base)
         | ExprKind::Len(base)
+        | ExprKind::ArrayRepeat(base)
         | ExprKind::Unary { operand: base, .. }
         | ExprKind::Convert { operand: base }
         | ExprKind::ErrorInject { value: base, .. }

@@ -635,8 +635,8 @@ fn call_b(o: Box<dyn mod_b.Op>^) -> i64 {
 }
 
 fn main() -> i32 {
-    let a = box_new::<dyn mod_a.Op>(mod_a.SyncA { v: 19 });
-    let b = box_new::<dyn mod_b.Op>(mod_b.AsyncB { v: 23 });
+    let a = box_new.<dyn mod_a.Op>(mod_a.SyncA { v: 19 });
+    let b = box_new.<dyn mod_b.Op>(mod_b.AsyncB { v: 23 });
     var ra: i64 = 0;
     var rb: i64 = 0;
     a match {
@@ -1090,7 +1090,7 @@ fn dispatch(w: Box<dyn Worker>^) -> i64 {
 }
 
 fn main() -> i32 {
-    box_new::<dyn Worker>(W { v: 1 }) match {
+    box_new.<dyn Worker>(W { v: 1 }) match {
         .ok(bw) => {
             if dispatch(bw^) == 1 { return 0; }
             return 1;
@@ -1144,7 +1144,7 @@ fn dispatch(w: Box<dyn SyncWorker>^) -> i64 with sync {
 }
 
 fn main() -> i32 {
-    box_new::<dyn SyncWorker>(SW { v: 1 }) match {
+    box_new.<dyn SyncWorker>(SW { v: 1 }) match {
         .ok(bw) => {
             if dispatch(bw^) == 1 { return 0; }
             return 1;

@@ -20,7 +20,7 @@ struct Item<T,F> {
 pub fn pack<T: Copy, F: Fn~([u8]~) -> i32>(
     first: F, second: F, tag: T
 ) -> Pair<T,F> {
-    return Pair::<T,F> {
+    return Pair.<T,F> {
         marker: Mark { code: 90 }, first: first, second: second, tag: tag
     };
 }
@@ -42,10 +42,10 @@ pub fn drive<T: Copy, G: Fn~([u8]~) -> i32>(
     var initial_capacity: i64 = 2;
     if count == 6 { initial_capacity = 1; }
     if !store_helpers.reserve(items, initial_capacity) { return (1, tag); }
-    _ = store_helpers.push(items, Item::<T,G> {
+    _ = store_helpers.push(items, Item.<T,G> {
         marker: Mark { code: 49 }, callback: pair.first, tag: tag
     });
-    _ = store_helpers.push(items, Item::<T,G> {
+    _ = store_helpers.push(items, Item.<T,G> {
         marker: Mark { code: 50 }, callback: pair.second, tag: tag
     });
     if count == 6 {

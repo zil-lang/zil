@@ -893,7 +893,7 @@ fn missing_trait_impl_for_generic_bound_is_rejected() {
         r#"trait Make { fn make() -> Self; }
 struct A { x: i32, }
 fn build<T: Make>() -> T { return T.make(); }
-fn main() -> i32 { let a = build::<A>(); return a.x; }"#,
+fn main() -> i32 { let a = build.<A>(); return a.x; }"#,
         "E-GENERIC-ARGUMENT",
     );
 }

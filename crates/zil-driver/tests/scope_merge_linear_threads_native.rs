@@ -186,7 +186,7 @@ struct Item {
 
 impl Drop for Item {
     fn drop(self: Self~) {
-        unsafe {
+        trust {
             let prev = self.log.*;
             self.log.* = prev * 10 + self.id;
         }
@@ -257,7 +257,7 @@ struct Tracked {
 
 impl Drop for Tracked {
     fn drop(self: Self~) {
-        unsafe {
+        trust {
             let prev = self.log.*;
             self.log.* = prev * 10 + self.tag;
         }

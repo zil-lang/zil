@@ -6,6 +6,6 @@ fn identity<i64:Copy,@i64>(value:i64^i64)->i64^i64{
 }
 fn main()->i32{
     let value=true;
-    if !identity::<bool>(value^).*{return 1;}
+    if !identity.<bool>(value^).*{return 1;}
     return 0;
 }

@@ -35,6 +35,11 @@ pub use naming::eval_ct_type_expr;
 use naming::*;
 pub(crate) use naming::{format_canonical_ty_label, format_mono_args_tag};
 
+pub(super) enum UnionLowered {
+    Single(TyId),
+    Adt(AdtId, Vec<TyId>),
+}
+
 fn canonicalize_scope_addrs(addrs: &[ScopeAddr]) -> Vec<ScopeAddr> {
     if addrs.iter().all(|&a| a == ScopeAddr::Native) {
         Vec::new()
@@ -1552,14 +1557,32 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
         Some(id)
     }
 
-    fn union_adt(&mut self, members: &[Ty], span: Span) -> Option<(AdtId, Vec<TyId>)> {
-        let mut lowered = Vec::with_capacity(members.len());
+    fn flatten_closed_union_members(&self, members: &[Ty], out: &mut Vec<Ty>) {
         for &m in members {
+            let cm = self.types.shallow(m);
+            if let TyData::Union { members: inner, .. } = self.types.data(cm).clone() {
+                self.flatten_closed_union_members(&inner, out);
+            } else {
+                out.push(cm);
+            }
+        }
+    }
+
+    pub(super) fn lower_union(
+        &mut self,
+        members: &[Ty],
+        dedup: bool,
+        span: Span,
+    ) -> Option<UnionLowered> {
+        let mut flat = Vec::with_capacity(members.len());
+        self.flatten_closed_union_members(members, &mut flat);
+        let mut lowered = Vec::with_capacity(flat.len());
+        for m in flat {
             lowered.push(self.lower_ty(m, span)?);
         }
-        let mut seen = HashSet::with_capacity(lowered.len());
-        for &t in &lowered {
-            if !seen.insert(t) {
+        lowered.sort_unstable();
+        if !dedup {
+            if lowered.windows(2).any(|w| w[0] == w[1]) {
                 self.diags.push(diag::error(
                     diag::TYPE_MISMATCH,
                     span,
@@ -1567,17 +1590,30 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 ));
                 return None;
             }
-        }
-        if lowered.len() < 2 {
-            self.diags.push(diag::error(
-                diag::TYPE_MISMATCH,
-                span,
-                "anonymous union requires at least two distinct member types",
-            ));
-            return None;
+            if lowered.len() < 2 {
+                self.diags.push(diag::error(
+                    diag::TYPE_MISMATCH,
+                    span,
+                    "anonymous union requires at least two distinct member types",
+                ));
+                return None;
+            }
+        } else {
+            lowered.dedup();
+            if lowered.is_empty() {
+                self.diags.push(diag::error(
+                    diag::TYPE_MISMATCH,
+                    span,
+                    "anonymous union requires at least one member type",
+                ));
+                return None;
+            }
+            if lowered.len() == 1 {
+                return Some(UnionLowered::Single(lowered[0]));
+            }
         }
         if let Some(&id) = self.unions.get(&lowered) {
-            return Some((id, lowered));
+            return Some(UnionLowered::Adt(id, lowered));
         }
         let suffix: Vec<String> = lowered.iter().map(|t| t.0.to_string()).collect();
         let name = format!("__zil_union_{}", suffix.join("_"));
@@ -1605,7 +1641,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             scope_addr: None,
         });
         self.unions.insert(lowered.clone(), id);
-        Some((id, lowered))
+        Some(UnionLowered::Adt(id, lowered))
     }
 
     /// Synthesizes or reuses an internal N-variant enum `SelectOutcome` for `SelectRace`.
@@ -2193,7 +2229,10 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                     self.types.intern(TyData::Tuple(next))
                 }
             }
-            TyData::Union(elems) => {
+            TyData::Union {
+                members: elems,
+                dedup,
+            } => {
                 let next: Vec<Ty> = elems
                     .iter()
                     .map(|e| self.resolve_opaque_ty_depth(*e, depth + 1))
@@ -2201,7 +2240,10 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 if next == elems {
                     ty
                 } else {
-                    self.types.intern(TyData::Union(next))
+                    self.types.intern(TyData::Union {
+                        members: next,
+                        dedup,
+                    })
                 }
             }
             TyData::Array { element, length } => {
@@ -2406,16 +2448,18 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                     result: self.lower_ty(result, span)?,
                 })
             }
-            TyData::Union(members) => {
-                let (adt, _) = self.union_adt(&members, span)?;
-                let args = self.args_id(&[], span)?;
-                TyKind::Adt { adt, args }
-            }
+            TyData::Union { members, dedup } => match self.lower_union(&members, dedup, span)? {
+                UnionLowered::Single(single) => return Some(single),
+                UnionLowered::Adt(adt, _) => {
+                    let args = self.args_id(&[], span)?;
+                    TyKind::Adt { adt, args }
+                }
+            },
             TyData::ErrorUnion { ok, err } => TyKind::ErrorUnion {
                 ok: self.lower_ty(ok, span)?,
                 err: self.lower_ty(err, span)?,
             },
-            TyData::FnPtr { params, result } => {
+            TyData::FnPtr { params, result, .. } => {
                 let mut ps = Vec::with_capacity(params.len());
                 for p in params {
                     ps.push(self.lower_ty(p, span)?);

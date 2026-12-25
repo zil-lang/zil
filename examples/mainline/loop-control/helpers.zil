@@ -1,5 +1,5 @@
 extern "C" fn putchar(value: i32) -> i32;
-pub fn emit(value: i32) { unsafe { putchar(value); } }
+pub fn emit(value: i32) { trust { putchar(value); } }
 
 struct Iteration { code: i32, }
 impl Drop for Iteration { fn drop(self~) { emit(self.code); } }

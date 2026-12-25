@@ -1,5 +1,5 @@
 struct Holder<@a>{pointer:i32^a,}
-fn make<@a>(pointer:i32^a)->Holder<@a>{return Holder::<@a>{pointer:pointer};}
+fn make<@a>(pointer:i32^a)->Holder<@a>{return Holder.<@a>{pointer:pointer};}
 fn exchange<@a>(holder:Holder<@a>~,next:i32^a)->i32{
  let previous=move_out(holder.pointer);
  holder.pointer=next;

@@ -4,11 +4,11 @@ pub enum Error { Failed, }
 
 pub struct Mark { code:i32, }
 impl Drop for Mark {
-    fn drop(self~) { unsafe { putchar(self.code); } }
+    fn drop(self~) { trust { putchar(self.code); } }
 }
 
 pub fn marker(code:i32)->Mark => Mark { code:code };
-pub fn emit(code:i32) { unsafe { putchar(code); } }
+pub fn emit(code:i32) { trust { putchar(code); } }
 
 pub struct Item {
     lead:u8,

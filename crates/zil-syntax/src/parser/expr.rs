@@ -1,17 +1,38 @@
 use super::*;
 use crate::syntax_table::{Fixity, InfixKind, NodeForm, entry, infix_form, migration_hint};
 
-type BracketSlice = (Option<Box<Expr>>, Option<Box<Expr>>, bool);
+enum BracketSpec {
+    Index(Box<Expr>),
+    Slice {
+        start: Option<Box<Expr>>,
+        end: Option<Box<Expr>>,
+        inclusive: bool,
+    },
+}
 
 impl Parser<'_> {
     pub(super) fn expr(&mut self, record: bool) -> P<Expr> {
         self.nested(|p| {
             let outer = std::mem::replace(&mut p.type_const_expression, false);
+            let outer_guard = std::mem::replace(&mut p.in_arm_guard, false);
             let result = if p.closure_ahead() {
                 p.closure()
             } else {
                 p.pratt(0, record)
             };
+            p.in_arm_guard = outer_guard;
+            p.type_const_expression = outer;
+            result
+        })
+    }
+    /// Parse an expression where a top-level `=>` belongs to an enclosing arm
+    /// (`match` guard or `select` candidate), while nested closures inside calls/parens still parse normally.
+    pub(super) fn expr_no_closure(&mut self, record: bool) -> P<Expr> {
+        self.nested(|p| {
+            let outer = std::mem::replace(&mut p.type_const_expression, false);
+            let outer_guard = std::mem::replace(&mut p.in_arm_guard, true);
+            let result = p.pratt(0, record);
+            p.in_arm_guard = outer_guard;
             p.type_const_expression = outer;
             result
         })
@@ -168,7 +189,7 @@ impl Parser<'_> {
                 let start = p.peek().span;
                 let pattern = p.pattern()?;
                 let guard = if p.eat_word("if") {
-                    Some(p.expr(false)?)
+                    Some(p.expr_no_closure(false)?)
                 } else {
                     None
                 };
@@ -285,6 +306,14 @@ impl Parser<'_> {
             {
                 break;
             }
+            if !self.allow_range_infix
+                && matches!(
+                    token.kind,
+                    TokenKind::Symbol(Symbol::DotDot | Symbol::DotDotEq)
+                )
+            {
+                break;
+            }
             if token.kind == TokenKind::Symbol(Symbol::Caret) {
                 if let Some(next) = self.tokens.get(self.pos + 1)
                     && next.kind == TokenKind::Symbol(Symbol::Eq)
@@ -350,7 +379,7 @@ impl Parser<'_> {
             }
             self.bump();
             self.newlines();
-            if matches!(op, InfixKind::Pipeline) && self.closure_ahead() {
+            if matches!(op, InfixKind::Pipeline) && !self.in_arm_guard && self.closure_ahead() {
                 return self.fail(
                     "E-PARSE-PIPE-LAMBDA",
                     "a pipeline lambda target must be parenthesized",
@@ -453,7 +482,7 @@ impl Parser<'_> {
         }
         if tok.kind == TokenKind::Identifier {
             let word = self.text(&tok);
-            if matches!(word, "if" | "while" | "for" | "loop" | "unsafe") {
+            if matches!(word, "if" | "while" | "for" | "loop" | "trust" | "unsafe") {
                 return true;
             }
             if word == "sync"
@@ -523,11 +552,14 @@ impl Parser<'_> {
                 Symbol::Pipe
                 | Symbol::QuestionDot
                 | Symbol::QuestionLBracket
+                | Symbol::QuestionLParen
+                | Symbol::DotLt
+                | Symbol::ColonGt
                 | Symbol::DotStar
                 | Symbol::DotCaretAmp
-                | Symbol::DotTildeAmp
-                | Symbol::ColonColon,
+                | Symbol::DotTildeAmp,
             ) => true,
+            TokenKind::Symbol(Symbol::ColonColon) if self.legacy_09_compat => true,
             TokenKind::Identifier if self.text(&tok) == "match" => true,
             TokenKind::Symbol(Symbol::Dot) => {
                 let next = self.tokens.get(self.pos + 1).map(|t| t.kind);
@@ -650,7 +682,16 @@ impl Parser<'_> {
                 label: None,
                 body: self.block()?,
             }
+        } else if self.eat_word("trust") {
+            self.newlines();
+            ExprKind::Unsafe(self.block()?)
         } else if self.eat_word("unsafe") {
+            if !self.legacy_09_compat {
+                return self.fail(
+                    "E-PARSE-LEGACY-UNSAFE",
+                    "`unsafe { ... }` has been replaced by `trust { ... }` (run `zil fix` to migrate)",
+                );
+            }
             self.newlines();
             ExprKind::Unsafe(self.block()?)
         } else if self.eat(Symbol::At) {
@@ -758,7 +799,7 @@ impl Parser<'_> {
                 let pattern = p.pattern()?;
                 p.expect(Symbol::Eq)?;
                 p.newlines();
-                let candidate = p.expr(false)?;
+                let candidate = p.expr_no_closure(false)?;
                 p.expect(Symbol::FatArrow)?;
                 p.newlines();
                 let handler = p.parse_arm_expr()?;
@@ -807,18 +848,29 @@ impl Parser<'_> {
         let kind = if self.eat(Symbol::LParen) {
             return self.parenthesized(start);
         } else if self.eat(Symbol::LBracket) {
-            let values = self.scoped(true, |p| {
-                let mut values = Vec::new();
-                while !p.at(Symbol::RBracket) {
-                    values.push(p.expr(true)?);
-                    if !p.eat(Symbol::Comma) {
+            self.scoped(true, |p| {
+                if p.eat(Symbol::RBracket) {
+                    return Ok(ExprKind::Array(Vec::new()));
+                }
+                let first = p.expr(true)?;
+                if p.eat(Symbol::Semicolon) {
+                    let length = p.expr(true)?;
+                    p.expect(Symbol::RBracket)?;
+                    return Ok(ExprKind::ArrayRepeat {
+                        value: Box::new(first),
+                        length: Box::new(length),
+                    });
+                }
+                let mut values = vec![first];
+                while p.eat(Symbol::Comma) {
+                    if p.at(Symbol::RBracket) {
                         break;
                     }
+                    values.push(p.expr(true)?);
                 }
                 p.expect(Symbol::RBracket)?;
-                Ok(values)
-            })?;
-            ExprKind::Array(values)
+                Ok(ExprKind::Array(values))
+            })?
         } else if self.at(Symbol::LBrace) && record {
             if self.legacy_09_compat && self.looks_like_legacy_context_record() {
                 return self.record(None);
@@ -839,6 +891,7 @@ impl Parser<'_> {
             || self.at_word("while")
             || self.at_word("for")
             || self.at_word("loop")
+            || self.at_word("trust")
             || self.at_word("unsafe")
         {
             return self.parse_block_primary();
@@ -1097,22 +1150,71 @@ impl Parser<'_> {
             Ok(values)
         })
     }
-    fn parse_bracket_index_or_slice(&mut self) -> P<BracketSlice> {
-        let above_range = entry(NodeForm::Range).precedence + 1;
+    fn parse_bracket_index_or_slice(&mut self) -> P<BracketSpec> {
         self.scoped(true, |p| {
-            let first = if p.at(Symbol::DotDot) {
-                None
-            } else {
-                Some(Box::new(p.pratt(above_range, true)?))
-            };
-            let slice = p.eat(Symbol::DotDot);
-            let second = if slice && !p.at(Symbol::RBracket) {
-                Some(Box::new(p.pratt(above_range, true)?))
-            } else {
-                None
-            };
+            if p.eat(Symbol::DotDot) {
+                let end = if !p.at(Symbol::RBracket) {
+                    Some(Box::new(p.expr(true)?))
+                } else {
+                    None
+                };
+                p.expect(Symbol::RBracket)?;
+                return Ok(BracketSpec::Slice {
+                    start: None,
+                    end,
+                    inclusive: false,
+                });
+            }
+            if p.eat(Symbol::DotDotEq) {
+                if p.at(Symbol::RBracket) {
+                    return p.fail(
+                        "E-PARSE-SLICE",
+                        "inclusive slice range `..=` requires an upper bound",
+                    );
+                }
+                let end = Some(Box::new(p.expr(true)?));
+                p.expect(Symbol::RBracket)?;
+                return Ok(BracketSpec::Slice {
+                    start: None,
+                    end,
+                    inclusive: true,
+                });
+            }
+            let saved_range = p.allow_range_infix;
+            p.allow_range_infix = false;
+            let first = p.expr(true);
+            p.allow_range_infix = saved_range;
+            let first = first?;
+            if p.eat(Symbol::DotDot) {
+                let end = if !p.at(Symbol::RBracket) {
+                    Some(Box::new(p.expr(true)?))
+                } else {
+                    None
+                };
+                p.expect(Symbol::RBracket)?;
+                return Ok(BracketSpec::Slice {
+                    start: Some(Box::new(first)),
+                    end,
+                    inclusive: false,
+                });
+            }
+            if p.eat(Symbol::DotDotEq) {
+                if p.at(Symbol::RBracket) {
+                    return p.fail(
+                        "E-PARSE-SLICE",
+                        "inclusive slice range `..=` requires an upper bound",
+                    );
+                }
+                let end = Some(Box::new(p.expr(true)?));
+                p.expect(Symbol::RBracket)?;
+                return Ok(BracketSpec::Slice {
+                    start: Some(Box::new(first)),
+                    end,
+                    inclusive: true,
+                });
+            }
             p.expect(Symbol::RBracket)?;
-            Ok((first, second, slice))
+            Ok(BracketSpec::Index(Box::new(first)))
         })
     }
     fn optional_chain(&mut self, base: Expr) -> P<Expr> {
@@ -1148,41 +1250,82 @@ impl Parser<'_> {
                     span: self.span_from(step_start),
                 }
             } else if self.eat(Symbol::QuestionLBracket) {
-                let index = self.scoped(true, |p| {
-                    let idx = p.expr(true)?;
-                    p.expect(Symbol::RBracket)?;
-                    Ok(idx)
-                })?;
-                ChainStep::Index {
-                    index: Box::new(index),
-                    optional: true,
-                    span: self.span_from(step_start),
+                match self.parse_bracket_index_or_slice()? {
+                    BracketSpec::Index(index) => ChainStep::Index {
+                        index,
+                        optional: true,
+                        span: self.span_from(step_start),
+                    },
+                    BracketSpec::Slice {
+                        start,
+                        end,
+                        inclusive,
+                    } => ChainStep::Slice {
+                        start,
+                        end,
+                        inclusive,
+                        optional: true,
+                        span: self.span_from(step_start),
+                    },
                 }
             } else if self.eat(Symbol::LBracket) {
-                let (first, second, slice) = self.parse_bracket_index_or_slice()?;
-                if slice {
-                    ChainStep::Slice {
-                        start: first,
-                        end: second,
-                        span: self.span_from(step_start),
-                    }
-                } else {
-                    ChainStep::Index {
-                        index: first.expect("non-slice index"),
+                match self.parse_bracket_index_or_slice()? {
+                    BracketSpec::Index(index) => ChainStep::Index {
+                        index,
                         optional: false,
                         span: self.span_from(step_start),
-                    }
+                    },
+                    BracketSpec::Slice {
+                        start,
+                        end,
+                        inclusive,
+                    } => ChainStep::Slice {
+                        start,
+                        end,
+                        inclusive,
+                        optional: false,
+                        span: self.span_from(step_start),
+                    },
+                }
+            } else if self.eat(Symbol::QuestionLParen) {
+                let arguments = self.parse_call_args()?;
+                ChainStep::Call {
+                    arguments,
+                    optional: true,
+                    span: self.span_from(step_start),
                 }
             } else if self.eat(Symbol::LParen) {
                 let arguments = self.parse_call_args()?;
                 ChainStep::Call {
                     arguments,
+                    optional: false,
                     span: self.span_from(step_start),
                 }
-            } else if self.eat(Symbol::ColonColon) {
-                let arguments = self.type_args()?;
+            } else if self.eat(Symbol::DotLt) {
+                let arguments = self.type_args_after_lt()?;
                 ChainStep::TypeApply {
                     arguments,
+                    span: self.span_from(step_start),
+                }
+            } else if self.at(Symbol::ColonColon) {
+                if self.legacy_09_compat {
+                    self.bump();
+                    let arguments = self.type_args()?;
+                    ChainStep::TypeApply {
+                        arguments,
+                        span: self.span_from(step_start),
+                    }
+                } else {
+                    return self.fail(
+                        "E-PARSE-LEGACY-TURBOFISH",
+                        "explicit generic application `::<T>` has been replaced by `.<T>` (run `zil fix` to migrate)",
+                    );
+                }
+            } else if self.eat(Symbol::ColonGt) {
+                let (target, target_span) = self.parse_numeric_cast_target()?;
+                ChainStep::NumericCast {
+                    target,
+                    target_span,
                     span: self.span_from(step_start),
                 }
             } else if self.peek().kind == TokenKind::Symbol(Symbol::Bang)
@@ -1227,7 +1370,7 @@ impl Parser<'_> {
             {
                 self.bump();
                 let sigil_end = self.last.end;
-                let scope = self.adjacent_scope_ref(sigil_end)?;
+                let scope = self.adjacent_single_scope_ref(sigil_end)?;
                 ChainStep::Place {
                     scope,
                     span: self.span_from(step_start),
@@ -1247,6 +1390,34 @@ impl Parser<'_> {
             span: self.span_from(start),
         })
     }
+    fn parse_numeric_cast_target(&mut self) -> P<(String, Span)> {
+        let tok = self.peek().clone();
+        if tok.kind == TokenKind::Identifier {
+            let name = self.text(&tok);
+            if matches!(
+                name,
+                "i8" | "i16"
+                    | "i32"
+                    | "i64"
+                    | "isize"
+                    | "u8"
+                    | "u16"
+                    | "u32"
+                    | "u64"
+                    | "usize"
+                    | "f32"
+                    | "f64"
+            ) {
+                let owned = name.to_owned();
+                self.bump();
+                return Ok((owned, tok.span));
+            }
+        }
+        self.fail(
+            "E-PARSE-NUMERIC-CAST",
+            "checked numeric cast `:>` target must be a single built-in numeric type name (i8..isize, u8..usize, f32, f64)",
+        )
+    }
     pub(super) fn postfix(&mut self, mut object: Expr, record: bool) -> P<Expr> {
         let mut chain_depth = 0usize;
         loop {
@@ -1259,7 +1430,10 @@ impl Parser<'_> {
                 ));
                 return Err(());
             }
-            if self.at(Symbol::QuestionDot) || self.at(Symbol::QuestionLBracket) {
+            if self.at(Symbol::QuestionDot)
+                || self.at(Symbol::QuestionLBracket)
+                || self.at(Symbol::QuestionLParen)
+            {
                 return self.optional_chain(object);
             }
             let start = object.span;
@@ -1306,16 +1480,37 @@ impl Parser<'_> {
             {
                 self.bump();
                 let sigil_end = self.last.end;
-                let scope = self.adjacent_scope_ref(sigil_end)?;
+                let scope = self.adjacent_single_scope_ref(sigil_end)?;
                 ExprKind::Place {
                     expr: Box::new(object),
                     scope,
                 }
-            } else if self.eat(Symbol::ColonColon) {
-                let arguments = self.type_args()?;
+            } else if self.eat(Symbol::DotLt) {
+                let arguments = self.type_args_after_lt()?;
                 ExprKind::TypeApply {
                     callee: Box::new(object),
                     arguments,
+                }
+            } else if self.at(Symbol::ColonColon) {
+                if self.legacy_09_compat {
+                    self.bump();
+                    let arguments = self.type_args()?;
+                    ExprKind::TypeApply {
+                        callee: Box::new(object),
+                        arguments,
+                    }
+                } else {
+                    return self.fail(
+                        "E-PARSE-LEGACY-TURBOFISH",
+                        "explicit generic application `::<T>` has been replaced by `.<T>` (run `zil fix` to migrate)",
+                    );
+                }
+            } else if self.eat(Symbol::ColonGt) {
+                let (target, target_span) = self.parse_numeric_cast_target()?;
+                ExprKind::NumericCast {
+                    expr: Box::new(object),
+                    target,
+                    target_span,
                 }
             } else if self.eat(Symbol::LParen) {
                 let arguments = self.parse_call_args()?;
@@ -1324,18 +1519,21 @@ impl Parser<'_> {
                     arguments,
                 }
             } else if self.eat(Symbol::LBracket) {
-                let (first, second, slice) = self.parse_bracket_index_or_slice()?;
-                if slice {
-                    ExprKind::Slice {
+                match self.parse_bracket_index_or_slice()? {
+                    BracketSpec::Slice {
+                        start,
+                        end,
+                        inclusive,
+                    } => ExprKind::Slice {
                         object: Box::new(object),
-                        start: first,
-                        end: second,
-                    }
-                } else {
-                    ExprKind::Index {
+                        start,
+                        end,
+                        inclusive,
+                    },
+                    BracketSpec::Index(index) => ExprKind::Index {
                         object: Box::new(object),
-                        index: first.expect("non-slice index is parsed"),
-                    }
+                        index,
+                    },
                 }
             } else if self.peek().kind == TokenKind::Symbol(Symbol::Bang)
                 && self.peek().span.start == obj_end
@@ -1356,9 +1554,16 @@ impl Parser<'_> {
                     expr: Box::new(object),
                 }
             } else if self.at(Symbol::Question) {
-                let hint = migration_hint(NodeForm::Propagate)
-                    .unwrap_or("propagation `x?` has been replaced by `x!`");
-                return self.fail("E-PARSE-LEGACY-TRY", hint);
+                if self.legacy_09_compat {
+                    self.bump();
+                    ExprKind::Propagate {
+                        expr: Box::new(object),
+                    }
+                } else {
+                    let hint = migration_hint(NodeForm::Propagate)
+                        .unwrap_or("propagation `x?` has been replaced by `x!`");
+                    return self.fail("E-PARSE-LEGACY-TRY", hint);
+                }
             } else if record && self.at(Symbol::LBrace) && value_type_path(&object) {
                 object = self.record(Some(object))?;
                 continue;

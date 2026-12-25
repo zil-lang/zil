@@ -13,7 +13,7 @@ fn callbacknative(value:isize)->isize{return value;}
 fn result()->i32 {
     if remaining_scalars()!=0{return 5;}
     var n=Numbers{a:-128i8,b:-32768i16,c:4294967295u32,d:-9223372036854775808isize};
-    unsafe {
+    trust {
         if echo_signed_byte(n.a)!=n.a || echo_signed_word(n.b)!=n.b || echo_unsigned_word(n.c)!=n.c || echo_native_word(n.d)!=n.d {return 1;}
         if inspect_numbers(n.^&)!=0 {return 2;}
         mutate_numbers(n.~&);
@@ -39,7 +39,7 @@ fn callback_f32(value:f32)->f32{return value;}
 fn callback_f64(value:f64)->f64{return value;}
 fn remaining_scalars()->i32 {
     var n=WideNumbers{a:18446744073709551615u64,b:18446744073709551615usize,c:-1.25f32,d:3.5f64};
-    unsafe {
+    trust {
         if echo_u64(n.a)!=n.a || echo_usize(n.b)!=n.b || inspect_wide(n.^&)!=0{return 1;}
         if invoke_remaining_callbacks(c_callback(callback_u8),c_callback(callback_u8),c_callback(callback_u16),c_callback(callback_u64),c_callback(callback_usize),c_callback(callback_i32),c_callback(callback_i64),c_callback(callback_f32),c_callback(callback_f64))!=42{return 2;}
         mutate_wide(n.~&);

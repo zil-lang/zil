@@ -1,5 +1,5 @@
 extern "C" fn putchar(c:i32)->i32;
-fn emit(c:i32){unsafe{putchar(c);}}
+fn emit(c:i32){trust{putchar(c);}}
 struct Token{code:i32,value:i32,}
 impl Drop for Token{fn drop(self~) {emit(self.code);}}
 struct Leaf{owned:Token,weight:i32,}

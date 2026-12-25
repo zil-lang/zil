@@ -42,7 +42,7 @@ pub(super) fn ty_is_non_copy(items: &Items, types: &mut crate::ty::Types, ty: Ty
                     }
                 }
             }
-            TyData::Tuple(xs) | TyData::Union(xs) => {
+            TyData::Tuple(xs) | TyData::Union { members: xs, .. } => {
                 xs.iter().any(|x| walk(items, types, *x, depth + 1))
             }
             TyData::Array { element, .. } => walk(items, types, element, depth + 1),
@@ -150,6 +150,7 @@ pub(super) fn capture_place_field(expr: &Expr) -> Option<(u32, Option<u32>)> {
             | ExprKind::CellSet { .. }
             | ExprKind::CellReplace { .. }
             | ExprKind::Len(_)
+            | ExprKind::ArrayRepeat(_)
             | ExprKind::Call { .. }
             | ExprKind::ForeignCall { .. }
             | ExprKind::IndirectCall { .. }
@@ -240,6 +241,7 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
             | ExprKind::CellSet { .. }
             | ExprKind::CellReplace { .. }
             | ExprKind::Len(_)
+            | ExprKind::ArrayRepeat(_)
             | ExprKind::Call { .. }
             | ExprKind::ForeignCall { .. }
             | ExprKind::IndirectCall { .. }
@@ -319,6 +321,7 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
             | ExprKind::CellSet { .. }
             | ExprKind::CellReplace { .. }
             | ExprKind::Len(_)
+            | ExprKind::ArrayRepeat(_)
             | ExprKind::Call { .. }
             | ExprKind::ForeignCall { .. }
             | ExprKind::IndirectCall { .. }
@@ -394,6 +397,7 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
         | ExprKind::CellSet { .. }
         | ExprKind::CellReplace { .. }
         | ExprKind::Len(_)
+        | ExprKind::ArrayRepeat(_)
         | ExprKind::Call { .. }
         | ExprKind::ForeignCall { .. }
         | ExprKind::IndirectCall { .. }
@@ -579,6 +583,7 @@ pub(super) fn analyze_capture_moves(
             | ExprKind::CellSet { .. }
             | ExprKind::CellReplace { .. }
             | ExprKind::Len(_)
+            | ExprKind::ArrayRepeat(_)
             | ExprKind::Call { .. }
             | ExprKind::ForeignCall { .. }
             | ExprKind::IndirectCall { .. }
@@ -765,6 +770,7 @@ pub(super) fn analyze_capture_moves(
                 }
                 false
             }
+            ExprKind::ArrayRepeat(x) => walk_expr(ctx, x, state, res, break_uninit),
             ExprKind::Closure { captures, .. } | ExprKind::Go { captures, .. } => {
                 for c in captures {
                     if walk_expr(ctx, c, state, res, break_uninit.as_deref_mut()) {
@@ -1077,7 +1083,11 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
 
     pub(super) fn bind_pattern(pat: &ast::Pattern, scope: &mut Vec<String>) {
         match &pat.kind {
-            ast::PatternKind::Name(n) => scope.push(n.clone()),
+            ast::PatternKind::Name(n) => {
+                if n != "None" && n != "Some" {
+                    scope.push(n.clone());
+                }
+            }
             ast::PatternKind::BindRef { pattern, .. }
             | ast::PatternKind::BindSome { pattern }
             | ast::PatternKind::Deref { pattern, .. }
@@ -1113,10 +1123,12 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
             | ast::ExprKind::ReceiverMember(_)
             | ast::ExprKind::Tuple(_)
             | ast::ExprKind::Array(_)
+            | ast::ExprKind::ArrayRepeat { .. }
             | ast::ExprKind::Not { .. }
             | ast::ExprKind::Neg { .. }
             | ast::ExprKind::Borrow { .. }
             | ast::ExprKind::Deref { .. }
+            | ast::ExprKind::NumericCast { .. }
             | ast::ExprKind::Place { .. }
             | ast::ExprKind::AddrOf { .. }
             | ast::ExprKind::Propagate { .. }
@@ -1175,7 +1187,9 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
                 scan_place(object, force_move, bound, out);
                 scan_expr(index, true, force_move, bound, out);
             }
-            ast::ExprKind::Slice { object, start, end } => {
+            ast::ExprKind::Slice {
+                object, start, end, ..
+            } => {
                 scan_place(object, force_move, bound, out);
                 if let Some(s) = start {
                     scan_expr(s, true, force_move, bound, out);
@@ -1188,10 +1202,12 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
             | ast::ExprKind::ReceiverMember(_)
             | ast::ExprKind::Tuple(_)
             | ast::ExprKind::Array(_)
+            | ast::ExprKind::ArrayRepeat { .. }
             | ast::ExprKind::Not { .. }
             | ast::ExprKind::Neg { .. }
             | ast::ExprKind::Borrow { .. }
             | ast::ExprKind::Deref { .. }
+            | ast::ExprKind::NumericCast { .. }
             | ast::ExprKind::Place { .. }
             | ast::ExprKind::AddrOf { .. }
             | ast::ExprKind::Propagate { .. }
@@ -1240,10 +1256,12 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
                 | ast::ExprKind::ReceiverMember(_)
                 | ast::ExprKind::Tuple(_)
                 | ast::ExprKind::Array(_)
+                | ast::ExprKind::ArrayRepeat { .. }
                 | ast::ExprKind::Not { .. }
                 | ast::ExprKind::Neg { .. }
                 | ast::ExprKind::Borrow { .. }
                 | ast::ExprKind::Deref { .. }
+                | ast::ExprKind::NumericCast { .. }
                 | ast::ExprKind::Place { .. }
                 | ast::ExprKind::AddrOf { .. }
                 | ast::ExprKind::Propagate { .. }
@@ -1357,10 +1375,12 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
             | ast::ExprKind::Ascribed { .. }
             | ast::ExprKind::Tuple(_)
             | ast::ExprKind::Array(_)
+            | ast::ExprKind::ArrayRepeat { .. }
             | ast::ExprKind::Not { .. }
             | ast::ExprKind::Neg { .. }
             | ast::ExprKind::Borrow { .. }
             | ast::ExprKind::Deref { .. }
+            | ast::ExprKind::NumericCast { .. }
             | ast::ExprKind::Place { .. }
             | ast::ExprKind::AddrOf { .. }
             | ast::ExprKind::Propagate { .. }
@@ -1459,7 +1479,8 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
             }
             ast::ExprKind::Not { expr: operand }
             | ast::ExprKind::Neg { expr: operand }
-            | ast::ExprKind::Deref { expr: operand } => {
+            | ast::ExprKind::Deref { expr: operand }
+            | ast::ExprKind::NumericCast { expr: operand, .. } => {
                 scan_expr(operand, false, force_move, bound, out);
             }
             ast::ExprKind::Binary { left, right, .. } | ast::ExprKind::Xor { left, right } => {
@@ -1477,6 +1498,7 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
                         ast::ChainStep::Member { .. }
                         | ast::ChainStep::Propagate { .. }
                         | ast::ChainStep::Deref { .. }
+                        | ast::ChainStep::NumericCast { .. }
                         | ast::ChainStep::Borrow { .. }
                         | ast::ChainStep::AddrOf { .. }
                         | ast::ChainStep::Place { .. }
@@ -1540,10 +1562,12 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
                             | ast::ExprKind::ReceiverMember(_)
                             | ast::ExprKind::Tuple(_)
                             | ast::ExprKind::Array(_)
+                            | ast::ExprKind::ArrayRepeat { .. }
                             | ast::ExprKind::Not { .. }
                             | ast::ExprKind::Neg { .. }
                             | ast::ExprKind::Borrow { .. }
                             | ast::ExprKind::Deref { .. }
+                            | ast::ExprKind::NumericCast { .. }
                             | ast::ExprKind::Place { .. }
                             | ast::ExprKind::AddrOf { .. }
                             | ast::ExprKind::Propagate { .. }
@@ -1595,7 +1619,9 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
                 scan_place(object, force_move, bound, out);
                 scan_expr(index, true, force_move, bound, out);
             }
-            ast::ExprKind::Slice { object, start, end } => {
+            ast::ExprKind::Slice {
+                object, start, end, ..
+            } => {
                 scan_place(object, force_move, bound, out);
                 if let Some(s) = start {
                     scan_expr(s, true, force_move, bound, out);
@@ -1618,6 +1644,10 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
                 for it in items {
                     scan_expr(it, true, force_move, bound, out);
                 }
+            }
+            ast::ExprKind::ArrayRepeat { value, length } => {
+                scan_expr(value, true, force_move, bound, out);
+                scan_expr(length, true, force_move, bound, out);
             }
             ast::ExprKind::Record { ty, base, fields } => {
                 if let Some(t) = ty {

@@ -14,5 +14,5 @@ fn apply<@s>(left:Tag<@s>^)->i32{
     var g=move(p:Tag<@s>^)->i32=>{let observed=p.p.*+left.p.*;observed;state=state+1;return state;};
     return dispatch(f,g~,left);
 }
-fn setup<@s>(x:i64^s)->i32{let tag:Tag<@s>=Tag::<@s>{p:x};return apply(tag^);}
+fn setup<@s>(x:i64^s)->i32{let tag:Tag<@s>=Tag.<@s>{p:x};return apply(tag^);}
 fn main()->i32{let x:i64=21;return setup(x^);}

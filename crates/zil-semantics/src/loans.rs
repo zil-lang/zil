@@ -22,13 +22,17 @@ pub const EXTERNAL: usize = 0;
 pub enum LoanKind {
     Shared,
     Exclusive,
+    /// Two-phase receiver/callee reservation (`Rvalue::Reserve`): keeps receiver
+    /// identity pinned across argument evaluation without prematurely activating
+    /// an exclusive borrow. Never dereferenced or escaped.
+    Reserved,
 }
 
 impl LoanKind {
     /// Whether the holder may write the borrowed storage.
     pub fn writes(self) -> bool {
         match self {
-            LoanKind::Shared => false,
+            LoanKind::Shared | LoanKind::Reserved => false,
             LoanKind::Exclusive => true,
         }
     }
@@ -81,6 +85,14 @@ pub struct Loan {
     /// When this loan borrows through a `ScopePtr` (`h.f^`/`h.f~`/`h.*^`/`h.*~`),
     /// records the `(type, field_path, ptr_local)` metadata for `(scope, type, field)` conflict checks.
     pub scope_slot: Option<ScopeSlotLoan>,
+    /// True iff `kind == LoanKind::Reserved` and `place` holds a reference or scope
+    /// handle (`Ref` / `ScopePtr`). Accesses strictly behind an extra deref only read
+    /// this pointer slot and cannot overwrite/rebind it.
+    pub is_ref_slot_reserve: bool,
+    /// True iff this exclusive borrow temp is consumed solely as `args[0]` of a
+    /// `PoolPut` / `PoolRemove` / `PoolGet` intrinsic (mutating internal pool slots
+    /// without overwriting or replacing the `Pool` instance slot itself).
+    pub is_pool_mut_intrinsic_arg0: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +101,8 @@ pub struct LoanTable {
     region_count: u32,
     loans: Vec<Option<Loan>>,
     by_origin: std::collections::HashMap<OpLocation, usize>,
+    // Trailing pseudo-loans mark task-returned keys without keeping the pool borrowed.
+    task_keys: Vec<OpLocation>,
     /// Per-local bitset of loan ids whose `place.root == PlaceRoot::Local(l)`.
     loans_by_local: Vec<BitSet>,
     /// Per-local bitset of anchored loan ids whose `place.root == PlaceRoot::Local(l)`.
@@ -124,71 +138,215 @@ pub fn effective_receiver_fields(sigs: &Sigs<'_>, callee: FnId) -> Option<Vec<Fi
         .and_then(|s| s.receiver_fields.clone())
 }
 
-fn local_used_only_as_call_arg0(
-    body: &Body,
-    block_idx: usize,
-    def_inst_idx: usize,
-    tmp: Local,
-) -> Option<FnId> {
-    let mut target_fn: Option<FnId> = None;
-    for (bi, b) in body.blocks.iter().enumerate() {
-        for (ii, inst) in b.instructions.iter().enumerate() {
-            if bi == block_idx && ii == def_inst_idx {
-                continue;
+#[derive(Clone, Copy, Default)]
+enum ReceiverUse {
+    #[default]
+    Other,
+    Direct(FnId),
+    Pool,
+    Pin {
+        keeps: usize,
+        last: (usize, usize),
+    },
+}
+
+/// Index the uses of automatic receiver temporaries once per body.
+/// Counts include definitions, projected uses, indices and return-edge writes.
+pub struct ReceiverUses(Vec<(usize, ReceiverUse)>);
+
+impl ReceiverUses {
+    pub fn new(body: &Body) -> Self {
+        use zil_ir::body::IntrinsicOp;
+        let mut slots = vec![(0, ReceiverUse::Other); body.locals.len()];
+        let mut copies = Vec::new();
+        let count = |slots: &mut [(usize, ReceiverUse)], p: &Place| {
+            if let PlaceRoot::Local(l) = p.root
+                && let Some((n, _)) = slots.get_mut(l.index())
+            {
+                *n += 1;
             }
-            if matches!(
-                inst.kind,
-                InstructionKind::StorageLive(l) | InstructionKind::StorageDead(l) if l == tmp
-            ) {
-                continue;
-            }
-            for acc in inst.kind.accesses() {
-                if acc.place.root == PlaceRoot::Local(tmp) {
-                    return None;
+        };
+        for (bi, block) in body.blocks.iter().enumerate() {
+            for (ii, inst) in block.instructions.iter().enumerate() {
+                for access in inst.kind.accesses() {
+                    count(&mut slots, &access.place);
                 }
-            }
-        }
-        let mut matched_call = false;
-        if let Terminator::Call {
-            callee: Callee::Direct(fid),
-            args,
-            dest: call_dest,
-            ..
-        } = &b.terminator
-            && matches!(
-                args.first(),
-                Some(Operand::Copy(p) | Operand::Move(p)) if p.as_local() == Some(tmp)
-            )
-        {
-            if target_fn.is_some() || call_dest.root == PlaceRoot::Local(tmp) {
-                return None;
-            }
-            for arg in args.iter().skip(1) {
-                if let Operand::Copy(p) | Operand::Move(p) = arg
-                    && p.root == PlaceRoot::Local(tmp)
+                let InstructionKind::Assign { dest, value } = &inst.kind else {
+                    continue;
+                };
+                let Some(d) = dest
+                    .as_local()
+                    .filter(|l| l.index() >= body.param_count as usize && l.index() < slots.len())
+                else {
+                    continue;
+                };
+                if matches!(value, Rvalue::Reserve { .. }) {
+                    slots[d.index()].1 = ReceiverUse::Pin {
+                        keeps: 0,
+                        last: (0, 0),
+                    };
+                } else if let Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) = value
+                    && let Some(pin) = src.as_local()
+                    && pin != d
                 {
-                    return None;
+                    copies.push((pin, d, (bi, ii)));
                 }
             }
-            target_fn = Some(*fid);
-            matched_call = true;
-        }
-        if !matched_call {
-            for acc in b.terminator.accesses() {
-                if acc.place.root == PlaceRoot::Local(tmp) {
-                    return None;
+            let term = &block.terminator;
+            for access in term.accesses() {
+                count(&mut slots, &access.place);
+            }
+            for (kind, _) in term.edges() {
+                for access in term.edge_accesses(kind) {
+                    count(&mut slots, &access.place);
                 }
             }
+            if let Terminator::Call {
+                callee, args, dest, ..
+            } = term
+                && let Some(Operand::Copy(p) | Operand::Move(p)) = args.first()
+                && let Some(l) = p.as_local()
+                && let Some((_, usage)) = slots.get_mut(l.index())
+                && dest.root != p.root
+                && !matches!(usage, ReceiverUse::Pin { .. })
+            {
+                *usage = match callee {
+                    Callee::Direct(fid) => ReceiverUse::Direct(*fid),
+                    Callee::Intrinsic(
+                        IntrinsicOp::PoolPut
+                        | IntrinsicOp::PoolRemove
+                        | IntrinsicOp::PoolGet { .. },
+                    ) => ReceiverUse::Pool,
+                    Callee::Indirect(_)
+                    | Callee::Closure { .. }
+                    | Callee::DynSlot { .. }
+                    | Callee::Foreign(_)
+                    | Callee::Intrinsic(_) => ReceiverUse::Other,
+                };
+            }
         }
-        for (kind, _) in b.terminator.edges() {
-            for acc in b.terminator.edge_accesses(kind) {
-                if acc.place.root == PlaceRoot::Local(tmp) {
+        // A keep only extends liveness if its destination is never read or reassigned.
+        for (pin, dest, loc) in copies {
+            if slots[dest.index()].0 == 1
+                && let Some((_, ReceiverUse::Pin { keeps, last })) = slots.get_mut(pin.index())
+            {
+                *keeps += 1;
+                *last = loc;
+            }
+        }
+        Self(slots)
+    }
+
+    pub fn is_ghost(&self, pin: Local) -> bool {
+        matches!(self.0.get(pin.index()), Some((n, ReceiverUse::Pin { keeps, .. })) if *n == keeps + 1)
+    }
+
+    fn unique_keep(&self, pin: Local) -> Option<(usize, usize)> {
+        match self.0.get(pin.index()) {
+            Some((2, ReceiverUse::Pin { keeps: 1, last })) => Some(*last),
+            _ => None,
+        }
+    }
+
+    fn call_arg0(&self, tmp: Local) -> Option<FnId> {
+        match self.0.get(tmp.index()) {
+            Some((2, ReceiverUse::Direct(fid))) => Some(*fid),
+            _ => None,
+        }
+    }
+
+    fn pool_arg0(&self, tmp: Local) -> bool {
+        matches!(self.0.get(tmp.index()), Some((2, ReceiverUse::Pool)))
+    }
+}
+
+// A captured reference can inherit a method footprint only if nothing else observes it.
+pub(super) fn forwarded_receiver(body: &Body) -> Option<(u32, FnId)> {
+    body.closure?;
+    let uses = std::cell::LazyCell::new(|| ReceiverUses::new(body));
+    let mut receiver = None;
+    for block in &body.blocks {
+        for inst in &block.instructions {
+            if let InstructionKind::Assign {
+                dest,
+                value: Rvalue::Use(Operand::Move(src)),
+            } = &inst.kind
+                && src.projections.is_empty()
+                && let PlaceRoot::Capture(ci) = src.root
+                && let Some(fid) = dest.as_local().and_then(|temp| uses.call_arg0(temp))
+            {
+                if receiver.is_some() {
                     return None;
                 }
+                receiver = Some((ci, fid));
             }
         }
     }
-    target_fn
+    let (ci, fid) = receiver?;
+    let mut count = 0;
+    for block in &body.blocks {
+        let term = &block.terminator;
+        count += block
+            .instructions
+            .iter()
+            .flat_map(|inst| inst.kind.accesses())
+            .chain(term.accesses())
+            .chain(
+                term.edges()
+                    .into_iter()
+                    .flat_map(|(edge, _)| term.edge_accesses(edge)),
+            )
+            .filter(|a| a.place.root == PlaceRoot::Capture(ci))
+            .count();
+    }
+    (count == 1).then_some((ci, fid))
+}
+
+fn task_receiver(
+    block: &zil_ir::body::Block,
+    sigs: &Sigs<'_>,
+    uses: &ReceiverUses,
+) -> Option<(Local, FnId)> {
+    use zil_ir::body::{AggregateKind, IntrinsicOp};
+    let Terminator::Call {
+        callee: Callee::Intrinsic(IntrinsicOp::GoSpawn | IntrinsicOp::TaskReserveStart),
+        args,
+        ..
+    } = &block.terminator
+    else {
+        return None;
+    };
+    let Operand::Move(task) = args.last()? else {
+        return None;
+    };
+    let single_use = |p: &Place| {
+        p.as_local()
+            .filter(|l| matches!(uses.0.get(l.index()), Some((2, _))))
+    };
+    single_use(task)?;
+    for inst in &block.instructions {
+        if let InstructionKind::Assign {
+            dest,
+            value:
+                Rvalue::Aggregate {
+                    kind: AggregateKind::Closure { def, .. },
+                    operands,
+                },
+        } = &inst.kind
+            && dest == task
+        {
+            let (ci, fid) = sigs
+                .return_summaries?
+                .iter()
+                .find(|s| s.closure == Some(*def))?
+                .forwarded_receiver?;
+            let Operand::Move(p) = operands.get(ci as usize)? else {
+                return None;
+            };
+            return Some((single_use(p)?, fid));
+        }
+    }
+    None
 }
 
 /// Extracts `ScopeSlotLoan` metadata when `place` dereferences a `TyKind::ScopePtr`.
@@ -266,8 +424,29 @@ impl LoanTable {
             region_count = region_count.max(r + 1);
         }
         let mut loans = vec![None; 1 + region_count as usize];
+        let mut task_keys = Vec::new();
+        let mut reservations = Vec::new();
+        let mut activations = std::collections::HashMap::new();
         let cx = body.cx(tys);
+        let uses = std::cell::LazyCell::new(|| ReceiverUses::new(body));
         for (b, block) in body.blocks.iter().enumerate() {
+            if let Terminator::Call {
+                callee: Callee::Intrinsic(zil_ir::body::IntrinsicOp::TaskWait),
+                dest,
+                ..
+            } = &block.terminator
+                && let Ok(t) = type_place(dest, &cx)
+                && matches!(
+                    tys.get(t.ty()),
+                    Some(TyKind::Opaque(zil_ir::body::OpaqueTy::PoolKey { .. }))
+                )
+            {
+                task_keys.push(OpLocation {
+                    block: zil_ir::body::BlockId::from_index(b),
+                    instruction: None,
+                });
+            }
+            let forwarded = std::cell::LazyCell::new(|| task_receiver(block, sigs, &uses));
             for (i, inst) in block.instructions.iter().enumerate() {
                 let (dest_place, value) = match &inst.kind {
                     InstructionKind::Assign { dest, value } => (dest, value),
@@ -300,6 +479,18 @@ impl LoanTable {
                             Mutability::Exclusive => LoanKind::Exclusive,
                         },
                     ),
+                    Rvalue::Reserve { place, .. } => {
+                        let valid_ghost =
+                            dest_place.as_local().is_some_and(|pin| uses.is_ghost(pin));
+                        (
+                            place,
+                            if valid_ghost {
+                                LoanKind::Reserved
+                            } else {
+                                LoanKind::Shared
+                            },
+                        )
+                    }
                     Rvalue::Use(_)
                     | Rvalue::AddrOf { .. }
                     | Rvalue::PtrCast { .. }
@@ -360,9 +551,32 @@ impl LoanTable {
                         }
                     });
                 let scope_slot = extract_scope_slot(place, &cx, tys);
+                let is_ref_slot_reserve = kind == LoanKind::Reserved
+                    && place_ty.is_some_and(|pt| {
+                        matches!(
+                            tys.get(pt),
+                            Some(TyKind::Ref { .. } | TyKind::ScopePtr { .. })
+                        )
+                    });
+                let is_pool_mut_intrinsic_arg0 =
+                    matches!(
+                        value,
+                        Rvalue::Ref {
+                            mutability: Mutability::Exclusive,
+                            ..
+                        }
+                    ) && dest_place.as_local().is_some_and(|tmp| uses.pool_arg0(tmp));
+                let via_task = if kind == LoanKind::Exclusive && matches!(value, Rvalue::Ref { .. })
+                {
+                    forwarded
+                        .filter(|(tmp, _)| Some(*tmp) == dest_place.as_local())
+                        .map(|(_, fid)| fid)
+                } else {
+                    None
+                };
                 let field_mask = if matches!(value, Rvalue::Ref { .. })
                     && let Some(tmp) = dest_place.as_local()
-                    && let Some(fid) = local_used_only_as_call_arg0(body, b, i, tmp)
+                    && let Some(fid) = via_task.or_else(|| uses.call_arg0(tmp))
                     && let Some(pt) = place_ty
                     && let Some(&TyKind::Adt { adt, args }) = tys.get(pt)
                     && tys.adt(adt).kind == AdtKind::Record
@@ -391,6 +605,24 @@ impl LoanTable {
                 } else {
                     None
                 };
+                if kind == LoanKind::Reserved
+                    && let Some(pin) = dest_place.as_local()
+                    && let Some((block, keep)) = uses.unique_keep(pin)
+                {
+                    reservations.push((loans.len(), block, keep));
+                }
+                if kind == LoanKind::Exclusive
+                    && let Some(fields) = field_mask.as_ref().filter(|fields| !fields.is_empty())
+                    && (via_task.is_some()
+                        || matches!(&block.terminator, Terminator::Call { callee: Callee::Direct(_), args, .. }
+                        if matches!(args.first(), Some(Operand::Copy(p) | Operand::Move(p)) if p == dest_place)))
+                {
+                    let reserved: Vec<_> = fields
+                        .iter()
+                        .map(|&(f, _)| (f, LoanKind::Reserved))
+                        .collect();
+                    activations.insert(b, (i, loans.len(), reserved));
+                }
                 loans.push(Some(Loan {
                     origin: OpLocation {
                         block: zil_ir::body::BlockId::from_index(b),
@@ -403,15 +635,34 @@ impl LoanTable {
                     is_store_borrow: false,
                     proven_unique_owner,
                     deref_region,
-                    field_mask,
+                    // The task itself retains the entire borrow until completion.
+                    field_mask: if via_task.is_some() { None } else { field_mask },
                     scope_slot,
+                    is_ref_slot_reserve,
+                    is_pool_mut_intrinsic_arg0,
                 }));
             }
         }
+        // Only inherit the footprint of a later activation on the identical receiver.
+        for (pin, block, keep) in reservations {
+            if let Some((activation, id, fields)) = activations.get(&block)
+                && keep < *activation
+                && let Some(active) = &loans[*id]
+                && loans[pin].as_ref().is_some_and(|r| r.place == active.place)
+                && let Some(reservation) = &mut loans[pin]
+            {
+                reservation.field_mask = Some(fields.clone());
+            }
+        }
+        let first_key = loans.len();
+        loans.resize(first_key + task_keys.len(), None);
         let loan_len = loans.len();
         let mut by_origin = std::collections::HashMap::with_capacity(
             loan_len.saturating_sub(1 + region_count as usize),
         );
+        for (i, &origin) in task_keys.iter().enumerate() {
+            by_origin.insert(origin, first_key + i);
+        }
         let mut loans_by_local = vec![BitSet::new(loan_len); body.locals.len()];
         let mut anchored_loans_by_local = vec![BitSet::new(loan_len); body.locals.len()];
         let mut scope_slot_loans = BitSet::new(loan_len);
@@ -452,6 +703,7 @@ impl LoanTable {
             region_count,
             loans,
             by_origin,
+            task_keys,
             loans_by_local,
             anchored_loans_by_local,
             loans_by_capture,
@@ -506,7 +758,14 @@ impl LoanTable {
             LoanOrigin::At(at) => self.by_origin.get(&at).copied(),
         }
     }
+    pub(crate) fn task_key_origin(&self, id: usize) -> Option<OpLocation> {
+        let i = id.checked_sub(self.loans.len() - self.task_keys.len())?;
+        self.task_keys.get(i).copied()
+    }
     pub fn origin(&self, id: usize) -> LoanOrigin {
+        if let Some(at) = self.task_key_origin(id) {
+            return LoanOrigin::At(at);
+        }
         if let Some(r) = self.loan_region(id) {
             return LoanOrigin::Region(r);
         }

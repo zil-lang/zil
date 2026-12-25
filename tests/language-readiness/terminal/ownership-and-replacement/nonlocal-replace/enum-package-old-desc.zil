@@ -1,6 +1,6 @@
 extern "C" fn putchar(code:i32)->i32;
 struct R{code:i32,}
-impl Drop for R{fn drop(self~) {unsafe{putchar(self.code);}}}
+impl Drop for R{fn drop(self~) {trust{putchar(self.code);}}}
 struct P{first:R,second:R,n:i32,}
 enum E{Left(P),Right(P),}
 fn reset(target:E~,left:bool){target.*=if left{E.Left(P{first:R{code:67},second:R{code:68},n:42})}else{E.Right(P{first:R{code:69},second:R{code:70},n:43})};}

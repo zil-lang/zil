@@ -625,7 +625,7 @@ fn run_failure_paths() -> i32!io.Error {
 
 fn main() -> i32!io.Error {
     var uninit: i32 = 0;
-    unsafe { uninit = probe_wsa_is_uninitialized(); }
+    trust { uninit = probe_wsa_is_uninitialized(); }
     if uninit != 1 { return 1; }
 
     // 20 rounds of connect/accept/read/write/close/Drop (including listener-first close).
@@ -648,7 +648,7 @@ fn main() -> i32!io.Error {
     // has been closed/dropped: at most 1 Winsock reference may remain (the singleton
     // process-lifetime WSAPoll I/O reactor wake socket); 0 per-handle leaks allowed.
     var remaining: i32 = -1;
-    unsafe { remaining = probe_wsa_drain_refcount(); }
+    trust { remaining = probe_wsa_drain_refcount(); }
     if remaining < 0 || remaining > 1 { return 40 + remaining; }
 
     return 0;

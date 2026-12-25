@@ -452,7 +452,7 @@ struct Viewport<@c> {
 impl<@c> Viewport<@c> {
     fn new() -> Viewport<@c> {
         return Viewport {
-            pool: Pool::<RowWidget<@c>>.new(),
+            pool: Pool.<RowWidget<@c>>.new(),
             visible: Vec.new(),
         };
     }
@@ -1015,7 +1015,7 @@ impl<@c> AppController<@c> {
             stale_ok: true,
             matches: matches,
             frame: frame,
-            viewport: Viewport::<@c>.new(),
+            viewport: Viewport.<@c>.new(),
         };
     }
 
@@ -1367,7 +1367,7 @@ fn run_scripted_scenario() -> ScenarioReport {
         let counters = RowCounters.new()@app;
 
         w: {
-            var ctrl = AppController::<@app>.new(items^, 800, 560);
+            var ctrl = AppController.<@app>.new(items^, 800, 560);
             ctrl.init_viewport(counters);
 
             let search_bar_w = SearchBarWidget {
@@ -1382,7 +1382,7 @@ fn run_scripted_scenario() -> ScenarioReport {
                 selected_item: -1,
                 query_gen: 0u64,
             }@w;
-            var chrome = Vec::<dyn Widget@w>.new();
+            var chrome = Vec.<dyn Widget@w>.new();
             chrome.push(search_bar_w);
             chrome.push(status_bar_w);
 
@@ -1409,8 +1409,8 @@ fn run_scripted_scenario() -> ScenarioReport {
             report.chrome_render_nonzero = init_checksum != 0;
             report.chrome_hit_test_ok = hit_sb && miss_ft && hit_ft;
 
-            let ui_chan = task.Chan::<UiEvent>.new(32i64);
-            let search_chan = task.Chan::<SearchUpdate>.new(64i64);
+            let ui_chan = task.Chan.<UiEvent>.new(32i64);
+            let search_chan = task.Chan.<SearchUpdate>.new(64i64);
             let active_gen = AtomicI64.new(0i64);
             let shutdown_flag = AtomicI32.new(0);
             let stage_ready = AtomicI32.new(0);
@@ -1777,7 +1777,7 @@ fn run_benchmark(rounds: i64) -> i32 {
         let counters = RowCounters.new()@app;
 
         w: {
-            var ctrl = AppController::<@app>.new(items^, 800, 560);
+            var ctrl = AppController.<@app>.new(items^, 800, 560);
             ctrl.init_viewport(counters);
 
             let search_bar_w = SearchBarWidget {
@@ -1792,7 +1792,7 @@ fn run_benchmark(rounds: i64) -> i32 {
                 selected_item: -1,
                 query_gen: 0u64,
             }@w;
-            var chrome = Vec::<dyn Widget@w>.new();
+            var chrome = Vec.<dyn Widget@w>.new();
             chrome.push(search_bar_w);
             chrome.push(status_bar_w);
 
@@ -1881,7 +1881,7 @@ fn run_benchmark(rounds: i64) -> i32 {
                 atomic_store_ordered(active_gen^, i64(outcome.search_gen), MemoryOrder.Release);
 
                 bench_search: {
-                    let search_chan = task.Chan::<SearchUpdate>.new(64i64);
+                    let search_chan = task.Chan.<SearchUpdate>.new(64i64);
                     let spawn_gen = outcome.search_gen;
                     let spawn_q = ctrl.clone_query();
                     let t = go@bench_search run_chunked_search(

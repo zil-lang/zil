@@ -3,8 +3,8 @@ struct Holder<@a> { mark: Mark, pointer: i32~a, }
 struct Outer<@a> { child: Holder<@a>, }
 
 fn wrap<@a>(pointer: i32~a) -> Outer<@a> {
-    var holder = Holder::<@a> { mark: Mark { code: 1 }, pointer: pointer };
-    return Outer::<@a> { child: holder };
+    var holder = Holder.<@a> { mark: Mark { code: 1 }, pointer: pointer };
+    return Outer.<@a> { child: holder };
 }
 
 fn main() -> i32 {

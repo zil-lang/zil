@@ -265,8 +265,8 @@ fn call_read(x: Box<dyn Read>) -> i32 {
 fn run() -> i32!DynCreateError {
     let a0 = A { v: 1 };
     let _ = spoof(a0^);
-    let ra = box_new::<dyn Read>(A { v: 1 })!;
-    let rb = box_new::<dyn Read>(B { v: 2 })!;
+    let ra = box_new.<dyn Read>(A { v: 1 })!;
+    let rb = box_new.<dyn Read>(B { v: 2 })!;
     return call_read(ra) + call_read(rb) - 13;
 }
 

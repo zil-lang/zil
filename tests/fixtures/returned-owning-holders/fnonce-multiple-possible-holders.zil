@@ -1,5 +1,5 @@
 struct Holder<@b>{pointer:i32^b,}
-fn hold<@b>(pointer:i32^b)->Holder<@b>{return Holder::<@b>{pointer:pointer};}
+fn hold<@b>(pointer:i32^b)->Holder<@b>{return Holder.<@b>{pointer:pointer};}
 fn select<@h,@b>(left:Holder<@b>~h,right:Holder<@b>~h,choose:bool)->Holder<@b>~h{
  if choose{return left;}
  return right;

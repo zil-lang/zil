@@ -14,8 +14,8 @@ impl<T:Copy> Ops<bool> for Box<T>{
 }
 fn read<V:Ops<bool>>(p:V^)->i32{return p.relay(7);}
 fn main()->i32{
-    let p=Box::<bool>{value:true};
-    if p.number::<9usize>()!=9usize{return 1;}
+    let p=Box.<bool>{value:true};
+    if p.number.<9usize>()!=9usize{return 1;}
     if p.count(true)!=3usize{return 2;}
     return read(p^)-7;
 }

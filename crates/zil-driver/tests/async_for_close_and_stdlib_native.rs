@@ -339,7 +339,7 @@ fn main() -> i32 {
     if lim.available() != 1i64 { return 5; }
 
     // 3. Bounded Chan<i32>(2): FIFO order, backpressure, close + drain -> None.
-    let ch = task.Chan::<i32>.new(2i64);
+    let ch = task.Chan.<i32>.new(2i64);
     let prod = go {
         var i: i32 = 1;
         while i <= 6 {
@@ -366,7 +366,7 @@ fn main() -> i32 {
 
     // 4. `select` direct-recv non-theft (`§7.6`):
     //    Arm 1 is immediately ready; Arm 2 calls `ch2.recv()`. Losing Arm 2 must NOT steal the item!
-    let ch2 = task.Chan::<i32>.new(2i64);
+    let ch2 = task.Chan.<i32>.new(2i64);
     let _ = ch2.try_send(42);
     let winner = select {
         a = ready_val(100) => a,
@@ -390,7 +390,7 @@ fn main() -> i32 {
 
     // 5. `select` where Arm 1 wins on poll 2 while Arm 2 is blocked on empty channel:
     //    When item arrives AFTER Arm 1 already won, losing Arm 2 is cancelled and must not steal it.
-    let ch3 = task.Chan::<i32>.new(2i64);
+    let ch3 = task.Chan.<i32>.new(2i64);
     let win2 = select {
         a = yield_val(77) => a,
         b = ch3.recv() => {
@@ -426,7 +426,7 @@ import std.task;
 fn main() -> i32 {
     // 1. TaskSet<@s, i32> with movable Send tasks + completion order + cancel_all.
     let sum = s: {
-        var set = task.TaskSet::<@s, i32>.new();
+        var set = task.TaskSet.<@s, i32>.new();
         set.add(go@s { yield_now(); yield_now(); return 10; });
         set.add(go@s { return 20; });
         set.add(go@s { yield_now(); return 30; });
@@ -444,7 +444,7 @@ fn main() -> i32 {
     // 2. TaskSet with auto-pinned `!Send` Cell tasks.
     let cell = Cell.new(0);
     let pin_sum = p: {
-        var set = task.TaskSet::<@p, i32>.new();
+        var set = task.TaskSet.<@p, i32>.new();
         set.add(go@p {
             cell.set(cell.get() + 3);
             yield_now();
@@ -607,7 +607,7 @@ fn main() -> i32 {
     if atomic_load_ordered(res_drops^, MemoryOrder.SeqCst) != 1 { return 4; }
 
     // 3. Fault-injection stress: high-contention cancel storm + lost-wakeup stress on Chan/Limit/Signal.
-    let stress_ch = task.Chan::<i32>.new(4i64);
+    let stress_ch = task.Chan.<i32>.new(4i64);
     let stress_lim = task.Limit.new(2i64);
     let stress_done = task.Signal.new();
     let completed = AtomicI32.new(0);
@@ -881,7 +881,7 @@ import std.task;
 fn main() -> i32 {
     let sig = task.Signal.new();
     let lim = task.Limit.new(2i64);
-    let ch = task.Chan::<i32>.new(2i64);
+    let ch = task.Chan.<i32>.new(2i64);
     let t = go {
         let _p = lim.take();
         let _ = ch.send(7);

@@ -147,7 +147,7 @@ struct DropToken {
 
 impl Drop for DropToken {
     fn drop(self~) {
-        unsafe { putchar(self.tag); }
+        trust { putchar(self.tag); }
     }
 }
 
@@ -232,10 +232,10 @@ fn run_producer(p: Box<dyn Producer<Item = i64>>^) -> i64 {
 
 fn make_scorer(kind: i64) -> Box<dyn Scorer>!DynCreateError {
     if kind == 0 {
-        return box_new::<dyn Scorer>(CopyScorer { base: 10 });
+        return box_new.<dyn Scorer>(CopyScorer { base: 10 });
     }
     if kind == 1 {
-        return box_new::<dyn Scorer>(DropScorer {
+        return box_new.<dyn Scorer>(DropScorer {
             token: DropToken { tag: 65 },
             weight: 7,
         });
@@ -245,7 +245,7 @@ fn make_scorer(kind: i64) -> Box<dyn Scorer>!DynCreateError {
     buf.push(u8(1));
     buf.push(u8(2));
     buf.push(u8(3));
-    return box_new::<dyn Scorer>(BufScorer {
+    return box_new.<dyn Scorer>(BufScorer {
         buf: buf,
         token: DropToken { tag: 66 },
     });
@@ -261,16 +261,16 @@ fn run_all() -> i32!DynCreateError {
     if total != 42 { return 10; }
 
     // Parameterized dyn Transform<i64> with two distinct concrete impls
-    let t1 = box_new::<dyn Transform<i64>>(AddI64 { delta: 7 })!;
-    let t2 = box_new::<dyn Transform<i64>>(MulI64 { factor: 3 })!;
+    let t1 = box_new.<dyn Transform<i64>>(AddI64 { delta: 7 })!;
+    let t2 = box_new.<dyn Transform<i64>>(MulI64 { factor: 3 })!;
     if apply_i64(t2^, apply_i64(t1^, 5)) != 36 { return 13; }
 
     // Distinct parameterized dyn Transform<i32> in the same module
-    let t3 = box_new::<dyn Transform<i32>>(AddI32 { delta: 9 })!;
+    let t3 = box_new.<dyn Transform<i32>>(AddI32 { delta: 9 })!;
     if apply_i32(t3^, 33) != 42 { return 15; }
 
     // Associated-type bound dyn Producer<Item = i64>
-    let p = box_new::<dyn Producer<Item = i64>>(ConstProducer { val: 99 })!;
+    let p = box_new.<dyn Producer<Item = i64>>(ConstProducer { val: 99 })!;
     if run_producer(p^) != 99 { return 17; }
 
     // Reverse declaration order drops: s2 ('B'), then s1 ('A').
@@ -307,7 +307,7 @@ trait Ping {
 }
 struct Unrelated { x: i64, }
 fn main() -> i32 {
-    let _d = box_new::<dyn Ping>(Unrelated { x: 1 });
+    let _d = box_new.<dyn Ping>(Unrelated { x: 1 });
     return 0;
 }
 "#,
@@ -327,7 +327,7 @@ impl Transform<i32> for OnlyI32 {
     fn apply(self: Self^, x: i32) -> i32 { return x + self.d; }
 }
 fn main() -> i32 {
-    let _d = box_new::<dyn Transform<i64>>(OnlyI32 { d: 1 });
+    let _d = box_new.<dyn Transform<i64>>(OnlyI32 { d: 1 });
     return 0;
 }
 "#,
@@ -347,7 +347,7 @@ impl HasStatic for S {
     fn make() -> i64 { return 1; }
 }
 fn main() -> i32 {
-    let _d = box_new::<dyn HasStatic>(S { x: 1 });
+    let _d = box_new.<dyn HasStatic>(S { x: 1 });
     return 0;
 }
 "#,
@@ -367,7 +367,7 @@ impl HasGeneric for S {
     fn map<U>(self: Self^, _x: U) -> i64 { return self.x; }
 }
 fn main() -> i32 {
-    let _d = box_new::<dyn HasGeneric>(S { x: 1 });
+    let _d = box_new.<dyn HasGeneric>(S { x: 1 });
     return 0;
 }
 "#,
@@ -387,7 +387,7 @@ impl Combine for S {
     fn combine(self: Self^, other: Self) -> i64 { return self.x + other.x; }
 }
 fn main() -> i32 {
-    let _d = box_new::<dyn Combine>(S { x: 1 });
+    let _d = box_new.<dyn Combine>(S { x: 1 });
     return 0;
 }
 "#,
@@ -407,7 +407,7 @@ impl Cloneable for S {
     fn clone_me(self: Self^) -> Self { return S { x: self.x }; }
 }
 fn main() -> i32 {
-    let _d = box_new::<dyn Cloneable>(S { x: 1 });
+    let _d = box_new.<dyn Cloneable>(S { x: 1 });
     return 0;
 }
 "#,
@@ -593,7 +593,7 @@ extern "C" fn putchar(value: i32) -> i32;
 struct Ticket { code: i32, }
 impl Drop for Ticket {
     fn drop(self~) {
-        unsafe { putchar(self.code); }
+        trust { putchar(self.code); }
     }
 }
 
@@ -614,29 +614,29 @@ fn inspect<@s>(found: Option<Value^s>) -> i64 {
 }
 
 fn main() -> i32 {
-    var map = owning_map.new::<Key, Value>();
-    let first = owning_entries.Entry::<Key, Value> {
+    var map = owning_map.new.<Key, Value>();
+    let first = owning_entries.Entry.<Key, Value> {
         key: Key { ticket: Ticket { code: 65 }, id: 7 },
         value: Value { ticket: Ticket { code: 66 }, number: 42 },
     };
-    owning_map.insert_or_replace::<Key, Value>(map~, first) match {
+    owning_map.insert_or_replace.<Key, Value>(map~, first) match {
         .ok(_) => {}
         .err(_) => { return 11; }
     };
     let query = Key { ticket: Ticket { code: 67 }, id: 7 };
-    let found = owning_map.get::<Key, Value>(map^, query^);
+    let found = owning_map.get.<Key, Value>(map^, query^);
     let observed = inspect(found);
     if observed != 42 { return 12; }
-    let second = owning_entries.Entry::<Key, Value> {
+    let second = owning_entries.Entry.<Key, Value> {
         key: Key { ticket: Ticket { code: 68 }, id: 8 },
         value: Value { ticket: Ticket { code: 69 }, number: 9 },
     };
-    owning_map.insert_or_replace::<Key, Value>(map~, second) match {
+    owning_map.insert_or_replace.<Key, Value>(map~, second) match {
         .ok(_) => {}
         .err(_) => { return 13; }
     };
     let moved = map;
-    if owning_map.len::<Key, Value>(moved^) != 2 { return 14; }
+    if owning_map.len.<Key, Value>(moved^) != 2 { return 14; }
     return 0;
 }
 "#;
@@ -692,29 +692,29 @@ impl owning_hash_map.KeyHash for OwnKey {
 }
 
 fn test_owning_map() -> i32 {
-    var m = owning_map.new::<OwnKey, OwnVal>();
-    let e1 = owning_entries.Entry::<OwnKey, OwnVal> {
+    var m = owning_map.new.<OwnKey, OwnVal>();
+    let e1 = owning_entries.Entry.<OwnKey, OwnVal> {
         key: OwnKey { tag: DropTag { id: 1 }, id: 10 },
         value: OwnVal { tag: DropTag { id: 2 }, score: 100 },
     };
-    let e2 = owning_entries.Entry::<OwnKey, OwnVal> {
+    let e2 = owning_entries.Entry.<OwnKey, OwnVal> {
         key: OwnKey { tag: DropTag { id: 3 }, id: 20 },
         value: OwnVal { tag: DropTag { id: 4 }, score: 200 },
     };
-    owning_map.insert_or_replace::<OwnKey, OwnVal>(m~, e1) match {
+    owning_map.insert_or_replace.<OwnKey, OwnVal>(m~, e1) match {
         .ok(replaced) => { if replaced { return 1; } },
         .err(_) => { return 2; },
     };
-    owning_map.insert_or_replace::<OwnKey, OwnVal>(m~, e2) match {
+    owning_map.insert_or_replace.<OwnKey, OwnVal>(m~, e2) match {
         .ok(replaced) => { if replaced { return 3; } },
         .err(_) => { return 4; },
     };
-    if owning_map.len::<OwnKey, OwnVal>(m^) != 2 { return 5; }
+    if owning_map.len.<OwnKey, OwnVal>(m^) != 2 { return 5; }
 
     let q10 = OwnKey { tag: DropTag { id: 5 }, id: 10 };
-    if !owning_map.contains::<OwnKey, OwnVal>(m^, q10^) { return 6; }
+    if !owning_map.contains.<OwnKey, OwnVal>(m^, q10^) { return 6; }
     var got10: i64 = -1;
-    owning_map.get::<OwnKey, OwnVal>(m^, q10^) match {
+    owning_map.get.<OwnKey, OwnVal>(m^, q10^) match {
         Option.Some(v) => { got10 = v.score; }
         Option.None() => {}
     };
@@ -722,91 +722,91 @@ fn test_owning_map() -> i32 {
 
     // Replace existing key 10
     var did_replace = false;
-    let rep = owning_entries.Entry::<OwnKey, OwnVal> {
+    let rep = owning_entries.Entry.<OwnKey, OwnVal> {
         key: OwnKey { tag: DropTag { id: 6 }, id: 10 },
         value: OwnVal { tag: DropTag { id: 7 }, score: 150 },
     };
-    let old = owning_map.replace_existing::<OwnKey, OwnVal>(m~, rep, did_replace~);
+    let old = owning_map.replace_existing.<OwnKey, OwnVal>(m~, rep, did_replace~);
     if !did_replace || old.value.score != 100 { return 8; }
 
     // Take key 20
     let q20 = OwnKey { tag: DropTag { id: 8 }, id: 20 };
-    owning_map.take::<OwnKey, OwnVal>(m~, q20^) match {
+    owning_map.take.<OwnKey, OwnVal>(m~, q20^) match {
         .ok(taken) => { if taken.value.score != 200 { return 9; } }
         .err(_) => { return 10; }
     };
-    if owning_map.len::<OwnKey, OwnVal>(m^) != 1 { return 11; }
+    if owning_map.len.<OwnKey, OwnVal>(m^) != 1 { return 11; }
     return 0;
 }
 
 fn test_owning_hash_map() -> i32 {
-    var hm = owning_hash_map.new::<OwnKey, OwnVal>();
-    owning_hash_map.reserve::<OwnKey, OwnVal>(hm~, 8) match {
+    var hm = owning_hash_map.new.<OwnKey, OwnVal>();
+    owning_hash_map.reserve.<OwnKey, OwnVal>(hm~, 8) match {
         .ok(_) => {}
         .err(_) => { return 20; }
     };
-    if owning_hash_map.capacity::<OwnKey, OwnVal>(hm^) < 8 { return 21; }
+    if owning_hash_map.capacity.<OwnKey, OwnVal>(hm^) < 8 { return 21; }
 
     var i: i64 = 1;
     while i <= 5 {
-        let e = owning_entries.Entry::<OwnKey, OwnVal> {
+        let e = owning_entries.Entry.<OwnKey, OwnVal> {
             key: OwnKey { tag: DropTag { id: i }, id: i * 10 },
             value: OwnVal { tag: DropTag { id: i + 100 }, score: i * 11 },
         };
-        owning_hash_map.insert::<OwnKey, OwnVal>(hm~, e) match {
+        owning_hash_map.insert.<OwnKey, OwnVal>(hm~, e) match {
             .ok(replaced) => { if replaced { return 22; } }
             .err(_) => { return 23; }
         };
         i += 1;
     }
-    if owning_hash_map.len::<OwnKey, OwnVal>(hm^) != 5 { return 24; }
+    if owning_hash_map.len.<OwnKey, OwnVal>(hm^) != 5 { return 24; }
 
     let q30 = OwnKey { tag: DropTag { id: 99 }, id: 30 };
     var s30: i64 = -1;
-    owning_hash_map.get::<OwnKey, OwnVal>(hm^, q30^) match {
+    owning_hash_map.get.<OwnKey, OwnVal>(hm^, q30^) match {
         Option.Some(v) => { s30 = v.score; }
         Option.None() => {}
     };
     if s30 != 33 { return 25; }
 
-    owning_hash_map.take::<OwnKey, OwnVal>(hm~, q30^) match {
+    owning_hash_map.take.<OwnKey, OwnVal>(hm~, q30^) match {
         .ok(taken) => { if taken.value.score != 33 { return 26; } }
         .err(_) => { return 27; }
     };
-    if owning_hash_map.contains::<OwnKey, OwnVal>(hm^, q30^) { return 28; }
-    if owning_hash_map.clear::<OwnKey, OwnVal>(hm~) != 4 { return 29; }
-    if owning_hash_map.len::<OwnKey, OwnVal>(hm^) != 0 { return 30; }
+    if owning_hash_map.contains.<OwnKey, OwnVal>(hm^, q30^) { return 28; }
+    if owning_hash_map.clear.<OwnKey, OwnVal>(hm~) != 4 { return 29; }
+    if owning_hash_map.len.<OwnKey, OwnVal>(hm^) != 0 { return 30; }
     return 0;
 }
 
 fn test_owning_hash_set() -> i32 {
-    var hs = owning_hash_set.new::<OwnKey>();
-    owning_hash_set.reserve::<OwnKey>(hs~, 4) match {
+    var hs = owning_hash_set.new.<OwnKey>();
+    owning_hash_set.reserve.<OwnKey>(hs~, 4) match {
         .ok(_) => {}
         .err(_) => { return 40; }
     };
-    owning_hash_set.insert::<OwnKey>(hs~, OwnKey { tag: DropTag { id: 1 }, id: 7 }) match {
+    owning_hash_set.insert.<OwnKey>(hs~, OwnKey { tag: DropTag { id: 1 }, id: 7 }) match {
         .ok(inserted) => { if !inserted { return 41; } }
         .err(_) => { return 42; }
     };
     // Duplicate key returns false (replaced)
-    owning_hash_set.insert::<OwnKey>(hs~, OwnKey { tag: DropTag { id: 2 }, id: 7 }) match {
+    owning_hash_set.insert.<OwnKey>(hs~, OwnKey { tag: DropTag { id: 2 }, id: 7 }) match {
         .ok(inserted) => { if inserted { return 43; } }
         .err(_) => { return 44; }
     };
-    owning_hash_set.insert::<OwnKey>(hs~, OwnKey { tag: DropTag { id: 3 }, id: 9 }) match {
+    owning_hash_set.insert.<OwnKey>(hs~, OwnKey { tag: DropTag { id: 3 }, id: 9 }) match {
         .ok(inserted) => { if !inserted { return 45; } }
         .err(_) => { return 46; }
     };
-    if owning_hash_set.len::<OwnKey>(hs^) != 2 { return 47; }
+    if owning_hash_set.len.<OwnKey>(hs^) != 2 { return 47; }
 
     let q7 = OwnKey { tag: DropTag { id: 4 }, id: 7 };
-    if !owning_hash_set.contains::<OwnKey>(hs^, q7^) { return 48; }
-    owning_hash_set.take::<OwnKey>(hs~, q7^) match {
+    if !owning_hash_set.contains.<OwnKey>(hs^, q7^) { return 48; }
+    owning_hash_set.take.<OwnKey>(hs~, q7^) match {
         .ok(k) => { if k.id != 7 { return 49; } }
         .err(_) => { return 50; }
     };
-    if owning_hash_set.len::<OwnKey>(hs^) != 1 { return 51; }
+    if owning_hash_set.len.<OwnKey>(hs^) != 1 { return 51; }
     return 0;
 }
 
@@ -952,7 +952,7 @@ struct DropToken {
 
 impl Drop for DropToken {
     fn drop(self~) {
-        unsafe { putchar(self.tag); }
+        trust { putchar(self.tag); }
     }
 }
 
@@ -985,12 +985,12 @@ fn run_all() -> i32!DynCreateError {
     b.push(u8(65));
     b.push(u8(66));
 
-    let d1 = box_new::<dyn Consumer>(CopyItem { val: 32 })!;
-    let d2 = box_new::<dyn Consumer>(OwnedItem {
+    let d1 = box_new.<dyn Consumer>(CopyItem { val: 32 })!;
+    let d2 = box_new.<dyn Consumer>(OwnedItem {
         token: DropToken { tag: 68 },
         buf: b,
     })!;
-    let d3 = box_new::<dyn Consumer>(EmptyItem {})!;
+    let d3 = box_new.<dyn Consumer>(EmptyItem {})!;
 
     let r1 = run_consumer(d1);
     let r2 = run_consumer(d2);
@@ -1229,7 +1229,7 @@ impl Consumer for Item {
     fn consume(self: Self) -> i64 { return self.v; }
 }
 fn bad() -> i64!DynCreateError {
-    let d = box_new::<dyn Consumer>(Item { v: 1 })!;
+    let d = box_new.<dyn Consumer>(Item { v: 1 })!;
     let a = d.consume();
     let b = d.consume();
     return a + b;

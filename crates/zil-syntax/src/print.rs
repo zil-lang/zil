@@ -120,7 +120,14 @@ impl Printer {
             ItemKind::Impl(i) => self.impl_block(i),
             ItemKind::TypeAlias(ta) => self.type_alias(ta),
             ItemKind::Const(c) => self.const_decl(c),
-            ItemKind::Extern { abi, function } => {
+            ItemKind::Extern {
+                abi,
+                trusted,
+                function,
+            } => {
+                if *trusted {
+                    self.push("trust ");
+                }
                 self.push("extern ");
                 self.push(abi);
                 self.push(" ");
@@ -144,7 +151,19 @@ impl Printer {
         self.push(")");
         if let Some(ret) = &f.return_type {
             self.push(" -> ");
-            self.ty(ret);
+            if matches!(
+                ret.kind,
+                TypeKind::Function {
+                    contract: Some(_),
+                    ..
+                }
+            ) {
+                self.push("(");
+                self.ty(ret);
+                self.push(")");
+            } else {
+                self.ty(ret);
+            }
         }
         self.where_clause(&f.where_clause);
         if let Some(contract) = &f.with_contract {
@@ -174,6 +193,7 @@ impl Printer {
             }
             match item {
                 ContractItem::Sync(_) => self.push("sync"),
+                ContractItem::Trust(_) => self.push("trust"),
                 ContractItem::Access(a) => {
                     match &a.scope {
                         AccessTarget::Scope(s) => {
@@ -518,6 +538,29 @@ impl Printer {
                 self.expr(e);
                 self.push(";");
             }
+            MetaItem::Spec {
+                name, assume, body, ..
+            } => {
+                self.push("#spec");
+                if *assume {
+                    self.push(" assume");
+                }
+                if let Some(n) = name {
+                    self.push(" ");
+                    self.push(n);
+                }
+                self.push(" ");
+                self.token_tree(body);
+            }
+            MetaItem::Proof { name, body, .. } => {
+                self.push("#proof");
+                if let Some(n) = name {
+                    self.push(" ");
+                    self.push(n);
+                }
+                self.push(" ");
+                self.token_tree(body);
+            }
         }
     }
 
@@ -558,7 +601,7 @@ impl Printer {
             DynBindingKind::Method { member, arguments } => {
                 self.push("fn ");
                 self.push(&member.join("."));
-                self.push("::");
+                self.push(".");
                 self.generic_args(arguments);
             }
         }
@@ -843,11 +886,11 @@ impl Printer {
                             DynBindingKind::Method { member, arguments } => {
                                 self.push("fn ");
                                 self.push(&member.join("."));
-                                self.push("::");
+                                self.push(".");
                                 self.generic_args(arguments);
                             }
                         }
-                        self.push("\n");
+                        self.push(";\n");
                     }
                     self.indent -= 1;
                     self.push_indent();
@@ -1093,16 +1136,22 @@ impl Printer {
                 }
                 self.push(")");
             }
-            PatternKind::Constructor { path, arguments } => {
+            PatternKind::Constructor {
+                path,
+                arguments,
+                has_parens,
+            } => {
                 self.push(&path.join("."));
-                self.push("(");
-                for (i, a) in arguments.iter().enumerate() {
-                    if i > 0 {
-                        self.push(", ");
+                if *has_parens || !arguments.is_empty() {
+                    self.push("(");
+                    for (i, a) in arguments.iter().enumerate() {
+                        if i > 0 {
+                            self.push(", ");
+                        }
+                        self.pattern(a);
                     }
-                    self.pattern(a);
+                    self.push(")");
                 }
-                self.push(")");
             }
             PatternKind::RecordConstructor { path, fields, rest } => {
                 self.push(&path.join("."));
@@ -1188,6 +1237,13 @@ impl Printer {
                 }
                 self.push("]");
             }
+            ExprKind::ArrayRepeat { value, length } => {
+                self.push("[");
+                self.expr(value);
+                self.push("; ");
+                self.expr(length);
+                self.push("]");
+            }
             ExprKind::Not { expr } => {
                 self.push(surface(NodeForm::Not));
                 self.expr_with_postfix_base(expr);
@@ -1252,23 +1308,44 @@ impl Printer {
                             self.expr(index);
                             self.push("]");
                         }
-                        ChainStep::Slice { start, end, .. } => {
-                            self.push("[");
+                        ChainStep::Slice {
+                            start,
+                            end,
+                            inclusive,
+                            optional,
+                            ..
+                        } => {
+                            if *optional {
+                                self.push(surface(NodeForm::OptionalChainIndex));
+                            } else {
+                                self.push("[");
+                            }
                             if let Some(s) = start {
                                 self.expr(s);
                             }
-                            self.push("..");
+                            self.push(if *inclusive { "..=" } else { ".." });
                             if let Some(e) = end {
                                 self.expr(e);
                             }
                             self.push("]");
                         }
-                        ChainStep::Call { arguments, .. } => {
+                        ChainStep::Call {
+                            arguments,
+                            optional,
+                            ..
+                        } => {
+                            if *optional {
+                                self.push("?");
+                            }
                             self.call_args(arguments);
                         }
                         ChainStep::TypeApply { arguments, .. } => {
-                            self.push("::");
+                            self.push(".");
                             self.generic_args(arguments);
+                        }
+                        ChainStep::NumericCast { target, .. } => {
+                            self.push(":>");
+                            self.push(target);
                         }
                         ChainStep::Propagate { .. } => {
                             self.push(surface(NodeForm::Propagate));
@@ -1355,8 +1432,13 @@ impl Printer {
             }
             ExprKind::TypeApply { callee, arguments } => {
                 self.expr_with_postfix_base(callee);
-                self.push("::");
+                self.push(".");
                 self.generic_args(arguments);
+            }
+            ExprKind::NumericCast { expr, target, .. } => {
+                self.expr_with_postfix_base(expr);
+                self.push(":>");
+                self.push(target);
             }
             ExprKind::Call { callee, arguments } => {
                 self.expr_with_postfix_base(callee);
@@ -1368,13 +1450,18 @@ impl Printer {
                 self.expr(index);
                 self.push("]");
             }
-            ExprKind::Slice { object, start, end } => {
+            ExprKind::Slice {
+                object,
+                start,
+                end,
+                inclusive,
+            } => {
                 self.expr_with_postfix_base(object);
                 self.push("[");
                 if let Some(s) = start {
                     self.expr(s);
                 }
-                self.push("..");
+                self.push(if *inclusive { "..=" } else { ".." });
                 if let Some(en) = end {
                     self.expr(en);
                 }
@@ -1490,7 +1577,7 @@ impl Printer {
                 self.block(body);
             }
             ExprKind::Unsafe(b) => {
-                self.push("unsafe ");
+                self.push("trust ");
                 self.block(b);
             }
             ExprKind::Merge { label, scope, body } => {
@@ -1637,9 +1724,11 @@ impl Printer {
 
     fn literal(&mut self, l: &Literal) {
         match l {
-            Literal::Integer(s) | Literal::Float(s) | Literal::String(s) | Literal::Char(s) => {
-                self.push(s)
-            }
+            Literal::Integer(s)
+            | Literal::Float(s)
+            | Literal::String(s)
+            | Literal::Char(s)
+            | Literal::ByteChar(s) => self.push(s),
             Literal::Bool(b) => self.push(if *b { "true" } else { "false" }),
         }
     }
@@ -1810,6 +1899,10 @@ fn strip_item(item: &mut Item, z: Span) {
                 }
             }
             MetaItem::Emit(e) => strip_expr(e, z),
+            MetaItem::Spec { body, span, .. } | MetaItem::Proof { body, span, .. } => {
+                *span = z;
+                strip_token_tree(body, z);
+            }
         },
     }
 }
@@ -1849,7 +1942,7 @@ fn strip_with_contract(c: &mut Contract, z: Span) {
     c.span = z;
     for item in &mut c.items {
         match item {
-            ContractItem::Sync(s) => *s = z,
+            ContractItem::Sync(s) | ContractItem::Trust(s) => *s = z,
             ContractItem::Access(a) => {
                 a.span = z;
                 if let AccessMode::Fields(fs) = &mut a.mode {
@@ -2130,7 +2223,9 @@ fn strip_expr(e: &mut Expr, z: Span) {
                         *span = z;
                         strip_expr(index, z);
                     }
-                    ChainStep::Slice { start, end, span } => {
+                    ChainStep::Slice {
+                        start, end, span, ..
+                    } => {
                         *span = z;
                         if let Some(s) = start {
                             strip_expr(s, z);
@@ -2139,7 +2234,9 @@ fn strip_expr(e: &mut Expr, z: Span) {
                             strip_expr(e, z);
                         }
                     }
-                    ChainStep::Call { arguments, span } => {
+                    ChainStep::Call {
+                        arguments, span, ..
+                    } => {
                         *span = z;
                         for a in arguments {
                             a.span = z;
@@ -2151,6 +2248,12 @@ fn strip_expr(e: &mut Expr, z: Span) {
                         for a in arguments {
                             strip_generic_arg(a, z);
                         }
+                    }
+                    ChainStep::NumericCast {
+                        target_span, span, ..
+                    } => {
+                        *target_span = z;
+                        *span = z;
                     }
                     ChainStep::Propagate { span }
                     | ChainStep::Deref { span }
@@ -2195,6 +2298,12 @@ fn strip_expr(e: &mut Expr, z: Span) {
                 strip_generic_arg(a, z);
             }
         }
+        ExprKind::NumericCast {
+            expr, target_span, ..
+        } => {
+            *target_span = z;
+            strip_expr(expr, z);
+        }
         ExprKind::Call { callee, arguments } => {
             strip_expr(callee, z);
             for a in arguments {
@@ -2206,7 +2315,9 @@ fn strip_expr(e: &mut Expr, z: Span) {
             strip_expr(object, z);
             strip_expr(index, z);
         }
-        ExprKind::Slice { object, start, end } => {
+        ExprKind::Slice {
+            object, start, end, ..
+        } => {
             strip_expr(object, z);
             if let Some(s) = start {
                 strip_expr(s, z);
@@ -2214,6 +2325,10 @@ fn strip_expr(e: &mut Expr, z: Span) {
             if let Some(e) = end {
                 strip_expr(e, z);
             }
+        }
+        ExprKind::ArrayRepeat { value, length } => {
+            strip_expr(value, z);
+            strip_expr(length, z);
         }
         ExprKind::Record { ty, base, fields } => {
             if let Some(t) = ty {

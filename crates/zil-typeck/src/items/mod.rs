@@ -118,6 +118,7 @@ pub struct TraitMethodDecl<'a> {
     pub params: Vec<Ty>,
     pub result: Ty,
     pub sync_only: bool,
+    pub requires_trust: bool,
     pub scope_contracts: Vec<zil_ir::body::DynScopeContract>,
     pub must_use: Option<Option<String>>,
     pub default_ast: Option<&'a ast::Function>,
@@ -138,6 +139,8 @@ pub struct TraitDecl<'a> {
 #[derive(Clone, Debug)]
 pub struct TraitImplDecl {
     pub trait_ref: TraitRef,
+    pub impl_region_count: usize,
+    pub trait_region_args: Vec<Option<u32>>,
     pub generics: Vec<GenericInfo>,
     pub where_bounds: Vec<(Ty, TraitBound)>,
     pub trait_args: Vec<Ty>,
@@ -190,6 +193,10 @@ pub struct FnDecl<'a> {
     pub role: FnRoleSpec,
     pub resume_mode: zil_ir::body::ResumeMode,
     pub state_contracts: Vec<zil_ir::body::StateContractClause>,
+    /// Whether the function declares `with trust` (callers must invoke inside `trust { ... }`).
+    pub requires_trust: bool,
+    /// Whether the function declares `with sync`.
+    pub sync_only: bool,
     /// Unique result-only scope parameter (`fn ring() -> Node@`, `fn chain<@r>(n: i32) -> Node@r?`),
     /// which becomes the default placement scope for the function body (`spec/scope.md §6.2`).
     pub result_scope_param: Option<u32>,
@@ -222,6 +229,8 @@ pub struct ForeignDeclInfo {
     pub callback_role: Option<zil_ir::body::ForeignCallbackRole>,
     pub thread_async_driver_transfer: bool,
     pub result: Ty,
+    pub trusted: bool,
+    pub requires_trust: bool,
     pub must_use: Option<Option<String>>,
     pub span: Span,
 }
@@ -520,7 +529,7 @@ impl<'a> Items<'a> {
             | TyData::Int(_)
             | TyData::Float(_)
             | TyData::Error => true,
-            TyData::Tuple(items) | TyData::Union(items) => items
+            TyData::Tuple(items) | TyData::Union { members: items, .. } => items
                 .iter()
                 .all(|t| self.is_copy_depth(*t, env_generics, types, depth + 1)),
             TyData::Array { element, .. } | TyData::ArrayConst { element, .. } => {
@@ -621,7 +630,7 @@ impl<'a> Items<'a> {
                     self.is_linear_depth(t, env_generics, types, depth + 1)
                 })
             }
-            TyData::Tuple(elems) | TyData::Union(elems) => elems
+            TyData::Tuple(elems) | TyData::Union { members: elems, .. } => elems
                 .into_iter()
                 .any(|e| self.is_linear_depth(e, env_generics, types, depth + 1)),
             TyData::Array { element, .. }
@@ -725,7 +734,7 @@ impl<'a> Items<'a> {
                     self.is_send_depth(t, env_generics, types, depth + 1)
                 })
             }
-            TyData::Tuple(elems) | TyData::Union(elems) => elems
+            TyData::Tuple(elems) | TyData::Union { members: elems, .. } => elems
                 .into_iter()
                 .all(|e| self.is_send_depth(e, env_generics, types, depth + 1)),
             TyData::Array { element, .. }
@@ -834,7 +843,7 @@ impl<'a> Items<'a> {
                     self.is_share_depth(t, env_generics, types, depth + 1)
                 })
             }
-            TyData::Tuple(elems) | TyData::Union(elems) => elems
+            TyData::Tuple(elems) | TyData::Union { members: elems, .. } => elems
                 .into_iter()
                 .all(|e| self.is_share_depth(e, env_generics, types, depth + 1)),
             TyData::Array { element, .. }
@@ -1197,7 +1206,7 @@ impl<'a> Items<'a> {
             | TyData::Float(_)
             | TyData::Adt { .. }
             | TyData::Tuple(_)
-            | TyData::Union(_)
+            | TyData::Union { .. }
             | TyData::Array { .. }
             | TyData::Slice(_)
             | TyData::Ref { .. }
@@ -1384,7 +1393,7 @@ impl<'a> Items<'a> {
                 types,
                 depth + 1,
             ),
-            TyData::Tuple(ts) | TyData::Union(ts) => ts.iter().any(|t| {
+            TyData::Tuple(ts) | TyData::Union { members: ts, .. } => ts.iter().any(|t| {
                 self.ty_contains_unbound_self(*t, tr, trait_args, assoc_bindings, types, depth + 1)
             }),
             TyData::ErrorUnion { ok, err } => {
@@ -1401,7 +1410,7 @@ impl<'a> Items<'a> {
             TyData::Adt { args, .. } => args.iter().any(|t| {
                 self.ty_contains_unbound_self(*t, tr, trait_args, assoc_bindings, types, depth + 1)
             }),
-            TyData::FnPtr { params, result } | TyData::ImplCallable { params, result, .. } => {
+            TyData::FnPtr { params, result, .. } | TyData::ImplCallable { params, result, .. } => {
                 params.iter().any(|p| {
                     self.ty_contains_unbound_self(
                         *p,
@@ -1603,7 +1612,7 @@ impl<'a> Items<'a> {
             | TyData::ScopePtr { .. }
             | TyData::Opaque(_)
             | TyData::ErrorUnion { .. }
-            | TyData::Union(_)
+            | TyData::Union { .. }
             | TyData::FnPtr { .. }
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
@@ -1794,7 +1803,12 @@ impl<'a> Items<'a> {
                 result,
                 ..
             } => Some((kind, params, result)),
-            TyData::FnPtr { params, result } => Some((ClosureKind::Fn, params, result)),
+            TyData::FnPtr {
+                params,
+                result,
+                requires_trust,
+                ..
+            } => (!requires_trust).then_some((ClosureKind::Fn, params, result)),
             TyData::Ref {
                 mutable, pointee, ..
             } => {
@@ -1822,7 +1836,7 @@ impl<'a> Items<'a> {
             | TyData::Float(_)
             | TyData::Adt { .. }
             | TyData::Tuple(_)
-            | TyData::Union(_)
+            | TyData::Union { .. }
             | TyData::Array { .. }
             | TyData::Slice(_)
             | TyData::ScopePtr { .. }
@@ -2032,7 +2046,7 @@ impl<'a> Items<'a> {
                             | TyData::Float(_)
                             | TyData::Adt { .. }
                             | TyData::Tuple(_)
-                            | TyData::Union(_)
+                            | TyData::Union { .. }
                             | TyData::Array { .. }
                             | TyData::Slice(_)
                             | TyData::Ref { .. }
@@ -2396,7 +2410,10 @@ impl<'a> Items<'a> {
                 | OpaqueKind::AsyncTaskScope(_)
                 | OpaqueKind::AsyncTaskGroup,
             ) => ty,
-            TyData::Union(items) => {
+            TyData::Union {
+                members: items,
+                dedup,
+            } => {
                 let items = items
                     .into_iter()
                     .map(|a| {
@@ -2410,7 +2427,7 @@ impl<'a> Items<'a> {
                         )
                     })
                     .collect();
-                types.canonicalize_union_raw(items)
+                types.canonicalize_union_raw(items, dedup)
             }
             TyData::ErrorUnion { ok, err } => {
                 let ok = self.normalize_ty_depth(
@@ -2431,7 +2448,12 @@ impl<'a> Items<'a> {
                 );
                 types.intern(TyData::ErrorUnion { ok, err })
             }
-            TyData::FnPtr { params, result } => {
+            TyData::FnPtr {
+                params,
+                result,
+                requires_trust,
+                sync_only,
+            } => {
                 let params = params
                     .into_iter()
                     .map(|a| {
@@ -2453,7 +2475,12 @@ impl<'a> Items<'a> {
                     solve_depth,
                     memo,
                 );
-                types.intern(TyData::FnPtr { params, result })
+                types.intern(TyData::FnPtr {
+                    params,
+                    result,
+                    requires_trust,
+                    sync_only,
+                })
             }
             TyData::Closure {
                 owner,
@@ -3016,8 +3043,15 @@ pub fn collect_program<'a>(
     // Pass 1: top-level names, ADT kinds and module imports.
     let mut adt_asts: Vec<(ModIdx, AdtAst<'a>)> = Vec::new();
     let mut fn_asts: Vec<(ModIdx, &'a [ast::Attribute], &'a ast::Function)> = Vec::new();
-    let mut foreign_asts: Vec<(ModIdx, &str, &'a [ast::Attribute], &'a ast::Function, Span)> =
-        Vec::new();
+    type ForeignAstEntry<'x> = (
+        ModIdx,
+        &'x str,
+        bool,
+        &'x [ast::Attribute],
+        &'x ast::Function,
+        Span,
+    );
+    let mut foreign_asts: Vec<ForeignAstEntry<'a>> = Vec::new();
     let mut impl_asts: Vec<(ModIdx, &'a ast::ImplBlock, Span)> = Vec::new();
     let mut trait_asts: Vec<(ModIdx, &'a ast::TraitDecl, Span)> = Vec::new();
     let mut alias_asts: Vec<(ModIdx, u32, &'a ast::TypeAlias, Span)> = Vec::new();
@@ -3084,8 +3118,19 @@ pub fn collect_program<'a>(
                         ItemRef::Adt(AdtRef(items.adt_kinds.len() as u32 - 1)),
                     )
                 }
-                ast::ItemKind::Extern { abi, function } => {
-                    foreign_asts.push((mid, abi.as_str(), &item.attributes, function, item.span));
+                ast::ItemKind::Extern {
+                    abi,
+                    trusted,
+                    function,
+                } => {
+                    foreign_asts.push((
+                        mid,
+                        abi.as_str(),
+                        *trusted,
+                        &item.attributes,
+                        function,
+                        item.span,
+                    ));
                     (
                         &function.name,
                         ItemRef::Foreign(ForeignRef(foreign_asts.len() as u32 - 1)),
@@ -3146,12 +3191,25 @@ pub fn collect_program<'a>(
                     const_asts.push((mid, cid, c, item.span));
                     (&c.name, ItemRef::Const(cid))
                 }
-                ast::ItemKind::Meta(_) => {
+                ast::ItemKind::Meta(ast::MetaItem::Spec { .. } | ast::MetaItem::Proof { .. }) => {
+                    continue;
+                }
+                ast::ItemKind::Meta(
+                    ast::MetaItem::If { .. } | ast::MetaItem::For { .. } | ast::MetaItem::Emit(_),
+                ) => {
                     diags.push(diag::unsupported("meta items", item.span));
                     continue;
                 }
             };
-            if items.modules[m_i].names.insert(name.clone(), r).is_some() {
+            if name == "Some" || name == "None" {
+                diags.push(diag::error(
+                    diag::NAME_DUPLICATE,
+                    item.span,
+                    format!(
+                        "cannot declare `{name}`; `Some` and `None` are pre-imported `Option` constructors (use a different name, or qualify enum variants as `E.{name}`)"
+                    ),
+                ));
+            } else if items.modules[m_i].names.insert(name.clone(), r).is_some() {
                 diags.push(diag::error(
                     diag::NAME_DUPLICATE,
                     item.span,
@@ -3392,10 +3450,11 @@ pub fn collect_program<'a>(
         );
         items.fns.push(decl);
     }
-    for (mid, abi, attrs, f, span) in foreign_asts {
+    for (mid, abi, trusted, attrs, f, span) in foreign_asts {
         let decl = collect_foreign(
             mid,
             abi,
+            trusted,
             attrs,
             f,
             span,
@@ -3425,6 +3484,7 @@ pub fn collect_program<'a>(
     }
     propagate_implied_bounds(&mut items, types, diags);
     check_trait_impl_supertraits(&items, types, diags);
+    check_trait_impl_method_signatures(&items, types, diags);
     compute_fn_placing_scopes(&mut items, types);
     compute_fn_task_scopes(&mut items, types);
     items

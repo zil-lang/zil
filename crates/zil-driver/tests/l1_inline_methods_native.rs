@@ -178,9 +178,9 @@ fn main() -> i32 {
     let d = c.into_doubled();
 
     // 2. Generic host + method generic/const/life shadowing
-    let flag: bool = GenericHost::<i32, 7, @_>.identity::<bool, 11, @_>(true);
-    let shadowed_n: i32 = GenericHost::<i32, 7, @_>.number::<bool, 11, @_>();
-    let h = GenericHost::<i32, 7, @_> { item: 3 };
+    let flag: bool = GenericHost.<i32, 7, @_>.identity.<bool, 11, @_>(true);
+    let shadowed_n: i32 = GenericHost.<i32, 7, @_>.number.<bool, 11, @_>();
+    let h = GenericHost.<i32, 7, @_> { item: 3 };
     let host_item = h.read();
 
     // 3. Managed package inline methods + deterministic cleanup

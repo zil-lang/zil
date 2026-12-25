@@ -1,5 +1,5 @@
 extern "C" fn putchar(code:i32)->i32;
-fn emit(code:i32){unsafe{putchar(code);}}
+fn emit(code:i32){trust{putchar(code);}}
 struct Marker{code:i32,}
 impl Drop for Marker{fn drop(self~) {emit(self.code);}}
 struct Leaf{first:Marker,second:Marker,n:i32,}
@@ -16,7 +16,7 @@ fn make(input:Root)->#Fn^()->i32{
     return move()=>input.tag;
 }
 fn pack<F:Fn^()->i32>(callback:F)->State<F>{
-    return State::<F>{bytes:Vec.new(),callback:callback};
+    return State.<F>{bytes:Vec.new(),callback:callback};
 }
 fn seed<T>(first:T,second:T)->Vec<T>{
     let items:Vec<T>=Vec.new();

@@ -13,7 +13,7 @@ pub struct State<T,F,G> {
 pub fn pack<T: Copy, F: Fn~([u8]~) -> i32, G: Fn() -> i32>(
     active: F, once: G, tag: T, marker: i32
 ) -> State<T,F,G> {
-    return State::<T,F,G> {
+    return State.<T,F,G> {
         marker: Mark { code: marker }, active: active, once: once, tag: tag
     };
 }

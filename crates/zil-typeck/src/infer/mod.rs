@@ -6,7 +6,7 @@
 //! end. `finalize` then zonks every type and applies the typing rules that
 //! need closed types (operator domains, literal ranges, bounds).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::diag;
 use crate::items::{
@@ -28,12 +28,13 @@ mod builtins;
 mod call;
 mod capture;
 mod chain;
+mod combinators;
 mod expr;
 pub(crate) mod finalize;
 mod scope_prov;
 mod stmt;
 
-use async_go::TaskScopeFrame;
+use async_go::{GoParentCallFrame, TaskScopeFrame};
 use capture::*;
 use chain::*;
 use finalize::*;
@@ -159,6 +160,11 @@ pub struct FnCx<'c, 'a, 'e> {
     /// Compiler-internal hidden pipeline LHS locals keyed by unparseable NUL-prefixed tokens
     /// so pipeline lowering never enters `self.scopes` or shadows user identifiers.
     hidden_pipe_locals: HashMap<String, LocalId>,
+    /// Deferred `Copy` checks for `[v; N]` array repeat element types (checked after unification,
+    /// including when `N == 0` or `N == 1`).
+    array_repeat_copy_checks: Vec<(Ty, Span)>,
+    /// Stack of active `go <call>` parent/child evaluation frames (`spec/async.md §65`).
+    go_parent_frames: Vec<GoParentCallFrame>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,6 +273,8 @@ pub fn infer_fn<'a>(
         task_scope_frames: Vec::new(),
         in_select_candidate: false,
         hidden_pipe_locals: HashMap::new(),
+        go_parent_frames: Vec::new(),
+        array_repeat_copy_checks: Vec::new(),
     };
     let mut params = Vec::new();
     for p in &decl.params {
@@ -375,6 +383,7 @@ pub fn infer_fn<'a>(
         ));
     }
     let explicit_scope_overrides = cx.explicit_scope_overrides;
+    let array_repeat_copy_checks = std::mem::take(&mut cx.array_repeat_copy_checks);
     let mut thir = ThirFn {
         locals: cx.locals,
         params,
@@ -401,6 +410,20 @@ pub fn infer_fn<'a>(
         reported_linear_generic: std::collections::HashSet::new(),
     }
     .function(&mut thir);
+    for (elem_ty, sp) in array_repeat_copy_checks {
+        let resolved = types
+            .zonk(elem_ty)
+            .unwrap_or_else(|| types.shallow(elem_ty));
+        if !matches!(types.data(resolved), TyData::Error | TyData::Var(_))
+            && !items.is_copy_in_env(resolved, &decl.generics, types)
+        {
+            diags.push(diag::error(
+                diag::TYPE_MISMATCH,
+                sp,
+                "array repeat literal `[v; N]` requires a `Copy` element type",
+            ));
+        }
+    }
     if diags.len() == errors_before {
         scope_prov::reconcile_thir_scope_provenance(
             items,
@@ -416,6 +439,15 @@ pub fn infer_fn<'a>(
 
 impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     fn declare(&mut self, name: &str, ty: Ty, mutable: bool, span: Span) -> LocalId {
+        if name == "Some" || name == "None" {
+            self.error(
+                diag::NAME_DUPLICATE,
+                span,
+                format!(
+                    "cannot bind variable named `{name}`; `Some` and `None` are pre-imported `Option` constructors (rename the binding)"
+                ),
+            );
+        }
         let id = LocalId(self.locals.len() as u32);
         self.locals.push(LocalInfo {
             name: name.to_string(),
@@ -1230,6 +1262,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         object: &ast::Expr,
         start: Option<&ast::Expr>,
         end: Option<&ast::Expr>,
+        inclusive: bool,
         mutable: bool,
         span: Span,
     ) -> Expr {
@@ -1241,6 +1274,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let usize_ty = self.types.int(IntTy::Usize);
         let start = start.map(|e| {
             let idx = self.infer(e);
+            let idx = self.scalar_read(idx);
             let it = self.types.shallow(idx.ty);
             if let TyData::Var(_) = self.types.data(it) {
                 let _ = self.types.unify(idx.ty, usize_ty);
@@ -1251,6 +1285,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         });
         let end = end.map(|e| {
             let idx = self.infer(e);
+            let idx = self.scalar_read(idx);
             let it = self.types.shallow(idx.ty);
             if let TyData::Var(_) = self.types.data(it) {
                 let _ = self.types.unify(idx.ty, usize_ty);
@@ -1260,19 +1295,21 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             Box::new(idx)
         });
         let bt = self.types.shallow(base.ty);
-        let elem =
-            if let TyData::Array { element, .. } | TyData::Slice(element) = *self.types.data(bt) {
-                element
-            } else if matches!(self.types.data(bt), TyData::Error) {
-                self.types.error()
-            } else {
-                self.error(
-                    diag::OPERATOR_TYPE,
-                    span,
-                    "only arrays and slices can be sliced",
-                );
-                self.types.error()
-            };
+        let elem = if let TyData::Array { element, .. }
+        | TyData::ArrayConst { element, .. }
+        | TyData::Slice(element) = *self.types.data(bt)
+        {
+            element
+        } else if matches!(self.types.data(bt), TyData::Error) {
+            self.types.error()
+        } else {
+            self.error(
+                diag::OPERATOR_TYPE,
+                span,
+                "only arrays and slices can be sliced",
+            );
+            self.types.error()
+        };
         let slice_ty = self.types.intern(TyData::Slice(elem));
         let ty = self.types.intern(TyData::Ref {
             region: None,
@@ -1285,6 +1322,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 place: Box::new(base),
                 start,
                 end,
+                inclusive,
             },
             ty,
             span,
@@ -1463,6 +1501,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     kind: ExprKind::Borrow {
                         mutable: false,
                         place: Box::new(iter_expr.clone()),
+                        two_phase: false,
                     },
                     ty: vec_ref_ty,
                     span: iterable.span,
@@ -1488,6 +1527,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                     ty: p_ty,
                                     span: iterable.span,
                                 }),
+                                two_phase: false,
                             },
                             ty: vec_ref_ty,
                             span: iterable.span,
@@ -1507,7 +1547,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::Float(_)
             | TyData::Adt { .. }
             | TyData::Tuple(_)
-            | TyData::Union(_)
+            | TyData::Union { .. }
             | TyData::Array { .. }
             | TyData::Slice(_)
             | TyData::ScopePtr { .. }
@@ -1921,11 +1961,25 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let got = self.normalize(value.ty);
         let exp = self.normalize(expected);
         if self.types.coerce(got, exp).is_err() {
-            self.error(
+            let mut d = diag::error(
                 diag::TYPE_MISMATCH,
                 span,
                 "the value does not have the expected type",
             );
+            if let TyData::Ref { pointee, .. } = self.types.data(got).clone() {
+                let pt = self.normalize(pointee);
+                if self.types.can_unify(pt, exp) {
+                    d = d.with_note("use explicit `.*` to read the target of a borrow");
+                }
+            } else if let TyData::Ref { pointee, .. } = self.types.data(exp).clone() {
+                let pt = self.normalize(pointee);
+                if self.types.can_unify(got, pt) {
+                    d = d.with_note(
+                        "assigning through a borrow requires explicit `.*` on the left-hand side (e.g. `p.* = value;`)",
+                    );
+                }
+            }
+            self.diags.push(d);
         }
     }
 
@@ -1989,9 +2043,17 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 result,
                 ..
             } => Some((kind, params, result, CallableSource::Direct)),
-            TyData::FnPtr { params, result } => {
-                Some((ClosureKind::Fn, params, result, CallableSource::FnPtr))
-            }
+            TyData::FnPtr {
+                params,
+                result,
+                requires_trust,
+                ..
+            } => (!requires_trust).then_some((
+                ClosureKind::Fn,
+                params,
+                result,
+                CallableSource::FnPtr,
+            )),
             TyData::Param(idx) => self
                 .decl
                 .generics
@@ -2029,7 +2091,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::Float(_)
             | TyData::Adt { .. }
             | TyData::Tuple(_)
-            | TyData::Union(_)
+            | TyData::Union { .. }
             | TyData::Array { .. }
             | TyData::Slice(_)
             | TyData::ScopePtr { .. }
@@ -2193,11 +2255,60 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             return value;
         }
 
-        // 0b. Non-capturing closure -> function pointer coercion.
+        // 0b. Function pointer contract subtyping:
+        // - `with trust` is a caller obligation and may NEVER be erased (`true -> false` rejected).
+        // - `with sync` is a callee guarantee and may NEVER be fabricated (`false -> true` rejected).
+        // - Widening a safe fn ptr to `with trust` or dropping `with sync` is sound.
         if let (
             TyData::FnPtr {
                 params: wp,
                 result: wr,
+                requires_trust: w_trust,
+                sync_only: w_sync,
+            },
+            TyData::FnPtr {
+                params: gp,
+                result: gr,
+                requires_trust: g_trust,
+                sync_only: g_sync,
+            },
+        ) = (&ed, &vd)
+            && (*w_trust != *g_trust || *w_sync != *g_sync)
+        {
+            if *g_trust && !*w_trust {
+                self.error(
+                    diag::TYPE_MISMATCH,
+                    span,
+                    "cannot erase `with trust` contract from function pointer",
+                );
+                return value;
+            }
+            if !*g_sync && *w_sync {
+                self.error(
+                    diag::TYPE_MISMATCH,
+                    span,
+                    "cannot pass non-`with sync` function where `with sync` function pointer is required",
+                );
+                return value;
+            }
+            if gp.len() == wp.len() {
+                for (g, w) in gp.iter().zip(wp) {
+                    self.unify(*g, *w, span);
+                }
+                self.unify(*gr, *wr, span);
+                let mut coerced = value;
+                coerced.ty = expected;
+                return coerced;
+            }
+        }
+
+        // 0b'. Non-capturing closure -> function pointer coercion.
+        if let (
+            TyData::FnPtr {
+                params: wp,
+                result: wr,
+                sync_only: w_sync,
+                ..
             },
             TyData::Closure {
                 id,
@@ -2209,6 +2320,17 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             && matches!(&value.kind, ExprKind::Closure { captures, .. } if captures.is_empty())
             && gp.len() == wp.len()
         {
+            if *w_sync
+                && let Some(cdef) = self.closures.get(id.0 as usize)
+                && finalize::expr_contains_suspend(&cdef.body)
+            {
+                self.error(
+                    diag::TYPE_MISMATCH,
+                    span,
+                    "closure that may suspend cannot coerce to `with sync` function pointer",
+                );
+                return value;
+            }
             for (g, w) in gp.iter().zip(wp) {
                 self.unify(*g, *w, span);
             }
@@ -2406,6 +2528,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             kind: ExprKind::Borrow {
                                 mutable: *want_mut,
                                 place: Box::new(target),
+                                two_phase: false,
                             },
                             ty: reborrow_ty,
                             span: vspan,
@@ -2452,6 +2575,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 kind: ExprKind::Borrow {
                     mutable: *want,
                     place: Box::new(target),
+                    two_phase: false,
                 },
                 ty,
                 span: vspan,
@@ -2518,6 +2642,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 ty: got_pt,
                                 span: vspan,
                             }),
+                            two_phase: false,
                         },
                         ty: reborrow_ty,
                         span: vspan,
@@ -2560,7 +2685,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             let matches_err = self.types.can_unify(value.ty, err)
                 || matches!(
                     self.types.data(err_norm).clone(),
-                    TyData::Union(members)
+                    TyData::Union { members, .. }
                         if members.iter().any(|&m| self.types.can_unify(value.ty, m))
                 );
             if matches_err {
@@ -2580,8 +2705,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
 
         // 4. Implicit anonymous-union injection: `A | B`.
-        if let TyData::Union(members) = ed
-            && !matches!(vd, TyData::Union(_) | TyData::Error | TyData::Never)
+        if let TyData::Union { members, .. } = ed
+            && !matches!(vd, TyData::Union { .. } | TyData::Error | TyData::Never)
         {
             let mut matched = Vec::new();
             for &m in &members {
@@ -2790,6 +2915,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
 
     /// `Enum.Variant`, `Record`, `mod.Record`, or `mod.Enum.Variant`.
     fn resolve_variant_path(&mut self, path: &[String], span: Span) -> Option<(AdtRef, u32)> {
+        if path.len() == 1 {
+            if path[0] == "Some" {
+                return Some((AdtRef(0), 1));
+            }
+            if path[0] == "None" {
+                return Some((AdtRef(0), 0));
+            }
+        }
         if path.len() == 1
             && path[0] == "Self"
             && let Some(self_ty) = self.decl.self_ty
@@ -2845,6 +2978,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
 
     fn fn_value(&mut self, f: FnRef, span: Span) -> Expr {
         let decl = self.items.func(f);
+        let requires_trust = decl.requires_trust;
+        let sync_only = decl.sync_only;
         let type_args: Vec<Ty> = (0..decl.generics.len())
             .map(|_| self.types.fresh(VarKind::General))
             .collect();
@@ -2854,7 +2989,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             .map(|p| self.types.subst(p.ty, &type_args))
             .collect();
         let result = self.types.subst(decl.result, &type_args);
-        let ty = self.types.intern(TyData::FnPtr { params, result });
+        let ty = self.types.intern(TyData::FnPtr {
+            params,
+            result,
+            requires_trust,
+            sync_only,
+        });
         Expr {
             kind: ExprKind::FnRef { func: f, type_args },
             ty,
@@ -2885,12 +3025,18 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     /// Whether `path` starts with a local binding (and so is a value).
     fn path_is_value(&self, path: &[String]) -> bool {
         path.first().is_some_and(|n| {
-            self.lookup_local(n).is_some()
+            self.hidden_pipe_locals.contains_key(n.as_str())
+                || self.lookup_local(n).is_some()
                 || self
                     .capture_stack
                     .iter()
                     .rev()
                     .any(|env| env.outer.iter().any(|(name, ..)| name == n))
+                || self
+                    .go_parent_frames
+                    .last()
+                    .and_then(|f| f.parent_state.as_ref())
+                    .is_some_and(|ps| ps.has_value_name(n))
         })
     }
 
@@ -3029,7 +3175,7 @@ pub(crate) fn check_opaque_return_cycles(
             | TyData::ArrayConst {
                 element: pointee, ..
             } => collect_opaque_deps(*pointee, types, visited, out),
-            TyData::Tuple(ts) | TyData::Union(ts) => {
+            TyData::Tuple(ts) | TyData::Union { members: ts, .. } => {
                 for &t in ts {
                     collect_opaque_deps(t, types, visited, out);
                 }
@@ -3043,7 +3189,7 @@ pub(crate) fn check_opaque_return_cycles(
                     collect_opaque_deps(a, types, visited, out);
                 }
             }
-            TyData::FnPtr { params, result } => {
+            TyData::FnPtr { params, result, .. } => {
                 for &p in params {
                     collect_opaque_deps(p, types, visited, out);
                 }

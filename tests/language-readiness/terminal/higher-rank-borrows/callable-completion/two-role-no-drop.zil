@@ -11,5 +11,5 @@ fn apply<@s>(left:Tag<@s>^,invoke:bool)->i32{
     let g=move(p:Tag<@s>^)->i32=>{let taken=second;return i32(p.p.*+left.p.*)+taken.code-66;};
     return dispatch(f,g,left,invoke);
 }
-fn setup<@s>(x:i64^s)->i32{let tag:Tag<@s>=Tag::<@s>{p:x};return apply(tag^,true)+apply(tag^,false);}
+fn setup<@s>(x:i64^s)->i32{let tag:Tag<@s>=Tag.<@s>{p:x};return apply(tag^,true)+apply(tag^,false);}
 fn main()->i32{let x:i64=21;return setup(x^);}

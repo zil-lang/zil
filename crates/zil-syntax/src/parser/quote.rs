@@ -275,6 +275,7 @@ impl Parser<'_> {
                                         | "for"
                                         | "loop"
                                         | "defer"
+                                        | "trust"
                                         | "unsafe"
                                         | "pub"
                                         | "fn"

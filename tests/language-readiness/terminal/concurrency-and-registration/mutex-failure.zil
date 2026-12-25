@@ -1,5 +1,5 @@
 extern "C" fn sync_observe(code:i32);
-fn observe(code:i32) { unsafe { sync_observe(code); } }
+fn observe(code:i32) { trust { sync_observe(code); } }
 struct Mark { code:i32, }
 impl Drop for Mark { fn drop(self~) { observe(self.code); } }
 fn main()->i32 {

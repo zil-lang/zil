@@ -520,10 +520,10 @@ extern "C" fn close(fd: i32) -> i32;
 fn probe_lowest_fd() -> i32 {
     var fds: [i32; 2] = [-1, -1];
     var rc: i32 = -1;
-    unsafe { rc = pipe(fds[0].~&); }
+    trust { rc = pipe(fds[0].~&); }
     if rc != 0 { return -1; }
     let low = fds[0];
-    unsafe {
+    trust {
         close(fds[0]);
         close(fds[1]);
     }

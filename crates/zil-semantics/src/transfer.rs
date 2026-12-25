@@ -13,6 +13,7 @@ use zil_ir::body::{
     PlaceAccess, PlaceRelation, PlaceRoot, PlaceTypes, Projection, Rvalue, Sigs, Terminator,
     TyKind, TyTable, check_instruction, check_terminator, type_place,
 };
+use zil_ir::body::{Callee, IntrinsicOp, OpaqueTy, ScopeIdentity, TyId};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ViolationKind {
@@ -485,11 +486,9 @@ impl<'a> Kernel<'a> {
         // Loans flowing into written places are read from the state before
         // the operation consumes its operands.
         let flows = self.instruction_flows(state, kind, at);
-        let borrow_field_mask = self
-            .loans
-            .created_at(at)
-            .and_then(|id| self.loans.get(id))
-            .and_then(|l| l.field_mask.as_deref());
+        let created_loan = self.loans.created_at(at).and_then(|id| self.loans.get(id));
+        let borrow_field_mask = created_loan.and_then(|l| l.field_mask.as_deref());
+        let allow_reserved_pool_mut = created_loan.is_some_and(|l| l.is_pool_mut_intrinsic_arg0);
         // Capture source inequality facts before `dest` overwrite kills `dest`!
         let int_injective = |from: zil_ir::body::IntTy, to: zil_ir::body::IntTy| -> bool {
             use zil_ir::body::IntTy as I;
@@ -535,6 +534,7 @@ impl<'a> Kernel<'a> {
                 }
                 Rvalue::Use(Operand::Const(_) | Operand::Pooled(_))
                 | Rvalue::Ref { .. }
+                | Rvalue::Reserve { .. }
                 | Rvalue::SliceRef { .. }
                 | Rvalue::AddrOf { .. }
                 | Rvalue::PtrCast { .. }
@@ -593,13 +593,56 @@ impl<'a> Kernel<'a> {
                     None
                 }
             });
+        let pool_result = if let InstructionKind::Assign {
+            value:
+                Rvalue::Aggregate {
+                    kind: AggregateKind::Closure { def, .. },
+                    operands,
+                },
+            ..
+        } = kind
+            && let Some(env) = self.tys.closure(*def)
+            && (self.is_pool_key(env.result) || env.captures.iter().any(|&ty| self.is_pool_key(ty)))
+            && let Some(summary) = self.closure_summary(*def)
+        {
+            let source = |ci: u32| {
+                let (Operand::Copy(place) | Operand::Move(place)) = operands.get(ci as usize)?
+                else {
+                    return None;
+                };
+                let ty = type_place(place, &self.body.cx(self.tys)).ok()?.ty();
+                if self.is_pool_key(ty) {
+                    self.resolve_ptr_scope(state, place)
+                } else if self.is_pool_ref(ty) {
+                    self.resolve_scope_owner(state, place)
+                } else {
+                    None
+                }
+            };
+            for &(pool, key) in &summary.pool_capture_pairs {
+                if source(pool).is_none_or(|id| Some(id) != source(key)) {
+                    return Err(fail(Self::pool_mismatch()));
+                }
+            }
+            if self.is_pool_key(env.result) {
+                self.pool_result_capture(summary, &env.captures)
+                    .and_then(source)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         // Capture scope identity facts before accesses/invalidation run.
         let pre_scope_action =
             if let InstructionKind::Drop { place } | InstructionKind::Abandon { place } = kind {
                 let ids: Vec<zil_ir::body::ScopeIdentity> = state
                     .scope_owners
                     .iter()
-                    .filter(|(p, _)| place.is_prefix_of(p))
+                    .filter(|(p, _)| {
+                        place.is_prefix_of(p)
+                            && !p.as_local().is_some_and(|l| self.is_async_task_local(l))
+                    })
                     .map(|(_, &id)| id)
                     .collect();
                 Some((ids, place.clone()))
@@ -696,6 +739,7 @@ impl<'a> Kernel<'a> {
                         ..
                     }
                     | Rvalue::Ref { .. }
+                    | Rvalue::Reserve { .. }
                     | Rvalue::SliceRef { .. }
                     | Rvalue::AddrOf { .. }
                     | Rvalue::PtrCast { .. }
@@ -730,6 +774,16 @@ impl<'a> Kernel<'a> {
                             None
                         }
                     }
+                    Rvalue::Aggregate {
+                        kind: AggregateKind::Closure { def, .. },
+                        ..
+                    } if self
+                        .tys
+                        .closure(*def)
+                        .is_some_and(|env| self.is_pool_key(env.result)) =>
+                    {
+                        pool_result
+                    }
                     Rvalue::Aggregate { operands, .. } => {
                         let mut agreed: Option<zil_ir::body::ScopeIdentity> = None;
                         let mut conflict = false;
@@ -759,6 +813,7 @@ impl<'a> Kernel<'a> {
                         value: Operand::Const(_) | Operand::Pooled(_),
                         ..
                     }
+                    | Rvalue::Reserve { .. }
                     | Rvalue::AddrOf { .. }
                     | Rvalue::PtrCast { .. }
                     | Rvalue::PtrAdd { .. }
@@ -889,13 +944,20 @@ impl<'a> Kernel<'a> {
                 }
             }
         }
-        for access in kind.accesses() {
-            let mask = if matches!(access.access, PlaceAccess::Borrow(_)) {
-                borrow_field_mask
+        let pre_deref_scope_targets: Option<(Vec<Local>, bool)> =
+            if let InstructionKind::Assign { dest, .. } = kind
+                && pre_assign_scope_ptr.is_some()
+                && dest.projections.as_slice() == [Projection::Deref]
+            {
+                Some(self.storage_targets(state, dest.root, true))
             } else {
                 None
             };
-            self.access_with_mask(state, &access, mask).map_err(fail)?;
+        for access in kind.accesses() {
+            let is_borrow = matches!(access.access, PlaceAccess::Borrow(_));
+            let mask = if is_borrow { borrow_field_mask } else { None };
+            self.access_with_mask(state, &access, mask, is_borrow && allow_reserved_pool_mut)
+                .map_err(fail)?;
         }
         self.apply_flows(state, flows).map_err(fail)?;
         for (ts_l, loans) in abandoned_task_transfers {
@@ -969,6 +1031,10 @@ impl<'a> Kernel<'a> {
             if let Some(id) = pre_assign_scope_ptr {
                 if let Some(dl) = dest.as_local() {
                     state.ptr_scopes.insert(dl, id);
+                } else if let Some((targets, external)) = &pre_deref_scope_targets {
+                    if !external && targets.len() == 1 {
+                        state.ptr_scopes.insert(targets[0], id);
+                    }
                 } else if dest.first_deref().is_none()
                     && let PlaceRoot::Local(dl) = dest.root
                     && state.merge_parents.get(&id).is_some()
@@ -1015,6 +1081,7 @@ impl<'a> Kernel<'a> {
                 }
                 Rvalue::Use(_)
                 | Rvalue::Ref { .. }
+                | Rvalue::Reserve { .. }
                 | Rvalue::SliceRef { .. }
                 | Rvalue::AddrOf { .. }
                 | Rvalue::PtrCast { .. }
@@ -1366,12 +1433,20 @@ impl<'a> Kernel<'a> {
                         })));
                     }
                 } else if matches!(op, I::PoolGet { .. } | I::PoolRemove)
-                    && let (Some(pid), Some(kid)) = (call_arg0_scope, call_arg1_scope)
-                    && pid != kid
+                    && match (call_arg0_scope, call_arg1_scope) {
+                        (Some(pid), Some(kid)) => {
+                            pid != kid && !self.checked_pool_captures(pid, kid)
+                        }
+                        _ => call_arg1_local.is_some_and(|k| {
+                            state
+                                .carries
+                                .of(k)
+                                .iter()
+                                .any(|id| self.loans.task_key_origin(id).is_some())
+                        }),
+                    }
                 {
-                    return Err(fail(ViolationKind::Constraint(ConstraintError::Operator {
-                        reason: "Pool key does not belong to this Pool instance",
-                    })));
+                    return Err(fail(Self::pool_mismatch()));
                 } else if matches!(op, I::TaskReserveStart)
                     && let (Some(sid), Some(rid)) = (call_arg0_scope, call_arg1_scope)
                     && sid != rid
@@ -1387,11 +1462,50 @@ impl<'a> Kernel<'a> {
             | Terminator::Call { .. }
             | Terminator::Assert { .. } => {}
         }
-        let flows = self.terminator_flows(&state, term, at);
+        let mut flows = self.terminator_flows(&state, term, at);
+        let mut key_result = None;
+        let mut task_pool = None;
+        if let Terminator::Call {
+            callee: Callee::Intrinsic(op),
+            args,
+            dest,
+            ..
+        } = term
+            && matches!(
+                op,
+                IntrinsicOp::GoSpawn | IntrinsicOp::TaskReserveStart | IntrinsicOp::TaskWait
+            )
+        {
+            let dest_ty = type_place(dest, &self.body.cx(self.tys))
+                .ok()
+                .map(|t| t.ty());
+            if matches!(op, IntrinsicOp::GoSpawn | IntrinsicOp::TaskReserveStart)
+                && let Some(TyKind::Opaque(OpaqueTy::AsyncTask { result, .. })) =
+                    dest_ty.and_then(|t| self.tys.get(t))
+                && self.is_pool_key(*result)
+                && let Some(Operand::Move(closure) | Operand::Copy(closure)) = args.last()
+                && let Some(local) = closure.as_local()
+            {
+                task_pool = state.ptr_scopes.get(&local).copied();
+            }
+            if matches!(op, IntrinsicOp::TaskWait)
+                && dest_ty.is_some_and(|t| self.is_pool_key(t))
+                && let Some(Operand::Move(task) | Operand::Copy(task)) = args.first()
+            {
+                key_result = state.scope_owners.get(task).copied();
+                // A join may erase the pool identity, but it must retain the key's origin.
+                let id = self
+                    .loans
+                    .created_at(at)
+                    .ok_or_else(|| fail(Self::pool_mismatch()))?;
+                flows.ret_loans = crate::state::BitSet::new(self.loans.len());
+                flows.ret_loans.insert(id);
+            }
+        }
         self.check_store_mutation_conflict(&state, term, at)
             .map_err(fail)?;
         for access in term.accesses() {
-            self.access_with_mask(&mut state, &access, None)
+            self.access_with_mask(&mut state, &access, None, false)
                 .map_err(fail)?;
         }
         self.apply_terminator_flows(&mut state, term, &flows)
@@ -1405,7 +1519,21 @@ impl<'a> Kernel<'a> {
             state.variants.retain(|p, _| p.first_deref().is_none());
             state.tags.retain(|_, p| p.first_deref().is_none());
         }
-        if let Terminator::Return { .. } = term {
+        if let Terminator::Return { value } = term {
+            if self.is_pool_key(self.body.result)
+                && let Some(def) = self.body.closure
+                && let Some(summary) = self.closure_summary(def)
+                && let Some(src) = self.pool_result_capture(summary, &self.body.captures)
+                && let Operand::Copy(ret) | Operand::Move(ret) = value
+            {
+                let expected = Place::capture(src);
+                let sid = self
+                    .resolve_scope_owner(&state, &expected)
+                    .or_else(|| self.resolve_ptr_scope(&state, &expected));
+                if sid.is_none() || self.resolve_ptr_scope(&state, ret) != sid {
+                    return Err(fail(Self::pool_mismatch()));
+                }
+            }
             self.exit_obligations(&state).map_err(fail)?;
             return Ok(Vec::new());
         }
@@ -1413,7 +1541,8 @@ impl<'a> Kernel<'a> {
         for (kind, target) in term.edges() {
             let mut s = state.clone();
             for access in term.edge_accesses(kind) {
-                self.access_with_mask(&mut s, &access, None).map_err(fail)?;
+                self.access_with_mask(&mut s, &access, None, false)
+                    .map_err(fail)?;
             }
             self.apply_edge_flows(&mut s, term, kind, &flows)
                 .map_err(fail)?;
@@ -1544,6 +1673,13 @@ impl<'a> Kernel<'a> {
                         s.ptr_scopes.insert(dl, id);
                     }
                 }
+                // A task's own scope stays in ptr_scopes; its key result retains only the pool identity.
+                if let Some(id) = task_pool {
+                    s.scope_owners.insert(dest.clone(), id);
+                }
+                if let (Some(dl), Some(id)) = (dest.as_local(), key_result) {
+                    s.ptr_scopes.insert(dl, id);
+                }
                 for &(tl, id) in &call_mut_container_scopes {
                     s.ptr_scopes.insert(tl, id);
                 }
@@ -1665,19 +1801,22 @@ impl<'a> Kernel<'a> {
         state: &mut State,
         access: &Access<'_>,
         field_mask: Option<&[(FieldRef, crate::loans::LoanKind)]>,
+        allow_reserved_pool_mut: bool,
     ) -> Result<(), ViolationKind> {
         let place: &Place = &access.place;
         if let Some(fields) = field_mask {
             for (fref, fk) in fields {
                 let fp = place.clone().field(*fref);
                 let fa = PlaceAccess::Borrow(match fk {
-                    crate::loans::LoanKind::Shared => zil_ir::body::Mutability::Shared,
+                    crate::loans::LoanKind::Shared | crate::loans::LoanKind::Reserved => {
+                        zil_ir::body::Mutability::Shared
+                    }
                     crate::loans::LoanKind::Exclusive => zil_ir::body::Mutability::Exclusive,
                 });
-                self.loan_conflict(state, &fp, fa)?;
+                self.loan_conflict(state, &fp, fa, allow_reserved_pool_mut)?;
             }
         } else {
-            self.loan_conflict(state, place, access.access)?;
+            self.loan_conflict(state, place, access.access, allow_reserved_pool_mut)?;
         }
         self.check_scope_ptr_derefs(state, place)?;
         self.check_variant_steps(state, place)?;
@@ -1985,6 +2124,64 @@ impl<'a> Kernel<'a> {
             }
         }
         (None, lexical_local)
+    }
+
+    fn is_pool_key(&self, ty: TyId) -> bool {
+        matches!(
+            self.tys.get(ty),
+            Some(TyKind::Opaque(OpaqueTy::PoolKey { .. }))
+        )
+    }
+
+    fn is_pool_ref(&self, ty: TyId) -> bool {
+        matches!(
+            self.tys.get(ty),
+            Some(TyKind::Ref { pointee, .. })
+                if matches!(self.tys.get(*pointee), Some(TyKind::Opaque(OpaqueTy::Pool { .. })))
+        )
+    }
+
+    fn closure_summary(
+        &self,
+        def: zil_ir::body::ClosureId,
+    ) -> Option<&zil_ir::body::ReturnSummary> {
+        self.sigs
+            .return_summaries?
+            .iter()
+            .find(|s| s.closure == Some(def))
+    }
+
+    fn pool_result_capture(
+        &self,
+        summary: &zil_ir::body::ReturnSummary,
+        captures: &[TyId],
+    ) -> Option<u32> {
+        if captures.len() > 64 || summary.capture_mask == u64::MAX {
+            return None;
+        }
+        let mut sources = captures.iter().enumerate().filter(|&(ci, &ty)| {
+            summary.capture_mask & (1 << ci) != 0 && (self.is_pool_ref(ty) || self.is_pool_key(ty))
+        });
+        let first = sources.next()?.0;
+        sources.next().is_none().then_some(first as u32)
+    }
+
+    fn pool_mismatch() -> ViolationKind {
+        ViolationKind::Constraint(ConstraintError::Operator {
+            reason: "Pool key does not belong to this Pool instance",
+        })
+    }
+
+    fn checked_pool_captures(&self, pid: ScopeIdentity, kid: ScopeIdentity) -> bool {
+        self.body
+            .closure
+            .and_then(|def| self.closure_summary(def))
+            .is_some_and(|s| {
+                s.pool_capture_pairs.iter().any(|&(p, k)| {
+                    pid == ScopeIdentity::Param(20_000 + p)
+                        && kid == ScopeIdentity::Param(20_000 + k)
+                })
+            })
     }
 
     fn is_async_task_local(&self, local: Local) -> bool {

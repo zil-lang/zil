@@ -108,7 +108,7 @@ pub fn source(program: &Value, mutation: bool) -> Result<String, String> {
     Ok(format!(
         r#"
 extern "C" fn putchar(c:i32)->i32;
-fn emit(c:i32) {{unsafe {{putchar(c);}}}}
+fn emit(c:i32) {{trust {{putchar(c);}}}}
 resource R {{code:i32}}
 impl Drop for R {{fn drop(self:Self) {{emit(.code);}}}}
 fn make(code:i32)->R contract {{result(create)}} {{return R{{code}};}}

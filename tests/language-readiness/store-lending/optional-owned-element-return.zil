@@ -3,10 +3,10 @@ struct Map { items: Vec<Item>, }
 
 fn get<@s>(map: Map^s, index: i64) -> Option<Item^s> {
     if index < 0 || index >= map.items.len() {
-        return Option::<Item^s>.None();
+        return Option.<Item^s>.None();
     }
     let entry = map.items.at(index);
-    return Option::<Item^s>.Some(entry);
+    return Option.<Item^s>.Some(entry);
 }
 
 fn result() -> i64 {

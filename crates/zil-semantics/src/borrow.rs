@@ -96,25 +96,47 @@ pub(crate) fn places_disjoint_in_state(state: &State, a: &Place, b: &Place) -> b
 
 /// Whether an access conflicts with a live loan of `kind` on overlapping
 /// storage. Exhaustive in the access kind.
-fn conflicts(access: PlaceAccess, kind: LoanKind) -> bool {
-    match access {
-        PlaceAccess::AddrOf { .. } => false,
-        PlaceAccess::Copy
-        | PlaceAccess::InspectLen
-        | PlaceAccess::Borrow(Mutability::Shared)
-        | PlaceAccess::CallClosure(zil_ir::body::ClosureCallMode::Shared) => {
-            kind == LoanKind::Exclusive
-        }
-        // A tag read establishes facts; any writer could falsify them.
-        PlaceAccess::InspectTag => kind.writes(),
-        PlaceAccess::Move
-        | PlaceAccess::Drop
-        | PlaceAccess::Init
-        | PlaceAccess::ReplaceInstance
-        | PlaceAccess::Borrow(Mutability::Exclusive)
-        | PlaceAccess::CallClosure(
-            zil_ir::body::ClosureCallMode::Mut | zil_ir::body::ClosureCallMode::Once,
-        ) => true,
+fn conflicts(access: PlaceAccess, kind: LoanKind, allow_reserved_pool_mut: bool) -> bool {
+    match kind {
+        LoanKind::Shared | LoanKind::Exclusive => match access {
+            PlaceAccess::AddrOf { .. } => false,
+            PlaceAccess::Copy
+            | PlaceAccess::InspectLen
+            | PlaceAccess::Borrow(Mutability::Shared)
+            | PlaceAccess::CallClosure(zil_ir::body::ClosureCallMode::Shared) => {
+                kind == LoanKind::Exclusive
+            }
+            // A tag read establishes facts; any writer could falsify them.
+            PlaceAccess::InspectTag => kind.writes(),
+            PlaceAccess::Move
+            | PlaceAccess::Drop
+            | PlaceAccess::Init
+            | PlaceAccess::ReplaceInstance
+            | PlaceAccess::Borrow(Mutability::Exclusive)
+            | PlaceAccess::CallClosure(
+                zil_ir::body::ClosureCallMode::Mut | zil_ir::body::ClosureCallMode::Once,
+            ) => true,
+        },
+        LoanKind::Reserved => match access {
+            // A ghost reservation protects receiver/callee storage identity across
+            // argument evaluation without blocking reads, nested `Fn~` invocations,
+            // or single-use `Pool` slot mutations. Overwrites, moves, drops, swaps,
+            // consuming `Fn` calls, and general exclusive borrows are rejected.
+            PlaceAccess::AddrOf { .. }
+            | PlaceAccess::Copy
+            | PlaceAccess::InspectLen
+            | PlaceAccess::InspectTag
+            | PlaceAccess::Borrow(Mutability::Shared)
+            | PlaceAccess::CallClosure(
+                zil_ir::body::ClosureCallMode::Shared | zil_ir::body::ClosureCallMode::Mut,
+            ) => false,
+            PlaceAccess::Borrow(Mutability::Exclusive) => !allow_reserved_pool_mut,
+            PlaceAccess::Move
+            | PlaceAccess::Drop
+            | PlaceAccess::Init
+            | PlaceAccess::ReplaceInstance
+            | PlaceAccess::CallClosure(zil_ir::body::ClosureCallMode::Once) => true,
+        },
     }
 }
 
@@ -323,6 +345,7 @@ impl Kernel<'_> {
         state: &State,
         place: &Place,
         access: PlaceAccess,
+        allow_reserved_pool_mut: bool,
     ) -> Result<(), ViolationKind> {
         if state.carries.is_empty() {
             return Ok(());
@@ -351,7 +374,7 @@ impl Kernel<'_> {
                 let Some(loan_slot) = &loan.scope_slot else {
                     continue;
                 };
-                if !conflicts(access, loan.kind) {
+                if !conflicts(access, loan.kind, allow_reserved_pool_mut) {
                     continue;
                 }
                 let loan_scope = loan_slot
@@ -388,6 +411,19 @@ impl Kernel<'_> {
                 {
                     continue;
                 }
+                if !either_dyn
+                    && let Some(fields) = &loan.field_mask
+                    && fields.iter().all(|(field, kind)| {
+                        !conflicts(access, *kind, allow_reserved_pool_mut)
+                            || places_disjoint_in_state(
+                                state,
+                                &acc_suffix_place,
+                                &loan_suffix_place.clone().field(*field),
+                            )
+                    })
+                {
+                    continue;
+                }
                 // Built-in `a != b` disjointness on same-scope `T@p` (`zil_scope.md §4.3`),
                 // valid only when neither path traverses another deref after `a` / `b` and
                 // neither side is type-erased `dyn Trait@p` (whose erased methods may access
@@ -412,6 +448,7 @@ impl Kernel<'_> {
         let Some(root_mask) = self.loans.loans_for_root(place.root) else {
             return Ok(());
         };
+        let acc_derefs = deref_count(place);
         for id in state.carries.all_intersecting(root_mask).iter() {
             let Some(loan) = self.loans.get(id) else {
                 continue;
@@ -421,13 +458,20 @@ impl Kernel<'_> {
             if loan.scope_slot.is_some() && place.first_deref().is_none() {
                 continue;
             }
+            // A ghost reservation on a pointer/handle slot (`Ref` / `ScopePtr`) pins the slot
+            // against rebinds (`p = d~`) without blocking accesses strictly behind a deref
+            // through that slot (`(*p).n = 2`), which only read the pointer slot itself.
+            // Target storage behind the deref is protected by its own reservation loan.
+            if loan.is_ref_slot_reserve && acc_derefs > deref_count(&loan.place) {
+                continue;
+            }
             if let Some(fields) = &loan.field_mask {
                 for (fref, fkind) in fields {
                     let fp = loan.place.clone().field(*fref);
                     if places_disjoint_in_state(state, place, &fp) {
                         continue;
                     }
-                    if conflicts(access, *fkind) {
+                    if conflicts(access, *fkind, allow_reserved_pool_mut) {
                         return Err(ViolationKind::LoanConflict {
                             place: place.clone(),
                             loan: loan.origin,
@@ -439,7 +483,7 @@ impl Kernel<'_> {
             if places_disjoint_in_state(state, place, &loan.place) {
                 continue;
             }
-            if conflicts(access, loan.kind) {
+            if conflicts(access, loan.kind, allow_reserved_pool_mut) {
                 return Err(ViolationKind::LoanConflict {
                     place: place.clone(),
                     loan: loan.origin,
@@ -526,7 +570,9 @@ impl Kernel<'_> {
         match kind {
             InstructionKind::Assign { dest, value } => {
                 let loans = match value {
-                    Rvalue::Ref { place, .. } | Rvalue::SliceRef { place, .. } => {
+                    Rvalue::Ref { place, .. }
+                    | Rvalue::Reserve { place, .. }
+                    | Rvalue::SliceRef { place, .. } => {
                         let mut b = self.empty_loans();
                         if let Some(id) = self.loans.created_at(at) {
                             b.insert(id);
@@ -612,6 +658,7 @@ impl Kernel<'_> {
                         Rvalue::Use(_)
                         | Rvalue::ErrorUnion { .. }
                         | Rvalue::Ref { .. }
+                        | Rvalue::Reserve { .. }
                         | Rvalue::SliceRef { .. }
                         | Rvalue::AddrOf { .. }
                         | Rvalue::PtrCast { .. }
@@ -1980,12 +2027,17 @@ impl Kernel<'_> {
 
     fn loans_overlap(&self, a: &BitSet, b: &BitSet) -> Option<OpLocation> {
         for id_a in a.iter() {
+            let Some(la) = self.loans.get(id_a) else {
+                continue;
+            };
+            if la.kind == LoanKind::Reserved {
+                continue;
+            }
             for id_b in b.iter() {
                 if id_a == id_b {
-                    if let Some(la) = self.loans.get(id_a) {
-                        return Some(la.origin);
-                    }
-                } else if let (Some(la), Some(lb)) = (self.loans.get(id_a), self.loans.get(id_b))
+                    return Some(la.origin);
+                } else if let Some(lb) = self.loans.get(id_b)
+                    && lb.kind != LoanKind::Reserved
                     && la.place.root == lb.place.root
                     && la.place.relation(&lb.place) != PlaceRelation::Disjoint
                 {
@@ -2118,6 +2170,64 @@ impl Kernel<'_> {
         Ok(())
     }
 
+    fn add_closure_mutated_sources(
+        &self,
+        state: &State,
+        closure: &Place,
+        base_mutated: &mut BitSet,
+        source_mutated: &mut Vec<(usize, BitSet)>,
+        exclusive_ancestors: &mut Vec<(Local, usize)>,
+        next_source_id: &mut usize,
+    ) -> u64 {
+        let csum = self.closure_def_of_place(closure).and_then(|(def, _)| {
+            self.sigs
+                .return_summaries
+                .and_then(|ms| ms.iter().find(|s| s.closure == Some(def)))
+        });
+        let cmut = csum.map_or(u64::MAX, |s| s.mutating_captures);
+        if cmut != 0 {
+            let mut used_fields = false;
+            if closure.projections.is_empty()
+                && let PlaceRoot::Local(rl) = closure.root
+                && let Some(rfields) = state.carries.fields_of(rl)
+            {
+                let max_bit = if rfields.len() >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << rfields.len()) - 1
+                };
+                if (cmut & !max_bit) == 0 {
+                    used_fields = true;
+                    for (ci, fl) in rfields.iter().enumerate() {
+                        if (cmut & (1u64 << ci)) != 0 && !fl.is_empty() {
+                            let src_id = *next_source_id;
+                            *next_source_id += 1;
+                            source_mutated.push((src_id, fl.clone()));
+                            for lid in fl.iter() {
+                                if let Some(loan) = self.loans.get(lid)
+                                    && loan.kind == LoanKind::Exclusive
+                                    && loan
+                                        .place
+                                        .projections
+                                        .iter()
+                                        .all(|pr| matches!(pr, Projection::Deref))
+                                    && let PlaceRoot::Local(parent) = loan.place.root
+                                    && !exclusive_ancestors.contains(&(parent, src_id))
+                                {
+                                    exclusive_ancestors.push((parent, src_id));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !used_fields {
+                base_mutated.union_with(&self.reach(state, closure.root));
+            }
+        }
+        csum.map_or(u64::MAX, |s| s.mutating_params)
+    }
+
     /// Rejects any call that may structurally mutate a `Vec`, `Pool`, or `ScopeArena`
     /// while a reference borrowing from overlapping storage is live or passed
     /// concurrently into the same call.
@@ -2136,6 +2246,8 @@ impl Kernel<'_> {
         };
         let mut base_mutated = self.empty_loans();
         let mut arg_mutated: Vec<(usize, BitSet)> = Vec::new();
+        let mut exclusive_borrow_ancestors: Vec<(Local, usize)> = Vec::new();
+        let mut next_source_id = args.len();
         let mut thread_parent_mut_caps = 0u64;
         let mut closure_mut_caps = 0u64;
         let mut mutated_arg_mask = 0u64;
@@ -2164,7 +2276,14 @@ impl Kernel<'_> {
                                 .and_then(|ms| ms.iter().find(|s| s.closure == Some(def)))
                         })
                         .map_or(0, |s| s.mutating_captures);
-                    let _ = self.add_closure_mutated_loans(state, p, &mut base_mutated);
+                    let _ = self.add_closure_mutated_sources(
+                        state,
+                        p,
+                        &mut base_mutated,
+                        &mut arg_mutated,
+                        &mut exclusive_borrow_ancestors,
+                        &mut next_source_id,
+                    );
                 }
             }
             Callee::Intrinsic(IntrinsicOp::SelectRace | IntrinsicOp::TryJoin) => {
@@ -2201,7 +2320,14 @@ impl Kernel<'_> {
                             .and_then(|ms| ms.iter().find(|s| s.closure == Some(def)))
                     })
                     .map_or(0, |s| s.mutating_captures);
-                let pmut = self.add_closure_mutated_loans(state, closure, &mut base_mutated);
+                let pmut = self.add_closure_mutated_sources(
+                    state,
+                    closure,
+                    &mut base_mutated,
+                    &mut arg_mutated,
+                    &mut exclusive_borrow_ancestors,
+                    &mut next_source_id,
+                );
                 mutated_arg_mask = pmut;
                 for (ai, arg) in args.iter().enumerate() {
                     if (ai >= 64 || (pmut & (1u64 << ai)) != 0)
@@ -2284,10 +2410,11 @@ impl Kernel<'_> {
         };
         let mut mutated_arg_locals: Vec<Local> = Vec::new();
         // Locals uniquely borrowed exclusively by mutated argument `ai` (for example,
-        // `mut_cb` when passing `mut_cb~` into a borrow-forwarded `#Fn~` parameter).
-        // They are exempt from conflicting with `ai`'s own mutation, while remaining
-        // checked against `base_mutated` and every other mutated argument `aj != ai`.
-        let mut exclusive_borrow_ancestors: Vec<(Local, usize)> = Vec::new();
+        // `mut_cb` when passing `mut_cb~` into a borrow-forwarded `#Fn~` parameter, or
+        // `p: Pool~` when spawning `go p.put(42)` via exclusive reborrow `p.*~`).
+        // They are exempt from conflicting with that source's own mutation (their active
+        // exclusive reborrow already blocks concurrent access until completion), while
+        // remaining checked against `base_mutated` and every other mutated source `aj != ai`.
         for (ai, arg) in args.iter().enumerate() {
             if (ai >= 64 || (mutated_arg_mask & (1u64 << ai)) != 0)
                 && let Operand::Copy(p) | Operand::Move(p) = arg

@@ -10,16 +10,16 @@ pub fn pending(value: Writer^) -> i64 { return value.used; }
 pub fn buffered(value: Reader^) -> i64 { return value.end - value.begin; }
 pub fn read_byte(value: Reader~) -> Option<u8>!io.Error {
     if value.begin == value.end {
-        if value.eof { return Option::<u8>.None(); }
+        if value.eof { return Option.<u8>.None(); }
         let result = io.read_chunk(value.file^, value.block~)!;
         value.begin = 0;
         value.end = result.count;
         value.eof = result.eof;
-        if result.eof { return Option::<u8>.None(); }
+        if result.eof { return Option.<u8>.None(); }
     }
     let byte = value.block[value.begin];
     value.begin += 1;
-    return Option::<u8>.Some(byte);
+    return Option.<u8>.Some(byte);
 }
 // A positive count may be smaller than the output window. A zero-length window
 // does not touch the file; zero with a nonempty window means EOF.
@@ -120,11 +120,11 @@ pub struct MemoryBufReader<@m> {
 }
 
 pub fn memory_reader<@m>(data: [u8]^m) -> MemoryBufReader<@m> with sync {
-    return MemoryBufReader::<@m> { data: data, pos: 0, filled_end: 0, max_chunk: 0 };
+    return MemoryBufReader.<@m> { data: data, pos: 0, filled_end: 0, max_chunk: 0 };
 }
 
 pub fn memory_reader_chunked<@m>(data: [u8]^m, max_chunk: i64) -> MemoryBufReader<@m> with sync {
-    return MemoryBufReader::<@m> { data: data, pos: 0, filled_end: 0, max_chunk: max_chunk };
+    return MemoryBufReader.<@m> { data: data, pos: 0, filled_end: 0, max_chunk: max_chunk };
 }
 
 pub fn memory_remaining<@m>(value: MemoryBufReader<@m>^) -> i64 with sync {

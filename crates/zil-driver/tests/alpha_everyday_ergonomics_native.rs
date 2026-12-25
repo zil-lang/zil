@@ -561,7 +561,7 @@ struct Ticket {
 
 impl Drop for Ticket {
     fn drop(self~) {
-        unsafe { putchar(.tag); }
+        trust { putchar(.tag); }
     }
 }
 
@@ -573,15 +573,15 @@ struct Token {
 fn inspect(opt_tok: Option<Token>) -> i64 {
     opt_tok match {
         Option.Some(t) if t.code == 99 => {
-            unsafe { putchar(49); }
+            trust { putchar(49); }
             return t.code;
         }
         Option.Some(t) => {
-            unsafe { putchar(50); }
+            trust { putchar(50); }
             return t.code;
         }
         Option.None() => {
-            unsafe { putchar(51); }
+            trust { putchar(51); }
             return 0;
         }
     };
@@ -679,7 +679,7 @@ struct Ticket {
 
 impl Drop for Ticket {
     fn drop(self~) {
-        unsafe { putchar(.tag); }
+        trust { putchar(.tag); }
     }
 }
 
@@ -689,7 +689,7 @@ struct Token {
 }
 
 fn default_with_tag(tag: i32, val: i64) -> i64 {
-    unsafe { putchar(tag); }
+    trust { putchar(tag); }
     return val;
 }
 

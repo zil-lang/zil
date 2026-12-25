@@ -27,4 +27,4 @@ fn select(which:bool)->i32{
     }
 }
 extern "C" fn getchar()->i32;
-fn main()->i32{var value:i32=0;unsafe{value=getchar();}return select(value==49);}
+fn main()->i32{var value:i32=0;trust{value=getchar();}return select(value==49);}

@@ -19,9 +19,9 @@ fn vec_insert_at<T>(items: Vec<T>~, index: i64, value: T) -> ()!T {
     if index < 0 || index > length || length >= items.capacity() { return .err(value); }
     var suffix: Vec<T> = Vec.new();
     if !suffix.reserve(length - index) { return .err(value); }
-    _ = move_suffix::<T>(items, suffix~, index);
+    _ = move_suffix.<T>(items, suffix~, index);
     items.push(value);
-    _ = move_suffix::<T>(suffix~, items, 0);
+    _ = move_suffix.<T>(suffix~, items, 0);
     return ();
 }
 
@@ -51,7 +51,7 @@ fn vec_remove_at<T>(items: Vec<T>~, index: i64) -> T!() {
 }
 
 pub fn new<K, V>() -> OwningEntries<K, V> {
-    return OwningEntries::<K, V> { items: Vec.new() };
+    return OwningEntries.<K, V> { items: Vec.new() };
 }
 
 pub fn len<K, V>(entries: OwningEntries<K, V>^) -> i64 {
@@ -72,11 +72,11 @@ pub fn push<K, V>(entries: OwningEntries<K, V>~, entry: Entry<K, V>) -> ()!Entry
 pub fn insert_at<K, V>(entries: OwningEntries<K, V>~, index: i64, entry: Entry<K, V>) -> ()!Entry<K, V> {
     let length = entries.items.len();
     if length >= 4611686018427387903 || !entries.items.reserve(length + 1) { return .err(entry); }
-    return vec_insert_at::<Entry<K, V>>(entries.items~, index, entry);
+    return vec_insert_at.<Entry<K, V>>(entries.items~, index, entry);
 }
 
 // A failed removal leaves all entries in place; success transfers the old
 // key and value together after complete suffix preparation.
 pub fn remove_at<K, V>(entries: OwningEntries<K, V>~, index: i64) -> Entry<K, V>!() {
-    return vec_remove_at::<Entry<K, V>>(entries.items~, index);
+    return vec_remove_at.<Entry<K, V>>(entries.items~, index);
 }

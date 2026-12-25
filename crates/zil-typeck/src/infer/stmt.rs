@@ -241,12 +241,18 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     return Some(Stmt::Expr(assigned));
                 }
                 let place = self.infer(target);
+                let place = if bin.is_some() {
+                    self.scalar_compound_target(place)
+                } else {
+                    place
+                };
                 self.check_assignable(&place);
                 let rhs = if bin.is_none() {
                     let v = self.infer_expected(value, place.ty);
                     self.coerce_value(v, place.ty, value.span)
                 } else {
-                    let v = self.infer(value);
+                    let v = self.infer_expected(value, place.ty);
+                    let v = self.scalar_read(v);
                     self.coerce(&v, place.ty, value.span);
                     v
                 };
@@ -261,9 +267,21 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 )
             }
             ast::StmtKind::XorAssign { target, value } => {
+                if let ast::ExprKind::OptionalChain { expr, postfix } = &target.kind {
+                    let assigned = self.infer_optional_chain_assign(
+                        expr,
+                        postfix,
+                        Some(BinOp::BitXor),
+                        value,
+                        span,
+                    );
+                    return Some(Stmt::Expr(assigned));
+                }
                 let place = self.infer(target);
+                let place = self.scalar_compound_target(place);
                 self.check_assignable(&place);
-                let v = self.infer(value);
+                let v = self.infer_expected(value, place.ty);
+                let v = self.scalar_read(v);
                 self.coerce(&v, place.ty, value.span);
                 e(
                     ExprKind::Assign {
@@ -328,6 +346,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         variant: 1,
                         args: args.clone(),
                         fields: vec![rhs],
+                        eval_order: Vec::new(),
                     },
                     ty: pt,
                     span: value.span,
@@ -398,6 +417,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 kind: ExprKind::Borrow {
                                     mutable: true,
                                     place: Box::new(place),
+                                    two_phase: false,
                                 },
                                 ty: ref_ty,
                                 span: target.span,
@@ -554,9 +574,27 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             } => self
                 .callee_must_use(then)
                 .or_else(|| otherwise.as_deref().and_then(|o| self.callee_must_use(o))),
-            ExprKind::Match { arms, .. } => {
-                arms.iter().find_map(|arm| self.callee_must_use(&arm.body))
-            }
+            ExprKind::Match { scrutinee, arms } => arms
+                .iter()
+                .find_map(|arm| self.callee_must_use(&arm.body))
+                .or_else(|| {
+                    let forwards = arms.iter().any(|arm| {
+                        Self::pat_single_binding(&arm.pattern)
+                            .is_some_and(|b| Self::expr_forwards_local(&arm.body, b))
+                    });
+                    if forwards {
+                        self.callee_must_use(scrutinee)
+                    } else {
+                        None
+                    }
+                }),
+            ExprKind::Adt {
+                adt: AdtRef(0),
+                variant: 1,
+                fields,
+                ..
+            } if fields.len() == 1 => self.callee_must_use(&fields[0]),
+            ExprKind::ErrorInject { ok: true, value } => self.callee_must_use(value),
             ExprKind::Select { arms } => arms
                 .iter()
                 .find_map(|arm| self.callee_must_use(&arm.handler)),
@@ -601,6 +639,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ExprKind::TaskReserveStart { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Len(_)
+            | ExprKind::ArrayRepeat(_)
             | ExprKind::Unary { .. }
             | ExprKind::Binary { .. }
             | ExprKind::Logical { .. }
@@ -627,6 +666,46 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ExprKind::Swap { .. }
             | ExprKind::Replace { .. }
             | ExprKind::Trap => None,
+        }
+    }
+
+    fn pat_single_binding(pat: &Pat) -> Option<LocalId> {
+        match &pat.kind {
+            PatKind::Binding(id) => Some(*id),
+            PatKind::Adt {
+                adt: AdtRef(0),
+                variant: 1,
+                fields,
+                ..
+            } if fields.len() == 1 => Self::pat_single_binding(&fields[0]),
+            PatKind::ErrorArm { ok: true, inner } => Self::pat_single_binding(inner),
+            PatKind::Wild
+            | PatKind::RefBinding { .. }
+            | PatKind::Deref(_)
+            | PatKind::Lit(_)
+            | PatKind::Tuple(_)
+            | PatKind::Adt { .. }
+            | PatKind::UnionArm { .. }
+            | PatKind::ErrorArm { ok: false, .. } => None,
+        }
+    }
+
+    fn expr_forwards_local(expr: &Expr, target: LocalId) -> bool {
+        if let ExprKind::Local(id) = &expr.kind {
+            *id == target
+        } else if let ExprKind::Adt {
+            adt: AdtRef(0),
+            variant: 1,
+            fields,
+            ..
+        } = &expr.kind
+            && fields.len() == 1
+        {
+            Self::expr_forwards_local(&fields[0], target)
+        } else if let ExprKind::ErrorInject { ok: true, value } = &expr.kind {
+            Self::expr_forwards_local(value, target)
+        } else {
+            false
         }
     }
 
@@ -700,6 +779,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ExprKind::AddrOf { place: inner, .. }
             | ExprKind::PtrCast { operand: inner, .. }
             | ExprKind::Len(inner)
+            | ExprKind::ArrayRepeat(inner)
             | ExprKind::ErrorInject { value: inner, .. }
             | ExprKind::UnionInject { value: inner, .. }
             | ExprKind::CellNew { value: inner }
@@ -800,7 +880,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::Int(_)
             | TyData::Float(_)
             | TyData::Tuple(_)
-            | TyData::Union(_)
+            | TyData::Union { .. }
             | TyData::Array { .. }
             | TyData::Slice(_)
             | TyData::Ref { .. }
@@ -840,6 +920,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let (loop_expr, arena_init) = match condition {
             ast::Condition::Expression(c) => {
                 let cond = self.infer(c);
+                let cond = self.scalar_read(cond);
                 let b = self.types.bool();
                 self.coerce(&cond, b, c.span);
                 self.push_iter_scope();
@@ -1218,6 +1299,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         match condition {
             ast::Condition::Expression(c) => {
                 let cond = self.infer(c);
+                let cond = self.scalar_read(cond);
                 let b = self.types.bool();
                 self.coerce(&cond, b, c.span);
                 match else_body {
@@ -1359,11 +1441,20 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 ExprKind::Local(l) => {
                     if !self.locals[l.0 as usize].mutable {
                         let name = self.locals[l.0 as usize].name.clone();
-                        self.error(
+                        let mut d = diag::error(
                             diag::ASSIGN_IMMUTABLE,
                             place.span,
                             format!("`{name}` is not declared with `var` and cannot be {what}"),
                         );
+                        let pty = self.normalize(place.ty);
+                        if what == "assigned"
+                            && matches!(self.types.data(pty), TyData::Ref { mutable: true, .. })
+                        {
+                            d = d.with_note(format!(
+                                "to write through this borrow instead of rebinding `{name}`, use explicit `.*` (e.g. `{name}.* = value;`)"
+                            ));
+                        }
+                        self.diags.push(d);
                     }
                     return;
                 }
@@ -1438,6 +1529,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 | ExprKind::SerialBlock { .. }
                 | ExprKind::SliceBorrow { .. }
                 | ExprKind::Len(_)
+                | ExprKind::ArrayRepeat(_)
                 | ExprKind::ForeignCall { .. }
                 | ExprKind::Intrinsic { .. }
                 | ExprKind::ErrorInject { .. }
@@ -1509,20 +1601,34 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     ) -> Pat {
         let span = p.span;
         let kind = match &p.kind {
-            ast::PatternKind::Name(n) => match ref_mode {
-                Some(is_mut) => {
-                    let ref_ty = self.types.intern(TyData::Ref {
-                        region: None,
-                        mutable: is_mut,
-                        pointee: expected,
-                    });
-                    PatKind::RefBinding {
-                        local: self.declare(n, ref_ty, mutable, span),
-                        mutable: is_mut,
+            ast::PatternKind::Name(n) => {
+                if n == "None" {
+                    let args = self.fresh_args(AdtRef(0));
+                    let t = self.adt_ty(AdtRef(0), &args);
+                    self.unify(t, expected, span);
+                    PatKind::Adt {
+                        adt: AdtRef(0),
+                        variant: 0,
+                        args,
+                        fields: Vec::new(),
+                    }
+                } else {
+                    match ref_mode {
+                        Some(is_mut) => {
+                            let ref_ty = self.types.intern(TyData::Ref {
+                                region: None,
+                                mutable: is_mut,
+                                pointee: expected,
+                            });
+                            PatKind::RefBinding {
+                                local: self.declare(n, ref_ty, mutable, span),
+                                mutable: is_mut,
+                            }
+                        }
+                        None => PatKind::Binding(self.declare(n, expected, mutable, span)),
                     }
                 }
-                None => PatKind::Binding(self.declare(n, expected, mutable, span)),
-            },
+            }
             ast::PatternKind::Wildcard => PatKind::Wild,
             ast::PatternKind::Literal(l) => match self.literal(l, span) {
                 Some((lit, ty)) => {
@@ -1559,10 +1665,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     )
                 }
             }
-            ast::PatternKind::Constructor { path, arguments } => {
+            ast::PatternKind::Constructor {
+                path,
+                arguments,
+                has_parens,
+            } => {
                 let et = self.types.shallow(expected);
                 let et_norm = self.items.normalize_ty(et, self.types);
-                if let TyData::Union(members) = self.types.data(et_norm).clone() {
+                if let TyData::Union { members, .. } = self.types.data(et_norm).clone() {
                     if arguments.len() != 1 {
                         self.error(
                             diag::MATCH_ARITY,
@@ -1611,12 +1721,18 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     let decl = &self.items.adt(adt).variants[variant as usize];
                     let shape = decl.shape;
                     let n = decl.fields.len();
-                    if shape == VariantShape::Record || n != arguments.len() {
-                        self.error(
-                            diag::MATCH_ARITY,
-                            span,
-                            "the pattern does not match the variant's fields",
-                        );
+                    let missing_zero_tuple_parens =
+                        shape == VariantShape::Tuple && n == 0 && !*has_parens;
+                    if shape == VariantShape::Record
+                        || n != arguments.len()
+                        || missing_zero_tuple_parens
+                    {
+                        let msg = if missing_zero_tuple_parens {
+                            "zero-field tuple variant pattern requires explicit `()`"
+                        } else {
+                            "the pattern does not match the variant's fields"
+                        };
+                        self.error(diag::MATCH_ARITY, span, msg);
                         return self.wild(expected, span);
                     }
                     let args = self.fresh_args(adt);
@@ -1759,13 +1875,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             } => {
                 let et = self.types.shallow(expected);
                 if !matches!(
-                    inner.kind,
-                    ast::PatternKind::Name(_) | ast::PatternKind::Wildcard
-                ) && let TyData::Ref {
-                    mutable: ty_mut,
-                    pointee,
-                    ..
-                } = self.types.data(et).clone()
+                    &inner.kind,
+                    ast::PatternKind::Name(n) if n != "None" && n != "Some"
+                ) && !matches!(inner.kind, ast::PatternKind::Wildcard)
+                    && let TyData::Ref {
+                        mutable: ty_mut,
+                        pointee,
+                        ..
+                    } = self.types.data(et).clone()
                 {
                     if *is_mut && !ty_mut {
                         self.error(
@@ -1950,7 +2067,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 TyData::Adt { adt, .. } => target_adt == Some(*adt),
                 TyData::Never
                 | TyData::Tuple(_)
-                | TyData::Union(_)
+                | TyData::Union { .. }
                 | TyData::Array { .. }
                 | TyData::Slice(_)
                 | TyData::Ref { .. }
@@ -2046,6 +2163,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     return None;
                 };
                 let ty = self.types.int(IntTy::U32);
+                Some((Lit::Int(v as i128), ty))
+            }
+            ast::Literal::ByteChar(raw) => {
+                let Some(v) = literal::parse_byte_char(raw) else {
+                    self.error("E-CHAR-LITERAL", span, "malformed byte character literal");
+                    return None;
+                };
+                let ty = self.types.int(IntTy::U8);
                 Some((Lit::Int(v as i128), ty))
             }
         }

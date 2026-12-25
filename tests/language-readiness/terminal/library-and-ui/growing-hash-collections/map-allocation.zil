@@ -7,7 +7,7 @@ fn is_allocation(error:pod_hash_map.Error)->bool {
 fn main()->i32 {
     let equal=(a:Key,b:Key)=>a.id==b.id && a.group==b.group;
     let hash=(key:Key)=>key.id-key.id-3;
-    pod_hash_map.with_capacity::<Key,Value>(1) match {
+    pod_hash_map.with_capacity.<Key,Value>(1) match {
         .err(error)=>{if !is_allocation(error){return 1;};return 0;},
         .ok(created)=>{
             var map:pod_hash_map.PodHashMap<Key,Value>=created;

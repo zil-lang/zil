@@ -350,7 +350,7 @@ impl<T> Chan<T> {
                 return SendStep.Closed(val);
             }
             let idx = if self.is_pow2 { pos & self.mask } else { pos % self.cap };
-            unsafe {
+            trust {
                 let vp: Vec<ChanSlot<T>>^& = self.slots.^&;
                 let vm: Vec<ChanSlot<T>>~& = vp.cast_mut();
                 let slot = vm.*.at_mut(idx);
@@ -388,7 +388,7 @@ impl<T> Chan<T> {
         var pos = atomic_load_ordered(self.deq_pos^, MemoryOrder.Relaxed);
         loop {
             let idx = if self.is_pow2 { pos & self.mask } else { pos % self.cap };
-            unsafe {
+            trust {
                 let vp: Vec<ChanSlot<T>>^& = self.slots.^&;
                 let vm: Vec<ChanSlot<T>>~& = vp.cast_mut();
                 let slot = vm.*.at_mut(idx);
@@ -759,7 +759,7 @@ impl<@m, T> MutexGuard<@m, T> {
     }
 
     pub fn get_mut(self~) -> T~ {
-        unsafe {
+        trust {
             let p: T^& = self.data.*.^&;
             let mp: T~& = p.cast_mut();
             return mp.*~;

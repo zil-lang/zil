@@ -12,7 +12,7 @@ cargo run --offline --locked -p zil-cli -- check examples/modules/main.zil --jso
 cargo run --offline --locked -p zil-cli -- run examples/modules/main.zil --entry main
 ```
 
-[快速开始](docs/guide/quickstart.md)说明 CLI、示例和结果状态；详细语言示例见[语言导览](docs/guide/language-tour.md)、[域与所有权指南](docs/guide/scope-ownership-guide.md)与[非染色异步指南](docs/guide/async-guide.md)。
+[快速开始](docs/guide/quickstart.md)说明 CLI、示例和结果状态；详细语言示例见[语言导览](docs/guide/language-tour.md)、[域与所有权指南](docs/guide/scope-ownership-guide.md)与[无色异步指南](docs/guide/async-guide.md)。
 
 ## 继续阅读
 

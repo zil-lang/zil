@@ -1860,3 +1860,58 @@ fn main() -> i32 {
         .expect_err("independent checker must reject 2 concurrent go under cap=1");
     assert_eq!(err.code, "E-ASYNC-CAPACITY-EXCEEDED");
 }
+
+#[test]
+fn forged_rvalue_reserve_deref_is_rejected_by_checker() {
+    // Take a valid program holding a shared reference `r = x^` and dereferencing `r.*`,
+    // then rewrite the IR instruction `Rvalue::Ref` into `Rvalue::Reserve`. `zil-check`
+    // must reject both Raw and Wire modules because `Rvalue::Reserve` anchors may never
+    // be dereferenced or escaped.
+    let src = r#"
+fn main() -> i32 {
+    var x = 42;
+    let r = x^;
+    r.*
+}
+"#;
+    let mut lowered = zil_typeck::lower_source("forged_reserve_deref.zil", src).expect("lowers");
+    let cert = solve_module(&lowered.module, SolveBudget { steps: 300_000 }).expect("solves");
+    let mut rewrote = false;
+    for f in &mut lowered.module.functions {
+        for blk in &mut f.body.blocks {
+            for inst in &mut blk.instructions {
+                if let InstructionKind::Assign {
+                    value:
+                        rv @ Rvalue::Ref {
+                            mutability: Mutability::Shared,
+                            ..
+                        },
+                    ..
+                } = &mut inst.kind
+                {
+                    let (region, place) = match rv {
+                        Rvalue::Ref { region, place, .. } => (*region, place.clone()),
+                        _ => unreachable!(),
+                    };
+                    *rv = Rvalue::Reserve { region, place };
+                    rewrote = true;
+                }
+            }
+        }
+    }
+    assert!(rewrote, "expected shared Rvalue::Ref in lowered main");
+    let wire_bytes = zil_ir::body::encode_module(&lowered.module);
+    let wire_mod = zil_ir::body::decode_module(&wire_bytes).expect("wire roundtrip");
+    let err_raw = check_module(lowered.module, &cert, CheckBudget { steps: 300_000 })
+        .expect_err("zil-check must reject dereferenced Rvalue::Reserve in raw IR");
+    let err_wire = check_module(wire_mod, &cert, CheckBudget { steps: 300_000 })
+        .expect_err("zil-check must reject dereferenced Rvalue::Reserve in wire IR");
+    assert!(
+        format!("{err_raw:?}").contains("Rvalue::Reserve"),
+        "unexpected raw error: {err_raw:?}"
+    );
+    assert!(
+        format!("{err_wire:?}").contains("Rvalue::Reserve"),
+        "unexpected wire error: {err_wire:?}"
+    );
+}

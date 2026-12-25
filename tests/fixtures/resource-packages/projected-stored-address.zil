@@ -3,7 +3,7 @@ struct Outer<@a>{left:Child<@a>,right:Child<@a>,}
 fn make<@a>(left:i32~a,right:i32~a)->Outer<@a>{
     var a=Vec.new();
     var b=Vec.new();
-    return Outer::<@a>{left:Child::<@a>{bytes:a,pointer:left},right:Child::<@a>{bytes:b,pointer:right}};
+    return Outer.<@a>{left:Child.<@a>{bytes:a,pointer:left},right:Child.<@a>{bytes:b,pointer:right}};
 }
 fn bump<@a>(outer:Outer<@a>~){
     let pointer=outer.left.pointer;

@@ -8,10 +8,10 @@ pub struct Reply { data:Vec<u8>, tag:i64, }
 impl protocol.LendingIterator for Cursor {
     type Item=Item;
     fn next<@a>(self:Self~a)->Option<Item^a> {
-        if self.index>=self.items.len() {return Option::<Item^a>.None();}
+        if self.index>=self.items.len() {return Option.<Item^a>.None();}
         let index=self.index;
         self.index+=1;
-        return Option::<Item^a>.Some(self.items.at(index));
+        return Option.<Item^a>.Some(self.items.at(index));
     }
 }
 impl protocol.Tag for Cursor {

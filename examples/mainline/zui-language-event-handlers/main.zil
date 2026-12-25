@@ -8,7 +8,7 @@ extern "C" fn getchar() -> i32;
 
 fn main() -> i32!() {
     var input = 0;
-    unsafe { input = getchar(); }
+    trust { input = getchar(); }
     if input < 48 || input > 52 { return 9; }
     let controller = model.Controller { count: input - 48 };
     let count = controller.read();

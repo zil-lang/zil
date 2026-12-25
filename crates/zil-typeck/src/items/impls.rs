@@ -361,6 +361,14 @@ pub(super) fn collect_impl<'a>(
         &mut state_contracts,
         diags,
     );
+    if decls::contract_has_trust(f.with_contract.as_ref()) {
+        diags.push(diag::error(
+            diag::TYPE_MISMATCH,
+            f.span,
+            "`Drop.drop` cannot declare `with trust` because destructors run implicitly",
+        ));
+    }
+    let sync_only = decls::contract_has_sync(f.with_contract.as_ref());
     items.adts[target_adt.0 as usize].user_drop = true;
     let drop_name = format!("{}.$drop", items.adts[target_adt.0 as usize].name);
     items.fns.push(FnDecl {
@@ -376,6 +384,8 @@ pub(super) fn collect_impl<'a>(
         role: FnRoleSpec::Drop(target_adt),
         resume_mode: zil_ir::body::ResumeMode::Local,
         state_contracts,
+        requires_trust: false,
+        sync_only,
         result_scope_param: None,
         placing_scope_params: Vec::new(),
         task_scope_params: Vec::new(),
@@ -550,6 +560,14 @@ pub(super) fn collect_linear_impl<'a>(
         ));
         return;
     }
+    if decls::contract_has_trust(f.with_contract.as_ref()) {
+        diags.push(diag::error(
+            diag::TYPE_MISMATCH,
+            f.span,
+            "`Linear.abandon` cannot declare `with trust` because unwind/abandon cleanup runs implicitly",
+        ));
+    }
+    let sync_only = decls::contract_has_sync(f.with_contract.as_ref());
     items.adts[target_adt.0 as usize].is_linear = true;
     let abandon_name = format!("{}.$abandon", items.adts[target_adt.0 as usize].name);
     items.fns.push(FnDecl {
@@ -570,6 +588,8 @@ pub(super) fn collect_linear_impl<'a>(
         role: FnRoleSpec::Abandon(target_adt),
         resume_mode: zil_ir::body::ResumeMode::Local,
         state_contracts: Vec::new(),
+        requires_trust: false,
+        sync_only,
         result_scope_param: None,
         placing_scope_params: Vec::new(),
         task_scope_params: Vec::new(),
@@ -590,7 +610,7 @@ pub(super) fn inherent_target_adt(ty: Ty, types: &Types) -> Option<AdtRef> {
         | TyData::Int(_)
         | TyData::Float(_)
         | TyData::Tuple(_)
-        | TyData::Union(_)
+        | TyData::Union { .. }
         | TyData::Array { .. }
         | TyData::ArrayConst { .. }
         | TyData::Slice(_)
@@ -629,7 +649,7 @@ pub(super) fn inherent_targets_overlap(a: Ty, b: Ty, types: &Types) -> bool {
         | TyData::Float(_)
         | TyData::Adt { .. }
         | TyData::Tuple(_)
-        | TyData::Union(_)
+        | TyData::Union { .. }
         | TyData::Array { .. }
         | TyData::ArrayConst { .. }
         | TyData::Slice(_)
@@ -662,7 +682,7 @@ pub(super) fn inherent_targets_overlap(a: Ty, b: Ty, types: &Types) -> bool {
         | TyData::Float(_)
         | TyData::Adt { .. }
         | TyData::Tuple(_)
-        | TyData::Union(_)
+        | TyData::Union { .. }
         | TyData::Array { .. }
         | TyData::ArrayConst { .. }
         | TyData::Slice(_)
@@ -742,7 +762,7 @@ pub(super) fn inherent_target_label(ty: Ty, items: &Items<'_>, types: &Types) ->
         | TyData::SelfParam
         | TyData::Assoc { .. }
         | TyData::Var(_)
-        | TyData::Union(_)
+        | TyData::Union { .. }
         | TyData::Error => "impl".to_string(),
     }
 }
@@ -928,7 +948,7 @@ pub(super) fn collect_inherent_impl<'a>(
         | TyData::SelfParam
         | TyData::Assoc { .. }
         | TyData::Var(_)
-        | TyData::Union(_) => {
+        | TyData::Union { .. } => {
             diags.push(diag::unsupported(
                 "inherent impl for this target type",
                 imp.target.span,
@@ -1162,6 +1182,8 @@ pub(super) fn collect_inherent_impl<'a>(
                 );
                 let result_scope_param =
                     detect_result_scope_param(&params, result, implicit_result_scope, types);
+                let requires_trust = decls::contract_has_trust(f.with_contract.as_ref());
+                let sync_only = decls::contract_has_sync(f.with_contract.as_ref());
                 items.fns.push(FnDecl {
                     module: mid,
                     name: format!("{target_label}::{}", f.name),
@@ -1175,6 +1197,8 @@ pub(super) fn collect_inherent_impl<'a>(
                     role: FnRoleSpec::Normal,
                     resume_mode: zil_ir::body::ResumeMode::Local,
                     state_contracts,
+                    requires_trust,
+                    sync_only,
                     result_scope_param,
                     placing_scope_params: Vec::new(),
                     task_scope_params: Vec::new(),
@@ -1291,6 +1315,13 @@ pub(super) fn collect_trait_impl<'a>(
                     .as_single_name()
                     .and_then(|n| impl_lifetimes.iter().rposition(|l| l == n))
                     .map(|i| i as u32);
+                if idx.is_none() {
+                    diags.push(diag::error(
+                        diag::NAME_UNRESOLVED,
+                        trait_ty.span,
+                        "unresolved trait region in impl header",
+                    ));
+                }
                 trait_region_args.push(idx);
             }
             ast::GenericArg::Const(_) | ast::GenericArg::AssociatedBinding(_) => {
@@ -1315,6 +1346,14 @@ pub(super) fn collect_trait_impl<'a>(
         types.error()
     });
     let trait_name = items.traits[trait_ref.0 as usize].name.clone();
+    let trait_region_count = items.traits[trait_ref.0 as usize].region_params.len();
+    if trait_region_args.len() != trait_region_count {
+        diags.push(diag::error(
+            diag::TYPE_MISMATCH,
+            trait_ty.span,
+            format!("trait `{trait_name}` expects {trait_region_count} region argument(s)"),
+        ));
+    }
     let impl_target_label = if let TyData::Adt { adt, .. } = types.data(target) {
         items.adts[adt.0 as usize].name.clone()
     } else {
@@ -1329,6 +1368,7 @@ pub(super) fn collect_trait_impl<'a>(
     let trait_assoc_names = items.traits[trait_ref.0 as usize].assoc_types.clone();
     let mut assoc_types = Vec::new();
     let mut methods = Vec::new();
+    let mut provided = HashSet::new();
     for m in &imp.members {
         match &m.kind {
             ast::ItemKind::TypeAlias(ta) => {
@@ -1353,6 +1393,14 @@ pub(super) fn collect_trait_impl<'a>(
                 }
             }
             ast::ItemKind::Function(f) => {
+                if !provided.insert(f.name.as_str()) {
+                    diags.push(diag::error(
+                        diag::NAME_DUPLICATE,
+                        f.span,
+                        format!("duplicate method `{}` in `impl {trait_name}`", f.name),
+                    ));
+                    continue;
+                }
                 let (m_generics, m_lifetimes) = type_generics_in_scope(
                     mid,
                     &f.generics,
@@ -1416,7 +1464,13 @@ pub(super) fn collect_trait_impl<'a>(
                         subst_vec
                             .push(types.intern(TyData::Param((impl_generics.len() + j) as u32)));
                     }
-                    let self_param_ty = types.subst_with_self(tm.params[0], &subst_vec, target);
+                    let map = generics::impl_method_regions(
+                        &trait_region_args,
+                        impl_lifetimes.len(),
+                        tm.region_params.len(),
+                    );
+                    let receiver = types.subst_regions(tm.params[0], &map);
+                    let self_param_ty = types.subst_with_self(receiver, &subst_vec, target);
                     params.push(ParamInfo {
                         mutable: false,
                         name: "self".into(),
@@ -1496,15 +1550,30 @@ pub(super) fn collect_trait_impl<'a>(
                     &mut state_contracts,
                     diags,
                 );
+                let impl_requires_trust = decls::contract_has_trust(f.with_contract.as_ref());
+                let mut impl_sync_only = decls::contract_has_sync(f.with_contract.as_ref());
                 let mut tm_must_use = None;
+                let mut tm_requires_trust = false;
                 if let Some(tr) = items.traits.get(trait_ref.0 as usize)
                     && let Some(tm) = tr.methods.iter().find(|m| m.name == f.name)
                 {
                     tm_must_use = tm.must_use.clone();
-                    if tm.sync_only
-                        && !state_contracts.contains(&zil_ir::body::StateContractClause::SyncOnly)
-                    {
-                        state_contracts.push(zil_ir::body::StateContractClause::SyncOnly);
+                    tm_requires_trust = tm.requires_trust;
+                    if impl_requires_trust && !tm.requires_trust {
+                        diags.push(diag::error(
+                            diag::TYPE_MISMATCH,
+                            f.span,
+                            format!(
+                                "impl method `{}` declares `with trust`, but trait `{}` method `{}` does not declare `with trust`",
+                                f.name, trait_name, tm.name
+                            ),
+                        ));
+                    }
+                    if tm.sync_only {
+                        impl_sync_only = true;
+                        if !state_contracts.contains(&zil_ir::body::StateContractClause::SyncOnly) {
+                            state_contracts.push(zil_ir::body::StateContractClause::SyncOnly);
+                        }
                     }
                     let tr_rcount = tr.region_params.len();
                     for sc in &tm.scope_contracts {
@@ -1541,6 +1610,8 @@ pub(super) fn collect_trait_impl<'a>(
                     role: FnRoleSpec::Normal,
                     resume_mode: zil_ir::body::ResumeMode::Local,
                     state_contracts,
+                    requires_trust: impl_requires_trust || tm_requires_trust,
+                    sync_only: impl_sync_only,
                     result_scope_param: None,
                     placing_scope_params: Vec::new(),
                     task_scope_params: Vec::new(),
@@ -1567,10 +1638,20 @@ pub(super) fn collect_trait_impl<'a>(
         .methods
         .iter()
         .filter_map(|tm| {
-            let default_f = tm.default_ast?;
-            if methods.iter().any(|(n, _)| n == &tm.name) {
+            if provided.contains(tm.name.as_str()) {
                 return None;
             }
+            let Some(default_f) = tm.default_ast else {
+                diags.push(diag::error(
+                    diag::TYPE_MISMATCH,
+                    span,
+                    format!(
+                        "missing required method `{}` in `impl {trait_name}`",
+                        tm.name
+                    ),
+                ));
+                return None;
+            };
             Some((tm.clone(), default_f))
         })
         .collect();
@@ -1581,6 +1662,7 @@ pub(super) fn collect_trait_impl<'a>(
         let tm_params = tm.params;
         let tm_result = tm.result;
         let tm_sync_only = tm.sync_only;
+        let tm_requires_trust = tm.requires_trust;
         let tm_must_use = tm.must_use;
         let mut subst_vec = trait_args.clone();
         for j in 0..tm_generics.len() {
@@ -1592,10 +1674,16 @@ pub(super) fn collect_trait_impl<'a>(
                 mg, &subst_vec, target, types,
             ));
         }
+        let map = generics::impl_method_regions(
+            &trait_region_args,
+            impl_lifetimes.len(),
+            tm_regions.len(),
+        );
         let mut fn_regions = impl_lifetimes.clone();
         fn_regions.extend(tm_regions);
         let mut params = Vec::with_capacity(tm_params.len());
         for (idx, &pty) in tm_params.iter().enumerate() {
+            let pty = types.subst_regions(pty, &map);
             let subst_ty = types.subst_with_self(pty, &subst_vec, target);
             let (pmutable, pname, pspan) = default_f
                 .params
@@ -1609,6 +1697,7 @@ pub(super) fn collect_trait_impl<'a>(
                 span: pspan,
             });
         }
+        let tm_result = types.subst_regions(tm_result, &map);
         let result = types.subst_with_self(tm_result, &subst_vec, target);
         let fn_ref = FnRef(items.fns.len() as u32);
         let mut state_contracts = Vec::new();
@@ -1642,6 +1731,8 @@ pub(super) fn collect_trait_impl<'a>(
             role: FnRoleSpec::Normal,
             resume_mode: zil_ir::body::ResumeMode::Local,
             state_contracts,
+            requires_trust: tm_requires_trust,
+            sync_only: tm_sync_only,
             result_scope_param: None,
             placing_scope_params: Vec::new(),
             task_scope_params: Vec::new(),
@@ -1652,6 +1743,8 @@ pub(super) fn collect_trait_impl<'a>(
     }
     items.trait_impls.push(TraitImplDecl {
         trait_ref,
+        impl_region_count: impl_lifetimes.len(),
+        trait_region_args,
         generics: impl_generics,
         where_bounds,
         trait_args,

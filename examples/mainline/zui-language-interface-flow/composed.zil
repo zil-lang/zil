@@ -4,7 +4,7 @@ import state;
 extern "C" fn getchar() -> i32;
 fn main() -> i32!() {
     var input = 0;
-    unsafe { input = getchar(); }
+    trust { input = getchar(); }
     if input < 48 || input > 51 { return 9; }
     let current = state.make(model.callback());
     let other: Vec<model.Other> = collection.empty();

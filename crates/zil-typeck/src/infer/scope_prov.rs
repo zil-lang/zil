@@ -743,6 +743,10 @@ impl<'c, 'a, 't> CfgBuilder<'c, 'a, 't> {
                 }
                 self.default_slot_for_ty(e.ty)
             }
+            ExprKind::ArrayRepeat(item) => {
+                let _ = self.lower_expr(item);
+                self.default_slot_for_ty(e.ty)
+            }
 
             ExprKind::Block(stmts) => {
                 self.enter_defer_frame();
@@ -1093,7 +1097,7 @@ impl<'c, 'a, 't> CfgBuilder<'c, 'a, 't> {
                 }
             }
 
-            ExprKind::Borrow { mutable, place } => {
+            ExprKind::Borrow { mutable, place, .. } => {
                 let _ = self.lower_expr(place);
                 if *mutable && let Some(lid) = Self::root_direct_local(place) {
                     self.emit(CfgOp::PoisonLocal { lid });
@@ -1114,6 +1118,7 @@ impl<'c, 'a, 't> CfgBuilder<'c, 'a, 't> {
                 place,
                 start,
                 end,
+                ..
             } => {
                 let _ = self.lower_expr(place);
                 if let Some(s) = start {
@@ -1784,6 +1789,7 @@ fn writeback_expr(
         | ExprKind::TaskWait(x)
         | ExprKind::TaskCancel(x)
         | ExprKind::Len(x)
+        | ExprKind::ArrayRepeat(x)
         | ExprKind::Unary { operand: x, .. }
         | ExprKind::Convert { operand: x }
         | ExprKind::ErrorInject { value: x, .. }

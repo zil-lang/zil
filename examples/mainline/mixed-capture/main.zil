@@ -5,7 +5,7 @@ extern "C" fn getchar()->i32;
 
 fn main()->i32{
     var input=0;
-    unsafe{input=getchar();};
+    trust{input=getchar();};
     let count=input-48;
     if count<0||count>3{return 9;};
     let anchor=model.make(65,10);

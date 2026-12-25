@@ -1,7 +1,85 @@
 use super::*;
 
 impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
+    fn is_builtin_scalar(&self, ty: Ty) -> bool {
+        match self.types.data(self.types.shallow(ty)) {
+            TyData::Int(_) | TyData::Float(_) | TyData::Bool => true,
+            TyData::Var(v) => matches!(self.types.var_kind(*v), VarKind::Int | VarKind::Float),
+            TyData::Unit
+            | TyData::Never
+            | TyData::Adt { .. }
+            | TyData::Tuple(_)
+            | TyData::Union { .. }
+            | TyData::Array { .. }
+            | TyData::Slice(_)
+            | TyData::Ref { .. }
+            | TyData::ScopePtr { .. }
+            | TyData::RawPtr { .. }
+            | TyData::Opaque(_)
+            | TyData::ErrorUnion { .. }
+            | TyData::FnPtr { .. }
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
+            | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
+            | TyData::BoxDyn { .. }
+            | TyData::Param(_)
+            | TyData::SelfParam
+            | TyData::Assoc { .. }
+            | TyData::ArrayConst { .. }
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Type
+            | TyData::Error => false,
+        }
+    }
+
+    /// Reads one layer through a safe scalar borrow (`T^` or `T~` where `T` is
+    /// an integer, float, or `bool`, including inferred numeric literals) for
+    /// built-in scalar operations. Never recurses and never dereferences raw
+    /// pointers, scope pointers, optionals, error unions, or unproved generic
+    /// parameters.
+    pub(super) fn scalar_read(&mut self, expr: Expr) -> Expr {
+        let et = self.normalize(expr.ty);
+        if let TyData::Ref { pointee, .. } = self.types.data(et).clone() {
+            let pt = self.normalize(pointee);
+            if self.is_builtin_scalar(pt) {
+                let span = expr.span;
+                return Expr {
+                    kind: ExprKind::Deref(Box::new(expr)),
+                    ty: pt,
+                    span,
+                };
+            }
+        }
+        expr
+    }
+
+    /// Selects one layer through a safe scalar borrow (`T~` or `T^`) for
+    /// in-place compound assignment (`+=`, `-=`, etc.). Wrapping `T^` into
+    /// `Deref` ensures `check_assignable` emits the exact shared-reference
+    /// mutation error rather than silently treating the binding as a slot.
+    pub(super) fn scalar_compound_target(&mut self, place: Expr) -> Expr {
+        let pt = self.normalize(place.ty);
+        if let TyData::Ref { pointee, .. } = self.types.data(pt).clone() {
+            let inner = self.normalize(pointee);
+            if self.is_builtin_scalar(inner) {
+                let span = place.span;
+                return Expr {
+                    kind: ExprKind::Deref(Box::new(place)),
+                    ty: inner,
+                    span,
+                };
+            }
+        }
+        place
+    }
+
     pub fn infer(&mut self, e: &ast::Expr) -> Expr {
+        if let Some(cap) = self.maybe_eval_go_parent_expr(e, None) {
+            return cap;
+        }
         let span = e.span;
         let mk = |kind, ty| Expr { kind, ty, span };
         match &e.kind {
@@ -73,6 +151,29 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         self.err_expr(span)
                     }
                     None => {
+                        if n == "None" {
+                            let args = self.fresh_args(AdtRef(0));
+                            let ty = self.adt_ty(AdtRef(0), &args);
+                            return Expr {
+                                kind: ExprKind::Adt {
+                                    adt: AdtRef(0),
+                                    variant: 0,
+                                    args,
+                                    fields: Vec::new(),
+                                    eval_order: Vec::new(),
+                                },
+                                ty,
+                                span,
+                            };
+                        }
+                        if n == "Some" {
+                            self.error(
+                                diag::ENUM_ARITY,
+                                span,
+                                "`Some` is a pre-imported `Option` constructor and requires an argument: `Some(value)`",
+                            );
+                            return self.err_expr(span);
+                        }
                         if n != "Type"
                             && let Some(scalar) = scalar_type(n)
                         {
@@ -125,10 +226,35 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 let ty = self.types.intern(TyData::Array { element, length });
                 mk(ExprKind::Array(items), ty)
             }
+            ast::ExprKind::ArrayRepeat { value, length } => {
+                self.infer_array_repeat(value, length, None, span)
+            }
             ast::ExprKind::Not { expr } => self.infer_not(expr, span),
             ast::ExprKind::Neg { expr } => self.infer_neg(expr, span),
             ast::ExprKind::Borrow { expr, unique } => self.infer_borrow(expr, *unique, span),
             ast::ExprKind::Deref { expr } => self.infer_deref(expr, span),
+            ast::ExprKind::NumericCast { expr, target, .. } => {
+                let target_ty =
+                    if let Some(td @ (TyData::Int(_) | TyData::Float(_))) = scalar_type(target) {
+                        self.types.intern(td)
+                    } else {
+                        self.error(
+                            diag::NUMERIC_CONVERSION,
+                            span,
+                            "checked numeric cast `:>` requires a built-in numeric target type",
+                        );
+                        return self.err_expr(span);
+                    };
+                let operand = self.infer(expr);
+                let operand = self.scalar_read(operand);
+                Expr {
+                    kind: ExprKind::Convert {
+                        operand: Box::new(operand),
+                    },
+                    ty: target_ty,
+                    span,
+                }
+            }
             ast::ExprKind::Xor { left, right } => self.infer_xor(left, right, span),
             ast::ExprKind::Binary { op, left, right } => self.binary(*op, left, right, span),
             ast::ExprKind::Member { object, member } => self.member(e, object, member, span),
@@ -137,6 +263,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 let base = self.infer(object);
                 let base = self.auto_deref(base);
                 let idx = self.infer(index);
+                let idx = self.scalar_read(idx);
                 // An unconstrained literal index is a usize.
                 if let TyData::Var(_) = self.types.data(self.types.shallow(idx.ty)) {
                     let usize_ty = self.types.int(IntTy::Usize);
@@ -164,7 +291,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     | TyData::ScopePtr { .. }
                     | TyData::Opaque(_)
                     | TyData::ErrorUnion { .. }
-                    | TyData::Union(_)
+                    | TyData::Union { .. }
                     | TyData::FnPtr { .. }
                     | TyData::Closure { .. }
                     | TyData::ImplCallable { .. }
@@ -265,17 +392,20 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 // and never auto-insert `input` into a RHS call's argument list.
                 // Use `declare_hidden` + `hidden_pipe_locals` (keyed by an unparseable NUL-prefixed
                 // token) so the temporary NEVER enters `self.scopes` and cannot shadow user locals.
-                let input_expr = self.infer(input);
-                let inferred_scope = self.infer_expr_scope(&input_expr);
-                let pipe_local = self.declare_hidden("__pipe_in", input_expr.ty, false, input.span);
-                let pattern = Pat {
-                    kind: PatKind::Binding(pipe_local),
-                    ty: input_expr.ty,
-                    span: input.span,
+                let raw_input = self.infer(input);
+                let inferred_scope = self.infer_expr_scope(&raw_input);
+                let raw_mut_ref_place = if is_place(&raw_input.kind)
+                    && let TyData::Ref {
+                        region,
+                        mutable: true,
+                        pointee,
+                    } = *self.types.data(self.types.shallow(raw_input.ty))
+                {
+                    Some((region, pointee))
+                } else {
+                    None
                 };
-                if let Some(rs) = inferred_scope {
-                    self.record_pat_scope(&pattern, rs);
-                }
+                let pipe_local = self.declare_hidden("__pipe_in", raw_input.ty, false, input.span);
                 let synth_key = format!("\0pipe_in_{}", pipe_local.0);
                 let prev_hidden = self
                     .hidden_pipe_locals
@@ -290,16 +420,92 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     span: input.span,
                 };
                 let diag_start = self.diags.len();
-                let call_expr = self.call(target, &[synth_arg], span);
+                let mut call_expr = self.call(target, &[synth_arg], span);
                 if let Some(old) = prev_hidden {
                     self.hidden_pipe_locals.insert(synth_key, old);
                 } else {
                     self.hidden_pipe_locals.remove(&synth_key);
                 }
+                let target_is_propagate = matches!(target.kind, ast::ExprKind::Propagate { .. });
                 for d in &mut self.diags[diag_start..] {
                     if d.code == diag::CALL_ARITY && d.span == Some(span) {
                         d.code = diag::PIPE_NOT_UNARY.to_string();
                     }
+                    if target_is_propagate && d.code == diag::TRY_NOT_ERROR {
+                        d.notes.push(
+                            "postfix `!` binds tighter than `|>`; to propagate the pipeline result, parenthesize it as `(expr |> target)!`".to_string(),
+                        );
+                    }
+                }
+                // For a `T~` place input (`p |> f`), match the exact ownership/borrow mode
+                // demanded by `target`:
+                // - `p |> read` (`T^`) / `p |> i64` (scalar read): shared reborrow `p.*^` so
+                //   existing shared borrows of `*p` do not conflict and `p` remains usable.
+                // - `p |> mutate` (`T~`): exclusive reborrow `p.*~` so `p` remains usable while
+                //   preserving loan exclusivity.
+                // - `p |> consume<T>` (by-value move of `T~`): move `p` directly without reborrowing.
+                let (input_expr, local_ty) = if let Some((region, pointee)) = raw_mut_ref_place {
+                    match Self::classify_pipe_local_use(&call_expr, pipe_local) {
+                        PipeLocalUse::SharedOnly => {
+                            let shared_ty = self.types.intern(TyData::Ref {
+                                region,
+                                mutable: false,
+                                pointee,
+                            });
+                            self.locals[pipe_local.0 as usize].ty = shared_ty;
+                            Self::retype_pipe_local(&mut call_expr, pipe_local, shared_ty);
+                            let init = Expr {
+                                kind: ExprKind::Borrow {
+                                    mutable: false,
+                                    place: Box::new(Expr {
+                                        kind: ExprKind::Deref(Box::new(raw_input)),
+                                        ty: pointee,
+                                        span: input.span,
+                                    }),
+                                    two_phase: false,
+                                },
+                                ty: shared_ty,
+                                span: input.span,
+                            };
+                            (init, shared_ty)
+                        }
+                        PipeLocalUse::ExclusiveReborrow => {
+                            let reborrow_ty = self.types.intern(TyData::Ref {
+                                region,
+                                mutable: true,
+                                pointee,
+                            });
+                            let init = Expr {
+                                kind: ExprKind::Borrow {
+                                    mutable: true,
+                                    place: Box::new(Expr {
+                                        kind: ExprKind::Deref(Box::new(raw_input)),
+                                        ty: pointee,
+                                        span: input.span,
+                                    }),
+                                    two_phase: false,
+                                },
+                                ty: reborrow_ty,
+                                span: input.span,
+                            };
+                            (init, reborrow_ty)
+                        }
+                        PipeLocalUse::Move | PipeLocalUse::Unused => {
+                            let ty = raw_input.ty;
+                            (raw_input, ty)
+                        }
+                    }
+                } else {
+                    let ty = raw_input.ty;
+                    (raw_input, ty)
+                };
+                let pattern = Pat {
+                    kind: PatKind::Binding(pipe_local),
+                    ty: local_ty,
+                    span: input.span,
+                };
+                if let Some(rs) = inferred_scope {
+                    self.record_pat_scope(&pattern, rs);
                 }
                 let ty = call_expr.ty;
                 Expr {
@@ -351,13 +557,20 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         return self.err_expr(span);
                     };
                     let decl = self.items.func(f);
+                    let requires_trust = decl.requires_trust;
+                    let sync_only = decl.sync_only;
                     let params: Vec<Ty> = decl
                         .params
                         .iter()
                         .map(|p| self.types.subst(p.ty, &type_args))
                         .collect();
                     let result = self.types.subst(decl.result, &type_args);
-                    let ty = self.types.intern(TyData::FnPtr { params, result });
+                    let ty = self.types.intern(TyData::FnPtr {
+                        params,
+                        result,
+                        requires_trust,
+                        sync_only,
+                    });
                     return Expr {
                         kind: ExprKind::FnRef { func: f, type_args },
                         ty,
@@ -367,9 +580,19 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 self.unsupported("explicit type arguments outside a call", span);
                 self.err_expr(span)
             }
-            ast::ExprKind::Slice { object, start, end } => {
-                self.infer_slice_borrow(object, start.as_deref(), end.as_deref(), false, span)
-            }
+            ast::ExprKind::Slice {
+                object,
+                start,
+                end,
+                inclusive,
+            } => self.infer_slice_borrow(
+                object,
+                start.as_deref(),
+                end.as_deref(),
+                *inclusive,
+                false,
+                span,
+            ),
             ast::ExprKind::Propagate { expr: inner } => {
                 if self.in_select_candidate {
                     self.error(
@@ -403,10 +626,16 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         let matched = if self.types.can_unify(err_s, ret_err_s) {
                             let _ = self.types.unify(err_s, ret_err_s);
                             true
-                        } else if let TyData::Union(ret_members) =
-                            self.types.data(ret_err_s).clone()
+                        } else if let TyData::Union {
+                            members: ret_members,
+                            ..
+                        } = self.types.data(ret_err_s).clone()
                         {
-                            if let TyData::Union(src_members) = self.types.data(err_s).clone() {
+                            if let TyData::Union {
+                                members: src_members,
+                                ..
+                            } = self.types.data(err_s).clone()
+                            {
                                 src_members.iter().all(|&sm| {
                                     ret_members.iter().any(|&rm| self.types.can_unify(sm, rm))
                                 })
@@ -854,7 +1083,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         | TyData::Array { .. }
                         | TyData::Slice(_)
                         | TyData::ErrorUnion { .. }
-                        | TyData::Union(_)
+                        | TyData::Union { .. }
                         | TyData::FnPtr { .. }
                         | TyData::Closure { .. }
                         | TyData::ImplCallable { .. }
@@ -920,7 +1149,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             | TyData::Never
                             | TyData::Int(_)
                             | TyData::Float(_)
-                            | TyData::Union(_)
+                            | TyData::Union { .. }
                             | TyData::Array { .. }
                             | TyData::Slice(_)
                             | TyData::Ref { .. }
@@ -1058,6 +1287,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     }
 
     pub(super) fn infer_expected(&mut self, expr: &ast::Expr, expected: Ty) -> Expr {
+        if let Some(cap) = self.maybe_eval_go_parent_expr(expr, Some(expected)) {
+            return cap;
+        }
         let et = self.normalize(expected);
         let ed = self.types.data(et).clone();
         match &expr.kind {
@@ -1082,6 +1314,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 | TyData::FnPtr {
                     params: ep,
                     result: er,
+                    ..
                 } = &ed
                     && ep.len() == params.len()
                 {
@@ -1154,6 +1387,43 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     };
                 }
                 self.infer(expr)
+            }
+            ast::ExprKind::ArrayRepeat { value, length } => {
+                let elem_exp = match ed {
+                    TyData::Array { element, .. } | TyData::ArrayConst { element, .. } => {
+                        Some(element)
+                    }
+                    TyData::Unit
+                    | TyData::Bool
+                    | TyData::Never
+                    | TyData::Int(_)
+                    | TyData::Float(_)
+                    | TyData::Adt { .. }
+                    | TyData::Tuple(_)
+                    | TyData::Union { .. }
+                    | TyData::Slice(_)
+                    | TyData::Ref { .. }
+                    | TyData::ScopePtr { .. }
+                    | TyData::RawPtr { .. }
+                    | TyData::Opaque(_)
+                    | TyData::FnPtr { .. }
+                    | TyData::Closure { .. }
+                    | TyData::ImplCallable { .. }
+                    | TyData::OpaqueReturn { .. }
+                    | TyData::Dyn { .. }
+                    | TyData::DynCallable { .. }
+                    | TyData::BoxDyn { .. }
+                    | TyData::Param(_)
+                    | TyData::SelfParam
+                    | TyData::Assoc { .. }
+                    | TyData::ConstParam(_)
+                    | TyData::ConstU32(_)
+                    | TyData::ErrorUnion { .. }
+                    | TyData::Type
+                    | TyData::Var(_)
+                    | TyData::Error => None,
+                };
+                self.infer_array_repeat(value, length, elem_exp, expr.span)
             }
             ast::ExprKind::Record {
                 ty: None,
@@ -1273,6 +1543,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ast::ExprKind::Neg { .. }
             | ast::ExprKind::Borrow { .. }
             | ast::ExprKind::Deref { .. }
+            | ast::ExprKind::NumericCast { .. }
             | ast::ExprKind::AddrOf { .. }
             | ast::ExprKind::Propagate { .. }
             | ast::ExprKind::OptionalChain { .. }
@@ -1677,6 +1948,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             ty: pointee,
                             span,
                         }),
+                        two_phase: false,
                     },
                     ty: c.field_ty,
                     span,
@@ -1688,6 +1960,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     kind: ExprKind::Borrow {
                         mutable: c.mutable,
                         place: Box::new(place),
+                        two_phase: false,
                     },
                     ty: c.field_ty,
                     span,
@@ -1740,6 +2013,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             };
         }
         let x = self.infer(operand);
+        let x = self.scalar_read(x);
         let ty = x.ty;
         mk(
             ExprKind::Unary {
@@ -1753,6 +2027,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     pub(super) fn infer_not(&mut self, operand: &ast::Expr, span: Span) -> Expr {
         let mk = |kind, ty| Expr { kind, ty, span };
         let x = self.infer(operand);
+        let x = self.scalar_read(x);
         let xt = self.types.shallow(x.ty);
         let ty = match self.types.data(xt) {
             TyData::Bool => self.types.bool(),
@@ -1764,7 +2039,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::Float(_)
             | TyData::Adt { .. }
             | TyData::Tuple(_)
-            | TyData::Union(_)
+            | TyData::Union { .. }
             | TyData::Array { .. }
             | TyData::Slice(_)
             | TyData::Ref { .. }
@@ -1825,9 +2100,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             TyData::RawPtr { pointee, .. } => {
                 if self.in_unsafe == 0 {
                     self.error(
-                        "E-UNSAFE-REQUIRED",
+                        diag::TRUST_REQUIRED,
                         span,
-                        "dereferencing a raw pointer requires an `unsafe` block",
+                        "dereferencing a raw pointer requires a `trust { ... }` block",
                     );
                 }
                 if matches!(
@@ -1867,7 +2142,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::Slice(_)
             | TyData::Opaque(_)
             | TyData::ErrorUnion { .. }
-            | TyData::Union(_)
+            | TyData::Union { .. }
             | TyData::FnPtr { .. }
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
@@ -1914,7 +2189,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     | TyData::Float(_)
                     | TyData::Adt { .. }
                     | TyData::Tuple(_)
-                    | TyData::Union(_)
+                    | TyData::Union { .. }
                     | TyData::Array { .. }
                     | TyData::Slice(_)
                     | TyData::Ref { .. }
@@ -1983,6 +2258,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
                 let bool_ty = self.types.bool();
                 let ge = self.infer_expected(g, bool_ty);
+                let ge = self.scalar_read(ge);
                 let ge = self.coerce_value(ge, bool_ty, g.span);
                 self.scopes.pop();
                 Box::new(ge)
@@ -2030,14 +2306,35 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
 
     pub(super) fn infer_borrow(&mut self, operand: &ast::Expr, mutable: bool, span: Span) -> Expr {
         let mk = |kind, ty| Expr { kind, ty, span };
-        if let ast::ExprKind::Slice { object, start, end } = &operand.kind {
+        if let ast::ExprKind::Slice {
+            object,
+            start,
+            end,
+            inclusive,
+        } = &operand.kind
+        {
             let base = self.infer(object);
             let base = self.auto_deref(base);
             if mutable && is_place(&base.kind) {
                 self.check_mutable_place(&base, "borrowed exclusively");
             }
-            let start = start.as_ref().map(|e| Box::new(self.infer(e)));
-            let end = end.as_ref().map(|e| Box::new(self.infer(e)));
+            let usize_ty = self.types.int(IntTy::Usize);
+            let start = start.as_ref().map(|e| {
+                let v = self.infer(e);
+                let v = self.scalar_read(v);
+                if let TyData::Var(_) = self.types.data(self.types.shallow(v.ty)) {
+                    let _ = self.types.unify(v.ty, usize_ty);
+                }
+                Box::new(v)
+            });
+            let end = end.as_ref().map(|e| {
+                let v = self.infer(e);
+                let v = self.scalar_read(v);
+                if let TyData::Var(_) = self.types.data(self.types.shallow(v.ty)) {
+                    let _ = self.types.unify(v.ty, usize_ty);
+                }
+                Box::new(v)
+            });
             let bt = self.types.shallow(base.ty);
             let elem = if let TyData::Array { element, .. }
             | TyData::ArrayConst { element, .. }
@@ -2069,6 +2366,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     place: Box::new(base),
                     start,
                     end,
+                    inclusive: *inclusive,
                 },
                 ty,
             );
@@ -2087,14 +2385,155 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             ExprKind::Borrow {
                 mutable,
                 place: Box::new(x),
+                two_phase: false,
             },
             ty,
         )
     }
 
+    fn expr_references_local_or_generic(&self, expr: &ast::Expr) -> bool {
+        if let ast::ExprKind::Name(name) = &expr.kind {
+            self.lookup_local(name).is_some() || self.decl.generics.iter().any(|g| g.name == *name)
+        } else if let ast::ExprKind::Group(inner) = &expr.kind {
+            self.expr_references_local_or_generic(inner)
+        } else if let ast::ExprKind::Binary { left, right, .. } = &expr.kind {
+            self.expr_references_local_or_generic(left)
+                || self.expr_references_local_or_generic(right)
+        } else if let ast::ExprKind::Member { object, .. } = &expr.kind {
+            let mut cur = object.as_ref();
+            while let ast::ExprKind::Member { object: o, .. } = &cur.kind {
+                cur = o;
+            }
+            if let ast::ExprKind::Name(root) = &cur.kind {
+                self.lookup_local(root).is_some()
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn infer_array_repeat(
+        &mut self,
+        value: &ast::Expr,
+        length: &ast::Expr,
+        expected_elem: Option<Ty>,
+        span: Span,
+    ) -> Expr {
+        const MAX_REPEAT_LEN: u32 = 65_536;
+        let mut unwrapped_len = length;
+        while let ast::ExprKind::Group(inner) = &unwrapped_len.kind {
+            unwrapped_len = inner;
+        }
+        // Check const generic parameter first unless shadowed by a local variable/parameter.
+        let const_param_idx = if let ast::ExprKind::Name(cname) = &unwrapped_len.kind
+            && self.lookup_local(cname).is_none()
+            && let Some(idx) = self
+                .decl
+                .generics
+                .iter()
+                .rposition(|g| g.name == *cname && g.const_ty.is_some())
+        {
+            Some(idx as u32)
+        } else {
+            None
+        };
+        let concrete_len =
+            if const_param_idx.is_some() || self.expr_references_local_or_generic(length) {
+                None
+            } else {
+                self.items.eval_const_u32(length, self.current_module)
+            };
+        if const_param_idx.is_none() && concrete_len.is_none() {
+            self.error(
+                diag::ARRAY_LENGTH,
+                length.span,
+                "array repeat length `[v; N]` must be a non-negative compile-time integer or const generic parameter",
+            );
+            let _ = self.infer(value);
+            return self.err_expr(span);
+        }
+        if let Some(len) = concrete_len
+            && len > MAX_REPEAT_LEN
+        {
+            self.error(
+                diag::ARRAY_LENGTH,
+                length.span,
+                format!("array repeat length {len} exceeds maximum capacity {MAX_REPEAT_LEN}"),
+            );
+            let _ = self.infer(value);
+            return self.err_expr(span);
+        }
+        let val = match expected_elem {
+            Some(el) => {
+                let v = self.infer_expected(value, el);
+                self.coerce_value(v, el, value.span)
+            }
+            None => self.infer(value),
+        };
+        let elem_ty = val.ty;
+        self.array_repeat_copy_checks.push((elem_ty, value.span));
+        // Bind `v` strictly once even when `len == 0` so side effects execute exactly once.
+        let tmp = self.declare_hidden("__arr_rep", elem_ty, false, value.span);
+        let (arr_ty, arr_expr) = if let Some(idx) = const_param_idx {
+            let len_ty = self.types.intern(TyData::ConstParam(idx));
+            let arr_ty = self.types.intern(TyData::ArrayConst {
+                element: elem_ty,
+                length: len_ty,
+            });
+            let arr_expr = Expr {
+                kind: ExprKind::ArrayRepeat(Box::new(Expr {
+                    kind: ExprKind::Local(tmp),
+                    ty: elem_ty,
+                    span: value.span,
+                })),
+                ty: arr_ty,
+                span,
+            };
+            (arr_ty, arr_expr)
+        } else {
+            let len = concrete_len.unwrap_or(0);
+            let arr_ty = self.types.intern(TyData::Array {
+                element: elem_ty,
+                length: len,
+            });
+            let items = (0..len)
+                .map(|_| Expr {
+                    kind: ExprKind::Local(tmp),
+                    ty: elem_ty,
+                    span: value.span,
+                })
+                .collect();
+            let arr_expr = Expr {
+                kind: ExprKind::Array(items),
+                ty: arr_ty,
+                span,
+            };
+            (arr_ty, arr_expr)
+        };
+        Expr {
+            kind: ExprKind::Block(vec![
+                Stmt::Let {
+                    pattern: Pat {
+                        kind: PatKind::Binding(tmp),
+                        ty: elem_ty,
+                        span: value.span,
+                    },
+                    init: val,
+                },
+                Stmt::Expr(arr_expr),
+            ]),
+            ty: arr_ty,
+            span,
+        }
+    }
+
     pub(super) fn infer_xor(&mut self, left: &ast::Expr, right: &ast::Expr, span: Span) -> Expr {
         let lhs = self.infer(left);
         let rhs = self.infer(right);
+        let lhs = self.scalar_read(lhs);
+        let rhs = self.scalar_read(rhs);
         self.unify(lhs.ty, rhs.ty, span);
         let ty = lhs.ty;
         Expr {
@@ -2117,6 +2556,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     ) -> Expr {
         let lhs = self.infer(left);
         let rhs = self.infer(right);
+        let lhs = self.scalar_read(lhs);
+        let rhs = self.scalar_read(rhs);
         let bin = match op {
             ast::BinaryOp::And | ast::BinaryOp::Or => {
                 let b = self.types.bool();
@@ -2195,29 +2636,44 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     | ItemRef::TypeAlias(_, _) => {}
                 }
             }
-            if let Some((adt, variant)) = self.resolve_variant_path(&path, span) {
-                if self.items.adt(adt).variants[variant as usize].shape != VariantShape::Unit {
-                    self.error(
-                        diag::ENUM_ARITY,
+            let prefix = &path[..path.len() - 1];
+            let prefix_is_enum = (prefix == ["Self"]
+                && self.decl.self_ty.is_some_and(|st| {
+                    matches!(
+                        self.types.data(self.types.shallow(st)),
+                        TyData::Adt { adt, .. } if self.items.adt(*adt).kind == AdtKind::Enum
+                    )
+                }))
+                || self
+                    .items
+                    .resolve_adt_of(self.decl.module, prefix, self.types)
+                    .is_some_and(|adt| self.items.adt(adt).kind == AdtKind::Enum);
+            if prefix_is_enum {
+                if let Some((adt, variant)) = self.resolve_variant_path(&path, span) {
+                    if self.items.adt(adt).variants[variant as usize].shape != VariantShape::Unit {
+                        self.error(
+                            diag::ENUM_ARITY,
+                            span,
+                            "this variant has fields and must be constructed with them",
+                        );
+                        return self.err_expr(span);
+                    }
+                    let args = self.fresh_args(adt);
+                    let ty = self.adt_ty(adt, &args);
+                    return Expr {
+                        kind: ExprKind::Adt {
+                            adt,
+                            variant,
+                            args,
+                            fields: Vec::new(),
+                            eval_order: Vec::new(),
+                        },
+                        ty,
                         span,
-                        "this variant has fields and must be constructed with them",
-                    );
-                    return self.err_expr(span);
+                    };
                 }
-                let args = self.fresh_args(adt);
-                let ty = self.adt_ty(adt, &args);
-                return Expr {
-                    kind: ExprKind::Adt {
-                        adt,
-                        variant,
-                        args,
-                        fields: Vec::new(),
-                    },
-                    ty,
-                    span,
-                };
+                return self.err_expr(span);
             }
-            return self.err_expr(span);
         }
         let base = self.infer(object);
         self.member_on_kind(base, member, span)
@@ -2233,6 +2689,53 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         member: &ast::MemberName,
         span: Span,
     ) -> Expr {
+        // Postfix variant projection (`command.Open`, `command^.Open`, `command~.Open`, Section 5.6):
+        // intercept enum value or `&Enum` / `&mut Enum` before `auto_deref` strips borrow mode.
+        if let ast::MemberName::Name(name) = member {
+            let raw_bt = self.types.shallow(base.ty);
+            let enum_proj = if let TyData::Adt {
+                adt,
+                args,
+                regions,
+                scope_addrs,
+            } = self.types.data(raw_bt).clone()
+                && self.items.adt(adt).kind == AdtKind::Enum
+            {
+                Some((adt, args, regions, scope_addrs, None, raw_bt))
+            } else if let TyData::Ref {
+                mutable, pointee, ..
+            } = self.types.data(raw_bt).clone()
+            {
+                let pt = self.types.shallow(pointee);
+                if let TyData::Adt {
+                    adt,
+                    args,
+                    regions,
+                    scope_addrs,
+                } = self.types.data(pt).clone()
+                    && self.items.adt(adt).kind == AdtKind::Enum
+                {
+                    Some((adt, args, regions, scope_addrs, Some(mutable), pt))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((adt, args, regions, scope_addrs, ref_mode, enum_ty)) = enum_proj {
+                return self.infer_variant_projection(
+                    base,
+                    adt,
+                    args,
+                    regions,
+                    scope_addrs,
+                    ref_mode,
+                    enum_ty,
+                    name,
+                    span,
+                );
+            }
+        }
         let base = self.auto_deref(base);
         let bt = self.types.shallow(base.ty);
         match (member, self.types.data(bt).clone()) {
@@ -2264,7 +2767,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     self.error(
                         diag::UNKNOWN_FIELD,
                         span,
-                        "fields of an enum are reached through a pattern",
+                        "fields of an enum are reached through a pattern or variant projection",
                     );
                     return self.err_expr(span);
                 }
@@ -2314,6 +2817,253 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             (ast::MemberName::Name(_) | ast::MemberName::TupleIndex(_), _) => {
                 self.error(diag::UNKNOWN_FIELD, span, "this type has no such member");
                 self.err_expr(span)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn infer_variant_projection(
+        &mut self,
+        base: Expr,
+        adt: AdtRef,
+        args: Vec<Ty>,
+        regions: Vec<Option<u32>>,
+        scope_addrs: Vec<ScopeAddrSpec>,
+        ref_mode: Option<bool>,
+        enum_ty: Ty,
+        name: &str,
+        span: Span,
+    ) -> Expr {
+        let decl = self.items.adt(adt);
+        let adt_name = decl.name.clone();
+        let variant_count = decl.variants.len();
+        let has_inline_method = decl.method_named(name).is_some();
+        let Some(v_idx) = decl.variant_named(name) else {
+            self.error(
+                diag::UNKNOWN_FIELD,
+                span,
+                format!("enum `{adt_name}` has no variant `{name}`"),
+            );
+            return self.err_expr(span);
+        };
+        let has_impl_method = self.items.inherent_impls.iter().any(|imp| {
+            self.items
+                .match_inherent_impl(imp, enum_ty, self.types)
+                .is_some()
+                && imp.methods.iter().any(|m| m.name == name)
+        });
+        if has_inline_method || has_impl_method {
+            self.error(
+                diag::UNKNOWN_FIELD,
+                span,
+                format!(
+                    "ambiguous projection `.{name}` on enum `{adt_name}`: both a variant and a member share this name; use `match`"
+                ),
+            );
+            return self.err_expr(span);
+        }
+        let v_decl = &decl.variants[v_idx as usize];
+        if v_decl.shape == VariantShape::Record {
+            self.error(
+                diag::UNKNOWN_FIELD,
+                span,
+                format!(
+                    "record variant `{adt_name}.{name}` cannot use postfix variant projection; use `match` to destructure its named fields"
+                ),
+            );
+            return self.err_expr(span);
+        }
+        let field_count = v_decl.fields.len();
+        let mut field_pats = Vec::with_capacity(field_count);
+        let mut bind_exprs = Vec::with_capacity(field_count);
+        let mut bind_tys = Vec::with_capacity(field_count);
+        for i in 0..field_count {
+            let ft = self.field_ty_full(adt, v_idx, i as u32, &args, &regions, &scope_addrs);
+            let (bind_ty, pat_kind) = match ref_mode {
+                Some(is_mut) => {
+                    let rt = self.types.intern(TyData::Ref {
+                        region: None,
+                        mutable: is_mut,
+                        pointee: ft,
+                    });
+                    let lid = self.declare_hidden("__vproj", rt, false, span);
+                    (
+                        rt,
+                        PatKind::RefBinding {
+                            local: lid,
+                            mutable: is_mut,
+                        },
+                    )
+                }
+                None => {
+                    let lid = self.declare_hidden("__vproj", ft, false, span);
+                    (ft, PatKind::Binding(lid))
+                }
+            };
+            let lid = match pat_kind {
+                PatKind::Binding(l) | PatKind::RefBinding { local: l, .. } => l,
+                PatKind::Wild
+                | PatKind::Lit(_)
+                | PatKind::Tuple(_)
+                | PatKind::Adt { .. }
+                | PatKind::Deref(_)
+                | PatKind::ErrorArm { .. }
+                | PatKind::UnionArm { .. } => unreachable!(),
+            };
+            field_pats.push(Pat {
+                kind: pat_kind,
+                ty: ft,
+                span,
+            });
+            bind_tys.push(bind_ty);
+            bind_exprs.push(Expr {
+                kind: ExprKind::Local(lid),
+                ty: bind_ty,
+                span,
+            });
+        }
+        let (payload_ty, payload_expr) = match bind_tys.len() {
+            0 => {
+                let unit = self.types.unit();
+                (
+                    unit,
+                    Expr {
+                        kind: ExprKind::Lit(Lit::Unit),
+                        ty: unit,
+                        span,
+                    },
+                )
+            }
+            1 => (bind_tys[0], bind_exprs.into_iter().next().expect("1 field")),
+            _ => {
+                let tup_ty = self.types.intern(TyData::Tuple(bind_tys));
+                (
+                    tup_ty,
+                    Expr {
+                        kind: ExprKind::Tuple(bind_exprs),
+                        ty: tup_ty,
+                        span,
+                    },
+                )
+            }
+        };
+        let opt_ty = self.adt_ty(AdtRef(0), &[payload_ty]);
+        let hit_body = Expr {
+            kind: ExprKind::Adt {
+                adt: AdtRef(0),
+                variant: 1,
+                args: vec![payload_ty],
+                fields: vec![payload_expr],
+                eval_order: Vec::new(),
+            },
+            ty: opt_ty,
+            span,
+        };
+        let miss_body = Expr {
+            kind: ExprKind::Adt {
+                adt: AdtRef(0),
+                variant: 0,
+                args: vec![payload_ty],
+                fields: Vec::new(),
+                eval_order: Vec::new(),
+            },
+            ty: opt_ty,
+            span,
+        };
+        if ref_mode.is_some() {
+            let scrutinee = Expr {
+                kind: ExprKind::Deref(Box::new(base)),
+                ty: enum_ty,
+                span,
+            };
+            let mut arms = vec![Arm {
+                pattern: Pat {
+                    kind: PatKind::Adt {
+                        adt,
+                        variant: v_idx,
+                        args,
+                        fields: field_pats,
+                    },
+                    ty: enum_ty,
+                    span,
+                },
+                guard: None,
+                guard_refs: Vec::new(),
+                body: hit_body,
+                span,
+            }];
+            if variant_count > 1 {
+                arms.push(Arm {
+                    pattern: self.wild(enum_ty, span),
+                    guard: None,
+                    guard_refs: Vec::new(),
+                    body: miss_body,
+                    span,
+                });
+            }
+            Expr {
+                kind: ExprKind::Match {
+                    scrutinee: Box::new(scrutinee),
+                    arms,
+                },
+                ty: opt_ty,
+                span,
+            }
+        } else {
+            // By-value variant projection consumes `base` once unconditionally and drops any
+            // non-matching variant immediately inside the miss arm (enforcing Move/Drop/Linear).
+            let scrut_local = self.declare_hidden("__vproj_scrut", enum_ty, false, span);
+            let scrut_ref = Expr {
+                kind: ExprKind::Local(scrut_local),
+                ty: enum_ty,
+                span,
+            };
+            let mut arms = vec![Arm {
+                pattern: Pat {
+                    kind: PatKind::Adt {
+                        adt,
+                        variant: v_idx,
+                        args,
+                        fields: field_pats,
+                    },
+                    ty: enum_ty,
+                    span,
+                },
+                guard: None,
+                guard_refs: Vec::new(),
+                body: hit_body,
+                span,
+            }];
+            if variant_count > 1 {
+                arms.push(Arm {
+                    pattern: self.wild(enum_ty, span),
+                    guard: None,
+                    guard_refs: Vec::new(),
+                    body: miss_body,
+                    span,
+                });
+            }
+            Expr {
+                kind: ExprKind::Block(vec![
+                    Stmt::Let {
+                        pattern: Pat {
+                            kind: PatKind::Binding(scrut_local),
+                            ty: enum_ty,
+                            span,
+                        },
+                        init: base,
+                    },
+                    Stmt::Expr(Expr {
+                        kind: ExprKind::Match {
+                            scrutinee: Box::new(scrut_ref),
+                            arms,
+                        },
+                        ty: opt_ty,
+                        span,
+                    }),
+                ]),
+                ty: opt_ty,
+                span,
             }
         }
     }
@@ -2424,6 +3174,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             (base_local, base_expr, b.span)
         });
         let mut slots: Vec<Option<Expr>> = vec![None; decl_fields.len()];
+        let mut eval_order: Vec<u32> = Vec::with_capacity(decl_fields.len());
         for f in fields {
             let Some(i) = decl_fields[..user_field_count]
                 .iter()
@@ -2442,7 +3193,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     f.span,
                     format!("field `{}` on `{adt_name}` is private", f.name),
                 );
-                slots[i] = Some(self.err_expr(f.span));
+                if slots[i].is_none() {
+                    slots[i] = Some(self.err_expr(f.span));
+                    eval_order.push(i as u32);
+                }
                 continue;
             }
             if slots[i].is_some() {
@@ -2464,12 +3218,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             };
             let value = self.coerce_value(value, ft, f.span);
             slots[i] = Some(value);
+            eval_order.push(i as u32);
         }
         let mut out = Vec::new();
         for (i, s) in slots.into_iter().enumerate() {
             match s {
                 Some(v) => out.push(v),
                 None => {
+                    eval_order.push(i as u32);
                     if i >= user_field_count
                         && let Some((arena_local, arena_ty, _)) = struct_arena
                     {
@@ -2527,6 +3283,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
             }
         }
+        if eval_order
+            .iter()
+            .enumerate()
+            .all(|(pos, &idx)| pos == idx as usize)
+        {
+            eval_order.clear();
+        }
         if struct_arena.is_some() {
             self.scope_frames.pop();
         }
@@ -2537,6 +3300,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     variant,
                     args,
                     fields: out,
+                    eval_order,
                 },
                 ty: adt_ty,
                 span,
@@ -2564,4 +3328,465 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             result
         }
     }
+
+    pub(super) fn classify_pipe_local_use(expr: &Expr, target: LocalId) -> PipeLocalUse {
+        fn combine(a: PipeLocalUse, b: PipeLocalUse) -> PipeLocalUse {
+            match (a, b) {
+                (PipeLocalUse::Move, _) | (_, PipeLocalUse::Move) => PipeLocalUse::Move,
+                (PipeLocalUse::ExclusiveReborrow, _) | (_, PipeLocalUse::ExclusiveReborrow) => {
+                    PipeLocalUse::ExclusiveReborrow
+                }
+                (PipeLocalUse::SharedOnly, _) | (_, PipeLocalUse::SharedOnly) => {
+                    PipeLocalUse::SharedOnly
+                }
+                (PipeLocalUse::Unused, PipeLocalUse::Unused) => PipeLocalUse::Unused,
+            }
+        }
+        fn walk_stmt(stmt: &Stmt, target: LocalId) -> PipeLocalUse {
+            match stmt {
+                Stmt::Let { init, .. } => FnCx::classify_pipe_local_use(init, target),
+                Stmt::Expr(e) | Stmt::Defer(e) => FnCx::classify_pipe_local_use(e, target),
+            }
+        }
+        match &expr.kind {
+            ExprKind::Borrow { mutable, place, .. } => {
+                if let ExprKind::Deref(inner) = &place.kind
+                    && let ExprKind::Local(l) = inner.kind
+                    && l == target
+                {
+                    return if *mutable {
+                        PipeLocalUse::ExclusiveReborrow
+                    } else {
+                        PipeLocalUse::SharedOnly
+                    };
+                }
+                Self::classify_pipe_local_use(place, target)
+            }
+            ExprKind::Deref(inner) => {
+                if let ExprKind::Local(l) = inner.kind
+                    && l == target
+                {
+                    return PipeLocalUse::SharedOnly;
+                }
+                Self::classify_pipe_local_use(inner, target)
+            }
+            ExprKind::Local(l) => {
+                if *l == target {
+                    PipeLocalUse::Move
+                } else {
+                    PipeLocalUse::Unused
+                }
+            }
+            ExprKind::Field { base, .. }
+            | ExprKind::TupleField { base, .. }
+            | ExprKind::ScopeDeref { ptr: base, .. }
+            | ExprKind::ScopePlace { value: base, .. }
+            | ExprKind::ScopeTryPlace { value: base, .. }
+            | ExprKind::UnsizeDyn { expr: base, .. }
+            | ExprKind::PoolLen { pool: base }
+            | ExprKind::CellNew { value: base }
+            | ExprKind::CellGet { cell: base }
+            | ExprKind::AddrOf { place: base, .. }
+            | ExprKind::PtrCast { operand: base }
+            | ExprKind::TaskWait(base)
+            | ExprKind::TaskCancel(base)
+            | ExprKind::Len(base)
+            | ExprKind::ArrayRepeat(base)
+            | ExprKind::Unary { operand: base, .. }
+            | ExprKind::Convert { operand: base }
+            | ExprKind::ErrorInject { value: base, .. }
+            | ExprKind::UnionInject { value: base }
+            | ExprKind::Try(base)
+            | ExprKind::CtEval(base)
+            | ExprKind::LabeledBlock(base)
+            | ExprKind::UnsafeBlock(base)
+            | ExprKind::SyncBlock(base)
+            | ExprKind::ScopeMerge { body: base, .. }
+            | ExprKind::SerialBlock { body: base, .. }
+            | ExprKind::ForClose { body: base, .. }
+            | ExprKind::Loop(base) => Self::classify_pipe_local_use(base, target),
+            ExprKind::Index { base, index }
+            | ExprKind::PoolPut {
+                pool: base,
+                value: index,
+            }
+            | ExprKind::PoolGet {
+                pool: base,
+                key: index,
+                ..
+            }
+            | ExprKind::PoolRemove {
+                pool: base,
+                key: index,
+            }
+            | ExprKind::CellSet {
+                cell: base,
+                value: index,
+            }
+            | ExprKind::CellReplace {
+                cell: base,
+                value: index,
+            }
+            | ExprKind::PtrAdd {
+                ptr: base,
+                count: index,
+            }
+            | ExprKind::Binary {
+                lhs: base,
+                rhs: index,
+                ..
+            }
+            | ExprKind::Logical {
+                lhs: base,
+                rhs: index,
+                ..
+            }
+            | ExprKind::While {
+                cond: base,
+                body: index,
+            }
+            | ExprKind::Swap {
+                left: base,
+                right: index,
+            }
+            | ExprKind::Replace {
+                place: base,
+                value: index,
+            } => combine(
+                Self::classify_pipe_local_use(base, target),
+                Self::classify_pipe_local_use(index, target),
+            ),
+            ExprKind::Assign { place, value, .. } => {
+                let mut u = Self::classify_pipe_local_use(place, target);
+                if u == PipeLocalUse::SharedOnly {
+                    u = PipeLocalUse::ExclusiveReborrow;
+                }
+                combine(u, Self::classify_pipe_local_use(value, target))
+            }
+            ExprKind::SliceBorrow {
+                place, start, end, ..
+            } => {
+                let mut u = Self::classify_pipe_local_use(place, target);
+                if let Some(s) = start {
+                    u = combine(u, Self::classify_pipe_local_use(s, target));
+                }
+                if let Some(en) = end {
+                    u = combine(u, Self::classify_pipe_local_use(en, target));
+                }
+                u
+            }
+            ExprKind::TaskTryReserve { group, .. } => {
+                group.as_deref().map_or(PipeLocalUse::Unused, |g| {
+                    Self::classify_pipe_local_use(g, target)
+                })
+            }
+            ExprKind::TaskReserveStart {
+                reservation,
+                captures,
+                ..
+            } => captures.iter().fold(
+                Self::classify_pipe_local_use(reservation, target),
+                |acc, c| combine(acc, Self::classify_pipe_local_use(c, target)),
+            ),
+            ExprKind::Call { args, .. }
+            | ExprKind::ForeignCall { args, .. }
+            | ExprKind::TraitCall { args, .. }
+            | ExprKind::Intrinsic { args, .. }
+            | ExprKind::Adt { fields: args, .. }
+            | ExprKind::Tuple(args)
+            | ExprKind::Array(args)
+            | ExprKind::Closure { captures: args, .. }
+            | ExprKind::Go { captures: args, .. } => {
+                args.iter().fold(PipeLocalUse::Unused, |acc, a| {
+                    combine(acc, Self::classify_pipe_local_use(a, target))
+                })
+            }
+            ExprKind::IndirectCall { callee, args }
+            | ExprKind::ClosureCall {
+                closure: callee,
+                args,
+                ..
+            }
+            | ExprKind::DynCall {
+                object: callee,
+                args,
+                ..
+            } => args
+                .iter()
+                .fold(Self::classify_pipe_local_use(callee, target), |acc, a| {
+                    combine(acc, Self::classify_pipe_local_use(a, target))
+                }),
+            ExprKind::Block(stmts) => stmts.iter().fold(PipeLocalUse::Unused, |acc, s| {
+                combine(acc, walk_stmt(s, target))
+            }),
+            ExprKind::If {
+                cond,
+                then,
+                otherwise,
+            } => {
+                let mut u = combine(
+                    Self::classify_pipe_local_use(cond, target),
+                    Self::classify_pipe_local_use(then, target),
+                );
+                if let Some(o) = otherwise {
+                    u = combine(u, Self::classify_pipe_local_use(o, target));
+                }
+                u
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let mut u = Self::classify_pipe_local_use(scrutinee, target);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        u = combine(u, Self::classify_pipe_local_use(g, target));
+                    }
+                    u = combine(u, Self::classify_pipe_local_use(&arm.body, target));
+                }
+                u
+            }
+            ExprKind::Select { arms } => {
+                let mut u = PipeLocalUse::Unused;
+                for arm in arms {
+                    for c in &arm.captures {
+                        u = combine(u, Self::classify_pipe_local_use(c, target));
+                    }
+                    u = combine(u, Self::classify_pipe_local_use(&arm.handler, target));
+                }
+                u
+            }
+            ExprKind::Break(_, val) | ExprKind::Return(val) => {
+                val.as_deref().map_or(PipeLocalUse::Unused, |v| {
+                    Self::classify_pipe_local_use(v, target)
+                })
+            }
+            ExprKind::Lit(_)
+            | ExprKind::ConstGeneric(_)
+            | ExprKind::StaticUtf(_)
+            | ExprKind::Capture(_)
+            | ExprKind::ScopeArenaNew { .. }
+            | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::PoolNew
+            | ExprKind::TaskScopeNew
+            | ExprKind::FnRef { .. }
+            | ExprKind::ForeignRef(_)
+            | ExprKind::ClosureFnRef(_)
+            | ExprKind::Continue(_)
+            | ExprKind::Trap => PipeLocalUse::Unused,
+        }
+    }
+
+    fn retype_pipe_local(expr: &mut Expr, target: LocalId, new_ty: Ty) {
+        fn walk_stmt(stmt: &mut Stmt, target: LocalId, new_ty: Ty) {
+            match stmt {
+                Stmt::Let { init, .. } => FnCx::retype_pipe_local(init, target, new_ty),
+                Stmt::Expr(e) | Stmt::Defer(e) => FnCx::retype_pipe_local(e, target, new_ty),
+            }
+        }
+        match &mut expr.kind {
+            ExprKind::Local(l) => {
+                if *l == target {
+                    expr.ty = new_ty;
+                }
+            }
+            ExprKind::Field { base, .. }
+            | ExprKind::TupleField { base, .. }
+            | ExprKind::Deref(base)
+            | ExprKind::ScopeDeref { ptr: base, .. }
+            | ExprKind::ScopePlace { value: base, .. }
+            | ExprKind::ScopeTryPlace { value: base, .. }
+            | ExprKind::UnsizeDyn { expr: base, .. }
+            | ExprKind::PoolLen { pool: base }
+            | ExprKind::CellNew { value: base }
+            | ExprKind::CellGet { cell: base }
+            | ExprKind::Borrow { place: base, .. }
+            | ExprKind::AddrOf { place: base, .. }
+            | ExprKind::PtrCast { operand: base }
+            | ExprKind::TaskWait(base)
+            | ExprKind::TaskCancel(base)
+            | ExprKind::Len(base)
+            | ExprKind::ArrayRepeat(base)
+            | ExprKind::Unary { operand: base, .. }
+            | ExprKind::Convert { operand: base }
+            | ExprKind::ErrorInject { value: base, .. }
+            | ExprKind::UnionInject { value: base }
+            | ExprKind::Try(base)
+            | ExprKind::CtEval(base)
+            | ExprKind::LabeledBlock(base)
+            | ExprKind::UnsafeBlock(base)
+            | ExprKind::SyncBlock(base)
+            | ExprKind::ScopeMerge { body: base, .. }
+            | ExprKind::SerialBlock { body: base, .. }
+            | ExprKind::ForClose { body: base, .. }
+            | ExprKind::Loop(base) => Self::retype_pipe_local(base, target, new_ty),
+            ExprKind::Index { base, index }
+            | ExprKind::PoolPut {
+                pool: base,
+                value: index,
+            }
+            | ExprKind::PoolGet {
+                pool: base,
+                key: index,
+                ..
+            }
+            | ExprKind::PoolRemove {
+                pool: base,
+                key: index,
+            }
+            | ExprKind::CellSet {
+                cell: base,
+                value: index,
+            }
+            | ExprKind::CellReplace {
+                cell: base,
+                value: index,
+            }
+            | ExprKind::PtrAdd {
+                ptr: base,
+                count: index,
+            }
+            | ExprKind::Binary {
+                lhs: base,
+                rhs: index,
+                ..
+            }
+            | ExprKind::Logical {
+                lhs: base,
+                rhs: index,
+                ..
+            }
+            | ExprKind::While {
+                cond: base,
+                body: index,
+            }
+            | ExprKind::Assign {
+                place: base,
+                value: index,
+                ..
+            }
+            | ExprKind::Swap {
+                left: base,
+                right: index,
+            }
+            | ExprKind::Replace {
+                place: base,
+                value: index,
+            } => {
+                Self::retype_pipe_local(base, target, new_ty);
+                Self::retype_pipe_local(index, target, new_ty);
+            }
+            ExprKind::SliceBorrow {
+                place, start, end, ..
+            } => {
+                Self::retype_pipe_local(place, target, new_ty);
+                if let Some(s) = start {
+                    Self::retype_pipe_local(s, target, new_ty);
+                }
+                if let Some(en) = end {
+                    Self::retype_pipe_local(en, target, new_ty);
+                }
+            }
+            ExprKind::TaskTryReserve { group, .. } => {
+                if let Some(g) = group {
+                    Self::retype_pipe_local(g, target, new_ty);
+                }
+            }
+            ExprKind::TaskReserveStart {
+                reservation,
+                captures,
+                ..
+            } => {
+                Self::retype_pipe_local(reservation, target, new_ty);
+                for c in captures {
+                    Self::retype_pipe_local(c, target, new_ty);
+                }
+            }
+            ExprKind::Call { args, .. }
+            | ExprKind::ForeignCall { args, .. }
+            | ExprKind::TraitCall { args, .. }
+            | ExprKind::Intrinsic { args, .. }
+            | ExprKind::Adt { fields: args, .. }
+            | ExprKind::Tuple(args)
+            | ExprKind::Array(args)
+            | ExprKind::Closure { captures: args, .. }
+            | ExprKind::Go { captures: args, .. } => {
+                for a in args {
+                    Self::retype_pipe_local(a, target, new_ty);
+                }
+            }
+            ExprKind::IndirectCall { callee, args }
+            | ExprKind::ClosureCall {
+                closure: callee,
+                args,
+                ..
+            }
+            | ExprKind::DynCall {
+                object: callee,
+                args,
+                ..
+            } => {
+                Self::retype_pipe_local(callee, target, new_ty);
+                for a in args {
+                    Self::retype_pipe_local(a, target, new_ty);
+                }
+            }
+            ExprKind::Block(stmts) => {
+                for s in stmts {
+                    walk_stmt(s, target, new_ty);
+                }
+            }
+            ExprKind::If {
+                cond,
+                then,
+                otherwise,
+            } => {
+                Self::retype_pipe_local(cond, target, new_ty);
+                Self::retype_pipe_local(then, target, new_ty);
+                if let Some(o) = otherwise {
+                    Self::retype_pipe_local(o, target, new_ty);
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                Self::retype_pipe_local(scrutinee, target, new_ty);
+                for arm in arms {
+                    if let Some(g) = &mut arm.guard {
+                        Self::retype_pipe_local(g, target, new_ty);
+                    }
+                    Self::retype_pipe_local(&mut arm.body, target, new_ty);
+                }
+            }
+            ExprKind::Select { arms } => {
+                for arm in arms {
+                    for c in &mut arm.captures {
+                        Self::retype_pipe_local(c, target, new_ty);
+                    }
+                    Self::retype_pipe_local(&mut arm.handler, target, new_ty);
+                }
+            }
+            ExprKind::Break(_, val) | ExprKind::Return(val) => {
+                if let Some(v) = val {
+                    Self::retype_pipe_local(v, target, new_ty);
+                }
+            }
+            ExprKind::Lit(_)
+            | ExprKind::ConstGeneric(_)
+            | ExprKind::StaticUtf(_)
+            | ExprKind::Capture(_)
+            | ExprKind::ScopeArenaNew { .. }
+            | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::PoolNew
+            | ExprKind::TaskScopeNew
+            | ExprKind::FnRef { .. }
+            | ExprKind::ForeignRef(_)
+            | ExprKind::ClosureFnRef(_)
+            | ExprKind::Continue(_)
+            | ExprKind::Trap => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PipeLocalUse {
+    Unused,
+    SharedOnly,
+    ExclusiveReborrow,
+    Move,
 }

@@ -580,10 +580,10 @@ fn run_host_end_to_end() -> i32 {
             toggle_counter.set(toggle_counter.get() + 1)
         })@w;
 
-        let btn = widget.ButtonWidget::<@w>.with_callback(1, "Apply", on_btn)@w;
-        let chk = widget.CheckboxWidget::<@w>.with_callback(2, "Enabled", false, on_chk)@w;
-        let txt = widget.TextInputWidget::<@w>.new(3, "", 64)@w;
-        let list = widget.ListViewWidget::<@w>.new(4, 10000, 24)@w;
+        let btn = widget.ButtonWidget.<@w>.with_callback(1, "Apply", on_btn)@w;
+        let chk = widget.CheckboxWidget.<@w>.with_callback(2, "Enabled", false, on_chk)@w;
+        let txt = widget.TextInputWidget.<@w>.new(3, "", 64)@w;
+        let list = widget.ListViewWidget.<@w>.new(4, 10000, 24)@w;
 
         // Exercise static `#UiWidget<@w>^` helper on concrete widget reference.
         let btn_pref = widget.measure_widget(btn.*^, widget.Size.new(300, 400));
@@ -591,7 +591,7 @@ fn run_host_end_to_end() -> i32 {
             return 1;
         }
 
-        var host = widget.WidgetHost::<@w>.new();
+        var host = widget.WidgetHost.<@w>.new();
         let _ = host.mount_widget(btn);
         let _ = host.mount_widget(chk);
         let _ = host.mount_widget(txt);
@@ -748,11 +748,11 @@ fn run_serial_scope_integration() -> i32 {
             cb_hits.set(cb_hits.get() + 1)
         })@w;
 
-        let btn = widget.ButtonWidget::<@w>.with_callback(10, "Run", on_click)@w;
-        let chk = widget.CheckboxWidget::<@w>.new(20, "Auto", false)@w;
-        let txt = widget.TextInputWidget::<@w>.new(30, "", 32)@w;
-        let list = widget.ListViewWidget::<@w>.new(40, 500, 20)@w;
-        let host = widget.WidgetHost::<@w>.new()@w;
+        let btn = widget.ButtonWidget.<@w>.with_callback(10, "Run", on_click)@w;
+        let chk = widget.CheckboxWidget.<@w>.new(20, "Auto", false)@w;
+        let txt = widget.TextInputWidget.<@w>.new(30, "", 32)@w;
+        let list = widget.ListViewWidget.<@w>.new(40, 500, 20)@w;
+        let host = widget.WidgetHost.<@w>.new()@w;
 
         let _ = host.mount_widget(btn);
         let _ = host.mount_widget(chk);
@@ -770,24 +770,24 @@ fn run_serial_scope_integration() -> i32 {
         // across suspension), so suspending `(dyn Fn^() -> void)@w` callbacks work seamlessly!
         serial @w {
             go {
-                let _ = widget.WidgetHost::<@w>.dispatch_scoped(host, input.InputEvent.PointerDown(btn.bounds.x + 5, btn.bounds.y + 5, 0));
+                let _ = widget.WidgetHost.<@w>.dispatch_scoped(host, input.InputEvent.PointerDown(btn.bounds.x + 5, btn.bounds.y + 5, 0));
                 yield_now();
-                let _ = widget.WidgetHost::<@w>.dispatch_scoped(host, input.InputEvent.PointerUp(btn.bounds.x + 5, btn.bounds.y + 5, 0));
-                let _ = widget.WidgetHost::<@w>.dispatch_scoped(host, input.InputEvent.KeyDown(input.KeyCode.Space(), input.Modifiers.none()));
+                let _ = widget.WidgetHost.<@w>.dispatch_scoped(host, input.InputEvent.PointerUp(btn.bounds.x + 5, btn.bounds.y + 5, 0));
+                let _ = widget.WidgetHost.<@w>.dispatch_scoped(host, input.InputEvent.KeyDown(input.KeyCode.Space(), input.Modifiers.none()));
             };
 
             go {
                 task.sleep_ms(6);
-                let _ = widget.WidgetHost::<@w>.dispatch_scoped(host, input.InputEvent.PointerDown(chk.bounds.x + 5, chk.bounds.y + 5, 0));
+                let _ = widget.WidgetHost.<@w>.dispatch_scoped(host, input.InputEvent.PointerDown(chk.bounds.x + 5, chk.bounds.y + 5, 0));
                 yield_now();
-                let _ = widget.WidgetHost::<@w>.dispatch_scoped(host, input.InputEvent.Wheel(list.bounds.x + 5, list.bounds.y + 5, 200));
+                let _ = widget.WidgetHost.<@w>.dispatch_scoped(host, input.InputEvent.Wheel(list.bounds.x + 5, list.bounds.y + 5, 200));
             };
 
             go {
                 task.sleep_ms(14);
-                let _ = widget.WidgetHost::<@w>.dispatch_scoped(host, input.InputEvent.PointerDown(txt.bounds.x + 5, txt.bounds.y + 5, 0));
-                let _ = widget.WidgetHost::<@w>.dispatch_scoped(host, input.InputEvent.KeyDown(input.KeyCode.Char(79u8), input.Modifiers.none()));
-                let _ = widget.WidgetHost::<@w>.dispatch_scoped(host, input.InputEvent.KeyDown(input.KeyCode.Char(75u8), input.Modifiers.none()));
+                let _ = widget.WidgetHost.<@w>.dispatch_scoped(host, input.InputEvent.PointerDown(txt.bounds.x + 5, txt.bounds.y + 5, 0));
+                let _ = widget.WidgetHost.<@w>.dispatch_scoped(host, input.InputEvent.KeyDown(input.KeyCode.Char(79u8), input.Modifiers.none()));
+                let _ = widget.WidgetHost.<@w>.dispatch_scoped(host, input.InputEvent.KeyDown(input.KeyCode.Char(75u8), input.Modifiers.none()));
             };
         }
 
@@ -851,11 +851,11 @@ fn main() -> i32 {
     var unmounted_total: i64 = 0;
 
     w: {
-        let b1 = widget.ButtonWidget::<@w>.new(101, "One")@w;
-        let b2 = widget.ButtonWidget::<@w>.new(102, "Two")@w;
-        let b3 = widget.ButtonWidget::<@w>.new(103, "Three")@w;
+        let b1 = widget.ButtonWidget.<@w>.new(101, "One")@w;
+        let b2 = widget.ButtonWidget.<@w>.new(102, "Two")@w;
+        let b3 = widget.ButtonWidget.<@w>.new(103, "Three")@w;
 
-        var host = widget.WidgetHost::<@w>.new();
+        var host = widget.WidgetHost.<@w>.new();
         let _ = host.mount_widget(b1);
         let _ = host.mount_widget(b2);
         let _ = host.mount_widget(b3);
@@ -933,11 +933,11 @@ fn main() -> i32 {
     var final_unmounted: i64 = 0;
 
     w: {
-        let btn1 = widget.ButtonWidget::<@w>.new(1, "Primary")@w;
-        let btn_dup_id = widget.ButtonWidget::<@w>.new(1, "DuplicateId")@w;
-        let btn_premounted = widget.ButtonWidget::<@w>.new(2, "Premounted")@w;
+        let btn1 = widget.ButtonWidget.<@w>.new(1, "Primary")@w;
+        let btn_dup_id = widget.ButtonWidget.<@w>.new(1, "DuplicateId")@w;
+        let btn_premounted = widget.ButtonWidget.<@w>.new(2, "Premounted")@w;
 
-        var host = widget.WidgetHost::<@w>.new();
+        var host = widget.WidgetHost.<@w>.new();
 
         // First mount succeeds.
         if !host.mount_widget(btn1) {
@@ -1022,12 +1022,12 @@ fn main() -> i32 {
         let cb_b: (dyn Fn^() -> ())@w = (move () => { count_b.set(count_b.get() + 1) })@w;
         let cb_c: (dyn Fn^() -> ())@w = (move () => { count_c.set(count_c.get() + 1) })@w;
 
-        let a = widget.ButtonWidget::<@w>.with_callback(1, "A", cb_a)@w;
-        let b = widget.ButtonWidget::<@w>.with_callback(2, "B", cb_b)@w;
-        let c = widget.ButtonWidget::<@w>.with_callback(3, "C", cb_c)@w;
-        let d = widget.ButtonWidget::<@w>.new(4, "D")@w;
+        let a = widget.ButtonWidget.<@w>.with_callback(1, "A", cb_a)@w;
+        let b = widget.ButtonWidget.<@w>.with_callback(2, "B", cb_b)@w;
+        let c = widget.ButtonWidget.<@w>.with_callback(3, "C", cb_c)@w;
+        let d = widget.ButtonWidget.<@w>.new(4, "D")@w;
 
-        let host = widget.WidgetHost::<@w>.new()@w;
+        let host = widget.WidgetHost.<@w>.new()@w;
         if !host.mount_widget(a) || !host.mount_widget(b) || !host.mount_widget(c) || !host.mount_widget(d) {
             return 1;
         }
@@ -1106,11 +1106,11 @@ fn main() -> i32 {
 
         // PointerDown + PointerUp inside A's visible clip rect (10, 20) via dispatch_scoped:
         // fires click and increments callback count to 1!
-        let _ = widget.WidgetHost::<@w>.dispatch_scoped(host, input.InputEvent.PointerDown(10, 20, 0));
+        let _ = widget.WidgetHost.<@w>.dispatch_scoped(host, input.InputEvent.PointerDown(10, 20, 0));
         if !a.pressed || host.captured_id != 1 {
             return 20;
         }
-        let _ = widget.WidgetHost::<@w>.dispatch_scoped(host, input.InputEvent.PointerUp(10, 20, 0));
+        let _ = widget.WidgetHost.<@w>.dispatch_scoped(host, input.InputEvent.PointerUp(10, 20, 0));
         if a.pressed || host.captured_id != -1 || a.clicks != 1 || count_a.get() != 1 {
             return 21;
         }
@@ -1371,8 +1371,8 @@ impl<@w> widget.UiWidget<@w> for ColorPanelButton<@w> {
 }
 
 fn click_at<@w>(host: widget.WidgetHost<@w>@w, x: i64, y: i64) {
-    let _ = widget.WidgetHost::<@w>.dispatch_scoped(host, input.InputEvent.PointerDown(x, y, 0));
-    let _ = widget.WidgetHost::<@w>.dispatch_scoped(host, input.InputEvent.PointerUp(x, y, 0));
+    let _ = widget.WidgetHost.<@w>.dispatch_scoped(host, input.InputEvent.PointerDown(x, y, 0));
+    let _ = widget.WidgetHost.<@w>.dispatch_scoped(host, input.InputEvent.PointerUp(x, y, 0));
 }
 
 fn main() -> i32 {
@@ -1392,11 +1392,11 @@ fn main() -> i32 {
         let cb_b: (dyn Fn^() -> ())@w = (move () => { b_clicks.set(b_clicks.get() + 1) })@w;
 
         // Mount A first (index 0) and B second (index 1), plus C with empty effective clip.
-        let a = ColorPanelButton::<@w>.with_callback(1, red, cb_a)@w;
-        let b = ColorPanelButton::<@w>.with_callback(2, blue, cb_b)@w;
-        let c = ColorPanelButton::<@w>.new(3, green)@w;
+        let a = ColorPanelButton.<@w>.with_callback(1, red, cb_a)@w;
+        let b = ColorPanelButton.<@w>.with_callback(2, blue, cb_b)@w;
+        let c = ColorPanelButton.<@w>.new(3, green)@w;
 
-        let host = widget.WidgetHost::<@w>.new()@w;
+        let host = widget.WidgetHost.<@w>.new()@w;
         if !host.mount_widget(a) || !host.mount_widget(b) || !host.mount_widget(c) {
             return 1;
         }
@@ -1556,14 +1556,14 @@ fn main() -> i32 {
     }
 
     w: {
-        let w1 = widget.ButtonWidget::<@w>.new(1, "One")@w;
-        let w2 = widget.ButtonWidget::<@w>.new(2, "Two")@w;
-        let w3 = widget.ButtonWidget::<@w>.new(3, "Three")@w;
-        let neg1 = widget.ButtonWidget::<@w>.new(-1, "NegOne")@w;
-        let neg42 = widget.ButtonWidget::<@w>.new(-42, "NegFortyTwo")@w;
-        let zero = widget.ButtonWidget::<@w>.new(0, "Zero")@w;
+        let w1 = widget.ButtonWidget.<@w>.new(1, "One")@w;
+        let w2 = widget.ButtonWidget.<@w>.new(2, "Two")@w;
+        let w3 = widget.ButtonWidget.<@w>.new(3, "Three")@w;
+        let neg1 = widget.ButtonWidget.<@w>.new(-1, "NegOne")@w;
+        let neg42 = widget.ButtonWidget.<@w>.new(-42, "NegFortyTwo")@w;
+        let zero = widget.ButtonWidget.<@w>.new(0, "Zero")@w;
 
-        var host = widget.WidgetHost::<@w>.new();
+        var host = widget.WidgetHost.<@w>.new();
         if !host.mount_widget(w1) || !host.mount_widget(w2) || !host.mount_widget(w3) {
             return 4;
         }
@@ -1720,8 +1720,8 @@ fn main() -> i32!raster.Error {
 
         // 1. Unbound ListViewWidget renders fallback "row_0", "row_1", "row_2"
         //    and selected_item_id() falls back to selected_index().
-        let unbound_list = widget.ListViewWidget::<@w>.new(10, 3, 24)@w;
-        var unbound_host = widget.WidgetHost::<@w>.new();
+        let unbound_list = widget.ListViewWidget.<@w>.new(10, 3, 24)@w;
+        var unbound_host = widget.WidgetHost.<@w>.new();
         let _ = unbound_host.mount_widget(unbound_list);
         let _ = unbound_host.set_widget_bounds(10, view_rect);
         unbound_host.paint(view_rect);
@@ -1736,7 +1736,7 @@ fn main() -> i32!raster.Error {
         };
 
         // 2. Bound ListViewWidget renders real bound labels and returns real item IDs.
-        let bound_list = widget.ListViewWidget::<@w>.new(11, 0, 24)@w;
+        let bound_list = widget.ListViewWidget.<@w>.new(11, 0, 24)@w;
         var ids: Vec<i64> = Vec.new();
         var labels: Vec<string.String> = Vec.new();
         ids.push(42);
@@ -1776,7 +1776,7 @@ fn main() -> i32!raster.Error {
             return 6;
         }
 
-        var host = widget.WidgetHost::<@w>.new();
+        var host = widget.WidgetHost.<@w>.new();
         let _ = host.mount_widget(bound_list);
         let _ = host.set_widget_bounds(11, view_rect);
         host.paint(view_rect);
@@ -1866,12 +1866,12 @@ fn main() -> i32!raster.Error {
     retained.clear(bg)!;
 
     w: {
-        let btn = widget.ButtonWidget::<@w>.new(1, "Apply")@w;
-        let chk = widget.CheckboxWidget::<@w>.new(2, "Dark", false)@w;
-        let txt = widget.TextInputWidget::<@w>.new(3, "", 64)@w;
-        let list = widget.ListViewWidget::<@w>.new(4, 200, 24)@w;
+        let btn = widget.ButtonWidget.<@w>.new(1, "Apply")@w;
+        let chk = widget.CheckboxWidget.<@w>.new(2, "Dark", false)@w;
+        let txt = widget.TextInputWidget.<@w>.new(3, "", 64)@w;
+        let list = widget.ListViewWidget.<@w>.new(4, 200, 24)@w;
 
-        let host = widget.WidgetHost::<@w>.new()@w;
+        let host = widget.WidgetHost.<@w>.new()@w;
         if !host.mount_widget(btn) || !host.mount_widget(chk) || !host.mount_widget(txt) || !host.mount_widget(list) {
             return 1;
         }
@@ -2110,10 +2110,10 @@ fn main() -> i32!raster.Error {
     w: {
         // 1. Exact 3-widget counterexample:
         //    A (left, default Z=0), B (right, default Z=1, blue), C (right overlapping, custom Z=0, red).
-        let box_a = ColorBox::<@w> { id: 1, bounds: layout.Rect.new(10, 10, 30, 30), color: green, mounted: false, clicks: 0 }@w;
-        let box_b = ColorBox::<@w> { id: 2, bounds: layout.Rect.new(60, 10, 40, 40), color: blue, mounted: false, clicks: 0 }@w;
-        let box_c = ColorBox::<@w> { id: 3, bounds: layout.Rect.new(60, 10, 40, 40), color: red, mounted: false, clicks: 0 }@w;
-        let host = widget.WidgetHost::<@w>.new()@w;
+        let box_a = ColorBox.<@w> { id: 1, bounds: layout.Rect.new(10, 10, 30, 30), color: green, mounted: false, clicks: 0 }@w;
+        let box_b = ColorBox.<@w> { id: 2, bounds: layout.Rect.new(60, 10, 40, 40), color: blue, mounted: false, clicks: 0 }@w;
+        let box_c = ColorBox.<@w> { id: 3, bounds: layout.Rect.new(60, 10, 40, 40), color: red, mounted: false, clicks: 0 }@w;
+        let host = widget.WidgetHost.<@w>.new()@w;
 
         if !host.mount_widget(box_a) || !host.mount_widget(box_b) || !host.mount_widget(box_c) {
             return 1;
@@ -2281,13 +2281,13 @@ fn main() -> i32!raster.Error {
     surf.clear(bg)!;
 
     w: {
-        let host = widget.WidgetHost::<@w>.new()@w;
+        let host = widget.WidgetHost.<@w>.new()@w;
         // Mount 220 tiled widgets (20 cols x 11 rows) with varied custom Z-orders.
         var i: i64 = 0;
         while i < 220 {
             let col = i % 20;
             let row = i / 20;
-            let tile = TileWidget::<@w> {
+            let tile = TileWidget.<@w> {
                 id: i + 1,
                 bounds: layout.Rect.new(col * 12, row * 20, 10, 18),
                 active: false,

@@ -355,28 +355,28 @@ fn main() -> i32 {
     var n1 = Nat1 { head: Option.None };
     var n2 = Nat2 { head: Option.None };
     var n3 = Nat3 { head: Option.None };
-    let np0 = make_node::<@n0>(1);
-    let np1 = make_node::<@n1>(2);
-    let np2 = make_node::<@n2>(3);
-    let np3 = make_node::<@n3>(4);
+    let np0 = make_node.<@n0>(1);
+    let np1 = make_node.<@n1>(2);
+    let np2 = make_node.<@n2>(3);
+    let np3 = make_node.<@n3>(4);
 
     var c0 = C32_0 { head: Option.None };
     var c1 = C32_1 { head: Option.None };
     var c2 = C32_2 { head: Option.None };
     var c3 = C32_3 { head: Option.None };
-    let cp0 = make_node::<@c0>(2);
-    let cp1 = make_node::<@c1>(2);
-    let cp2 = make_node::<@c2>(2);
-    let cp3 = make_node::<@c3>(2);
+    let cp0 = make_node.<@c0>(2);
+    let cp1 = make_node.<@c1>(2);
+    let cp2 = make_node.<@c2>(2);
+    let cp3 = make_node.<@c3>(2);
 
     var u0 = C16_0 { head: Option.None };
     var u1 = C16_1 { head: Option.None };
     var u2 = C16_2 { head: Option.None };
     var u3 = C16_3 { head: Option.None };
-    let up0 = make_node::<@u0>(1);
-    let up1 = make_node::<@u1>(1);
-    let up2 = make_node::<@u2>(1);
-    let up3 = make_node::<@u3>(1);
+    let up0 = make_node.<@u0>(1);
+    let up1 = make_node.<@u1>(1);
+    let up2 = make_node.<@u2>(1);
+    let up3 = make_node.<@u3>(1);
 
     let s_nat = sum_chain(Option.Some(np0)) + sum_chain(Option.Some(np1)) +
         sum_chain(Option.Some(np2)) + sum_chain(Option.Some(np3));

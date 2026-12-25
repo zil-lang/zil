@@ -18,7 +18,7 @@ struct @Graph: u32 {
 }
 
 fn push_dfs<@g>(nb_opt: Node@g?, s_top: Node@g?) -> Node@g? {
-    match nb_opt {
+    nb_opt match {
         Option.Some(nb) => {
             if nb.vis == 1u8 {
                 nb.vis = 2u8;
@@ -28,13 +28,13 @@ fn push_dfs<@g>(nb_opt: Node@g?, s_top: Node@g?) -> Node@g? {
             return s_top;
         }
         Option.None() => { return s_top; }
-    }
+    };
 }
 
 fn run_bfs<@g>(root: Node@g?) -> (i64, i64) {
     var q_head: Node@g? = Option.None;
     var q_tail: Node@g? = Option.None;
-    match root {
+    root match {
         Option.Some(r) => {
             r.vis = 1u8;
             r.bfs_next = Option.None;
@@ -42,86 +42,86 @@ fn run_bfs<@g>(root: Node@g?) -> (i64, i64) {
             q_tail = Option.Some(r);
         }
         Option.None() => {}
-    }
+    };
 
     var bfs_sum: i64 = 0i64;
     var bfs_count: i64 = 0i64;
     loop {
         let cur_opt = q_head;
-        match cur_opt {
+        cur_opt match {
             Option.Some(cur) => {
                 q_head = cur.bfs_next;
                 let nxt_opt = q_head;
-                match nxt_opt {
+                nxt_opt match {
                     Option.Some(_) => {}
                     Option.None() => { q_tail = Option.None; }
-                }
+                };
                 bfs_count += 1i64;
                 bfs_sum = (bfs_sum + cur.weight * (bfs_count % 31i64 + 1i64)) % 1000000007i64;
 
                 let nb0 = cur.e0;
-                match nb0 {
+                nb0 match {
                     Option.Some(nb) => {
                         if nb.vis == 0u8 {
                             nb.vis = 1u8;
                             nb.bfs_next = Option.None;
                             let to = q_tail;
-                            match to {
+                            to match {
                                 Option.Some(t) => { t.bfs_next = Option.Some(nb); q_tail = Option.Some(nb); }
                                 Option.None() => { q_head = Option.Some(nb); q_tail = Option.Some(nb); }
-                            }
+                            };
                         }
                     }
                     Option.None() => {}
-                }
+                };
                 let nb1 = cur.e1;
-                match nb1 {
+                nb1 match {
                     Option.Some(nb) => {
                         if nb.vis == 0u8 {
                             nb.vis = 1u8;
                             nb.bfs_next = Option.None;
                             let to = q_tail;
-                            match to {
+                            to match {
                                 Option.Some(t) => { t.bfs_next = Option.Some(nb); q_tail = Option.Some(nb); }
                                 Option.None() => { q_head = Option.Some(nb); q_tail = Option.Some(nb); }
-                            }
+                            };
                         }
                     }
                     Option.None() => {}
-                }
+                };
                 let nb2 = cur.e2;
-                match nb2 {
+                nb2 match {
                     Option.Some(nb) => {
                         if nb.vis == 0u8 {
                             nb.vis = 1u8;
                             nb.bfs_next = Option.None;
                             let to = q_tail;
-                            match to {
+                            to match {
                                 Option.Some(t) => { t.bfs_next = Option.Some(nb); q_tail = Option.Some(nb); }
                                 Option.None() => { q_head = Option.Some(nb); q_tail = Option.Some(nb); }
-                            }
+                            };
                         }
                     }
                     Option.None() => {}
-                }
+                };
                 let nb3 = cur.e3;
-                match nb3 {
+                nb3 match {
                     Option.Some(nb) => {
                         if nb.vis == 0u8 {
                             nb.vis = 1u8;
                             nb.bfs_next = Option.None;
                             let to = q_tail;
-                            match to {
+                            to match {
                                 Option.Some(t) => { t.bfs_next = Option.Some(nb); q_tail = Option.Some(nb); }
                                 Option.None() => { q_head = Option.Some(nb); q_tail = Option.Some(nb); }
-                            }
+                            };
                         }
                     }
                     Option.None() => {}
-                }
+                };
             }
             Option.None() => { break; }
-        }
+        };
     }
     return (bfs_sum, bfs_count);
 }
@@ -134,7 +134,7 @@ fn run_dfs<@g>(root: Node@g?) -> (i64, i64) {
 
     loop {
         let top_opt = s_top;
-        match top_opt {
+        top_opt match {
             Option.Some(cur) => {
                 s_top = cur.dfs_next;
                 dfs_count += 1i64;
@@ -145,7 +145,7 @@ fn run_dfs<@g>(root: Node@g?) -> (i64, i64) {
                 s_top = push_dfs(cur.e0, s_top);
             }
             Option.None() => { break; }
-        }
+        };
     }
     return (dfs_sum, dfs_count);
 }
@@ -184,33 +184,33 @@ fn build_graph<@g>(n_nodes: i64) -> Node@g? {
         prev.e0 = Option.Some(cur);
         if i >= 7i64 {
             let t7 = f7;
-            match t7 {
+            t7 match {
                 Option.Some(n7) => {
                     if i % 3i64 == 0i64 { n7.e1 = Option.Some(cur); }
                     f7 = n7.e0;
                 }
                 Option.None() => {}
-            }
+            };
         }
         if i >= 31i64 {
             let t31 = f31;
-            match t31 {
+            t31 match {
                 Option.Some(n31) => {
                     if i % 5i64 == 0i64 { n31.e2 = Option.Some(cur); }
                     f31 = n31.e0;
                 }
                 Option.None() => {}
-            }
+            };
         }
         if i >= 127i64 {
             let t127 = f127;
-            match t127 {
+            t127 match {
                 Option.Some(n127) => {
                     if i % 7i64 == 0i64 { n127.e3 = Option.Some(cur); }
                     f127 = n127.e0;
                 }
                 Option.None() => {}
-            }
+            };
         }
         prev = cur;
         i += 1i64;

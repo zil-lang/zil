@@ -31,6 +31,7 @@ pub const LOOP_CONTROL: &str = "E-LOOP-CONTROL";
 pub const ARRAY_LENGTH: &str = "E-ARRAY-LENGTH";
 pub const FFI_DECLARATION: &str = "E-FFI-DECLARATION";
 pub const FFI_UNSAFE: &str = "E-FFI-UNSAFE";
+pub const TRUST_REQUIRED: &str = "E-UNSAFE-REQUIRED";
 pub const DROP_BINDING: &str = "E-DROP-BINDING";
 pub const DROP_DUPLICATE: &str = "E-DROP-DUPLICATE";
 pub const DROP_SIGNATURE: &str = "E-DROP-SIGNATURE";

@@ -70,9 +70,9 @@ pub fn get_str<@a>(map: StringMap^, key: string.Str<@a>) -> Option<i64> {
 }
 
 pub fn key_at<@a>(map: StringMap^a, index: i64) -> Option<string.Str<@a>> {
-    if index < 0 || index >= map.keys.len() { return Option::<string.Str<@a>>.None(); }
+    if index < 0 || index >= map.keys.len() { return Option.<string.Str<@a>>.None(); }
     let key = map.keys.at(index);
-    return Option::<string.Str<@a>>.Some(string.as_str(key));
+    return Option.<string.Str<@a>>.Some(string.as_str(key));
 }
 
 // Indexed traversal preserves insertion order. Cloning makes the returned key
@@ -127,7 +127,7 @@ pub fn insert(map: StringMap~, key: string.String, value: i64) -> Put!InsertErro
 pub fn remove(map: StringMap~, key: string.String^) -> Option<i64>!Failure {
     let at = index(map.keys^, key);
     if at < 0 { return Option.None; }
-    vec_remove_at::<string.String>(map.keys~, at) match {
+    vec_remove_at.<string.String>(map.keys~, at) match {
         .err(_) => { return .err(Failure.Allocation); },
         .ok(_) => {}
     };

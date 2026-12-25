@@ -3,7 +3,7 @@ fn make<@a>(pointer:i32~a)->Session<@a>{
  var bytes=Vec.new();
  bytes.reserve(1);
  bytes.push(65u8);
- return Session::<@a>{bytes:bytes,pointer:pointer};
+ return Session.<@a>{bytes:bytes,pointer:pointer};
 }
 fn main()->i32{
  var old=1;

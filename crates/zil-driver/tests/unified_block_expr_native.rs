@@ -293,8 +293,8 @@ fn main() -> i32 {
         sum_pair(p)
     };
 
-    // Unified `unsafe {}` as a value-producing expression
-    let y = unsafe {
+    // Unified `trust {}` as a value-producing expression
+    let y = trust {
         let base = 10;
         base + 5
     };
@@ -1078,7 +1078,7 @@ fn main() -> i32 {
         ),
         (
             "neg_must_use_extern",
-            "#[must_use]\nextern \"C\" fn abs(x: i32) -> i32;\nfn main() -> i32 { unsafe { abs(-1); } 0 }\n",
+            "#[must_use]\nextern \"C\" fn abs(x: i32) -> i32;\nfn main() -> i32 { trust { abs(-1); } 0 }\n",
             "E-MUST-USE",
         ),
     ];
@@ -1306,11 +1306,11 @@ struct Pair { a: i32, b: i32, }
 struct Err {}
 
 fn tail_tuple() -> i32 {
-    unsafe { (20, 0) }.0
+    trust { (20, 0) }.0
 }
 
 fn tail_field() -> i32 {
-    unsafe { Pair { a: 10, b: 1 } }.a
+    trust { Pair { a: 10, b: 1 } }.a
 }
 
 fn tail_infix() -> i32 {
@@ -1989,7 +1989,7 @@ fn generic_callable_forwarding_nominal_error_and_controls() {
 
     let build_src = |shape: &str, err_ty: &str, exit_code: i32| -> String {
         let slot = if shape.contains('p') {
-            "struct SlotTag { marker: i32, }\nstruct Slot<F> { marker: SlotTag, callback: F, }\nimpl Drop for SlotTag { fn drop(self: Self~) {} }\nfn hold<F>(callback: F) -> Slot<F> { return Slot::<F> { marker: SlotTag { marker: 0 }, callback: callback }; }\n"
+            "struct SlotTag { marker: i32, }\nstruct Slot<F> { marker: SlotTag, callback: F, }\nimpl Drop for SlotTag { fn drop(self: Self~) {} }\nfn hold<F>(callback: F) -> Slot<F> { return Slot.<F> { marker: SlotTag { marker: 0 }, callback: callback }; }\n"
         } else {
             ""
         };

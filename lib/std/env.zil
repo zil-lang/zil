@@ -35,7 +35,7 @@ fn c_name(name: [u8]^) -> Vec<u8>!io.Error {
 }
 
 fn copy_slice_from_c(dst: [u8]~, src: c_handle, n: usize) {
-    unsafe { memcpy(dst[0]~, src, n); }
+    trust { memcpy(dst[0]~, src, n); }
 }
 
 fn copy_from_c(dst: Vec<u8>~, src: c_handle, n: usize) {
@@ -45,7 +45,7 @@ fn copy_from_c(dst: Vec<u8>~, src: c_handle, n: usize) {
 fn copy_c_str(ptr: c_handle) -> Vec<u8>!io.Error {
     if ptr == c_null() { return .err(io.Error.InvalidResult); }
     var n: usize = 0usize;
-    unsafe { n = strlen(ptr); }
+    trust { n = strlen(ptr); }
     if u64(n) > 9223372036854775807u64 { return .err(io.Error.Capacity); }
     let length = i64(n);
     var out: Vec<u8> = Vec.new();
@@ -66,7 +66,7 @@ fn copy_c_str(ptr: c_handle) -> Vec<u8>!io.Error {
 
 fn getcwd_slice(dst: [u8]~, size: usize) -> bool {
     var ptr = c_null();
-    unsafe { ptr = getcwd(dst[0]~, size); }
+    trust { ptr = getcwd(dst[0]~, size); }
     return ptr != c_null();
 }
 
@@ -78,15 +78,15 @@ fn getcwd_into(dst: Vec<u8>~, size: usize) -> bool {
 // if present, or Option.None() if unset, empty name, or containing embedded NUL.
 pub fn get(name: [u8]^) -> Option<Vec<u8>> {
     c_name(name) match {
-        .err(_) => { return Option::<Vec<u8>>.None(); },
+        .err(_) => { return Option.<Vec<u8>>.None(); },
         .ok(encoded) => {
             let view = encoded.as_slice();
             var ptr = c_null();
-            unsafe { ptr = getenv(view[0]^); }
-            if ptr == c_null() { return Option::<Vec<u8>>.None(); }
+            trust { ptr = getenv(view[0]^); }
+            if ptr == c_null() { return Option.<Vec<u8>>.None(); }
             copy_c_str(ptr) match {
-                .err(_) => { return Option::<Vec<u8>>.None(); },
-                .ok(out) => { return Option::<Vec<u8>>.Some(out); }
+                .err(_) => { return Option.<Vec<u8>>.None(); },
+                .ok(out) => { return Option.<Vec<u8>>.Some(out); }
             }
         }
     };
@@ -95,7 +95,7 @@ pub fn get(name: [u8]^) -> Option<Vec<u8>> {
 // Returns the number of process command-line arguments (argc, including argv[0]).
 pub fn arg_count() -> i64 {
     var count: i64 = 0;
-    unsafe { count = zil_process_arg_count(); }
+    trust { count = zil_process_arg_count(); }
     if count < 0 { return 0; }
     return count;
 }
@@ -104,11 +104,11 @@ pub fn arg_count() -> i64 {
 // or Option.None() if index is out of range, argv[index] is null, or allocation fails.
 pub fn arg(index: i64) -> Option<Vec<u8>> {
     var ptr = c_null();
-    unsafe { ptr = zil_process_arg_ptr(index); }
-    if ptr == c_null() { return Option::<Vec<u8>>.None(); }
+    trust { ptr = zil_process_arg_ptr(index); }
+    if ptr == c_null() { return Option.<Vec<u8>>.None(); }
     copy_c_str(ptr) match {
-        .err(_) => { return Option::<Vec<u8>>.None(); },
-        .ok(out) => { return Option::<Vec<u8>>.Some(out); }
+        .err(_) => { return Option.<Vec<u8>>.None(); },
+        .ok(out) => { return Option.<Vec<u8>>.Some(out); }
     };
 }
 
@@ -122,7 +122,7 @@ pub fn args() -> Vec<Vec<u8>>!io.Error {
     var idx: i64 = 0;
     while idx < count {
         var ptr = c_null();
-        unsafe { ptr = zil_process_arg_ptr(idx); }
+        trust { ptr = zil_process_arg_ptr(idx); }
         if ptr == c_null() { return .err(io.Error.InvalidResult); }
         let buf = copy_c_str(ptr)!;
         items.try_push(buf) match {
@@ -156,9 +156,9 @@ pub fn current_dir() -> Vec<u8>!io.Error {
             at += 1;
         }
         var err: i32 = 0;
-        unsafe { zil_glibc_errno_exchange(0); }
+        trust { zil_glibc_errno_exchange(0); }
         let ok = getcwd_into(buf~, usize(size));
-        unsafe { err = zil_glibc_errno_exchange(0); }
+        trust { err = zil_glibc_errno_exchange(0); }
         if ok {
             let nul = find_nul(buf.as_slice());
             buf.truncate(nul);
@@ -175,5 +175,5 @@ pub fn current_dir() -> Vec<u8>!io.Error {
 
 // Terminates the current process immediately with the given exit code.
 pub fn exit(code: i32) {
-    unsafe { _exit(code); }
+    trust { _exit(code); }
 }

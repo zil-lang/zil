@@ -146,7 +146,7 @@ pub fn payload_len(graph: Graph^, key: NodeKey) -> Option<i64> {
     let position = slot(graph, key);
     if position < 0 { return Option.None; }
     let node = graph.nodes.at(position);
-    return Option::<i64>.Some(node.payload.len());
+    return Option.<i64>.Some(node.payload.len());
 }
 
 pub fn payload_byte(graph: Graph^, key: NodeKey, index: i64) -> Option<u8> {
@@ -156,7 +156,7 @@ pub fn payload_byte(graph: Graph^, key: NodeKey, index: i64) -> Option<u8> {
     let view = node.payload.as_slice();
     if index < 0 || index >= view.len() { return Option.None; }
     let value = view[index];
-    return Option::<u8>.Some(value);
+    return Option.<u8>.Some(value);
 }
 
 pub fn remove(graph: Graph~, key: NodeKey) -> bool {
@@ -270,7 +270,7 @@ pub fn edge_count(graph: Graph^) -> i64 {
 pub fn take_payload(graph: Graph~, key: NodeKey) -> Vec<u8>!Error {
     let position = slot(graph, key);
     if position < 0 { return .err(Error.Invalid); }
-    vec_remove_at::<Node>(graph.nodes~, position) match {
+    vec_remove_at.<Node>(graph.nodes~, position) match {
         .err(_) => { return .err(Error.Allocation); },
         .ok(node) => {
             set_location(graph, key.ticket, -1);

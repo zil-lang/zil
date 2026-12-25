@@ -29,7 +29,7 @@ struct Vault {
 
 impl Drop for Vault {
     fn drop(self~) {
-        unsafe { win32_obs_drop(self.val); }
+        trust { win32_obs_drop(self.val); }
     }
 }
 
@@ -71,7 +71,7 @@ fn main() -> i32 {
     };
 
     var drops: i32 = 0;
-    unsafe { drops = win32_obs_total(); }
+    trust { drops = win32_obs_total(); }
     if drops != local_val {
         return 1;
     }

@@ -104,6 +104,11 @@ fn make_parser<'a>(
         quote_frames: Vec::new(),
         type_meta_candidate: false,
         type_const_expression: false,
+        allow_binding_qq_eq_split: false,
+        consumed_binding_qq_eq: false,
+        allow_range_infix: true,
+        allow_fn_type_with_contract: true,
+        in_arm_guard: false,
         legacy_09_compat,
     }
 }
@@ -125,6 +130,19 @@ struct Parser<'a> {
     /// The outermost typed associated-constant RHS stops at a type closer.
     /// Parenthesized/subexpression parsing restores ordinary value operators.
     type_const_expression: bool,
+    /// Only true at the outermost type annotation immediately preceding a binding `=`.
+    /// Permits splitting `let x:i32??=None;` into `i32??` + `=` while keeping expression `??=` longest-match.
+    allow_binding_qq_eq_split: bool,
+    consumed_binding_qq_eq: bool,
+    /// False only for the top-level start expression inside `[...]` / `?[...]` so
+    /// `a[i ?? 0]` and `a[lo..=hi]` share one unified bracket parser.
+    allow_range_infix: bool,
+    /// False directly in unparenthesized function return position (`fn f() -> fn() -> i32 with trust`)
+    /// so trailing `with ...` attaches to the outer declaration; parentheses restore `true`.
+    allow_fn_type_with_contract: bool,
+    /// True at top level of a `match` guard or `select` candidate so trailing `=>` belongs to
+    /// the enclosing arm rather than a pipeline lambda target (`v if v |> pred => ...`).
+    in_arm_guard: bool,
     /// Internal-only flag for `zil fix` AST migration from 0.9 surface syntax.
     legacy_09_compat: bool,
 }
@@ -240,9 +258,18 @@ impl Parser<'_> {
     }
     fn scoped<T>(&mut self, soft: bool, f: impl FnOnce(&mut Self) -> P<T>) -> P<T> {
         let saved = self.soft_newlines;
+        let saved_qq = self.allow_binding_qq_eq_split;
+        let saved_range = self.allow_range_infix;
+        let saved_fn_contract = self.allow_fn_type_with_contract;
         self.soft_newlines = if self.legacy_09_compat { soft } else { true };
+        self.allow_binding_qq_eq_split = false;
+        self.allow_range_infix = true;
+        self.allow_fn_type_with_contract = true;
         let result = f(self);
         self.soft_newlines = saved;
+        self.allow_binding_qq_eq_split = saved_qq;
+        self.allow_range_infix = saved_range;
+        self.allow_fn_type_with_contract = saved_fn_contract;
         result
     }
     fn synthetic_nodes(&mut self, count: usize, span: Span) -> P<()> {
@@ -368,6 +395,7 @@ impl Parser<'_> {
             TokenKind::Float => Literal::Float(text),
             TokenKind::String => Literal::String(text),
             TokenKind::Char => Literal::Char(text),
+            TokenKind::ByteChar => Literal::ByteChar(text),
             TokenKind::Identifier if text == "true" => Literal::Bool(true),
             TokenKind::Identifier if text == "false" => Literal::Bool(false),
             _ => return None,
@@ -392,6 +420,7 @@ fn keyword(text: &str) -> bool {
             | "loop"
             | "match"
             | "with"
+            | "trust"
             | "unsafe"
             | "break"
             | "continue"
@@ -428,6 +457,7 @@ fn item_keyword(text: &str) -> bool {
         "fn" | "pub"
             | "import"
             | "syntax"
+            | "trust"
             | "extern"
             | "struct"
             | "resource"
@@ -606,7 +636,7 @@ mod tests {
     #[test]
     fn dyn_alias_bindings_are_explicit_and_do_not_consume_function_bodies() {
         let result = parse_text(
-            "type Reader = dyn Read<bool> { type Item = i32; const COUNT:usize = 3; fn pick::<i32>; fn pick::<bool>; };\nfn read_it(x:dyn Read^)->dyn Read^ { return x; }",
+            "type Reader = dyn Read<bool> { type Item = i32; const COUNT:usize = 3; fn pick.<i32>; fn pick.<bool>; };\nfn read_it(x:dyn Read^)->dyn Read^ { return x; }",
         );
         assert!(result.is_ok(), "{:?}", result.diagnostics);
         let ItemKind::TypeAlias(alias) = &result.module.items[0].kind else {
@@ -624,8 +654,12 @@ mod tests {
         };
         assert!(matches!(function.body, FunctionBody::Block(_)));
         rejected(
-            "type Reader=dyn Read { fn pick::<i32> {} };",
+            "type Reader=dyn Read { fn pick.<i32> {} };",
             "E-PARSE-TERMINATOR",
+        );
+        rejected(
+            "type Reader=dyn Read { fn pick::<i32>; };",
+            "E-PARSE-LEGACY-TURBOFISH",
         );
         rejected("type Reader=dyn Read { let x=3; };", "E-PARSE-DYN-BINDING");
     }
@@ -733,10 +767,10 @@ mod tests {
     #[test]
     fn control_heads_slices_and_type_arrows_have_one_parse() {
         ok(
-            "fn f(a: [i32], p: Point) { if (Point { x: 1 }).x > 0 { return; }\n let b = a[(1 < 2)..];\n let c = a[..];\n let d = a[1 | 2]; }\ntype A = fn() -> i32?;\ntype B = (fn() -> i32)?;\ntype C = (fn() -> i32!E)^;",
+            "fn f(a: [i32], b: [i32]?, i: usize?, p: Point) { if (Point { x: 1 }).x > 0 { return; }\n let s0 = a[(1 < 2)..];\n let s1 = a[..];\n let s2 = a[1 | 2];\n let s3 = a[i ?? 0];\n let s4 = b?[i ?? 0];\n let s5 = a[0..=2]^;\n let s6 = b?[0..2]^;\n let s7 = b?[0..=2]^; }\ntype A = fn() -> i32?;\ntype B = (fn() -> i32)?;\ntype C = (fn() -> i32!E)^;",
         );
         rejected("fn f(a: [i32]) { let x = a[]; }", "E-PARSE-EXPRESSION");
-        rejected("fn f(a: [i32]) { let x = a[1 < 2]; }", "E-PARSE-EXPECTED");
+        rejected("fn f(a: [i32]) { let x = a[0..=]; }", "E-PARSE-SLICE");
         rejected("type F = &fn() -> i32;", "E-PARSE-LEGACY-REF-TYPE");
         rejected("fn f() { let mut = 1; }", "E-PARSE-IDENTIFIER");
         rejected("fn f() { let x = 1 := 2; }", "E-PARSE-TERMINATOR");
@@ -754,7 +788,7 @@ mod tests {
                     }\n\
                     20\n\
                 };\n\
-                let b = unsafe { x + 1 };\n\
+                let b = trust { x + 1 };\n\
                 let c = x match { 0 => 1, _ => { let t = a + b; t } } |> inc;\n\
                 c\n\
             }",

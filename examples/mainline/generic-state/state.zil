@@ -5,7 +5,7 @@ pub struct State<T,F> {
 }
 
 pub fn pack<T: Copy, F: Fn~(T~) -> i32>(callback: F, value: T) -> State<T,F> {
-    return State::<T,F> { bytes: Vec.new(), callback: callback, value: value };
+    return State.<T,F> { bytes: Vec.new(), callback: callback, value: value };
 }
 
 pub fn drive<T: Copy, G: Fn~(T~) -> i32>(state: State<T,G>, count: i32) -> i32 {

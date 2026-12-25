@@ -10,7 +10,7 @@ fn run(x:dyn Change~)->(){return x.wrapped();}
 extern "C" fn getchar()->i32;
 fn main()->i32{
     var a=A{n:1};var b=B{n:2};var input:i32=0;
-    unsafe{input=getchar();}
+    trust{input=getchar();}
     if input==49 {run(a~);} else {run(b~);}
     return a.n+b.n;
 }

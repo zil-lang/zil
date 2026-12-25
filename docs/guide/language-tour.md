@@ -134,10 +134,10 @@ fn area_proxy(shape: Shape) -> i64 {
 fn find_first_even(xs: [i64]^) -> Option<i64> {
     for i in 0..xs.len() {
         if xs[i] % 2 == 0 {
-            return Option::<i64>.Some(xs[i]);
+            return Option.<i64>.Some(xs[i]);
         }
     }
-    return Option::<i64>.None();
+    return Option.<i64>.None();
 }
 
 fn main() -> i32 {
@@ -261,7 +261,7 @@ ZIL 同时支持零开销静态分发闭包与显式 `dyn Trait` 动态派发：
 
 - **闭包写法**：`(x: i64) -> i64 => expr` 或带块体 `() -> i64 => { ... }`；加 `move` 按值捕获外部状态（如 `move (v: i64) -> i64 => v + base`）。
 - **高阶函数约束**：统一协议 `Fn^`（共享调用）/ `Fn~`（独占可变调用）/ `Fn`（消费调用），配合前缀 `#Trait` 匿名静态泛型、局部 `var` 形参与借用转发。
-- **动态派发（`Box<dyn Trait>`）**：ZIL 不做隐式堆装箱；需要运行时多态对象时，显式调用 `box_new::<dyn Trait>(value)`（若实现包含借入上下文则显式标注 `Context<@a>`），返回可失败的 `Box<dyn Trait>!DynCreateError`，并在离开作用域时自动执行具体类型的析构与堆释放。
+- **动态派发（`Box<dyn Trait>`）**：ZIL 不做隐式堆装箱；需要运行时多态对象时，显式调用 `box_new.<dyn Trait>(value)`（若实现包含借入上下文则显式标注 `Context<@a>`），返回可失败的 `Box<dyn Trait>!DynCreateError`，并在离开作用域时自动执行具体类型的析构与堆释放。
 
 ```zil
 trait Metric {
@@ -294,9 +294,9 @@ fn apply_twice(x: i64, var f: #Fn~(i64) -> i64) -> i64 {
 
 fn make_metric(doubled: bool, base: i64) -> Box<dyn Metric>!DynCreateError {
     if doubled {
-        return box_new::<dyn Metric>(Doubled { base: base });
+        return box_new.<dyn Metric>(Doubled { base: base });
     }
-    return box_new::<dyn Metric>(Identity { base: base });
+    return box_new.<dyn Metric>(Identity { base: base });
 }
 
 fn eval_dyn(doubled: bool, base: i64) -> i64!DynCreateError {
@@ -364,7 +364,7 @@ fn measure_any<T: Measurable>(item: T^) -> T.Metric {
 }
 
 fn main() -> i32 {
-    let b = ScaledBox::<bool, 4> { value: true, base: 25 };
+    let b = ScaledBox.<bool, 4> { value: true, base: 25 };
     if measure_any(b^) == 100 && b.value {
         return 0;
     }
@@ -450,9 +450,9 @@ fn main() -> i32 {
 
 ---
 
-## 10. 非染色结构化并发 `go`、`std.task` 与仿射 `Mutex<T>`
+## 10. 无色结构化并发 `go`、`std.task` 与仿射 `Mutex<T>`
 
-ZIL 采用**非染色无栈异步与结构化并发**：
+ZIL 采用**无色无栈异步与结构化并发**：
 
 - **`go { ... }` / `go f(args)`**：在当前词法域派生结构化子任务并返回 `Task<@s, T>` 句柄；若捕获与返回满足 `Send`，任务可并行调度到工作线程，否则自动固定到当前任务协作推进。离开作用域前自动等待或取消并排空全部子任务，杜绝悬垂借用。
 - **`std.task`**：提供 `Signal`、`Limit`、`Chan<T>`、`TaskSet<@s, T>`、`try_join`、`timeout_ms`、`task.Mutex<T>` 等异步原语。

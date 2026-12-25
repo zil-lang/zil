@@ -729,6 +729,11 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                 self.hash_mutability(*mutability);
                 self.hash_place(place);
             }
+            Rvalue::Reserve { region, place } => {
+                self.tag(b"VV");
+                self.hash_region(*region);
+                self.hash_place(place);
+            }
             Rvalue::SliceRef {
                 region,
                 mutability,

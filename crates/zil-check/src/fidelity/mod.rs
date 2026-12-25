@@ -1358,6 +1358,7 @@ fn ast_array_len_matches(
         | ast::ExprKind::Match { .. }
         | ast::ExprKind::Member { .. }
         | ast::ExprKind::TypeApply { .. }
+        | ast::ExprKind::NumericCast { .. }
         | ast::ExprKind::Call { .. }
         | ast::ExprKind::Index { .. }
         | ast::ExprKind::Slice { .. }
@@ -1381,6 +1382,8 @@ fn ast_array_len_matches(
         | ast::ExprKind::MetaSplice(_)
         | ast::ExprKind::Quote { .. }
         | ast::ExprKind::MetaBlock { .. }
+        | ast::ExprKind::ArrayRepeat { .. }
+        | ast::ExprKind::Literal(ast::Literal::ByteChar(_))
         | ast::ExprKind::SyntaxExt { .. } => false,
     }
 }
@@ -2728,7 +2731,9 @@ fn collect_expr_selects<'a>(e: &'a ast::Expr, map: &mut AstExprCollect<'a>) {
                 collect_expr_selects(&a.value, map);
             }
         }
-        ast::ExprKind::Slice { object, start, end } => {
+        ast::ExprKind::Slice {
+            object, start, end, ..
+        } => {
             collect_expr_selects(object, map);
             if let Some(s) = start {
                 collect_expr_selects(s, map);
@@ -2736,6 +2741,10 @@ fn collect_expr_selects<'a>(e: &'a ast::Expr, map: &mut AstExprCollect<'a>) {
             if let Some(en) = end {
                 collect_expr_selects(en, map);
             }
+        }
+        ast::ExprKind::ArrayRepeat { value, length } => {
+            collect_expr_selects(value, map);
+            collect_expr_selects(length, map);
         }
         ast::ExprKind::If {
             condition,

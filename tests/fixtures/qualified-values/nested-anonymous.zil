@@ -1,6 +1,6 @@
 fn identity<T>(value:T)->T{return value;}
 fn sum<@a,@b,@c>(first:i32^a,second:i32^b,third:i32^c)->i32{
- let triple=identity::<((i32^a,i32^b),i32^c)>(((first,second),third));
+ let triple=identity.<((i32^a,i32^b),i32^c)>(((first,second),third));
  let (pair,last)=triple;
  let (left,right)=pair;
  return left.*+right.*+last.*;

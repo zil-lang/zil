@@ -721,7 +721,9 @@ fn verify_one_serial_context(
                     let mut new_borrow = BTreeSet::new();
                     let mut new_refs = BTreeSet::new();
                     match value {
-                        Rvalue::Ref { place, .. } | Rvalue::SliceRef { place, .. } => {
+                        Rvalue::Ref { place, .. }
+                        | Rvalue::Reserve { place, .. }
+                        | Rvalue::SliceRef { place, .. } => {
                             let base_ptrs = place_ptr_origins(&st, place);
                             let base_borrows = place_borrow_origins(&st, place);
                             if place_has_deref(place) {

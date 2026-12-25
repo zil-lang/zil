@@ -126,8 +126,14 @@ pub enum TyData {
         scope_addrs: Vec<ScopeAddrSpec>,
     },
     Tuple(Vec<Ty>),
-    /// Anonymous tagged sum `A | B`: flattened, duplicate-free, canonically sorted.
-    Union(Vec<Ty>),
+    /// Anonymous tagged sum `A | B`: flattened, canonically sorted.
+    /// `dedup` is `true` only for chain-synthesized error unions containing unresolved
+    /// generic/inference members where monomorphization may collapse identical errors;
+    /// explicit written unions (`dedup: false`) always reject duplicate members.
+    Union {
+        members: Vec<Ty>,
+        dedup: bool,
+    },
     Array {
         element: Ty,
         length: u32,
@@ -158,10 +164,12 @@ pub enum TyData {
         ok: Ty,
         err: Ty,
     },
-    /// `fn(P...) -> R`: non-capturing function pointer.
+    /// `fn(P...) -> R [with sync, trust]`: non-capturing function pointer.
     FnPtr {
         params: Vec<Ty>,
         result: Ty,
+        requires_trust: bool,
+        sync_only: bool,
     },
     /// A unique closure expression inside `owner`.
     Closure {
@@ -301,7 +309,7 @@ fn ty_data_rank(d: &TyData) -> u8 {
         TyData::Float(_) => 4,
         TyData::Adt { .. } => 5,
         TyData::Tuple(_) => 6,
-        TyData::Union(_) => 7,
+        TyData::Union { .. } => 7,
         TyData::Array { .. } => 8,
         TyData::Slice(_) => 9,
         TyData::Ref { .. } => 10,
@@ -572,7 +580,8 @@ impl Types {
                 .then_with(|| self.cmp_ty_slice(args1, args2, depth))
                 .then_with(|| r1.cmp(r2))
                 .then_with(|| s1.cmp(s2)),
-            (TyData::Tuple(xs), TyData::Tuple(ys)) | (TyData::Union(xs), TyData::Union(ys)) => {
+            (TyData::Tuple(xs), TyData::Tuple(ys))
+            | (TyData::Union { members: xs, .. }, TyData::Union { members: ys, .. }) => {
                 self.cmp_ty_slice(xs, ys, depth)
             }
             (
@@ -693,14 +702,20 @@ impl Types {
                 TyData::FnPtr {
                     params: p1,
                     result: r1,
+                    requires_trust: t1,
+                    sync_only: s1,
                 },
                 TyData::FnPtr {
                     params: p2,
                     result: r2,
+                    requires_trust: t2,
+                    sync_only: s2,
                 },
             ) => self
                 .cmp_ty_slice(p1, p2, depth)
-                .then_with(|| self.cmp_ty_depth(*r1, *r2, depth + 1)),
+                .then_with(|| self.cmp_ty_depth(*r1, *r2, depth + 1))
+                .then_with(|| t1.cmp(t2))
+                .then_with(|| s1.cmp(s2)),
             (
                 TyData::Closure {
                     owner: o1,
@@ -884,7 +899,7 @@ impl Types {
         let mut stack: Vec<Ty> = members.into_iter().rev().collect();
         while let Some(m) = stack.pop() {
             let m = self.shallow(m);
-            if let TyData::Union(inner) = self.data(m) {
+            if let TyData::Union { members: inner, .. } = self.data(m) {
                 for &sub in inner.iter().rev() {
                     stack.push(sub);
                 }
@@ -909,16 +924,53 @@ impl Types {
         if flat.len() < 2 {
             return Err(UnionError::TooFew);
         }
-        Ok(self.intern(TyData::Union(flat)))
+        Ok(self.intern(TyData::Union {
+            members: flat,
+            dedup: false,
+        }))
     }
 
-    /// Flattens and canonically sorts a union after substitution/zonking without
-    /// silently dropping duplicates (so downstream checks can reject collapsed
-    /// generic instantiations like `T | i32` with `T = i32`).
-    pub fn canonicalize_union_raw(&mut self, members: Vec<Ty>) -> Ty {
+    /// Flattens and canonically sorts a union after substitution/zonking while
+    /// preserving its `dedup` origin flag (explicit written unions keep `dedup: false`
+    /// so collapsed generic instantiations like `T | i32` with `T = i32` are rejected;
+    /// chain-synthesized error unions keep `dedup: true`).
+    pub fn canonicalize_union_raw(&mut self, members: Vec<Ty>, dedup: bool) -> Ty {
         let mut flat = self.flatten_union_members(members);
         flat.sort_by(|&a, &b| self.cmp_ty(a, b));
-        self.intern(TyData::Union(flat))
+        self.intern(TyData::Union {
+            members: flat,
+            dedup,
+        })
+    }
+
+    /// Canonicalizes error types collected along an optional/error chain:
+    /// flattens nested unions, sorts by complete nominal/structural type identity,
+    /// deduplicates identical members, returns `None` for 0, `Some(E)` for 1,
+    /// and `Some(Union { members, dedup })` for >= 2. Written `E | E` still goes
+    /// through `make_union` (`dedup: false`) and stays rejected.
+    pub fn canonicalize_chain_errors(&mut self, members: Vec<Ty>) -> Option<Ty> {
+        let mut flat = self.flatten_union_members(members);
+        flat.sort_by(|&a, &b| self.cmp_ty(a, b));
+        let mut deduped: Vec<Ty> = Vec::with_capacity(flat.len());
+        for ty in flat {
+            if deduped
+                .last()
+                .is_none_or(|&prev| self.cmp_ty(prev, ty) != std::cmp::Ordering::Equal)
+            {
+                deduped.push(ty);
+            }
+        }
+        match deduped.len() {
+            0 => None,
+            1 => Some(deduped[0]),
+            _ => {
+                let dedup = deduped.iter().any(|&t| self.contains_unresolved_type(t));
+                Some(self.intern(TyData::Union {
+                    members: deduped,
+                    dedup,
+                }))
+            }
+        }
     }
 
     pub fn is_never(&self, ty: Ty) -> bool {
@@ -940,7 +992,9 @@ impl Types {
         match self.data(ty) {
             TyData::Var(w) => *w == v,
             TyData::Adt { args, .. } => args.iter().any(|t| self.occurs(v, *t)),
-            TyData::Tuple(items) | TyData::Union(items) => items.iter().any(|t| self.occurs(v, *t)),
+            TyData::Tuple(items) | TyData::Union { members: items, .. } => {
+                items.iter().any(|t| self.occurs(v, *t))
+            }
             TyData::Array { element, .. } | TyData::Slice(element) => self.occurs(v, *element),
             TyData::ArrayConst { element, length } => {
                 self.occurs(v, *element) || self.occurs(v, *length)
@@ -980,7 +1034,7 @@ impl Types {
                 | OpaqueKind::AsyncTaskGroup,
             ) => false,
             TyData::ErrorUnion { ok, err } => self.occurs(v, *ok) || self.occurs(v, *err),
-            TyData::FnPtr { params, result } => {
+            TyData::FnPtr { params, result, .. } => {
                 params.iter().any(|t| self.occurs(v, *t)) || self.occurs(v, *result)
             }
             TyData::Closure {
@@ -1367,16 +1421,25 @@ impl Types {
                 TyData::FnPtr {
                     params: p1,
                     result: r1,
+                    requires_trust: t1,
+                    sync_only: s1,
                 },
                 TyData::FnPtr {
                     params: p2,
                     result: r2,
+                    requires_trust: t2,
+                    sync_only: s2,
                 },
             ) => {
+                if t1 != t2 || s1 != s2 {
+                    return Err(Mismatch);
+                }
                 self.unify_all(&p1, &p2)?;
                 self.unify(r1, r2)
             }
-            (TyData::Union(xs), TyData::Union(ys)) => self.unify_all(&xs, &ys),
+            (TyData::Union { members: xs, .. }, TyData::Union { members: ys, .. }) => {
+                self.unify_all(&xs, &ys)
+            }
             (TyData::ErrorUnion { ok: o1, err: e1 }, TyData::ErrorUnion { ok: o2, err: e2 }) => {
                 self.unify(o1, o2)?;
                 self.unify(e1, e2)
@@ -1463,12 +1526,15 @@ impl Types {
                     .collect::<Option<Vec<_>>>()?;
                 self.intern(TyData::Tuple(items))
             }
-            TyData::Union(items) => {
+            TyData::Union {
+                members: items,
+                dedup,
+            } => {
                 let items = items
                     .iter()
                     .map(|t| self.zonk(*t))
                     .collect::<Option<Vec<_>>>()?;
-                self.canonicalize_union_raw(items)
+                self.canonicalize_union_raw(items, dedup)
             }
             TyData::Array { element, length } => {
                 let element = self.zonk(element)?;
@@ -1596,13 +1662,23 @@ impl Types {
                 let err = self.zonk(err)?;
                 self.intern(TyData::ErrorUnion { ok, err })
             }
-            TyData::FnPtr { params, result } => {
+            TyData::FnPtr {
+                params,
+                result,
+                requires_trust,
+                sync_only,
+            } => {
                 let params = params
                     .iter()
                     .map(|t| self.zonk(*t))
                     .collect::<Option<Vec<_>>>()?;
                 let result = self.zonk(result)?;
-                self.intern(TyData::FnPtr { params, result })
+                self.intern(TyData::FnPtr {
+                    params,
+                    result,
+                    requires_trust,
+                    sync_only,
+                })
             }
             TyData::Closure {
                 owner,
@@ -1789,12 +1865,15 @@ impl Types {
                     .collect();
                 self.intern(TyData::Tuple(items))
             }
-            TyData::Union(items) => {
+            TyData::Union {
+                members: items,
+                dedup,
+            } => {
                 let items = items
                     .iter()
                     .map(|t| self.subst_with_self(*t, args, self_ty))
                     .collect();
-                self.canonicalize_union_raw(items)
+                self.canonicalize_union_raw(items, dedup)
             }
             TyData::Array { element, length } => {
                 let element = self.subst_with_self(element, args, self_ty);
@@ -1918,13 +1997,23 @@ impl Types {
                 let err = self.subst_with_self(err, args, self_ty);
                 self.intern(TyData::ErrorUnion { ok, err })
             }
-            TyData::FnPtr { params, result } => {
+            TyData::FnPtr {
+                params,
+                result,
+                requires_trust,
+                sync_only,
+            } => {
                 let params = params
                     .iter()
                     .map(|t| self.subst_with_self(*t, args, self_ty))
                     .collect();
                 let result = self.subst_with_self(result, args, self_ty);
-                self.intern(TyData::FnPtr { params, result })
+                self.intern(TyData::FnPtr {
+                    params,
+                    result,
+                    requires_trust,
+                    sync_only,
+                })
             }
             TyData::Closure {
                 owner,
@@ -2099,9 +2188,12 @@ impl Types {
                 let items = items.iter().map(|t| self.subst(*t, args)).collect();
                 self.intern(TyData::Tuple(items))
             }
-            TyData::Union(items) => {
+            TyData::Union {
+                members: items,
+                dedup,
+            } => {
                 let items = items.iter().map(|t| self.subst(*t, args)).collect();
-                self.canonicalize_union_raw(items)
+                self.canonicalize_union_raw(items, dedup)
             }
             TyData::Array { element, length } => {
                 let element = self.subst(element, args);
@@ -2216,10 +2308,20 @@ impl Types {
                 let err = self.subst(err, args);
                 self.intern(TyData::ErrorUnion { ok, err })
             }
-            TyData::FnPtr { params, result } => {
+            TyData::FnPtr {
+                params,
+                result,
+                requires_trust,
+                sync_only,
+            } => {
                 let params = params.iter().map(|t| self.subst(*t, args)).collect();
                 let result = self.subst(result, args);
-                self.intern(TyData::FnPtr { params, result })
+                self.intern(TyData::FnPtr {
+                    params,
+                    result,
+                    requires_trust,
+                    sync_only,
+                })
             }
             TyData::Closure {
                 owner,
@@ -2397,12 +2499,15 @@ impl Types {
                     .collect();
                 self.intern(TyData::Tuple(items))
             }
-            TyData::Union(items) => {
+            TyData::Union {
+                members: items,
+                dedup,
+            } => {
                 let items = items
                     .iter()
                     .map(|t| self.subst_regions(*t, region_map))
                     .collect();
-                self.canonicalize_union_raw(items)
+                self.canonicalize_union_raw(items, dedup)
             }
             TyData::Array { element, length } => {
                 let element = self.subst_regions(element, region_map);
@@ -2502,13 +2607,23 @@ impl Types {
                 let err = self.subst_regions(err, region_map);
                 self.intern(TyData::ErrorUnion { ok, err })
             }
-            TyData::FnPtr { params, result } => {
+            TyData::FnPtr {
+                params,
+                result,
+                requires_trust,
+                sync_only,
+            } => {
                 let params = params
                     .iter()
                     .map(|t| self.subst_regions(*t, region_map))
                     .collect();
                 let result = self.subst_regions(result, region_map);
-                self.intern(TyData::FnPtr { params, result })
+                self.intern(TyData::FnPtr {
+                    params,
+                    result,
+                    requires_trust,
+                    sync_only,
+                })
             }
             TyData::Closure {
                 owner,
@@ -2782,7 +2897,10 @@ impl Types {
                     .collect();
                 self.intern(TyData::Tuple(items))
             }
-            TyData::Union(items) => {
+            TyData::Union {
+                members: items,
+                dedup,
+            } => {
                 let items = items
                     .iter()
                     .map(|t| {
@@ -2794,7 +2912,7 @@ impl Types {
                         )
                     })
                     .collect();
-                self.canonicalize_union_raw(items)
+                self.canonicalize_union_raw(items, dedup)
             }
             TyData::Array { element, length } => {
                 let element = self.canonicalize_ty_regions_for_sharing(
@@ -3023,7 +3141,12 @@ impl Types {
                 );
                 self.intern(TyData::ErrorUnion { ok, err })
             }
-            TyData::FnPtr { params, result } => {
+            TyData::FnPtr {
+                params,
+                result,
+                requires_trust,
+                sync_only,
+            } => {
                 let params = params
                     .iter()
                     .map(|t| {
@@ -3041,7 +3164,12 @@ impl Types {
                     remap,
                     next_region,
                 );
-                self.intern(TyData::FnPtr { params, result })
+                self.intern(TyData::FnPtr {
+                    params,
+                    result,
+                    requires_trust,
+                    sync_only,
+                })
             }
             TyData::Closure {
                 owner,
@@ -3335,12 +3463,15 @@ impl Types {
                     .collect();
                 self.intern(TyData::Tuple(items))
             }
-            TyData::Union(items) => {
+            TyData::Union {
+                members: items,
+                dedup,
+            } => {
                 let items = items
                     .iter()
                     .map(|t| self.subst_scope_addrs(*t, addr_map))
                     .collect();
-                self.canonicalize_union_raw(items)
+                self.canonicalize_union_raw(items, dedup)
             }
             TyData::Array { element, length } => {
                 let element = self.subst_scope_addrs(element, addr_map);
@@ -3443,13 +3574,23 @@ impl Types {
                 let err = self.subst_scope_addrs(err, addr_map);
                 self.intern(TyData::ErrorUnion { ok, err })
             }
-            TyData::FnPtr { params, result } => {
+            TyData::FnPtr {
+                params,
+                result,
+                requires_trust,
+                sync_only,
+            } => {
                 let params = params
                     .iter()
                     .map(|t| self.subst_scope_addrs(*t, addr_map))
                     .collect();
                 let result = self.subst_scope_addrs(result, addr_map);
-                self.intern(TyData::FnPtr { params, result })
+                self.intern(TyData::FnPtr {
+                    params,
+                    result,
+                    requires_trust,
+                    sync_only,
+                })
             }
             TyData::Closure {
                 owner,
@@ -3822,7 +3963,7 @@ impl Types {
             | TyData::ConstParam(_)
             | TyData::Var(_)
             | TyData::Error => false,
-            TyData::Tuple(items) | TyData::Union(items) => {
+            TyData::Tuple(items) | TyData::Union { members: items, .. } => {
                 items.iter().any(|t| self.contains_self_param(*t))
             }
             TyData::Array { element, .. } | TyData::Slice(element) => {
@@ -3868,7 +4009,7 @@ impl Types {
                         || self.contains_self_param(*result)
                 }
             },
-            TyData::FnPtr { params, result } => {
+            TyData::FnPtr { params, result, .. } => {
                 params.iter().any(|p| self.contains_self_param(*p))
                     || self.contains_self_param(*result)
             }
@@ -3915,6 +4056,118 @@ impl Types {
         }
     }
 
+    /// Returns `true` if `ty` contains any unresolved type parameter, inference variable,
+    /// `Self`, associated type projection, or opaque return placeholder whose concrete
+    /// identity may later collapse with another error type in a chain-synthesized union.
+    pub fn contains_unresolved_type(&self, ty: Ty) -> bool {
+        let ty = self.shallow(ty);
+        match self.data(ty) {
+            TyData::Param(_)
+            | TyData::ConstParam(_)
+            | TyData::SelfParam
+            | TyData::Var(_)
+            | TyData::Assoc { .. }
+            | TyData::OpaqueReturn { .. } => true,
+            TyData::Unit
+            | TyData::Type
+            | TyData::ConstU32(_)
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Error => false,
+            TyData::Tuple(items) | TyData::Union { members: items, .. } => {
+                items.iter().any(|t| self.contains_unresolved_type(*t))
+            }
+            TyData::Array { element, .. } | TyData::Slice(element) => {
+                self.contains_unresolved_type(*element)
+            }
+            TyData::ArrayConst { element, length } => {
+                self.contains_unresolved_type(*element) || self.contains_unresolved_type(*length)
+            }
+            TyData::Adt { args, .. } => args.iter().any(|t| self.contains_unresolved_type(*t)),
+            TyData::Ref { pointee, .. }
+            | TyData::ScopePtr { pointee, .. }
+            | TyData::RawPtr { pointee, .. } => self.contains_unresolved_type(*pointee),
+            TyData::ErrorUnion { ok, err } => {
+                self.contains_unresolved_type(*ok) || self.contains_unresolved_type(*err)
+            }
+            TyData::Opaque(kind) => match kind {
+                OpaqueKind::ForeignHandle
+                | OpaqueKind::CVoid
+                | OpaqueKind::SyncCell(_)
+                | OpaqueKind::ScopeArena(_)
+                | OpaqueKind::PoolKey(_)
+                | OpaqueKind::AsyncTaskScope(_)
+                | OpaqueKind::AsyncTaskGroup => false,
+                OpaqueKind::Mutex(t)
+                | OpaqueKind::MutexGuard(t)
+                | OpaqueKind::Pool(t)
+                | OpaqueKind::Vec(t)
+                | OpaqueKind::VecIntoIter(t)
+                | OpaqueKind::Cell(t)
+                | OpaqueKind::AsyncTask { result: t, .. } => self.contains_unresolved_type(*t),
+                OpaqueKind::AsyncTaskReservation {
+                    type_args,
+                    params,
+                    result,
+                    ..
+                } => {
+                    type_args.iter().any(|p| self.contains_unresolved_type(*p))
+                        || params.iter().any(|p| self.contains_unresolved_type(*p))
+                        || self.contains_unresolved_type(*result)
+                }
+                OpaqueKind::ForeignCallback { params, result } => {
+                    params.iter().any(|p| self.contains_unresolved_type(*p))
+                        || self.contains_unresolved_type(*result)
+                }
+            },
+            TyData::FnPtr { params, result, .. } => {
+                params.iter().any(|p| self.contains_unresolved_type(*p))
+                    || self.contains_unresolved_type(*result)
+            }
+            TyData::Closure { owner_args, .. } => {
+                owner_args.iter().any(|a| self.contains_unresolved_type(*a))
+            }
+            TyData::ImplCallable {
+                owner_args,
+                params,
+                result,
+                ..
+            } => {
+                owner_args.iter().any(|a| self.contains_unresolved_type(*a))
+                    || params.iter().any(|p| self.contains_unresolved_type(*p))
+                    || self.contains_unresolved_type(*result)
+            }
+            TyData::Dyn {
+                trait_args,
+                assoc_bindings,
+                ..
+            } => {
+                trait_args.iter().any(|a| self.contains_unresolved_type(*a))
+                    || assoc_bindings
+                        .iter()
+                        .any(|(_, t)| self.contains_unresolved_type(*t))
+            }
+            TyData::DynCallable { params, result, .. } => {
+                params.iter().any(|p| self.contains_unresolved_type(*p))
+                    || self.contains_unresolved_type(*result)
+            }
+            TyData::BoxDyn {
+                trait_args,
+                assoc_bindings,
+                context,
+                ..
+            } => {
+                trait_args.iter().any(|a| self.contains_unresolved_type(*a))
+                    || assoc_bindings
+                        .iter()
+                        .any(|(_, t)| self.contains_unresolved_type(*t))
+                    || context.is_some_and(|c| self.contains_unresolved_type(c))
+            }
+        }
+    }
+
     /// Replaces `Self.Assoc` projections (matching `target_self` and `trait_ref`) with
     /// their bound types from `assoc_bindings`.
     pub fn subst_self_assoc(
@@ -3957,12 +4210,15 @@ impl Types {
                     .collect();
                 self.intern(TyData::Tuple(items))
             }
-            TyData::Union(items) => {
+            TyData::Union {
+                members: items,
+                dedup,
+            } => {
                 let items = items
                     .into_iter()
                     .map(|t| self.subst_self_assoc(t, target_self, trait_ref, assoc_bindings))
                     .collect();
-                self.intern(TyData::Union(items))
+                self.canonicalize_union_raw(items, dedup)
             }
             TyData::Array { element, length } => {
                 let element =
@@ -4032,13 +4288,23 @@ impl Types {
                 let err = self.subst_self_assoc(err, target_self, trait_ref, assoc_bindings);
                 self.intern(TyData::ErrorUnion { ok, err })
             }
-            TyData::FnPtr { params, result } => {
+            TyData::FnPtr {
+                params,
+                result,
+                requires_trust,
+                sync_only,
+            } => {
                 let params = params
                     .into_iter()
                     .map(|t| self.subst_self_assoc(t, target_self, trait_ref, assoc_bindings))
                     .collect();
                 let result = self.subst_self_assoc(result, target_self, trait_ref, assoc_bindings);
-                self.intern(TyData::FnPtr { params, result })
+                self.intern(TyData::FnPtr {
+                    params,
+                    result,
+                    requires_trust,
+                    sync_only,
+                })
             }
             TyData::Dyn {
                 trait_ref: tr,
@@ -4357,16 +4623,21 @@ impl Types {
                     self.bind_closure_owner_scope_ctx_inner(err, owner_fn, canon_addrs, canon_eq);
                 self.intern(TyData::ErrorUnion { ok, err })
             }
-            TyData::Union(members) => {
+            TyData::Union { members, dedup } => {
                 let members = members
                     .into_iter()
                     .map(|t| {
                         self.bind_closure_owner_scope_ctx_inner(t, owner_fn, canon_addrs, canon_eq)
                     })
                     .collect();
-                self.intern(TyData::Union(members))
+                self.intern(TyData::Union { members, dedup })
             }
-            TyData::FnPtr { params, result } => {
+            TyData::FnPtr {
+                params,
+                result,
+                requires_trust,
+                sync_only,
+            } => {
                 let params = params
                     .into_iter()
                     .map(|t| {
@@ -4379,7 +4650,12 @@ impl Types {
                     canon_addrs,
                     canon_eq,
                 );
-                self.intern(TyData::FnPtr { params, result })
+                self.intern(TyData::FnPtr {
+                    params,
+                    result,
+                    requires_trust,
+                    sync_only,
+                })
             }
             TyData::OpaqueReturn { owner, owner_args } => {
                 let owner_args = owner_args

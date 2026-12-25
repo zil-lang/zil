@@ -1159,7 +1159,7 @@ impl<'a> FnEmitter<'a> {
                 }
                 Ok(())
             }
-            Rvalue::Ref { place, .. } => {
+            Rvalue::Ref { place, .. } | Rvalue::Reserve { place, .. } => {
                 // Compact `dyn Trait@p` (`{ i32/i16, ptr }`) borrowed as `dyn Trait^`/`~` (`{ ptr, ptr }`):
                 // resolve field 0 (offset) against the compact arena base and preserve field 1 (vtable).
                 if let Some((&Projection::CompactDeref(arena_local), prefix_projs)) =
@@ -1667,11 +1667,6 @@ impl<'a> FnEmitter<'a> {
             Rvalue::Convert { operand, to } => {
                 let (v, from_lt, from_ty) = self.emit_operand(operand)?;
                 let to_lt = llvm_ty(self.tys(), *to)?;
-                if from_lt == to_lt {
-                    let _ = writeln!(self.out, "  store {to_lt} {v}, ptr {d_ptr}");
-                    return Ok(());
-                }
-                let res = self.fresh();
                 let from_int = match operand {
                     Operand::Const(ConstValue::Int { ty, .. }) => Some(*ty),
                     Operand::Copy(_)
@@ -1695,37 +1690,199 @@ impl<'a> FnEmitter<'a> {
                         }
                     }),
                 };
+                let emit_trap_unless = |this: &mut Self, cond: &str| {
+                    let tid = this.tmp;
+                    this.tmp += 1;
+                    let l_ok = format!("conv_ok_{tid}");
+                    let l_fail = format!("conv_fail_{tid}");
+                    let _ = writeln!(this.out, "  br i1 {cond}, label %{l_ok}, label %{l_fail}");
+                    let _ = writeln!(this.out, "{l_fail}:");
+                    let _ = writeln!(this.out, "  call void @abort()");
+                    let _ = writeln!(this.out, "  unreachable");
+                    let _ = writeln!(this.out, "{l_ok}:");
+                };
                 let to_kind = self.tys().get(*to);
-                let cast = match (from_int, from_float, to_kind) {
+                match (from_int, from_float, to_kind) {
                     (Some(a), _, Some(TyKind::Int(b))) => {
                         let ab = a.bits(64);
                         let bb = b.bits(64);
-                        if ab < bb {
-                            if a.signed() { "sext" } else { "zext" }
+                        if let Operand::Const(ConstValue::Int { ty: cty, bits }) = operand {
+                            let val: i128 = match cty {
+                                IntTy::I8 => (*bits as i8) as i128,
+                                IntTy::I16 => (*bits as i16) as i128,
+                                IntTy::I32 => (*bits as i32) as i128,
+                                IntTy::I64 | IntTy::Isize => (*bits as i64) as i128,
+                                IntTy::U8 => (*bits as u8) as i128,
+                                IntTy::U16 => (*bits as u16) as i128,
+                                IntTy::U32 => (*bits as u32) as i128,
+                                IntTy::U64 | IntTy::Usize => (*bits as u64) as i128,
+                            };
+                            let in_range = if b.signed() {
+                                let min = -(1i128 << (bb - 1));
+                                let max = (1i128 << (bb - 1)) - 1;
+                                val >= min && val <= max
+                            } else {
+                                let max = ((1u128 << bb) - 1) as i128;
+                                val >= 0 && val <= max
+                            };
+                            if in_range {
+                                let _ = writeln!(self.out, "  store {to_lt} {val}, ptr {d_ptr}");
+                                return Ok(());
+                            }
+                        }
+                        if a.signed() == b.signed() && ab == bb {
+                            let _ = writeln!(self.out, "  store {to_lt} {v}, ptr {d_ptr}");
+                            return Ok(());
+                        }
+                        if a.signed() && !b.signed() {
+                            let ok_lo = self.fresh();
+                            let _ = writeln!(self.out, "  {ok_lo} = icmp sge {from_lt} {v}, 0");
+                            let ok = if ab > bb {
+                                let b_max = (1u128 << bb) - 1;
+                                let ok_hi = self.fresh();
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {ok_hi} = icmp sle {from_lt} {v}, {b_max}"
+                                );
+                                let both = self.fresh();
+                                let _ = writeln!(self.out, "  {both} = and i1 {ok_lo}, {ok_hi}");
+                                both
+                            } else {
+                                ok_lo
+                            };
+                            emit_trap_unless(self, &ok);
+                        } else if !a.signed() && b.signed() {
+                            if ab >= bb {
+                                let b_smax = (1u128 << (bb - 1)) - 1;
+                                let ok = self.fresh();
+                                let _ =
+                                    writeln!(self.out, "  {ok} = icmp ule {from_lt} {v}, {b_smax}");
+                                emit_trap_unless(self, &ok);
+                            }
+                        } else if a.signed() && b.signed() {
+                            if ab > bb {
+                                let b_smin = -(1i128 << (bb - 1));
+                                let b_smax = (1i128 << (bb - 1)) - 1;
+                                let ok_lo = self.fresh();
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {ok_lo} = icmp sge {from_lt} {v}, {b_smin}"
+                                );
+                                let ok_hi = self.fresh();
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {ok_hi} = icmp sle {from_lt} {v}, {b_smax}"
+                                );
+                                let ok = self.fresh();
+                                let _ = writeln!(self.out, "  {ok} = and i1 {ok_lo}, {ok_hi}");
+                                emit_trap_unless(self, &ok);
+                            }
+                        } else if ab > bb {
+                            let b_umax = (1u128 << bb) - 1;
+                            let ok = self.fresh();
+                            let _ = writeln!(self.out, "  {ok} = icmp ule {from_lt} {v}, {b_umax}");
+                            emit_trap_unless(self, &ok);
+                        }
+                        if ab == bb {
+                            let _ = writeln!(self.out, "  store {to_lt} {v}, ptr {d_ptr}");
                         } else {
-                            "trunc"
+                            let cast = if ab < bb {
+                                if a.signed() { "sext" } else { "zext" }
+                            } else {
+                                "trunc"
+                            };
+                            let res = self.fresh();
+                            let _ = writeln!(self.out, "  {res} = {cast} {from_lt} {v} to {to_lt}");
+                            let _ = writeln!(self.out, "  store {to_lt} {res}, ptr {d_ptr}");
                         }
                     }
                     (Some(a), _, Some(TyKind::Float(_))) => {
-                        if a.signed() {
-                            "sitofp"
+                        let cast = if a.signed() { "sitofp" } else { "uitofp" };
+                        let res = self.fresh();
+                        let _ = writeln!(self.out, "  {res} = {cast} {from_lt} {v} to {to_lt}");
+                        let _ = writeln!(self.out, "  store {to_lt} {res}, ptr {d_ptr}");
+                    }
+                    (_, Some(fa), Some(TyKind::Float(fb))) => {
+                        if fa == *fb {
+                            let _ = writeln!(self.out, "  store {to_lt} {v}, ptr {d_ptr}");
+                        } else if fa == FloatTy::F32 {
+                            let res = self.fresh();
+                            let _ = writeln!(self.out, "  {res} = fpext {from_lt} {v} to {to_lt}");
+                            let _ = writeln!(self.out, "  store {to_lt} {res}, ptr {d_ptr}");
                         } else {
-                            "uitofp"
+                            // f64 -> f32: finite source that rounds to infinity traps; NaN/inf preserve category.
+                            let src_diff = self.fresh();
+                            let _ = writeln!(self.out, "  {src_diff} = fsub double {v}, {v}");
+                            let src_fin = self.fresh();
+                            let _ =
+                                writeln!(self.out, "  {src_fin} = fcmp oeq double {src_diff}, 0.0");
+                            let res = self.fresh();
+                            let _ = writeln!(self.out, "  {res} = fptrunc double {v} to float");
+                            let res_diff = self.fresh();
+                            let _ = writeln!(self.out, "  {res_diff} = fsub float {res}, {res}");
+                            let res_fin = self.fresh();
+                            let _ =
+                                writeln!(self.out, "  {res_fin} = fcmp oeq float {res_diff}, 0.0");
+                            let src_nonfin = self.fresh();
+                            let _ = writeln!(self.out, "  {src_nonfin} = xor i1 {src_fin}, true");
+                            let ok = self.fresh();
+                            let _ = writeln!(self.out, "  {ok} = or i1 {src_nonfin}, {res_fin}");
+                            emit_trap_unless(self, &ok);
+                            let _ = writeln!(self.out, "  store float {res}, ptr {d_ptr}");
                         }
                     }
                     (_, Some(_), Some(TyKind::Int(b))) => {
-                        if b.signed() {
-                            "fptosi"
+                        // Float -> Int: must be finite, exact mathematical integer, and in range (`-0.0 -> 0`).
+                        let bb = b.bits(64);
+                        let min_f: f64 = if b.signed() {
+                            -(2.0_f64.powi((bb - 1) as i32))
                         } else {
-                            "fptoui"
+                            0.0
+                        };
+                        let upper_excl_f: f64 = if b.signed() {
+                            2.0_f64.powi((bb - 1) as i32)
+                        } else {
+                            2.0_f64.powi(bb as i32)
+                        };
+                        let min_hex = format!("0x{:016X}", min_f.to_bits());
+                        let upper_hex = format!("0x{:016X}", upper_excl_f.to_bits());
+                        let ok_lo = self.fresh();
+                        let _ = writeln!(self.out, "  {ok_lo} = fcmp oge {from_lt} {v}, {min_hex}");
+                        let ok_hi = self.fresh();
+                        let _ =
+                            writeln!(self.out, "  {ok_hi} = fcmp olt {from_lt} {v}, {upper_hex}");
+                        let in_range = self.fresh();
+                        let _ = writeln!(self.out, "  {in_range} = and i1 {ok_lo}, {ok_hi}");
+                        emit_trap_unless(self, &in_range);
+                        let (to_int_op, back_fp_op) = if b.signed() {
+                            ("fptosi", "sitofp")
+                        } else {
+                            ("fptoui", "uitofp")
+                        };
+                        let res = self.fresh();
+                        let _ =
+                            writeln!(self.out, "  {res} = {to_int_op} {from_lt} {v} to {to_lt}");
+                        let back = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {back} = {back_fp_op} {to_lt} {res} to {from_lt}"
+                        );
+                        let exact = self.fresh();
+                        let _ = writeln!(self.out, "  {exact} = fcmp oeq {from_lt} {back}, {v}");
+                        emit_trap_unless(self, &exact);
+                        let _ = writeln!(self.out, "  store {to_lt} {res}, ptr {d_ptr}");
+                    }
+                    _ => {
+                        if from_lt == to_lt {
+                            let _ = writeln!(self.out, "  store {to_lt} {v}, ptr {d_ptr}");
+                        } else {
+                            let res = self.fresh();
+                            let _ =
+                                writeln!(self.out, "  {res} = bitcast {from_lt} {v} to {to_lt}");
+                            let _ = writeln!(self.out, "  store {to_lt} {res}, ptr {d_ptr}");
                         }
                     }
-                    (_, Some(FloatTy::F32), Some(TyKind::Float(FloatTy::F64))) => "fpext",
-                    (_, Some(FloatTy::F64), Some(TyKind::Float(FloatTy::F32))) => "fptrunc",
-                    _ => "bitcast",
-                };
-                let _ = writeln!(self.out, "  {res} = {cast} {from_lt} {v} to {to_lt}");
-                let _ = writeln!(self.out, "  store {to_lt} {res}, ptr {d_ptr}");
+                }
                 Ok(())
             }
             Rvalue::Discriminant(place) => {

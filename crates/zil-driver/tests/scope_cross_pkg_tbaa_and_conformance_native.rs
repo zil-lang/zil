@@ -633,7 +633,7 @@ impl Counter {
 // Function touching raw pointer -> MUST NOT receive `noalias` (v0.14 review item #2).
 fn touch_raw(dst: i64~) -> i64 {
     let raw: i64~& = dst.*.~&;
-    unsafe {
+    trust {
         raw.* = raw.* + 5;
         return raw.*;
     }
@@ -992,7 +992,7 @@ fn unsafe_disables_if_convert(items: [u8]~) {
     var i: i64 = 0;
     while i < items.len() {
         let b = items[i];
-        unsafe {}
+        trust {}
         if b >= u8(97) {
             items[i] = b - u8(32);
         }
@@ -1067,7 +1067,7 @@ pub fn main() -> i32 {
         return 2;
     }
     var a: i32 = 0;
-    unsafe { a = abs(-7); }
+    trust { a = abs(-7); }
     if a != 7 {
         return 3;
     }

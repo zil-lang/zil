@@ -4,16 +4,16 @@ fn peek(pointer: i32~) -> i32 { return pointer.*; }
 fn work<@a>(pointer: i32~a) {
     peek(pointer);
     peek(pointer);
-    var borrowed = Holder::<@a> { pointer: pointer.*~ };
+    var borrowed = Holder.<@a> { pointer: pointer.*~ };
     borrowed.pointer.* += 1;
     pointer.* += 1;
     var count = 0;
     while count < 2 {
-        var transient = Holder::<@a> { pointer: pointer.*~ };
+        var transient = Holder.<@a> { pointer: pointer.*~ };
         transient.pointer.* += 1;
         count += 1;
     }
-    var moved = Holder::<@a> { pointer: pointer };
+    var moved = Holder.<@a> { pointer: pointer };
     moved.pointer.* += 1;
 }
 

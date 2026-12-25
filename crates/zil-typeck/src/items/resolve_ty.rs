@@ -203,20 +203,33 @@ pub(super) fn qualify_self_assoc(
             let err = qualify_self_assoc(err, self_ty, trait_ref, local_assoc_types, types);
             types.intern(TyData::ErrorUnion { ok, err })
         }
-        TyData::FnPtr { params, result } => {
+        TyData::FnPtr {
+            params,
+            result,
+            requires_trust,
+            sync_only,
+        } => {
             let params = params
                 .into_iter()
                 .map(|a| qualify_self_assoc(a, self_ty, trait_ref, local_assoc_types, types))
                 .collect();
             let result = qualify_self_assoc(result, self_ty, trait_ref, local_assoc_types, types);
-            types.intern(TyData::FnPtr { params, result })
+            types.intern(TyData::FnPtr {
+                params,
+                result,
+                requires_trust,
+                sync_only,
+            })
         }
-        TyData::Union(items) => {
+        TyData::Union {
+            members: items,
+            dedup,
+        } => {
             let items = items
                 .into_iter()
                 .map(|a| qualify_self_assoc(a, self_ty, trait_ref, local_assoc_types, types))
                 .collect();
-            types.canonicalize_union_raw(items)
+            types.canonicalize_union_raw(items, dedup)
         }
         TyData::Unit
         | TyData::Type
@@ -749,11 +762,11 @@ pub(super) fn resolve_type_full_ext(
             let Some(length) = length else {
                 return Ok(types.intern(TyData::Slice(element)));
             };
-            let n = eval_const_u32(length, from, modules, mod_by_path);
-            if let Some(length) = n {
-                return Ok(types.intern(TyData::Array { element, length }));
+            let mut unwrapped = length;
+            while let ast::ExprKind::Group(inner) = &unwrapped.kind {
+                unwrapped = inner;
             }
-            if let ast::ExprKind::Name(cname) = &length.kind
+            if let ast::ExprKind::Name(cname) = &unwrapped.kind
                 && let Some(idx) = generics.iter().rposition(|g| g == cname)
             {
                 let len_ty = types.intern(TyData::ConstParam(idx as u32));
@@ -761,6 +774,10 @@ pub(super) fn resolve_type_full_ext(
                     element,
                     length: len_ty,
                 }));
+            }
+            let n = eval_const_u32(length, from, modules, mod_by_path);
+            if let Some(length) = n {
+                return Ok(types.intern(TyData::Array { element, length }));
             }
             Err(diag::error(
                 diag::ARRAY_LENGTH,
@@ -826,20 +843,26 @@ pub(super) fn resolve_type_full_ext(
             result,
             contract,
         } => {
+            let mut requires_trust = false;
+            let mut sync_only = false;
             if let Some(c) = contract {
                 for item in &c.items {
-                    if let ast::ContractItem::Access(access) = item
-                        && let ast::AccessTarget::Scope(sr) = &access.scope
-                    {
-                        let valid = sr
-                            .as_single_name()
-                            .is_some_and(|n| lifetimes.iter().any(|r| r == n));
-                        if !valid {
-                            return Err(diag::error(
-                                diag::NAME_UNRESOLVED,
-                                access.span,
-                                "unknown scope parameter in function type `with` contract",
-                            ));
+                    match item {
+                        ast::ContractItem::Trust(_) => requires_trust = true,
+                        ast::ContractItem::Sync(_) => sync_only = true,
+                        ast::ContractItem::Access(access) => {
+                            if let ast::AccessTarget::Scope(sr) = &access.scope {
+                                let valid = sr
+                                    .as_single_name()
+                                    .is_some_and(|n| lifetimes.iter().any(|r| r == n));
+                                if !valid {
+                                    return Err(diag::error(
+                                        diag::NAME_UNRESOLVED,
+                                        access.span,
+                                        "unknown scope parameter in function type `with` contract",
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -852,6 +875,8 @@ pub(super) fn resolve_type_full_ext(
             Ok(types.intern(TyData::FnPtr {
                 params: ps,
                 result: r,
+                requires_trust,
+                sync_only,
             }))
         }
         ast::TypeKind::ErrorUnion { ok, err } => {
@@ -1246,7 +1271,7 @@ pub(super) fn collect_scope_ptr_regions_only(ty: Ty, types: &Types, out: &mut Ha
                 collect_scope_ptr_regions_only(a, types, out);
             }
         }
-        TyData::Tuple(xs) | TyData::Union(xs) => {
+        TyData::Tuple(xs) | TyData::Union { members: xs, .. } => {
             for &x in xs {
                 collect_scope_ptr_regions_only(x, types, out);
             }
@@ -1643,6 +1668,7 @@ fn collect_go_scope_targets_expr(e: &ast::Expr, out: &mut Vec<String>) {
         | ast::ExprKind::Neg { expr: inner }
         | ast::ExprKind::Borrow { expr: inner, .. }
         | ast::ExprKind::Deref { expr: inner }
+        | ast::ExprKind::NumericCast { expr: inner, .. }
         | ast::ExprKind::AddrOf { expr: inner, .. }
         | ast::ExprKind::Propagate { expr: inner }
         | ast::ExprKind::Place { expr: inner, .. }
@@ -1652,7 +1678,9 @@ fn collect_go_scope_targets_expr(e: &ast::Expr, out: &mut Vec<String>) {
         | ast::ExprKind::Break {
             value: Some(inner), ..
         } => collect_go_scope_targets_expr(inner, out),
-        ast::ExprKind::Slice { object, start, end } => {
+        ast::ExprKind::Slice {
+            object, start, end, ..
+        } => {
             collect_go_scope_targets_expr(object, out);
             if let Some(s) = start {
                 collect_go_scope_targets_expr(s, out);
@@ -1685,6 +1713,7 @@ fn collect_go_scope_targets_expr(e: &ast::Expr, out: &mut Vec<String>) {
                     | ast::ChainStep::TypeApply { .. }
                     | ast::ChainStep::Propagate { .. }
                     | ast::ChainStep::Deref { .. }
+                    | ast::ChainStep::NumericCast { .. }
                     | ast::ChainStep::Borrow { .. }
                     | ast::ChainStep::AddrOf { .. }
                     | ast::ChainStep::Place { .. } => {}
@@ -1695,6 +1724,10 @@ fn collect_go_scope_targets_expr(e: &ast::Expr, out: &mut Vec<String>) {
             for x in xs {
                 collect_go_scope_targets_expr(x, out);
             }
+        }
+        ast::ExprKind::ArrayRepeat { value, length } => {
+            collect_go_scope_targets_expr(value, out);
+            collect_go_scope_targets_expr(length, out);
         }
         ast::ExprKind::Record { fields, .. } => {
             for f in fields {
@@ -1803,6 +1836,7 @@ pub(super) fn collect_place_targets_expr(e: &ast::Expr, out: &mut Vec<Option<Str
                     | ast::ChainStep::TypeApply { .. }
                     | ast::ChainStep::Propagate { .. }
                     | ast::ChainStep::Deref { .. }
+                    | ast::ChainStep::NumericCast { .. }
                     | ast::ChainStep::Borrow { .. }
                     | ast::ChainStep::AddrOf { .. } => {}
                 }
@@ -1846,6 +1880,7 @@ pub(super) fn collect_place_targets_expr(e: &ast::Expr, out: &mut Vec<Option<Str
         | ast::ExprKind::Neg { expr: inner }
         | ast::ExprKind::Borrow { expr: inner, .. }
         | ast::ExprKind::Deref { expr: inner }
+        | ast::ExprKind::NumericCast { expr: inner, .. }
         | ast::ExprKind::AddrOf { expr: inner, .. }
         | ast::ExprKind::Propagate { expr: inner }
         | ast::ExprKind::Member { object: inner, .. }
@@ -1871,7 +1906,9 @@ pub(super) fn collect_place_targets_expr(e: &ast::Expr, out: &mut Vec<Option<Str
             collect_place_targets_expr(left, out);
             collect_place_targets_expr(right, out);
         }
-        ast::ExprKind::Slice { object, start, end } => {
+        ast::ExprKind::Slice {
+            object, start, end, ..
+        } => {
             collect_place_targets_expr(object, out);
             if let Some(s) = start {
                 collect_place_targets_expr(s, out);
@@ -1884,6 +1921,10 @@ pub(super) fn collect_place_targets_expr(e: &ast::Expr, out: &mut Vec<Option<Str
             for x in xs {
                 collect_place_targets_expr(x, out);
             }
+        }
+        ast::ExprKind::ArrayRepeat { value, length } => {
+            collect_place_targets_expr(value, out);
+            collect_place_targets_expr(length, out);
         }
         ast::ExprKind::Record { base, fields, .. } => {
             if let Some(b) = base {
@@ -2029,6 +2070,7 @@ pub(super) fn collect_calls_expr(e: &ast::Expr, out: &mut Vec<(String, Vec<Strin
         | ast::ExprKind::Propagate { expr: inner }
         | ast::ExprKind::Borrow { expr: inner, .. }
         | ast::ExprKind::Deref { expr: inner }
+        | ast::ExprKind::NumericCast { expr: inner, .. }
         | ast::ExprKind::Not { expr: inner }
         | ast::ExprKind::Neg { expr: inner }
         | ast::ExprKind::Member { object: inner, .. }
@@ -2055,6 +2097,10 @@ pub(super) fn collect_calls_expr(e: &ast::Expr, out: &mut Vec<(String, Vec<Strin
             for x in xs {
                 collect_calls_expr(x, out);
             }
+        }
+        ast::ExprKind::ArrayRepeat { value, length } => {
+            collect_calls_expr(value, out);
+            collect_calls_expr(length, out);
         }
         ast::ExprKind::Match { value, arms } => {
             collect_calls_expr(value, out);

@@ -173,7 +173,7 @@ fn worker_lim(lim: task.Limit^, done: AtomicI64^, id: i64) -> i64 {{
 fn main() -> i32 {{
     let sig = task.Signal.new();
     let never = task.Signal.new();
-    let ch = task.Chan::<i64>.new(64i64);
+    let ch = task.Chan.<i64>.new(64i64);
     let lim = task.Limit.new(32i64);
     let done_count = AtomicI64.new(0i64);
 
@@ -266,8 +266,8 @@ fn unwrap_or(x: Option<i32>, fallback: i32) -> i32 {
 fn main() -> i32 {
     let sig = task.Signal.new();
     let lim = task.Limit.new(2i64);
-    let ch = task.Chan::<i32>.new(2i64);
-    let mu = task.Mutex::<i32>.new(1);
+    let ch = task.Chan.<i32>.new(2i64);
+    let mu = task.Mutex.<i32>.new(1);
     let t = go {
         let _p = lim.take();
         let g = mu.lock();
@@ -445,7 +445,7 @@ fn main() -> i32 {
     if lim.available() != 3i64 { return 4; }
 
     // 3. Chan(2) heavy MPMC backpressure: 100 producers x 100 consumers.
-    let ch = task.Chan::<i64>.new(2i64);
+    let ch = task.Chan.<i64>.new(2i64);
     let sum = AtomicI64.new(0i64);
     chan_blk: {
         var p: i64 = 0i64;
@@ -458,7 +458,7 @@ fn main() -> i32 {
     if atomic_load_ordered(sum^, MemoryOrder.Acquire) != 5050i64 { return 5; }
 
     // 4. task.Mutex<i64> contended across 100 tasks x 5 increments with suspend inside guard.
-    let mu = task.Mutex::<i64>.new(0i64);
+    let mu = task.Mutex.<i64>.new(0i64);
     mu_blk: {
         var m: i64 = 0i64;
         while m < 100i64 {
@@ -504,7 +504,7 @@ fn main() -> i32 {
     // 1. 80 rounds of select racing sleep_ms(50) against immediate Chan.recv (timer disarm on cancel).
     var r: i64 = 0i64;
     while r < 80i64 {
-        let ch = task.Chan::<i32>.new(1i64);
+        let ch = task.Chan.<i32>.new(1i64);
         let winner = AtomicI32.new(0);
         race_blk: {
             let _sender = go@race_blk {
@@ -526,8 +526,8 @@ fn main() -> i32 {
     //    verify defer runs cleanly AND uncancelled sibling waiters still receive baton-passed wakeups.
     let never_sig = task.Signal.new();
     let lim = task.Limit.new(1i64);
-    let ch_empty = task.Chan::<i32>.new(1i64);
-    let mu = task.Mutex::<i32>.new(0);
+    let ch_empty = task.Chan.<i32>.new(1i64);
+    let mu = task.Mutex.<i32>.new(0);
 
     let hold_p = lim.take();
     let hold_g = mu.lock();
@@ -595,7 +595,7 @@ import std.task;
 fn main() -> i32 {
     let local_cell = Cell.new(10);
     let sig = task.Signal.new();
-    let ch = task.Chan::<i32>.new(2i64);
+    let ch = task.Chan.<i32>.new(2i64);
 
     // Movable worker fires Signal and sends into Chan after a short timer sleep.
     let producer = go {
@@ -746,7 +746,7 @@ import std.task;
 
 fn main() -> i32 {
     // 1. Exercise lazy ring growth (64 -> 128 -> 256 -> 512) with non-zero head wraparound.
-    let ch = task.Chan::<i64>.new(512i64);
+    let ch = task.Chan.<i64>.new(512i64);
     var i: i64 = 0i64;
     while i < 40i64 {
         if !ch.send(i) { return 1; }
@@ -781,7 +781,7 @@ fn main() -> i32 {
     if ch.len() != 0i64 { return 8; }
 
     // 2. Coalesced wake baton passing when some parked receivers are cancelled concurrently.
-    let ch2 = task.Chan::<i64>.new(4i64);
+    let ch2 = task.Chan.<i64>.new(4i64);
     let ready_r = AtomicI64.new(0i64);
     let cleaned_r = AtomicI64.new(0i64);
     let live_sum = AtomicI64.new(0i64);
@@ -1045,7 +1045,7 @@ fn cons(ch: task.Chan<i64>^) -> i64 {
 }
 
 fn run_mpmc_case(cap: i64, per_prod: i64) -> bool {
-    let ch = task.Chan::<i64>.new(cap);
+    let ch = task.Chan.<i64>.new(cap);
     var sent_total: i64 = 0i64;
     var recv_total: i64 = 0i64;
     grp: {
@@ -1112,7 +1112,7 @@ fn close_race_cons(ch: task.Chan<i64>^, recv_sum: AtomicI64^) {
 }
 
 fn run_drop_case<@c>(drops: AtomicI64^c) -> i32 {
-    let ch_drop = task.Chan::<DropPayload<@c>>.new(5i64);
+    let ch_drop = task.Chan.<DropPayload<@c>>.new(5i64);
     var k: i64 = 0i64;
     while k < 5i64 {
         if !ch_drop.send(DropPayload { counter: drops, id: k }) {
@@ -1143,7 +1143,7 @@ fn main() -> i32 {
 
     // 2. Mid-flight close while producers & consumers are actively contending:
     // every item where send() returned true MUST be observed by a consumer before None.
-    let ch_close = task.Chan::<i64>.new(3i64);
+    let ch_close = task.Chan.<i64>.new(3i64);
     let sent_sum = AtomicI64.new(0i64);
     let recv_sum = AtomicI64.new(0i64);
     let rejected = AtomicI64.new(0i64);

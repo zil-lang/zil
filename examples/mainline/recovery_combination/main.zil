@@ -2,7 +2,7 @@ import model;
 import api;
 extern "C" fn putchar(n:i32)->i32;
 struct Token{code:i32,}
-impl Drop for Token{fn drop(self~) {unsafe{putchar(self.code);}}}
+impl Drop for Token{fn drop(self~) {trust{putchar(self.code);}}}
 struct Buffers{b:Vec<u8>,c:Vec<u8>,}
 fn value()->i64{
  let token=Token{code:84};

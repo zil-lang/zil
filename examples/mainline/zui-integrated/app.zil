@@ -1018,14 +1018,14 @@ fn render_unbound_list_surface(
     var unbound_surf = make_surface(surf_w, surf_h);
     let _ = unbound_surf.clear(backdrop_color());
     cmp_scope: {
-        let unbound_lv = widget.ListViewWidget::<@cmp_scope>.new(
+        let unbound_lv = widget.ListViewWidget.<@cmp_scope>.new(
             id_list_view(),
             total_items,
             row_height,
         )@cmp_scope;
         unbound_lv.scroll_y = scroll_y;
         unbound_lv.selected = selected;
-        var cmp_host = widget.WidgetHost::<@cmp_scope>.new();
+        var cmp_host = widget.WidgetHost.<@cmp_scope>.new();
         let _ = cmp_host.mount_widget(unbound_lv);
         let _ = cmp_host.set_widget_bounds(id_list_view(), rect);
         cmp_host.paint(viewport);
@@ -1193,7 +1193,7 @@ pub fn measure_full_vs_dirty_600x360<@w>(app: IntegratedApp<@w>@w) -> FullVsDirt
             input.InputEvent.PointerMove(2, 2)
         };
         let tf0 = time.monotonic_ns();
-        let _ = widget.WidgetHost::<@w>.route_scoped(app.host, ev);
+        let _ = widget.WidgetHost.<@w>.route_scoped(app.host, ev);
         app.host.paint(app.geom.viewport);
         let _ = app.surface.clear(app.theme.bg);
         let _ = raster.rasterize_paint_list_no_checksum(app.surface~, app.host.paint_list^);
@@ -1214,7 +1214,7 @@ pub fn measure_full_vs_dirty_600x360<@w>(app: IntegratedApp<@w>@w) -> FullVsDirt
             input.InputEvent.PointerMove(2, 2)
         };
         let td0 = time.monotonic_ns();
-        let _ = widget.WidgetHost::<@w>.route_scoped(app.host, ev);
+        let _ = widget.WidgetHost.<@w>.route_scoped(app.host, ev);
         let _ = app.host.paint_dirty(app.surface~, app.theme.bg);
         let td1 = time.monotonic_ns();
         let dirty_ns = if td1 >= td0 { td1 - td0 } else { 0u64 };
@@ -1244,7 +1244,7 @@ pub fn dispatch_and_paint<@w>(
 ) -> DispatchStep {
     let t0 = time.monotonic_ns();
     let was_searching = app.searching;
-    let out = widget.WidgetHost::<@w>.route_scoped(app.host, event);
+    let out = widget.WidgetHost.<@w>.route_scoped(app.host, event);
     let _ = out.run_callback();
 
     var start_search = false;

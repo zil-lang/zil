@@ -272,7 +272,7 @@ pub struct Viewport<@c> {
 impl<@c> Viewport<@c> {
     pub fn new() -> Viewport<@c> {
         return Viewport {
-            pool: Pool::<RowWidget<@c>>.new(),
+            pool: Pool.<RowWidget<@c>>.new(),
             visible: Vec.new(),
         };
     }

@@ -38,17 +38,33 @@ impl Parser<'_> {
                 else if p.at_word("impl") { ItemKind::Impl(p.impl_block()?) }
                 else if p.at_word("type") { ItemKind::TypeAlias(p.type_alias(associated)?) }
                 else if p.at_word("const") { ItemKind::Const(p.const_decl(associated)?) }
+                else if p.eat_word("trust") {
+                    if p.eat_word("extern") {
+                        if p.peek().kind != TokenKind::String { return p.fail("E-PARSE-EXTERN-ABI", "extern requires a string ABI"); }
+                        let token = p.bump();
+                        let abi = p.text(&token).to_owned();
+                        ItemKind::Extern { abi, trusted: true, function: p.function()? }
+                    } else if p.at_word("impl") {
+                        return p.fail("E-PARSE-TRUST-IMPL-UNSUPPORTED", "`trust impl` is not supported in ZIL 0.10");
+                    } else {
+                        return p.fail("E-PARSE-EXPECTED", "`trust` at item level is only allowed before `extern`");
+                    }
+                }
                 else if p.eat_word("extern") {
                     if p.peek().kind != TokenKind::String { return p.fail("E-PARSE-EXTERN-ABI", "extern requires a string ABI"); }
                     let token = p.bump();
                     let abi = p.text(&token).to_owned();
-                    ItemKind::Extern { abi, function: p.function()? }
+                    ItemKind::Extern { abi, trusted: false, function: p.function()? }
                 } else if p.at_word("import") || p.at_word("syntax") {
                     if public || !attributes.is_empty() { return p.fail("E-PARSE-IMPORT-MODIFIER", "import does not accept item attributes or pub"); }
                     ItemKind::Import(p.import()?)
                 } else if p.at(Symbol::Hash) {
-                    if public || !attributes.is_empty() { return p.fail("E-PARSE-META-MODIFIER", "compile-time declaration does not accept item attributes or pub"); }
-                    ItemKind::Meta(p.meta_item()?)
+                    if !attributes.is_empty() { return p.fail("E-PARSE-META-MODIFIER", "compile-time declaration does not accept item attributes"); }
+                    let meta = p.meta_item()?;
+                    if public && !matches!(meta, MetaItem::Spec { .. }) {
+                        return p.fail("E-PARSE-META-MODIFIER", "only `#spec` may be declared `pub`; `#proof` and compile-time `#if`/`#for` declarations cannot be `pub`");
+                    }
+                    ItemKind::Meta(meta)
                 } else if !attributes.is_empty() {
                     return p.fail("E-PARSE-ATTRIBUTE-ATTACHMENT", "attributes require a following declaration, field, variant, or parameter");
                 } else { return p.fail("E-PARSE-MODULE-STATEMENT", "module scope requires a declaration; executable statements belong inside a function"); };
@@ -238,6 +254,8 @@ impl Parser<'_> {
             let item_start = self.peek().span;
             if self.eat_word("sync") {
                 items.push(ContractItem::Sync(self.span_from(item_start)));
+            } else if self.eat_word("trust") {
+                items.push(ContractItem::Trust(self.span_from(item_start)));
             } else if self.eat(Symbol::At) {
                 let path = self.dotted_scope_path()?;
                 let scope = AccessTarget::Scope(ScopeRef { path });
@@ -269,7 +287,7 @@ impl Parser<'_> {
             } else {
                 return self.fail(
                     "E-PARSE-CONTRACT",
-                    "expected `sync`, `@scope^`/`@scope~`/`@scope{...}`, or `self{...}` after `with`",
+                    "expected `sync`, `trust`, `@scope^`/`@scope~`/`@scope{...}`, or `self{...}` after `with`",
                 );
             }
             if !self.at(Symbol::Comma) {
@@ -287,6 +305,7 @@ impl Parser<'_> {
                 t.kind == TokenKind::Symbol(Symbol::At)
                     || (t.kind == TokenKind::Identifier
                         && (self.text(t) == "sync"
+                            || self.text(t) == "trust"
                             || (self.text(t) == "self"
                                 && self
                                     .tokens
@@ -765,8 +784,21 @@ impl Parser<'_> {
                         }
                     } else if p.eat_word("fn") {
                         let member = p.qualified_kind(QuoteNameNamespace::Value)?;
-                        p.expect(Symbol::ColonColon)?;
-                        let arguments = p.type_args()?;
+                        let arguments = if p.eat(Symbol::DotLt) {
+                            p.type_args_after_lt()?
+                        } else if p.legacy_09_compat && p.eat(Symbol::ColonColon) {
+                            p.type_args()?
+                        } else if p.at(Symbol::ColonColon) {
+                            return p.fail(
+                                "E-PARSE-LEGACY-TURBOFISH",
+                                "explicit generic application `::<T>` has been replaced by `.<T>` (run `zil fix` to migrate)",
+                            );
+                        } else {
+                            return p.fail(
+                                "E-PARSE-DYN-BINDING",
+                                "dyn method specialization requires explicit type arguments `.<T>`",
+                            );
+                        };
                         DynBindingKind::Method { member, arguments }
                     } else {
                         return p.fail(
@@ -788,8 +820,11 @@ impl Parser<'_> {
     fn const_decl(&mut self, associated: bool) -> P<ConstDecl> {
         self.expect_word("const")?;
         let name = self.ident_kind(QuoteNameNamespace::Value, QuoteNameRole::Binding)?;
+        let mut consumed_eq = false;
         let ty = if self.eat(Symbol::Colon) {
-            Some(self.ty()?)
+            let (t, eq) = self.ty_before_binding_eq()?;
+            consumed_eq = eq;
+            Some(t)
         } else if associated {
             return self.fail(
                 "E-PARSE-ASSOCIATED-CONST",
@@ -798,7 +833,7 @@ impl Parser<'_> {
         } else {
             None
         };
-        let value = if self.eat(Symbol::Eq) {
+        let value = if consumed_eq || self.eat(Symbol::Eq) {
             self.newlines();
             Some(self.expr(true)?)
         } else if associated {
@@ -855,10 +890,48 @@ impl Parser<'_> {
             let value = self.expr(true)?;
             self.end()?;
             Ok(MetaItem::Emit(value))
+        } else if self.eat_word("spec") {
+            let start = self.last;
+            let assume = self.eat_word("assume");
+            let name = if self.peek().kind == TokenKind::Identifier {
+                let tok = self.bump();
+                Some(self.text(&tok).to_owned())
+            } else {
+                None
+            };
+            self.newlines();
+            if !self.at(Symbol::LBrace) {
+                return self.fail("E-PARSE-EXPECTED", "`#spec` requires a `{ ... }` body");
+            }
+            let body = self.token_tree()?;
+            Ok(MetaItem::Spec {
+                name,
+                assume,
+                body,
+                span: self.span_from(start),
+            })
+        } else if self.eat_word("proof") {
+            let start = self.last;
+            let name = if self.peek().kind == TokenKind::Identifier {
+                let tok = self.bump();
+                Some(self.text(&tok).to_owned())
+            } else {
+                None
+            };
+            self.newlines();
+            if !self.at(Symbol::LBrace) {
+                return self.fail("E-PARSE-EXPECTED", "`#proof` requires a `{ ... }` body");
+            }
+            let body = self.token_tree()?;
+            Ok(MetaItem::Proof {
+                name,
+                body,
+                span: self.span_from(start),
+            })
         } else {
             self.fail(
                 "E-PARSE-HASH-DISPATCH",
-                "declaration `#` requires if, for, or emit on the same logical line",
+                "declaration `#` requires if, for, emit, spec, or proof on the same logical line",
             )
         }
     }

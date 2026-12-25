@@ -25,7 +25,7 @@ fn prepare(count: i32, start: i32) -> Batch {
 
 pub fn create<F: ?Linear + Fn~() -> i32>(callback: F, count: i32) -> State<F> {
     let prepared = prepare(count, 68);
-    return State::<F> { ticket: model.Ticket { code: 90 }, children: prepared.items, callback: callback, hits: 0, sum: prepared.sum, ready: prepared.ready };
+    return State.<F> { ticket: model.Ticket { code: 90 }, children: prepared.items, callback: callback, hits: 0, sum: prepared.sum, ready: prepared.ready };
 }
 
 pub fn tick<G: ?Linear + Fn~() -> i32>(state: State<G>) -> State<G> {

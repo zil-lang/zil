@@ -13,10 +13,10 @@ fn at<@s, K: KeyEq, V>(map: Map<K, V>^s, index: i64) -> V^s {
 fn result() -> i64 {
     var items: Vec<Entry<Key, Value>> = Vec.new();
     if !items.reserve(2) { return 1; }
-    items.push(Entry::<Key, Value> { key: Key { data: Vec.new(), id: 7 }, value: Value { data: Vec.new(), number: 42 } });
-    var map = Map::<Key, Value> { items: items };
-    let value = at::<Key, Value>(map^, 0);
+    items.push(Entry.<Key, Value> { key: Key { data: Vec.new(), id: 7 }, value: Value { data: Vec.new(), number: 42 } });
+    var map = Map.<Key, Value> { items: items };
+    let value = at.<Key, Value>(map^, 0);
     let observed = value.number;
-    map.items.push(Entry::<Key, Value> { key: Key { data: Vec.new(), id: 8 }, value: Value { data: Vec.new(), number: 9 } });
+    map.items.push(Entry.<Key, Value> { key: Key { data: Vec.new(), id: 8 }, value: Value { data: Vec.new(), number: 9 } });
     return observed;
 }

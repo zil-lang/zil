@@ -1,6 +1,6 @@
 pub struct Holder<@a> { pub pointer:i64~a, }
 fn make<@a>(pointer:i64~a)->Holder<@a>{
-    return Holder::<@a>{pointer:pointer};
+    return Holder.<@a>{pointer:pointer};
 }
 fn identity<@a,@b>(holder:Holder<@a>~b)->Holder<@a>~b{
     return holder;

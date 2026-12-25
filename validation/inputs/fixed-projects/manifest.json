@@ -56,7 +56,7 @@
   "projects": [
     {
       "label": "ascii-uppercase-filter",
-      "tree": "478fe64547e33026f11f4038d6341e302390350f",
+      "tree": "65479a40b91eb073c706655d1ba07933db85c008",
       "source_sha256": "dadc38efe9bc9c741ec31505032fbc3c0871b3955ed8875749c11937f2bb5147",
       "reference": {
         "path": "main.rs",
@@ -128,8 +128,8 @@
     },
     {
       "label": "generic-module-enums",
-      "tree": "65f9424fea7d0150b323de2c6cb86fd04fe500e8",
-      "source_sha256": "5e452945e1017541d69bb6c02df0d1f39afdc8bb42ae0db2c29ca57a5bc2ac91",
+      "tree": "d1ea54c8c94dacb87640654fe43e8841372f7f07",
+      "source_sha256": "2dd5a00d7623fff192fd9c6a6667ffecb5425fba7a667db2b0031e13a1b4628f",
       "reference": {
         "path": "oracle.rs",
         "sha256": "6ce5f919e77a9b9191065df7eec6e57a78db6f9991714b694b7552727331a5e5"
@@ -142,7 +142,7 @@
       },
       "control": {
         "source_commit": "candidate",
-        "tree": "65f9424fea7d0150b323de2c6cb86fd04fe500e8",
+        "tree": "d1ea54c8c94dacb87640654fe43e8841372f7f07",
         "obligation": "Keep user-defined enum name distinct from reserved built-in Option family in ZIL-0.9.",
         "entry": "result",
         "cases": [
@@ -153,7 +153,7 @@
           }
         ]
       },
-      "normalized_example_tree": "65f9424fea7d0150b323de2c6cb86fd04fe500e8",
+      "normalized_example_tree": "d1ea54c8c94dacb87640654fe43e8841372f7f07",
       "rejection_replacements": {
         "model.zil": {
           "edits": [
@@ -208,8 +208,8 @@
     },
     {
       "label": "mainline/app",
-      "tree": "d2de51888bb5a1f895fff30dcf50cc18e642c8c4",
-      "source_sha256": "e1cc3cbf080fe548feabf8291e66d3b896c91c91826a87664c1f876d20e3ab6b",
+      "tree": "f10c8a0dba8310b9f90ed03894dff7ae796ae193",
+      "source_sha256": "0a68f87ddac093c3b57d5e81f5ff3d6e05459c6d7a2343cc18e66964bf369a73",
       "reference": {
         "path": "main.rs",
         "sha256": "bb592f1996ab773892b02c3d63429977e317c1432fb32f51302cd8231d7c2e90"
@@ -243,7 +243,7 @@
     },
     {
       "label": "mainline/byte_buffer",
-      "tree": "897e8eeb715925983237fbd14ce3992da6db5428",
+      "tree": "1f988679d01b3e37f02d5744afadfc4d66c47eab",
       "source_sha256": "f946396fd9c8ef86b5375004fa15bed851e7e5d08f95012d7e74ad36c3921538",
       "reference": {
         "path": "main.rs",
@@ -277,7 +277,7 @@
     },
     {
       "label": "mainline/byte_buffer_owned",
-      "tree": "9673d81a405d6d513378273fb83425f8a3301598",
+      "tree": "3b958018906860ff6c0c95a157f67a63ce2e4404",
       "source_sha256": "ee01234f4405e3d7605b04db83538ef0ab3dc4a65c28a92a555a5a2f20e72f1b",
       "reference": {
         "path": "main.rs",
@@ -311,7 +311,7 @@
     },
     {
       "label": "mainline/byte_io",
-      "tree": "d4abca2be1edae3d1bc7ee28aa8737d50e961bb5",
+      "tree": "099b1f04b9e8fc8e2ff063475ba089906e1adc89",
       "source_sha256": "c56bcb6bc3a73559b99079cd48dda2fd3fa0d15a7d53a28d5545c649512d0029",
       "reference": {
         "path": "main.rs",
@@ -345,7 +345,7 @@
     },
     {
       "label": "mainline/error_cleanup",
-      "tree": "c0158abe129f19a15eee4f4045e6f9ce75b33fcb",
+      "tree": "01c9d6d928ba19c27f431694acfdec62f8129bb3",
       "source_sha256": "87d92375a60df9dc3db186cd5dc14a3b8b6ef38bdae99e2af78af80f57b7ba55",
       "reference": {
         "path": "main.rs",
@@ -379,7 +379,7 @@
     },
     {
       "label": "mainline/helper_ui",
-      "tree": "296b59f3294a23e3a6081c03350f12a33928e73a",
+      "tree": "a414bce1ee52cf02a7a5e3d90633232bb1c9b28e",
       "source_sha256": "954c4d6e840f7912012d60d50cd79061fda369973b24499140a116755a6dd449",
       "reference": {
         "path": "main.rs",
@@ -393,7 +393,7 @@
       },
       "control": {
         "source_commit": "candidate",
-        "tree": "296b59f3294a23e3a6081c03350f12a33928e73a",
+        "tree": "a414bce1ee52cf02a7a5e3d90633232bb1c9b28e",
         "obligation": "Require exclusive receiver F~ for FnMut helper and verify deterministic Drop cleanup on uncalled FnOnce callback.",
         "entry": "main",
         "cleanup_control": true,
@@ -434,7 +434,7 @@
     },
     {
       "label": "mainline/owned_component",
-      "tree": "ddbe4af1f2f13e4c2dbce5d45b4f68a42e6aabd4",
+      "tree": "726e3423057c54b0c9c9b7ca20a0305b15b3a46e",
       "source_sha256": "2c05141d561f399ab1b67859d74b68050c40b5d964bca053035559b0490b3a23",
       "reference": {
         "path": "main.rs",
@@ -468,7 +468,7 @@
     },
     {
       "label": "mainline/package_ui",
-      "tree": "1dc871d320f77633b944526893e15991478501c2",
+      "tree": "6e158c10aaeb1c6b7778abb2e503b217e72e85cd",
       "source_sha256": "954c4d6e840f7912012d60d50cd79061fda369973b24499140a116755a6dd449",
       "reference": {
         "path": "main.rs",
@@ -502,7 +502,7 @@
     },
     {
       "label": "mainline/resource_closures",
-      "tree": "15a0a5b16869460eb2340b59cc738029722907b5",
+      "tree": "f1c4f8b3c2b4c881dc49061f4f8529ec91f2b206",
       "source_sha256": "21e56c58346c00bf702d30ac53c3017555dae0588661b51dea024b1132536ff9",
       "reference": {
         "path": "main.rs",
@@ -579,7 +579,7 @@
     },
     {
       "label": "mainline/resources",
-      "tree": "3e8e965e4317aac70edccb3fb036a30483960137",
+      "tree": "44ab8a4154ce7133740391166c0273280af8a20f",
       "source_sha256": "78f2cbd1a41bef619990ca30d9f8d08c8b05a1036a6f3f877a0c8a0a0fa51971",
       "reference": {
         "path": "main.rs",
@@ -613,7 +613,7 @@
     },
     {
       "label": "mainline/retained_ui",
-      "tree": "b038d5ff769a9b2515ddb4c437db34c2e6d0e4b0",
+      "tree": "4c8ae217c3e016057d4c9dd3d7bcaa72b56e9534",
       "source_sha256": "8a033abbbbc6c95d1f5c1b392cc61b67edf4ec7ee7e91664a62ab57bb1fb5951",
       "reference": {
         "path": "main.rs",
@@ -627,7 +627,7 @@
       },
       "control": {
         "source_commit": "candidate",
-        "tree": "b038d5ff769a9b2515ddb4c437db34c2e6d0e4b0",
+        "tree": "4c8ae217c3e016057d4c9dd3d7bcaa72b56e9534",
         "obligation": "Require exclusive receiver F~ for FnMut helper and verify deterministic Drop cleanup on uncalled FnOnce callback.",
         "entry": "main",
         "cleanup_control": true,
@@ -693,7 +693,7 @@
     },
     {
       "label": "mainline/slices",
-      "tree": "0bf902d95052aea83859af9ac19063915f4fb500",
+      "tree": "0633c82f75535c3ed0b78ffd39873c0bf531f80e",
       "source_sha256": "67ab5ab4a014f941f1b7b7037b383039ef9fadafb1eb534841209882c8d2b805",
       "reference": {
         "path": "main.rs",
@@ -727,7 +727,7 @@
     },
     {
       "label": "mainline/stream",
-      "tree": "3426b4b04027748ac00e74f11de388587b5e0cff",
+      "tree": "adfe05140ce7244664617dec53fd01a26fadc9af",
       "source_sha256": "1c4d4839d08d0514986ec68fdc47c566ea47dcb6904d67be9d9e3c9ce9d0ee77",
       "reference": {
         "path": "main.rs",
@@ -766,7 +766,7 @@
     },
     {
       "label": "mainline/update_ui",
-      "tree": "398373601a83403943b432e92c86637a99df6138",
+      "tree": "76b88e4eca2e583e59c4bae527adda7771f02b51",
       "source_sha256": "55860134032fa7f0a512567f6d81b1811ee1b93c6b1c89f039da700a6e24cc76",
       "reference": {
         "path": "main.rs",

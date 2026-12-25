@@ -10,4 +10,4 @@ fn select(which:bool,marker:u64)->u64{
     if which{return read_it(a^,marker);}else{return read_it(b^,marker);}
 }
 extern "C" fn getchar()->i32;
-fn main()->u64{var value:i32=0;unsafe{value=getchar();}return select(value==49,17u64);}
+fn main()->u64{var value:i32=0;trust{value=getchar();}return select(value==49,17u64);}

@@ -23,7 +23,7 @@ fn run<F:Fn~(i32)->i32>(f:F~)->i32!Fault{
         let result=dispatch(handler,event);
         return render(result);
     };
-    unsafe{let result=c_with_callback(reg,close,f,body);if !result.0{return no_memory();};return result.1;}
+    trust{let result=c_with_callback(reg,close,f,body);if !result.0{return no_memory();};return result.1;}
 }
 fn main()->i32!Fault{
     var f=(x:i32)->i32=>x+1;

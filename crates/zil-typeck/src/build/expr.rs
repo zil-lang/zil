@@ -57,7 +57,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     .iter()
                     .map(|s| self.resolve_scope_addr(*s))
                     .collect();
-                let mut operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
+                let mut operands = self.eval_operands_plain(args);
                 let decl = self.mono.items.func(*callee);
                 let callee_regions = decl.region_params.len() as u32;
                 let callee_placing = decl.placing_scope_params.clone();
@@ -444,8 +444,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 self.cur = next;
             }
             ExprKind::PoolPut { pool, value } => {
-                let val_op = self.operand(value);
-                let pool_op = self.pool_ref_operand(pool, true, span);
+                let (pool_op, val_op) = self.eval_pool_receiver_and_arg(pool, value, true, span);
                 let next = self.new_block(span);
                 self.terminate(
                     Terminator::Call {
@@ -460,8 +459,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 self.cur = next;
             }
             ExprKind::PoolGet { pool, key, mutable } => {
-                let key_op = self.operand(key);
-                let pool_op = self.pool_ref_operand(pool, *mutable, span);
+                let (pool_op, key_op) = self.eval_pool_receiver_and_arg(pool, key, *mutable, span);
                 let mutability = if *mutable {
                     Mutability::Exclusive
                 } else {
@@ -481,8 +479,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 self.cur = next;
             }
             ExprKind::PoolRemove { pool, key } => {
-                let key_op = self.operand(key);
-                let pool_op = self.pool_ref_operand(pool, true, span);
+                let (pool_op, key_op) = self.eval_pool_receiver_and_arg(pool, key, true, span);
                 let next = self.new_block(span);
                 self.terminate(
                     Terminator::Call {
@@ -637,7 +634,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 self.cur = next;
             }
             ExprKind::CellSet { cell, value } => {
-                let cell_op = self.operand(cell);
+                let cell_op = self.eval_operand_before(cell, std::slice::from_ref(value.as_ref()));
                 let val_op = self.operand(value);
                 let next = self.new_block(span);
                 self.terminate(
@@ -653,7 +650,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 self.cur = next;
             }
             ExprKind::CellReplace { cell, value } => {
-                let cell_op = self.operand(cell);
+                let cell_op = self.eval_operand_before(cell, std::slice::from_ref(value.as_ref()));
                 let val_op = self.operand(value);
                 let next = self.new_block(span);
                 self.terminate(
@@ -673,7 +670,6 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 mode,
                 args,
             } => {
-                let operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
                 let cl_ty = self.closed(closure.ty);
                 let mut inner_ty = cl_ty;
                 let mut deref_count = 0usize;
@@ -687,8 +683,10 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     inner_ty = self.mono.types.shallow(pointee);
                 }
                 if matches!(self.mono.types.data(inner_ty), TyData::FnPtr { .. }) {
-                    let target_fn = if deref_count == 0 {
-                        self.operand(closure)
+                    let args_may_mutate =
+                        args.iter().any(|a| !self.expr_is_pure_non_moving_read(a));
+                    let mut target_fn = if deref_count == 0 {
+                        self.eval_operand_before(closure, args)
                     } else {
                         let mut place = self.place(closure);
                         for _ in 0..deref_count {
@@ -696,6 +694,13 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         }
                         Operand::Copy(place)
                     };
+                    if args_may_mutate && deref_count > 0 {
+                        let fn_ty = self.ty(inner_ty, closure.span);
+                        let t = self.temp(fn_ty);
+                        self.assign(Place::local(t), Rvalue::Use(target_fn), closure.span);
+                        target_fn = Operand::Copy(Place::local(t));
+                    }
+                    let operands = self.eval_operands_plain(args);
                     let target = self.new_block(span);
                     self.terminate(
                         Terminator::Call {
@@ -709,10 +714,6 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     );
                     self.cur = target;
                     return;
-                }
-                let mut place = self.place(closure);
-                for _ in 0..deref_count {
-                    place.projections.push(Projection::Deref);
                 }
                 let effective_mode = if deref_count > 0 {
                     // Never emit `ClosureCallMode::Once` through a reference; clamp to
@@ -728,7 +729,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         | TyData::Float(_)
                         | TyData::Adt { .. }
                         | TyData::Tuple(_)
-                        | TyData::Union(_)
+                        | TyData::Union { .. }
                         | TyData::Array { .. }
                         | TyData::Slice(_)
                         | TyData::Ref { .. }
@@ -767,6 +768,72 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 } else {
                     *mode
                 };
+                // Strict left-to-right evaluation (`_zil_design.md §5.1`, `spec/scope.md §7.4`):
+                // evaluate the closure callee BEFORE evaluating its arguments, holding a ghost
+                // `Rvalue::Reserve` loan across effecting arguments so the borrow solver decides
+                // target-invalidation vs disjoint-field/nested-`Fn~` conflicts from real place
+                // and `(scope, type, field)` relations.
+                let args_may_effect = args.iter().any(|a| !self.expr_is_pure_non_moving_read(a));
+                let mut pin_anchors = Vec::new();
+                let place = if deref_count == 0
+                    && effective_mode == zil_ir::body::ClosureCallMode::Once
+                    && is_place(&closure.kind)
+                {
+                    match self.eval_operand_before(closure, args) {
+                        Operand::Copy(p) | Operand::Move(p) => p,
+                        Operand::Const(c) => {
+                            let cty = self.ty(closure.ty, closure.span);
+                            let t = self.temp(cty);
+                            self.assign(
+                                Place::local(t),
+                                Rvalue::Use(Operand::Const(c)),
+                                closure.span,
+                            );
+                            Place::local(t)
+                        }
+                        Operand::Pooled(c) => {
+                            let cty = self.ty(closure.ty, closure.span);
+                            let t = self.temp(cty);
+                            self.assign(
+                                Place::local(t),
+                                Rvalue::Use(Operand::Pooled(c)),
+                                closure.span,
+                            );
+                            Place::local(t)
+                        }
+                    }
+                } else {
+                    let pin_callee = args_may_effect && is_place(&closure.kind);
+                    let mut p =
+                        self.place_pinned_with_anchors(closure, pin_callee, &mut pin_anchors);
+                    if pin_callee {
+                        if deref_count == 0 {
+                            let cty = self.ty(closure.ty, closure.span);
+                            self.reserve_place(&p, cty, closure.span, &mut pin_anchors);
+                        } else {
+                            if !self.is_immutable_local(closure) {
+                                let cty = self.ty(closure.ty, closure.span);
+                                self.reserve_place(&p, cty, closure.span, &mut pin_anchors);
+                            }
+                            let mut cur_ty = cl_ty;
+                            for _ in 0..deref_count {
+                                p.projections.push(Projection::Deref);
+                                if let TyData::Ref { pointee, .. } = *self.mono.types.data(cur_ty) {
+                                    cur_ty = self.mono.types.shallow(pointee);
+                                }
+                                let step_ty = self.ty(cur_ty, closure.span);
+                                self.reserve_place(&p, step_ty, closure.span, &mut pin_anchors);
+                            }
+                        }
+                    } else {
+                        for _ in 0..deref_count {
+                            p.projections.push(Projection::Deref);
+                        }
+                    }
+                    p
+                };
+                let operands = self.eval_operands_plain(args);
+                self.release_pin_anchors(&pin_anchors, span);
                 let target = self.new_block(span);
                 let closure_suspends = resolve_closure_for_suspend(self.mono.types, cl_ty)
                     .is_some_and(|(o, i)| {
@@ -843,7 +910,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     return;
                 };
                 full_args.extend(closed_method_args);
-                let operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
+                let operands = self.eval_operands_plain(args);
                 let Some(f) = self.mono.instance_scoped_with_sharing(
                     fn_ref,
                     full_args,
@@ -906,8 +973,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     }
                     sync
                 };
-                let obj = self.operand(object);
-                let operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
+                let (obj, operands) = self.eval_receiver_and_args(object, args);
                 let target = self.new_block(span);
                 let cancel = if !self.in_defer_unwind && !slot_sync_only {
                     Some(self.build_cancel_block(span))
@@ -930,8 +996,8 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 self.cur = target;
             }
             ExprKind::IndirectCall { callee, args } => {
-                let target_fn = self.operand(callee);
-                let operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
+                let target_fn = self.eval_operand_before(callee, args);
+                let operands = self.eval_operands_plain(args);
                 let target = self.new_block(span);
                 self.terminate(
                     Terminator::Call {
@@ -961,7 +1027,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 );
             }
             ExprKind::ForeignCall { callee, args } => {
-                let operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
+                let operands = self.eval_operands_plain(args);
                 let target = self.new_block(span);
                 self.terminate(
                     Terminator::Call {
@@ -998,7 +1064,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         );
                     }
                 }
-                let operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
+                let operands = self.eval_operands_plain(args);
                 let target = self.new_block(span);
                 let cancel = if matches!(
                     op,
@@ -1377,7 +1443,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 closure,
                 captures,
             } => {
-                let mut cap_ops: Vec<Operand> = captures.iter().map(|c| self.operand(c)).collect();
+                let mut cap_ops = self.eval_operands_plain(captures);
                 self.append_compact_closure_arena_captures(&mut cap_ops, span);
                 let Some(def) = self.mono.ensure_closure_scoped(
                     self.owner_fn,
@@ -1486,7 +1552,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 // Evaluate task arguments BEFORE moving the reservation (`spec/async.md §4.5.5`):
                 // if argument evaluation returns early or propagates `!`, `drop_elab` drops
                 // the unconsumed reservation synchronously and returns the reserved slot.
-                let mut cap_ops: Vec<Operand> = captures.iter().map(|c| self.operand(c)).collect();
+                let mut cap_ops = self.eval_operands_plain(captures);
                 self.append_compact_closure_arena_captures(&mut cap_ops, span);
                 let res_op = self.operand(reservation);
                 let Some(def) = self.mono.ensure_closure_scoped(
@@ -1532,8 +1598,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 let mut cand_ops = Vec::with_capacity(arms.len());
                 let mut arm_ret_tys = Vec::with_capacity(arms.len());
                 for arm in arms {
-                    let mut cap_ops: Vec<Operand> =
-                        arm.captures.iter().map(|c| self.operand(c)).collect();
+                    let mut cap_ops = self.eval_operands_plain(&arm.captures);
                     self.append_compact_closure_arena_captures(&mut cap_ops, arm.span);
                     let Some(def) = self.mono.ensure_closure_scoped(
                         self.owner_fn,
@@ -1715,10 +1780,13 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             }
             ExprKind::Replace { place, value } => {
                 let ty = self.ty(place.ty, place.span);
-                let p = self.place(place);
+                let mut pin_anchors = Vec::new();
+                let value_may_effect = !self.expr_is_pure_non_moving_read(value);
+                let p = self.place_pinned_with_anchors(place, value_may_effect, &mut pin_anchors);
                 let rv = self.rvalue(value);
                 let v = self.temp(ty);
                 self.assign(Place::local(v), rv, span);
+                self.release_pin_anchors(&pin_anchors, span);
                 if let Some(dl) = dest.as_local() {
                     self.push(
                         InstructionKind::Replace {
@@ -1761,15 +1829,128 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::Closure { .. }
             | ExprKind::ClosureFnRef(_)
             | ExprKind::ErrorInject { .. }
-            | ExprKind::UnionInject { .. }
             | ExprKind::Unary { .. }
             | ExprKind::Binary { .. }
             | ExprKind::Convert { .. }
             | ExprKind::Adt { .. }
             | ExprKind::Tuple(_)
-            | ExprKind::Array(_) => {
+            | ExprKind::Array(_)
+            | ExprKind::ArrayRepeat(_) => {
                 let rv = self.rvalue(e);
                 self.assign(dest, rv, span);
+            }
+            ExprKind::UnionInject { value } => {
+                let union_ty = self.closed(e.ty);
+                let src_closed = self.closed(value.ty);
+                let val_ty = self.ty(value.ty, value.span);
+                let TyData::Union { members, dedup } = self.mono.types.data(union_ty).clone()
+                else {
+                    self.failed = true;
+                    return;
+                };
+                let Some(lowered) = self.mono.lower_union(&members, dedup, span) else {
+                    self.failed = true;
+                    return;
+                };
+                match lowered {
+                    UnionLowered::Single(single_ty) if single_ty == val_ty => {
+                        self.into(dest, value);
+                    }
+                    UnionLowered::Adt(dst_adt, dst_member_ids) => {
+                        let union_ir_ty = self.ty(e.ty, span);
+                        if val_ty == union_ir_ty {
+                            self.into(dest, value);
+                        } else if let Some(variant) =
+                            dst_member_ids.iter().position(|&m| m == val_ty)
+                            && let Some(args) = self.mono.args_id(&[], span)
+                        {
+                            let op = self.operand(value);
+                            self.assign(
+                                dest,
+                                Rvalue::Aggregate {
+                                    kind: AggregateKind::Adt {
+                                        adt: dst_adt,
+                                        variant: VariantIdx(variant as u32),
+                                        args,
+                                    },
+                                    operands: vec![op],
+                                },
+                                span,
+                            );
+                        } else if let TyData::Union {
+                            members: src_members,
+                            dedup: src_dedup,
+                        } = self.mono.types.data(src_closed).clone()
+                            && let Some(UnionLowered::Adt(src_adt, src_member_ids)) =
+                                self.mono.lower_union(&src_members, src_dedup, value.span)
+                            && let Some(empty_args) = self.mono.args_id(&[], span)
+                        {
+                            // Widen a sub-union (e.g. `E = B | C` into `A | B | C`) by switching
+                            // on the source discriminant and re-tagging each variant payload.
+                            let src_place = self.place(value);
+                            let i32_ty = self.mono.module.tys.intern(TyKind::Int(IntTy::I32));
+                            let tag = self.temp(i32_ty);
+                            self.assign(
+                                Place::local(tag),
+                                Rvalue::Discriminant(src_place.clone()),
+                                span,
+                            );
+                            let join = self.new_block(span);
+                            let unreachable = self.new_block(span);
+                            let mut switch_arms = Vec::with_capacity(src_member_ids.len());
+                            let mut arm_info = Vec::with_capacity(src_member_ids.len());
+                            for (src_v, &src_member_ty) in src_member_ids.iter().enumerate() {
+                                let Some(dst_v) =
+                                    dst_member_ids.iter().position(|&m| m == src_member_ty)
+                                else {
+                                    self.failed = true;
+                                    return;
+                                };
+                                let bb = self.new_block(span);
+                                switch_arms.push((src_v as u128, bb));
+                                arm_info.push((bb, src_v as u32, dst_v as u32, src_member_ty));
+                            }
+                            self.terminate(
+                                Terminator::Switch {
+                                    discr: Operand::Copy(Place::local(tag)),
+                                    arms: switch_arms,
+                                    otherwise: unreachable,
+                                },
+                                span,
+                            );
+                            for (bb, src_v, dst_v, src_member_ty) in arm_info {
+                                self.cur = bb;
+                                let mut sub = src_place.clone();
+                                sub.projections.push(Projection::Field(FieldRef {
+                                    adt: src_adt,
+                                    variant: VariantIdx(src_v),
+                                    field: FieldIdx(0),
+                                    args: empty_args,
+                                }));
+                                let op = self.use_place(sub, src_member_ty);
+                                self.assign(
+                                    dest.clone(),
+                                    Rvalue::Aggregate {
+                                        kind: AggregateKind::Adt {
+                                            adt: dst_adt,
+                                            variant: VariantIdx(dst_v),
+                                            args: empty_args,
+                                        },
+                                        operands: vec![op],
+                                    },
+                                    span,
+                                );
+                                self.goto(join, span);
+                            }
+                            self.cur = join;
+                        } else {
+                            self.failed = true;
+                        }
+                    }
+                    UnionLowered::Single(_) => {
+                        self.failed = true;
+                    }
+                }
             }
         }
     }
@@ -1814,7 +1995,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | TyData::ScopePtr { .. }
             | TyData::RawPtr { .. }
             | TyData::Opaque(_)
-            | TyData::Union(_)
+            | TyData::Union { .. }
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
             | TyData::OpaqueReturn { .. }
@@ -2289,18 +2470,27 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             }
             ExprKind::Assign { place, op, value } => {
                 let ty = self.ty(place.ty, place.span);
-                let p = self.place(place);
+                let rhs_may_mutate = !self.expr_is_pure_non_moving_read(value);
+                let mut pin_anchors = Vec::new();
+                let p = self.place_pinned_with_anchors(place, rhs_may_mutate, &mut pin_anchors);
                 let rv = match op {
                     Some(op) => {
+                        let lhs_tmp = self.temp(ty);
+                        self.assign(
+                            Place::local(lhs_tmp),
+                            Rvalue::Use(Operand::Copy(p.clone())),
+                            place.span,
+                        );
                         let rhs = self.operand(value);
                         Rvalue::Binary {
                             op: *op,
-                            lhs: Operand::Copy(p.clone()),
+                            lhs: Operand::Copy(Place::local(lhs_tmp)),
                             rhs,
                         }
                     }
                     None => self.rvalue(value),
                 };
+                self.release_pin_anchors(&pin_anchors, span);
                 if !self.needs_cleanup(ty) {
                     self.assign(p, rv, span);
                 } else if p.first_deref().is_some() {
@@ -2331,8 +2521,11 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 }
             }
             ExprKind::Swap { left, right } => {
-                let lp = self.place(left);
+                let mut pin_anchors = Vec::new();
+                let right_may_effect = !self.expr_is_pure_non_moving_read(right);
+                let lp = self.place_pinned_with_anchors(left, right_may_effect, &mut pin_anchors);
                 let rp = self.place(right);
+                self.release_pin_anchors(&pin_anchors, span);
                 self.push(
                     InstructionKind::Swap {
                         left: lp,
@@ -2411,7 +2604,8 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::Convert { .. }
             | ExprKind::Adt { .. }
             | ExprKind::Tuple(_)
-            | ExprKind::Array(_) => {
+            | ExprKind::Array(_)
+            | ExprKind::ArrayRepeat(_) => {
                 // Evaluated for its side effects/checks; the value is discarded.
                 let ty = self.ty(e.ty, span);
                 let t = self.temp(ty);
@@ -2499,6 +2693,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::CtEval(_)
             | ExprKind::Tuple(_)
             | ExprKind::Array(_)
+            | ExprKind::ArrayRepeat(_)
             | ExprKind::If { .. }
             | ExprKind::Match { .. }
             | ExprKind::Block(_)
@@ -2884,9 +3079,25 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     Rvalue::Discriminant(test_place.clone()),
                     span,
                 );
+                let mut mentioned = vec![false; count as usize];
+                for row in &rows {
+                    for (p, pat) in &row.cols {
+                        if *p == test_place
+                            && let PatKind::Adt { variant, .. } = &pat.kind
+                            && (*variant as usize) < mentioned.len()
+                        {
+                            mentioned[*variant as usize] = true;
+                        }
+                    }
+                }
+                let unmentioned_count = mentioned.iter().filter(|&&m| !m).count();
+                let use_otherwise = unmentioned_count >= 2;
                 let mut targets = Vec::new();
                 let mut specialized = Vec::new();
                 for v in 0..count {
+                    if use_otherwise && !mentioned[v as usize] {
+                        continue;
+                    }
                     let mut sub_rows = Vec::new();
                     for row in &rows {
                         let mut row = row.clone();
@@ -2923,18 +3134,27 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     targets.push((u128::from(v), bb));
                     specialized.push((bb, sub_rows));
                 }
-                let unreachable = self.new_block(span);
+                let otherwise = self.new_block(span);
                 self.terminate(
                     Terminator::Switch {
                         discr: Operand::Copy(Place::local(tag)),
                         arms: targets,
-                        otherwise: unreachable,
+                        otherwise,
                     },
                     span,
                 );
                 for (bb, sub_rows) in specialized {
                     self.cur = bb;
                     self.decide(sub_rows, match_arms, arm_blocks, arm_bindings, span);
+                }
+                if use_otherwise {
+                    let default_rows: Vec<Row<'t>> = rows
+                        .iter()
+                        .filter(|r| !r.cols.iter().any(|(p, _)| *p == test_place))
+                        .cloned()
+                        .collect();
+                    self.cur = otherwise;
+                    self.decide(default_rows, match_arms, arm_blocks, arm_bindings, span);
                 }
             }
             PatKind::Lit(_) => {
@@ -3057,15 +3277,39 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             }
             PatKind::UnionArm { .. } => {
                 let union_ty = self.closed(test_pat.ty);
-                let TyData::Union(members) = self.mono.types.data(union_ty).clone() else {
+                let TyData::Union { members, dedup } = self.mono.types.data(union_ty).clone()
+                else {
                     self.failed = true;
                     self.terminate(Terminator::Unreachable, span);
                     return;
                 };
-                let Some((adt, member_ids)) = self.mono.union_adt(&members, span) else {
+                let Some(lowered) = self.mono.lower_union(&members, dedup, span) else {
                     self.failed = true;
                     self.terminate(Terminator::Unreachable, span);
                     return;
+                };
+                let (adt, member_ids) = match lowered {
+                    UnionLowered::Single(single_ty) => {
+                        let mut sub_rows = Vec::new();
+                        for row in &rows {
+                            let mut row = row.clone();
+                            match row.cols.iter().position(|(p, _)| *p == test_place) {
+                                None => sub_rows.push(row),
+                                Some(k) => {
+                                    let (_, pat) = row.cols.remove(k);
+                                    if let PatKind::UnionArm { member_ty, inner } = &pat.kind
+                                        && self.ty(*member_ty, pat.span) == single_ty
+                                    {
+                                        row.cols.insert(k, (test_place.clone(), inner.as_ref()));
+                                        sub_rows.push(row);
+                                    }
+                                }
+                            }
+                        }
+                        self.decide(sub_rows, match_arms, arm_blocks, arm_bindings, span);
+                        return;
+                    }
+                    UnionLowered::Adt(adt, member_ids) => (adt, member_ids),
                 };
                 let Some(empty_args) = self.mono.args_id(&[], span) else {
                     self.failed = true;
@@ -3085,7 +3329,12 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 for v in 0..count {
                     let expected_member_id = member_ids[v as usize];
                     let mut sub_rows = Vec::new();
+                    let mut pending_rebuilds: Vec<(AdtId, u32, Local)> = Vec::new();
+                    let mut variant_covered = false;
                     for row in &rows {
+                        if variant_covered {
+                            break;
+                        }
                         let mut row = row.clone();
                         match row.cols.iter().position(|(p, _)| *p == test_place) {
                             None => sub_rows.push(row),
@@ -3093,6 +3342,14 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                                 let (_, pat) = row.cols.remove(k);
                                 if let PatKind::UnionArm { member_ty, inner } = &pat.kind {
                                     let m_id = self.ty(*member_ty, pat.span);
+                                    let is_unconditional = row.cols.is_empty()
+                                        && match_arms[row.arm].guard.is_none()
+                                        && matches!(
+                                            inner.kind,
+                                            PatKind::Wild
+                                                | PatKind::Binding(_)
+                                                | PatKind::RefBinding { .. }
+                                        );
                                     if m_id == expected_member_id {
                                         let mut sub = test_place.clone();
                                         sub.projections.push(Projection::Field(FieldRef {
@@ -3103,6 +3360,50 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                                         }));
                                         row.cols.insert(k, (sub, inner.as_ref()));
                                         sub_rows.push(row);
+                                        if is_unconditional {
+                                            variant_covered = true;
+                                        }
+                                    } else {
+                                        let closed_m = self.closed(*member_ty);
+                                        if let TyData::Union {
+                                            members: sub_members,
+                                            dedup: sub_dedup,
+                                        } = self.mono.types.data(closed_m).clone()
+                                            && let Some(UnionLowered::Adt(sub_adt, sub_member_ids)) =
+                                                self.mono.lower_union(
+                                                    &sub_members,
+                                                    sub_dedup,
+                                                    pat.span,
+                                                )
+                                            && let Some(sub_v) = sub_member_ids
+                                                .iter()
+                                                .position(|&sm| sm == expected_member_id)
+                                        {
+                                            if !matches!(inner.kind, PatKind::Wild) {
+                                                let sub_tmp = if let Some(&(_, _, existing)) =
+                                                    pending_rebuilds.iter().find(|&&(sa, sv, _)| {
+                                                        sa == sub_adt && sv == sub_v as u32
+                                                    }) {
+                                                    existing
+                                                } else {
+                                                    let tmp = self.temp(m_id);
+                                                    pending_rebuilds.push((
+                                                        sub_adt,
+                                                        sub_v as u32,
+                                                        tmp,
+                                                    ));
+                                                    tmp
+                                                };
+                                                row.cols.insert(
+                                                    k,
+                                                    (Place::local(sub_tmp), inner.as_ref()),
+                                                );
+                                            }
+                                            sub_rows.push(row);
+                                            if is_unconditional {
+                                                variant_covered = true;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -3110,7 +3411,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     }
                     let bb = self.new_block(span);
                     targets.push((u128::from(v), bb));
-                    specialized.push((bb, sub_rows));
+                    specialized.push((bb, v, expected_member_id, pending_rebuilds, sub_rows));
                 }
                 let unreachable = self.new_block(span);
                 self.terminate(
@@ -3121,8 +3422,30 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     },
                     span,
                 );
-                for (bb, sub_rows) in specialized {
+                for (bb, v, expected_member_id, pending_rebuilds, sub_rows) in specialized {
                     self.cur = bb;
+                    for (sub_adt, sub_v, sub_tmp) in pending_rebuilds {
+                        let mut sub_field = test_place.clone();
+                        sub_field.projections.push(Projection::Field(FieldRef {
+                            adt,
+                            variant: VariantIdx(v),
+                            field: FieldIdx(0),
+                            args: empty_args,
+                        }));
+                        let fv = self.use_place(sub_field, expected_member_id);
+                        self.assign(
+                            Place::local(sub_tmp),
+                            Rvalue::Aggregate {
+                                kind: AggregateKind::Adt {
+                                    adt: sub_adt,
+                                    variant: VariantIdx(sub_v),
+                                    args: empty_args,
+                                },
+                                operands: vec![fv],
+                            },
+                            span,
+                        );
+                    }
                     self.decide(sub_rows, match_arms, arm_blocks, arm_bindings, span);
                 }
             }

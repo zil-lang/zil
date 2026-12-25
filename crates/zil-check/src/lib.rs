@@ -69,6 +69,7 @@ pub fn check_module(
     structural::check_linear_abandon_paths(&module)?;
     check_dyn_impls(&module)?;
     structural::check_unsafe_raw_pointer_ops(&module)?;
+    structural::check_ghost_reserve_anchors(&module)?;
     let sccs = validate_scc_contracts(&module).map_err(|e| CheckError {
         function: e.function,
         kind: CheckErrorKind::CertificateShape(e.reason),

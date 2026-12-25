@@ -1,7 +1,7 @@
 extern "C" fn putchar(value:i32)->i32;
 
 pub struct Marker { pub code:i32, }
-impl Drop for Marker { fn drop(self~) { unsafe { putchar(self.code); } } }
+impl Drop for Marker { fn drop(self~) { trust { putchar(self.code); } } }
 
 pub struct Leaf { data:Vec<u8>, marker:Marker, }
 pub struct Pair { left:Leaf, right:Leaf, tag:i32, }

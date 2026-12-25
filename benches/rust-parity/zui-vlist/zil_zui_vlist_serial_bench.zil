@@ -457,7 +457,7 @@ struct Viewport<@c> {
 impl<@c> Viewport<@c> {
     fn new() -> Viewport<@c> {
         return Viewport {
-            pool: Pool::<RowWidget<@c>>.new(),
+            pool: Pool.<RowWidget<@c>>.new(),
             visible: Vec.new(),
         };
     }
@@ -1005,7 +1005,7 @@ impl<@c> AppController<@c> {
             stale_ok: true,
             matches: matches,
             frame: frame,
-            viewport: Viewport::<@c>.new(),
+            viewport: Viewport.<@c>.new(),
         };
     }
 
@@ -1363,7 +1363,7 @@ fn run_scripted_scenario() -> ScenarioReport {
         let counters = RowCounters.new()@app;
 
         w: {
-            let ctrl = AppController::<@app>.new(catalog.items^, 800, 560)@w;
+            let ctrl = AppController.<@app>.new(catalog.items^, 800, 560)@w;
             ctrl.init_viewport(counters);
             let metrics = SearchMetrics.new()@w;
 
@@ -1379,7 +1379,7 @@ fn run_scripted_scenario() -> ScenarioReport {
                 selected_item: -1,
                 query_gen: 0u64,
             }@w;
-            var chrome_widgets = Vec::<dyn Widget@w>.new();
+            var chrome_widgets = Vec.<dyn Widget@w>.new();
             chrome_widgets.push(search_bar_w);
             chrome_widgets.push(status_bar_w);
             let chrome = ChromeStrip {
@@ -1744,7 +1744,7 @@ fn run_benchmark(rounds: i64) -> i32 {
         let counters = RowCounters.new()@app;
 
         w: {
-            let ctrl = AppController::<@app>.new(catalog.items^, 800, 560)@w;
+            let ctrl = AppController.<@app>.new(catalog.items^, 800, 560)@w;
             ctrl.init_viewport(counters);
             let metrics = SearchMetrics.new()@w;
 
@@ -1760,7 +1760,7 @@ fn run_benchmark(rounds: i64) -> i32 {
                 selected_item: -1,
                 query_gen: 0u64,
             }@w;
-            var chrome_widgets = Vec::<dyn Widget@w>.new();
+            var chrome_widgets = Vec.<dyn Widget@w>.new();
             chrome_widgets.push(search_bar_w);
             chrome_widgets.push(status_bar_w);
             let chrome = ChromeStrip {

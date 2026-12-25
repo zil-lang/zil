@@ -949,6 +949,34 @@
       ]
     },
     {
+      "code": "E-PARSE-LEGACY-TURBOFISH",
+      "phases": [
+        "parse"
+      ],
+      "requirements": [
+        "ZIL-SYNTAX"
+      ]
+    },
+    {
+      "code": "E-PARSE-LEGACY-UNSAFE",
+      "phases": [
+        "parse"
+      ],
+      "requirements": [
+        "ZIL-SYNTAX"
+      ]
+    },
+    {
+      "code": "E-PARSE-META-MODIFIER",
+      "phases": [
+        "parse"
+      ],
+      "requirements": [
+        "ZIL-COMPTIME",
+        "ZIL-SYNTAX"
+      ]
+    },
+    {
       "code": "E-PARSE-MODULE-STATEMENT",
       "phases": [
         "parse"
@@ -964,6 +992,15 @@
       ],
       "requirements": [
         "ZIL-RECEIVER"
+      ]
+    },
+    {
+      "code": "E-PARSE-NUMERIC-CAST",
+      "phases": [
+        "parse"
+      ],
+      "requirements": [
+        "ZIL-SYNTAX"
       ]
     },
     {
@@ -1003,6 +1040,15 @@
       ]
     },
     {
+      "code": "E-PARSE-SLICE",
+      "phases": [
+        "parse"
+      ],
+      "requirements": [
+        "ZIL-SYNTAX"
+      ]
+    },
+    {
       "code": "E-PARSE-SPREAD-POSITION",
       "phases": [
         "parse"
@@ -1018,6 +1064,16 @@
       ],
       "requirements": [
         "ZIL-RECEIVER"
+      ]
+    },
+    {
+      "code": "E-PARSE-TRUST-IMPL-UNSUPPORTED",
+      "phases": [
+        "parse"
+      ],
+      "requirements": [
+        "ZIL-CONTRACT",
+        "ZIL-SYNTAX"
       ]
     },
     {
@@ -1294,6 +1350,16 @@
       ]
     },
     {
+      "code": "E-UNSAFE-REQUIRED",
+      "phases": [
+        "types"
+      ],
+      "requirements": [
+        "ZIL-ACCESS",
+        "ZIL-CONTRACT"
+      ]
+    },
+    {
       "code": "E-UNUSED-ERROR-UNION",
       "phases": [
         "types"
@@ -1548,6 +1614,15 @@
       "requirements": [
         "ZIL-ARCH",
         "ZIL-CLEANUP"
+      ]
+    },
+    {
+      "code": "E-WITH-CONTRACT",
+      "phases": [
+        "types"
+      ],
+      "requirements": [
+        "ZIL-CONTRACT"
       ]
     },
     {

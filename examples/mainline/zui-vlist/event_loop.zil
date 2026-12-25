@@ -218,7 +218,7 @@ impl<@c> AppController<@c> {
             stale_ok: true,
             matches: matches,
             frame: frame,
-            viewport: model.Viewport::<@c>.new(),
+            viewport: model.Viewport.<@c>.new(),
         };
     }
 
@@ -627,7 +627,7 @@ pub fn run_scripted_scenario() -> ScenarioReport {
         let counters = model.RowCounters.new()@app;
 
         w: {
-            let ctrl = AppController::<@app>.new(catalog.items^, 800, 560)@w;
+            let ctrl = AppController.<@app>.new(catalog.items^, 800, 560)@w;
             ctrl.init_viewport(counters);
             let metrics = search.SearchMetrics.new()@w;
 
@@ -644,7 +644,7 @@ pub fn run_scripted_scenario() -> ScenarioReport {
                 selected_item: -1,
                 query_gen: 0u64,
             }@w;
-            var chrome_widgets = Vec::<dyn model.Widget@w>.new();
+            var chrome_widgets = Vec.<dyn model.Widget@w>.new();
             chrome_widgets.push(search_bar_w);
             chrome_widgets.push(status_bar_w);
             let chrome = ChromeStrip {

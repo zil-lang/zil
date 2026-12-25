@@ -1,9 +1,9 @@
 extern "C" fn putchar(code:i32)->i32;
 struct Mark{code:i32,}
-impl Drop for Mark{fn drop(self~) {unsafe{putchar(self.code);}}}
+impl Drop for Mark{fn drop(self~) {trust{putchar(self.code);}}}
 struct Node<F>{mark:Mark,callback:F,id:i32,parent:i32,}
 fn counter(start:i32)->#Fn~()->i32{var n=start;return move()=>{n+=1;return n;};}
-fn node<F:Fn~()->i32>(f:F,id:i32,parent:i32)->Node<F>{return Node::<F>{mark:Mark{code:64+id},callback:f,id:id,parent:parent};}
+fn node<F:Fn~()->i32>(f:F,id:i32,parent:i32)->Node<F>{return Node.<F>{mark:Mark{code:64+id},callback:f,id:id,parent:parent};}
 fn seed<T>(value:T)->Vec<T>{let items:Vec<T>=Vec.new();items.reserve(8);items.push(value);return items;}
 fn release<T>(item:T){}
 fn erase<T>(items:Vec<T>,at:i64)->i32!(){
@@ -30,6 +30,6 @@ fn main()->i32!(){
  if items.at(1).parent!=1{return 8;}
  if items.at_mut(0).callback()!=12{return 10;}
  if items.at_mut(1).callback()!=32{return 11;}
- unsafe{putchar(33);}
+ trust{putchar(33);}
  return 0;
 }

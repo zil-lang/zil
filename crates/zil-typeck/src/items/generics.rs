@@ -90,6 +90,848 @@ pub(super) fn check_trait_impl_supertraits(
     }
 }
 
+fn subst_impl_self_assoc(
+    ty: Ty,
+    target: Ty,
+    trait_ref: TraitRef,
+    assoc_types: &[(String, Ty)],
+    types: &mut Types,
+) -> Ty {
+    if assoc_types.is_empty() {
+        return ty;
+    }
+    let ty = types.shallow(ty);
+    let target_sh = types.shallow(target);
+    match types.data(ty).clone() {
+        TyData::Assoc {
+            base,
+            trait_ref: opt_tr,
+            name,
+        } => {
+            let base_s = subst_impl_self_assoc(base, target, trait_ref, assoc_types, types);
+            if types.shallow(base_s) == target_sh
+                && opt_tr.is_none_or(|t| t == trait_ref)
+                && let Some((_, rhs)) = assoc_types.iter().find(|(n, _)| *n == name)
+            {
+                return *rhs;
+            }
+            if base_s == base {
+                ty
+            } else {
+                types.intern(TyData::Assoc {
+                    base: base_s,
+                    trait_ref: opt_tr,
+                    name,
+                })
+            }
+        }
+        TyData::Ref {
+            region,
+            mutable,
+            pointee,
+        } => {
+            let p = subst_impl_self_assoc(pointee, target, trait_ref, assoc_types, types);
+            if p == pointee {
+                ty
+            } else {
+                types.intern(TyData::Ref {
+                    region,
+                    mutable,
+                    pointee: p,
+                })
+            }
+        }
+        TyData::ScopePtr {
+            scope,
+            addr,
+            pointee,
+        } => {
+            let p = subst_impl_self_assoc(pointee, target, trait_ref, assoc_types, types);
+            if p == pointee {
+                ty
+            } else {
+                types.intern(TyData::ScopePtr {
+                    scope,
+                    addr,
+                    pointee: p,
+                })
+            }
+        }
+        TyData::RawPtr { write, pointee } => {
+            let p = subst_impl_self_assoc(pointee, target, trait_ref, assoc_types, types);
+            if p == pointee {
+                ty
+            } else {
+                types.intern(TyData::RawPtr { write, pointee: p })
+            }
+        }
+        TyData::Tuple(elems) => {
+            let next: Vec<Ty> = elems
+                .iter()
+                .map(|&e| subst_impl_self_assoc(e, target, trait_ref, assoc_types, types))
+                .collect();
+            if next == elems {
+                ty
+            } else {
+                types.intern(TyData::Tuple(next))
+            }
+        }
+        TyData::ErrorUnion { ok, err } => {
+            let o = subst_impl_self_assoc(ok, target, trait_ref, assoc_types, types);
+            let e = subst_impl_self_assoc(err, target, trait_ref, assoc_types, types);
+            if o == ok && e == err {
+                ty
+            } else {
+                types.intern(TyData::ErrorUnion { ok: o, err: e })
+            }
+        }
+        TyData::Union { members, dedup } => {
+            let next: Vec<Ty> = members
+                .iter()
+                .map(|&m| subst_impl_self_assoc(m, target, trait_ref, assoc_types, types))
+                .collect();
+            if next == members {
+                ty
+            } else {
+                types.intern(TyData::Union {
+                    members: next,
+                    dedup,
+                })
+            }
+        }
+        TyData::Array { element, length } => {
+            let e = subst_impl_self_assoc(element, target, trait_ref, assoc_types, types);
+            if e == element {
+                ty
+            } else {
+                types.intern(TyData::Array { element: e, length })
+            }
+        }
+        TyData::ArrayConst { element, length } => {
+            let e = subst_impl_self_assoc(element, target, trait_ref, assoc_types, types);
+            if e == element {
+                ty
+            } else {
+                types.intern(TyData::ArrayConst { element: e, length })
+            }
+        }
+        TyData::Slice(element) => {
+            let e = subst_impl_self_assoc(element, target, trait_ref, assoc_types, types);
+            if e == element {
+                ty
+            } else {
+                types.intern(TyData::Slice(e))
+            }
+        }
+        TyData::Adt {
+            adt,
+            args,
+            regions,
+            scope_addrs,
+        } => {
+            let next: Vec<Ty> = args
+                .iter()
+                .map(|&a| subst_impl_self_assoc(a, target, trait_ref, assoc_types, types))
+                .collect();
+            if next == args {
+                ty
+            } else {
+                types.intern(TyData::Adt {
+                    adt,
+                    args: next,
+                    regions,
+                    scope_addrs,
+                })
+            }
+        }
+        TyData::FnPtr {
+            params,
+            result,
+            requires_trust,
+            sync_only,
+        } => {
+            let np: Vec<Ty> = params
+                .iter()
+                .map(|&p| subst_impl_self_assoc(p, target, trait_ref, assoc_types, types))
+                .collect();
+            let nr = subst_impl_self_assoc(result, target, trait_ref, assoc_types, types);
+            if np == params && nr == result {
+                ty
+            } else {
+                types.intern(TyData::FnPtr {
+                    params: np,
+                    result: nr,
+                    requires_trust,
+                    sync_only,
+                })
+            }
+        }
+        TyData::Opaque(kind) => {
+            let next = match kind.clone() {
+                OpaqueKind::Mutex(t) => OpaqueKind::Mutex(subst_impl_self_assoc(
+                    t,
+                    target,
+                    trait_ref,
+                    assoc_types,
+                    types,
+                )),
+                OpaqueKind::MutexGuard(t) => OpaqueKind::MutexGuard(subst_impl_self_assoc(
+                    t,
+                    target,
+                    trait_ref,
+                    assoc_types,
+                    types,
+                )),
+                OpaqueKind::Pool(t) => OpaqueKind::Pool(subst_impl_self_assoc(
+                    t,
+                    target,
+                    trait_ref,
+                    assoc_types,
+                    types,
+                )),
+                OpaqueKind::Cell(t) => OpaqueKind::Cell(subst_impl_self_assoc(
+                    t,
+                    target,
+                    trait_ref,
+                    assoc_types,
+                    types,
+                )),
+                OpaqueKind::Vec(t) => OpaqueKind::Vec(subst_impl_self_assoc(
+                    t,
+                    target,
+                    trait_ref,
+                    assoc_types,
+                    types,
+                )),
+                OpaqueKind::VecIntoIter(t) => OpaqueKind::VecIntoIter(subst_impl_self_assoc(
+                    t,
+                    target,
+                    trait_ref,
+                    assoc_types,
+                    types,
+                )),
+                OpaqueKind::AsyncTask { region, result } => OpaqueKind::AsyncTask {
+                    region,
+                    result: subst_impl_self_assoc(result, target, trait_ref, assoc_types, types),
+                },
+                OpaqueKind::ForeignCallback { params, result } => OpaqueKind::ForeignCallback {
+                    params: params
+                        .iter()
+                        .map(|&p| subst_impl_self_assoc(p, target, trait_ref, assoc_types, types))
+                        .collect(),
+                    result: subst_impl_self_assoc(result, target, trait_ref, assoc_types, types),
+                },
+                OpaqueKind::AsyncTaskReservation {
+                    region,
+                    target_fn,
+                    type_args,
+                    params,
+                    result,
+                } => OpaqueKind::AsyncTaskReservation {
+                    region,
+                    target_fn,
+                    type_args: type_args
+                        .iter()
+                        .map(|&a| subst_impl_self_assoc(a, target, trait_ref, assoc_types, types))
+                        .collect(),
+                    params: params
+                        .iter()
+                        .map(|&p| subst_impl_self_assoc(p, target, trait_ref, assoc_types, types))
+                        .collect(),
+                    result: subst_impl_self_assoc(result, target, trait_ref, assoc_types, types),
+                },
+                other @ (OpaqueKind::ForeignHandle
+                | OpaqueKind::CVoid
+                | OpaqueKind::SyncCell(_)
+                | OpaqueKind::ScopeArena(_)
+                | OpaqueKind::PoolKey(_)
+                | OpaqueKind::AsyncTaskScope(_)
+                | OpaqueKind::AsyncTaskGroup) => other,
+            };
+            if next == kind {
+                ty
+            } else {
+                types.intern(TyData::Opaque(next))
+            }
+        }
+        TyData::Dyn {
+            trait_ref: dtr,
+            trait_args,
+            trait_regions,
+            assoc_bindings,
+        } => {
+            let na: Vec<Ty> = trait_args
+                .iter()
+                .map(|&a| subst_impl_self_assoc(a, target, trait_ref, assoc_types, types))
+                .collect();
+            let nb: Vec<(String, Ty)> = assoc_bindings
+                .iter()
+                .map(|(n, t)| {
+                    (
+                        n.clone(),
+                        subst_impl_self_assoc(*t, target, trait_ref, assoc_types, types),
+                    )
+                })
+                .collect();
+            if na == trait_args && nb == assoc_bindings {
+                ty
+            } else {
+                types.intern(TyData::Dyn {
+                    trait_ref: dtr,
+                    trait_args: na,
+                    trait_regions,
+                    assoc_bindings: nb,
+                })
+            }
+        }
+        TyData::DynCallable {
+            kind,
+            params,
+            result,
+        } => {
+            let np: Vec<Ty> = params
+                .iter()
+                .map(|&p| subst_impl_self_assoc(p, target, trait_ref, assoc_types, types))
+                .collect();
+            let nr = subst_impl_self_assoc(result, target, trait_ref, assoc_types, types);
+            if np == params && nr == result {
+                ty
+            } else {
+                types.intern(TyData::DynCallable {
+                    kind,
+                    params: np,
+                    result: nr,
+                })
+            }
+        }
+        TyData::BoxDyn {
+            trait_ref: dtr,
+            trait_args,
+            trait_regions,
+            assoc_bindings,
+            context,
+        } => {
+            let na: Vec<Ty> = trait_args
+                .iter()
+                .map(|&a| subst_impl_self_assoc(a, target, trait_ref, assoc_types, types))
+                .collect();
+            let nb: Vec<(String, Ty)> = assoc_bindings
+                .iter()
+                .map(|(n, t)| {
+                    (
+                        n.clone(),
+                        subst_impl_self_assoc(*t, target, trait_ref, assoc_types, types),
+                    )
+                })
+                .collect();
+            let nc =
+                context.map(|c| subst_impl_self_assoc(c, target, trait_ref, assoc_types, types));
+            if na == trait_args && nb == assoc_bindings && nc == context {
+                ty
+            } else {
+                types.intern(TyData::BoxDyn {
+                    trait_ref: dtr,
+                    trait_args: na,
+                    trait_regions,
+                    assoc_bindings: nb,
+                    context: nc,
+                })
+            }
+        }
+        TyData::Unit
+        | TyData::Bool
+        | TyData::Never
+        | TyData::Int(_)
+        | TyData::Float(_)
+        | TyData::Closure { .. }
+        | TyData::ImplCallable { .. }
+        | TyData::OpaqueReturn { .. }
+        | TyData::Param(_)
+        | TyData::SelfParam
+        | TyData::ConstParam(_)
+        | TyData::ConstU32(_)
+        | TyData::Type
+        | TyData::Var(_)
+        | TyData::Error => ty,
+    }
+}
+
+fn scope_addr_specs_compat(exp: ScopeAddrSpec, act: ScopeAddrSpec) -> bool {
+    match (exp, act) {
+        (ScopeAddrSpec::Concrete(a), ScopeAddrSpec::Concrete(b)) => a == b,
+        (
+            ScopeAddrSpec::Concrete(_) | ScopeAddrSpec::Param(_) | ScopeAddrSpec::Var(_),
+            ScopeAddrSpec::Concrete(_) | ScopeAddrSpec::Param(_) | ScopeAddrSpec::Var(_),
+        ) => true,
+    }
+}
+
+fn trait_impl_tys_match(exp: Ty, act: Ty, types: &Types) -> bool {
+    let e = types.shallow(exp);
+    let a = types.shallow(act);
+    if e == a {
+        return true;
+    }
+    let ed = types.data(e);
+    let ad = types.data(a);
+    if matches!(ed, TyData::Error) || matches!(ad, TyData::Error) {
+        return true;
+    }
+    if matches!(
+        ed,
+        TyData::OpaqueReturn { .. } | TyData::ImplCallable { .. }
+    ) {
+        return true;
+    }
+    match (ed, ad) {
+        (TyData::Unit, TyData::Unit)
+        | (TyData::Bool, TyData::Bool)
+        | (TyData::Never, TyData::Never)
+        | (TyData::SelfParam, TyData::SelfParam)
+        | (TyData::Type, TyData::Type) => true,
+        (TyData::Int(x), TyData::Int(y)) => x == y,
+        (TyData::Float(x), TyData::Float(y)) => x == y,
+        (TyData::Param(x), TyData::Param(y)) => x == y,
+        (TyData::ConstParam(x), TyData::ConstParam(y)) => x == y,
+        (TyData::ConstU32(x), TyData::ConstU32(y)) => x == y,
+        (
+            TyData::Ref {
+                region: er,
+                mutable: em,
+                pointee: ep,
+            },
+            TyData::Ref {
+                region: ar,
+                mutable: am,
+                pointee: ap,
+            },
+        ) => er == ar && em == am && trait_impl_tys_match(*ep, *ap, types),
+        (
+            TyData::ScopePtr {
+                scope: er,
+                addr: ea,
+                pointee: ep,
+            },
+            TyData::ScopePtr {
+                scope: ar,
+                addr: aa,
+                pointee: ap,
+            },
+        ) => er == ar && scope_addr_specs_compat(*ea, *aa) && trait_impl_tys_match(*ep, *ap, types),
+        (
+            TyData::RawPtr {
+                write: ew,
+                pointee: ep,
+            },
+            TyData::RawPtr {
+                write: aw,
+                pointee: ap,
+            },
+        ) => ew == aw && trait_impl_tys_match(*ep, *ap, types),
+        (TyData::Tuple(es), TyData::Tuple(as_)) => {
+            es.len() == as_.len()
+                && es
+                    .iter()
+                    .zip(as_.iter())
+                    .all(|(&x, &y)| trait_impl_tys_match(x, y, types))
+        }
+        (TyData::ErrorUnion { ok: eo, err: ee }, TyData::ErrorUnion { ok: ao, err: ae }) => {
+            trait_impl_tys_match(*eo, *ao, types) && trait_impl_tys_match(*ee, *ae, types)
+        }
+        (TyData::Union { members: es, .. }, TyData::Union { members: as_, .. }) => {
+            es.len() == as_.len()
+                && es
+                    .iter()
+                    .all(|&x| as_.iter().any(|&y| trait_impl_tys_match(x, y, types)))
+                && as_
+                    .iter()
+                    .all(|&y| es.iter().any(|&x| trait_impl_tys_match(x, y, types)))
+        }
+        (
+            TyData::Array {
+                element: ee,
+                length: el,
+            },
+            TyData::Array {
+                element: ae,
+                length: al,
+            },
+        ) => el == al && trait_impl_tys_match(*ee, *ae, types),
+        (
+            TyData::ArrayConst {
+                element: ee,
+                length: el,
+            },
+            TyData::ArrayConst {
+                element: ae,
+                length: al,
+            },
+        ) => trait_impl_tys_match(*el, *al, types) && trait_impl_tys_match(*ee, *ae, types),
+        (TyData::Slice(ee), TyData::Slice(ae)) => trait_impl_tys_match(*ee, *ae, types),
+        (
+            TyData::Adt {
+                adt: ea,
+                args: eargs,
+                regions: er,
+                ..
+            },
+            TyData::Adt {
+                adt: aa,
+                args: aargs,
+                regions: ar,
+                ..
+            },
+        ) => {
+            ea == aa
+                && er == ar
+                && eargs.len() == aargs.len()
+                && eargs
+                    .iter()
+                    .zip(aargs.iter())
+                    .all(|(&x, &y)| trait_impl_tys_match(x, y, types))
+        }
+        (
+            TyData::FnPtr {
+                params: ep,
+                result: er,
+                requires_trust: et,
+                sync_only: esync,
+            },
+            TyData::FnPtr {
+                params: ap,
+                result: ar,
+                requires_trust: at,
+                sync_only: async_,
+            },
+        ) => {
+            ep.len() == ap.len()
+                && et == at
+                && esync == async_
+                && ep
+                    .iter()
+                    .zip(ap.iter())
+                    .all(|(&x, &y)| trait_impl_tys_match(x, y, types))
+                && trait_impl_tys_match(*er, *ar, types)
+        }
+        (TyData::Opaque(ek), TyData::Opaque(ak)) => match (ek, ak) {
+            (OpaqueKind::Mutex(x), OpaqueKind::Mutex(y))
+            | (OpaqueKind::MutexGuard(x), OpaqueKind::MutexGuard(y))
+            | (OpaqueKind::Pool(x), OpaqueKind::Pool(y))
+            | (OpaqueKind::Cell(x), OpaqueKind::Cell(y))
+            | (OpaqueKind::Vec(x), OpaqueKind::Vec(y))
+            | (OpaqueKind::VecIntoIter(x), OpaqueKind::VecIntoIter(y)) => {
+                trait_impl_tys_match(*x, *y, types)
+            }
+            (
+                OpaqueKind::ForeignCallback {
+                    params: ep,
+                    result: er,
+                },
+                OpaqueKind::ForeignCallback {
+                    params: ap,
+                    result: ar,
+                },
+            ) => {
+                ep.len() == ap.len()
+                    && ep
+                        .iter()
+                        .zip(ap.iter())
+                        .all(|(&x, &y)| trait_impl_tys_match(x, y, types))
+                    && trait_impl_tys_match(*er, *ar, types)
+            }
+            (OpaqueKind::SyncCell(x), OpaqueKind::SyncCell(y)) => x == y,
+            (OpaqueKind::ScopeArena(x), OpaqueKind::ScopeArena(y)) => {
+                scope_addr_specs_compat(*x, *y)
+            }
+            (
+                OpaqueKind::AsyncTask {
+                    result: x,
+                    region: er,
+                },
+                OpaqueKind::AsyncTask {
+                    result: y,
+                    region: ar,
+                },
+            ) => er == ar && trait_impl_tys_match(*x, *y, types),
+            (OpaqueKind::PoolKey(er), OpaqueKind::PoolKey(ar))
+            | (OpaqueKind::AsyncTaskScope(er), OpaqueKind::AsyncTaskScope(ar)) => er == ar,
+            (OpaqueKind::ForeignHandle, OpaqueKind::ForeignHandle)
+            | (OpaqueKind::CVoid, OpaqueKind::CVoid)
+            | (OpaqueKind::AsyncTaskGroup, OpaqueKind::AsyncTaskGroup) => true,
+            (
+                OpaqueKind::AsyncTaskReservation {
+                    target_fn: ef,
+                    region: es,
+                    type_args: eta,
+                    params: ep,
+                    result: er,
+                },
+                OpaqueKind::AsyncTaskReservation {
+                    target_fn: af,
+                    region: as_,
+                    type_args: ata,
+                    params: ap,
+                    result: ar,
+                },
+            ) => {
+                ef == af
+                    && es == as_
+                    && eta.len() == ata.len()
+                    && ep.len() == ap.len()
+                    && eta
+                        .iter()
+                        .zip(ata.iter())
+                        .all(|(&x, &y)| trait_impl_tys_match(x, y, types))
+                    && ep
+                        .iter()
+                        .zip(ap.iter())
+                        .all(|(&x, &y)| trait_impl_tys_match(x, y, types))
+                    && trait_impl_tys_match(*er, *ar, types)
+            }
+            _ => false,
+        },
+        (
+            TyData::Dyn {
+                trait_ref: etr,
+                trait_args: ea,
+                trait_regions: er,
+                assoc_bindings: eb,
+            },
+            TyData::Dyn {
+                trait_ref: atr,
+                trait_args: aa,
+                trait_regions: ar,
+                assoc_bindings: ab,
+            },
+        ) => {
+            etr == atr
+                && er == ar
+                && ea.len() == aa.len()
+                && eb.len() == ab.len()
+                && ea
+                    .iter()
+                    .zip(aa.iter())
+                    .all(|(&x, &y)| trait_impl_tys_match(x, y, types))
+                && eb.iter().all(|(en, et)| {
+                    ab.iter()
+                        .any(|(an, at)| an == en && trait_impl_tys_match(*et, *at, types))
+                })
+        }
+        (
+            TyData::DynCallable {
+                kind: ek,
+                params: ep,
+                result: er,
+            },
+            TyData::DynCallable {
+                kind: ak,
+                params: ap,
+                result: ar,
+            },
+        ) => {
+            ek == ak
+                && ep.len() == ap.len()
+                && ep
+                    .iter()
+                    .zip(ap.iter())
+                    .all(|(&x, &y)| trait_impl_tys_match(x, y, types))
+                && trait_impl_tys_match(*er, *ar, types)
+        }
+        (
+            TyData::BoxDyn {
+                trait_ref: etr,
+                trait_args: ea,
+                trait_regions: er,
+                assoc_bindings: eb,
+                context: ec,
+            },
+            TyData::BoxDyn {
+                trait_ref: atr,
+                trait_args: aa,
+                trait_regions: ar,
+                assoc_bindings: ab,
+                context: ac,
+            },
+        ) => {
+            etr == atr
+                && er == ar
+                && ea.len() == aa.len()
+                && eb.len() == ab.len()
+                && ea
+                    .iter()
+                    .zip(aa.iter())
+                    .all(|(&x, &y)| trait_impl_tys_match(x, y, types))
+                && eb.iter().all(|(en, et)| {
+                    ab.iter()
+                        .any(|(an, at)| an == en && trait_impl_tys_match(*et, *at, types))
+                })
+                && match (ec, ac) {
+                    (None, None) => true,
+                    (Some(x), Some(y)) => trait_impl_tys_match(*x, *y, types),
+                    (None, Some(_)) | (Some(_), None) => false,
+                }
+        }
+        (
+            TyData::Assoc {
+                base: eb,
+                trait_ref: etr,
+                name: en,
+            },
+            TyData::Assoc {
+                base: ab,
+                trait_ref: atr,
+                name: an,
+            },
+        ) => {
+            en == an
+                && trait_impl_tys_match(*eb, *ab, types)
+                && match (etr, atr) {
+                    (Some(x), Some(y)) => x == y,
+                    _ => true,
+                }
+        }
+        _ => false,
+    }
+}
+
+// Map trait regions before substituting Self and types already in the impl namespace.
+pub(super) fn impl_method_regions(
+    header: &[Option<u32>],
+    base: usize,
+    count: usize,
+) -> Vec<Option<u32>> {
+    header
+        .iter()
+        .copied()
+        .chain((base..base + count).map(|i| Some(i as u32)))
+        .collect()
+}
+
+/// Verifies at definition time (even when uncalled) that every method in every
+/// `impl Trait for Target` matches its `TraitMethodDecl` in arity, method generic
+/// count, parameter/receiver types, and return type.
+pub(super) fn check_trait_impl_method_signatures(
+    items: &Items<'_>,
+    types: &mut Types,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let impls = items.trait_impls.clone();
+    for imp in &impls {
+        let tr = items.trait_decl(imp.trait_ref);
+        let tr_name = tr.name.clone();
+        let imp_len = imp.generics.len();
+        for (mname, fn_ref) in &imp.methods {
+            let Some(tm) = tr.methods.iter().find(|m| m.name == *mname) else {
+                continue;
+            };
+            let fdecl = &items.fns[fn_ref.0 as usize];
+            if tm.default_ast.is_some_and(|d| std::ptr::eq(d, fdecl.ast)) {
+                continue;
+            }
+            let act_regions = fdecl
+                .region_params
+                .len()
+                .saturating_sub(imp.impl_region_count);
+            if act_regions != tm.region_params.len() {
+                diags.push(diag::error(
+                    diag::TYPE_MISMATCH,
+                    fdecl.ast.span,
+                    format!("method `{mname}` in `impl {tr_name}` has {act_regions} region parameter(s), but trait `{tr_name}` declares {}", tm.region_params.len()),
+                ));
+                continue;
+            }
+            let region_map =
+                impl_method_regions(&imp.trait_region_args, imp.impl_region_count, act_regions);
+            let act_mgens = fdecl.generics.len().saturating_sub(imp_len);
+            if act_mgens != tm.generics.len() {
+                diags.push(diag::error(
+                    diag::TYPE_MISMATCH,
+                    fdecl.ast.span,
+                    format!(
+                        "method `{mname}` in `impl {tr_name}` has {act_mgens} generic parameter(s), but trait `{tr_name}` declares {}",
+                        tm.generics.len()
+                    ),
+                ));
+                continue;
+            }
+            if fdecl.params.len() != tm.params.len() {
+                diags.push(diag::error(
+                    diag::TYPE_MISMATCH,
+                    fdecl.ast.span,
+                    format!(
+                        "method `{mname}` in `impl {tr_name}` has {} parameter(s), but trait `{tr_name}` declares {}",
+                        fdecl.params.len(),
+                        tm.params.len()
+                    ),
+                ));
+                continue;
+            }
+            let mut subst_vec = imp.trait_args.clone();
+            for j in 0..tm.generics.len() {
+                subst_vec.push(types.intern(TyData::Param((imp_len + j) as u32)));
+            }
+            for (idx, (&tm_pty, act_param)) in tm.params.iter().zip(fdecl.params.iter()).enumerate()
+            {
+                let tm_pty = types.subst_regions(tm_pty, &region_map);
+                let exp_subst = types.subst_with_self(tm_pty, &subst_vec, imp.target);
+                let exp_assoc = subst_impl_self_assoc(
+                    exp_subst,
+                    imp.target,
+                    imp.trait_ref,
+                    &imp.assoc_types,
+                    types,
+                );
+                let exp_norm = items.normalize_ty_in_env(exp_assoc, &fdecl.generics, types);
+                let act_assoc = subst_impl_self_assoc(
+                    act_param.ty,
+                    imp.target,
+                    imp.trait_ref,
+                    &imp.assoc_types,
+                    types,
+                );
+                let act_norm = items.normalize_ty_in_env(act_assoc, &fdecl.generics, types);
+                if !trait_impl_tys_match(exp_norm, act_norm, types) {
+                    diags.push(diag::error(
+                        diag::TYPE_MISMATCH,
+                        act_param.span,
+                        format!(
+                            "method `{mname}` in `impl {tr_name}` has incompatible type for parameter `{}` (index {idx}): does not match trait `{tr_name}` declaration",
+                            act_param.name
+                        ),
+                    ));
+                }
+            }
+            let tm_result = types.subst_regions(tm.result, &region_map);
+            let exp_res_subst = types.subst_with_self(tm_result, &subst_vec, imp.target);
+            let exp_res_assoc = subst_impl_self_assoc(
+                exp_res_subst,
+                imp.target,
+                imp.trait_ref,
+                &imp.assoc_types,
+                types,
+            );
+            let exp_res_norm = items.normalize_ty_in_env(exp_res_assoc, &fdecl.generics, types);
+            let act_res_assoc = subst_impl_self_assoc(
+                fdecl.result,
+                imp.target,
+                imp.trait_ref,
+                &imp.assoc_types,
+                types,
+            );
+            let act_res_norm = items.normalize_ty_in_env(act_res_assoc, &fdecl.generics, types);
+            if !trait_impl_tys_match(exp_res_norm, act_res_norm, types) {
+                diags.push(diag::error(
+                    diag::TYPE_MISMATCH,
+                    fdecl.ast.span,
+                    format!(
+                        "method `{mname}` in `impl {tr_name}` has incompatible return type: does not match trait `{tr_name}` declaration"
+                    ),
+                ));
+            }
+        }
+    }
+}
+
 const MAX_IMPLIED_BOUNDS_PER_PARAM: usize = 64;
 
 fn closure_kind_rank(k: ClosureKind) -> u8 {
@@ -290,7 +1132,7 @@ fn collect_implied_bounds_from_ty(
                 changed = true;
             }
         }
-        TyData::Tuple(ts) | TyData::Union(ts) => {
+        TyData::Tuple(ts) | TyData::Union { members: ts, .. } => {
             for t in ts {
                 if collect_implied_bounds_from_ty(
                     t,
@@ -332,7 +1174,7 @@ fn collect_implied_bounds_from_ty(
                 changed = true;
             }
         }
-        TyData::FnPtr { params, result } | TyData::ImplCallable { params, result, .. } => {
+        TyData::FnPtr { params, result, .. } | TyData::ImplCallable { params, result, .. } => {
             for p in params {
                 if collect_implied_bounds_from_ty(
                     p,
@@ -1971,6 +2813,11 @@ pub(super) fn collect_trait<'a>(
                         .iter()
                         .any(|it| matches!(it, ast::ContractItem::Sync(_)))
                 });
+                let requires_trust = f.with_contract.as_ref().is_some_and(|c| {
+                    c.items
+                        .iter()
+                        .any(|it| matches!(it, ast::ContractItem::Trust(_)))
+                });
                 let mut scope_contracts = Vec::new();
                 if let Some(c) = &f.with_contract {
                     let resolve_adt = |prefix: &[String]| -> Option<String> {
@@ -2025,6 +2872,7 @@ pub(super) fn collect_trait<'a>(
                     params,
                     result,
                     sync_only,
+                    requires_trust,
                     scope_contracts,
                     must_use,
                     default_ast: if matches!(f.body, ast::FunctionBody::Declaration) {

@@ -1,5 +1,5 @@
 extern "C" fn putchar(code:i32)->i32;
-pub fn emit(code:i32){unsafe{putchar(code);}}
+pub fn emit(code:i32){trust{putchar(code);}}
 struct Marker{code:i32,}
 impl Drop for Marker{fn drop(self~) {emit(self.code);}}
 pub struct Item{payload:Vec<u8>,marker:Marker,pub tag:i32,}

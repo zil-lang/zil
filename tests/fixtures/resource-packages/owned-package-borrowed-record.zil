@@ -1,6 +1,6 @@
 extern "C" fn putchar(c:i32)->i32;
 struct Mark{code:i32,}
-impl Drop for Mark{fn drop(self~) {unsafe{putchar(self.code);}}}
+impl Drop for Mark{fn drop(self~) {trust{putchar(self.code);}}}
 struct Refs<@a>{pointer:i32^a,}
 struct Job<@a>{bytes:Vec<u8>,mark:Mark,refs:Refs<@a>,}
 fn relay<@a>(job:Job<@a>)->Job<@a>{return job;}
@@ -9,7 +9,7 @@ fn make<@a>(pointer:i32^a)->Job<@a>{
     var bytes=Vec.new();
     bytes.reserve(1);
     bytes.push(65u8);
-    return Job::<@a>{bytes:bytes,mark:Mark{code:82},refs:Refs::<@a>{pointer:pointer}};
+    return Job.<@a>{bytes:bytes,mark:Mark{code:82},refs:Refs.<@a>{pointer:pointer}};
 }
 fn main()->i32{
     var value=7;

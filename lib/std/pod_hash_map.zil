@@ -17,7 +17,7 @@ fn locate<K, V, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>^, 
     var first: i64 = -1;
     var seen: i64 = 0;
     while seen < count {
-        let marker = bucket_at::<K, V>(map, at);
+        let marker = bucket_at.<K, V>(map, at);
         if marker == 0 {
             if first >= 0 { return Slot { found: false, bucket: first, entry: -1 }; }
             return Slot { found: false, bucket: at, entry: -1 };
@@ -56,7 +56,7 @@ pub fn with_capacity<K, V>(limit: i64) -> PodHashMap<K, V>!Error {
         };
         at += 1;
     }
-    return PodHashMap::<K, V> { entries: entries, buckets: buckets, limit: limit };
+    return PodHashMap.<K, V> { entries: entries, buckets: buckets, limit: limit };
 }
 
 pub fn len<K, V>(map: PodHashMap<K, V>^) -> i64 { return map.entries.len(); }
@@ -64,57 +64,57 @@ pub fn capacity<K, V>(map: PodHashMap<K, V>^) -> i64 { return map.limit; }
 
 // Dense-slot snapshot. Removal may move the last pair into a gap.
 pub fn at<K, V>(map: PodHashMap<K, V>^, index: i64) -> Option<Pair<K, V>> {
-    if index < 0 || index >= map.entries.len() { return Option::<Pair<K, V>>.None(); }
+    if index < 0 || index >= map.entries.len() { return Option.<Pair<K, V>>.None(); }
     let entry = map.entries.at(index).*;
-    return Option::<Pair<K, V>>.Some(Pair::<K, V> { key: entry.key, value: entry.value });
+    return Option.<Pair<K, V>>.Some(Pair.<K, V> { key: entry.key, value: entry.value });
 }
 
 pub fn get<K, V, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>^, key: K, equals: E^, hash: H^) -> Option<V> {
     let found = locate(map, key, equals, hash);
-    if !found.found { return Option::<V>.None(); }
+    if !found.found { return Option.<V>.None(); }
     let entry = map.entries.at(found.entry).*;
-    return Option::<V>.Some(entry.value);
+    return Option.<V>.Some(entry.value);
 }
 
 pub fn insert<K, V, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>~, key: K, value: V, equals: E^, hash: H^) -> Option<V>!Error {
     let found = locate(map, key, equals, hash);
     if found.found {
-        let previous = value_at::<K, V>(map, found.entry);
-        set_entry::<K, V>(map, found.entry, Entry::<K, V> { key: key, value: value });
-        return Option::<V>.Some(previous);
+        let previous = value_at.<K, V>(map, found.entry);
+        set_entry.<K, V>(map, found.entry, Entry.<K, V> { key: key, value: value });
+        return Option.<V>.Some(previous);
     }
     if map.entries.len() >= map.limit || found.bucket < 0 { return .err(Error.Capacity); }
     let at = map.entries.len();
-    map.entries.try_push(Entry::<K, V> { key: key, value: value }) match {
+    map.entries.try_push(Entry.<K, V> { key: key, value: value }) match {
         .err(_) => { return .err(Error.Internal); },
         .ok(_) => {}
     };
-    set_bucket::<K, V>(map, found.bucket, at + 1);
-    return Option::<V>.None();
+    set_bucket.<K, V>(map, found.bucket, at + 1);
+    return Option.<V>.None();
 }
 
 pub fn remove<K, V, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>~, key: K, equals: E^, hash: H^) -> Option<V>!Error {
     let found = locate(map, key, equals, hash);
-    if !found.found { return Option::<V>.None(); }
+    if !found.found { return Option.<V>.None(); }
     let length = map.entries.len();
-    let old = value_at::<K, V>(map, found.entry);
+    let old = value_at.<K, V>(map, found.entry);
     map.entries.pop() match {
         Option.None() => { return .err(Error.Internal); },
         Option.Some(last) => {
-            set_bucket::<K, V>(map, found.bucket, -1);
+            set_bucket.<K, V>(map, found.bucket, -1);
             if found.entry < length - 1 {
-                set_entry::<K, V>(map, found.entry, last);
+                set_entry.<K, V>(map, found.entry, last);
                 var at: i64 = 0;
                 while at < map.buckets.len() {
-                    if bucket_at::<K, V>(map, at) == length {
-                        set_bucket::<K, V>(map, at, found.entry + 1);
+                    if bucket_at.<K, V>(map, at) == length {
+                        set_bucket.<K, V>(map, at, found.entry + 1);
                         break;
                     }
                     at += 1;
                 }
                 if at == map.buckets.len() { return .err(Error.Internal); }
             }
-            return Option::<V>.Some(old);
+            return Option.<V>.Some(old);
         }
     };
 }
@@ -124,7 +124,7 @@ pub fn remove<K, V, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V
 pub fn reserve<K, V, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>~, capacity: i64, equals: E^, hash: H^) -> ()!Error {
     if capacity < 0 || capacity > 4611686018427387903 { return .err(Error.Capacity); }
     if capacity <= map.limit { return (); }
-    let created = with_capacity::<K, V>(capacity)!;
+    let created = with_capacity.<K, V>(capacity)!;
     var prepared: PodHashMap<K, V> = created;
     var at: i64 = 0;
     while at < map.entries.len() {
@@ -196,7 +196,7 @@ pub fn clear<K, V>(map: PodHashMap<K, V>~) -> i64 {
     map.entries.clear();
     var at: i64 = 0;
     while at < map.buckets.len() {
-        set_bucket::<K, V>(map, at, 0);
+        set_bucket.<K, V>(map, at, 0);
         at += 1;
     }
     return count;

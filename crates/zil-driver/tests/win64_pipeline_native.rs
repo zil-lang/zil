@@ -56,7 +56,7 @@ fn maybe_compute(fail: bool) -> i32!ErrKind {
 
 fn main() -> i32 {
     var s: i32 = 0;
-    box_new::<dyn Scorer>(Counter { base: 7 }) match {
+    box_new.<dyn Scorer>(Counter { base: 7 }) match {
         .ok(obj) => { s = eval_dyn(obj^); }
         .err(_) => { s = 0; }
     };
@@ -88,7 +88,7 @@ fn main() -> i32 {
         .err(_) => { err_val = 2; }
     };
 
-    unsafe {
+    trust {
         let _ = putchar(65);
         let _ = zil_glibc_errno_exchange(0);
     }
@@ -127,7 +127,7 @@ struct DropTag {
 
 impl Drop for DropTag {
     fn drop(self~) {
-        unsafe { win64_obs_drop(self.tag); }
+        trust { win64_obs_drop(self.tag); }
     }
 }
 
@@ -145,7 +145,7 @@ fn scoped_cleanup(should_fail: bool) -> i32!Fail {
 
 fn main() -> i32 {
     var d: i32 = 0;
-    box_new::<dyn Value>(Boxed { n: 10 }) match {
+    box_new.<dyn Value>(Boxed { n: 10 }) match {
         .ok(obj) => { d = read_dyn(obj^); }
         .err(_) => { d = 0; }
     };
@@ -175,13 +175,13 @@ fn main() -> i32 {
     };
 
     var errno_prev: i32 = 0;
-    unsafe {
+    trust {
         let _ = zil_glibc_errno_exchange(11);
         errno_prev = zil_glibc_errno_exchange(0);
     }
 
     var drops: i32 = 0;
-    unsafe {
+    trust {
         drops = win64_obs_total();
     }
 

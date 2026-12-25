@@ -1,7 +1,7 @@
 struct Holder<@a> { pointer: i32~a, }
 
 fn make<@a>(pointer: i32~a) -> Holder<@a> {
-    return Holder::<@a> { pointer: pointer };
+    return Holder.<@a> { pointer: pointer };
 }
 
 fn main() -> i32 {

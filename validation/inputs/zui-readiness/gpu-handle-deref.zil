@@ -1,1 +1,1 @@
-fn main()->i32 {let h=c_null();unsafe{return h.*;}}
+fn main()->i32 {let h=c_null();trust{return h.*;}}

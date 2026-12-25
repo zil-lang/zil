@@ -841,7 +841,9 @@ impl Checker<'_, '_, '_> {
                     represented: None,
                 })
             }
-            s::Literal::Char(_) => Err(bad(span, "character literal is not a pure CT scalar")),
+            s::Literal::Char(_) | s::Literal::ByteChar(_) => {
+                Err(bad(span, "character literal is not a pure CT scalar"))
+            }
         }
     }
     fn constant_binary(

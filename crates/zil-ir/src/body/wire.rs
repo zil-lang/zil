@@ -1131,6 +1131,11 @@ fn encode_rvalue(w: &mut Writer, rv: &Rvalue) {
             encode_operand(w, operand);
             w.u32(to.0);
         }
+        Rvalue::Reserve { region, place } => {
+            w.u8(19);
+            encode_region(w, region);
+            encode_place(w, place);
+        }
     }
 }
 fn decode_rvalue(r: &mut Reader<'_>) -> Result<Rvalue, WireError> {
@@ -1240,6 +1245,10 @@ fn decode_rvalue(r: &mut Reader<'_>) -> Result<Rvalue, WireError> {
         18 => Ok(Rvalue::UnsizeDyn {
             operand: decode_operand(r)?,
             to: TyId(r.u32()?),
+        }),
+        19 => Ok(Rvalue::Reserve {
+            region: decode_region(r)?,
+            place: decode_place(r)?,
         }),
         t => Err(WireError::InvalidTag("Rvalue", t)),
     }

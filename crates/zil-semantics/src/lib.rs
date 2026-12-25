@@ -33,7 +33,9 @@ pub use async_verify::{
     compute_stackless_suspend_summary, dyn_slot_suspends, is_stackless_suspend_intrinsic,
     resolve_dyn_id, ty_contains_sync_only, verify_stackless_async_contracts,
 };
-pub use loans::{EXTERNAL, Liveness, Loan, LoanKind, LoanTable, effective_receiver_fields};
+pub use loans::{
+    EXTERNAL, Liveness, Loan, LoanKind, LoanTable, ReceiverUses, effective_receiver_fields,
+};
 pub use paths::{MovePaths, PathId, tracked_len};
 pub use protocol::{
     HandleProtocolSlot, ProtoHandleInfo, VecProtocolSummary, proto_handle_info,
@@ -285,6 +287,7 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
         .iter()
         .map(|f| ReturnSummary {
             closure: f.body.closure,
+            forwarded_receiver: loans::forwarded_receiver(&f.body),
             ..ReturnSummary::default()
         })
         .collect();
@@ -318,6 +321,7 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                         }
                         Rvalue::Use(_)
                         | Rvalue::Ref { .. }
+                        | Rvalue::Reserve { .. }
                         | Rvalue::SliceRef { .. }
                         | Rvalue::AddrOf { .. }
                         | Rvalue::PtrCast { .. }
@@ -609,6 +613,7 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                                             Rvalue::Use(_)
                                             | Rvalue::ErrorUnion { .. }
                                             | Rvalue::Ref { .. }
+                                            | Rvalue::Reserve { .. }
                                             | Rvalue::SliceRef { .. }
                                             | Rvalue::AddrOf { .. }
                                             | Rvalue::PtrCast { .. }
@@ -1340,6 +1345,49 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                     }
                 }
             }
+            if body.closure.is_some() && body.captures.len() <= 64 {
+                use zil_ir::body::{OpaqueTy, TyKind};
+                let key_mask = body
+                    .captures
+                    .iter()
+                    .enumerate()
+                    .fold(0u64, |mask, (i, &ty)| {
+                        if matches!(
+                            module.tys.get(ty),
+                            Some(TyKind::Opaque(OpaqueTy::PoolKey { .. }))
+                        ) {
+                            mask | (1 << i)
+                        } else {
+                            mask
+                        }
+                    });
+                if key_mask != 0 {
+                    let pairs = &mut summaries[fi].pool_capture_pairs;
+                    pairs.clear();
+                    for b in &body.blocks {
+                        if let Terminator::Call {
+                            callee:
+                                Callee::Intrinsic(IntrinsicOp::PoolGet { .. } | IntrinsicOp::PoolRemove),
+                            args,
+                            ..
+                        } = &b.terminator
+                            && let [pool, key] = args.as_slice()
+                        {
+                            let p = op_place_cap_deps(pool, &cap_deps);
+                            let k = op_place_cap_deps(key, &cap_deps);
+                            if p.is_power_of_two()
+                                && k.is_power_of_two()
+                                && p != k
+                                && k & key_mask != 0
+                            {
+                                pairs.push((p.trailing_zeros(), k.trailing_zeros()));
+                            }
+                        }
+                    }
+                    pairs.sort_unstable();
+                    pairs.dedup();
+                }
+            }
             let next_field_masks = match &ret_fields {
                 FieldFlow::Known(v) => v.clone(),
                 FieldFlow::Unset | FieldFlow::Top => Vec::new(),
@@ -1554,7 +1602,7 @@ fn compute_receiver_field_summaries(
                         Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) => {
                             p.as_local().is_some_and(|src| aliases[fi].contains(&src))
                         }
-                        Rvalue::Ref { place, .. } => {
+                        Rvalue::Ref { place, .. } | Rvalue::Reserve { place, .. } => {
                             place.projections.len() == 1
                                 && matches!(place.projections[0], Projection::Deref)
                                 && matches!(place.root, PlaceRoot::Local(src) if aliases[fi].contains(&src))
@@ -2286,6 +2334,7 @@ pub fn verify_scope_access_contracts(
                                 operand: Operand::Const(_) | Operand::Pooled(_),
                                 ..
                             }
+                            | zil_ir::body::Rvalue::Reserve { .. }
                             | zil_ir::body::Rvalue::SliceRef { .. }
                             | zil_ir::body::Rvalue::AddrOf { .. }
                             | zil_ir::body::Rvalue::PtrCast { .. }
@@ -2425,8 +2474,21 @@ pub fn verify_scope_access_contracts(
                 }
             };
 
+        let mut receiver_uses = None;
         for block in &func.body.blocks {
             for inst in &block.instructions {
+                if let InstructionKind::Assign {
+                    dest,
+                    value: zil_ir::body::Rvalue::Reserve { .. },
+                } = &inst.kind
+                    && dest.as_local().is_some_and(|pin| {
+                        receiver_uses
+                            .get_or_insert_with(|| ReceiverUses::new(&func.body))
+                            .is_ghost(pin)
+                    })
+                {
+                    continue;
+                }
                 for acc in inst.kind.accesses() {
                     record_access(
                         &mut read_targets[fi],

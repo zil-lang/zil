@@ -903,7 +903,7 @@ pub fn pick<T>(first: T, second: T) -> T {
 import core;
 
 pub fn choose_num() -> i64 {
-    return core.pick::<i64>(19, 47);
+    return core.pick.<i64>(19, 47);
 }
 "#,
     )

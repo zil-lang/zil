@@ -829,7 +829,7 @@ fn attrs_has_inline(attrs: &[ast::Attribute]) -> bool {
 
 fn contract_has_scope_clause(c: &ast::Contract) -> bool {
     c.items.iter().any(|item| match item {
-        ast::ContractItem::Sync(_) => false,
+        ast::ContractItem::Sync(_) | ast::ContractItem::Trust(_) => false,
         ast::ContractItem::Access(acc) => match acc.scope {
             ast::AccessTarget::Scope(_) => true,
             ast::AccessTarget::SelfReceiver => false,
@@ -1254,6 +1254,7 @@ fn collect_expr_referenced_names<'a>(e: &'a ast::Expr, out: &mut Vec<&'a str>) {
                         }
                     }
                     ast::ChainStep::TypeApply { .. }
+                    | ast::ChainStep::NumericCast { .. }
                     | ast::ChainStep::Propagate { .. }
                     | ast::ChainStep::Deref { .. }
                     | ast::ChainStep::Borrow { .. }
@@ -1271,7 +1272,8 @@ fn collect_expr_referenced_names<'a>(e: &'a ast::Expr, out: &mut Vec<&'a str>) {
         | ast::ExprKind::AddrOf { expr: x, .. }
         | ast::ExprKind::Propagate { expr: x }
         | ast::ExprKind::Ascribed { value: x, .. }
-        | ast::ExprKind::TypeApply { callee: x, .. } => collect_expr_referenced_names(x, out),
+        | ast::ExprKind::TypeApply { callee: x, .. }
+        | ast::ExprKind::NumericCast { expr: x, .. } => collect_expr_referenced_names(x, out),
         ast::ExprKind::Binary { left, right, .. }
         | ast::ExprKind::Xor { left, right }
         | ast::ExprKind::Coalesce {
@@ -1289,7 +1291,9 @@ fn collect_expr_referenced_names<'a>(e: &'a ast::Expr, out: &mut Vec<&'a str>) {
             collect_expr_referenced_names(left, out);
             collect_expr_referenced_names(right, out);
         }
-        ast::ExprKind::Slice { object, start, end } => {
+        ast::ExprKind::Slice {
+            object, start, end, ..
+        } => {
             collect_expr_referenced_names(object, out);
             if let Some(s) = start {
                 collect_expr_referenced_names(s, out);
@@ -1308,6 +1312,10 @@ fn collect_expr_referenced_names<'a>(e: &'a ast::Expr, out: &mut Vec<&'a str>) {
             for x in es {
                 collect_expr_referenced_names(x, out);
             }
+        }
+        ast::ExprKind::ArrayRepeat { value, length } => {
+            collect_expr_referenced_names(value, out);
+            collect_expr_referenced_names(length, out);
         }
         ast::ExprKind::Record { ty, base, fields } => {
             if let Some(t) = ty {
@@ -1932,8 +1940,13 @@ fn module_export_signature_fp_inner(
                     h.update(b"0");
                 }
             }
-            ast::ItemKind::Extern { abi, function } => {
+            ast::ItemKind::Extern {
+                abi,
+                trusted,
+                function,
+            } => {
                 h.update(b"EXT");
+                h.update(&[u8::from(*trusted)]);
                 hash_str(&mut h, abi);
                 hash_fn_signature(
                     &mut h,
@@ -1948,7 +1961,22 @@ fn module_export_signature_fp_inner(
                     priv_callees,
                 );
             }
-            ast::ItemKind::Meta(_) => {
+            ast::ItemKind::Meta(ast::MetaItem::Proof { .. }) => {
+                // Private `#proof` anchors never alter runtime ABI or public export signatures.
+            }
+            ast::ItemKind::Meta(ast::MetaItem::Spec { name, assume, .. }) => {
+                if item.public || *assume {
+                    h.update(b"SPEC");
+                    h.update(&[u8::from(item.public), u8::from(*assume)]);
+                    if let Some(n) = name {
+                        hash_str(&mut h, n);
+                    }
+                    hash_span_slice(&mut h, src, item.span);
+                }
+            }
+            ast::ItemKind::Meta(
+                ast::MetaItem::If { .. } | ast::MetaItem::For { .. } | ast::MetaItem::Emit(_),
+            ) => {
                 h.update(b"META");
                 hash_span_slice(&mut h, src, item.span);
             }
@@ -1960,7 +1988,10 @@ fn module_export_signature_fp_inner(
 fn module_has_comptime(ast_mod: &ast::Module) -> bool {
     for item in &ast_mod.items {
         match &item.kind {
-            ast::ItemKind::Meta(_) => return true,
+            ast::ItemKind::Meta(ast::MetaItem::Spec { .. } | ast::MetaItem::Proof { .. }) => {}
+            ast::ItemKind::Meta(
+                ast::MetaItem::If { .. } | ast::MetaItem::For { .. } | ast::MetaItem::Emit(_),
+            ) => return true,
             ast::ItemKind::Function(f) => {
                 if fn_is_ct_type_ast(f) || fn_body_has_comptime(&f.body) {
                     return true;
@@ -2055,6 +2086,7 @@ fn cond_has_comptime(c: &ast::Condition) -> bool {
 fn chain_step_has_comptime(step: &ast::ChainStep) -> bool {
     match step {
         ast::ChainStep::Member { .. }
+        | ast::ChainStep::NumericCast { .. }
         | ast::ChainStep::Propagate { .. }
         | ast::ChainStep::Deref { .. }
         | ast::ChainStep::Borrow { .. }
@@ -2095,6 +2127,7 @@ fn expr_has_comptime(e: &ast::Expr) -> bool {
         | ast::ExprKind::Neg { expr: inner }
         | ast::ExprKind::Borrow { expr: inner, .. }
         | ast::ExprKind::Deref { expr: inner }
+        | ast::ExprKind::NumericCast { expr: inner, .. }
         | ast::ExprKind::Place { expr: inner, .. }
         | ast::ExprKind::AddrOf { expr: inner, .. }
         | ast::ExprKind::Propagate { expr: inner }
@@ -2106,6 +2139,9 @@ fn expr_has_comptime(e: &ast::Expr) -> bool {
             type_ref_mentions_ct_type(ty) || expr_has_comptime(value)
         }
         ast::ExprKind::Tuple(es) | ast::ExprKind::Array(es) => es.iter().any(expr_has_comptime),
+        ast::ExprKind::ArrayRepeat { value, length } => {
+            expr_has_comptime(value) || expr_has_comptime(length)
+        }
         ast::ExprKind::Binary { left, right, .. }
         | ast::ExprKind::Xor { left, right }
         | ast::ExprKind::Coalesce {
@@ -2120,7 +2156,9 @@ fn expr_has_comptime(e: &ast::Expr) -> bool {
             object: left,
             index: right,
         } => expr_has_comptime(left) || expr_has_comptime(right),
-        ast::ExprKind::Slice { object, start, end } => {
+        ast::ExprKind::Slice {
+            object, start, end, ..
+        } => {
             expr_has_comptime(object)
                 || start.as_ref().is_some_and(|x| expr_has_comptime(x))
                 || end.as_ref().is_some_and(|x| expr_has_comptime(x))
@@ -2650,6 +2688,10 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
             } => Rvalue::Ref {
                 region: *region,
                 mutability: *mutability,
+                place: self.remap_place(place)?,
+            },
+            Rvalue::Reserve { region, place } => Rvalue::Reserve {
+                region: *region,
                 place: self.remap_place(place)?,
             },
             Rvalue::AddrOf { write, place } => Rvalue::AddrOf {

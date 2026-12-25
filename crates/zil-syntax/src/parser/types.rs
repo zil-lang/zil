@@ -3,7 +3,19 @@ use crate::syntax_table::{NodeForm, migration_hint};
 
 impl Parser<'_> {
     pub(super) fn ty(&mut self) -> P<TypeRef> {
-        self.nested(|p| p.type_inner())
+        let saved = self.allow_binding_qq_eq_split;
+        self.allow_binding_qq_eq_split = false;
+        let res = self.nested(|p| p.type_inner());
+        self.allow_binding_qq_eq_split = saved;
+        res
+    }
+    pub(super) fn ty_before_binding_eq(&mut self) -> P<(TypeRef, bool)> {
+        let prev_allow = std::mem::replace(&mut self.allow_binding_qq_eq_split, true);
+        let prev_consumed = std::mem::replace(&mut self.consumed_binding_qq_eq, false);
+        let res = self.nested(|p| p.type_inner());
+        let consumed = std::mem::replace(&mut self.consumed_binding_qq_eq, prev_consumed);
+        self.allow_binding_qq_eq_split = prev_allow;
+        Ok((res?, consumed))
     }
     fn type_inner(&mut self) -> P<TypeRef> {
         let start = self.peek().span;
@@ -38,7 +50,11 @@ impl Parser<'_> {
             self.expect(Symbol::Arrow)?;
             self.newlines();
             let result = Box::new(self.ty()?);
-            let contract = self.with_contract()?;
+            let contract = if self.allow_fn_type_with_contract {
+                self.with_contract()?
+            } else {
+                None
+            };
             return Ok(TypeRef {
                 kind: TypeKind::Function {
                     params,
@@ -175,6 +191,23 @@ impl Parser<'_> {
                     },
                     span: self.span_from(start),
                 };
+            } else if self.allow_binding_qq_eq_split && self.eat(Symbol::QuestionQuestionEq) {
+                // Only at the end of a binding type annotation expecting `=` (e.g. `let x:i32??=None;`):
+                // split longest-match `??=` into two optional layers plus the binding `=`.
+                let first = TypeRef {
+                    kind: TypeKind::Optional {
+                        ty: Box::new(value),
+                    },
+                    span: self.span_from(start),
+                };
+                value = TypeRef {
+                    kind: TypeKind::Optional {
+                        ty: Box::new(first),
+                    },
+                    span: self.span_from(start),
+                };
+                self.consumed_binding_qq_eq = true;
+                break;
             } else {
                 break;
             }
@@ -185,6 +218,16 @@ impl Parser<'_> {
         if self.peek().kind == TokenKind::Identifier && self.peek().span.start == sigil_end {
             let path = self.dotted_scope_path()?;
             Ok(Some(ScopeRef { path }))
+        } else {
+            Ok(None)
+        }
+    }
+    /// Expression-chain placement (`v@g.x`, `v@.x`): consumes at most one adjacent
+    /// placement name so `.x` always remains a member projection on `(v@g)`.
+    pub(super) fn adjacent_single_scope_ref(&mut self, sigil_end: usize) -> P<Option<ScopeRef>> {
+        if self.peek().kind == TokenKind::Identifier && self.peek().span.start == sigil_end {
+            let name = self.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Reference)?;
+            Ok(Some(ScopeRef { path: vec![name] }))
         } else {
             Ok(None)
         }
@@ -561,7 +604,11 @@ impl Parser<'_> {
                 span: self.span_from(start),
             })
         } else {
-            self.ty()
+            let saved = self.allow_fn_type_with_contract;
+            self.allow_fn_type_with_contract = false;
+            let res = self.ty();
+            self.allow_fn_type_with_contract = saved;
+            res
         }
     }
     pub(super) fn type_list(&mut self, close: Symbol) -> P<Vec<TypeRef>> {
@@ -579,6 +626,9 @@ impl Parser<'_> {
     }
     pub(super) fn type_args(&mut self) -> P<Vec<GenericArg>> {
         self.expect(Symbol::Lt)?;
+        self.type_args_after_lt()
+    }
+    pub(super) fn type_args_after_lt(&mut self) -> P<Vec<GenericArg>> {
         self.scoped(true, |p| {
             let mut args = Vec::new();
             loop {

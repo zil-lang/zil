@@ -8,10 +8,10 @@ pub type IntEntry = Entry<i64>;
 pub type IntOptional = Optional<IntEntry>;
 
 pub fn make(value: i64) -> Entry<i64> {
-    return Entry::<i64> { value: model.identity(value), weight: 2 };
+    return Entry.<i64> { value: model.identity(value), weight: 2 };
 }
 
 pub fn table() -> Table<i64> {
-    return (Entry::<i64> { value: 3, weight: 4 },
-            Entry::<i64> { value: 5, weight: 6 });
+    return (Entry.<i64> { value: 3, weight: 4 },
+            Entry.<i64> { value: 5, weight: 6 });
 }

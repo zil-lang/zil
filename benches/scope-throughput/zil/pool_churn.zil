@@ -17,7 +17,7 @@ fn main() -> i32 {
     let n_churn: i64 = 25000i64;
     let t0 = time.monotonic_ns();
 
-    var pool = Pool::<Entry>.new();
+    var pool = Pool.<Entry>.new();
     var keys: Vec<Key<@pool>> = Vec.new();
     let _ = keys.reserve(n_items);
 
@@ -43,14 +43,14 @@ fn main() -> i32 {
         rng = lcg(rng);
         let idx = i64((rng >> 16u64) % u64(n_items));
         let old_k = keys.at(idx).*;
-        match pool.remove(old_k) {
+        pool.remove(old_k) match {
             Option.Some(e) => {
                 removed_sum = (removed_sum + e.a + e.b + e.c) % 1000000007i64;
                 // Stale key must return None
-                match pool.get(old_k) {
+                pool.get(old_k) match {
                     Option.Some(_) => { return 1; }
                     Option.None() => { stale_none += 1i64; }
-                }
+                };
                 let new_k = pool.put(Entry {
                     id: idx,
                     a: i * 7i64 + 3i64,
@@ -60,7 +60,7 @@ fn main() -> i32 {
                 keys.at_mut(idx).* = new_k;
             }
             Option.None() => { return 2; }
-        }
+        };
         i += 1i64;
     }
 
@@ -69,12 +69,12 @@ fn main() -> i32 {
     i = 0i64;
     while i < n_items {
         let k = keys.at(i).*;
-        match pool.get(k) {
+        pool.get(k) match {
             Option.Some(e) => {
                 live_sum = (live_sum + e.a + e.b + e.c) % 1000000007i64;
             }
             Option.None() => { return 3; }
-        }
+        };
         i += 1i64;
     }
 

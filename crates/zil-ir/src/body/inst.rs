@@ -127,6 +127,13 @@ pub enum Rvalue {
         mutability: Mutability,
         place: Place,
     },
+    /// Ghost two-phase receiver/callee reservation on `place`: keeps receiver
+    /// identity pinned across argument evaluation without prematurely activating
+    /// an exclusive borrow, and is never dereferenced or escaped.
+    Reserve {
+        region: Region,
+        place: Place,
+    },
     /// Borrow a slice (`&place[start..end]` / `&mut place[start..end]`) of an
     /// array or slice place.
     SliceRef {
@@ -944,10 +951,14 @@ pub struct ForeignDecl {
 pub struct ReturnSummary {
     /// If this function is the body of a closure, its `ClosureId`.
     pub closure: Option<ClosureId>,
+    /// Capture forwarded exclusively to a direct method as its receiver.
+    pub forwarded_receiver: Option<(u32, FnId)>,
     /// Parameter indices (`0..64`) that may flow into the return value.
     pub param_mask: u64,
     /// Closure capture indices (`0..64`) that may flow into the return value.
     pub capture_mask: u64,
+    /// Pairs of (pool, key) captures whose instance equality is required at construction.
+    pub pool_capture_pairs: Vec<(u32, u32)>,
     /// When the return value is a closure whose capture fields have known
     /// parameter origins, per-field parameter masks (`field_idx -> param_mask`).
     pub ret_field_param_masks: Vec<u64>,

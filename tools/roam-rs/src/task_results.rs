@@ -167,10 +167,10 @@ pub fn source(program: &Value, fault: bool) -> Result<String, String> {
         Exit::Ready | Exit::AllocationError => format!(
             r#"
     {prefix_use}
-    unsafe{{roam_task_emit(65);}}
+    trust{{roam_task_emit(65);}}
     yield_now();
     let observed=scratch.*;
-    unsafe{{roam_task_emit(66);}}
+    trust{{roam_task_emit(66);}}
     return {result};
 "#
         ),
@@ -179,19 +179,19 @@ pub fn source(program: &Value, fault: bool) -> Result<String, String> {
     {prefix_use}
     let _p=pin.get();
     if is_cancelled() {{ return {result}; }}
-    unsafe{{roam_task_emit(65);}}
+    trust{{roam_task_emit(65);}}
     yield_now();
-    unsafe{{roam_task_emit(66);}}
+    trust{{roam_task_emit(66);}}
     return {result};
 "#
         ),
         Exit::CancelAfterPending => format!(
             r#"
     {prefix_use}
-    unsafe{{roam_task_emit(65);}}
+    trust{{roam_task_emit(65);}}
     entered.fire();
     hold.wait();
-    unsafe{{roam_task_emit(66);}}
+    trust{{roam_task_emit(66);}}
     return {result};
 "#
         ),
@@ -223,13 +223,13 @@ pub fn source(program: &Value, fault: bool) -> Result<String, String> {
             r#"
     var observed=0;
     s:{{
-        unsafe{{roam_task_mark(1);}}
+        trust{{roam_task_mark(1);}}
         let owner={task_expr};
         {write}
         let ptr_res=owner.wait();
         observed=ptr_res.*;
     }}
-    unsafe{{roam_task_mark(2);}}
+    trust{{roam_task_mark(2);}}
     scratch_parent.*=10;
     let released=scratch_parent.*;
     q.*=43;
@@ -247,7 +247,7 @@ pub fn source(program: &Value, fault: bool) -> Result<String, String> {
             return 92;
         }}
         Option.None()=>{{
-            unsafe{{roam_task_mark(3);}}
+            trust{{roam_task_mark(3);}}
         }}
     }};
     {failed}
@@ -259,11 +259,11 @@ pub fn source(program: &Value, fault: bool) -> Result<String, String> {
                 r#"
     let pin=Cell.new(0);
     s:{{
-        unsafe{{roam_task_mark(1);}}
+        trust{{roam_task_mark(1);}}
         let owner={task_expr};
         let _=owner.cancel();
     }}
-    unsafe{{roam_task_mark(2);}}
+    trust{{roam_task_mark(2);}}
     {released}
 "#
             )
@@ -275,12 +275,12 @@ pub fn source(program: &Value, fault: bool) -> Result<String, String> {
     let entered=task.Signal.new();
     let hold=task.Signal.new();
     s:{{
-        unsafe{{roam_task_mark(1);}}
+        trust{{roam_task_mark(1);}}
         let owner={task_expr};
         entered.wait();
         let _=owner.cancel();
     }}
-    unsafe{{roam_task_mark(2);}}
+    trust{{roam_task_mark(2);}}
     {released}
 "#
             )

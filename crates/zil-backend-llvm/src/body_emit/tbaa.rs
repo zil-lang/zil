@@ -582,6 +582,7 @@ pub(super) fn eligible_noalias_params(module: &Module, func: &Function) -> Vec<b
                     | Rvalue::StaticUtf(_) => return flags,
                     Rvalue::Use(_)
                     | Rvalue::Ref { .. }
+                    | Rvalue::Reserve { .. }
                     | Rvalue::SliceRef { .. }
                     | Rvalue::Aggregate { .. }
                     | Rvalue::ErrorUnion { .. }

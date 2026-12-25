@@ -16,7 +16,7 @@ fn main()->i32 {
         }
     };
     let query=string.empty();
-    unsafe{probe_fail_next();}
+    trust{probe_fail_next();}
     string_map.remove(map~,query^) match {
         .ok(_)=>{return 4;},.err(_)=>{}
     };

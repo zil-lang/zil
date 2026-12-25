@@ -151,7 +151,7 @@ fn make_session<@a, @b>(reader: i32^a, writer: i32~b) -> Session<@a, @b> {
     let _ = bytes.reserve(4);
     bytes.push(1u8);
     bytes.push(2u8);
-    return Session::<@a, @b> {
+    return Session.<@a, @b> {
         bytes: bytes,
         reader: reader,
         writer: writer,
@@ -163,7 +163,7 @@ fn main() -> i32 {
     var x: i32 = 10;
     let y: i32 = 7;
     let z: i32 = 3;
-    var p = Pair::<@_, @_> { first: x^, second: y^ };
+    var p = Pair.<@_, @_> { first: x^, second: y^ };
     p.first = z^;
     // `x` is no longer borrowed by `p`, while `p.second` still borrows `y`.
     x += 5;
@@ -213,7 +213,7 @@ struct Pair<@a, @b> {
 
 fn bad<@a>(ext: i32^a) -> Pair<@a, @a> {
     let local_val: i32 = 99;
-    let p = Pair::<@_, @_> { first: ext, second: local_val^ };
+    let p = Pair.<@_, @_> { first: ext, second: local_val^ };
     return p;
 }
 
@@ -241,7 +241,7 @@ fn main() -> i32 {
     var x: i32 = 10;
     var y: i32 = 20;
     let z: i32 = 30;
-    var p = Pair::<@_, @_> { first: x^, second: y^ };
+    var p = Pair.<@_, @_> { first: x^, second: y^ };
     p.first = z^;
     y += 1;
     return p.first.* + p.second.*;
@@ -978,7 +978,7 @@ struct Token {
 }
 impl Drop for Token {
     fn drop(self~) {
-        unsafe { putchar(self.tag); }
+        trust { putchar(self.tag); }
     }
 }
 struct Holder {
@@ -1503,7 +1503,7 @@ struct Token {
 }
 impl Drop for Token {
     fn drop(self~) {
-        unsafe { putchar(self.tag); }
+        trust { putchar(self.tag); }
     }
 }
 struct Holder {
@@ -1554,7 +1554,7 @@ struct Token {
 }
 impl Drop for Token {
     fn drop(self~) {
-        unsafe { putchar(self.tag); }
+        trust { putchar(self.tag); }
     }
 }
 enum Slot {
@@ -1606,7 +1606,7 @@ struct Token {
 }
 impl Drop for Token {
     fn drop(self~) {
-        unsafe { putchar(self.tag); }
+        trust { putchar(self.tag); }
     }
 }
 struct Holder {
@@ -1755,7 +1755,7 @@ struct Token {
 }
 impl Drop for Token {
     fn drop(self~) {
-        unsafe { putchar(self.tag); }
+        trust { putchar(self.tag); }
     }
 }
 struct Holder {

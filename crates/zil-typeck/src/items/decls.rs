@@ -478,6 +478,8 @@ pub(super) fn collect_adt_methods<'a>(
                 );
                 let result_scope_param =
                     detect_result_scope_param(&params, result, implicit_result_scope, types);
+                let requires_trust = contract_has_trust(f.with_contract.as_ref());
+                let sync_only = contract_has_sync(f.with_contract.as_ref());
                 items.fns.push(FnDecl {
                     module: mid,
                     name: format!("{adt_name}::{}", f.name),
@@ -491,6 +493,8 @@ pub(super) fn collect_adt_methods<'a>(
                     role: FnRoleSpec::Normal,
                     resume_mode: zil_ir::body::ResumeMode::Local,
                     state_contracts,
+                    requires_trust,
+                    sync_only,
                     result_scope_param,
                     placing_scope_params: Vec::new(),
                     task_scope_params: Vec::new(),
@@ -568,7 +572,7 @@ pub(crate) fn is_stable_addr(ty: Ty, types: &Types, adts: &[AdtDecl]) -> bool {
         | TyData::ScopePtr { .. }
         | TyData::RawPtr { .. }
         | TyData::ErrorUnion { .. }
-        | TyData::Union(_)
+        | TyData::Union { .. }
         | TyData::FnPtr { .. }
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
@@ -858,6 +862,7 @@ pub(super) fn resolve_with_contract(
                         state_contracts.push(StateContractClause::SyncOnly);
                     }
                 }
+                ast::ContractItem::Trust(_) => {}
                 ast::ContractItem::Access(access) => match &access.scope {
                     ast::AccessTarget::SelfReceiver => {
                         saw_self_contract = true;
@@ -1133,6 +1138,8 @@ pub(super) fn collect_fn<'a>(
     let result = raw_result;
     let result_scope_param =
         detect_result_scope_param(&params, result, implicit_result_scope, types);
+    let requires_trust = contract_has_trust(f.with_contract.as_ref());
+    let sync_only = contract_has_sync(f.with_contract.as_ref());
     FnDecl {
         module: mid,
         name: qualify(&modules[mid.0 as usize].path, &f.name),
@@ -1146,12 +1153,30 @@ pub(super) fn collect_fn<'a>(
         role: FnRoleSpec::Normal,
         resume_mode,
         state_contracts,
+        requires_trust,
+        sync_only,
         result_scope_param,
         placing_scope_params: Vec::new(),
         task_scope_params: Vec::new(),
         must_use: parse_must_use_attr(attrs, diags),
         ast: f,
     }
+}
+
+pub(super) fn contract_has_trust(with_contract: Option<&ast::Contract>) -> bool {
+    with_contract.is_some_and(|c| {
+        c.items
+            .iter()
+            .any(|it| matches!(it, ast::ContractItem::Trust(_)))
+    })
+}
+
+pub(super) fn contract_has_sync(with_contract: Option<&ast::Contract>) -> bool {
+    with_contract.is_some_and(|c| {
+        c.items
+            .iter()
+            .any(|it| matches!(it, ast::ContractItem::Sync(_)))
+    })
 }
 
 pub(super) fn is_c_abi_param(ty: Ty, types: &Types) -> bool {
@@ -1181,6 +1206,7 @@ pub(super) fn is_c_abi_param(ty: Ty, types: &Types) -> bool {
 pub(super) fn collect_foreign(
     mid: ModIdx,
     abi: &str,
+    trusted: bool,
     attrs: &[ast::Attribute],
     f: &ast::Function,
     span: Span,
@@ -1264,6 +1290,7 @@ pub(super) fn collect_foreign(
             "extern \"C\" return type is outside the C value ABI",
         ));
     }
+    let requires_trust = contract_has_trust(f.with_contract.as_ref());
     ForeignDeclInfo {
         name: f.name.clone(),
         symbol: f.name.clone(),
@@ -1272,6 +1299,8 @@ pub(super) fn collect_foreign(
         callback_role: None,
         thread_async_driver_transfer: false,
         result,
+        trusted,
+        requires_trust,
         must_use: parse_must_use_attr(attrs, diags),
         span,
     }

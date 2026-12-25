@@ -393,7 +393,7 @@ pub(super) fn hash_canonical_ty(
                 hash_canonical_ty(types, items, *e, h, next);
             }
         }
-        TyData::Union(elems) => {
+        TyData::Union { members: elems, .. } => {
             h.update(&[8]);
             h.update(&(elems.len() as u32).to_le_bytes());
             for e in elems {
@@ -559,8 +559,13 @@ pub(super) fn hash_canonical_ty(
             hash_canonical_ty(types, items, *err, h, next);
             hash_canonical_ty(types, items, *ok, h, next);
         }
-        TyData::FnPtr { params, result } => {
-            h.update(&[16]);
+        TyData::FnPtr {
+            params,
+            result,
+            requires_trust,
+            sync_only,
+        } => {
+            h.update(&[16, u8::from(*requires_trust), u8::from(*sync_only)]);
             h.update(&(params.len() as u32).to_le_bytes());
             for p in params {
                 hash_canonical_ty(types, items, *p, h, next);
@@ -793,7 +798,7 @@ pub(super) fn format_mono_ty(
             }
             out.push(')');
         }
-        TyData::Union(elems) => {
+        TyData::Union { members: elems, .. } => {
             out.push_str("union(");
             for (i, e) in elems.iter().enumerate() {
                 if i > 0 {
@@ -926,7 +931,12 @@ pub(super) fn format_mono_ty(
             format_mono_ty(types, items, *ok, out, depth + 1, max_depth);
             out.push(')');
         }
-        TyData::FnPtr { params, result } => {
+        TyData::FnPtr {
+            params,
+            result,
+            requires_trust,
+            sync_only,
+        } => {
             out.push_str("fn(");
             for (i, p) in params.iter().enumerate() {
                 if i > 0 {
@@ -936,6 +946,18 @@ pub(super) fn format_mono_ty(
             }
             out.push_str(")->");
             format_mono_ty(types, items, *result, out, depth + 1, max_depth);
+            if *sync_only || *requires_trust {
+                out.push_str(" with ");
+                if *sync_only {
+                    out.push_str("sync");
+                    if *requires_trust {
+                        out.push(',');
+                    }
+                }
+                if *requires_trust {
+                    out.push_str("trust");
+                }
+            }
         }
         TyData::Closure {
             owner,

@@ -9,7 +9,7 @@ use crate::syntax_table::{NodeForm, surface};
 use crate::token::{Symbol, Token, TokenKind};
 use std::cell::RefCell;
 use std::collections::HashSet;
-use zil_base::{CompileResult, Limits, SourceUnit, Span};
+use zil_base::{CompileResult, Diagnostic, Limits, Phase, SourceUnit, Span};
 
 /// Migrate a ZIL 1.5 / 0.9 source unit into ZIL 0.10 surface syntax using the
 /// parser AST and `crate::syntax_table`.
@@ -47,7 +47,8 @@ fn verify_migrated_source(
 fn migrate_with_09_parser(
     source: &SourceUnit,
     limits: &Limits,
-    rewrite_break_labels: bool,
+    migrate_09: bool,
+    explicit_from_09: bool,
 ) -> CompileResult<String> {
     let parsed = crate::parse_for_09_migrate(source, limits);
     if !parsed.is_ok() {
@@ -57,10 +58,15 @@ fn migrate_with_09_parser(
     let migrator = Migrator::new(
         &source.text,
         lex_code_tokens(source, limits),
+        migrate_09,
+        explicit_from_09,
         true,
-        rewrite_break_labels,
     );
     migrator.collect_module(&parsed.module, &mut edits);
+    let diags = migrator.diagnostics.into_inner();
+    if !diags.is_empty() {
+        return Err(diags);
+    }
     let out = apply_edits(&source.text, 0, source.text.len(), &edits);
     verify_migrated_source(source, out, limits)
 }
@@ -69,16 +75,38 @@ pub fn migrate_15_to_20_with_limits(source: &SourceUnit, limits: &Limits) -> Com
     let parsed = crate::parse_with_limits(source, limits);
     if parsed.is_ok() {
         let mut edits = Vec::new();
-        let migrator = Migrator::new(&source.text, lex_code_tokens(source, limits), false, false);
+        let migrator = Migrator::new(
+            &source.text,
+            lex_code_tokens(source, limits),
+            false,
+            false,
+            false,
+        );
         migrator.collect_module(&parsed.module, &mut edits);
+        let diags = migrator.diagnostics.into_inner();
+        if !diags.is_empty() {
+            return Err(diags);
+        }
         let out = apply_edits(&source.text, 0, source.text.len(), &edits);
         if out == source.text {
             return Ok(out);
         }
         return verify_migrated_source(source, out, limits);
     }
-    match migrate_with_09_parser(source, limits, false) {
+    // First attempt unambiguous legacy upgrades (`unsafe` -> `trust`, `::<T>` -> `.<T>`,
+    // `x?` -> `x!`, `FnMut`/`FnOnce`, prefix `match`, etc.) without mutating valid 0.10
+    // block tail expressions or `Fn(...)` consuming callables. Any bare `None`/`Some`
+    // ambiguity detected in legacy-parsed input MUST fail closed without modifying the file.
+    match migrate_with_09_parser(source, limits, false, false) {
+        Ok(out) => return Ok(out),
+        Err(diags) if diags.iter().any(|d| d.code == "E-FIX-AMBIGUOUS-NONE") => {
+            return Err(diags);
+        }
+        Err(_) => {}
+    }
+    match migrate_with_09_parser(source, limits, true, false) {
         Ok(out) => Ok(out),
+        Err(diags) if diags.iter().any(|d| d.code == "E-FIX-AMBIGUOUS-NONE") => Err(diags),
         Err(_) => Err(parsed.diagnostics),
     }
 }
@@ -96,7 +124,7 @@ pub fn migrate_from_zero_nine_with_limits(
     source: &SourceUnit,
     limits: &Limits,
 ) -> CompileResult<String> {
-    migrate_with_09_parser(source, limits, true)
+    migrate_with_09_parser(source, limits, true, true)
 }
 
 #[derive(Clone, Debug)]
@@ -150,8 +178,10 @@ struct Migrator<'a> {
     tokens: Vec<Token>,
     migrate_09: bool,
     rewrite_break_labels: bool,
+    check_legacy_none: bool,
     value_scopes: RefCell<Vec<HashSet<String>>>,
     type_scopes: RefCell<Vec<HashSet<String>>>,
+    diagnostics: RefCell<Vec<Diagnostic>>,
 }
 
 fn collect_pattern_bindings(pat: &Pattern, out: &mut HashSet<String>) {
@@ -214,12 +244,13 @@ fn collect_module_item_decls(
             ItemKind::Extern { function, .. } => {
                 vals.insert(function.name.clone());
             }
+            ItemKind::Const(c) => {
+                vals.insert(c.name.clone());
+            }
             ItemKind::Aggregate(a) => {
-                vals.insert(a.name.clone());
                 tys.insert(a.name.clone());
             }
             ItemKind::Enum(e) => {
-                vals.insert(e.name.clone());
                 tys.insert(e.name.clone());
             }
             ItemKind::Trait(t) => {
@@ -228,10 +259,6 @@ fn collect_module_item_decls(
             ItemKind::TypeAlias(ta) => {
                 tys.insert(ta.name.clone());
             }
-            ItemKind::Const(c) => {
-                vals.insert(c.name.clone());
-            }
-            ItemKind::Impl(_) => {}
             ItemKind::Meta(MetaItem::If {
                 then_items,
                 else_items,
@@ -240,23 +267,33 @@ fn collect_module_item_decls(
                 collect_module_item_decls(then_items, vals, tys);
                 collect_module_item_decls(else_items, vals, tys);
             }
-            ItemKind::Meta(MetaItem::For { items: inner, .. }) => {
-                collect_module_item_decls(inner, vals, tys);
+            ItemKind::Meta(MetaItem::For { items, .. }) => {
+                collect_module_item_decls(items, vals, tys);
             }
-            ItemKind::Meta(MetaItem::Emit(_)) => {}
+            ItemKind::Impl(_)
+            | ItemKind::Meta(MetaItem::Emit(_) | MetaItem::Spec { .. } | MetaItem::Proof { .. }) => {
+            }
         }
     }
 }
 
 impl<'a> Migrator<'a> {
-    fn new(src: &'a str, tokens: Vec<Token>, migrate_09: bool, rewrite_break_labels: bool) -> Self {
+    fn new(
+        src: &'a str,
+        tokens: Vec<Token>,
+        migrate_09: bool,
+        rewrite_break_labels: bool,
+        check_legacy_none: bool,
+    ) -> Self {
         Self {
             src,
             tokens,
             migrate_09,
             rewrite_break_labels,
+            check_legacy_none,
             value_scopes: RefCell::new(Vec::new()),
             type_scopes: RefCell::new(Vec::new()),
+            diagnostics: RefCell::new(Vec::new()),
         }
     }
 
@@ -265,7 +302,7 @@ impl<'a> Migrator<'a> {
             .borrow()
             .iter()
             .rev()
-            .any(|frame| frame.contains(name))
+            .any(|s| s.contains(name))
     }
 
     fn is_type_bound(&self, name: &str) -> bool {
@@ -273,7 +310,7 @@ impl<'a> Migrator<'a> {
             .borrow()
             .iter()
             .rev()
-            .any(|frame| frame.contains(name))
+            .any(|s| s.contains(name))
     }
 
     fn with_scopes<R>(
@@ -293,6 +330,19 @@ impl<'a> Migrator<'a> {
     fn bind_value_in_top_scope(&self, pat: &Pattern) {
         if let Some(top) = self.value_scopes.borrow_mut().last_mut() {
             collect_pattern_bindings(pat, top);
+        }
+    }
+
+    fn check_from_09_prelude_decl(&self, name: &str, span: Span, what: &str) {
+        if self.check_legacy_none && (name == "None" || name == "Some") {
+            self.diagnostics.borrow_mut().push(Diagnostic::error(
+                Phase::Parse,
+                "E-FIX-AMBIGUOUS-NONE",
+                Some(span),
+                format!(
+                    "{what} `{name}` conflicts with pre-imported `Option.{name}` in ZIL 0.10; rename it or qualify `Option.{name}` explicitly to avoid silent semantic change"
+                ),
+            ));
         }
     }
 
@@ -385,18 +435,28 @@ impl<'a> Migrator<'a> {
     }
 
     fn collect_item(&self, item: &Item, edits: &mut Vec<Edit>) {
+        self.collect_item_in(item, false, edits);
+    }
+
+    fn collect_item_in(&self, item: &Item, is_member: bool, edits: &mut Vec<Edit>) {
         for attr in &item.attributes {
             for arg in &attr.arguments {
                 self.collect_expr(arg, edits);
             }
         }
         match &item.kind {
-            ItemKind::Import(_) => {
+            ItemKind::Import(imp) => {
+                if let Some(name) = imp.alias.as_ref().or_else(|| imp.path.last()) {
+                    self.check_from_09_prelude_decl(name, item.span, "import");
+                }
                 if self.migrate_09 {
                     self.ensure_semi(item.span, edits);
                 }
             }
             ItemKind::Function(f) => {
+                if !is_member {
+                    self.check_from_09_prelude_decl(&f.name, f.span, "function");
+                }
                 self.collect_fn(f, edits);
                 if self.migrate_09
                     && matches!(
@@ -408,6 +468,7 @@ impl<'a> Migrator<'a> {
                 }
             }
             ItemKind::Aggregate(a) => {
+                self.check_from_09_prelude_decl(&a.name, item.span, "type");
                 let mut vals = HashSet::new();
                 let mut tys = HashSet::new();
                 collect_generic_bindings(&a.generics, &mut vals, &mut tys);
@@ -420,11 +481,12 @@ impl<'a> Migrator<'a> {
                         }
                     }
                     for m in &a.methods {
-                        self.collect_item(m, edits);
+                        self.collect_item_in(m, true, edits);
                     }
                 });
             }
             ItemKind::Enum(e) => {
+                self.check_from_09_prelude_decl(&e.name, item.span, "enum");
                 let mut vals = HashSet::new();
                 let mut tys = HashSet::new();
                 collect_generic_bindings(&e.generics, &mut vals, &mut tys);
@@ -459,6 +521,7 @@ impl<'a> Migrator<'a> {
                 });
             }
             ItemKind::Trait(t) => {
+                self.check_from_09_prelude_decl(&t.name, item.span, "trait");
                 let mut vals = HashSet::new();
                 let mut tys = HashSet::new();
                 collect_generic_bindings(&t.generics, &mut vals, &mut tys);
@@ -468,7 +531,7 @@ impl<'a> Migrator<'a> {
                         self.collect_bound_ty(b, edits);
                     }
                     for m in &t.members {
-                        self.collect_item(m, edits);
+                        self.collect_item_in(m, true, edits);
                     }
                 });
             }
@@ -489,11 +552,12 @@ impl<'a> Migrator<'a> {
                         self.collect_where(w, edits);
                     }
                     for m in &i.members {
-                        self.collect_item(m, edits);
+                        self.collect_item_in(m, true, edits);
                     }
                 });
             }
             ItemKind::TypeAlias(ta) => {
+                self.check_from_09_prelude_decl(&ta.name, item.span, "type alias");
                 let mut vals = HashSet::new();
                 let mut tys = HashSet::new();
                 collect_generic_bindings(&ta.generics, &mut vals, &mut tys);
@@ -511,6 +575,7 @@ impl<'a> Migrator<'a> {
                 }
             }
             ItemKind::Const(c) => {
+                self.check_from_09_prelude_decl(&c.name, item.span, "const");
                 if let Some(t) = &c.ty {
                     self.collect_ty(t, edits);
                 }
@@ -522,6 +587,7 @@ impl<'a> Migrator<'a> {
                 }
             }
             ItemKind::Extern { function, .. } => {
+                self.check_from_09_prelude_decl(&function.name, function.span, "extern function");
                 self.collect_fn(function, edits);
                 if self.migrate_09 {
                     self.ensure_semi(item.span, edits);
@@ -555,6 +621,7 @@ impl<'a> Migrator<'a> {
                         self.ensure_semi(item.span, edits);
                     }
                 }
+                MetaItem::Spec { .. } | MetaItem::Proof { .. } => {}
             },
         }
     }
@@ -609,6 +676,7 @@ impl<'a> Migrator<'a> {
     }
 
     fn collect_param(&self, p: &Param, edits: &mut Vec<Edit>) {
+        self.check_from_09_prelude_decl(&p.name, p.span, "parameter");
         for attr in &p.attributes {
             for arg in &attr.arguments {
                 self.collect_expr(arg, edits);
@@ -679,10 +747,9 @@ impl<'a> Migrator<'a> {
         if let TypeKind::Named { path, args } = &ty.kind
             && path.len() == 1
             && args.is_empty()
-            && !self.is_type_bound(path[0].as_str())
         {
             match path[0].as_str() {
-                "Transfer" => {
+                "Transfer" if !self.is_type_bound("Transfer") => {
                     edits.push(Edit {
                         start: ty.span.start,
                         end: ty.span.end,
@@ -690,7 +757,7 @@ impl<'a> Migrator<'a> {
                     });
                     return;
                 }
-                "Sync" => {
+                "Sync" if !self.is_type_bound("Sync") => {
                     edits.push(Edit {
                         start: ty.span.start,
                         end: ty.span.end,
@@ -725,7 +792,35 @@ impl<'a> Migrator<'a> {
                 self.collect_expr(value, edits);
             }
             DynBindingKind::Method { arguments, .. } => {
+                self.rewrite_legacy_turbofish(b.span.start, b.span.end, edits);
                 self.collect_generic_args(arguments, edits);
+            }
+        }
+    }
+
+    fn rewrite_legacy_turbofish(&self, start: usize, end: usize, edits: &mut Vec<Edit>) {
+        let idx = self.tokens.partition_point(|t| t.span.start < start);
+        for tok in &self.tokens[idx..] {
+            if tok.span.start >= end {
+                break;
+            }
+            if tok.kind == TokenKind::Symbol(Symbol::ColonColon) {
+                // Only rewrite `::<` (or `:: <`), never unrelated tokens.
+                let next_idx = self.tokens.partition_point(|t| t.span.start < tok.span.end);
+                if let Some(next) = self.tokens.get(next_idx)
+                    && next.kind == TokenKind::Symbol(Symbol::Lt)
+                {
+                    // Collapse any space between `::` and `<` so `.` and `<` form `.<`.
+                    edits.push(Edit {
+                        start: tok.span.start,
+                        end: next.span.start,
+                        replacement: ".".to_owned(),
+                    });
+                }
+                break;
+            }
+            if tok.kind == TokenKind::Symbol(Symbol::DotLt) {
+                break;
             }
         }
     }
@@ -736,14 +831,30 @@ impl<'a> Migrator<'a> {
             self.collect_generic_args(args, edits);
             return;
         }
-        // Rewrite `'a` lifetime actuals inside `<...>` to `@a` by locating the
-        // `<` after the path and rebuilding the argument list cleanly from AST nodes.
-        let slice = self.slice(span);
-        let Some(lt_rel) = slice.find('<') else {
+        // Only rewrite `<...>` when a legacy `'a` lifetime token actually appears inside the
+        // code token stream; modern `@a` arguments preserve all inline comments untouched.
+        let start_idx = self.tokens.partition_point(|t| t.span.start < span.start);
+        let mut lt_abs = None;
+        let mut has_legacy_quote = false;
+        for tok in &self.tokens[start_idx..] {
+            if tok.span.start >= span.end {
+                break;
+            }
+            if lt_abs.is_none() && tok.kind == TokenKind::Symbol(Symbol::Lt) {
+                lt_abs = Some(tok.span.start);
+                continue;
+            }
+            if lt_abs.is_some()
+                && !matches!(tok.kind, TokenKind::Char | TokenKind::ByteChar)
+                && self.slice(tok.span).starts_with('\'')
+            {
+                has_legacy_quote = true;
+            }
+        }
+        let Some(lt_abs) = lt_abs.filter(|_| has_legacy_quote) else {
             self.collect_generic_args(args, edits);
             return;
         };
-        let lt_abs = span.start + lt_rel;
         let mut parts = Vec::with_capacity(args.len());
         for a in args {
             match a {
@@ -926,31 +1037,30 @@ impl<'a> Migrator<'a> {
                 params,
                 result,
             } => {
-                if self.migrate_09 {
-                    let raw = self.slice(ty.span);
-                    if raw.starts_with("FnMut") {
-                        edits.push(Edit {
-                            start: ty.span.start,
-                            end: ty.span.start + 5,
-                            replacement: surface(NodeForm::CallableExclusive).to_owned(),
-                        });
-                    } else if raw.starts_with("FnOnce") {
-                        edits.push(Edit {
-                            start: ty.span.start,
-                            end: ty.span.start + 6,
-                            replacement: surface(NodeForm::CallableOnce).to_owned(),
-                        });
-                    } else if *mode == CallableMode::Shared
-                        && raw.starts_with("Fn")
-                        && !raw[2..].starts_with('^')
-                        && !raw[2..].starts_with('~')
-                    {
-                        edits.push(Edit {
-                            start: ty.span.start,
-                            end: ty.span.start + 2,
-                            replacement: surface(NodeForm::CallableShared).to_owned(),
-                        });
-                    }
+                let raw = self.slice(ty.span);
+                if raw.starts_with("FnMut") {
+                    edits.push(Edit {
+                        start: ty.span.start,
+                        end: ty.span.start + 5,
+                        replacement: surface(NodeForm::CallableExclusive).to_owned(),
+                    });
+                } else if raw.starts_with("FnOnce") {
+                    edits.push(Edit {
+                        start: ty.span.start,
+                        end: ty.span.start + 6,
+                        replacement: surface(NodeForm::CallableOnce).to_owned(),
+                    });
+                } else if self.rewrite_break_labels
+                    && *mode == CallableMode::Shared
+                    && raw.starts_with("Fn")
+                    && !raw[2..].starts_with('^')
+                    && !raw[2..].starts_with('~')
+                {
+                    edits.push(Edit {
+                        start: ty.span.start,
+                        end: ty.span.start + 2,
+                        replacement: surface(NodeForm::CallableShared).to_owned(),
+                    });
                 }
                 for p in params {
                     self.collect_ty(p, edits);
@@ -1103,16 +1213,21 @@ impl<'a> Migrator<'a> {
                 }
             }
             StmtKind::XorAssign { target, value } => {
-                let between = &self.src[target.span.end..value.span.start];
-                if let Some(pos) = between.find("^=")
-                    && !between[..pos].ends_with('|')
-                {
-                    let abs = target.span.end + pos;
-                    edits.push(Edit {
-                        start: abs,
-                        end: abs + 2,
-                        replacement: surface(NodeForm::XorAssign).to_owned(),
-                    });
+                let start_idx = self
+                    .tokens
+                    .partition_point(|t| t.span.start < target.span.end);
+                for tok in &self.tokens[start_idx..] {
+                    if tok.span.end > value.span.start {
+                        break;
+                    }
+                    if tok.kind == TokenKind::Symbol(Symbol::CaretEq) {
+                        edits.push(Edit {
+                            start: tok.span.start,
+                            end: tok.span.end,
+                            replacement: surface(NodeForm::XorAssign).to_owned(),
+                        });
+                        break;
+                    }
                 }
                 self.collect_expr(target, edits);
                 self.collect_expr(value, edits);
@@ -1158,7 +1273,19 @@ impl<'a> Migrator<'a> {
 
     fn collect_pattern(&self, p: &Pattern, edits: &mut Vec<Edit>) {
         match &p.kind {
-            PatternKind::Name(_) | PatternKind::Wildcard | PatternKind::Literal(_) => {}
+            PatternKind::Name(n) => {
+                if self.check_legacy_none && (n == "None" || n == "Some") {
+                    self.diagnostics.borrow_mut().push(Diagnostic::error(
+                        Phase::Parse,
+                        "E-FIX-AMBIGUOUS-NONE",
+                        Some(p.span),
+                        format!(
+                            "bare pattern `{n}` in ZIL 0.9 was an irrefutable variable binding, whereas ZIL 0.10 pre-imports `Option.{n}`; rename the binding or write `Option.{n}` explicitly to avoid silent semantic change"
+                        ),
+                    ));
+                }
+            }
+            PatternKind::Wildcard | PatternKind::Literal(_) => {}
             PatternKind::BindRef { unique, pattern } => {
                 let raw = self.slice(p.span);
                 if raw.starts_with("ref") {
@@ -1358,10 +1485,12 @@ impl<'a> Migrator<'a> {
                                 self.collect_expr(&a.value, edits);
                             }
                         }
-                        ChainStep::TypeApply { arguments, .. } => {
+                        ChainStep::TypeApply { arguments, span } => {
+                            self.rewrite_legacy_turbofish(span.start, span.end, edits);
                             self.collect_generic_args(arguments, edits);
                         }
                         ChainStep::Member { .. }
+                        | ChainStep::NumericCast { .. }
                         | ChainStep::Propagate { .. }
                         | ChainStep::Deref { .. }
                         | ChainStep::Borrow { .. }
@@ -1375,16 +1504,21 @@ impl<'a> Migrator<'a> {
                 self.collect_expr_in(else_expr, true, edits);
             }
             ExprKind::Xor { left, right } => {
-                let between = &self.src[left.span.end..right.span.start];
-                if let Some(pos) = between.find('^')
-                    && !between[..pos].ends_with('|')
-                {
-                    let abs = left.span.end + pos;
-                    edits.push(Edit {
-                        start: abs,
-                        end: abs + 1,
-                        replacement: surface(NodeForm::Xor).to_owned(),
-                    });
+                let start_idx = self
+                    .tokens
+                    .partition_point(|t| t.span.start < left.span.end);
+                for tok in &self.tokens[start_idx..] {
+                    if tok.span.end > right.span.start {
+                        break;
+                    }
+                    if tok.kind == TokenKind::Symbol(Symbol::Caret) {
+                        edits.push(Edit {
+                            start: tok.span.start,
+                            end: tok.span.end,
+                            replacement: surface(NodeForm::Xor).to_owned(),
+                        });
+                        break;
+                    }
                 }
                 self.collect_expr_in(left, true, edits);
                 self.collect_expr_in(right, true, edits);
@@ -1473,8 +1607,10 @@ impl<'a> Migrator<'a> {
                 }
             }
             ExprKind::Member { object, .. } => self.collect_expr_in(object, true, edits),
+            ExprKind::NumericCast { expr, .. } => self.collect_expr_in(expr, true, edits),
             ExprKind::TypeApply { callee, arguments } => {
                 self.collect_expr_in(callee, true, edits);
+                self.rewrite_legacy_turbofish(callee.span.end, e.span.end, edits);
                 if !arguments.is_empty() {
                     self.rewrite_generic_arg_list(e.span, arguments, edits);
                 }
@@ -1520,7 +1656,9 @@ impl<'a> Migrator<'a> {
                 self.collect_expr_in(object, true, edits);
                 self.collect_expr(index, edits);
             }
-            ExprKind::Slice { object, start, end } => {
+            ExprKind::Slice {
+                object, start, end, ..
+            } => {
                 self.collect_expr_in(object, true, edits);
                 if let Some(s) = start {
                     self.collect_expr(s, edits);
@@ -1528,6 +1666,10 @@ impl<'a> Migrator<'a> {
                 if let Some(en) = end {
                     self.collect_expr(en, edits);
                 }
+            }
+            ExprKind::ArrayRepeat { value, length } => {
+                self.collect_expr(value, edits);
+                self.collect_expr(length, edits);
             }
             ExprKind::Record { ty, base, fields } => {
                 if ty.is_none() && self.migrate_09 && self.slice(e.span).starts_with('{') {
@@ -1557,6 +1699,7 @@ impl<'a> Migrator<'a> {
             } => {
                 let mut vals = HashSet::new();
                 for p in params {
+                    self.check_from_09_prelude_decl(&p.name, p.span, "closure parameter");
                     if let Some(t) = &p.ty {
                         self.collect_ty(t, edits);
                     }
@@ -1616,9 +1759,18 @@ impl<'a> Migrator<'a> {
             | ExprKind::Merge { body, .. }
             | ExprKind::Block { block: body, .. }
             | ExprKind::MetaBlock { block: body, .. }
-            | ExprKind::Unsafe(body)
             | ExprKind::SyncBlock { block: body }
             | ExprKind::SerialBlock { body, .. } => self.collect_block(body, edits),
+            ExprKind::Unsafe(body) => {
+                if self.slice(e.span).starts_with("unsafe") {
+                    edits.push(Edit {
+                        start: e.span.start,
+                        end: e.span.start + "unsafe".len(),
+                        replacement: "trust".to_owned(),
+                    });
+                }
+                self.collect_block(body, edits);
+            }
             ExprKind::Go { body, .. } => match body {
                 GoBody::Expr(inner) => self.collect_expr(inner, edits),
                 GoBody::Block(b) => self.collect_block(b, edits),

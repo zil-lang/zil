@@ -202,7 +202,7 @@ fn main() -> i32 {
     let old_x = replace(x, 20);
     let taken_x = take(x);
 
-    var opt: i32? = Option::<i32>.Some(9);
+    var opt: i32? = Option.<i32>.Some(9);
     let old_opt = take(opt);
     let ov = old_opt ?? 0;
     let after_opt = opt ?? 1;

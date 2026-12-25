@@ -2,11 +2,11 @@ extern "C" fn getchar() -> i32;
 extern "C" fn putchar(value: i32) -> i32;
 
 pub fn read() -> i32 {
-    unsafe { return getchar(); }
+    trust { return getchar(); }
 }
 
 pub fn write(value: i32) -> i32 {
-    unsafe { return putchar(value); }
+    trust { return putchar(value); }
 }
 
 fn digits(value: i32) -> bool {

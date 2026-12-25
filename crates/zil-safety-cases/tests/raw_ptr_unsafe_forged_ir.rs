@@ -30,7 +30,7 @@ fn main() -> i32 {
     let x: i32 = 7;
     let p: i32^& = x.^&;
     var out: i32 = 0;
-    unsafe { out = p.*; }
+    trust { out = p.*; }
     return out;
 }
 "#;
@@ -52,7 +52,7 @@ fn forged_write_through_readonly_raw_ptr_inside_unsafe_is_rejected_by_checker() 
 fn main() -> i32 {
     var x: i32 = 7;
     let p: i32~& = x.~&;
-    unsafe { p.* = 9; }
+    trust { p.* = 9; }
     return x;
 }
 "#;
@@ -116,7 +116,7 @@ fn main() -> i32 {
     let arr: [i32; 2] = [1, 2];
     let p: i32^& = arr[0].^&;
     var q: i32^& = p;
-    unsafe { q = p.add(1); }
+    trust { q = p.add(1); }
     return i32(q.addr());
 }
 "#;
@@ -149,7 +149,7 @@ fn main() -> i32 {
     var x: i32 = 1;
     let p: i32^& = x.^&;
     var q: i32~& = x.~&;
-    unsafe { q = p.cast_mut(); }
+    trust { q = p.cast_mut(); }
     return i32(q.addr());
 }
 "#;
@@ -172,7 +172,7 @@ fn main() -> i32 {
     let x: i32 = 7;
     let p: i32^& = x.^&;
     var out: i32 = 0;
-    unsafe { out = p.*; }
+    trust { out = p.*; }
     return out;
 }
 "#;

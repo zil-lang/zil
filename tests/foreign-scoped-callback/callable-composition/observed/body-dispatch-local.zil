@@ -4,7 +4,7 @@ extern "C" fn composition_drop(value:i32);
 extern "C" fn composition_body(value:i32);
 extern "C" fn composition_after(value:i32);
 struct Mark{n:i32,}
-impl Drop for Mark{fn drop(self~) {unsafe{composition_drop(self.n);}}}
+impl Drop for Mark{fn drop(self~) {trust{composition_drop(self.n);}}}
 struct Event{mark:Mark,bytes:Vec<u8>,}
 enum Fault{NoMemory,}
 fn no_memory()->i32!Fault{return .err(Fault.NoMemory);}
@@ -13,7 +13,7 @@ struct Reply{mark:Mark,bytes:Vec<u8>,}
 fn reply(event:Event)->Reply{return Reply{mark:event.mark,bytes:event.bytes};}
 fn render(reply:Reply)->i32{
     let value=reply.mark.n+i32(reply.bytes.len());
-    unsafe{composition_body(value);}
+    trust{composition_body(value);}
     return value;
 }
 fn dispatch<H:Fn(Event)->Reply>(handler:H,event:Event)->Reply{return handler(event);}
@@ -34,14 +34,14 @@ fn run<F:Fn~(i32)->i32>(f:F~)->i32!Fault{
         if remaining!=7{return 102;}
         return render(result);
     };
-    unsafe{let result=c_with_callback(reg,close,f,body);if !result.0{return no_memory();};return result.1;}
+    trust{let result=c_with_callback(reg,close,f,body);if !result.0{return no_memory();};return result.1;}
 }
 fn main()->i32!Fault{
     var f=(x:i32)->i32=>x+1;
     let outcome=run(f~);
     let after=f(4);
     if after!=5{return 99;}
-    unsafe{composition_after(after);}
+    trust{composition_after(after);}
     let value=outcome!;
     if value!=4{return 103;}
     return value-4;

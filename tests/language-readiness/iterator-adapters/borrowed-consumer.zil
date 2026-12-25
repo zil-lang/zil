@@ -1,16 +1,16 @@
 import std.iter;
 extern "C" fn putchar(value:i32)->i32;
 struct Mark {code:i32,}
-impl Drop for Mark {fn drop(self~){unsafe{putchar(self.code);}}}
+impl Drop for Mark {fn drop(self~){trust{putchar(self.code);}}}
 struct Item {mark:Mark, value:i32,}
 struct Cursor {values:Vec<Item>, index:i64,}
 impl iter.LendingIterator for Cursor {
     type Item=Item;
     fn next<@a>(self:Self~a)->Option<Item^a> {
-        if self.index>=self.values.len(){return Option::<Item^a>.None();}
+        if self.index>=self.values.len(){return Option.<Item^a>.None();}
         let index=self.index;
         self.index+=1;
-        return Option::<Item^a>.Some(self.values.at(index));
+        return Option.<Item^a>.Some(self.values.at(index));
     }
 }
 fn main()->i32 {

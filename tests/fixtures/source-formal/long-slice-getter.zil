@@ -3,7 +3,7 @@ struct Provider<@a>{text:[u8]^a,}
 trait Text<@a>{fn text(self:Self^)->[u8]^a;}
 impl<@a> Text<@a> for Provider<@a>{fn text(self:Self^)->[u8]^a{return self.text;}}
 fn create<@a>(text:[u8]^a)->Box<dyn Text<@a>,Context<@a>>!DynCreateError{
-    return box_new::<dyn Text<@a>,Context<@a>>(Provider::<@a>{text:text});
+    return box_new.<dyn Text<@a>,Context<@a>>(Provider.<@a>{text:text});
 }
 fn inspect<@a>(owner:Box<dyn Text<@a>,Context<@a>>^)->i32{
     let text=owner.text();

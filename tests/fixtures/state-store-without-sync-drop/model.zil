@@ -1,7 +1,7 @@
 extern "C" fn putchar(value: i32) -> i32;
 
 pub struct Ticket { pub code: i32, }
-impl Linear for Ticket { fn abandon(self) { unsafe { putchar(self.code); } } }
+impl Linear for Ticket { fn abandon(self) { trust { putchar(self.code); } } }
 pub struct Item { ticket: Ticket, data: Vec<u8>, pub code: i32, }
 pub fn item(code: i32) -> Item {
     return Item { ticket: Ticket { code: code }, data: Vec.new(), code: code };

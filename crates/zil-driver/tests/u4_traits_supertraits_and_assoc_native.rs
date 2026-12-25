@@ -247,7 +247,7 @@ impl Mapper for Identity {
 }
 
 fn call_generic<M: Mapper>(m: M^, a: i32) -> i32 {
-    let explicit = m.pass::<i32>(a);
+    let explicit = m.pass.<i32>(a);
     let inferred = m.tag_copy(11);
     let owned = OwnedBox { val: 19 };
     let moved = m.pass(owned);
@@ -256,7 +256,7 @@ fn call_generic<M: Mapper>(m: M^, a: i32) -> i32 {
 
 fn main() -> i32 {
     let id = Identity { bias: 1 };
-    let direct_explicit = id.pass::<i32>(7);
+    let direct_explicit = id.pass.<i32>(7);
     let direct_inferred = id.pass(5);
     let from_generic = call_generic(id^, 3);
     // direct_explicit(7) + direct_inferred(5) + from_generic(3 + 11 + 19 = 33) = 45

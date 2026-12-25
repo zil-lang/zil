@@ -119,25 +119,25 @@ fn make_echo_prefix() -> Vec<u8>!protocol.ProtocolError {
 
 fn select_handler(method: [u8]^, path: [u8]^) -> Box<dyn Handler>!protocol.ProtocolError {
     if protocol.bytes_eq(method, "GET") && protocol.bytes_eq(path, "/health") {
-        box_new::<dyn Handler>(HealthHandler { version: 1 }) match {
+        box_new.<dyn Handler>(HealthHandler { version: 1 }) match {
             .ok(h) => { return h; },
             .err(_) => { return .err(protocol.ProtocolError.Allocation); }
         };
     }
     if protocol.bytes_eq(method, "GET") && protocol.bytes_eq(path, "/echo") {
         let prefix = make_echo_prefix()!;
-        box_new::<dyn Handler>(EchoHandler { prefix: prefix }) match {
+        box_new.<dyn Handler>(EchoHandler { prefix: prefix }) match {
             .ok(h) => { return h; },
             .err(_) => { return .err(protocol.ProtocolError.Allocation); }
         };
     }
     if protocol.bytes_eq(method, "POST") && protocol.bytes_eq(path, "/upper") {
-        box_new::<dyn Handler>(UpperHandler {}) match {
+        box_new.<dyn Handler>(UpperHandler {}) match {
             .ok(h) => { return h; },
             .err(_) => { return .err(protocol.ProtocolError.Allocation); }
         };
     }
-    box_new::<dyn Handler>(NotFoundHandler {}) match {
+    box_new.<dyn Handler>(NotFoundHandler {}) match {
         .ok(h) => { return h; },
         .err(_) => { return .err(protocol.ProtocolError.Allocation); }
     };

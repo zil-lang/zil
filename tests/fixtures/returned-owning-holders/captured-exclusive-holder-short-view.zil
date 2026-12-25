@@ -1,5 +1,5 @@
 struct Holder<@a>{pointer:i32~a,}
-fn hold<@a>(pointer:i32~a)->Holder<@a>{return Holder::<@a>{pointer:pointer};}
+fn hold<@a>(pointer:i32~a)->Holder<@a>{return Holder.<@a>{pointer:pointer};}
 fn make<@a>(holder:Holder<@a>~)->#Fn~()->i32^{
  var calls=0;
  return move()=>{calls+=1;return holder.pointer.*^;};

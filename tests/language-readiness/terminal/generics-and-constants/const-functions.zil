@@ -7,11 +7,11 @@ fn scalar<#N: i32>() -> i32 {
 }
 
 fn forwarded<#M: i32>() -> i32 {
-    return scalar::<M>();
+    return scalar.<M>();
 }
 
 fn result() -> i32 {
-    let a = fixed::<i32, 2>([7, 9]);
-    let b = fixed::<i32, 1>([a[0]]);
-    return b[0] + forwarded::<3>();
+    let a = fixed.<i32, 2>([7, 9]);
+    let b = fixed.<i32, 1>([a[0]]);
+    return b[0] + forwarded.<3>();
 }

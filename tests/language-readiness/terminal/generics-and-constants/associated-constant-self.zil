@@ -9,8 +9,8 @@ impl First for P { const A:i32=40; }
 fn first<T:First>()->i32 { return T.B; }
 fn second<T:Second>()->i32 { return T.B; }
 fn main()->i32 {
-    if first::<P>()!=41 { return 1; }
-    if second::<P>()!=102 { return 2; }
-    if first::<Q>()!=70 { return 3; }
+    if first.<P>()!=41 { return 1; }
+    if second.<P>()!=102 { return 2; }
+    if first.<Q>()!=70 { return 3; }
     return 0;
 }

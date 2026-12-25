@@ -138,6 +138,7 @@ fn collect_item_islands(item: &Item, out: &mut Vec<Span>) {
                 }
             }
             MetaItem::Emit(e) => collect_expr_islands(e, out),
+            MetaItem::Spec { body, .. } | MetaItem::Proof { body, .. } => out.push(body.span),
         },
         ItemKind::Import(_) | ItemKind::Enum(_) | ItemKind::TypeAlias(_) => {}
     }
@@ -214,6 +215,7 @@ fn collect_expr_islands(e: &Expr, out: &mut Vec<Span>) {
         | ExprKind::Propagate { expr: inner }
         | ExprKind::Member { object: inner, .. }
         | ExprKind::TypeApply { callee: inner, .. }
+        | ExprKind::NumericCast { expr: inner, .. }
         | ExprKind::MetaEval(inner)
         | ExprKind::MetaSplice(inner) => collect_expr_islands(inner, out),
         ExprKind::Return(Some(inner))
@@ -279,7 +281,9 @@ fn collect_expr_islands(e: &Expr, out: &mut Vec<Span>) {
                 collect_expr_islands(&a.value, out);
             }
         }
-        ExprKind::Slice { object, start, end } => {
+        ExprKind::Slice {
+            object, start, end, ..
+        } => {
             collect_expr_islands(object, out);
             if let Some(s) = start {
                 collect_expr_islands(s, out);
@@ -287,6 +291,10 @@ fn collect_expr_islands(e: &Expr, out: &mut Vec<Span>) {
             if let Some(en) = end {
                 collect_expr_islands(en, out);
             }
+        }
+        ExprKind::ArrayRepeat { value, length } => {
+            collect_expr_islands(value, out);
+            collect_expr_islands(length, out);
         }
         ExprKind::Record { ty, base, fields } => {
             if let Some(t) = ty {

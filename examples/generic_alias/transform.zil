@@ -1,8 +1,8 @@
 import facade as f;
 
 pub fn wrapped(value: i64) -> f.IntOptional {
-    if value == 0 { return f.Optional::<f.IntEntry>.None; }
-    return f.Optional::<f.IntEntry>.Some(f.make(value));
+    if value == 0 { return f.Optional.<f.IntEntry>.None; }
+    return f.Optional.<f.IntEntry>.Some(f.make(value));
 }
 
 pub fn score(value: f.IntOptional) -> i64 {

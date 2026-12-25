@@ -279,7 +279,7 @@ pub fn parse_with_attribute_context(
     }
 }
 
-pub(crate) fn parse_for_09_migrate(source: &SourceUnit, limits: &Limits) -> ParseResult {
+pub fn parse_for_09_migrate(source: &SourceUnit, limits: &Limits) -> ParseResult {
     let lexed = lexer::lex_with_limits(source, limits);
     let (module, mut diagnostics, warnings, parser_nodes, type_meta_candidate) =
         parser::module_for_09_migrate(source, &lexed.tokens, limits);

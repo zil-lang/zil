@@ -219,6 +219,12 @@ fn push_rvalue<'a>(out: &mut Vec<Access<'a>>, rvalue: &'a Rvalue) {
             PlaceAccess::Borrow(*mutability),
             OperandRole::Target,
         ),
+        Rvalue::Reserve { place, .. } => push_place(
+            out,
+            place,
+            PlaceAccess::Borrow(Mutability::Shared),
+            OperandRole::Target,
+        ),
         Rvalue::SliceRef {
             mutability,
             place,
@@ -366,6 +372,7 @@ fn rvalue_effects(rvalue: &Rvalue) -> EffectSet {
         }
         Rvalue::Use(_)
         | Rvalue::Ref { .. }
+        | Rvalue::Reserve { .. }
         | Rvalue::SliceRef { .. }
         | Rvalue::AddrOf { .. }
         | Rvalue::PtrCast { .. }
@@ -624,6 +631,14 @@ pub fn rvalue_ty(rvalue: &Rvalue, cx: &ConstraintCx<'_>) -> Result<TyId, Constra
             cx.lookup(TyKind::Ref {
                 region: *region,
                 mutability: *mutability,
+                pointee,
+            })
+        }
+        Rvalue::Reserve { region, place } => {
+            let pointee = cx.place_ty(place)?;
+            cx.lookup(TyKind::Ref {
+                region: *region,
+                mutability: Mutability::Shared,
                 pointee,
             })
         }

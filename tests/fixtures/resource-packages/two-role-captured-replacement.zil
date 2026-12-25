@@ -1,6 +1,6 @@
 extern "C" fn putchar(code:i32)->i32;
 struct R{code:i32,}
-impl Drop for R{fn drop(self~) {unsafe{putchar(self.code);}}}
+impl Drop for R{fn drop(self~) {trust{putchar(self.code);}}}
 struct P{first:R,second:R,n:i32,}
 fn dispatch<F:Fn~()->(),G:Fn~()->()>(f:F~,g:G~){
     var remaining=2;
@@ -17,4 +17,4 @@ fn work()->i32{
     dispatch(f~,g~);
     return left.n+right.n;
 }
-fn main()->i32{let n=work();unsafe{putchar(48+n/10);putchar(48+n%10);putchar(10);}return 0;}
+fn main()->i32{let n=work();trust{putchar(48+n/10);putchar(48+n%10);putchar(10);}return 0;}

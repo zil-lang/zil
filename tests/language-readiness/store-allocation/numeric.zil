@@ -52,6 +52,6 @@ fn main() -> i32 {
     items.pop() match { Option.Some(value) => { if !intact(value, 41) { return 18; } }, Option.None() => { return 19; } };
     items.pop() match { Option.Some(_) => { return 20; }, Option.None() => {} };
     if items.len() != 0 || items.capacity() != 2 { return 21; }
-    unsafe { putchar(80); putchar(79); putchar(68); putchar(10); }
+    trust { putchar(80); putchar(79); putchar(68); putchar(10); }
     return 0;
 }

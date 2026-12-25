@@ -1480,7 +1480,7 @@ fn run_case<@a>(
                     yield_now();
                 }
                 let _ = atomic_fetch_add_ordered(err_sent, 1, MemoryOrder.SeqCst);
-                return .err(ErrToken::<@a> { flag: err_drops, tag: 77i64 });
+                return .err(ErrToken.<@a> { flag: err_drops, tag: 77i64 });
             },
             () -> i64!ErrToken<@a> => {
                 defer {
@@ -1489,7 +1489,7 @@ fn run_case<@a>(
                 let sub = go {
                     let _ = atomic_fetch_add_ordered(sub_started, 1, MemoryOrder.SeqCst);
                     while atomic_load_ordered(gate_open, MemoryOrder.SeqCst) == 0 {}
-                    yield_now()
+                    yield_now();
                 };
                 sub.wait();
                 return .ok(99i64);
@@ -1498,7 +1498,7 @@ fn run_case<@a>(
         r match {
             .ok(_) => { return 10i64; },
             .err(_) => { return 20i64; },
-        }
+        };
     };
 
     // Wait until arm1's sub-task is running (holding arm1 open during drain) AND arm0 returned .err!

@@ -1,7 +1,7 @@
 import std.store;
 extern "C" fn putchar(value:i32)->i32;
 struct Token { value:i32, }
-impl Drop for Token {fn drop(self~) {unsafe{putchar(self.value);}}}
+impl Drop for Token {fn drop(self~) {trust{putchar(self.value);}}}
 struct Item {token:Token,pub id:i32,}
 fn item(id:i32)->Item{return Item{token:Token{value:65+id},id:id};}
 fn main()->i32!() {

@@ -6,7 +6,7 @@ extern "C" fn getchar() -> i32;
 
 fn main() -> i32!model.Fault {
     var count: i32 = 0;
-    unsafe { count = getchar() - 48; }
+    trust { count = getchar() - 48; }
     if count < 0 || count > 4 { return 9; }
     let items = storage.empty();
     storage.fill(items, count)!;

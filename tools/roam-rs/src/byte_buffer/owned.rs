@@ -258,7 +258,7 @@ const PRELUDE: &str = r#"
 extern "C" fn putchar(c:i32)->i32;
 extern "C" fn roam_byte_finish()->i32;
 enum Fault{Stop}
-fn emit(c:i32){unsafe{putchar(c);}}
+fn emit(c:i32){trust{putchar(c);}}
 fn digit(v:i64){if v<10{emit(i32(v+48));}else{emit(i32(v+55));}}
 fn hex(v:i64){digit(v/16);digit(v%16);}
 fn dump(b:ByteBuffer){hex(bytes_len(b));hex(bytes_capacity(b));let w=bytes_view(b);var i:i64=0;while i<w.len(){hex(i64(w[i]));i+=1;}}
@@ -463,7 +463,7 @@ pub fn source(v: &Value, mutation: bool) -> Result<String, String> {
         }
     }
     text += &format!(
-        "fn main()->i32{{let result=work();unsafe{{if roam_byte_finish()!=0{{return 92;}}}}return {};}}",
+        "fn main()->i32{{let result=work();trust{{if roam_byte_finish()!=0{{return 92;}}}}return {};}}",
         if p.early { 7 } else { 0 }
     );
     Ok(text)

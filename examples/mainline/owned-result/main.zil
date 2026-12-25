@@ -5,7 +5,7 @@ extern "C" fn getchar()->i32;
 
 fn main()->i32!model.Error {
     var command:i32=0;
-    unsafe { command=getchar(); };
+    trust { command=getchar(); };
     let mode=command-48;
     if mode<0 || mode>5 { return 9; };
     let marker=adapter.marker(factory.marker(mode))!;

@@ -170,7 +170,7 @@ pub fn build_default_sinks() -> Vec<Box<dyn EventSink>>!SchedulerError {
     if !sinks.reserve(2) {
         return .err(SchedulerError.Allocation);
     }
-    box_new::<dyn EventSink>(CounterSink { completed: 0, cancelled: 0, checksum: 0 }) match {
+    box_new.<dyn EventSink>(CounterSink { completed: 0, cancelled: 0, checksum: 0 }) match {
         .err(_) => { return .err(SchedulerError.Allocation); },
         .ok(counter) => {
             sinks.try_push(counter) match {
@@ -183,7 +183,7 @@ pub fn build_default_sinks() -> Vec<Box<dyn EventSink>>!SchedulerError {
     if !buf.reserve(128) {
         return .err(SchedulerError.Allocation);
     }
-    box_new::<dyn EventSink>(AuditLogSink { log: buf, events: 0 }) match {
+    box_new.<dyn EventSink>(AuditLogSink { log: buf, events: 0 }) match {
         .err(_) => { return .err(SchedulerError.Allocation); },
         .ok(audit) => {
             sinks.try_push(audit) match {

@@ -34,7 +34,7 @@ fn step_c(x: i32) -> i32 {
 
 fn main() -> i32 {
     var prev: i32 = 0;
-    unsafe {
+    trust {
         let _ = zil_glibc_errno_exchange(7);
         prev = zil_glibc_errno_exchange(0);
     }
@@ -97,7 +97,7 @@ fn call_twice<F: Fn~(i64) -> i64>(f: F~, x: i64) -> i64 {
 fn main() -> i32 {
     var s16: i64 = 0;
     var cb_res: i64 = 0;
-    unsafe {
+    trust {
         s16 = win64_sum16(
             1, 2, 3, 4, 5, 6, 7, 8,
             1.0f64, 2.0f64, 3.0f64, 4.0f64, 5.0f64, 6.0f64, 7.0f64, 8.0f64,
@@ -144,7 +144,7 @@ extern "C" fn sync_invoke(arg: i32) -> i64
 
 struct Tag { code: i32, }
 impl Drop for Tag {
-    fn drop(self~) { unsafe { putchar(.code); } }
+    fn drop(self~) { trust { putchar(.code); } }
 }
 
 fn main() -> i32 {
@@ -156,9 +156,9 @@ fn main() -> i32 {
     };
     var ok: bool = false;
     var r: i32 = 12;
-    unsafe {
+    trust {
         let (b, code) = c_with_callback(sync_register_ok, sync_close, cb~, () -> i32 => {
-            unsafe {
+            trust {
                 let r1 = sync_invoke(5);
                 if r1 != 80 { return 13; }
                 let r2 = sync_invoke(7);
@@ -229,7 +229,7 @@ struct Item {
 
 impl Drop for Item {
     fn drop(self~) {
-        unsafe { oom_record_drop(self.weight); }
+        trust { oom_record_drop(self.weight); }
     }
 }
 
@@ -256,7 +256,7 @@ fn run_workload() -> i64 {
 
     var dyn_val: i64 = 0;
     let third = Item { weight: 7 };
-    box_new::<dyn Worker>(DynItem { item: third }) match {
+    box_new.<dyn Worker>(DynItem { item: third }) match {
         .ok(obj) => { dyn_val = obj.work(); }
         .err(_) => { return 0; }
     };
@@ -266,7 +266,7 @@ fn run_workload() -> i64 {
 fn main() -> i32 {
     var k: i64 = 0;
     while k < 12 {
-        unsafe {
+        trust {
             oom_reset_drops();
             oom_arm(k);
         }
@@ -274,7 +274,7 @@ fn main() -> i32 {
         var live: i64 = 0;
         var df: i64 = 0;
         var drops: i64 = 0;
-        unsafe {
+        trust {
             oom_disarm();
             live = oom_live_count();
             df = oom_double_frees();
@@ -374,7 +374,7 @@ extern "C" fn take_cb(cb: extern "C" fn(i32) -> i32) -> i32;
 fn main() -> i32 {
     let bias: i32 = 5;
     let cb = (x: i32) -> i32 => x + bias;
-    unsafe { return take_cb(c_callback(cb)); }
+    trust { return take_cb(c_callback(cb)); }
 }
 "#,
         ),

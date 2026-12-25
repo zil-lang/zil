@@ -107,7 +107,14 @@ impl<'a> FnEmitter<'a> {
         let Some(elem_ty) = exclusive_scalar_slice_elem(self.body, self.tys(), slice_local) else {
             return Ok(false);
         };
-        if !rvalue_is_pure_non_trapping(store_rval) {
+        if !rvalue_is_pure_non_trapping(store_rval, self.body, self.tys()) {
+            return Ok(false);
+        }
+        let index_origin = resolve_block_index_origin(then_blk, idx_use_local);
+        if local_is_assigned_anywhere(self.body, slice_local) {
+            return Ok(false);
+        }
+        if !dominating_slice_index_proves_in_bounds(self.body, cur_bb, slice_local, index_origin) {
             return Ok(false);
         }
         for &pi in prefix_insts {
@@ -120,20 +127,24 @@ impl<'a> FnEmitter<'a> {
             let PlaceRoot::Local(loc) = dest.root else {
                 return Ok(false);
             };
-            if !rvalue_is_pure_non_trapping(value) {
+            let is_proven_index_convert = loc == idx_use_local
+                && matches!(
+                    value,
+                    Rvalue::Convert {
+                        operand: Operand::Copy(src) | Operand::Move(src),
+                        to,
+                    } if src.projections.is_empty()
+                        && src.root == PlaceRoot::Local(index_origin.root)
+                        && index_origin.converted_to == Some(*to)
+                );
+            if !is_proven_index_convert
+                && !rvalue_is_pure_non_trapping(value, self.body, self.tys())
+            {
                 return Ok(false);
             }
             if local_used_outside_block(self.body, loc, then_idx) {
                 return Ok(false);
             }
-        }
-
-        let index_origin = resolve_block_index_origin(then_blk, idx_use_local);
-        if local_is_assigned_anywhere(self.body, slice_local) {
-            return Ok(false);
-        }
-        if !dominating_slice_index_proves_in_bounds(self.body, cur_bb, slice_local, index_origin) {
-            return Ok(false);
         }
 
         let (cond_v, cond_lt, _) = self.emit_operand(discr)?;
@@ -193,6 +204,7 @@ fn body_allows_exclusive_if_convert(body: &Body) -> bool {
                     | Rvalue::ForeignFnRef(_) => return false,
                     Rvalue::Use(_)
                     | Rvalue::Ref { .. }
+                    | Rvalue::Reserve { .. }
                     | Rvalue::SliceRef { .. }
                     | Rvalue::Aggregate { .. }
                     | Rvalue::ErrorUnion { .. }
@@ -307,7 +319,69 @@ fn operand_is_pure_plain(op: &Operand) -> bool {
     }
 }
 
-fn rvalue_is_pure_non_trapping(rv: &Rvalue) -> bool {
+fn decode_const_int(ty: zil_ir::body::IntTy, bits: u128) -> i128 {
+    match ty {
+        zil_ir::body::IntTy::I8 => (bits as i8) as i128,
+        zil_ir::body::IntTy::I16 => (bits as i16) as i128,
+        zil_ir::body::IntTy::I32 => (bits as i32) as i128,
+        zil_ir::body::IntTy::I64 | zil_ir::body::IntTy::Isize => (bits as i64) as i128,
+        zil_ir::body::IntTy::U8 => (bits as u8) as i128,
+        zil_ir::body::IntTy::U16 => (bits as u16) as i128,
+        zil_ir::body::IntTy::U32 => (bits as u32) as i128,
+        zil_ir::body::IntTy::U64 | zil_ir::body::IntTy::Usize => (bits as u64) as i128,
+    }
+}
+
+fn int_const_fits_target(value: i128, target: zil_ir::body::IntTy) -> bool {
+    let bits = target.bits(64);
+    if target.signed() {
+        let min = -(1i128 << (bits - 1));
+        let max = (1i128 << (bits - 1)) - 1;
+        value >= min && value <= max
+    } else {
+        let max = if bits == 128 {
+            i128::MAX
+        } else {
+            ((1u128 << bits) - 1) as i128
+        };
+        value >= 0 && value <= max
+    }
+}
+
+fn convert_is_statically_infallible(
+    operand: &Operand,
+    to: TyId,
+    body: &Body,
+    tys: &TyTable,
+) -> bool {
+    if !operand_is_pure_plain(operand) {
+        return false;
+    }
+    let Some(TyKind::Int(b)) = tys.get(to) else {
+        return false;
+    };
+    match operand {
+        Operand::Const(ConstValue::Int { ty, bits }) => {
+            int_const_fits_target(decode_const_int(*ty, *bits), *b)
+        }
+        Operand::Copy(p) | Operand::Move(p) => {
+            if let PlaceRoot::Local(loc) = p.root
+                && p.projections.is_empty()
+                && let Some(decl) = body.locals.get(loc.0 as usize)
+                && let Some(TyKind::Int(a)) = tys.get(decl.ty)
+            {
+                let ab = a.bits(64);
+                let bb = b.bits(64);
+                (a.signed() == b.signed() && ab <= bb) || (!a.signed() && b.signed() && ab < bb)
+            } else {
+                false
+            }
+        }
+        Operand::Const(_) | Operand::Pooled(_) => false,
+    }
+}
+
+fn rvalue_is_pure_non_trapping(rv: &Rvalue, body: &Body, tys: &TyTable) -> bool {
     match rv {
         Rvalue::Use(op) => operand_is_pure_plain(op),
         Rvalue::Unary { op, operand } => match op {
@@ -332,8 +406,11 @@ fn rvalue_is_pure_non_trapping(rv: &Rvalue) -> bool {
             | BinOp::Ge => operand_is_pure_plain(lhs) && operand_is_pure_plain(rhs),
             BinOp::Div | BinOp::Rem | BinOp::Shl | BinOp::Shr => false,
         },
-        Rvalue::Convert { operand, .. } => operand_is_pure_plain(operand),
+        Rvalue::Convert { operand, to } => {
+            convert_is_statically_infallible(operand, *to, body, tys)
+        }
         Rvalue::Ref { .. }
+        | Rvalue::Reserve { .. }
         | Rvalue::SliceRef { .. }
         | Rvalue::Aggregate { .. }
         | Rvalue::ErrorUnion { .. }
@@ -520,6 +597,7 @@ fn rvalue_mentions_local(rv: &Rvalue, target: Local) -> bool {
             operand_mentions_local(ptr, target) || operand_mentions_local(count, target)
         }
         Rvalue::Ref { place, .. }
+        | Rvalue::Reserve { place, .. }
         | Rvalue::AddrOf { place, .. }
         | Rvalue::Discriminant(place)
         | Rvalue::ErrorArm(place)

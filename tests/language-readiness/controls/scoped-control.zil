@@ -3,7 +3,7 @@ extern "C" fn close(token: c_handle);
 extern "C" fn pump(value: i32) -> i32;
 
 fn build_panel() -> i32 { return 2; }
-fn dispatch(value: i32) -> i32 { unsafe { return pump(value); } }
+fn dispatch(value: i32) -> i32 { trust { return pump(value); } }
 
 fn main() -> i32 {
     let seed = 10;
@@ -14,7 +14,7 @@ fn main() -> i32 {
         let next = build_panel();
         return first + dispatch(next + 1);
     };
-    unsafe {
+    trust {
         let result = c_with_callback(reg, close, f~, body);
         if !result.0 { return 1; }
         if f(4) != 14 { return 2; }

@@ -229,10 +229,14 @@ pub enum ExprKind {
         value: Box<Expr>,
     },
     /// `&place` / `&mut place`. A value operand is materialised in a
-    /// temporary first.
+    /// temporary first. `two_phase` is true only for compiler-inserted mutable
+    /// method-receiver borrows (`spec/scope.md §7.4`), which reserve the receiver
+    /// via `Rvalue::Reserve` across subsequent argument evaluation and activate
+    /// `Rvalue::Ref(Exclusive)` immediately before the call.
     Borrow {
         mutable: bool,
         place: Box<Expr>,
+        two_phase: bool,
     },
     /// `place.^&` / `place.~&`: raw pointer without borrow loan (`zil_scope.md §4.4`).
     AddrOf {
@@ -285,12 +289,13 @@ pub enum ExprKind {
     Select {
         arms: Vec<ThirSelectArm>,
     },
-    /// `&place[start..end]` / `&mut place[start..end]`.
+    /// `&place[start..end]` / `&mut place[start..end]` (or inclusive `..=`).
     SliceBorrow {
         mutable: bool,
         place: Box<Expr>,
         start: Option<Box<Expr>>,
         end: Option<Box<Expr>>,
+        inclusive: bool,
     },
     /// `seq.len() -> i64`.
     Len(Box<Expr>),
@@ -367,12 +372,16 @@ pub enum ExprKind {
         op: IntrinsicOp,
         args: Vec<Expr>,
     },
-    /// A Record/Package value or an Enum variant; fields in declaration order.
+    /// A Record/Package value or an Enum variant; `fields` are in declaration
+    /// (layout) order, while `eval_order` (when non-empty) records the exact
+    /// source evaluation order (explicit fields in source order, followed by
+    /// omitted defaults/spread fields in declaration order).
     Adt {
         adt: AdtRef,
         variant: u32,
         args: Vec<Ty>,
         fields: Vec<Expr>,
+        eval_order: Vec<u32>,
     },
     /// Inject a value into the success (`ok = true`) or error (`ok = false`)
     /// arm of an error union.
@@ -390,6 +399,9 @@ pub enum ExprKind {
     CtEval(Box<Expr>),
     Tuple(Vec<Expr>),
     Array(Vec<Expr>),
+    /// `[v; N]` where `N` is a const generic parameter (`TyData::ArrayConst`),
+    /// expanded into `N` copies of the evaluated `Copy` value during monomorphization.
+    ArrayRepeat(Box<Expr>),
     If {
         cond: Box<Expr>,
         then: Box<Expr>,
@@ -498,6 +510,7 @@ pub fn is_place(kind: &ExprKind) -> bool {
         | ExprKind::CtEval(_)
         | ExprKind::Tuple(_)
         | ExprKind::Array(_)
+        | ExprKind::ArrayRepeat(_)
         | ExprKind::If { .. }
         | ExprKind::Match { .. }
         | ExprKind::Block(_)

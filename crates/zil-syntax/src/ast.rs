@@ -31,7 +31,11 @@ pub enum ItemKind {
     Impl(ImplBlock),
     TypeAlias(TypeAlias),
     Const(ConstDecl),
-    Extern { abi: String, function: Function },
+    Extern {
+        abi: String,
+        trusted: bool,
+        function: Function,
+    },
     Meta(MetaItem),
 }
 
@@ -158,6 +162,8 @@ pub struct Contract {
 pub enum ContractItem {
     /// `with sync` (`Contract{sync}`).
     Sync(Span),
+    /// `with trust` (`Contract{trust}`).
+    Trust(Span),
     /// `with @p^`, `with @p~`, `with @p{T.f~, T.g^, @}`, `with self{stats~, _^}`.
     Access(Access),
 }
@@ -546,6 +552,7 @@ pub enum PatternKind {
     Constructor {
         path: Vec<String>,
         arguments: Vec<Pattern>,
+        has_parens: bool,
     },
     RecordConstructor {
         path: Vec<String>,
@@ -636,20 +643,29 @@ pub enum ChainStep {
         optional: bool,
         span: Span,
     },
-    /// `[start..end]` slice inside a chain.
+    /// `[start..end]`, `[start..=end]`, `?[start..end]`, `?[start..=end]` slice inside a chain.
     Slice {
         start: Option<Box<Expr>>,
         end: Option<Box<Expr>>,
+        inclusive: bool,
+        optional: bool,
         span: Span,
     },
-    /// `(args)` call inside a chain.
+    /// `(args)` or `?(args)` call inside a chain (`optional = true` for `?(`).
     Call {
         arguments: Vec<Argument>,
+        optional: bool,
         span: Span,
     },
-    /// `::<>` type application inside a chain.
+    /// `.<>` type application inside a chain.
     TypeApply {
         arguments: Vec<GenericArg>,
+        span: Span,
+    },
+    /// `:>` checked numeric cast inside a chain (`a?.n:>u8`).
+    NumericCast {
+        target: String,
+        target_span: Span,
         span: Span,
     },
     /// `!` propagate inside a chain (`a?.b()!.c`).
@@ -762,6 +778,12 @@ pub enum ExprKind {
         callee: Box<Expr>,
         arguments: Vec<GenericArg>,
     },
+    /// Checked numeric conversion postfix (`x:>i64`, `a?.n:>u8`).
+    NumericCast {
+        expr: Box<Expr>,
+        target: String,
+        target_span: Span,
+    },
     Call {
         callee: Box<Expr>,
         arguments: Vec<Argument>,
@@ -774,6 +796,12 @@ pub enum ExprKind {
         object: Box<Expr>,
         start: Option<Box<Expr>>,
         end: Option<Box<Expr>>,
+        inclusive: bool,
+    },
+    /// Repeat array literal `[value; length]`.
+    ArrayRepeat {
+        value: Box<Expr>,
+        length: Box<Expr>,
     },
     Record {
         ty: Option<Box<Expr>>,
@@ -953,6 +981,7 @@ pub enum Literal {
     Float(String),
     String(String),
     Char(String),
+    ByteChar(String),
     Bool(bool),
 }
 
@@ -1048,6 +1077,19 @@ pub enum MetaItem {
         items: Vec<Item>,
     },
     Emit(Expr),
+    /// Formal specification anchor (`[pub] #spec [assume] [name] { ... }`).
+    Spec {
+        name: Option<String>,
+        assume: bool,
+        body: TokenTree,
+        span: Span,
+    },
+    /// Private formal proof anchor (`#proof [name] { ... }`); never alters runtime ABI.
+    Proof {
+        name: Option<String>,
+        body: TokenTree,
+        span: Span,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]

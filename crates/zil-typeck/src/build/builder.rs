@@ -63,13 +63,312 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         }
     }
 
-    pub(super) fn eval_operands(&mut self, parent_span: Span, exprs: &[Expr]) -> Vec<Operand> {
+    /// True when evaluating `e` cannot mutate any local variable or memory
+    /// (pure reads/constants/arithmetic), so earlier operands do not need to be
+    /// snapshotted before evaluating `e`.
+    pub(super) fn expr_is_pure_read(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Lit(_)
+            | ExprKind::ConstGeneric(_)
+            | ExprKind::StaticUtf(_)
+            | ExprKind::Local(_)
+            | ExprKind::Capture(_)
+            | ExprKind::FnRef { .. }
+            | ExprKind::ForeignRef(_)
+            | ExprKind::ClosureFnRef(_) => true,
+            ExprKind::Field { base, .. }
+            | ExprKind::TupleField { base, .. }
+            | ExprKind::Deref(base)
+            | ExprKind::ScopeDeref { ptr: base, .. }
+            | ExprKind::Unary { operand: base, .. }
+            | ExprKind::Convert { operand: base }
+            | ExprKind::PtrCast { operand: base }
+            | ExprKind::Len(base) => Self::expr_is_pure_read(base),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                Self::expr_is_pure_read(lhs) && Self::expr_is_pure_read(rhs)
+            }
+            ExprKind::Index { base, index } => {
+                Self::expr_is_pure_read(base) && Self::expr_is_pure_read(index)
+            }
+            ExprKind::PtrAdd { ptr, count } => {
+                Self::expr_is_pure_read(ptr) && Self::expr_is_pure_read(count)
+            }
+            ExprKind::Borrow { .. }
+            | ExprKind::AddrOf { .. }
+            | ExprKind::SliceBorrow { .. }
+            | ExprKind::ScopeArenaNew { .. }
+            | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::ScopePlace { .. }
+            | ExprKind::ScopeTryPlace { .. }
+            | ExprKind::UnsizeDyn { .. }
+            | ExprKind::PoolNew
+            | ExprKind::PoolPut { .. }
+            | ExprKind::PoolGet { .. }
+            | ExprKind::PoolRemove { .. }
+            | ExprKind::PoolLen { .. }
+            | ExprKind::ForClose { .. }
+            | ExprKind::CellNew { .. }
+            | ExprKind::CellGet { .. }
+            | ExprKind::CellSet { .. }
+            | ExprKind::CellReplace { .. }
+            | ExprKind::TaskScopeNew
+            | ExprKind::Go { .. }
+            | ExprKind::TaskWait(_)
+            | ExprKind::TaskCancel(_)
+            | ExprKind::TaskTryReserve { .. }
+            | ExprKind::TaskReserveStart { .. }
+            | ExprKind::Logical { .. }
+            | ExprKind::Call { .. }
+            | ExprKind::ForeignCall { .. }
+            | ExprKind::IndirectCall { .. }
+            | ExprKind::Closure { .. }
+            | ExprKind::ClosureCall { .. }
+            | ExprKind::TraitCall { .. }
+            | ExprKind::DynCall { .. }
+            | ExprKind::Intrinsic { .. }
+            | ExprKind::Adt { .. }
+            | ExprKind::ErrorInject { .. }
+            | ExprKind::UnionInject { .. }
+            | ExprKind::Try(_)
+            | ExprKind::CtEval(_)
+            | ExprKind::Tuple(_)
+            | ExprKind::Array(_)
+            | ExprKind::ArrayRepeat(_)
+            | ExprKind::Block(_)
+            | ExprKind::LabeledBlock(_)
+            | ExprKind::UnsafeBlock(_)
+            | ExprKind::SyncBlock(_)
+            | ExprKind::ScopeMerge { .. }
+            | ExprKind::SerialBlock { .. }
+            | ExprKind::If { .. }
+            | ExprKind::Match { .. }
+            | ExprKind::Select { .. }
+            | ExprKind::While { .. }
+            | ExprKind::Loop(_)
+            | ExprKind::Break(..)
+            | ExprKind::Continue(_)
+            | ExprKind::Return(_)
+            | ExprKind::Assign { .. }
+            | ExprKind::Swap { .. }
+            | ExprKind::Replace { .. }
+            | ExprKind::Trap => false,
+        }
+    }
+
+    /// True when evaluating `e` can neither mutate storage nor move out of an existing place.
+    /// Keeps operand evaluation strictly linear (`O(n)`) while guaranteeing that earlier
+    /// `Copy` reads (e.g. `triple(g.n, g, 0)`) are snapshotted before any later `Move`.
+    pub(super) fn expr_is_pure_non_moving_read(&mut self, e: &Expr) -> bool {
+        if !Self::expr_is_pure_read(e) {
+            return false;
+        }
+        if is_place(&e.kind) {
+            let ty = self.ty(e.ty, e.span);
+            if self.class(ty) != ValueClass::Copy {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(super) fn snapshot_operand(&mut self, expr: &Expr, op: Operand) -> Operand {
+        match op {
+            Operand::Const(_) | Operand::Pooled(_) => op,
+            Operand::Copy(_) => {
+                let ty = self.ty(expr.ty, expr.span);
+                let t = self.temp(ty);
+                self.assign(Place::local(t), Rvalue::Use(op), expr.span);
+                Operand::Copy(Place::local(t))
+            }
+            Operand::Move(_) => {
+                let ty = self.ty(expr.ty, expr.span);
+                let t = self.temp(ty);
+                self.assign(Place::local(t), Rvalue::Use(op), expr.span);
+                Operand::Move(Place::local(t))
+            }
+        }
+    }
+
+    fn eval_operands_inner(&mut self, exprs: &[Expr], record_span: Option<Span>) -> Vec<Operand> {
+        let last_effect = exprs
+            .iter()
+            .rposition(|e| !self.expr_is_pure_non_moving_read(e));
         let mut out = Vec::with_capacity(exprs.len());
+        let mut pin_anchors: Vec<Local> = Vec::new();
+        let mut pending_two_phase: Vec<(usize, Place, Region, TyId, Span)> = Vec::new();
         for (i, expr) in exprs.iter().enumerate() {
-            out.push(self.operand(expr));
-            self.record_eval(parent_span, i as u32);
+            let later_exists = i + 1 < exprs.len();
+            if later_exists
+                && let ExprKind::Borrow {
+                    mutable: true,
+                    place,
+                    two_phase: true,
+                } = &expr.kind
+            {
+                let p = self.place_pinned_with_anchors(place, true, &mut pin_anchors);
+                let place_ty = self.ty(place.ty, place.span);
+                self.reserve_place(&p, place_ty, place.span, &mut pin_anchors);
+                let ref_ty = self.ty(expr.ty, expr.span);
+                let (region, actual_ref_ty) =
+                    if let Some(&TyKind::Ref { pointee, .. }) = self.mono.module.tys.get(ref_ty) {
+                        let static_ref = self.mono.module.tys.intern(TyKind::Ref {
+                            region: Region::Static,
+                            mutability: Mutability::Exclusive,
+                            pointee,
+                        });
+                        (Region::Static, static_ref)
+                    } else {
+                        (Region::Static, ref_ty)
+                    };
+                pending_two_phase.push((i, p, region, actual_ref_ty, expr.span));
+                out.push(Operand::Const(ConstValue::Unit));
+                if let Some(parent_span) = record_span {
+                    self.record_eval(parent_span, i as u32);
+                }
+                continue;
+            }
+            let mut op = self.operand(expr);
+            let later_may_effect = last_effect.is_some_and(|m| m > i);
+            let snapshot_for_two_phase = !pending_two_phase.is_empty();
+            if is_place(&expr.kind)
+                && (later_may_effect
+                    || snapshot_for_two_phase
+                    || (later_exists && matches!(op, Operand::Move(_))))
+            {
+                op = self.snapshot_operand(expr, op);
+            }
+            out.push(op);
+            if let Some(parent_span) = record_span {
+                self.record_eval(parent_span, i as u32);
+            }
+        }
+        if !pending_two_phase.is_empty() {
+            let release_span = pending_two_phase
+                .last()
+                .map(|(_, _, _, _, s)| *s)
+                .unwrap_or_default();
+            self.release_pin_anchors(&pin_anchors, release_span);
+            for (idx, place, region, ref_ty, bspan) in pending_two_phase {
+                let tmp = self.temp(ref_ty);
+                self.assign(
+                    Place::local(tmp),
+                    Rvalue::Ref {
+                        region,
+                        mutability: Mutability::Exclusive,
+                        place,
+                    },
+                    bspan,
+                );
+                out[idx] = self.use_place(Place::local(tmp), ref_ty);
+            }
         }
         out
+    }
+
+    pub(super) fn eval_receiver_and_args(
+        &mut self,
+        receiver: &Expr,
+        args: &[Expr],
+    ) -> (Operand, Vec<Operand>) {
+        if !args.is_empty()
+            && let ExprKind::Borrow {
+                mutable: true,
+                place,
+                two_phase: true,
+            } = &receiver.kind
+        {
+            let mut pin_anchors = Vec::new();
+            let p = self.place_pinned_with_anchors(place, true, &mut pin_anchors);
+            let place_ty = self.ty(place.ty, place.span);
+            self.reserve_place(&p, place_ty, place.span, &mut pin_anchors);
+            let mut arg_ops = self.eval_operands_plain(args);
+            for (arg_expr, arg_op) in args.iter().zip(arg_ops.iter_mut()) {
+                if is_place(&arg_expr.kind) {
+                    *arg_op = self.snapshot_operand(arg_expr, arg_op.clone());
+                }
+            }
+            self.release_pin_anchors(&pin_anchors, receiver.span);
+            let ref_ty = self.ty(receiver.ty, receiver.span);
+            let actual_ref_ty =
+                if let Some(&TyKind::Ref { pointee, .. }) = self.mono.module.tys.get(ref_ty) {
+                    self.mono.module.tys.intern(TyKind::Ref {
+                        region: Region::Static,
+                        mutability: Mutability::Exclusive,
+                        pointee,
+                    })
+                } else {
+                    ref_ty
+                };
+            let tmp = self.temp(actual_ref_ty);
+            self.assign(
+                Place::local(tmp),
+                Rvalue::Ref {
+                    region: Region::Static,
+                    mutability: Mutability::Exclusive,
+                    place: p,
+                },
+                receiver.span,
+            );
+            return (self.use_place(Place::local(tmp), actual_ref_ty), arg_ops);
+        }
+        let rec_op = self.eval_operand_before(receiver, args);
+        let arg_ops = self.eval_operands_plain(args);
+        (rec_op, arg_ops)
+    }
+
+    /// Evaluates `exprs` in the permutation given by `eval_order`, scattering the resulting
+    /// operands back into layout/declaration order (`0..exprs.len()`).
+    pub(super) fn eval_operands_ordered(
+        &mut self,
+        parent_span: Span,
+        exprs: &[Expr],
+        eval_order: &[u32],
+    ) -> Vec<Operand> {
+        if eval_order.is_empty() || eval_order.len() != exprs.len() {
+            return self.eval_operands(parent_span, exprs);
+        }
+        let last_effect = eval_order
+            .iter()
+            .rposition(|&idx| !self.expr_is_pure_non_moving_read(&exprs[idx as usize]));
+        let mut slots: Vec<Option<Operand>> = vec![None; exprs.len()];
+        for (step, &slot_idx) in eval_order.iter().enumerate() {
+            let expr = &exprs[slot_idx as usize];
+            let mut op = self.operand(expr);
+            let later_exists = step + 1 < eval_order.len();
+            let later_may_effect = last_effect.is_some_and(|m| m > step);
+            if is_place(&expr.kind)
+                && (later_may_effect || (later_exists && matches!(op, Operand::Move(_))))
+            {
+                op = self.snapshot_operand(expr, op);
+            }
+            slots[slot_idx as usize] = Some(op);
+            self.record_eval(parent_span, step as u32);
+        }
+        slots
+            .into_iter()
+            .map(|s| s.expect("every record field evaluated once"))
+            .collect()
+    }
+
+    pub(super) fn eval_operand_before(&mut self, expr: &Expr, later: &[Expr]) -> Operand {
+        let op = self.operand(expr);
+        let later_exists = !later.is_empty();
+        let later_may_effect = later.iter().any(|e| !self.expr_is_pure_non_moving_read(e));
+        if is_place(&expr.kind)
+            && (later_may_effect || (later_exists && matches!(op, Operand::Move(_))))
+        {
+            self.snapshot_operand(expr, op)
+        } else {
+            op
+        }
+    }
+
+    pub(super) fn eval_operands(&mut self, parent_span: Span, exprs: &[Expr]) -> Vec<Operand> {
+        self.eval_operands_inner(exprs, Some(parent_span))
+    }
+
+    pub(super) fn eval_operands_plain(&mut self, exprs: &[Expr]) -> Vec<Operand> {
+        self.eval_operands_inner(exprs, None)
     }
 
     pub(super) fn tys(&self) -> &zil_ir::body::TyTable {
@@ -1178,6 +1477,119 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         }
     }
 
+    /// Evaluates a `Pool` method receiver BEFORE its argument (`_zil_design.md §5.1`,
+    /// `spec/scope.md §7.4`), keeping receiver identity pinned via `Rvalue::Reserve` while
+    /// deferring write borrow activation until right before the call.
+    pub(super) fn eval_pool_receiver_and_arg(
+        &mut self,
+        pool_expr: &Expr,
+        arg_expr: &Expr,
+        mutable: bool,
+        span: Span,
+    ) -> (Operand, Operand) {
+        let mutability = if mutable {
+            Mutability::Exclusive
+        } else {
+            Mutability::Shared
+        };
+        let arg_may_effect = !self.expr_is_pure_non_moving_read(arg_expr);
+        let (target_expr, deref_target, region, pointee_ty) =
+            if let ExprKind::Borrow { place, .. } = &pool_expr.kind {
+                let outer_ty = self.ty(pool_expr.ty, pool_expr.span);
+                let reg = if let TyKind::Ref { region, .. } = self.tys().kind(outer_ty) {
+                    *region
+                } else {
+                    Region::Static
+                };
+                let inner_ty = self.ty(place.ty, place.span);
+                (place.as_ref(), false, reg, inner_ty)
+            } else {
+                let ty = self.ty(pool_expr.ty, pool_expr.span);
+                match self.tys().kind(ty).clone() {
+                    TyKind::Ref {
+                        region,
+                        mutability: pm,
+                        pointee,
+                    } => {
+                        if !mutable && pm == Mutability::Shared {
+                            let pool_op =
+                                self.eval_operand_before(pool_expr, std::slice::from_ref(arg_expr));
+                            let arg_op = self.operand(arg_expr);
+                            return (pool_op, arg_op);
+                        }
+                        (pool_expr, true, region, pointee)
+                    }
+                    TyKind::Unit
+                    | TyKind::Bool
+                    | TyKind::Never
+                    | TyKind::Int(_)
+                    | TyKind::Float(_)
+                    | TyKind::Adt { .. }
+                    | TyKind::Tuple(_)
+                    | TyKind::Array { .. }
+                    | TyKind::Slice(_)
+                    | TyKind::ScopePtr { .. }
+                    | TyKind::RawPtr { .. }
+                    | TyKind::ErrorUnion { .. }
+                    | TyKind::FnPtr { .. }
+                    | TyKind::Closure { .. }
+                    | TyKind::Dyn { .. }
+                    | TyKind::BoxDyn { .. }
+                    | TyKind::Opaque(_)
+                    | TyKind::Param(_) => (pool_expr, false, Region::Static, ty),
+                }
+            };
+        let mut pin_anchors = Vec::new();
+        let p = if is_place(&target_expr.kind) {
+            let base =
+                self.place_pinned_with_anchors(target_expr, arg_may_effect, &mut pin_anchors);
+            if arg_may_effect {
+                if deref_target {
+                    if !self.is_immutable_local(target_expr) {
+                        let base_ty = self.ty(target_expr.ty, target_expr.span);
+                        self.reserve_place(&base, base_ty, target_expr.span, &mut pin_anchors);
+                    }
+                    let derefed = base.deref();
+                    self.reserve_place(&derefed, pointee_ty, target_expr.span, &mut pin_anchors);
+                    derefed
+                } else {
+                    let base_ty = self.ty(target_expr.ty, target_expr.span);
+                    self.reserve_place(&base, base_ty, target_expr.span, &mut pin_anchors);
+                    base
+                }
+            } else if deref_target {
+                base.deref()
+            } else {
+                base
+            }
+        } else if deref_target {
+            self.place(target_expr).deref()
+        } else {
+            self.place(target_expr)
+        };
+        let mut arg_op = self.operand(arg_expr);
+        if is_place(&arg_expr.kind) {
+            arg_op = self.snapshot_operand(arg_expr, arg_op);
+        }
+        self.release_pin_anchors(&pin_anchors, span);
+        let ref_ty = self.mono.module.tys.intern(TyKind::Ref {
+            region,
+            mutability,
+            pointee: pointee_ty,
+        });
+        let tmp = self.temp(ref_ty);
+        self.assign(
+            Place::local(tmp),
+            Rvalue::Ref {
+                region,
+                mutability,
+                place: p,
+            },
+            span,
+        );
+        (self.use_place(Place::local(tmp), ref_ty), arg_op)
+    }
+
     pub(super) fn field_ref(
         &mut self,
         base_place: &Place,
@@ -1209,7 +1621,68 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         })
     }
 
+    pub(super) fn is_immutable_local(&self, e: &Expr) -> bool {
+        matches!(
+            &e.kind,
+            ExprKind::Local(l)
+                if self
+                    .locals_info
+                    .get(l.0 as usize)
+                    .is_some_and(|info| !info.mutable)
+        )
+    }
+
+    pub(super) fn reserve_place(
+        &mut self,
+        p: &Place,
+        place_ty: TyId,
+        span: Span,
+        anchors: &mut Vec<Local>,
+    ) {
+        let pin_ref_ty = self.mono.module.tys.intern(TyKind::Ref {
+            region: Region::Static,
+            mutability: Mutability::Shared,
+            pointee: place_ty,
+        });
+        let pin_local = self.temp(pin_ref_ty);
+        self.assign(
+            Place::local(pin_local),
+            Rvalue::Reserve {
+                region: Region::Static,
+                place: p.clone(),
+            },
+            span,
+        );
+        anchors.push(pin_local);
+    }
+
+    pub(super) fn release_pin_anchors(&mut self, anchors: &[Local], span: Span) {
+        for &pin_local in anchors.iter().rev() {
+            let pin_ty = self.locals[pin_local.index()].ty;
+            let keep = self.temp(pin_ty);
+            self.assign(
+                Place::local(keep),
+                Rvalue::Use(Operand::Copy(Place::local(pin_local))),
+                span,
+            );
+            self.push(InstructionKind::StorageDead(keep), span);
+            self.push(InstructionKind::StorageDead(pin_local), span);
+        }
+    }
+
     pub(super) fn place(&mut self, e: &Expr) -> Place {
+        let mut anchors = Vec::new();
+        let p = self.place_pinned_with_anchors(e, false, &mut anchors);
+        self.release_pin_anchors(&anchors, e.span);
+        p
+    }
+
+    pub(super) fn place_pinned_with_anchors(
+        &mut self,
+        e: &Expr,
+        pin: bool,
+        anchors: &mut Vec<Local>,
+    ) -> Place {
         match &e.kind {
             ExprKind::Local(l) => Place::local(self.local(*l)),
             ExprKind::Capture(i) => Place::capture(*i),
@@ -1220,7 +1693,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 field,
                 args,
             } => {
-                let mut p = self.place(base);
+                let mut p = self.place_pinned_with_anchors(base, pin, anchors);
                 match self.field_ref(&p, *adt, *variant, *field, args, e.span) {
                     Some(f) => p.projections.push(Projection::Field(f)),
                     None => self.failed = true,
@@ -1228,21 +1701,88 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 p
             }
             ExprKind::TupleField { base, index } => {
-                let mut p = self.place(base);
+                let mut p = self.place_pinned_with_anchors(base, pin, anchors);
                 p.projections.push(Projection::TupleField(*index));
                 p
             }
             ExprKind::Index { base, index } => {
-                let mut p = self.place(base);
-                let i = self.index_local(index);
-                p.projections.push(Projection::Index(i));
-                p
+                let index_may_mutate = !Self::expr_is_pure_read(index);
+                if pin {
+                    let mut p = self.place_pinned_with_anchors(base, true, anchors);
+                    let i = self.index_local(index);
+                    p.projections.push(Projection::Index(i));
+                    p
+                } else if index_may_mutate {
+                    let mut idx_anchors = Vec::new();
+                    let mut p = self.place_pinned_with_anchors(base, true, &mut idx_anchors);
+                    let i = self.index_local(index);
+                    self.release_pin_anchors(&idx_anchors, e.span);
+                    p.projections.push(Projection::Index(i));
+                    p
+                } else {
+                    let mut p = self.place_pinned_with_anchors(base, false, anchors);
+                    let i = self.index_local(index);
+                    p.projections.push(Projection::Index(i));
+                    p
+                }
             }
-            // The address itself is read in place; going through it is a
-            // projection, not a use of the address value.
-            ExprKind::Deref(base) => self.place(base).deref(),
+            // Reserve the target pointer slot without prematurely taking an exclusive
+            // borrow over the whole dereferenced object: Copy pointers (`RawPtr`,
+            // `Ref(Shared)`) snapshot directly, while mutable `Ref(Exclusive)` slots take
+            // a ghost `Rvalue::Reserve` slot pin anchored until right before the final
+            // write/call (allowing reads and disjoint-field accesses through the pointer
+            // while rejecting slot rebinds like `p = y~` with `LoanConflict`).
+            ExprKind::Deref(base) => {
+                let p = self.place_pinned_with_anchors(base, pin, anchors);
+                if pin && !self.is_immutable_local(base) {
+                    let base_ty = self.ty(base.ty, base.span);
+                    match self.tys().kind(base_ty).clone() {
+                        TyKind::RawPtr { .. }
+                        | TyKind::Ref {
+                            mutability: Mutability::Shared,
+                            ..
+                        } => {
+                            let t = self.temp(base_ty);
+                            self.assign(Place::local(t), Rvalue::Use(Operand::Copy(p)), base.span);
+                            Place::local(t).deref()
+                        }
+                        TyKind::Ref {
+                            mutability: Mutability::Exclusive,
+                            ..
+                        } => {
+                            self.reserve_place(&p, base_ty, base.span, anchors);
+                            p.deref()
+                        }
+                        TyKind::Unit
+                        | TyKind::Bool
+                        | TyKind::Never
+                        | TyKind::Int(_)
+                        | TyKind::Float(_)
+                        | TyKind::Adt { .. }
+                        | TyKind::Tuple(_)
+                        | TyKind::Array { .. }
+                        | TyKind::Slice(_)
+                        | TyKind::ScopePtr { .. }
+                        | TyKind::ErrorUnion { .. }
+                        | TyKind::FnPtr { .. }
+                        | TyKind::Closure { .. }
+                        | TyKind::Dyn { .. }
+                        | TyKind::BoxDyn { .. }
+                        | TyKind::Opaque(_)
+                        | TyKind::Param(_) => p.deref(),
+                    }
+                } else {
+                    p.deref()
+                }
+            }
             ExprKind::ScopeDeref { ptr, arena, addr } => {
-                let mut p = self.place(ptr);
+                let mut p = self.place_pinned_with_anchors(ptr, pin, anchors);
+                if pin && !self.is_immutable_local(ptr) {
+                    let ptr_ty = self.ty(ptr.ty, ptr.span);
+                    let t = self.temp(ptr_ty);
+                    self.assign(Place::local(t), Rvalue::Use(Operand::Copy(p)), ptr.span);
+                    p = Place::local(t);
+                }
                 let resolved = self.resolve_scope_addr(*addr);
                 if resolved == ScopeAddr::Native {
                     p.projections.push(Projection::Deref);
@@ -1311,6 +1851,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::Adt { .. }
             | ExprKind::Tuple(_)
             | ExprKind::Array(_)
+            | ExprKind::ArrayRepeat(_)
             | ExprKind::If { .. }
             | ExprKind::Match { .. }
             | ExprKind::Block(_)
@@ -1333,15 +1874,12 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
     }
 
     /// The `usize` local an index projection reads. A narrower unsigned
-    /// index is converted with the checked conversion.
+    /// index is converted with the checked conversion. Always snapshots into
+    /// a fresh temporary so subsequent side effects (e.g. `a[i] = { i = 1; v }`
+    /// or `a[i..={ i = 1; 1 }]^`) cannot mutate the already-evaluated index.
     pub(super) fn index_local(&mut self, index: &Expr) -> Local {
         let usize_ty = self.mono.module.tys.intern(TyKind::Int(IntTy::Usize));
         let ity = self.ty(index.ty, index.span);
-        if ity == usize_ty
-            && let ExprKind::Local(l) = index.kind
-        {
-            return self.local(l);
-        }
         let value = self.operand(index);
         let t = self.temp(usize_ty);
         let rv = if ity == usize_ty {
@@ -1419,7 +1957,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 operand: self.operand(operand),
             },
             ExprKind::Binary { op, lhs, rhs } => {
-                let lhs = self.operand(lhs);
+                let lhs = self.eval_operand_before(lhs, std::slice::from_ref(rhs.as_ref()));
                 self.record_eval(e.span, 0);
                 let rhs = self.operand(rhs);
                 self.record_eval(e.span, 1);
@@ -1440,7 +1978,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 Rvalue::PtrCast { operand, to }
             }
             ExprKind::PtrAdd { ptr, count } => {
-                let ptr = self.operand(ptr);
+                let ptr = self.eval_operand_before(ptr, std::slice::from_ref(count.as_ref()));
                 let count = self.operand(count);
                 Rvalue::PtrAdd { ptr, count }
             }
@@ -1449,6 +1987,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 variant,
                 args,
                 fields,
+                eval_order,
             } => {
                 let closed: Vec<Ty> = args.iter().map(|a| self.closed(*a)).collect();
                 let closed_e_ty = self.closed(e.ty);
@@ -1461,7 +2000,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     } else {
                         Vec::new()
                     };
-                let operands = self.eval_operands(e.span, fields);
+                let operands = self.eval_operands_ordered(e.span, fields, eval_order);
                 let Some(adt_id) =
                     self.mono
                         .adt_id_for_scoped(*adt, &closed, &resolved_scope_addrs, e.span)
@@ -1510,7 +2049,40 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     operands: self.eval_operands(e.span, items),
                 }
             }
-            ExprKind::Borrow { mutable, place } => {
+            ExprKind::ArrayRepeat(item) => {
+                const MAX_REPEAT_LEN: u32 = 65_536;
+                let ty = self.ty(e.ty, e.span);
+                if let TyKind::Array { element, length } = *self.tys().kind(ty) {
+                    if length > MAX_REPEAT_LEN {
+                        self.mono.diags.push(diag::error(
+                            diag::ARRAY_LENGTH,
+                            e.span,
+                            format!(
+                                "array repeat length {length} exceeds maximum capacity {MAX_REPEAT_LEN}"
+                            ),
+                        ));
+                        self.failed = true;
+                        Rvalue::Aggregate {
+                            kind: AggregateKind::Array { element },
+                            operands: Vec::new(),
+                        }
+                    } else {
+                        let op = self.operand(item);
+                        Rvalue::Aggregate {
+                            kind: AggregateKind::Array { element },
+                            operands: vec![op; length as usize],
+                        }
+                    }
+                } else {
+                    self.failed = true;
+                    let element = self.mono.module.tys.intern(TyKind::Unit);
+                    Rvalue::Aggregate {
+                        kind: AggregateKind::Array { element },
+                        operands: Vec::new(),
+                    }
+                }
+            }
+            ExprKind::Borrow { mutable, place, .. } => {
                 let place = self.place(place);
                 let mutability = if *mutable {
                     Mutability::Exclusive
@@ -1536,14 +2108,68 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 place,
                 start,
                 end,
+                inclusive,
             } => {
-                let place = self.place(place);
+                let bounds_may_mutate = start.as_ref().is_some_and(|s| !Self::expr_is_pure_read(s))
+                    || end.as_ref().is_some_and(|e| !Self::expr_is_pure_read(e));
+                let mut pin_anchors = Vec::new();
+                let place =
+                    self.place_pinned_with_anchors(place, bounds_may_mutate, &mut pin_anchors);
                 let start = start
                     .as_ref()
                     .map(|s| Operand::Copy(Place::local(self.index_local(s))));
-                let end = end
-                    .as_ref()
-                    .map(|e| Operand::Copy(Place::local(self.index_local(e))));
+                let end = if *inclusive {
+                    if let Some(hi_expr) = end.as_ref() {
+                        // Inclusive slice `a[lo..=hi]`: verify `hi < len` BEFORE adding 1
+                        // so `hi == usize::MAX` always traps on bounds and never overflows.
+                        let usize_ty = self.mono.module.tys.intern(TyKind::Int(IntTy::Usize));
+                        let bool_ty = self.mono.module.tys.intern(TyKind::Bool);
+                        let hi_local = self.index_local(hi_expr);
+                        let len_local = self.temp(usize_ty);
+                        self.assign(Place::local(len_local), Rvalue::Len(place.clone()), e.span);
+                        let ok_local = self.temp(bool_ty);
+                        self.assign(
+                            Place::local(ok_local),
+                            Rvalue::Binary {
+                                op: zil_ir::body::BinOp::Lt,
+                                lhs: Operand::Copy(Place::local(hi_local)),
+                                rhs: Operand::Copy(Place::local(len_local)),
+                            },
+                            e.span,
+                        );
+                        let ok_bb = self.new_block(e.span);
+                        self.terminate(
+                            Terminator::Assert {
+                                cond: Operand::Copy(Place::local(ok_local)),
+                                expected: true,
+                                target: ok_bb,
+                                trap: zil_ir::body::TrapKind::Bounds,
+                            },
+                            e.span,
+                        );
+                        self.cur = ok_bb;
+                        let end_excl = self.temp(usize_ty);
+                        self.assign(
+                            Place::local(end_excl),
+                            Rvalue::Binary {
+                                op: zil_ir::body::BinOp::WrappingAdd,
+                                lhs: Operand::Copy(Place::local(hi_local)),
+                                rhs: Operand::Const(ConstValue::Int {
+                                    ty: IntTy::Usize,
+                                    bits: 1,
+                                }),
+                            },
+                            e.span,
+                        );
+                        Some(Operand::Copy(Place::local(end_excl)))
+                    } else {
+                        None
+                    }
+                } else {
+                    end.as_ref()
+                        .map(|e| Operand::Copy(Place::local(self.index_local(e))))
+                };
+                self.release_pin_anchors(&pin_anchors, e.span);
                 Rvalue::SliceRef {
                     region: Region::Static,
                     mutability: if *mutable {
@@ -1557,7 +2183,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 }
             }
             ExprKind::Closure { id, captures } => {
-                let mut operands: Vec<Operand> = captures.iter().map(|c| self.operand(c)).collect();
+                let mut operands = self.eval_operands_plain(captures);
                 self.append_compact_closure_arena_captures(&mut operands, e.span);
                 let Some(def) = self.mono.ensure_closure_scoped(
                     self.owner_fn,
@@ -1623,28 +2249,6 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     ty,
                 }
             }
-            ExprKind::UnionInject { value } => {
-                let union_ty = self.closed(e.ty);
-                let val_ty = self.ty(value.ty, value.span);
-                if let TyData::Union(members) = self.mono.types.data(union_ty).clone()
-                    && let Some((adt, member_ids)) = self.mono.union_adt(&members, e.span)
-                    && let Some(variant) = member_ids.iter().position(|&m| m == val_ty)
-                    && let Some(args) = self.mono.args_id(&[], e.span)
-                {
-                    let op = self.operand(value);
-                    Rvalue::Aggregate {
-                        kind: AggregateKind::Adt {
-                            adt,
-                            variant: VariantIdx(variant as u32),
-                            args,
-                        },
-                        operands: vec![op],
-                    }
-                } else {
-                    self.failed = true;
-                    Rvalue::Use(Operand::Const(ConstValue::Unit))
-                }
-            }
             ExprKind::StaticUtf(bytes) => {
                 let id = StaticId(self.mono.module.statics.len() as u32);
                 self.mono.module.statics.push(bytes.clone());
@@ -1652,6 +2256,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             }
             ExprKind::Lit(_)
             | ExprKind::Len(_)
+            | ExprKind::UnionInject { .. }
             | ExprKind::ForeignCall { .. }
             | ExprKind::Intrinsic { .. }
             | ExprKind::Try(_)

@@ -168,7 +168,7 @@ impl Finalizer<'_, '_> {
                     self.check_adt_linear_args(arg, span, depth + 1);
                 }
             }
-            TyData::Tuple(elems) | TyData::Union(elems) => {
+            TyData::Tuple(elems) | TyData::Union { members: elems, .. } => {
                 for e in elems {
                     self.check_adt_linear_args(e, span, depth + 1);
                 }
@@ -363,7 +363,7 @@ impl Finalizer<'_, '_> {
             return false;
         }
         match self.data(ty) {
-            TyData::Tuple(xs) | TyData::Union(xs) => xs
+            TyData::Tuple(xs) | TyData::Union { members: xs, .. } => xs
                 .iter()
                 .any(|&x| self.ty_owns_task_or_async_reg(x, depth + 1)),
             TyData::Array { element, .. } | TyData::ArrayConst { element, .. } => {
@@ -430,7 +430,7 @@ impl Finalizer<'_, '_> {
             | TyData::Array { .. }
             | TyData::ArrayConst { .. }
             | TyData::ErrorUnion { .. }
-            | TyData::Union(_)
+            | TyData::Union { .. }
             | TyData::Adt { .. } => self.ty_owns_task_or_async_reg(ty, 0),
             TyData::Unit
             | TyData::Type
@@ -718,7 +718,7 @@ impl Finalizer<'_, '_> {
             TyData::ErrorUnion { ok, err } => self
                 .type_min_align(ok, depth + 1)
                 .max(self.type_min_align(err, depth + 1)),
-            TyData::Union(members) => members
+            TyData::Union { members, .. } => members
                 .into_iter()
                 .map(|t| self.type_min_align(t, depth + 1))
                 .max()
@@ -903,6 +903,7 @@ impl Finalizer<'_, '_> {
             | ExprKind::TaskWait(inner)
             | ExprKind::TaskCancel(inner)
             | ExprKind::Len(inner)
+            | ExprKind::ArrayRepeat(inner)
             | ExprKind::ErrorInject { value: inner, .. }
             | ExprKind::UnionInject { value: inner }
             | ExprKind::Try(inner)
@@ -1178,6 +1179,7 @@ pub(super) fn expr_contains_suspend(e: &Expr) -> bool {
         | ExprKind::Unary { operand: base, .. }
         | ExprKind::Convert { operand: base }
         | ExprKind::Len(base)
+        | ExprKind::ArrayRepeat(base)
         | ExprKind::Try(base)
         | ExprKind::ErrorInject { value: base, .. }
         | ExprKind::UnionInject { value: base }
@@ -1332,6 +1334,7 @@ pub(super) fn unwrap_local_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::Select { .. }
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
+        | ExprKind::ArrayRepeat(_)
         | ExprKind::Unary { .. }
         | ExprKind::Binary { .. }
         | ExprKind::Logical { .. }
@@ -1418,6 +1421,7 @@ pub(super) fn unwrap_local_or_borrow_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::Select { .. }
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
+        | ExprKind::ArrayRepeat(_)
         | ExprKind::Unary { .. }
         | ExprKind::Binary { .. }
         | ExprKind::Logical { .. }
@@ -1530,6 +1534,7 @@ pub(super) fn expr_any(e: &Expr, pred: &mut impl FnMut(&Expr) -> bool) -> bool {
         | ExprKind::Unary { operand: base, .. }
         | ExprKind::Convert { operand: base }
         | ExprKind::Len(base)
+        | ExprKind::ArrayRepeat(base)
         | ExprKind::Try(base)
         | ExprKind::ErrorInject { value: base, .. }
         | ExprKind::UnionInject { value: base }
@@ -1778,6 +1783,7 @@ pub(super) fn propagate_tainted_locals(
             | ExprKind::PtrAdd { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Len(_)
+            | ExprKind::ArrayRepeat(_)
             | ExprKind::Unary { .. }
             | ExprKind::Binary { .. }
             | ExprKind::Logical { .. }
@@ -1871,6 +1877,7 @@ pub(super) fn local_is_called(e: &Expr, target: LocalId) -> bool {
         | ExprKind::Select { .. }
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
+        | ExprKind::ArrayRepeat(_)
         | ExprKind::Unary { .. }
         | ExprKind::Binary { .. }
         | ExprKind::Logical { .. }
@@ -1949,6 +1956,7 @@ pub(super) fn unwrap_capture_ref(e: &Expr) -> Option<u32> {
         | ExprKind::Select { .. }
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
+        | ExprKind::ArrayRepeat(_)
         | ExprKind::Unary { .. }
         | ExprKind::Binary { .. }
         | ExprKind::Logical { .. }
@@ -2071,6 +2079,7 @@ pub(super) fn expr_declares_local(e: &Expr, target: LocalId) -> bool {
         | ExprKind::ErrorInject { value: inner, .. }
         | ExprKind::UnionInject { value: inner }
         | ExprKind::Len(inner)
+        | ExprKind::ArrayRepeat(inner)
         | ExprKind::Unary { operand: inner, .. }
         | ExprKind::Convert { operand: inner }
         | ExprKind::PtrCast { operand: inner }
@@ -2370,6 +2379,7 @@ pub(super) fn value_is_consumed(
             | ExprKind::PoolLen { pool: inner }
             | ExprKind::CellGet { cell: inner }
             | ExprKind::Len(inner)
+            | ExprKind::ArrayRepeat(inner)
             | ExprKind::Unary { operand: inner, .. }
             | ExprKind::Convert { operand: inner }
             | ExprKind::PtrCast { operand: inner }
@@ -2453,7 +2463,7 @@ pub(crate) fn resolve_closure_for_suspend(types: &Types, mut ty: Ty) -> Option<(
             | TyData::ScopePtr { .. }
             | TyData::Opaque(_)
             | TyData::ErrorUnion { .. }
-            | TyData::Union(_)
+            | TyData::Union { .. }
             | TyData::FnPtr { .. }
             | TyData::ImplCallable { .. }
             | TyData::OpaqueReturn { .. }
@@ -2653,6 +2663,7 @@ fn expr_suspends_inner(
         | ExprKind::SyncBlock(x)
         | ExprKind::SerialBlock { body: x, .. }
         | ExprKind::Len(x)
+        | ExprKind::ArrayRepeat(x)
         | ExprKind::Unary { operand: x, .. }
         | ExprKind::Convert { operand: x }
         | ExprKind::ErrorInject { value: x, .. }
@@ -2961,6 +2972,7 @@ pub(crate) fn compute_may_suspend_for_cancel_with_seeds(
             | ExprKind::SyncBlock(x)
             | ExprKind::SerialBlock { body: x, .. }
             | ExprKind::Len(x)
+            | ExprKind::ArrayRepeat(x)
             | ExprKind::Unary { operand: x, .. }
             | ExprKind::Convert { operand: x }
             | ExprKind::ErrorInject { value: x, .. }
@@ -3187,15 +3199,25 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
                 }
             }
             ExprKind::IndirectCall { callee, args } => {
-                diags.push(Diagnostic {
-                    phase: zil_base::Phase::Types,
-                    category: zil_base::ResultCategory::SafeReject,
-                    code: diag::LOOP_CONTROL.to_string(),
-                    message: "cannot perform unknown indirect call inside a `defer` block".into(),
-                    span: Some(e.span),
-                    notes: Vec::new(),
-                    related: Vec::new(),
-                });
+                let is_sync_fn_ptr = matches!(
+                    types.data(types.shallow(callee.ty)),
+                    TyData::FnPtr {
+                        sync_only: true,
+                        ..
+                    }
+                );
+                if !is_sync_fn_ptr {
+                    diags.push(Diagnostic {
+                        phase: zil_base::Phase::Types,
+                        category: zil_base::ResultCategory::SafeReject,
+                        code: diag::LOOP_CONTROL.to_string(),
+                        message: "cannot perform unknown indirect call inside a `defer` block"
+                            .into(),
+                        span: Some(e.span),
+                        notes: Vec::new(),
+                        related: Vec::new(),
+                    });
+                }
                 check_defer_expr(callee, items, types, fn_susp, cl_susp, diags);
                 for a in args {
                     check_defer_expr(a, items, types, fn_susp, cl_susp, diags);
@@ -3299,6 +3321,7 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             | ExprKind::SyncBlock(x)
             | ExprKind::SerialBlock { body: x, .. }
             | ExprKind::Len(x)
+            | ExprKind::ArrayRepeat(x)
             | ExprKind::Unary { operand: x, .. }
             | ExprKind::Convert { operand: x }
             | ExprKind::ErrorInject { value: x, .. }
@@ -3492,6 +3515,7 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             | ExprKind::PtrAdd { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Len(_)
+            | ExprKind::ArrayRepeat(_)
             | ExprKind::Unary { .. }
             | ExprKind::Binary { .. }
             | ExprKind::Logical { .. }

@@ -1,4 +1,4 @@
 fn make<T:Copy,#N:i32,@a>(marker:Type)->i32{return N;}
-struct Maker<X:Copy>{fn forward<T:Copy,#N:i32,@a>(marker:Type)->i32{return make::<T, N, @a>(marker);}}
-fn result<@s>(p:i32^s)->i32{return #(Maker::<i32, 42, @s>(i32));}
+struct Maker<X:Copy>{fn forward<T:Copy,#N:i32,@a>(marker:Type)->i32{return make.<T, N, @a>(marker);}}
+fn result<@s>(p:i32^s)->i32{return #(Maker.<i32, 42, @s>(i32));}
 fn main()->i32{let n=0;return result(n^);}
