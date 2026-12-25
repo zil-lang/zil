@@ -638,3 +638,178 @@ fn main() -> i32 {
         assert_rejected_with(&dir, tag, src, None, "E-SAFETY-SOLVE", None);
     }
 }
+
+#[test]
+fn closure_factory_eval_order_immediate_move_and_shared_slot_pin_regressions() {
+    let dir = temp_dir("eval_order_move_slot_pin_audit");
+
+    let pos_cases: &[(&str, &str, i32)] = &[
+        (
+            "pos_var_ref_self_deref_add",
+            r#"
+fn bump(v: i32) -> i32 => v + 1;
+fn main() -> i32 {
+    var x = 10;
+    var p = x~;
+    p += bump(p.*);
+    x
+}
+"#,
+            21,
+        ),
+        (
+            "pos_let_ref_self_deref_add_ctl",
+            r#"
+fn bump(v: i32) -> i32 => v + 1;
+fn main() -> i32 {
+    var x = 10;
+    let p = x~;
+    p += bump(p.*);
+    x
+}
+"#,
+            21,
+        ),
+        (
+            "pos_var_ref_sibling_field_add",
+            r#"
+struct Pair { a: i32, b: i32, }
+fn bump(v: i32) -> i32 => v + 1;
+fn main() -> i32 {
+    var x = Pair { a: 10, b: 20 };
+    var p = x~;
+    p.a += bump(p.b);
+    x.a
+}
+"#,
+            31,
+        ),
+        (
+            "pos_let_ref_sibling_field_add_ctl",
+            r#"
+struct Pair { a: i32, b: i32, }
+fn bump(v: i32) -> i32 => v + 1;
+fn main() -> i32 {
+    var x = Pair { a: 10, b: 20 };
+    let p = x~;
+    p.a += bump(p.b);
+    x.a
+}
+"#,
+            31,
+        ),
+        (
+            "pos_closure_factory_eval_before_args",
+            r#"
+fn make(k: i32) -> #Fn^(i32) -> i32 => move (x: i32) -> i32 => k + x;
+fn main() -> i32 {
+    var n = 10;
+    make(n)({ n = 20; 1 })
+}
+"#,
+            11,
+        ),
+        (
+            "pos_closure_factory_block_eval_before_args",
+            r#"
+fn make(k: i32) -> #Fn^(i32) -> i32 => move (x: i32) -> i32 => k + x;
+fn main() -> i32 {
+    var n = 10;
+    { let c = make(n); n = 11; c }({ n = 20; 2 })
+}
+"#,
+            12,
+        ),
+        (
+            "pos_closure_factory_early_return_runs_factory_side_effects",
+            r#"
+struct Guard { log: Cell<i32>^, }
+impl Drop for Guard { fn drop(self~) { self.log.set(self.log.get() + 10); } }
+fn make(c: Cell<i32>^) -> #Fn(i32) -> i32 {
+    let g = Guard { log: c };
+    move (x: i32) -> i32 => { _ = g.log; x }
+}
+fn run(c: Cell<i32>^) -> i32 {
+    make(c)({ return 0; })
+}
+fn main() -> i32 {
+    let c = Cell.new(0);
+    _ = run(c^);
+    c.get()
+}
+"#,
+            10,
+        ),
+        (
+            "pos_drop_arg_eval_order_and_early_return",
+            r#"
+struct Guard { v: i32, log: Cell<i32>^, }
+impl Drop for Guard { fn drop(self~) { self.log.set(self.log.get() + self.v); } }
+fn take_two(a: Guard, b: i32) -> i32 => a.v + b;
+fn run_early(c: Cell<i32>^) -> i32 {
+    take_two(Guard { v: 10, log: c }, { return 2; })
+}
+fn main() -> i32 {
+    let c = Cell.new(0);
+    let early = run_early(c^) + c.get();
+    let c2 = Cell.new(0);
+    let both = take_two(Guard { v: 10, log: c2^ }, 21);
+    if early == 12 && both == 31 && c2.get() == 10 { 42 } else { 1 }
+}
+"#,
+            42,
+        ),
+        (
+            "pos_move_saved_before_consume_ctl",
+            r#"
+struct Guard { n: i32, }
+impl Drop for Guard { fn drop(self~) {} }
+fn consume(g: Guard, k: i32) -> i32 => g.n + k;
+fn main() -> i32 {
+    let g = Guard { n: 10 };
+    let v = g.n;
+    consume(g, v - 9)
+}
+"#,
+            11,
+        ),
+    ];
+    for &(tag, src, want) in pos_cases {
+        assert_eq!(build_and_run_dual(&dir, tag, src), want, "case {tag}");
+    }
+
+    // Immediate Move materialization + mutable closure slot pinning rejections.
+    let neg_cases: &[(&str, &str)] = &[
+        (
+            "neg_move_then_read_bare",
+            "struct G { n: i32, }\nimpl Drop for G { fn drop(self~) {} }\nfn consume(g: G, k: i32) -> i32 => g.n + k;\nfn main() -> i32 { let g = G { n: 10 }; consume(g, g.n) }\n",
+        ),
+        (
+            "neg_move_then_read_block",
+            "struct G { n: i32, }\nimpl Drop for G { fn drop(self~) {} }\nfn consume(g: G, k: i32) -> i32 => g.n + k;\nfn main() -> i32 { let g = G { n: 10 }; consume(g, { g.n }) }\n",
+        ),
+        (
+            "neg_move_then_read_call",
+            "struct G { n: i32, }\nimpl Drop for G { fn drop(self~) {} }\nfn id(x: i32) -> i32 => x;\nfn consume(g: G, k: i32) -> i32 => g.n + k;\nfn main() -> i32 { let g = G { n: 10 }; consume(g, id(g.n)) }\n",
+        ),
+        (
+            "neg_move_then_read_binary",
+            "struct G { n: i32, }\nimpl Drop for G { fn drop(self~) {} }\nfn consume(g: G, k: i32) -> i32 => g.n + k;\nfn main() -> i32 { let g = G { n: 10 }; consume(g, g.n + 1) }\n",
+        ),
+        (
+            "neg_move_then_read_convert",
+            "struct G { n: i32, }\nimpl Drop for G { fn drop(self~) {} }\nfn consume(g: G, k: i32) -> i32 => g.n + k;\nfn main() -> i32 { let g = G { n: 10 }; consume(g, g.n:>i32) }\n",
+        ),
+        (
+            "neg_move_then_read_tuple",
+            "struct G { n: i32, }\nimpl Drop for G { fn drop(self~) {} }\nfn main() -> i32 { let g = G { n: 10 }; let t = (g, g.n + 1); t.0.n + t.1 }\n",
+        ),
+        (
+            "neg_closure_slot_rebind_in_arg",
+            "fn make(k: i32) -> #Fn^(i32) -> i32 => move (x: i32) -> i32 => k + x;\nfn main() -> i32 { var c = make(10); c({ c = make(20); 1 }) }\n",
+        ),
+    ];
+    for &(tag, src) in neg_cases {
+        assert_rejected_with(&dir, tag, src, None, "E-SAFETY-SOLVE", None);
+    }
+}

@@ -660,3 +660,154 @@ fn main() -> i32 {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn go_pre_desugar_parent_child_boundary_regressions() {
+    let dir = temp_dir("go_pre_desugar_boundary_audit");
+
+    let pos_cases: &[(&str, &str, i32)] = &[
+        (
+            "pos_go_paren_trust_arg",
+            r#"
+fn input() -> i32 with trust => 42;
+fn work(x: i32) -> i32 => x;
+fn main() -> i32 {
+    trust {
+        let t = go (work(input()));
+        t.wait()
+    }
+}
+"#,
+            42,
+        ),
+        (
+            "pos_go_paren_early_return_targets_parent",
+            r#"
+fn work(x: i32) -> i32 => x;
+fn run_paren(flag: bool) -> i32 {
+    let t = go (work({ if flag { return 42; } 7 }));
+    t.wait() + 1
+}
+fn run_paren_fn(flag: bool) -> i32 {
+    let t = go (work)({ if flag { return 42; } 7 });
+    t.wait() + 1
+}
+fn main() -> i32 {
+    if run_paren(true) == 42 && run_paren_fn(true) == 42 { 42 } else { 1 }
+}
+"#,
+            42,
+        ),
+        (
+            "pos_go_ctor_propagate_and_mut_borrow",
+            r#"
+struct Err {}
+fn inner() -> i32!Err => .err(Err {});
+fn run_ctor() -> i32?!Err {
+    let t = go Some(inner()!);
+    t.wait()
+}
+fn bump(p: i32~) -> i32 { p.* += 1; p.* }
+fn run_mut_ctor() -> i32 {
+    var x = 7;
+    let t = go Some(bump(x~));
+    t.wait() ?? 0
+}
+fn main() -> i32 {
+    let r_err = run_ctor() match { .err(_) => 42, .ok(_) => 0 };
+    if r_err == 42 && run_mut_ctor() == 8 { 42 } else { 1 }
+}
+"#,
+            42,
+        ),
+        (
+            "pos_go_numeric_cast_early_return",
+            r#"
+fn run(flag: bool) -> i32 {
+    let t = go i64({ if flag { return 42; } 7 });
+    t.wait():>i32 + 1
+}
+fn main() -> i32 => run(true);
+"#,
+            42,
+        ),
+        (
+            "pos_go_builtin_len_map_and_unwrap_or",
+            r#"
+fn make_arr() -> [i32; 2] with trust => [10, 20];
+fn make_opt() -> i32? with trust => Some(42);
+fn make_val() -> i32 with trust => 41;
+fn run_unwrap_ret(flag: bool) -> i32 {
+    let x: i32? = None;
+    let t = go x.unwrap_or({ if flag { return 42; } 7i32 });
+    t.wait() + 1
+}
+fn main() -> i32 {
+    let r_len = trust { (go make_arr().len()).wait():>i32 };
+    let r_map = trust { (go make_opt().map(x => x)).wait() ?? 0 };
+    let r_unw = trust {
+        let x: i32? = None;
+        (go x.unwrap_or(make_val())).wait() + 1
+    };
+    if r_len == 2 && r_map == 42 && r_unw == 42 && run_unwrap_ret(true) == 42 {
+        42
+    } else {
+        1
+    }
+}
+"#,
+            42,
+        ),
+        (
+            "pos_go_instance_factory_and_dyn_safe",
+            r#"
+fn input() -> i32 with trust => 42;
+trait Worker { fn run(self^, x: i32) -> i32; }
+struct S {}
+impl S { fn run_inherent(self^, x: i32) -> i32 => x; }
+impl Worker for S { fn run(self^, x: i32) -> i32 => x; }
+fn work(x: i32) -> i32 => x;
+fn make_fn() -> fn(i32) -> i32 => work;
+fn main() -> i32 {
+    let s = S {};
+    let d: dyn Worker^ = s^;
+    let a = trust { (go s.run_inherent(input())).wait() };
+    let b = trust { (go make_fn()(input())).wait() };
+    let c = trust { (go d.run(input())).wait() };
+    if a == 42 && b == 42 && c == 42 { 42 } else { 1 }
+}
+"#,
+            42,
+        ),
+    ];
+    for &(tag, src, want) in pos_cases {
+        assert_eq!(build_and_run(&dir, tag, src), want, "case {tag}");
+    }
+
+    let neg_cases: &[(&str, &str, &str)] = &[
+        (
+            "neg_go_instance_method_trust",
+            "fn input() -> i32 with trust => 42;\nstruct S {}\nimpl S { fn run(self^, x: i32) -> i32 with trust => x; }\nfn main() -> i32 { let s = S {}; trust { let t = go s.run(input()); t.wait() } }\n",
+            "E-UNSAFE-REQUIRED",
+        ),
+        (
+            "neg_go_factory_fn_trust",
+            "fn input() -> i32 with trust => 42;\nfn work(x: i32) -> i32 with trust => x;\nfn make_fn() -> (fn(i32) -> i32 with trust) => work;\nfn main() -> i32 { trust { let t = go make_fn()(input()); t.wait() } }\n",
+            "E-UNSAFE-REQUIRED",
+        ),
+        (
+            "neg_go_dyn_method_trust",
+            "fn input() -> i32 with trust => 42;\ntrait W { fn run(self^, x: i32) -> i32 with trust; }\nstruct S {}\nimpl W for S { fn run(self^, x: i32) -> i32 with trust => x; }\nfn main() -> i32 { let s = S {}; let d: dyn W^ = s^; trust { let t = go d.run(input()); t.wait() } }\n",
+            "E-UNSAFE-REQUIRED",
+        ),
+    ];
+    for &(tag, src, code) in neg_cases {
+        let diags = check_rejected(&dir, tag, src);
+        assert!(
+            diags.iter().any(|d| d.code == code),
+            "{tag}: expected {code}, got {diags:#?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

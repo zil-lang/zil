@@ -493,3 +493,114 @@ fn main() -> i32 { 42 }
         "write field contract change must alter public_interface_fingerprint"
     );
 }
+
+#[test]
+fn formal_interface_resolved_modifiable_ranges_for_aliases_and_default_receivers() {
+    let analyze = |src: &str| {
+        let u = SourceUnit::new(FileId(0), ModuleId(0), "formal.zil", src);
+        let p = zil_syntax::parse(&u);
+        assert!(p.is_ok(), "parse failed for `{src}`: {:?}", p.diagnostics);
+        let eff = extract_effective_signature(
+            &[zil_typeck::ModuleInput {
+                path: "formal".into(),
+                ast: &p.module,
+            }],
+            0,
+            src,
+        )
+        .expect("effective signature");
+        extract_formal_interface("formal", &p.module, src, &eff)
+    };
+
+    // 1. Type alias expanding to `i32~` must produce the same modifiable range & fingerprint as `i32~`.
+    let iface_alias = analyze("pub type W = i32~;\npub fn set(p: W) { p.* = 42; }\n");
+    let iface_direct = analyze("pub type W = i32~;\npub fn set(p: i32~) { p.* = 42; }\n");
+    assert_eq!(
+        iface_alias.public_functions["set"].modifiable_ranges,
+        iface_direct.public_functions["set"].modifiable_ranges
+    );
+    assert_eq!(
+        iface_alias.public_functions["set"].modifiable_ranges,
+        vec![zil_typeck::ModifiableRange {
+            target: "param:p".to_string(),
+            detail: "I32~".to_string(),
+        }]
+    );
+    assert_eq!(
+        iface_alias.public_interface_fingerprint(),
+        iface_direct.public_interface_fingerprint()
+    );
+
+    // 2. Shared alias `pub type R = i32^` must NOT appear in modifiable_ranges.
+    let iface_shared = analyze("pub type R = i32^;\npub fn read(p: R) -> i32 { p.* }\n");
+    assert!(
+        iface_shared.public_functions["read"]
+            .modifiable_ranges
+            .is_empty()
+    );
+
+    // 3. Default `impl S(self: S~)` receiver must match explicit `pub fn put(self: S~)`.
+    let iface_def_mut = analyze(
+        "pub struct S { pub x: i32, }\nimpl S(self: S~) { pub fn put() { self.x = 42; } }\n",
+    );
+    let iface_exp_mut =
+        analyze("pub struct S { pub x: i32, }\nimpl S { pub fn put(self: S~) { self.x = 42; } }\n");
+    assert_eq!(
+        iface_def_mut.public_functions["S::put"].modifiable_ranges,
+        iface_exp_mut.public_functions["S::put"].modifiable_ranges
+    );
+    assert_eq!(
+        iface_def_mut.public_functions["S::put"].modifiable_ranges,
+        vec![zil_typeck::ModifiableRange {
+            target: "param:self".to_string(),
+            detail: "formal.S~".to_string(),
+        }]
+    );
+    assert_eq!(
+        iface_def_mut.public_interface_fingerprint(),
+        iface_exp_mut.public_interface_fingerprint()
+    );
+
+    // 4. Default shared receiver `impl S(self: S^)` with writable extra parameter `out: i32~`
+    //    must align `param:out` with `I32~` (matching explicit `pub fn put(self: S^, out: i32~)`).
+    let iface_def_dual = analyze(
+        "pub struct S { pub x: i32, }\nimpl S(self: S^) { pub fn put(out: i32~) { out.* = self.x; } }\n",
+    );
+    let iface_exp_dual = analyze(
+        "pub struct S { pub x: i32, }\nimpl S { pub fn put(self: S^, out: i32~) { out.* = self.x; } }\n",
+    );
+    assert_eq!(
+        iface_def_dual.public_functions["S::put"].modifiable_ranges,
+        iface_exp_dual.public_functions["S::put"].modifiable_ranges
+    );
+    assert_eq!(
+        iface_def_dual.public_functions["S::put"].modifiable_ranges,
+        vec![zil_typeck::ModifiableRange {
+            target: "param:out".to_string(),
+            detail: "I32~".to_string(),
+        }]
+    );
+    assert_eq!(
+        iface_def_dual.public_interface_fingerprint(),
+        iface_exp_dual.public_interface_fingerprint()
+    );
+
+    // 5. Default shared receiver with no writable params produces empty modifiable_ranges.
+    let iface_def_read = analyze(
+        "pub struct S { pub x: i32, }\nimpl S(self: S^) { pub fn put() { _ = self.x; } }\n",
+    );
+    assert!(
+        iface_def_read.public_functions["S::put"]
+            .modifiable_ranges
+            .is_empty()
+    );
+
+    // 6. Fallback `pub trait` method with aliased exclusive ref parameter also records `param:p`.
+    let iface_trait_alias =
+        analyze("pub type W = i32~;\npub trait Touch { fn touch(self~, p: W); }\n");
+    let touch_ranges = &iface_trait_alias.public_functions["Touch::touch"].modifiable_ranges;
+    assert!(
+        touch_ranges.iter().any(|r| r.target == "param:p"),
+        "expected param:p in trait method modifiable_ranges: {touch_ranges:?}"
+    );
+}

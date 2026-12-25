@@ -417,3 +417,95 @@ fn main() -> i32 {
 "#;
     assert_eq!(build_and_run(&dir, "pos_sub_union_widening", pos), 42);
 }
+
+#[test]
+fn generic_sub_union_split_chain_nested_and_drop_regressions() {
+    let dir = temp_dir("opt_err_sub_union_split_audit");
+
+    let pos = r#"
+struct A { n: i32, }
+struct B { n: i32, }
+struct C { n: i32, }
+struct D { n: i32, }
+struct DropA { log: Cell<i32>^, }
+struct DropB { log: Cell<i32>^, }
+struct DropC { log: Cell<i32>^, }
+impl Drop for DropA { fn drop(self~) { self.log.set(self.log.get() + 1); } }
+impl Drop for DropB { fn drop(self~) { self.log.set(self.log.get() + 10); } }
+impl Drop for DropC { fn drop(self~) { self.log.set(self.log.get() + 100); } }
+struct S { x: i32, }
+impl S {
+    fn next(self^) -> S!A => S { x: self.x };
+    fn read(self^) -> i32!D => self.x;
+}
+
+fn nested<E>(v: S!(A | E)) -> i32 { v?.read() ?? 7 }
+fn split_let<E>(v: S!E) -> i32 {
+    let mid = v?.next();
+    mid?.read() ?? 7
+}
+fn split_paren<E>(v: S!E) -> i32 { (v?.next())?.read() ?? 7 }
+fn split_drop<E>(v: S!E) -> i32 {
+    let mid = v?.next();
+    mid?.read() ?? 7
+}
+
+fn main() -> i32 {
+    let s_nested_a: S!(A | B | C) = .err(A { n: 1 });
+    let s_nested_b: S!(A | B | C) = .err(B { n: 2 });
+    let s_nested_c: S!(A | B | C) = .err(C { n: 3 });
+    let s_nested_ok: S!(A | B | C) = S { x: 42 };
+    let r_na = nested.<B | C>(s_nested_a);
+    let r_nb = nested.<B | C>(s_nested_b);
+    let r_nc = nested.<B | C>(s_nested_c);
+    let r_nok = nested.<B | C>(s_nested_ok);
+
+    let s_bc_err: S!(B | C) = .err(C { n: 1 });
+    let s_bc_ok: S!(B | C) = S { x: 42 };
+    let s_bc_par: S!(B | C) = .err(C { n: 2 });
+    let r_sl = split_let(s_bc_err);
+    let r_sok = split_let(s_bc_ok);
+    let r_sp = split_paren(s_bc_par);
+
+    // Overlapping `E = A | B` and owning `Drop` payloads across split chains.
+    let s_ab_a: S!(A | B) = .err(A { n: 1 });
+    let s_ab_b: S!(A | B) = .err(B { n: 2 });
+    let r_aba = split_let(s_ab_a);
+    let r_abb = split_let(s_ab_b);
+
+    let cnt = Cell.new(0);
+    let r_da = {
+        let s: S!(DropB | DropC) = .err(DropC { log: cnt^ });
+        split_drop(s)
+    };
+    let r_db = {
+        let s: S!(DropA | DropB) = .err(DropA { log: cnt^ });
+        split_drop(s)
+    };
+    let r_dc = {
+        let s: S!(DropA | DropB) = .err(DropB { log: cnt^ });
+        split_drop(s)
+    };
+
+    if r_na == 7
+        && r_nb == 7
+        && r_nc == 7
+        && r_nok == 42
+        && r_sl == 7
+        && r_sok == 42
+        && r_sp == 7
+        && r_aba == 7
+        && r_abb == 7
+        && r_da == 7
+        && r_db == 7
+        && r_dc == 7
+        && cnt.get() == 111
+    {
+        42
+    } else {
+        1
+    }
+}
+"#;
+    assert_eq!(build_and_run(&dir, "pos_sub_union_split_drop", pos), 42);
+}
