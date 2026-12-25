@@ -346,6 +346,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         variant: 1,
                         args: args.clone(),
                         fields: vec![rhs],
+                        eval_order: Vec::new(),
                     },
                     ty: pt,
                     span: value.span,

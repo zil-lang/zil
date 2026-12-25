@@ -155,6 +155,22 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         }
     }
 
+    /// True when evaluating `e` can neither mutate storage nor move out of an existing place.
+    /// Keeps operand evaluation strictly linear (`O(n)`) while guaranteeing that earlier
+    /// `Copy` reads (e.g. `triple(g.n, g, 0)`) are snapshotted before any later `Move`.
+    pub(super) fn expr_is_pure_non_moving_read(&mut self, e: &Expr) -> bool {
+        if !Self::expr_is_pure_read(e) {
+            return false;
+        }
+        if is_place(&e.kind) {
+            let ty = self.ty(e.ty, e.span);
+            if self.class(ty) != ValueClass::Copy {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(super) fn snapshot_operand(&mut self, expr: &Expr, op: Operand) -> Operand {
         match op {
             Operand::Const(_) | Operand::Pooled(_) => op,
@@ -174,14 +190,16 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
     }
 
     fn eval_operands_inner(&mut self, exprs: &[Expr], record_span: Option<Span>) -> Vec<Operand> {
-        let last_mut = exprs.iter().rposition(|e| !Self::expr_is_pure_read(e));
+        let last_effect = exprs
+            .iter()
+            .rposition(|e| !self.expr_is_pure_non_moving_read(e));
         let mut out = Vec::with_capacity(exprs.len());
         for (i, expr) in exprs.iter().enumerate() {
             let mut op = self.operand(expr);
             let later_exists = i + 1 < exprs.len();
-            let later_may_mutate = last_mut.is_some_and(|m| m > i);
+            let later_may_effect = last_effect.is_some_and(|m| m > i);
             if is_place(&expr.kind)
-                && (later_may_mutate || (later_exists && matches!(op, Operand::Move(_))))
+                && (later_may_effect || (later_exists && matches!(op, Operand::Move(_))))
             {
                 op = self.snapshot_operand(expr, op);
             }
@@ -193,12 +211,46 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         out
     }
 
+    /// Evaluates `exprs` in the permutation given by `eval_order`, scattering the resulting
+    /// operands back into layout/declaration order (`0..exprs.len()`).
+    pub(super) fn eval_operands_ordered(
+        &mut self,
+        parent_span: Span,
+        exprs: &[Expr],
+        eval_order: &[u32],
+    ) -> Vec<Operand> {
+        if eval_order.is_empty() || eval_order.len() != exprs.len() {
+            return self.eval_operands(parent_span, exprs);
+        }
+        let last_effect = eval_order
+            .iter()
+            .rposition(|&idx| !self.expr_is_pure_non_moving_read(&exprs[idx as usize]));
+        let mut slots: Vec<Option<Operand>> = vec![None; exprs.len()];
+        for (step, &slot_idx) in eval_order.iter().enumerate() {
+            let expr = &exprs[slot_idx as usize];
+            let mut op = self.operand(expr);
+            let later_exists = step + 1 < eval_order.len();
+            let later_may_effect = last_effect.is_some_and(|m| m > step);
+            if is_place(&expr.kind)
+                && (later_may_effect || (later_exists && matches!(op, Operand::Move(_))))
+            {
+                op = self.snapshot_operand(expr, op);
+            }
+            slots[slot_idx as usize] = Some(op);
+            self.record_eval(parent_span, step as u32);
+        }
+        slots
+            .into_iter()
+            .map(|s| s.expect("every record field evaluated once"))
+            .collect()
+    }
+
     pub(super) fn eval_operand_before(&mut self, expr: &Expr, later: &[Expr]) -> Operand {
         let op = self.operand(expr);
         let later_exists = !later.is_empty();
-        let later_may_mutate = later.iter().any(|e| !Self::expr_is_pure_read(e));
+        let later_may_effect = later.iter().any(|e| !self.expr_is_pure_non_moving_read(e));
         if is_place(&expr.kind)
-            && (later_may_mutate || (later_exists && matches!(op, Operand::Move(_))))
+            && (later_may_effect || (later_exists && matches!(op, Operand::Move(_))))
         {
             self.snapshot_operand(expr, op)
         } else {
@@ -1718,6 +1770,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 variant,
                 args,
                 fields,
+                eval_order,
             } => {
                 let closed: Vec<Ty> = args.iter().map(|a| self.closed(*a)).collect();
                 let closed_e_ty = self.closed(e.ty);
@@ -1730,7 +1783,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     } else {
                         Vec::new()
                     };
-                let operands = self.eval_operands(e.span, fields);
+                let operands = self.eval_operands_ordered(e.span, fields, eval_order);
                 let Some(adt_id) =
                     self.mono
                         .adt_id_for_scoped(*adt, &closed, &resolved_scope_addrs, e.span)

@@ -160,6 +160,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                     variant: 0,
                                     args,
                                     fields: Vec::new(),
+                                    eval_order: Vec::new(),
                                 },
                                 ty,
                                 span,
@@ -2660,6 +2661,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             variant,
                             args,
                             fields: Vec::new(),
+                            eval_order: Vec::new(),
                         },
                         ty,
                         span,
@@ -2947,6 +2949,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 variant: 1,
                 args: vec![payload_ty],
                 fields: vec![payload_expr],
+                eval_order: Vec::new(),
             },
             ty: opt_ty,
             span,
@@ -2957,6 +2960,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 variant: 0,
                 args: vec![payload_ty],
                 fields: Vec::new(),
+                eval_order: Vec::new(),
             },
             ty: opt_ty,
             span,
@@ -3165,6 +3169,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             (base_local, base_expr, b.span)
         });
         let mut slots: Vec<Option<Expr>> = vec![None; decl_fields.len()];
+        let mut eval_order: Vec<u32> = Vec::with_capacity(decl_fields.len());
         for f in fields {
             let Some(i) = decl_fields[..user_field_count]
                 .iter()
@@ -3183,7 +3188,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     f.span,
                     format!("field `{}` on `{adt_name}` is private", f.name),
                 );
-                slots[i] = Some(self.err_expr(f.span));
+                if slots[i].is_none() {
+                    slots[i] = Some(self.err_expr(f.span));
+                    eval_order.push(i as u32);
+                }
                 continue;
             }
             if slots[i].is_some() {
@@ -3205,12 +3213,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             };
             let value = self.coerce_value(value, ft, f.span);
             slots[i] = Some(value);
+            eval_order.push(i as u32);
         }
         let mut out = Vec::new();
         for (i, s) in slots.into_iter().enumerate() {
             match s {
                 Some(v) => out.push(v),
                 None => {
+                    eval_order.push(i as u32);
                     if i >= user_field_count
                         && let Some((arena_local, arena_ty, _)) = struct_arena
                     {
@@ -3268,6 +3278,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
             }
         }
+        if eval_order
+            .iter()
+            .enumerate()
+            .all(|(pos, &idx)| pos == idx as usize)
+        {
+            eval_order.clear();
+        }
         if struct_arena.is_some() {
             self.scope_frames.pop();
         }
@@ -3278,6 +3295,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     variant,
                     args,
                     fields: out,
+                    eval_order,
                 },
                 ty: adt_ty,
                 span,

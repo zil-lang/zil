@@ -368,12 +368,16 @@ pub enum ExprKind {
         op: IntrinsicOp,
         args: Vec<Expr>,
     },
-    /// A Record/Package value or an Enum variant; fields in declaration order.
+    /// A Record/Package value or an Enum variant; `fields` are in declaration
+    /// (layout) order, while `eval_order` (when non-empty) records the exact
+    /// source evaluation order (explicit fields in source order, followed by
+    /// omitted defaults/spread fields in declaration order).
     Adt {
         adt: AdtRef,
         variant: u32,
         args: Vec<Ty>,
         fields: Vec<Expr>,
+        eval_order: Vec<u32>,
     },
     /// Inject a value into the success (`ok = true`) or error (`ok = false`)
     /// arm of an error union.
