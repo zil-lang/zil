@@ -108,6 +108,7 @@ fn make_parser<'a>(
         consumed_binding_qq_eq: false,
         allow_range_infix: true,
         allow_fn_type_with_contract: true,
+        in_arm_guard: false,
         legacy_09_compat,
     }
 }
@@ -139,6 +140,9 @@ struct Parser<'a> {
     /// False directly in unparenthesized function return position (`fn f() -> fn() -> i32 with trust`)
     /// so trailing `with ...` attaches to the outer declaration; parentheses restore `true`.
     allow_fn_type_with_contract: bool,
+    /// True at top level of a `match` guard or `select` candidate so trailing `=>` belongs to
+    /// the enclosing arm rather than a pipeline lambda target (`v if v |> pred => ...`).
+    in_arm_guard: bool,
     /// Internal-only flag for `zil fix` AST migration from 0.9 surface syntax.
     legacy_09_compat: bool,
 }

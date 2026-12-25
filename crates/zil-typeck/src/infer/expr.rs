@@ -390,44 +390,18 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 // token) so the temporary NEVER enters `self.scopes` and cannot shadow user locals.
                 let raw_input = self.infer(input);
                 let inferred_scope = self.infer_expr_scope(&raw_input);
-                // Reborrow an exclusive borrow place (`p: T~`) into `__pipe_in` instead of moving `p`,
-                // so `p |> read` / `p |> i64` matches `read(p)` / `i64(p)` while preserving escape and loan checks.
-                let input_expr = if is_place(&raw_input.kind)
+                let raw_mut_ref_place = if is_place(&raw_input.kind)
                     && let TyData::Ref {
                         region,
                         mutable: true,
                         pointee,
                     } = *self.types.data(self.types.shallow(raw_input.ty))
                 {
-                    let reborrow_ty = self.types.intern(TyData::Ref {
-                        region,
-                        mutable: true,
-                        pointee,
-                    });
-                    Expr {
-                        kind: ExprKind::Borrow {
-                            mutable: true,
-                            place: Box::new(Expr {
-                                kind: ExprKind::Deref(Box::new(raw_input)),
-                                ty: pointee,
-                                span: input.span,
-                            }),
-                        },
-                        ty: reborrow_ty,
-                        span: input.span,
-                    }
+                    Some((region, pointee))
                 } else {
-                    raw_input
+                    None
                 };
-                let pipe_local = self.declare_hidden("__pipe_in", input_expr.ty, false, input.span);
-                let pattern = Pat {
-                    kind: PatKind::Binding(pipe_local),
-                    ty: input_expr.ty,
-                    span: input.span,
-                };
-                if let Some(rs) = inferred_scope {
-                    self.record_pat_scope(&pattern, rs);
-                }
+                let pipe_local = self.declare_hidden("__pipe_in", raw_input.ty, false, input.span);
                 let synth_key = format!("\0pipe_in_{}", pipe_local.0);
                 let prev_hidden = self
                     .hidden_pipe_locals
@@ -442,7 +416,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     span: input.span,
                 };
                 let diag_start = self.diags.len();
-                let call_expr = self.call(target, &[synth_arg], span);
+                let mut call_expr = self.call(target, &[synth_arg], span);
                 if let Some(old) = prev_hidden {
                     self.hidden_pipe_locals.insert(synth_key, old);
                 } else {
@@ -458,6 +432,74 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             "postfix `!` binds tighter than `|>`; to propagate the pipeline result, parenthesize it as `(expr |> target)!`".to_string(),
                         );
                     }
+                }
+                // For a `T~` place input (`p |> f`), match the exact ownership/borrow mode
+                // demanded by `target`:
+                // - `p |> read` (`T^`) / `p |> i64` (scalar read): shared reborrow `p.*^` so
+                //   existing shared borrows of `*p` do not conflict and `p` remains usable.
+                // - `p |> mutate` (`T~`): exclusive reborrow `p.*~` so `p` remains usable while
+                //   preserving loan exclusivity.
+                // - `p |> consume<T>` (by-value move of `T~`): move `p` directly without reborrowing.
+                let (input_expr, local_ty) = if let Some((region, pointee)) = raw_mut_ref_place {
+                    match Self::classify_pipe_local_use(&call_expr, pipe_local) {
+                        PipeLocalUse::SharedOnly => {
+                            let shared_ty = self.types.intern(TyData::Ref {
+                                region,
+                                mutable: false,
+                                pointee,
+                            });
+                            self.locals[pipe_local.0 as usize].ty = shared_ty;
+                            Self::retype_pipe_local(&mut call_expr, pipe_local, shared_ty);
+                            let init = Expr {
+                                kind: ExprKind::Borrow {
+                                    mutable: false,
+                                    place: Box::new(Expr {
+                                        kind: ExprKind::Deref(Box::new(raw_input)),
+                                        ty: pointee,
+                                        span: input.span,
+                                    }),
+                                },
+                                ty: shared_ty,
+                                span: input.span,
+                            };
+                            (init, shared_ty)
+                        }
+                        PipeLocalUse::ExclusiveReborrow => {
+                            let reborrow_ty = self.types.intern(TyData::Ref {
+                                region,
+                                mutable: true,
+                                pointee,
+                            });
+                            let init = Expr {
+                                kind: ExprKind::Borrow {
+                                    mutable: true,
+                                    place: Box::new(Expr {
+                                        kind: ExprKind::Deref(Box::new(raw_input)),
+                                        ty: pointee,
+                                        span: input.span,
+                                    }),
+                                },
+                                ty: reborrow_ty,
+                                span: input.span,
+                            };
+                            (init, reborrow_ty)
+                        }
+                        PipeLocalUse::Move | PipeLocalUse::Unused => {
+                            let ty = raw_input.ty;
+                            (raw_input, ty)
+                        }
+                    }
+                } else {
+                    let ty = raw_input.ty;
+                    (raw_input, ty)
+                };
+                let pattern = Pat {
+                    kind: PatKind::Binding(pipe_local),
+                    ty: local_ty,
+                    span: input.span,
+                };
+                if let Some(rs) = inferred_scope {
+                    self.record_pat_scope(&pattern, rs);
                 }
                 let ty = call_expr.ty;
                 Expr {
@@ -3099,4 +3141,458 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             result
         }
     }
+
+    fn classify_pipe_local_use(expr: &Expr, target: LocalId) -> PipeLocalUse {
+        fn combine(a: PipeLocalUse, b: PipeLocalUse) -> PipeLocalUse {
+            match (a, b) {
+                (PipeLocalUse::Move, _) | (_, PipeLocalUse::Move) => PipeLocalUse::Move,
+                (PipeLocalUse::ExclusiveReborrow, _) | (_, PipeLocalUse::ExclusiveReborrow) => {
+                    PipeLocalUse::ExclusiveReborrow
+                }
+                (PipeLocalUse::SharedOnly, _) | (_, PipeLocalUse::SharedOnly) => {
+                    PipeLocalUse::SharedOnly
+                }
+                (PipeLocalUse::Unused, PipeLocalUse::Unused) => PipeLocalUse::Unused,
+            }
+        }
+        fn walk_stmt(stmt: &Stmt, target: LocalId) -> PipeLocalUse {
+            match stmt {
+                Stmt::Let { init, .. } => FnCx::classify_pipe_local_use(init, target),
+                Stmt::Expr(e) | Stmt::Defer(e) => FnCx::classify_pipe_local_use(e, target),
+            }
+        }
+        match &expr.kind {
+            ExprKind::Borrow { mutable, place } => {
+                if let ExprKind::Deref(inner) = &place.kind
+                    && let ExprKind::Local(l) = inner.kind
+                    && l == target
+                {
+                    return if *mutable {
+                        PipeLocalUse::ExclusiveReborrow
+                    } else {
+                        PipeLocalUse::SharedOnly
+                    };
+                }
+                Self::classify_pipe_local_use(place, target)
+            }
+            ExprKind::Deref(inner) => {
+                if let ExprKind::Local(l) = inner.kind
+                    && l == target
+                {
+                    return PipeLocalUse::SharedOnly;
+                }
+                Self::classify_pipe_local_use(inner, target)
+            }
+            ExprKind::Local(l) => {
+                if *l == target {
+                    PipeLocalUse::Move
+                } else {
+                    PipeLocalUse::Unused
+                }
+            }
+            ExprKind::Field { base, .. }
+            | ExprKind::TupleField { base, .. }
+            | ExprKind::ScopeDeref { ptr: base, .. }
+            | ExprKind::ScopePlace { value: base, .. }
+            | ExprKind::ScopeTryPlace { value: base, .. }
+            | ExprKind::UnsizeDyn { expr: base, .. }
+            | ExprKind::PoolLen { pool: base }
+            | ExprKind::CellNew { value: base }
+            | ExprKind::CellGet { cell: base }
+            | ExprKind::AddrOf { place: base, .. }
+            | ExprKind::PtrCast { operand: base }
+            | ExprKind::TaskWait(base)
+            | ExprKind::TaskCancel(base)
+            | ExprKind::Len(base)
+            | ExprKind::Unary { operand: base, .. }
+            | ExprKind::Convert { operand: base }
+            | ExprKind::ErrorInject { value: base, .. }
+            | ExprKind::UnionInject { value: base }
+            | ExprKind::Try(base)
+            | ExprKind::CtEval(base)
+            | ExprKind::LabeledBlock(base)
+            | ExprKind::UnsafeBlock(base)
+            | ExprKind::SyncBlock(base)
+            | ExprKind::ScopeMerge { body: base, .. }
+            | ExprKind::SerialBlock { body: base, .. }
+            | ExprKind::ForClose { body: base, .. }
+            | ExprKind::Loop(base) => Self::classify_pipe_local_use(base, target),
+            ExprKind::Index { base, index }
+            | ExprKind::PoolPut {
+                pool: base,
+                value: index,
+            }
+            | ExprKind::PoolGet {
+                pool: base,
+                key: index,
+                ..
+            }
+            | ExprKind::PoolRemove {
+                pool: base,
+                key: index,
+            }
+            | ExprKind::CellSet {
+                cell: base,
+                value: index,
+            }
+            | ExprKind::CellReplace {
+                cell: base,
+                value: index,
+            }
+            | ExprKind::PtrAdd {
+                ptr: base,
+                count: index,
+            }
+            | ExprKind::Binary {
+                lhs: base,
+                rhs: index,
+                ..
+            }
+            | ExprKind::Logical {
+                lhs: base,
+                rhs: index,
+                ..
+            }
+            | ExprKind::While {
+                cond: base,
+                body: index,
+            }
+            | ExprKind::Swap {
+                left: base,
+                right: index,
+            }
+            | ExprKind::Replace {
+                place: base,
+                value: index,
+            } => combine(
+                Self::classify_pipe_local_use(base, target),
+                Self::classify_pipe_local_use(index, target),
+            ),
+            ExprKind::Assign { place, value, .. } => {
+                let mut u = Self::classify_pipe_local_use(place, target);
+                if u == PipeLocalUse::SharedOnly {
+                    u = PipeLocalUse::ExclusiveReborrow;
+                }
+                combine(u, Self::classify_pipe_local_use(value, target))
+            }
+            ExprKind::SliceBorrow {
+                place, start, end, ..
+            } => {
+                let mut u = Self::classify_pipe_local_use(place, target);
+                if let Some(s) = start {
+                    u = combine(u, Self::classify_pipe_local_use(s, target));
+                }
+                if let Some(en) = end {
+                    u = combine(u, Self::classify_pipe_local_use(en, target));
+                }
+                u
+            }
+            ExprKind::TaskTryReserve { group, .. } => group
+                .as_deref()
+                .map_or(PipeLocalUse::Unused, |g| Self::classify_pipe_local_use(g, target)),
+            ExprKind::TaskReserveStart {
+                reservation,
+                captures,
+                ..
+            } => captures.iter().fold(
+                Self::classify_pipe_local_use(reservation, target),
+                |acc, c| combine(acc, Self::classify_pipe_local_use(c, target)),
+            ),
+            ExprKind::Call { args, .. }
+            | ExprKind::ForeignCall { args, .. }
+            | ExprKind::TraitCall { args, .. }
+            | ExprKind::Intrinsic { args, .. }
+            | ExprKind::Adt { fields: args, .. }
+            | ExprKind::Tuple(args)
+            | ExprKind::Array(args)
+            | ExprKind::Closure { captures: args, .. }
+            | ExprKind::Go { captures: args, .. } => args.iter().fold(
+                PipeLocalUse::Unused,
+                |acc, a| combine(acc, Self::classify_pipe_local_use(a, target)),
+            ),
+            ExprKind::IndirectCall { callee, args }
+            | ExprKind::ClosureCall {
+                closure: callee,
+                args,
+                ..
+            }
+            | ExprKind::DynCall {
+                object: callee,
+                args,
+                ..
+            } => args.iter().fold(
+                Self::classify_pipe_local_use(callee, target),
+                |acc, a| combine(acc, Self::classify_pipe_local_use(a, target)),
+            ),
+            ExprKind::Block(stmts) => stmts
+                .iter()
+                .fold(PipeLocalUse::Unused, |acc, s| combine(acc, walk_stmt(s, target))),
+            ExprKind::If {
+                cond,
+                then,
+                otherwise,
+            } => {
+                let mut u = combine(
+                    Self::classify_pipe_local_use(cond, target),
+                    Self::classify_pipe_local_use(then, target),
+                );
+                if let Some(o) = otherwise {
+                    u = combine(u, Self::classify_pipe_local_use(o, target));
+                }
+                u
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let mut u = Self::classify_pipe_local_use(scrutinee, target);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        u = combine(u, Self::classify_pipe_local_use(g, target));
+                    }
+                    u = combine(u, Self::classify_pipe_local_use(&arm.body, target));
+                }
+                u
+            }
+            ExprKind::Select { arms } => {
+                let mut u = PipeLocalUse::Unused;
+                for arm in arms {
+                    for c in &arm.captures {
+                        u = combine(u, Self::classify_pipe_local_use(c, target));
+                    }
+                    u = combine(u, Self::classify_pipe_local_use(&arm.handler, target));
+                }
+                u
+            }
+            ExprKind::Break(_, val) | ExprKind::Return(val) => val
+                .as_deref()
+                .map_or(PipeLocalUse::Unused, |v| Self::classify_pipe_local_use(v, target)),
+            ExprKind::Lit(_)
+            | ExprKind::ConstGeneric(_)
+            | ExprKind::StaticUtf(_)
+            | ExprKind::Capture(_)
+            | ExprKind::ScopeArenaNew { .. }
+            | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::PoolNew
+            | ExprKind::TaskScopeNew
+            | ExprKind::FnRef { .. }
+            | ExprKind::ForeignRef(_)
+            | ExprKind::ClosureFnRef(_)
+            | ExprKind::Continue(_)
+            | ExprKind::Trap => PipeLocalUse::Unused,
+        }
+    }
+
+    fn retype_pipe_local(expr: &mut Expr, target: LocalId, new_ty: Ty) {
+        fn walk_stmt(stmt: &mut Stmt, target: LocalId, new_ty: Ty) {
+            match stmt {
+                Stmt::Let { init, .. } => FnCx::retype_pipe_local(init, target, new_ty),
+                Stmt::Expr(e) | Stmt::Defer(e) => FnCx::retype_pipe_local(e, target, new_ty),
+            }
+        }
+        match &mut expr.kind {
+            ExprKind::Local(l) => {
+                if *l == target {
+                    expr.ty = new_ty;
+                }
+            }
+            ExprKind::Field { base, .. }
+            | ExprKind::TupleField { base, .. }
+            | ExprKind::Deref(base)
+            | ExprKind::ScopeDeref { ptr: base, .. }
+            | ExprKind::ScopePlace { value: base, .. }
+            | ExprKind::ScopeTryPlace { value: base, .. }
+            | ExprKind::UnsizeDyn { expr: base, .. }
+            | ExprKind::PoolLen { pool: base }
+            | ExprKind::CellNew { value: base }
+            | ExprKind::CellGet { cell: base }
+            | ExprKind::Borrow { place: base, .. }
+            | ExprKind::AddrOf { place: base, .. }
+            | ExprKind::PtrCast { operand: base }
+            | ExprKind::TaskWait(base)
+            | ExprKind::TaskCancel(base)
+            | ExprKind::Len(base)
+            | ExprKind::Unary { operand: base, .. }
+            | ExprKind::Convert { operand: base }
+            | ExprKind::ErrorInject { value: base, .. }
+            | ExprKind::UnionInject { value: base }
+            | ExprKind::Try(base)
+            | ExprKind::CtEval(base)
+            | ExprKind::LabeledBlock(base)
+            | ExprKind::UnsafeBlock(base)
+            | ExprKind::SyncBlock(base)
+            | ExprKind::ScopeMerge { body: base, .. }
+            | ExprKind::SerialBlock { body: base, .. }
+            | ExprKind::ForClose { body: base, .. }
+            | ExprKind::Loop(base) => Self::retype_pipe_local(base, target, new_ty),
+            ExprKind::Index { base, index }
+            | ExprKind::PoolPut {
+                pool: base,
+                value: index,
+            }
+            | ExprKind::PoolGet {
+                pool: base,
+                key: index,
+                ..
+            }
+            | ExprKind::PoolRemove {
+                pool: base,
+                key: index,
+            }
+            | ExprKind::CellSet {
+                cell: base,
+                value: index,
+            }
+            | ExprKind::CellReplace {
+                cell: base,
+                value: index,
+            }
+            | ExprKind::PtrAdd {
+                ptr: base,
+                count: index,
+            }
+            | ExprKind::Binary {
+                lhs: base,
+                rhs: index,
+                ..
+            }
+            | ExprKind::Logical {
+                lhs: base,
+                rhs: index,
+                ..
+            }
+            | ExprKind::While {
+                cond: base,
+                body: index,
+            }
+            | ExprKind::Assign {
+                place: base,
+                value: index,
+                ..
+            }
+            | ExprKind::Swap {
+                left: base,
+                right: index,
+            }
+            | ExprKind::Replace {
+                place: base,
+                value: index,
+            } => {
+                Self::retype_pipe_local(base, target, new_ty);
+                Self::retype_pipe_local(index, target, new_ty);
+            }
+            ExprKind::SliceBorrow {
+                place, start, end, ..
+            } => {
+                Self::retype_pipe_local(place, target, new_ty);
+                if let Some(s) = start {
+                    Self::retype_pipe_local(s, target, new_ty);
+                }
+                if let Some(en) = end {
+                    Self::retype_pipe_local(en, target, new_ty);
+                }
+            }
+            ExprKind::TaskTryReserve { group, .. } => {
+                if let Some(g) = group {
+                    Self::retype_pipe_local(g, target, new_ty);
+                }
+            }
+            ExprKind::TaskReserveStart {
+                reservation,
+                captures,
+                ..
+            } => {
+                Self::retype_pipe_local(reservation, target, new_ty);
+                for c in captures {
+                    Self::retype_pipe_local(c, target, new_ty);
+                }
+            }
+            ExprKind::Call { args, .. }
+            | ExprKind::ForeignCall { args, .. }
+            | ExprKind::TraitCall { args, .. }
+            | ExprKind::Intrinsic { args, .. }
+            | ExprKind::Adt { fields: args, .. }
+            | ExprKind::Tuple(args)
+            | ExprKind::Array(args)
+            | ExprKind::Closure { captures: args, .. }
+            | ExprKind::Go { captures: args, .. } => {
+                for a in args {
+                    Self::retype_pipe_local(a, target, new_ty);
+                }
+            }
+            ExprKind::IndirectCall { callee, args }
+            | ExprKind::ClosureCall {
+                closure: callee,
+                args,
+                ..
+            }
+            | ExprKind::DynCall {
+                object: callee,
+                args,
+                ..
+            } => {
+                Self::retype_pipe_local(callee, target, new_ty);
+                for a in args {
+                    Self::retype_pipe_local(a, target, new_ty);
+                }
+            }
+            ExprKind::Block(stmts) => {
+                for s in stmts {
+                    walk_stmt(s, target, new_ty);
+                }
+            }
+            ExprKind::If {
+                cond,
+                then,
+                otherwise,
+            } => {
+                Self::retype_pipe_local(cond, target, new_ty);
+                Self::retype_pipe_local(then, target, new_ty);
+                if let Some(o) = otherwise {
+                    Self::retype_pipe_local(o, target, new_ty);
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                Self::retype_pipe_local(scrutinee, target, new_ty);
+                for arm in arms {
+                    if let Some(g) = &mut arm.guard {
+                        Self::retype_pipe_local(g, target, new_ty);
+                    }
+                    Self::retype_pipe_local(&mut arm.body, target, new_ty);
+                }
+            }
+            ExprKind::Select { arms } => {
+                for arm in arms {
+                    for c in &mut arm.captures {
+                        Self::retype_pipe_local(c, target, new_ty);
+                    }
+                    Self::retype_pipe_local(&mut arm.handler, target, new_ty);
+                }
+            }
+            ExprKind::Break(_, val) | ExprKind::Return(val) => {
+                if let Some(v) = val {
+                    Self::retype_pipe_local(v, target, new_ty);
+                }
+            }
+            ExprKind::Lit(_)
+            | ExprKind::ConstGeneric(_)
+            | ExprKind::StaticUtf(_)
+            | ExprKind::Capture(_)
+            | ExprKind::ScopeArenaNew { .. }
+            | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::PoolNew
+            | ExprKind::TaskScopeNew
+            | ExprKind::FnRef { .. }
+            | ExprKind::ForeignRef(_)
+            | ExprKind::ClosureFnRef(_)
+            | ExprKind::Continue(_)
+            | ExprKind::Trap => {}
+        }
+    }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PipeLocalUse {
+    Unused,
+    SharedOnly,
+    ExclusiveReborrow,
+    Move,
+}
+

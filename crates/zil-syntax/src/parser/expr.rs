@@ -14,11 +14,13 @@ impl Parser<'_> {
     pub(super) fn expr(&mut self, record: bool) -> P<Expr> {
         self.nested(|p| {
             let outer = std::mem::replace(&mut p.type_const_expression, false);
+            let outer_guard = std::mem::replace(&mut p.in_arm_guard, false);
             let result = if p.closure_ahead() {
                 p.closure()
             } else {
                 p.pratt(0, record)
             };
+            p.in_arm_guard = outer_guard;
             p.type_const_expression = outer;
             result
         })
@@ -28,7 +30,9 @@ impl Parser<'_> {
     pub(super) fn expr_no_closure(&mut self, record: bool) -> P<Expr> {
         self.nested(|p| {
             let outer = std::mem::replace(&mut p.type_const_expression, false);
+            let outer_guard = std::mem::replace(&mut p.in_arm_guard, true);
             let result = p.pratt(0, record);
+            p.in_arm_guard = outer_guard;
             p.type_const_expression = outer;
             result
         })
@@ -375,7 +379,7 @@ impl Parser<'_> {
             }
             self.bump();
             self.newlines();
-            if matches!(op, InfixKind::Pipeline) && self.closure_ahead() {
+            if matches!(op, InfixKind::Pipeline) && !self.in_arm_guard && self.closure_ahead() {
                 return self.fail(
                     "E-PARSE-PIPE-LAMBDA",
                     "a pipeline lambda target must be parenthesized",
