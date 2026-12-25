@@ -9,13 +9,13 @@
 use std::path::PathBuf;
 
 use zil_base::{
-    AsyncCapacityReport, AsyncDeploymentPolicy, FileId, Fingerprint, Limits, ModuleId,
-    NoHeapAsyncStoragePlan, TargetProfile,
+    AsyncCapacityReport, AsyncDeploymentPolicy, FileId, Fingerprint, FingerprintBuilder, Limits,
+    ModuleId, NoHeapAsyncStoragePlan, TargetProfile,
 };
 use zil_check::VerifiedModule;
 use zil_ir::body::{Module, SourceMap};
 
-use crate::{CompileReport, SyntaxLock};
+use crate::{CompileOptions, CompileReport, SyntaxLock};
 
 /// A single frozen source module captured during a compilation request.
 #[derive(Clone, Debug)]
@@ -39,13 +39,26 @@ pub struct SourceModuleSnapshot {
 #[derive(Clone, Debug)]
 pub struct SourceSnapshot {
     modules: Vec<SourceModuleSnapshot>,
+    entry_fingerprint: Fingerprint,
     input_fingerprint: Fingerprint,
 }
 
 impl SourceSnapshot {
-    pub(crate) fn new(modules: Vec<SourceModuleSnapshot>, input_fingerprint: Fingerprint) -> Self {
+    pub(crate) fn new(modules: Vec<SourceModuleSnapshot>, entry_fingerprint: Fingerprint) -> Self {
+        let mut h = FingerprintBuilder::new();
+        h.update(b"zil-source-snapshot-v1\0");
+        h.update(&(modules.len() as u64).to_le_bytes());
+        for m in &modules {
+            h.update(&m.file_id.0.to_le_bytes());
+            h.update(&m.module_id.0.to_le_bytes());
+            h.update(m.logical_path.as_bytes());
+            h.update(b"\0");
+            h.update(&m.fingerprint.0);
+        }
+        let input_fingerprint = h.digest();
         Self {
             modules,
+            entry_fingerprint,
             input_fingerprint,
         }
     }
@@ -58,6 +71,12 @@ impl SourceSnapshot {
         self.modules.first()
     }
 
+    /// Entry module source fingerprint matching `CompileReport::input_fingerprint`.
+    pub fn entry_fingerprint(&self) -> Fingerprint {
+        self.entry_fingerprint
+    }
+
+    /// Whole-snapshot fingerprint covering every frozen module in the import graph.
     pub fn input_fingerprint(&self) -> Fingerprint {
         self.input_fingerprint
     }
@@ -71,6 +90,18 @@ pub struct ContextKey {
     pub async_policy: AsyncDeploymentPolicy,
     pub build_inputs: Fingerprint,
     pub syntax_lock: Option<SyntaxLock>,
+}
+
+impl ContextKey {
+    pub(crate) fn from_options(options: &CompileOptions) -> Self {
+        Self {
+            target: options.target.clone(),
+            limits: options.limits.clone(),
+            async_policy: options.async_policy.clone(),
+            build_inputs: options.build_inputs,
+            syntax_lock: options.syntax_lock.clone(),
+        }
+    }
 }
 
 /// Outcome of deployment-specific static checks (`spec/async.md §10.3–§10.4`).

@@ -94,6 +94,16 @@ fn value_to_ct(val: Value, span: Span) -> Result<CtValue, Diagnostic> {
 /// Parses, typechecks (with CT evaluation), solves, and independently verifies
 /// (both AST-backed fidelity and certificate soundness) a multi-module program.
 pub fn verify_body_program(sources: &[(&str, &str)]) -> Result<VerifiedModule, BodyCompileError> {
+    let mut attempts = 0;
+    verify_body_program_counted(sources, &mut attempts)
+}
+
+/// Internal variant of [`verify_body_program`] that increments
+/// `verification_attempts` immediately before invoking `check_module`.
+pub(crate) fn verify_body_program_counted(
+    sources: &[(&str, &str)],
+    verification_attempts: &mut usize,
+) -> Result<VerifiedModule, BodyCompileError> {
     let workers = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1)
@@ -279,6 +289,7 @@ pub fn verify_body_program(sources: &[(&str, &str)]) -> Result<VerifiedModule, B
         }
     })?;
 
+    *verification_attempts += 1;
     check_module(lowered.module, &cert, CheckBudget { steps: 1_000_000 }).map_err(|e| {
         BodyCompileError {
             phase: Phase::Verify,

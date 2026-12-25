@@ -74,7 +74,9 @@ fn single_request_verified_program_serves_inspector_and_native_build() {
         .sources()
         .expect("retain_sources=true must preserve frozen SourceSnapshot");
     assert_eq!(sources.modules().len(), 2);
-    assert_eq!(sources.input_fingerprint(), report.input_fingerprint);
+    assert_eq!(sources.entry_fingerprint(), report.input_fingerprint);
+    let fp_before_helper_edit = sources.input_fingerprint();
+    let entry_fp_before_helper_edit = sources.entry_fingerprint();
     assert!(
         sources
             .modules()
@@ -99,6 +101,35 @@ fn single_request_verified_program_serves_inspector_and_native_build() {
     let run = Command::new(&out_bin).output().expect("run built binary");
     assert_eq!(run.status.code(), Some(42));
 
+    // 3b. build_verified MUST fail closed if options mismatch the VerifiedProgram context or are cancelled.
+    let mut mismatched_policy_opts = opts.clone();
+    mismatched_policy_opts.async_policy.no_heap = true;
+    mismatched_policy_opts.output = Some(dir.join("should_not_exist_policy"));
+    let mut mismatch_rep = report.clone();
+    build_verified(&program, &mismatched_policy_opts, &mut mismatch_rep);
+    assert_eq!(mismatch_rep.status, ResultCategory::SafeReject);
+    assert!(
+        mismatch_rep
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E-VERIFIED-CONTEXT-MISMATCH"),
+        "mismatched async_policy must be rejected by build_verified"
+    );
+    assert!(
+        !dir.join("should_not_exist_policy").exists(),
+        "mismatched build_verified must not emit output binary"
+    );
+
+    let cancel_after_verify = CancellationToken::new();
+    cancel_after_verify.cancel();
+    let mut cancelled_build_opts = opts.clone();
+    cancelled_build_opts.cancellation = cancel_after_verify;
+    cancelled_build_opts.output = Some(dir.join("should_not_exist_cancel"));
+    let mut cancel_rep = report.clone();
+    build_verified(&program, &cancelled_build_opts, &mut cancel_rep);
+    assert_eq!(cancel_rep.status, ResultCategory::Cancelled);
+    assert!(!dir.join("should_not_exist_cancel").exists());
+
     // 4. Ordinary check/build path (`retain_sources = false`) releases source/AST memory immediately.
     let res_plain = session.prepare_verified_path(&main_file, &opts, false);
     let FrontendResult::Ready {
@@ -113,6 +144,31 @@ fn single_request_verified_program_serves_inspector_and_native_build() {
     assert_eq!(plain_rep.verification_runs, 1);
     assert_eq!(plain_rep.verification_attempts, 1);
     assert!(plain_rep.cache_hit);
+
+    // 5. Editing an imported module (while entry stays identical) MUST change SourceSnapshot::input_fingerprint().
+    std::fs::write(
+        &helper,
+        "pub #spec add_prop { ensures result == a + b }\npub fn add(a: i32, b: i32) -> i32 { return a + b + 0; }\n",
+    )
+    .expect("edit helper");
+    let FrontendResult::Ready {
+        program: edited_prog,
+        ..
+    } = session.prepare_verified_path(&main_file, &opts, true)
+    else {
+        panic!("expected Ready after helper edit");
+    };
+    let edited_sources = edited_prog.sources().expect("retained sources");
+    assert_eq!(
+        edited_sources.entry_fingerprint(),
+        entry_fp_before_helper_edit,
+        "entry file did not change"
+    );
+    assert_ne!(
+        edited_sources.input_fingerprint(),
+        fp_before_helper_edit,
+        "whole-snapshot input_fingerprint must reflect edits to imported modules"
+    );
 
     // Verify JSON output includes all honest counter fields.
     let json = plain_rep.to_json();
@@ -136,7 +192,7 @@ fn prepare_verified_stops_closed_on_early_stages_cancellation_ct_and_deployment(
     let valid = SourceUnit::new(FileId(0), ModuleId(0), "ok.zil", "fn main() -> i32 { 7 }");
 
     // 1. Early stop stages MUST NOT produce VerifiedProgram.
-    for stage in [Stage::Parse, Stage::Types, Stage::Analyze] {
+    for stage in [Stage::Parse, Stage::Core, Stage::Types, Stage::Analyze] {
         let mut session = CompilationSession::new();
         let opts = CompileOptions {
             stop_after: stage,
@@ -247,6 +303,7 @@ fn poisoned_disk_candidate_counts_rejection_and_two_real_attempts() {
     assert_eq!(r1.verification_runs, 1);
     assert_eq!(r1.verification_attempts, 1);
     assert_eq!(r1.candidate_rejections, 0);
+    assert_eq!(r1.full_fallback_rebuilds, 0);
 
     // Warm hit from disk cache in a fresh session: 1 verification attempt, 0 rejections.
     let mut s2 = CompilationSession::new();
@@ -256,6 +313,7 @@ fn poisoned_disk_candidate_counts_rejection_and_two_real_attempts() {
     assert_eq!(r2.verification_runs, 1);
     assert_eq!(r2.verification_attempts, 1);
     assert_eq!(r2.candidate_rejections, 0);
+    assert_eq!(r2.full_fallback_rebuilds, 0);
 
     // Forge an invalid certificate with a VALID SHA-256 envelope on disk so `check_module`
     // is genuinely invoked on the candidate, rejects it, purges, and re-verifies cleanly.
@@ -279,6 +337,10 @@ fn poisoned_disk_candidate_counts_rejection_and_two_real_attempts() {
     assert_eq!(
         r_healed.candidate_rejections, 1,
         "forged candidate must increment candidate_rejections"
+    );
+    assert_eq!(
+        r_healed.full_fallback_rebuilds, 1,
+        "poisoned semantic cache candidate must record full_fallback_rebuilds == 1"
     );
     assert_eq!(
         r_healed.verification_attempts, 2,

@@ -1394,7 +1394,11 @@ impl CompilationSession {
                         }
                         Err(_) => {
                             report.candidate_rejections += 1;
+                            report.full_fallback_rebuilds += 1;
                             semantic_cache_poisoned = true;
+                            if let Ok(mut g) = self.fn_cert_cache.write() {
+                                g.clear();
+                            }
                             self.semantic_snapshots.retain(|s| {
                                 s.key != program_sem_key && s.scope_key != inc_scope_key
                             });
@@ -1412,7 +1416,11 @@ impl CompilationSession {
                     }
                 } else {
                     report.candidate_rejections += 1;
+                    report.full_fallback_rebuilds += 1;
                     semantic_cache_poisoned = true;
+                    if let Ok(mut g) = self.fn_cert_cache.write() {
+                        g.clear();
+                    }
                     self.semantic_snapshots
                         .retain(|s| s.key != program_sem_key && s.scope_key != inc_scope_key);
                     if let Some(dir) = options.semantic_cache.as_deref() {
@@ -1639,7 +1647,7 @@ impl CompilationSession {
             // (immune to `FnId`/`TyTable` shifts across edits!) and optionally consult the
             // in-memory `SessionCertCache` for any remaining unchanged functions.
             let cert_cache = semantic_cache::SessionCertCache::new(&self.fn_cert_cache);
-            let use_cert_cache = !self.semantic_snapshots.is_empty();
+            let use_cert_cache = !semantic_cache_poisoned && !self.semantic_snapshots.is_empty();
             if use_cert_cache
                 && self.fn_cert_cache.read().is_ok_and(|g| g.is_empty())
                 && let Some(prev) = self.semantic_snapshots.back()
@@ -1807,6 +1815,7 @@ impl CompilationSession {
                             }
                             lowered.source_map = fresh.source_map;
                             lowered.reused_fns = 0;
+                            lowered.total_root_fns = fresh.total_root_fns;
                             fresh.module
                         } else {
                             fallback_mod
@@ -1929,6 +1938,20 @@ impl CompilationSession {
             return FrontendResult::Stopped(report);
         };
 
+        if options.cancellation.is_cancelled() {
+            report.phase = Phase::Verify;
+            report.status = ResultCategory::Cancelled;
+            report.diagnostics.push(Diagnostic::new(
+                Phase::Verify,
+                ResultCategory::Cancelled,
+                "E-CANCELLED",
+                "compilation cancelled",
+                None,
+            ));
+            report.seconds = start.elapsed().as_secs_f64();
+            return FrontendResult::Stopped(report);
+        }
+
         let sources = if retain_sources {
             let modules = loaded
                 .into_iter()
@@ -1949,13 +1972,7 @@ impl CompilationSession {
             None
         };
 
-        let context = ContextKey {
-            target: options.target.clone(),
-            limits: options.limits.clone(),
-            async_policy: options.async_policy.clone(),
-            build_inputs: options.build_inputs,
-            syntax_lock: options.syntax_lock.clone(),
-        };
+        let context = ContextKey::from_options(options);
 
         report.phase = Phase::Verify;
         report.seconds = start.elapsed().as_secs_f64();
@@ -1979,6 +1996,41 @@ pub fn build_verified(
     options: &CompileOptions,
     report: &mut CompileReport,
 ) {
+    if options.cancellation.is_cancelled() {
+        report.phase = Phase::Codegen;
+        report.status = ResultCategory::Cancelled;
+        report.diagnostics.push(Diagnostic::new(
+            Phase::Codegen,
+            ResultCategory::Cancelled,
+            "E-CANCELLED",
+            "compilation cancelled",
+            None,
+        ));
+        return;
+    }
+    if options.profile == ExecutionProfile::Managed {
+        report.phase = Phase::Codegen;
+        report.status = ResultCategory::Unsupported;
+        report.diagnostics.push(Diagnostic::new(
+            Phase::Codegen,
+            ResultCategory::Unsupported,
+            "E-MANAGED-UNSUPPORTED",
+            "managed execution profile is not implemented; only native profile is supported",
+            None,
+        ));
+        return;
+    }
+    if ContextKey::from_options(options) != *program.context() {
+        report.phase = Phase::Verify;
+        report.status = ResultCategory::SafeReject;
+        report.diagnostics.push(Diagnostic::error(
+            Phase::Verify,
+            "E-VERIFIED-CONTEXT-MISMATCH",
+            None,
+            "build_verified options do not match the VerifiedProgram verification context",
+        ));
+        return;
+    }
     build_verified_module(
         program.verified_module(),
         program.deployment().no_heap_async_storage,
@@ -2378,9 +2430,8 @@ pub fn compile_project(project: &ProjectSources, options: &CompileOptions) -> Co
         .iter()
         .map(|s| (s.path.as_str(), s.text.as_str()))
         .collect();
-    match verify_body_program(&inputs) {
+    match body_pipeline::verify_body_program_counted(&inputs, &mut report.verification_attempts) {
         Ok(verified) => {
-            report.verification_attempts += 1;
             report.verification_runs += 1;
             report.phase = Phase::Verify;
             let Ok(deployment) = apply_async_deployment_check(&verified, options, &mut report)
