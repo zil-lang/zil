@@ -1,6 +1,7 @@
 import Lean.Elab.Command
 import Lean.Util.CollectAxioms
 import Domain.Regression
+import Domain.Parallel
 import Domain.Teardown
 import Domain.Compact
 
@@ -17,7 +18,8 @@ import Domain.Compact
 -- Client 给出具体所有权模型和双向越界的反事实验证。基语言独自安全不足以推出组合安全。
 -- Decision.Backend.compilerSafety 由直线域程序的自动核验成功推出目标安全。两条可空后继均须通过。
 -- 对照 crates/zil-semantics/src/transfer.rs、borrow.rs。尚未证明 Rust 检查器与本演算的对应。
--- 证明限于顺序执行。显式清理前须结束任务，用户析构体、异步调度、裸指针和 FFI 不在模型内。
+-- Parallel 证明固定借用集合下的读写交错无冲突，子任务结束后父程序可恢复。
+-- 显式清理前须结束任务。用户析构体、异步调度、裸指针和 FFI 不在模型内。
 -- Compact 单独核验紧凑偏移计算，保留基址、分配器实现和 LLVM 降低仍需独立验证。
 open ZIL.Domain
 
@@ -37,6 +39,8 @@ run_cmd do
   if checked == 0 then throwError "No domain theorems checked"
   logInfo m!"Axiom audit passed for {checked} theorem declarations"
 
+#print axioms Parallel.parallelSafety
+#print axioms Parallel.Example.disjointWrites
 #print axioms Decision.Backend.compilerSafety
 #print axioms Decision.ringCompiledSafe
 #print axioms Decision.rejected

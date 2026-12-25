@@ -79,13 +79,8 @@ theorem finished {t : Static H} {m : Mem} (i : Match L t s m)
     · exact link
     · exact (closed _ link.1).elim
 
--- A safe host remains safe with any interleaving of checked graph instructions and
--- host instructions. Only the graph fragment is lowered here. The host supplies its
--- own compiled semantics and proof, including the lifetime contract for shared inputs.
-theorem relativeSafety (h : BaseSound H) (v : Verified L src cert)
-    (runTo : Runs (emit src) past pc s) : Safe (emit src) pc s (audit src past) := by
-  obtain ⟨t, m, typed, sim, q⟩ := simulate h v runTo
-  rw [q]
+theorem safeAt {t : Static H} {m : Mem} (h : BaseSound H) (v : Verified L src cert)
+    (typed : cert pc t) (sim : Match L t s m) : Safe (emit src) pc s (observe t.ctx) := by
   refine ⟨sim.safe h, ?_⟩
   have ok := v.2 pc t typed
   unfold emit
@@ -96,5 +91,14 @@ theorem relativeSafety (h : BaseSound H) (v : Verified L src cert)
     rw [e] at ok
     obtain ⟨_, permit, _⟩ := ok
     exact targetReady h sim permit
+
+-- A safe host remains safe with any interleaving of checked graph instructions and
+-- host instructions. Only the graph fragment is lowered here. The host supplies its
+-- own compiled semantics and proof, including the lifetime contract for shared inputs.
+theorem relativeSafety (h : BaseSound H) (v : Verified L src cert)
+    (runTo : Runs (emit src) past pc s) : Safe (emit src) pc s (audit src past) := by
+  obtain ⟨t, m, typed, sim, q⟩ := simulate h v runTo
+  rw [q]
+  exact safeAt h v typed sim
 
 end ZIL.Domain.Extension
