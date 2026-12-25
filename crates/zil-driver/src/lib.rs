@@ -38,7 +38,8 @@ use zil_base::{
     SourceUnit, Span, TargetProfile, json_string,
 };
 use zil_check::{
-    CheckBudget, VerifiedModule, check_async_deployment, check_fidelity_with_modules, check_module,
+    CheckBudget, VerifiedModule, check_async_deployment, check_fidelity_with_modules,
+    check_module_shared,
 };
 use zil_solve::{Budget as SolveBudget, CertCacheKey, solve_module};
 use zil_syntax::parse_with_limits;
@@ -479,10 +480,10 @@ fn apply_async_deployment_check(
 struct SemanticSnapshot {
     key: Fingerprint,
     scope_key: Fingerprint,
-    dep_records: Vec<zil_typeck::ModuleDepRecord>,
-    module: zil_ir::body::Module,
-    source_map: zil_ir::body::SourceMap,
-    cert: zil_ir::body::Certificate,
+    dep_records: Arc<[zil_typeck::ModuleDepRecord]>,
+    module: Arc<zil_ir::body::Module>,
+    source_map: Arc<zil_ir::body::SourceMap>,
+    cert: Arc<zil_ir::body::Certificate>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -510,7 +511,7 @@ impl ParseCacheKey {
     }
 }
 
-type ParseCacheEntry = Result<(zil_syntax::ast::Module, Vec<Diagnostic>), Vec<Diagnostic>>;
+type ParseCacheEntry = Result<(Arc<zil_syntax::ast::Module>, Vec<Diagnostic>), Vec<Diagnostic>>;
 
 /// Bounded in-memory session caching parse snapshots (keyed by source content,
 /// `FileId`, `ModuleId`, and all parser limits) and trusted-local semantic /
@@ -574,11 +575,7 @@ impl CompilationSession {
         0
     }
 
-    fn insert_parse_cache(
-        &mut self,
-        key: ParseCacheKey,
-        value: Result<(zil_syntax::ast::Module, Vec<Diagnostic>), Vec<Diagnostic>>,
-    ) {
+    fn insert_parse_cache(&mut self, key: ParseCacheKey, value: ParseCacheEntry) {
         if self.capacity == 0 {
             return;
         }
@@ -602,10 +599,10 @@ impl CompilationSession {
         &mut self,
         key: Fingerprint,
         scope_key: Fingerprint,
-        dep_records: Vec<zil_typeck::ModuleDepRecord>,
-        module: zil_ir::body::Module,
-        source_map: zil_ir::body::SourceMap,
-        cert: zil_ir::body::Certificate,
+        dep_records: Arc<[zil_typeck::ModuleDepRecord]>,
+        module: Arc<zil_ir::body::Module>,
+        source_map: Arc<zil_ir::body::SourceMap>,
+        cert: Arc<zil_ir::body::Certificate>,
     ) {
         self.semantic_snapshots.retain(|s| s.key != key);
         while self.semantic_snapshots.len() >= 4 {
@@ -750,7 +747,7 @@ impl CompilationSession {
         options: &CompileOptions,
         report: &mut CompileReport,
         observer: &mut dyn FnMut(&QueryEvent),
-    ) -> Result<zil_syntax::ast::Module, Vec<Diagnostic>> {
+    ) -> Result<Arc<zil_syntax::ast::Module>, Vec<Diagnostic>> {
         let cache_key = ParseCacheKey::from_source(source, &options.limits);
         let entry = if let Some(cached) = self.parse_cache.get(&cache_key) {
             let ev = QueryEvent {
@@ -764,7 +761,7 @@ impl CompilationSession {
         } else {
             let raw = parse_with_limits(source, &options.limits);
             let warnings = raw.warnings.clone();
-            let parsed = raw.into_result().map(|m| (m, warnings));
+            let parsed = raw.into_result().map(|m| (Arc::new(m), warnings));
             let ev = QueryEvent {
                 phase: Phase::Parse,
                 disposition: QueryDisposition::Executed,
@@ -896,7 +893,7 @@ impl CompilationSession {
             file_id: u32,
             fingerprint: Fingerprint,
             text: String,
-            ast: zil_syntax::ast::Module,
+            ast: Arc<zil_syntax::ast::Module>,
             imports: Vec<(String, zil_check::ct_original::CtOriginalImportTarget)>,
         }
         let mut loaded: Vec<LoadedMod> = vec![LoadedMod {
@@ -1150,12 +1147,9 @@ impl CompilationSession {
                 use std::sync::Mutex;
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
-                type ParsedModResult =
-                    Result<(zil_syntax::ast::Module, Vec<Diagnostic>), Vec<Diagnostic>>;
-
                 let n = units.len();
                 let mut keys: Vec<ParseCacheKey> = Vec::with_capacity(n);
-                let mut cached_hits: Vec<Option<ParsedModResult>> = Vec::with_capacity(n);
+                let mut cached_hits: Vec<Option<ParseCacheEntry>> = Vec::with_capacity(n);
                 let mut miss_indices: Vec<usize> = Vec::new();
                 for (i, (_, u)) in units.iter().enumerate() {
                     let key = ParseCacheKey::from_source(u, &options.limits);
@@ -1168,12 +1162,12 @@ impl CompilationSession {
                     }
                 }
 
-                let mut parsed_misses: Vec<Option<ParsedModResult>> =
+                let mut parsed_misses: Vec<Option<ParseCacheEntry>> =
                     vec![None; miss_indices.len()];
                 if !miss_indices.is_empty() {
                     let m = miss_indices.len();
                     let next = AtomicUsize::new(0);
-                    let slots: Vec<Mutex<Option<ParsedModResult>>> =
+                    let slots: Vec<Mutex<Option<ParseCacheEntry>>> =
                         (0..m).map(|_| Mutex::new(None)).collect();
                     let w = parse_workers.min(m);
                     std::thread::scope(|scope| {
@@ -1187,7 +1181,7 @@ impl CompilationSession {
                                     let u = &units[miss_indices[pos]].1;
                                     let raw = parse_with_limits(u, &options.limits);
                                     let warnings = raw.warnings.clone();
-                                    let parsed = raw.into_result().map(|m| (m, warnings));
+                                    let parsed = raw.into_result().map(|m| (Arc::new(m), warnings));
                                     if let Ok(mut guard) = slots[pos].lock() {
                                         *guard = Some(parsed);
                                     }
@@ -1218,7 +1212,7 @@ impl CompilationSession {
                         let res = parsed_misses[miss_cursor].take().unwrap_or_else(|| {
                             let raw = parse_with_limits(&mod_unit, &options.limits);
                             let warnings = raw.warnings.clone();
-                            raw.into_result().map(|m| (m, warnings))
+                            raw.into_result().map(|m| (Arc::new(m), warnings))
                         });
                         miss_cursor += 1;
                         let ev = QueryEvent {
@@ -1285,7 +1279,7 @@ impl CompilationSession {
 
         let ast_pairs: Vec<(&str, &zil_syntax::ast::Module)> = loaded
             .iter()
-            .map(|m| (m.logical_path.as_str(), &m.ast))
+            .map(|m| (m.logical_path.as_str(), m.ast.as_ref()))
             .collect();
         let ct_import_vecs: Vec<Vec<zil_check::ct_original::CtOriginalImport<'_>>> = loaded
             .iter()
@@ -1303,7 +1297,7 @@ impl CompilationSession {
             .iter()
             .zip(ct_import_vecs.iter())
             .map(|(m, imps)| zil_check::ct_original::CtOriginalModule {
-                syntax: &m.ast,
+                syntax: m.ast.as_ref(),
                 imports: imps.as_slice(),
             })
             .collect();
@@ -1339,7 +1333,7 @@ impl CompilationSession {
         // `check_fidelity`, AND fresh `check_module` (`verification_runs == 1`).
         let mut verified_from_semantic_cache: Option<(
             zil_check::VerifiedModule,
-            Option<zil_ir::body::SourceMap>,
+            Option<Arc<zil_ir::body::SourceMap>>,
         )> = None;
         let mut semantic_cache_poisoned = false;
         if options.stop_after >= Stage::Verify {
@@ -1349,26 +1343,25 @@ impl CompilationSession {
                 .find(|s| s.key == program_sem_key)
                 .map(|s| {
                     (
-                        s.dep_records.clone(),
-                        s.module.clone(),
-                        s.source_map.clone(),
-                        s.cert.clone(),
+                        Arc::clone(&s.module),
+                        Arc::clone(&s.source_map),
+                        Arc::clone(&s.cert),
                     )
                 });
             let from_disk = mem_candidate.is_none();
             let candidate = mem_candidate.or_else(|| {
                 options.semantic_cache.as_deref().and_then(|dir| {
                     semantic_cache::read_disk_semantic_candidate(dir, program_sem_key)
-                        .map(|(m, sm, c)| (Vec::new(), m, sm, c))
+                        .map(|(m, sm, c)| (Arc::new(m), Arc::new(sm), Arc::new(c)))
                 })
             });
             let analysis_steps = options.limits.max_analysis_steps as u64;
-            if let Some((cand_deps, cand_mod, cand_smap, cand_cert)) = candidate {
+            if let Some((cand_mod, cand_smap, cand_cert)) = candidate {
                 let fidelity_ok =
                     check_fidelity_with_modules(&cand_mod, &cand_smap, &ast_pairs).is_ok();
                 if fidelity_ok {
                     report.verification_attempts += 1;
-                    match check_module(
+                    match check_module_shared(
                         cand_mod,
                         &cand_cert,
                         CheckBudget {
@@ -1382,12 +1375,12 @@ impl CompilationSession {
                             report.total_typeck_fns = fn_cnt;
                             report.reused_cert_fns = fn_cnt;
                             let retained_smap = if from_disk && self.capacity > 0 {
-                                let smap_for_prog = retain_sources.then(|| cand_smap.clone());
+                                let smap_for_prog = retain_sources.then(|| Arc::clone(&cand_smap));
                                 self.store_semantic_snapshot(
                                     program_sem_key,
                                     inc_scope_key,
-                                    cand_deps,
-                                    v.module().clone(),
+                                    Arc::from([]),
+                                    v.shared_module(),
                                     cand_smap,
                                     cand_cert,
                                 );
@@ -1460,7 +1453,7 @@ impl CompilationSession {
                 .iter()
                 .map(|m| ModuleInput {
                     path: m.logical_path.clone(),
-                    ast: &m.ast,
+                    ast: m.ast.as_ref(),
                 })
                 .collect();
 
@@ -1509,10 +1502,10 @@ impl CompilationSession {
                     .find(|s| s.scope_key == inc_scope_key && !s.dep_records.is_empty())
                     .map(|s| {
                         (
-                            s.dep_records.clone(),
-                            s.module.clone(),
-                            s.source_map.clone(),
-                            s.cert.clone(),
+                            Arc::clone(&s.dep_records),
+                            Arc::clone(&s.module),
+                            Arc::clone(&s.source_map),
+                            Arc::clone(&s.cert),
                         )
                     })
             };
@@ -1521,7 +1514,11 @@ impl CompilationSession {
             } else {
                 mem_baseline.or_else(|| {
                     options.semantic_cache.as_deref().and_then(|dir| {
-                        semantic_cache::read_disk_incremental_baseline(dir, inc_scope_key)
+                        semantic_cache::read_disk_incremental_baseline(dir, inc_scope_key).map(
+                            |(recs, m, sm, c)| {
+                                (Arc::from(recs), Arc::new(m), Arc::new(sm), Arc::new(c))
+                            },
+                        )
                     })
                 })
             };
@@ -1545,7 +1542,7 @@ impl CompilationSession {
                             Some(zil_typeck::IncrementalBaseline {
                                 prev_module: base_mod,
                                 prev_source_map: base_smap,
-                                prev_cert: Some(base_cert),
+                                prev_cert: Some(base_cert.as_ref()),
                                 reusable_modules: &reusable,
                             }),
                         ) {
@@ -1829,14 +1826,10 @@ impl CompilationSession {
                 return FrontendResult::Stopped(report);
             }
 
-            let lowered_for_fallback = if cert_hits > 0 || used_incremental {
-                Some(lowered.module.clone())
-            } else {
-                None
-            };
+            let lowered_mod = Arc::new(lowered.module);
             report.verification_attempts += 1;
-            let verified = match check_module(
-                lowered.module,
+            let verified = match check_module_shared(
+                Arc::clone(&lowered_mod),
                 &cert,
                 CheckBudget {
                     steps: analysis_steps,
@@ -1847,7 +1840,7 @@ impl CompilationSession {
                     v
                 }
                 Err(e) => {
-                    if let Some(fallback_mod) = lowered_for_fallback {
+                    if cert_hits > 0 || used_incremental {
                         cert_cache.purge_all();
                         let (fresh_mod, fresh_meta) = if used_incremental {
                             let fresh =
@@ -1907,7 +1900,7 @@ impl CompilationSession {
                                 return FrontendResult::Stopped(report);
                             }
                             (
-                                fresh.module,
+                                Arc::new(fresh.module),
                                 Some((
                                     fresh.source_map,
                                     fresh.total_root_fns,
@@ -1915,7 +1908,7 @@ impl CompilationSession {
                                 )),
                             )
                         } else {
-                            (fallback_mod, None)
+                            (Arc::clone(&lowered_mod), None)
                         };
                         cert_hits = 0;
                         match solve_module(
@@ -1927,7 +1920,7 @@ impl CompilationSession {
                             Ok(fresh_cert) => {
                                 cert = fresh_cert;
                                 report.verification_attempts += 1;
-                                match check_module(
+                                match check_module_shared(
                                     fresh_mod,
                                     &cert,
                                     CheckBudget {
@@ -2032,38 +2025,34 @@ impl CompilationSession {
                 report.cache_hit = true;
             }
 
+            let smap_arc = Arc::new(lowered.source_map);
+            let cert_arc = Arc::new(cert);
             if let Some(dir) = options.semantic_cache.as_deref() {
-                semantic_cache::write_disk_semantic_candidate(
+                semantic_cache::write_disk_semantic_and_baseline(
                     dir,
                     program_sem_key,
-                    verified.module(),
-                    &lowered.source_map,
-                    &cert,
-                );
-                semantic_cache::write_disk_incremental_baseline(
-                    dir,
                     inc_scope_key,
                     &curr_dep_records,
                     verified.module(),
-                    &lowered.source_map,
-                    &cert,
+                    &smap_arc,
+                    &cert_arc,
                 );
             }
             // Populate in-memory session snapshot & function certs for subsequent
             // resident/session compilations.
             let retained_smap = if self.capacity > 0 {
-                let smap_for_prog = retain_sources.then(|| lowered.source_map.clone());
+                let smap_for_prog = retain_sources.then(|| Arc::clone(&smap_arc));
                 self.store_semantic_snapshot(
                     program_sem_key,
                     inc_scope_key,
-                    curr_dep_records,
-                    verified.module().clone(),
-                    lowered.source_map,
-                    cert,
+                    Arc::from(curr_dep_records),
+                    verified.shared_module(),
+                    smap_arc,
+                    cert_arc,
                 );
                 smap_for_prog
             } else {
-                retain_sources.then_some(lowered.source_map)
+                retain_sources.then_some(smap_arc)
             };
             (verified, retained_smap)
         };
@@ -2105,7 +2094,7 @@ impl CompilationSession {
                     module_id: ModuleId(idx as u32),
                     fingerprint: m.fingerprint,
                     text: m.text,
-                    ast: m.ast,
+                    ast: Arc::try_unwrap(m.ast).unwrap_or_else(|arc| (*arc).clone()),
                 })
                 .collect();
             Some(SourceSnapshot::new(modules, report.input_fingerprint))
