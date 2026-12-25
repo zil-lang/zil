@@ -1559,13 +1559,12 @@ fn compute_receiver_field_summaries(
                         Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) => {
                             p.as_local().is_some_and(|src| aliases[fi].contains(&src))
                         }
-                        Rvalue::Ref { place, .. } => {
+                        Rvalue::Ref { place, .. } | Rvalue::Reserve { place, .. } => {
                             place.projections.len() == 1
                                 && matches!(place.projections[0], Projection::Deref)
                                 && matches!(place.root, PlaceRoot::Local(src) if aliases[fi].contains(&src))
                         }
                         Rvalue::Use(Operand::Const(_) | Operand::Pooled(_))
-                        | Rvalue::Reserve { .. }
                         | Rvalue::SliceRef { .. }
                         | Rvalue::AddrOf { .. }
                         | Rvalue::PtrCast { .. }
@@ -2432,8 +2431,18 @@ pub fn verify_scope_access_contracts(
                 }
             };
 
-        for block in &func.body.blocks {
-            for inst in &block.instructions {
+        for (bi, block) in func.body.blocks.iter().enumerate() {
+            for (ii, inst) in block.instructions.iter().enumerate() {
+                if let InstructionKind::Assign {
+                    dest,
+                    value: zil_ir::body::Rvalue::Reserve { .. },
+                } = &inst.kind
+                    && dest
+                        .as_local()
+                        .is_some_and(|pin| crate::is_ghost_reserve_local(&func.body, bi, ii, pin))
+                {
+                    continue;
+                }
                 for acc in inst.kind.accesses() {
                     record_access(
                         &mut read_targets[fi],
