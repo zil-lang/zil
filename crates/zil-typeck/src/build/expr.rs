@@ -803,15 +803,10 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         }
                     }
                 } else {
-                    let p = self.place_pinned_with_anchors(
-                        closure,
-                        args_may_mutate,
-                        &mut pin_anchors,
-                    );
-                    if args_may_mutate
-                        && is_place(&closure.kind)
-                        && !self.is_immutable_local(closure)
-                    {
+                    let pin_callee =
+                        args_may_mutate && effective_mode == zil_ir::body::ClosureCallMode::Shared;
+                    let p = self.place_pinned_with_anchors(closure, pin_callee, &mut pin_anchors);
+                    if pin_callee && is_place(&closure.kind) && !self.is_immutable_local(closure) {
                         let cty = self.ty(closure.ty, closure.span);
                         self.pin_slot_shared(&p, cty, closure.span, &mut pin_anchors);
                     }
@@ -3364,14 +3359,12 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                                             members: sub_members,
                                             dedup: sub_dedup,
                                         } = self.mono.types.data(closed_m).clone()
-                                            && let Some(UnionLowered::Adt(
-                                                sub_adt,
-                                                sub_member_ids,
-                                            )) = self.mono.lower_union(
-                                                &sub_members,
-                                                sub_dedup,
-                                                pat.span,
-                                            )
+                                            && let Some(UnionLowered::Adt(sub_adt, sub_member_ids)) =
+                                                self.mono.lower_union(
+                                                    &sub_members,
+                                                    sub_dedup,
+                                                    pat.span,
+                                                )
                                             && let Some(sub_v) = sub_member_ids
                                                 .iter()
                                                 .position(|&sm| sm == expected_member_id)

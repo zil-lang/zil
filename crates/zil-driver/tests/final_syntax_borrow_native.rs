@@ -773,6 +773,23 @@ fn main() -> i32 {
 "#,
             11,
         ),
+        (
+            "pos_fn_mut_nested_apply_twice",
+            r#"
+fn apply_twice(x: i32, var f: #Fn~(i32) -> i32) -> i32 => f(f(x));
+fn main() -> i32 {
+    var step = 3;
+    var adder = (v: i32) -> i32 => {
+        step += 1;
+        v + step
+    };
+    let r_ref = apply_twice(1, adder~);
+    let r_own = apply_twice(1, adder);
+    if r_ref == 10 && r_own == 14 { 42 } else { 1 }
+}
+"#,
+            42,
+        ),
     ];
     for &(tag, src, want) in pos_cases {
         assert_eq!(build_and_run_dual(&dir, tag, src), want, "case {tag}");
