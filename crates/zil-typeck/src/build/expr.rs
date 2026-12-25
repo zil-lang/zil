@@ -444,8 +444,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 self.cur = next;
             }
             ExprKind::PoolPut { pool, value } => {
-                let val_op = self.operand(value);
-                let pool_op = self.pool_ref_operand(pool, true, span);
+                let (pool_op, val_op) = self.eval_pool_receiver_and_arg(pool, value, true, span);
                 let next = self.new_block(span);
                 self.terminate(
                     Terminator::Call {
@@ -460,8 +459,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 self.cur = next;
             }
             ExprKind::PoolGet { pool, key, mutable } => {
-                let key_op = self.operand(key);
-                let pool_op = self.pool_ref_operand(pool, *mutable, span);
+                let (pool_op, key_op) = self.eval_pool_receiver_and_arg(pool, key, *mutable, span);
                 let mutability = if *mutable {
                     Mutability::Exclusive
                 } else {
@@ -481,8 +479,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 self.cur = next;
             }
             ExprKind::PoolRemove { pool, key } => {
-                let key_op = self.operand(key);
-                let pool_op = self.pool_ref_operand(pool, true, span);
+                let (pool_op, key_op) = self.eval_pool_receiver_and_arg(pool, key, true, span);
                 let next = self.new_block(span);
                 self.terminate(
                     Terminator::Call {
@@ -686,7 +683,8 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     inner_ty = self.mono.types.shallow(pointee);
                 }
                 if matches!(self.mono.types.data(inner_ty), TyData::FnPtr { .. }) {
-                    let args_may_mutate = args.iter().any(|a| !Self::expr_is_pure_read(a));
+                    let args_may_mutate =
+                        args.iter().any(|a| !self.expr_is_pure_non_moving_read(a));
                     let mut target_fn = if deref_count == 0 {
                         self.eval_operand_before(closure, args)
                     } else {
@@ -770,12 +768,13 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 } else {
                     *mode
                 };
-                // Strict left-to-right evaluation (`_zil_design.md`): evaluate the closure
-                // callee BEFORE evaluating its arguments, pinning mutable callee slots
-                // with a shared pin across impure arguments.
-                let args_may_mutate = args.iter().any(|a| !Self::expr_is_pure_read(a));
+                // Strict left-to-right evaluation (`_zil_design.md §5.1`, `spec/scope.md §7.4`):
+                // evaluate the closure callee BEFORE evaluating its arguments, keeping a shared
+                // slot pin across effecting arguments unless the call is a legitimate non-invalidating
+                // nested `Fn~` call on the same closure (`c(c(1))`, `f(f(x))`).
+                let args_may_effect = args.iter().any(|a| !self.expr_is_pure_non_moving_read(a));
                 let mut pin_anchors = Vec::new();
-                let mut place = if deref_count == 0
+                let place = if deref_count == 0
                     && effective_mode == zil_ir::body::ClosureCallMode::Once
                     && is_place(&closure.kind)
                 {
@@ -803,18 +802,29 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         }
                     }
                 } else {
-                    let pin_callee =
-                        args_may_mutate && effective_mode == zil_ir::body::ClosureCallMode::Shared;
-                    let p = self.place_pinned_with_anchors(closure, pin_callee, &mut pin_anchors);
+                    let allow_nested = effective_mode == zil_ir::body::ClosureCallMode::Mut
+                        && is_place(&closure.kind)
+                        && self.args_allow_nested_mut_access(
+                            closure,
+                            args,
+                            super::builder::NestedMutAccessKind::ClosureCall,
+                        );
+                    let pin_callee = args_may_effect && !allow_nested;
+                    let mut p =
+                        self.place_pinned_with_anchors(closure, pin_callee, &mut pin_anchors);
                     if pin_callee && is_place(&closure.kind) && !self.is_immutable_local(closure) {
                         let cty = self.ty(closure.ty, closure.span);
                         self.pin_slot_shared(&p, cty, closure.span, &mut pin_anchors);
                     }
+                    for _ in 0..deref_count {
+                        p.projections.push(Projection::Deref);
+                    }
+                    if pin_callee && deref_count > 0 && is_place(&closure.kind) {
+                        let target_ty = self.ty(inner_ty, closure.span);
+                        self.pin_slot_shared(&p, target_ty, closure.span, &mut pin_anchors);
+                    }
                     p
                 };
-                for _ in 0..deref_count {
-                    place.projections.push(Projection::Deref);
-                }
                 let operands = self.eval_operands_plain(args);
                 self.release_pin_anchors(&pin_anchors, span);
                 let target = self.new_block(span);
@@ -1765,11 +1775,8 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             ExprKind::Replace { place, value } => {
                 let ty = self.ty(place.ty, place.span);
                 let mut pin_anchors = Vec::new();
-                let p = self.place_pinned_with_anchors(
-                    place,
-                    !Self::expr_is_pure_read(value),
-                    &mut pin_anchors,
-                );
+                let value_may_effect = !self.expr_is_pure_non_moving_read(value);
+                let p = self.place_pinned_with_anchors(place, value_may_effect, &mut pin_anchors);
                 let rv = self.rvalue(value);
                 let v = self.temp(ty);
                 self.assign(Place::local(v), rv, span);
@@ -2457,7 +2464,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             }
             ExprKind::Assign { place, op, value } => {
                 let ty = self.ty(place.ty, place.span);
-                let rhs_may_mutate = !Self::expr_is_pure_read(value);
+                let rhs_may_mutate = !self.expr_is_pure_non_moving_read(value);
                 let mut pin_anchors = Vec::new();
                 let p = self.place_pinned_with_anchors(place, rhs_may_mutate, &mut pin_anchors);
                 let rv = match op {
@@ -2509,11 +2516,8 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             }
             ExprKind::Swap { left, right } => {
                 let mut pin_anchors = Vec::new();
-                let lp = self.place_pinned_with_anchors(
-                    left,
-                    !Self::expr_is_pure_read(right),
-                    &mut pin_anchors,
-                );
+                let right_may_effect = !self.expr_is_pure_non_moving_read(right);
+                let lp = self.place_pinned_with_anchors(left, right_may_effect, &mut pin_anchors);
                 let rp = self.place(right);
                 self.release_pin_anchors(&pin_anchors, span);
                 self.push(
