@@ -3,6 +3,7 @@ import Lean.Util.CollectAxioms
 import Domain.Regression
 import Domain.Parallel
 import Domain.Quiescence
+import Domain.Finalization
 import Domain.Teardown
 import Domain.Compact
 
@@ -22,7 +23,8 @@ import Domain.Compact
 -- Parallel 证明固定借用集合下的读写交错无冲突，子任务结束后父程序可恢复。
 -- 内建不等判断允许按两个稳定根拆分写权。跟随边后必须重新判断目标是否分离。
 -- Quiescence 证明任务挂起时的在途访问安全，取消与句柄丢弃均不能代替访问静止。
--- 具体执行器、用户析构体、裸指针和 FFI 不在模型内。
+-- Finalization 核验关闭前的所有者析构、关闭后的普通资源清理与存储释放。
+-- 具体执行器、裸指针和 FFI 不在模型内。
 -- Compact 单独核验紧凑偏移计算，保留基址、分配器实现和 LLVM 降低仍需独立验证。
 open ZIL.Domain
 
@@ -42,6 +44,8 @@ run_cmd do
   if checked == 0 then throwError "No domain theorems checked"
   logInfo m!"Axiom audit passed for {checked} theorem declarations"
 
+#print axioms Cleanup.exitSafety
+#print axioms Cleanup.duringDrop
 #print axioms Async.suspensionSafety
 #print axioms Async.pendingNoRace
 #print axioms Async.terminal
