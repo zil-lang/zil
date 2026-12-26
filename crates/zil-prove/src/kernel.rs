@@ -1231,13 +1231,16 @@ fn check_proof_steps(
                 }
                 if !res.is_proved(kstate.strict) {
                     let fkind = res.failure_kind();
-                    if fkind.is_tool_or_infra_failure() {
+                    if !fkind.is_genuine_property_rejection() {
                         return Err(KernelViolation::SmtBackendFailed {
                             lemma: lemma_name.to_owned(),
                             kind: fkind,
-                            reason: res
-                                .error
-                                .unwrap_or_else(|| "SMT backend failure".to_owned()),
+                            reason: res.error.unwrap_or_else(|| {
+                                format!(
+                                    "SMT backend did not discharge step (status={:?}, vacuity={:?})",
+                                    res.conclusion, res.vacuity
+                                )
+                            }),
                         });
                     }
                     return Err(KernelViolation::K8ProofStepFailed {
@@ -1331,13 +1334,16 @@ fn check_proof_steps(
                     }
                     if !res.is_proved(kstate.strict) {
                         let fkind = res.failure_kind();
-                        if fkind.is_tool_or_infra_failure() {
+                        if !fkind.is_genuine_property_rejection() {
                             return Err(KernelViolation::SmtBackendFailed {
                                 lemma: lemma_name.to_owned(),
                                 kind: fkind,
-                                reason: res
-                                    .error
-                                    .unwrap_or_else(|| "SMT backend failure".to_owned()),
+                                reason: res.error.unwrap_or_else(|| {
+                                    format!(
+                                        "SMT backend did not discharge `calc` step (status={:?}, vacuity={:?})",
+                                        res.conclusion, res.vacuity
+                                    )
+                                }),
                             });
                         }
                         return Err(KernelViolation::K8ProofStepFailed {
@@ -1413,13 +1419,16 @@ fn check_proof_steps(
                     }
                     if !res.is_proved(kstate.strict) {
                         let fkind = res.failure_kind();
-                        if fkind.is_tool_or_infra_failure() {
+                        if !fkind.is_genuine_property_rejection() {
                             return Err(KernelViolation::SmtBackendFailed {
                                 lemma: lemma_name.to_owned(),
                                 kind: fkind,
-                                reason: res
-                                    .error
-                                    .unwrap_or_else(|| "SMT backend failure".to_owned()),
+                                reason: res.error.unwrap_or_else(|| {
+                                    format!(
+                                        "SMT backend did not discharge `assert` step (status={:?}, vacuity={:?})",
+                                        res.conclusion, res.vacuity
+                                    )
+                                }),
                             });
                         }
                         return Err(KernelViolation::K8ProofStepFailed {
