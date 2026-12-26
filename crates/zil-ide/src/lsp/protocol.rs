@@ -216,7 +216,7 @@ impl Client {
                         text: &c.text,
                     })
                     .collect();
-                ws.change(&path, doc.version, &edits)
+                ws.change_lsp(&path, doc.version, &edits)
                     .map_err(|e| format!("{e:?}"))?;
                 self.scheduler.edited(path, doc.uri);
             }

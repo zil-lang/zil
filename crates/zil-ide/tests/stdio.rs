@@ -159,7 +159,14 @@ fn unsaved_incremental_diagnostics_over_split_and_concatenated_frames() {
     // The second edit bisects a surrogate pair. Reusing version 2 proves rollback.
     s.change(2, json!([edit(12, 19, "1"), edit(8, 8, " ")]));
     assert!(matches!(s.read(),Message::Notification(n) if n.method=="window/logMessage"));
-    s.change(2, json!([edit(4, 4, "/*🌍*/ "), edit(19, 26, "7")]));
+    s.change(
+        2,
+        json!([
+            edit(4, 4, "/*🌍*/ "),
+            edit(19, 26, "7"),
+            edit(1000, 1000, " ")
+        ]),
+    );
     s.published(Some(2), &[]);
     let types = [("E-TYPE-MISMATCH", 1); 2];
     s.change(3, json!([{"text":TYPES}]));

@@ -86,6 +86,10 @@ impl Document {
 
     /// Reject out-of-bounds columns and the middle of a surrogate pair.
     pub fn offset(&self, position: Position) -> Option<usize> {
+        self.resolve_offset(position, false)
+    }
+
+    fn resolve_offset(&self, position: Position, clamp_column: bool) -> Option<usize> {
         let line = position.line as usize;
         let text = self.line(line)?;
         let mut units = position.character as usize;
@@ -95,10 +99,14 @@ impl Document {
             }
             units = units.checked_sub(c.len_utf16())?;
         }
-        (units == 0).then_some(self.starts[line] + text.len())
+        (units == 0 || clamp_column).then_some(self.starts[line] + text.len())
     }
 
-    fn apply(document: &mut Arc<Self>, edit: &Edit<'_>) -> Result<(), EditError> {
+    fn apply(
+        document: &mut Arc<Self>,
+        edit: &Edit<'_>,
+        clamp_column: bool,
+    ) -> Result<(), EditError> {
         let Some(range) = &edit.range else {
             *document = Arc::new(Self::new(
                 document.generation,
@@ -107,13 +115,16 @@ impl Document {
             ));
             return Ok(());
         };
-        let start = document
-            .offset(range.start)
-            .ok_or(EditError::InvalidRange)?;
-        let end = document.offset(range.end).ok_or(EditError::InvalidRange)?;
-        if start > end {
+        // Clamping both endpoints to the same line end must not hide a reversed range.
+        if range.start > range.end {
             return Err(EditError::InvalidRange);
         }
+        let start = document
+            .resolve_offset(range.start, clamp_column)
+            .ok_or(EditError::InvalidRange)?;
+        let end = document
+            .resolve_offset(range.end, clamp_column)
+            .ok_or(EditError::InvalidRange)?;
 
         // Include the preceding line in case the edit joins a CR to a new LF.
         let doc = Arc::make_mut(document);
@@ -183,18 +194,39 @@ impl Workspace {
         version: i32,
         edits: &[Edit<'_>],
     ) -> Result<(), EditError> {
+        self.change_inner(path, version, edits, false)
+    }
+
+    /// LSP 3.17 Position clamps columns to the line end in each intermediate document.
+    #[cfg(feature = "lsp")]
+    pub fn change_lsp(
+        &mut self,
+        path: &str,
+        version: i32,
+        edits: &[Edit<'_>],
+    ) -> Result<(), EditError> {
+        self.change_inner(path, version, edits, true)
+    }
+
+    fn change_inner(
+        &mut self,
+        path: &str,
+        version: i32,
+        edits: &[Edit<'_>],
+        clamp_column: bool,
+    ) -> Result<(), EditError> {
         let doc = self.documents.get_mut(path).ok_or(EditError::NotOpen)?;
         if version <= doc.version {
             return Err(EditError::StaleVersion);
         }
         match edits {
             [] => return Err(EditError::EmptyBatch),
-            [edit] => Document::apply(doc, edit)?,
+            [edit] => Document::apply(doc, edit, clamp_column)?,
             _ => {
                 // Only commit the batch if every range was valid in its own intermediate text.
                 let mut next = doc.clone();
                 for edit in edits {
-                    Document::apply(&mut next, edit)?;
+                    Document::apply(&mut next, edit, clamp_column)?;
                 }
                 *doc = next;
             }

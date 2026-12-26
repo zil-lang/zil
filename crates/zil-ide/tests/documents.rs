@@ -154,3 +154,46 @@ fn bfs_line_index_matches_full_scan_after_every_edit() {
     assert!(transitions > 1000);
     eprintln!("{transitions} edits from {} distinct inputs", seen.len());
 }
+
+#[cfg(feature = "lsp")]
+#[test]
+fn lsp_columns_use_each_line_end_but_never_split_surrogates() {
+    let mut ws = Workspace::default();
+    let path = "sample.zil";
+    ws.open(path, 1, "中😀\r\nabc").unwrap();
+    let past = Edit {
+        range: Some(p(0, 1000)..p(0, 1000)),
+        text: "x",
+    };
+    assert_eq!(
+        ws.change(path, 2, std::slice::from_ref(&past)),
+        Err(EditError::InvalidRange)
+    );
+    let middle = Edit {
+        range: Some(p(0, 2)..p(0, 2)),
+        text: "bad",
+    };
+    assert_eq!(
+        ws.change_lsp(path, 2, &[past.clone(), middle]),
+        Err(EditError::InvalidRange)
+    );
+    assert_eq!(ws.snapshot(path).unwrap().version(), 1);
+    assert_eq!(ws.snapshot(path).unwrap().text(), "中😀\r\nabc");
+    let remove = Edit {
+        range: Some(p(0, 3)..p(0, 1000)),
+        text: "y",
+    };
+    ws.change_lsp(path, 2, &[past, remove]).unwrap();
+    assert_eq!(ws.snapshot(path).unwrap().text(), "中😀y\r\nabc");
+    let saved = ws.snapshot(path).unwrap();
+    let revision = ws.revision();
+    for range in [p(2, 0)..p(2, 4), p(0, 1001)..p(0, 1000)] {
+        let bad = Edit {
+            range: Some(range),
+            text: "bad",
+        };
+        assert_eq!(ws.change_lsp(path, 3, &[bad]), Err(EditError::InvalidRange));
+        assert!(Arc::ptr_eq(&saved, &ws.snapshot(path).unwrap()));
+        assert_eq!(ws.revision(), revision);
+    }
+}
