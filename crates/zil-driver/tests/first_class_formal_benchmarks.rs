@@ -438,9 +438,12 @@ fn b1_adversarial_kernel_k1_to_k8_and_sidecar_rejections() {
 pub fn main() -> i64 { return 0; }
 "#;
     let r = prove_source("unrelated_apply", unrelated_apply, None, &opts);
-    assert!(
-        !r.is_proved(),
-        "apply identity(x) MUST NEVER prove `ensures false`!"
+    assert_genuine_rejection(
+        "unrelated_apply",
+        &r,
+        &["proof-kernel"],
+        &["lemma::unrelated"],
+        &[FailureKind::KernelViolation],
     );
 
     // Multi-ensures: second `ensures false` MUST NOT be dropped.
@@ -452,7 +455,14 @@ pub fn main() -> i64 { return 0; }
 }
 pub fn main() -> i64 { return 0; }
 "#;
-    assert!(!prove_source("multi_ensures", multi_ensures, None, &opts).is_proved());
+    let r_multi = prove_source("multi_ensures", multi_ensures, None, &opts);
+    assert_genuine_rejection(
+        "multi_ensures",
+        &r_multi,
+        &["proof-kernel"],
+        &["lemma::two_ensures"],
+        &[FailureKind::KernelViolation],
+    );
 
     // `calc` chain with mismatched endpoints MUST be rejected.
     let bad_calc = r#"
@@ -462,7 +472,14 @@ pub fn main() -> i64 { return 0; }
 }
 pub fn main() -> i64 { return 0; }
 "#;
-    assert!(!prove_source("bad_calc", bad_calc, None, &opts).is_proved());
+    let r_calc = prove_source("bad_calc", bad_calc, None, &opts);
+    assert_genuine_rejection(
+        "bad_calc",
+        &r_calc,
+        &["proof-kernel"],
+        &["lemma::bad_calc"],
+        &[FailureKind::KernelViolation],
+    );
 
     // K2: Non-terminating self-recursion MUST be rejected.
     let k2_loop = r#"
@@ -474,7 +491,14 @@ pub fn main() -> i64 { return 0; }
 }
 pub fn main() -> i64 { return 0; }
 "#;
-    assert!(!prove_source("k2_loop", k2_loop, None, &opts).is_proved());
+    let r_k2_loop = prove_source("k2_loop", k2_loop, None, &opts);
+    assert_genuine_rejection(
+        "k2_loop",
+        &r_k2_loop,
+        &["proof-kernel"],
+        &["lemma::impossible"],
+        &[FailureKind::KernelViolation],
+    );
 
     // K2: Non-decreasing induction hypothesis `ih(a)` instead of `ih(tail)` MUST be rejected.
     let k2_bad_ih = r#"
@@ -492,7 +516,14 @@ pub fn main() -> i64 { return 0; }
 }
 pub fn main() -> i64 { return 0; }
 "#;
-    assert!(!prove_source("k2_bad_ih", k2_bad_ih, None, &opts).is_proved());
+    let r_k2_ih = prove_source("k2_bad_ih", k2_bad_ih, None, &opts);
+    assert_genuine_rejection(
+        "k2_bad_ih",
+        &r_k2_ih,
+        &["proof-kernel"],
+        &["lemma::bad_split"],
+        &[FailureKind::KernelViolation],
+    );
 
     // K3, K5, K6, K7 checks.
     assert!(check_k3_strict_positivity("Bad", &["(Bad -> Prop)"]).is_err());
@@ -514,7 +545,14 @@ pub fn main() -> i64 { return 0; }
 }
 pub fn main() -> i64 { return 0; }
 "#;
-    assert!(!prove_source("k6_cycle", k6_cycle, None, &opts).is_proved());
+    let r_k6 = prove_source("k6_cycle", k6_cycle, None, &opts);
+    assert_genuine_rejection(
+        "k6_cycle",
+        &r_k6,
+        &["proof-kernel"],
+        &["lem_a", "lem_b", "cycle"],
+        &[FailureKind::KernelViolation],
+    );
 
     let k7_dup = r#"
 #ghost linear struct FdPerm {
@@ -525,19 +563,40 @@ pub fn sneaky(x: i64, ghost p: Proof<FdPerm>) -> i64 {
 }
 pub fn main() -> i64 { return sneaky(1, ghost 0); }
 "#;
-    assert!(!prove_source("k7_dup", k7_dup, None, &opts).is_proved());
+    let r_k7 = prove_source("k7_dup", k7_dup, None, &opts);
+    assert_genuine_rejection(
+        "k7_dup",
+        &r_k7,
+        &["proof-kernel"],
+        &["FdPerm", "sneaky", "k7"],
+        &[FailureKind::KernelViolation],
+    );
 
     // Sidecar orphan rule & `#axiom` prohibition.
     let base_src = "pub fn local_fn(x: i64) -> i64 { return x; }\npub fn main() -> i64 { return local_fn(1); }\n";
     let orphan_sidecar = "#spec foreign_mod.other_fn { ensures result == 0 }\n";
-    assert_ne!(
-        prove_source("orphan_test", base_src, Some(orphan_sidecar), &opts).status,
-        ResultCategory::Success
+    let r_orphan = prove_source("orphan_test", base_src, Some(orphan_sidecar), &opts);
+    assert_eq!(r_orphan.status, ResultCategory::SafeReject);
+    assert!(r_orphan.proved.is_none());
+    assert!(
+        r_orphan
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E-PROVE-SIDECAR"),
+        "expected E-PROVE-SIDECAR on orphan sidecar, got {:?}",
+        r_orphan.diagnostics
     );
     let axiom_sidecar = "#axiom sneaky_ax { ensures false }\n";
-    assert_ne!(
-        prove_source("axiom_sidecar_test", base_src, Some(axiom_sidecar), &opts).status,
-        ResultCategory::Success
+    let r_axiom = prove_source("axiom_sidecar_test", base_src, Some(axiom_sidecar), &opts);
+    assert_eq!(r_axiom.status, ResultCategory::SafeReject);
+    assert!(r_axiom.proved.is_none());
+    assert!(
+        r_axiom
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E-PROVE-SIDECAR"),
+        "expected E-PROVE-SIDECAR on axiom sidecar, got {:?}",
+        r_axiom.diagnostics
     );
 
     // Content-level SpecIR fidelity: mutating an `ensures` expression with identical counts MUST fail.

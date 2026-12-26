@@ -888,9 +888,11 @@ impl CompilationSession {
     }
 
     pub fn compile_path(&mut self, path: &Path, options: &CompileOptions) -> CompileReport {
+        let telemetry = zil_base::telemetry::InvocationScope::begin();
         let entry = match read_source_unit(path, FileId(0), ModuleId(0), &options.limits) {
             Ok(source) => source,
             Err(diag) => {
+                let counts = telemetry.elapsed();
                 return CompileReport {
                     status: diag.category,
                     phase: diag.phase,
@@ -909,8 +911,8 @@ impl CompilationSession {
                     candidate_rejections: 0,
                     deployment_checks: 0,
                     full_fallback_rebuilds: 0,
-                    prover_calls: 0,
-                    external_solver_invocations: 0,
+                    prover_calls: counts.prover_calls,
+                    external_solver_invocations: counts.external_solver_invocations,
                     reused_typeck_fns: 0,
                     total_typeck_fns: 0,
                     reused_cert_fns: 0,
@@ -942,9 +944,11 @@ impl CompilationSession {
         options: &CompileOptions,
         retain_sources: bool,
     ) -> FrontendResult {
+        let telemetry = zil_base::telemetry::InvocationScope::begin();
         let entry = match read_source_unit(path, FileId(0), ModuleId(0), &options.limits) {
             Ok(source) => source,
             Err(diag) => {
+                let counts = telemetry.elapsed();
                 return FrontendResult::Stopped(CompileReport {
                     status: diag.category,
                     phase: diag.phase,
@@ -963,8 +967,8 @@ impl CompilationSession {
                     candidate_rejections: 0,
                     deployment_checks: 0,
                     full_fallback_rebuilds: 0,
-                    prover_calls: 0,
-                    external_solver_invocations: 0,
+                    prover_calls: counts.prover_calls,
+                    external_solver_invocations: counts.external_solver_invocations,
                     reused_typeck_fns: 0,
                     total_typeck_fns: 0,
                     reused_cert_fns: 0,

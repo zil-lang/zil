@@ -118,6 +118,9 @@ impl VcResult {
             if err.contains("returned unknown") {
                 return FailureKind::TruncatedOrUnknown;
             }
+            if err.contains("failed to launch SMT solver") {
+                return FailureKind::ToolUnavailable;
+            }
             return FailureKind::SolverError;
         }
         FailureKind::TruncatedOrUnknown
@@ -299,7 +302,10 @@ fn run_solver_raw(solver: SmtSolver, script: &str, extra_args: &[&str]) -> Resul
             err_line.trim()
         ));
     }
-    if !output.status.success() && (stdout.trim().is_empty() || sat_line == SatStatus::Unknown) {
+    let allowed_proof_after_sat_exit = output.status.code() == Some(1)
+        && sat_line == SatStatus::Sat
+        && script.contains("(get-proof)");
+    if !output.status.success() && !allowed_proof_after_sat_exit {
         return Err(format!(
             "solver `{}` failed (status {:?}): {}",
             solver.binary(),

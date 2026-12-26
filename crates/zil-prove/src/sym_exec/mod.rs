@@ -2325,7 +2325,7 @@ pub fn verify_module_unified_spec_with_cache(
                     ledger.failures.push(FailureRecord {
                         obligation: ob.clone(),
                         phase: opts.level.as_str().to_owned(),
-                        kind: FailureKind::TruncatedOrUnknown,
+                        kind: FailureKind::VacuousPremise,
                         reason: reason.clone(),
                         counterexample: None,
                     });
@@ -2341,7 +2341,7 @@ pub fn verify_module_unified_spec_with_cache(
                     ledger.failures.push(FailureRecord {
                         obligation: pb.sat_obligation.clone(),
                         phase: "async-protocol".to_owned(),
-                        kind: FailureKind::SpecOrInputError,
+                        kind: FailureKind::VacuousPremise,
                         reason: reason.clone(),
                         counterexample: None,
                     });
@@ -2357,7 +2357,7 @@ pub fn verify_module_unified_spec_with_cache(
                     ledger.failures.push(FailureRecord {
                         obligation: ob.clone(),
                         phase: "inline-stmt".to_owned(),
-                        kind: FailureKind::ContractViolation,
+                        kind: FailureKind::VacuousPremise,
                         reason: reason.clone(),
                         counterexample: None,
                     });
