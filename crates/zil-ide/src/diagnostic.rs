@@ -34,16 +34,14 @@ pub struct EditorDiagnostic {
 impl EditorDiagnostic {
     fn project(
         raw: &Diagnostic,
-        path: &str,
-        document: &Document,
         files: &BTreeMap<FileId, String>,
+        inputs: &BTreeMap<FileId, Arc<Document>>,
     ) -> Self {
         let locate = |span: Option<Span>| {
             let span = span.ok_or(Unlocated::NoSpan)?;
-            let file = files.get(&span.file);
-            if span.file != FileId(0) || file.map(String::as_str) != Some(path) {
-                return Err(Unlocated::SourceUnavailable(file.cloned()));
-            }
+            let document = inputs
+                .get(&span.file)
+                .ok_or_else(|| Unlocated::SourceUnavailable(files.get(&span.file).cloned()))?;
             if span.start > span.end {
                 return Err(Unlocated::InvalidRange);
             }
@@ -72,12 +70,25 @@ impl EditorDiagnostic {
 
 /// Keeps the exact input alive, even when a newer buffer is already open.
 pub struct DocumentReport {
-    path: String,
-    document: Arc<Document>,
+    inputs: BTreeMap<FileId, Arc<Document>>,
     compiler: CompileReport,
 }
 
 impl DocumentReport {
+    // Bind only bytes supplied to this compilation. A matching open path alone proves nothing.
+    pub(crate) fn from_inputs<'a>(
+        compiler: CompileReport,
+        inputs: impl IntoIterator<Item = (FileId, &'a str, Arc<Document>)>,
+    ) -> Self {
+        let inputs = inputs
+            .into_iter()
+            .filter_map(|(id, path, doc)| {
+                (compiler.source_files.get(&id)?.as_str() == path).then_some((id, doc))
+            })
+            .collect();
+        Self { compiler, inputs }
+    }
+
     pub fn compiler(&self) -> &CompileReport {
         &self.compiler
     }
@@ -87,14 +98,7 @@ impl DocumentReport {
             .diagnostics
             .iter()
             .chain(&self.compiler.warnings)
-            .map(|d| {
-                EditorDiagnostic::project(
-                    d,
-                    &self.path,
-                    &self.document,
-                    &self.compiler.source_files,
-                )
-            })
+            .map(|d| EditorDiagnostic::project(d, &self.compiler.source_files, &self.inputs))
     }
 }
 
@@ -120,11 +124,7 @@ impl EditorSession {
             }
             CheckKind::Verify => self.analyze(&source, options),
         };
-        DocumentReport {
-            path: path.into(),
-            document,
-            compiler,
-        }
+        DocumentReport::from_inputs(compiler, [(source.file_id, path, document)])
     }
 }
 
@@ -152,7 +152,8 @@ mod tests {
         ] {
             raw.relate(DiagnosticRole::Input, span, None, "input");
         }
-        let d = EditorDiagnostic::project(&raw, "a", &doc, &files);
+        let inputs = BTreeMap::from([(FileId(0), doc.clone())]);
+        let d = EditorDiagnostic::project(&raw, &files, &inputs);
         assert_eq!(d.raw, raw);
         let a = Some("a".to_owned());
         assert_eq!(
@@ -174,7 +175,7 @@ mod tests {
             ]
         );
         raw.span = Some(Span::new(FileId(1), 0, 1));
-        let foreign = EditorDiagnostic::project(&raw, "a", &doc, &files);
+        let foreign = EditorDiagnostic::project(&raw, &files, &inputs);
         assert_eq!(
             foreign.range,
             Err(Unlocated::SourceUnavailable(Some("b".into())))

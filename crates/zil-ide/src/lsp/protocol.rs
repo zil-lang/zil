@@ -6,6 +6,7 @@ use lsp_types::{
     FileChangeType, Location, NumberOrString, Position, PublishDiagnosticsClientCapabilities,
     PublishDiagnosticsParams, Range, Uri,
 };
+use serde_json::json;
 use std::io;
 use zil_ide::{DiskChange, Edit, EditorDiagnostic, Outcome, Position as Point};
 
@@ -60,8 +61,10 @@ fn range(r: &std::ops::Range<Point>) -> Range {
     )
 }
 
-fn diagnostic(d: &EditorDiagnostic, uri: &Uri, related: bool) -> Option<Diagnostic> {
-    let span = range(d.range.as_ref().ok()?);
+fn details(
+    d: &EditorDiagnostic,
+    resolve: impl Fn(&str) -> Option<Uri>,
+) -> (String, Vec<DiagnosticRelatedInformation>) {
     let raw = &d.raw;
     let mut message = raw.message.clone();
     for note in &raw.notes {
@@ -69,19 +72,61 @@ fn diagnostic(d: &EditorDiagnostic, uri: &Uri, related: bool) -> Option<Diagnost
         message.push_str(note);
     }
     let mut locations = Vec::new();
-    for (item, r) in raw.related.iter().zip(&d.related) {
+    for ((item, r), path) in raw.related.iter().zip(&d.related).zip(&d.related_paths) {
         let detail = format!("{}: {}", item.role.as_str(), item.message);
-        if related && let Ok(r) = r {
+        if let Ok(r) = r
+            && let Some(uri) = path.as_deref().and_then(&resolve)
+        {
             // A projected range is bound to the current in-memory document.
             locations.push(DiagnosticRelatedInformation {
-                location: Location::new(uri.clone(), range(r)),
+                location: Location::new(uri, range(r)),
                 message: detail,
             });
         } else {
             message.push('\n');
             message.push_str(&detail);
+            if let Some(path) = path {
+                message.push_str(&format!(" ({path}"));
+                if let Ok(r) = r {
+                    message.push_str(&format!(":{}:{}", r.start.line + 1, r.start.character + 1));
+                }
+                message.push(')');
+            }
         }
     }
+    (message, locations)
+}
+
+fn diagnostic(
+    d: &EditorDiagnostic,
+    caps: &PublishDiagnosticsClientCapabilities,
+    resolve: impl Fn(&str) -> Option<Uri>,
+) -> Option<Diagnostic> {
+    let span = range(d.range.as_ref().ok()?);
+    let raw = &d.raw;
+    let (message, locations) = details(d, |path| {
+        if caps.related_information == Some(true) {
+            resolve(path)
+        } else {
+            None
+        }
+    });
+    let data =
+        (caps.data_support == Some(true)).then(|| {
+            let related: Vec<_> = raw.related.iter().zip(&d.related_paths).map(|(item, path)| {
+            json!({
+                "role": item.role.as_str(), "message": item.message, "path": path,
+                "bytes": item.span.map(|s| [s.start, s.end]),
+                "ir": item.ir.map(|ir| json!({
+                    "function": ir.function, "block": ir.block, "instruction": ir.instruction,
+                })),
+            })
+        }).collect();
+            json!({
+                "phase": raw.phase.as_str(), "category": raw.category.as_str(),
+                "message": raw.message, "notes": raw.notes, "related": related,
+            })
+        });
     Some(Diagnostic {
         range: span,
         severity: Some(if raw.is_warning() {
@@ -92,6 +137,7 @@ fn diagnostic(d: &EditorDiagnostic, uri: &Uri, related: bool) -> Option<Diagnost
         code: Some(NumberOrString::String(raw.code.clone())),
         source: Some("zil".into()),
         message,
+        data,
         related_information: (!locations.is_empty()).then_some(locations),
         ..Diagnostic::default()
     })
@@ -136,11 +182,14 @@ impl Client {
             let version = p
                 .version
                 .filter(|_| self.caps.version_support == Some(true));
-            let related = self.caps.related_information == Some(true);
             let items = p
                 .diagnostics
                 .iter()
-                .filter_map(|d| diagnostic(d, &buf.uri, related))
+                .filter_map(|d| {
+                    diagnostic(d, &self.caps, |path| {
+                        state.buffers.get(path).map(|b| b.uri.clone())
+                    })
+                })
                 .collect();
             let params = PublishDiagnosticsParams::new(buf.uri.clone(), items, version);
             if result.is_ok() {
@@ -170,7 +219,8 @@ impl Client {
                         send,
                         &format!(
                             "ZIL {} (no confirmed source range): {}",
-                            d.raw.code, d.raw.message
+                            d.raw.code,
+                            details(&d, |_| None).0
                         ),
                     )?;
                 }
@@ -275,5 +325,67 @@ impl Client {
             _ => {}
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zil_base::{DiagnosticIrLocation, DiagnosticRole, FileId, Phase, Span};
+    use zil_ide::Unlocated;
+
+    #[test]
+    fn related_evidence_uses_its_own_uri_or_text_without_inventing_a_location() {
+        let mut raw = zil_base::Diagnostic::error(
+            Phase::Analyze,
+            "E",
+            Some(Span::new(FileId(0), 0, 1)),
+            "conflict",
+        )
+        .with_note("use later");
+        raw.relate(
+            DiagnosticRole::BorrowCreated,
+            Some(Span::new(FileId(4), 8, 10)),
+            Some(DiagnosticIrLocation {
+                function: 1,
+                block: None,
+                instruction: None,
+            }),
+            "origin",
+        );
+        raw.relate(DiagnosticRole::LaterUse, None, None, "at return");
+        let pos = |line, character| Point { line, character };
+        let d = EditorDiagnostic {
+            raw,
+            range: Ok(pos(0, 0)..pos(0, 1)),
+            related: vec![Ok(pos(1, 3)..pos(1, 5)), Err(Unlocated::NoSpan)],
+            related_paths: vec![Some("model".into()), None],
+        };
+        let caps = PublishDiagnosticsClientCapabilities {
+            related_information: Some(true),
+            data_support: Some(true),
+            ..Default::default()
+        };
+        let uri: Uri = "file:///model%20one.zil".parse().unwrap();
+        let result = diagnostic(&d, &caps, |path| (path == "model").then(|| uri.clone())).unwrap();
+        let links = result.related_information.unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].location.uri, uri);
+        assert_eq!(
+            links[0].location.range,
+            Range::new(Position::new(1, 3), Position::new(1, 5))
+        );
+        assert_eq!(links[0].message, "borrow_created: origin");
+        assert_eq!(result.message, "conflict\nuse later\nlater_use: at return");
+        let data = result.data.unwrap();
+        assert_eq!(data["related"][0]["ir"]["function"], 1);
+        assert_eq!(data["related"][0]["bytes"], json!([8, 10]));
+        let text = diagnostic(&d, &Default::default(), |_| panic!()).unwrap();
+        assert!(text.data.is_none() && text.related_information.is_none());
+        assert!(text.message.contains("borrow_created: origin (model:2:4)"));
+        assert_eq!(
+            diagnostic(&d, &caps, |_| None).unwrap().message,
+            text.message
+        );
     }
 }

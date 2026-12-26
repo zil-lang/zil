@@ -359,6 +359,78 @@ mod tests {
     }
 
     #[test]
+    fn joint_report_uses_distinct_input_versions_and_rejects_failed_replacements() {
+        use zil_base::{DiagnosticRole, FileId};
+        let mut ws = Workspace::default();
+        let mut session = EditorSession::new();
+        let main = "fn main() -> i32 { 0 }";
+        ws.open("main", 2, main).unwrap();
+        ws.open("model", 9, "中😀\r\n🙂true").unwrap();
+        let mut response = ws
+            .request("main", CheckKind::Verify)
+            .unwrap()
+            .run(&mut session);
+        // Simulate compiler-supplied identities and related spans for two in-memory inputs.
+        let mut report = response.report.compiler().clone();
+        let model = FileId(7);
+        report.source_files.insert(model, "model".into());
+        report.status = ResultCategory::SafeReject;
+        let mut error = Diagnostic::error(
+            Phase::Types,
+            "E",
+            Some(Span::new(model, 13, 17)),
+            "bad result",
+        );
+        error.relate(
+            DiagnosticRole::Input,
+            Some(Span::new(FileId(0), 3, 7)),
+            None,
+            "caller",
+        );
+        report.diagnostics.push(error);
+        let inputs = [
+            (FileId(0), "main", ws.snapshot("main").unwrap()),
+            (model, "model", ws.snapshot("model").unwrap()),
+        ];
+        let mismatch =
+            DocumentReport::from_inputs(report.clone(), [(model, "other", inputs[1].2.clone())]);
+        assert_eq!(
+            mismatch.diagnostics().next().unwrap().range,
+            Err(Unlocated::SourceUnavailable(Some("model".into())))
+        );
+        response.report = DocumentReport::from_inputs(report, inputs);
+        assert_eq!(ws.finish(&response), Outcome::Complete);
+        let mut sent = Vec::new();
+        ws.publish(|p| sent.push(p));
+        assert_eq!(sent.len(), 1);
+        assert_eq!((sent[0].path.as_str(), sent[0].version), ("model", Some(9)));
+        let d = &sent[0].diagnostics[0];
+        let pos = |line, character| Position { line, character };
+        assert_eq!(d.range, Ok(pos(1, 2)..pos(1, 6)));
+        assert_eq!(d.related, [Ok(pos(0, 3)..pos(0, 7))]);
+        assert_eq!(d.related_paths[0].as_deref(), Some("main"));
+        for status in [ResultCategory::ResourceLimit, ResultCategory::InfraError] {
+            let mut failed = ws
+                .request("main", CheckKind::Verify)
+                .unwrap()
+                .run(&mut session);
+            let mut report = failed.report.compiler().clone();
+            report.status = status;
+            failed.report = DocumentReport::from_inputs(report, []);
+            assert_eq!(ws.finish(&failed), Outcome::Failed(status));
+            assert!(take(&mut ws).is_empty());
+        }
+        let late = ws
+            .request("main", CheckKind::Verify)
+            .unwrap()
+            .run(&mut session);
+        ws.close("model").unwrap();
+        ws.open("model", 9, "fixed").unwrap();
+        assert_eq!(ws.finish(&late), Outcome::Stale);
+        assert_eq!(take(&mut ws), [("model".into(), vec![])]);
+    }
+
+    #[test]
     fn complete_moves_between_files_partial_only_replaces_covered_files() {
         let mut ws = Workspace::default();
         let mut options = CompileOptions::default();
