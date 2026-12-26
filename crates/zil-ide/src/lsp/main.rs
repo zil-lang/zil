@@ -235,7 +235,9 @@ fn main() -> io::Result<ExitCode> {
             let mut lookups = lookup::Lookups::default();
             for job in work {
                 let event = match job {
-                    Work::Check(job) => Event::Done(Box::new(job.run(&mut session, trace))),
+                    Work::Check(job) => {
+                        Event::Done(Box::new(job.run(&mut session, &mut lookups, trace)))
+                    }
                     Work::Navigate(q) => {
                         let result = lookups.run(&mut session, &q, trace);
                         Event::Navigation(q, result)

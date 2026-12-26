@@ -63,12 +63,13 @@ fn delayed_verify_cannot_publish_after_a_burst_reopen_close_or_shutdown() {
         }
     };
     let mut compiler = EditorSession::new();
+    let mut lookups = lookup::Lookups::default();
     let mut run = |kind| {
         let Work::Check(job) = work.recv_timeout(WAIT).unwrap() else {
             panic!("unexpected navigation")
         };
         assert_eq!(job.kind, kind);
-        let reply = job.run(&mut compiler, false);
+        let reply = job.run(&mut compiler, &mut lookups, false);
         let report = reply.response.report().compiler();
         assert_eq!(
             (report.prover_calls, report.external_solver_invocations),
@@ -144,6 +145,7 @@ fn delayed_verify_cannot_publish_after_a_burst_reopen_close_or_shutdown() {
 fn multiple_buffers_keep_local_parse_and_resume_verify_only_for_a_single_buffer() {
     let mut client = Client::default();
     let mut compiler = EditorSession::new();
+    let mut lookups = lookup::Lookups::default();
     let mut sent = vec![];
     let mut output = |msg| {
         if let Message::Notification(n) = msg
@@ -160,12 +162,12 @@ fn multiple_buffers_keep_local_parse_and_resume_verify_only_for_a_single_buffer(
         .notify(open(OTHER, 1, "fn b() -> i32 { let a = ; 0 }"), &mut output)
         .unwrap();
     client
-        .finish(job.run(&mut compiler, false), &mut output)
+        .finish(job.run(&mut compiler, &mut lookups, false), &mut output)
         .unwrap();
     let job = client.scheduler.dispatch().unwrap();
     assert_eq!(job.kind, Parse);
     client
-        .finish(job.run(&mut compiler, false), &mut output)
+        .finish(job.run(&mut compiler, &mut lookups, false), &mut output)
         .unwrap();
     assert_eq!(client.scheduler.wait(), None);
     client.notify(close(OTHER), &mut output).unwrap();
@@ -219,7 +221,9 @@ fn watcher_batch_is_atomic_and_invalidates_only_project_checks() {
     assert_eq!(client.scheduler.workspace.revision(), 2);
     assert_eq!(client.scheduler.workspace.finish(&late), Outcome::Stale);
     assert_eq!(
-        client.scheduler.finish(&parse.run(&mut session, false)),
+        client
+            .scheduler
+            .finish(&parse.run(&mut session, &mut lookup::Lookups::default(), false)),
         Outcome::Partial
     );
     assert!(client.scheduler.wait().is_some());
@@ -337,7 +341,11 @@ fn delayed_query(provider: Option<completion::Provider>) {
     let mut next_query = || loop {
         match work.recv_timeout(WAIT).unwrap() {
             Work::Check(job) => tx
-                .send(Event::Done(Box::new(job.run(&mut session, false))))
+                .send(Event::Done(Box::new(job.run(
+                    &mut session,
+                    &mut lookups,
+                    false,
+                ))))
                 .unwrap(),
             Work::Navigate(q) => {
                 let answer = lookups.run(&mut session, &q, false);

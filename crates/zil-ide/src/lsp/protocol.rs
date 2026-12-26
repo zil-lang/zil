@@ -59,7 +59,7 @@ fn file_path(uri: &Uri) -> Result<String, String> {
         .map_err(|_| "non-UTF8 file path".into())
 }
 
-fn disk_uri(path: &str) -> Option<Uri> {
+pub(super) fn disk_uri(path: &str) -> Option<Uri> {
     if !Path::new(path).is_absolute() {
         return None;
     }

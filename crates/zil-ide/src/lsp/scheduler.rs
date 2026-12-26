@@ -1,3 +1,4 @@
+use super::lookup::Lookups;
 use lsp_types::Uri;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};
@@ -44,11 +45,17 @@ pub struct Reply {
 }
 
 impl Job {
-    pub fn run(self, session: &mut EditorSession, trace: bool) -> Reply {
+    pub fn run(self, session: &mut EditorSession, lookups: &mut Lookups, trace: bool) -> Reply {
         let start = Instant::now();
-        let tracking = trace.then(|| (self.request.cancellation(), self.request.revision()));
+        let token = self.request.cancellation();
+        let revision = self.request.revision();
         let response = self.request.run(session);
-        let trace = tracking.map(|(token, revision)| {
+        if !token.is_cancelled()
+            && let Some(report) = response.report().project()
+        {
+            lookups.reconcile(&self.path, report);
+        }
+        let trace = trace.then(|| {
             let report = response.report().compiler();
             serde_json::json!({
                 "path": self.path,
@@ -194,12 +201,13 @@ mod tests {
             ..Scheduler::default()
         };
         let mut session = EditorSession::new();
+        let mut lookups = Lookups::default();
         for name in ["a", "b", "model"] {
             s.workspace.open(name, 1, "fn f() -> i32 { 1 }").unwrap();
             s.edited(name.into(), format!("file:///{name}").parse().unwrap());
             let parse = s.dispatch().unwrap();
             assert_eq!(parse.kind, Parse);
-            s.finish(&parse.run(&mut session, false));
+            s.finish(&parse.run(&mut session, &mut lookups, false));
         }
         for _ in 0..2 {
             s.verify_at = Some(Instant::now());
@@ -210,7 +218,7 @@ mod tests {
                     job.request.project().unwrap().revision(),
                     s.workspace.revision()
                 );
-                let reply = job.run(&mut session, false);
+                let reply = job.run(&mut session, &mut lookups, false);
                 assert!(reply.response.report().project().is_some());
                 assert_eq!(s.finish(&reply), Outcome::Complete);
             }
@@ -228,7 +236,10 @@ mod tests {
         s.workspace.open("a", 1, "fn f() -> i32 { 2 }").unwrap();
         s.edited("a".into(), "file:///a".parse().unwrap());
         assert!(disk.request.cancellation().is_cancelled());
-        assert_eq!(s.finish(&disk.run(&mut session, false)), Outcome::Stale);
+        assert_eq!(
+            s.finish(&disk.run(&mut session, &mut lookups, false)),
+            Outcome::Stale
+        );
         for name in ["a", "b", "model"] {
             s.workspace.close(name).unwrap();
             s.closed(name);
