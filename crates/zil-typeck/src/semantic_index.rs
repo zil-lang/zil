@@ -30,6 +30,7 @@ pub struct SemanticModuleInput<'a> {
     pub file_id: FileId,
     pub text: &'a str,
     pub ast: &'a ast::Module,
+    pub name_spans: &'a zil_syntax::SyntaxNameSpans,
 }
 
 /// Kind of symbol represented by a [`SymbolId`].
@@ -179,11 +180,9 @@ impl SemanticIndex {
 
     /// Resolves the definition at `(file, byte_offset)`.
     pub fn definition_at(&self, file: FileId, byte_offset: usize) -> Option<DefinitionResult> {
-        if let Some(entry) = find_tightest(
-            self.refs_by_file.get(&file)?,
-            |r| r.origin_span,
-            byte_offset,
-        ) && let Some(sym) = self.symbols.get(&entry.target)
+        if let Some(refs) = self.refs_by_file.get(&file)
+            && let Some(entry) = find_tightest(refs, |r| r.origin_span, byte_offset)
+            && let Some(sym) = self.symbols.get(&entry.target)
         {
             return Some(DefinitionResult {
                 origin_span: entry.origin_span,
@@ -192,8 +191,8 @@ impl SemanticIndex {
                 instantiation: entry.instantiation.clone(),
             });
         }
-        if let Some((span, sym_id)) =
-            find_tightest(self.decls_by_file.get(&file)?, |(sp, _)| *sp, byte_offset)
+        if let Some(decls) = self.decls_by_file.get(&file)
+            && let Some((span, sym_id)) = find_tightest(decls, |(sp, _)| *sp, byte_offset)
             && let Some(sym) = self.symbols.get(sym_id)
         {
             return Some(DefinitionResult {
@@ -417,6 +416,29 @@ pub fn build_semantic_index(
         })
         .collect();
 
+    // Match `build::Mono` function-instance budget so `max_functions` yields a
+    // consistent `ResourceLimit` classification across fast and verified paths.
+    let non_generic_root_fns = collected
+        .fns
+        .iter()
+        .enumerate()
+        .filter(|(i, f)| f.generics.is_empty() && !is_ct_flags[*i])
+        .count();
+    if non_generic_root_fns > limits.instances {
+        let span = collected
+            .fns
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| f.generics.is_empty() && !is_ct_flags[*i])
+            .nth(limits.instances)
+            .map(|(_, f)| f.ast.span);
+        return Err(vec![Diagnostic::limit(
+            Phase::Types,
+            "too many function instances",
+            span,
+        )]);
+    }
+
     let mut thir_fns: Vec<Option<Rc<ThirFn>>> = vec![None; collected.fns.len()];
     let mut empty_ct: [Option<Rc<ThirFn>>; 0] = [];
     for (i, &is_ct) in is_ct_flags.iter().enumerate() {
@@ -461,6 +483,24 @@ pub fn build_semantic_index(
     Ok(index)
 }
 
+/// Builds a [`SemanticIndex`] directly from already-collected [`Items`], [`Types`],
+/// and inferred [`ThirFn`]s without repeating item collection or type inference (E7.4).
+pub(crate) fn build_semantic_index_from_parts<'a>(
+    modules: &[SemanticModuleInput<'_>],
+    items: &Items<'a>,
+    types: &Types,
+    thir_fns: &[Option<Rc<ThirFn>>],
+    cancel: Option<&CancellationToken>,
+) -> Result<SemanticIndex, Vec<Diagnostic>> {
+    check_cancel(cancel)?;
+    let mut builder = IndexBuilder::new(modules, items, types, thir_fns);
+    builder.collect_all_declarations(cancel)?;
+    builder.collect_all_references(cancel)?;
+    let mut index = builder.finish();
+    index.is_type_clean = true;
+    Ok(index)
+}
+
 fn check_cancel(cancel: Option<&CancellationToken>) -> Result<(), Vec<Diagnostic>> {
     if let Some(tok) = cancel {
         tok.check(Phase::Types).map_err(|d| vec![d])
@@ -472,6 +512,7 @@ fn check_cancel(cancel: Option<&CancellationToken>) -> Result<(), Vec<Diagnostic
 struct IndexBuilder<'a, 'm> {
     modules: &'a [SemanticModuleInput<'m>],
     file_texts: HashMap<FileId, &'m str>,
+    file_name_spans: HashMap<FileId, &'m zil_syntax::SyntaxNameSpans>,
     mod_file_ids: Vec<FileId>,
     items: &'a Items<'a>,
     types: &'a Types,
@@ -494,6 +535,8 @@ struct IndexBuilder<'a, 'm> {
     field_ast_spans: HashMap<(AdtRef, u32, u32), Span>,
     /// Map from `(AdtRef, variant_idx)` -> variant declaration span from AST.
     variant_ast_spans: HashMap<(AdtRef, u32), Span>,
+    /// Map from `(TraitRef, method_name)` -> method declaration span from AST.
+    trait_method_ast_spans: HashMap<(TraitRef, String), Span>,
 }
 
 impl<'a, 'm> IndexBuilder<'a, 'm> {
@@ -504,14 +547,17 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
         thir_fns: &'a [Option<Rc<ThirFn>>],
     ) -> Self {
         let mut file_texts = HashMap::with_capacity(modules.len());
+        let mut file_name_spans = HashMap::with_capacity(modules.len());
         let mut mod_file_ids = Vec::with_capacity(modules.len());
         for m in modules {
             file_texts.insert(m.file_id, m.text);
+            file_name_spans.insert(m.file_id, m.name_spans);
             mod_file_ids.push(m.file_id);
         }
         Self {
             modules,
             file_texts,
+            file_name_spans,
             mod_file_ids,
             items,
             types,
@@ -530,11 +576,80 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             fn_containers: HashMap::new(),
             field_ast_spans: HashMap::new(),
             variant_ast_spans: HashMap::new(),
+            trait_method_ast_spans: HashMap::new(),
         }
     }
 
     fn text_for(&self, file: FileId) -> &'m str {
         self.file_texts.get(&file).copied().unwrap_or("")
+    }
+
+    fn name_spans(&self, file: FileId) -> Option<&'m zil_syntax::SyntaxNameSpans> {
+        self.file_name_spans.get(&file).copied()
+    }
+
+    /// Exact parser-emitted identifier token span for a declaration/field/variant/param/generic.
+    fn decl_span(&self, owner: Span) -> Span {
+        self.name_spans(owner.file)
+            .and_then(|ns| ns.decl_names.get(&owner).copied())
+            .unwrap_or(owner)
+    }
+
+    /// Exact parser-emitted identifier token span for a member expression (`obj.field`).
+    fn member_span(&self, expr_span: Span) -> Span {
+        self.name_spans(expr_span.file)
+            .and_then(|ns| ns.member_names.get(&expr_span).copied())
+            .unwrap_or(expr_span)
+    }
+
+    /// Exact parser-emitted `(target_ident_span, optional_qualifier_span)` for a call expression.
+    fn call_target_and_qualifier(&self, call_span: Span) -> (Span, Option<Span>) {
+        self.name_spans(call_span.file)
+            .and_then(|ns| ns.call_target_and_qualifier(call_span))
+            .unwrap_or((call_span, None))
+    }
+
+    /// Exact parser-emitted `(target_ident_span, optional_qualifier_span)` for a path/member head.
+    fn expr_head_target_and_qualifier(&self, head_span: Span) -> (Span, Option<Span>) {
+        self.name_spans(head_span.file)
+            .map(|ns| ns.expr_head_target_and_qualifier(head_span))
+            .unwrap_or((head_span, None))
+    }
+
+    /// Exact parser-emitted ADT construction head expression span (`Point {..}`, `Color.Red(1)`).
+    fn adt_expr_head(&self, expr_span: Span) -> Span {
+        self.name_spans(expr_span.file)
+            .map(|ns| ns.adt_expr_head(expr_span))
+            .unwrap_or(expr_span)
+    }
+
+    /// Walks parser-recorded `Member` chains from right to left to obtain exact
+    /// `(token_span, token_text)` pairs in left-to-right order without raw string scanning.
+    fn expr_path_segments(&self, mut span: Span) -> Vec<(Span, &'m str)> {
+        let mut rev = Vec::new();
+        let text = self.text_for(span.file);
+        let ns = self.name_spans(span.file);
+        for _ in 0..16 {
+            if let Some(ns) = ns {
+                span = ns.unwrap_type_apply(span);
+                if let Some(&member_span) = ns.member_names.get(&span) {
+                    if let Some(tok) = text.get(member_span.start..member_span.end) {
+                        rev.push((member_span, tok));
+                    }
+                    if let Some(&obj_span) = ns.member_objects.get(&span) {
+                        span = obj_span;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            if let Some(tok) = text.get(span.start..span.end) {
+                rev.push((span, tok));
+            }
+            break;
+        }
+        rev.reverse();
+        rev
     }
 
     fn mod_path(&self, m: ModIdx) -> String {
@@ -591,7 +706,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
         &mut self,
         cancel: Option<&CancellationToken>,
     ) -> Result<(), Vec<Diagnostic>> {
-        // 0. Pre-index field & variant spans from AST so FieldDecl/VariantDecl require zero extra bytes.
+        // 0. Pre-index field, variant & trait-method spans from AST so IR decls require zero extra bytes.
         for (mod_idx, m) in self.modules.iter().enumerate() {
             let midx = ModIdx(mod_idx as u32);
             for item in &m.ast.items {
@@ -630,9 +745,20 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                             }
                         }
                     }
+                    ast::ItemKind::Trait(tr) => {
+                        if let Some(ItemRef::Trait(tr_ref)) =
+                            self.items.lookup_item(midx, std::slice::from_ref(&tr.name))
+                        {
+                            for member in &tr.members {
+                                if let ast::ItemKind::Function(mf) = &member.kind {
+                                    self.trait_method_ast_spans
+                                        .insert((tr_ref, mf.name.clone()), mf.span);
+                                }
+                            }
+                        }
+                    }
                     ast::ItemKind::Import(_)
                     | ast::ItemKind::Function(_)
-                    | ast::ItemKind::Trait(_)
                     | ast::ItemKind::Impl(_)
                     | ast::ItemKind::TypeAlias(_)
                     | ast::ItemKind::Const(_)
@@ -716,8 +842,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 qualified_name: bare.clone(),
                 disambiguator: 0,
             };
-            let text = self.text_for(adt.span.file);
-            let sel = find_ident_span(text, adt.span, &bare);
+            let sel = self.decl_span(adt.span);
             let generics_str = format_generic_names(&adt.generics);
             let label = format!("{} {bare}{generics_str}", adt_kind_kw(adt.kind));
             self.register_symbol(
@@ -746,7 +871,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         .get(&(adt_ref, vi as u32))
                         .copied()
                         .unwrap_or(adt.span);
-                    let vsel = find_ident_span(self.text_for(vspan.file), vspan, &variant.name);
+                    let vsel = self.decl_span(vspan);
                     let vid = SymbolId {
                         module_path: mod_path.clone(),
                         kind: SymbolKind::EnumVariant,
@@ -780,7 +905,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         .get(&(adt_ref, vi as u32, fi as u32))
                         .copied()
                         .unwrap_or(adt.span);
-                    let fsel = find_ident_span(self.text_for(fspan.file), fspan, &field.name);
+                    let fsel = self.decl_span(fspan);
                     let qname = if adt.kind == AdtKind::Enum {
                         format!("{bare}::{}.{}", variant.name, field.name)
                     } else {
@@ -826,7 +951,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 qualified_name: bare.clone(),
                 disambiguator: 0,
             };
-            let sel = find_ident_span(self.text_for(tr.span.file), tr.span, &bare);
+            let sel = self.decl_span(tr.span);
             let label = format!("trait {bare}");
             self.register_symbol(
                 SymbolRecord {
@@ -847,8 +972,13 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             self.trait_symbols.push(id);
 
             for m in &tr.methods {
-                let mspan = m.default_ast.map(|a| a.span).unwrap_or(tr.span);
-                let msel = find_ident_span(self.text_for(mspan.file), mspan, &m.name);
+                let mspan = self
+                    .trait_method_ast_spans
+                    .get(&(tr_ref, m.name.clone()))
+                    .copied()
+                    .or_else(|| m.default_ast.map(|a| a.span))
+                    .unwrap_or(tr.span);
+                let msel = self.decl_span(mspan);
                 let mid = SymbolId {
                     module_path: mod_path.clone(),
                     kind: SymbolKind::Method,
@@ -920,7 +1050,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     0
                 },
             };
-            let sel = find_ident_span(self.text_for(fdecl.ast.span.file), fdecl.ast.span, &bare);
+            let sel = self.decl_span(fdecl.ast.span);
             let sig = format_fn_signature(self.items, self.types, fdecl, None);
             let fn_ty = format_fn_type(self.items, self.types, fdecl, None);
             self.register_symbol(
@@ -951,7 +1081,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 qualified_name: fgn.name.clone(),
                 disambiguator: 0,
             };
-            let sel = find_ident_span(self.text_for(fgn.span.file), fgn.span, &bare);
+            let sel = self.decl_span(fgn.span);
             let pstrs: Vec<String> = fgn
                 .params
                 .iter()
@@ -986,7 +1116,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             let span = self
                 .find_const_span(c.module, &bare)
                 .unwrap_or_else(|| Span::new(self.mod_file_ids[c.module.0 as usize], 0, 0));
-            let sel = find_ident_span(self.text_for(span.file), span, &bare);
+            let sel = self.decl_span(span);
             let ty_str =
                 c.ty.map(|t| format_ty(self.items, self.types, t, &[]))
                     .unwrap_or_else(|| "<unknown>".to_owned());
@@ -1034,7 +1164,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         qualified_name: ta.name.clone(),
                         disambiguator: 0,
                     };
-                    let sel = find_ident_span(self.text_for(item.span.file), item.span, &ta.name);
+                    let sel = self.decl_span(item.span);
                     self.register_symbol(
                         SymbolRecord {
                             id: id.clone(),
@@ -1125,12 +1255,12 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     } else {
                         target_name
                     };
-                    let text = self.text_for(item.span.file);
-                    let origin = if let Some(last) = imp.path.last() {
-                        find_ident_span(text, item.span, last)
-                    } else {
-                        item.span
-                    };
+                    let (seg_spans, alias_span) = self
+                        .name_spans(item.span.file)
+                        .and_then(|ns| ns.import_spans.get(&item.span))
+                        .map(|(s, a)| (s.as_slice(), *a))
+                        .unwrap_or((&[], None));
+                    let origin = seg_spans.last().copied().unwrap_or(item.span);
                     self.add_ref(ReferenceEntry {
                         origin_span: origin,
                         target: target_sym.clone(),
@@ -1139,18 +1269,17 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         instantiation: None,
                         is_error: false,
                     });
-                    if let Some(explicit_alias) = &imp.alias {
-                        let alias_span = find_ident_span(text, item.span, explicit_alias);
-                        if alias_span != origin {
-                            self.add_ref(ReferenceEntry {
-                                origin_span: alias_span,
-                                target: target_sym,
-                                ty: format!("module {display}"),
-                                signature: Some(format!("module {display}")),
-                                instantiation: None,
-                                is_error: false,
-                            });
-                        }
+                    if let Some(alias_span) = alias_span
+                        && alias_span != origin
+                    {
+                        self.add_ref(ReferenceEntry {
+                            origin_span: alias_span,
+                            target: target_sym,
+                            ty: format!("module {display}"),
+                            signature: Some(format!("module {display}")),
+                            instantiation: None,
+                            is_error: false,
+                        });
                     }
                 }
             }
@@ -1281,7 +1410,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 qualified_name: format!("{owner}::{}", g.name),
                 disambiguator: g.span.start as u64,
             };
-            let sel = find_ident_span(self.text_for(g.span.file), g.span, &g.name);
+            let sel = self.decl_span(g.span);
             self.register_symbol(
                 SymbolRecord {
                     id: id.clone(),
@@ -1472,11 +1601,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                                     && let Some(sym_id) =
                                         self.field_symbols.get(&(adt_ref, 0, fi as u32)).cloned()
                                 {
-                                    let fspan = find_ident_span(
-                                        self.text_for(f.span.file),
-                                        f.span,
-                                        &f.name,
-                                    );
+                                    let fspan = self.decl_span(f.span);
                                     let fty = format_ty(
                                         self.items,
                                         self.types,
@@ -1638,11 +1763,15 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         | ast::GenericArg::AssociatedBinding(_) => {}
                     }
                 }
-                let text = self.text_for(ty_ref.span.file);
+                let seg_spans = self
+                    .name_spans(ty_ref.span.file)
+                    .and_then(|ns| ns.type_path_spans.get(&ty_ref.span))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
                 if path.len() == 1 {
                     let name = &path[0];
                     if let Some(gid) = gmap.get(name).cloned() {
-                        let span = find_ident_span(text, ty_ref.span, name);
+                        let span = seg_spans.first().copied().unwrap_or(ty_ref.span);
                         self.add_ref(ReferenceEntry {
                             origin_span: span,
                             target: gid,
@@ -1662,7 +1791,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         .and_then(|ms| ms.imports.get(&path[0]).copied())
                         && let Some(msym) = self.mod_symbols.get(target_mod.0 as usize).cloned()
                     {
-                        let mspan = find_ident_span(text, ty_ref.span, &path[0]);
+                        let mspan = seg_spans.first().copied().unwrap_or(ty_ref.span);
                         let mname = self.mod_path(target_mod);
                         self.add_ref(ReferenceEntry {
                             origin_span: mspan,
@@ -1679,7 +1808,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     && let Some(target_sym) = self.symbol_for_item_ref(item_ref)
                 {
                     let last = path.last().map(String::as_str).unwrap_or("");
-                    let span = find_ident_span_last(text, ty_ref.span, last);
+                    let span = seg_spans.last().copied().unwrap_or(ty_ref.span);
                     let ty_str = self
                         .index
                         .symbols
@@ -1733,8 +1862,11 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     && let Some(target_sym) = self.symbol_for_item_ref(item_ref)
                 {
                     let last = path.last().map(String::as_str).unwrap_or("");
-                    let span =
-                        find_ident_span_last(self.text_for(ty_ref.span.file), ty_ref.span, last);
+                    let span = self
+                        .name_spans(ty_ref.span.file)
+                        .and_then(|ns| ns.type_path_spans.get(&ty_ref.span))
+                        .and_then(|segs| segs.last().copied())
+                        .unwrap_or(ty_ref.span);
                     self.add_ref(ReferenceEntry {
                         origin_span: span,
                         target: target_sym,
@@ -1795,7 +1927,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 qualified_name: format!("{}::{}", fdecl.name, info.name),
                 disambiguator: ((fref.0 as u64) << 32) | ((i as u64) + 1),
             };
-            let sel = find_ident_span(self.text_for(info.span.file), info.span, &info.name);
+            let sel = self.decl_span(info.span);
             let label = if is_param {
                 let mut_kw = if info.mutable { "var " } else { "" };
                 format!("{mut_kw}{}: {ty_str}", info.name)
@@ -1856,11 +1988,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         && pat.span != rec.location.selection_span
                     {
                         self.add_ref(ReferenceEntry {
-                            origin_span: find_ident_span(
-                                self.text_for(pat.span.file),
-                                pat.span,
-                                &rec.name,
-                            ),
+                            origin_span: self.decl_span(pat.span),
                             target: sym_id.clone(),
                             ty: ty_str,
                             signature: None,
@@ -1896,16 +2024,11 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     self.adt_symbols.get(adt.0 as usize).cloned()
                 };
                 if let Some(sym_id) = target_sym {
-                    let target_name = if adt_decl.kind == AdtKind::Enum {
-                        adt_decl
-                            .variants
-                            .get(*variant as usize)
-                            .map(|v| v.name.as_str())
-                            .unwrap_or(&adt_decl.name)
-                    } else {
-                        bare_name(&adt_decl.name)
-                    };
-                    let span = find_ident_span(self.text_for(pat.span.file), pat.span, target_name);
+                    let seg_spans = self
+                        .name_spans(pat.span.file)
+                        .and_then(|ns| ns.pattern_path_spans.get(&pat.span))
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
                     let inst = build_adt_instantiation(
                         self.items,
                         self.types,
@@ -1914,6 +2037,20 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         &fdecl.generics,
                     );
                     let ty_str = format_ty(self.items, self.types, pat.ty, &fdecl.generics);
+                    if adt_decl.kind == AdtKind::Enum
+                        && seg_spans.len() >= 2
+                        && let Some(adt_sym) = self.adt_symbols.get(adt.0 as usize).cloned()
+                    {
+                        self.add_ref(ReferenceEntry {
+                            origin_span: seg_spans[seg_spans.len() - 2],
+                            target: adt_sym,
+                            ty: ty_str.clone(),
+                            signature: None,
+                            instantiation: inst.clone(),
+                            is_error: ty_contains_error(self.types, pat.ty),
+                        });
+                    }
+                    let span = seg_spans.last().copied().unwrap_or(pat.span);
                     self.add_ref(ReferenceEntry {
                         origin_span: span,
                         target: sym_id,
@@ -1996,12 +2133,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         .and_then(|v| v.fields.get(*field as usize))
                         .map(|f| f.name.as_str())
                         .unwrap_or("");
-                    let field_span = find_member_ident_span(
-                        self.text_for(expr.span.file),
-                        base.span,
-                        expr.span,
-                        fname,
-                    );
+                    let field_span = self.member_span(expr.span);
                     let inst = build_adt_instantiation(
                         self.items,
                         self.types,
@@ -2055,19 +2187,10 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     Some((type_args, &fdecl.generics)),
                 );
                 if let Some(sym_id) = self.fn_symbols.get(callee.0 as usize).cloned() {
-                    let text = self.text_for(expr.span.file);
-                    let bare = callee_decl.ast.name.as_str();
-                    let origin = if has_self_receiver {
-                        let recv_span = args[0].span;
-                        let call_head = call_head_span(text, expr.span);
-                        find_member_ident_span(text, recv_span, call_head, bare)
-                    } else {
-                        let call_head = call_head_span(text, expr.span);
-                        // Also index module or type qualifier before `.` (e.g. `model` in `model.value()`
-                        // or `Pair` in `Pair.new()`).
-                        self.index_call_qualifier(fdecl.module, callee_decl, text, call_head);
-                        find_ident_span_last(text, call_head, bare)
-                    };
+                    let (origin, qual_span) = self.call_target_and_qualifier(expr.span);
+                    if !has_self_receiver && let Some(qspan) = qual_span {
+                        self.index_qualifier_span(fdecl.module, callee_decl, qspan);
+                    }
                     self.add_ref(ReferenceEntry {
                         origin_span: origin,
                         target: sym_id,
@@ -2081,10 +2204,10 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             ExprKind::FnRef { func, type_args } => {
                 let callee_decl = self.items.func(*func);
                 if let Some(sym_id) = self.fn_symbols.get(func.0 as usize).cloned() {
-                    let text = self.text_for(expr.span.file);
-                    let bare = callee_decl.ast.name.as_str();
-                    self.index_call_qualifier(fdecl.module, callee_decl, text, expr.span);
-                    let origin = find_ident_span_last(text, expr.span, bare);
+                    let (origin, qual_span) = self.expr_head_target_and_qualifier(expr.span);
+                    if let Some(qspan) = qual_span {
+                        self.index_qualifier_span(fdecl.module, callee_decl, qspan);
+                    }
                     let inst = build_fn_instantiation(
                         self.items,
                         self.types,
@@ -2124,13 +2247,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     .get(&(*trait_ref, method.clone()))
                     .cloned()
                 {
-                    let text = self.text_for(expr.span.file);
-                    let call_head = call_head_span(text, expr.span);
-                    let origin = if let Some(recv) = args.first() {
-                        find_member_ident_span(text, recv.span, call_head, method)
-                    } else {
-                        find_ident_span_last(text, call_head, method)
-                    };
+                    let (origin, _) = self.call_target_and_qualifier(expr.span);
                     let mut all_args = Vec::with_capacity(trait_args.len() + method_args.len());
                     for t in trait_args.iter().chain(method_args.iter()) {
                         all_args.push(format_ty(self.items, self.types, *t, &fdecl.generics));
@@ -2162,11 +2279,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     self.index_thir_expr(fref, fdecl, thir, local_symbols, capture_symbols, a);
                 }
                 if let Some(sym_id) = self.foreign_symbols.get(callee.0 as usize).cloned() {
-                    let fgn = self.items.foreign(*callee);
-                    let bare = bare_name(&fgn.name);
-                    let call_head = call_head_span(self.text_for(expr.span.file), expr.span);
-                    let origin =
-                        find_ident_span_last(self.text_for(expr.span.file), call_head, bare);
+                    let (origin, _) = self.call_target_and_qualifier(expr.span);
                     let sig = self.index.symbols.get(&sym_id).map(|s| s.label.clone());
                     self.add_ref(ReferenceEntry {
                         origin_span: origin,
@@ -2180,10 +2293,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             }
             ExprKind::ForeignRef(callee) => {
                 if let Some(sym_id) = self.foreign_symbols.get(callee.0 as usize).cloned() {
-                    let fgn = self.items.foreign(*callee);
-                    let bare = bare_name(&fgn.name);
-                    let origin =
-                        find_ident_span_last(self.text_for(expr.span.file), expr.span, bare);
+                    let (origin, _) = self.expr_head_target_and_qualifier(expr.span);
                     let sig = self.index.symbols.get(&sym_id).map(|s| s.label.clone());
                     self.add_ref(ReferenceEntry {
                         origin_span: origin,
@@ -2215,41 +2325,8 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     self.adt_symbols.get(adt.0 as usize).cloned()
                 };
                 if let Some(sym_id) = target_sym {
-                    let text = self.text_for(expr.span.file);
-                    let head = ctor_head_span(text, expr.span);
-                    // Record enum/module prefix if present.
-                    if adt_decl.kind == AdtKind::Enum
-                        && let Some(adt_sym) = self.adt_symbols.get(adt.0 as usize).cloned()
-                    {
-                        let adt_bare = bare_name(&adt_decl.name);
-                        let adt_span = find_ident_span(text, head, adt_bare);
-                        if !is_empty_span(adt_span) {
-                            self.add_ref(ReferenceEntry {
-                                origin_span: adt_span,
-                                target: adt_sym,
-                                ty: ty_str.clone(),
-                                signature: None,
-                                instantiation: build_adt_instantiation(
-                                    self.items,
-                                    self.types,
-                                    adt_decl,
-                                    args,
-                                    &fdecl.generics,
-                                ),
-                                is_error: is_err,
-                            });
-                        }
-                    }
-                    let target_name = if adt_decl.kind == AdtKind::Enum {
-                        adt_decl
-                            .variants
-                            .get(*variant as usize)
-                            .map(|v| v.name.as_str())
-                            .unwrap_or(&adt_decl.name)
-                    } else {
-                        bare_name(&adt_decl.name)
-                    };
-                    let origin = find_ident_span_last(text, head, target_name);
+                    let head = self.adt_expr_head(expr.span);
+                    let (origin, qual_span) = self.expr_head_target_and_qualifier(head);
                     let inst = build_adt_instantiation(
                         self.items,
                         self.types,
@@ -2257,6 +2334,61 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         args,
                         &fdecl.generics,
                     );
+                    // Record enum/module prefix if present (`Color` / `model.Color` in `model.Color.Red`).
+                    if let Some(qspan) = qual_span {
+                        let qsegs = self.expr_path_segments(qspan);
+                        if adt_decl.kind == AdtKind::Enum {
+                            if let Some((adt_span, _)) = qsegs.last().copied()
+                                && let Some(adt_sym) = self.adt_symbols.get(adt.0 as usize).cloned()
+                            {
+                                self.add_ref(ReferenceEntry {
+                                    origin_span: adt_span,
+                                    target: adt_sym,
+                                    ty: ty_str.clone(),
+                                    signature: None,
+                                    instantiation: inst.clone(),
+                                    is_error: is_err,
+                                });
+                            }
+                            if qsegs.len() >= 2
+                                && let Some((mspan, mname_tok)) = qsegs.first().copied()
+                                && let Some(target_mod) = self
+                                    .items
+                                    .modules
+                                    .get(fdecl.module.0 as usize)
+                                    .and_then(|ms| ms.imports.get(mname_tok).copied())
+                                && let Some(msym) =
+                                    self.mod_symbols.get(target_mod.0 as usize).cloned()
+                            {
+                                let mname = self.mod_path(target_mod);
+                                self.add_ref(ReferenceEntry {
+                                    origin_span: mspan,
+                                    target: msym,
+                                    ty: format!("module {mname}"),
+                                    signature: Some(format!("module {mname}")),
+                                    instantiation: None,
+                                    is_error: false,
+                                });
+                            }
+                        } else if let Some((mspan, mname_tok)) = qsegs.first().copied()
+                            && let Some(target_mod) = self
+                                .items
+                                .modules
+                                .get(fdecl.module.0 as usize)
+                                .and_then(|ms| ms.imports.get(mname_tok).copied())
+                            && let Some(msym) = self.mod_symbols.get(target_mod.0 as usize).cloned()
+                        {
+                            let mname = self.mod_path(target_mod);
+                            self.add_ref(ReferenceEntry {
+                                origin_span: mspan,
+                                target: msym,
+                                ty: format!("module {mname}"),
+                                signature: Some(format!("module {mname}")),
+                                instantiation: None,
+                                is_error: false,
+                            });
+                        }
+                    }
                     self.add_ref(ReferenceEntry {
                         origin_span: origin,
                         target: sym_id,
@@ -2301,8 +2433,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                                 | ((id.0 as u64) << 20)
                                 | ((ci as u64) + 1),
                         };
-                        let sel =
-                            find_ident_span(self.text_for(info.span.file), info.span, &info.name);
+                        let sel = self.decl_span(info.span);
                         let label = if is_param {
                             format!("{}: {cl_ty}", info.name)
                         } else {
@@ -2528,30 +2659,18 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
         }
     }
 
-    fn index_call_qualifier(
+    fn index_qualifier_span(
         &mut self,
         caller_mod: ModIdx,
         callee_decl: &FnDecl<'a>,
-        text: &str,
-        call_head: Span,
+        qual_span: Span,
     ) {
-        let Some(slice) = text.get(call_head.start..call_head.end) else {
-            return;
-        };
-        let Some(dot) = slice.rfind('.') else {
-            return;
-        };
-        let prefix = slice[..dot].trim();
-        let first_ident = prefix.split('.').next().unwrap_or("").trim();
-        if first_ident.is_empty() {
+        let segs = self.expr_path_segments(qual_span);
+        if segs.is_empty() {
             return;
         }
-        let prefix_span = Span::new(
-            call_head.file,
-            call_head.start,
-            call_head.start.saturating_add(dot),
-        );
-        // Check imported module alias (`model.value()`)
+        let (first_span, first_ident) = segs[0];
+        // Check imported module alias (`model` in `model.value()` or `model.Pair.new()`).
         if let Some(target_mod) = self
             .items
             .modules
@@ -2561,25 +2680,23 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
         {
             let mname = self.mod_path(target_mod);
             self.add_ref(ReferenceEntry {
-                origin_span: find_ident_span(text, prefix_span, first_ident),
+                origin_span: first_span,
                 target: msym,
                 ty: format!("module {mname}"),
                 signature: Some(format!("module {mname}")),
                 instantiation: None,
                 is_error: false,
             });
-            return;
+            if segs.len() == 1 {
+                return;
+            }
         }
-        // Check static type/trait qualifier (`Pair.new()`).
-        let segments: Vec<String> = prefix
-            .split('.')
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if let Some(item_ref) = self.items.lookup_item(caller_mod, &segments)
+        // Check static type/trait qualifier (`Pair.new()` or `model.Pair.new()`).
+        let segment_names: Vec<String> = segs.iter().map(|(_, s)| (*s).to_owned()).collect();
+        if let Some(item_ref) = self.items.lookup_item(caller_mod, &segment_names)
             && let Some(sym_id) = self.symbol_for_item_ref(item_ref)
+            && let Some((last_span, _)) = segs.last().copied()
         {
-            let last = segments.last().map(String::as_str).unwrap_or("");
             let ty_str = self
                 .index
                 .symbols
@@ -2587,7 +2704,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 .map(|s| s.ty.clone())
                 .unwrap_or_else(|| callee_decl.name.clone());
             self.add_ref(ReferenceEntry {
-                origin_span: find_ident_span_last(text, prefix_span, last),
+                origin_span: last_span,
                 target: sym_id,
                 ty: ty_str,
                 signature: None,
@@ -3137,107 +3254,4 @@ fn find_tightest<T>(items: &[T], get_span: impl Fn(&T) -> Span, offset: usize) -
         }
     }
     best.map(|(_, item)| item)
-}
-
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
-}
-
-fn find_ident_span(text: &str, container: Span, ident: &str) -> Span {
-    if ident.is_empty() {
-        return container;
-    }
-    let Some(slice) = text.get(container.start..container.end) else {
-        return container;
-    };
-    let bytes = slice.as_bytes();
-    let mut search_from = 0usize;
-    while let Some(pos) = slice[search_from..].find(ident) {
-        let abs_pos = search_from + pos;
-        let end_pos = abs_pos + ident.len();
-        let left_ok = abs_pos == 0 || !is_ident_byte(bytes[abs_pos - 1]);
-        let right_ok = end_pos == bytes.len() || !is_ident_byte(bytes[end_pos]);
-        if left_ok && right_ok {
-            return Span::new(
-                container.file,
-                container.start.saturating_add(abs_pos),
-                container.start.saturating_add(end_pos),
-            );
-        }
-        search_from = abs_pos + 1;
-    }
-    container
-}
-
-fn find_ident_span_last(text: &str, container: Span, ident: &str) -> Span {
-    if ident.is_empty() {
-        return container;
-    }
-    let Some(slice) = text.get(container.start..container.end) else {
-        return container;
-    };
-    let bytes = slice.as_bytes();
-    let mut best: Option<Span> = None;
-    let mut search_from = 0usize;
-    while let Some(pos) = slice[search_from..].find(ident) {
-        let abs_pos = search_from + pos;
-        let end_pos = abs_pos + ident.len();
-        let left_ok = abs_pos == 0 || !is_ident_byte(bytes[abs_pos - 1]);
-        let right_ok = end_pos == bytes.len() || !is_ident_byte(bytes[end_pos]);
-        if left_ok && right_ok {
-            best = Some(Span::new(
-                container.file,
-                container.start.saturating_add(abs_pos),
-                container.start.saturating_add(end_pos),
-            ));
-        }
-        search_from = abs_pos + 1;
-    }
-    best.unwrap_or(container)
-}
-
-fn find_member_ident_span(text: &str, base: Span, full: Span, member: &str) -> Span {
-    if base.file == full.file && base.end <= full.end {
-        let tail = Span::new(full.file, base.end, full.end);
-        let found = find_ident_span(text, tail, member);
-        if found != tail || !is_empty_span(found) {
-            return found;
-        }
-    }
-    find_ident_span_last(text, full, member)
-}
-
-fn call_head_span(text: &str, call_span: Span) -> Span {
-    let Some(slice) = text.get(call_span.start..call_span.end) else {
-        return call_span;
-    };
-    if let Some(paren) = slice.find('(') {
-        let head = &slice[..paren];
-        let trimmed_end = head.find('<').unwrap_or(head.len());
-        return Span::new(
-            call_span.file,
-            call_span.start,
-            call_span.start.saturating_add(trimmed_end),
-        );
-    }
-    call_span
-}
-
-fn ctor_head_span(text: &str, ctor_span: Span) -> Span {
-    let Some(slice) = text.get(ctor_span.start..ctor_span.end) else {
-        return ctor_span;
-    };
-    let cut = slice
-        .find('{')
-        .into_iter()
-        .chain(slice.find('('))
-        .min()
-        .unwrap_or(slice.len());
-    let head = &slice[..cut];
-    let trimmed_end = head.find('<').unwrap_or(head.len());
-    Span::new(
-        ctor_span.file,
-        ctor_span.start,
-        ctor_span.start.saturating_add(trimmed_end),
-    )
 }

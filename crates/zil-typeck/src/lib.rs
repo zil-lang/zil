@@ -211,14 +211,57 @@ fn check_typeck_cancel(
     }
 }
 
+/// Optional E7.4 frontend semantic-index capture used exclusively by `diagnose`
+/// to share already-computed item collection and type inference with same-version
+/// semantic queries. Ordinary compilation paths (`check`/`build`/`prove`) never pass this.
+pub struct SemanticCaptureInput<'a> {
+    pub modules: &'a [semantic_index::SemanticModuleInput<'a>],
+    pub out: &'a mut Option<semantic_index::SemanticIndex>,
+}
+
 /// Cancellation-aware variant of [`lower_program_with_observed`].
 pub fn lower_program_with_observed_and_cancel(
     modules: &[ModuleInput<'_>],
     limits: Limits,
     ct: Option<&mut dyn ConstEvaluator>,
     baseline: Option<IncrementalBaseline<'_>>,
+    observed: Option<ObservedContext<'_>>,
+    cancel: Option<&zil_base::CancellationToken>,
+) -> Result<Lowered, Vec<Diagnostic>> {
+    lower_program_inner(modules, limits, ct, baseline, observed, cancel, None)
+}
+
+/// Variant of [`lower_program_with_observed_and_cancel`] that optionally builds a
+/// [`semantic_index::SemanticIndex`] directly from the freshly inferred `(Items, Types, ThirFn)`
+/// without repeating item collection or type inference (E7.4).
+pub fn lower_program_with_semantic_capture(
+    modules: &[ModuleInput<'_>],
+    limits: Limits,
+    ct: Option<&mut dyn ConstEvaluator>,
+    baseline: Option<IncrementalBaseline<'_>>,
+    observed: Option<ObservedContext<'_>>,
+    cancel: Option<&zil_base::CancellationToken>,
+    semantic_capture: Option<SemanticCaptureInput<'_>>,
+) -> Result<Lowered, Vec<Diagnostic>> {
+    lower_program_inner(
+        modules,
+        limits,
+        ct,
+        baseline,
+        observed,
+        cancel,
+        semantic_capture,
+    )
+}
+
+fn lower_program_inner(
+    modules: &[ModuleInput<'_>],
+    limits: Limits,
+    ct: Option<&mut dyn ConstEvaluator>,
+    baseline: Option<IncrementalBaseline<'_>>,
     mut observed: Option<ObservedContext<'_>>,
     cancel: Option<&zil_base::CancellationToken>,
+    semantic_capture: Option<SemanticCaptureInput<'_>>,
 ) -> Result<Lowered, Vec<Diagnostic>> {
     check_typeck_cancel(cancel)?;
     let any_formal = modules.iter().any(|m| m.ast.has_formal_or_ghost);
@@ -388,6 +431,33 @@ pub fn lower_program_with_observed_and_cancel(
         return Err(diags);
     }
     check_typeck_cancel(cancel)?;
+    if let Some(capture) = semantic_capture {
+        // When formal/ghost items were stripped, pass the exact stripped ASTs that
+        // `items` borrows so `IndexBuilder` matches `Items` one-to-one.
+        let cap_inputs: Vec<semantic_index::SemanticModuleInput<'_>> = capture
+            .modules
+            .iter()
+            .zip(modules.iter())
+            .map(|(cm, m)| semantic_index::SemanticModuleInput {
+                path: cm.path.clone(),
+                file_id: cm.file_id,
+                text: cm.text,
+                ast: m.ast,
+                name_spans: cm.name_spans,
+            })
+            .collect();
+        if let Ok(idx) = semantic_index::build_semantic_index_from_parts(
+            &cap_inputs,
+            &items,
+            &types,
+            &thir,
+            cancel,
+        ) {
+            *capture.out = Some(idx);
+        } else {
+            check_typeck_cancel(cancel)?;
+        }
+    }
     let observed_baseline = observed.as_ref().map(|obs_ctx| {
         build_fresh_observed_baseline(
             modules,

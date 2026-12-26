@@ -468,6 +468,17 @@ impl<'a> RecordedInputView<'a> {
     pub(crate) fn verify_consistent(&self) -> Result<(), InputConsistencyError> {
         self.observations().verify_against(self.inner)
     }
+
+    /// Cancellation-aware consistency verification: checks `cancel` before and
+    /// after every underlying `InputView` observation. Returns `Ok(false)` if
+    /// cancelled, `Ok(true)` if consistent.
+    pub(crate) fn verify_consistent_with_cancel(
+        &self,
+        cancel: Option<&zil_base::CancellationToken>,
+    ) -> Result<bool, InputConsistencyError> {
+        self.observations()
+            .verify_against_with_cancel(self.inner, cancel)
+    }
 }
 
 /// Immutable snapshot of every `InputView` observation made during a request.
@@ -486,33 +497,78 @@ impl RecordedObservations {
         &self,
         input: &dyn InputView,
     ) -> Result<(), InputConsistencyError> {
+        let _ = self.verify_against_with_cancel(input, None)?;
+        Ok(())
+    }
+
+    /// Re-validates every previously observed path against `input` while checking
+    /// `cancel` before and after each read. Returns `Ok(false)` when cancelled,
+    /// `Ok(true)` when all observed inputs still match.
+    pub(crate) fn verify_against_with_cancel(
+        &self,
+        input: &dyn InputView,
+        cancel: Option<&zil_base::CancellationToken>,
+    ) -> Result<bool, InputConsistencyError> {
+        let is_cancelled = || cancel.is_some_and(zil_base::CancellationToken::is_cancelled);
+        if is_cancelled() {
+            return Ok(false);
+        }
+
         for (path, expected) in &self.canon {
+            if is_cancelled() {
+                return Ok(false);
+            }
             if input.canonicalize(path) != *expected {
+                if is_cancelled() {
+                    return Ok(false);
+                }
                 return Err(InputConsistencyError::Drift(path.clone()));
+            }
+            if is_cancelled() {
+                return Ok(false);
             }
         }
 
         for (path, expected_state) in &self.file_states {
+            if is_cancelled() {
+                return Ok(false);
+            }
             let current = input.file_state(path);
+            if is_cancelled() {
+                return Ok(false);
+            }
             if current != *expected_state {
                 return Err(InputConsistencyError::Drift(path.clone()));
             }
         }
 
         for (path, expected_is_dir) in &self.dir_states {
+            if is_cancelled() {
+                return Ok(false);
+            }
             let current = input.is_dir(path);
+            if is_cancelled() {
+                return Ok(false);
+            }
             if current != *expected_is_dir {
                 return Err(InputConsistencyError::Drift(path.clone()));
             }
         }
 
         for (path, (max_bytes, expected_res)) in &self.files {
+            if is_cancelled() {
+                return Ok(false);
+            }
             match expected_res {
                 Ok(src) => {
                     if src.origin == SourceOrigin::EmbeddedStd {
                         continue;
                     }
-                    match input.read_file(path, *max_bytes) {
+                    let read_res = input.read_file(path, *max_bytes);
+                    if is_cancelled() {
+                        return Ok(false);
+                    }
+                    match read_res {
                         Ok(fresh)
                             if fresh.origin == src.origin
                                 && fresh.fingerprint == src.fingerprint
@@ -524,24 +580,37 @@ impl RecordedObservations {
                     }
                 }
                 Err(InputError::NotFound) => {
-                    if input.file_state(path) != InputFileState::Missing {
+                    let state = input.file_state(path);
+                    if is_cancelled() {
+                        return Ok(false);
+                    }
+                    if state != InputFileState::Missing {
                         return Err(InputConsistencyError::Drift(path.clone()));
                     }
                 }
                 Err(InputError::Io(_)) => {
                     // Already surfaced as a non-committable I/O failure.
                 }
-                Err(expected_err) => match input.read_file(path, *max_bytes) {
-                    Err(InputError::Io(msg)) => {
-                        return Err(InputConsistencyError::Io(path.clone(), msg));
+                Err(expected_err) => {
+                    let read_res = input.read_file(path, *max_bytes);
+                    if is_cancelled() {
+                        return Ok(false);
                     }
-                    Err(fresh_err) if fresh_err == *expected_err => {}
-                    _ => return Err(InputConsistencyError::Drift(path.clone())),
-                },
+                    match read_res {
+                        Err(InputError::Io(msg)) => {
+                            return Err(InputConsistencyError::Io(path.clone(), msg));
+                        }
+                        Err(fresh_err) if fresh_err == *expected_err => {}
+                        _ => return Err(InputConsistencyError::Drift(path.clone())),
+                    }
+                }
             }
         }
 
-        Ok(())
+        if is_cancelled() {
+            return Ok(false);
+        }
+        Ok(true)
     }
 }
 

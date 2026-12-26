@@ -16,7 +16,7 @@ pub(crate) fn module(
     raw: &[Token],
     limits: &Limits,
 ) -> (Module, Vec<Diagnostic>, Vec<Diagnostic>, usize, bool) {
-    let mut parser = make_parser(source, raw, limits, false);
+    let mut parser = make_parser(source, raw, limits, false, false);
     let items = parser.item_list(false);
     (
         Module {
@@ -32,6 +32,38 @@ pub(crate) fn module(
     )
 }
 
+/// Opt-in parser entry point that records exact identifier token spans in
+/// [`crate::SyntaxNameSpans`] without altering ordinary [`module`] parsing.
+pub(crate) fn module_with_name_spans(
+    source: &SourceUnit,
+    raw: &[Token],
+    limits: &Limits,
+) -> (
+    Module,
+    Vec<Diagnostic>,
+    Vec<Diagnostic>,
+    usize,
+    bool,
+    crate::SyntaxNameSpans,
+) {
+    let mut parser = make_parser(source, raw, limits, false, true);
+    let items = parser.item_list(false);
+    let name_spans = parser.name_spans.take().unwrap_or_default();
+    (
+        Module {
+            id: source.module_id,
+            items,
+            span: source.span(),
+            has_formal_or_ghost: parser.has_formal_or_ghost,
+        },
+        parser.diagnostics,
+        parser.warnings,
+        parser.nodes,
+        parser.type_meta_candidate,
+        name_spans,
+    )
+}
+
 /// Parse with 0.9 legacy forms (`match expr {}`, `FnMut`/`FnOnce`, `-> impl`,
 /// newline terminators, `void`, bare `{ x: 1 }`) accepted solely for AST-driven
 /// `zil fix` migration (`crate::fix`).
@@ -40,7 +72,7 @@ pub(crate) fn module_for_09_migrate(
     raw: &[Token],
     limits: &Limits,
 ) -> (Module, Vec<Diagnostic>, Vec<Diagnostic>, usize, bool) {
-    let mut parser = make_parser(source, raw, limits, true);
+    let mut parser = make_parser(source, raw, limits, true, false);
     let items = parser.item_list(false);
     (
         Module {
@@ -61,6 +93,7 @@ fn make_parser<'a>(
     raw: &'a [Token],
     limits: &'a Limits,
     legacy_09_compat: bool,
+    collect_name_spans: bool,
 ) -> Parser<'a> {
     let mut tokens = Vec::new();
     for token in raw {
@@ -113,6 +146,11 @@ fn make_parser<'a>(
         in_arm_guard: false,
         legacy_09_compat,
         has_formal_or_ghost: false,
+        name_spans: if collect_name_spans {
+            Some(crate::SyntaxNameSpans::default())
+        } else {
+            None
+        },
     }
 }
 
@@ -150,6 +188,9 @@ struct Parser<'a> {
     legacy_09_compat: bool,
     /// Set iff parsing observed any formal directive or contextual `ghost` modifier.
     has_formal_or_ghost: bool,
+    /// Opt-in exact identifier token span table for semantic indexing (E7.3).
+    /// Always `None` during ordinary compilation.
+    name_spans: Option<crate::SyntaxNameSpans>,
 }
 
 impl Parser<'_> {
@@ -357,6 +398,83 @@ impl Parser<'_> {
             path.push(self.ident_kind(namespace, QuoteNameRole::Reference)?);
         }
         Ok(path)
+    }
+    fn qualified_with_spans(&mut self) -> P<(Vec<String>, Vec<Span>)> {
+        self.qualified_kind_with_spans(QuoteNameNamespace::Value)
+    }
+    fn qualified_kind_with_spans(
+        &mut self,
+        namespace: QuoteNameNamespace,
+    ) -> P<(Vec<String>, Vec<Span>)> {
+        let mut path = vec![self.ident_kind(namespace, QuoteNameRole::Reference)?];
+        let mut spans = if self.name_spans.is_some() {
+            vec![self.last]
+        } else {
+            Vec::new()
+        };
+        while self.eat(Symbol::Dot) {
+            self.newlines();
+            path.push(self.ident_kind(namespace, QuoteNameRole::Reference)?);
+            if self.name_spans.is_some() {
+                spans.push(self.last);
+            }
+        }
+        Ok((path, spans))
+    }
+    #[inline]
+    fn record_decl_name(&mut self, owner: Span, name: Span) {
+        if let Some(ns) = self.name_spans.as_mut() {
+            ns.decl_names.insert(owner, name);
+        }
+    }
+    #[inline]
+    fn decl_name_span(&self, owner: Span) -> Option<Span> {
+        self.name_spans
+            .as_ref()
+            .and_then(|ns| ns.decl_names.get(&owner).copied())
+    }
+    #[inline]
+    fn record_import(&mut self, item_span: Span, path_spans: Vec<Span>, alias_span: Option<Span>) {
+        if let Some(ns) = self.name_spans.as_mut() {
+            ns.import_spans.insert(item_span, (path_spans, alias_span));
+        }
+    }
+    #[inline]
+    fn record_type_path(&mut self, ty_span: Span, seg_spans: Vec<Span>) {
+        if let Some(ns) = self.name_spans.as_mut() {
+            ns.type_path_spans.insert(ty_span, seg_spans);
+        }
+    }
+    #[inline]
+    fn record_member(&mut self, expr_span: Span, obj_span: Span, member_span: Span) {
+        if let Some(ns) = self.name_spans.as_mut() {
+            ns.member_names.insert(expr_span, member_span);
+            ns.member_objects.insert(expr_span, obj_span);
+        }
+    }
+    #[inline]
+    fn record_call(&mut self, call_span: Span, callee_span: Span) {
+        if let Some(ns) = self.name_spans.as_mut() {
+            ns.call_callees.insert(call_span, callee_span);
+        }
+    }
+    #[inline]
+    fn record_type_apply(&mut self, expr_span: Span, callee_span: Span) {
+        if let Some(ns) = self.name_spans.as_mut() {
+            ns.type_apply_callees.insert(expr_span, callee_span);
+        }
+    }
+    #[inline]
+    fn record_record_type(&mut self, expr_span: Span, ty_span: Span) {
+        if let Some(ns) = self.name_spans.as_mut() {
+            ns.record_types.insert(expr_span, ty_span);
+        }
+    }
+    #[inline]
+    fn record_pattern_path(&mut self, pat_span: Span, seg_spans: Vec<Span>) {
+        if let Some(ns) = self.name_spans.as_mut() {
+            ns.pattern_path_spans.insert(pat_span, seg_spans);
+        }
     }
     fn recover(&mut self, before: usize, in_block: bool) {
         // Keep a closing brace for its owner; otherwise make progress and stop at
@@ -837,7 +955,7 @@ pub(crate) fn generated(
     usize,
     bool,
 ) {
-    let mut p = make_parser(source, raw, limits, false);
+    let mut p = make_parser(source, raw, limits, false, false);
     p.newlines();
     let syntax = match category {
         SyntaxCategory::Expr => p.expr(true).map(crate::GeneratedSyntax::Expr),

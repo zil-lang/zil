@@ -2,27 +2,26 @@
 //! `CompilationSession::semantic_query_snapshot` entry point.
 //!
 //! Design invariants:
-//! - Strictly opt-in: ordinary `compile_*`, `check`, `build`, `prove`, and
-//!   `diagnose` paths NEVER build or allocate a [`SemanticQuerySnapshot`].
+//! - Strictly opt-in: ordinary `compile_*`, `check`, `build`, and `prove` paths
+//!   NEVER allocate `SyntaxNameSpans` or build a [`SemanticQuerySnapshot`].
 //! - Strict safety separation: [`SemanticQuerySnapshot`] carries an explicit
 //!   [`SemanticQueryStatus`] (`Verified`, `TypedUnverified`, `PartialWithErrors`)
 //!   and NEVER substitutes for or forges a [`crate::VerifiedProgram`].
-//! - Single-authority module resolution and input consistency: reuses C3's
-//!   [`crate::InputView`], [`RecordedInputView`], `parse_cache`, and project
-//!   module resolution (`ProjectManifest` / `resolve_file_module_with_input`).
-//! - Incremental reuse & lifecycle: repeated queries on the same snapshot run
-//!   in-memory with zero recompilation; repeated `semantic_query_snapshot` calls
-//!   over unchanged observed inputs hit the session's bounded LRU cache with
-//!   zero re-parsing/re-typechecking, while honoring cancellation, revision
-//!   isolation, and invalidation on any observed file/symlink/candidate change.
+//! - Unified single-authority compiler infrastructure:
+//!   - Config identity: [`crate::semantic_cache::semantic_config_fingerprint`] (E7.1).
+//!   - Cancellation, budget & error classification: unified [`highest_category`] and
+//!     cancellation-aware [`RecordedObservations::verify_against_with_cancel`] (E7.2).
+//!   - Exact identifier spans: parser-emitted [`zil_syntax::SyntaxNameSpans`] (E7.3).
+//!   - Frontend sharing: shares `parse_cache`, module resolution (`resolve_import_target`),
+//!     and same-version `diagnose` frontend typecheck work (E7.4).
+//!   - Observable telemetry: [`SemanticQueryStats`] on [`CompilationSession`] (E7.5).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use zil_base::{
-    Diagnostic, FileId, Fingerprint, FingerprintBuilder, ModuleId, ResultCategory, SourceUnit,
-};
+use zil_base::{Diagnostic, FileId, Fingerprint, ModuleId, ResultCategory, SourceUnit};
+use zil_syntax::SyntaxNameSpans;
 use zil_typeck::semantic_index::{self, SemanticIndex, SemanticModuleInput};
 
 pub use zil_typeck::semantic_index::{
@@ -31,10 +30,11 @@ pub use zil_typeck::semantic_index::{
 };
 
 use crate::input_view::{InputConsistencyError, RecordedInputView, RecordedObservations};
+use crate::semantic_cache::semantic_config_fingerprint;
 use crate::{
     CompilationSession, CompileOptions, DiagnosticOutcome, FrontendResult, InputError, InputView,
-    SourceIdentity, SourceOrigin, Stage, compute_diagnosis_snapshot_fp, embedded_std_source,
-    normalize_input_path, project,
+    ResolvedImportSource, SourceIdentity, SourceOrigin, Stage, compute_diagnosis_snapshot_fp,
+    highest_category, normalize_input_path, resolve_import_target,
 };
 
 /// Verification / completeness classification of a [`SemanticQuerySnapshot`].
@@ -49,7 +49,7 @@ pub enum SemanticQueryStatus {
     /// All modules parsed and type-checked cleanly, but independent safety
     /// verification was either not requested (`verify = false`) or rejected.
     TypedUnverified,
-    /// Partial best-effort semantic index built despite parse, CT, or type
+    /// Partial best-effort semantic index built despite recoverable parse or type
     /// errors in one or more modules or functions. Never grants safety admission.
     PartialWithErrors,
 }
@@ -57,7 +57,7 @@ pub enum SemanticQueryStatus {
 /// Options controlling [`CompilationSession::semantic_query_snapshot`].
 #[derive(Clone, Debug, Default)]
 pub struct SemanticQueryOptions {
-    /// Underlying compiler options (target, limits, project manifest, cancellation token).
+    /// Underlying compiler options (target, limits, profile, project manifest, cancellation token).
     pub compile: CompileOptions,
     /// When `true`, also runs safety solving & independent `zil-check` verification
     /// when type-checking succeeds (yielding [`SemanticQueryStatus::Verified`]).
@@ -92,13 +92,37 @@ pub enum SemanticQueryOutcome {
     },
     /// Request was cancelled via [`CompileOptions::cancellation`].
     Cancelled,
-    /// Non-committable infrastructure failure (transient I/O fault, continuous
-    /// input drift, or resource budget exhaustion). Editors MUST preserve any
-    /// previously valid snapshot.
+    /// Non-committable failure (transient I/O fault, continuous input drift, or
+    /// resource budget exhaustion). Editors MUST preserve any previously valid snapshot.
     NonCommittable {
         outcome: DiagnosticOutcome,
         diagnostics: Vec<Diagnostic>,
     },
+}
+
+/// Observable execution counters for semantic queries (E7.5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SemanticQueryStats {
+    /// Number of cold module parses executed (cache misses in `parse_cache`).
+    pub parse_runs: usize,
+    /// Number of semantic type-inference runs executed.
+    pub typeck_runs: usize,
+    /// Number of [`SemanticIndex`] builds executed.
+    pub index_builds: usize,
+    /// Number of session semantic-query cache hits served without re-typecheck.
+    pub cache_hits: usize,
+    /// Number of independent Layer-1 `zil-check` verifications executed.
+    pub verify_runs: usize,
+}
+
+impl SemanticQueryStats {
+    pub(crate) fn add_assign(&mut self, other: Self) {
+        self.parse_runs += other.parse_runs;
+        self.typeck_runs += other.typeck_runs;
+        self.index_builds += other.index_builds;
+        self.cache_hits += other.cache_hits;
+        self.verify_runs += other.verify_runs;
+    }
 }
 
 /// Immutable, `Send + Sync`, read-only semantic snapshot for editor navigation
@@ -176,48 +200,84 @@ pub(crate) struct CachedSemanticQuery {
     pub(crate) snapshot: Arc<SemanticQuerySnapshot>,
 }
 
-fn compute_query_options_fp(options: &SemanticQueryOptions) -> Fingerprint {
-    let mut h = FingerprintBuilder::new();
-    h.update(b"zil.driver.semantic_query.options.v1\0");
-    h.update(&[u8::from(options.verify)]);
-    h.update(&options.compile.limits.max_source_bytes.to_le_bytes());
-    h.update(&options.compile.limits.max_tokens.to_le_bytes());
-    h.update(&options.compile.limits.max_nodes.to_le_bytes());
-    h.update(&options.compile.limits.max_call_depth.to_le_bytes());
-    h.update(&options.compile.limits.max_analysis_steps.to_le_bytes());
-    h.update(options.compile.target.triple.as_bytes());
-    h.update(b"\0");
-    if let Some(proj) = options.compile.project.as_deref() {
-        h.update(proj.fingerprint.0.as_slice());
-    }
-    h.digest()
-}
-
 struct LoadedSemanticModule {
     logical_path: String,
     fs_path: Option<PathBuf>,
     file_id: FileId,
     text: Arc<str>,
     ast: Arc<zil_syntax::ast::Module>,
+    name_spans: Arc<SyntaxNameSpans>,
+}
+
+/// Classifies non-committable diagnostic categories (`Cancelled`, `ResourceLimit`,
+/// `InfraError`) uniformly via [`highest_category`]. Returns `Some(outcome)` when
+/// the diagnostics MUST NOT be folded into `PartialWithErrors` or cached.
+fn classify_non_committable(
+    diags: &[Diagnostic],
+    cancel: &zil_base::CancellationToken,
+) -> Option<SemanticQueryOutcome> {
+    if cancel.is_cancelled() {
+        return Some(SemanticQueryOutcome::Cancelled);
+    }
+    if diags.is_empty() {
+        return None;
+    }
+    match highest_category(diags) {
+        ResultCategory::Cancelled => Some(SemanticQueryOutcome::Cancelled),
+        ResultCategory::ResourceLimit => Some(SemanticQueryOutcome::NonCommittable {
+            outcome: DiagnosticOutcome::ResourceLimit,
+            diagnostics: diags.to_vec(),
+        }),
+        ResultCategory::InfraError => Some(SemanticQueryOutcome::NonCommittable {
+            outcome: DiagnosticOutcome::InternalError,
+            diagnostics: diags.to_vec(),
+        }),
+        ResultCategory::Success | ResultCategory::SafeReject | ResultCategory::Unsupported => None,
+    }
 }
 
 impl CompilationSession {
+    /// Returns execution counters recorded by the most recent
+    /// [`Self::semantic_query_snapshot`] call (E7.5).
+    pub fn last_semantic_query_stats(&self) -> SemanticQueryStats {
+        self.last_semantic_query_stats
+    }
+
+    /// Returns cumulative execution counters across all [`Self::semantic_query_snapshot`]
+    /// calls in this session (always all zeros for ordinary `compile_*`/`check`/`build`/`prove`).
+    pub fn semantic_query_totals(&self) -> SemanticQueryStats {
+        self.semantic_query_totals
+    }
+
     /// Builds or incrementally reuses an opt-in [`SemanticQuerySnapshot`] over
     /// an immutable [`InputView`] snapshot (E7).
     ///
-    /// - Reuses cached snapshots with zero re-parse/re-typecheck when every
-    ///   observed path, canonicalization, directory, and file fingerprint still
-    ///   matches `input`.
-    /// - Tolerates local parse and type errors (`SemanticQueryStatus::PartialWithErrors`)
-    ///   while strictly separating partial indices from independently verified
-    ///   programs (`SemanticQueryStatus::Verified`).
-    /// - Honors [`CompileOptions::cancellation`] and C3 snapshot consistency /
-    ///   transient I/O non-committability guarantees.
+    /// - Reuses cached snapshots (including same-version snapshots seeded by
+    ///   [`Self::diagnose`]) with zero re-parse/re-typecheck when every observed
+    ///   path, canonicalization, directory, and file fingerprint still matches
+    ///   `input` AND the full semantic configuration identity matches.
+    /// - Tolerates recoverable parse and type errors (`SemanticQueryStatus::PartialWithErrors`)
+    ///   while keeping cancellation, resource limits, and I/O errors strictly non-committable.
+    /// - Never mutates or populates caches on cancelled or non-committable outcomes.
     pub fn semantic_query_snapshot(
         &mut self,
         entry: &Path,
         input: &dyn InputView,
         options: &SemanticQueryOptions,
+    ) -> SemanticQueryOutcome {
+        let mut stats = SemanticQueryStats::default();
+        let outcome = self.semantic_query_snapshot_inner(entry, input, options, &mut stats);
+        self.last_semantic_query_stats = stats;
+        self.semantic_query_totals.add_assign(stats);
+        outcome
+    }
+
+    fn semantic_query_snapshot_inner(
+        &mut self,
+        entry: &Path,
+        input: &dyn InputView,
+        options: &SemanticQueryOptions,
+        stats: &mut SemanticQueryStats,
     ) -> SemanticQueryOutcome {
         const MAX_DRIFT_RETRIES: usize = 2;
 
@@ -226,11 +286,15 @@ impl CompilationSession {
         }
 
         let revision = input.revision();
-        let options_fp = compute_query_options_fp(options);
+        let options_fp = semantic_config_fingerprint(&options.compile, options.verify);
         let canon_entry_hint = input.canonicalize(entry);
+        if options.compile.cancellation.is_cancelled() {
+            return SemanticQueryOutcome::Cancelled;
+        }
 
         // Fast-path cache lookup: validate ONLY the paths previously observed for
-        // `(canon_entry_hint, options_fp)` against `input`.
+        // `(canon_entry_hint, options_fp)` against `input` with cancellation checks
+        // before and after every underlying `InputView` observation.
         if self.capacity > 0
             && let Some(pos) = self
                 .semantic_query_cache
@@ -239,16 +303,19 @@ impl CompilationSession {
         {
             let obs_ok = self.semantic_query_cache[pos]
                 .observations
-                .verify_against(input);
+                .verify_against_with_cancel(input, Some(&options.compile.cancellation));
+            if options.compile.cancellation.is_cancelled() {
+                return SemanticQueryOutcome::Cancelled;
+            }
             match obs_ok {
-                Ok(()) => {
+                Ok(false) => {
+                    return SemanticQueryOutcome::Cancelled;
+                }
+                Ok(true) => {
                     if let Some(mut hit) = self.semantic_query_cache.remove(pos) {
                         let out = if hit.snapshot.revision == revision {
                             Arc::clone(&hit.snapshot)
                         } else {
-                            // Observed inputs are byte-for-byte identical; only an unrelated
-                            // workspace edit bumped `revision`. Reuse the shared `Arc<SemanticIndex>`
-                            // with zero re-parse/re-typecheck and bind the current revision.
                             let snap_fp = compute_diagnosis_snapshot_fp(
                                 &hit.snapshot.entry,
                                 revision,
@@ -270,6 +337,7 @@ impl CompilationSession {
                             updated
                         };
                         self.semantic_query_cache.push_back(hit);
+                        stats.cache_hits += 1;
                         return SemanticQueryOutcome::Ready {
                             snapshot: out,
                             reused: true,
@@ -295,6 +363,9 @@ impl CompilationSession {
 
             let recorded = RecordedInputView::new(input);
             let canon_entry = recorded.canonicalize(entry);
+            if options.compile.cancellation.is_cancelled() {
+                return SemanticQueryOutcome::Cancelled;
+            }
             let mut sources: BTreeMap<FileId, SourceIdentity> = BTreeMap::new();
             let mut path_to_file: BTreeMap<PathBuf, FileId> = BTreeMap::new();
             let mut probed_missing_paths: BTreeSet<PathBuf> = BTreeSet::new();
@@ -304,8 +375,16 @@ impl CompilationSession {
             let entry_src = match recorded
                 .read_file(&canon_entry, options.compile.limits.max_source_bytes)
             {
-                Ok(src) => src,
+                Ok(src) => {
+                    if options.compile.cancellation.is_cancelled() {
+                        return SemanticQueryOutcome::Cancelled;
+                    }
+                    src
+                }
                 Err(err) => {
+                    if options.compile.cancellation.is_cancelled() {
+                        return SemanticQueryOutcome::Cancelled;
+                    }
                     match err {
                         InputError::Io(_) | InputError::ResourceLimit(_) => {
                             let diag = err.into_diagnostic(&canon_entry);
@@ -320,8 +399,11 @@ impl CompilationSession {
                         }
                         InputError::NotUtf8 => {}
                     }
-                    match recorded.verify_consistent() {
-                        Ok(()) => {}
+                    match recorded
+                        .verify_consistent_with_cancel(Some(&options.compile.cancellation))
+                    {
+                        Ok(true) => {}
+                        Ok(false) => return SemanticQueryOutcome::Cancelled,
                         Err(InputConsistencyError::Drift(_)) if attempt < MAX_DRIFT_RETRIES => {
                             continue;
                         }
@@ -331,6 +413,9 @@ impl CompilationSession {
                                 diagnostics: vec![ce.into_diagnostic()],
                             };
                         }
+                    }
+                    if options.compile.cancellation.is_cancelled() {
+                        return SemanticQueryOutcome::Cancelled;
                     }
                     diagnostics.push(err.into_diagnostic(&canon_entry));
                     let snap_fp = compute_diagnosis_snapshot_fp(
@@ -387,14 +472,27 @@ impl CompilationSession {
                 entry_src.text.as_ref().to_owned(),
             );
             let mut dummy_report = crate::CompileReport::new(&entry_unit);
-            let entry_ast = match self.parse_cached(
+            let entry_parsed = match self.parse_cached_with_spans(
                 &entry_unit,
                 &options.compile,
                 &mut dummy_report,
                 &mut |_| {},
             ) {
-                Ok(ast) => Some(ast),
-                Err(diags) => {
+                Ok((ast, name_spans, executed)) => {
+                    if executed {
+                        stats.parse_runs += 1;
+                    }
+                    Some((ast, name_spans))
+                }
+                Err((diags, executed)) => {
+                    if executed {
+                        stats.parse_runs += 1;
+                    }
+                    if let Some(non_comm) =
+                        classify_non_committable(&diags, &options.compile.cancellation)
+                    {
+                        return non_comm;
+                    }
                     had_parse_error = true;
                     diagnostics.extend(diags);
                     None
@@ -414,19 +512,20 @@ impl CompilationSession {
             let mut by_logical: HashMap<String, usize> = HashMap::new();
             let mut next_id = 1u32;
 
-            if let Some(ast) = entry_ast {
+            if let Some((ast, name_spans)) = entry_parsed {
                 loaded.push(LoadedSemanticModule {
                     logical_path: String::new(),
                     fs_path: Some(canon_entry.clone()),
                     file_id: FileId(0),
                     text: Arc::clone(&entry_src.text),
                     ast,
+                    name_spans,
                 });
                 by_logical.insert(String::new(), 0);
             }
 
             let mut cursor = 0usize;
-            let mut non_committable_io: Option<(DiagnosticOutcome, Diagnostic)> = None;
+            let mut non_committable: Option<SemanticQueryOutcome> = None;
             while cursor < loaded.len() {
                 if options.compile.cancellation.is_cancelled() {
                     return SemanticQueryOutcome::Cancelled;
@@ -446,6 +545,9 @@ impl CompilationSession {
                 cursor += 1;
 
                 for (imp_path, imp_span) in raw_imports {
+                    if options.compile.cancellation.is_cancelled() {
+                        return SemanticQueryOutcome::Cancelled;
+                    }
                     if imp_path.len() == 2
                         && imp_path[0] == "std"
                         && (imp_path[1] == "meta" || imp_path[1] == "syntax")
@@ -458,89 +560,88 @@ impl CompilationSession {
                     }
 
                     let (file_id, mod_id) = (FileId(next_id), ModuleId(next_id));
-                    let (unit, fs_path, origin, version, fp, text_arc) = if imp_path
-                        .first()
-                        .map(String::as_str)
-                        == Some("std")
-                    {
-                        let Some((virtual_path, text)) =
-                            embedded_std_source(&imp_path[1..], &options.compile.target)
-                        else {
-                            continue;
-                        };
-                        if text.len() > options.compile.limits.max_source_bytes {
-                            non_committable_io = Some((
-                                DiagnosticOutcome::ResourceLimit,
-                                Diagnostic::limit(
-                                    zil_base::Phase::Parse,
-                                    "source exceeds max_source_bytes limit",
-                                    None,
-                                ),
-                            ));
+                    let resolved = match resolve_import_target(
+                        &imp_path,
+                        imp_span,
+                        file_id,
+                        mod_id,
+                        importer_fs.as_deref(),
+                        Some(&entry_dir),
+                        &options.compile,
+                        &recorded,
+                        &mut probed_missing_paths,
+                    ) {
+                        Ok(Some(r)) => r,
+                        Ok(None) => continue,
+                        Err(diag) => {
+                            let outcome = DiagnosticOutcome::from_result_category(diag.category);
+                            non_committable = Some(SemanticQueryOutcome::NonCommittable {
+                                outcome,
+                                diagnostics: vec![diag],
+                            });
                             break;
                         }
-                        let u = SourceUnit::new(file_id, mod_id, virtual_path, text.to_owned());
-                        let fp = u.fingerprint();
-                        let t_arc: Arc<str> = Arc::from(text);
-                        (u, None, SourceOrigin::EmbeddedStd, None, fp, t_arc)
-                    } else {
-                        let resolved_path = if let Some(proj) = options.compile.project.as_deref()
-                            && let Some(imp_fs) = importer_fs.as_deref()
-                        {
-                            proj.resolve_with_input(
-                                imp_fs,
-                                &imp_path,
-                                imp_span,
-                                &recorded,
-                                &mut probed_missing_paths,
-                            )
-                            .ok()
-                        } else {
-                            project::resolve_file_module_with_input(
-                                &entry_dir,
-                                &imp_path,
-                                imp_span,
-                                &recorded,
-                                &mut probed_missing_paths,
-                            )
-                            .ok()
-                        };
-                        let Some(mod_file) = resolved_path else {
-                            continue;
-                        };
-                        let canon = recorded.canonicalize(&mod_file);
-                        let src_data = match recorded
-                            .read_file(&canon, options.compile.limits.max_source_bytes)
-                        {
-                            Ok(s) => s,
-                            Err(err) => {
-                                let diag = err.clone().into_diagnostic(&canon);
-                                if matches!(err, InputError::Io(_) | InputError::ResourceLimit(_)) {
-                                    let outcome =
-                                        DiagnosticOutcome::from_result_category(diag.category);
-                                    non_committable_io = Some((outcome, diag));
-                                    break;
+                    };
+                    if options.compile.cancellation.is_cancelled() {
+                        return SemanticQueryOutcome::Cancelled;
+                    }
+
+                    let (unit, fs_path, origin, version, fp, text_arc) = match resolved {
+                        ResolvedImportSource::Embedded(u) => {
+                            let fp = u.fingerprint();
+                            let t_arc: Arc<str> = Arc::from(u.text.as_str());
+                            (u, None, SourceOrigin::EmbeddedStd, None, fp, t_arc)
+                        }
+                        ResolvedImportSource::File(mod_file) => {
+                            let canon = recorded.canonicalize(&mod_file);
+                            let src_data = match recorded
+                                .read_file(&canon, options.compile.limits.max_source_bytes)
+                            {
+                                Ok(s) => {
+                                    if options.compile.cancellation.is_cancelled() {
+                                        return SemanticQueryOutcome::Cancelled;
+                                    }
+                                    s
                                 }
-                                had_parse_error = true;
-                                diagnostics.push(diag);
-                                continue;
-                            }
-                        };
-                        let display = canon.to_string_lossy().into_owned();
-                        let u = SourceUnit::new(
-                            file_id,
-                            mod_id,
-                            display,
-                            src_data.text.as_ref().to_owned(),
-                        );
-                        (
-                            u,
-                            Some(canon),
-                            src_data.origin,
-                            src_data.version,
-                            src_data.fingerprint,
-                            src_data.text,
-                        )
+                                Err(err) => {
+                                    if options.compile.cancellation.is_cancelled() {
+                                        return SemanticQueryOutcome::Cancelled;
+                                    }
+                                    let diag = err.clone().into_diagnostic(&canon);
+                                    if matches!(
+                                        err,
+                                        InputError::Io(_) | InputError::ResourceLimit(_)
+                                    ) {
+                                        let outcome =
+                                            DiagnosticOutcome::from_result_category(diag.category);
+                                        non_committable =
+                                            Some(SemanticQueryOutcome::NonCommittable {
+                                                outcome,
+                                                diagnostics: vec![diag],
+                                            });
+                                        break;
+                                    }
+                                    had_parse_error = true;
+                                    diagnostics.push(diag);
+                                    continue;
+                                }
+                            };
+                            let display = canon.to_string_lossy().into_owned();
+                            let u = SourceUnit::new(
+                                file_id,
+                                mod_id,
+                                display,
+                                src_data.text.as_ref().to_owned(),
+                            );
+                            (
+                                u,
+                                Some(canon),
+                                src_data.origin,
+                                src_data.version,
+                                src_data.fingerprint,
+                                src_data.text,
+                            )
+                        }
                     };
 
                     next_id += 1;
@@ -561,9 +662,16 @@ impl CompilationSession {
                     );
                     path_to_file.insert(src_path, file_id);
 
-                    match self.parse_cached(&unit, &options.compile, &mut dummy_report, &mut |_| {})
-                    {
-                        Ok(ast) => {
+                    match self.parse_cached_with_spans(
+                        &unit,
+                        &options.compile,
+                        &mut dummy_report,
+                        &mut |_| {},
+                    ) {
+                        Ok((ast, name_spans, executed)) => {
+                            if executed {
+                                stats.parse_runs += 1;
+                            }
                             let idx = loaded.len();
                             by_logical.insert(logical.clone(), idx);
                             loaded.push(LoadedSemanticModule {
@@ -572,32 +680,40 @@ impl CompilationSession {
                                 file_id,
                                 text: text_arc,
                                 ast,
+                                name_spans,
                             });
                         }
-                        Err(diags) => {
+                        Err((diags, executed)) => {
+                            if executed {
+                                stats.parse_runs += 1;
+                            }
+                            if let Some(nc) =
+                                classify_non_committable(&diags, &options.compile.cancellation)
+                            {
+                                non_committable = Some(nc);
+                                break;
+                            }
                             had_parse_error = true;
                             diagnostics.extend(diags);
                         }
                     }
                 }
-                if non_committable_io.is_some() {
+                if non_committable.is_some() {
                     break;
                 }
             }
 
-            if let Some((outcome, diag)) = non_committable_io {
-                return SemanticQueryOutcome::NonCommittable {
-                    outcome,
-                    diagnostics: vec![diag],
-                };
+            if let Some(nc) = non_committable {
+                return nc;
             }
 
             if options.compile.cancellation.is_cancelled() {
                 return SemanticQueryOutcome::Cancelled;
             }
 
-            match recorded.verify_consistent() {
-                Ok(()) => {}
+            match recorded.verify_consistent_with_cancel(Some(&options.compile.cancellation)) {
+                Ok(true) => {}
+                Ok(false) => return SemanticQueryOutcome::Cancelled,
                 Err(InputConsistencyError::Drift(_)) if attempt < MAX_DRIFT_RETRIES => {
                     continue;
                 }
@@ -616,23 +732,29 @@ impl CompilationSession {
                     file_id: m.file_id,
                     text: m.text.as_ref(),
                     ast: m.ast.as_ref(),
+                    name_spans: m.name_spans.as_ref(),
                 })
                 .collect();
 
-            let typeck_limits = zil_typeck::Limits::default();
+            let typeck_limits = zil_typeck::Limits {
+                instances: options.compile.limits.max_functions,
+                ..zil_typeck::Limits::default()
+            };
+            stats.typeck_runs += 1;
             let mut index = match semantic_index::build_semantic_index(
                 &sem_inputs,
                 typeck_limits,
                 Some(&options.compile.cancellation),
             ) {
-                Ok(idx) => idx,
+                Ok(idx) => {
+                    stats.index_builds += 1;
+                    idx
+                }
                 Err(diags) => {
-                    if options.compile.cancellation.is_cancelled()
-                        || diags
-                            .iter()
-                            .any(|d| d.category == ResultCategory::Cancelled)
+                    if let Some(nc) =
+                        classify_non_committable(&diags, &options.compile.cancellation)
                     {
-                        return SemanticQueryOutcome::Cancelled;
+                        return nc;
                     }
                     return SemanticQueryOutcome::NonCommittable {
                         outcome: DiagnosticOutcome::InternalError,
@@ -640,6 +762,11 @@ impl CompilationSession {
                     };
                 }
             };
+            if let Some(nc) =
+                classify_non_committable(&index.diagnostics, &options.compile.cancellation)
+            {
+                return nc;
+            }
             diagnostics.extend(std::mem::take(&mut index.diagnostics));
 
             let mut status = if had_parse_error || !index.is_type_clean || loaded.is_empty() {
@@ -667,10 +794,12 @@ impl CompilationSession {
                     None,
                     Some(&check_consistent),
                 ) {
-                    FrontendResult::Ready { .. } => {
+                    FrontendResult::Ready { report, .. } => {
+                        stats.verify_runs += report.verification_runs;
                         status = SemanticQueryStatus::Verified;
                     }
                     FrontendResult::Stopped(rep) => {
+                        stats.verify_runs += rep.verification_runs;
                         if rep.status == ResultCategory::Cancelled
                             || options.compile.cancellation.is_cancelled()
                         {
@@ -706,8 +835,12 @@ impl CompilationSession {
                 return SemanticQueryOutcome::Cancelled;
             }
 
-            match recorded.verify_consistent() {
-                Ok(()) => {}
+            // Final pre-commit input consistency + post-read cancellation check.
+            // Any cancellation triggered by or during this final read MUST return
+            // `Cancelled` and MUST NOT populate or mutate `semantic_query_cache`.
+            match recorded.verify_consistent_with_cancel(Some(&options.compile.cancellation)) {
+                Ok(true) => {}
+                Ok(false) => return SemanticQueryOutcome::Cancelled,
                 Err(InputConsistencyError::Drift(_)) if attempt < MAX_DRIFT_RETRIES => {
                     continue;
                 }
@@ -717,6 +850,9 @@ impl CompilationSession {
                         diagnostics: vec![ce.into_diagnostic()],
                     };
                 }
+            }
+            if options.compile.cancellation.is_cancelled() {
+                return SemanticQueryOutcome::Cancelled;
             }
 
             let snap_fp = compute_diagnosis_snapshot_fp(
@@ -749,6 +885,90 @@ impl CompilationSession {
         }
 
         unreachable!("semantic_query_snapshot retry loop always returns on final attempt")
+    }
+
+    /// Seeds `semantic_query_cache` directly from a committed `diagnose` run whose
+    /// fresh typecheck already produced a clean [`SemanticIndex`] (E7.4).
+    /// Never called for cancelled, drifted, resource-limited, or failed-I/O runs.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn seed_semantic_query_from_diagnose(
+        &mut self,
+        canon_entry: &Path,
+        revision: u64,
+        snapshot_fingerprint: Fingerprint,
+        options: &CompileOptions,
+        observations: RecordedObservations,
+        sources: &BTreeMap<FileId, SourceIdentity>,
+        probed_missing_paths: &BTreeSet<PathBuf>,
+        outcome: DiagnosticOutcome,
+        verify_diagnostics: &[Diagnostic],
+        index: Arc<SemanticIndex>,
+    ) {
+        if self.capacity == 0 || !index.is_type_clean {
+            return;
+        }
+        let mut path_to_file = BTreeMap::new();
+        for (&fid, src) in sources {
+            path_to_file.insert(src.path.clone(), fid);
+        }
+
+        // Seed `verify = false` (`SemanticQueryOptions::fast`) entry: status is always
+        // `TypedUnverified` with empty diagnostics, matching a cold `Opt::fast` query.
+        let fast_fp = semantic_config_fingerprint(options, false);
+        let fast_snap = Arc::new(SemanticQuerySnapshot {
+            entry: canon_entry.to_path_buf(),
+            revision,
+            snapshot_fingerprint,
+            status: SemanticQueryStatus::TypedUnverified,
+            sources: sources.clone(),
+            probed_missing_paths: probed_missing_paths.clone(),
+            diagnostics: Vec::new(),
+            path_to_file: path_to_file.clone(),
+            index: Arc::clone(&index),
+        });
+        self.store_semantic_query_cache(
+            canon_entry.to_path_buf(),
+            fast_fp,
+            observations.clone(),
+            fast_snap,
+        );
+
+        // If `diagnose` also ran Layer-1 verification, seed `verify = true` entry
+        // with the exact verified / safety-rejected status and diagnostics.
+        if options.stop_after >= Stage::Verify
+            && matches!(
+                outcome,
+                DiagnosticOutcome::Success | DiagnosticOutcome::SemanticReject
+            )
+        {
+            let verified_fp = semantic_config_fingerprint(options, true);
+            let verified_status = if outcome == DiagnosticOutcome::Success {
+                SemanticQueryStatus::Verified
+            } else {
+                SemanticQueryStatus::TypedUnverified
+            };
+            let verified_snap = Arc::new(SemanticQuerySnapshot {
+                entry: canon_entry.to_path_buf(),
+                revision,
+                snapshot_fingerprint,
+                status: verified_status,
+                sources: sources.clone(),
+                probed_missing_paths: probed_missing_paths.clone(),
+                diagnostics: if outcome == DiagnosticOutcome::Success {
+                    Vec::new()
+                } else {
+                    verify_diagnostics.to_vec()
+                },
+                path_to_file,
+                index,
+            });
+            self.store_semantic_query_cache(
+                canon_entry.to_path_buf(),
+                verified_fp,
+                observations,
+                verified_snap,
+            );
+        }
     }
 
     fn store_semantic_query_cache(
