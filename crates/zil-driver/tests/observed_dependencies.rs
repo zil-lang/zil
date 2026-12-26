@@ -671,3 +671,533 @@ pub fn main() -> i32 {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn adversarial_private_impl_method_and_fn_ptr_trust_invalidate_callers() {
+    // Part A: Private inherent `impl` method adding `with trust` must invalidate
+    // same-module caller (cannot cut off by skipping private `impl` items).
+    let dir = temp_dir("adv-priv-impl-fnptr");
+    let main_path = dir.join("main.zil");
+
+    let impl_v1 = r#"struct S {
+    x: i32,
+}
+
+impl S {
+    fn read_it(self^) -> i32 {
+        return self.x;
+    }
+}
+
+fn caller() -> i32 {
+    let s = S { x: 11 };
+    return s.read_it();
+}
+
+pub fn main() -> i32 {
+    return caller();
+}
+"#;
+    let impl_v2_trust = r#"struct S {
+    x: i32,
+}
+
+impl S {
+    fn read_it(self^) -> i32 with trust {
+        return self.x;
+    }
+}
+
+fn caller() -> i32 {
+    let s = S { x: 11 };
+    return s.read_it();
+}
+
+pub fn main() -> i32 {
+    return caller();
+}
+"#;
+    write_file(&main_path, impl_v1);
+    let mut session = CompilationSession::with_capacity(32);
+    let r0 = session.compile_path(&main_path, &check_opts());
+    assert_eq!(
+        r0.status,
+        ResultCategory::Success,
+        "impl v1 failed: {:?}",
+        r0.diagnostics
+    );
+
+    write_file(&main_path, impl_v2_trust);
+    let r1_inc = session.compile_path(&main_path, &check_opts());
+    let r1_clean = CompilationSession::new().compile_path(&main_path, &check_opts());
+    assert_ne!(r1_clean.status, ResultCategory::Success);
+    assert_ne!(
+        r1_inc.status,
+        ResultCategory::Success,
+        "adding `with trust` to private inherent impl method MUST invalidate caller!"
+    );
+    assert_eq!(r1_inc.full_fallback_rebuilds, 0);
+    assert_eq!(r1_inc.candidate_rejections, 0);
+
+    // Part B: Function-pointer return type adding `with trust` (erased in IR FnSig,
+    // enforced in typeck) MUST change `sig_fp` and invalidate cross-module caller.
+    let prov_path = dir.join("prov.zil");
+    let use_path = dir.join("use_cb.zil");
+    let main2_path = dir.join("main2.zil");
+
+    let prov_v1 = r#"fn ok_fn() -> i32 {
+    return 7;
+}
+
+pub fn get_cb() -> fn() -> i32 {
+    return ok_fn;
+}
+"#;
+    let prov_v2_trust = r#"fn trust_fn() -> i32 with trust {
+    return 7;
+}
+
+pub fn get_cb() -> fn() -> i32 with trust {
+    return trust_fn;
+}
+"#;
+    let use_src = r#"import prov;
+
+pub fn invoke() -> i32 {
+    let cb = prov.get_cb();
+    return cb();
+}
+"#;
+    let main2_src = r#"import use_cb;
+
+pub fn main() -> i32 {
+    return use_cb.invoke();
+}
+"#;
+    write_file(&prov_path, prov_v1);
+    write_file(&use_path, use_src);
+    write_file(&main2_path, main2_src);
+
+    let mut session2 = CompilationSession::with_capacity(32);
+    let p0 = session2.compile_path(&main2_path, &check_opts());
+    assert_eq!(
+        p0.status,
+        ResultCategory::Success,
+        "fnptr v1 failed: {:?}",
+        p0.diagnostics
+    );
+
+    write_file(&prov_path, prov_v2_trust);
+    let p1_inc = session2.compile_path(&main2_path, &check_opts());
+    let p1_clean = CompilationSession::new().compile_path(&main2_path, &check_opts());
+    assert_ne!(p1_clean.status, ResultCategory::Success);
+    assert_ne!(
+        p1_inc.status,
+        ResultCategory::Success,
+        "changing returned FnPtr to `with trust` MUST invalidate consumer!"
+    );
+    assert_eq!(p1_inc.full_fallback_rebuilds, 0);
+    assert_eq!(p1_inc.candidate_rejections, 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn adversarial_shorthand_record_must_use_reason_and_inline_transitive_edit() {
+    // Part A: Shorthand record field `H { cb }` referencing a local fn adding `with trust`.
+    let dir = temp_dir("adv-shorthand-inline");
+    let sh_path = dir.join("shorthand.zil");
+    let sh_v1 = r#"struct H {
+    cb: fn() -> i32,
+}
+
+fn cb() -> i32 {
+    return 5;
+}
+
+fn make_holder() -> H {
+    return H { cb };
+}
+
+pub fn main() -> i32 {
+    let h = make_holder();
+    return (h.cb)();
+}
+"#;
+    let sh_v2 = r#"struct H {
+    cb: fn() -> i32,
+}
+
+fn cb() -> i32 with trust {
+    return 5;
+}
+
+fn make_holder() -> H {
+    return H { cb };
+}
+
+pub fn main() -> i32 {
+    let h = make_holder();
+    return (h.cb)();
+}
+"#;
+    write_file(&sh_path, sh_v1);
+    let mut s_sh = CompilationSession::with_capacity(32);
+    let r0 = s_sh.compile_path(&sh_path, &check_opts());
+    assert_eq!(
+        r0.status,
+        ResultCategory::Success,
+        "shorthand v1 failed: {:?}",
+        r0.diagnostics
+    );
+    write_file(&sh_path, sh_v2);
+    let r1_inc = s_sh.compile_path(&sh_path, &check_opts());
+    let r1_clean = CompilationSession::new().compile_path(&sh_path, &check_opts());
+    assert_ne!(r1_clean.status, ResultCategory::Success);
+    assert_ne!(
+        r1_inc.status,
+        ResultCategory::Success,
+        "shorthand record literal `H {{ cb }}` MUST track dependency on `cb`!"
+    );
+    assert_eq!(r1_inc.full_fallback_rebuilds, 0);
+
+    // Part B: `#[must_use = "old"]` -> `#[must_use = "new"]` changes signature & diagnostics.
+    let mu_leaf = dir.join("mu_leaf.zil");
+    let mu_main = dir.join("mu_main.zil");
+    let mu_leaf_v1 = r#"#[must_use = "old_reason"]
+pub fn produce() -> i32 {
+    return 1;
+}
+"#;
+    let mu_leaf_v2 = r#"#[must_use = "new_reason"]
+pub fn produce() -> i32 {
+    return 1;
+}
+"#;
+    let mu_main_ok = r#"import mu_leaf;
+
+pub fn main() -> i32 {
+    let x = mu_leaf.produce();
+    return x;
+}
+"#;
+    let mu_main_discard = r#"import mu_leaf;
+
+pub fn main() -> i32 {
+    mu_leaf.produce();
+    return 0;
+}
+"#;
+    write_file(&mu_leaf, mu_leaf_v1);
+    write_file(&mu_main, mu_main_ok);
+    let mut s_mu = CompilationSession::with_capacity(32);
+    assert_eq!(
+        s_mu.compile_path(&mu_main, &check_opts()).status,
+        ResultCategory::Success
+    );
+    write_file(&mu_leaf, mu_leaf_v2);
+    let mu_ok_r = s_mu.compile_path(&mu_main, &check_opts());
+    assert_eq!(mu_ok_r.status, ResultCategory::Success);
+    assert_eq!(
+        mu_ok_r.reused_typeck_fns, 0,
+        "editing `#[must_use = \"...\"]` string MUST invalidate producer and consumer"
+    );
+    write_file(&mu_main, mu_main_discard);
+    let mu_err = s_mu.compile_path(&mu_main, &check_opts());
+    assert_ne!(mu_err.status, ResultCategory::Success);
+    assert!(
+        mu_err
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("new_reason")),
+        "diagnostic must reflect updated must_use reason string: {:?}",
+        mu_err.diagnostics
+    );
+
+    // Part C: `#[inline]` wrapper calling a transitive `leaf` function whose body edits.
+    let inl_leaf = dir.join("inl_leaf.zil");
+    let inl_wrap = dir.join("inl_wrap.zil");
+    let inl_main = dir.join("inl_main.zil");
+    write_file(&inl_leaf, "pub fn val() -> i32 {\n    return 10;\n}\n");
+    write_file(
+        &inl_wrap,
+        "import inl_leaf;\n\n#[inline]\npub fn wrap() -> i32 {\n    return inl_leaf.val() + 1;\n}\n",
+    );
+    write_file(
+        &inl_main,
+        "import inl_wrap;\n\npub fn main() -> i32 {\n    return inl_wrap.wrap();\n}\n",
+    );
+    let mut s_inl = CompilationSession::with_capacity(32);
+    let exe_inl1 = dir.join(format!("inl1{}", std::env::consts::EXE_SUFFIX));
+    let b1 = s_inl.compile_path(&inl_main, &build_opts(exe_inl1.clone()));
+    assert_eq!(
+        b1.status,
+        ResultCategory::Success,
+        "inline v1 failed: {:?}",
+        b1.diagnostics
+    );
+    assert_eq!(run_exe_exit_code(&exe_inl1), 11);
+
+    // Edit ONLY `inl_leaf.val()` (10 -> 25) while `inl_wrap.wrap()` text is unchanged!
+    write_file(&inl_leaf, "pub fn val() -> i32 {\n    return 25;\n}\n");
+    let exe_inl2 = dir.join(format!("inl2{}", std::env::consts::EXE_SUFFIX));
+    let b2 = s_inl.compile_path(&inl_main, &build_opts(exe_inl2.clone()));
+    assert_eq!(
+        b2.status,
+        ResultCategory::Success,
+        "inline v2 failed: {:?}",
+        b2.diagnostics
+    );
+    assert_eq!(b2.full_fallback_rebuilds, 0);
+    assert_eq!(
+        run_exe_exit_code(&exe_inl2),
+        26,
+        "editing transitive callee of #[inline] fn MUST invalidate caller and produce updated code"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn adversarial_mutual_recursion_scc_and_body_effect_precision() {
+    let dir = temp_dir("adv-scc-effects");
+
+    // Part A: Mutual recursion `D -> A <-> B` where `D` starts suspending -> both A and B
+    // must be invalidated together and `run_sync` calling `B` must immediately reject.
+    let scc_leaf = dir.join("scc_leaf.zil");
+    let scc_mid = dir.join("scc_mid.zil");
+    let scc_main = dir.join("scc_main.zil");
+    write_file(
+        &scc_leaf,
+        "pub fn leaf_op(x: i32) -> i32 {\n    return x + 1;\n}\n",
+    );
+    write_file(
+        &scc_mid,
+        r#"import scc_leaf;
+
+pub fn alpha(n: i32) -> i32 {
+    if n <= 0 {
+        return scc_leaf.leaf_op(n);
+    }
+    return beta(n - 1);
+}
+
+pub fn beta(n: i32) -> i32 {
+    if n <= 0 {
+        return 0;
+    }
+    return alpha(n - 1);
+}
+"#,
+    );
+    write_file(
+        &scc_main,
+        r#"import scc_mid;
+
+fn run_sync(n: i32) -> i32 with sync {
+    return scc_mid.beta(n);
+}
+
+pub fn main() -> i32 {
+    return run_sync(4);
+}
+"#,
+    );
+    let mut s_scc = CompilationSession::with_capacity(32);
+    let r0 = s_scc.compile_path(&scc_main, &check_opts());
+    assert_eq!(
+        r0.status,
+        ResultCategory::Success,
+        "scc v1 failed: {:?}",
+        r0.diagnostics
+    );
+
+    write_file(
+        &scc_leaf,
+        "pub fn leaf_op(x: i32) -> i32 {\n    yield_now();\n    return x + 1;\n}\n",
+    );
+    let r1_inc = s_scc.compile_path(&scc_main, &check_opts());
+    let r1_clean = CompilationSession::new().compile_path(&scc_main, &check_opts());
+    assert_eq!(r1_clean.status, ResultCategory::SafeReject);
+    assert_eq!(
+        r1_inc.status,
+        ResultCategory::SafeReject,
+        "mutual recursion SCC (alpha <-> beta) MUST propagate suspension from leaf_op to sync caller!"
+    );
+    assert_eq!(r1_inc.full_fallback_rebuilds, 0);
+    assert_eq!(r1_inc.candidate_rejections, 0);
+
+    // Part B: Tuple return provenance swap `(a, b) -> (b, a)` must change per-field
+    // `ret_field_param_masks` and invalidate caller mutating `b` while holding `p.0`.
+    let tup_leaf = dir.join("tup_leaf.zil");
+    let tup_main = dir.join("tup_main.zil");
+    write_file(
+        &tup_leaf,
+        "pub fn pair<@r>(a: i32^r, b: i32^r) -> (i32^r, i32^r) {\n    return (a, b);\n}\n",
+    );
+    write_file(
+        &tup_main,
+        r#"import tup_leaf;
+
+pub fn main() -> i32 {
+    var a: i32 = 10;
+    var b: i32 = 20;
+    let p = tup_leaf.pair(a^, b^);
+    let first: i32^ = p.0;
+    b = 30;
+    return first.*;
+}
+"#,
+    );
+    let mut s_tup = CompilationSession::with_capacity(32);
+    let t0 = s_tup.compile_path(&tup_main, &check_opts());
+    assert_eq!(
+        t0.status,
+        ResultCategory::Success,
+        "tuple v1 failed: {:?}",
+        t0.diagnostics
+    );
+    write_file(
+        &tup_leaf,
+        "pub fn pair<@r>(a: i32^r, b: i32^r) -> (i32^r, i32^r) {\n    return (b, a);\n}\n",
+    );
+    let t1_inc = s_tup.compile_path(&tup_main, &check_opts());
+    let t1_clean = CompilationSession::new().compile_path(&tup_main, &check_opts());
+    assert_eq!(t1_clean.status, ResultCategory::SafeReject);
+    assert_eq!(
+        t1_inc.status,
+        ResultCategory::SafeReject,
+        "swapping tuple return elements `(a, b) -> (b, a)` MUST invalidate caller!"
+    );
+    assert_eq!(t1_inc.full_fallback_rebuilds, 0);
+    assert_eq!(t1_inc.candidate_rejections, 0);
+
+    // Part C: Receiver field read `self.a -> self.b` must update `receiver_fields` and
+    // invalidate caller holding exclusive borrow on `p.b` across `read_field(p^)`.
+    let rf_leaf = dir.join("rf_leaf.zil");
+    let rf_main = dir.join("rf_main.zil");
+    write_file(
+        &rf_leaf,
+        "pub struct Pair {\n    pub a: i32,\n    pub b: i32,\n}\n\npub fn read_field(p: Pair^) -> i32 {\n    return p.a;\n}\n",
+    );
+    write_file(
+        &rf_main,
+        r#"import rf_leaf;
+
+pub fn main() -> i32 {
+    var p = rf_leaf.Pair { a: 3, b: 4 };
+    let bm: i32~ = p.b~;
+    let x = rf_leaf.read_field(p^);
+    bm.* = 9;
+    return x + p.b;
+}
+"#,
+    );
+    let mut s_rf = CompilationSession::with_capacity(32);
+    let rf0 = s_rf.compile_path(&rf_main, &check_opts());
+    assert_eq!(
+        rf0.status,
+        ResultCategory::Success,
+        "recv field v1 failed: {:?}",
+        rf0.diagnostics
+    );
+    write_file(
+        &rf_leaf,
+        "pub struct Pair {\n    pub a: i32,\n    pub b: i32,\n}\n\npub fn read_field(p: Pair^) -> i32 {\n    return p.b;\n}\n",
+    );
+    let rf1_inc = s_rf.compile_path(&rf_main, &check_opts());
+    let rf1_clean = CompilationSession::new().compile_path(&rf_main, &check_opts());
+    assert_eq!(rf1_clean.status, ResultCategory::SafeReject);
+    assert_eq!(
+        rf1_inc.status,
+        ResultCategory::SafeReject,
+        "changing receiver field read `p.a -> p.b` MUST invalidate caller holding `p.b~`!"
+    );
+    assert_eq!(
+        rf1_inc.full_fallback_rebuilds,
+        0,
+        "unexpected fallback: reason={:?}, reused={}/{}, cert_hits={}",
+        rf1_inc.fallback_reason,
+        rf1_inc.reused_typeck_fns,
+        rf1_inc.total_typeck_fns,
+        rf1_inc.reused_cert_fns
+    );
+    assert_eq!(rf1_inc.candidate_rejections, 0);
+
+    // Part D: `Vec.push` address-storing + mutating effect (`addr_store_params`,
+    // `mutating_params`) added to helper must change `effect_fp`, advance
+    // `Dimension::Effects` in `ObservedGraph`, invalidate caller (`reused == 0`),
+    // and produce updated native exit code.
+    let vp_leaf = dir.join("vp_leaf.zil");
+    let vp_main = dir.join("vp_main.zil");
+    write_file(
+        &vp_leaf,
+        "pub fn maybe_store<@r>(v: Vec<i32^r>~, x: i32^r) -> i32 {\n    _ = v;\n    return x.*;\n}\n",
+    );
+    write_file(
+        &vp_main,
+        r#"import vp_leaf;
+
+pub fn main() -> i32 {
+    let x: i32 = 5;
+    var v: Vec<i32^> = Vec.new();
+    let _ = vp_leaf.maybe_store(v~, x^);
+    return i32(v.len());
+}
+"#,
+    );
+    let mut s_vp = CompilationSession::with_capacity(32);
+    let exe_vp1 = dir.join(format!("vp1{}", std::env::consts::EXE_SUFFIX));
+    let vp0 = s_vp.compile_path(&vp_main, &build_opts(exe_vp1.clone()));
+    assert_eq!(
+        vp0.status,
+        ResultCategory::Success,
+        "vec push v1 failed: {:?}",
+        vp0.diagnostics
+    );
+    assert_eq!(run_exe_exit_code(&exe_vp1), 0);
+
+    write_file(
+        &vp_leaf,
+        "pub fn maybe_store<@r>(v: Vec<i32^r>~, x: i32^r) -> i32 {\n    v.push(x);\n    return x.*;\n}\n",
+    );
+    let exe_vp2 = dir.join(format!("vp2{}", std::env::consts::EXE_SUFFIX));
+    let vp1_inc = s_vp.compile_path(&vp_main, &build_opts(exe_vp2.clone()));
+    assert_eq!(
+        vp1_inc.status,
+        ResultCategory::Success,
+        "vec push v2 failed: {:?}",
+        vp1_inc.diagnostics
+    );
+    assert_eq!(
+        vp1_inc.reused_typeck_fns, 0,
+        "adding `v.push(x)` MUST change effect_fp and invalidate caller (reused={}/{})",
+        vp1_inc.reused_typeck_fns, vp1_inc.total_typeck_fns
+    );
+    assert_eq!(vp1_inc.full_fallback_rebuilds, 0);
+    assert_eq!(vp1_inc.candidate_rejections, 0);
+    assert_eq!(run_exe_exit_code(&exe_vp2), 1);
+    {
+        let graph = s_vp.observed_graph();
+        let rev = graph.current_revision();
+        let entry = graph
+            .entries()
+            .find(|(k, _)| {
+                k.kind == QueryKind::FnBody
+                    && k.def == DefKey::symbol("vp_leaf", "val", "fn", "vp_leaf.maybe_store")
+            })
+            .map(|(_, e)| e)
+            .expect("vp_leaf.maybe_store in observed graph");
+        assert_eq!(
+            entry.changed_at(Dimension::Effects),
+            rev,
+            "adding `v.push(x)` must advance Dimension::Effects"
+        );
+        assert!(
+            entry.changed_at(Dimension::Signature) < rev,
+            "surface signature did not change"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

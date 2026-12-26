@@ -14,14 +14,15 @@ use crate::ModuleInput;
 use crate::domain_borrow_deps::BodyDomainSummary;
 use crate::effective_sig::{EffectiveDomainBorrowDep, EffectiveSuspendCondition};
 use crate::incremental::{attrs_has_inline, body_contains_suspend, module_has_comptime};
-use crate::items::{FnDecl, FnRoleSpec, Items};
+use crate::items::{FnDecl, FnRoleSpec, Items, TraitBound};
 use crate::suspend_summary::ModuleSuspendSummary;
-use crate::ty::{TyData, Types};
+use crate::ty::{AdtRef, OpaqueKind, Ty, TyData, Types};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use zil_base::{Fingerprint, FingerprintBuilder, NodeId, Span};
 use zil_ir::body::{
-    AdtId, AggregateKind, Body, Callee, FnId, FnRole, FnSig, InstructionKind, IntrinsicOp, Module,
-    Operand, Place, PlaceRoot, Projection, Rvalue, Terminator, TyId, TyKind, TyTable,
+    AdtId, AdtKind, AggregateKind, Body, Callee, DynId, FnId, FnRole, FnSig, InstructionKind,
+    IntrinsicOp, Local, Module, Mutability, Operand, OperandRole, Place, PlaceAccess, PlaceRoot,
+    Projection, Rvalue, Terminator, TyId, TyKind, TyTable,
 };
 use zil_syntax::ast;
 
@@ -103,7 +104,9 @@ impl FnSpanRemap {
         if let Some(&mapped) = self.span_map.get(&sp) {
             return Some(mapped);
         }
-        if sp.start == 0 && sp.end == 0 && sp.file != self.prev_decl_span.file {
+        // Pass through synthetic zero-length `Span::default()` emitted for empty blocks
+        // (e.g. `Builder::new`) uniformly across all files including `FileId(0)`.
+        if sp == Span::default() && self.prev_decl_span != Span::default() {
             return Some(sp);
         }
         None
@@ -129,18 +132,23 @@ pub struct FnObservedDeps {
     /// Unqualified identifiers referenced by this function (captures same-module
     /// function calls AND detects shadowing when a new local item matches).
     pub unqualified_idents: BTreeSet<String>,
+    /// Member / method names referenced via `x.m`, `.m`, or `x?.m` (tracks concrete
+    /// inherent `impl` method dependencies for early cutoff).
+    pub method_calls: BTreeSet<String>,
     /// Fail-closed flag when the function uses compile-time forms, closures,
     /// `dyn` trait objects, or unresolved constructs.
     pub uses_unmodeled_feature: bool,
 }
 
 /// Pure Body-IR interprocedural effect summary capturing parameter-to-return
-/// borrow provenance, structural mutation, address stores, receiver field
-/// accesses, suspension, and serial executor entry.
+/// borrow provenance (whole-value and per-field), structural mutation, address
+/// stores, receiver field accesses, suspension, and serial executor entry.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BodyEffectSummary {
     /// Parameter indices (`0..64`) whose value/borrow may flow into the return value.
     pub return_param_mask: u64,
+    /// Per-field parameter masks when the return value is an aggregate/tuple (`None` = top/unknown).
+    pub ret_field_param_masks: Option<Vec<u64>>,
     /// Parameter indices (`0..64`) whose target may be structurally mutated.
     pub mutating_params: u64,
     /// Parameter indices (`0..64`) through which an address-bearing value may be stored.
@@ -149,7 +157,7 @@ pub struct BodyEffectSummary {
     pub receiver_fields: Option<Vec<(u32, bool)>>,
     pub may_suspend_ir: bool,
     pub enters_serial_ir: bool,
-    /// Fail-closed marker when the body exceeds 64 params or uses indirect/closure/dyn calls.
+    /// Fail-closed marker when the body exceeds 64 params or uses indirect/closure/dyn/user-drop calls.
     pub has_unmodeled_effect: bool,
 }
 
@@ -190,8 +198,8 @@ pub struct ModuleObservedRecord {
     pub has_duplicate_fn_names: bool,
     pub imports_fp: Fingerprint,
     pub import_targets: BTreeMap<String, String>,
-    /// Canonical hash of all non-top-level-function, non-`impl`, non-erased items
-    /// (structs, enums, traits, type aliases, consts, externs, non-erased meta).
+    /// Canonical hash of all non-top-level-function, non-erased items
+    /// (structs, enums, traits, `impl` blocks, type aliases, consts, externs, non-erased meta).
     pub non_fn_items_fp: Fingerprint,
     /// Fine-grained `CoherenceIndex` fingerprint covering reachable `impl` buckets.
     pub coherence_fp: Fingerprint,
@@ -206,6 +214,7 @@ pub struct ModuleObservedRecord {
 pub struct ObservedBaseline {
     pub modules: BTreeMap<String, ModuleObservedRecord>,
     pub module_transitive_non_fn_fps: BTreeMap<String, Fingerprint>,
+    pub module_transitive_text_fps: BTreeMap<String, Fingerprint>,
     pub fns: BTreeMap<String, FnObservedRecord>,
 }
 
@@ -213,7 +222,8 @@ pub struct ObservedBaseline {
 pub(crate) struct CurrentObservedProgram {
     pub(crate) modules: BTreeMap<String, ModuleObservedRecord>,
     pub(crate) module_transitive_non_fn_fps: BTreeMap<String, Fingerprint>,
-    /// Per `items.fns[i]` metadata: `(is_top_level, public, is_generic_or_ct_or_inline, runtime_ast_fp, bare_name)`.
+    pub(crate) module_transitive_text_fps: BTreeMap<String, Fingerprint>,
+    /// Per `items.fns[i]` metadata.
     pub(crate) fn_meta: Vec<CurrentFnMeta>,
 }
 
@@ -241,11 +251,14 @@ pub(crate) enum FnReuseStatus {
     Dirty,
 }
 
-/// Planned reuse + reverse dependency edges among `items.fns`.
+/// Planned reuse + reverse dependency edges + tentative mutual-recursion SCCs.
 pub(crate) struct ObservedPlan {
     pub(crate) status: Vec<FnReuseStatus>,
-    /// `consumers[producer_fidx]` lists all `TentativeReuse` functions observing `producer_fidx`.
+    /// `tentative_consumers[producer_fidx]` lists all `TentativeReuse` functions observing `producer_fidx`.
     pub(crate) tentative_consumers: Vec<Vec<usize>>,
+    /// `scc_members[fidx]` lists every `TentativeReuse` function in the same mutual-recursion SCC
+    /// as `fidx` so promoting any member promotes the entire SCC in one joint wave.
+    pub(crate) scc_members: Vec<Vec<usize>>,
 }
 
 fn hash_bytes(h: &mut FingerprintBuilder, s: &str) {
@@ -260,131 +273,17 @@ fn hash_attrs_canonical(h: &mut FingerprintBuilder, attrs: &[ast::Attribute]) {
         for seg in &a.path {
             hash_bytes(h, seg);
         }
+        match &a.string_value {
+            Some(sv) => {
+                h.update(b"S1");
+                hash_bytes(h, sv);
+            }
+            None => h.update(b"S0"),
+        }
         h.update(&(a.arguments.len() as u64).to_le_bytes());
         for arg in &a.arguments {
-            hash_expr_canonical(h, arg);
-        }
-    }
-}
-
-/// Span-invariant canonical hash of an attribute argument expression.
-fn hash_expr_canonical(h: &mut FingerprintBuilder, e: &ast::Expr) {
-    match &e.kind {
-        ast::ExprKind::Literal(lit) => {
-            h.update(b"LIT");
-            match lit {
-                ast::Literal::Integer(s) => {
-                    h.update(b"I");
-                    hash_bytes(h, s);
-                }
-                ast::Literal::Float(s) => {
-                    h.update(b"F");
-                    hash_bytes(h, s);
-                }
-                ast::Literal::Bool(b) => {
-                    h.update(b"B");
-                    h.update(&[u8::from(*b)]);
-                }
-                ast::Literal::Char(c) => {
-                    h.update(b"C");
-                    hash_bytes(h, c);
-                }
-                ast::Literal::ByteChar(c) => {
-                    h.update(b"BC");
-                    hash_bytes(h, c);
-                }
-                ast::Literal::String(s) => {
-                    h.update(b"S");
-                    hash_bytes(h, s);
-                }
-            }
-        }
-        ast::ExprKind::Name(n) => {
-            h.update(b"NAM");
-            hash_bytes(h, n);
-        }
-        ast::ExprKind::Group(inner) => hash_expr_canonical(h, inner),
-        ast::ExprKind::Binary { op, left, right } => {
-            h.update(b"BIN");
-            hash_bytes(h, &format!("{op:?}"));
-            hash_expr_canonical(h, left);
-            hash_expr_canonical(h, right);
-        }
-        ast::ExprKind::Call { callee, arguments } => {
-            h.update(b"CALL");
-            hash_expr_canonical(h, callee);
-            h.update(&(arguments.len() as u64).to_le_bytes());
-            for a in arguments {
-                h.update(&[u8::from(a.spread)]);
-                hash_expr_canonical(h, &a.value);
-            }
-        }
-        ast::ExprKind::Member { object, member } => {
-            h.update(b"MEM");
-            hash_expr_canonical(h, object);
-            match member {
-                ast::MemberName::Name(n) => hash_bytes(h, n),
-                ast::MemberName::TupleIndex(i) => h.update(&i.to_le_bytes()),
-                ast::MemberName::Constrained { name, .. } => hash_bytes(h, name),
-            }
-        }
-        ast::ExprKind::Tuple(xs) | ast::ExprKind::Array(xs) => {
-            h.update(b"SEQ");
-            h.update(&(xs.len() as u64).to_le_bytes());
-            for x in xs {
-                hash_expr_canonical(h, x);
-            }
-        }
-        ast::ExprKind::ReceiverMember(n) => {
-            h.update(b"RMEM");
-            hash_bytes(h, n);
-        }
-        ast::ExprKind::Ascribed { value, .. }
-        | ast::ExprKind::Not { expr: value }
-        | ast::ExprKind::Neg { expr: value }
-        | ast::ExprKind::Borrow { expr: value, .. }
-        | ast::ExprKind::Deref { expr: value }
-        | ast::ExprKind::NumericCast { expr: value, .. }
-        | ast::ExprKind::Place { expr: value, .. }
-        | ast::ExprKind::AddrOf { expr: value, .. }
-        | ast::ExprKind::Propagate { expr: value }
-        | ast::ExprKind::MetaEval(value)
-        | ast::ExprKind::MetaSplice(value) => {
-            h.update(b"UN");
-            hash_expr_canonical(h, value);
-        }
-        ast::ExprKind::OptionalChain { expr, .. }
-        | ast::ExprKind::Coalesce { expr, .. }
-        | ast::ExprKind::Index { object: expr, .. }
-        | ast::ExprKind::Slice { object: expr, .. }
-        | ast::ExprKind::TypeApply { callee: expr, .. }
-        | ast::ExprKind::ArrayRepeat { value: expr, .. }
-        | ast::ExprKind::Pipeline { input: expr, .. }
-        | ast::ExprKind::Match { value: expr, .. }
-        | ast::ExprKind::Xor { left: expr, .. } => {
-            h.update(b"CMP");
-            hash_expr_canonical(h, expr);
-        }
-        ast::ExprKind::Record { .. }
-        | ast::ExprKind::Closure { .. }
-        | ast::ExprKind::If { .. }
-        | ast::ExprKind::While { .. }
-        | ast::ExprKind::For { .. }
-        | ast::ExprKind::Loop { .. }
-        | ast::ExprKind::Break { .. }
-        | ast::ExprKind::Continue(_)
-        | ast::ExprKind::Return(_)
-        | ast::ExprKind::Unsafe(_)
-        | ast::ExprKind::Merge { .. }
-        | ast::ExprKind::SyncBlock { .. }
-        | ast::ExprKind::SerialBlock { .. }
-        | ast::ExprKind::Go { .. }
-        | ast::ExprKind::Select { .. }
-        | ast::ExprKind::Block { .. }
-        | ast::ExprKind::MetaBlock { .. }
-        | ast::ExprKind::Quote { .. }
-        | ast::ExprKind::SyntaxExt { .. } => {
-            h.update(b"OTHER");
+            let printed = zil_syntax::print::print_expr(arg);
+            hash_bytes(h, &printed);
         }
     }
 }
@@ -500,12 +399,39 @@ pub(crate) fn extract_fn_observed_deps(
             visit_ty_deps(b, import_targets, &mut out);
         }
     }
+    if let Some(c) = &f.with_contract {
+        visit_contract_deps(c, import_targets, &mut out);
+    }
     match &f.body {
         ast::FunctionBody::Block(b) => visit_block_deps(b, import_targets, &mut out),
         ast::FunctionBody::Expression(e) => visit_expr_deps(e, import_targets, &mut out),
         ast::FunctionBody::Declaration => {}
     }
     out
+}
+
+fn visit_contract_deps(
+    c: &ast::Contract,
+    import_targets: &BTreeMap<String, String>,
+    out: &mut FnObservedDeps,
+) {
+    for item in &c.items {
+        match item {
+            ast::ContractItem::Sync(_) | ast::ContractItem::Trust(_) => {}
+            ast::ContractItem::Access(acc) => {
+                if let ast::AccessMode::Fields(fs) = &acc.mode {
+                    for f in fs {
+                        match f {
+                            ast::FieldAccess::Place(_) => {}
+                            ast::FieldAccess::Field { path, .. } => {
+                                record_path_dep(path, import_targets, out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn record_path_dep(
@@ -616,8 +542,20 @@ fn visit_ty_deps(
                 visit_ty_deps(x, import_targets, out);
             }
         }
+        ast::TypeKind::Function {
+            params,
+            result,
+            contract,
+        } => {
+            for p in params {
+                visit_ty_deps(p, import_targets, out);
+            }
+            visit_ty_deps(result, import_targets, out);
+            if let Some(c) = contract {
+                visit_contract_deps(c, import_targets, out);
+            }
+        }
         ast::TypeKind::Callable { params, result, .. }
-        | ast::TypeKind::Function { params, result, .. }
         | ast::TypeKind::ForeignFunction { params, result, .. } => {
             for p in params {
                 visit_ty_deps(p, import_targets, out);
@@ -750,13 +688,23 @@ fn visit_expr_deps(
     out: &mut FnObservedDeps,
 ) {
     match &e.kind {
-        ast::ExprKind::Literal(_)
-        | ast::ExprKind::ReceiverMember(_)
-        | ast::ExprKind::Continue(_) => {}
+        ast::ExprKind::Literal(_) | ast::ExprKind::Continue(_) => {}
+        ast::ExprKind::ReceiverMember(name) => {
+            out.method_calls.insert(name.clone());
+        }
         ast::ExprKind::Name(n) => {
             out.unqualified_idents.insert(n.clone());
         }
         ast::ExprKind::Member { object, member } => {
+            match member {
+                ast::MemberName::Name(sym) => {
+                    out.method_calls.insert(sym.clone());
+                }
+                ast::MemberName::Constrained { name, .. } => {
+                    out.method_calls.insert(name.clone());
+                }
+                ast::MemberName::TupleIndex(_) => {}
+            }
             if let ast::ExprKind::Name(alias) = &object.kind
                 && let Some(target_mod) = import_targets.get(alias)
             {
@@ -842,11 +790,16 @@ fn visit_expr_deps(
             visit_expr_deps(expr, import_targets, out);
             for step in postfix {
                 match step {
-                    ast::ChainStep::Member { member, .. } => {
-                        if let ast::MemberName::Constrained { owner, .. } = member {
+                    ast::ChainStep::Member { member, .. } => match member {
+                        ast::MemberName::Name(sym) => {
+                            out.method_calls.insert(sym.clone());
+                        }
+                        ast::MemberName::Constrained { name, owner } => {
+                            out.method_calls.insert(name.clone());
                             visit_ty_deps(owner, import_targets, out);
                         }
-                    }
+                        ast::MemberName::TupleIndex(_) => {}
+                    },
                     ast::ChainStep::Index { index, .. } => {
                         visit_expr_deps(index, import_targets, out);
                     }
@@ -899,6 +852,9 @@ fn visit_expr_deps(
             for f in fields {
                 if let Some(v) = &f.value {
                     visit_expr_deps(v, import_targets, out);
+                } else {
+                    // Shorthand `Record { f }` lowers as `ExprKind::Name(f)`.
+                    out.unqualified_idents.insert(f.name.clone());
                 }
             }
         }
@@ -1012,13 +968,38 @@ fn build_module_observed_record(
                 }
                 top_fn_items.push((item, f));
             }
-            ast::ItemKind::Impl(_) => {
-                // `impl` blocks are tracked via fine-grained `CoherenceIndex` (`coherence_fp`).
-            }
             ast::ItemKind::Meta(
                 ast::MetaItem::Spec { .. } | ast::MetaItem::Proof { .. } | ast::MetaItem::Formal(_),
             ) => {
                 // Erased formal items never alter runtime lowering.
+            }
+            ast::ItemKind::Impl(imp) => {
+                hash_attrs_canonical(&mut non_fn_h, &item.attributes);
+                if imp.trait_type.is_none() && imp.generics.is_empty() {
+                    let mut sig_only = item.clone();
+                    if let ast::ItemKind::Impl(ref mut sig_imp) = sig_only.kind {
+                        for m_item in &mut sig_imp.members {
+                            hash_attrs_canonical(&mut non_fn_h, &m_item.attributes);
+                            if let ast::ItemKind::Function(ref mut f) = m_item.kind
+                                && !fn_is_generic_or_ct_or_inline(f, &m_item.attributes)
+                                && f.name != "drop"
+                                && f.name != "abandon"
+                                && !matches!(f.body, ast::FunctionBody::Declaration)
+                            {
+                                f.body = ast::FunctionBody::Block(ast::Block {
+                                    statements: Vec::new(),
+                                    tail: None,
+                                    span: Span::default(),
+                                });
+                            }
+                        }
+                    }
+                    let printed = zil_syntax::print::print_item(&sig_only);
+                    hash_bytes(&mut non_fn_h, &printed);
+                } else {
+                    let printed = zil_syntax::print::print_item(item);
+                    hash_bytes(&mut non_fn_h, &printed);
+                }
             }
             ast::ItemKind::Aggregate(_)
             | ast::ItemKind::Enum(_)
@@ -1029,6 +1010,7 @@ fn build_module_observed_record(
             | ast::ItemKind::Meta(
                 ast::MetaItem::If { .. } | ast::MetaItem::For { .. } | ast::MetaItem::Emit(_),
             ) => {
+                hash_attrs_canonical(&mut non_fn_h, &item.attributes);
                 let printed = zil_syntax::print::print_item(item);
                 hash_bytes(&mut non_fn_h, &printed);
             }
@@ -1069,10 +1051,11 @@ fn build_module_observed_record(
     }
 }
 
-fn compute_transitive_non_fn_fps(
+fn compute_transitive_module_fps(
     modules: &BTreeMap<String, ModuleObservedRecord>,
-) -> BTreeMap<String, Fingerprint> {
-    let mut out = BTreeMap::new();
+) -> (BTreeMap<String, Fingerprint>, BTreeMap<String, Fingerprint>) {
+    let mut non_fn_out = BTreeMap::new();
+    let mut text_out = BTreeMap::new();
     for path in modules.keys() {
         let mut visited: BTreeSet<&str> = BTreeSet::new();
         let mut stack: Vec<&str> = vec![path.as_str()];
@@ -1088,19 +1071,26 @@ fn compute_transitive_non_fn_fps(
                 }
             }
         }
-        let mut h = FingerprintBuilder::new();
-        h.update(b"ZIL-TRANS-NONFN-V1\0");
-        h.update(&(visited.len() as u64).to_le_bytes());
+        let mut h_non_fn = FingerprintBuilder::new();
+        h_non_fn.update(b"ZIL-TRANS-NONFN-V1\0");
+        h_non_fn.update(&(visited.len() as u64).to_le_bytes());
+        let mut h_text = FingerprintBuilder::new();
+        h_text.update(b"ZIL-TRANS-TEXT-V1\0");
+        h_text.update(&(visited.len() as u64).to_le_bytes());
         for p in visited {
             if let Some(rec) = modules.get(p) {
-                hash_bytes(&mut h, p);
-                h.update(&rec.non_fn_items_fp.0);
-                h.update(&[u8::from(rec.has_comptime)]);
+                hash_bytes(&mut h_non_fn, p);
+                h_non_fn.update(&rec.non_fn_items_fp.0);
+                h_non_fn.update(&[u8::from(rec.has_comptime)]);
+                hash_bytes(&mut h_text, p);
+                h_text.update(&rec.text_fp.0);
+                h_text.update(&rec.coherence_fp.0);
             }
         }
-        out.insert(path.clone(), h.digest());
+        non_fn_out.insert(path.clone(), h_non_fn.digest());
+        text_out.insert(path.clone(), h_text.digest());
     }
-    out
+    (non_fn_out, text_out)
 }
 
 /// Builds the current compilation's structural observed snapshot.
@@ -1122,7 +1112,8 @@ pub(crate) fn build_current_observed_program(
         let rec = build_module_observed_record(m, file_id, text_fp, coherence_fp, prev_mod);
         mod_recs.insert(m.path.clone(), rec);
     }
-    let module_transitive_non_fn_fps = compute_transitive_non_fn_fps(&mod_recs);
+    let (module_transitive_non_fn_fps, module_transitive_text_fps) =
+        compute_transitive_module_fps(&mod_recs);
 
     let mut fn_meta = Vec::with_capacity(items.fns.len());
     for fdecl in &items.fns {
@@ -1200,15 +1191,83 @@ pub(crate) fn build_current_observed_program(
     CurrentObservedProgram {
         modules: mod_recs,
         module_transitive_non_fn_fps,
+        module_transitive_text_fps,
         fn_meta,
     }
+}
+
+/// Computes iterative Tarjan SCCs over surviving `TentativeReuse` nodes so
+/// promoting any member of a tentative mutual-recursion cycle promotes the
+/// entire SCC in the same wave.
+fn compute_tentative_sccs(status: &[FnReuseStatus], prod_of: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let n = status.len();
+    let is_tentative = |u: usize| matches!(status[u], FnReuseStatus::TentativeReuse(_));
+    let mut index_counter = 0usize;
+    let mut indices = vec![usize::MAX; n];
+    let mut lowlink = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::new();
+    let mut call_stack: Vec<(usize, usize)> = Vec::new();
+    let mut scc_members: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    for start in 0..n {
+        if !is_tentative(start) || indices[start] != usize::MAX {
+            continue;
+        }
+        indices[start] = index_counter;
+        lowlink[start] = index_counter;
+        index_counter += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        call_stack.push((start, 0));
+
+        while let Some((v, next_edge)) = call_stack.last_mut() {
+            let v = *v;
+            if *next_edge < prod_of[v].len() {
+                let w = prod_of[v][*next_edge];
+                *next_edge += 1;
+                if !is_tentative(w) {
+                    continue;
+                }
+                if indices[w] == usize::MAX {
+                    indices[w] = index_counter;
+                    lowlink[w] = index_counter;
+                    index_counter += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w] = true;
+                    call_stack.push((w, 0));
+                } else if on_stack[w] {
+                    lowlink[v] = lowlink[v].min(indices[w]);
+                }
+            } else {
+                call_stack.pop();
+                if let Some(&(parent, _)) = call_stack.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[v]);
+                }
+                if lowlink[v] == indices[v] {
+                    let mut comp = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        comp.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    comp.sort_unstable();
+                    for &member in &comp {
+                        scc_members[member] = comp.clone();
+                    }
+                }
+            }
+        }
+    }
+    scc_members
 }
 
 /// Plans per-function reuse status and reverse dependency edges for Wave 0.
 pub(crate) fn plan_observed_reuse(
     items: &Items<'_>,
     is_ct_flags: &[bool],
-    reusable_modules: &HashSet<usize>,
     curr: &CurrentObservedProgram,
     prev: &ObservedBaseline,
 ) -> ObservedPlan {
@@ -1216,12 +1275,20 @@ pub(crate) fn plan_observed_reuse(
     let mut status = vec![FnReuseStatus::Dirty; n];
     let mut tentative_consumers: Vec<Vec<usize>> = vec![Vec::new(); n];
 
-    // Map `(module_path, bare_name) -> fidx` for top-level non-generic root functions.
+    // Map `(module_path, bare_name) -> fidx` for top-level non-generic root functions,
+    // and `bare_method_name -> Vec<fidx>` for all `impl` methods (including generic/CT
+    // ones so callers fail closed if a generic/inline method's module changed).
     let mut curr_top_fn_index: HashMap<(&str, &str), usize> = HashMap::with_capacity(n);
+    let mut curr_impl_methods_by_name: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, fdecl) in items.fns.iter().enumerate() {
         let meta = &curr.fn_meta[i];
         if meta.is_top_level && fdecl.generics.is_empty() && !is_ct_flags[i] {
             curr_top_fn_index.insert((meta.module_path.as_str(), meta.bare_name.as_str()), i);
+        } else if fdecl.self_ty.is_some() {
+            curr_impl_methods_by_name
+                .entry(meta.bare_name.as_str())
+                .or_default()
+                .push(i);
         }
     }
 
@@ -1244,13 +1311,6 @@ pub(crate) fn plan_observed_reuse(
         if !fdecl.generics.is_empty() || is_ct_flags[i] {
             continue;
         }
-        let mod_idx = fdecl.module.0 as usize;
-        // Fast path: untouched module with unchanged transitive dep_iface_fp!
-        if reusable_modules.contains(&mod_idx) {
-            status[i] = FnReuseStatus::ReuseImmediate(None);
-            continue;
-        }
-
         let meta = &curr.fn_meta[i];
         let Some(curr_mod) = curr.modules.get(&meta.module_path) else {
             continue;
@@ -1261,6 +1321,17 @@ pub(crate) fn plan_observed_reuse(
         let Some(prev_fn) = prev.fns.get(&fdecl.name) else {
             continue;
         };
+
+        // Exact fast path: untouched module whose entire transitive import closure
+        // has unchanged file text and unchanged coherence buckets.
+        if curr_mod.file_id == prev_mod.file_id
+            && curr_mod.coherence_fp == prev_mod.coherence_fp
+            && curr.module_transitive_text_fps.get(&meta.module_path)
+                == prev.module_transitive_text_fps.get(&meta.module_path)
+        {
+            status[i] = FnReuseStatus::ReuseImmediate(None);
+            continue;
+        }
 
         // Module-level prerequisites: no comptime, no duplicate fn names, unchanged
         // imports, unchanged non-fn items (transitive), unchanged coherence buckets.
@@ -1323,10 +1394,13 @@ pub(crate) fn plan_observed_reuse(
                 must_be_dirty = true;
                 break;
             };
-            if cm.has_comptime
-                || pm.has_comptime
-                || cm.has_duplicate_fn_names
+            let tgt_closure_unchanged = cm.file_id == pm.file_id
+                && cm.coherence_fp == pm.coherence_fp
+                && curr.module_transitive_text_fps.get(tgt_mod)
+                    == prev.module_transitive_text_fps.get(tgt_mod);
+            if cm.has_duplicate_fn_names
                 || pm.has_duplicate_fn_names
+                || (!tgt_closure_unchanged && (cm.has_comptime || pm.has_comptime))
                 || cm.non_fn_items_fp != pm.non_fn_items_fp
                 || curr.module_transitive_non_fn_fps.get(tgt_mod)
                     != prev.module_transitive_non_fn_fps.get(tgt_mod)
@@ -1363,20 +1437,19 @@ pub(crate) fn plan_observed_reuse(
                 break;
             };
             if cfn.is_generic_or_ct_or_inline || pfn.is_generic_or_ct_or_inline {
-                if cfn.runtime_ast_fp != pfn.runtime_ast_fp {
+                // Generic, `#[inline]`, or CT callees expand into the caller and may
+                // transitively call private/imported helpers in `tgt_mod`'s closure.
+                if cfn.runtime_ast_fp != pfn.runtime_ast_fp
+                    || curr.module_transitive_text_fps.get(tgt_mod)
+                        != prev.module_transitive_text_fps.get(tgt_mod)
+                {
                     must_be_dirty = true;
                     break;
                 }
                 continue;
             }
             if let Some(&prod_idx) = curr_top_fn_index.get(&(tgt_mod.as_str(), sym.as_str())) {
-                if cfn.runtime_ast_fp != pfn.runtime_ast_fp {
-                    watched_producers.push(prod_idx);
-                } else {
-                    // Producer's own AST didn't change, but it might itself be TentativeReuse
-                    // (e.g., transitive helper chain). Watch it!
-                    watched_producers.push(prod_idx);
-                }
+                watched_producers.push(prod_idx);
             } else {
                 must_be_dirty = true;
                 break;
@@ -1403,7 +1476,10 @@ pub(crate) fn plan_observed_reuse(
                 break;
             };
             if cfn.is_generic_or_ct_or_inline || pfn.is_generic_or_ct_or_inline {
-                if cfn.runtime_ast_fp != pfn.runtime_ast_fp {
+                if cfn.runtime_ast_fp != pfn.runtime_ast_fp
+                    || curr.module_transitive_text_fps.get(&meta.module_path)
+                        != prev.module_transitive_text_fps.get(&meta.module_path)
+                {
                     must_be_dirty = true;
                     break;
                 }
@@ -1411,9 +1487,49 @@ pub(crate) fn plan_observed_reuse(
             }
             if let Some(&prod_idx) =
                 curr_top_fn_index.get(&(meta.module_path.as_str(), ident.as_str()))
-                && prod_idx != i
             {
-                watched_producers.push(prod_idx);
+                if prod_idx != i {
+                    watched_producers.push(prod_idx);
+                }
+            } else {
+                // Fail closed if a local fn was excluded from `curr_top_fn_index`
+                // (e.g. a CT function whose `Type` parameter came via a type alias).
+                must_be_dirty = true;
+                break;
+            }
+        }
+        if must_be_dirty {
+            continue;
+        }
+
+        // 4) Method / member reads matching `impl` methods (tracks concrete inherent
+        //    `impl` method bodies for early cutoff and fails closed on generic/inline methods).
+        for mname in &meta.deps.method_calls {
+            let Some(cands) = curr_impl_methods_by_name.get(mname.as_str()) else {
+                continue;
+            };
+            for &midx in cands {
+                if midx == i {
+                    continue;
+                }
+                let mdecl = &items.fns[midx];
+                let mmeta = &curr.fn_meta[midx];
+                if !mdecl.generics.is_empty()
+                    || is_ct_flags[midx]
+                    || mmeta.is_generic_or_ct_or_inline
+                {
+                    if curr.module_transitive_text_fps.get(&mmeta.module_path)
+                        != prev.module_transitive_text_fps.get(&mmeta.module_path)
+                    {
+                        must_be_dirty = true;
+                        break;
+                    }
+                } else {
+                    watched_producers.push(midx);
+                }
+            }
+            if must_be_dirty {
+                break;
             }
         }
         if must_be_dirty {
@@ -1481,6 +1597,15 @@ pub(crate) fn plan_observed_reuse(
                     dirty_callees[i].push(p);
                 }
             }
+            for mname in &meta.deps.method_calls {
+                if let Some(cands) = curr_impl_methods_by_name.get(mname.as_str()) {
+                    for &p in cands {
+                        if p != i {
+                            dirty_callees[i].push(p);
+                        }
+                    }
+                }
+            }
         }
     }
     let mut stack: Vec<usize> = (0..n)
@@ -1500,6 +1625,10 @@ pub(crate) fn plan_observed_reuse(
         }
     }
 
+    // Compute SCCs on surviving `TentativeReuse` nodes so wave invalidation promotes
+    // an entire mutual-recursion SCC together rather than splitting it across waves.
+    let scc_members = compute_tentative_sccs(&status, &prod_of);
+
     // Populate `tentative_consumers` for all surviving `TentativeReuse` functions.
     for (cons, prods) in prod_of.into_iter().enumerate() {
         if matches!(status[cons], FnReuseStatus::TentativeReuse(_)) {
@@ -1518,6 +1647,7 @@ pub(crate) fn plan_observed_reuse(
     ObservedPlan {
         status,
         tentative_consumers,
+        scc_members,
     }
 }
 
@@ -1525,7 +1655,53 @@ pub(crate) fn plan_observed_reuse(
 // Canonical Signature & Semantic Effect Fingerprinting (Early-Cutoff Oracle)
 // ---------------------------------------------------------------------------
 
-fn hash_ir_ty(h: &mut FingerprintBuilder, tys: &TyTable, ty: TyId, visiting_adts: &mut Vec<AdtId>) {
+fn hash_ir_dyn(
+    h: &mut FingerprintBuilder,
+    tys: &TyTable,
+    def: DynId,
+    visiting_adts: &mut Vec<AdtId>,
+    visiting_dyns: &mut Vec<DynId>,
+) {
+    if let Some(pos) = visiting_dyns.iter().position(|&d| d == def) {
+        h.update(b"DREC");
+        h.update(&(pos as u64).to_le_bytes());
+        return;
+    }
+    let Some(d) = tys.get_dyn(def) else {
+        h.update(b"DUNK");
+        return;
+    };
+    visiting_dyns.push(def);
+    hash_bytes(h, &d.name);
+    h.update(&(d.trait_args.len() as u64).to_le_bytes());
+    for &t in &d.trait_args {
+        hash_ir_ty(h, tys, t, visiting_adts, visiting_dyns);
+    }
+    h.update(&(d.slots.len() as u64).to_le_bytes());
+    for slot in &d.slots {
+        hash_bytes(h, &slot.name);
+        hash_bytes(h, &format!("{:?}", slot.receiver));
+        h.update(&[u8::from(slot.sync_only)]);
+        h.update(&(slot.params.len() as u64).to_le_bytes());
+        for &p in &slot.params {
+            hash_ir_ty(h, tys, p, visiting_adts, visiting_dyns);
+        }
+        hash_ir_ty(h, tys, slot.result, visiting_adts, visiting_dyns);
+        h.update(&(slot.scope_contracts.len() as u64).to_le_bytes());
+        for sc in &slot.scope_contracts {
+            hash_bytes(h, &format!("{sc:?}"));
+        }
+    }
+    visiting_dyns.pop();
+}
+
+fn hash_ir_ty(
+    h: &mut FingerprintBuilder,
+    tys: &TyTable,
+    ty: TyId,
+    visiting_adts: &mut Vec<AdtId>,
+    visiting_dyns: &mut Vec<DynId>,
+) {
     let Some(kind) = tys.get(ty) else {
         h.update(b"UNK");
         return;
@@ -1570,7 +1746,7 @@ fn hash_ir_ty(h: &mut FingerprintBuilder, tys: &TyTable, ty: TyId, visiting_adts
                         h.update(&(v.fields.len() as u64).to_le_bytes());
                         for f in &v.fields {
                             hash_bytes(h, &f.name);
-                            hash_ir_ty(h, tys, f.ty, visiting_adts);
+                            hash_ir_ty(h, tys, f.ty, visiting_adts, visiting_dyns);
                         }
                     }
                     visiting_adts.pop();
@@ -1579,7 +1755,7 @@ fn hash_ir_ty(h: &mut FingerprintBuilder, tys: &TyTable, ty: TyId, visiting_adts
             if let Some(ga) = tys.get_args(*args) {
                 h.update(&(ga.tys.len() as u64).to_le_bytes());
                 for &t in &ga.tys {
-                    hash_ir_ty(h, tys, t, visiting_adts);
+                    hash_ir_ty(h, tys, t, visiting_adts, visiting_dyns);
                 }
                 h.update(&(ga.regions.len() as u64).to_le_bytes());
                 for r in &ga.regions {
@@ -1591,17 +1767,17 @@ fn hash_ir_ty(h: &mut FingerprintBuilder, tys: &TyTable, ty: TyId, visiting_adts
             h.update(b"TUP");
             h.update(&(ts.len() as u64).to_le_bytes());
             for &t in ts {
-                hash_ir_ty(h, tys, t, visiting_adts);
+                hash_ir_ty(h, tys, t, visiting_adts, visiting_dyns);
             }
         }
         TyKind::Array { element, length } => {
             h.update(b"ARR");
             h.update(&(*length as u64).to_le_bytes());
-            hash_ir_ty(h, tys, *element, visiting_adts);
+            hash_ir_ty(h, tys, *element, visiting_adts, visiting_dyns);
         }
         TyKind::Slice(elem) => {
             h.update(b"SLC");
-            hash_ir_ty(h, tys, *elem, visiting_adts);
+            hash_ir_ty(h, tys, *elem, visiting_adts, visiting_dyns);
         }
         TyKind::Ref {
             region,
@@ -1610,12 +1786,12 @@ fn hash_ir_ty(h: &mut FingerprintBuilder, tys: &TyTable, ty: TyId, visiting_adts
         } => {
             h.update(b"REF");
             hash_bytes(h, &format!("{region:?}{mutability:?}"));
-            hash_ir_ty(h, tys, *pointee, visiting_adts);
+            hash_ir_ty(h, tys, *pointee, visiting_adts, visiting_dyns);
         }
         TyKind::RawPtr { write, pointee } => {
             h.update(b"RAW");
             h.update(&[u8::from(*write)]);
-            hash_ir_ty(h, tys, *pointee, visiting_adts);
+            hash_ir_ty(h, tys, *pointee, visiting_adts, visiting_dyns);
         }
         TyKind::ScopePtr {
             region,
@@ -1624,36 +1800,51 @@ fn hash_ir_ty(h: &mut FingerprintBuilder, tys: &TyTable, ty: TyId, visiting_adts
         } => {
             h.update(b"SCP");
             hash_bytes(h, &format!("{region:?}{addr:?}"));
-            hash_ir_ty(h, tys, *pointee, visiting_adts);
+            hash_ir_ty(h, tys, *pointee, visiting_adts, visiting_dyns);
         }
         TyKind::ErrorUnion { ok, err } => {
             h.update(b"ERR");
-            hash_ir_ty(h, tys, *ok, visiting_adts);
-            hash_ir_ty(h, tys, *err, visiting_adts);
+            hash_ir_ty(h, tys, *ok, visiting_adts, visiting_dyns);
+            hash_ir_ty(h, tys, *err, visiting_adts, visiting_dyns);
         }
         TyKind::FnPtr { params, result } => {
             h.update(b"FNP");
             h.update(&(params.len() as u64).to_le_bytes());
             for &p in params {
-                hash_ir_ty(h, tys, p, visiting_adts);
+                hash_ir_ty(h, tys, p, visiting_adts, visiting_dyns);
             }
-            hash_ir_ty(h, tys, *result, visiting_adts);
+            hash_ir_ty(h, tys, *result, visiting_adts, visiting_dyns);
         }
         TyKind::Closure { def, .. } => {
             h.update(b"CL");
             h.update(&(def.0 as u64).to_le_bytes());
         }
-        TyKind::Dyn { def, .. } => {
+        TyKind::Dyn { def, regions } => {
             h.update(b"DYN");
-            if let Some(d) = tys.get_dyn(*def) {
-                hash_bytes(h, &d.name);
+            h.update(&(regions.len() as u64).to_le_bytes());
+            for r in regions {
+                hash_bytes(h, &format!("{r:?}"));
             }
+            hash_ir_dyn(h, tys, *def, visiting_adts, visiting_dyns);
         }
-        TyKind::BoxDyn { def, .. } => {
+        TyKind::BoxDyn {
+            def,
+            regions,
+            context,
+        } => {
             h.update(b"BDYN");
-            if let Some(d) = tys.get_dyn(*def) {
-                hash_bytes(h, &d.name);
+            h.update(&(regions.len() as u64).to_le_bytes());
+            for r in regions {
+                hash_bytes(h, &format!("{r:?}"));
             }
+            match context {
+                None => h.update(b"C0"),
+                Some(c) => {
+                    h.update(b"C1");
+                    hash_ir_ty(h, tys, *c, visiting_adts, visiting_dyns);
+                }
+            }
+            hash_ir_dyn(h, tys, *def, visiting_adts, visiting_dyns);
         }
         TyKind::Param(p) => {
             h.update(b"PRM");
@@ -1664,46 +1855,46 @@ fn hash_ir_ty(h: &mut FingerprintBuilder, tys: &TyTable, ty: TyId, visiting_adts
             match o {
                 zil_ir::body::OpaqueTy::Pool { element } => {
                     h.update(b"PL");
-                    hash_ir_ty(h, tys, *element, visiting_adts);
+                    hash_ir_ty(h, tys, *element, visiting_adts, visiting_dyns);
                 }
                 zil_ir::body::OpaqueTy::Vec { element } => {
                     h.update(b"VC");
-                    hash_ir_ty(h, tys, *element, visiting_adts);
+                    hash_ir_ty(h, tys, *element, visiting_adts, visiting_dyns);
                 }
                 zil_ir::body::OpaqueTy::VecIntoIter { element } => {
                     h.update(b"VI");
-                    hash_ir_ty(h, tys, *element, visiting_adts);
+                    hash_ir_ty(h, tys, *element, visiting_adts, visiting_dyns);
                 }
                 zil_ir::body::OpaqueTy::Cell { inner } => {
                     h.update(b"CL");
-                    hash_ir_ty(h, tys, *inner, visiting_adts);
+                    hash_ir_ty(h, tys, *inner, visiting_adts, visiting_dyns);
                 }
                 zil_ir::body::OpaqueTy::Mutex { payload } => {
                     h.update(b"MX");
-                    hash_ir_ty(h, tys, *payload, visiting_adts);
+                    hash_ir_ty(h, tys, *payload, visiting_adts, visiting_dyns);
                 }
                 zil_ir::body::OpaqueTy::MutexGuard { region, payload } => {
                     h.update(b"MG");
                     hash_bytes(h, &format!("{region:?}"));
-                    hash_ir_ty(h, tys, *payload, visiting_adts);
+                    hash_ir_ty(h, tys, *payload, visiting_adts, visiting_dyns);
                 }
                 zil_ir::body::OpaqueTy::ForeignCallback { params, result } => {
                     h.update(b"FC");
                     h.update(&(params.len() as u64).to_le_bytes());
                     for &p in params {
-                        hash_ir_ty(h, tys, p, visiting_adts);
+                        hash_ir_ty(h, tys, p, visiting_adts, visiting_dyns);
                     }
-                    hash_ir_ty(h, tys, *result, visiting_adts);
+                    hash_ir_ty(h, tys, *result, visiting_adts, visiting_dyns);
                 }
                 zil_ir::body::OpaqueTy::AsyncTask { region, result } => {
                     h.update(b"AT");
                     hash_bytes(h, &format!("{region:?}"));
-                    hash_ir_ty(h, tys, *result, visiting_adts);
+                    hash_ir_ty(h, tys, *result, visiting_adts, visiting_dyns);
                 }
                 zil_ir::body::OpaqueTy::AsyncTaskReservation { region, result } => {
                     h.update(b"AR");
                     hash_bytes(h, &format!("{region:?}"));
-                    hash_ir_ty(h, tys, *result, visiting_adts);
+                    hash_ir_ty(h, tys, *result, visiting_adts, visiting_dyns);
                 }
                 zil_ir::body::OpaqueTy::ForeignHandle
                 | zil_ir::body::OpaqueTy::CVoid
@@ -1721,15 +1912,417 @@ fn hash_ir_ty(h: &mut FingerprintBuilder, tys: &TyTable, ty: TyId, visiting_adts
     }
 }
 
+fn hash_trait_bound(
+    h: &mut FingerprintBuilder,
+    items: &Items<'_>,
+    types: &Types,
+    bound: &TraitBound,
+    visiting_adts: &mut Vec<AdtRef>,
+    depth: usize,
+) {
+    hash_bytes(h, &items.trait_decl(bound.trait_ref).name);
+    h.update(&(bound.trait_args.len() as u64).to_le_bytes());
+    for &t in &bound.trait_args {
+        hash_typeck_ty(h, items, types, t, visiting_adts, depth + 1);
+    }
+    h.update(&(bound.assoc_bindings.len() as u64).to_le_bytes());
+    for (k, v) in &bound.assoc_bindings {
+        hash_bytes(h, k);
+        hash_typeck_ty(h, items, types, *v, visiting_adts, depth + 1);
+    }
+}
+
+/// Exhaustively hashes a typeck-level [`Ty`], preserving distinctions erased in
+/// Body IR (notably `TyData::FnPtr.{requires_trust, sync_only}`, `OpaqueReturn`,
+/// `ImplCallable`, `Dyn`/`BoxDyn` trait args & assoc bindings, and `must_use`).
+fn hash_typeck_ty(
+    h: &mut FingerprintBuilder,
+    items: &Items<'_>,
+    types: &Types,
+    ty: Ty,
+    visiting_adts: &mut Vec<AdtRef>,
+    depth: usize,
+) {
+    if depth > 24 {
+        h.update(b"TDMAX");
+        return;
+    }
+    let ty = types.shallow(ty);
+    match types.data(ty) {
+        TyData::Unit => h.update(b"TU"),
+        TyData::Bool => h.update(b"TB"),
+        TyData::Never => h.update(b"TN"),
+        TyData::Int(i) => {
+            h.update(b"TI");
+            hash_bytes(h, &format!("{i:?}"));
+        }
+        TyData::Float(f) => {
+            h.update(b"TF");
+            hash_bytes(h, &format!("{f:?}"));
+        }
+        TyData::Adt {
+            adt,
+            args,
+            regions,
+            scope_addrs,
+        } => {
+            h.update(b"TADT");
+            let decl = items.adt(*adt);
+            hash_bytes(h, &decl.name);
+            match &decl.must_use {
+                None => h.update(b"MU0"),
+                Some(None) => h.update(b"MU1"),
+                Some(Some(msg)) => {
+                    h.update(b"MU2");
+                    hash_bytes(h, msg);
+                }
+            }
+            h.update(&(args.len() as u64).to_le_bytes());
+            for &a in args {
+                hash_typeck_ty(h, items, types, a, visiting_adts, depth + 1);
+            }
+            h.update(&(regions.len() as u64).to_le_bytes());
+            for r in regions {
+                hash_bytes(h, &format!("{r:?}"));
+            }
+            h.update(&(scope_addrs.len() as u64).to_le_bytes());
+            for sa in scope_addrs {
+                hash_bytes(h, &format!("{sa:?}"));
+            }
+            if let Some(pos) = visiting_adts.iter().position(|a| a == adt) {
+                h.update(b"TREC");
+                h.update(&(pos as u64).to_le_bytes());
+            } else {
+                visiting_adts.push(*adt);
+                h.update(&(decl.variants.len() as u64).to_le_bytes());
+                for v in &decl.variants {
+                    hash_bytes(h, &v.name);
+                    h.update(&(v.fields.len() as u64).to_le_bytes());
+                    for f in &v.fields {
+                        hash_bytes(h, &f.name);
+                        hash_typeck_ty(h, items, types, f.ty, visiting_adts, depth + 1);
+                    }
+                }
+                visiting_adts.pop();
+            }
+        }
+        TyData::Tuple(ts) => {
+            h.update(b"TTUP");
+            h.update(&(ts.len() as u64).to_le_bytes());
+            for &t in ts {
+                hash_typeck_ty(h, items, types, t, visiting_adts, depth + 1);
+            }
+        }
+        TyData::Union { members, dedup } => {
+            h.update(b"TUNI");
+            h.update(&[u8::from(*dedup)]);
+            h.update(&(members.len() as u64).to_le_bytes());
+            for &m in members {
+                hash_typeck_ty(h, items, types, m, visiting_adts, depth + 1);
+            }
+        }
+        TyData::Array { element, length } => {
+            h.update(b"TARR");
+            h.update(&(*length as u64).to_le_bytes());
+            hash_typeck_ty(h, items, types, *element, visiting_adts, depth + 1);
+        }
+        TyData::ArrayConst { element, length } => {
+            h.update(b"TAC");
+            hash_typeck_ty(h, items, types, *element, visiting_adts, depth + 1);
+            hash_typeck_ty(h, items, types, *length, visiting_adts, depth + 1);
+        }
+        TyData::Slice(elem) => {
+            h.update(b"TSLC");
+            hash_typeck_ty(h, items, types, *elem, visiting_adts, depth + 1);
+        }
+        TyData::Ref {
+            region,
+            mutable,
+            pointee,
+        } => {
+            h.update(b"TREF");
+            hash_bytes(h, &format!("{region:?}"));
+            h.update(&[u8::from(*mutable)]);
+            hash_typeck_ty(h, items, types, *pointee, visiting_adts, depth + 1);
+        }
+        TyData::ScopePtr {
+            scope,
+            addr,
+            pointee,
+        } => {
+            h.update(b"TSCP");
+            hash_bytes(h, &format!("{scope:?}{addr:?}"));
+            hash_typeck_ty(h, items, types, *pointee, visiting_adts, depth + 1);
+        }
+        TyData::RawPtr { write, pointee } => {
+            h.update(b"TRAW");
+            h.update(&[u8::from(*write)]);
+            hash_typeck_ty(h, items, types, *pointee, visiting_adts, depth + 1);
+        }
+        TyData::ErrorUnion { ok, err } => {
+            h.update(b"TERR");
+            hash_typeck_ty(h, items, types, *ok, visiting_adts, depth + 1);
+            hash_typeck_ty(h, items, types, *err, visiting_adts, depth + 1);
+        }
+        TyData::FnPtr {
+            params,
+            result,
+            requires_trust,
+            sync_only,
+        } => {
+            h.update(b"TFNP");
+            h.update(&[u8::from(*requires_trust), u8::from(*sync_only)]);
+            h.update(&(params.len() as u64).to_le_bytes());
+            for &p in params {
+                hash_typeck_ty(h, items, types, p, visiting_adts, depth + 1);
+            }
+            hash_typeck_ty(h, items, types, *result, visiting_adts, depth + 1);
+        }
+        TyData::Closure {
+            owner,
+            id,
+            owner_args,
+            owner_scope_addrs,
+            owner_scope_eq,
+            kind,
+            params,
+            result,
+        } => {
+            h.update(b"TCL");
+            hash_bytes(h, &items.func(*owner).name);
+            h.update(&id.0.to_le_bytes());
+            hash_bytes(
+                h,
+                &format!("{kind:?}{owner_scope_addrs:?}{owner_scope_eq:?}"),
+            );
+            h.update(&(owner_args.len() as u64).to_le_bytes());
+            for &a in owner_args {
+                hash_typeck_ty(h, items, types, a, visiting_adts, depth + 1);
+            }
+            h.update(&(params.len() as u64).to_le_bytes());
+            for &p in params {
+                hash_typeck_ty(h, items, types, p, visiting_adts, depth + 1);
+            }
+            hash_typeck_ty(h, items, types, *result, visiting_adts, depth + 1);
+        }
+        TyData::ImplCallable {
+            owner,
+            owner_args,
+            owner_scope_addrs,
+            owner_scope_eq,
+            kind,
+            params,
+            result,
+        } => {
+            h.update(b"TIC");
+            hash_bytes(h, &items.func(*owner).name);
+            hash_bytes(
+                h,
+                &format!("{kind:?}{owner_scope_addrs:?}{owner_scope_eq:?}"),
+            );
+            h.update(&(owner_args.len() as u64).to_le_bytes());
+            for &a in owner_args {
+                hash_typeck_ty(h, items, types, a, visiting_adts, depth + 1);
+            }
+            h.update(&(params.len() as u64).to_le_bytes());
+            for &p in params {
+                hash_typeck_ty(h, items, types, p, visiting_adts, depth + 1);
+            }
+            hash_typeck_ty(h, items, types, *result, visiting_adts, depth + 1);
+        }
+        TyData::OpaqueReturn { owner, owner_args } => {
+            h.update(b"TOR");
+            hash_bytes(h, &items.func(*owner).name);
+            h.update(&(owner_args.len() as u64).to_le_bytes());
+            for &a in owner_args {
+                hash_typeck_ty(h, items, types, a, visiting_adts, depth + 1);
+            }
+        }
+        TyData::Dyn {
+            trait_ref,
+            trait_args,
+            trait_regions,
+            assoc_bindings,
+        } => {
+            h.update(b"TDYN");
+            hash_bytes(h, &items.trait_decl(*trait_ref).name);
+            h.update(&(trait_args.len() as u64).to_le_bytes());
+            for &a in trait_args {
+                hash_typeck_ty(h, items, types, a, visiting_adts, depth + 1);
+            }
+            hash_bytes(h, &format!("{trait_regions:?}"));
+            h.update(&(assoc_bindings.len() as u64).to_le_bytes());
+            for (k, v) in assoc_bindings {
+                hash_bytes(h, k);
+                hash_typeck_ty(h, items, types, *v, visiting_adts, depth + 1);
+            }
+        }
+        TyData::DynCallable {
+            kind,
+            params,
+            result,
+        } => {
+            h.update(b"TDC");
+            hash_bytes(h, &format!("{kind:?}"));
+            h.update(&(params.len() as u64).to_le_bytes());
+            for &p in params {
+                hash_typeck_ty(h, items, types, p, visiting_adts, depth + 1);
+            }
+            hash_typeck_ty(h, items, types, *result, visiting_adts, depth + 1);
+        }
+        TyData::BoxDyn {
+            trait_ref,
+            trait_args,
+            trait_regions,
+            assoc_bindings,
+            context,
+        } => {
+            h.update(b"TBDYN");
+            hash_bytes(h, &items.trait_decl(*trait_ref).name);
+            h.update(&(trait_args.len() as u64).to_le_bytes());
+            for &a in trait_args {
+                hash_typeck_ty(h, items, types, a, visiting_adts, depth + 1);
+            }
+            hash_bytes(h, &format!("{trait_regions:?}"));
+            h.update(&(assoc_bindings.len() as u64).to_le_bytes());
+            for (k, v) in assoc_bindings {
+                hash_bytes(h, k);
+                hash_typeck_ty(h, items, types, *v, visiting_adts, depth + 1);
+            }
+            match context {
+                None => h.update(b"C0"),
+                Some(c) => {
+                    h.update(b"C1");
+                    hash_typeck_ty(h, items, types, *c, visiting_adts, depth + 1);
+                }
+            }
+        }
+        TyData::Opaque(ok) => {
+            h.update(b"TOPQ");
+            match ok {
+                OpaqueKind::Mutex(t) => {
+                    h.update(b"MX");
+                    hash_typeck_ty(h, items, types, *t, visiting_adts, depth + 1);
+                }
+                OpaqueKind::MutexGuard(t) => {
+                    h.update(b"MG");
+                    hash_typeck_ty(h, items, types, *t, visiting_adts, depth + 1);
+                }
+                OpaqueKind::ForeignHandle => h.update(b"FH"),
+                OpaqueKind::CVoid => h.update(b"CV"),
+                OpaqueKind::ForeignCallback { params, result } => {
+                    h.update(b"FC");
+                    h.update(&(params.len() as u64).to_le_bytes());
+                    for &p in params {
+                        hash_typeck_ty(h, items, types, p, visiting_adts, depth + 1);
+                    }
+                    hash_typeck_ty(h, items, types, *result, visiting_adts, depth + 1);
+                }
+                OpaqueKind::SyncCell(k) => {
+                    h.update(b"SC");
+                    hash_bytes(h, &format!("{k:?}"));
+                }
+                OpaqueKind::ScopeArena(sa) => {
+                    h.update(b"SA");
+                    hash_bytes(h, &format!("{sa:?}"));
+                }
+                OpaqueKind::Pool(t) => {
+                    h.update(b"PL");
+                    hash_typeck_ty(h, items, types, *t, visiting_adts, depth + 1);
+                }
+                OpaqueKind::PoolKey(r) => {
+                    h.update(b"PK");
+                    hash_bytes(h, &format!("{r:?}"));
+                }
+                OpaqueKind::Cell(t) => {
+                    h.update(b"CL");
+                    hash_typeck_ty(h, items, types, *t, visiting_adts, depth + 1);
+                }
+                OpaqueKind::Vec(t) => {
+                    h.update(b"VC");
+                    hash_typeck_ty(h, items, types, *t, visiting_adts, depth + 1);
+                }
+                OpaqueKind::VecIntoIter(t) => {
+                    h.update(b"VI");
+                    hash_typeck_ty(h, items, types, *t, visiting_adts, depth + 1);
+                }
+                OpaqueKind::AsyncTaskScope(r) => {
+                    h.update(b"TS");
+                    hash_bytes(h, &format!("{r:?}"));
+                }
+                OpaqueKind::AsyncTask { region, result } => {
+                    h.update(b"AT");
+                    hash_bytes(h, &format!("{region:?}"));
+                    hash_typeck_ty(h, items, types, *result, visiting_adts, depth + 1);
+                }
+                OpaqueKind::AsyncTaskGroup => h.update(b"TG"),
+                OpaqueKind::AsyncTaskReservation {
+                    region,
+                    target_fn,
+                    type_args,
+                    params,
+                    result,
+                } => {
+                    h.update(b"TR");
+                    hash_bytes(h, &format!("{region:?}"));
+                    hash_bytes(h, &items.func(*target_fn).name);
+                    h.update(&(type_args.len() as u64).to_le_bytes());
+                    for &a in type_args {
+                        hash_typeck_ty(h, items, types, a, visiting_adts, depth + 1);
+                    }
+                    h.update(&(params.len() as u64).to_le_bytes());
+                    for &p in params {
+                        hash_typeck_ty(h, items, types, p, visiting_adts, depth + 1);
+                    }
+                    hash_typeck_ty(h, items, types, *result, visiting_adts, depth + 1);
+                }
+            }
+        }
+        TyData::Param(p) => {
+            h.update(b"TP");
+            h.update(&p.to_le_bytes());
+        }
+        TyData::SelfParam => h.update(b"TS"),
+        TyData::Assoc {
+            base,
+            trait_ref,
+            name,
+        } => {
+            h.update(b"TASS");
+            hash_typeck_ty(h, items, types, *base, visiting_adts, depth + 1);
+            if let Some(tr) = trait_ref {
+                h.update(b"1");
+                hash_bytes(h, &items.trait_decl(*tr).name);
+            } else {
+                h.update(b"0");
+            }
+            hash_bytes(h, name);
+        }
+        TyData::ConstParam(p) => {
+            h.update(b"TCP");
+            h.update(&p.to_le_bytes());
+        }
+        TyData::ConstU32(n) => {
+            h.update(b"TCU");
+            h.update(&n.to_le_bytes());
+        }
+        TyData::Type => h.update(b"TTYPE"),
+        TyData::Var(_) => h.update(b"TVAR"),
+        TyData::Error => h.update(b"TERROR"),
+    }
+}
+
 /// Computes the canonical semantic **Signature** fingerprint of a root function.
 pub(crate) fn compute_fn_sig_fp(
     fdecl: &FnDecl<'_>,
     meta: &CurrentFnMeta,
+    items: &Items<'_>,
+    types: &Types,
     sig: &FnSig,
     tys: &TyTable,
 ) -> Fingerprint {
     let mut h = FingerprintBuilder::new();
-    h.update(b"ZIL-FN-SIG-V1\0");
+    h.update(b"ZIL-FN-SIG-V2\0");
     h.update(&[
         u8::from(meta.public),
         u8::from(meta.is_generic_or_ct_or_inline),
@@ -1742,10 +2335,43 @@ pub(crate) fn compute_fn_sig_fp(
     for rp in &fdecl.region_params {
         hash_bytes(&mut h, rp);
     }
+    let mut visiting_typeck_adts = Vec::new();
     h.update(&(fdecl.params.len() as u64).to_le_bytes());
     for p in &fdecl.params {
         h.update(&[u8::from(p.mutable)]);
         hash_bytes(&mut h, &p.name);
+        hash_typeck_ty(&mut h, items, types, p.ty, &mut visiting_typeck_adts, 0);
+    }
+    hash_typeck_ty(
+        &mut h,
+        items,
+        types,
+        fdecl.result,
+        &mut visiting_typeck_adts,
+        0,
+    );
+    if let Some(bounds) = &fdecl.opaque_return_bounds {
+        h.update(&[
+            u8::from(bounds.copy),
+            u8::from(bounds.maybe_linear),
+            u8::from(bounds.send),
+            u8::from(bounds.share),
+        ]);
+        h.update(&(bounds.traits.len() as u64).to_le_bytes());
+        for b in &bounds.traits {
+            hash_trait_bound(&mut h, items, types, b, &mut visiting_typeck_adts, 0);
+        }
+        if let Some((kind, cparams, cres)) = &bounds.callable {
+            h.update(b"CB1");
+            hash_bytes(&mut h, &format!("{kind:?}"));
+            h.update(&(cparams.len() as u64).to_le_bytes());
+            for &cp in cparams {
+                hash_typeck_ty(&mut h, items, types, cp, &mut visiting_typeck_adts, 0);
+            }
+            hash_typeck_ty(&mut h, items, types, *cres, &mut visiting_typeck_adts, 0);
+        } else {
+            h.update(b"CB0");
+        }
     }
     h.update(&(fdecl.placing_scope_params.len() as u64).to_le_bytes());
     for &s in &fdecl.placing_scope_params {
@@ -1770,12 +2396,19 @@ pub(crate) fn compute_fn_sig_fp(
             hash_bytes(&mut h, msg);
         }
     }
-    let mut visiting = Vec::new();
+    let mut visiting_adts = Vec::new();
+    let mut visiting_dyns = Vec::new();
     h.update(&(sig.params.len() as u64).to_le_bytes());
     for &p in &sig.params {
-        hash_ir_ty(&mut h, tys, p, &mut visiting);
+        hash_ir_ty(&mut h, tys, p, &mut visiting_adts, &mut visiting_dyns);
     }
-    hash_ir_ty(&mut h, tys, sig.result, &mut visiting);
+    hash_ir_ty(
+        &mut h,
+        tys,
+        sig.result,
+        &mut visiting_adts,
+        &mut visiting_dyns,
+    );
     h.update(&(sig.type_params as u64).to_le_bytes());
     h.update(&(sig.region_params as u64).to_le_bytes());
     match sig.role {
@@ -1884,6 +2517,224 @@ fn ty_may_carry_address(tys: &TyTable, ty: TyId, depth: usize) -> bool {
     }
 }
 
+fn ty_has_user_drop(tys: &TyTable, ty: TyId, depth: usize) -> bool {
+    if depth > 16 {
+        return true;
+    }
+    let Some(kind) = tys.get(ty) else {
+        return true;
+    };
+    match kind {
+        TyKind::Unit
+        | TyKind::Bool
+        | TyKind::Never
+        | TyKind::Int(_)
+        | TyKind::Float(_)
+        | TyKind::Ref { .. }
+        | TyKind::RawPtr { .. }
+        | TyKind::ScopePtr { .. }
+        | TyKind::FnPtr { .. } => false,
+        TyKind::Dyn { .. } | TyKind::BoxDyn { .. } | TyKind::Closure { .. } | TyKind::Param(_) => {
+            true
+        }
+        TyKind::Slice(e) | TyKind::Array { element: e, .. } => ty_has_user_drop(tys, *e, depth + 1),
+        TyKind::Tuple(ts) => ts.iter().any(|&t| ty_has_user_drop(tys, t, depth + 1)),
+        TyKind::ErrorUnion { ok, err } => {
+            ty_has_user_drop(tys, *ok, depth + 1) || ty_has_user_drop(tys, *err, depth + 1)
+        }
+        TyKind::Adt { adt, args } => {
+            if let Some(def) = tys.get_adt(*adt) {
+                if def.user_drop {
+                    return true;
+                }
+                for v in &def.variants {
+                    for f in &v.fields {
+                        if ty_has_user_drop(tys, f.ty, depth + 1) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if let Some(ga) = tys.get_args(*args)
+                && ga.tys.iter().any(|&t| ty_has_user_drop(tys, t, depth + 1))
+            {
+                return true;
+            }
+            false
+        }
+        TyKind::Opaque(o) => match o {
+            zil_ir::body::OpaqueTy::Pool { element }
+            | zil_ir::body::OpaqueTy::Vec { element }
+            | zil_ir::body::OpaqueTy::VecIntoIter { element } => {
+                ty_has_user_drop(tys, *element, depth + 1)
+            }
+            zil_ir::body::OpaqueTy::Cell { inner } => ty_has_user_drop(tys, *inner, depth + 1),
+            zil_ir::body::OpaqueTy::Mutex { payload }
+            | zil_ir::body::OpaqueTy::MutexGuard { payload, .. } => {
+                ty_has_user_drop(tys, *payload, depth + 1)
+            }
+            zil_ir::body::OpaqueTy::AsyncTask { result, .. }
+            | zil_ir::body::OpaqueTy::AsyncTaskReservation { result, .. } => {
+                ty_has_user_drop(tys, *result, depth + 1)
+            }
+            zil_ir::body::OpaqueTy::ForeignHandle
+            | zil_ir::body::OpaqueTy::CVoid
+            | zil_ir::body::OpaqueTy::CWideString
+            | zil_ir::body::OpaqueTy::SyncCell(_)
+            | zil_ir::body::OpaqueTy::ScopeArena { .. }
+            | zil_ir::body::OpaqueTy::PoolKey { .. }
+            | zil_ir::body::OpaqueTy::AsyncTaskScope { .. }
+            | zil_ir::body::OpaqueTy::AsyncTaskGroup
+            | zil_ir::body::OpaqueTy::SerialExec
+            | zil_ir::body::OpaqueTy::ForeignCallback { .. } => false,
+        },
+    }
+}
+
+fn place_may_have_user_drop(module: &Module, body: &Body, place: &Place) -> bool {
+    if place_writes_behind_deref(place) {
+        return true;
+    }
+    match place.root {
+        PlaceRoot::Local(l) => body
+            .locals
+            .get(l.index())
+            .is_none_or(|d| ty_has_user_drop(&module.tys, d.ty, 0)),
+        PlaceRoot::Capture(_) => true,
+    }
+}
+
+fn ty_contains_opaque_return(types: &Types, ty: Ty, depth: usize) -> bool {
+    if depth > 24 {
+        return true;
+    }
+    match types.data(types.shallow(ty)) {
+        TyData::OpaqueReturn { .. } | TyData::ImplCallable { .. } => true,
+        TyData::Unit
+        | TyData::Bool
+        | TyData::Never
+        | TyData::Int(_)
+        | TyData::Float(_)
+        | TyData::Param(_)
+        | TyData::SelfParam
+        | TyData::ConstParam(_)
+        | TyData::ConstU32(_)
+        | TyData::Type
+        | TyData::Var(_)
+        | TyData::Error => false,
+        TyData::Tuple(ts) | TyData::Union { members: ts, .. } => ts
+            .iter()
+            .any(|&t| ty_contains_opaque_return(types, t, depth + 1)),
+        TyData::Array { element, .. }
+        | TyData::Slice(element)
+        | TyData::Ref {
+            pointee: element, ..
+        }
+        | TyData::ScopePtr {
+            pointee: element, ..
+        }
+        | TyData::RawPtr {
+            pointee: element, ..
+        } => ty_contains_opaque_return(types, *element, depth + 1),
+        TyData::ArrayConst { element, length } => {
+            ty_contains_opaque_return(types, *element, depth + 1)
+                || ty_contains_opaque_return(types, *length, depth + 1)
+        }
+        TyData::ErrorUnion { ok, err } => {
+            ty_contains_opaque_return(types, *ok, depth + 1)
+                || ty_contains_opaque_return(types, *err, depth + 1)
+        }
+        TyData::Adt { args, .. } => args
+            .iter()
+            .any(|&a| ty_contains_opaque_return(types, a, depth + 1)),
+        TyData::FnPtr { params, result, .. } | TyData::DynCallable { params, result, .. } => {
+            params
+                .iter()
+                .any(|&p| ty_contains_opaque_return(types, p, depth + 1))
+                || ty_contains_opaque_return(types, *result, depth + 1)
+        }
+        TyData::Closure {
+            owner_args,
+            params,
+            result,
+            ..
+        } => {
+            owner_args
+                .iter()
+                .any(|&a| ty_contains_opaque_return(types, a, depth + 1))
+                || params
+                    .iter()
+                    .any(|&p| ty_contains_opaque_return(types, p, depth + 1))
+                || ty_contains_opaque_return(types, *result, depth + 1)
+        }
+        TyData::Dyn {
+            trait_args,
+            assoc_bindings,
+            ..
+        } => {
+            trait_args
+                .iter()
+                .any(|&a| ty_contains_opaque_return(types, a, depth + 1))
+                || assoc_bindings
+                    .iter()
+                    .any(|(_, v)| ty_contains_opaque_return(types, *v, depth + 1))
+        }
+        TyData::BoxDyn {
+            trait_args,
+            assoc_bindings,
+            context,
+            ..
+        } => {
+            trait_args
+                .iter()
+                .any(|&a| ty_contains_opaque_return(types, a, depth + 1))
+                || assoc_bindings
+                    .iter()
+                    .any(|(_, v)| ty_contains_opaque_return(types, *v, depth + 1))
+                || context.is_some_and(|c| ty_contains_opaque_return(types, c, depth + 1))
+        }
+        TyData::Assoc { base, .. } => ty_contains_opaque_return(types, *base, depth + 1),
+        TyData::Opaque(ok) => match ok {
+            OpaqueKind::Mutex(t)
+            | OpaqueKind::MutexGuard(t)
+            | OpaqueKind::Pool(t)
+            | OpaqueKind::Cell(t)
+            | OpaqueKind::Vec(t)
+            | OpaqueKind::VecIntoIter(t)
+            | OpaqueKind::AsyncTask { result: t, .. } => {
+                ty_contains_opaque_return(types, *t, depth + 1)
+            }
+            OpaqueKind::ForeignCallback { params, result } => {
+                params
+                    .iter()
+                    .any(|&p| ty_contains_opaque_return(types, p, depth + 1))
+                    || ty_contains_opaque_return(types, *result, depth + 1)
+            }
+            OpaqueKind::AsyncTaskReservation {
+                type_args,
+                params,
+                result,
+                ..
+            } => {
+                type_args
+                    .iter()
+                    .any(|&a| ty_contains_opaque_return(types, a, depth + 1))
+                    || params
+                        .iter()
+                        .any(|&p| ty_contains_opaque_return(types, p, depth + 1))
+                    || ty_contains_opaque_return(types, *result, depth + 1)
+            }
+            OpaqueKind::ForeignHandle
+            | OpaqueKind::CVoid
+            | OpaqueKind::SyncCell(_)
+            | OpaqueKind::ScopeArena(_)
+            | OpaqueKind::PoolKey(_)
+            | OpaqueKind::AsyncTaskScope(_)
+            | OpaqueKind::AsyncTaskGroup => false,
+        },
+    }
+}
+
 fn place_root_param_mask(place: &Place, deps: &[u64]) -> u64 {
     match place.root {
         PlaceRoot::Local(l) => deps.get(l.index()).copied().unwrap_or(0),
@@ -1900,10 +2751,15 @@ fn operand_param_mask(op: &Operand, deps: &[u64]) -> u64 {
 
 fn operand_ty_opt(body: &Body, op: &Operand) -> Option<TyId> {
     match op {
-        Operand::Copy(p) | Operand::Move(p) => match p.root {
-            PlaceRoot::Local(l) => body.locals.get(l.index()).map(|d| d.ty),
-            PlaceRoot::Capture(_) => None,
-        },
+        Operand::Copy(p) | Operand::Move(p) => {
+            if !p.projections.is_empty() {
+                return None;
+            }
+            match p.root {
+                PlaceRoot::Local(l) => body.locals.get(l.index()).map(|d| d.ty),
+                PlaceRoot::Capture(_) => None,
+            }
+        }
         Operand::Const(_) | Operand::Pooled(_) => None,
     }
 }
@@ -1995,6 +2851,293 @@ fn intrinsic_mutates_arg0(op: IntrinsicOp) -> bool {
     }
 }
 
+fn intrinsic_stores_addr_in_arg0(op: IntrinsicOp) -> bool {
+    matches!(
+        op,
+        IntrinsicOp::VecPush
+            | IntrinsicOp::VecTryPush
+            | IntrinsicOp::PoolPut
+            | IntrinsicOp::CellSet
+            | IntrinsicOp::CellReplace
+            | IntrinsicOp::ScopePlace { .. }
+            | IntrinsicOp::ScopeTryPlace { .. }
+            | IntrinsicOp::ScopedCallback
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FieldMasks {
+    Bottom,
+    Known(Vec<u64>),
+    Top,
+}
+
+fn join_field_masks(dst: &mut FieldMasks, src: &FieldMasks) -> bool {
+    match (dst, src) {
+        (_, FieldMasks::Bottom) => false,
+        (FieldMasks::Top, _) => false,
+        (d @ FieldMasks::Bottom, s) => {
+            *d = s.clone();
+            true
+        }
+        (FieldMasks::Known(a), FieldMasks::Known(b)) if a.len() == b.len() => {
+            let mut changed = false;
+            for (x, &y) in a.iter_mut().zip(b.iter()) {
+                let m = *x | y;
+                if m != *x {
+                    *x = m;
+                    changed = true;
+                }
+            }
+            changed
+        }
+        (d, _) => {
+            *d = FieldMasks::Top;
+            true
+        }
+    }
+}
+
+fn param0_record_adt(module: &Module, body: &Body) -> Option<AdtId> {
+    let p0 = body.params().next()?;
+    let decl = body.locals.get(p0.index())?;
+    let TyKind::Ref { pointee, .. } = module.tys.get(decl.ty)? else {
+        return None;
+    };
+    let TyKind::Adt { adt, .. } = module.tys.get(*pointee)? else {
+        return None;
+    };
+    match module.tys.get_adt(*adt)?.kind {
+        AdtKind::Record => Some(*adt),
+        AdtKind::Enum => None,
+    }
+}
+
+fn place_access_writes(acc: PlaceAccess) -> bool {
+    match acc {
+        PlaceAccess::Copy
+        | PlaceAccess::InspectLen
+        | PlaceAccess::InspectTag
+        | PlaceAccess::Borrow(Mutability::Shared)
+        | PlaceAccess::CallClosure(zil_ir::body::ClosureCallMode::Shared) => false,
+        PlaceAccess::AddrOf { write } => write,
+        PlaceAccess::Move
+        | PlaceAccess::Drop
+        | PlaceAccess::Init
+        | PlaceAccess::ReplaceInstance
+        | PlaceAccess::Borrow(Mutability::Exclusive)
+        | PlaceAccess::CallClosure(
+            zil_ir::body::ClosureCallMode::Mut | zil_ir::body::ClosureCallMode::Once,
+        ) => true,
+    }
+}
+
+/// Computes exact per-field receiver access footprint on param 0 matching
+/// `zil_semantics`'s `compute_return_summaries` (single-def copy & reborrow
+/// aliases, plus `inst.kind.accesses()` / `terminator.accesses()` /
+/// `terminator.edge_accesses()`).
+fn compute_exact_receiver_fields(
+    module: &Module,
+    body: &Body,
+    known: &HashMap<FnId, BodyEffectSummary>,
+) -> Option<Vec<(u32, bool)>> {
+    let adt = param0_record_adt(module, body)?;
+    let p0 = body.params().next()?;
+
+    let mut def_counts = vec![0u32; body.locals.len()];
+    for block in &body.blocks {
+        for inst in &block.instructions {
+            match &inst.kind {
+                InstructionKind::Assign { dest, .. } => {
+                    if let PlaceRoot::Local(l) = dest.root
+                        && l.index() < def_counts.len()
+                    {
+                        def_counts[l.index()] = def_counts[l.index()].saturating_add(1);
+                    }
+                }
+                InstructionKind::Replace { place, old, .. } => {
+                    if let PlaceRoot::Local(l) = place.root
+                        && l.index() < def_counts.len()
+                    {
+                        def_counts[l.index()] = def_counts[l.index()].saturating_add(1);
+                    }
+                    if old.index() < def_counts.len() {
+                        def_counts[old.index()] = def_counts[old.index()].saturating_add(1);
+                    }
+                }
+                InstructionKind::Swap { left, right } => {
+                    for p in [left, right] {
+                        if let PlaceRoot::Local(l) = p.root
+                            && l.index() < def_counts.len()
+                        {
+                            def_counts[l.index()] = def_counts[l.index()].saturating_add(1);
+                        }
+                    }
+                }
+                InstructionKind::Drop { .. }
+                | InstructionKind::Abandon { .. }
+                | InstructionKind::StorageLive(_)
+                | InstructionKind::StorageDead(_)
+                | InstructionKind::ScopeEnter(_)
+                | InstructionKind::ScopeExit { .. }
+                | InstructionKind::UnsafeEnter
+                | InstructionKind::UnsafeExit
+                | InstructionKind::SyncEnter
+                | InstructionKind::SyncExit
+                | InstructionKind::SerialEnter { .. }
+                | InstructionKind::SerialExit { .. }
+                | InstructionKind::RegisterDefer { .. } => {}
+            }
+        }
+        if let Terminator::Call { dest, .. } = &block.terminator
+            && let PlaceRoot::Local(l) = dest.root
+            && l.index() < def_counts.len()
+        {
+            def_counts[l.index()] = def_counts[l.index()].saturating_add(1);
+        }
+    }
+
+    let mut aliases: HashSet<Local> = HashSet::new();
+    let mut alias_defs: HashSet<(usize, usize)> = HashSet::new();
+    aliases.insert(p0);
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for (bi, block) in body.blocks.iter().enumerate() {
+            for (ii, inst) in block.instructions.iter().enumerate() {
+                let InstructionKind::Assign { dest, value } = &inst.kind else {
+                    continue;
+                };
+                let Some(d) = dest.as_local() else {
+                    continue;
+                };
+                if d.index() >= def_counts.len()
+                    || def_counts[d.index()] != 1
+                    || aliases.contains(&d)
+                {
+                    continue;
+                }
+                let is_alias = match value {
+                    Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) => {
+                        p.as_local().is_some_and(|src| aliases.contains(&src))
+                    }
+                    Rvalue::Ref { place, .. } | Rvalue::Reserve { place, .. } => {
+                        place.projections.len() == 1
+                            && matches!(place.projections[0], Projection::Deref)
+                            && matches!(place.root, PlaceRoot::Local(src) if aliases.contains(&src))
+                    }
+                    Rvalue::Use(Operand::Const(_) | Operand::Pooled(_))
+                    | Rvalue::SliceRef { .. }
+                    | Rvalue::AddrOf { .. }
+                    | Rvalue::PtrCast { .. }
+                    | Rvalue::PtrAdd { .. }
+                    | Rvalue::UnsizeDyn { .. }
+                    | Rvalue::Aggregate { .. }
+                    | Rvalue::ErrorUnion { .. }
+                    | Rvalue::Unary { .. }
+                    | Rvalue::Binary { .. }
+                    | Rvalue::Convert { .. }
+                    | Rvalue::Discriminant(_)
+                    | Rvalue::ErrorArm(_)
+                    | Rvalue::Len(_)
+                    | Rvalue::FnRef(_)
+                    | Rvalue::ForeignFnRef(_)
+                    | Rvalue::StaticUtf(_) => false,
+                };
+                if is_alias {
+                    aliases.insert(d);
+                    alias_defs.insert((bi, ii));
+                    grew = true;
+                }
+            }
+        }
+    }
+
+    let mut fields: BTreeMap<u32, bool> = BTreeMap::new();
+    for (bi, block) in body.blocks.iter().enumerate() {
+        for (ii, inst) in block.instructions.iter().enumerate() {
+            if alias_defs.contains(&(bi, ii)) {
+                continue;
+            }
+            for acc in inst.kind.accesses() {
+                let PlaceRoot::Local(r) = acc.place.root else {
+                    continue;
+                };
+                if !aliases.contains(&r) {
+                    continue;
+                }
+                if acc.place.projections.len() >= 2
+                    && matches!(acc.place.projections[0], Projection::Deref)
+                    && let Projection::Field(fref) = acc.place.projections[1]
+                    && fref.adt == adt
+                {
+                    let entry = fields.entry(fref.field.0).or_insert(false);
+                    *entry |= place_access_writes(acc.access);
+                } else {
+                    return None;
+                }
+            }
+        }
+        for acc in block.terminator.accesses() {
+            let PlaceRoot::Local(r) = acc.place.root else {
+                continue;
+            };
+            if !aliases.contains(&r) {
+                continue;
+            }
+            if acc.place.projections.len() >= 2
+                && matches!(acc.place.projections[0], Projection::Deref)
+                && let Projection::Field(fref) = acc.place.projections[1]
+                && fref.adt == adt
+            {
+                let entry = fields.entry(fref.field.0).or_insert(false);
+                *entry |= place_access_writes(acc.access);
+            } else if acc.place.projections.is_empty()
+                && acc.role == OperandRole::Arg(0)
+                && let Terminator::Call {
+                    callee: Callee::Direct(g),
+                    ..
+                } = &block.terminator
+                && module
+                    .functions
+                    .get(g.index())
+                    .and_then(|gf| param0_record_adt(module, &gf.body))
+                    == Some(adt)
+            {
+                let csum = known.get(g)?;
+                let cfields = csum.receiver_fields.as_ref()?;
+                for &(fidx, w) in cfields {
+                    let entry = fields.entry(fidx).or_insert(false);
+                    *entry |= w;
+                }
+            } else {
+                return None;
+            }
+        }
+        for (kind, _) in block.terminator.edges() {
+            for acc in block.terminator.edge_accesses(kind) {
+                let PlaceRoot::Local(r) = acc.place.root else {
+                    continue;
+                };
+                if !aliases.contains(&r) {
+                    continue;
+                }
+                if acc.place.projections.len() >= 2
+                    && matches!(acc.place.projections[0], Projection::Deref)
+                    && let Projection::Field(fref) = acc.place.projections[1]
+                    && fref.adt == adt
+                {
+                    let entry = fields.entry(fref.field.0).or_insert(false);
+                    *entry |= place_access_writes(acc.access);
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(fields.into_iter().collect())
+}
+
 /// Computes interprocedural [`BodyEffectSummary`] for `target_fn_ids` in `module`,
 /// seeding any already-known summaries (e.g. from `ObservedBaseline` for reused callees).
 pub(crate) fn compute_body_effect_summaries(
@@ -2004,7 +3147,18 @@ pub(crate) fn compute_body_effect_summaries(
 ) -> HashMap<FnId, BodyEffectSummary> {
     let mut summaries: HashMap<FnId, BodyEffectSummary> = seeded.clone();
     for &fid in target_fn_ids {
-        summaries.entry(fid).or_default();
+        summaries.entry(fid).or_insert_with(|| {
+            let init_recv = module
+                .functions
+                .get(fid.index())
+                .filter(|f| !f.body.blocks.is_empty())
+                .and_then(|f| param0_record_adt(module, &f.body))
+                .map(|_| Vec::new());
+            BodyEffectSummary {
+                receiver_fields: init_recv,
+                ..BodyEffectSummary::default()
+            }
+        });
     }
 
     // Iterate monotone fixpoint over target_fn_ids (bounded by lattice height).
@@ -2044,15 +3198,6 @@ fn analyze_single_body_effects(
         ..BodyEffectSummary::default()
     };
 
-    let param0_is_adt_ref = body
-        .locals
-        .first()
-        .and_then(|d| module.tys.get(d.ty))
-        .is_some_and(|k| {
-            matches!(k, TyKind::Ref { pointee, .. } if matches!(module.tys.get(*pointee), Some(TyKind::Adt { .. })))
-        });
-    let mut recv_fields: Option<BTreeSet<(u32, bool)>> = param0_is_adt_ref.then(BTreeSet::new);
-
     let mut deps: Vec<u64> = vec![0; body.locals.len()];
     for (p, slot) in deps
         .iter_mut()
@@ -2061,24 +3206,8 @@ fn analyze_single_body_effects(
     {
         *slot = 1u64 << p;
     }
-
-    let record_recv_access = |p: &Place, write: bool, rf: &mut Option<BTreeSet<(u32, bool)>>| {
-        let Some(set) = rf else {
-            return;
-        };
-        if p.root != PlaceRoot::Local(zil_ir::body::Local(0)) {
-            return;
-        }
-        match p.projections.as_slice() {
-            [] => {}
-            [Projection::Deref, Projection::Field(fr), ..] => {
-                set.insert((fr.field.0, write));
-            }
-            _ => {
-                *rf = None;
-            }
-        }
-    };
+    let mut local_fields: Vec<FieldMasks> = vec![FieldMasks::Bottom; body.locals.len()];
+    let mut ret_fields = FieldMasks::Bottom;
 
     // Local flow fixpoint within the function body.
     for _ in 0..32 {
@@ -2087,6 +3216,13 @@ fn analyze_single_body_effects(
             for inst in &blk.instructions {
                 match &inst.kind {
                     InstructionKind::Assign { dest, value } => {
+                        let is_bare_local_copy = dest.projections.is_empty()
+                            && matches!(dest.root, PlaceRoot::Local(_))
+                            && matches!(
+                                value,
+                                Rvalue::Use(Operand::Copy(p) | Operand::Move(p))
+                                    if p.projections.is_empty() && matches!(p.root, PlaceRoot::Local(_))
+                            );
                         let rhs_mask = match value {
                             Rvalue::Use(op)
                             | Rvalue::PtrCast { operand: op, .. }
@@ -2099,36 +3235,11 @@ fn analyze_single_body_effects(
                                 }
                                 operand_param_mask(op, &deps)
                             }
-                            Rvalue::Ref {
-                                place, mutability, ..
-                            } => {
-                                record_recv_access(
-                                    place,
-                                    *mutability == zil_ir::body::Mutability::Exclusive,
-                                    &mut recv_fields,
-                                );
-                                place_root_param_mask(place, &deps)
-                            }
-                            Rvalue::Reserve { place, .. } => {
-                                record_recv_access(place, true, &mut recv_fields);
-                                place_root_param_mask(place, &deps)
-                            }
-                            Rvalue::AddrOf { place, write } => {
-                                record_recv_access(place, *write, &mut recv_fields);
-                                place_root_param_mask(place, &deps)
-                            }
-                            Rvalue::SliceRef {
-                                place, mutability, ..
-                            } => {
-                                record_recv_access(
-                                    place,
-                                    *mutability == zil_ir::body::Mutability::Exclusive,
-                                    &mut recv_fields,
-                                );
-                                place_root_param_mask(place, &deps)
-                            }
+                            Rvalue::Ref { place, .. }
+                            | Rvalue::Reserve { place, .. }
+                            | Rvalue::AddrOf { place, .. }
+                            | Rvalue::SliceRef { place, .. } => place_root_param_mask(place, &deps),
                             Rvalue::Discriminant(p) | Rvalue::ErrorArm(p) | Rvalue::Len(p) => {
-                                record_recv_access(p, false, &mut recv_fields);
                                 place_root_param_mask(p, &deps)
                             }
                             Rvalue::PtrAdd { ptr, count } => {
@@ -2149,7 +3260,6 @@ fn analyze_single_body_effects(
                             }
                             Rvalue::FnRef(_) | Rvalue::ForeignFnRef(_) | Rvalue::StaticUtf(_) => 0,
                         };
-                        record_recv_access(dest, true, &mut recv_fields);
                         if place_writes_behind_deref(dest) {
                             let target_mask = place_root_param_mask(dest, &deps);
                             out.mutating_params |= target_mask;
@@ -2177,6 +3287,19 @@ fn analyze_single_body_effects(
                             if stores_addr {
                                 out.addr_store_params |= target_mask;
                             }
+                            // Propagate indirect writes through dereferenced parameters into
+                            // any local aliasing those parameter pointers.
+                            if target_mask != 0 && rhs_mask != 0 {
+                                for slot in &mut deps {
+                                    if (*slot & target_mask) != 0 {
+                                        let merged = *slot | rhs_mask;
+                                        if merged != *slot {
+                                            *slot = merged;
+                                            local_changed = true;
+                                        }
+                                    }
+                                }
+                            }
                         }
                         if let PlaceRoot::Local(l) = dest.root
                             && l.index() < deps.len()
@@ -2186,10 +3309,55 @@ fn analyze_single_body_effects(
                                 deps[l.index()] = merged;
                                 local_changed = true;
                             }
+                            if is_bare_local_copy
+                                && let Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) = value
+                                && let PlaceRoot::Local(sl) = p.root
+                            {
+                                if sl.index() < local_fields.len() {
+                                    let src_fm = local_fields[sl.index()].clone();
+                                    if join_field_masks(&mut local_fields[l.index()], &src_fm) {
+                                        local_changed = true;
+                                    }
+                                }
+                            } else if dest.projections.is_empty() {
+                                let new_fm = if let Rvalue::Aggregate { operands, .. } = value {
+                                    FieldMasks::Known(
+                                        operands
+                                            .iter()
+                                            .map(|o| operand_param_mask(o, &deps))
+                                            .collect(),
+                                    )
+                                } else {
+                                    FieldMasks::Top
+                                };
+                                if join_field_masks(&mut local_fields[l.index()], &new_fm) {
+                                    local_changed = true;
+                                }
+                            } else if let [Projection::Field(fr)] = dest.projections.as_slice() {
+                                let fidx = fr.field.0 as usize;
+                                match &mut local_fields[l.index()] {
+                                    FieldMasks::Known(vec) if fidx < vec.len() => {
+                                        let m = vec[fidx] | rhs_mask;
+                                        if m != vec[fidx] {
+                                            vec[fidx] = m;
+                                            local_changed = true;
+                                        }
+                                    }
+                                    FieldMasks::Top => {}
+                                    slot @ (FieldMasks::Bottom | FieldMasks::Known(_)) => {
+                                        *slot = FieldMasks::Top;
+                                        local_changed = true;
+                                    }
+                                }
+                            } else if join_field_masks(
+                                &mut local_fields[l.index()],
+                                &FieldMasks::Top,
+                            ) {
+                                local_changed = true;
+                            }
                         }
                     }
                     InstructionKind::Replace { place, value, old } => {
-                        record_recv_access(place, true, &mut recv_fields);
                         let pmask = place_root_param_mask(place, &deps);
                         let vmask = operand_param_mask(value, &deps);
                         if place_writes_behind_deref(place) {
@@ -2206,6 +3374,9 @@ fn analyze_single_body_effects(
                                 deps[old.index()] = merged;
                                 local_changed = true;
                             }
+                            if join_field_masks(&mut local_fields[old.index()], &FieldMasks::Top) {
+                                local_changed = true;
+                            }
                         }
                         if let PlaceRoot::Local(l) = place.root
                             && l.index() < deps.len()
@@ -2215,11 +3386,12 @@ fn analyze_single_body_effects(
                                 deps[l.index()] = merged;
                                 local_changed = true;
                             }
+                            if join_field_masks(&mut local_fields[l.index()], &FieldMasks::Top) {
+                                local_changed = true;
+                            }
                         }
                     }
                     InstructionKind::Swap { left, right } => {
-                        record_recv_access(left, true, &mut recv_fields);
-                        record_recv_access(right, true, &mut recv_fields);
                         let lm = place_root_param_mask(left, &deps);
                         let rm = place_root_param_mask(right, &deps);
                         if place_writes_behind_deref(left) {
@@ -2238,6 +3410,9 @@ fn analyze_single_body_effects(
                                 deps[l.index()] = merged;
                                 local_changed = true;
                             }
+                            if join_field_masks(&mut local_fields[l.index()], &FieldMasks::Top) {
+                                local_changed = true;
+                            }
                         }
                         if let PlaceRoot::Local(r) = right.root
                             && r.index() < deps.len()
@@ -2247,6 +3422,17 @@ fn analyze_single_body_effects(
                                 deps[r.index()] = merged;
                                 local_changed = true;
                             }
+                            if join_field_masks(&mut local_fields[r.index()], &FieldMasks::Top) {
+                                local_changed = true;
+                            }
+                        }
+                    }
+                    InstructionKind::Drop { place } | InstructionKind::Abandon { place } => {
+                        if place_writes_behind_deref(place) {
+                            out.mutating_params |= place_root_param_mask(place, &deps);
+                        }
+                        if place_may_have_user_drop(module, body, place) {
+                            out.has_unmodeled_effect = true;
                         }
                     }
                     InstructionKind::SerialEnter { .. } => {
@@ -2255,9 +3441,7 @@ fn analyze_single_body_effects(
                     InstructionKind::RegisterDefer { .. } => {
                         out.has_unmodeled_effect = true;
                     }
-                    InstructionKind::Drop { .. }
-                    | InstructionKind::Abandon { .. }
-                    | InstructionKind::StorageLive(_)
+                    InstructionKind::StorageLive(_)
                     | InstructionKind::StorageDead(_)
                     | InstructionKind::ScopeEnter(_)
                     | InstructionKind::ScopeExit { .. }
@@ -2271,12 +3455,30 @@ fn analyze_single_body_effects(
             match &blk.terminator {
                 Terminator::Return { value } => {
                     out.return_param_mask |= operand_param_mask(value, &deps);
+                    let src_fm = match value {
+                        Operand::Copy(p) | Operand::Move(p) if p.projections.is_empty() => {
+                            match p.root {
+                                PlaceRoot::Local(sl) if sl.index() < local_fields.len() => {
+                                    local_fields[sl.index()].clone()
+                                }
+                                PlaceRoot::Local(_) | PlaceRoot::Capture(_) => FieldMasks::Top,
+                            }
+                        }
+                        Operand::Copy(_)
+                        | Operand::Move(_)
+                        | Operand::Const(_)
+                        | Operand::Pooled(_) => FieldMasks::Top,
+                    };
+                    if join_field_masks(&mut ret_fields, &src_fm) {
+                        local_changed = true;
+                    }
                 }
                 Terminator::Call {
                     callee, args, dest, ..
                 } => {
                     let arg_masks: Vec<u64> =
                         args.iter().map(|a| operand_param_mask(a, &deps)).collect();
+                    let mut call_ret_fields = FieldMasks::Top;
                     let ret_mask = match callee {
                         Callee::Direct(cid) => {
                             if let Some(csum) = known.get(cid) {
@@ -2304,30 +3506,24 @@ fn analyze_single_body_effects(
                                         }
                                     }
                                 }
-                                if let Some(first_arg) = args.first()
-                                    && matches!(
-                                        first_arg,
-                                        Operand::Copy(p) | Operand::Move(p)
-                                            if p.root == PlaceRoot::Local(zil_ir::body::Local(0))
-                                                && p.projections.is_empty()
-                                    )
-                                {
-                                    match (&mut recv_fields, &csum.receiver_fields) {
-                                        (Some(set), Some(cfields)) => {
-                                            for &cf in cfields {
-                                                set.insert(cf);
+                                if let Some(cfms) = &csum.ret_field_param_masks {
+                                    let mapped: Vec<u64> = cfms
+                                        .iter()
+                                        .map(|&fm| {
+                                            let mut acc = 0u64;
+                                            for (ai, &am) in arg_masks.iter().enumerate() {
+                                                if ai < 64 && (fm & (1u64 << ai)) != 0 {
+                                                    acc |= am;
+                                                }
                                             }
-                                        }
-                                        (Some(_), None) => {
-                                            recv_fields = None;
-                                        }
-                                        (None, _) => {}
-                                    }
+                                            acc
+                                        })
+                                        .collect();
+                                    call_ret_fields = FieldMasks::Known(mapped);
                                 }
                                 rm
                             } else {
                                 out.has_unmodeled_effect = true;
-                                recv_fields = None;
                                 arg_masks.iter().copied().fold(0u64, |acc, m| acc | m)
                             }
                         }
@@ -2335,10 +3531,29 @@ fn analyze_single_body_effects(
                             if matches!(op, IntrinsicOp::SerialExecNew) {
                                 out.enters_serial_ir = true;
                             }
-                            if intrinsic_mutates_arg0(*op)
-                                && let Some(&a0) = arg_masks.first()
-                            {
-                                out.mutating_params |= a0;
+                            if matches!(op, IntrinsicOp::ScopedCallback) {
+                                out.has_unmodeled_effect = true;
+                                for &am in &arg_masks {
+                                    out.mutating_params |= am;
+                                    out.addr_store_params |= am;
+                                }
+                            } else {
+                                if intrinsic_mutates_arg0(*op)
+                                    && let Some(&a0) = arg_masks.first()
+                                {
+                                    out.mutating_params |= a0;
+                                }
+                                if intrinsic_stores_addr_in_arg0(*op)
+                                    && let Some(&a0) = arg_masks.first()
+                                    && (args.len() < 2
+                                        || args[1..].iter().any(|a| {
+                                            operand_ty_opt(body, a).is_none_or(|t| {
+                                                ty_may_carry_address(&module.tys, t, 0)
+                                            })
+                                        }))
+                                {
+                                    out.addr_store_params |= a0;
+                                }
                             }
                             arg_masks.iter().copied().fold(0u64, |acc, m| acc | m)
                         }
@@ -2347,7 +3562,6 @@ fn analyze_single_body_effects(
                         | Callee::DynSlot { .. }
                         | Callee::Foreign(_) => {
                             out.has_unmodeled_effect = true;
-                            recv_fields = None;
                             for &am in &arg_masks {
                                 out.mutating_params |= am;
                                 out.addr_store_params |= am;
@@ -2355,6 +3569,12 @@ fn analyze_single_body_effects(
                             arg_masks.iter().copied().fold(0u64, |acc, m| acc | m)
                         }
                     };
+                    if place_writes_behind_deref(dest) {
+                        let dm = place_root_param_mask(dest, &deps);
+                        out.mutating_params |= dm;
+                        out.addr_store_params |= dm;
+                        out.has_unmodeled_effect = true;
+                    }
                     if let PlaceRoot::Local(l) = dest.root
                         && l.index() < deps.len()
                     {
@@ -2363,11 +3583,19 @@ fn analyze_single_body_effects(
                             deps[l.index()] = merged;
                             local_changed = true;
                         }
+                        let fm = if dest.projections.is_empty() {
+                            call_ret_fields
+                        } else {
+                            FieldMasks::Top
+                        };
+                        if join_field_masks(&mut local_fields[l.index()], &fm) {
+                            local_changed = true;
+                        }
                     }
                 }
-                Terminator::Goto { .. }
-                | Terminator::Switch { .. }
+                Terminator::Switch { .. }
                 | Terminator::Assert { .. }
+                | Terminator::Goto { .. }
                 | Terminator::Unreachable
                 | Terminator::Trap(_) => {}
             }
@@ -2377,7 +3605,11 @@ fn analyze_single_body_effects(
         }
     }
 
-    out.receiver_fields = recv_fields.map(|set| set.into_iter().collect());
+    out.ret_field_param_masks = match ret_fields {
+        FieldMasks::Known(v) => Some(v),
+        FieldMasks::Bottom | FieldMasks::Top => None,
+    };
+    out.receiver_fields = compute_exact_receiver_fields(module, body, known);
     out
 }
 
@@ -2393,7 +3625,7 @@ pub(crate) fn compute_fn_effect_fp(
     body_effects: &BodyEffectSummary,
 ) -> Fingerprint {
     let mut h = FingerprintBuilder::new();
-    h.update(b"ZIL-FN-EFFECT-V1\0");
+    h.update(b"ZIL-FN-EFFECT-V2\0");
     let enters_serial = susp.enters_serial(fdecl.ast) || body_effects.enters_serial_ir;
     let may_suspend = fn_may_suspend || susp.may_suspend(fdecl.ast) || body_effects.may_suspend_ir;
     h.update(&[
@@ -2418,8 +3650,19 @@ pub(crate) fn compute_fn_effect_fp(
     for dep in domain_deps {
         hash_bytes(&mut h, &format!("{dep:?}"));
     }
-    // Pure Body-IR interprocedural effects (return provenance, mutation, addr store, receiver fields).
+    // Pure Body-IR interprocedural effects (return provenance, per-field masks,
+    // mutation, addr store, receiver fields).
     h.update(&body_effects.return_param_mask.to_le_bytes());
+    match &body_effects.ret_field_param_masks {
+        None => h.update(b"RFMN"),
+        Some(fms) => {
+            h.update(b"RFMS");
+            h.update(&(fms.len() as u64).to_le_bytes());
+            for &m in fms {
+                h.update(&m.to_le_bytes());
+            }
+        }
+    }
     h.update(&body_effects.mutating_params.to_le_bytes());
     h.update(&body_effects.addr_store_params.to_le_bytes());
     match &body_effects.receiver_fields {
@@ -2433,12 +3676,9 @@ pub(crate) fn compute_fn_effect_fp(
             }
         }
     }
-    // Fail-closed: if generic, inline, CT, opaque return, or unmodeled, fold exact AST fp
+    // Fail-closed: if generic, inline, CT, nested opaque return, or unmodeled, fold exact AST fp
     // into `effect_fp` so downstream consumers NEVER cut off on unmodeled semantics.
-    let has_opaque_ret = matches!(
-        types.data(types.shallow(fdecl.result)),
-        TyData::OpaqueReturn { .. } | TyData::ImplCallable { .. }
-    );
+    let has_opaque_ret = ty_contains_opaque_return(types, fdecl.result, 0);
     if meta.is_generic_or_ct_or_inline
         || meta.deps.uses_unmodeled_feature
         || body_effects.has_unmodeled_effect

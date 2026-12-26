@@ -52,7 +52,7 @@ use zil_check::{
 };
 use zil_solve::{Budget as SolveBudget, CertCacheKey, solve_module};
 use zil_syntax::parse_with_limits;
-use zil_typeck::{Limits as TypeckLimits, ModuleInput, lower_program};
+use zil_typeck::{Limits as TypeckLimits, ModuleInput};
 
 #[allow(dead_code)]
 pub(crate) mod project {
@@ -578,6 +578,30 @@ impl CompilationSession {
         self.observed_graph = zil_db::ObservedGraph::new();
         if let Ok(mut guard) = self.fn_cert_cache.write() {
             guard.clear();
+        }
+    }
+
+    /// Purges all session incremental state (certificate cache, observed dependency
+    /// graph, in-RAM semantic snapshots, and optional disk cache files) for a
+    /// rejected or poisoned candidate fail-closed.
+    fn purge_incremental_state(
+        &mut self,
+        program_sem_key: Option<Fingerprint>,
+        inc_scope_key: Fingerprint,
+        semantic_cache_dir: Option<&Path>,
+    ) {
+        if let Ok(mut guard) = self.fn_cert_cache.write() {
+            guard.clear();
+        }
+        self.observed_graph = zil_db::ObservedGraph::new();
+        self.semantic_snapshots.retain(|s| {
+            s.scope_key != inc_scope_key && program_sem_key.is_none_or(|pk| s.key != pk)
+        });
+        if let Some(dir) = semantic_cache_dir {
+            if let Some(pk) = program_sem_key {
+                semantic_cache::remove_disk_semantic_candidate(dir, pk);
+            }
+            semantic_cache::remove_disk_incremental_baseline(dir, inc_scope_key);
         }
     }
 
@@ -1433,22 +1457,11 @@ impl CompilationSession {
                             report.fallback_reason =
                                 Some("cached_candidate_check_rejected".to_string());
                             semantic_cache_poisoned = true;
-                            if let Ok(mut g) = self.fn_cert_cache.write() {
-                                g.clear();
-                            }
-                            self.semantic_snapshots.retain(|s| {
-                                s.key != program_sem_key && s.scope_key != inc_scope_key
-                            });
-                            if let Some(dir) = options.semantic_cache.as_deref() {
-                                semantic_cache::remove_disk_semantic_candidate(
-                                    dir,
-                                    program_sem_key,
-                                );
-                                semantic_cache::remove_disk_incremental_baseline(
-                                    dir,
-                                    inc_scope_key,
-                                );
-                            }
+                            self.purge_incremental_state(
+                                Some(program_sem_key),
+                                inc_scope_key,
+                                options.semantic_cache.as_deref(),
+                            );
                         }
                     }
                 } else {
@@ -1456,15 +1469,11 @@ impl CompilationSession {
                     report.full_fallback_rebuilds += 1;
                     report.fallback_reason = Some("cached_candidate_fidelity_rejected".to_string());
                     semantic_cache_poisoned = true;
-                    if let Ok(mut g) = self.fn_cert_cache.write() {
-                        g.clear();
-                    }
-                    self.semantic_snapshots
-                        .retain(|s| s.key != program_sem_key && s.scope_key != inc_scope_key);
-                    if let Some(dir) = options.semantic_cache.as_deref() {
-                        semantic_cache::remove_disk_semantic_candidate(dir, program_sem_key);
-                        semantic_cache::remove_disk_incremental_baseline(dir, inc_scope_key);
-                    }
+                    self.purge_incremental_state(
+                        Some(program_sem_key),
+                        inc_scope_key,
+                        options.semantic_cache.as_deref(),
+                    );
                 }
             }
         }
@@ -1618,18 +1627,11 @@ impl CompilationSession {
                                     report.fallback_reason =
                                         Some("incremental_typeck_error".to_string());
                                     semantic_cache_poisoned = true;
-                                    if let Ok(mut g) = self.fn_cert_cache.write() {
-                                        g.clear();
-                                    }
-                                    self.observed_graph = zil_db::ObservedGraph::new();
-                                    self.semantic_snapshots
-                                        .retain(|s| s.scope_key != inc_scope_key);
-                                    if let Some(dir) = options.semantic_cache.as_deref() {
-                                        semantic_cache::remove_disk_incremental_baseline(
-                                            dir,
-                                            inc_scope_key,
-                                        );
-                                    }
+                                    self.purge_incremental_state(
+                                        None,
+                                        inc_scope_key,
+                                        options.semantic_cache.as_deref(),
+                                    );
                                     l
                                 }
                                 Err(diags) => {
@@ -1710,15 +1712,24 @@ impl CompilationSession {
                     report.full_fallback_rebuilds += 1;
                     report.fallback_reason = Some(format!("fidelity_mismatch:{:?}", e.reason));
                     semantic_cache_poisoned = true;
-                    if let Ok(mut g) = self.fn_cert_cache.write() {
-                        g.clear();
-                    }
-                    self.semantic_snapshots
-                        .retain(|s| s.scope_key != inc_scope_key);
-                    if let Some(dir) = options.semantic_cache.as_deref() {
-                        semantic_cache::remove_disk_incremental_baseline(dir, inc_scope_key);
-                    }
-                    lowered = match lower_program(&mod_inputs, typeck_limits, Some(&mut ct)) {
+                    self.purge_incremental_state(
+                        None,
+                        inc_scope_key,
+                        options.semantic_cache.as_deref(),
+                    );
+                    let fresh_obs_ctx = inc_enabled.then(|| zil_typeck::ObservedContext {
+                        file_ids: &file_ids,
+                        text_fps: &text_fps,
+                        coherence_fps: &curr_coherence_fps,
+                        prev: None,
+                    });
+                    lowered = match zil_typeck::lower_program_with_observed(
+                        &mod_inputs,
+                        typeck_limits,
+                        Some(&mut ct),
+                        None,
+                        fresh_obs_ctx,
+                    ) {
                         Ok(l) => l,
                         Err(diags) => {
                             report.phase = Phase::Types;
@@ -1770,7 +1781,7 @@ impl CompilationSession {
                 zil_solve::seed_certificate_cache(&prev.module, &prev.cert, &cert_cache);
             }
 
-            let (mut cert, mut cert_hits) = match zil_solve::solve_module_with_prebuilt_and_cache(
+            let solve_res = zil_solve::solve_module_with_prebuilt_and_cache(
                 &lowered.module,
                 SolveBudget {
                     steps: analysis_steps,
@@ -1781,12 +1792,26 @@ impl CompilationSession {
                 } else {
                     None
                 },
-            ) {
+            );
+
+            let (mut cert, mut cert_hits) = match solve_res {
                 Ok(pair) => pair,
                 Err(e) => {
                     if used_incremental {
                         used_incremental = false;
-                        lowered = match lower_program(&mod_inputs, typeck_limits, Some(&mut ct)) {
+                        let fresh_obs_ctx = inc_enabled.then(|| zil_typeck::ObservedContext {
+                            file_ids: &file_ids,
+                            text_fps: &text_fps,
+                            coherence_fps: &curr_coherence_fps,
+                            prev: None,
+                        });
+                        lowered = match zil_typeck::lower_program_with_observed(
+                            &mod_inputs,
+                            typeck_limits,
+                            Some(&mut ct),
+                            None,
+                            fresh_obs_ctx,
+                        ) {
                             Ok(l) => l,
                             Err(diags) => {
                                 // Incremental lowering succeeded yet fresh lowering errored:
@@ -1795,15 +1820,11 @@ impl CompilationSession {
                                 report.full_fallback_rebuilds += 1;
                                 report.fallback_reason =
                                     Some("incremental_diverged_typeck".to_string());
-                                cert_cache.purge_all();
-                                self.semantic_snapshots
-                                    .retain(|s| s.scope_key != inc_scope_key);
-                                if let Some(dir) = options.semantic_cache.as_deref() {
-                                    semantic_cache::remove_disk_incremental_baseline(
-                                        dir,
-                                        inc_scope_key,
-                                    );
-                                }
+                                self.purge_incremental_state(
+                                    None,
+                                    inc_scope_key,
+                                    options.semantic_cache.as_deref(),
+                                );
                                 report.phase = Phase::Types;
                                 report.status = highest_category(&diags);
                                 report.diagnostics = diags;
@@ -1820,15 +1841,11 @@ impl CompilationSession {
                             report.full_fallback_rebuilds += 1;
                             report.fallback_reason =
                                 Some("incremental_diverged_fidelity".to_string());
-                            cert_cache.purge_all();
-                            self.semantic_snapshots
-                                .retain(|s| s.scope_key != inc_scope_key);
-                            if let Some(dir) = options.semantic_cache.as_deref() {
-                                semantic_cache::remove_disk_incremental_baseline(
-                                    dir,
-                                    inc_scope_key,
-                                );
-                            }
+                            self.purge_incremental_state(
+                                None,
+                                inc_scope_key,
+                                options.semantic_cache.as_deref(),
+                            );
                             report.phase = Phase::Verify;
                             report.status = ResultCategory::SafeReject;
                             report.diagnostics.push(Diagnostic::error(
@@ -1856,15 +1873,11 @@ impl CompilationSession {
                                 report.full_fallback_rebuilds += 1;
                                 report.fallback_reason =
                                     Some("solver_rejected_incremental".to_string());
-                                cert_cache.purge_all();
-                                self.semantic_snapshots
-                                    .retain(|s| s.scope_key != inc_scope_key);
-                                if let Some(dir) = options.semantic_cache.as_deref() {
-                                    semantic_cache::remove_disk_incremental_baseline(
-                                        dir,
-                                        inc_scope_key,
-                                    );
-                                }
+                                self.purge_incremental_state(
+                                    None,
+                                    inc_scope_key,
+                                    options.semantic_cache.as_deref(),
+                                );
                                 (fresh_cert, 0)
                             }
                             Err(se) => {
@@ -1922,33 +1935,43 @@ impl CompilationSession {
                 }
                 Err(e) => {
                     if cert_hits > 0 || used_incremental {
-                        cert_cache.purge_all();
+                        if let Ok(mut g) = self.fn_cert_cache.write() {
+                            g.clear();
+                        }
                         let (fresh_mod, fresh_meta) = if used_incremental {
-                            let fresh =
-                                match lower_program(&mod_inputs, typeck_limits, Some(&mut ct)) {
-                                    Ok(l) => l,
-                                    Err(diags) => {
-                                        // Incremental lowering + solve succeeded yet fresh lowering
-                                        // errored: purge the corrupted baseline fail-closed.
-                                        report.candidate_rejections += 1;
-                                        report.full_fallback_rebuilds += 1;
-                                        report.fallback_reason =
-                                            Some("incremental_diverged_typeck".to_string());
-                                        self.semantic_snapshots
-                                            .retain(|s| s.scope_key != inc_scope_key);
-                                        if let Some(dir) = options.semantic_cache.as_deref() {
-                                            semantic_cache::remove_disk_incremental_baseline(
-                                                dir,
-                                                inc_scope_key,
-                                            );
-                                        }
-                                        report.phase = Phase::Types;
-                                        report.status = highest_category(&diags);
-                                        report.diagnostics = diags;
-                                        report.seconds = start.elapsed().as_secs_f64();
-                                        return FrontendResult::Stopped(report);
-                                    }
-                                };
+                            let fresh_obs_ctx = inc_enabled.then(|| zil_typeck::ObservedContext {
+                                file_ids: &file_ids,
+                                text_fps: &text_fps,
+                                coherence_fps: &curr_coherence_fps,
+                                prev: None,
+                            });
+                            let fresh = match zil_typeck::lower_program_with_observed(
+                                &mod_inputs,
+                                typeck_limits,
+                                Some(&mut ct),
+                                None,
+                                fresh_obs_ctx,
+                            ) {
+                                Ok(l) => l,
+                                Err(diags) => {
+                                    // Incremental lowering + solve succeeded yet fresh lowering
+                                    // errored: purge the corrupted baseline fail-closed.
+                                    report.candidate_rejections += 1;
+                                    report.full_fallback_rebuilds += 1;
+                                    report.fallback_reason =
+                                        Some("incremental_diverged_typeck".to_string());
+                                    self.purge_incremental_state(
+                                        None,
+                                        inc_scope_key,
+                                        options.semantic_cache.as_deref(),
+                                    );
+                                    report.phase = Phase::Types;
+                                    report.status = highest_category(&diags);
+                                    report.diagnostics = diags;
+                                    report.seconds = start.elapsed().as_secs_f64();
+                                    return FrontendResult::Stopped(report);
+                                }
+                            };
                             if let Err(ef) = check_fidelity_with_modules(
                                 &fresh.module,
                                 &fresh.source_map,
@@ -1958,14 +1981,11 @@ impl CompilationSession {
                                 report.full_fallback_rebuilds += 1;
                                 report.fallback_reason =
                                     Some("incremental_diverged_fidelity".to_string());
-                                self.semantic_snapshots
-                                    .retain(|s| s.scope_key != inc_scope_key);
-                                if let Some(dir) = options.semantic_cache.as_deref() {
-                                    semantic_cache::remove_disk_incremental_baseline(
-                                        dir,
-                                        inc_scope_key,
-                                    );
-                                }
+                                self.purge_incremental_state(
+                                    None,
+                                    inc_scope_key,
+                                    options.semantic_cache.as_deref(),
+                                );
                                 report.phase = Phase::Verify;
                                 report.status = ResultCategory::SafeReject;
                                 report.diagnostics.push(Diagnostic::error(
@@ -2021,15 +2041,11 @@ impl CompilationSession {
                                             report.full_fallback_rebuilds += 1;
                                             report.fallback_reason =
                                                 Some("checker_rejected_incremental".to_string());
-                                            self.observed_graph = zil_db::ObservedGraph::new();
-                                            self.semantic_snapshots
-                                                .retain(|s| s.scope_key != inc_scope_key);
-                                            if let Some(dir) = options.semantic_cache.as_deref() {
-                                                semantic_cache::remove_disk_incremental_baseline(
-                                                    dir,
-                                                    inc_scope_key,
-                                                );
-                                            }
+                                            self.purge_incremental_state(
+                                                None,
+                                                inc_scope_key,
+                                                options.semantic_cache.as_deref(),
+                                            );
                                             lowered.source_map = fresh_smap;
                                             lowered.reused_fns = 0;
                                             lowered.total_root_fns = fresh_total;
@@ -2066,14 +2082,11 @@ impl CompilationSession {
                                     report.fallback_reason = Some(
                                         "incremental_forged_cert_masked_solver_error".to_string(),
                                     );
-                                    self.semantic_snapshots
-                                        .retain(|s| s.scope_key != inc_scope_key);
-                                    if let Some(dir) = options.semantic_cache.as_deref() {
-                                        semantic_cache::remove_disk_incremental_baseline(
-                                            dir,
-                                            inc_scope_key,
-                                        );
-                                    }
+                                    self.purge_incremental_state(
+                                        None,
+                                        inc_scope_key,
+                                        options.semantic_cache.as_deref(),
+                                    );
                                 } else {
                                     report.fallback_reason =
                                         Some("cert_cache_masked_solver_error".to_string());

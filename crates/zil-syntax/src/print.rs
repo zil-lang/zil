@@ -696,25 +696,26 @@ impl Printer {
             TypeKind::Named { path, args } => {
                 let callable = path.len() == 1
                     && matches!(path[0].as_str(), "Fn" | "Fn^" | "Fn~" | "FnMut" | "FnOnce");
-                if callable && args.len() == 2 {
+                if callable
+                    && args.len() == 2
+                    && let (
+                        GenericArg::Type(TypeRef {
+                            kind: TypeKind::Tuple(params),
+                            ..
+                        }),
+                        GenericArg::Type(res),
+                    ) = (&args[0], &args[1])
+                {
                     self.push(&path[0]);
                     self.push("(");
-                    if let GenericArg::Type(TypeRef {
-                        kind: TypeKind::Tuple(params),
-                        ..
-                    }) = &args[0]
-                    {
-                        for (i, p) in params.iter().enumerate() {
-                            if i > 0 {
-                                self.push(", ");
-                            }
-                            self.ty(p);
+                    for (i, p) in params.iter().enumerate() {
+                        if i > 0 {
+                            self.push(", ");
                         }
+                        self.ty(p);
                     }
                     self.push(") -> ");
-                    if let GenericArg::Type(res) = &args[1] {
-                        self.ty(res);
-                    }
+                    self.ty(res);
                 } else {
                     self.push(&path.join("."));
                     if !args.is_empty() {
@@ -880,25 +881,26 @@ impl Printer {
                 self.push("dyn ");
                 let callable = path.len() == 1
                     && matches!(path[0].as_str(), "Fn" | "Fn^" | "Fn~" | "FnMut" | "FnOnce");
-                if callable && args.len() == 2 {
+                if callable
+                    && args.len() == 2
+                    && let (
+                        GenericArg::Type(TypeRef {
+                            kind: TypeKind::Tuple(params),
+                            ..
+                        }),
+                        GenericArg::Type(res),
+                    ) = (&args[0], &args[1])
+                {
                     self.push(&path[0]);
                     self.push("(");
-                    if let GenericArg::Type(TypeRef {
-                        kind: TypeKind::Tuple(params),
-                        ..
-                    }) = &args[0]
-                    {
-                        for (i, p) in params.iter().enumerate() {
-                            if i > 0 {
-                                self.push(", ");
-                            }
-                            self.ty(p);
+                    for (i, p) in params.iter().enumerate() {
+                        if i > 0 {
+                            self.push(", ");
                         }
+                        self.ty(p);
                     }
                     self.push(") -> ");
-                    if let GenericArg::Type(res) = &args[1] {
-                        self.ty(res);
-                    }
+                    self.ty(res);
                 } else {
                     self.push(&path.join("."));
                     if !args.is_empty() {

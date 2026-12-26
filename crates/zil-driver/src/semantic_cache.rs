@@ -401,12 +401,6 @@ impl<'a> SessionCertCache<'a> {
     pub(crate) fn new(mem: &'a RwLock<HashMap<CertCacheKey, FunctionCertificate>>) -> Self {
         Self { mem }
     }
-
-    pub(crate) fn purge_all(&self) {
-        if let Ok(mut guard) = self.mem.write() {
-            guard.clear();
-        }
-    }
 }
 
 impl CertificateCache for SessionCertCache<'_> {

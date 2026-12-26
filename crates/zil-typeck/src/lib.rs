@@ -430,7 +430,8 @@ fn build_fresh_observed_baseline(
         let domain_deps =
             domain_analysis.deps_for_fn(i, fdecl, items, types, may_susp, &susp_conds);
         let body_effects = body_effects_map.get(&fn_id).cloned().unwrap_or_default();
-        let sig_fp = observed::compute_fn_sig_fp(fdecl, meta, &ir_fn.sig, &module.tys);
+        let sig_fp =
+            observed::compute_fn_sig_fp(fdecl, meta, items, types, &ir_fn.sig, &module.tys);
         let effect_fp = observed::compute_fn_effect_fp(
             fdecl,
             meta,
@@ -462,6 +463,7 @@ fn build_fresh_observed_baseline(
     ObservedBaseline {
         modules: curr.modules,
         module_transitive_non_fn_fps: curr.module_transitive_non_fn_fps,
+        module_transitive_text_fps: curr.module_transitive_text_fps,
         fns,
     }
 }
@@ -480,13 +482,7 @@ fn lower_program_with_observed_baseline(
 ) -> Result<Lowered, Vec<Diagnostic>> {
     let mut diags = Vec::new();
     let curr_obs = observed::build_current_observed_program(modules, &items, obs_ctx);
-    let mut plan = observed::plan_observed_reuse(
-        &items,
-        &is_ct_flags,
-        base.reusable_modules,
-        &curr_obs,
-        prev_obs,
-    );
+    let mut plan = observed::plan_observed_reuse(&items, &is_ct_flags, &curr_obs, prev_obs);
     let susp_summaries = suspend_summary::compute_program_suspend_summaries(modules);
     let prev_idx =
         incremental::PrevModuleIndex::new(base.prev_module, base.prev_source_map, base.prev_cert);
@@ -552,6 +548,12 @@ fn lower_program_with_observed_baseline(
         }
     }
 
+    incremental::close_reused_fn_suspends(
+        &pre_mono.module,
+        &pre.root_fn_ids,
+        &reused,
+        &mut seeded_fn_susp,
+    );
     let mut pre_parts = pre_mono.into_pre_parts();
     if !diags.is_empty() {
         return Err(diags);
@@ -596,7 +598,11 @@ fn lower_program_with_observed_baseline(
 
     let mut inferred_generic_mods: HashSet<usize> = HashSet::new();
     let mut wave_dirty: Vec<usize> = (0..fn_count)
-        .filter(|&i| !is_ct_flags[i] && matches!(plan.status[i], observed::FnReuseStatus::Dirty))
+        .filter(|&i| {
+            !is_ct_flags[i]
+                && items.fns[i].generics.is_empty()
+                && matches!(plan.status[i], observed::FnReuseStatus::Dirty)
+        })
         .collect();
     let mut wave_computed_records: HashMap<usize, FnObservedRecord> = HashMap::new();
     let mut total_phase_c_reinferred = 0usize;
@@ -776,8 +782,14 @@ fn lower_program_with_observed_baseline(
             let domain_deps =
                 domain_analysis.deps_for_fn(i, fdecl, &items, &types, may_susp, &susp_conds);
             let body_effects = wave_body_effects.get(&fn_id).cloned().unwrap_or_default();
-            let sig_fp =
-                observed::compute_fn_sig_fp(fdecl, meta, &ir_fn.sig, &pre_parts.module.tys);
+            let sig_fp = observed::compute_fn_sig_fp(
+                fdecl,
+                meta,
+                &items,
+                &types,
+                &ir_fn.sig,
+                &pre_parts.module.tys,
+            );
             let effect_fp = observed::compute_fn_effect_fp(
                 fdecl,
                 meta,
@@ -790,7 +802,7 @@ fn lower_program_with_observed_baseline(
             let domain_summary = domain_analysis.summary_for_fn(i);
             seeded_domain_summaries[i] = domain_summary.clone();
             seeded_body_effects.insert(fn_id, body_effects.clone());
-            if incremental::body_contains_suspend(&ir_fn.body) {
+            if may_susp || incremental::body_contains_suspend(&ir_fn.body) {
                 seeded_fn_susp[i] = true;
             }
 
@@ -827,12 +839,24 @@ fn lower_program_with_observed_baseline(
                         plan.status[cons],
                         observed::FnReuseStatus::TentativeReuse(_)
                     ) {
-                        plan.status[cons] = observed::FnReuseStatus::Dirty;
-                        seeded_domain_summaries[cons] = None;
-                        if let Some(cfid) = pre.root_fn_ids[cons] {
-                            seeded_body_effects.remove(&cfid);
+                        let members: &[usize] = if plan.scc_members[cons].is_empty() {
+                            std::slice::from_ref(&cons)
+                        } else {
+                            &plan.scc_members[cons]
+                        };
+                        for &member in members {
+                            if matches!(
+                                plan.status[member],
+                                observed::FnReuseStatus::TentativeReuse(_)
+                            ) {
+                                plan.status[member] = observed::FnReuseStatus::Dirty;
+                                seeded_domain_summaries[member] = None;
+                                if let Some(mfid) = pre.root_fn_ids[member] {
+                                    seeded_body_effects.remove(&mfid);
+                                }
+                                next_wave_dirty.push(member);
+                            }
                         }
-                        next_wave_dirty.push(cons);
                     }
                 }
             }
@@ -894,6 +918,8 @@ fn lower_program_with_observed_baseline(
                     }
                 } else {
                     plan.status[i] = observed::FnReuseStatus::Dirty;
+                    seeded_domain_summaries[i] = None;
+                    seeded_body_effects.remove(&curr_fn_id);
                     fallback_dirty.push(i);
                 }
             }
@@ -1012,6 +1038,70 @@ fn lower_program_with_observed_baseline(
         }
     }
 
+    // Compute exact domain + body effect summaries for any rare Phase D fallback roots.
+    let fallback_roots: Vec<(usize, FnId)> = pre
+        .root_fn_ids
+        .iter()
+        .enumerate()
+        .filter_map(|(i, id_opt)| {
+            let fn_id = (*id_opt)?;
+            if !wave_computed_records.contains_key(&i)
+                && !(reused[i] && prev_obs.fns.contains_key(&items.fns[i].name))
+                && thir[i].is_some()
+                && module.functions.get(fn_id.index()).is_some()
+            {
+                Some((i, fn_id))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let (fb_fn_may_susp, fb_fn_uncond_susp, fb_domain_analysis, fb_body_effects) =
+        if !fallback_roots.is_empty() {
+            let fb_fidxs: Vec<usize> = fallback_roots.iter().map(|&(i, _)| i).collect();
+            let fb_fn_ids: Vec<FnId> = fallback_roots.iter().map(|&(_, id)| id).collect();
+            let thir_uncond_susp =
+                infer::finalize::compute_thir_unconditional_dyn_suspend(&items, &types, &thir);
+            let fn_uncond_susp: Vec<bool> = items
+                .fns
+                .iter()
+                .enumerate()
+                .map(|(i, fdecl)| {
+                    seeded_fn_susp[i]
+                        || susp_summaries[fdecl.module.0 as usize].may_suspend(fdecl.ast)
+                        || thir_uncond_susp.get(i).copied().unwrap_or(false)
+                })
+                .collect();
+            let (thir_fn_may_susp, cl_may_susp) = infer::compute_may_suspend_for_cancel_with_seeds(
+                &items,
+                &types,
+                &thir,
+                &fn_uncond_susp,
+                Some(&reused),
+            );
+            let domain_analysis =
+                domain_borrow_deps::ProgramDomainBorrowAnalysis::compute_with_seeded_summaries(
+                    &items,
+                    &types,
+                    &thir,
+                    &susp_summaries,
+                    &fn_uncond_susp,
+                    &cl_may_susp,
+                    &fb_fidxs,
+                    &seeded_domain_summaries,
+                );
+            let body_effects =
+                observed::compute_body_effect_summaries(&module, &fb_fn_ids, &seeded_body_effects);
+            (
+                Some(thir_fn_may_susp),
+                Some(fn_uncond_susp),
+                Some(domain_analysis),
+                body_effects,
+            )
+        } else {
+            (None, None, None, HashMap::new())
+        };
+
     // Assemble the next `ObservedBaseline` incrementally in O(dirty + reused_meta):
     // reused functions retain their verified `sig_fp`, `effect_fp`, `domain_summary`, and
     // `body_effects`, refreshing only `spans` (in case a sibling/comment shifted offsets).
@@ -1032,22 +1122,33 @@ fn lower_program_with_observed_baseline(
             updated.deps = meta.deps.clone();
             updated.runtime_ast_fp = meta.runtime_ast_fp;
             next_fns.insert(fdecl.name.clone(), updated);
-        } else if let Some(ir_fn) = module.functions.get(fn_id.index()) {
-            // Fallback dirty fn lowered in Phase D: compute fresh record.
-            let body_effects =
-                observed::compute_body_effect_summaries(&module, &[fn_id], &seeded_body_effects)
-                    .remove(&fn_id)
-                    .unwrap_or_default();
+        } else if let Some(ref domain_analysis) = fb_domain_analysis
+            && thir[i].is_some()
+            && let Some(ir_fn) = module.functions.get(fn_id.index())
+        {
+            // Fallback dirty fn lowered in Phase D: compute exact record with full domain analysis.
+            let body_effects = fb_body_effects.get(&fn_id).cloned().unwrap_or_default();
             let mod_susp = &susp_summaries[fdecl.module.0 as usize];
-            let may_susp = seeded_fn_susp[i] || mod_susp.may_suspend(fdecl.ast);
-            let sig_fp = observed::compute_fn_sig_fp(fdecl, meta, &ir_fn.sig, &module.tys);
+            let may_susp = fb_fn_may_susp
+                .as_ref()
+                .and_then(|v| v.get(i).copied())
+                .unwrap_or(false)
+                || fb_fn_uncond_susp
+                    .as_ref()
+                    .and_then(|v| v.get(i).copied())
+                    .unwrap_or(false);
+            let susp_conds = observed::suspend_conditions_for_fn(fdecl, mod_susp);
+            let domain_deps =
+                domain_analysis.deps_for_fn(i, fdecl, &items, &types, may_susp, &susp_conds);
+            let sig_fp =
+                observed::compute_fn_sig_fp(fdecl, meta, &items, &types, &ir_fn.sig, &module.tys);
             let effect_fp = observed::compute_fn_effect_fp(
                 fdecl,
                 meta,
                 &types,
                 mod_susp,
                 may_susp,
-                &[],
+                &domain_deps,
                 &body_effects,
             );
             next_fns.insert(
@@ -1063,16 +1164,19 @@ fn lower_program_with_observed_baseline(
                     sig_fp,
                     effect_fp,
                     deps: meta.deps.clone(),
-                    domain_summary: None,
+                    domain_summary: domain_analysis.summary_for_fn(i),
                     body_effects,
                 },
             );
         }
+        // Fail-closed: if a fallback root had no THIR, omit it from `next_fns` so
+        // the next compilation treats it as Dirty rather than caching incomplete summaries.
     }
 
     let next_observed = ObservedBaseline {
         modules: curr_obs.modules,
         module_transitive_non_fn_fps: curr_obs.module_transitive_non_fn_fps,
+        module_transitive_text_fps: curr_obs.module_transitive_text_fps,
         fns: next_fns,
     };
 
