@@ -1,7 +1,7 @@
 // node multifile.mjs /path/to/zil-lsp [--fallback]
 // Default requires joint semantic verification. --fallback tests syntax-only isolation.
 import assert from 'node:assert/strict'
-import {renameSync} from 'node:fs'
+import {chmodSync, renameSync, statSync} from 'node:fs'
 import {setTimeout as delay} from 'node:timers/promises'
 import {withServer} from './lsp-client.mjs'
 
@@ -54,6 +54,52 @@ async function fallback() {
     await s.wait(() => latest(s, main)?.diagnostics[0]?.code === mismatch, 'restored single-file Verify')
     cases.push({name: 'standalone restoration', jobs: s.jobs, logs: s.logs})
   })
+}
+
+async function independentEntries() {
+  const files = {[main]: 'fn main() -> i32 { 1 }', [other]: disk[main], [model]: disk[model]}
+  await withServer(exe, files, async s => {
+    let revision = 0, start = 0
+    async function check(status, expected) {
+      revision++
+      for (const file of [main, other]) {
+        const job = await s.wait(() => s.jobs.find(j => j.kind === 'verify'
+          && j.revision === revision && j.path === s.path(file)), file + ' revision ' + revision)
+        assert.equal(job.status, file === main ? 'Success' : status)
+        if (job.status === 'InfraError') assert.equal(job.outcome, 'Failed(InfraError)')
+      }
+      await s.barrier()
+      const updates = s.published.slice(start).filter(p => p.file === model)
+      start = s.published.length
+      const visible = latest(s, model)
+      assert.equal(visible.version, status === 'Success' ? 8 : 7)
+      assert.deepEqual(visible.diagnostics.map(d => d.code), status === 'Success' ? [] : [mismatch])
+      if (expected !== undefined) assert.equal(updates.length, expected, 'revision ' + revision)
+    }
+    s.open(model, bad, 7)
+    await check('SafeReject')
+    s.open(main, files[main])
+    await check('SafeReject', 0)
+    s.close(main)
+    await check('SafeReject', 0)
+    if (process.platform === 'linux' && process.getuid() !== 0) {
+      const path = s.path(other), permissions = statSync(path).mode & 0o777
+      try {
+        chmodSync(path, 0)
+        s.watched(other, 2)
+        await check('InfraError', 0)
+        s.open(main, files[main])
+        await check('InfraError', 0)
+      } finally {
+        chmodSync(path, permissions)
+      }
+      s.watched(other, 2)
+      await check('SafeReject', 0)
+    }
+    s.change(model, 8, good)
+    await check('Success', 1)
+    cases.push({name: 'independent entry transitions', jobs: s.jobs, published: s.published})
+  }, [main, other])
 }
 
 async function diskErrors() {
@@ -227,6 +273,7 @@ try {
     await project([main], 'missing')
     await diskErrors()
     await project([main], 'closed')
+    await independentEntries()
   }
 } catch (e) {
   error = e.stack

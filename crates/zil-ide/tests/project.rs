@@ -240,3 +240,48 @@ fn opening_an_unchanged_disk_entry_keeps_dependency_errors_without_accepting_lat
     assert_eq!(fs::read_to_string(dep).unwrap(), GOOD);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn opening_a_candidate_invalidates_only_checks_that_observed_a_different_input() {
+    let dir = std::env::temp_dir().join(format!("zil-candidate-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let entry = dir.join("main.zil");
+    let other = dir.join("other.zil");
+    let dep = dir.join("model.zil");
+    let entry = entry.to_str().unwrap();
+    let other = other.to_str().unwrap();
+    let dep = dep.to_str().unwrap();
+    let wrong_type = "pub fn read() -> bool { true }";
+    for (disk, opened) in [
+        (None, GOOD),
+        (Some(wrong_type), GOOD),
+        (Some(wrong_type), wrong_type),
+    ] {
+        if let Some(text) = disk {
+            fs::write(dep, text).unwrap();
+        }
+        let mut ws = Workspace::default();
+        let mut session = EditorSession::new();
+        ws.open(entry, 1, MAIN).unwrap();
+        ws.open(other, 1, "fn main() -> i32 { false }").unwrap();
+        for path in [entry, other] {
+            let reply = ws.request_project(path).unwrap().run(&mut session);
+            assert_eq!(ws.finish(&reply), Outcome::Complete);
+            let batch = take(&mut ws);
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].path, path);
+            assert!(!batch[0].diagnostics.is_empty());
+        }
+        let late = ws.request_project(entry).unwrap().run(&mut session);
+        ws.open(dep, 7, opened).unwrap();
+        assert_eq!(ws.finish(&late), Outcome::Stale);
+        let updates = take(&mut ws);
+        assert_eq!(updates.len(), usize::from(disk != Some(opened)));
+        for update in updates {
+            assert_eq!(update.path, entry);
+            assert!(update.diagnostics.is_empty());
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

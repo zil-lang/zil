@@ -4,8 +4,9 @@ use crate::{
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use zil_base::{FileId, Fingerprint, Phase, ResultCategory, Span};
+use zil_base::{Fingerprint, Phase, ResultCategory, Span};
 use zil_driver::{
     CancellationToken, CompileOptions, DiagnosticCoverage, DiagnosticOutcome, SourceOrigin, Stage,
 };
@@ -114,10 +115,11 @@ pub struct Publication {
     pub diagnostics: Vec<Arc<EditorDiagnostic>>,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Eq, PartialEq)]
 struct ProjectStamp {
     snapshot: Fingerprint,
-    disk_entry: Option<Fingerprint>,
+    // Only disk bytes can certify an identical open. A missed lookup is also an input.
+    inputs: BTreeMap<PathBuf, Option<Fingerprint>>,
 }
 
 #[derive(Default)]
@@ -210,18 +212,32 @@ impl Publisher {
     pub(crate) fn invalidate(
         &mut self,
         invalidate_parse: impl Fn(&str) -> bool,
-        opened: Option<(&str, &str)>,
+        transition: Option<(&str, Option<&str>)>,
     ) {
         self.cancel_checks(&invalidate_parse);
+        let mut opened = None;
         self.contributions.retain(|(path, kind), contribution| {
             if *kind == CheckKind::Parse && !invalidate_parse(path) {
                 return true;
             }
+            if let (Some((file, text)), Some(stamp)) = (transition, &contribution.snapshot) {
+                let keep = match stamp.inputs.get(Path::new(file)) {
+                    Some(Some(old)) => text.is_some_and(|s| {
+                        old == opened.get_or_insert_with(|| Fingerprint::of(s.as_bytes()))
+                    }),
+                    Some(None) => false,
+                    None => path != file && !contribution.files.contains_key(file),
+                };
+                if keep {
+                    // Only the newly opened target needs a document version.
+                    if contribution.files.contains_key(file) {
+                        self.dirty.insert(file.to_owned());
+                    }
+                    return true;
+                }
+            }
             self.dirty.extend(contribution.files.keys().cloned());
-            // Rebind unchanged disk diagnostics to the new buffer without clearing its dependents.
-            matches!(opened, Some((entry, text)) if entry == path
-                && contribution.snapshot.and_then(|s| s.disk_entry)
-                    .is_some_and(|fp| fp == Fingerprint::of(text.as_bytes())))
+            false
         });
     }
 
@@ -367,10 +383,24 @@ impl Workspace {
         }
         let snapshot = response.report.project().map(|result| ProjectStamp {
             snapshot: result.snapshot_fingerprint,
-            disk_entry: result
-                .source(FileId(0))
-                .filter(|s| s.origin == SourceOrigin::Disk && s.display_path == req.owner.0)
-                .map(|s| s.fingerprint),
+            inputs: result
+                .sources
+                .values()
+                .filter(|s| s.origin != SourceOrigin::EmbeddedStd)
+                .map(|s| {
+                    (
+                        s.path.clone(),
+                        (s.origin == SourceOrigin::Disk).then_some(s.fingerprint),
+                    )
+                })
+                .chain(
+                    result
+                        .probed_missing_paths
+                        .iter()
+                        .cloned()
+                        .map(|p| (p, None)),
+                )
+                .collect(),
         });
         // A watcher may supersede a completed check before the next publish.
         if matches!(coverage, Coverage::ReportedFiles)

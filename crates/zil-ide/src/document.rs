@@ -282,7 +282,7 @@ impl Workspace {
         self.project.revision += 1;
         let document = Document::new(self.revision(), version, text.into());
         self.publisher
-            .invalidate(|parsed| parsed == path, Some((path, document.text())));
+            .invalidate(|parsed| parsed == path, Some((path, Some(document.text()))));
         Arc::make_mut(&mut self.project.documents).insert(path.into(), Arc::new(document));
         Ok(())
     }
@@ -341,7 +341,10 @@ impl Workspace {
         Arc::make_mut(&mut self.project.documents)
             .remove(path)
             .ok_or(EditError::NotOpen)?;
-        self.advance(|parsed| parsed == path);
+        let transition = (!self.project.documents.is_empty()).then_some((path, None));
+        self.project.revision += 1;
+        self.publisher
+            .invalidate(|parsed| parsed == path, transition);
         Ok(())
     }
 }
