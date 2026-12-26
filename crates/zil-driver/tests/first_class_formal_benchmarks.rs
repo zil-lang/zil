@@ -19,8 +19,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use zil_base::ResultCategory;
 use zil_driver::{
-    CompileOptions, NativeBackend, ObligationStatus, ProveCliOptions, ProveOptions, ProveVerdict,
-    SmtSolver, Stage, VerificationLevel, compile_path, prove_path, prove_source,
+    CompileOptions, FailureKind, NativeBackend, ObligationStatus, ProveCliOptions, ProveOptions,
+    ProveVerdict, SmtSolver, Stage, VerificationLevel, compile_path, prove_path, prove_source,
 };
 use zil_prove::{
     ComparatorError, DomainReadFootprint, LeanProofReceipt, StateVersionTracker, TrustLedger,
@@ -67,6 +67,59 @@ fn copy_dir_files(src: &Path, dst: &Path) {
             fs::copy(&path, &target).expect("copy file");
         }
     }
+}
+
+/// Fail-closed assertion that a negative/mutation benchmark was rejected by the
+/// specific expected obligation, phase, and genuine semantic `FailureKind`,
+/// NEVER by a solver crash (`SolverError`), missing tool (`ToolUnavailable`),
+/// parse/Layer-1 error, `Incomplete` verdict, or zero-obligation run.
+fn assert_genuine_rejection(
+    label: &str,
+    rep: &zil_driver::ProveReport,
+    expected_phases: &[&str],
+    expected_obligation_substrs: &[&str],
+    allowed_kinds: &[FailureKind],
+) {
+    let proved = rep.proved.as_ref().unwrap_or_else(|| {
+        panic!(
+            "mutation `{label}` must compile through Layer 1 so Layer 2 rejects the semantic property; diags={:?}",
+            rep.diagnostics
+        )
+    });
+    assert_eq!(
+        rep.verdict(),
+        Some(ProveVerdict::Failed),
+        "mutation `{label}` must reach ProveVerdict::Failed (got {:?}); failures={:?}, obligations={:?}",
+        rep.verdict(),
+        proved.trust_ledger.failures,
+        proved.trust_ledger.obligations
+    );
+    assert!(
+        !proved.trust_ledger.obligations.is_empty(),
+        "mutation `{label}` produced 0 obligations; cannot count as a genuine rejection"
+    );
+    assert!(
+        !proved.trust_ledger.has_tool_or_infra_failure(),
+        "mutation `{label}` encountered solver/tool failure (cannot pass as property refutation!): failures={:?}",
+        proved.trust_ledger.failures
+    );
+    let matched = proved.trust_ledger.failures.iter().any(|f| {
+        let phase_ok = expected_phases.iter().any(|p| f.phase == *p);
+        let ob_ok = expected_obligation_substrs
+            .iter()
+            .any(|s| f.obligation.contains(s));
+        let kind_ok = allowed_kinds.contains(&f.kind) && f.kind.is_genuine_property_rejection();
+        let ce_ok = f.kind != FailureKind::Counterexample
+            || f.counterexample
+                .as_deref()
+                .is_some_and(|ce| ce.trim_start().starts_with("sat"));
+        phase_ok && ob_ok && kind_ok && ce_ok
+    });
+    assert!(
+        matched,
+        "mutation `{label}` did NOT fail on expected obligation/phase/kind! expected phases={expected_phases:?}, obligations={expected_obligation_substrs:?}, kinds={allowed_kinds:?}; actual failures={:?}",
+        proved.trust_ledger.failures
+    );
 }
 
 // ============================================================================
@@ -797,6 +850,9 @@ fn run_zui_source_mutation(
     patched_dir: &Path,
     label: &str,
     rel_file: &str,
+    expected_phases: &[&str],
+    expected_obligations: &[&str],
+    allowed_kinds: &[FailureKind],
     mutate: impl FnOnce(&str) -> String,
 ) {
     let mdir = unique_temp_dir(&format!("zil_b3_mut_{label}"));
@@ -821,16 +877,12 @@ fn run_zui_source_mutation(
         ..ProveOptions::default()
     };
     let rep = prove_path(&mdir.join("main.zil"), &opts);
-    // Mutation must still pass Layer 1 so Layer 2 specifically rejects the semantic violation.
-    assert!(
-        rep.proved.is_some(),
-        "real source mutation `{label}` should compile through Layer 1 so Layer 2 rejects it; diags={:?}",
-        rep.diagnostics
-    );
-    assert!(
-        !rep.is_proved(),
-        "real `.zil`/`.zilp` source mutation `{label}` MUST BE REJECTED by Layer 2! verdict={:?}",
-        rep.verdict()
+    assert_genuine_rejection(
+        label,
+        &rep,
+        expected_phases,
+        expected_obligations,
+        allowed_kinds,
     );
     let _ = fs::remove_dir_all(&mdir);
 }
@@ -861,30 +913,19 @@ fn b3_real_zui_bug_detection_and_patched_strict_alethe_proof() {
 
     let raw_rep = prove_path(&unpatched_tmp.join("main.zil"), &strict_opts);
     let raw_proved = raw_rep.proved.as_ref().expect("unpatched ZUI report");
-    assert_eq!(
-        raw_rep.verdict(),
-        Some(ProveVerdict::Failed),
-        "unmodified ZUI MUST FAIL on the exact same L3 --strict obligation set!"
+    assert_genuine_rejection(
+        "b3_unpatched_prefix_overflow",
+        &raw_rep,
+        &["no-trap-arith"],
+        &["has_item_prefix_digits"],
+        &[FailureKind::Counterexample],
     );
-    let caught_prefix_overflow = raw_proved
-        .trust_ledger
-        .failures
-        .iter()
-        .any(|f| f.obligation.contains("has_item_prefix_digits") && f.phase == "no-trap-arith");
-    let caught_empty_catalog = raw_proved
-        .trust_ledger
-        .failures
-        .iter()
-        .any(|f| f.obligation.contains("return_ensures") && f.phase == "async-protocol");
-    assert!(
-        caught_prefix_overflow,
-        "L3 --strict MUST catch search.zil:54 `5 + digits.len()` overflow! failures={:?}",
-        raw_proved.trust_ledger.failures
-    );
-    assert!(
-        caught_empty_catalog,
-        "L3 --strict MUST catch search.zil empty-catalog missing completion via CFG `return_ensures`! failures={:?}",
-        raw_proved.trust_ledger.failures
+    assert_genuine_rejection(
+        "b3_unpatched_empty_catalog",
+        &raw_rep,
+        &["async-protocol"],
+        &["return_ensures"],
+        &[FailureKind::Counterexample],
     );
     let unpatched_loc = raw_proved.metrics.program_loc;
     assert!(
@@ -965,23 +1006,45 @@ fn b3_real_zui_bug_detection_and_patched_strict_alethe_proof() {
 
     // Part C1: Producer real `.zil` source mutations + defer delivery checks + scoped stability.
     // 1. Remove empty-catalog guard in `search.zil`
-    run_zui_source_mutation(&tmp, "no_empty_done", "search.zil", |s| {
-        s.replace(
-            "    if total == 0 {\n        var empty_batch: Vec<i64> = Vec.new();\n        if !on_chunk(gen, empty_batch, true) {\n            aborted = true;\n            return false;\n        }\n        return true;\n    }\n\n",
-            "",
-        )
-    });
+    run_zui_source_mutation(
+        &tmp,
+        "no_empty_done",
+        "search.zil",
+        &["async-protocol"],
+        &["return_ensures"],
+        &[FailureKind::Counterexample],
+        |s| {
+            s.replace(
+                "    if total == 0 {\n        var empty_batch: Vec<i64> = Vec.new();\n        if !on_chunk(gen, empty_batch, true) {\n            aborted = true;\n            return false;\n        }\n        return true;\n    }\n\n",
+                "",
+            )
+        },
+    );
     // 2. Wrong generation in `is_gen_active(gen + 1u64)` in `search.zil`
-    run_zui_source_mutation(&tmp, "wrong_gen_check", "search.zil", |s| {
-        s.replacen("is_gen_active(gen)", "is_gen_active(gen + 1u64)", 1)
-    });
+    run_zui_source_mutation(
+        &tmp,
+        "wrong_gen_check",
+        "search.zil",
+        &["async-protocol"],
+        &["after_on_chunk", "return_ensures"],
+        &[FailureKind::Counterexample],
+        |s| s.replacen("is_gen_active(gen)", "is_gen_active(gen + 1u64)", 1),
+    );
     // 3. Remove `if cursor < total` guard before `yield_now()` (allows cancel AFTER done=true!)
-    run_zui_source_mutation(&tmp, "cancel_after_done", "search.zil", |s| {
-        s.replace(
-            "        if cursor < total {\n            yield_now();",
-            "        if total >= 0 {\n            yield_now();",
-        )
-    });
+    run_zui_source_mutation(
+        &tmp,
+        "cancel_after_done",
+        "search.zil",
+        &["async-protocol"],
+        &["cancel_edge", "return_ensures"],
+        &[FailureKind::Counterexample],
+        |s| {
+            s.replace(
+                "        if cursor < total {\n            yield_now();",
+                "        if total >= 0 {\n            yield_now();",
+            )
+        },
+    );
     // 4a. Rogue extra `on_chunk` inside `defer { ... }` in real ZUI `search.zil`:
     //     Layer-1 async checker rejects suspending `dyn Fn` inside `defer` (`E-LOOP-CONTROL`).
     {
@@ -997,7 +1060,7 @@ fn b3_real_zui_bug_detection_and_patched_strict_alethe_proof() {
         fs::write(&sp, mutated).expect("write mutated search.zil");
         let rep = prove_path(&mdir.join("main.zil"), &strict_opts);
         assert!(
-            !rep.is_proved() && rep.diagnostics.iter().any(|d| d.code == "E-LOOP-CONTROL"),
+            rep.proved.is_none() && rep.diagnostics.iter().any(|d| d.code == "E-LOOP-CONTROL"),
             "suspending `on_chunk` in `defer` must be rejected by Layer 1 E-LOOP-CONTROL; diags={:?}",
             rep.diagnostics
         );
@@ -1054,41 +1117,54 @@ pub fn main() -> i64 {
             Some(sync_defer_zilp),
             &strict_opts,
         );
-        let proved = rep.proved.as_ref().unwrap_or_else(|| {
-            panic!(
-                "sync defer mutation should pass Layer 1; diags={:?}",
-                rep.diagnostics
-            )
-        });
-        assert!(
-            !rep.is_proved()
-                && proved.trust_ledger.failures.iter().any(|f| {
-                    f.phase == "async-protocol"
-                        && (f.obligation.contains("after_on_chunk")
-                            || f.obligation.contains("cancel_edge"))
-                }),
-            "Layer 2 MUST reject `with sync` `on_chunk` inside `defer`! failures={:?}",
-            proved.trust_ledger.failures
+        assert_genuine_rejection(
+            "b3_sync_defer_on_chunk",
+            &rep,
+            &["async-protocol"],
+            &["after_on_chunk", "cancel_edge"],
+            &[FailureKind::Counterexample],
         );
     }
     // 5. Corrupt inner loop element `batch.push(item.id)` -> `batch.push(0)` in `search.zil`
-    run_zui_source_mutation(&tmp, "corrupt_batch_push", "search.zil", |s| {
-        s.replace("batch.push(item.id);", "batch.push(0);")
-    });
+    run_zui_source_mutation(
+        &tmp,
+        "corrupt_batch_push",
+        "search.zil",
+        &["async-protocol"],
+        &["loop_inv_step", "return_ensures", "after_on_chunk"],
+        &[FailureKind::Counterexample],
+        |s| s.replace("batch.push(item.id);", "batch.push(0);"),
+    );
     // 6. Ignore rejected `on_chunk` return value in `search.zil`
-    run_zui_source_mutation(&tmp, "ignore_on_chunk_reject", "search.zil", |s| {
-        s.replace(
-            "        if !on_chunk(gen, batch, is_done) {\n            aborted = true;\n            return false;\n        }",
-            "        let _ = on_chunk(gen, batch, is_done);",
-        )
-    });
+    run_zui_source_mutation(
+        &tmp,
+        "ignore_on_chunk_reject",
+        "search.zil",
+        &["async-protocol"],
+        &["after_on_chunk", "return_ensures", "loop_inv_step"],
+        &[FailureKind::Counterexample],
+        |s| {
+            s.replace(
+                "        if !on_chunk(gen, batch, is_done) {\n            aborted = true;\n            return false;\n        }",
+                "        let _ = on_chunk(gen, batch, is_done);",
+            )
+        },
+    );
     // 7. Trivial `return false` producer in `search.zil`
-    run_zui_source_mutation(&tmp, "trivial_return_false", "search.zil", |s| {
-        s.replace(
-            "    if total == 0 {",
-            "    return false;\n    if total == 0 {",
-        )
-    });
+    run_zui_source_mutation(
+        &tmp,
+        "trivial_return_false",
+        "search.zil",
+        &["async-protocol"],
+        &["return_ensures"],
+        &[FailureKind::Counterexample],
+        |s| {
+            s.replace(
+                "    if total == 0 {",
+                "    return false;\n    if total == 0 {",
+            )
+        },
+    );
 
     // Scoped 2-Step Domain Stability check: unrelated `stable` and same-leaf `stable other.items`
     // must both be rejected; matching `stable catalog.items` accepted.
@@ -1144,67 +1220,143 @@ fn b3_real_zui_consumer_and_protocol_source_mutations() {
     let tmp = prepare_patched_zui_dir("zil_b3_mut_consumer_proto");
 
     // 8. Consumer `apply_search_update` swallows all chunks (`return true`) in `event_loop.zil`
-    run_zui_source_mutation(&tmp, "consumer_swallows_chunks", "event_loop.zil", |s| {
-        s.replace(
-            "        if self.closing || gen != self.query_gen {",
-            "        return true;\n        if self.closing || gen != self.query_gen {",
-        )
-    });
+    run_zui_source_mutation(
+        &tmp,
+        "consumer_swallows_chunks",
+        "event_loop.zil",
+        &["L3-smt"],
+        &["apply_search_update"],
+        &[FailureKind::Counterexample],
+        |s| {
+            s.replace(
+                "        if self.closing || gen != self.query_gen {",
+                "        return true;\n        if self.closing || gen != self.query_gen {",
+            )
+        },
+    );
     // 9. Consumer `apply_search_update` pushes wrong item `self.matches.push(0)` in `event_loop.zil`
-    run_zui_source_mutation(&tmp, "consumer_corrupt_push", "event_loop.zil", |s| {
-        s.replace("self.matches.push(id);", "self.matches.push(0);")
-    });
+    run_zui_source_mutation(
+        &tmp,
+        "consumer_corrupt_push",
+        "event_loop.zil",
+        &["L3-smt"],
+        &["apply_search_update"],
+        &[FailureKind::Counterexample],
+        |s| s.replace("self.matches.push(id);", "self.matches.push(0);"),
+    );
     // 10. Consumer `apply_search_update` omits `if done { self.searching = false; }` in `event_loop.zil`
-    run_zui_source_mutation(&tmp, "consumer_no_clear_searching", "event_loop.zil", |s| {
-        s.replace(
-            "        if done {\n            self.searching = false;\n        }",
-            "",
-        )
-    });
+    run_zui_source_mutation(
+        &tmp,
+        "consumer_no_clear_searching",
+        "event_loop.zil",
+        &["L3-smt"],
+        &["apply_search_update"],
+        &[FailureKind::Counterexample],
+        |s| {
+            s.replace(
+                "        if done {\n            self.searching = false;\n        }",
+                "",
+            )
+        },
+    );
     // 11. Consumer `apply_search_update` omits `self.stale_discarded += 1;` on rejection!
-    run_zui_source_mutation(&tmp, "consumer_no_stale_counter", "event_loop.zil", |s| {
-        s.replace("            self.stale_discarded += 1;\n", "")
-    });
+    run_zui_source_mutation(
+        &tmp,
+        "consumer_no_stale_counter",
+        "event_loop.zil",
+        &["L3-smt"],
+        &["apply_search_update"],
+        &[FailureKind::Counterexample],
+        |s| s.replace("            self.stale_discarded += 1;\n", ""),
+    );
     // 12. Protocol observer mutation: `assert g == gen` -> `assert false` in `search.zilp`
-    run_zui_source_mutation(&tmp, "protocol_assert_false", "search.zilp", |s| {
-        s.replace("assert g == gen", "assert false")
-    });
+    run_zui_source_mutation(
+        &tmp,
+        "protocol_assert_false",
+        "search.zilp",
+        &["protocol-audit", "async-protocol"],
+        &["protocol::", "after_on_chunk"],
+        &[FailureKind::VacuousPremise, FailureKind::Counterexample],
+        |s| s.replace("assert g == gen", "assert false"),
+    );
     // 13. Consumer flips `gen != self.query_gen` -> `gen == self.query_gen`
-    run_zui_source_mutation(&tmp, "consumer_gen_eq_flip", "event_loop.zil", |s| {
-        s.replace("gen != self.query_gen", "gen == self.query_gen")
-    });
+    run_zui_source_mutation(
+        &tmp,
+        "consumer_gen_eq_flip",
+        "event_loop.zil",
+        &["L3-smt"],
+        &["apply_search_update"],
+        &[FailureKind::Counterexample],
+        |s| s.replace("gen != self.query_gen", "gen == self.query_gen"),
+    );
     // 14. Consumer duplicates every item (`self.matches.push(id);` twice)
-    run_zui_source_mutation(&tmp, "consumer_double_push", "event_loop.zil", |s| {
-        s.replace(
-            "self.matches.push(id);",
-            "self.matches.push(id);\n            self.matches.push(id);",
-        )
-    });
+    run_zui_source_mutation(
+        &tmp,
+        "consumer_double_push",
+        "event_loop.zil",
+        &["L3-smt"],
+        &["apply_search_update"],
+        &[FailureKind::Counterexample],
+        |s| {
+            s.replace(
+                "self.matches.push(id);",
+                "self.matches.push(id);\n            self.matches.push(id);",
+            )
+        },
+    );
     // 15. Consumer contract mutated to `ensures false`
-    run_zui_source_mutation(&tmp, "consumer_ensures_false", "event_loop.zilp", |s| {
-        s.replace(
-            "ensures result == old(self.is_gen_active(gen))",
-            "ensures false",
-        )
-    });
+    run_zui_source_mutation(
+        &tmp,
+        "consumer_ensures_false",
+        "event_loop.zilp",
+        &["L3-smt"],
+        &["apply_search_update"],
+        &[FailureKind::Counterexample],
+        |s| {
+            s.replace(
+                "ensures result == old(self.is_gen_active(gen))",
+                "ensures false",
+            )
+        },
+    );
     // 16. Protocol `ensures success == finished` mutated to `ensures false`
-    run_zui_source_mutation(&tmp, "protocol_ensures_false", "search.zilp", |s| {
-        s.replace("ensures success == finished", "ensures false")
-    });
+    run_zui_source_mutation(
+        &tmp,
+        "protocol_ensures_false",
+        "search.zilp",
+        &["protocol-audit", "async-protocol"],
+        &["protocol::", "return_ensures"],
+        &[FailureKind::VacuousPremise, FailureKind::Counterexample],
+        |s| s.replace("ensures success == finished", "ensures false"),
+    );
     // 17. Protocol `delivered = delivered ++ xs` mutated to `delivered = delivered`
-    run_zui_source_mutation(&tmp, "protocol_delivered_noop", "search.zilp", |s| {
-        s.replace("delivered = delivered ++ xs", "delivered = delivered")
-    });
+    run_zui_source_mutation(
+        &tmp,
+        "protocol_delivered_noop",
+        "search.zilp",
+        &["async-protocol"],
+        &["loop_inv_step", "return_ensures"],
+        &[FailureKind::Counterexample],
+        |s| s.replace("delivered = delivered ++ xs", "delivered = delivered"),
+    );
     // 18. Protocol has contradictory `assert g == gen` AND `assert g != gen`
-    run_zui_source_mutation(&tmp, "protocol_contradictory_asserts", "search.zilp", |s| {
-        s.replace(
-            "assert g == gen",
-            "assert g == gen\n        assert g != gen",
-        )
-    });
+    run_zui_source_mutation(
+        &tmp,
+        "protocol_contradictory_asserts",
+        "search.zilp",
+        &["protocol-audit", "async-protocol"],
+        &["protocol::", "after_on_chunk"],
+        &[FailureKind::VacuousPremise, FailureKind::Counterexample],
+        |s| {
+            s.replace(
+                "assert g == gen",
+                "assert g == gen\n        assert g != gen",
+            )
+        },
+    );
 
     println!(
-        "[B3-C2] ALL 11 consumer & protocol real .zil/.zilp source mutations (8..18) REJECTED!"
+        "[B3-C2] ALL 11 consumer & protocol real .zil/.zilp source mutations (8..18) REJECTED with target obligation + genuine FailureKind!"
     );
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -1296,9 +1448,12 @@ pub fn main() -> i64 {
         "        } else {\n            #ghost consume self.perm\n        }",
         "        }",
     );
-    assert!(
-        !prove_source("b4_single_branch", &single_branch, None, &opts).is_proved(),
-        "single-branch consume MUST be rejected as leak on else path!"
+    assert_genuine_rejection(
+        "b4_single_branch",
+        &prove_source("b4_single_branch", &single_branch, None, &opts),
+        &["unsafe-drop"],
+        &["drop_linear::"],
+        &[FailureKind::ContractViolation],
     );
 
     // Mutation 2: Early return before consume -> REJECTED.
@@ -1306,9 +1461,12 @@ pub fn main() -> i64 {
         "        if flag {\n            #ghost consume self.perm\n        } else {\n            #ghost consume self.perm\n        }",
         "        if flag {\n            return -1i32;\n        }\n        #ghost consume self.perm",
     );
-    assert!(
-        !prove_source("b4_early_ret", &early_ret, None, &opts).is_proved(),
-        "early return before linear ghost consume MUST be rejected!"
+    assert_genuine_rejection(
+        "b4_early_ret",
+        &prove_source("b4_early_ret", &early_ret, None, &opts),
+        &["unsafe-drop"],
+        &["drop_linear::"],
+        &[FailureKind::ContractViolation],
     );
 
     // Mutation 3: Double-consume -> REJECTED.
@@ -1316,23 +1474,32 @@ pub fn main() -> i64 {
         "        if flag {\n            #ghost consume self.perm\n        } else {\n            #ghost consume self.perm\n        }",
         "        #ghost consume self.perm\n        #ghost consume self.perm",
     );
-    assert!(
-        !prove_source("b4_double_close", &double_close, None, &opts).is_proved(),
-        "double-consume MUST be rejected!"
+    assert_genuine_rejection(
+        "b4_double_close",
+        &prove_source("b4_double_close", &double_close, None, &opts),
+        &["unsafe-drop"],
+        &["drop_linear::"],
+        &[FailureKind::ContractViolation],
     );
 
     // Mutation 4: Unconditional leak -> REJECTED.
     let leak_src = valid_src.replace("#ghost consume self.perm", "");
-    assert!(
-        !prove_source("b4_leak", &leak_src, None, &opts).is_proved(),
-        "unconditional linear ghost leak MUST be rejected!"
+    assert_genuine_rejection(
+        "b4_leak",
+        &prove_source("b4_leak", &leak_src, None, &opts),
+        &["unsafe-drop"],
+        &["drop_linear::"],
+        &[FailureKind::ContractViolation],
     );
 
     // Mutation 5: Missing `has_nul(buf)` precondition -> REJECTED.
     let missing_nul = valid_src.replace("has_nul(buf) && ", "");
-    assert!(
-        !prove_source("b4_missing_nul", &missing_nul, None, &opts).is_proved(),
-        "missing has_nul(buf) precondition MUST be rejected!"
+    assert_genuine_rejection(
+        "b4_missing_nul",
+        &prove_source("b4_missing_nul", &missing_nul, None, &opts),
+        &["unsafe-ffi"],
+        &["ffi_nul::", "ffi_pre::", "open_c_path"],
+        &[FailureKind::ContractViolation, FailureKind::Counterexample],
     );
 
     // Mutation 6: FFI wrapper claiming `ensures false` -> REJECTED.
@@ -1340,12 +1507,15 @@ pub fn main() -> i64 {
         "#spec open_c_path {\n    requires has_nul(buf) && raw_buf_valid(buf, len) && len > 0\n    ensures result >= -1\n}",
         "#spec open_c_path {\n    requires has_nul(buf) && raw_buf_valid(buf, len) && len > 0\n    ensures false\n}",
     );
-    assert!(
-        !prove_source("b4_ensures_false", &ensures_false, None, &opts).is_proved(),
-        "FFI wrapper claiming `ensures false` MUST be rejected!"
+    assert_genuine_rejection(
+        "b4_ensures_false",
+        &prove_source("b4_ensures_false", &ensures_false, None, &opts),
+        &["unsafe-ffi"],
+        &["open_c_path"],
+        &[FailureKind::Counterexample, FailureKind::ContractViolation],
     );
 
-    // Mutation 7: FFI wrapper with NO `#spec` -> Incomplete (never clean).
+    // Mutation 7: FFI wrapper with NO `#spec` -> Incomplete (never clean, zero solver crashes).
     let no_ffi_spec = valid_src.replace(
         "#spec open_c_path {\n    requires has_nul(buf) && raw_buf_valid(buf, len) && len > 0\n    ensures result >= -1\n}",
         "",
@@ -1357,6 +1527,7 @@ pub fn main() -> i64 {
         Some(ProveVerdict::Incomplete),
         "unannotated FFI function MUST produce Incomplete verdict (NEVER clean!)"
     );
+    assert!(!unspec_mod.trust_ledger.has_tool_or_infra_failure());
     assert!(!rep_unspec.is_proved());
     assert!(!unspec_mod.trust_ledger.is_clean());
     assert!(unspec_mod.metrics.unproved_obligations >= 1);
@@ -1366,9 +1537,12 @@ pub fn main() -> i64 {
         "#spec c_open_stub {\n    requires has_nul(p)\n    ensures result >= -1\n}",
         "#spec c_open_stub {\n    requires has_nul(p)\n    ensures false\n}",
     );
-    assert!(
-        !prove_source("b4_bad_extern_spec", &bad_extern_spec, None, &opts).is_proved(),
-        "inconsistent extern FFI assumption (`ensures false`) MUST be rejected!"
+    assert_genuine_rejection(
+        "b4_bad_extern_spec",
+        &prove_source("b4_bad_extern_spec", &bad_extern_spec, None, &opts),
+        &["unsafe-ffi"],
+        &["ffi_assumption::c_open_stub"],
+        &[FailureKind::VacuousPremise, FailureKind::ContractViolation],
     );
 
     // Bonus: `defer { #ghost consume self.perm }` settles across early return cleanly.
@@ -1806,58 +1980,82 @@ fn b7_reusable_async_paged_stream_zero_adapter_loc() {
         proved.trust_ledger.smt_checked_proofs.len()
     );
 
-    let mutations: [(&str, bool, &str, &str); 8] = [
+    let mutations: [(&str, bool, &str, &str, &[&str], &[&str], &[FailureKind]); 8] = [
         (
             "wrong_stream_id",
             false,
             "is_stream_open(stream_id)",
             "is_stream_open(stream_id + 1u64)",
+            &["async-protocol"],
+            &["after_emit_page", "return_ensures"],
+            &[FailureKind::Counterexample],
         ),
         (
             "missing_empty_eof",
             false,
             "    if count == 0 {\n        var empty_page: Vec<i64> = Vec.new();\n        if !emit_page(stream_id, empty_page, true) {\n            stopped = true;\n            return false;\n        }\n        return true;\n    }\n",
             "",
+            &["async-protocol"],
+            &["return_ensures"],
+            &[FailureKind::Counterexample],
         ),
         (
             "cancel_after_eof",
             false,
             "        if pos < count {\n            yield_now();",
             "        if count >= 0 {\n            yield_now();",
+            &["async-protocol"],
+            &["cancel_edge", "return_ensures"],
+            &[FailureKind::Counterexample],
         ),
         (
             "protocol_received_noop",
             true,
             "received = received ++ pg",
             "received = received",
+            &["async-protocol"],
+            &["loop_inv_step", "return_ensures"],
+            &[FailureKind::Counterexample],
         ),
         (
             "protocol_ensures_false",
             true,
             "ensures ok_done == closed",
             "ensures false",
+            &["protocol-audit", "async-protocol"],
+            &["protocol::", "return_ensures"],
+            &[FailureKind::VacuousPremise, FailureKind::Counterexample],
         ),
         (
             "sink_double_push",
             false,
             "self.collected.push(val);",
             "self.collected.push(val);\n            self.collected.push(val);",
+            &["L3-smt"],
+            &["accept_page"],
+            &[FailureKind::Counterexample],
         ),
         (
             "sink_flip_sid_cmp",
             false,
             "sid != self.active_stream",
             "sid == self.active_stream",
+            &["L3-smt"],
+            &["accept_page"],
+            &[FailureKind::Counterexample],
         ),
         (
             "sink_missing_stale_counter",
             false,
             "            self.stale_dropped += 1;\n",
             "",
+            &["L3-smt"],
+            &["accept_page"],
+            &[FailureKind::Counterexample],
         ),
     ];
 
-    for (label, mutate_zilp, from, to) in mutations {
+    for (label, mutate_zilp, from, to, phases, obligations, kinds) in mutations {
         let (zil, zilp) = if mutate_zilp {
             let m = PAGED_STREAM_ZILP.replacen(from, to, 1);
             assert_ne!(m, PAGED_STREAM_ZILP, "B7 mutation `{label}` must apply");
@@ -1868,20 +2066,11 @@ fn b7_reusable_async_paged_stream_zero_adapter_loc() {
             (m, PAGED_STREAM_ZILP.to_owned())
         };
         let mrep = prove_source(&format!("b7_mut_{label}"), &zil, Some(&zilp), &strict_opts);
-        assert!(
-            mrep.proved.is_some(),
-            "B7 mutation `{label}` should pass Layer 1; diags={:?}",
-            mrep.diagnostics
-        );
-        assert!(
-            !mrep.is_proved(),
-            "B7 PagedStream mutation `{label}` MUST be REJECTED! verdict={:?}",
-            mrep.verdict()
-        );
+        assert_genuine_rejection(label, &mrep, phases, obligations, kinds);
     }
 
     println!(
-        "[B7] Reusable async `PagedStream` PROVED (L3 --strict semantic Alethe, alethe_checked={}, verifier_adapter_loc=0) + ALL 8 real source mutations REJECTED!",
+        "[B7] Reusable async `PagedStream` PROVED (L3 --strict semantic Alethe, alethe_checked={}) + ALL 8 real source mutations REJECTED with target obligation + genuine FailureKind!",
         proved.trust_ledger.smt_checked_proofs.len()
     );
 }
@@ -1962,10 +2151,12 @@ pub fn main() -> i64 { return 0; }
     );
     assert_ne!(count_mut, count_zil);
     let rep_a_mut = prove_source("b8a_count_mut", &count_mut, Some(count_zilp), &strict_opts);
-    assert!(
-        rep_a_mut.proved.is_some() && !rep_a_mut.is_proved(),
-        "B8a mutation omitting empty emit_page MUST be REJECTED! verdict={:?}",
-        rep_a_mut.verdict()
+    assert_genuine_rejection(
+        "b8a_count_mut",
+        &rep_a_mut,
+        &["async-protocol"],
+        &["return_ensures"],
+        &[FailureKind::Counterexample],
     );
 
     // --- B8b: Request-Response protocol (`RequestResponse`: 2 distinct handlers) ---
@@ -2029,29 +2220,33 @@ pub fn main() -> i64 { return 0; }
         "B8b RequestResponse MUST PROVE under --strict Alethe! failures={:?}",
         proved_b.trust_ledger.failures
     );
-    let rpc_mutations: [(&str, &str, &str); 4] = [
+    let rpc_mutations: [(&str, &str, &str, &[&str]); 4] = [
         (
             "double_response",
             "    return true;",
             "    let _ = send_resp(req_id, 200);\n    return true;",
+            &["after_send_resp", "return_ensures"],
         ),
         (
             "wrong_resp_id",
             "send_resp(req_id, 200)",
             "send_resp(req_id + 1u64, 200)",
+            &["after_send_resp"],
         ),
         (
             "missing_response_returns_true",
             "    if !send_resp(req_id, 200) {\n        return false;\n    }\n",
             "",
+            &["return_ensures"],
         ),
         (
             "resp_before_req",
             "    if !send_req(req_id) {",
             "    let _ = send_resp(req_id, 200);\n    if !send_req(req_id) {",
+            &["after_send_resp"],
         ),
     ];
-    for (label, from, to) in rpc_mutations {
+    for (label, from, to, obligations) in rpc_mutations {
         let m = rpc_zil.replacen(from, to, 1);
         assert_ne!(m, rpc_zil, "B8b mutation `{label}` must apply");
         let mr = prove_source(
@@ -2060,10 +2255,12 @@ pub fn main() -> i64 { return 0; }
             Some(rpc_zilp),
             &strict_opts,
         );
-        assert!(
-            mr.proved.is_some() && !mr.is_proved(),
-            "B8b RequestResponse mutation `{label}` MUST be REJECTED! verdict={:?}",
-            mr.verdict()
+        assert_genuine_rejection(
+            label,
+            &mr,
+            &["async-protocol"],
+            obligations,
+            &[FailureKind::Counterexample],
         );
     }
 
@@ -2125,25 +2322,33 @@ pub fn main() -> i64 { return 0; }
         "B8c OpenUseClose MUST PROVE under --strict Alethe! failures={:?}",
         proved_c.trust_ledger.failures
     );
-    let res_mutations: [(&str, &str, &str); 4] = [
+    let res_mutations: [(&str, &str, &str, &[&str]); 4] = [
         (
             "use_before_open",
             "    if !open_res() {",
             "    let _ = use_res();\n    if !open_res() {",
+            &["after_use_res"],
         ),
-        ("missing_close", "    let _ = close_res();\n", ""),
+        (
+            "missing_close",
+            "    let _ = close_res();\n",
+            "",
+            &["return_ensures"],
+        ),
         (
             "double_close",
             "    let _ = close_res();",
             "    let _ = close_res();\n    let _ = close_res();",
+            &["after_close_res"],
         ),
         (
             "use_after_close",
             "    let _ = close_res();",
             "    let _ = close_res();\n    let _ = use_res();",
+            &["after_use_res"],
         ),
     ];
-    for (label, from, to) in res_mutations {
+    for (label, from, to, obligations) in res_mutations {
         let m = res_zil.replacen(from, to, 1);
         assert_ne!(m, res_zil, "B8c mutation `{label}` must apply");
         let mr = prove_source(
@@ -2152,15 +2357,17 @@ pub fn main() -> i64 { return 0; }
             Some(res_zilp),
             &strict_opts,
         );
-        assert!(
-            mr.proved.is_some() && !mr.is_proved(),
-            "B8c OpenUseClose mutation `{label}` MUST be REJECTED! verdict={:?}",
-            mr.verdict()
+        assert_genuine_rejection(
+            label,
+            &mr,
+            &["async-protocol"],
+            obligations,
+            &[FailureKind::Counterexample],
         );
     }
 
     println!(
-        "[B8] 3 structurally distinct protocols PROVED under --strict Alethe with ZERO adapter LOC: CountPages ({} VCs), RequestResponse ({} VCs), OpenUseClose ({} VCs) + ALL 9 mutations REJECTED!",
+        "[B8] 3 structurally distinct protocols PROVED under --strict Alethe: CountPages ({} VCs), RequestResponse ({} VCs), OpenUseClose ({} VCs) + ALL 9 mutations REJECTED with target obligation + genuine FailureKind!",
         proved_a.trust_ledger.smt_checked_proofs.len(),
         proved_b.trust_ledger.smt_checked_proofs.len(),
         proved_c.trust_ledger.smt_checked_proofs.len(),

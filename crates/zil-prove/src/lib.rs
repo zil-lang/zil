@@ -44,8 +44,9 @@ pub use lean_comparator::{
     run_lean_verifier_with_bin_and_cache, run_lean_verifier_with_cache, verify_lean_receipt,
 };
 pub use ledger::{
-    AxiomEntry, FailureRecord, ObligationEntry, ObligationStatus, ProofRecord, ProveMetrics,
-    ProveVerdict, StabilityAssumption, TrustLedger, UnsafeObligationRecord, VerificationLevel,
+    AxiomEntry, FailureKind, FailureRecord, ObligationEntry, ObligationStatus, ProofRecord,
+    ProveMetrics, ProveVerdict, StabilityAssumption, TrustLedger, UnsafeObligationRecord,
+    VerificationLevel,
 };
 pub use protocol::{
     DomainReadFootprint, ProtocolCheckOptions, check_domain_stability,
@@ -250,6 +251,7 @@ pub fn prove_program_with_cache(
                         ledger.failures.push(FailureRecord {
                             obligation: format!("spec_ir::{mod_label}"),
                             phase: "spec-lower".to_owned(),
+                            kind: FailureKind::SpecOrInputError,
                             reason: e.message,
                             counterexample: None,
                         });
@@ -270,6 +272,7 @@ pub fn prove_program_with_cache(
             ledger.failures.push(FailureRecord {
                 obligation: format!("spec_fidelity::{mod_label}"),
                 phase: "spec-fidelity".to_owned(),
+                kind: FailureKind::SpecOrInputError,
                 reason: e.message,
                 counterexample: None,
             });
@@ -291,6 +294,7 @@ pub fn prove_program_with_cache(
         ledger.failures.push(FailureRecord {
             obligation: ob,
             phase: "spec-lower".to_owned(),
+            kind: FailureKind::SpecOrInputError,
             reason: reason.clone(),
             counterexample: None,
         });
@@ -384,6 +388,7 @@ pub fn prove_program_with_cache(
                 ledger.failures.push(FailureRecord {
                     obligation: format!("lean_export::{module_name}"),
                     phase: "lean-export".to_owned(),
+                    kind: FailureKind::SpecOrInputError,
                     reason: e,
                     counterexample: None,
                 });
@@ -469,6 +474,11 @@ pub fn prove_program_with_cache(
                     });
                 }
                 Err(err) => {
+                    let kind = match &err {
+                        ComparatorError::LeanBinaryNotFound { .. } => FailureKind::ToolUnavailable,
+                        ComparatorError::NonZeroExit { .. } => FailureKind::SolverError,
+                        _ => FailureKind::ProofCheckRejected,
+                    };
                     ledger.record_obligation(
                         format!("lean::{}", thm.name),
                         "lean4-comparator",
@@ -479,6 +489,7 @@ pub fn prove_program_with_cache(
                     ledger.failures.push(FailureRecord {
                         obligation: format!("lean::{}", thm.name),
                         phase: "lean4-comparator".to_owned(),
+                        kind,
                         reason: err.to_string(),
                         counterexample: None,
                     });

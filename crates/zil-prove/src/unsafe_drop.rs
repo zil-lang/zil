@@ -23,7 +23,8 @@
 //!        assumptions + return type bounds (unconditionally rejecting `ensures false`!).
 
 use crate::ledger::{
-    AxiomEntry, FailureRecord, ObligationStatus, ProofRecord, TrustLedger, UnsafeObligationRecord,
+    AxiomEntry, FailureKind, FailureRecord, ObligationStatus, ProofRecord, TrustLedger,
+    UnsafeObligationRecord,
 };
 use crate::reuse::{
     LemmaDepSummary, ObservedProofGoal, OwnerDependencySlice, ProofGoalKey, ProofOrigin,
@@ -650,6 +651,7 @@ fn verify_method_linear_settlement(
             ledger.failures.push(FailureRecord {
                 obligation: format!("drop_linear::{}", func.name),
                 phase: "unsafe-drop".to_owned(),
+                kind: FailureKind::ContractViolation,
                 reason: msg,
                 counterexample: None,
             });
@@ -823,6 +825,7 @@ fn audit_extern_ffi_assumptions(
             ledger.failures.push(FailureRecord {
                 obligation: format!("ffi_assumption::{target}"),
                 phase: "unsafe-ffi".to_owned(),
+                kind: FailureKind::ContractViolation,
                 reason,
                 counterexample: None,
             });
@@ -856,6 +859,7 @@ fn audit_extern_ffi_assumptions(
             ledger.failures.push(FailureRecord {
                 obligation: format!("ffi_assumption::{target}"),
                 phase: "unsafe-ffi".to_owned(),
+                kind: FailureKind::ContractViolation,
                 reason,
                 counterexample: None,
             });
@@ -943,6 +947,7 @@ fn audit_extern_ffi_assumptions(
             ledger.failures.push(FailureRecord {
                 obligation: format!("ffi_assumption::{target}"),
                 phase: "unsafe-ffi".to_owned(),
+                kind: FailureKind::ContractViolation,
                 reason,
                 counterexample: None,
             });
@@ -995,6 +1000,7 @@ fn audit_extern_ffi_assumptions(
             Some(stats),
         );
         if sat_res.vacuity == VacuityStatus::Vacuous || sat_res.error.is_some() {
+            let fkind = sat_res.failure_kind();
             let reason = sat_res.error.unwrap_or_else(|| {
                 format!(
                     "inconsistent `extern \"C\"` FFI specification for `{target}`: `requires ∧ ensures` is unsatisfiable"
@@ -1010,6 +1016,7 @@ fn audit_extern_ffi_assumptions(
             ledger.failures.push(FailureRecord {
                 obligation: format!("ffi_assumption::{target}"),
                 phase: "unsafe-ffi".to_owned(),
+                kind: fkind,
                 reason,
                 counterexample: None,
             });
@@ -1149,6 +1156,7 @@ fn verify_ffi_and_raw_buf_obligations(
         ledger.failures.push(FailureRecord {
             obligation: format!("ffi_nul::{}", func.name),
             phase: "unsafe-ffi".to_owned(),
+            kind: FailureKind::ContractViolation,
             reason,
             counterexample: None,
         });
@@ -1209,6 +1217,7 @@ fn verify_ffi_and_raw_buf_obligations(
                 ledger.failures.push(FailureRecord {
                     obligation: ob,
                     phase: "unsafe-ffi".to_owned(),
+                    kind: FailureKind::ContractViolation,
                     reason,
                     counterexample: None,
                 });
@@ -1361,6 +1370,7 @@ fn verify_ffi_and_raw_buf_obligations(
                                 ledger.failures.push(FailureRecord {
                                     obligation: ob,
                                     phase: "unsafe-ffi".to_owned(),
+                                    kind: FailureKind::ContractViolation,
                                     reason,
                                     counterexample: None,
                                 });
@@ -1442,6 +1452,7 @@ fn verify_ffi_and_raw_buf_obligations(
                         });
                         if !pre_proved {
                             *all_ok = false;
+                            let fkind = res.failure_kind();
                             let reason = res.error.unwrap_or_else(|| {
                                 format!(
                                     "call site #{site_id} in `{}` does not establish precondition #{ri} of extern FFI `{sym}` with actual args {:?}",
@@ -1464,6 +1475,7 @@ fn verify_ffi_and_raw_buf_obligations(
                             ledger.failures.push(FailureRecord {
                                 obligation: vc.name,
                                 phase: "unsafe-ffi".to_owned(),
+                                kind: fkind,
                                 reason,
                                 counterexample: res.counterexample,
                             });
@@ -1513,6 +1525,7 @@ fn verify_ffi_and_raw_buf_obligations(
                                 ledger.failures.push(FailureRecord {
                                     obligation: ob,
                                     phase: "unsafe-ffi".to_owned(),
+                                    kind: FailureKind::ContractViolation,
                                     reason,
                                     counterexample: None,
                                 });
@@ -1735,6 +1748,7 @@ fn verify_ffi_and_raw_buf_obligations(
                             ledger.failures.push(FailureRecord {
                                 obligation: ob,
                                 phase: "unsafe-ffi".to_owned(),
+                                kind: FailureKind::ContractViolation,
                                 reason,
                                 counterexample: None,
                             });
@@ -1848,6 +1862,7 @@ fn verify_ffi_and_raw_buf_obligations(
                         } else {
                             ObligationStatus::Failed
                         };
+                        let fkind = res.failure_kind();
                         let reason = res.error.unwrap_or_else(|| {
                             format!(
                                 "unsafe/FFI postcondition #{ei} of `{}` failed SMT check on return path bb{bi} (ret = {ret_smt})",
@@ -1864,6 +1879,7 @@ fn verify_ffi_and_raw_buf_obligations(
                         ledger.failures.push(FailureRecord {
                             obligation: vc.name,
                             phase: "unsafe-ffi".to_owned(),
+                            kind: fkind,
                             reason: reason.clone(),
                             counterexample: res.counterexample,
                         });

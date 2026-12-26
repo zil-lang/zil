@@ -177,10 +177,74 @@ pub struct StabilityAssumption {
     pub source: String,
 }
 
+/// Machine-readable classification of why a formal obligation failed.
+///
+/// Negative verification tests and external regression harnesses MUST inspect
+/// `FailureKind` so tool/infrastructure errors (`SolverError`, `ToolUnavailable`,
+/// `TruncatedOrUnknown`, `SpecOrInputError`) can NEVER impersonate genuine
+/// semantic/property refutations (`Counterexample`, `KernelViolation`,
+/// `ContractViolation`, `VacuousPremise`, `ProofCheckRejected`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FailureKind {
+    /// Refuted by a concrete solver counterexample (`sat` model).
+    Counterexample,
+    /// Rejected by the internal K1-K8 proof kernel.
+    KernelViolation,
+    /// Rejected by static/structural contract, ownership, ghost-linear, protocol,
+    /// or stability rules.
+    ContractViolation,
+    /// Premise anti-vacuity check proved hypotheses unsatisfiable (`UNSAT(H)`).
+    VacuousPremise,
+    /// Independent proof-object checker (`--strict` Alethe or Lean 4 Comparator)
+    /// rejected the proof object (fail-closed, non-crash).
+    ProofCheckRejected,
+    /// External SMT/Lean tool crashed, exited non-zero, timed out, or returned an
+    /// SMT-LIB protocol error — NEVER a valid property counterexample.
+    SolverError,
+    /// Required external verification tool was unavailable.
+    ToolUnavailable,
+    /// Exploration truncated or solver returned `unknown` without refutation.
+    TruncatedOrUnknown,
+    /// Malformed/unsupported formal specification, target mismatch, or invalid input.
+    SpecOrInputError,
+}
+
+impl FailureKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Counterexample => "counterexample",
+            Self::KernelViolation => "kernel_violation",
+            Self::ContractViolation => "contract_violation",
+            Self::VacuousPremise => "vacuous_premise",
+            Self::ProofCheckRejected => "proof_check_rejected",
+            Self::SolverError => "solver_error",
+            Self::ToolUnavailable => "tool_unavailable",
+            Self::TruncatedOrUnknown => "truncated_or_unknown",
+            Self::SpecOrInputError => "spec_or_input_error",
+        }
+    }
+
+    pub const fn is_tool_or_infra_failure(self) -> bool {
+        matches!(self, Self::SolverError | Self::ToolUnavailable)
+    }
+
+    pub const fn is_genuine_property_rejection(self) -> bool {
+        matches!(
+            self,
+            Self::Counterexample
+                | Self::KernelViolation
+                | Self::ContractViolation
+                | Self::VacuousPremise
+                | Self::ProofCheckRejected
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FailureRecord {
     pub obligation: String,
     pub phase: String,
+    pub kind: FailureKind,
     pub reason: String,
     pub counterexample: Option<String>,
 }
@@ -390,6 +454,14 @@ impl TrustLedger {
         self.is_clean_for(VerificationLevel::Smt, false)
     }
 
+    /// True if any recorded failure was caused by an external tool/solver crash
+    /// or unavailability rather than a genuine semantic property refutation.
+    pub fn has_tool_or_infra_failure(&self) -> bool {
+        self.failures
+            .iter()
+            .any(|f| f.kind.is_tool_or_infra_failure())
+    }
+
     pub fn total_proved(&self) -> usize {
         self.kernel_checked_lemmas.len()
             + self.smt_checked_proofs.len()
@@ -489,9 +561,10 @@ impl TrustLedger {
                     None => "null".to_owned(),
                 };
                 format!(
-                    "{{\"obligation\":{},\"phase\":{},\"reason\":{},\"counterexample\":{}}}",
+                    "{{\"obligation\":{},\"phase\":{},\"kind\":{},\"reason\":{},\"counterexample\":{}}}",
                     json_string(&f.obligation),
                     json_string(&f.phase),
+                    json_string(f.kind.as_str()),
                     json_string(&f.reason),
                     ce
                 )
