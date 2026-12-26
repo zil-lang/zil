@@ -243,6 +243,9 @@ impl FailureKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FailureRecord {
     pub obligation: String,
+    pub owner: Option<String>,
+    pub clause: Option<String>,
+    pub path_id: Option<String>,
     pub phase: String,
     pub kind: FailureKind,
     pub reason: String,
@@ -580,13 +583,28 @@ impl TrustLedger {
             .failures
             .iter()
             .map(|f| {
+                let owner = match &f.owner {
+                    Some(v) => json_string(v),
+                    None => "null".to_owned(),
+                };
+                let clause = match &f.clause {
+                    Some(v) => json_string(v),
+                    None => "null".to_owned(),
+                };
+                let path_id = match &f.path_id {
+                    Some(v) => json_string(v),
+                    None => "null".to_owned(),
+                };
                 let ce = match &f.counterexample {
                     Some(c) => json_string(c),
                     None => "null".to_owned(),
                 };
                 format!(
-                    "{{\"obligation\":{},\"phase\":{},\"kind\":{},\"reason\":{},\"counterexample\":{}}}",
+                    "{{\"obligation\":{},\"owner\":{},\"clause\":{},\"path_id\":{},\"phase\":{},\"kind\":{},\"reason\":{},\"counterexample\":{}}}",
                     json_string(&f.obligation),
+                    owner,
+                    clause,
+                    path_id,
                     json_string(&f.phase),
                     json_string(f.kind.as_str()),
                     json_string(&f.reason),

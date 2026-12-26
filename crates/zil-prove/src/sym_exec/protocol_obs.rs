@@ -458,10 +458,36 @@ impl<'a> UnifiedExecutor<'a> {
         concl: String,
         allow_vacuous: bool,
     ) {
+        self.push_vc_detailed(
+            ob_key,
+            ob_key,
+            phase,
+            vc_label,
+            st,
+            extra_hyps,
+            concl,
+            allow_vacuous,
+            Vec::new(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_vc_detailed(
+        &mut self,
+        ob_key: &str,
+        clause_id: &str,
+        phase: &'static str,
+        vc_label: &str,
+        st: &SymbolicState,
+        extra_hyps: &[String],
+        concl: String,
+        allow_vacuous: bool,
+        sub_clauses: Vec<LocalizedSubClause>,
+    ) {
         let goal_key = ProofGoalKey {
             owner_def: self.func.name.clone(),
             program_point: vc_label.to_owned(),
-            obligation_kind: ob_key.to_owned(),
+            obligation_kind: clause_id.to_owned(),
             path_id: format!("vc_{}", self.vc_counter),
             exit_phase: st.phase.as_str().to_owned(),
         };
@@ -474,9 +500,11 @@ impl<'a> UnifiedExecutor<'a> {
         );
         self.emitted_vcs.push(EmittedVc {
             obligation_key: ob_key.to_owned(),
+            clause_id: clause_id.to_owned(),
             phase,
             vc,
             goal_key,
+            sub_clauses,
         });
     }
 
@@ -713,7 +741,8 @@ impl<'a> UnifiedExecutor<'a> {
         }
         self.checked_trap_sites.insert((bi, ii));
         self.immediate_results.push(ImmediateVcResult {
-            obligation_key: ob,
+            obligation_key: ob.clone(),
+            clause_id: ob,
             phase: "no-trap-arith",
             vc,
             res,
@@ -870,20 +899,29 @@ impl<'a> UnifiedExecutor<'a> {
                                     return exits;
                                 }
                             };
-                            for (guard, assert_smt) in tr.asserts {
+                            for (ai, (guard, assert_smt)) in tr.asserts.into_iter().enumerate() {
                                 let concl = if guard == "true" {
                                     assert_smt
                                 } else {
                                     format!("(=> {guard} {assert_smt})")
                                 };
-                                self.push_vc(
-                                    &self.work.protocols[pi].sat_obligation,
+                                let ob = self.work.protocols[pi].sat_obligation.clone();
+                                let clause_id = format!(
+                                    "spec_clause::{}::protocol::{}::cleanup_after_{}::assert_{ai}",
+                                    self.work.protocols[pi].spec_target,
+                                    self.work.protocols[pi].machine.name,
+                                    h.callee
+                                );
+                                self.push_vc_detailed(
+                                    &ob,
+                                    &clause_id,
                                     "async-protocol",
                                     &format!("cleanup_after_{}", h.callee),
                                     &cst,
                                     &[],
                                     concl,
                                     true,
+                                    Vec::new(),
                                 );
                             }
                             pextra = tr.next_state;
@@ -1001,20 +1039,52 @@ impl<'a> UnifiedExecutor<'a> {
                     self.record_expr_err(self.work.protocols[pi].sat_obligation.clone(), err);
                     continue;
                 }
-                let concl = if parts.len() == 1 {
-                    parts[0].clone()
+                let ob = self.work.protocols[pi].sat_obligation.clone();
+                let spec_target = self.work.protocols[pi].spec_target.clone();
+                let proto_name = self.work.protocols[pi].machine.name.clone();
+                if parts.len() == 1 {
+                    let clause_id = format!(
+                        "spec_clause::{spec_target}::protocol::{proto_name}::ensures_cancel_0"
+                    );
+                    self.push_vc_detailed(
+                        &ob,
+                        &clause_id,
+                        "async-protocol",
+                        "cancel_edge_proto",
+                        &exit_st,
+                        &[],
+                        parts[0].clone(),
+                        true,
+                        Vec::new(),
+                    );
                 } else {
-                    format!("(and {})", parts.join(" "))
-                };
-                self.push_vc(
-                    &self.work.protocols[pi].sat_obligation,
-                    "async-protocol",
-                    "cancel_edge_proto",
-                    &exit_st,
-                    &[],
-                    concl,
-                    true,
-                );
+                    let concl = format!("(and {})", parts.join(" "));
+                    let sub_clauses: Vec<LocalizedSubClause> = parts
+                        .into_iter()
+                        .enumerate()
+                        .map(|(ci, part)| LocalizedSubClause {
+                            vc_label: format!("cancel_edge_proto_clause_{ci}"),
+                            clause_id: format!(
+                                "spec_clause::{spec_target}::protocol::{proto_name}::ensures_cancel_{ci}"
+                            ),
+                            concl_smt: part,
+                        })
+                        .collect();
+                    let merged_clause = format!(
+                        "spec_clause::{spec_target}::protocol::{proto_name}::ensures_cancel"
+                    );
+                    self.push_vc_detailed(
+                        &ob,
+                        &merged_clause,
+                        "async-protocol",
+                        "cancel_edge_proto",
+                        &exit_st,
+                        &[],
+                        concl,
+                        true,
+                        sub_clauses,
+                    );
+                }
             }
 
             // 2. Check EVERY `#spec` `ensures_cancel` clause with independent per-target deltas!
@@ -1081,16 +1151,22 @@ impl<'a> UnifiedExecutor<'a> {
                     continue;
                 }
             };
-            let ob = &self.work.protocols[pi].sat_obligation;
+            let ob = self.work.protocols[pi].sat_obligation.clone();
+            let spec_target = self.work.protocols[pi].spec_target.clone();
+            let proto_name = self.work.protocols[pi].machine.name.clone();
             if self.work.protocols[pi].machine.ensures.is_empty() {
-                self.push_vc(
-                    ob,
+                let clause_id =
+                    format!("spec_clause::{spec_target}::protocol::{proto_name}::ensures_empty");
+                self.push_vc_detailed(
+                    &ob,
+                    &clause_id,
                     "async-protocol",
                     "return_ensures_empty",
                     st,
                     &[],
                     "true".to_owned(),
                     true,
+                    Vec::new(),
                 );
                 continue;
             }
@@ -1106,15 +1182,50 @@ impl<'a> UnifiedExecutor<'a> {
                 }
             }
             if let Some(err) = err_opt {
-                self.record_expr_err(ob.clone(), err);
+                self.record_expr_err(ob, err);
                 continue;
             }
-            let concl = if parts.len() == 1 {
-                parts[0].clone()
+            if parts.len() == 1 {
+                let clause_id =
+                    format!("spec_clause::{spec_target}::protocol::{proto_name}::ensures_0");
+                self.push_vc_detailed(
+                    &ob,
+                    &clause_id,
+                    "async-protocol",
+                    "return_ensures",
+                    st,
+                    &[],
+                    parts[0].clone(),
+                    true,
+                    Vec::new(),
+                );
             } else {
-                format!("(and {})", parts.join(" "))
-            };
-            self.push_vc(ob, "async-protocol", "return_ensures", st, &[], concl, true);
+                let concl = format!("(and {})", parts.join(" "));
+                let sub_clauses: Vec<LocalizedSubClause> = parts
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ci, part)| LocalizedSubClause {
+                        vc_label: format!("return_ensures_clause_{ci}"),
+                        clause_id: format!(
+                            "spec_clause::{spec_target}::protocol::{proto_name}::ensures_{ci}"
+                        ),
+                        concl_smt: part,
+                    })
+                    .collect();
+                let merged_clause =
+                    format!("spec_clause::{spec_target}::protocol::{proto_name}::ensures");
+                self.push_vc_detailed(
+                    &ob,
+                    &merged_clause,
+                    "async-protocol",
+                    "return_ensures",
+                    st,
+                    &[],
+                    concl,
+                    true,
+                    sub_clauses,
+                );
+            }
         }
     }
 }

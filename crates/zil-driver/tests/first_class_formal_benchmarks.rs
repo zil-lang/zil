@@ -102,6 +102,21 @@ fn obligation_matches_stable_id(actual: &str, expected: &str) -> bool {
     }
 }
 
+fn failure_matches_expected_id(f: &zil_prove::FailureRecord, expected: &str) -> bool {
+    assert!(
+        expected.contains("::"),
+        "expected obligation matcher `{expected}` MUST be a stable clause ID containing `::`, never a bare function name"
+    );
+    if expected.starts_with("spec_clause::") || expected.starts_with("protocol_clause::") {
+        f.clause.as_deref() == Some(expected) || f.obligation == expected
+    } else {
+        obligation_matches_stable_id(&f.obligation, expected)
+            || f.clause
+                .as_deref()
+                .is_some_and(|c| obligation_matches_stable_id(c, expected))
+    }
+}
+
 fn assert_genuine_rejection(
     label: &str,
     rep: &zil_driver::ProveReport,
@@ -132,41 +147,23 @@ fn assert_genuine_rejection(
         "mutation `{label}` encountered solver/tool failure (cannot pass as property refutation!): failures={:?}",
         proved.trust_ledger.failures
     );
-    let matched = expected_obligation_ids.iter().any(|expected| {
-        if expected.starts_with("spec_clause::") {
-            let clause_failed = proved.trust_ledger.obligations.iter().any(|o| {
-                o.name == *expected
-                    && o.status == ObligationStatus::Failed
-                    && expected_phases.iter().any(|p| o.phase == *p)
-            });
-            let genuine_failure = proved.trust_ledger.failures.iter().any(|f| {
-                let phase_ok = expected_phases.iter().any(|p| f.phase == *p);
-                let kind_ok =
-                    allowed_kinds.contains(&f.kind) && f.kind.is_genuine_property_rejection();
-                let ce_ok = f.kind != FailureKind::Counterexample
-                    || f.counterexample
-                        .as_deref()
-                        .is_some_and(|ce| ce.trim_start().starts_with("sat"));
-                phase_ok && kind_ok && ce_ok
-            });
-            clause_failed && genuine_failure
-        } else {
-            proved.trust_ledger.failures.iter().any(|f| {
-                let phase_ok = expected_phases.iter().any(|p| f.phase == *p);
-                let ob_ok = obligation_matches_stable_id(&f.obligation, expected);
-                let kind_ok =
-                    allowed_kinds.contains(&f.kind) && f.kind.is_genuine_property_rejection();
-                let ce_ok = f.kind != FailureKind::Counterexample
-                    || f.counterexample
-                        .as_deref()
-                        .is_some_and(|ce| ce.trim_start().starts_with("sat"));
-                phase_ok && ob_ok && kind_ok && ce_ok
-            })
-        }
+    // Single-record evidence binding: target obligation/clause identity, phase, FailureKind,
+    // and required `sat` counterexample MUST all come from the SAME SINGLE FailureRecord.
+    let matched = proved.trust_ledger.failures.iter().any(|f| {
+        let phase_ok = expected_phases.iter().any(|p| f.phase == *p);
+        let id_ok = expected_obligation_ids
+            .iter()
+            .any(|expected| failure_matches_expected_id(f, expected));
+        let kind_ok = allowed_kinds.contains(&f.kind) && f.kind.is_genuine_property_rejection();
+        let ce_ok = f.kind != FailureKind::Counterexample
+            || f.counterexample
+                .as_deref()
+                .is_some_and(|ce| ce.trim_start().starts_with("sat"));
+        phase_ok && id_ok && kind_ok && ce_ok
     });
     assert!(
         matched,
-        "mutation `{label}` did NOT fail on expected exact obligation/phase/kind! expected phases={expected_phases:?}, obligations={expected_obligation_ids:?}, kinds={allowed_kinds:?}; actual failures={:?}; failed obligations={:?}",
+        "mutation `{label}` did NOT fail on expected exact obligation/phase/kind on a single FailureRecord! expected phases={expected_phases:?}, obligations={expected_obligation_ids:?}, kinds={allowed_kinds:?}; actual failures={:?}; failed obligations={:?}",
         proved.trust_ledger.failures,
         proved
             .trust_ledger
@@ -2320,7 +2317,7 @@ pub fn main() -> i64 { return 0; }
         "b8a_count_mut",
         &rep_a_mut,
         &["async-protocol"],
-        &["::return_ensures"],
+        &["spec_clause::emit_all::protocol::CountPages::ensures_0"],
         &[FailureKind::Counterexample],
     );
 
@@ -2385,30 +2382,37 @@ pub fn main() -> i64 { return 0; }
         "B8b RequestResponse MUST PROVE under --strict Alethe! failures={:?}",
         proved_b.trust_ledger.failures
     );
+    const RPC_ENSURES_0: &str = "spec_clause::dispatch_rpc::protocol::RequestResponse::ensures_0";
+    const RPC_ENSURES_2: &str = "spec_clause::dispatch_rpc::protocol::RequestResponse::ensures_2";
+    const RPC_AFTER_RESP_0: &str =
+        "spec_clause::dispatch_rpc::protocol::RequestResponse::after_send_resp::assert_0";
+    const RPC_AFTER_RESP_1: &str =
+        "spec_clause::dispatch_rpc::protocol::RequestResponse::after_send_resp::assert_1";
+
     let rpc_mutations: [(&str, &str, &str, &[&str]); 4] = [
         (
             "double_response",
             "    return true;",
             "    let _ = send_resp(req_id, 200);\n    return true;",
-            &["::after_send_resp", "::return_ensures"],
+            &[RPC_AFTER_RESP_0],
         ),
         (
             "wrong_resp_id",
             "send_resp(req_id, 200)",
             "send_resp(req_id + 1u64, 200)",
-            &["::after_send_resp"],
+            &[RPC_AFTER_RESP_1],
         ),
         (
             "missing_response_returns_true",
             "    if !send_resp(req_id, 200) {\n        return false;\n    }\n",
             "",
-            &["::return_ensures"],
+            &[RPC_ENSURES_2],
         ),
         (
             "resp_before_req",
             "    if !send_req(req_id) {",
             "    let _ = send_resp(req_id, 200);\n    if !send_req(req_id) {",
-            &["::after_send_resp"],
+            &[RPC_AFTER_RESP_0],
         ),
     ];
     for (label, from, to, obligations) in rpc_mutations {
@@ -2428,6 +2432,37 @@ pub fn main() -> i64 { return 0; }
             &[FailureKind::Counterexample],
         );
     }
+    // Negative control: mutating `ensures resps <= reqs` (`ensures_0`) to `ensures resps < reqs`
+    // on the clean implementation MUST fail ONLY on `ensures_0`, and MUST BE REJECTED when checked
+    // against `missing_response_returns_true`'s target (`ensures_2`: `replied == (resps == 1)`).
+    let rpc_diff_zilp = rpc_zilp.replacen("ensures resps <= reqs", "ensures resps < reqs", 1);
+    assert_ne!(rpc_diff_zilp, rpc_zilp);
+    let rep_b_diff = prove_source(
+        "b8b_diff_clause",
+        rpc_zil,
+        Some(&rpc_diff_zilp),
+        &strict_opts,
+    );
+    assert_genuine_rejection(
+        "b8b_diff_clause_on_ensures_0",
+        &rep_b_diff,
+        &["async-protocol"],
+        &[RPC_ENSURES_0],
+        &[FailureKind::Counterexample],
+    );
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_genuine_rejection(
+                "b8b_diff_clause_checked_as_ensures_2",
+                &rep_b_diff,
+                &["async-protocol"],
+                &[RPC_ENSURES_2],
+                &[FailureKind::Counterexample],
+            );
+        }))
+        .is_err(),
+        "protocol failure on `ensures_0` MUST NOT be accepted as `ensures_2`!"
+    );
 
     // --- B8c: Resource Lifecycle protocol (`OpenUseClose`: 3 distinct handlers + loop) ---
     let res_zil = r#"
@@ -2492,25 +2527,25 @@ pub fn main() -> i64 { return 0; }
             "use_before_open",
             "    if !open_res() {",
             "    let _ = use_res();\n    if !open_res() {",
-            &["::after_use_res"],
+            &["spec_clause::run_lifecycle::protocol::OpenUseClose::after_use_res::assert_0"],
         ),
         (
             "missing_close",
             "    let _ = close_res();\n",
             "",
-            &["::return_ensures"],
+            &["spec_clause::run_lifecycle::protocol::OpenUseClose::ensures_0"],
         ),
         (
             "double_close",
             "    let _ = close_res();",
             "    let _ = close_res();\n    let _ = close_res();",
-            &["::after_close_res"],
+            &["spec_clause::run_lifecycle::protocol::OpenUseClose::after_close_res::assert_0"],
         ),
         (
             "use_after_close",
             "    let _ = close_res();",
             "    let _ = close_res();\n    let _ = use_res();",
-            &["::after_use_res"],
+            &["spec_clause::run_lifecycle::protocol::OpenUseClose::after_use_res::assert_0"],
         ),
     ];
     for (label, from, to, obligations) in res_mutations {
