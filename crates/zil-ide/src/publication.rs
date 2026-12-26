@@ -1,0 +1,494 @@
+use crate::{
+    CheckKind, Document, DocumentReport, EditError, EditorDiagnostic, EditorRange, EditorSession,
+    Unlocated, Workspace,
+};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use zil_base::{Phase, ResultCategory, Span};
+use zil_driver::{CancellationToken, CompileOptions};
+
+type Owner = (String, CheckKind);
+type Items = Vec<Arc<EditorDiagnostic>>;
+type Files = BTreeMap<String, Items>;
+type DocumentStamp = Option<(u64, i32)>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Outcome {
+    Complete,
+    /// Local parse or incomplete location coverage. Unassigned items remain in the report.
+    Partial,
+    Cancelled,
+    Failed(ResultCategory),
+    Stale,
+}
+
+// Only accepted reports can replace contributions. Location quality is independent.
+#[derive(Clone, Copy)]
+enum Coverage {
+    Owner,
+    ReportedFiles,
+}
+
+pub struct CheckRequest {
+    owner: Owner,
+    document: Arc<Document>,
+    revision: u64,
+    config: Arc<CompileOptions>,
+    sequence: u64,
+    token: CancellationToken,
+}
+
+pub struct CheckResponse {
+    request: CheckRequest,
+    report: DocumentReport,
+}
+
+impl CheckResponse {
+    pub fn report(&self) -> &DocumentReport {
+        &self.report
+    }
+}
+
+impl CheckRequest {
+    pub fn cancellation(&self) -> CancellationToken {
+        self.token.clone()
+    }
+
+    /// Can be moved to the worker owning the compiler. Only the editor commits results.
+    pub fn run(self, session: &mut EditorSession) -> CheckResponse {
+        if self.config.cancellation.is_cancelled() {
+            self.token.cancel();
+        }
+        let options = CompileOptions {
+            cancellation: self.token.clone(),
+            ..(*self.config).clone()
+        };
+        let report =
+            session.check_document(&self.owner.0, self.document.clone(), self.owner.1, &options);
+        CheckResponse {
+            request: self,
+            report,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Publication {
+    pub path: String,
+    pub revision: u64,
+    pub version: Option<i32>,
+    pub generation: Option<u64>,
+    /// An empty replacement withdraws old diagnostics. It does not certify the program.
+    pub diagnostics: Vec<Arc<EditorDiagnostic>>,
+}
+
+#[derive(Default)]
+pub(crate) struct Publisher {
+    config: Arc<CompileOptions>,
+    sequence: u64,
+    pending: BTreeMap<Owner, (u64, CancellationToken)>,
+    contributions: BTreeMap<Owner, Files>,
+    dirty: BTreeSet<String>,
+    sent: BTreeMap<String, (DocumentStamp, Items)>,
+}
+
+fn bounds(range: &EditorRange) -> impl Ord + '_ {
+    range.as_ref().map(|r| (r.start, r.end))
+}
+
+// The primary path is the publication key. File IDs are local to each report.
+fn display_order(a: &Arc<EditorDiagnostic>, b: &Arc<EditorDiagnostic>) -> Option<Ordering> {
+    if Arc::ptr_eq(a, b) {
+        return Some(Ordering::Equal);
+    }
+    fn bytes(span: Option<Span>) -> Option<(usize, usize)> {
+        span.map(|s| (s.start, s.end))
+    }
+    fn key(d: &EditorDiagnostic) -> impl Ord + '_ {
+        let r = &d.raw;
+        (
+            bounds(&d.range),
+            r.category,
+            &r.code,
+            &r.message,
+            r.phase,
+            bytes(r.span),
+            &r.notes,
+            &d.related_paths,
+        )
+    }
+    fn related(d: &EditorDiagnostic) -> impl Iterator<Item = impl Ord> {
+        d.raw.related.iter().zip(&d.related).map(|(r, range)| {
+            (
+                bounds(range),
+                bytes(r.span),
+                r.role.as_str(),
+                &r.message,
+                r.ir.map(|at| (at.function, at.block, at.instruction)),
+            )
+        })
+    }
+    let order = key(a).cmp(&key(b)).then_with(|| related(a).cmp(related(b)));
+    // Unresolved related sources cannot establish equality across reports.
+    if order.is_eq() && a.related_paths.contains(&None) {
+        return None;
+    }
+    Some(order)
+}
+
+fn same_display(a: &Arc<EditorDiagnostic>, b: &Arc<EditorDiagnostic>) -> bool {
+    display_order(a, b) == Some(Ordering::Equal)
+}
+
+impl Publisher {
+    pub(crate) fn invalidate(&mut self, invalidate_parse: impl Fn(&str) -> bool) {
+        // Parse stops before import discovery. Verify can depend on any workspace input.
+        let affected = |(path, kind): &Owner| *kind == CheckKind::Verify || invalidate_parse(path);
+        self.pending.retain(|owner, (_, token)| {
+            if affected(owner) {
+                token.cancel();
+                return false;
+            }
+            true
+        });
+        self.contributions.retain(|owner, files| {
+            if affected(owner) {
+                self.dirty.extend(files.keys().cloned());
+                return false;
+            }
+            true
+        });
+    }
+
+    fn replace(&mut self, owner: Owner, coverage: Coverage, files: Files) {
+        self.dirty.extend(files.keys().cloned());
+        match coverage {
+            Coverage::Owner => {
+                if let Some(previous) = self.contributions.insert(owner, files) {
+                    self.dirty.extend(previous.into_keys());
+                }
+            }
+            Coverage::ReportedFiles => self.contributions.entry(owner).or_default().extend(files),
+        }
+    }
+
+    fn merged(&self, path: &str) -> Option<Items> {
+        let mut groups = self
+            .contributions
+            .values()
+            .filter_map(|files| files.get(path))
+            .peekable();
+        groups.peek()?;
+        let mut items: Items = groups.flatten().cloned().collect();
+        // Stable ties retain owner order when sources are incomparable.
+        items.sort_by(|a, b| display_order(a, b).unwrap_or(Ordering::Equal));
+        items.dedup_by(|a, b| same_display(a, b));
+        Some(items)
+    }
+}
+
+impl Workspace {
+    /// Replacing the immutable configuration also invalidates all in-flight results.
+    pub fn configure(&mut self, options: CompileOptions) {
+        self.publisher.config = Arc::new(options);
+        self.advance(|_| true);
+    }
+
+    pub fn request(&mut self, path: &str, kind: CheckKind) -> Result<CheckRequest, EditError> {
+        let document = self.snapshot(path)?;
+        let owner = (path.to_owned(), kind);
+        let token = CancellationToken::new();
+        let state = &mut self.publisher;
+        state.sequence += 1;
+        if let Some((_, previous)) = state
+            .pending
+            .insert(owner.clone(), (state.sequence, token.clone()))
+        {
+            previous.cancel();
+        }
+        Ok(CheckRequest {
+            owner,
+            document,
+            revision: self.revision(),
+            config: self.publisher.config.clone(),
+            sequence: self.publisher.sequence,
+            token,
+        })
+    }
+
+    /// Consume a sequence once. Cancellation alone cannot prevent a late successful return.
+    pub fn finish(&mut self, response: &CheckResponse) -> Outcome {
+        let req = &response.request;
+        if (req.owner.1 == CheckKind::Verify && req.revision != self.revision())
+            || !Arc::ptr_eq(&req.config, &self.publisher.config)
+            || !self
+                .snapshot(&req.owner.0)
+                .is_ok_and(|doc| Arc::ptr_eq(&doc, &req.document))
+            || self.publisher.pending.get(&req.owner).map(|p| p.0) != Some(req.sequence)
+        {
+            return Outcome::Stale;
+        }
+        self.publisher.pending.remove(&req.owner);
+        let report = response.report.compiler();
+        if req.token.is_cancelled()
+            || req.config.cancellation.is_cancelled()
+            || report.status == ResultCategory::Cancelled
+        {
+            return Outcome::Cancelled;
+        }
+        match report.status {
+            ResultCategory::Success
+                if matches!(
+                    (req.owner.1, report.phase),
+                    (CheckKind::Parse, Phase::Parse) | (CheckKind::Verify, Phase::Verify)
+                ) => {}
+            ResultCategory::SafeReject if !report.diagnostics.is_empty() => {}
+            status => return Outcome::Failed(status),
+        }
+        // The request owns the set. Each primary span selects its own destination.
+        let mut files = Files::new();
+        let coverage = match req.owner.1 {
+            CheckKind::Parse => Coverage::ReportedFiles,
+            CheckKind::Verify => Coverage::Owner,
+        };
+        let mut located = true;
+        for item in response.report.diagnostics() {
+            let Some(path) = item
+                .raw
+                .span
+                .and_then(|span| report.source_files.get(&span.file))
+            else {
+                located = false;
+                continue;
+            };
+            located &= item.range.is_ok() && item.related.iter().all(Result::is_ok);
+            files.entry(path.clone()).or_default().push(Arc::new(item));
+        }
+        if report.diagnostics.is_empty() && report.warnings.is_empty() {
+            files.insert(req.owner.0.clone(), Vec::new());
+        }
+        self.publisher.replace(req.owner.clone(), coverage, files);
+        match (coverage, located) {
+            (Coverage::Owner, true) => Outcome::Complete,
+            _ => Outcome::Partial,
+        }
+    }
+
+    /// Call on the serial event loop at send time. No queued snapshot can outlive an edit.
+    pub fn publish(&mut self, mut send: impl FnMut(Publication)) {
+        let revision = self.revision();
+        for path in std::mem::take(&mut self.publisher.dirty) {
+            let current = self.publisher.merged(&path);
+            // Imported disk bytes may differ from the open buffer at this path.
+            let has_unbound_source = current
+                .iter()
+                .flatten()
+                .any(|d| matches!(d.range, Err(Unlocated::SourceUnavailable(_))));
+            let stamp = self
+                .snapshot(&path)
+                .ok()
+                .filter(|_| !has_unbound_source)
+                .map(|doc| (doc.generation(), doc.version()));
+            let sent = &mut self.publisher.sent;
+            let diagnostics = if let Some(items) = current {
+                if sent.get(&path).is_some_and(|(id, old)| {
+                    *id == stamp
+                        && old.len() == items.len()
+                        && old.iter().zip(&items).all(|(a, b)| same_display(a, b))
+                }) {
+                    continue;
+                }
+                sent.insert(path.clone(), (stamp, items.clone()));
+                items
+            } else {
+                // Do not withdraw results that never reached the client.
+                if sent.remove(&path).is_none_or(|(_, old)| old.is_empty()) {
+                    continue;
+                }
+                Vec::new()
+            };
+            send(Publication {
+                path,
+                revision,
+                version: stamp.map(|(_, version)| version),
+                generation: stamp.map(|(generation, _)| generation),
+                diagnostics,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Edit, Position};
+    use zil_base::Diagnostic;
+
+    // Synthetic producer input only. The in-memory driver has no multi-file overlay.
+    fn item(column: u32, code: &str) -> Arc<EditorDiagnostic> {
+        let at = |character| Position { line: 0, character };
+        Arc::new(EditorDiagnostic {
+            raw: Diagnostic::error(Phase::Types, code, None, "test"),
+            range: Ok(at(column)..at(column + 1)),
+            related: vec![],
+            related_paths: vec![],
+        })
+    }
+
+    fn take(ws: &mut Workspace) -> Vec<(String, Vec<String>)> {
+        let mut batch = vec![];
+        ws.publish(|p| {
+            batch.push((
+                p.path,
+                p.diagnostics.iter().map(|d| d.raw.code.clone()).collect(),
+            ))
+        });
+        batch
+    }
+
+    #[test]
+    fn complete_moves_between_files_partial_only_replaces_covered_files() {
+        let mut ws = Workspace::default();
+        let mut options = CompileOptions::default();
+        options.limits.max_tokens = 1;
+        ws.configure(options);
+        ws.open("main", 1, "fn main() -> i32 { 1 }").unwrap();
+        ws.open("model", 1, "").unwrap();
+        let owner = ("main".to_owned(), CheckKind::Verify);
+        let main = || ("main".into(), vec![item(2, "A")]);
+        let model = || ("model".into(), vec![item(0, "B")]);
+        ws.publisher
+            .replace(owner.clone(), Coverage::Owner, Files::from([main()]));
+        assert_eq!(take(&mut ws), [("main".into(), vec!["A".into()])]);
+        ws.publisher
+            .replace(owner.clone(), Coverage::Owner, Files::from([model()]));
+        assert_eq!(
+            take(&mut ws),
+            [("main".into(), vec![]), ("model".into(), vec!["B".into()])]
+        );
+        ws.publisher.replace(
+            owner.clone(),
+            Coverage::ReportedFiles,
+            Files::from([main()]),
+        );
+        assert_eq!(take(&mut ws), [("main".into(), vec!["A".into()])]);
+        ws.publisher
+            .replace(owner.clone(), Coverage::ReportedFiles, Files::new());
+        assert!(take(&mut ws).is_empty());
+        let mut session = EditorSession::new();
+        for expected in [
+            Outcome::Cancelled,
+            Outcome::Failed(ResultCategory::ResourceLimit),
+        ] {
+            let request = ws.request("main", CheckKind::Verify).unwrap();
+            if expected == Outcome::Cancelled {
+                request.cancellation().cancel();
+            }
+            assert_eq!(ws.finish(&request.run(&mut session)), expected);
+            assert!(take(&mut ws).is_empty());
+        }
+        ws.publisher.replace(owner, Coverage::Owner, Files::new());
+        assert_eq!(
+            take(&mut ws),
+            [("main".into(), vec![]), ("model".into(), vec![])]
+        );
+    }
+
+    #[test]
+    fn changing_only_dependency_withdraws_previous_uri() {
+        let mut ws = Workspace::default();
+        ws.open("main", 1, "import model;").unwrap();
+        ws.open("model", 1, "pub fn read() -> i32 { 1 }").unwrap();
+        let owner = ("main".into(), CheckKind::Verify);
+        for (version, text, dest) in [
+            (2, "pub fn read() -> bool { true }", "main"),
+            (3, "pub fn read() -> i32 { true }", "model"),
+            (4, "pub fn read() -> i32 { 1 }", ""),
+        ] {
+            ws.change("model", version, &[Edit { range: None, text }])
+                .unwrap();
+            let mut files = Files::new();
+            if !dest.is_empty() {
+                files.insert(dest.into(), vec![item(0, "E")]);
+            }
+            ws.publisher.replace(owner.clone(), Coverage::Owner, files);
+            let batch = take(&mut ws);
+            let expected = match version {
+                2 => vec![("main".into(), vec!["E".into()])],
+                3 => vec![("main".into(), vec![]), ("model".into(), vec!["E".into()])],
+                _ => vec![("model".into(), vec![])],
+            };
+            assert_eq!(batch, expected);
+            assert_eq!(ws.snapshot("main").unwrap().version(), 1);
+        }
+    }
+
+    #[test]
+    fn order_and_dedup_preserve_evidence_and_other_producers() {
+        let mut ws = Workspace::default();
+        ws.open("a", 1, "").unwrap();
+        let check = ("a".into(), CheckKind::Verify);
+        let parse = ("a".into(), CheckKind::Parse);
+        let file = |items| Files::from([("a".into(), items)]);
+        let mut note = item(2, "B");
+        Arc::make_mut(&mut note)
+            .raw
+            .notes
+            .push("extra evidence".into());
+        ws.publisher.replace(
+            check.clone(),
+            Coverage::Owner,
+            file(vec![item(2, "B"), item(0, "Z"), item(2, "A"), note]),
+        );
+        ws.publisher.replace(
+            parse.clone(),
+            Coverage::ReportedFiles,
+            file(vec![item(2, "B")]),
+        );
+        assert_eq!(take(&mut ws)[0].1, ["Z", "A", "B", "B"]);
+        ws.publisher.replace(check, Coverage::Owner, Files::new());
+        assert_eq!(take(&mut ws)[0].1, ["B"]);
+        ws.publisher
+            .replace(parse, Coverage::ReportedFiles, file(vec![]));
+        assert_eq!(take(&mut ws), [("a".into(), vec![])]);
+    }
+
+    #[test]
+    fn display_identity_uses_related_sources_ranges_and_evidence() {
+        use zil_base::{DiagnosticRole, FileId};
+
+        let make = |id, path: Option<&str>, start, role| {
+            let mut d = item(1, "E");
+            let value = Arc::make_mut(&mut d);
+            value.raw.span = Some(Span::new(FileId(id), 1, 2));
+            value.raw.relate(
+                role,
+                Some(Span::new(FileId(id + 1), start, start + 1)),
+                None,
+                "origin",
+            );
+            let path = path.map(str::to_owned);
+            value
+                .related
+                .push(Err(Unlocated::SourceUnavailable(path.clone())));
+            value.related_paths.push(path);
+            d
+        };
+        let role = DiagnosticRole::BorrowCreated;
+        let a = make(1, Some("source"), 3, role);
+        let b = make(7, Some("source"), 3, role);
+        assert_ne!(a.raw, b.raw);
+        assert!(same_display(&a, &b));
+        for different in [
+            make(1, Some("other"), 3, role),
+            make(1, Some("source"), 4, role),
+            make(1, Some("source"), 3, DiagnosticRole::LaterUse),
+        ] {
+            assert!(!same_display(&a, &different));
+        }
+        let unknown = make(1, None, 3, role);
+        assert!(!same_display(&unknown, &make(1, None, 3, role)));
+        assert!(same_display(&unknown, &unknown));
+    }
+}
