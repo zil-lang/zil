@@ -2,6 +2,8 @@
 //! Editor requests use the same driver, entry contracts, target and resource
 //! limits as command-line checking. The editor has no second semantic checker.
 
+mod diagnostic;
+pub use diagnostic::{CheckKind, DocumentReport, EditorDiagnostic, EditorRange, Unlocated};
 mod document;
 pub use document::{Document, Edit, EditError, Position, Workspace};
 

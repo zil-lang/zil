@@ -1,0 +1,161 @@
+use crate::{Document, EditorSession, Position};
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::Arc;
+use zil_base::{Diagnostic, FileId, ModuleId, SourceUnit, Span};
+use zil_driver::{CompileOptions, CompileReport, Stage};
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum CheckKind {
+    Parse,
+    Verify,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Unlocated {
+    NoSpan,
+    SourceUnavailable(Option<String>),
+    InvalidRange,
+}
+
+pub type EditorRange = Result<Range<Position>, Unlocated>;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EditorDiagnostic {
+    /// Preserves the severity, notes, related roles, IR locations and original bytes.
+    pub raw: Diagnostic,
+    pub range: EditorRange,
+    /// One entry for each raw related location, including unlocatable ones.
+    pub related: Vec<EditorRange>,
+}
+
+impl EditorDiagnostic {
+    fn project(
+        raw: &Diagnostic,
+        path: &str,
+        document: &Document,
+        files: &BTreeMap<FileId, String>,
+    ) -> Self {
+        let locate = |span: Option<Span>| {
+            let span = span.ok_or(Unlocated::NoSpan)?;
+            let file = files.get(&span.file);
+            if span.file != FileId(0) || file.map(String::as_str) != Some(path) {
+                return Err(Unlocated::SourceUnavailable(file.cloned()));
+            }
+            if span.start > span.end {
+                return Err(Unlocated::InvalidRange);
+            }
+            let start = document
+                .position(span.start)
+                .ok_or(Unlocated::InvalidRange)?;
+            let end = document.position(span.end).ok_or(Unlocated::InvalidRange)?;
+            Ok(start..end)
+        };
+        Self {
+            raw: raw.clone(),
+            range: locate(raw.span),
+            related: raw.related.iter().map(|item| locate(item.span)).collect(),
+        }
+    }
+}
+
+/// Keeps the exact input alive, even when a newer buffer is already open.
+pub struct DocumentReport {
+    path: String,
+    document: Arc<Document>,
+    compiler: CompileReport,
+}
+
+impl DocumentReport {
+    pub fn compiler(&self) -> &CompileReport {
+        &self.compiler
+    }
+
+    pub fn diagnostics(&self) -> impl Iterator<Item = EditorDiagnostic> {
+        self.compiler
+            .diagnostics
+            .iter()
+            .chain(&self.compiler.warnings)
+            .map(|d| {
+                EditorDiagnostic::project(
+                    d,
+                    &self.path,
+                    &self.document,
+                    &self.compiler.source_files,
+                )
+            })
+    }
+}
+
+impl EditorSession {
+    /// Single in-memory entry. Parsing stops before import discovery and verification.
+    pub fn check_document(
+        &mut self,
+        path: &str,
+        document: Arc<Document>,
+        kind: CheckKind,
+        options: &CompileOptions,
+    ) -> DocumentReport {
+        let source = SourceUnit::new(FileId(0), ModuleId(0), path, document.text());
+        let compiler = match kind {
+            CheckKind::Parse => {
+                let parse = CompileOptions {
+                    stop_after: Stage::Parse,
+                    output: None,
+                    ..options.clone()
+                };
+                self.compiler
+                    .compile_source_with_observer(&source, &parse, &mut |_| {})
+            }
+            CheckKind::Verify => self.analyze(&source, options),
+        };
+        DocumentReport {
+            path: path.into(),
+            document,
+            compiler,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Workspace;
+    use zil_base::{DiagnosticRole, Phase};
+
+    #[test]
+    fn projection_preserves_notes_and_unmapped_related_locations() {
+        let mut ws = Workspace::default();
+        ws.open("a", 1, "中🧪x").unwrap();
+        let doc = ws.snapshot("a").unwrap();
+        let files = BTreeMap::from([(FileId(0), "a".into()), (FileId(1), "b".into())]);
+        let mut raw =
+            Diagnostic::warning(Phase::Types, "W", Some(Span::new(FileId(0), 7, 8)), "msg")
+                .with_note("help");
+        for span in [
+            Some(Span::new(FileId(0), 0, 7)),
+            Some(Span::new(FileId(1), 0, 3)),
+            Some(Span::new(FileId(0), 1, 7)),
+            Some(Span::new(FileId(0), 8, 7)),
+            None,
+        ] {
+            raw.relate(DiagnosticRole::Input, span, None, "input");
+        }
+        let d = EditorDiagnostic::project(&raw, "a", &doc, &files);
+        assert_eq!(d.raw, raw);
+        assert_eq!(
+            d.range,
+            Ok(doc.position(7).unwrap()..doc.position(8).unwrap())
+        );
+        assert_eq!(
+            d.related,
+            [
+                Ok(doc.position(0).unwrap()..doc.position(7).unwrap()),
+                Err(Unlocated::SourceUnavailable(Some("b".into()))),
+                Err(Unlocated::InvalidRange),
+                Err(Unlocated::InvalidRange),
+                Err(Unlocated::NoSpan),
+            ]
+        );
+    }
+}
