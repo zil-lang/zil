@@ -22,7 +22,9 @@
 //!   equational normalization (`filter`/`map`/`++` laws), `calc`, `rw`, `apply`, and
 //!   Trait method contracts / `#law` obligations.
 
-use crate::ledger::{AxiomEntry, FailureRecord, ObligationStatus, ProofRecord, TrustLedger};
+use crate::ledger::{
+    AxiomEntry, FailureKind, FailureRecord, ObligationStatus, ProofRecord, TrustLedger,
+};
 use crate::reuse::{
     LemmaDepSummary, ObservedProofGoal, OwnerDependencySlice, ProofGoalKey, ProofOrigin,
     ProofReuseCache, ProofReuseStats, collect_proof_step_refs, compute_law_dependency_slice,
@@ -72,6 +74,20 @@ pub enum KernelViolation {
         lemma: String,
         reason: String,
     },
+    SmtBackendFailed {
+        lemma: String,
+        kind: FailureKind,
+        reason: String,
+    },
+}
+
+impl KernelViolation {
+    pub fn failure_kind(&self) -> FailureKind {
+        match self {
+            Self::SmtBackendFailed { kind, .. } => *kind,
+            _ => FailureKind::KernelViolation,
+        }
+    }
 }
 
 impl std::fmt::Display for KernelViolation {
@@ -113,6 +129,9 @@ impl std::fmt::Display for KernelViolation {
             ),
             KernelViolation::K8ProofStepFailed { lemma, reason } => {
                 write!(f, "[K8] proof check failed for `{lemma}`: {reason}")
+            }
+            KernelViolation::SmtBackendFailed { lemma, reason, .. } => {
+                write!(f, "[K8-SMT] proof backend error for `{lemma}`: {reason}")
             }
         }
     }
@@ -366,6 +385,7 @@ pub fn check_proof_kernel_with_cache(
         ledger.failures.push(FailureRecord {
             obligation: format!("proof_kernel::{}", spec.module_name),
             phase: "proof-kernel".to_owned(),
+            kind: v.failure_kind(),
             reason: v.to_string(),
             counterexample: None,
         });
@@ -485,6 +505,7 @@ pub fn check_proof_kernel_with_cache(
                 ledger.failures.push(FailureRecord {
                     obligation: format!("lemma::{}", lemma.name),
                     phase: "proof-kernel".to_owned(),
+                    kind: v.failure_kind(),
                     reason: v.to_string(),
                     counterexample: None,
                 });
@@ -598,6 +619,7 @@ pub fn check_proof_kernel_with_cache(
                 ledger.failures.push(FailureRecord {
                     obligation: synthetic.name,
                     phase: "trait-law".to_owned(),
+                    kind: v.failure_kind(),
                     reason: v.to_string(),
                     counterexample: None,
                 });
@@ -641,6 +663,7 @@ pub fn check_proof_kernel_with_cache(
                 ledger.failures.push(FailureRecord {
                     obligation: ob,
                     phase: "proof-kernel".to_owned(),
+                    kind: v.failure_kind(),
                     reason: v.to_string(),
                     counterexample: None,
                 });
@@ -692,6 +715,7 @@ pub fn check_proof_kernel_with_cache(
                     ledger.failures.push(FailureRecord {
                         obligation: format!("trait_impl::{}::{}", ib.trait_name, ib.target_type),
                         phase: "trait-contract".to_owned(),
+                        kind: v.failure_kind(),
                         reason: v.to_string(),
                         counterexample: None,
                     });
@@ -1206,6 +1230,16 @@ fn check_proof_steps(
                     kstate.smt_replayed += 1;
                 }
                 if !res.is_proved(kstate.strict) {
+                    let fkind = res.failure_kind();
+                    if fkind.is_tool_or_infra_failure() {
+                        return Err(KernelViolation::SmtBackendFailed {
+                            lemma: lemma_name.to_owned(),
+                            kind: fkind,
+                            reason: res
+                                .error
+                                .unwrap_or_else(|| "SMT backend failure".to_owned()),
+                        });
+                    }
                     return Err(KernelViolation::K8ProofStepFailed {
                         lemma: lemma_name.to_owned(),
                         reason: res.error.unwrap_or_else(|| {
@@ -1296,6 +1330,16 @@ fn check_proof_steps(
                         kstate.smt_replayed += 1;
                     }
                     if !res.is_proved(kstate.strict) {
+                        let fkind = res.failure_kind();
+                        if fkind.is_tool_or_infra_failure() {
+                            return Err(KernelViolation::SmtBackendFailed {
+                                lemma: lemma_name.to_owned(),
+                                kind: fkind,
+                                reason: res
+                                    .error
+                                    .unwrap_or_else(|| "SMT backend failure".to_owned()),
+                            });
+                        }
                         return Err(KernelViolation::K8ProofStepFailed {
                             lemma: lemma_name.to_owned(),
                             reason: "adjacent step in `calc` chain is not valid".to_owned(),
@@ -1368,6 +1412,16 @@ fn check_proof_steps(
                         kstate.smt_replayed += 1;
                     }
                     if !res.is_proved(kstate.strict) {
+                        let fkind = res.failure_kind();
+                        if fkind.is_tool_or_infra_failure() {
+                            return Err(KernelViolation::SmtBackendFailed {
+                                lemma: lemma_name.to_owned(),
+                                kind: fkind,
+                                reason: res
+                                    .error
+                                    .unwrap_or_else(|| "SMT backend failure".to_owned()),
+                            });
+                        }
                         return Err(KernelViolation::K8ProofStepFailed {
                             lemma: lemma_name.to_owned(),
                             reason: "proof `assert` failed SMT verification".to_owned(),

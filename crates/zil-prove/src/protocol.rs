@@ -13,7 +13,7 @@
 //!    delegating all expression evaluation to [`crate::expr`].
 
 use crate::expr::{ExprError, FormalEvalCtx, field_name_for_adt_idx, resolve_formal_ty};
-use crate::ledger::{FailureRecord, ObligationStatus, ProofRecord, TrustLedger};
+use crate::ledger::{FailureKind, FailureRecord, ObligationStatus, ProofRecord, TrustLedger};
 use crate::reuse::{
     ObservedProofGoal, ProofGoalKey, ProofOrigin, ProofReuseCache, ProofReuseStats,
     compute_protocol_dependency_slice, goal_result_fp, normalize_pointer_width,
@@ -1447,6 +1447,7 @@ pub(crate) fn audit_protocol_spec_clauses_with_cache(
                 ledger.failures.push(FailureRecord {
                     obligation: ob,
                     phase: "protocol-audit".to_owned(),
+                    kind: FailureKind::SpecOrInputError,
                     reason,
                     counterexample: None,
                 });
@@ -1454,7 +1455,7 @@ pub(crate) fn audit_protocol_spec_clauses_with_cache(
             }
         };
 
-        let mut audit_err: Option<(ObligationStatus, String)> = None;
+        let mut audit_err: Option<(ObligationStatus, FailureKind, String)> = None;
         let mut audit_env = SymEnv {
             pointer_width: pw,
             ..SymEnv::default()
@@ -1524,7 +1525,10 @@ pub(crate) fn audit_protocol_spec_clauses_with_cache(
             ) {
                 Ok(t) => t,
                 Err(err) => {
-                    audit_err = Some(expr_err_to_status(err));
+                    {
+                        let (st, msg) = expr_err_to_status(err);
+                        audit_err = Some((st, FailureKind::SpecOrInputError, msg));
+                    }
                     break;
                 }
             };
@@ -1585,13 +1589,14 @@ pub(crate) fn audit_protocol_spec_clauses_with_cache(
                     smt_replayed += 1;
                 }
                 if res.vacuity == VacuityStatus::Vacuous || res.error.is_some() {
+                    let fkind = res.failure_kind();
                     let reason = res.error.unwrap_or_else(|| {
                         format!(
                             "`#protocol {}` `after {}` assertions are unsatisfiable / contradictory",
                             proto.name, ah.callee
                         )
                     });
-                    audit_err = Some((ObligationStatus::Failed, reason));
+                    audit_err = Some((ObligationStatus::Failed, fkind, reason));
                     break;
                 }
             }
@@ -1618,7 +1623,10 @@ pub(crate) fn audit_protocol_spec_clauses_with_cache(
                 match ctx.lower_and_emit(e) {
                     Ok(s) => ens_hyps.push(s),
                     Err(err) => {
-                        audit_err = Some(expr_err_to_status(err));
+                        {
+                            let (st, msg) = expr_err_to_status(err);
+                            audit_err = Some((st, FailureKind::SpecOrInputError, msg));
+                        }
                         break;
                     }
                 }
@@ -1675,13 +1683,14 @@ pub(crate) fn audit_protocol_spec_clauses_with_cache(
                     || res.conclusion == SatStatus::Sat
                     || res.error.is_some()
                 {
+                    let fkind = res.failure_kind();
                     let reason = res.error.unwrap_or_else(|| {
                         format!(
                             "`#protocol {}` `ensures` clauses are unsatisfiable (vacuous/false)",
                             proto.name
                         )
                     });
-                    audit_err = Some((ObligationStatus::Failed, reason));
+                    audit_err = Some((ObligationStatus::Failed, fkind, reason));
                 }
             }
         }
@@ -1705,7 +1714,10 @@ pub(crate) fn audit_protocol_spec_clauses_with_cache(
                     allow_uninterpreted_calls: false,
                 };
                 if let Err(err) = ctx.lower_and_emit(e) {
-                    audit_err = Some(expr_err_to_status(err));
+                    {
+                        let (st, msg) = expr_err_to_status(err);
+                        audit_err = Some((st, FailureKind::SpecOrInputError, msg));
+                    }
                     break;
                 }
             }
@@ -1719,11 +1731,12 @@ pub(crate) fn audit_protocol_spec_clauses_with_cache(
             path_id: "summary".to_owned(),
             exit_phase: "protocol-audit".to_owned(),
         };
-        if let Some((status, reason)) = audit_err {
+        if let Some((status, kind, reason)) = audit_err {
             ledger.record_obligation(ob.clone(), "protocol-audit", status, reason.clone(), None);
             ledger.failures.push(FailureRecord {
                 obligation: ob,
                 phase: "protocol-audit".to_owned(),
+                kind,
                 reason,
                 counterexample: None,
             });

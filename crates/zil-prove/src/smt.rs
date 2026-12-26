@@ -100,6 +100,27 @@ impl VcResult {
             VacuityStatus::Unknown => !strict,
         }
     }
+
+    /// Machine-readable classification of why this VC was not proved.
+    pub fn failure_kind(&self) -> crate::ledger::FailureKind {
+        use crate::ledger::FailureKind;
+        if self.vacuity == VacuityStatus::Vacuous {
+            return FailureKind::VacuousPremise;
+        }
+        if self.conclusion == SatStatus::Sat && self.error.is_none() {
+            return FailureKind::Counterexample;
+        }
+        if self.conclusion == SatStatus::Unsat && self.error.is_some() {
+            return FailureKind::ProofCheckRejected;
+        }
+        if let Some(err) = &self.error {
+            if err.contains("returned unknown") {
+                return FailureKind::TruncatedOrUnknown;
+            }
+            return FailureKind::SolverError;
+        }
+        FailureKind::TruncatedOrUnknown
+    }
 }
 
 /// One self-contained SMT-LIB2 verification condition (`declarations`, `hypotheses`, `goal`).
@@ -224,10 +245,11 @@ fn run_solver_raw(solver: SmtSolver, script: &str, extra_args: &[&str]) -> Resul
             err_line.trim()
         ));
     }
-    if stdout.trim().is_empty() && !output.status.success() {
+    if !output.status.success() && (stdout.trim().is_empty() || sat_line == SatStatus::Unknown) {
         return Err(format!(
-            "solver `{}` failed: {}",
+            "solver `{}` failed (status {:?}): {}",
             solver.binary(),
+            output.status.code(),
             stderr.trim()
         ));
     }
