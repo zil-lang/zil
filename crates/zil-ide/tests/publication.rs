@@ -1,0 +1,237 @@
+use zil_base::ResultCategory;
+use zil_driver::CompileOptions;
+use zil_ide::{
+    CheckKind::{Parse, Verify},
+    Edit, EditorSession, Outcome, Publication, Workspace,
+};
+
+const MAIN: &str = "main.zil";
+const BAD: &str = "fn main() -> i32 { missing }";
+const OK: &str = "fn main() -> i32 { 1 }";
+
+fn drain(ws: &mut Workspace) -> Vec<Publication> {
+    let mut result = vec![];
+    ws.publish(|p| result.push(p));
+    result
+}
+
+fn replace(ws: &mut Workspace, version: i32, text: &str) {
+    ws.change(MAIN, version, &[Edit { range: None, text }])
+        .unwrap();
+}
+
+#[test]
+fn published_errors_are_replaced_withdrawn_and_never_sent_after_edits() {
+    let mut ws = Workspace::default();
+    let mut session = EditorSession::new();
+    ws.open(MAIN, 1, OK).unwrap();
+    for (v, text, expected) in [(1, OK, 0), (2, BAD, 1), (3, OK, 0), (4, BAD, 1)] {
+        if v != 1 {
+            replace(&mut ws, v, text);
+        }
+        let result = ws.request(MAIN, Verify).unwrap().run(&mut session);
+        assert_eq!(ws.finish(&result), Outcome::Complete);
+        assert_eq!(ws.finish(&result), Outcome::Stale);
+        let batch = drain(&mut ws);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].diagnostics.len(), expected);
+        assert_eq!(batch[0].path, MAIN);
+        assert_eq!(batch[0].revision, ws.revision());
+        assert_eq!(batch[0].version, Some(v));
+        let repeated = ws.request(MAIN, Verify).unwrap().run(&mut session);
+        assert_eq!(ws.finish(&repeated), Outcome::Complete);
+        assert!(drain(&mut ws).is_empty());
+    }
+    ws.close(MAIN).unwrap();
+    let closed = drain(&mut ws);
+    assert_eq!(closed.len(), 1);
+    assert!(closed[0].diagnostics.is_empty());
+    assert_eq!(closed[0].version, None);
+    ws.open(MAIN, 1, BAD).unwrap();
+    let queued = ws.request(MAIN, Verify).unwrap().run(&mut session);
+    assert_eq!(ws.finish(&queued), Outcome::Complete);
+    replace(&mut ws, 2, OK);
+    assert!(drain(&mut ws).is_empty());
+}
+
+#[test]
+fn late_parse_cannot_clear_semantic_errors_or_duplicate_warnings() {
+    let mut ws = Workspace::default();
+    let mut session = EditorSession::new();
+    ws.open(MAIN, 1, "fn main() -> i32 { let x = 1;; missing }")
+        .unwrap();
+    let parse = ws.request(MAIN, Parse).unwrap().run(&mut session);
+    let verify = ws.request(MAIN, Verify).unwrap().run(&mut session);
+    assert_eq!(ws.finish(&verify), Outcome::Complete);
+    let batch = drain(&mut ws);
+    let codes: Vec<_> = batch[0]
+        .diagnostics
+        .iter()
+        .map(|d| d.raw.code.as_str())
+        .collect();
+    assert_eq!(codes, ["W-PARSE-REDUNDANT-SEMICOLON", "E-NAME-UNRESOLVED"]);
+    assert_eq!(ws.finish(&parse), Outcome::Partial);
+    assert!(drain(&mut ws).is_empty());
+}
+
+#[test]
+fn cancellation_and_resource_exhaustion_are_not_clean_results() {
+    let mut ws = Workspace::default();
+    let mut session = EditorSession::new();
+    ws.open(MAIN, 1, BAD).unwrap();
+    let result = ws.request(MAIN, Verify).unwrap().run(&mut session);
+    assert_eq!(ws.finish(&result), Outcome::Complete);
+    assert_eq!(drain(&mut ws)[0].diagnostics.len(), 1);
+    for before in [true, false] {
+        let req = ws.request(MAIN, Verify).unwrap();
+        let cancel = req.cancellation();
+        if before {
+            cancel.cancel();
+        }
+        let response = req.run(&mut session);
+        if before {
+            assert_eq!(
+                response.report().compiler().status,
+                ResultCategory::Cancelled
+            );
+        } else {
+            assert_eq!(
+                response.report().compiler().status,
+                ResultCategory::SafeReject
+            );
+            cancel.cancel();
+        }
+        assert_eq!(ws.finish(&response), Outcome::Cancelled);
+        assert!(drain(&mut ws).is_empty());
+    }
+    let pending = ws.request(MAIN, Verify).unwrap().run(&mut session);
+    let mut options = CompileOptions::default();
+    options.limits.max_tokens = 1;
+    ws.configure(options);
+    assert_eq!(ws.finish(&pending), Outcome::Stale);
+    // Only the configuration change withdraws the old version.
+    assert!(drain(&mut ws)[0].diagnostics.is_empty());
+    let failed = ws.request(MAIN, Verify).unwrap().run(&mut session);
+    assert_eq!(
+        ws.finish(&failed),
+        Outcome::Failed(ResultCategory::ResourceLimit)
+    );
+    assert!(
+        failed
+            .report()
+            .diagnostics()
+            .any(|d| d.raw.code == "E-RESOURCE-LIMIT")
+    );
+    assert!(drain(&mut ws).is_empty());
+}
+
+#[test]
+fn document_identity_workspace_and_dependency_revisions_gate_publication() {
+    let mut ws = Workspace::default();
+    let mut session = EditorSession::new();
+    ws.open(MAIN, 1, BAD).unwrap();
+    ws.open("dep.zil", 1, "").unwrap();
+    let initial = ws.snapshot(MAIN).unwrap();
+    let pending = ws.request(MAIN, Verify).unwrap().run(&mut session);
+    ws.change(
+        "dep.zil",
+        2,
+        &[Edit {
+            range: None,
+            text: "changed",
+        }],
+    )
+    .unwrap();
+    assert_eq!(ws.snapshot(MAIN).unwrap().version(), 1);
+    assert_eq!(ws.finish(&pending), Outcome::Stale);
+    let old = ws.request(MAIN, Verify).unwrap().run(&mut session);
+    ws.close(MAIN).unwrap();
+    ws.open(MAIN, 1, OK).unwrap();
+    assert_ne!(
+        initial.generation(),
+        ws.snapshot(MAIN).unwrap().generation()
+    );
+    let current = ws.request(MAIN, Verify).unwrap().run(&mut session);
+    assert_eq!(ws.finish(&current), Outcome::Complete);
+    assert_eq!(ws.finish(&old), Outcome::Stale);
+    let items = drain(&mut ws);
+    assert_eq!(items.len(), 1);
+    assert!(items[0].diagnostics.is_empty());
+    assert_eq!(
+        items[0].generation,
+        Some(ws.snapshot(MAIN).unwrap().generation())
+    );
+    let pending = ws.request(MAIN, Verify).unwrap().run(&mut session);
+    ws.invalidate();
+    assert_eq!(ws.finish(&pending), Outcome::Stale);
+    assert!(drain(&mut ws).is_empty());
+}
+
+// All permutations of three completed compiler runs. Hold the replies, not the worker.
+#[test]
+fn every_reply_order_preserves_the_latest_request() {
+    let mut session = EditorSession::new();
+    for edit in [false, true] {
+        for first in 0..3 {
+            for second in (0..3).filter(|&n| n != first) {
+                let order = [first, second, 3 - first - second];
+                let mut ws = Workspace::default();
+                ws.open(MAIN, 1, BAD).unwrap();
+                let mut replies = vec![];
+                for (i, source) in [BAD, OK, "fn main() -> i32 { true }"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if edit && i > 0 {
+                        replace(&mut ws, i as i32 + 1, source);
+                    }
+                    replies.push(ws.request(MAIN, Verify).unwrap().run(&mut session));
+                }
+                for index in order {
+                    let expected = if index == 2 {
+                        Outcome::Complete
+                    } else {
+                        Outcome::Stale
+                    };
+                    assert_eq!(
+                        ws.finish(&replies[index]),
+                        expected,
+                        "edit={edit} {order:?} at {index}"
+                    );
+                    let batch = drain(&mut ws);
+                    if index == 2 {
+                        let code = if edit {
+                            "E-TYPE-MISMATCH"
+                        } else {
+                            "E-NAME-UNRESOLVED"
+                        };
+                        assert_eq!(batch.len(), 1);
+                        assert_eq!(batch[0].diagnostics[0].raw.code, code);
+                    } else {
+                        assert!(batch.is_empty(), "edit={edit} {order:?} at {index}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn matching_counters_do_not_authorize_a_different_workspace() {
+    let mut session = EditorSession::new();
+    let mut a = Workspace::default();
+    let mut b = Workspace::default();
+    a.open(MAIN, 1, BAD).unwrap();
+    b.open(MAIN, 1, OK).unwrap();
+    let left = a.request(MAIN, Verify).unwrap().run(&mut session);
+    let right = b.request(MAIN, Verify).unwrap();
+    assert_eq!(b.finish(&left), Outcome::Stale);
+    assert!(drain(&mut b).is_empty());
+    assert_eq!(a.finish(&left), Outcome::Complete);
+    let latest = b.request(MAIN, Verify).unwrap();
+    assert!(right.cancellation().is_cancelled());
+    let skipped = right.run(&mut session);
+    assert!(skipped.report().compiler().query_events.is_empty());
+    assert_eq!(b.finish(&skipped), Outcome::Stale);
+    assert_eq!(b.finish(&latest.run(&mut session)), Outcome::Complete);
+}

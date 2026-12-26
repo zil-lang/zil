@@ -11,7 +11,7 @@ pub enum CheckKind {
     Verify,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Unlocated {
     NoSpan,
     SourceUnavailable(Option<String>),

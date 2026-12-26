@@ -3,9 +3,12 @@
 //! limits as command-line checking. The editor has no second semantic checker.
 
 mod diagnostic;
-pub use diagnostic::{CheckKind, DocumentReport, EditorDiagnostic, EditorRange, Unlocated};
 mod document;
+mod publication;
+
+pub use diagnostic::{CheckKind, DocumentReport, EditorDiagnostic, EditorRange, Unlocated};
 pub use document::{Document, Edit, EditError, Position, Workspace};
+pub use publication::{CheckRequest, CheckResponse, Outcome, Publication};
 
 use std::path::Path;
 use zil_base::{Diagnostic, SourceUnit};

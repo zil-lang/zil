@@ -138,6 +138,7 @@ impl Document {
 /// One serial editor event stream. Keys are canonical paths supplied by the host.
 #[derive(Default)]
 pub struct Workspace {
+    pub(crate) publisher: crate::publication::Publisher,
     revision: u64,
     documents: BTreeMap<String, Arc<Document>>,
 }
@@ -150,6 +151,7 @@ impl Workspace {
     /// Also call for changes to external inputs, including unopened dependencies.
     pub fn invalidate(&mut self) {
         self.revision += 1;
+        self.publisher.invalidate();
     }
 
     pub fn snapshot(&self, path: &str) -> Result<Arc<Document>, EditError> {
