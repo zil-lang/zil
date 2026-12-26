@@ -3023,6 +3023,7 @@ struct IndexBuilder<'a, 'm> {
     active_expr_tys: HashMap<Span, Ty>,
     active_local_ty_scopes: Vec<(String, Span, usize, u32, Ty)>,
     active_scope_depth: u32,
+    active_closure_stack: Vec<ClosureRef>,
     top_id_counts: HashMap<(String, SymbolKind, String), u64>,
     fn_parent_gmap: HashMap<Span, HashMap<String, SymbolId>>,
     index: SemanticIndex,
@@ -3092,6 +3093,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             active_expr_tys: HashMap::new(),
             active_local_ty_scopes: Vec::new(),
             active_scope_depth: 0,
+            active_closure_stack: Vec::new(),
             top_id_counts: HashMap::new(),
             fn_parent_gmap: HashMap::new(),
             index: SemanticIndex {
@@ -3827,6 +3829,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             self.active_expr_tys.clear();
             self.active_local_ty_scopes.clear();
             self.active_scope_depth = 0;
+            self.active_closure_stack.clear();
 
             let mut gmap = self
                 .fn_parent_gmap
@@ -5113,6 +5116,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         cl_locals.push(Some(sid));
                     }
                     self.active_scope_depth += 1;
+                    self.active_closure_stack.push(*id);
                     let cl_depth = self.active_scope_depth;
                     for &pid in &cl.params {
                         self.record_local_binding_for_completion(
@@ -5126,12 +5130,19 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         );
                     }
                     self.index_thir_expr(fref, fdecl, thir, &cl_locals, &cap_syms, &cl.body);
+                    self.active_closure_stack.pop();
                     self.active_scope_depth -= 1;
                 }
             }
             ExprKind::Block(stmts) => {
                 self.active_scope_depth += 1;
                 let block_depth = self.active_scope_depth;
+                let active_locals = self
+                    .active_closure_stack
+                    .last()
+                    .and_then(|cid| thir.closures.get(cid.0 as usize))
+                    .map(|c| c.locals.as_slice())
+                    .unwrap_or(&thir.locals);
                 let scope_span = if is_empty_span(expr.span) {
                     self.active_frag
                         .as_ref()
@@ -5152,10 +5163,13 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                                 capture_symbols,
                                 init,
                             );
-                            let avail = init.span.end.max(pattern.span.end);
+                            // A `let` binding enters scope strictly after its initializer
+                            // completes (separated by `;` or statement boundary), never at
+                            // the end of the initializer expression itself.
+                            let avail = init.span.end.max(pattern.span.end).saturating_add(1);
                             self.record_pat_bindings_for_completion(
                                 fdecl,
-                                &thir.locals,
+                                active_locals,
                                 local_symbols,
                                 pattern,
                                 scope_span,
@@ -5190,17 +5204,27 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             }
             ExprKind::Match { scrutinee, arms } => {
                 self.index_thir_expr(fref, fdecl, thir, local_symbols, capture_symbols, scrutinee);
+                let active_locals = self
+                    .active_closure_stack
+                    .last()
+                    .and_then(|cid| thir.closures.get(cid.0 as usize))
+                    .map(|c| c.locals.as_slice())
+                    .unwrap_or(&thir.locals);
                 for arm in arms {
                     self.index_thir_pat(fdecl, local_symbols, &arm.pattern);
                     self.active_scope_depth += 1;
                     let arm_depth = self.active_scope_depth;
+                    let arm_scope = arm
+                        .guard
+                        .as_ref()
+                        .map_or(arm.body.span, |g| g.span.join(arm.body.span));
                     self.record_pat_bindings_for_completion(
                         fdecl,
-                        &thir.locals,
+                        active_locals,
                         local_symbols,
                         &arm.pattern,
-                        arm.body.span,
-                        arm.body.span.start,
+                        arm_scope,
+                        arm_scope.start,
                         arm_depth,
                     );
                     if let Some(g) = &arm.guard {

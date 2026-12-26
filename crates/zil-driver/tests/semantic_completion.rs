@@ -880,3 +880,167 @@ fn main() -> i32 { first() + stable() }
         );
     }
 }
+
+#[test]
+fn lexical_initializer_match_guard_and_closure_scope_bindings() {
+    let root = PathBuf::from("/virtual/e8_lexical_scopes");
+    let main_path = root.join("main.zil");
+
+    // 1. Initializer cannot see the binding being declared (`let local = lo|;`).
+    {
+        let (src, cursor) = split_cursor("fn main() -> i32 { let local = lo|; 0 }");
+        let view = OverlayInputView::memory_only(
+            1,
+            [(main_path.clone(), OverlayEntry::text(src, Some(1)))],
+        );
+        let mut session = CompilationSession::new();
+        let CompletionOutcome::Ready { result, .. } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            cursor,
+            &CompletionOptions::invoked(CompileOptions::default()),
+        ) else {
+            panic!("expected Ready");
+        };
+        assert!(
+            !result.items.iter().any(|c| c.name == "local"),
+            "binding must not be visible inside its own initializer: {:?}",
+            result.items
+        );
+    }
+
+    // 2. Shadowing initializer sees outer binding (`let local = 2; let local = lo|;`).
+    {
+        let (src, cursor) =
+            split_cursor("fn main() -> i32 { let local = 2; let local = lo|; local }");
+        let outer_start = src.find("local = 2").unwrap();
+        let view = OverlayInputView::memory_only(
+            1,
+            [(main_path.clone(), OverlayEntry::text(src, Some(1)))],
+        );
+        let mut session = CompilationSession::new();
+        let CompletionOutcome::Ready {
+            snapshot, result, ..
+        } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            cursor,
+            &CompletionOptions::invoked(CompileOptions::default()),
+        )
+        else {
+            panic!("expected Ready");
+        };
+        assert_declarations_valid(&snapshot, &result.items);
+        let item = result
+            .items
+            .iter()
+            .find(|c| c.name == "local")
+            .expect("outer local must remain visible inside shadowing initializer");
+        assert_eq!(item.kind, SymbolKind::Local);
+        assert_eq!(item.detail, "i32");
+        assert_eq!(
+            item.declaration.as_ref().map(|d| d.selection_span.start),
+            Some(outer_start)
+        );
+    }
+
+    // 3. Match arm bindings are visible in both the arm guard and arm body, never other arms.
+    {
+        let (src, guard_cursor) = split_cursor(
+            "pub enum Shape { V(i32), Empty, }\n\
+             fn main() -> i32 {\n\
+                 let x = Shape.V(3);\n\
+                 x match { Shape.V(someVal) if some|Val > 0 => someVal, _ => 0 }\n\
+             }\n",
+        );
+        let pat_start = src.find("someVal)").unwrap();
+        let other_arm_pos = src.find("_ => 0").unwrap() + 5;
+        let view = OverlayInputView::memory_only(
+            1,
+            [(main_path.clone(), OverlayEntry::text(src, Some(1)))],
+        );
+        let mut session = CompilationSession::new();
+        let CompletionOutcome::Ready {
+            snapshot, result, ..
+        } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            guard_cursor,
+            &CompletionOptions::invoked(CompileOptions::default()),
+        )
+        else {
+            panic!("expected Ready");
+        };
+        assert_declarations_valid(&snapshot, &result.items);
+        let item = result
+            .items
+            .iter()
+            .find(|c| c.name == "someVal")
+            .expect("pattern binding must be visible in match guard");
+        assert_eq!(item.kind, SymbolKind::Local);
+        assert_eq!(item.detail, "i32");
+        assert_eq!(
+            item.declaration.as_ref().map(|d| d.selection_span.start),
+            Some(pat_start)
+        );
+
+        let fid = snapshot.file_id_for_path(&main_path).unwrap();
+        let other_res = snapshot
+            .complete_at(fid, other_arm_pos, CompletionTrigger::Invoked, None)
+            .unwrap();
+        assert!(
+            !other_res.items.iter().any(|c| c.name == "someVal"),
+            "match arm binding must not leak into other arms"
+        );
+    }
+
+    // 4. Closure-local bindings are visible inside the closure body and never leak outside.
+    {
+        let (src, cursor) = split_cursor(
+            "fn main() -> i32 { let fn1 = (name: i32) => { let nested = 2; ne|sted }; fn1(2) }",
+        );
+        let nested_start = src.find("nested = 2").unwrap();
+        let outside_pos = src.find("fn1(2)").unwrap();
+        let view = OverlayInputView::memory_only(
+            1,
+            [(main_path.clone(), OverlayEntry::text(src, Some(1)))],
+        );
+        let mut session = CompilationSession::new();
+        let CompletionOutcome::Ready {
+            snapshot, result, ..
+        } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            cursor,
+            &CompletionOptions::invoked(CompileOptions::default()),
+        )
+        else {
+            panic!("expected Ready");
+        };
+        assert_declarations_valid(&snapshot, &result.items);
+        let item = result
+            .items
+            .iter()
+            .find(|c| c.name == "nested")
+            .expect("closure local must be visible inside closure body");
+        assert_eq!(item.kind, SymbolKind::Local);
+        assert_eq!(item.detail, "i32");
+        assert_eq!(
+            item.declaration.as_ref().map(|d| d.selection_span.start),
+            Some(nested_start)
+        );
+
+        let fid = snapshot.file_id_for_path(&main_path).unwrap();
+        let outside = snapshot
+            .complete_at(fid, outside_pos, CompletionTrigger::Invoked, None)
+            .unwrap();
+        assert!(
+            !outside.items.iter().any(|c| c.name == "nested"),
+            "closure local must not leak outside closure body"
+        );
+    }
+}

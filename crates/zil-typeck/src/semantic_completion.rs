@@ -622,7 +622,7 @@ pub(crate) fn query_completion(
     let mut active_locals: Vec<&LocalScopeBinding> = Vec::new();
     for fn_data in enclosing_fns {
         for b in &fn_data.local_bindings {
-            if span_contains_inclusive(b.scope_span, byte_offset) && b.available_from <= byte_offset
+            if span_contains_inclusive(b.scope_span, byte_offset) && b.available_from <= ident_start
             {
                 active_locals.push(b);
             }
