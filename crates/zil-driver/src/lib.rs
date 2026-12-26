@@ -685,6 +685,7 @@ impl CompilationSession {
     /// formal verification (`zil prove`) on a filesystem `.zil` entrypoint.
     #[cfg(feature = "formal")]
     pub fn prove_path(&mut self, path: &Path, options: &ProveCliOptions) -> ProveReport {
+        let telemetry = zil_base::telemetry::InvocationScope::begin();
         let start = Instant::now();
         let mut compile_opts = options.compile.clone();
         compile_opts.stop_after = Stage::Verify;
@@ -693,7 +694,7 @@ impl CompilationSession {
             .and_then(|s| s.to_str())
             .unwrap_or("main")
             .to_owned();
-        match self.prepare_verified_path(path, &compile_opts, true) {
+        let mut res = match self.prepare_verified_path(path, &compile_opts, true) {
             FrontendResult::Stopped(report) => ProveReport {
                 proved: None,
                 diagnostics: report.diagnostics,
@@ -701,13 +702,21 @@ impl CompilationSession {
                 status: report.status,
                 seconds: start.elapsed().as_secs_f64(),
                 sidecar_files: Vec::new(),
+                verification_runs: report.verification_runs,
+                prover_calls: report.prover_calls,
+                external_solver_invocations: report.external_solver_invocations,
             },
-            FrontendResult::Ready { program, .. } => {
+            FrontendResult::Ready { program, report } => {
                 let mut res = self.prove_verified(&mod_name, &program, None, options);
+                res.verification_runs = report.verification_runs;
                 res.seconds = start.elapsed().as_secs_f64();
                 res
             }
-        }
+        };
+        let counts = telemetry.elapsed();
+        res.prover_calls = counts.prover_calls;
+        res.external_solver_invocations = counts.external_solver_invocations;
+        res
     }
 
     /// Runs Layer-1 safety verification followed by Layer-2 incremental formal
@@ -721,6 +730,7 @@ impl CompilationSession {
         sidecar_text: Option<&str>,
         options: &ProveCliOptions,
     ) -> ProveReport {
+        let telemetry = zil_base::telemetry::InvocationScope::begin();
         let start = Instant::now();
         let mut compile_opts = options.compile.clone();
         compile_opts.stop_after = Stage::Verify;
@@ -730,7 +740,12 @@ impl CompilationSession {
             format!("{module_name}.zil"),
             source_text.to_owned(),
         );
-        match self.prepare_verified_source_with_observer(&unit, &compile_opts, true, &mut |_| {}) {
+        let mut res = match self.prepare_verified_source_with_observer(
+            &unit,
+            &compile_opts,
+            true,
+            &mut |_| {},
+        ) {
             FrontendResult::Stopped(report) => ProveReport {
                 proved: None,
                 diagnostics: report.diagnostics,
@@ -738,13 +753,21 @@ impl CompilationSession {
                 status: report.status,
                 seconds: start.elapsed().as_secs_f64(),
                 sidecar_files: Vec::new(),
+                verification_runs: report.verification_runs,
+                prover_calls: report.prover_calls,
+                external_solver_invocations: report.external_solver_invocations,
             },
-            FrontendResult::Ready { program, .. } => {
+            FrontendResult::Ready { program, report } => {
                 let mut res = self.prove_verified(module_name, &program, sidecar_text, options);
+                res.verification_runs = report.verification_runs;
                 res.seconds = start.elapsed().as_secs_f64();
                 res
             }
-        }
+        };
+        let counts = telemetry.elapsed();
+        res.prover_calls = counts.prover_calls;
+        res.external_solver_invocations = counts.external_solver_invocations;
+        res
     }
 
     /// Runs Layer-2 incremental formal verification directly on an already-prepared
@@ -1035,8 +1058,10 @@ impl CompilationSession {
         options: &CompileOptions,
         observer: &mut dyn FnMut(&QueryEvent),
     ) -> CompileReport {
+        let telemetry = zil_base::telemetry::InvocationScope::begin();
         let start = Instant::now();
-        match self.prepare_verified(source, search_root, options, false, observer) {
+        let mut report = match self.prepare_verified(source, search_root, options, false, observer)
+        {
             FrontendResult::Stopped(report) => report,
             FrontendResult::Ready {
                 program,
@@ -1045,13 +1070,18 @@ impl CompilationSession {
                 if options.stop_after <= Stage::Lower {
                     report.phase = Phase::Verify;
                     report.seconds = start.elapsed().as_secs_f64();
-                    return report;
+                    report
+                } else {
+                    build_verified(&program, options, &mut report);
+                    report.seconds = start.elapsed().as_secs_f64();
+                    report
                 }
-                build_verified(&program, options, &mut report);
-                report.seconds = start.elapsed().as_secs_f64();
-                report
             }
-        }
+        };
+        let counts = telemetry.elapsed();
+        report.prover_calls = counts.prover_calls;
+        report.external_solver_invocations = counts.external_solver_invocations;
+        report
     }
 
     /// Runs the shared Layer-1 compilation pipeline (`Syntax -> CT -> Typeck ->
@@ -1060,6 +1090,27 @@ impl CompilationSession {
     /// on any error, cancellation, unsupported option, deployment rejection, or
     /// early-stop request (`stop_after <= Stage::Analyze`).
     pub fn prepare_verified(
+        &mut self,
+        source: &SourceUnit,
+        search_root: Option<&Path>,
+        options: &CompileOptions,
+        retain_sources: bool,
+        observer: &mut dyn FnMut(&QueryEvent),
+    ) -> FrontendResult {
+        let telemetry = zil_base::telemetry::InvocationScope::begin();
+        let mut res =
+            self.prepare_verified_inner(source, search_root, options, retain_sources, observer);
+        let counts = telemetry.elapsed();
+        match &mut res {
+            FrontendResult::Stopped(report) | FrontendResult::Ready { report, .. } => {
+                report.prover_calls = counts.prover_calls;
+                report.external_solver_invocations = counts.external_solver_invocations;
+            }
+        }
+        res
+    }
+
+    fn prepare_verified_inner(
         &mut self,
         source: &SourceUnit,
         search_root: Option<&Path>,
@@ -3260,6 +3311,15 @@ pub fn compile_path(path: &Path, options: &CompileOptions) -> CompileReport {
 }
 
 pub fn compile_project(project: &ProjectSources, options: &CompileOptions) -> CompileReport {
+    let telemetry = zil_base::telemetry::InvocationScope::begin();
+    let mut report = compile_project_inner(project, options);
+    let counts = telemetry.elapsed();
+    report.prover_calls = counts.prover_calls;
+    report.external_solver_invocations = counts.external_solver_invocations;
+    report
+}
+
+fn compile_project_inner(project: &ProjectSources, options: &CompileOptions) -> CompileReport {
     let Some(entry) = project
         .sources
         .iter()

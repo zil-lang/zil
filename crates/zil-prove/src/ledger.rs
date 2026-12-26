@@ -278,7 +278,8 @@ pub struct TrustLedger {
     pub reuse_stats: ProofReuseStats,
 }
 
-/// The mandatory 8-metric proof scorecard.
+/// Honest proof scorecard separating real generated text lines, proof step counts,
+/// and runtime-unmeasured static audit fields.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProveMetrics {
     /// 1. Ordinary program lines of code (non-blank `.zil` runtime source ONLY; never subtracts `.zilp`).
@@ -287,10 +288,22 @@ pub struct ProveMetrics {
     pub spec_loc: usize,
     /// 3. Manual proof lines of code (`#lemma` proof bodies, `#proof`, `#invariant`).
     pub manual_proof_loc: usize,
-    /// 4. Auto-generated proof/VC lines (synthesized candidate invariants + SMT/Alethe proof steps).
+    /// 4. Real non-empty lines of generated proof scripts (`generated_smt_lines + exported_lean_lines`).
+    ///    Never includes constant per-VC estimates or Alethe proof step counts.
     pub auto_generated_proof_loc: usize,
-    /// 5. Domain-specific verifier adapter/template LOC (honest accounting, never hardcoded to 0 if present).
-    pub verifier_adapter_loc: usize,
+    /// Number of verification conditions emitted during symbolic execution / protocol checks.
+    pub generated_vc_count: usize,
+    /// Non-empty lines of generated SMT-LIB2 scripts (measured directly from rendered VCs).
+    pub generated_smt_lines: usize,
+    /// Non-empty lines of exported Lean 4 theorem files (measured directly from exported files).
+    pub exported_lean_lines: usize,
+    /// Total independently checked semantic Alethe proof steps (kept strictly separate from LOC).
+    pub alethe_proof_steps: usize,
+    /// Total internal proof-kernel steps across checked lemmas/laws (kept strictly separate from LOC).
+    pub kernel_proof_steps: usize,
+    /// 5. Domain-specific verifier adapter LOC — `None` at runtime because verifier source
+    ///    adapter audits are performed statically rather than hardcoded as a runtime `0`.
+    pub verifier_adapter_loc: Option<usize>,
     /// 6. Unproved / incomplete / failed obligations count.
     pub unproved_obligations: usize,
     /// 7. Trusted axioms + external FFI assumptions count.
@@ -509,6 +522,17 @@ impl TrustLedger {
         level: VerificationLevel,
         strict: bool,
     ) -> String {
+        self.to_json_with_telemetry(metrics, level, strict, None, None)
+    }
+
+    pub fn to_json_with_telemetry(
+        &self,
+        metrics: &ProveMetrics,
+        level: VerificationLevel,
+        strict: bool,
+        verification_runs: Option<usize>,
+        telemetry: Option<zil_base::telemetry::InvocationCounts>,
+    ) -> String {
         let verdict = self.verdict(level, strict);
         let axioms_json: Vec<String> = self
             .axioms
@@ -597,9 +621,25 @@ impl TrustLedger {
                 json_string(rec.origin.as_str()),
             ));
         }
+        let adapter_loc_json = match metrics.verifier_adapter_loc {
+            Some(n) => n.to_string(),
+            None => "null".to_owned(),
+        };
+        let telemetry_prefix = match (verification_runs, telemetry) {
+            (Some(vruns), Some(counts)) => format!(
+                "\"verification_runs\":{},\"prover_calls\":{},\"external_solver_invocations\":{},",
+                vruns, counts.prover_calls, counts.external_solver_invocations
+            ),
+            (None, Some(counts)) => format!(
+                "\"prover_calls\":{},\"external_solver_invocations\":{},",
+                counts.prover_calls, counts.external_solver_invocations
+            ),
+            (Some(vruns), None) => format!("\"verification_runs\":{},", vruns),
+            (None, None) => String::new(),
+        };
         format!(
             concat!(
-                "{{\"status\":{},\"level\":{},\"strict\":{},",
+                "{{\"status\":{},\"verdict\":{},\"level\":{},\"strict\":{},{}",
                 "\"trust_ledger\":{{",
                 "\"axioms\":[{}],",
                 "\"stability_assumptions\":[{}],",
@@ -639,6 +679,11 @@ impl TrustLedger {
                 "\"spec_loc\":{},",
                 "\"manual_proof_loc\":{},",
                 "\"auto_generated_proof_loc\":{},",
+                "\"generated_vc_count\":{},",
+                "\"generated_smt_lines\":{},",
+                "\"exported_lean_lines\":{},",
+                "\"alethe_proof_steps\":{},",
+                "\"kernel_proof_steps\":{},",
                 "\"verifier_adapter_loc\":{},",
                 "\"unproved_obligations\":{},",
                 "\"trusted_axioms\":{},",
@@ -646,8 +691,10 @@ impl TrustLedger {
                 "}}}}"
             ),
             json_string(verdict.as_str()),
+            json_string(verdict.as_str()),
             json_string(level.as_str()),
             strict,
+            telemetry_prefix,
             axioms_json.join(","),
             stability_json.join(","),
             self.kernel_checked_lemmas.len(),
@@ -682,7 +729,12 @@ impl TrustLedger {
             metrics.spec_loc,
             metrics.manual_proof_loc,
             metrics.auto_generated_proof_loc,
-            metrics.verifier_adapter_loc,
+            metrics.generated_vc_count,
+            metrics.generated_smt_lines,
+            metrics.exported_lean_lines,
+            metrics.alethe_proof_steps,
+            metrics.kernel_proof_steps,
+            adapter_loc_json,
             metrics.unproved_obligations,
             metrics.trusted_axioms,
             metrics.prove_ms

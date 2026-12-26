@@ -1011,13 +1011,21 @@ fn run_prove_cli(args: &[String], json: bool) -> ExitCode {
     };
 
     let report = prove_path(&path, &opts);
+    let telemetry = zil_base::telemetry::InvocationCounts {
+        prover_calls: report.prover_calls,
+        external_solver_invocations: report.external_solver_invocations,
+    };
     if let Some(proved) = &report.proved {
         if json {
             println!(
                 "{}",
-                proved
-                    .trust_ledger
-                    .to_json(&proved.metrics, proved.level, proved.strict)
+                proved.trust_ledger.to_json_with_telemetry(
+                    &proved.metrics,
+                    proved.level,
+                    proved.strict,
+                    Some(report.verification_runs),
+                    Some(telemetry),
+                )
             );
         } else {
             let l = &proved.trust_ledger;
@@ -1046,16 +1054,29 @@ fn run_prove_cli(args: &[String], json: bool) -> ExitCode {
                 l.count_by_status(ObligationStatus::Unsupported),
                 l.count_by_status(ObligationStatus::Unproved),
             );
+            let adapter_display = match m.verifier_adapter_loc {
+                Some(n) => n.to_string(),
+                None => "unmeasured(static-audit)".to_owned(),
+            };
             println!(
-                "  Metrics (8): program_loc={} spec_loc={} manual_proof_loc={} auto_proof_loc={} adapter_loc={} unproved={} axioms={} prove_ms={}ms",
+                "  Metrics: program_loc={} spec_loc={} manual_proof_loc={} auto_proof_loc={} (vcs={} smt_lines={} lean_lines={}) alethe_steps={} kernel_steps={} adapter_loc={} unproved={} axioms={} prove_ms={}ms",
                 m.program_loc,
                 m.spec_loc,
                 m.manual_proof_loc,
                 m.auto_generated_proof_loc,
-                m.verifier_adapter_loc,
+                m.generated_vc_count,
+                m.generated_smt_lines,
+                m.exported_lean_lines,
+                m.alethe_proof_steps,
+                m.kernel_proof_steps,
+                adapter_display,
                 m.unproved_obligations,
                 m.trusted_axioms,
                 m.prove_ms
+            );
+            println!(
+                "  Telemetry: verification_runs={} prover_calls={} external_solver_invocations={}",
+                report.verification_runs, report.prover_calls, report.external_solver_invocations
             );
             if r.vc_replayed_alethe > 0
                 || r.vc_replayed_smt_trusted > 0
@@ -1113,7 +1134,13 @@ fn run_prove_cli(args: &[String], json: bool) -> ExitCode {
                 }
             }
             for f in &l.failures {
-                eprintln!("  [FAIL] {} [{}]: {}", f.obligation, f.phase, f.reason);
+                eprintln!(
+                    "  [FAIL] {} [{} | {}]: {}",
+                    f.obligation,
+                    f.phase,
+                    f.kind.as_str(),
+                    f.reason
+                );
                 if let Some(ce) = &f.counterexample {
                     eprintln!("    counterexample: {ce}");
                 }
@@ -1128,9 +1155,12 @@ fn run_prove_cli(args: &[String], json: bool) -> ExitCode {
     if json {
         let diags: Vec<String> = report.diagnostics.iter().map(Diagnostic::to_json).collect();
         println!(
-            "{{\"status\":{},\"phase\":{},\"diagnostics\":[{}]}}",
+            "{{\"status\":{},\"phase\":{},\"verification_runs\":{},\"prover_calls\":{},\"external_solver_invocations\":{},\"diagnostics\":[{}]}}",
             json_string(report.status.as_str()),
             json_string(report.phase.as_str()),
+            report.verification_runs,
+            report.prover_calls,
+            report.external_solver_invocations,
             diags.join(",")
         );
     } else {

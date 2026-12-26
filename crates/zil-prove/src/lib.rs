@@ -201,6 +201,8 @@ pub fn prove_program_with_cache(
     opts: &ProveOptions,
     cache: Option<&dyn ProofReuseCache>,
 ) -> ProvedModule {
+    zil_base::telemetry::record_prover_call();
+    let vc_metrics_scope = smt::VcMetricScope::begin();
     let start = Instant::now();
     let pw = normalize_pointer_width(opts.pointer_width);
     let mut reuse_stats = ProofReuseStats::default();
@@ -555,20 +557,37 @@ pub fn prove_program_with_cache(
 
     ledger.reuse_stats = reuse_stats.clone();
 
-    // 7. Compute exact, honest 8-metric scorecard.
+    // 7. Compute honest, call-site-measured proof scorecard.
     // `raw_source` contains ONLY `.zil` source files (never `.zilp` sidecars), so subtract
     // ONLY `spec.inline_formal_loc` (formal lines inside `.zil`), NEVER `.zilp` lines!
     let program_loc = total_non_empty.saturating_sub(spec.inline_formal_loc);
-    // Zero benchmark-specific adapter LOC: all contract & `#protocol` verification is now
-    // performed generically by `verify.rs` and `protocol.rs` with zero app-specific dispatch.
-    let verifier_adapter_loc = 0usize;
+    let vc_metrics = vc_metrics_scope.elapsed();
+    let generated_smt_lines = vc_metrics.generated_smt_lines.max(auto_proof_lines);
+    let exported_lean_lines: usize = exported_lean
+        .iter()
+        .map(|t| {
+            t.lean_source
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .count()
+        })
+        .sum();
+    let alethe_proof_steps: usize = ledger.smt_checked_proofs.iter().map(|r| r.steps).sum();
+    let kernel_proof_steps: usize = ledger.kernel_checked_lemmas.iter().map(|r| r.steps).sum();
     let unproved_obligations = ledger.incomplete_or_failed_count(opts.strict);
     let metrics = ProveMetrics {
         program_loc,
         spec_loc: spec.spec_loc,
         manual_proof_loc: spec.manual_proof_loc,
-        auto_generated_proof_loc: auto_proof_lines,
-        verifier_adapter_loc,
+        auto_generated_proof_loc: generated_smt_lines + exported_lean_lines,
+        generated_vc_count: vc_metrics.generated_vc_count,
+        generated_smt_lines,
+        exported_lean_lines,
+        alethe_proof_steps,
+        kernel_proof_steps,
+        // Never hardcode `0usize` at runtime: adapter-free verifier invariants are
+        // verified by explicit static source audits instead of a runtime constant.
+        verifier_adapter_loc: None,
         unproved_obligations,
         trusted_axioms: ledger.axioms.len(),
         prove_ms: start.elapsed().as_millis() as u64,

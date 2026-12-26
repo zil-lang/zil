@@ -204,7 +204,7 @@ pub fn main() -> i64 {
         proved.trust_ledger.failures,
         proved.trust_ledger.obligations
     );
-    assert_eq!(proved.metrics.verifier_adapter_loc, 0);
+    assert_eq!(proved.metrics.verifier_adapter_loc, None);
     assert!(
         proved.trust_ledger.kernel_checked_lemmas.len() >= 2,
         "expected wanted_split + Combiner::assoc kernel-checked: {:?}",
@@ -984,8 +984,8 @@ fn b3_real_zui_bug_detection_and_patched_strict_alethe_proof() {
         "patched ZUI program_loc must grow by exactly the 8 non-empty patch lines (never subtracting .zilp!)"
     );
     assert_eq!(
-        patched_proved.metrics.verifier_adapter_loc, 0,
-        "generic verifier must require 0 benchmark-specific adapter lines"
+        patched_proved.metrics.verifier_adapter_loc, None,
+        "runtime ProveMetrics must leave verifier_adapter_loc unmeasured (verified by static audit)"
     );
     assert_eq!(patched_proved.metrics.unproved_obligations, 0);
 
@@ -1970,8 +1970,8 @@ fn b7_reusable_async_paged_stream_zero_adapter_loc() {
             .collect::<Vec<_>>()
     );
     assert_eq!(
-        proved.metrics.verifier_adapter_loc, 0,
-        "B7 PagedStream must require 0 verifier adapter LOC"
+        proved.metrics.verifier_adapter_loc, None,
+        "runtime ProveMetrics must leave verifier_adapter_loc unmeasured (verified by static audit)"
     );
     assert_eq!(proved.trust_ledger.smt_trusted_vcs.len(), 0);
     assert!(
@@ -1980,7 +1980,16 @@ fn b7_reusable_async_paged_stream_zero_adapter_loc() {
         proved.trust_ledger.smt_checked_proofs.len()
     );
 
-    let mutations: [(&str, bool, &str, &str, &[&str], &[&str], &[FailureKind]); 8] = [
+    type PagedStreamMutation<'a> = (
+        &'a str,
+        bool,
+        &'a str,
+        &'a str,
+        &'a [&'a str],
+        &'a [&'a str],
+        &'a [FailureKind],
+    );
+    let mutations: [PagedStreamMutation<'_>; 8] = [
         (
             "wrong_stream_id",
             false,
@@ -2371,5 +2380,66 @@ pub fn main() -> i64 { return 0; }
         proved_a.trust_ledger.smt_checked_proofs.len(),
         proved_b.trust_ledger.smt_checked_proofs.len(),
         proved_c.trust_ledger.smt_checked_proofs.len(),
+    );
+}
+
+#[test]
+fn static_audit_zil_prove_contains_zero_benchmark_specific_adapters() {
+    fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                collect_rs_files(&p, out);
+            } else if p.extension().is_some_and(|e| e == "rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    let prove_src = repo_root().join("crates/zil-prove/src");
+    let mut files = Vec::new();
+    collect_rs_files(&prove_src, &mut files);
+    assert!(
+        !files.is_empty(),
+        "expected Rust source files under {}",
+        prove_src.display()
+    );
+
+    // None of the benchmark or application-specific symbols from B1..B8 / ZUI
+    // may appear in `crates/zil-prove/src/` non-test production code.
+    let forbidden_tokens = [
+        "zui_search",
+        "search_worker",
+        "PagedStream",
+        "CountPages",
+        "RequestResponse",
+        "OpenUseClose",
+        "emit_page",
+        "apply_search_result",
+        "b3_zui",
+    ];
+    let mut violations = Vec::new();
+    for path in &files {
+        let text = std::fs::read_to_string(path).expect("read zil-prove source");
+        // Exclude inline `#[cfg(test)]` modules at the bottom of source files.
+        let prod_code = text.split("#[cfg(test)]").next().unwrap_or(&text);
+        for (idx, line) in prod_code.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            for tok in forbidden_tokens {
+                if line.contains(tok) {
+                    violations.push(format!("{}:{}: `{tok}`", path.display(), idx + 1));
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "static adapter audit failed: found benchmark-specific symbols in crates/zil-prove/src: {violations:?}"
     );
 }

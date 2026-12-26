@@ -59,6 +59,12 @@ pub struct ProveReport {
     pub status: ResultCategory,
     pub seconds: f64,
     pub sidecar_files: Vec<PathBuf>,
+    /// Number of Layer-1 `zil_check::check_module` runs performed when preparing the input.
+    pub verification_runs: usize,
+    /// Real Layer-2 prover invocations observed during this prove request.
+    pub prover_calls: usize,
+    /// Real external SMT/Lean subprocess launches observed during this prove request.
+    pub external_solver_invocations: usize,
 }
 
 impl ProveReport {
@@ -287,6 +293,7 @@ impl ProofReuseCache for DiskProofReuseCache {
 /// followed by Layer-2 formal verification (`zil prove`) on a filesystem `.zil`
 /// entrypoint, loading transitive imports and per-module sibling `.zilp` sidecars.
 pub fn prove_path(path: &Path, options: &ProveCliOptions) -> ProveReport {
+    let telemetry = zil_base::telemetry::InvocationScope::begin();
     let start = Instant::now();
     let mut compile_opts = options.compile.clone();
     compile_opts.stop_after = Stage::Verify;
@@ -296,7 +303,7 @@ pub fn prove_path(path: &Path, options: &ProveCliOptions) -> ProveReport {
         .unwrap_or("main")
         .to_owned();
     let mut session = CompilationSession::new();
-    match session.prepare_verified_path(path, &compile_opts, true) {
+    let mut res = match session.prepare_verified_path(path, &compile_opts, true) {
         FrontendResult::Stopped(report) => ProveReport {
             proved: None,
             diagnostics: report.diagnostics,
@@ -304,8 +311,11 @@ pub fn prove_path(path: &Path, options: &ProveCliOptions) -> ProveReport {
             status: report.status,
             seconds: start.elapsed().as_secs_f64(),
             sidecar_files: Vec::new(),
+            verification_runs: report.verification_runs,
+            prover_calls: report.prover_calls,
+            external_solver_invocations: report.external_solver_invocations,
         },
-        FrontendResult::Ready { program, .. } => {
+        FrontendResult::Ready { program, report } => {
             let disk_cache = options
                 .proof_cache_dir
                 .as_ref()
@@ -314,10 +324,15 @@ pub fn prove_path(path: &Path, options: &ProveCliOptions) -> ProveReport {
                 disk_cache.as_ref().map(|c| c as &dyn ProofReuseCache);
             let mut res =
                 prove_verified_with_cache(&mod_name, &program, None, &options.prove, cache_ref);
+            res.verification_runs = report.verification_runs;
             res.seconds = start.elapsed().as_secs_f64();
             res
         }
-    }
+    };
+    let counts = telemetry.elapsed();
+    res.prover_calls = counts.prover_calls;
+    res.external_solver_invocations = counts.external_solver_invocations;
+    res
 }
 
 /// Runs Layer-1 safety verification followed by Layer-2 formal verification on an
@@ -328,6 +343,7 @@ pub fn prove_source(
     sidecar_text: Option<&str>,
     options: &ProveCliOptions,
 ) -> ProveReport {
+    let telemetry = zil_base::telemetry::InvocationScope::begin();
     let start = Instant::now();
     let mut compile_opts = options.compile.clone();
     compile_opts.stop_after = Stage::Verify;
@@ -338,7 +354,12 @@ pub fn prove_source(
         source_text.to_owned(),
     );
     let mut session = CompilationSession::new();
-    match session.prepare_verified_source_with_observer(&unit, &compile_opts, true, &mut |_| {}) {
+    let mut res = match session.prepare_verified_source_with_observer(
+        &unit,
+        &compile_opts,
+        true,
+        &mut |_| {},
+    ) {
         FrontendResult::Stopped(report) => ProveReport {
             proved: None,
             diagnostics: report.diagnostics,
@@ -346,8 +367,11 @@ pub fn prove_source(
             status: report.status,
             seconds: start.elapsed().as_secs_f64(),
             sidecar_files: Vec::new(),
+            verification_runs: report.verification_runs,
+            prover_calls: report.prover_calls,
+            external_solver_invocations: report.external_solver_invocations,
         },
-        FrontendResult::Ready { program, .. } => {
+        FrontendResult::Ready { program, report } => {
             let disk_cache = options
                 .proof_cache_dir
                 .as_ref()
@@ -361,10 +385,15 @@ pub fn prove_source(
                 &options.prove,
                 cache_ref,
             );
+            res.verification_runs = report.verification_runs;
             res.seconds = start.elapsed().as_secs_f64();
             res
         }
-    }
+    };
+    let counts = telemetry.elapsed();
+    res.prover_calls = counts.prover_calls;
+    res.external_solver_invocations = counts.external_solver_invocations;
+    res
 }
 
 /// Runs Layer-2 formal verification directly on an already-prepared Layer-1
@@ -389,8 +418,10 @@ pub fn prove_verified_with_cache(
     options: &ProveOptions,
     cache: Option<&dyn ProofReuseCache>,
 ) -> ProveReport {
+    let telemetry = zil_base::telemetry::InvocationScope::begin();
     let start = Instant::now();
     let Some(sources) = program.sources() else {
+        let counts = telemetry.elapsed();
         return ProveReport {
             proved: None,
             diagnostics: vec![Diagnostic::error(
@@ -403,6 +434,9 @@ pub fn prove_verified_with_cache(
             status: ResultCategory::SafeReject,
             seconds: start.elapsed().as_secs_f64(),
             sidecar_files: Vec::new(),
+            verification_runs: 0,
+            prover_calls: counts.prover_calls,
+            external_solver_invocations: counts.external_solver_invocations,
         };
     };
 
@@ -499,6 +533,7 @@ pub fn prove_verified_with_cache(
     }
 
     if !sidecar_errors.is_empty() {
+        let counts = telemetry.elapsed();
         return ProveReport {
             proved: None,
             phase: Phase::Verify,
@@ -506,6 +541,9 @@ pub fn prove_verified_with_cache(
             diagnostics: sidecar_errors,
             seconds: start.elapsed().as_secs_f64(),
             sidecar_files,
+            verification_runs: 0,
+            prover_calls: counts.prover_calls,
+            external_solver_invocations: counts.external_solver_invocations,
         };
     }
 
@@ -543,6 +581,7 @@ pub fn prove_verified_with_cache(
             ResultCategory::SafeReject
         }
     };
+    let counts = telemetry.elapsed();
 
     ProveReport {
         proved: Some(proved),
@@ -551,6 +590,9 @@ pub fn prove_verified_with_cache(
         status,
         seconds: start.elapsed().as_secs_f64(),
         sidecar_files,
+        verification_runs: 0,
+        prover_calls: counts.prover_calls,
+        external_solver_invocations: counts.external_solver_invocations,
     }
 }
 
