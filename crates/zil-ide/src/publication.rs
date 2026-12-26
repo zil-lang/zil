@@ -1,6 +1,6 @@
 use crate::{
     CheckKind, Document, DocumentReport, EditError, EditorDiagnostic, EditorRange, EditorSession,
-    Unlocated, Workspace,
+    ProjectSnapshot, Unlocated, Workspace,
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,6 +34,7 @@ pub struct CheckRequest {
     owner: Owner,
     document: Arc<Document>,
     revision: u64,
+    project: Option<ProjectSnapshot>,
     config: Arc<CompileOptions>,
     sequence: u64,
     token: CancellationToken,
@@ -51,6 +52,15 @@ impl CheckResponse {
 }
 
 impl CheckRequest {
+    /// Parse depends only on its own document and never pins the workspace.
+    pub fn project(&self) -> Option<&ProjectSnapshot> {
+        self.project.as_ref()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn cancellation(&self) -> CancellationToken {
         self.token.clone()
     }
@@ -211,6 +221,7 @@ impl Workspace {
             owner,
             document,
             revision: self.revision(),
+            project: (kind == CheckKind::Verify).then(|| self.project_snapshot()),
             config: self.publisher.config.clone(),
             sequence: self.publisher.sequence,
             token,
