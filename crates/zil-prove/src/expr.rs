@@ -29,7 +29,7 @@ use crate::verify::{SymEnv, peel_adt_id};
 use std::collections::{BTreeMap, BTreeSet};
 use zil_ir::body::{
     Callee, FieldIdx, Function, InstructionKind, IntTy, Local, Module as IrModule, OpaqueTy,
-    PlaceRoot, Terminator, TyId, TyKind,
+    Terminator, TyId, TyKind,
 };
 use zil_syntax::formal::{FormalBinOp, FormalExpr, FormalQuant, FormalUnOp};
 
@@ -1596,16 +1596,20 @@ fn eval_pure_ir_block(
     }
     let blk = func.body.blocks.get(bi)?;
     for inst in &blk.instructions {
-        if let InstructionKind::Assign { dest, value } = &inst.kind {
-            // Pure helpers must not mutate fields!
-            if dest.as_local().is_none()
-                && matches!(dest.root, PlaceRoot::Local(_))
-                && !dest.projections.is_empty()
-            {
+        match &inst.kind {
+            InstructionKind::Assign { dest, value } => {
+                // Pure helpers must not mutate fields, projections, or closure captures.
+                if dest.as_local().is_none() {
+                    visiting.remove(&bi);
+                    return None;
+                }
+                env.step_assign(dest, value);
+            }
+            InstructionKind::Replace { .. } | InstructionKind::Swap { .. } => {
                 visiting.remove(&bi);
                 return None;
             }
-            env.step_assign(dest, value);
+            _ => {}
         }
     }
     let res = match &blk.terminator {
@@ -1841,5 +1845,107 @@ mod tests {
             ),
             "unresolved `missing == missing` MUST be rejected with NameOrType!"
         );
+    }
+
+    #[test]
+    fn pure_inliner_rejects_replace_swap_and_capture_matching_slice() {
+        use zil_base::{FileId, Span};
+        use zil_ir::body::{
+            Block, Body, ConstValue, FnRole, FnSig, Instruction, LocalDecl, Operand, ParamEnv,
+            Place, PlaceRoot, ResumeMode, Rvalue, TyTable,
+        };
+
+        let sp = Span::new(FileId(0), 0, 0);
+        let mut tys = TyTable::new();
+        let ty_i64 = tys.intern(TyKind::Int(IntTy::I64));
+
+        let make_fn = |inst: InstructionKind| Function {
+            name: "mut_helper".to_owned(),
+            sig: FnSig {
+                params: vec![ty_i64],
+                result: ty_i64,
+                type_params: 0,
+                region_params: 0,
+                role: FnRole::Normal,
+                resume_mode: ResumeMode::Local,
+                state_contracts: Vec::new(),
+            },
+            body: Body {
+                param_count: 1,
+                locals: vec![
+                    LocalDecl {
+                        ty: ty_i64,
+                        name: Some("x".to_owned()),
+                    },
+                    LocalDecl {
+                        ty: ty_i64,
+                        name: Some("old".to_owned()),
+                    },
+                ],
+                captures: Vec::new(),
+                closure: None,
+                result: ty_i64,
+                param_env: ParamEnv::default(),
+                drop_flags: Vec::new(),
+                blocks: vec![Block {
+                    instructions: vec![Instruction {
+                        kind: inst,
+                        span: sp,
+                    }],
+                    terminator: Terminator::Return {
+                        value: Operand::Copy(Place::local(Local(0))),
+                    },
+                    terminator_span: sp,
+                }],
+            },
+        };
+
+        let ir = IrModule {
+            tys,
+            functions: Vec::new(),
+            foreigns: Vec::new(),
+            statics: Vec::new(),
+            dyn_impls: Vec::new(),
+        };
+
+        let fn_replace = make_fn(InstructionKind::Replace {
+            place: Place::local(Local(0)),
+            value: Operand::Const(ConstValue::Int {
+                ty: IntTy::I64,
+                bits: 99,
+            }),
+            old: Local(1),
+        });
+        let fn_swap = make_fn(InstructionKind::Swap {
+            left: Place::local(Local(0)),
+            right: Place::local(Local(1)),
+        });
+        let fn_capture = make_fn(InstructionKind::Assign {
+            dest: Place {
+                root: PlaceRoot::Capture(0),
+                projections: Vec::new(),
+            },
+            value: Rvalue::Use(Operand::Const(ConstValue::Int {
+                ty: IntTy::I64,
+                bits: 1,
+            })),
+        });
+
+        let args = vec!["arg0".to_owned()];
+        for (label, f) in [
+            ("Replace", &fn_replace),
+            ("Swap", &fn_swap),
+            ("Capture", &fn_capture),
+        ] {
+            assert!(
+                !crate::reuse::is_pure_inlinable_ir_fn(f),
+                "{label} must disqualify is_pure_inlinable_ir_fn"
+            );
+            let mut decls = BTreeMap::new();
+            assert!(
+                inline_pure_fn_with_args_for_width(&ir, f, &args, None, 64, &mut decls).is_none(),
+                "{label} must be rejected by eval_pure_ir_block"
+            );
+        }
     }
 }

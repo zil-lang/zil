@@ -742,20 +742,31 @@ impl CompilationSession {
             )
         };
 
-        if let Some(proved) = &report.proved
-            && self.observed_graph.is_valid_for(program.snapshot_key())
-        {
+        if report.proved.is_none() {
+            zil_prove::ProofReuseCache::put_module_goals(
+                &*self.proof_cache,
+                module_name,
+                Vec::new(),
+            );
+        }
+
+        if self.observed_graph.is_valid_for(program.snapshot_key()) {
             let scope_key = self
                 .last_published_baseline
                 .as_ref()
                 .map(|(sk, _)| *sk)
                 .unwrap_or_else(|| program.snapshot_key());
+            let observed_goals = report
+                .proved
+                .as_ref()
+                .map(|p| p.observed_goals.as_slice())
+                .unwrap_or(&[]);
             prove::sync_observed_proof_goals(
                 &mut self.observed_graph,
                 program.snapshot_key(),
                 scope_key,
                 module_name,
-                &proved.observed_goals,
+                observed_goals,
             );
         }
 

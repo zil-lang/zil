@@ -31,10 +31,10 @@ use zil_db::{
     ObservedGraph, QueryKind, tombstone_fingerprint,
 };
 use zil_prove::{
-    CachedProofArtifact, LeanProofReceipt, ObservedProofGoal, ProofCacheKey, ProofReuseCache,
-    ProveModuleInput, ProveOptions, ProvedModule, SessionProofCache, VacuityStatus,
-    decode_replayable_artifact, encode_replayable_artifact, live_lean_version,
-    prove_program_with_cache,
+    CachedProofArtifact, LeanProofReceipt, ObservedProofGoal, ProofCacheKey, ProofOrigin,
+    ProofReuseCache, ProveModuleInput, ProveOptions, ProvedModule, SessionProofCache,
+    VacuityStatus, decode_replayable_artifact, encode_replayable_artifact, live_lean_version,
+    prove_program_with_cache, status_is_unbounded_proved,
 };
 use zil_syntax::ast::FormalItem;
 use zil_syntax::formal::parse_zilp_source;
@@ -214,6 +214,8 @@ impl ProofReuseCache for DiskProofReuseCache {
                     if cached_ver == lean_version {
                         Some(receipt)
                     } else {
+                        let _ = self.disk.remove_candidate(dk);
+                        self.corrupt_lean_rejections.fetch_add(1, Ordering::Relaxed);
                         None
                     }
                 }
@@ -518,14 +520,11 @@ pub fn prove_verified_with_cache(
         })
         .collect();
 
-    // Propagate target `pointer_width` from Layer-1's frozen compilation context
-    // whenever the caller left `ProveOptions::pointer_width` at 0 or default 64 while
-    // targeting a non-64-bit profile, while still honoring explicit non-default overrides.
+    // Unconditionally bind `pointer_width` to Layer-1's frozen compilation target so
+    // a 64-bit `VerifiedProgram` can never be proved under a narrower 32-bit override.
     let target_pw = u32::from(program.context().target.pointer_width);
     let mut effective_opts = options.clone();
-    if effective_opts.pointer_width == 0
-        || (effective_opts.pointer_width == 64 && target_pw != 64 && target_pw != 0)
-    {
+    if target_pw != 0 {
         effective_opts.pointer_width = target_pw;
     }
 
@@ -555,12 +554,24 @@ pub fn prove_verified_with_cache(
     }
 }
 
+const PROOF_DEP_QUERY_KIND: &str = "proof_dep";
+
 /// Synchronizes Layer-2 [`ObservedProofGoal`] records and tombstones into the
 /// session's [`ObservedGraph`], STRICTLY gated on `graph.is_valid_for(snapshot_key)`.
 ///
-/// If the Layer-1 observed graph is unavailable (e.g. after a disk semantic cache
-/// hit or fail-closed purge) or bound to a different snapshot, this function fails
-/// closed and does NOT publish partial proof nodes.
+/// Soundness invariants enforced here:
+/// - If the Layer-1 observed graph is unavailable (e.g. after a disk semantic cache
+///   hit or fail-closed purge) or bound to a different snapshot, this function fails
+///   closed and does NOT publish partial proof nodes.
+/// - Only goals whose EVERY record is unbounded-proved (`status_is_unbounded_proved`
+///   and `origin != ProofOrigin::Uncovered`) are published as live (`value: Some(...)`).
+///   Failed, uncovered, bounded-only, mixed-failure, or vanished goals that were
+///   previously live are explicitly tombstoned (`value: None`).
+/// - Layer-1 `FnBody` edges are recorded via `graph.observe_dimension` so every
+///   `ObservedEdge` matches the producer's exact `dimension_fp` (including both
+///   `Dimension::Signature` and `Dimension::Effects` for `fn_contract::` deps),
+///   and Layer-2 formal dependency producers are published as `proof_dep` nodes at
+///   the same revision without advancing `graph.current_revision()` past Layer-1.
 pub(crate) fn sync_observed_proof_goals(
     graph: &mut ObservedGraph<Fingerprint>,
     snapshot_key: Fingerprint,
@@ -574,24 +585,36 @@ pub(crate) fn sync_observed_proof_goals(
 
     let fn_nodes_by_name: HashMap<String, NodeKey> = graph
         .entries()
-        .filter(|(k, e)| k.kind == QueryKind::FnBody && e.complete && e.value.is_some())
+        .filter(|(k, e)| {
+            k.kind == QueryKind::FnBody && k.context == scope_key && e.complete && e.value.is_some()
+        })
         .map(|(k, _)| (k.def.name.clone(), k.clone()))
         .collect();
     let prev_proof_nodes: BTreeSet<NodeKey> = graph
         .entries()
         .filter(|(k, e)| {
             k.kind == QueryKind::ProofGoal
+                && k.context == scope_key
+                && k.def.logical_module == module_name
                 && e.complete
                 && e.value.is_some()
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    let prev_dep_nodes: BTreeSet<NodeKey> = graph
+        .entries()
+        .filter(|(k, e)| {
+            matches!(&k.kind, QueryKind::Custom(tag) if tag == PROOF_DEP_QUERY_KIND)
                 && k.context == scope_key
+                && k.def.logical_module == module_name
+                && e.complete
+                && e.value.is_some()
         })
         .map(|(k, _)| k.clone())
         .collect();
 
-    let _rev = graph.advance_revision();
-
-    // Group observed goals deterministically by `NodeKey` so even multi-record
-    // goals with identical keys aggregate cleanly without silent overwrites.
+    // Group observed goals deterministically by `NodeKey` so multi-record goals
+    // aggregate cleanly without silent overwrites.
     let mut grouped: BTreeMap<NodeKey, Vec<&ObservedProofGoal>> = BTreeMap::new();
     for g in goals {
         let goal_name = format!(
@@ -610,17 +633,79 @@ pub(crate) fn sync_observed_proof_goals(
         grouped.entry(node).or_default().push(g);
     }
 
-    // 1. Tombstone previously published proof goals that disappeared.
+    // Retain ONLY goals where every single record is unbounded-proved.
+    // Failed, uncovered, bounded-only, and mixed-failure goals are excluded from
+    // live publication and tombstoned if previously live.
+    let live_grouped: BTreeMap<NodeKey, Vec<&ObservedProofGoal>> = grouped
+        .into_iter()
+        .filter(|(_, records)| {
+            !records.is_empty()
+                && records.iter().all(|g| {
+                    status_is_unbounded_proved(g.status) && g.origin != ProofOrigin::Uncovered
+                })
+        })
+        .collect();
+
+    // 1. Publish Layer-2 formal dependency producers (`proof_dep`) for live goals
+    //    and tombstone obsolete `proof_dep` nodes so every ProofGoal edge resolves
+    //    against a complete producer at the current snapshot revision.
+    let mut active_dep_dims: BTreeMap<NodeKey, BTreeMap<Dimension, Fingerprint>> = BTreeMap::new();
+    for records in live_grouped.values() {
+        for g in records {
+            for dep in &g.deps {
+                let prod_node = NodeKey::new(
+                    DefKey::symbol(module_name, "proof", "dep", &dep.producer_name),
+                    QueryKind::Custom(PROOF_DEP_QUERY_KIND.to_owned()),
+                    scope_key,
+                );
+                let dim = if dep.is_contract_only {
+                    Dimension::ProofContract
+                } else {
+                    Dimension::PrivateProof
+                };
+                active_dep_dims
+                    .entry(prod_node)
+                    .or_default()
+                    .insert(dim, dep.observed_fp);
+            }
+        }
+    }
+    for old_dep in &prev_dep_nodes {
+        if !active_dep_dims.contains_key(old_dep) {
+            graph.publish_tombstone(old_dep.clone(), tombstone_fingerprint());
+        }
+    }
+    for (dep_node, dims) in &active_dep_dims {
+        let mut h = FingerprintBuilder::new();
+        h.update(b"zil.db.proof.dep.v1\0");
+        for (dim, fp) in dims {
+            h.update(&[*dim as u8]);
+            h.update(&fp.0);
+        }
+        let dep_fp = h.digest();
+        let _ = graph.publish(
+            dep_node.clone(),
+            dep_fp,
+            ComputedNode {
+                value: Some(dep_fp),
+                dimensions: dims.clone(),
+                edges: Vec::new(),
+            },
+        );
+    }
+
+    // 2. Tombstone previously published proof goals that disappeared, failed,
+    //    became uncovered, or downgraded to bounded-only.
     for old_node in &prev_proof_nodes {
-        if !grouped.contains_key(old_node) {
+        if !live_grouped.contains_key(old_node) {
             graph.publish_tombstone(old_node.clone(), tombstone_fingerprint());
         }
     }
 
-    // 2. Publish each current proof goal with exact ProofContract / PrivateProof /
-    //    Implementation dimensions and cross-layer reverse edges to Layer-1 `FnBody`
-    //    or formal dependency producers.
-    for (node, records) in grouped {
+    // 3. Publish each live unbounded-proved goal with exact ProofContract /
+    //    PrivateProof / Implementation dimensions and verified edges to both
+    //    Layer-1 `FnBody` nodes (via `observe_dimension`) and `proof_dep` nodes.
+    for (node, records) in live_grouped {
         let mut contract_h = FingerprintBuilder::new();
         contract_h.update(b"zil.db.proof.contract.v1\0");
         let mut result_h = FingerprintBuilder::new();
@@ -634,34 +719,35 @@ pub(crate) fn sync_observed_proof_goals(
             result_h.update(&g.result_fp.0);
             slice_h.update(&g.dependency_slice_fp.0);
             for dep in &g.deps {
-                let maybe_fn_name = dep
+                if let Some(fname) = dep
                     .producer_name
                     .strip_prefix("fn_contract::")
-                    .or_else(|| dep.producer_name.strip_prefix("fn_inline_body::"))
-                    .or_else(|| dep.producer_name.strip_prefix("fn_body::"))
-                    .or_else(|| dep.producer_name.strip_prefix("fn_spec::"));
-                if let Some(fname) = maybe_fn_name
+                    .or_else(|| dep.producer_name.strip_prefix("fn_spec::"))
                     && let Some(fn_node) = fn_nodes_by_name.get(fname)
                 {
-                    let dim = if dep.is_contract_only {
-                        Dimension::Signature
-                    } else {
-                        Dimension::Implementation
-                    };
-                    recorder.record(fn_node.clone(), dim, dep.observed_fp);
-                } else {
-                    let prod_node = NodeKey::new(
-                        DefKey::symbol(module_name, "proof", "dep", &dep.producer_name),
-                        QueryKind::ProofGoal,
-                        scope_key,
-                    );
-                    let dim = if dep.is_contract_only {
-                        Dimension::ProofContract
-                    } else {
-                        Dimension::PrivateProof
-                    };
-                    recorder.record(prod_node, dim, dep.observed_fp);
+                    graph.observe_dimension(fn_node, Dimension::Signature, &mut recorder);
+                    graph.observe_dimension(fn_node, Dimension::Effects, &mut recorder);
+                } else if let Some(fname) = dep
+                    .producer_name
+                    .strip_prefix("fn_body::")
+                    .or_else(|| dep.producer_name.strip_prefix("fn_inline_body::"))
+                    && let Some(fn_node) = fn_nodes_by_name.get(fname)
+                {
+                    graph.observe_dimension(fn_node, Dimension::Implementation, &mut recorder);
+                    graph.observe_dimension(fn_node, Dimension::Signature, &mut recorder);
                 }
+
+                let prod_node = NodeKey::new(
+                    DefKey::symbol(module_name, "proof", "dep", &dep.producer_name),
+                    QueryKind::Custom(PROOF_DEP_QUERY_KIND.to_owned()),
+                    scope_key,
+                );
+                let dim = if dep.is_contract_only {
+                    Dimension::ProofContract
+                } else {
+                    Dimension::PrivateProof
+                };
+                graph.observe_dimension(&prod_node, dim, &mut recorder);
             }
         }
 

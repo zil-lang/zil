@@ -1231,17 +1231,17 @@ pub fn compute_lemma_dependency_slice(
     }
     consumed_lemmas.remove(&lemma.name);
     for dep_name in &consumed_lemmas {
-        if let Some(ax) = spec.axioms.iter().find(|a| &a.name == dep_name) {
-            deps.push(ObservedProofDep {
-                producer_name: format!("axiom::{dep_name}"),
-                is_contract_only: true,
-                observed_fp: fp_axiom(ax),
-            });
-        } else if let Some(&summary) = lemma_summaries.get(dep_name) {
+        if let Some(&summary) = lemma_summaries.get(dep_name) {
             deps.push(ObservedProofDep {
                 producer_name: format!("lemma::{dep_name}"),
                 is_contract_only: true,
                 observed_fp: fp_lemma_dep_summary(summary),
+            });
+        } else if let Some(ax) = spec.axioms.iter().find(|a| &a.name == dep_name) {
+            deps.push(ObservedProofDep {
+                producer_name: format!("axiom::{dep_name}"),
+                is_contract_only: true,
+                observed_fp: fp_axiom(ax),
             });
         } else {
             deps.push(ObservedProofDep {
@@ -1363,7 +1363,11 @@ pub fn compute_fn_dependency_slice(
 
     // 3. Owner's own inline `#assert`/`#invariant`/`#proof`/`#ghost`/`#decreases` statements
     //    (including closure-routed statements and span-free anchor positions) & `defer` info.
-    let func_idx = ir.functions.iter().position(|f| f.name == func.name);
+    let func_idx = ir
+        .functions
+        .iter()
+        .position(|f| std::ptr::eq(f, func))
+        .or_else(|| ir.functions.iter().position(|f| f.name == func.name));
     let mut own_stmt_records: Vec<(&str, Vec<&FnFormalStmtRecord>)> = Vec::new();
     for (k, recs) in &spec.fn_stmt_records {
         let direct_owner = fn_name_matches_key(func, ir, k);
@@ -1840,10 +1844,7 @@ pub fn is_pure_inlinable_ir_fn(func: &Function) -> bool {
         for inst in &blk.instructions {
             match &inst.kind {
                 InstructionKind::Assign { dest, .. } => {
-                    if dest.as_local().is_none()
-                        && matches!(dest.root, PlaceRoot::Local(_))
-                        && !dest.projections.is_empty()
-                    {
+                    if dest.as_local().is_none() {
                         visiting.remove(&bi);
                         return false;
                     }

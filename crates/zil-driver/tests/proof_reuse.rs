@@ -494,6 +494,20 @@ pub fn main() -> i32 {
         tombstoned_g_goals >= 1,
         "removed g_ok proof goals MUST be tombstoned (value=None) in ObservedGraph; proof_nodes={all_proof_nodes:?}"
     );
+    let tombstoned_f_goals = all_proof_nodes
+        .iter()
+        .filter(|(name, is_live)| name.contains("f_ok") && !*is_live)
+        .count();
+    assert!(
+        tombstoned_f_goals >= 1,
+        "broken/failed f_ok proof goal MUST be tombstoned (value=None), never published live; proof_nodes={all_proof_nodes:?}"
+    );
+    assert!(
+        !all_proof_nodes
+            .iter()
+            .any(|(name, is_live)| name.contains("f_ok") && name.contains("ensures") && *is_live),
+        "failed f_ok ensures goal MUST NOT remain live in ObservedGraph; proof_nodes={all_proof_nodes:?}"
+    );
 }
 
 // ============================================================================
@@ -547,6 +561,21 @@ pub fn main() -> i32 {
     assert_eq!(
         r64.proved.as_ref().unwrap().reuse_stats.vc_replayed_alethe,
         0
+    );
+
+    // Even if a caller explicitly passes `prove.pointer_width = 32` against a 64-bit
+    // `VerifiedProgram`, the driver MUST bind to the program's 64-bit target and reject!
+    let mut opts_64_forged_32 = strict_prove_opts();
+    opts_64_forged_32.compile.target = TargetProfile {
+        pointer_width: 64,
+        ..TargetProfile::default()
+    };
+    opts_64_forged_32.prove.pointer_width = 32;
+    let r64_forged = session.prove_source("pw_prop", src, None, &opts_64_forged_32);
+    assert_eq!(
+        r64_forged.verdict(),
+        Some(ProveVerdict::Failed),
+        "explicit prove.pointer_width=32 MUST NOT override a 64-bit VerifiedProgram!"
     );
 }
 
@@ -710,7 +739,25 @@ pub fn main() -> i32 {
 #[test]
 fn observed_graph_links_fn_body_to_proof_goal_for_reverse_lookup() {
     let mut session = CompilationSession::with_capacity(32);
-    let src = r#"pub fn add_two_small(x: i64) -> i64 {
+    let src = r#"pub fn leaf_inc(x: i64) -> i64 {
+    return x + 1;
+}
+
+// Non-inlinable (`Terminator::Call` inside body): callers observe `fn_contract::helper_inc`
+// (`Dimension::Signature` + `Dimension::Effects`) rather than `Dimension::Implementation`.
+pub fn helper_inc(x: i64) -> i64 {
+    let _ = leaf_inc(x);
+    return x + 1;
+}
+
+#spec helper_inc {
+    requires 0 <= x && x < 100
+    no_trap
+    ensures result == x + 1
+}
+
+pub fn add_two_small(x: i64) -> i64 {
+    let _ = helper_inc(x);
     return x + 2;
 }
 
@@ -734,6 +781,53 @@ pub fn main() -> i32 {
     );
 
     let g = session.observed_graph();
+    let rev = g.current_revision();
+
+    // 1. Layer-1 `FnBody` and `ModuleExports` nodes MUST stay at `current_revision`
+    //    (syncing proof goals on the same snapshot MUST NOT spuriously advance revision).
+    for (k, e) in g.entries() {
+        if matches!(k.kind, QueryKind::FnBody | QueryKind::ModuleExports) && e.value.is_some() {
+            assert_eq!(
+                e.revision.verified_at, rev,
+                "Layer-1 node {k:?} must retain verified_at == current_revision ({rev})"
+            );
+        }
+    }
+
+    // 2. EVERY edge of EVERY live `ProofGoal` node MUST match its producer's exact
+    //    `dimension_fp` and live revision in `ObservedGraph`.
+    let live_proof_goals: Vec<_> = g
+        .entries()
+        .filter(|(k, e)| k.kind == QueryKind::ProofGoal && e.complete && e.value.is_some())
+        .collect();
+    assert!(!live_proof_goals.is_empty());
+    for (goal_key, goal_entry) in &live_proof_goals {
+        assert_eq!(goal_entry.revision.verified_at, rev);
+        for edge in &goal_entry.edges {
+            let producer = g.get(&edge.producer).unwrap_or_else(|| {
+                panic!(
+                    "edge producer {:?} for goal {:?} missing from graph",
+                    edge.producer, goal_key
+                )
+            });
+            assert!(
+                producer.complete && producer.revision.verified_at == rev,
+                "edge producer {:?} not verified at current revision {}",
+                edge.producer,
+                rev
+            );
+            assert_eq!(
+                producer.dimension_fp(edge.dimension),
+                edge.observed,
+                "edge ({:?}, {:?}) observed fp must match producer dimension_fp exactly",
+                edge.producer,
+                edge.dimension
+            );
+        }
+    }
+
+    // 3. Reverse lookup links `FnBody(add_two_small)` Implementation -> `ProofGoal(add_two_small)`
+    //    AND non-inlined `FnBody(helper_inc)` Signature + Effects (not Implementation) -> `ProofGoal(add_two_small)`.
     let (fn_key, _) = g
         .entries()
         .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "add_two_small")
@@ -745,4 +839,103 @@ pub fn main() -> i32 {
             .any(|k| k.kind == QueryKind::ProofGoal && k.def.name.contains("add_two_small")),
         "ObservedGraph reverse index must link FnBody(add_two_small) -> ProofGoal(add_two_small): {proof_consumers:?}"
     );
+    let (helper_key, _) = g
+        .entries()
+        .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "helper_inc")
+        .expect("FnBody node for helper_inc");
+    let helper_sig_consumers = g.consumers_of(helper_key, Dimension::Signature);
+    let helper_eff_consumers = g.consumers_of(helper_key, Dimension::Effects);
+    let helper_impl_consumers = g.consumers_of(helper_key, Dimension::Implementation);
+    assert!(
+        helper_sig_consumers
+            .iter()
+            .any(|k| k.kind == QueryKind::ProofGoal && k.def.name.contains("add_two_small")),
+        "FnBody(helper_inc) Signature must link to caller ProofGoal: {helper_sig_consumers:?}"
+    );
+    assert!(
+        helper_eff_consumers
+            .iter()
+            .any(|k| k.kind == QueryKind::ProofGoal && k.def.name.contains("add_two_small")),
+        "FnBody(helper_inc) Effects must link to caller ProofGoal: {helper_eff_consumers:?}"
+    );
+    assert!(
+        !helper_impl_consumers
+            .iter()
+            .any(|k| k.kind == QueryKind::ProofGoal && k.def.name.contains("add_two_small")),
+        "non-inlined FnBody(helper_inc) Implementation must NOT link to caller ProofGoal: {helper_impl_consumers:?}"
+    );
+}
+
+// ============================================================================
+// 8. Broken `.zilp` sidecar on unchanged `.zil` tombstones all prior ProofGoals
+// ============================================================================
+
+#[test]
+fn broken_zilp_sidecar_tombstones_all_prior_proof_goals_on_same_snapshot() {
+    let dir = temp_dir("broken-zilp-tombstone");
+    let main_zil = dir.join("main.zil");
+    let main_zilp = dir.join("main.zilp");
+
+    let zil_src = r#"pub fn inc(x: i64) -> i64 {
+    return x + 1;
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let valid_zilp = r#"#spec inc {
+    requires 0 <= x && x < 100
+    no_trap
+    ensures result == x + 1
+}
+"#;
+    let broken_zilp = r#"#spec inc {
+    requires 0 <= x &&
+    // intentional syntax error in sidecar
+"#;
+    write_file(&main_zil, zil_src);
+    write_file(&main_zilp, valid_zilp);
+
+    let mut session = CompilationSession::with_capacity(32);
+    let opts = strict_prove_opts();
+
+    // 1. Cold valid proof populates live `ProofGoal` nodes in `ObservedGraph`.
+    let r1 = session.prove_path(&main_zil, &opts);
+    assert!(r1.is_proved());
+    let live_before = session
+        .observed_graph()
+        .entries()
+        .filter(|(k, e)| k.kind == QueryKind::ProofGoal && e.complete && e.value.is_some())
+        .count();
+    assert!(live_before >= 1);
+
+    // 2. Break ONLY `.zilp` while keeping `.zil` unchanged -> Layer-1 hits cache
+    //    (same snapshot key), `prove_path` fails before `zil-prove` (`proved == None`),
+    //    and ALL prior `ProofGoal` nodes MUST be tombstoned (`value == None`)!
+    write_file(&main_zilp, broken_zilp);
+    let r2 = session.prove_path(&main_zil, &opts);
+    assert_eq!(r2.status, ResultCategory::SafeReject);
+    assert!(r2.proved.is_none());
+
+    let live_after = session
+        .observed_graph()
+        .entries()
+        .filter(|(k, e)| k.kind == QueryKind::ProofGoal && e.value.is_some())
+        .count();
+    let tombstoned_after = session
+        .observed_graph()
+        .entries()
+        .filter(|(k, e)| k.kind == QueryKind::ProofGoal && e.complete && e.value.is_none())
+        .count();
+    assert_eq!(
+        live_after, 0,
+        "broken `.zilp` sidecar MUST leave 0 live ProofGoal nodes"
+    );
+    assert_eq!(
+        tombstoned_after, live_before,
+        "all {live_before} prior ProofGoal nodes MUST be tombstoned on broken `.zilp`"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }
