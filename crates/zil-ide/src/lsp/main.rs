@@ -1,18 +1,29 @@
 //! Single-file push diagnostics. Only the serial event loop owns editor state and stdout.
+mod lookup;
 mod protocol;
 mod scheduler;
 
 use lsp_server::{ErrorCode, Message, Request, Response};
 use lsp_types::InitializeParams;
-use protocol::{Client, SendMessage};
+use protocol::{
+    Client, SendMessage,
+    navigation::{Answer, Pending, Query},
+};
 use scheduler::{Job, Reply};
 use std::io;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::thread;
 use zil_ide::EditorSession;
 
+enum Work {
+    Check(Job),
+    Navigate(Arc<Query>),
+}
+
 enum Event {
+    Navigation(Arc<Query>, Answer),
     Input(Message),
     Done(Box<Reply>),
     End(io::Result<()>),
@@ -60,6 +71,8 @@ fn request(client: &mut Client, state: &mut State, req: Request) -> Response {
                 serde_json::json!({
                     "capabilities": {
                         "positionEncoding": "utf-16",
+                        "definitionProvider": true,
+                        "hoverProvider": true,
                         "textDocumentSync": {"openClose": true, "change": 2}
                     }
                 }),
@@ -80,26 +93,35 @@ fn request(client: &mut Client, state: &mut State, req: Request) -> Response {
 
 fn serve(
     events: Receiver<Event>,
-    jobs: SyncSender<Job>,
+    jobs: SyncSender<Work>,
     send: &mut SendMessage,
 ) -> io::Result<ExitCode> {
     let mut client = Client::default();
     let mut state = State::New;
+    let mut pending = Pending::default();
     loop {
         // Prefer input already received to work becoming eligible at the same instant.
-        let wait = if state == State::Running {
-            client.scheduler.wait()
-        } else {
+        let wait = if state != State::Running || client.scheduler.active.is_some() {
             None
+        } else if pending.front().is_some() {
+            Some(std::time::Duration::ZERO)
+        } else {
+            client.scheduler.wait()
         };
         let event = if let Some(delay) = wait {
             match events.recv_timeout(delay) {
                 Ok(event) => event,
                 Err(RecvTimeoutError::Timeout) => {
-                    if let Some(job) = client.scheduler.dispatch() {
-                        jobs.send(job)
-                            .map_err(|_| io::Error::other("compiler stopped"))?;
-                    }
+                    let work = if let Some(job) = client.scheduler.dispatch() {
+                        Work::Check(job)
+                    } else if let Some(q) = pending.front() {
+                        client.scheduler.active = Some(q.cancel.clone());
+                        Work::Navigate(q.clone())
+                    } else {
+                        continue;
+                    };
+                    jobs.send(work)
+                        .map_err(|_| io::Error::other("compiler stopped"))?;
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => {
@@ -112,7 +134,21 @@ fn serve(
                 .map_err(|_| io::Error::other("input stopped"))?
         };
         match event {
+            Event::Input(Message::Request(req))
+                if state == State::Running
+                    && matches!(
+                        req.method.as_str(),
+                        "textDocument/definition" | "textDocument/hover"
+                    ) =>
+            {
+                if let Err(response) = pending.start(&client, req) {
+                    send(response.into())?;
+                }
+            }
             Event::Input(Message::Request(req)) => {
+                if req.method == "shutdown" {
+                    pending.clear(ErrorCode::RequestCanceled, send)?;
+                }
                 send(request(&mut client, &mut state, req).into())?
             }
             Event::Input(Message::Notification(note)) => match note.method.as_str() {
@@ -133,9 +169,26 @@ fn serve(
                     };
                     protocol::log(send, message)?;
                 }
-                _ if state == State::Running => client.notify(note, send)?,
+                "$/cancelRequest" if state == State::Running => {
+                    if let Some(r) = pending.cancel(note) {
+                        send(r.into())?;
+                    }
+                }
+                _ if state == State::Running => {
+                    let before = client.scheduler.workspace.revision();
+                    client.notify(note, send)?;
+                    if before != client.scheduler.workspace.revision() {
+                        pending.clear(ErrorCode::ContentModified, send)?;
+                    }
+                }
                 _ => {}
             },
+            Event::Navigation(query, answer) => {
+                client.scheduler.active = None;
+                if let Some(r) = pending.finish(&client, &query, answer) {
+                    send(r.into())?;
+                }
+            }
             Event::Done(reply) if state == State::Running => client.finish(*reply, send)?,
             Event::Done(_) | Event::Input(Message::Response(_)) => {}
             Event::End(result) => {
@@ -149,7 +202,7 @@ fn serve(
 
 fn main() -> io::Result<ExitCode> {
     let (tx, events) = mpsc::sync_channel(32);
-    let (jobs, work) = mpsc::sync_channel::<Job>(1);
+    let (jobs, work) = mpsc::sync_channel::<Work>(1);
     let input = tx.clone();
     thread::spawn(move || {
         let mut stdin = io::stdin().lock();
@@ -174,9 +227,16 @@ fn main() -> io::Result<ExitCode> {
         .spawn(move || {
             let mut session = EditorSession::new();
             let trace = std::env::var_os("ZIL_LSP_TRACE").is_some();
+            let mut lookups = lookup::Lookups::default();
             for job in work {
-                let reply = job.run(&mut session, trace);
-                if tx.send(Event::Done(Box::new(reply))).is_err() {
+                let event = match job {
+                    Work::Check(job) => Event::Done(Box::new(job.run(&mut session, trace))),
+                    Work::Navigate(q) => {
+                        let result = lookups.run(&mut session, &q, trace);
+                        Event::Navigation(q, result)
+                    }
+                };
+                if tx.send(event).is_err() {
                     return;
                 }
             }

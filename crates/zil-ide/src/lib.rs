@@ -27,6 +27,16 @@ impl EditorSession {
     pub fn clear(&mut self) {
         self.compiler.clear();
     }
+    /// Build a read-only query index in the same session as editor diagnostics.
+    pub fn semantic_snapshot(
+        &mut self,
+        entry: &Path,
+        input: &dyn zil_driver::InputView,
+        options: &zil_driver::SemanticQueryOptions,
+    ) -> zil_driver::SemanticQueryOutcome {
+        self.compiler.semantic_query_snapshot(entry, input, options)
+    }
+
     pub fn analyze(&mut self, source: &SourceUnit, options: &CompileOptions) -> CompileReport {
         self.analyze_with_observer(source, options, &mut |_| {})
     }
