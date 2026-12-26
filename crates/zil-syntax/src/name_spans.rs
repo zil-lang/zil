@@ -7,7 +7,7 @@
 //! from real `TokenKind::Identifier` tokens consumed by the parser (after lexer
 //! comment/trivia stripping).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use zil_base::Span;
 
 /// Exact parser-emitted identifier token spans keyed by their owning AST node `Span`.
@@ -24,6 +24,11 @@ pub struct SyntaxNameSpans {
     pub member_names: HashMap<Span, Span>,
     /// `ExprKind::Member` expression span -> receiver/object expression span.
     pub member_objects: HashMap<Span, Span>,
+    /// `ExprKind::Member` expression span -> exact `.` token span.
+    pub member_dots: HashMap<Span, Span>,
+    /// `ExprKind::Member` expression spans created by opt-in local recovery for
+    /// trailing-dot expressions (`p.`, `make().`, `model.`).
+    pub incomplete_members: HashSet<Span>,
     /// `ExprKind::Call` expression span -> callee expression span.
     pub call_callees: HashMap<Span, Span>,
     /// `ExprKind::TypeApply` expression span -> inner callee expression span.

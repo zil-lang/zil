@@ -32,9 +32,11 @@ pub use prove::{
     prove_verified_with_cache,
 };
 pub use semantic_query::{
-    DefinitionResult, GenericInstantiation, HoverResult, SemanticQueryOptions,
-    SemanticQueryOutcome, SemanticQuerySnapshot, SemanticQueryStats, SemanticQueryStatus,
-    SessionFrontendStats, SymbolId, SymbolKind, SymbolLocation, SymbolRecord, TypeQueryResult,
+    CompletionCandidate, CompletionOptions, CompletionOutcome, CompletionResult, CompletionTrigger,
+    CompletionUnavailableReason, CompletionVisibility, DefinitionResult, GenericInstantiation,
+    HoverResult, SemanticQueryOptions, SemanticQueryOutcome, SemanticQuerySnapshot,
+    SemanticQueryStats, SemanticQueryStatus, SessionFrontendStats, SymbolId, SymbolKind,
+    SymbolLocation, SymbolRecord, TypeQueryResult,
 };
 pub use verified_program::{
     ContextKey, DeploymentResult, FrontendResult, SourceModuleSnapshot, SourceSnapshot,

@@ -27,6 +27,12 @@ use crate::build::{
     close_ty_in_scope_ctx, resolve_call_scope_context,
 };
 use crate::items::{AdtDecl, FnDecl, ItemRef, Items, ModIdx};
+use crate::semantic_completion::{
+    AdtCompletionCatalog, CompletionCatalog, CompletionItemRecord, CompletionResult,
+    CompletionTrigger, CompletionUnavailableReason, CompletionVisibility, FnCompletionData,
+    ImportCompletionEntry, LocalScopeBinding, MemberAccessSite, MemberCompletionTarget,
+    dedup_local_bindings, query_completion,
+};
 use crate::thir::{Expr, ExprKind, FnRef, LocalId, Pat, PatKind, ScopeTarget, Stmt, ThirFn};
 use crate::ty::{AdtRef, ClosureRef, OpaqueKind, ScopeAddrSpec, TraitRef, Ty, TyData, Types};
 use crate::{Limits, ModuleInput, infer, items, observed};
@@ -376,6 +382,7 @@ struct FnSemanticFragment {
     decls: Vec<(Span, SymbolId)>,
     refs: Vec<ReferenceEntry>,
     types: Vec<TypedSpanEntry>,
+    completion: FnCompletionData,
 }
 
 impl FnSemanticFragment {
@@ -400,6 +407,7 @@ impl FnSemanticFragment {
             decls: Vec::new(),
             refs: Vec::new(),
             types: Vec::new(),
+            completion: FnCompletionData::default(),
         }
     }
 
@@ -409,6 +417,7 @@ impl FnSemanticFragment {
         self.refs
             .sort_by_key(|r| (r.origin_span.start, r.origin_span.end));
         self.types.sort_by_key(|t| (t.span.start, t.span.end));
+        self.completion.finalize();
     }
 
     /// Returns a span-shifted copy when `fn_span` moved within a file (or across
@@ -453,6 +462,7 @@ impl FnSemanticFragment {
                 out
             })
             .collect();
+        let completion = self.completion.shifted(old_file, new_file, delta);
         Self {
             file_id: new_file,
             fn_span: new_fn_span,
@@ -466,11 +476,12 @@ impl FnSemanticFragment {
             decls,
             refs,
             types,
+            completion,
         }
     }
 }
 
-fn shift_span(sp: Span, old_file: FileId, new_file: FileId, delta: isize) -> Span {
+pub(crate) fn shift_span(sp: Span, old_file: FileId, new_file: FileId, delta: isize) -> Span {
     if sp.file != old_file {
         return sp;
     }
@@ -482,7 +493,7 @@ fn shift_span(sp: Span, old_file: FileId, new_file: FileId, delta: isize) -> Spa
 /// Read-only semantic query index built over a frozen set of parsed modules.
 ///
 /// Immutable, `Send + Sync`, and reusable across arbitrary numbers of
-/// `definition_at`, `type_at`, and `hover_at` queries without recompilation.
+/// `definition_at`, `type_at`, `hover_at`, and `complete_at` queries without recompilation.
 #[derive(Clone, Debug, Default)]
 pub struct SemanticIndex {
     top_symbols: BTreeMap<SymbolId, SymbolRecord>,
@@ -490,6 +501,7 @@ pub struct SemanticIndex {
     top_refs_by_file: BTreeMap<FileId, Vec<ReferenceEntry>>,
     fn_fragments: BTreeMap<String, Arc<FnSemanticFragment>>,
     fn_fragments_by_file: BTreeMap<FileId, Vec<Arc<FnSemanticFragment>>>,
+    completion_catalog: CompletionCatalog,
     program_sigs_fp: Fingerprint,
     /// Exact count of functions whose `FnSemanticFragment` was reused without rebuilding.
     pub reused_fn_fragments: usize,
@@ -504,6 +516,29 @@ pub struct SemanticIndex {
 }
 
 impl SemanticIndex {
+    /// Evaluates semantic completion at `(file, byte_offset)` using this frozen index
+    /// without re-parsing, re-typechecking, or running Layer-1 verification (E8-B).
+    pub fn complete_at(
+        &self,
+        file: FileId,
+        text: &str,
+        byte_offset: usize,
+        trigger: CompletionTrigger,
+        max_items: Option<usize>,
+    ) -> Result<CompletionResult, CompletionUnavailableReason> {
+        let frags = self.frags_at(file, byte_offset);
+        let enclosing: Vec<&FnCompletionData> = frags.iter().map(|f| &f.completion).collect();
+        query_completion(
+            &self.completion_catalog,
+            &self.top_symbols,
+            &enclosing,
+            file,
+            text,
+            byte_offset,
+            trigger,
+            max_items,
+        )
+    }
     pub fn symbol_info(&self, id: &SymbolId) -> Option<&SymbolRecord> {
         if let Some(rec) = self.top_symbols.get(id) {
             return Some(rec);
@@ -923,6 +958,7 @@ pub fn build_semantic_index_with_prev_candidates(
     }
 
     let mut thir_fns: Vec<Option<Rc<ThirFn>>> = vec![None; collected.fns.len()];
+    let mut fn_receivers: Vec<HashMap<Span, Ty>> = vec![HashMap::new(); collected.fns.len()];
     let mut fn_had_error: Vec<bool> = vec![false; collected.fns.len()];
     let mut tolerant_inferred_fns = 0usize;
     let mut empty_ct: [Option<Rc<ThirFn>>; 0] = [];
@@ -931,7 +967,7 @@ pub fn build_semantic_index_with_prev_candidates(
             check_cancel(cancel)?;
             let before = diags.len();
             tolerant_inferred_fns += 1;
-            thir_fns[i] = infer::infer_fn_tolerant(
+            let (thir, receivers) = infer::infer_fn_tolerant_with_receivers(
                 &collected,
                 &mut types,
                 &mut diags,
@@ -939,8 +975,9 @@ pub fn build_semantic_index_with_prev_candidates(
                 None,
                 limits,
                 FnRef(i as u32),
-            )
-            .map(Rc::new);
+            );
+            thir_fns[i] = thir.map(Rc::new);
+            fn_receivers[i] = receivers;
             fn_had_error[i] = diags.len() > before;
         }
     }
@@ -949,7 +986,7 @@ pub fn build_semantic_index_with_prev_candidates(
             check_cancel(cancel)?;
             let before = diags.len();
             tolerant_inferred_fns += 1;
-            thir_fns[i] = infer::infer_fn_tolerant(
+            let (thir, receivers) = infer::infer_fn_tolerant_with_receivers(
                 &collected,
                 &mut types,
                 &mut diags,
@@ -957,8 +994,9 @@ pub fn build_semantic_index_with_prev_candidates(
                 None,
                 limits,
                 FnRef(i as u32),
-            )
-            .map(Rc::new);
+            );
+            thir_fns[i] = thir.map(Rc::new);
+            fn_receivers[i] = receivers;
             fn_had_error[i] = diags.len() > before;
         }
     }
@@ -1004,6 +1042,7 @@ pub fn build_semantic_index_with_prev_candidates(
         &collected,
         &types,
         &thir_fns,
+        &fn_receivers,
         program_sigs_fp,
         item_table_fp,
         fn_keys,
@@ -1015,6 +1054,7 @@ pub fn build_semantic_index_with_prev_candidates(
     );
     builder.collect_all_declarations(cancel)?;
     builder.collect_top_references(cancel)?;
+    builder.populate_completion_catalog();
     builder.collect_fn_fragments(cancel)?;
 
     let mut index = builder.finish();
@@ -1109,6 +1149,7 @@ pub(crate) fn build_semantic_index_from_parts<'a>(
     }
 
     let mut owned_thir: Vec<Option<Rc<ThirFn>>>;
+    let mut fn_receivers: Vec<HashMap<Span, Ty>> = vec![HashMap::new(); items.fns.len()];
     let mut fn_had_error = vec![false; items.fns.len()];
     let mut extra_inferred = 0usize;
     let effective_thir: &[Option<Rc<ThirFn>>] = if repair_indices.is_empty() {
@@ -1120,7 +1161,7 @@ pub(crate) fn build_semantic_index_from_parts<'a>(
             check_cancel(cancel)?;
             let before = repair_diags.len();
             extra_inferred += 1;
-            owned_thir[idx] = infer::infer_fn_tolerant(
+            let (thir, receivers) = infer::infer_fn_tolerant_with_receivers(
                 items,
                 types,
                 &mut repair_diags,
@@ -1128,8 +1169,9 @@ pub(crate) fn build_semantic_index_from_parts<'a>(
                 None,
                 limits,
                 FnRef(idx as u32),
-            )
-            .map(Rc::new);
+            );
+            owned_thir[idx] = thir.map(Rc::new);
+            fn_receivers[idx] = receivers;
             fn_had_error[idx] = repair_diags.len() > before;
         }
         &owned_thir
@@ -1150,6 +1192,7 @@ pub(crate) fn build_semantic_index_from_parts<'a>(
         items,
         types,
         effective_thir,
+        &fn_receivers,
         program_sigs_fp,
         item_table_fp,
         fn_keys,
@@ -1161,6 +1204,7 @@ pub(crate) fn build_semantic_index_from_parts<'a>(
     );
     builder.collect_all_declarations(cancel)?;
     builder.collect_top_references(cancel)?;
+    builder.populate_completion_catalog();
     builder.collect_fn_fragments(cancel)?;
     let mut index = builder.finish();
     index.is_type_clean = true;
@@ -2967,6 +3011,7 @@ struct IndexBuilder<'a, 'm> {
     items: &'a Items<'a>,
     types: &'a Types,
     thir_fns: &'a [Option<Rc<ThirFn>>],
+    fn_receivers: &'a [HashMap<Span, Ty>],
     item_table_fp: Fingerprint,
     fn_keys: Vec<Option<String>>,
     fn_ast_fps: Vec<Fingerprint>,
@@ -2975,6 +3020,9 @@ struct IndexBuilder<'a, 'm> {
     reused_frags: Vec<Option<Arc<FnSemanticFragment>>>,
     fresh_budget_edges: Vec<Option<ExtractedBudgetEdges>>,
     active_frag: Option<FnSemanticFragment>,
+    active_expr_tys: HashMap<Span, Ty>,
+    active_local_ty_scopes: Vec<(String, Span, usize, u32, Ty)>,
+    active_scope_depth: u32,
     top_id_counts: HashMap<(String, SymbolKind, String), u64>,
     fn_parent_gmap: HashMap<Span, HashMap<String, SymbolId>>,
     index: SemanticIndex,
@@ -3006,6 +3054,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
         items: &'a Items<'a>,
         types: &'a Types,
         thir_fns: &'a [Option<Rc<ThirFn>>],
+        fn_receivers: &'a [HashMap<Span, Ty>],
         program_sigs_fp: Fingerprint,
         item_table_fp: Fingerprint,
         fn_keys: Vec<Option<String>>,
@@ -3031,6 +3080,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             items,
             types,
             thir_fns,
+            fn_receivers,
             item_table_fp,
             fn_keys,
             fn_ast_fps,
@@ -3039,6 +3089,9 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             reused_frags,
             fresh_budget_edges,
             active_frag: None,
+            active_expr_tys: HashMap::new(),
+            active_local_ty_scopes: Vec::new(),
+            active_scope_depth: 0,
             top_id_counts: HashMap::new(),
             fn_parent_gmap: HashMap::new(),
             index: SemanticIndex {
@@ -3760,11 +3813,20 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 self.item_table_fp,
                 self.fn_had_error[i],
             );
+            frag.completion.module_path = self.mod_path(fdecl.module);
+            frag.completion.body_span = match &fdecl.ast.body {
+                ast::FunctionBody::Block(b) => b.span,
+                ast::FunctionBody::Expression(e) => e.span,
+                ast::FunctionBody::Declaration => fdecl.ast.span,
+            };
             if let Some((edges, complete)) = self.fresh_budget_edges[i].take() {
                 frag.instance_deps = edges;
                 frag.budget_deps_complete = complete;
             }
             self.active_frag = Some(frag);
+            self.active_expr_tys.clear();
+            self.active_local_ty_scopes.clear();
+            self.active_scope_depth = 0;
 
             let mut gmap = self
                 .fn_parent_gmap
@@ -3774,11 +3836,23 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             let extra =
                 self.register_generic_params(fdecl.module, &fdecl.name, &fdecl.ast.generics, true);
             gmap.extend(extra);
+            self.record_fn_generic_completions(fdecl, &gmap);
             self.index_fn_ast_types(fdecl.module, fdecl.ast, &gmap);
 
             if let Some(thir) = self.thir_fns.get(i).and_then(|o| o.as_deref()) {
                 let fref = FnRef(i as u32);
                 self.index_thir_function(fref, fdecl, thir);
+            }
+            if let Some(receivers) = self.fn_receivers.get(i) {
+                for (&sp, &ty) in receivers {
+                    if !is_empty_span(sp) && !ty_contains_error(self.types, ty) {
+                        self.active_expr_tys.insert(sp, ty);
+                    }
+                }
+            }
+            self.collect_fn_ast_member_sites(fdecl);
+            if let Some(active) = self.active_frag.as_mut() {
+                dedup_local_bindings(&mut active.completion.local_bindings);
             }
 
             frag = self.active_frag.take().expect("active_frag set above");
@@ -4514,6 +4588,23 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             local_symbols.push(Some(id));
         }
 
+        let body_span = self
+            .active_frag
+            .as_ref()
+            .map(|f| f.completion.body_span)
+            .unwrap_or(fdecl.ast.span);
+        for &lid in &thir.params {
+            self.record_local_binding_for_completion(
+                fdecl,
+                &thir.locals,
+                &local_symbols,
+                lid,
+                body_span,
+                body_span.start,
+                0,
+            );
+        }
+
         // Walk THIR body (and track closure capture sources back to outer locals).
         let empty_captures: Vec<Option<SymbolId>> = Vec::new();
         self.index_thir_expr(
@@ -4639,6 +4730,9 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
     ) {
         let ty_str = format_ty(self.items, self.types, expr.ty, &fdecl.generics);
         let is_err = ty_contains_error(self.types, expr.ty);
+        if !is_empty_span(expr.span) && !is_err {
+            self.active_expr_tys.insert(expr.span, expr.ty);
+        }
         self.add_expr_ty(TypedSpanEntry {
             span: expr.span,
             ty: ty_str.clone(),
@@ -5018,10 +5112,34 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         );
                         cl_locals.push(Some(sid));
                     }
+                    self.active_scope_depth += 1;
+                    let cl_depth = self.active_scope_depth;
+                    for &pid in &cl.params {
+                        self.record_local_binding_for_completion(
+                            fdecl,
+                            &cl.locals,
+                            &cl_locals,
+                            pid,
+                            cl.body.span,
+                            cl.body.span.start,
+                            cl_depth,
+                        );
+                    }
                     self.index_thir_expr(fref, fdecl, thir, &cl_locals, &cap_syms, &cl.body);
+                    self.active_scope_depth -= 1;
                 }
             }
             ExprKind::Block(stmts) => {
+                self.active_scope_depth += 1;
+                let block_depth = self.active_scope_depth;
+                let scope_span = if is_empty_span(expr.span) {
+                    self.active_frag
+                        .as_ref()
+                        .map(|f| f.completion.body_span)
+                        .unwrap_or(fdecl.ast.span)
+                } else {
+                    expr.span
+                };
                 for s in stmts {
                     match s {
                         Stmt::Let { pattern, init } => {
@@ -5033,6 +5151,16 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                                 local_symbols,
                                 capture_symbols,
                                 init,
+                            );
+                            let avail = init.span.end.max(pattern.span.end);
+                            self.record_pat_bindings_for_completion(
+                                fdecl,
+                                &thir.locals,
+                                local_symbols,
+                                pattern,
+                                scope_span,
+                                avail,
+                                block_depth,
                             );
                         }
                         Stmt::Expr(e) | Stmt::Defer(e) => {
@@ -5047,6 +5175,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         }
                     }
                 }
+                self.active_scope_depth -= 1;
             }
             ExprKind::If {
                 cond,
@@ -5063,6 +5192,17 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 self.index_thir_expr(fref, fdecl, thir, local_symbols, capture_symbols, scrutinee);
                 for arm in arms {
                     self.index_thir_pat(fdecl, local_symbols, &arm.pattern);
+                    self.active_scope_depth += 1;
+                    let arm_depth = self.active_scope_depth;
+                    self.record_pat_bindings_for_completion(
+                        fdecl,
+                        &thir.locals,
+                        local_symbols,
+                        &arm.pattern,
+                        arm.body.span,
+                        arm.body.span.start,
+                        arm_depth,
+                    );
                     if let Some(g) = &arm.guard {
                         self.index_thir_expr(fref, fdecl, thir, local_symbols, capture_symbols, g);
                     }
@@ -5074,6 +5214,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         capture_symbols,
                         &arm.body,
                     );
+                    self.active_scope_depth -= 1;
                 }
             }
             ExprKind::While { cond, body } => {
@@ -5269,6 +5410,1103 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 instantiation: None,
                 is_error: false,
             });
+        }
+    }
+
+    fn adt_completion_key(&self, adt_ref: AdtRef) -> String {
+        let adt = self.items.adt(adt_ref);
+        let mod_path = self.mod_path(adt.module);
+        format!("{mod_path}::{}", adt.name)
+    }
+
+    fn record_fn_generic_completions(
+        &mut self,
+        fdecl: &FnDecl<'a>,
+        gmap: &HashMap<String, SymbolId>,
+    ) {
+        let mod_path = self.mod_path(fdecl.module);
+        let mut records = Vec::new();
+        for (name, sym_id) in gmap {
+            let loc = self.lookup_symbol(sym_id).map(|r| r.location.clone());
+            records.push(CompletionItemRecord {
+                name: name.clone(),
+                kind: SymbolKind::GenericParam,
+                ty: name.clone(),
+                signature: None,
+                detail: format!("type param {name}"),
+                visibility: CompletionVisibility::Local,
+                symbol: Some(sym_id.clone()),
+                location: loc,
+                container: Some(format!("fn {}", fdecl.name)),
+                decl_module: mod_path.clone(),
+                has_self: false,
+                is_trait_method: false,
+            });
+        }
+        records.sort_by(|a, b| a.name.cmp(&b.name));
+        if let Some(frag) = self.active_frag.as_mut() {
+            frag.completion.generic_params = records;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_local_binding_for_completion(
+        &mut self,
+        fdecl: &FnDecl<'a>,
+        locals: &[crate::thir::LocalInfo],
+        local_symbols: &[Option<SymbolId>],
+        lid: LocalId,
+        scope_span: Span,
+        available_from: usize,
+        depth: u32,
+    ) {
+        let Some(info) = locals.get(lid.0 as usize) else {
+            return;
+        };
+        if info.name.is_empty() || info.name.starts_with('\0') {
+            return;
+        }
+        let Some(Some(sym_id)) = local_symbols.get(lid.0 as usize) else {
+            return;
+        };
+        let Some(rec) = self.lookup_symbol(sym_id).cloned() else {
+            return;
+        };
+        let mod_path = self.mod_path(fdecl.module);
+        let detail = rec.ty.clone();
+        self.active_local_ty_scopes.push((
+            info.name.clone(),
+            scope_span,
+            available_from,
+            depth,
+            info.ty,
+        ));
+        if let Some(frag) = self.active_frag.as_mut() {
+            frag.completion.local_bindings.push(LocalScopeBinding {
+                record: CompletionItemRecord {
+                    name: rec.name,
+                    kind: rec.id.kind,
+                    ty: rec.ty,
+                    signature: None,
+                    detail,
+                    visibility: CompletionVisibility::Local,
+                    symbol: Some(rec.id),
+                    location: Some(rec.location),
+                    container: rec.container,
+                    decl_module: mod_path,
+                    has_self: false,
+                    is_trait_method: false,
+                },
+                scope_span,
+                available_from,
+                depth,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_pat_bindings_for_completion(
+        &mut self,
+        fdecl: &FnDecl<'a>,
+        locals: &[crate::thir::LocalInfo],
+        local_symbols: &[Option<SymbolId>],
+        pat: &Pat,
+        scope_span: Span,
+        available_from: usize,
+        depth: u32,
+    ) {
+        match &pat.kind {
+            PatKind::Wild | PatKind::Lit(_) => {}
+            PatKind::Binding(lid) | PatKind::RefBinding { local: lid, .. } => {
+                self.record_local_binding_for_completion(
+                    fdecl,
+                    locals,
+                    local_symbols,
+                    *lid,
+                    scope_span,
+                    available_from,
+                    depth,
+                );
+            }
+            PatKind::Deref(inner)
+            | PatKind::ErrorArm { inner, .. }
+            | PatKind::UnionArm { inner, .. } => {
+                self.record_pat_bindings_for_completion(
+                    fdecl,
+                    locals,
+                    local_symbols,
+                    inner,
+                    scope_span,
+                    available_from,
+                    depth,
+                );
+            }
+            PatKind::Tuple(pats) | PatKind::Adt { fields: pats, .. } => {
+                for p in pats {
+                    self.record_pat_bindings_for_completion(
+                        fdecl,
+                        locals,
+                        local_symbols,
+                        p,
+                        scope_span,
+                        available_from,
+                        depth,
+                    );
+                }
+            }
+        }
+    }
+
+    fn populate_completion_catalog(&mut self) {
+        for (mi, m_in) in self.modules.iter().enumerate() {
+            let midx = ModIdx(mi as u32);
+            let mod_path = self.mod_path(midx);
+            self.index
+                .completion_catalog
+                .file_module_path
+                .insert(m_in.file_id, mod_path.clone());
+
+            let ms = self.items.modules.get(mi);
+            let mut mod_entries: Vec<CompletionItemRecord> = Vec::new();
+            let mut seen_mod_names: HashSet<String> = HashSet::new();
+            let mut file_imports: Vec<ImportCompletionEntry> = Vec::new();
+
+            for item in &m_in.ast.items {
+                match &item.kind {
+                    ast::ItemKind::Import(imp) => {
+                        let alias = imp
+                            .alias
+                            .as_deref()
+                            .or_else(|| imp.path.last().map(String::as_str))
+                            .unwrap_or("");
+                        if alias.is_empty() {
+                            continue;
+                        }
+                        let target_mod =
+                            ms.and_then(|m| m.imports.get(alias).copied()).or_else(|| {
+                                let joined = imp.path.join(".");
+                                self.items.mod_by_path.get(&joined).copied()
+                            });
+                        if let Some(target_midx) = target_mod {
+                            let target_path = self.mod_path(target_midx);
+                            let target_sym = self.mod_symbols.get(target_midx.0 as usize).cloned();
+                            let (seg_spans, alias_span) = self
+                                .name_spans(item.span.file)
+                                .and_then(|ns| ns.import_spans.get(&item.span))
+                                .map(|(s, a)| (s.as_slice(), *a))
+                                .unwrap_or((&[], None));
+                            let sel = alias_span
+                                .or_else(|| seg_spans.last().copied())
+                                .unwrap_or(item.span);
+                            file_imports.push(ImportCompletionEntry {
+                                alias: alias.to_owned(),
+                                target_module_path: target_path,
+                                symbol: target_sym,
+                                location: Some(SymbolLocation {
+                                    file: item.span.file,
+                                    full_span: item.span,
+                                    selection_span: sel,
+                                }),
+                            });
+                        }
+                    }
+                    ast::ItemKind::Function(f) => {
+                        self.push_module_completion_item(
+                            midx,
+                            &mod_path,
+                            &f.name,
+                            &mut seen_mod_names,
+                            &mut mod_entries,
+                        );
+                    }
+                    ast::ItemKind::Aggregate(a) => {
+                        self.push_module_completion_item(
+                            midx,
+                            &mod_path,
+                            &a.name,
+                            &mut seen_mod_names,
+                            &mut mod_entries,
+                        );
+                    }
+                    ast::ItemKind::Enum(e) => {
+                        self.push_module_completion_item(
+                            midx,
+                            &mod_path,
+                            &e.name,
+                            &mut seen_mod_names,
+                            &mut mod_entries,
+                        );
+                    }
+                    ast::ItemKind::Trait(t) => {
+                        self.push_module_completion_item(
+                            midx,
+                            &mod_path,
+                            &t.name,
+                            &mut seen_mod_names,
+                            &mut mod_entries,
+                        );
+                    }
+                    ast::ItemKind::TypeAlias(ta) => {
+                        self.push_module_completion_item(
+                            midx,
+                            &mod_path,
+                            &ta.name,
+                            &mut seen_mod_names,
+                            &mut mod_entries,
+                        );
+                    }
+                    ast::ItemKind::Const(c) => {
+                        self.push_module_completion_item(
+                            midx,
+                            &mod_path,
+                            &c.name,
+                            &mut seen_mod_names,
+                            &mut mod_entries,
+                        );
+                    }
+                    ast::ItemKind::Extern { function, .. } => {
+                        self.push_module_completion_item(
+                            midx,
+                            &mod_path,
+                            &function.name,
+                            &mut seen_mod_names,
+                            &mut mod_entries,
+                        );
+                    }
+                    ast::ItemKind::Impl(_) | ast::ItemKind::Meta(_) => {}
+                }
+            }
+
+            self.index
+                .completion_catalog
+                .module_items
+                .insert(mod_path, mod_entries);
+            self.index
+                .completion_catalog
+                .file_imports
+                .insert(m_in.file_id, file_imports);
+        }
+
+        // Populate ADT member catalogs (fields, enum variants, inline + inherent + trait methods).
+        for (ai, adt) in self.items.adts.iter().enumerate() {
+            let adt_ref = AdtRef(ai as u32);
+            let adt_mod_path = self.mod_path(adt.module);
+            let adt_key = self.adt_completion_key(adt_ref);
+            let container = Some(format!("{} {}", adt_kind_kw(adt.kind), adt.name));
+            let mut cat = AdtCompletionCatalog {
+                module_path: adt_mod_path.clone(),
+                is_enum: adt.kind == AdtKind::Enum,
+                fields: Vec::new(),
+                variants: Vec::new(),
+                methods: Vec::new(),
+            };
+
+            if adt.kind == AdtKind::Record
+                && let Some(v0) = adt.variants.first()
+            {
+                let user_count = adt.user_field_count(0);
+                for (fi, fdecl) in v0.fields[..user_count].iter().enumerate() {
+                    let sym_id = self.field_symbols.get(&(adt_ref, 0, fi as u32)).cloned();
+                    let loc = sym_id
+                        .as_ref()
+                        .and_then(|id| self.lookup_symbol(id))
+                        .map(|r| r.location.clone());
+                    let ty_str = format_ty(self.items, self.types, fdecl.ty, &adt.generic_bounds);
+                    cat.fields.push(CompletionItemRecord {
+                        name: fdecl.name.clone(),
+                        kind: SymbolKind::Field,
+                        ty: ty_str.clone(),
+                        signature: None,
+                        detail: ty_str,
+                        visibility: if fdecl.public {
+                            CompletionVisibility::Public
+                        } else {
+                            CompletionVisibility::Private
+                        },
+                        symbol: sym_id,
+                        location: loc,
+                        container: container.clone(),
+                        decl_module: adt_mod_path.clone(),
+                        has_self: false,
+                        is_trait_method: false,
+                    });
+                }
+            } else if adt.kind == AdtKind::Enum {
+                for (vi, v) in adt.variants.iter().enumerate() {
+                    let sym_id = self.variant_symbols.get(&(adt_ref, vi as u32)).cloned();
+                    let rec = sym_id.as_ref().and_then(|id| self.lookup_symbol(id));
+                    let detail = rec
+                        .map(|r| r.label.clone())
+                        .unwrap_or_else(|| format!("{}::{}", adt.name, v.name));
+                    let ty_str = rec
+                        .map(|r| r.ty.clone())
+                        .unwrap_or_else(|| adt.name.clone());
+                    cat.variants.push(CompletionItemRecord {
+                        name: v.name.clone(),
+                        kind: SymbolKind::EnumVariant,
+                        ty: ty_str,
+                        signature: None,
+                        detail,
+                        visibility: CompletionVisibility::Public,
+                        symbol: sym_id,
+                        location: rec.map(|r| r.location.clone()),
+                        container: container.clone(),
+                        decl_module: adt_mod_path.clone(),
+                        has_self: false,
+                        is_trait_method: false,
+                    });
+                }
+            }
+
+            // Inline methods declared inside `struct` / `enum`.
+            for m in &adt.methods {
+                if let Some(rec) = self.build_method_completion_record(
+                    &m.name,
+                    m.fn_ref,
+                    m.public,
+                    m.has_self,
+                    false,
+                    &adt_mod_path,
+                    container.clone(),
+                    None,
+                ) {
+                    cat.methods.push(rec);
+                }
+            }
+
+            // Inherent `impl Type { ... }` methods targeting this ADT.
+            for imp in &self.items.inherent_impls {
+                if !matches!(
+                    self.types.data(self.types.shallow(imp.target)),
+                    TyData::Adt { adt: target_adt, .. } if *target_adt == adt_ref
+                ) {
+                    continue;
+                }
+                for m in &imp.methods {
+                    let m_mod = self.mod_path(m.module);
+                    if let Some(rec) = self.build_method_completion_record(
+                        &m.name,
+                        m.fn_ref,
+                        m.public,
+                        m.has_self,
+                        false,
+                        &m_mod,
+                        container.clone(),
+                        None,
+                    ) {
+                        cat.methods.push(rec);
+                    }
+                }
+            }
+
+            // Trait `impl Trait for Type { ... }` methods targeting this ADT.
+            for imp in &self.items.trait_impls {
+                if !matches!(
+                    self.types.data(self.types.shallow(imp.target)),
+                    TyData::Adt { adt: target_adt, .. } if *target_adt == adt_ref
+                ) {
+                    continue;
+                }
+                let trait_name = self.items.traits[imp.trait_ref.0 as usize].name.clone();
+                let trait_container = Some(format!("impl {trait_name} for {}", adt.name));
+                for (mname, fn_ref) in &imp.methods {
+                    let fdecl = self.items.func(*fn_ref);
+                    let has_self = fdecl.params.first().is_some_and(|p| p.name == "self");
+                    let m_mod = self.mod_path(fdecl.module);
+                    if let Some(rec) = self.build_method_completion_record(
+                        mname,
+                        *fn_ref,
+                        true,
+                        has_self,
+                        true,
+                        &m_mod,
+                        trait_container.clone(),
+                        None,
+                    ) {
+                        cat.methods.push(rec);
+                    }
+                }
+            }
+
+            self.index
+                .completion_catalog
+                .adt_members
+                .insert(adt_key, cat);
+        }
+    }
+
+    fn push_module_completion_item(
+        &self,
+        midx: ModIdx,
+        mod_path: &str,
+        name: &str,
+        seen: &mut HashSet<String>,
+        out: &mut Vec<CompletionItemRecord>,
+    ) {
+        if name.is_empty() || !seen.insert(name.to_owned()) {
+            return;
+        }
+        let Some(ms) = self.items.modules.get(midx.0 as usize) else {
+            return;
+        };
+        let Some(&item_ref) = ms.names.get(name) else {
+            return;
+        };
+        let Some(sym_id) = self.symbol_for_item_ref(item_ref) else {
+            return;
+        };
+        let Some(rec) = self.lookup_symbol(&sym_id) else {
+            return;
+        };
+        let is_pub = ms.publics.contains(name);
+        let signature = matches!(
+            rec.id.kind,
+            SymbolKind::Function | SymbolKind::ForeignFunction | SymbolKind::Method
+        )
+        .then(|| rec.label.clone());
+        let detail = if !rec.label.is_empty() {
+            rec.label.clone()
+        } else {
+            rec.ty.clone()
+        };
+        out.push(CompletionItemRecord {
+            name: name.to_owned(),
+            kind: rec.id.kind,
+            ty: rec.ty.clone(),
+            signature,
+            detail,
+            visibility: if is_pub {
+                CompletionVisibility::Public
+            } else {
+                CompletionVisibility::Private
+            },
+            symbol: Some(sym_id),
+            location: Some(rec.location.clone()),
+            container: rec.container.clone(),
+            decl_module: mod_path.to_owned(),
+            has_self: false,
+            is_trait_method: false,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_method_completion_record(
+        &self,
+        name: &str,
+        fn_ref: FnRef,
+        public: bool,
+        has_self: bool,
+        is_trait_method: bool,
+        decl_module: &str,
+        container: Option<String>,
+        subst: Option<(&[Ty], &[crate::items::GenericInfo])>,
+    ) -> Option<CompletionItemRecord> {
+        let fdecl = self.items.func(fn_ref);
+        let sym_id = self.fn_symbols.get(fn_ref.0 as usize).cloned();
+        let loc = sym_id
+            .as_ref()
+            .and_then(|id| self.lookup_symbol(id))
+            .map(|r| r.location.clone());
+        let sig = format_fn_signature(self.items, self.types, fdecl, subst);
+        let fn_ty = format_fn_type(self.items, self.types, fdecl, subst);
+        Some(CompletionItemRecord {
+            name: name.to_owned(),
+            kind: SymbolKind::Method,
+            ty: fn_ty,
+            signature: Some(sig.clone()),
+            detail: sig,
+            visibility: if public {
+                CompletionVisibility::Public
+            } else {
+                CompletionVisibility::Private
+            },
+            symbol: sym_id,
+            location: loc,
+            container,
+            decl_module: decl_module.to_owned(),
+            has_self,
+            is_trait_method,
+        })
+    }
+
+    fn build_instantiated_adt_members(
+        &self,
+        adt_ref: AdtRef,
+        type_args: &[Ty],
+        caller_generics: &[crate::items::GenericInfo],
+        static_only: bool,
+    ) -> Vec<CompletionItemRecord> {
+        let adt = self.items.adt(adt_ref);
+        let adt_mod_path = self.mod_path(adt.module);
+        let container = Some(format!("{} {}", adt_kind_kw(adt.kind), adt.name));
+        let mut out = Vec::new();
+        let subst = Some((type_args, caller_generics));
+
+        if !static_only
+            && adt.kind == AdtKind::Record
+            && let Some(v0) = adt.variants.first()
+        {
+            let user_count = adt.user_field_count(0);
+            for (fi, fdecl) in v0.fields[..user_count].iter().enumerate() {
+                let sym_id = self.field_symbols.get(&(adt_ref, 0, fi as u32)).cloned();
+                let loc = sym_id
+                    .as_ref()
+                    .and_then(|id| self.lookup_symbol(id))
+                    .map(|r| r.location.clone());
+                let ty_str = format_ty_with_subst(
+                    self.items,
+                    self.types,
+                    fdecl.ty,
+                    &adt.generic_bounds,
+                    subst,
+                );
+                out.push(CompletionItemRecord {
+                    name: fdecl.name.clone(),
+                    kind: SymbolKind::Field,
+                    ty: ty_str.clone(),
+                    signature: None,
+                    detail: ty_str,
+                    visibility: if fdecl.public {
+                        CompletionVisibility::Public
+                    } else {
+                        CompletionVisibility::Private
+                    },
+                    symbol: sym_id,
+                    location: loc,
+                    container: container.clone(),
+                    decl_module: adt_mod_path.clone(),
+                    has_self: false,
+                    is_trait_method: false,
+                });
+            }
+        }
+
+        if adt.kind == AdtKind::Enum {
+            for (vi, v) in adt.variants.iter().enumerate() {
+                let sym_id = self.variant_symbols.get(&(adt_ref, vi as u32)).cloned();
+                let rec = sym_id.as_ref().and_then(|id| self.lookup_symbol(id));
+                let detail = rec
+                    .map(|r| r.label.clone())
+                    .unwrap_or_else(|| format!("{}::{}", adt.name, v.name));
+                let ty_str = rec
+                    .map(|r| r.ty.clone())
+                    .unwrap_or_else(|| adt.name.clone());
+                out.push(CompletionItemRecord {
+                    name: v.name.clone(),
+                    kind: SymbolKind::EnumVariant,
+                    ty: ty_str,
+                    signature: None,
+                    detail,
+                    visibility: CompletionVisibility::Public,
+                    symbol: sym_id,
+                    location: rec.map(|r| r.location.clone()),
+                    container: container.clone(),
+                    decl_module: adt_mod_path.clone(),
+                    has_self: false,
+                    is_trait_method: false,
+                });
+            }
+        }
+
+        for m in &adt.methods {
+            if static_only == m.has_self {
+                continue;
+            }
+            let fdecl = self.items.func(m.fn_ref);
+            let method_subst = if m.host_generic_count == type_args.len()
+                && fdecl.generics.len() >= m.host_generic_count
+            {
+                Some((type_args, caller_generics))
+            } else {
+                None
+            };
+            if let Some(rec) = self.build_method_completion_record(
+                &m.name,
+                m.fn_ref,
+                m.public,
+                m.has_self,
+                false,
+                &adt_mod_path,
+                container.clone(),
+                method_subst,
+            ) {
+                out.push(rec);
+            }
+        }
+
+        for imp in &self.items.inherent_impls {
+            if !matches!(
+                self.types.data(self.types.shallow(imp.target)),
+                TyData::Adt { adt: target_adt, .. } if *target_adt == adt_ref
+            ) {
+                continue;
+            }
+            for m in &imp.methods {
+                if static_only == m.has_self {
+                    continue;
+                }
+                let m_mod = self.mod_path(m.module);
+                let method_subst = if m.impl_generic_count == type_args.len() {
+                    Some((type_args, caller_generics))
+                } else {
+                    None
+                };
+                if let Some(rec) = self.build_method_completion_record(
+                    &m.name,
+                    m.fn_ref,
+                    m.public,
+                    m.has_self,
+                    false,
+                    &m_mod,
+                    container.clone(),
+                    method_subst,
+                ) {
+                    out.push(rec);
+                }
+            }
+        }
+
+        for imp in &self.items.trait_impls {
+            if !matches!(
+                self.types.data(self.types.shallow(imp.target)),
+                TyData::Adt { adt: target_adt, .. } if *target_adt == adt_ref
+            ) {
+                continue;
+            }
+            let trait_name = self.items.traits[imp.trait_ref.0 as usize].name.clone();
+            let trait_container = Some(format!("impl {trait_name} for {}", adt.name));
+            for (mname, fn_ref) in &imp.methods {
+                let fdecl = self.items.func(*fn_ref);
+                let has_self = fdecl.params.first().is_some_and(|p| p.name == "self");
+                if static_only == has_self {
+                    continue;
+                }
+                let m_mod = self.mod_path(fdecl.module);
+                if let Some(rec) = self.build_method_completion_record(
+                    mname,
+                    *fn_ref,
+                    true,
+                    has_self,
+                    true,
+                    &m_mod,
+                    trait_container.clone(),
+                    None,
+                ) {
+                    out.push(rec);
+                }
+            }
+        }
+
+        out
+    }
+
+    fn collect_fn_ast_member_sites(&mut self, fdecl: &FnDecl<'a>) {
+        match &fdecl.ast.body {
+            ast::FunctionBody::Block(b) => self.collect_block_member_sites(fdecl, b),
+            ast::FunctionBody::Expression(e) => self.collect_expr_member_sites(fdecl, e),
+            ast::FunctionBody::Declaration => {}
+        }
+    }
+
+    fn collect_block_member_sites(&mut self, fdecl: &FnDecl<'a>, block: &ast::Block) {
+        for stmt in &block.statements {
+            self.collect_stmt_member_sites(fdecl, stmt);
+        }
+        if let Some(tail) = &block.tail {
+            self.collect_expr_member_sites(fdecl, tail);
+        }
+    }
+
+    fn collect_stmt_member_sites(&mut self, fdecl: &FnDecl<'a>, stmt: &ast::Stmt) {
+        match &stmt.kind {
+            ast::StmtKind::Binding { value, .. } => self.collect_expr_member_sites(fdecl, value),
+            ast::StmtKind::Assign { target, value, .. }
+            | ast::StmtKind::XorAssign { target, value }
+            | ast::StmtKind::CoalesceAssign { target, value } => {
+                self.collect_expr_member_sites(fdecl, target);
+                self.collect_expr_member_sites(fdecl, value);
+            }
+            ast::StmtKind::Discard(expr) | ast::StmtKind::Expression { expr, .. } => {
+                self.collect_expr_member_sites(fdecl, expr);
+            }
+            ast::StmtKind::Defer(block) => self.collect_block_member_sites(fdecl, block),
+            ast::StmtKind::Empty | ast::StmtKind::Meta(_) => {}
+        }
+    }
+
+    fn local_ty_at(&self, name: &str, offset: usize) -> Option<Ty> {
+        let mut best: Option<(u32, usize, Ty)> = None;
+        for (n, scope_span, avail, depth, ty) in &self.active_local_ty_scopes {
+            if n == name && span_contains_inclusive(*scope_span, offset) && *avail <= offset {
+                let take = best.is_none_or(|(bd, ba, _)| (*depth, *avail) > (bd, ba));
+                if take {
+                    best = Some((*depth, *avail, *ty));
+                }
+            }
+        }
+        best.map(|(_, _, ty)| ty)
+    }
+
+    fn has_local_at(&self, name: &str, offset: usize) -> bool {
+        self.local_ty_at(name, offset).is_some()
+    }
+
+    fn peel_receiver_ty(&self, mut ty: Ty) -> Ty {
+        for _ in 0..8 {
+            let shallow = self.types.shallow(ty);
+            match self.types.data(shallow) {
+                TyData::Ref { pointee, .. }
+                | TyData::ScopePtr { pointee, .. }
+                | TyData::RawPtr { pointee, .. } => {
+                    ty = *pointee;
+                }
+                TyData::Unit
+                | TyData::Bool
+                | TyData::Never
+                | TyData::Int(_)
+                | TyData::Float(_)
+                | TyData::Adt { .. }
+                | TyData::Tuple(_)
+                | TyData::Union { .. }
+                | TyData::Array { .. }
+                | TyData::Slice(_)
+                | TyData::Opaque(_)
+                | TyData::ErrorUnion { .. }
+                | TyData::FnPtr { .. }
+                | TyData::Closure { .. }
+                | TyData::ImplCallable { .. }
+                | TyData::OpaqueReturn { .. }
+                | TyData::Dyn { .. }
+                | TyData::DynCallable { .. }
+                | TyData::BoxDyn { .. }
+                | TyData::Param(_)
+                | TyData::SelfParam
+                | TyData::Assoc { .. }
+                | TyData::ArrayConst { .. }
+                | TyData::ConstParam(_)
+                | TyData::ConstU32(_)
+                | TyData::Type
+                | TyData::Var(_)
+                | TyData::Error => return shallow,
+            }
+        }
+        self.types.shallow(ty)
+    }
+
+    fn resolve_member_completion_target(
+        &self,
+        fdecl: &FnDecl<'a>,
+        object: &ast::Expr,
+    ) -> Option<MemberCompletionTarget> {
+        let midx = fdecl.module;
+        let mut obj_path = Vec::new();
+        extract_expr_path(object, &mut obj_path);
+
+        // 1. Module qualifier (`model.`, `model.re()`) when not shadowed by a local variable.
+        if obj_path.len() == 1
+            && !self.has_local_at(&obj_path[0], object.span.start)
+            && let Some(&target_midx) = self
+                .items
+                .modules
+                .get(midx.0 as usize)
+                .and_then(|ms| ms.imports.get(&obj_path[0]))
+        {
+            return Some(MemberCompletionTarget::Module {
+                target_module_path: self.mod_path(target_midx),
+            });
+        }
+
+        // 2. Static type / enum qualifier (`Color.`, `Part.`, `model.Part.`, `Self.`).
+        if !obj_path.is_empty() && !self.has_local_at(&obj_path[0], object.span.start) {
+            if obj_path.as_slice() == ["Self"]
+                && let Some(st) = fdecl.self_ty
+                && let TyData::Adt { adt, args, .. } =
+                    self.types.data(self.types.shallow(st)).clone()
+            {
+                let adt_key = self.adt_completion_key(adt);
+                let instantiated = (!args.is_empty()).then(|| {
+                    self.build_instantiated_adt_members(adt, &args, &fdecl.generics, true)
+                });
+                return Some(MemberCompletionTarget::StaticAdt {
+                    adt_key,
+                    instantiated,
+                });
+            }
+            if let Some(adt) = self.items.resolve_adt_of(midx, &obj_path, self.types) {
+                let adt_key = self.adt_completion_key(adt);
+                return Some(MemberCompletionTarget::StaticAdt {
+                    adt_key,
+                    instantiated: None,
+                });
+            }
+        }
+
+        // 3. Value receiver (`p.`, `p.va`, `p.re()`, `make().`, `box_i32.`).
+        let raw_ty = self
+            .active_expr_tys
+            .get(&object.span)
+            .copied()
+            .or_else(|| {
+                if let ast::ExprKind::Name(n) = &object.kind {
+                    self.local_ty_at(n, object.span.start)
+                } else {
+                    None
+                }
+            })?;
+        let peeled = self.peel_receiver_ty(raw_ty);
+        match self.types.data(peeled).clone() {
+            TyData::Adt { adt, args, .. } => {
+                let adt_key = self.adt_completion_key(adt);
+                let instantiated = (!args.is_empty()).then(|| {
+                    self.build_instantiated_adt_members(adt, &args, &fdecl.generics, false)
+                });
+                Some(MemberCompletionTarget::ValueAdt {
+                    adt_key,
+                    instantiated,
+                })
+            }
+            TyData::Tuple(elems) => {
+                let elem_tys = elems
+                    .iter()
+                    .map(|&t| format_ty(self.items, self.types, t, &fdecl.generics))
+                    .collect();
+                Some(MemberCompletionTarget::Tuple { elem_tys })
+            }
+            TyData::Unit
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Union { .. }
+            | TyData::Array { .. }
+            | TyData::Slice(_)
+            | TyData::Ref { .. }
+            | TyData::ScopePtr { .. }
+            | TyData::RawPtr { .. }
+            | TyData::Opaque(_)
+            | TyData::ErrorUnion { .. }
+            | TyData::FnPtr { .. }
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
+            | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
+            | TyData::BoxDyn { .. }
+            | TyData::Param(_)
+            | TyData::SelfParam
+            | TyData::Assoc { .. }
+            | TyData::ArrayConst { .. }
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Type
+            | TyData::Var(_)
+            | TyData::Error => None,
+        }
+    }
+
+    fn collect_expr_member_sites(&mut self, fdecl: &FnDecl<'a>, expr: &ast::Expr) {
+        match &expr.kind {
+            ast::ExprKind::Member { object, .. } => {
+                self.collect_expr_member_sites(fdecl, object);
+                let dot_span = self
+                    .name_spans(expr.span.file)
+                    .and_then(|ns| ns.member_dots.get(&expr.span).copied());
+                let member_span = self
+                    .name_spans(expr.span.file)
+                    .and_then(|ns| ns.member_names.get(&expr.span).copied());
+                if let Some(dot_span) = dot_span
+                    && let Some(target) = self.resolve_member_completion_target(fdecl, object)
+                    && let Some(frag) = self.active_frag.as_mut()
+                {
+                    frag.completion.member_sites.push(MemberAccessSite {
+                        expr_span: expr.span,
+                        object_span: object.span,
+                        dot_span,
+                        member_span,
+                        target,
+                    });
+                }
+            }
+            ast::ExprKind::Block { block, .. }
+            | ast::ExprKind::Unsafe(block)
+            | ast::ExprKind::SyncBlock { block }
+            | ast::ExprKind::SerialBlock { body: block, .. }
+            | ast::ExprKind::Merge { body: block, .. }
+            | ast::ExprKind::Loop { body: block, .. }
+            | ast::ExprKind::MetaBlock { block, .. } => {
+                self.collect_block_member_sites(fdecl, block);
+            }
+            ast::ExprKind::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                match condition.as_ref() {
+                    ast::Condition::Expression(e) | ast::Condition::Let { value: e, .. } => {
+                        self.collect_expr_member_sites(fdecl, e);
+                    }
+                }
+                self.collect_block_member_sites(fdecl, then_body);
+                if let Some(eb) = else_body {
+                    self.collect_expr_member_sites(fdecl, eb);
+                }
+            }
+            ast::ExprKind::While {
+                condition, body, ..
+            } => {
+                match condition.as_ref() {
+                    ast::Condition::Expression(e) | ast::Condition::Let { value: e, .. } => {
+                        self.collect_expr_member_sites(fdecl, e);
+                    }
+                }
+                self.collect_block_member_sites(fdecl, body);
+            }
+            ast::ExprKind::For { iterable, body, .. } => {
+                self.collect_expr_member_sites(fdecl, iterable);
+                self.collect_block_member_sites(fdecl, body);
+            }
+            ast::ExprKind::Match { value, arms } => {
+                self.collect_expr_member_sites(fdecl, value);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        self.collect_expr_member_sites(fdecl, g);
+                    }
+                    self.collect_expr_member_sites(fdecl, &arm.body);
+                }
+            }
+            ast::ExprKind::Closure { body, .. } => {
+                self.collect_expr_member_sites(fdecl, body);
+            }
+            ast::ExprKind::Call { callee, arguments } => {
+                self.collect_expr_member_sites(fdecl, callee);
+                for a in arguments {
+                    self.collect_expr_member_sites(fdecl, &a.value);
+                }
+            }
+            ast::ExprKind::TypeApply { callee, .. } => {
+                self.collect_expr_member_sites(fdecl, callee);
+            }
+            ast::ExprKind::Ascribed { value, .. } => {
+                self.collect_expr_member_sites(fdecl, value);
+            }
+            ast::ExprKind::Record { ty, base, fields } => {
+                if let Some(t) = ty {
+                    self.collect_expr_member_sites(fdecl, t);
+                }
+                for f in fields {
+                    if let Some(v) = &f.value {
+                        self.collect_expr_member_sites(fdecl, v);
+                    }
+                }
+                if let Some(b) = base {
+                    self.collect_expr_member_sites(fdecl, b);
+                }
+            }
+            ast::ExprKind::Binary { left, right, .. }
+            | ast::ExprKind::Xor { left, right }
+            | ast::ExprKind::Coalesce {
+                expr: left,
+                else_expr: right,
+            }
+            | ast::ExprKind::Pipeline {
+                input: left,
+                target: right,
+            }
+            | ast::ExprKind::Index {
+                object: left,
+                index: right,
+            } => {
+                self.collect_expr_member_sites(fdecl, left);
+                self.collect_expr_member_sites(fdecl, right);
+            }
+            ast::ExprKind::Not { expr: operand }
+            | ast::ExprKind::Neg { expr: operand }
+            | ast::ExprKind::Borrow { expr: operand, .. }
+            | ast::ExprKind::AddrOf { expr: operand, .. }
+            | ast::ExprKind::Deref { expr: operand }
+            | ast::ExprKind::Place { expr: operand, .. }
+            | ast::ExprKind::Propagate { expr: operand }
+            | ast::ExprKind::NumericCast { expr: operand, .. }
+            | ast::ExprKind::Group(operand)
+            | ast::ExprKind::MetaEval(operand)
+            | ast::ExprKind::MetaSplice(operand) => {
+                self.collect_expr_member_sites(fdecl, operand);
+            }
+            ast::ExprKind::OptionalChain {
+                expr: base,
+                postfix,
+            } => {
+                self.collect_expr_member_sites(fdecl, base);
+                for step in postfix {
+                    match step {
+                        ast::ChainStep::Index { index, .. } => {
+                            self.collect_expr_member_sites(fdecl, index);
+                        }
+                        ast::ChainStep::Slice { start, end, .. } => {
+                            if let Some(s) = start {
+                                self.collect_expr_member_sites(fdecl, s);
+                            }
+                            if let Some(e) = end {
+                                self.collect_expr_member_sites(fdecl, e);
+                            }
+                        }
+                        ast::ChainStep::Call { arguments, .. } => {
+                            for a in arguments {
+                                self.collect_expr_member_sites(fdecl, &a.value);
+                            }
+                        }
+                        ast::ChainStep::Member { .. }
+                        | ast::ChainStep::TypeApply { .. }
+                        | ast::ChainStep::NumericCast { .. }
+                        | ast::ChainStep::Propagate { .. }
+                        | ast::ChainStep::Deref { .. }
+                        | ast::ChainStep::Borrow { .. }
+                        | ast::ChainStep::AddrOf { .. }
+                        | ast::ChainStep::Place { .. } => {}
+                    }
+                }
+            }
+            ast::ExprKind::Go { body, .. } => match body {
+                ast::GoBody::Expr(e) => self.collect_expr_member_sites(fdecl, e),
+                ast::GoBody::Block(b) => self.collect_block_member_sites(fdecl, b),
+            },
+            ast::ExprKind::Tuple(elems) | ast::ExprKind::Array(elems) => {
+                for e in elems {
+                    self.collect_expr_member_sites(fdecl, e);
+                }
+            }
+            ast::ExprKind::ArrayRepeat { value, length } => {
+                self.collect_expr_member_sites(fdecl, value);
+                self.collect_expr_member_sites(fdecl, length);
+            }
+            ast::ExprKind::Slice {
+                object, start, end, ..
+            } => {
+                self.collect_expr_member_sites(fdecl, object);
+                if let Some(s) = start {
+                    self.collect_expr_member_sites(fdecl, s);
+                }
+                if let Some(e) = end {
+                    self.collect_expr_member_sites(fdecl, e);
+                }
+            }
+            ast::ExprKind::Return(opt) | ast::ExprKind::Break { value: opt, .. } => {
+                if let Some(e) = opt {
+                    self.collect_expr_member_sites(fdecl, e);
+                }
+            }
+            ast::ExprKind::Select { arms } => {
+                for arm in arms {
+                    self.collect_expr_member_sites(fdecl, &arm.candidate);
+                    self.collect_expr_member_sites(fdecl, &arm.handler);
+                }
+            }
+            ast::ExprKind::Literal(_)
+            | ast::ExprKind::Name(_)
+            | ast::ExprKind::ReceiverMember(_)
+            | ast::ExprKind::Continue(_)
+            | ast::ExprKind::Quote { .. }
+            | ast::ExprKind::SyntaxExt { .. } => {}
         }
     }
 
@@ -5758,7 +6996,11 @@ fn format_ty_depth(
             .unwrap_or_else(|| format!("N{idx}")),
         TyData::ConstU32(n) => n.to_string(),
         TyData::Type => "Type".to_owned(),
-        TyData::Var(_) => "<unknown>".to_owned(),
+        TyData::Var(v) => match types.var_kind(*v) {
+            crate::ty::VarKind::Int => "i32".to_owned(),
+            crate::ty::VarKind::Float => "f64".to_owned(),
+            crate::ty::VarKind::General => "<unknown>".to_owned(),
+        },
         TyData::Error => "<error>".to_owned(),
     }
 }
@@ -5783,6 +7025,6 @@ fn span_contains(sp: Span, offset: usize) -> bool {
     sp.start <= offset && offset < sp.end
 }
 
-fn span_contains_inclusive(sp: Span, offset: usize) -> bool {
+pub(crate) fn span_contains_inclusive(sp: Span, offset: usize) -> bool {
     sp.start <= offset && offset <= sp.end
 }

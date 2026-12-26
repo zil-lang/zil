@@ -166,6 +166,10 @@ pub struct FnCx<'c, 'a, 'e> {
     array_repeat_copy_checks: Vec<(Ty, Span)>,
     /// Stack of active `go <call>` parent/child evaluation frames (`spec/async.md §65`).
     go_parent_frames: Vec<GoParentCallFrame>,
+    /// Opt-in receiver type recorder populated ONLY during `infer_fn_tolerant_with_receivers`
+    /// so incomplete or unknown member accesses (`p.`, `p.va`, `p.re()`, `make().`) still
+    /// retain the compiler-inferred receiver `Ty`. Always `None` during ordinary compilation.
+    tolerant_member_receivers: Option<HashMap<Span, Ty>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,7 +243,17 @@ pub fn infer_fn<'a>(
     limits: crate::build::Limits,
     f: FnRef,
 ) -> Option<ThirFn> {
-    infer_fn_inner(items, types, diags, completed_thir, ct, limits, f, false)
+    infer_fn_inner(
+        items,
+        types,
+        diags,
+        completed_thir,
+        ct,
+        limits,
+        f,
+        false,
+        None,
+    )
 }
 
 /// Opt-in best-effort variant used exclusively by `semantic_index` for IDE
@@ -256,7 +270,45 @@ pub(crate) fn infer_fn_tolerant<'a>(
     limits: crate::build::Limits,
     f: FnRef,
 ) -> Option<ThirFn> {
-    infer_fn_inner(items, types, diags, completed_thir, ct, limits, f, true)
+    infer_fn_inner(
+        items,
+        types,
+        diags,
+        completed_thir,
+        ct,
+        limits,
+        f,
+        true,
+        None,
+    )
+}
+
+/// Opt-in best-effort variant that also returns zonked compiler-inferred
+/// receiver types for member expressions (`p.`, `p.va`, `p.re()`, `make().`)
+/// whose outer member/call expression errored (E8 completion).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn infer_fn_tolerant_with_receivers<'a>(
+    items: &Items<'a>,
+    types: &mut Types,
+    diags: &mut Vec<Diagnostic>,
+    completed_thir: &mut [Option<Rc<ThirFn>>],
+    ct: Option<&mut dyn crate::ConstEvaluator>,
+    limits: crate::build::Limits,
+    f: FnRef,
+) -> (Option<ThirFn>, HashMap<Span, Ty>) {
+    let mut receivers = HashMap::new();
+    let thir = infer_fn_inner(
+        items,
+        types,
+        diags,
+        completed_thir,
+        ct,
+        limits,
+        f,
+        true,
+        Some(&mut receivers),
+    );
+    (thir, receivers)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -269,9 +321,11 @@ fn infer_fn_inner<'a>(
     limits: crate::build::Limits,
     f: FnRef,
     retain_on_error: bool,
+    receivers_out: Option<&mut HashMap<Span, Ty>>,
 ) -> Option<ThirFn> {
     let decl = items.func(f);
     let errors_before = diags.len();
+    let capture_receivers = receivers_out.is_some();
     let mut cx = FnCx {
         items,
         types,
@@ -307,6 +361,7 @@ fn infer_fn_inner<'a>(
         hidden_pipe_locals: HashMap::new(),
         go_parent_frames: Vec::new(),
         array_repeat_copy_checks: Vec::new(),
+        tolerant_member_receivers: capture_receivers.then(HashMap::new),
     };
     let mut params = Vec::new();
     for p in &decl.params {
@@ -416,6 +471,7 @@ fn infer_fn_inner<'a>(
     }
     let explicit_scope_overrides = cx.explicit_scope_overrides;
     let array_repeat_copy_checks = std::mem::take(&mut cx.array_repeat_copy_checks);
+    let collected_receivers = cx.tolerant_member_receivers.take();
     let mut thir = ThirFn {
         locals: cx.locals,
         params,
@@ -424,8 +480,19 @@ fn infer_fn_inner<'a>(
         opaque_return: cx.opaque_return,
         opaque_return_ty: cx.opaque_return_ty,
     };
+    let flush_receivers = |types: &mut Types,
+                           collected: Option<HashMap<Span, Ty>>,
+                           out: Option<&mut HashMap<Span, Ty>>| {
+        if let (Some(src), Some(dst)) = (collected, out) {
+            for (sp, ty) in src {
+                let resolved = types.zonk(ty).unwrap_or_else(|| types.shallow(ty));
+                dst.insert(sp, resolved);
+            }
+        }
+    };
     if diags.len() > errors_before {
         if retain_on_error {
+            flush_receivers(types, collected_receivers, receivers_out);
             return Some(thir);
         }
         return None;
@@ -466,8 +533,10 @@ fn infer_fn_inner<'a>(
             &mut thir,
             &explicit_scope_overrides,
         );
+        flush_receivers(types, collected_receivers, receivers_out);
         Some(thir)
     } else if retain_on_error {
+        flush_receivers(types, collected_receivers, receivers_out);
         Some(thir)
     } else {
         None

@@ -1036,6 +1036,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         } = &callee.kind
         {
             let receiver = self.infer(object);
+            if let Some(map) = self.tolerant_member_receivers.as_mut() {
+                map.insert(object.span, receiver.ty);
+            }
             let rec_ty = self.types.shallow(receiver.ty);
             if matches!(
                 mname.as_str(),
