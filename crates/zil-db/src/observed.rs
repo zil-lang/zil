@@ -422,6 +422,32 @@ impl<V: Clone> ObservedGraph<V> {
             .unwrap_or_default()
     }
 
+    /// Borrowed view of direct reverse-index consumers observing `(producer, dimension)`.
+    pub fn consumers_of_ref(
+        &self,
+        producer: &NodeKey,
+        dimension: Dimension,
+    ) -> Option<&BTreeSet<NodeKey>> {
+        self.reverse_index.get(&(producer.clone(), dimension))
+    }
+
+    /// Advances `verified_at` to `current_revision` for every live, complete Layer-1
+    /// node (`ModuleExports` / `FnBody`) belonging to `scope_key` without cloning
+    /// or re-hashing unchanged entries. Tombstoned nodes (`value.is_none()`) and
+    /// Layer-2 proof nodes are intentionally left untouched.
+    pub fn refresh_live_layer1_verified_at(&mut self, scope_key: Fingerprint) {
+        let rev = self.current_revision;
+        for (key, entry) in &mut self.entries {
+            if key.context == scope_key
+                && matches!(key.kind, QueryKind::ModuleExports | QueryKind::FnBody)
+                && entry.complete
+                && entry.value.is_some()
+            {
+                entry.revision.verified_at = rev;
+            }
+        }
+    }
+
     /// Collects all direct consumers whose observed dimension changed.
     fn collect_affected(
         &self,

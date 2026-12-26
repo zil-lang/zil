@@ -527,30 +527,6 @@ impl ParseCacheKey {
 
 type ParseCacheEntry = Result<(Arc<zil_syntax::ast::Module>, Vec<Diagnostic>), Vec<Diagnostic>>;
 
-const MAX_PENDING_GRAPH_OPS: usize = 64;
-
-enum PendingGraphOp {
-    Sync {
-        scope_key: Fingerprint,
-        snapshot_key: Fingerprint,
-        prev: Option<Arc<zil_typeck::ObservedBaseline>>,
-        curr: Arc<zil_typeck::ObservedBaseline>,
-    },
-}
-
-fn apply_pending_graph_op(graph: &mut zil_db::ObservedGraph<Fingerprint>, op: &PendingGraphOp) {
-    match op {
-        PendingGraphOp::Sync {
-            scope_key,
-            snapshot_key,
-            prev,
-            curr,
-        } => {
-            sync_observed_graph(graph, *scope_key, *snapshot_key, prev.as_deref(), curr);
-        }
-    }
-}
-
 /// Bounded in-memory session caching parse snapshots (keyed by source content,
 /// `FileId`, `ModuleId`, and all parser limits) and trusted-local semantic /
 /// certificate candidates. Fresh verification (`verify_ct_original_definitions`,
@@ -562,10 +538,7 @@ pub struct CompilationSession {
     semantic_snapshots: VecDeque<SemanticSnapshot>,
     fn_cert_cache: RwLock<HashMap<CertCacheKey, zil_ir::body::FunctionCertificate>>,
     module_export_fp_cache: zil_typeck::ModuleExportFpCache,
-    observed_graph_base: zil_db::ObservedGraph<Fingerprint>,
-    observed_graph_pending: Vec<PendingGraphOp>,
-    observed_graph_cache: std::sync::OnceLock<zil_db::ObservedGraph<Fingerprint>>,
-    observed_graph_bound: Option<Fingerprint>,
+    observed_graph: zil_db::ObservedGraph<Fingerprint>,
     /// `(inc_scope_key, baseline)` currently reflected by `observed_graph`.
     last_published_baseline: Option<(Fingerprint, Arc<zil_typeck::ObservedBaseline>)>,
     /// Optional Layer-2 in-memory incremental proof cache; NEVER touched by
@@ -593,10 +566,7 @@ impl CompilationSession {
             semantic_snapshots: VecDeque::new(),
             fn_cert_cache: RwLock::new(HashMap::new()),
             module_export_fp_cache: zil_typeck::ModuleExportFpCache::default(),
-            observed_graph_base: zil_db::ObservedGraph::new(),
-            observed_graph_pending: Vec::new(),
-            observed_graph_cache: std::sync::OnceLock::new(),
-            observed_graph_bound: None,
+            observed_graph: zil_db::ObservedGraph::new(),
             last_published_baseline: None,
             #[cfg(feature = "formal")]
             proof_cache: Arc::new(zil_prove::SessionProofCache::new()),
@@ -613,10 +583,7 @@ impl CompilationSession {
             semantic_snapshots: VecDeque::new(),
             fn_cert_cache: RwLock::new(HashMap::new()),
             module_export_fp_cache: zil_typeck::ModuleExportFpCache::default(),
-            observed_graph_base: zil_db::ObservedGraph::new(),
-            observed_graph_pending: Vec::new(),
-            observed_graph_cache: std::sync::OnceLock::new(),
-            observed_graph_bound: None,
+            observed_graph: zil_db::ObservedGraph::new(),
             last_published_baseline: None,
             #[cfg(feature = "formal")]
             proof_cache: Arc::new(zil_prove::SessionProofCache::new()),
@@ -624,38 +591,22 @@ impl CompilationSession {
     }
 
     fn reset_observed_graph(&mut self) {
-        let _ = self.observed_graph_cache.take();
-        self.observed_graph_pending.clear();
-        self.observed_graph_base = zil_db::ObservedGraph::new();
-        self.observed_graph_bound = None;
+        self.observed_graph = zil_db::ObservedGraph::new();
         self.last_published_baseline = None;
     }
 
     fn mark_observed_graph_unavailable(&mut self) {
-        if let Some(g) = self.observed_graph_cache.take() {
-            self.observed_graph_base = g;
-            self.observed_graph_pending.clear();
-        } else {
-            for _ in self.observed_graph_pending.drain(..) {
-                self.observed_graph_base.advance_revision();
-            }
-        }
-        self.observed_graph_base.mark_unavailable();
-        self.observed_graph_bound = None;
+        self.observed_graph.mark_unavailable();
         self.last_published_baseline = None;
     }
 
-    fn enqueue_observed_graph_sync(
+    fn sync_observed_graph_now(
         &mut self,
         scope_key: Fingerprint,
         snapshot_key: Fingerprint,
         curr: Arc<zil_typeck::ObservedBaseline>,
     ) {
-        if let Some(g) = self.observed_graph_cache.take() {
-            self.observed_graph_base = g;
-            self.observed_graph_pending.clear();
-        }
-        let prev = if self.observed_graph_bound.is_some() {
+        let prev = if self.observed_graph.is_available() {
             self.last_published_baseline
                 .as_ref()
                 .filter(|(sk, _)| *sk == scope_key)
@@ -663,29 +614,14 @@ impl CompilationSession {
         } else {
             None
         };
-        self.observed_graph_pending.push(PendingGraphOp::Sync {
+        sync_observed_graph(
+            &mut self.observed_graph,
             scope_key,
             snapshot_key,
-            prev,
-            curr: Arc::clone(&curr),
-        });
-        self.observed_graph_bound = Some(snapshot_key);
+            prev.as_deref(),
+            &curr,
+        );
         self.last_published_baseline = Some((scope_key, curr));
-        if self.observed_graph_pending.len() >= MAX_PENDING_GRAPH_OPS {
-            self.flush_observed_graph_mut();
-        }
-    }
-
-    fn flush_observed_graph_mut(&mut self) -> &mut zil_db::ObservedGraph<Fingerprint> {
-        if let Some(g) = self.observed_graph_cache.take() {
-            self.observed_graph_base = g;
-            self.observed_graph_pending.clear();
-        } else if !self.observed_graph_pending.is_empty() {
-            for op in self.observed_graph_pending.drain(..) {
-                apply_pending_graph_op(&mut self.observed_graph_base, &op);
-            }
-        }
-        &mut self.observed_graph_base
     }
 
     pub fn clear(&mut self) {
@@ -735,16 +671,7 @@ impl CompilationSession {
     /// Read-only view of the session's observed-dependency query graph (`verified_at`,
     /// per-dimension `changed_at`, reverse dependency index, and tombstones).
     pub fn observed_graph(&self) -> &zil_db::ObservedGraph<Fingerprint> {
-        if self.observed_graph_pending.is_empty() {
-            return &self.observed_graph_base;
-        }
-        self.observed_graph_cache.get_or_init(|| {
-            let mut g = self.observed_graph_base.clone();
-            for op in &self.observed_graph_pending {
-                apply_pending_graph_op(&mut g, op);
-            }
-            g
-        })
+        &self.observed_graph
     }
 
     /// Session-scoped in-memory Layer-2 proof reuse cache.
@@ -860,7 +787,7 @@ impl CompilationSession {
             );
         }
 
-        if self.observed_graph_bound == Some(program.snapshot_key()) {
+        if self.observed_graph.is_valid_for(program.snapshot_key()) {
             let scope_key = self
                 .last_published_baseline
                 .as_ref()
@@ -871,9 +798,8 @@ impl CompilationSession {
                 .as_ref()
                 .map(|p| p.observed_goals.as_slice())
                 .unwrap_or(&[]);
-            let graph = self.flush_observed_graph_mut();
             prove::sync_observed_proof_goals(
-                graph,
+                &mut self.observed_graph,
                 program.snapshot_key(),
                 scope_key,
                 module_name,
@@ -1721,8 +1647,8 @@ impl CompilationSession {
                                         self.semantic_snapshots.push_back(hit);
                                     }
                                     if let Some(hit_obs) = cand_obs {
-                                        if self.observed_graph_bound != Some(program_sem_key) {
-                                            self.enqueue_observed_graph_sync(
+                                        if !self.observed_graph.is_valid_for(program_sem_key) {
+                                            self.sync_observed_graph_now(
                                                 inc_scope_key,
                                                 program_sem_key,
                                                 hit_obs,
@@ -2461,7 +2387,7 @@ impl CompilationSession {
                 let smap_for_prog = retain_sources.then(|| Arc::clone(&smap_arc));
                 let next_obs_arc = lowered.observed_baseline.map(Arc::new);
                 if let Some(ref next_obs) = next_obs_arc {
-                    self.enqueue_observed_graph_sync(
+                    self.sync_observed_graph_now(
                         inc_scope_key,
                         program_sem_key,
                         Arc::clone(next_obs),
@@ -2930,11 +2856,195 @@ fn read_source_unit(
     ))
 }
 
-/// Synchronizes `ObservedGraph` with the freshly verified `ObservedBaseline`,
-/// publishing tombstones for deleted definitions, refreshing all live modules
-/// and functions (preserving `changed_at` for unchanged dimensions while
-/// advancing `verified_at` and updating read edges to current producer
-/// fingerprints), and binding the graph to `snapshot_key`.
+fn mod_node_key(scope_key: Fingerprint, path: &str) -> zil_db::NodeKey {
+    zil_db::NodeKey::new(
+        zil_db::DefKey::module(path),
+        zil_db::QueryKind::ModuleExports,
+        scope_key,
+    )
+}
+
+fn fn_node_key(scope_key: Fingerprint, mod_path: &str, canonical_name: &str) -> zil_db::NodeKey {
+    zil_db::NodeKey::new(
+        zil_db::DefKey::symbol(mod_path, "val", "fn", canonical_name),
+        zil_db::QueryKind::FnBody,
+        scope_key,
+    )
+}
+
+fn hash_observed_spans(spans: &[zil_base::Span]) -> Fingerprint {
+    use zil_base::FingerprintBuilder;
+    let mut h = FingerprintBuilder::new();
+    h.update(b"ZIL-SPANS-V1\0");
+    h.update(&(spans.len() as u64).to_le_bytes());
+    for sp in spans {
+        h.update(&sp.file.0.to_le_bytes());
+        h.update(&(sp.start as u64).to_le_bytes());
+        h.update(&(sp.end as u64).to_le_bytes());
+    }
+    h.digest()
+}
+
+fn publish_observed_module_node(
+    graph: &mut zil_db::ObservedGraph<Fingerprint>,
+    scope_key: Fingerprint,
+    mpath: &str,
+    mrec: &zil_typeck::ModuleObservedRecord,
+) -> zil_db::PublishDiff {
+    use zil_base::FingerprintBuilder;
+    use zil_db::{ComputedNode, Dimension};
+
+    let mut dims = BTreeMap::new();
+    let mut nv_h = FingerprintBuilder::new();
+    nv_h.update(b"ZIL-MOD-NV-V1\0");
+    nv_h.update(&(mrec.pub_fn_names.len() as u64).to_le_bytes());
+    for name in &mrec.pub_fn_names {
+        nv_h.update(&(name.len() as u64).to_le_bytes());
+        nv_h.update(name.as_bytes());
+    }
+    dims.insert(Dimension::NameVisibility, nv_h.digest());
+    dims.insert(Dimension::LayoutAbi, mrec.coherence_fp);
+    dims.insert(Dimension::BuildInputs, mrec.non_fn_items_fp);
+    dims.insert(Dimension::SourcePositions, mrec.text_fp);
+    let key = mod_node_key(scope_key, mpath);
+    graph.publish(
+        key,
+        mrec.text_fp,
+        ComputedNode {
+            value: Some(mrec.non_fn_items_fp),
+            dimensions: dims,
+            edges: Vec::new(),
+        },
+    )
+}
+
+fn publish_observed_fn_node(
+    graph: &mut zil_db::ObservedGraph<Fingerprint>,
+    scope_key: Fingerprint,
+    curr: &zil_typeck::ObservedBaseline,
+    fname: &str,
+    frec: &zil_typeck::FnObservedRecord,
+) {
+    use zil_base::FingerprintBuilder;
+    use zil_db::{ComputedNode, Dimension, EdgeRecorder};
+
+    let mut dims = BTreeMap::new();
+    let nv_fp = {
+        let mut h = FingerprintBuilder::new();
+        h.update(b"ZIL-FN-NV-V1\0");
+        h.update(&[u8::from(frec.public)]);
+        h.update(fname.as_bytes());
+        h.digest()
+    };
+    dims.insert(Dimension::NameVisibility, nv_fp);
+    dims.insert(Dimension::Signature, frec.sig_fp);
+    dims.insert(Dimension::Effects, frec.effect_fp);
+    dims.insert(Dimension::Implementation, frec.runtime_ast_fp);
+    dims.insert(Dimension::SourcePositions, hash_observed_spans(&frec.spans));
+
+    let mut recorder = EdgeRecorder::new();
+    // Record enclosing module coherence + non-fn dependency.
+    if let Some(mrec) = curr.modules.get(&frec.module_path) {
+        let mk = mod_node_key(scope_key, &frec.module_path);
+        recorder.record(mk.clone(), Dimension::LayoutAbi, mrec.coherence_fp);
+        recorder.record(mk, Dimension::BuildInputs, mrec.non_fn_items_fp);
+    }
+    // Record touched imported modules' non-fn items.
+    for tgt in &frec.deps.imported_mods_touched {
+        let mk = mod_node_key(scope_key, tgt);
+        if let Some(mrec) = curr.modules.get(tgt) {
+            recorder.record(mk, Dimension::BuildInputs, mrec.non_fn_items_fp);
+        } else {
+            recorder.record_negative(mk, Dimension::BuildInputs);
+        }
+    }
+    // Publish resolved producer function & method edges directly from typeck facts.
+    for dep in &frec.resolved_fn_deps {
+        let fk = fn_node_key(scope_key, &dep.producer_module, &dep.producer_name);
+        if let Some(callee) = curr.fns.get(dep.producer_name.as_str()) {
+            recorder.record(fk.clone(), Dimension::Signature, callee.sig_fp);
+            recorder.record(fk.clone(), Dimension::Effects, callee.effect_fp);
+            if dep.observes_implementation || callee.is_generic_or_ct_or_inline {
+                recorder.record(fk, Dimension::Implementation, callee.runtime_ast_fp);
+            }
+        } else {
+            recorder.record_negative(fk, Dimension::NameVisibility);
+        }
+    }
+    // Record negative lookup tombstones (or module text deps for generic/CT top fns)
+    // for qualified symbol reads not resolved to a concrete root in `curr.fns`.
+    for (tgt_mod, sym) in &frec.deps.qualified_reads {
+        let canon = if tgt_mod.is_empty() {
+            sym.clone()
+        } else {
+            format!("{tgt_mod}.{sym}")
+        };
+        if curr.fns.contains_key(canon.as_str()) {
+            continue;
+        }
+        if let Some(mrec) = curr.modules.get(tgt_mod)
+            && mrec.top_fns.contains_key(sym)
+        {
+            let mk = mod_node_key(scope_key, tgt_mod);
+            recorder.record(mk, Dimension::SourcePositions, mrec.text_fp);
+        } else {
+            let fk = fn_node_key(scope_key, tgt_mod, &canon);
+            recorder.record_negative(fk, Dimension::NameVisibility);
+        }
+    }
+
+    let key = fn_node_key(scope_key, &frec.module_path, fname);
+    graph.publish_with_completeness(
+        key,
+        frec.runtime_ast_fp,
+        ComputedNode {
+            value: Some(frec.effect_fp),
+            dimensions: dims,
+            edges: recorder.finish(),
+        },
+        frec.edges_complete,
+    );
+}
+
+fn module_observed_record_graph_eq(
+    a: &zil_typeck::ModuleObservedRecord,
+    b: &zil_typeck::ModuleObservedRecord,
+) -> bool {
+    a.text_fp == b.text_fp
+        && a.coherence_fp == b.coherence_fp
+        && a.non_fn_items_fp == b.non_fn_items_fp
+        && a.pub_fn_names == b.pub_fn_names
+        && a.top_fns.len() == b.top_fns.len()
+        && a.top_fns.keys().eq(b.top_fns.keys())
+}
+
+fn fn_observed_record_graph_eq(
+    a: &zil_typeck::FnObservedRecord,
+    b: &zil_typeck::FnObservedRecord,
+) -> bool {
+    a.module_path == b.module_path
+        && a.public == b.public
+        && a.is_generic_or_ct_or_inline == b.is_generic_or_ct_or_inline
+        && a.sig_fp == b.sig_fp
+        && a.effect_fp == b.effect_fp
+        && a.runtime_ast_fp == b.runtime_ast_fp
+        && a.edges_complete == b.edges_complete
+        && (Arc::ptr_eq(&a.spans, &b.spans) || a.spans == b.spans)
+        && (Arc::ptr_eq(&a.deps, &b.deps)
+            || (a.deps.imported_mods_touched == b.deps.imported_mods_touched
+                && a.deps.qualified_reads == b.deps.qualified_reads))
+        && a.resolved_fn_deps == b.resolved_fn_deps
+}
+
+/// Synchronizes `ObservedGraph` directly from `zil-typeck`'s verified
+/// `ObservedBaseline` on every successful revision in `O(|changed|)` time:
+/// - On initial publication, scope switch, or recovery from an unavailable graph
+///   (`prev.is_none()`), performs a clean full publication.
+/// - On incremental revisions (`prev.is_some()`), tombstones deleted definitions,
+///   republishes only changed modules, changed functions, and reverse-index
+///   consumers whose observed producer dimension or lookup existence changed, and
+///   refreshes `verified_at` on unchanged live Layer-1 nodes — producing a graph
+///   bit-for-bit identical to full per-revision publication with zero batch replay.
 fn sync_observed_graph(
     graph: &mut zil_db::ObservedGraph<Fingerprint>,
     scope_key: Fingerprint,
@@ -2942,165 +3052,202 @@ fn sync_observed_graph(
     prev: Option<&zil_typeck::ObservedBaseline>,
     curr: &zil_typeck::ObservedBaseline,
 ) {
-    use zil_base::FingerprintBuilder;
-    use zil_db::{
-        ComputedNode, DefKey, Dimension, EdgeRecorder, NodeKey, QueryKind, tombstone_fingerprint,
-    };
+    use std::collections::BTreeSet;
+    use zil_db::{Dimension, QueryKind, tombstone_fingerprint};
 
-    if prev.is_none() {
+    let Some(p) = prev.filter(|_| graph.is_available()) else {
         // Switching scopes or recovering from an unavailable/uninitialized graph:
         // start from a clean slate so no nodes from another scope can linger.
         graph.clear();
-    }
-    let _rev = graph.advance_revision();
-    let mod_node_key =
-        |path: &str| NodeKey::new(DefKey::module(path), QueryKind::ModuleExports, scope_key);
-    let fn_node_key = |mod_path: &str, canonical_name: &str| {
-        NodeKey::new(
-            DefKey::symbol(mod_path, "val", "fn", canonical_name),
-            QueryKind::FnBody,
-            scope_key,
-        )
-    };
-    let hash_spans = |spans: &[zil_base::Span]| -> Fingerprint {
-        let mut h = FingerprintBuilder::new();
-        h.update(b"ZIL-SPANS-V1\0");
-        h.update(&(spans.len() as u64).to_le_bytes());
-        for sp in spans {
-            h.update(&sp.file.0.to_le_bytes());
-            h.update(&(sp.start as u64).to_le_bytes());
-            h.update(&(sp.end as u64).to_le_bytes());
+        let _rev = graph.advance_revision();
+        for (mpath, mrec) in &curr.modules {
+            let _ = publish_observed_module_node(graph, scope_key, mpath, mrec);
         }
-        h.digest()
+        for (fname, frec) in &curr.fns {
+            publish_observed_fn_node(graph, scope_key, curr, fname, frec);
+        }
+        graph.bind_snapshot(snapshot_key);
+        return;
     };
 
-    // 1. Tombstone removed modules and functions.
+    let _rev = graph.advance_revision();
+    let mut dirty_fns: BTreeSet<Arc<str>> = BTreeSet::new();
+    let collect_fn_consumers = |graph: &zil_db::ObservedGraph<Fingerprint>,
+                                producer: &zil_db::NodeKey,
+                                dim: Dimension,
+                                dirty: &mut BTreeSet<Arc<str>>| {
+        if let Some(consumers) = graph.consumers_of_ref(producer, dim) {
+            for consumer in consumers {
+                if consumer.context == scope_key
+                    && consumer.kind == QueryKind::FnBody
+                    && let Some((fname, _)) = curr.fns.get_key_value(consumer.def.name.as_str())
+                {
+                    dirty.insert(Arc::clone(fname));
+                }
+            }
+        }
+    };
+    let collect_diff_consumers = |diff: &zil_db::PublishDiff, dirty: &mut BTreeSet<Arc<str>>| {
+        for consumer in &diff.affected_consumers {
+            if consumer.context == scope_key
+                && consumer.kind == QueryKind::FnBody
+                && let Some((fname, _)) = curr.fns.get_key_value(consumer.def.name.as_str())
+            {
+                dirty.insert(Arc::clone(fname));
+            }
+        }
+    };
+
+    // 1. Tombstone removed modules and mark consumers observing them dirty.
+    for mpath in p.modules.keys() {
+        if !curr.modules.contains_key(mpath) {
+            let diff =
+                graph.publish_tombstone(mod_node_key(scope_key, mpath), tombstone_fingerprint());
+            collect_diff_consumers(&diff, &mut dirty_fns);
+        }
+    }
+
+    // 2. Republish only added or modified modules and mark their affected consumers dirty.
+    for (mpath, cm) in &curr.modules {
+        let pm = p.modules.get(mpath);
+        if let Some(prev_mod) = pm
+            && (Arc::ptr_eq(prev_mod, cm) || module_observed_record_graph_eq(prev_mod, cm))
+        {
+            continue;
+        }
+        let diff = publish_observed_module_node(graph, scope_key, mpath, cm);
+        collect_diff_consumers(&diff, &mut dirty_fns);
+        // Handle negative-lookup transitions when generic/CT `top_fns` names are added or removed.
+        for sym in cm.top_fns.keys() {
+            if pm.is_none_or(|prev_mod| !prev_mod.top_fns.contains_key(sym)) {
+                let canon = if mpath.is_empty() {
+                    sym.clone()
+                } else {
+                    format!("{mpath}.{sym}")
+                };
+                let fk = fn_node_key(scope_key, mpath, &canon);
+                collect_fn_consumers(graph, &fk, Dimension::NameVisibility, &mut dirty_fns);
+            }
+        }
+        if let Some(prev_mod) = pm {
+            let removed_any_top_fn = prev_mod
+                .top_fns
+                .keys()
+                .any(|sym| !cm.top_fns.contains_key(sym));
+            if removed_any_top_fn {
+                let mk = mod_node_key(scope_key, mpath);
+                collect_fn_consumers(graph, &mk, Dimension::SourcePositions, &mut dirty_fns);
+            }
+        }
+    }
+
+    // 3. Tombstone removed (or relocated) functions and mark their consumers dirty.
+    for (fname, prec) in &p.fns {
+        let relocated_or_removed = match curr.fns.get(fname) {
+            None => true,
+            Some(crec) => crec.module_path != prec.module_path,
+        };
+        if relocated_or_removed {
+            let diff = graph.publish_tombstone(
+                fn_node_key(scope_key, &prec.module_path, fname),
+                tombstone_fingerprint(),
+            );
+            collect_diff_consumers(&diff, &mut dirty_fns);
+        }
+    }
+
+    // 4. Identify added or modified functions and collect their reverse-index consumers.
+    for (fname, crec) in &curr.fns {
+        if let Some(prec) = p.fns.get(fname) {
+            if Arc::ptr_eq(prec, crec) || fn_observed_record_graph_eq(prec, crec) {
+                continue;
+            }
+            dirty_fns.insert(Arc::clone(fname));
+            let fk = fn_node_key(scope_key, &crec.module_path, fname);
+            if prec.sig_fp != crec.sig_fp
+                || prec.is_generic_or_ct_or_inline != crec.is_generic_or_ct_or_inline
+            {
+                collect_fn_consumers(graph, &fk, Dimension::Signature, &mut dirty_fns);
+            }
+            if prec.effect_fp != crec.effect_fp {
+                collect_fn_consumers(graph, &fk, Dimension::Effects, &mut dirty_fns);
+            }
+            if prec.runtime_ast_fp != crec.runtime_ast_fp {
+                collect_fn_consumers(graph, &fk, Dimension::Implementation, &mut dirty_fns);
+            }
+            if prec.public != crec.public || prec.module_path != crec.module_path {
+                collect_fn_consumers(graph, &fk, Dimension::NameVisibility, &mut dirty_fns);
+            }
+        } else {
+            // Newly created (or recreated after tombstone) function: wake any consumers
+            // that previously held a negative lookup or stale edge on this node.
+            dirty_fns.insert(Arc::clone(fname));
+            let fk = fn_node_key(scope_key, &crec.module_path, fname);
+            for dim in [
+                Dimension::NameVisibility,
+                Dimension::Signature,
+                Dimension::Effects,
+                Dimension::Implementation,
+            ] {
+                collect_fn_consumers(graph, &fk, dim, &mut dirty_fns);
+            }
+        }
+    }
+
+    // 5. Republish only the dirty functions (edges read directly from `curr`, so
+    //    publication is independent of iteration order).
+    for fname in &dirty_fns {
+        if let Some(frec) = curr.fns.get(fname) {
+            publish_observed_fn_node(graph, scope_key, curr, fname, frec);
+        }
+    }
+
+    // 6. Refresh `verified_at` on unchanged live Layer-1 nodes in place.
+    graph.refresh_live_layer1_verified_at(scope_key);
+    graph.bind_snapshot(snapshot_key);
+}
+
+#[cfg(test)]
+fn sync_observed_graph_full_reference(
+    graph: &mut zil_db::ObservedGraph<Fingerprint>,
+    scope_key: Fingerprint,
+    snapshot_key: Fingerprint,
+    prev: Option<&zil_typeck::ObservedBaseline>,
+    curr: &zil_typeck::ObservedBaseline,
+) {
+    use zil_db::tombstone_fingerprint;
+
+    if prev.is_none() || !graph.is_available() {
+        graph.clear();
+    }
+    let _rev = graph.advance_revision();
     if let Some(p) = prev {
         for mpath in p.modules.keys() {
             if !curr.modules.contains_key(mpath) {
-                graph.publish_tombstone(mod_node_key(mpath), tombstone_fingerprint());
+                let _ = graph
+                    .publish_tombstone(mod_node_key(scope_key, mpath), tombstone_fingerprint());
             }
         }
         for (fname, prec) in &p.fns {
-            if !curr.fns.contains_key(fname) {
-                graph.publish_tombstone(
-                    fn_node_key(&prec.module_path, fname),
+            if !curr.fns.contains_key(fname)
+                || curr
+                    .fns
+                    .get(fname)
+                    .is_some_and(|c| c.module_path != prec.module_path)
+            {
+                let _ = graph.publish_tombstone(
+                    fn_node_key(scope_key, &prec.module_path, fname),
                     tombstone_fingerprint(),
                 );
             }
         }
     }
-
-    // 2. Publish every live module (preserving `changed_at` for unchanged dimensions
-    //    while confirming `verified_at == rev`).
     for (mpath, mrec) in &curr.modules {
-        let mut dims = BTreeMap::new();
-        let mut nv_h = FingerprintBuilder::new();
-        nv_h.update(b"ZIL-MOD-NV-V1\0");
-        nv_h.update(&(mrec.pub_fn_names.len() as u64).to_le_bytes());
-        for name in &mrec.pub_fn_names {
-            nv_h.update(&(name.len() as u64).to_le_bytes());
-            nv_h.update(name.as_bytes());
-        }
-        dims.insert(Dimension::NameVisibility, nv_h.digest());
-        dims.insert(Dimension::LayoutAbi, mrec.coherence_fp);
-        dims.insert(Dimension::BuildInputs, mrec.non_fn_items_fp);
-        dims.insert(Dimension::SourcePositions, mrec.text_fp);
-        let key = mod_node_key(mpath);
-        graph.publish(
-            key,
-            mrec.text_fp,
-            ComputedNode {
-                value: Some(mrec.non_fn_items_fp),
-                dimensions: dims,
-                edges: Vec::new(),
-            },
-        );
+        let _ = publish_observed_module_node(graph, scope_key, mpath, mrec);
     }
-
-    // 3. Publish every live function directly from `zil-typeck`'s authoritative
-    //    `resolved_fn_deps` and `edges_complete` facts, ensuring every live read edge
-    //    carries the producer's current dimension fingerprint while preserving
-    //    `changed_at` on unchanged output dimensions and advancing `verified_at`.
     for (fname, frec) in &curr.fns {
-        let mut dims = BTreeMap::new();
-        let nv_fp = {
-            let mut h = FingerprintBuilder::new();
-            h.update(b"ZIL-FN-NV-V1\0");
-            h.update(&[u8::from(frec.public)]);
-            h.update(fname.as_bytes());
-            h.digest()
-        };
-        dims.insert(Dimension::NameVisibility, nv_fp);
-        dims.insert(Dimension::Signature, frec.sig_fp);
-        dims.insert(Dimension::Effects, frec.effect_fp);
-        dims.insert(Dimension::Implementation, frec.runtime_ast_fp);
-        dims.insert(Dimension::SourcePositions, hash_spans(&frec.spans));
-
-        let mut recorder = EdgeRecorder::new();
-        // Record enclosing module coherence + non-fn dependency.
-        if let Some(mrec) = curr.modules.get(&frec.module_path) {
-            let mk = mod_node_key(&frec.module_path);
-            recorder.record(mk.clone(), Dimension::LayoutAbi, mrec.coherence_fp);
-            recorder.record(mk, Dimension::BuildInputs, mrec.non_fn_items_fp);
-        }
-        // Record touched imported modules' non-fn items.
-        for tgt in &frec.deps.imported_mods_touched {
-            let mk = mod_node_key(tgt);
-            if let Some(mrec) = curr.modules.get(tgt) {
-                recorder.record(mk, Dimension::BuildInputs, mrec.non_fn_items_fp);
-            } else {
-                recorder.record_negative(mk, Dimension::BuildInputs);
-            }
-        }
-        // Publish resolved producer function & method edges directly from typeck facts.
-        for dep in &frec.resolved_fn_deps {
-            let fk = fn_node_key(&dep.producer_module, &dep.producer_name);
-            if let Some(callee) = curr.fns.get(dep.producer_name.as_str()) {
-                recorder.record(fk.clone(), Dimension::Signature, callee.sig_fp);
-                recorder.record(fk.clone(), Dimension::Effects, callee.effect_fp);
-                if dep.observes_implementation || callee.is_generic_or_ct_or_inline {
-                    recorder.record(fk, Dimension::Implementation, callee.runtime_ast_fp);
-                }
-            } else {
-                recorder.record_negative(fk, Dimension::NameVisibility);
-            }
-        }
-        // Record negative lookup tombstones (or module text deps for generic/CT top fns)
-        // for qualified symbol reads not resolved to a concrete root in `curr.fns`.
-        for (tgt_mod, sym) in &frec.deps.qualified_reads {
-            let canon = if tgt_mod.is_empty() {
-                sym.clone()
-            } else {
-                format!("{tgt_mod}.{sym}")
-            };
-            if curr.fns.contains_key(canon.as_str()) {
-                continue;
-            }
-            if let Some(mrec) = curr.modules.get(tgt_mod)
-                && mrec.top_fns.contains_key(sym)
-            {
-                let mk = mod_node_key(tgt_mod);
-                recorder.record(mk, Dimension::SourcePositions, mrec.text_fp);
-            } else {
-                let fk = fn_node_key(tgt_mod, &canon);
-                recorder.record_negative(fk, Dimension::NameVisibility);
-            }
-        }
-
-        let key = fn_node_key(&frec.module_path, fname);
-        graph.publish_with_completeness(
-            key,
-            frec.runtime_ast_fp,
-            ComputedNode {
-                value: Some(frec.effect_fp),
-                dimensions: dims,
-                edges: recorder.finish(),
-            },
-            frec.edges_complete,
-        );
+        publish_observed_fn_node(graph, scope_key, curr, fname, frec);
     }
-
     graph.bind_snapshot(snapshot_key);
 }
 
@@ -3323,4 +3470,258 @@ pub fn fix_path_09(
     limits: &Limits,
 ) -> CompileResult<Vec<FixFileOutcome>> {
     fix_path_with(path, write, limits, fix_source_09)
+}
+
+#[cfg(test)]
+mod observed_graph_incremental_tests {
+    use super::*;
+    use zil_db::Dimension;
+
+    fn assert_graphs_identical(
+        label: &str,
+        inc: &zil_db::ObservedGraph<Fingerprint>,
+        full: &zil_db::ObservedGraph<Fingerprint>,
+    ) {
+        assert_eq!(
+            inc.current_revision(),
+            full.current_revision(),
+            "{label}: revision mismatch"
+        );
+        assert_eq!(
+            inc.bound_snapshot(),
+            full.bound_snapshot(),
+            "{label}: bound_snapshot mismatch"
+        );
+        assert_eq!(
+            inc.is_available(),
+            full.is_available(),
+            "{label}: availability mismatch"
+        );
+        let inc_entries: BTreeMap<_, _> = inc.entries().collect();
+        let full_entries: BTreeMap<_, _> = full.entries().collect();
+        assert_eq!(
+            inc_entries.len(),
+            full_entries.len(),
+            "{label}: entry count mismatch"
+        );
+        for (k, full_e) in &full_entries {
+            let inc_e = inc_entries
+                .get(k)
+                .unwrap_or_else(|| panic!("{label}: missing node {k:?} in incremental graph"));
+            assert_eq!(inc_e, full_e, "{label}: NodeEntry mismatch for {k:?}");
+            for dim in [
+                Dimension::NameVisibility,
+                Dimension::Signature,
+                Dimension::Effects,
+                Dimension::Implementation,
+                Dimension::LayoutAbi,
+                Dimension::SourcePositions,
+                Dimension::BuildInputs,
+            ] {
+                assert_eq!(
+                    inc.consumers_of(k, dim),
+                    full.consumers_of(k, dim),
+                    "{label}: reverse_index mismatch for ({k:?}, {dim:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_sync_matches_full_reference_across_lifecycle_transitions() {
+        let mut session = CompilationSession::with_capacity(64);
+        let mut ref_graph = zil_db::ObservedGraph::new();
+        let mut ref_last: Option<(Fingerprint, Arc<zil_typeck::ObservedBaseline>)> = None;
+
+        let opts_a = CompileOptions {
+            stop_after: Stage::Verify,
+            ..CompileOptions::default()
+        };
+        let mut opts_b = opts_a.clone();
+        opts_b.limits.max_nodes = opts_a.limits.max_nodes.saturating_sub(1);
+
+        let sync_ref = |session: &CompilationSession,
+                        ref_graph: &mut zil_db::ObservedGraph<Fingerprint>,
+                        ref_last: &mut Option<(Fingerprint, Arc<zil_typeck::ObservedBaseline>)>,
+                        label: &str| {
+            let snap = session
+                .observed_graph()
+                .bound_snapshot()
+                .expect("expected available bound snapshot");
+            let (scope, curr) = session
+                .last_published_baseline
+                .as_ref()
+                .expect("expected published baseline")
+                .clone();
+            let prev = if ref_graph.is_available() {
+                ref_last
+                    .as_ref()
+                    .filter(|(sk, _)| *sk == scope)
+                    .map(|(_, b)| Arc::clone(b))
+            } else {
+                None
+            };
+            sync_observed_graph_full_reference(ref_graph, scope, snap, prev.as_deref(), &curr);
+            *ref_last = Some((scope, curr));
+            assert_graphs_identical(label, session.observed_graph(), ref_graph);
+        };
+
+        let src_a = r#"
+fn helper_a(x: i32) -> i32 { return x + 1; }
+fn helper_b(x: i32) -> i32 { return x + 2; }
+fn caller(x: i32) -> i32 { return helper_a(x); }
+fn main() -> i32 { return caller(10); }
+"#;
+        let src_b = r#"
+fn helper_a(x: i32) -> i32 { return x + 10; }
+fn helper_b(x: i32) -> i32 { return x + 2; }
+fn caller(x: i32) -> i32 { return helper_b(x); }
+fn main() -> i32 { return caller(10); }
+"#;
+        let src_del = r#"
+fn helper_a(x: i32) -> i32 { return x + 1; }
+fn caller(x: i32) -> i32 { return helper_a(x); }
+fn main() -> i32 { return caller(10); }
+"#;
+        let src_inline = r#"
+#[inline]
+fn helper_a(x: i32) -> i32 { return x + 1; }
+fn helper_b(x: i32) -> i32 { return x + 2; }
+fn caller(x: i32) -> i32 { return helper_a(x); }
+fn main() -> i32 { return caller(10); }
+"#;
+
+        let compile = |sess: &mut CompilationSession, text: &str, opts: &CompileOptions| {
+            let unit = SourceUnit::new(FileId(0), ModuleId(0), "main.zil", text.to_owned());
+            sess.compile_source_with_observer(&unit, opts, &mut |_| {})
+        };
+
+        // 1. Initial A
+        let r = compile(&mut session, src_a, &opts_a);
+        assert_eq!(
+            (r.status, r.verification_runs),
+            (ResultCategory::Success, 1)
+        );
+        sync_ref(&session, &mut ref_graph, &mut ref_last, "step1_A");
+
+        // 2. B (body change + edge change in caller from helper_a -> helper_b while caller sig/effects unchanged)
+        let r = compile(&mut session, src_b, &opts_a);
+        assert_eq!(
+            (r.status, r.verification_runs),
+            (ResultCategory::Success, 1)
+        );
+        sync_ref(
+            &session,
+            &mut ref_graph,
+            &mut ref_last,
+            "step2_B_edge_change",
+        );
+
+        // 3. A -> B -> A (exact snapshot cache hit returning to A must advance changed_at!)
+        let r = compile(&mut session, src_a, &opts_a);
+        assert_eq!(
+            (r.status, r.verification_runs),
+            (ResultCategory::Success, 1)
+        );
+        sync_ref(&session, &mut ref_graph, &mut ref_last, "step3_A_return");
+
+        // 4. Delete helper_b (tombstone) then recreate helper_b
+        let r = compile(&mut session, src_del, &opts_a);
+        assert_eq!(
+            (r.status, r.verification_runs),
+            (ResultCategory::Success, 1)
+        );
+        sync_ref(&session, &mut ref_graph, &mut ref_last, "step4_delete");
+
+        let r = compile(&mut session, src_a, &opts_a);
+        assert_eq!(
+            (r.status, r.verification_runs),
+            (ResultCategory::Success, 1)
+        );
+        sync_ref(&session, &mut ref_graph, &mut ref_last, "step5_recreate");
+
+        // 5. Toggle #[inline] on helper_a (adds Implementation edge on caller)
+        let r = compile(&mut session, src_inline, &opts_a);
+        assert_eq!(
+            (r.status, r.verification_runs),
+            (ResultCategory::Success, 1)
+        );
+        sync_ref(
+            &session,
+            &mut ref_graph,
+            &mut ref_last,
+            "step6_inline_toggle",
+        );
+
+        // 6. Scope switch (different limits)
+        let r = compile(&mut session, src_a, &opts_b);
+        assert_eq!(
+            (r.status, r.verification_runs),
+            (ResultCategory::Success, 1)
+        );
+        sync_ref(
+            &session,
+            &mut ref_graph,
+            &mut ref_last,
+            "step7_scope_switch",
+        );
+
+        // 7a. Early cancellation before parsing preserves the previous valid graph.
+        let opts_early_cancel = CompileOptions {
+            cancellation: CancellationToken::new(),
+            ..opts_a.clone()
+        };
+        opts_early_cancel.cancellation.cancel();
+        let r_early = compile(&mut session, src_b, &opts_early_cancel);
+        assert_eq!(r_early.status, ResultCategory::Cancelled);
+        assert_graphs_identical("step8a_early_cancel", session.observed_graph(), &ref_graph);
+
+        // 7b. Mid-verify cancellation marks the graph unavailable, then subsequent compile recovers cleanly.
+        let opts_mid_cancel = CompileOptions {
+            stop_after: Stage::Verify,
+            cancellation: CancellationToken::new(),
+            ..CompileOptions::default()
+        };
+        let cancel_tok = opts_mid_cancel.cancellation.clone();
+        let unit_b = SourceUnit::new(FileId(0), ModuleId(0), "main.zil", src_b.to_owned());
+        let r_cancel = session.compile_source_with_observer(&unit_b, &opts_mid_cancel, &mut |ev| {
+            if ev.phase == Phase::Verify {
+                cancel_tok.cancel();
+            }
+        });
+        assert_eq!(r_cancel.status, ResultCategory::Cancelled);
+        assert!(!session.observed_graph().is_available());
+        ref_graph.advance_revision();
+        ref_graph.mark_unavailable();
+        ref_last = None;
+        assert_graphs_identical("step8b_mid_cancel", session.observed_graph(), &ref_graph);
+
+        let r = compile(&mut session, src_a, &opts_a);
+        assert_eq!(
+            (r.status, r.verification_runs),
+            (ResultCategory::Success, 1)
+        );
+        sync_ref(&session, &mut ref_graph, &mut ref_last, "step9_recovered");
+
+        // 8. Long 130-step sequence crossing 63/64/65 and 127/128/129 with active graph reads
+        for i in 1..=130 {
+            let src = format!(
+                "fn helper_a(x: i32) -> i32 {{ return x + {i}; }}\n\
+                 fn helper_b(x: i32) -> i32 {{ return x + 2; }}\n\
+                 fn caller(x: i32) -> i32 {{ return helper_a(x); }}\n\
+                 fn main() -> i32 {{ return caller(10); }}\n"
+            );
+            let r = compile(&mut session, &src, &opts_a);
+            assert_eq!(
+                (r.status, r.verification_runs),
+                (ResultCategory::Success, 1)
+            );
+            sync_ref(
+                &session,
+                &mut ref_graph,
+                &mut ref_last,
+                &format!("long_step_{i}"),
+            );
+        }
+    }
 }
