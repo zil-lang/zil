@@ -24,7 +24,51 @@ async function verify(s, revision, file, status) {
     && j.path === s.path(file) && j.revision === revision), file + ' revision ' + revision)
   assert.equal(job.status, status)
   await s.barrier()
+  return job
 }
+
+for (const size of [4, 102]) test(`first and repeated navigation after edits in a ${size}-function project`, async () => {
+  const project = {
+    [main]: 'import model; import helpers; pub fn main() -> i32 { model.read() + helpers.zero() }',
+    [model]: files[model],
+    'helpers.zil': 'pub fn zero() -> i32 { 0 }\n' +
+      Array.from({length: size - 3}, (_, i) => `pub fn helper${i}() -> i32 { ${i} }`).join('\n')
+  }
+  await withServer(exe, project, async s => {
+    const uri = s.uri(model)
+    const prefix = 'pub fn read() -> i32 { /*中😀*/ let value = '
+    const span = (character, length) => ({start: {line: 0, character}, end: {line: 0, character: character + length}})
+    let previous = ''
+    for (const [i, literal] of ['1', '12', '123', '1234', '1234', 'true', '5'].entries()) {
+      const revision = i + 1
+      const text = prefix + literal + '; value }'
+      if (!i) s.open(model, text)
+      else s.change(model, revision, [{range: span(prefix.length, previous.length), text: literal}])
+      previous = literal
+      const error = literal === 'true'
+      const job = await verify(s, revision, main, error ? 'SafeReject' : 'Success')
+      if (revision <= 4) assert.equal(job.verificationRuns, 1)
+      const jobs = s.jobs.length, start = s.queries.length, updates = s.published.length
+      const use = span(text.lastIndexOf('value'), 5)
+      const args = {textDocument: {uri}, position: use.start}
+      for (let j = 0; j < 2; j++) {
+        const h = await s.request('textDocument/hover', args)
+        assert.deepEqual(h.result.range, use)
+        assert.match(h.result.contents.value, error ? /\bbool\b/ : /\bi32\b/)
+      }
+      for (let j = 0; j < 2; j++) {
+        const d = await s.request('textDocument/definition', args)
+        assert.deepEqual(d.result, {uri, range: span(text.indexOf('value'), 5)})
+      }
+      await s.wait(() => s.queries.length >= start + 4, 'navigation after edit ' + revision)
+      const queries = s.queries.slice(start)
+      assert.deepEqual(queries.map(q => q.snapshotRequests), [1, 0, 0, 0])
+      assert(queries.every(q => q.revision === revision && q.verificationRequests === 0))
+      assert.equal(s.jobs.length, jobs)
+      assert.equal(s.published.length, updates)
+    }
+  }, [main])
+})
 
 test('two closed entries share an unsaved local despite different import order', async () => {
   await withServer(exe, files, async s => {
