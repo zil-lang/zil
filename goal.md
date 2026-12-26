@@ -23,7 +23,7 @@
 | **G7** | 外部接口、C ABI 与裸指针 | ✅ 已就绪 | `T^&`/`T~&`/`c_void`（含空指针 niche）、`trust {}`/`with trust`/`trust extern` 不可擦除调用合同、Linux SysV & Win64 MSVC C ABI、`c_with_callback`、`AsyncRegistration`（**G1.7 已合入**） | 保持零退化 | 跨线程借入捕获回调、非 x86_64 目标 ABI |
 | **G8** | 无色无栈异步与并发 | ✅ 已就绪 | 自动挂起推导（含分支作用域、直接表达式回调与 THIR 动态回调）、双 ABI 稳定帧、无锁 Vyukov M:N 调度与统一 Dekker / Waker `in_flight` 回收（**G8.8 已合入**）、`Chan`、`go`/`select`/`sync`/`for` `close`、词法串行执行器 `serial @w {}`（**G8.7 已合入**）、零堆/裸机/RAM 上界、仿射 `Mutex`/原子 | ZUI 真实事件循环集成验证 | 更复杂跨模块无栈组合与泛型并发派生细节 |
 | **G9** | 标准库与 ZUI | 🔄 0.10 深化 | `Vec`/`Pool`/`Cell`/UTF-8 & `Str<@a>`/`iter`（`Map<I, F>`/`Filter<I, F>`）/`cmp`（`Eq`/`Hash`/`Ord`）/`HashMap`/`HashSet`/`graph`/`buffered_io`/`fs`/`path`/`env`/`time`/异步 `net` TCP+UDP；软件 UI 核（**G9.7**）、`serial @w {}` ZUI 虚拟列表与真实窗口集成（**G9.8-A/B/C/E**）、`ui_font`/`ui_scene`（**G9.9**）与保留式 `WidgetHost` / `paint_dirty`（**G9.10 已合入**） | 保持稳定，推进 **G9.11** ZUI 上层组件与应用深化 | `G9.4–G9.6` ZUI（OS 窗口/GPU/字体/IME/应用层）、TLS/Unicode 排版 |
-| **G10** | 工具链、性能与产品交付 | 🔄 0.10 深化 | Linux x86_64 & Win64 双后端（LLVM 23 + Clang）、8 类日常应用、双平台 `v0.10.0` 发布（**G10.8**）、统一 `VerifiedProgram` 前端、分页 COW 域数据流、按需 THIR/Mono 增量恢复、单次编码语义缓存、函数级观测依赖与增量证明重放及导出指纹快路径（**G10.11** `c59bae4`）、单文件 stdio LSP 与增量诊断（**G10.12** `4a3cfde`） | 完成 **G10.11** 终态验收签收，推进 **G10.13**/**G10.14** 协作接口与 **G1.8** 查缺补漏 | 多文件联合诊断、语义导航、格式化器、包生态、macOS/ARM64、`G10.6` 终态产品门（`1.0.0`） |
+| **G10** | 工具链、性能与产品交付 | 🔄 0.10 深化 | Linux x86_64 & Win64 双后端（LLVM 23 + Clang）、8 类日常应用、双平台 `v0.10.0` 发布（**G10.8**）、统一 `VerifiedProgram` 前端、分页 COW 域数据流、按需 THIR/Mono 增量恢复、单次编码语义缓存、函数级观测依赖与增量证明重放及导出指纹快路径（**G10.11** `076abb5`）、单文件 stdio LSP 与增量诊断（**G10.12** `4a3cfde`） | 完成 **G10.11** 终态验收签收，推进 **G10.13**/**G10.14** 协作接口与 **G1.8** 查缺补漏 | 多文件联合诊断、语义导航、格式化器、包生态、macOS/ARM64、`G10.6` 终态产品门（`1.0.0`） |
 
 ---
 
@@ -31,7 +31,7 @@
 
 | 编号 | 事项 | 分支 / PR | 当前状态 | 退出条件 |
 | --- | --- | --- | --- | --- |
-| **G10.11** | 编译专项提速与一等形式化（基于 `v0.10.0` / `fd29a73`，冻结提速基线 `B` `0fa88bd`） | [zil-lang/zil#274](https://github.com/zil-lang/zil/pull/274) 至 [zil-lang/zil#282](https://github.com/zil-lang/zil/pull/282)、[zil-lang/zil#284](https://github.com/zil-lang/zil/pull/284) | 🔄 代码已合入 `main`（`c59bae4`），终验退回。常驻编译周期性停顿，部分计量缺少实测，证明负例会误收工具故障 | 消除集中回放，补齐真实计数与逐义务复核。独立核验保持，区分未决性能项与未测平台 |
+| **G10.11** | 编译专项提速与一等形式化（基于 `v0.10.0` / `fd29a73`，冻结提速基线 `B` `0fa88bd`） | [zil-lang/zil#274](https://github.com/zil-lang/zil/pull/274) 至 [zil-lang/zil#282](https://github.com/zil-lang/zil/pull/282)、[#284](https://github.com/zil-lang/zil/pull/284)、[#285](https://github.com/zil-lang/zil/pull/285) | 🔄 三项定向返工（P0-1 去集中回放、P0-2 `FailureKind` 与稳定合同条款身份匹配、P1 真实调用计数与分离证明行/步数）已合入 `main`（`5e2616a`..`076abb5`），已提交 Boss 复验签收 | Boss 复验通过（保留 `O(|V|)` 轻量 `verified_at` 扫描优化、`small.check.noop` 未决与 Windows 性能矩阵未测边界） |
 
 ---
 
@@ -52,6 +52,7 @@
 
 | 完成项 | 关联域 | PR | 提交 |
 | --- | --- | --- | --- |
+| G10.11 定向返工：消除观测图 64 次集中回放、`FailureKind` + 稳定合同条款精确匹配与真实调用点计量（`G6` / `G10.11`） | G6 / G10 | [#285](https://github.com/zil-lang/zil/pull/285) | `076abb5` |
 | 增量观测依赖与模块导出指纹快路径优化：惰性 `OnceLock` 观测图、单遍导出哈希缓存与零拷贝索引（`G10.11` 收口） | G10 | [#284](https://github.com/zil-lang/zil/pull/284) | `c59bae4` |
 | 单文件 stdio LSP 与增量诊断，支持未保存文本、UTF-16 同步与过期结果隔离（`G10.12`） | G10 | [#283](https://github.com/zil-lang/zil/pull/283) | `4a3cfde` |
 | 增量形式化证明复用：证明身份、依赖失效、跨进程 Alethe/Lean 实时重放缓存与观测图同步（`G6` / `G10.11`） | G6 / G10 | [#282](https://github.com/zil-lang/zil/pull/282) | `5dbcf2b` |
@@ -61,7 +62,6 @@
 | 按需 checked 整数分离算术证书 `ArithCert` 与独立 TCB 核验（`G6` / `G10.11`） | G6 / G10 | [#278](https://github.com/zil-lang/zil/pull/278) | `94515d7` |
 | 提速基线 `B` 冻结：统一 `VerifiedProgram`、分页 COW 域数据流、按需 THIR/Mono 增量恢复与单次编码语义缓存（`G10.11`） | G10 / G3 | [#274](https://github.com/zil-lang/zil/pull/274)–[#277](https://github.com/zil-lang/zil/pull/277) | `0fa88bd` |
 | `v0.10.0`（`ZIL-0.10`）双平台正式发版：洁净环境 `E-SAFETY-SOLVE` 核验加固与双平台归档发布（`G10.8`） | G10 | [#273](https://github.com/zil-lang/zil/pull/273) / [`v0.10.0`](https://github.com/zil-lang/zil/releases/tag/v0.10.0) | `fd29a73` |
-| `0.10` 语法定稿、统一两阶段借用、跨任务 `PoolKey` 来源、Trait 区域/完整性校验、`trust` 合同与形式化接口（`G1.7`） | G1 / G2 / G3 / G7 | [#272](https://github.com/zil-lang/zil/pull/272) | `c8ab5ba` |
 
 ---
 
