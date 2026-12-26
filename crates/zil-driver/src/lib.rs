@@ -564,6 +564,9 @@ type ParseCacheEntry = Result<
     Vec<Diagnostic>,
 >;
 
+type ParsedWithSpans =
+    Result<(Arc<zil_syntax::ast::Module>, Arc<SyntaxNameSpans>, bool), (Vec<Diagnostic>, bool)>;
+
 /// Bounded in-memory session caching parse snapshots (keyed by source content,
 /// `FileId`, `ModuleId`, and all parser limits) and trusted-local semantic /
 /// certificate candidates. Fresh verification (`verify_ct_original_definitions`,
@@ -1116,8 +1119,7 @@ impl CompilationSession {
         options: &CompileOptions,
         report: &mut CompileReport,
         observer: &mut dyn FnMut(&QueryEvent),
-    ) -> Result<(Arc<zil_syntax::ast::Module>, Arc<SyntaxNameSpans>, bool), (Vec<Diagnostic>, bool)>
-    {
+    ) -> ParsedWithSpans {
         let cache_key = ParseCacheKey::from_source(source, &options.limits);
         if let Some(cached) = self.parse_cache.get(&cache_key).cloned() {
             match cached {
@@ -2717,7 +2719,7 @@ impl CompilationSession {
                         capture,
                     ) {
                         Ok(l) => {
-                            if let (Some(m), Some(idx)) = (meta.as_deref_mut(), captured_idx) {
+                            if let (Some(m), Some(idx)) = (meta, captured_idx) {
                                 m.captured_semantic_index = Some(Arc::new(idx));
                             }
                             l
@@ -2772,7 +2774,7 @@ impl CompilationSession {
                     capture,
                 ) {
                     Ok(l) => {
-                        if let (Some(m), Some(idx)) = (meta.as_deref_mut(), captured_idx) {
+                        if let (Some(m), Some(idx)) = (meta, captured_idx) {
                             m.captured_semantic_index = Some(Arc::new(idx));
                         }
                         l

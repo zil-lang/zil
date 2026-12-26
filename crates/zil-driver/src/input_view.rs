@@ -607,10 +607,7 @@ impl RecordedObservations {
             }
         }
 
-        if is_cancelled() {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(!is_cancelled())
     }
 }
 
