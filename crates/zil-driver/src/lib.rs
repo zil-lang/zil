@@ -33,8 +33,8 @@ pub use prove::{
 };
 pub use semantic_query::{
     DefinitionResult, GenericInstantiation, HoverResult, SemanticQueryOptions,
-    SemanticQueryOutcome, SemanticQuerySnapshot, SemanticQueryStats, SemanticQueryStatus, SymbolId,
-    SymbolKind, SymbolLocation, SymbolRecord, TypeQueryResult,
+    SemanticQueryOutcome, SemanticQuerySnapshot, SemanticQueryStats, SemanticQueryStatus,
+    SessionFrontendStats, SymbolId, SymbolKind, SymbolLocation, SymbolRecord, TypeQueryResult,
 };
 pub use verified_program::{
     ContextKey, DeploymentResult, FrontendResult, SourceModuleSnapshot, SourceSnapshot,
@@ -528,6 +528,7 @@ struct SemanticSnapshot {
     source_map: Arc<zil_ir::body::SourceMap>,
     cert: Arc<zil_ir::body::Certificate>,
     observed_baseline: Option<Arc<zil_typeck::ObservedBaseline>>,
+    semantic_index: Option<Arc<zil_typeck::semantic_index::SemanticIndex>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -592,6 +593,10 @@ pub struct CompilationSession {
     last_semantic_query_stats: semantic_query::SemanticQueryStats,
     /// E7.5 cumulative counters across all `semantic_query_snapshot` calls in this session.
     semantic_query_totals: semantic_query::SemanticQueryStats,
+    /// E7.6 truthful frontend counters for the most recent `diagnose` or `semantic_query_snapshot`.
+    last_frontend_stats: semantic_query::SessionFrontendStats,
+    /// E7.6 cumulative frontend counters across this session.
+    session_frontend_totals: semantic_query::SessionFrontendStats,
 }
 
 impl Default for CompilationSession {
@@ -620,6 +625,8 @@ impl CompilationSession {
             semantic_query_cache: VecDeque::new(),
             last_semantic_query_stats: semantic_query::SemanticQueryStats::default(),
             semantic_query_totals: semantic_query::SemanticQueryStats::default(),
+            last_frontend_stats: semantic_query::SessionFrontendStats::default(),
+            session_frontend_totals: semantic_query::SessionFrontendStats::default(),
         }
     }
 
@@ -640,6 +647,8 @@ impl CompilationSession {
             semantic_query_cache: VecDeque::new(),
             last_semantic_query_stats: semantic_query::SemanticQueryStats::default(),
             semantic_query_totals: semantic_query::SemanticQueryStats::default(),
+            last_frontend_stats: semantic_query::SessionFrontendStats::default(),
+            session_frontend_totals: semantic_query::SessionFrontendStats::default(),
         }
     }
 
@@ -925,6 +934,7 @@ impl CompilationSession {
         source_map: Arc<zil_ir::body::SourceMap>,
         cert: Arc<zil_ir::body::Certificate>,
         observed_baseline: Option<Arc<zil_typeck::ObservedBaseline>>,
+        semantic_index: Option<Arc<zil_typeck::semantic_index::SemanticIndex>>,
     ) {
         self.semantic_snapshots.retain(|s| s.key != key);
         while self.semantic_snapshots.len() >= 4 {
@@ -938,6 +948,7 @@ impl CompilationSession {
             source_map,
             cert,
             observed_baseline,
+            semantic_index,
         });
     }
 
@@ -1308,7 +1319,10 @@ impl CompilationSession {
         for attempt in 0..=MAX_DRIFT_RETRIES {
             let recorded = RecordedInputView::new(input);
             let canon_entry = recorded.canonicalize(entry);
-            let mut meta = DiagnosisMeta::default();
+            let mut meta = DiagnosisMeta {
+                canon_entry: canon_entry.clone(),
+                ..DiagnosisMeta::default()
+            };
 
             if diag_opts.cancellation.is_cancelled() {
                 let diag = Diagnostic::new(
@@ -1563,6 +1577,12 @@ impl CompilationSession {
                 &meta.sources,
                 &meta.probed_missing_paths,
             );
+            if outcome == DiagnosticOutcome::ResourceLimit {
+                self.evict_semantic_query_for_entry(&canon_entry, &diag_opts);
+            }
+            meta.frontend_stats.verify_runs += report.verification_runs;
+            self.last_frontend_stats = meta.frontend_stats;
+            self.session_frontend_totals.add_assign(meta.frontend_stats);
             if coverage != DiagnosticCoverage::NonCommittable
                 && let Some(captured_index) = meta.captured_semantic_index.take()
             {
@@ -1705,12 +1725,19 @@ impl CompilationSession {
             return FrontendResult::Stopped(report);
         }
 
-        let want_name_spans =
-            meta.is_some() && self.capacity > 0 && options.stop_after >= Stage::Types;
+        let want_name_spans = meta.is_some() && self.capacity > 0;
         let (entry_ast, entry_name_spans) = if want_name_spans {
             match self.parse_cached_with_spans(source, options, &mut report, observer) {
-                Ok((ast, spans, _)) => (ast, Some(spans)),
-                Err((diags, _)) => {
+                Ok((ast, spans, executed)) => {
+                    if executed && let Some(m) = meta.as_deref_mut() {
+                        m.frontend_stats.parse_name_span_runs += 1;
+                    }
+                    (ast, Some(spans))
+                }
+                Err((diags, executed)) => {
+                    if executed && let Some(m) = meta.as_deref_mut() {
+                        m.frontend_stats.parse_name_span_runs += 1;
+                    }
                     report.phase = Phase::Parse;
                     report.status = highest_category(&diags);
                     report.diagnostics = diags;
@@ -1719,9 +1746,26 @@ impl CompilationSession {
                 }
             }
         } else {
+            let events_before = report.query_events.len();
             match self.parse_cached(source, options, &mut report, observer) {
-                Ok(ast) => (ast, None),
+                Ok(ast) => {
+                    if let Some(m) = meta.as_deref_mut()
+                        && report.query_events[events_before..]
+                            .iter()
+                            .any(|e| e.disposition == QueryDisposition::Executed)
+                    {
+                        m.frontend_stats.parse_plain_runs += 1;
+                    }
+                    (ast, None)
+                }
                 Err(diags) => {
+                    if let Some(m) = meta.as_deref_mut()
+                        && report.query_events[events_before..]
+                            .iter()
+                            .any(|e| e.disposition == QueryDisposition::Executed)
+                    {
+                        m.frontend_stats.parse_plain_runs += 1;
+                    }
                     report.phase = Phase::Parse;
                     report.status = highest_category(&diags);
                     report.diagnostics = diags;
@@ -2038,9 +2082,17 @@ impl CompilationSession {
                             &mut report,
                             observer,
                         ) {
-                            Ok((ast, spans, _)) => (ast, Some(spans)),
-                            Err((diags, _)) => {
+                            Ok((ast, spans, executed)) => {
+                                if executed && let Some(m) = meta.as_deref_mut() {
+                                    m.frontend_stats.parse_name_span_runs += 1;
+                                }
+                                (ast, Some(spans))
+                            }
+                            Err((diags, executed)) => {
                                 if let Some(m) = meta.as_deref_mut() {
+                                    if executed {
+                                        m.frontend_stats.parse_name_span_runs += 1;
+                                    }
                                     m.probed_missing_paths
                                         .extend(probed_missing_paths.iter().cloned());
                                 }
@@ -2343,17 +2395,18 @@ impl CompilationSession {
                         Arc::clone(&s.source_map),
                         Arc::clone(&s.cert),
                         s.observed_baseline.clone(),
+                        s.semantic_index.clone(),
                     )
                 });
             let from_disk = mem_candidate.is_none();
             let candidate = mem_candidate.or_else(|| {
                 options.semantic_cache.as_deref().and_then(|dir| {
                     semantic_cache::read_disk_semantic_candidate(dir, program_sem_key)
-                        .map(|(m, sm, c)| (Arc::new(m), Arc::new(sm), Arc::new(c), None))
+                        .map(|(m, sm, c)| (Arc::new(m), Arc::new(sm), Arc::new(c), None, None))
                 })
             });
             let analysis_steps = options.limits.max_analysis_steps as u64;
-            if let Some((cand_mod, cand_smap, cand_cert, cand_obs)) = candidate {
+            if let Some((cand_mod, cand_smap, cand_cert, cand_obs, cand_sem_idx)) = candidate {
                 if options.cancellation.is_cancelled() {
                     return stop_cancelled(report, Phase::Verify, start);
                 }
@@ -2386,6 +2439,9 @@ impl CompilationSession {
                             report.reused_typeck_fns = fn_cnt;
                             report.total_typeck_fns = fn_cnt;
                             report.reused_cert_fns = fn_cnt;
+                            if let (Some(m), Some(idx)) = (meta.as_deref_mut(), cand_sem_idx) {
+                                m.captured_semantic_index = Some(idx);
+                            }
                             let retained_smap = if from_disk && self.capacity > 0 {
                                 let smap_for_prog = retain_sources.then(|| Arc::clone(&cand_smap));
                                 self.store_semantic_snapshot(
@@ -2395,6 +2451,7 @@ impl CompilationSession {
                                     v.shared_module(),
                                     cand_smap,
                                     cand_cert,
+                                    None,
                                     None,
                                 );
                                 self.mark_observed_graph_unavailable();
@@ -2586,7 +2643,33 @@ impl CompilationSession {
                 ..TypeckLimits::default()
             };
             let analysis_steps = options.limits.max_analysis_steps as u64;
+            let sem_inputs: Vec<zil_typeck::semantic_index::SemanticModuleInput<'_>> =
+                if want_name_spans && loaded.iter().all(|m| m.name_spans.is_some()) {
+                    loaded
+                        .iter()
+                        .map(|m| zil_typeck::semantic_index::SemanticModuleInput {
+                            path: m.logical_path.clone(),
+                            file_id: FileId(m.file_id),
+                            text: m.text.as_str(),
+                            ast: m.ast.as_ref(),
+                            name_spans: m
+                                .name_spans
+                                .as_deref()
+                                .expect("checked all name_spans Some"),
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            let prev_sem_index: Option<Arc<zil_typeck::semantic_index::SemanticIndex>> =
+                if !sem_inputs.is_empty() {
+                    meta.as_deref()
+                        .and_then(|m| self.latest_semantic_index_for_entry(&m.canon_entry, options))
+                } else {
+                    None
+                };
             let mut used_incremental = false;
+            let mut captured_idx = None;
             let mut lowered = if let Some((
                 ref base_recs,
                 ref base_mod,
@@ -2604,7 +2687,13 @@ impl CompilationSession {
                         prev: base_obs.as_deref(),
                         suspend_summaries: curr_suspend_summaries.as_ref(),
                     });
-                    match zil_typeck::lower_program_with_observed_and_cancel(
+                    let capture =
+                        (!sem_inputs.is_empty()).then(|| zil_typeck::SemanticCaptureInput {
+                            modules: &sem_inputs,
+                            prev_index: prev_sem_index.as_deref(),
+                            out: &mut captured_idx,
+                        });
+                    match zil_typeck::lower_program_with_semantic_capture(
                         &mod_inputs,
                         typeck_limits,
                         Some(&mut ct),
@@ -2616,6 +2705,7 @@ impl CompilationSession {
                         }),
                         obs_ctx,
                         Some(&options.cancellation),
+                        capture,
                     ) {
                         Ok(l) => {
                             used_incremental = l.reused_fns > 0;
@@ -2639,6 +2729,7 @@ impl CompilationSession {
                             // Only treat this as an incremental candidate rejection (and purge
                             // the baseline) when the fresh build succeeds; genuine user type
                             // errors must NOT destroy a valid baseline.
+                            captured_idx = None;
                             let fresh_obs_ctx = obs_enabled.then(|| zil_typeck::ObservedContext {
                                 file_ids: &file_ids,
                                 text_fps: &text_fps,
@@ -2646,13 +2737,21 @@ impl CompilationSession {
                                 prev: None,
                                 suspend_summaries: curr_suspend_summaries.as_ref(),
                             });
-                            match zil_typeck::lower_program_with_observed_and_cancel(
+                            let fresh_capture = (!sem_inputs.is_empty()).then(|| {
+                                zil_typeck::SemanticCaptureInput {
+                                    modules: &sem_inputs,
+                                    prev_index: None,
+                                    out: &mut captured_idx,
+                                }
+                            });
+                            match zil_typeck::lower_program_with_semantic_capture(
                                 &mod_inputs,
                                 typeck_limits,
                                 Some(&mut ct),
                                 None,
                                 fresh_obs_ctx,
                                 Some(&options.cancellation),
+                                fresh_capture,
                             ) {
                                 Ok(l) => {
                                     report.candidate_rejections += 1;
@@ -2685,28 +2784,10 @@ impl CompilationSession {
                         prev: None,
                         suspend_summaries: curr_suspend_summaries.as_ref(),
                     });
-                    let mut captured_idx = None;
-                    let sem_inputs: Vec<zil_typeck::semantic_index::SemanticModuleInput<'_>> =
-                        if want_name_spans && loaded.iter().all(|m| m.name_spans.is_some()) {
-                            loaded
-                                .iter()
-                                .map(|m| zil_typeck::semantic_index::SemanticModuleInput {
-                                    path: m.logical_path.clone(),
-                                    file_id: FileId(m.file_id),
-                                    text: m.text.as_str(),
-                                    ast: m.ast.as_ref(),
-                                    name_spans: m
-                                        .name_spans
-                                        .as_deref()
-                                        .expect("checked all name_spans Some"),
-                                })
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
                     let capture =
                         (!sem_inputs.is_empty()).then(|| zil_typeck::SemanticCaptureInput {
                             modules: &sem_inputs,
+                            prev_index: prev_sem_index.as_deref(),
                             out: &mut captured_idx,
                         });
                     match zil_typeck::lower_program_with_semantic_capture(
@@ -2718,12 +2799,7 @@ impl CompilationSession {
                         Some(&options.cancellation),
                         capture,
                     ) {
-                        Ok(l) => {
-                            if let (Some(m), Some(idx)) = (meta, captured_idx) {
-                                m.captured_semantic_index = Some(Arc::new(idx));
-                            }
-                            l
-                        }
+                        Ok(l) => l,
                         Err(diags) => {
                             report.phase = Phase::Types;
                             report.status = highest_category(&diags);
@@ -2741,27 +2817,9 @@ impl CompilationSession {
                     prev: None,
                     suspend_summaries: curr_suspend_summaries.as_ref(),
                 });
-                let mut captured_idx = None;
-                let sem_inputs: Vec<zil_typeck::semantic_index::SemanticModuleInput<'_>> =
-                    if want_name_spans && loaded.iter().all(|m| m.name_spans.is_some()) {
-                        loaded
-                            .iter()
-                            .map(|m| zil_typeck::semantic_index::SemanticModuleInput {
-                                path: m.logical_path.clone(),
-                                file_id: FileId(m.file_id),
-                                text: m.text.as_str(),
-                                ast: m.ast.as_ref(),
-                                name_spans: m
-                                    .name_spans
-                                    .as_deref()
-                                    .expect("checked all name_spans Some"),
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
                 let capture = (!sem_inputs.is_empty()).then(|| zil_typeck::SemanticCaptureInput {
                     modules: &sem_inputs,
+                    prev_index: prev_sem_index.as_deref(),
                     out: &mut captured_idx,
                 });
                 match zil_typeck::lower_program_with_semantic_capture(
@@ -2773,12 +2831,7 @@ impl CompilationSession {
                     Some(&options.cancellation),
                     capture,
                 ) {
-                    Ok(l) => {
-                        if let (Some(m), Some(idx)) = (meta, captured_idx) {
-                            m.captured_semantic_index = Some(Arc::new(idx));
-                        }
-                        l
-                    }
+                    Ok(l) => l,
                     Err(diags) => {
                         report.phase = Phase::Types;
                         report.status = highest_category(&diags);
@@ -2788,6 +2841,15 @@ impl CompilationSession {
                     }
                 }
             };
+            if let Some(m) = meta.as_deref_mut() {
+                m.frontend_stats.fn_infer_runs += lowered.inferred_fns;
+                if let Some(idx) = captured_idx.take() {
+                    m.frontend_stats.index_builds += 1;
+                    m.frontend_stats.index_reused_fns += idx.reused_fn_fragments;
+                    m.frontend_stats.index_rebuilt_fns += idx.rebuilt_fn_fragments;
+                    m.captured_semantic_index = Some(Arc::new(idx));
+                }
+            }
 
             let types_ev = QueryEvent {
                 phase: Phase::Types,
@@ -3375,6 +3437,8 @@ impl CompilationSession {
                     smap_arc,
                     cert_arc,
                     next_obs_arc,
+                    meta.as_deref()
+                        .and_then(|m| m.captured_semantic_index.clone()),
                 );
                 smap_for_prog
             } else {
@@ -3950,9 +4014,11 @@ pub(crate) fn resolve_import_target(
 
 #[derive(Default)]
 struct DiagnosisMeta {
+    canon_entry: PathBuf,
     sources: BTreeMap<FileId, SourceIdentity>,
     probed_missing_paths: BTreeSet<PathBuf>,
     captured_semantic_index: Option<Arc<zil_typeck::semantic_index::SemanticIndex>>,
+    frontend_stats: semantic_query::SessionFrontendStats,
 }
 
 fn classify_diagnostic_coverage(

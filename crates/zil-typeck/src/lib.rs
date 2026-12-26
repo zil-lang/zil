@@ -131,6 +131,8 @@ pub struct Lowered {
     pub mono_shared_hits: usize,
     /// Number of distinct generic or scope-parameterized function instances emitted.
     pub mono_distinct_instances: usize,
+    /// Exact number of `infer::infer_fn` executions performed during this lowering pass.
+    pub inferred_fns: usize,
     /// Detailed root vs instance incremental reuse telemetry.
     pub incremental_stats: IncrementalReuseStats,
     /// Optional function-level observed-dependency baseline captured when
@@ -211,12 +213,55 @@ fn check_typeck_cancel(
     }
 }
 
-/// Optional E7.4 frontend semantic-index capture used exclusively by `diagnose`
-/// to share already-computed item collection and type inference with same-version
-/// semantic queries. Ordinary compilation paths (`check`/`build`/`prove`) never pass this.
+/// Optional E7.4/E7.6 frontend semantic-index capture used exclusively by `diagnose`
+/// to share already-computed item collection and incremental type inference with
+/// same-version semantic queries. Ordinary compilation paths (`check`/`build`/`prove`)
+/// never pass this.
 pub struct SemanticCaptureInput<'a> {
     pub modules: &'a [semantic_index::SemanticModuleInput<'a>],
+    pub prev_index: Option<&'a semantic_index::SemanticIndex>,
     pub out: &'a mut Option<semantic_index::SemanticIndex>,
+}
+
+fn capture_semantic_index<'a>(
+    capture: SemanticCaptureInput<'_>,
+    modules: &[ModuleInput<'_>],
+    items: &items::Items<'a>,
+    types: &ty::Types,
+    thir: &[Option<Rc<thir::ThirFn>>],
+    reused_roots: Option<&[bool]>,
+    cancel: Option<&zil_base::CancellationToken>,
+) -> Result<(), Vec<Diagnostic>> {
+    // When formal/ghost items were stripped, pass the exact stripped ASTs that
+    // `items` borrows so `IndexBuilder` matches `Items` one-to-one.
+    let cap_inputs: Vec<semantic_index::SemanticModuleInput<'_>> = capture
+        .modules
+        .iter()
+        .zip(modules.iter())
+        .map(|(cm, m)| semantic_index::SemanticModuleInput {
+            path: cm.path.clone(),
+            file_id: cm.file_id,
+            text: cm.text,
+            ast: m.ast,
+            name_spans: cm.name_spans,
+        })
+        .collect();
+    match semantic_index::build_semantic_index_from_parts(
+        &cap_inputs,
+        items,
+        types,
+        thir,
+        reused_roots,
+        capture.prev_index,
+        cancel,
+    ) {
+        Ok(Some(idx)) => {
+            *capture.out = Some(idx);
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+        Err(_) => check_typeck_cancel(cancel),
+    }
 }
 
 /// Cancellation-aware variant of [`lower_program_with_observed`].
@@ -231,9 +276,10 @@ pub fn lower_program_with_observed_and_cancel(
     lower_program_inner(modules, limits, ct, baseline, observed, cancel, None)
 }
 
-/// Variant of [`lower_program_with_observed_and_cancel`] that optionally builds a
-/// [`semantic_index::SemanticIndex`] directly from the freshly inferred `(Items, Types, ThirFn)`
-/// without repeating item collection or type inference (E7.4).
+/// Variant of [`lower_program_with_observed_and_cancel`] that optionally builds or
+/// incrementally updates a [`semantic_index::SemanticIndex`] directly from the
+/// inferred `(Items, Types, ThirFn)` without repeating item collection or type
+/// inference (E7.4 / E7.6).
 pub fn lower_program_with_semantic_capture(
     modules: &[ModuleInput<'_>],
     limits: Limits,
@@ -326,6 +372,7 @@ fn lower_program_inner(
                 obs_ctx,
                 prev_obs,
                 cancel,
+                semantic_capture,
             );
         }
         // Fast path 2: module-level incremental reuse (e.g. cold disk `--semantic-cache` baseline).
@@ -340,18 +387,21 @@ fn lower_program_inner(
                 base,
                 observed.as_ref(),
                 cancel,
+                semantic_capture,
             );
         }
     }
 
     let mut ct = ct;
     let mut thir: Vec<Option<Rc<thir::ThirFn>>> = vec![None; items.fns.len()];
+    let mut inferred_fns = 0usize;
     // Pass 1: infer compile-time Type-using functions first so `#(...)`
     // expressions in ordinary functions can evaluate them.
     let mut empty_ct_thir: [Option<Rc<thir::ThirFn>>; 0] = [];
     for (i, _) in items.fns.iter().enumerate() {
         if is_ct_flags[i] {
             check_typeck_cancel(cancel)?;
+            inferred_fns += 1;
             thir[i] = infer::infer_fn(
                 &items,
                 &mut types,
@@ -372,6 +422,7 @@ fn lower_program_inner(
                 Some(c) => Some(&mut **c),
                 None => None,
             };
+            inferred_fns += 1;
             let done = infer::infer_fn(
                 &items,
                 &mut types,
@@ -432,31 +483,7 @@ fn lower_program_inner(
     }
     check_typeck_cancel(cancel)?;
     if let Some(capture) = semantic_capture {
-        // When formal/ghost items were stripped, pass the exact stripped ASTs that
-        // `items` borrows so `IndexBuilder` matches `Items` one-to-one.
-        let cap_inputs: Vec<semantic_index::SemanticModuleInput<'_>> = capture
-            .modules
-            .iter()
-            .zip(modules.iter())
-            .map(|(cm, m)| semantic_index::SemanticModuleInput {
-                path: cm.path.clone(),
-                file_id: cm.file_id,
-                text: cm.text,
-                ast: m.ast,
-                name_spans: cm.name_spans,
-            })
-            .collect();
-        if let Ok(idx) = semantic_index::build_semantic_index_from_parts(
-            &cap_inputs,
-            &items,
-            &types,
-            &thir,
-            cancel,
-        ) {
-            *capture.out = Some(idx);
-        } else {
-            check_typeck_cancel(cancel)?;
-        }
+        capture_semantic_index(capture, modules, &items, &types, &thir, None, cancel)?;
     }
     let observed_baseline = observed.as_ref().map(|obs_ctx| {
         build_fresh_observed_baseline(
@@ -478,6 +505,7 @@ fn lower_program_inner(
         reused_certs: Vec::new(),
         mono_shared_hits,
         mono_distinct_instances,
+        inferred_fns,
         incremental_stats,
         observed_baseline,
     })
@@ -616,6 +644,7 @@ fn lower_program_with_observed_baseline(
     obs_ctx: &ObservedContext<'_>,
     prev_obs: &ObservedBaseline,
     cancel: Option<&zil_base::CancellationToken>,
+    semantic_capture: Option<SemanticCaptureInput<'_>>,
 ) -> Result<Lowered, Vec<Diagnostic>> {
     check_typeck_cancel(cancel)?;
     let mut diags = Vec::new();
@@ -1551,6 +1580,19 @@ fn lower_program_with_observed_baseline(
         // the next compilation treats it as Dirty rather than caching incomplete summaries.
     }
 
+    if let Some(capture) = semantic_capture {
+        capture_semantic_index(
+            capture,
+            modules,
+            &items,
+            &types,
+            &thir,
+            Some(&reused),
+            cancel,
+        )?;
+    }
+    let inferred_fns = thir.iter().filter(|o| o.is_some()).count();
+
     let next_observed = ObservedBaseline {
         modules: curr_obs.modules,
         module_transitive_non_fn_fps: curr_obs.module_transitive_non_fn_fps,
@@ -1567,6 +1609,7 @@ fn lower_program_with_observed_baseline(
         reused_certs,
         mono_shared_hits,
         mono_distinct_instances,
+        inferred_fns,
         incremental_stats: IncrementalReuseStats {
             eligible_roots,
             candidate_roots,
@@ -1591,6 +1634,7 @@ fn lower_program_with_baseline(
     base: IncrementalBaseline<'_>,
     observed: Option<&ObservedContext<'_>>,
     cancel: Option<&zil_base::CancellationToken>,
+    semantic_capture: Option<SemanticCaptureInput<'_>>,
 ) -> Result<Lowered, Vec<Diagnostic>> {
     check_typeck_cancel(cancel)?;
     let mut diags = Vec::new();
@@ -1823,6 +1867,18 @@ fn lower_program_with_baseline(
             *slot = None;
         }
     }
+    if let Some(capture) = semantic_capture {
+        capture_semantic_index(
+            capture,
+            modules,
+            &items,
+            &types,
+            &thir,
+            Some(&reused),
+            cancel,
+        )?;
+    }
+    let inferred_fns = thir.iter().filter(|o| o.is_some()).count();
     let observed_baseline = observed.map(|obs_ctx| {
         build_fresh_observed_baseline(
             modules,
@@ -1843,6 +1899,7 @@ fn lower_program_with_baseline(
         reused_certs,
         mono_shared_hits,
         mono_distinct_instances,
+        inferred_fns,
         incremental_stats: IncrementalReuseStats {
             eligible_roots,
             candidate_roots,

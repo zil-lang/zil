@@ -609,6 +609,145 @@ impl RecordedObservations {
 
         Ok(!is_cancelled())
     }
+
+    /// Cache-reuse variant of [`Self::verify_against_with_cancel`] (E7.6):
+    /// verifies that every observed canonical path, file state, directory state,
+    /// source origin, and content fingerprint still matches `input`. When ALL
+    /// semantic inputs match and ONLY editor buffer version numbers changed,
+    /// returns `Ok(CacheReuseCheck::ContentMatchVersions(updated))` so the caller
+    /// can update snapshot metadata while reusing the immutable `SemanticIndex`
+    /// with zero re-parse or re-typecheck.
+    pub(crate) fn verify_for_cache_reuse_with_cancel(
+        &self,
+        input: &dyn InputView,
+        cancel: Option<&zil_base::CancellationToken>,
+    ) -> Result<CacheReuseCheck, InputConsistencyError> {
+        let is_cancelled = || cancel.is_some_and(zil_base::CancellationToken::is_cancelled);
+        if is_cancelled() {
+            return Ok(CacheReuseCheck::Cancelled);
+        }
+
+        for (path, expected) in &self.canon {
+            if is_cancelled() {
+                return Ok(CacheReuseCheck::Cancelled);
+            }
+            if input.canonicalize(path) != *expected {
+                if is_cancelled() {
+                    return Ok(CacheReuseCheck::Cancelled);
+                }
+                return Err(InputConsistencyError::Drift(path.clone()));
+            }
+            if is_cancelled() {
+                return Ok(CacheReuseCheck::Cancelled);
+            }
+        }
+
+        for (path, expected_state) in &self.file_states {
+            if is_cancelled() {
+                return Ok(CacheReuseCheck::Cancelled);
+            }
+            let current = input.file_state(path);
+            if is_cancelled() {
+                return Ok(CacheReuseCheck::Cancelled);
+            }
+            if current != *expected_state {
+                return Err(InputConsistencyError::Drift(path.clone()));
+            }
+        }
+
+        for (path, expected_is_dir) in &self.dir_states {
+            if is_cancelled() {
+                return Ok(CacheReuseCheck::Cancelled);
+            }
+            let current = input.is_dir(path);
+            if is_cancelled() {
+                return Ok(CacheReuseCheck::Cancelled);
+            }
+            if current != *expected_is_dir {
+                return Err(InputConsistencyError::Drift(path.clone()));
+            }
+        }
+
+        let mut updated_versions: BTreeMap<PathBuf, Option<i32>> = BTreeMap::new();
+        for (path, (max_bytes, expected_res)) in &self.files {
+            if is_cancelled() {
+                return Ok(CacheReuseCheck::Cancelled);
+            }
+            match expected_res {
+                Ok(src) => {
+                    if src.origin == SourceOrigin::EmbeddedStd {
+                        continue;
+                    }
+                    let read_res = input.read_file(path, *max_bytes);
+                    if is_cancelled() {
+                        return Ok(CacheReuseCheck::Cancelled);
+                    }
+                    match read_res {
+                        Ok(fresh)
+                            if fresh.origin == src.origin
+                                && fresh.fingerprint == src.fingerprint =>
+                        {
+                            if fresh.version != src.version {
+                                updated_versions.insert(path.clone(), fresh.version);
+                            }
+                        }
+                        Err(InputError::Io(msg)) => {
+                            return Err(InputConsistencyError::Io(path.clone(), msg));
+                        }
+                        _ => return Err(InputConsistencyError::Drift(path.clone())),
+                    }
+                }
+                Err(InputError::NotFound) => {
+                    let state = input.file_state(path);
+                    if is_cancelled() {
+                        return Ok(CacheReuseCheck::Cancelled);
+                    }
+                    if state != InputFileState::Missing {
+                        return Err(InputConsistencyError::Drift(path.clone()));
+                    }
+                }
+                Err(InputError::Io(_)) => {}
+                Err(expected_err) => {
+                    let read_res = input.read_file(path, *max_bytes);
+                    if is_cancelled() {
+                        return Ok(CacheReuseCheck::Cancelled);
+                    }
+                    match read_res {
+                        Err(InputError::Io(msg)) => {
+                            return Err(InputConsistencyError::Io(path.clone(), msg));
+                        }
+                        Err(fresh_err) if fresh_err == *expected_err => {}
+                        _ => return Err(InputConsistencyError::Drift(path.clone())),
+                    }
+                }
+            }
+        }
+
+        if is_cancelled() {
+            return Ok(CacheReuseCheck::Cancelled);
+        }
+        if updated_versions.is_empty() {
+            Ok(CacheReuseCheck::Exact)
+        } else {
+            Ok(CacheReuseCheck::ContentMatchVersions(updated_versions))
+        }
+    }
+
+    pub(crate) fn with_updated_versions(&self, updated: &BTreeMap<PathBuf, Option<i32>>) -> Self {
+        let mut next = self.clone();
+        for (path, ver) in updated {
+            if let Some((_, Ok(src))) = next.files.get_mut(path) {
+                src.version = *ver;
+            }
+        }
+        next
+    }
+}
+
+pub(crate) enum CacheReuseCheck {
+    Exact,
+    ContentMatchVersions(BTreeMap<PathBuf, Option<i32>>),
+    Cancelled,
 }
 
 impl InputView for RecordedInputView<'_> {

@@ -12,17 +12,20 @@
 //!   same-name declarations across different kinds/owners, and lexically
 //!   shadowed local bindings.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::sync::Arc;
 
-use zil_base::{CancellationToken, Diagnostic, FileId, Phase, Span};
+use zil_base::{
+    CancellationToken, Diagnostic, FileId, Fingerprint, FingerprintBuilder, Phase, Span,
+};
 use zil_ir::body::{AdtKind, ClosureKind, FloatTy, IntTy, ScopeAddr};
 use zil_syntax::ast;
 
 use crate::items::{AdtDecl, FnDecl, ItemRef, Items, ModIdx};
 use crate::thir::{Expr, ExprKind, FnRef, LocalId, Pat, PatKind, Stmt, ThirFn};
 use crate::ty::{AdtRef, OpaqueKind, ScopeAddrSpec, TraitRef, Ty, TyData, Types};
-use crate::{Limits, ModuleInput, infer, items};
+use crate::{Limits, ModuleInput, infer, items, observed};
 
 /// Input module passed into [`build_semantic_index`].
 pub struct SemanticModuleInput<'a> {
@@ -64,7 +67,7 @@ pub struct SymbolId {
     /// `"Point.x"`, `"Color::Red"`, `"main"`, `"main::x"`).
     pub qualified_name: String,
     /// Disambiguator for lexical shadowing / local bindings (`0` for unique
-    /// module-level items; non-zero for locals/params/generic params).
+    /// module-level items; deterministic non-span-dependent value for collisions/locals).
     pub disambiguator: u64,
 }
 
@@ -153,16 +156,133 @@ struct TypedSpanEntry {
     is_error: bool,
 }
 
+/// Immutable per-function semantic fragment enabling O(dirty functions) incremental
+/// updates of [`SemanticIndex`] without re-inferring or re-walking unchanged functions (E7.6).
+#[derive(Clone, Debug)]
+struct FnSemanticFragment {
+    file_id: FileId,
+    fn_span: Span,
+    runtime_ast_fp: Fingerprint,
+    fn_text_fp: Fingerprint,
+    had_error: bool,
+    local_symbols: BTreeMap<SymbolId, SymbolRecord>,
+    decls: Vec<(Span, SymbolId)>,
+    refs: Vec<ReferenceEntry>,
+    types: Vec<TypedSpanEntry>,
+}
+
+impl FnSemanticFragment {
+    fn new(
+        file_id: FileId,
+        fn_span: Span,
+        runtime_ast_fp: Fingerprint,
+        fn_text_fp: Fingerprint,
+        had_error: bool,
+    ) -> Self {
+        Self {
+            file_id,
+            fn_span,
+            runtime_ast_fp,
+            fn_text_fp,
+            had_error,
+            local_symbols: BTreeMap::new(),
+            decls: Vec::new(),
+            refs: Vec::new(),
+            types: Vec::new(),
+        }
+    }
+
+    fn finalize(&mut self) {
+        self.decls.sort_by_key(|(sp, _)| (sp.start, sp.end));
+        self.decls.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        self.refs
+            .sort_by_key(|r| (r.origin_span.start, r.origin_span.end));
+        self.types.sort_by_key(|t| (t.span.start, t.span.end));
+    }
+
+    /// Returns a span-shifted copy when `fn_span` moved within a file (or across
+    /// `FileId`s) while `fn_text_fp` remained byte-for-byte identical.
+    fn shifted(&self, new_file: FileId, new_fn_span: Span) -> Self {
+        let delta = (new_fn_span.start as isize) - (self.fn_span.start as isize);
+        let old_file = self.file_id;
+        let map_sp = |sp: Span| shift_span(sp, old_file, new_file, delta);
+        let local_symbols = self
+            .local_symbols
+            .iter()
+            .map(|(k, v)| {
+                let mut rec = v.clone();
+                if rec.location.file == old_file {
+                    rec.location.file = new_file;
+                }
+                rec.location.full_span = map_sp(rec.location.full_span);
+                rec.location.selection_span = map_sp(rec.location.selection_span);
+                (k.clone(), rec)
+            })
+            .collect();
+        let decls = self
+            .decls
+            .iter()
+            .map(|(sp, id)| (map_sp(*sp), id.clone()))
+            .collect();
+        let refs = self
+            .refs
+            .iter()
+            .map(|r| {
+                let mut out = r.clone();
+                out.origin_span = map_sp(out.origin_span);
+                out
+            })
+            .collect();
+        let types = self
+            .types
+            .iter()
+            .map(|t| {
+                let mut out = t.clone();
+                out.span = map_sp(out.span);
+                out
+            })
+            .collect();
+        Self {
+            file_id: new_file,
+            fn_span: new_fn_span,
+            runtime_ast_fp: self.runtime_ast_fp,
+            fn_text_fp: self.fn_text_fp,
+            had_error: self.had_error,
+            local_symbols,
+            decls,
+            refs,
+            types,
+        }
+    }
+}
+
+fn shift_span(sp: Span, old_file: FileId, new_file: FileId, delta: isize) -> Span {
+    if sp.file != old_file {
+        return sp;
+    }
+    let start = sp.start.checked_add_signed(delta).unwrap_or(sp.start);
+    let end = sp.end.checked_add_signed(delta).unwrap_or(sp.end);
+    Span::new(new_file, start, end)
+}
+
 /// Read-only semantic query index built over a frozen set of parsed modules.
 ///
 /// Immutable, `Send + Sync`, and reusable across arbitrary numbers of
 /// `definition_at`, `type_at`, and `hover_at` queries without recompilation.
 #[derive(Clone, Debug, Default)]
 pub struct SemanticIndex {
-    symbols: BTreeMap<SymbolId, SymbolRecord>,
-    decls_by_file: BTreeMap<FileId, Vec<(Span, SymbolId)>>,
-    refs_by_file: BTreeMap<FileId, Vec<ReferenceEntry>>,
-    types_by_file: BTreeMap<FileId, Vec<TypedSpanEntry>>,
+    top_symbols: BTreeMap<SymbolId, SymbolRecord>,
+    top_decls_by_file: BTreeMap<FileId, Vec<(Span, SymbolId)>>,
+    top_refs_by_file: BTreeMap<FileId, Vec<ReferenceEntry>>,
+    fn_fragments: BTreeMap<String, Arc<FnSemanticFragment>>,
+    fn_fragments_by_file: BTreeMap<FileId, Vec<Arc<FnSemanticFragment>>>,
+    program_sigs_fp: Fingerprint,
+    /// Exact count of functions whose `FnSemanticFragment` was reused without rebuilding.
+    pub reused_fn_fragments: usize,
+    /// Exact count of functions whose `FnSemanticFragment` was newly built.
+    pub rebuilt_fn_fragments: usize,
+    /// Exact count of functions inferred via `infer_fn_tolerant` during direct build.
+    pub tolerant_inferred_fns: usize,
     /// Diagnostics collected during item collection and tolerant type inference.
     pub diagnostics: Vec<Diagnostic>,
     /// True iff item collection and tolerant inference produced zero errors.
@@ -171,18 +291,63 @@ pub struct SemanticIndex {
 
 impl SemanticIndex {
     pub fn symbol_info(&self, id: &SymbolId) -> Option<&SymbolRecord> {
-        self.symbols.get(id)
+        if let Some(rec) = self.top_symbols.get(id) {
+            return Some(rec);
+        }
+        for frag in self.fn_fragments.values() {
+            if let Some(rec) = frag.local_symbols.get(id) {
+                return Some(rec);
+            }
+        }
+        None
     }
 
     pub fn symbol_count(&self) -> usize {
-        self.symbols.len()
+        self.top_symbols.len()
+            + self
+                .fn_fragments
+                .values()
+                .map(|f| f.local_symbols.len())
+                .sum::<usize>()
+    }
+
+    fn frags_at(&self, file: FileId, byte_offset: usize) -> Vec<&FnSemanticFragment> {
+        let Some(frags) = self.fn_fragments_by_file.get(&file) else {
+            return Vec::new();
+        };
+        frags
+            .iter()
+            .filter(|f| span_contains_inclusive(f.fn_span, byte_offset))
+            .map(Arc::as_ref)
+            .collect()
+    }
+
+    fn lookup_symbol_with_frags<'s>(
+        &'s self,
+        id: &SymbolId,
+        frags: &[&'s FnSemanticFragment],
+    ) -> Option<&'s SymbolRecord> {
+        if let Some(rec) = self.top_symbols.get(id) {
+            return Some(rec);
+        }
+        for frag in frags {
+            if let Some(rec) = frag.local_symbols.get(id) {
+                return Some(rec);
+            }
+        }
+        self.symbol_info(id)
     }
 
     /// Resolves the definition at `(file, byte_offset)`.
     pub fn definition_at(&self, file: FileId, byte_offset: usize) -> Option<DefinitionResult> {
-        if let Some(refs) = self.refs_by_file.get(&file)
-            && let Some(entry) = find_tightest(refs, |r| r.origin_span, byte_offset)
-            && let Some(sym) = self.symbols.get(&entry.target)
+        let frags = self.frags_at(file, byte_offset);
+        if let Some(entry) = best_tightest_across(
+            self.top_refs_by_file.get(&file).map(Vec::as_slice),
+            &frags,
+            |f| f.refs.as_slice(),
+            |r| r.origin_span,
+            byte_offset,
+        ) && let Some(sym) = self.lookup_symbol_with_frags(&entry.target, &frags)
         {
             return Some(DefinitionResult {
                 origin_span: entry.origin_span,
@@ -191,9 +356,13 @@ impl SemanticIndex {
                 instantiation: entry.instantiation.clone(),
             });
         }
-        if let Some(decls) = self.decls_by_file.get(&file)
-            && let Some((span, sym_id)) = find_tightest(decls, |(sp, _)| *sp, byte_offset)
-            && let Some(sym) = self.symbols.get(sym_id)
+        if let Some((span, sym_id)) = best_tightest_across(
+            self.top_decls_by_file.get(&file).map(Vec::as_slice),
+            &frags,
+            |f| f.decls.as_slice(),
+            |(sp, _)| *sp,
+            byte_offset,
+        ) && let Some(sym) = self.lookup_symbol_with_frags(sym_id, &frags)
         {
             return Some(DefinitionResult {
                 origin_span: *span,
@@ -208,18 +377,28 @@ impl SemanticIndex {
     /// Queries the inferred type, callable signature, and generic instantiation
     /// at `(file, byte_offset)`.
     pub fn type_at(&self, file: FileId, byte_offset: usize) -> Option<TypeQueryResult> {
-        let best_ref = self
-            .refs_by_file
-            .get(&file)
-            .and_then(|v| find_tightest(v, |r| r.origin_span, byte_offset));
-        let best_decl = self
-            .decls_by_file
-            .get(&file)
-            .and_then(|v| find_tightest(v, |(sp, _)| *sp, byte_offset));
-        let best_expr = self
-            .types_by_file
-            .get(&file)
-            .and_then(|v| find_tightest(v, |e| e.span, byte_offset));
+        let frags = self.frags_at(file, byte_offset);
+        let best_ref = best_tightest_across(
+            self.top_refs_by_file.get(&file).map(Vec::as_slice),
+            &frags,
+            |f| f.refs.as_slice(),
+            |r| r.origin_span,
+            byte_offset,
+        );
+        let best_decl = best_tightest_across(
+            self.top_decls_by_file.get(&file).map(Vec::as_slice),
+            &frags,
+            |f| f.decls.as_slice(),
+            |(sp, _)| *sp,
+            byte_offset,
+        );
+        let best_expr = best_tightest_across(
+            None,
+            &frags,
+            |f| f.types.as_slice(),
+            |e| e.span,
+            byte_offset,
+        );
 
         // Prefer the tightest span; on equal span length prefer reference > decl > expr.
         let mut chosen: Option<(usize, u8, TypeQueryResult)> = None;
@@ -238,7 +417,7 @@ impl SemanticIndex {
             ));
         }
         if let Some((sp, sym_id)) = best_decl
-            && let Some(sym) = self.symbols.get(sym_id)
+            && let Some(sym) = self.lookup_symbol_with_frags(sym_id, &frags)
         {
             let len = span_len(*sp);
             let replace = chosen.as_ref().is_none_or(|(best_len, best_prio, _)| {
@@ -287,18 +466,28 @@ impl SemanticIndex {
 
     /// Queries rich hover information at `(file, byte_offset)`.
     pub fn hover_at(&self, file: FileId, byte_offset: usize) -> Option<HoverResult> {
-        let best_ref = self
-            .refs_by_file
-            .get(&file)
-            .and_then(|v| find_tightest(v, |r| r.origin_span, byte_offset));
-        let best_decl = self
-            .decls_by_file
-            .get(&file)
-            .and_then(|v| find_tightest(v, |(sp, _)| *sp, byte_offset));
-        let best_expr = self
-            .types_by_file
-            .get(&file)
-            .and_then(|v| find_tightest(v, |e| e.span, byte_offset));
+        let frags = self.frags_at(file, byte_offset);
+        let best_ref = best_tightest_across(
+            self.top_refs_by_file.get(&file).map(Vec::as_slice),
+            &frags,
+            |f| f.refs.as_slice(),
+            |r| r.origin_span,
+            byte_offset,
+        );
+        let best_decl = best_tightest_across(
+            self.top_decls_by_file.get(&file).map(Vec::as_slice),
+            &frags,
+            |f| f.decls.as_slice(),
+            |(sp, _)| *sp,
+            byte_offset,
+        );
+        let best_expr = best_tightest_across(
+            None,
+            &frags,
+            |f| f.types.as_slice(),
+            |e| e.span,
+            byte_offset,
+        );
 
         // Pick tightest span across references, declarations, and typed expressions.
         let ref_len = best_ref
@@ -310,7 +499,7 @@ impl SemanticIndex {
         if let Some(r) = best_ref
             && ref_len <= decl_len
             && ref_len <= expr_len
-            && let Some(sym) = self.symbols.get(&r.target)
+            && let Some(sym) = self.lookup_symbol_with_frags(&r.target, &frags)
         {
             let label = r.signature.clone().unwrap_or_else(|| sym.label.clone());
             return Some(HoverResult {
@@ -326,7 +515,7 @@ impl SemanticIndex {
 
         if let Some((sp, sym_id)) = best_decl
             && decl_len <= expr_len
-            && let Some(sym) = self.symbols.get(sym_id)
+            && let Some(sym) = self.lookup_symbol_with_frags(sym_id, &frags)
         {
             return Some(HoverResult {
                 span: *sp,
@@ -363,6 +552,19 @@ pub fn build_semantic_index(
     limits: Limits,
     cancel: Option<&CancellationToken>,
 ) -> Result<SemanticIndex, Vec<Diagnostic>> {
+    build_semantic_index_incremental(modules, limits, None, cancel)
+}
+
+/// Incremental variant of [`build_semantic_index`] that reuses unchanged
+/// per-function [`FnSemanticFragment`]s from `prev_index` whenever module-level
+/// declarations and function signatures are unchanged (E7.6), while enforcing
+/// exact reachable function-instance budget semantics (`limits.instances`, E7.7).
+pub fn build_semantic_index_incremental(
+    modules: &[SemanticModuleInput<'_>],
+    limits: Limits,
+    prev_index: Option<&SemanticIndex>,
+    cancel: Option<&CancellationToken>,
+) -> Result<SemanticIndex, Vec<Diagnostic>> {
     check_cancel(cancel)?;
     if modules.is_empty() {
         return Ok(SemanticIndex {
@@ -391,11 +593,37 @@ pub fn build_semantic_index(
             })
             .collect()
     } else {
+        owned_stripped = Vec::new();
         modules
             .iter()
             .map(|m| ModuleInput {
                 path: m.path.clone(),
                 ast: m.ast,
+            })
+            .collect()
+    };
+
+    let sem_modules: Vec<SemanticModuleInput<'_>> = if any_formal {
+        modules
+            .iter()
+            .zip(owned_stripped.iter())
+            .map(|(m, stripped)| SemanticModuleInput {
+                path: m.path.clone(),
+                file_id: m.file_id,
+                text: m.text,
+                ast: stripped.as_ref().unwrap_or(m.ast),
+                name_spans: m.name_spans,
+            })
+            .collect()
+    } else {
+        modules
+            .iter()
+            .map(|m| SemanticModuleInput {
+                path: m.path.clone(),
+                file_id: m.file_id,
+                text: m.text,
+                ast: m.ast,
+                name_spans: m.name_spans,
             })
             .collect()
     };
@@ -416,34 +644,51 @@ pub fn build_semantic_index(
         })
         .collect();
 
-    // Match `build::Mono` function-instance budget so `max_functions` yields a
-    // consistent `ResourceLimit` classification across fast and verified paths.
-    let non_generic_root_fns = collected
-        .fns
-        .iter()
-        .enumerate()
-        .filter(|(i, f)| f.generics.is_empty() && !is_ct_flags[*i])
-        .count();
-    if non_generic_root_fns > limits.instances {
-        let span = collected
-            .fns
-            .iter()
-            .enumerate()
-            .filter(|(i, f)| f.generics.is_empty() && !is_ct_flags[*i])
-            .nth(limits.instances)
-            .map(|(_, f)| f.ast.span);
-        return Err(vec![Diagnostic::limit(
-            Phase::Types,
-            "too many function instances",
-            span,
-        )]);
+    let program_sigs_fp = compute_program_sigs_fp(&sem_modules, &collected, &is_ct_flags);
+    let fn_keys = compute_unique_fn_keys(&collected);
+    let fn_ast_fps = compute_fn_ast_fps(&sem_modules, &collected);
+    let fn_text_fps = compute_fn_text_fps(&sem_modules, &collected);
+
+    // Only reuse cached fragments when item collection succeeded cleanly,
+    // module/signature fingerprint matches, and the instance budget is not tight
+    // (tight budgets require full THIR availability for exact reachable-instance counting).
+    let tight_budget = limits.instances <= collected.fns.len().saturating_mul(4).saturating_add(64);
+    let can_reuse_prev = diags.is_empty()
+        && !tight_budget
+        && prev_index.is_some_and(|p| p.program_sigs_fp == program_sigs_fp);
+
+    let mut reused_frags: Vec<Option<Arc<FnSemanticFragment>>> = vec![None; collected.fns.len()];
+    if can_reuse_prev && let Some(prev) = prev_index {
+        for (i, fdecl) in collected.fns.iter().enumerate() {
+            if is_ct_flags[i] {
+                continue;
+            }
+            if let Some(key) = &fn_keys[i]
+                && let Some(pf) = prev.fn_fragments.get(key)
+                && !pf.had_error
+                && pf.runtime_ast_fp == fn_ast_fps[i]
+                && pf.fn_text_fp == fn_text_fps[i]
+            {
+                let span = fdecl.ast.span;
+                let frag = if pf.file_id == span.file && pf.fn_span.start == span.start {
+                    Arc::clone(pf)
+                } else {
+                    Arc::new(pf.shifted(span.file, span))
+                };
+                reused_frags[i] = Some(frag);
+            }
+        }
     }
 
     let mut thir_fns: Vec<Option<Rc<ThirFn>>> = vec![None; collected.fns.len()];
+    let mut fn_had_error: Vec<bool> = vec![false; collected.fns.len()];
+    let mut tolerant_inferred_fns = 0usize;
     let mut empty_ct: [Option<Rc<ThirFn>>; 0] = [];
     for (i, &is_ct) in is_ct_flags.iter().enumerate() {
         if is_ct {
             check_cancel(cancel)?;
+            let before = diags.len();
+            tolerant_inferred_fns += 1;
             thir_fns[i] = infer::infer_fn_tolerant(
                 &collected,
                 &mut types,
@@ -454,11 +699,14 @@ pub fn build_semantic_index(
                 FnRef(i as u32),
             )
             .map(Rc::new);
+            fn_had_error[i] = diags.len() > before;
         }
     }
     for (i, &is_ct) in is_ct_flags.iter().enumerate() {
-        if !is_ct {
+        if !is_ct && reused_frags[i].is_none() {
             check_cancel(cancel)?;
+            let before = diags.len();
+            tolerant_inferred_fns += 1;
             thir_fns[i] = infer::infer_fn_tolerant(
                 &collected,
                 &mut types,
@@ -469,36 +717,132 @@ pub fn build_semantic_index(
                 FnRef(i as u32),
             )
             .map(Rc::new);
+            fn_had_error[i] = diags.len() > before;
         }
     }
     check_cancel(cancel)?;
 
-    let mut builder = IndexBuilder::new(modules, &collected, &types, &thir_fns);
+    // Exact reachable monomorphic function-instance budget enforcement (E7.7),
+    // matching `build::Mono` across non-generic roots, generic instantiations,
+    // concrete trait impl dispatch, and closure function instances.
+    check_instance_budget(
+        &collected,
+        &mut types,
+        &thir_fns,
+        &is_ct_flags,
+        limits,
+        cancel,
+    )?;
+
+    let mut builder = IndexBuilder::new(
+        &sem_modules,
+        &collected,
+        &types,
+        &thir_fns,
+        program_sigs_fp,
+        fn_keys,
+        fn_ast_fps,
+        fn_text_fps,
+        fn_had_error,
+        reused_frags,
+    );
     builder.collect_all_declarations(cancel)?;
-    builder.collect_all_references(cancel)?;
+    builder.collect_top_references(cancel)?;
+    builder.collect_fn_fragments(cancel)?;
 
     let mut index = builder.finish();
+    index.tolerant_inferred_fns = tolerant_inferred_fns;
     index.is_type_clean = diags.is_empty();
     index.diagnostics = diags;
     Ok(index)
 }
 
-/// Builds a [`SemanticIndex`] directly from already-collected [`Items`], [`Types`],
-/// and inferred [`ThirFn`]s without repeating item collection or type inference (E7.4).
+/// Builds or incrementally updates a [`SemanticIndex`] directly from already-collected
+/// [`Items`], [`Types`], and freshly inferred [`ThirFn`]s without repeating item
+/// collection or type inference (E7.4 / E7.6).
+///
+/// For any function whose `thir_fns[i]` is `None` (e.g. a function reused by
+/// incremental lowering), reuses its [`FnSemanticFragment`] from `prev_index`
+/// in O(1) (with span shifting if its byte offset changed). Returns `Ok(None)`
+/// fail-closed if any function lacks both a fresh `ThirFn` and a valid reusable
+/// fragment.
 pub(crate) fn build_semantic_index_from_parts<'a>(
     modules: &[SemanticModuleInput<'_>],
     items: &Items<'a>,
     types: &Types,
     thir_fns: &[Option<Rc<ThirFn>>],
+    reused_roots: Option<&[bool]>,
+    prev_index: Option<&SemanticIndex>,
     cancel: Option<&CancellationToken>,
-) -> Result<SemanticIndex, Vec<Diagnostic>> {
+) -> Result<Option<SemanticIndex>, Vec<Diagnostic>> {
     check_cancel(cancel)?;
-    let mut builder = IndexBuilder::new(modules, items, types, thir_fns);
+    let is_ct_flags: Vec<bool> = items
+        .fns
+        .iter()
+        .map(|f| {
+            matches!(types.data(f.result), TyData::Type)
+                || f.params
+                    .iter()
+                    .any(|p| matches!(types.data(p.ty), TyData::Type))
+        })
+        .collect();
+    let program_sigs_fp = compute_program_sigs_fp(modules, items, &is_ct_flags);
+    let fn_keys = compute_unique_fn_keys(items);
+    let fn_ast_fps = compute_fn_ast_fps(modules, items);
+    let fn_text_fps = compute_fn_text_fps(modules, items);
+    let sigs_match = prev_index.is_some_and(|p| p.program_sigs_fp == program_sigs_fp);
+
+    let mut reused_frags: Vec<Option<Arc<FnSemanticFragment>>> = vec![None; items.fns.len()];
+    for (i, fdecl) in items.fns.iter().enumerate() {
+        if thir_fns.get(i).and_then(|o| o.as_ref()).is_some() {
+            continue;
+        }
+        let is_reused_root = reused_roots
+            .and_then(|r| r.get(i).copied())
+            .unwrap_or(false);
+        let Some(prev) = prev_index else {
+            return Ok(None);
+        };
+        let Some(key) = &fn_keys[i] else {
+            return Ok(None);
+        };
+        let Some(pf) = prev.fn_fragments.get(key) else {
+            return Ok(None);
+        };
+        if pf.had_error || pf.fn_text_fp != fn_text_fps[i] {
+            return Ok(None);
+        }
+        if !is_reused_root && !(sigs_match && pf.runtime_ast_fp == fn_ast_fps[i]) {
+            return Ok(None);
+        }
+        let span = fdecl.ast.span;
+        let frag = if pf.file_id == span.file && pf.fn_span.start == span.start {
+            Arc::clone(pf)
+        } else {
+            Arc::new(pf.shifted(span.file, span))
+        };
+        reused_frags[i] = Some(frag);
+    }
+
+    let fn_had_error = vec![false; items.fns.len()];
+    let mut builder = IndexBuilder::new(
+        modules,
+        items,
+        types,
+        thir_fns,
+        program_sigs_fp,
+        fn_keys,
+        fn_ast_fps,
+        fn_text_fps,
+        fn_had_error,
+        reused_frags,
+    );
     builder.collect_all_declarations(cancel)?;
-    builder.collect_all_references(cancel)?;
+    builder.collect_top_references(cancel)?;
+    builder.collect_fn_fragments(cancel)?;
     let mut index = builder.finish();
     index.is_type_clean = true;
-    Ok(index)
+    Ok(Some(index))
 }
 
 fn check_cancel(cancel: Option<&CancellationToken>) -> Result<(), Vec<Diagnostic>> {
@@ -509,6 +853,1251 @@ fn check_cancel(cancel: Option<&CancellationToken>) -> Result<(), Vec<Diagnostic
     }
 }
 
+/// Checks reachable monomorphic function-instance budget against `limits.instances`
+/// using the same instantiation rules as `build::Mono`, without running Layer-1
+/// IR lowering or safety verification (E7.7).
+fn check_instance_budget(
+    items: &Items<'_>,
+    types: &mut Types,
+    thir_fns: &[Option<Rc<ThirFn>>],
+    is_ct_flags: &[bool],
+    limits: Limits,
+    cancel: Option<&CancellationToken>,
+) -> Result<(), Vec<Diagnostic>> {
+    let mut seen_fns: HashSet<(FnRef, Vec<Ty>)> = HashSet::new();
+    let mut seen_closure_fns: HashSet<(FnRef, Vec<Ty>, u32)> = HashSet::new();
+    let mut queue: VecDeque<(FnRef, Vec<Ty>)> = VecDeque::new();
+    let mut total_instances = 0usize;
+
+    for (i, f) in items.fns.iter().enumerate() {
+        if f.generics.is_empty() && !is_ct_flags[i] {
+            let fref = FnRef(i as u32);
+            if seen_fns.insert((fref, Vec::new())) {
+                total_instances += 1;
+                if total_instances > limits.instances {
+                    return Err(vec![Diagnostic::limit(
+                        Phase::Types,
+                        "too many function instances",
+                        Some(f.ast.span),
+                    )]);
+                }
+                queue.push_back((fref, Vec::new()));
+            }
+        }
+    }
+
+    while let Some((fref, subst_args)) = queue.pop_front() {
+        check_cancel(cancel)?;
+        let Some(thir) = thir_fns.get(fref.0 as usize).and_then(|o| o.as_deref()) else {
+            continue;
+        };
+        let mut visited_closures: HashSet<u32> = HashSet::new();
+        walk_budget_expr(
+            items,
+            types,
+            thir,
+            fref,
+            &subst_args,
+            &thir.body,
+            limits,
+            &mut seen_fns,
+            &mut seen_closure_fns,
+            &mut visited_closures,
+            &mut queue,
+            &mut total_instances,
+            cancel,
+        )?;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_budget_fn(
+    items: &Items<'_>,
+    types: &mut Types,
+    callee: FnRef,
+    raw_args: &[Ty],
+    caller_subst: &[Ty],
+    limits: Limits,
+    span: Span,
+    seen_fns: &mut HashSet<(FnRef, Vec<Ty>)>,
+    queue: &mut VecDeque<(FnRef, Vec<Ty>)>,
+    total_instances: &mut usize,
+) -> Result<(), Vec<Diagnostic>> {
+    let mut inst_args: Vec<Ty> = raw_args
+        .iter()
+        .map(|&t| {
+            let s = if caller_subst.is_empty() {
+                t
+            } else {
+                types.subst(t, caller_subst)
+            };
+            items.normalize_ty(s, types)
+        })
+        .collect();
+    if inst_args.iter().any(|&t| ty_is_open_or_err(types, t, 0)) {
+        return Ok(());
+    }
+    let decl_region_count = items.func(callee).region_params.len() as u32;
+    if limits.share_generics && !inst_args.is_empty() {
+        inst_args = types.canonicalize_regions_for_sharing(&inst_args, decl_region_count, &[], &[]);
+    }
+    if seen_fns.insert((callee, inst_args.clone())) {
+        *total_instances += 1;
+        if *total_instances > limits.instances {
+            return Err(vec![Diagnostic::limit(
+                Phase::Types,
+                "too many function instances",
+                Some(span),
+            )]);
+        }
+        queue.push_back((callee, inst_args));
+    }
+    Ok(())
+}
+
+fn ty_is_open_or_err(types: &Types, ty: Ty, depth: usize) -> bool {
+    if depth > 24 {
+        return false;
+    }
+    let r = types.shallow(ty);
+    let d = depth + 1;
+    match types.data(r).clone() {
+        TyData::Param(_)
+        | TyData::SelfParam
+        | TyData::ConstParam(_)
+        | TyData::Var(_)
+        | TyData::Error => true,
+        TyData::Adt { args, .. } => args.iter().any(|&a| ty_is_open_or_err(types, a, d)),
+        TyData::Tuple(elems) => elems.iter().any(|&e| ty_is_open_or_err(types, e, d)),
+        TyData::Union { members, .. } => members.iter().any(|&m| ty_is_open_or_err(types, m, d)),
+        TyData::Array { element, .. } | TyData::Slice(element) => {
+            ty_is_open_or_err(types, element, d)
+        }
+        TyData::ArrayConst { element, length } => {
+            ty_is_open_or_err(types, element, d) || ty_is_open_or_err(types, length, d)
+        }
+        TyData::Ref { pointee, .. }
+        | TyData::ScopePtr { pointee, .. }
+        | TyData::RawPtr { pointee, .. } => ty_is_open_or_err(types, pointee, d),
+        TyData::ErrorUnion { ok, err } => {
+            ty_is_open_or_err(types, ok, d) || ty_is_open_or_err(types, err, d)
+        }
+        TyData::FnPtr { params, result, .. }
+        | TyData::Closure { params, result, .. }
+        | TyData::ImplCallable { params, result, .. }
+        | TyData::DynCallable { params, result, .. } => {
+            params.iter().any(|&p| ty_is_open_or_err(types, p, d))
+                || ty_is_open_or_err(types, result, d)
+        }
+        TyData::OpaqueReturn { owner_args, .. } => {
+            owner_args.iter().any(|&a| ty_is_open_or_err(types, a, d))
+        }
+        TyData::Dyn { trait_args, .. } | TyData::BoxDyn { trait_args, .. } => {
+            trait_args.iter().any(|&a| ty_is_open_or_err(types, a, d))
+        }
+        TyData::Assoc { base, .. } => ty_is_open_or_err(types, base, d),
+        TyData::Opaque(ok) => match ok {
+            OpaqueKind::Mutex(t)
+            | OpaqueKind::MutexGuard(t)
+            | OpaqueKind::Pool(t)
+            | OpaqueKind::Cell(t)
+            | OpaqueKind::Vec(t)
+            | OpaqueKind::VecIntoIter(t)
+            | OpaqueKind::AsyncTask { result: t, .. }
+            | OpaqueKind::AsyncTaskReservation { result: t, .. } => ty_is_open_or_err(types, t, d),
+            OpaqueKind::ForeignCallback { params, result } => {
+                params.iter().any(|&p| ty_is_open_or_err(types, p, d))
+                    || ty_is_open_or_err(types, result, d)
+            }
+            OpaqueKind::ForeignHandle
+            | OpaqueKind::CVoid
+            | OpaqueKind::SyncCell(_)
+            | OpaqueKind::ScopeArena(_)
+            | OpaqueKind::PoolKey(_)
+            | OpaqueKind::AsyncTaskScope(_)
+            | OpaqueKind::AsyncTaskGroup => false,
+        },
+        TyData::Unit
+        | TyData::Bool
+        | TyData::Never
+        | TyData::Int(_)
+        | TyData::Float(_)
+        | TyData::ConstU32(_)
+        | TyData::Type => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_budget_expr(
+    items: &Items<'_>,
+    types: &mut Types,
+    thir: &ThirFn,
+    owner: FnRef,
+    subst_args: &[Ty],
+    expr: &Expr,
+    limits: Limits,
+    seen_fns: &mut HashSet<(FnRef, Vec<Ty>)>,
+    seen_closure_fns: &mut HashSet<(FnRef, Vec<Ty>, u32)>,
+    visited_closures: &mut HashSet<u32>,
+    queue: &mut VecDeque<(FnRef, Vec<Ty>)>,
+    total_instances: &mut usize,
+    cancel: Option<&CancellationToken>,
+) -> Result<(), Vec<Diagnostic>> {
+    check_cancel(cancel)?;
+    match &expr.kind {
+        ExprKind::Call {
+            callee,
+            type_args,
+            args,
+            ..
+        } => {
+            for a in args {
+                walk_budget_expr(
+                    items,
+                    types,
+                    thir,
+                    owner,
+                    subst_args,
+                    a,
+                    limits,
+                    seen_fns,
+                    seen_closure_fns,
+                    visited_closures,
+                    queue,
+                    total_instances,
+                    cancel,
+                )?;
+            }
+            record_budget_fn(
+                items,
+                types,
+                *callee,
+                type_args,
+                subst_args,
+                limits,
+                expr.span,
+                seen_fns,
+                queue,
+                total_instances,
+            )?;
+        }
+        ExprKind::FnRef { func, type_args } => {
+            record_budget_fn(
+                items,
+                types,
+                *func,
+                type_args,
+                subst_args,
+                limits,
+                expr.span,
+                seen_fns,
+                queue,
+                total_instances,
+            )?;
+        }
+        ExprKind::TraitCall {
+            trait_ref,
+            trait_args,
+            method_args,
+            self_ty,
+            method,
+            args,
+        } => {
+            for a in args {
+                walk_budget_expr(
+                    items,
+                    types,
+                    thir,
+                    owner,
+                    subst_args,
+                    a,
+                    limits,
+                    seen_fns,
+                    seen_closure_fns,
+                    visited_closures,
+                    queue,
+                    total_instances,
+                    cancel,
+                )?;
+            }
+            let closed_self = {
+                let s = if subst_args.is_empty() {
+                    *self_ty
+                } else {
+                    types.subst(*self_ty, subst_args)
+                };
+                items.normalize_ty(s, types)
+            };
+            if !ty_is_open_or_err(types, closed_self, 0) {
+                let closed_targs: Vec<Ty> = trait_args
+                    .iter()
+                    .map(|&t| {
+                        let s = if subst_args.is_empty() {
+                            t
+                        } else {
+                            types.subst(t, subst_args)
+                        };
+                        items.normalize_ty(s, types)
+                    })
+                    .collect();
+                let closed_margs: Vec<Ty> = method_args
+                    .iter()
+                    .map(|&t| {
+                        let s = if subst_args.is_empty() {
+                            t
+                        } else {
+                            types.subst(t, subst_args)
+                        };
+                        items.normalize_ty(s, types)
+                    })
+                    .collect();
+                for imp in &items.trait_impls {
+                    if imp.trait_ref != *trait_ref {
+                        continue;
+                    }
+                    let Some(mut impl_args) = items.match_impl(imp, closed_self, types) else {
+                        continue;
+                    };
+                    let imp_targs: Vec<Ty> = imp
+                        .trait_args
+                        .iter()
+                        .map(|&t| {
+                            let s = types.subst(t, &impl_args);
+                            items.normalize_ty(s, types)
+                        })
+                        .collect();
+                    if imp_targs != closed_targs {
+                        continue;
+                    }
+                    if let Some((_, fn_ref)) = imp.methods.iter().find(|(n, _)| n == method) {
+                        impl_args.extend(closed_margs);
+                        record_budget_fn(
+                            items,
+                            types,
+                            *fn_ref,
+                            &impl_args,
+                            &[],
+                            limits,
+                            expr.span,
+                            seen_fns,
+                            queue,
+                            total_instances,
+                        )?;
+                        break;
+                    }
+                }
+            }
+        }
+        ExprKind::Closure { id, captures } => {
+            for c in captures {
+                walk_budget_expr(
+                    items,
+                    types,
+                    thir,
+                    owner,
+                    subst_args,
+                    c,
+                    limits,
+                    seen_fns,
+                    seen_closure_fns,
+                    visited_closures,
+                    queue,
+                    total_instances,
+                    cancel,
+                )?;
+            }
+            if visited_closures.insert(id.0)
+                && let Some(cl) = thir.closures.get(id.0 as usize)
+            {
+                walk_budget_expr(
+                    items,
+                    types,
+                    thir,
+                    owner,
+                    subst_args,
+                    &cl.body,
+                    limits,
+                    seen_fns,
+                    seen_closure_fns,
+                    visited_closures,
+                    queue,
+                    total_instances,
+                    cancel,
+                )?;
+            }
+        }
+        ExprKind::ClosureFnRef(id) => {
+            if seen_closure_fns.insert((owner, subst_args.to_vec(), id.0)) {
+                *total_instances += 1;
+                if *total_instances > limits.instances {
+                    return Err(vec![Diagnostic::limit(
+                        Phase::Types,
+                        "too many function instances",
+                        Some(expr.span),
+                    )]);
+                }
+            }
+            if visited_closures.insert(id.0)
+                && let Some(cl) = thir.closures.get(id.0 as usize)
+            {
+                walk_budget_expr(
+                    items,
+                    types,
+                    thir,
+                    owner,
+                    subst_args,
+                    &cl.body,
+                    limits,
+                    seen_fns,
+                    seen_closure_fns,
+                    visited_closures,
+                    queue,
+                    total_instances,
+                    cancel,
+                )?;
+            }
+        }
+        ExprKind::Go {
+            closure, captures, ..
+        } => {
+            for c in captures {
+                walk_budget_expr(
+                    items,
+                    types,
+                    thir,
+                    owner,
+                    subst_args,
+                    c,
+                    limits,
+                    seen_fns,
+                    seen_closure_fns,
+                    visited_closures,
+                    queue,
+                    total_instances,
+                    cancel,
+                )?;
+            }
+            if visited_closures.insert(closure.0)
+                && let Some(cl) = thir.closures.get(closure.0 as usize)
+            {
+                walk_budget_expr(
+                    items,
+                    types,
+                    thir,
+                    owner,
+                    subst_args,
+                    &cl.body,
+                    limits,
+                    seen_fns,
+                    seen_closure_fns,
+                    visited_closures,
+                    queue,
+                    total_instances,
+                    cancel,
+                )?;
+            }
+        }
+        ExprKind::TaskReserveStart {
+            reservation,
+            closure,
+            captures,
+            ..
+        } => {
+            walk_budget_expr(
+                items,
+                types,
+                thir,
+                owner,
+                subst_args,
+                reservation,
+                limits,
+                seen_fns,
+                seen_closure_fns,
+                visited_closures,
+                queue,
+                total_instances,
+                cancel,
+            )?;
+            for c in captures {
+                walk_budget_expr(
+                    items,
+                    types,
+                    thir,
+                    owner,
+                    subst_args,
+                    c,
+                    limits,
+                    seen_fns,
+                    seen_closure_fns,
+                    visited_closures,
+                    queue,
+                    total_instances,
+                    cancel,
+                )?;
+            }
+            if visited_closures.insert(closure.0)
+                && let Some(cl) = thir.closures.get(closure.0 as usize)
+            {
+                walk_budget_expr(
+                    items,
+                    types,
+                    thir,
+                    owner,
+                    subst_args,
+                    &cl.body,
+                    limits,
+                    seen_fns,
+                    seen_closure_fns,
+                    visited_closures,
+                    queue,
+                    total_instances,
+                    cancel,
+                )?;
+            }
+        }
+        ExprKind::Select { arms } => {
+            for arm in arms {
+                for c in &arm.captures {
+                    walk_budget_expr(
+                        items,
+                        types,
+                        thir,
+                        owner,
+                        subst_args,
+                        c,
+                        limits,
+                        seen_fns,
+                        seen_closure_fns,
+                        visited_closures,
+                        queue,
+                        total_instances,
+                        cancel,
+                    )?;
+                }
+                if visited_closures.insert(arm.closure.0)
+                    && let Some(cl) = thir.closures.get(arm.closure.0 as usize)
+                {
+                    walk_budget_expr(
+                        items,
+                        types,
+                        thir,
+                        owner,
+                        subst_args,
+                        &cl.body,
+                        limits,
+                        seen_fns,
+                        seen_closure_fns,
+                        visited_closures,
+                        queue,
+                        total_instances,
+                        cancel,
+                    )?;
+                }
+                walk_budget_expr(
+                    items,
+                    types,
+                    thir,
+                    owner,
+                    subst_args,
+                    &arm.handler,
+                    limits,
+                    seen_fns,
+                    seen_closure_fns,
+                    visited_closures,
+                    queue,
+                    total_instances,
+                    cancel,
+                )?;
+            }
+        }
+        ExprKind::Block(stmts) => {
+            for s in stmts {
+                match s {
+                    Stmt::Let { init: e, .. } | Stmt::Expr(e) | Stmt::Defer(e) => {
+                        walk_budget_expr(
+                            items,
+                            types,
+                            thir,
+                            owner,
+                            subst_args,
+                            e,
+                            limits,
+                            seen_fns,
+                            seen_closure_fns,
+                            visited_closures,
+                            queue,
+                            total_instances,
+                            cancel,
+                        )?;
+                    }
+                }
+            }
+        }
+        ExprKind::If {
+            cond,
+            then,
+            otherwise,
+        } => {
+            walk_budget_expr(
+                items,
+                types,
+                thir,
+                owner,
+                subst_args,
+                cond,
+                limits,
+                seen_fns,
+                seen_closure_fns,
+                visited_closures,
+                queue,
+                total_instances,
+                cancel,
+            )?;
+            walk_budget_expr(
+                items,
+                types,
+                thir,
+                owner,
+                subst_args,
+                then,
+                limits,
+                seen_fns,
+                seen_closure_fns,
+                visited_closures,
+                queue,
+                total_instances,
+                cancel,
+            )?;
+            if let Some(o) = otherwise {
+                walk_budget_expr(
+                    items,
+                    types,
+                    thir,
+                    owner,
+                    subst_args,
+                    o,
+                    limits,
+                    seen_fns,
+                    seen_closure_fns,
+                    visited_closures,
+                    queue,
+                    total_instances,
+                    cancel,
+                )?;
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            walk_budget_expr(
+                items,
+                types,
+                thir,
+                owner,
+                subst_args,
+                scrutinee,
+                limits,
+                seen_fns,
+                seen_closure_fns,
+                visited_closures,
+                queue,
+                total_instances,
+                cancel,
+            )?;
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    walk_budget_expr(
+                        items,
+                        types,
+                        thir,
+                        owner,
+                        subst_args,
+                        g,
+                        limits,
+                        seen_fns,
+                        seen_closure_fns,
+                        visited_closures,
+                        queue,
+                        total_instances,
+                        cancel,
+                    )?;
+                }
+                walk_budget_expr(
+                    items,
+                    types,
+                    thir,
+                    owner,
+                    subst_args,
+                    &arm.body,
+                    limits,
+                    seen_fns,
+                    seen_closure_fns,
+                    visited_closures,
+                    queue,
+                    total_instances,
+                    cancel,
+                )?;
+            }
+        }
+        ExprKind::While { cond, body } => {
+            walk_budget_expr(
+                items,
+                types,
+                thir,
+                owner,
+                subst_args,
+                cond,
+                limits,
+                seen_fns,
+                seen_closure_fns,
+                visited_closures,
+                queue,
+                total_instances,
+                cancel,
+            )?;
+            walk_budget_expr(
+                items,
+                types,
+                thir,
+                owner,
+                subst_args,
+                body,
+                limits,
+                seen_fns,
+                seen_closure_fns,
+                visited_closures,
+                queue,
+                total_instances,
+                cancel,
+            )?;
+        }
+        ExprKind::Field { base: e, .. }
+        | ExprKind::TupleField { base: e, .. }
+        | ExprKind::Deref(e)
+        | ExprKind::ScopeDeref { ptr: e, .. }
+        | ExprKind::ScopePlace { value: e, .. }
+        | ExprKind::ScopeTryPlace { value: e, .. }
+        | ExprKind::UnsizeDyn { expr: e, .. }
+        | ExprKind::PoolLen { pool: e }
+        | ExprKind::ScopeMerge { body: e, .. }
+        | ExprKind::ForClose { body: e, .. }
+        | ExprKind::CellNew { value: e }
+        | ExprKind::CellGet { cell: e }
+        | ExprKind::Borrow { place: e, .. }
+        | ExprKind::AddrOf { place: e, .. }
+        | ExprKind::PtrCast { operand: e }
+        | ExprKind::UnsafeBlock(e)
+        | ExprKind::SyncBlock(e)
+        | ExprKind::SerialBlock { body: e, .. }
+        | ExprKind::TaskWait(e)
+        | ExprKind::TaskCancel(e)
+        | ExprKind::Len(e)
+        | ExprKind::Unary { operand: e, .. }
+        | ExprKind::Convert { operand: e }
+        | ExprKind::ErrorInject { value: e, .. }
+        | ExprKind::UnionInject { value: e }
+        | ExprKind::Try(e)
+        | ExprKind::CtEval(e)
+        | ExprKind::ArrayRepeat(e)
+        | ExprKind::LabeledBlock(e)
+        | ExprKind::Loop(e) => {
+            walk_budget_expr(
+                items,
+                types,
+                thir,
+                owner,
+                subst_args,
+                e,
+                limits,
+                seen_fns,
+                seen_closure_fns,
+                visited_closures,
+                queue,
+                total_instances,
+                cancel,
+            )?;
+        }
+        ExprKind::Index { base: a, index: b }
+        | ExprKind::PoolPut { pool: a, value: b }
+        | ExprKind::PoolGet {
+            pool: a, key: b, ..
+        }
+        | ExprKind::PoolRemove { pool: a, key: b }
+        | ExprKind::CellSet { cell: a, value: b }
+        | ExprKind::CellReplace { cell: a, value: b }
+        | ExprKind::PtrAdd { ptr: a, count: b }
+        | ExprKind::Binary { lhs: a, rhs: b, .. }
+        | ExprKind::Logical { lhs: a, rhs: b, .. }
+        | ExprKind::Assign {
+            place: a, value: b, ..
+        }
+        | ExprKind::Swap { left: a, right: b }
+        | ExprKind::Replace { place: a, value: b } => {
+            walk_budget_expr(
+                items,
+                types,
+                thir,
+                owner,
+                subst_args,
+                a,
+                limits,
+                seen_fns,
+                seen_closure_fns,
+                visited_closures,
+                queue,
+                total_instances,
+                cancel,
+            )?;
+            walk_budget_expr(
+                items,
+                types,
+                thir,
+                owner,
+                subst_args,
+                b,
+                limits,
+                seen_fns,
+                seen_closure_fns,
+                visited_closures,
+                queue,
+                total_instances,
+                cancel,
+            )?;
+        }
+        ExprKind::SliceBorrow {
+            place, start, end, ..
+        } => {
+            walk_budget_expr(
+                items,
+                types,
+                thir,
+                owner,
+                subst_args,
+                place,
+                limits,
+                seen_fns,
+                seen_closure_fns,
+                visited_closures,
+                queue,
+                total_instances,
+                cancel,
+            )?;
+            if let Some(s) = start {
+                walk_budget_expr(
+                    items,
+                    types,
+                    thir,
+                    owner,
+                    subst_args,
+                    s,
+                    limits,
+                    seen_fns,
+                    seen_closure_fns,
+                    visited_closures,
+                    queue,
+                    total_instances,
+                    cancel,
+                )?;
+            }
+            if let Some(e) = end {
+                walk_budget_expr(
+                    items,
+                    types,
+                    thir,
+                    owner,
+                    subst_args,
+                    e,
+                    limits,
+                    seen_fns,
+                    seen_closure_fns,
+                    visited_closures,
+                    queue,
+                    total_instances,
+                    cancel,
+                )?;
+            }
+        }
+        ExprKind::IndirectCall { callee: head, args }
+        | ExprKind::ClosureCall {
+            closure: head,
+            args,
+            ..
+        }
+        | ExprKind::DynCall {
+            object: head, args, ..
+        } => {
+            walk_budget_expr(
+                items,
+                types,
+                thir,
+                owner,
+                subst_args,
+                head,
+                limits,
+                seen_fns,
+                seen_closure_fns,
+                visited_closures,
+                queue,
+                total_instances,
+                cancel,
+            )?;
+            for a in args {
+                walk_budget_expr(
+                    items,
+                    types,
+                    thir,
+                    owner,
+                    subst_args,
+                    a,
+                    limits,
+                    seen_fns,
+                    seen_closure_fns,
+                    visited_closures,
+                    queue,
+                    total_instances,
+                    cancel,
+                )?;
+            }
+        }
+        ExprKind::ForeignCall { args, .. }
+        | ExprKind::Intrinsic { args, .. }
+        | ExprKind::Adt { fields: args, .. }
+        | ExprKind::Tuple(args)
+        | ExprKind::Array(args) => {
+            for a in args {
+                walk_budget_expr(
+                    items,
+                    types,
+                    thir,
+                    owner,
+                    subst_args,
+                    a,
+                    limits,
+                    seen_fns,
+                    seen_closure_fns,
+                    visited_closures,
+                    queue,
+                    total_instances,
+                    cancel,
+                )?;
+            }
+        }
+        ExprKind::TaskTryReserve { group, .. } => {
+            if let Some(g) = group {
+                walk_budget_expr(
+                    items,
+                    types,
+                    thir,
+                    owner,
+                    subst_args,
+                    g,
+                    limits,
+                    seen_fns,
+                    seen_closure_fns,
+                    visited_closures,
+                    queue,
+                    total_instances,
+                    cancel,
+                )?;
+            }
+        }
+        ExprKind::Break(_, opt) | ExprKind::Return(opt) => {
+            if let Some(e) = opt {
+                walk_budget_expr(
+                    items,
+                    types,
+                    thir,
+                    owner,
+                    subst_args,
+                    e,
+                    limits,
+                    seen_fns,
+                    seen_closure_fns,
+                    visited_closures,
+                    queue,
+                    total_instances,
+                    cancel,
+                )?;
+            }
+        }
+        ExprKind::Lit(_)
+        | ExprKind::ConstGeneric(_)
+        | ExprKind::StaticUtf(_)
+        | ExprKind::Local(_)
+        | ExprKind::Capture(_)
+        | ExprKind::ForeignRef(_)
+        | ExprKind::ScopeArenaNew { .. }
+        | ExprKind::ScopeArenaReset { .. }
+        | ExprKind::PoolNew
+        | ExprKind::TaskScopeNew
+        | ExprKind::Continue(_)
+        | ExprKind::Trap => {}
+    }
+    Ok(())
+}
+
+fn compute_program_sigs_fp(
+    modules: &[SemanticModuleInput<'_>],
+    items: &Items<'_>,
+    is_ct_flags: &[bool],
+) -> Fingerprint {
+    let mut h = FingerprintBuilder::new();
+    h.update(b"ZIL-SEM-SIGS-V1\0");
+    h.update(&(modules.len() as u64).to_le_bytes());
+    for m in modules {
+        h.update(m.path.as_bytes());
+        h.update(b"\0");
+        h.update(&(m.ast.items.len() as u64).to_le_bytes());
+        for item in &m.ast.items {
+            hash_item_signature(&mut h, item);
+        }
+    }
+    h.update(&(items.fns.len() as u64).to_le_bytes());
+    for (i, fdecl) in items.fns.iter().enumerate() {
+        h.update(fdecl.name.as_bytes());
+        h.update(b"\0");
+        h.update(&[
+            u8::from(is_ct_flags[i]),
+            u8::from(fdecl.opaque_return_bounds.is_some()),
+        ]);
+        if is_ct_flags[i] || fdecl.opaque_return_bounds.is_some() {
+            let printed = zil_syntax::print::print_function(fdecl.ast);
+            h.update(printed.as_bytes());
+            h.update(b"\0");
+        }
+    }
+    h.digest()
+}
+
+fn hash_item_signature(h: &mut FingerprintBuilder, item: &ast::Item) {
+    h.update(&[u8::from(item.public)]);
+    match &item.kind {
+        ast::ItemKind::Function(f) => {
+            h.update(b"F\0");
+            hash_fn_signature(h, f);
+        }
+        ast::ItemKind::Aggregate(agg) => {
+            h.update(b"A\0");
+            h.update(agg.name.as_bytes());
+            h.update(b"\0");
+            for g in &agg.generics {
+                h.update(g.name.as_bytes());
+                h.update(b"\0");
+            }
+            for field in &agg.fields {
+                h.update(field.name.as_bytes());
+                h.update(b":");
+                h.update(zil_syntax::print::print_type(&field.ty).as_bytes());
+                h.update(b"\0");
+            }
+            h.update(&(agg.methods.len() as u64).to_le_bytes());
+            for m in &agg.methods {
+                hash_item_signature(h, m);
+            }
+        }
+        ast::ItemKind::Impl(imp) => {
+            h.update(b"I\0");
+            for g in &imp.generics {
+                h.update(g.name.as_bytes());
+                h.update(b"\0");
+            }
+            if let Some(tr) = &imp.trait_type {
+                h.update(zil_syntax::print::print_type(tr).as_bytes());
+            }
+            h.update(b"\0");
+            h.update(zil_syntax::print::print_type(&imp.target).as_bytes());
+            h.update(b"\0");
+            h.update(&(imp.members.len() as u64).to_le_bytes());
+            for m in &imp.members {
+                hash_item_signature(h, m);
+            }
+        }
+        ast::ItemKind::Import(_)
+        | ast::ItemKind::Enum(_)
+        | ast::ItemKind::Trait(_)
+        | ast::ItemKind::TypeAlias(_)
+        | ast::ItemKind::Const(_)
+        | ast::ItemKind::Extern { .. }
+        | ast::ItemKind::Meta(_) => {
+            h.update(b"O\0");
+            h.update(zil_syntax::print::print_item(item).as_bytes());
+            h.update(b"\0");
+        }
+    }
+}
+
+fn hash_fn_signature(h: &mut FingerprintBuilder, f: &ast::Function) {
+    h.update(f.name.as_bytes());
+    h.update(b"\0");
+    for g in &f.generics {
+        h.update(g.name.as_bytes());
+        h.update(b"\0");
+    }
+    for p in &f.params {
+        h.update(&[u8::from(p.mutable)]);
+        h.update(p.name.as_bytes());
+        h.update(b":");
+        h.update(zil_syntax::print::print_type(&p.ty).as_bytes());
+        h.update(b"\0");
+    }
+    if let Some(rt) = &f.return_type {
+        h.update(zil_syntax::print::print_type(rt).as_bytes());
+    }
+    h.update(b"\0");
+    for wc in &f.where_clause {
+        match &wc.subject {
+            ast::BoundSubject::Type(t) => {
+                h.update(zil_syntax::print::print_type(t).as_bytes());
+            }
+            ast::BoundSubject::Scope(s) => {
+                h.update(s.as_bytes());
+            }
+        }
+        for b in &wc.bounds {
+            h.update(zil_syntax::print::print_type(b).as_bytes());
+            h.update(b"+");
+        }
+        h.update(b"\0");
+    }
+}
+
+fn compute_unique_fn_keys(items: &Items<'_>) -> Vec<Option<String>> {
+    let mut counts: HashMap<&str, usize> = HashMap::with_capacity(items.fns.len());
+    for f in &items.fns {
+        *counts.entry(f.name.as_str()).or_insert(0) += 1;
+    }
+    items
+        .fns
+        .iter()
+        .map(|f| (counts.get(f.name.as_str()).copied() == Some(1)).then(|| f.name.clone()))
+        .collect()
+}
+
+fn compute_fn_ast_fps(modules: &[SemanticModuleInput<'_>], items: &Items<'_>) -> Vec<Fingerprint> {
+    let mut attrs_by_span: HashMap<Span, (bool, &[ast::Attribute])> =
+        HashMap::with_capacity(items.fns.len());
+    for m in modules {
+        for item in &m.ast.items {
+            match &item.kind {
+                ast::ItemKind::Function(f) => {
+                    attrs_by_span.insert(f.span, (item.public, item.attributes.as_slice()));
+                }
+                ast::ItemKind::Aggregate(agg) => {
+                    for mi in &agg.methods {
+                        if let ast::ItemKind::Function(f) = &mi.kind {
+                            attrs_by_span.insert(f.span, (mi.public, mi.attributes.as_slice()));
+                        }
+                    }
+                }
+                ast::ItemKind::Impl(imp) => {
+                    for mi in &imp.members {
+                        if let ast::ItemKind::Function(f) = &mi.kind {
+                            attrs_by_span.insert(f.span, (mi.public, mi.attributes.as_slice()));
+                        }
+                    }
+                }
+                ast::ItemKind::Trait(tr) => {
+                    for mi in &tr.members {
+                        if let ast::ItemKind::Function(f) = &mi.kind {
+                            attrs_by_span.insert(f.span, (mi.public, mi.attributes.as_slice()));
+                        }
+                    }
+                }
+                ast::ItemKind::Import(_)
+                | ast::ItemKind::Enum(_)
+                | ast::ItemKind::TypeAlias(_)
+                | ast::ItemKind::Const(_)
+                | ast::ItemKind::Extern { .. }
+                | ast::ItemKind::Meta(_) => {}
+            }
+        }
+    }
+    items
+        .fns
+        .iter()
+        .map(|fdecl| {
+            let (public, attrs) = attrs_by_span
+                .get(&fdecl.ast.span)
+                .copied()
+                .unwrap_or((false, &[]));
+            observed::compute_fn_runtime_ast_fp(public, attrs, fdecl.ast)
+        })
+        .collect()
+}
+
+fn compute_fn_text_fps(modules: &[SemanticModuleInput<'_>], items: &Items<'_>) -> Vec<Fingerprint> {
+    let texts: HashMap<FileId, &str> = modules.iter().map(|m| (m.file_id, m.text)).collect();
+    items
+        .fns
+        .iter()
+        .map(|fdecl| {
+            let sp = fdecl.ast.span;
+            let mut h = FingerprintBuilder::new();
+            h.update(b"ZIL-FN-TEXT-V1\0");
+            if let Some(txt) = texts.get(&sp.file)
+                && let Some(slice) = txt.get(sp.start..sp.end)
+            {
+                h.update(slice.as_bytes());
+            } else {
+                h.update(&(sp.start as u64).to_le_bytes());
+                h.update(&(sp.end as u64).to_le_bytes());
+            }
+            h.digest()
+        })
+        .collect()
+}
+
+fn fnv1a_32(s: &str) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in s.as_bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+fn best_tightest_across<'a, T>(
+    top: Option<&'a [T]>,
+    frags: &[&'a FnSemanticFragment],
+    frag_slice: impl Fn(&'a FnSemanticFragment) -> &'a [T],
+    get_span: impl Fn(&T) -> Span,
+    offset: usize,
+) -> Option<&'a T> {
+    let check_slice = |best: &mut Option<(usize, &'a T)>, slice: &'a [T], inclusive: bool| {
+        for item in slice {
+            let sp = get_span(item);
+            let hit = if inclusive {
+                !is_empty_span(sp) && span_contains_inclusive(sp, offset)
+            } else {
+                span_contains(sp, offset)
+            };
+            if hit {
+                let len = span_len(sp);
+                if best.is_none_or(|(b, _)| len < b) {
+                    *best = Some((len, item));
+                }
+            }
+        }
+    };
+    let mut best: Option<(usize, &'a T)> = None;
+    if let Some(t) = top {
+        check_slice(&mut best, t, false);
+    }
+    for f in frags {
+        check_slice(&mut best, frag_slice(f), false);
+    }
+    if best.is_some() {
+        return best.map(|(_, item)| item);
+    }
+    if let Some(t) = top {
+        check_slice(&mut best, t, true);
+    }
+    for f in frags {
+        check_slice(&mut best, frag_slice(f), true);
+    }
+    best.map(|(_, item)| item)
+}
+
 struct IndexBuilder<'a, 'm> {
     modules: &'a [SemanticModuleInput<'m>],
     file_texts: HashMap<FileId, &'m str>,
@@ -517,6 +2106,14 @@ struct IndexBuilder<'a, 'm> {
     items: &'a Items<'a>,
     types: &'a Types,
     thir_fns: &'a [Option<Rc<ThirFn>>],
+    fn_keys: Vec<Option<String>>,
+    fn_ast_fps: Vec<Fingerprint>,
+    fn_text_fps: Vec<Fingerprint>,
+    fn_had_error: Vec<bool>,
+    reused_frags: Vec<Option<Arc<FnSemanticFragment>>>,
+    active_frag: Option<FnSemanticFragment>,
+    top_id_counts: HashMap<(String, SymbolKind, String), u64>,
+    fn_parent_gmap: HashMap<Span, HashMap<String, SymbolId>>,
     index: SemanticIndex,
     /// Lookup tables from internal typeck IDs to canonical SymbolIds.
     mod_symbols: Vec<SymbolId>,
@@ -540,11 +2137,18 @@ struct IndexBuilder<'a, 'm> {
 }
 
 impl<'a, 'm> IndexBuilder<'a, 'm> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         modules: &'a [SemanticModuleInput<'m>],
         items: &'a Items<'a>,
         types: &'a Types,
         thir_fns: &'a [Option<Rc<ThirFn>>],
+        program_sigs_fp: Fingerprint,
+        fn_keys: Vec<Option<String>>,
+        fn_ast_fps: Vec<Fingerprint>,
+        fn_text_fps: Vec<Fingerprint>,
+        fn_had_error: Vec<bool>,
+        reused_frags: Vec<Option<Arc<FnSemanticFragment>>>,
     ) -> Self {
         let mut file_texts = HashMap::with_capacity(modules.len());
         let mut file_name_spans = HashMap::with_capacity(modules.len());
@@ -562,7 +2166,18 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             items,
             types,
             thir_fns,
-            index: SemanticIndex::default(),
+            fn_keys,
+            fn_ast_fps,
+            fn_text_fps,
+            fn_had_error,
+            reused_frags,
+            active_frag: None,
+            top_id_counts: HashMap::new(),
+            fn_parent_gmap: HashMap::new(),
+            index: SemanticIndex {
+                program_sigs_fp,
+                ..SemanticIndex::default()
+            },
             mod_symbols: Vec::new(),
             fn_symbols: Vec::new(),
             adt_symbols: Vec::new(),
@@ -669,23 +2284,63 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
         }
     }
 
+    /// Allocates a deterministic, span-independent top-level [`SymbolId`] so
+    /// reused [`FnSemanticFragment`]s remain valid when declarations move in source files.
+    fn next_top_symbol_id(
+        &mut self,
+        module_path: String,
+        kind: SymbolKind,
+        qualified_name: String,
+    ) -> SymbolId {
+        let key = (module_path.clone(), kind, qualified_name.clone());
+        let slot = self.top_id_counts.entry(key).or_insert(0);
+        let disambiguator = *slot;
+        *slot += 1;
+        SymbolId {
+            module_path,
+            kind,
+            qualified_name,
+            disambiguator,
+        }
+    }
+
+    fn lookup_symbol(&self, id: &SymbolId) -> Option<&SymbolRecord> {
+        self.index.top_symbols.get(id).or_else(|| {
+            self.active_frag
+                .as_ref()
+                .and_then(|f| f.local_symbols.get(id))
+        })
+    }
+
     fn register_symbol(&mut self, record: SymbolRecord, register_decl_span: bool) {
+        if let Some(frag) = &mut self.active_frag {
+            if register_decl_span && !is_empty_span(record.location.selection_span) {
+                frag.decls
+                    .push((record.location.selection_span, record.id.clone()));
+            }
+            frag.local_symbols.insert(record.id.clone(), record);
+            return;
+        }
         if register_decl_span && !is_empty_span(record.location.selection_span) {
             self.index
-                .decls_by_file
+                .top_decls_by_file
                 .entry(record.location.file)
                 .or_default()
                 .push((record.location.selection_span, record.id.clone()));
         }
-        self.index.symbols.insert(record.id.clone(), record);
+        self.index.top_symbols.insert(record.id.clone(), record);
     }
 
     fn add_ref(&mut self, entry: ReferenceEntry) {
         if is_empty_span(entry.origin_span) {
             return;
         }
+        if let Some(frag) = &mut self.active_frag {
+            frag.refs.push(entry);
+            return;
+        }
         self.index
-            .refs_by_file
+            .top_refs_by_file
             .entry(entry.origin_span.file)
             .or_default()
             .push(entry);
@@ -695,11 +2350,9 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
         if is_empty_span(entry.span) {
             return;
         }
-        self.index
-            .types_by_file
-            .entry(entry.span.file)
-            .or_default()
-            .push(entry);
+        if let Some(frag) = &mut self.active_frag {
+            frag.types.push(entry);
+        }
     }
 
     fn collect_all_declarations(
@@ -1036,20 +2689,15 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             } else {
                 bare.clone()
             };
-            let id = SymbolId {
-                module_path: mod_path,
-                kind: if is_method {
+            let id = self.next_top_symbol_id(
+                mod_path,
+                if is_method {
                     SymbolKind::Method
                 } else {
                     SymbolKind::Function
                 },
-                qualified_name: qname,
-                disambiguator: if is_method {
-                    fdecl.ast.span.start as u64
-                } else {
-                    0
-                },
-            };
+                qname,
+            );
             let sel = self.decl_span(fdecl.ast.span);
             let sig = format_fn_signature(self.items, self.types, fdecl, None);
             let fn_ty = format_fn_type(self.items, self.types, fdecl, None);
@@ -1075,12 +2723,11 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
         // 6. Foreign functions
         for fgn in &self.items.foreigns {
             let bare = bare_name(&fgn.name).to_owned();
-            let id = SymbolId {
-                module_path: String::new(),
-                kind: SymbolKind::ForeignFunction,
-                qualified_name: fgn.name.clone(),
-                disambiguator: 0,
-            };
+            let id = self.next_top_symbol_id(
+                String::new(),
+                SymbolKind::ForeignFunction,
+                fgn.name.clone(),
+            );
             let sel = self.decl_span(fgn.span);
             let pstrs: Vec<String> = fgn
                 .params
@@ -1110,7 +2757,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
         }
 
         // 7. Consts & Type aliases (from AST items so spans are exact)
-        for (i, c) in self.items.consts.iter().enumerate() {
+        for c in &self.items.consts {
             let mod_path = self.mod_path(c.module);
             let bare = bare_name(&c.name).to_owned();
             let span = self
@@ -1120,12 +2767,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             let ty_str =
                 c.ty.map(|t| format_ty(self.items, self.types, t, &[]))
                     .unwrap_or_else(|| "<unknown>".to_owned());
-            let id = SymbolId {
-                module_path: mod_path,
-                kind: SymbolKind::Const,
-                qualified_name: bare.clone(),
-                disambiguator: i as u64,
-            };
+            let id = self.next_top_symbol_id(mod_path, SymbolKind::Const, bare.clone());
             self.register_symbol(
                 SymbolRecord {
                     id: id.clone(),
@@ -1158,12 +2800,11 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         .and_then(|ms| ms.type_aliases.get(alias_ord as usize))
                         .map(|(_, t)| format_ty(self.items, self.types, *t, &[]))
                         .unwrap_or_else(|| ta.name.clone());
-                    let id = SymbolId {
-                        module_path: mod_path.clone(),
-                        kind: SymbolKind::TypeAlias,
-                        qualified_name: ta.name.clone(),
-                        disambiguator: 0,
-                    };
+                    let id = self.next_top_symbol_id(
+                        mod_path.clone(),
+                        SymbolKind::TypeAlias,
+                        ta.name.clone(),
+                    );
                     let sel = self.decl_span(item.span);
                     self.register_symbol(
                         SymbolRecord {
@@ -1202,34 +2843,87 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
         None
     }
 
-    fn collect_all_references(
+    /// Indexes module-level AST items (imports, structs, enums, traits, impl headers,
+    /// type aliases, consts, externs) WITHOUT walking function/method bodies.
+    fn collect_top_references(
         &mut self,
         cancel: Option<&CancellationToken>,
     ) -> Result<(), Vec<Diagnostic>> {
-        // 1. Walk AST items per module for imports and type annotations.
         for (mod_idx, m) in self.modules.iter().enumerate() {
             check_cancel(cancel)?;
             let midx = ModIdx(mod_idx as u32);
+            let mut impl_ord = 0usize;
             for item in &m.ast.items {
-                self.index_ast_item(midx, item);
+                self.index_top_ast_item(midx, item, &mut impl_ord);
             }
         }
-
-        // 2. Walk every function's THIR (and AST bindings/annotations) for
-        //    locals, params, captures, fields, calls, methods, ADTs, and expr types.
-        for (i, fdecl) in self.items.fns.iter().enumerate() {
-            check_cancel(cancel)?;
-            let fref = FnRef(i as u32);
-            let Some(thir) = self.thir_fns.get(i).and_then(|o| o.as_deref()) else {
-                continue;
-            };
-            self.index_thir_function(fref, fdecl, thir);
-        }
-
         Ok(())
     }
 
-    fn index_ast_item(&mut self, midx: ModIdx, item: &ast::Item) {
+    /// Populates per-function [`FnSemanticFragment`]s in O(dirty functions):
+    /// unchanged functions reuse their `Arc<FnSemanticFragment>` directly (zero
+    /// AST/THIR traversal), while freshly inferred functions build new fragments.
+    fn collect_fn_fragments(
+        &mut self,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<(), Vec<Diagnostic>> {
+        let fn_count = self.items.fns.len();
+        for i in 0..fn_count {
+            check_cancel(cancel)?;
+            let fdecl = &self.items.fns[i];
+            let frag_key = self.fn_keys[i]
+                .clone()
+                .unwrap_or_else(|| format!("{}#dup{i}", fdecl.name));
+            if let Some(reused) = self.reused_frags[i].take() {
+                self.index.reused_fn_fragments += 1;
+                self.index
+                    .fn_fragments_by_file
+                    .entry(reused.file_id)
+                    .or_default()
+                    .push(Arc::clone(&reused));
+                self.index.fn_fragments.insert(frag_key, reused);
+                continue;
+            }
+
+            let mut frag = FnSemanticFragment::new(
+                fdecl.ast.span.file,
+                fdecl.ast.span,
+                self.fn_ast_fps[i],
+                self.fn_text_fps[i],
+                self.fn_had_error[i],
+            );
+            self.active_frag = Some(frag);
+
+            let mut gmap = self
+                .fn_parent_gmap
+                .get(&fdecl.ast.span)
+                .cloned()
+                .unwrap_or_default();
+            let extra =
+                self.register_generic_params(fdecl.module, &fdecl.name, &fdecl.ast.generics, true);
+            gmap.extend(extra);
+            self.index_fn_ast_types(fdecl.module, fdecl.ast, &gmap);
+
+            if let Some(thir) = self.thir_fns.get(i).and_then(|o| o.as_deref()) {
+                let fref = FnRef(i as u32);
+                self.index_thir_function(fref, fdecl, thir);
+            }
+
+            frag = self.active_frag.take().expect("active_frag set above");
+            frag.finalize();
+            let arc = Arc::new(frag);
+            self.index.rebuilt_fn_fragments += 1;
+            self.index
+                .fn_fragments_by_file
+                .entry(arc.file_id)
+                .or_default()
+                .push(Arc::clone(&arc));
+            self.index.fn_fragments.insert(frag_key, arc);
+        }
+        Ok(())
+    }
+
+    fn index_top_ast_item(&mut self, midx: ModIdx, item: &ast::Item, impl_ord: &mut usize) {
         match &item.kind {
             ast::ItemKind::Import(imp) => {
                 let alias = imp
@@ -1283,30 +2977,24 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     }
                 }
             }
-            ast::ItemKind::Function(f) => {
-                let gmap = self.register_generic_params(midx, &f.name, &f.generics);
-                self.index_fn_ast_types(midx, f, &gmap);
+            ast::ItemKind::Function(_) => {
+                // Indexed per-function inside `collect_fn_fragments`.
             }
             ast::ItemKind::Aggregate(agg) => {
-                let gmap = self.register_generic_params(midx, &agg.name, &agg.generics);
+                let gmap = self.register_generic_params(midx, &agg.name, &agg.generics, false);
                 for field in &agg.fields {
                     self.index_type_ref(midx, &field.ty, &gmap);
                 }
-                for method_item in &agg.methods {
-                    if let ast::ItemKind::Function(mf) = &method_item.kind {
-                        let mut mgmap = gmap.clone();
-                        let extra = self.register_generic_params(
-                            midx,
-                            &format!("{}::{}", agg.name, mf.name),
-                            &mf.generics,
-                        );
-                        mgmap.extend(extra);
-                        self.index_fn_ast_types(midx, mf, &mgmap);
+                if !gmap.is_empty() {
+                    for method_item in &agg.methods {
+                        if let ast::ItemKind::Function(mf) = &method_item.kind {
+                            self.fn_parent_gmap.insert(mf.span, gmap.clone());
+                        }
                     }
                 }
             }
             ast::ItemKind::Enum(en) => {
-                let gmap = self.register_generic_params(midx, &en.name, &en.generics);
+                let gmap = self.register_generic_params(midx, &en.name, &en.generics, false);
                 for v in &en.variants {
                     match &v.fields {
                         ast::VariantFields::Unit => {}
@@ -1324,7 +3012,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 }
             }
             ast::ItemKind::Trait(tr) => {
-                let gmap = self.register_generic_params(midx, &tr.name, &tr.generics);
+                let gmap = self.register_generic_params(midx, &tr.name, &tr.generics, false);
                 for b in &tr.bounds {
                     self.index_type_ref(midx, b, &gmap);
                 }
@@ -1335,6 +3023,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                             midx,
                             &format!("{}::{}", tr.name, mf.name),
                             &mf.generics,
+                            false,
                         );
                         mgmap.extend(extra);
                         self.index_fn_ast_types(midx, mf, &mgmap);
@@ -1342,11 +3031,9 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 }
             }
             ast::ItemKind::Impl(imp) => {
-                let gmap = self.register_generic_params(
-                    midx,
-                    &format!("impl@{}", item.span.start),
-                    &imp.generics,
-                );
+                let owner = format!("impl#{impl_ord}");
+                *impl_ord += 1;
+                let gmap = self.register_generic_params(midx, &owner, &imp.generics, false);
                 if let Some(tr_ty) = &imp.trait_type {
                     self.index_type_ref(midx, tr_ty, &gmap);
                 }
@@ -1359,21 +3046,16 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         self.index_type_ref(midx, b, &gmap);
                     }
                 }
-                for member in &imp.members {
-                    if let ast::ItemKind::Function(mf) = &member.kind {
-                        let mut mgmap = gmap.clone();
-                        let extra = self.register_generic_params(
-                            midx,
-                            &format!("impl@{}::{}", item.span.start, mf.name),
-                            &mf.generics,
-                        );
-                        mgmap.extend(extra);
-                        self.index_fn_ast_types(midx, mf, &mgmap);
+                if !gmap.is_empty() {
+                    for member in &imp.members {
+                        if let ast::ItemKind::Function(mf) = &member.kind {
+                            self.fn_parent_gmap.insert(mf.span, gmap.clone());
+                        }
                     }
                 }
             }
             ast::ItemKind::TypeAlias(ta) => {
-                let gmap = self.register_generic_params(midx, &ta.name, &ta.generics);
+                let gmap = self.register_generic_params(midx, &ta.name, &ta.generics, false);
                 for b in &ta.bounds {
                     self.index_type_ref(midx, b, &gmap);
                 }
@@ -1400,15 +3082,22 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
         midx: ModIdx,
         owner: &str,
         generics: &[ast::GenericParam],
+        in_fragment: bool,
     ) -> HashMap<String, SymbolId> {
         let mod_path = self.mod_path(midx);
+        let owner_hash = fnv1a_32(owner) as u64;
         let mut out = HashMap::new();
-        for g in generics {
-            let id = SymbolId {
-                module_path: mod_path.clone(),
-                kind: SymbolKind::GenericParam,
-                qualified_name: format!("{owner}::{}", g.name),
-                disambiguator: g.span.start as u64,
+        for (gi, g) in generics.iter().enumerate() {
+            let qname = format!("{owner}::{}", g.name);
+            let id = if in_fragment {
+                SymbolId {
+                    module_path: mod_path.clone(),
+                    kind: SymbolKind::GenericParam,
+                    qualified_name: qname,
+                    disambiguator: (owner_hash << 32) | ((gi as u64) + 1),
+                }
+            } else {
+                self.next_top_symbol_id(mod_path.clone(), SymbolKind::GenericParam, qname)
             };
             let sel = self.decl_span(g.span);
             self.register_symbol(
@@ -1810,9 +3499,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     let last = path.last().map(String::as_str).unwrap_or("");
                     let span = seg_spans.last().copied().unwrap_or(ty_ref.span);
                     let ty_str = self
-                        .index
-                        .symbols
-                        .get(&target_sym)
+                        .lookup_symbol(&target_sym)
                         .map(|s| s.ty.clone())
                         .unwrap_or_else(|| last.to_owned());
                     self.add_ref(ReferenceEntry {
@@ -1898,6 +3585,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
     fn index_thir_function(&mut self, fref: FnRef, fdecl: &FnDecl<'a>, thir: &ThirFn) {
         let mod_path = self.mod_path(fdecl.module);
         let fn_owner = format!("fn {}", fdecl.name);
+        let fn_hash = fnv1a_32(&fdecl.name) as u64;
 
         // Register parameters & locals with unique disambiguators so shadowed bindings
         // in nested blocks always have distinct SymbolIds and distinct types.
@@ -1925,7 +3613,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     SymbolKind::Local
                 },
                 qualified_name: format!("{}::{}", fdecl.name, info.name),
-                disambiguator: ((fref.0 as u64) << 32) | ((i as u64) + 1),
+                disambiguator: (fn_hash << 32) | ((i as u64) + 1),
             };
             let sel = self.decl_span(info.span);
             let label = if is_param {
@@ -1984,7 +3672,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         instantiation: None,
                         is_error: ty_contains_error(self.types, pat.ty),
                     });
-                    if let Some(rec) = self.index.symbols.get(sym_id).cloned()
+                    if let Some(rec) = self.lookup_symbol(sym_id).cloned()
                         && pat.span != rec.location.selection_span
                     {
                         self.add_ref(ReferenceEntry {
@@ -2067,6 +3755,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
         }
     }
 
+    #[allow(clippy::only_used_in_recursion)]
     fn index_thir_expr(
         &mut self,
         fref: FnRef,
@@ -2102,9 +3791,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             ExprKind::Capture(idx) => {
                 if let Some(Some(sym_id)) = capture_symbols.get(*idx as usize) {
                     let display_ty = self
-                        .index
-                        .symbols
-                        .get(sym_id)
+                        .lookup_symbol(sym_id)
                         .map(|s| s.ty.clone())
                         .unwrap_or(ty_str);
                     self.add_ref(ReferenceEntry {
@@ -2263,7 +3950,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                             param_names: all_names,
                             type_args: all_args,
                         });
-                    let sig = self.index.symbols.get(&sym_id).map(|s| s.label.clone());
+                    let sig = self.lookup_symbol(&sym_id).map(|s| s.label.clone());
                     self.add_ref(ReferenceEntry {
                         origin_span: origin,
                         target: sym_id,
@@ -2280,7 +3967,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 }
                 if let Some(sym_id) = self.foreign_symbols.get(callee.0 as usize).cloned() {
                     let (origin, _) = self.call_target_and_qualifier(expr.span);
-                    let sig = self.index.symbols.get(&sym_id).map(|s| s.label.clone());
+                    let sig = self.lookup_symbol(&sym_id).map(|s| s.label.clone());
                     self.add_ref(ReferenceEntry {
                         origin_span: origin,
                         target: sym_id,
@@ -2294,7 +3981,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             ExprKind::ForeignRef(callee) => {
                 if let Some(sym_id) = self.foreign_symbols.get(callee.0 as usize).cloned() {
                     let (origin, _) = self.expr_head_target_and_qualifier(expr.span);
-                    let sig = self.index.symbols.get(&sym_id).map(|s| s.label.clone());
+                    let sig = self.lookup_symbol(&sym_id).map(|s| s.label.clone());
                     self.add_ref(ReferenceEntry {
                         origin_span: origin,
                         target: sym_id,
@@ -2407,6 +4094,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 }
                 if let Some(cl) = thir.closures.get(id.0 as usize) {
                     let mod_path = self.mod_path(fdecl.module);
+                    let fn_hash = fnv1a_32(&fdecl.name) as u64;
                     let mut cl_locals = Vec::with_capacity(cl.locals.len());
                     for (ci, info) in cl.locals.iter().enumerate() {
                         if info.name.is_empty()
@@ -2429,8 +4117,8 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                                 "{}::closure{}::{}",
                                 fdecl.name, id.0, info.name
                             ),
-                            disambiguator: ((fref.0 as u64) << 40)
-                                | ((id.0 as u64) << 20)
+                            disambiguator: (fn_hash << 32)
+                                | (((id.0 as u64) + 1) << 16)
                                 | ((ci as u64) + 1),
                         };
                         let sel = self.decl_span(info.span);
@@ -2698,9 +4386,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             && let Some((last_span, _)) = segs.last().copied()
         {
             let ty_str = self
-                .index
-                .symbols
-                .get(&sym_id)
+                .lookup_symbol(&sym_id)
                 .map(|s| s.ty.clone())
                 .unwrap_or_else(|| callee_decl.name.clone());
             self.add_ref(ReferenceEntry {
@@ -2715,15 +4401,15 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
     }
 
     fn finish(mut self) -> SemanticIndex {
-        for v in self.index.decls_by_file.values_mut() {
+        for v in self.index.top_decls_by_file.values_mut() {
             v.sort_by_key(|(sp, _)| (sp.start, sp.end));
             v.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
         }
-        for v in self.index.refs_by_file.values_mut() {
+        for v in self.index.top_refs_by_file.values_mut() {
             v.sort_by_key(|r| (r.origin_span.start, r.origin_span.end));
         }
-        for v in self.index.types_by_file.values_mut() {
-            v.sort_by_key(|t| (t.span.start, t.span.end));
+        for v in self.index.fn_fragments_by_file.values_mut() {
+            v.sort_by_key(|f| (f.fn_span.start, f.fn_span.end));
         }
         self.index
     }
@@ -3227,31 +4913,4 @@ fn span_contains(sp: Span, offset: usize) -> bool {
 
 fn span_contains_inclusive(sp: Span, offset: usize) -> bool {
     sp.start <= offset && offset <= sp.end
-}
-
-fn find_tightest<T>(items: &[T], get_span: impl Fn(&T) -> Span, offset: usize) -> Option<&T> {
-    let mut best: Option<(usize, &T)> = None;
-    for item in items {
-        let sp = get_span(item);
-        if span_contains(sp, offset) {
-            let len = span_len(sp);
-            if best.is_none_or(|(b, _)| len < b) {
-                best = Some((len, item));
-            }
-        }
-    }
-    if best.is_some() {
-        return best.map(|(_, item)| item);
-    }
-    // Fallback for cursor placed immediately after the last character of an identifier.
-    for item in items {
-        let sp = get_span(item);
-        if !is_empty_span(sp) && span_contains_inclusive(sp, offset) {
-            let len = span_len(sp);
-            if best.is_none_or(|(b, _)| len < b) {
-                best = Some((len, item));
-            }
-        }
-    }
-    best.map(|(_, item)| item)
 }

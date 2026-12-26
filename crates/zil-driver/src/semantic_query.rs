@@ -29,7 +29,9 @@ pub use zil_typeck::semantic_index::{
     SymbolRecord, TypeQueryResult,
 };
 
-use crate::input_view::{InputConsistencyError, RecordedInputView, RecordedObservations};
+use crate::input_view::{
+    CacheReuseCheck, InputConsistencyError, RecordedInputView, RecordedObservations,
+};
 use crate::semantic_cache::semantic_config_fingerprint;
 use crate::{
     CompilationSession, CompileOptions, DiagnosticOutcome, FrontendResult, InputError, InputView,
@@ -121,6 +123,41 @@ impl SemanticQueryStats {
         self.typeck_runs += other.typeck_runs;
         self.index_builds += other.index_builds;
         self.cache_hits += other.cache_hits;
+        self.verify_runs += other.verify_runs;
+    }
+}
+
+/// Truthful compiler-internal frontend execution telemetry covering both
+/// `diagnose` and `semantic_query_snapshot` (E7.6).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionFrontendStats {
+    /// Plain parses executed without `SyntaxNameSpans`.
+    pub parse_plain_runs: usize,
+    /// Parses executed with `SyntaxNameSpans`.
+    pub parse_name_span_runs: usize,
+    /// Exact count of ordinary `infer_fn` executions during lowering.
+    pub fn_infer_runs: usize,
+    /// Exact count of tolerant `infer_fn_tolerant` executions during direct query builds.
+    pub tolerant_fn_infer_runs: usize,
+    /// Number of `SemanticIndex` constructions / incremental updates executed.
+    pub index_builds: usize,
+    /// Number of functions whose `FnSemanticFragment` was reused without rebuilding.
+    pub index_reused_fns: usize,
+    /// Number of functions whose `FnSemanticFragment` was newly built.
+    pub index_rebuilt_fns: usize,
+    /// Number of independent Layer-1 `zil-check` verifications executed.
+    pub verify_runs: usize,
+}
+
+impl SessionFrontendStats {
+    pub(crate) fn add_assign(&mut self, other: Self) {
+        self.parse_plain_runs += other.parse_plain_runs;
+        self.parse_name_span_runs += other.parse_name_span_runs;
+        self.fn_infer_runs += other.fn_infer_runs;
+        self.tolerant_fn_infer_runs += other.tolerant_fn_infer_runs;
+        self.index_builds += other.index_builds;
+        self.index_reused_fns += other.index_reused_fns;
+        self.index_rebuilt_fns += other.index_rebuilt_fns;
         self.verify_runs += other.verify_runs;
     }
 }
@@ -236,6 +273,34 @@ fn classify_non_committable(
     }
 }
 
+fn refresh_snapshot_metadata(
+    snap: &SemanticQuerySnapshot,
+    revision: u64,
+    updated_versions: Option<&BTreeMap<PathBuf, Option<i32>>>,
+) -> Arc<SemanticQuerySnapshot> {
+    let mut sources = snap.sources.clone();
+    if let Some(updated) = updated_versions {
+        for src in sources.values_mut() {
+            if let Some(ver) = updated.get(&src.path) {
+                src.version = *ver;
+            }
+        }
+    }
+    let snap_fp =
+        compute_diagnosis_snapshot_fp(&snap.entry, revision, &sources, &snap.probed_missing_paths);
+    Arc::new(SemanticQuerySnapshot {
+        entry: snap.entry.clone(),
+        revision,
+        snapshot_fingerprint: snap_fp,
+        status: snap.status,
+        sources,
+        probed_missing_paths: snap.probed_missing_paths.clone(),
+        diagnostics: snap.diagnostics.clone(),
+        path_to_file: snap.path_to_file.clone(),
+        index: Arc::clone(&snap.index),
+    })
+}
+
 impl CompilationSession {
     /// Returns execution counters recorded by the most recent
     /// [`Self::semantic_query_snapshot`] call (E7.5).
@@ -249,6 +314,52 @@ impl CompilationSession {
         self.semantic_query_totals
     }
 
+    /// Returns truthful frontend execution telemetry for the most recent
+    /// `diagnose` or `semantic_query_snapshot` call (E7.6).
+    pub fn last_frontend_stats(&self) -> SessionFrontendStats {
+        self.last_frontend_stats
+    }
+
+    /// Returns cumulative truthful frontend execution telemetry across this session.
+    pub fn session_frontend_totals(&self) -> SessionFrontendStats {
+        self.session_frontend_totals
+    }
+
+    /// Evicts any cached semantic query snapshots for `(canon_entry, options)`
+    /// across both `verify = false` and `verify = true` (E7.7: ensures a confirmed
+    /// `ResourceLimit` in `diagnose` is never masked by a stale cached snapshot).
+    pub(crate) fn evict_semantic_query_for_entry(
+        &mut self,
+        canon_entry: &Path,
+        options: &CompileOptions,
+    ) {
+        let fast_fp = semantic_config_fingerprint(options, false);
+        let verified_fp = semantic_config_fingerprint(options, true);
+        self.semantic_query_cache.retain(|c| {
+            !(c.entry == canon_entry && (c.options_fp == fast_fp || c.options_fp == verified_fp))
+        });
+    }
+
+    /// Returns the most recent cached [`SemanticIndex`] for `(canon_entry, options)`
+    /// (ignoring the `verify` flag since both modes share the same typecheck index)
+    /// so incremental `diagnose` and partial queries can reuse unchanged
+    /// `FnSemanticFragment`s (E7.6).
+    pub(crate) fn latest_semantic_index_for_entry(
+        &self,
+        canon_entry: &Path,
+        options: &CompileOptions,
+    ) -> Option<Arc<SemanticIndex>> {
+        let fast_fp = semantic_config_fingerprint(options, false);
+        let verified_fp = semantic_config_fingerprint(options, true);
+        self.semantic_query_cache
+            .iter()
+            .rev()
+            .find(|c| {
+                c.entry == canon_entry && (c.options_fp == fast_fp || c.options_fp == verified_fp)
+            })
+            .map(|c| Arc::clone(&c.snapshot.index))
+    }
+
     /// Builds or incrementally reuses an opt-in [`SemanticQuerySnapshot`] over
     /// an immutable [`InputView`] snapshot (E7).
     ///
@@ -256,6 +367,9 @@ impl CompilationSession {
     ///   [`Self::diagnose`]) with zero re-parse/re-typecheck when every observed
     ///   path, canonicalization, directory, and file fingerprint still matches
     ///   `input` AND the full semantic configuration identity matches.
+    /// - When source contents are identical and only buffer version numbers changed,
+    ///   updates snapshot revision/version metadata while reusing `Arc<SemanticIndex>`
+    ///   with zero re-parse or re-typecheck.
     /// - Tolerates recoverable parse and type errors (`SemanticQueryStatus::PartialWithErrors`)
     ///   while keeping cancellation, resource limits, and I/O errors strictly non-committable.
     /// - Never mutates or populates caches on cancelled or non-committable outcomes.
@@ -266,10 +380,73 @@ impl CompilationSession {
         options: &SemanticQueryOptions,
     ) -> SemanticQueryOutcome {
         let mut stats = SemanticQueryStats::default();
-        let outcome = self.semantic_query_snapshot_inner(entry, input, options, &mut stats);
+        let mut fe_stats = SessionFrontendStats::default();
+        let outcome =
+            self.semantic_query_snapshot_inner(entry, input, options, &mut stats, &mut fe_stats);
         self.last_semantic_query_stats = stats;
         self.semantic_query_totals.add_assign(stats);
+        self.last_frontend_stats = fe_stats;
+        self.session_frontend_totals.add_assign(fe_stats);
         outcome
+    }
+
+    fn try_reuse_cached_query(
+        &mut self,
+        pos: usize,
+        input: &dyn InputView,
+        revision: u64,
+        cancel: &zil_base::CancellationToken,
+        stats: &mut SemanticQueryStats,
+    ) -> Option<SemanticQueryOutcome> {
+        let check = self.semantic_query_cache[pos]
+            .observations
+            .verify_for_cache_reuse_with_cancel(input, Some(cancel));
+        if cancel.is_cancelled() {
+            return Some(SemanticQueryOutcome::Cancelled);
+        }
+        match check {
+            Ok(CacheReuseCheck::Cancelled) => Some(SemanticQueryOutcome::Cancelled),
+            Ok(CacheReuseCheck::Exact) => {
+                if let Some(mut hit) = self.semantic_query_cache.remove(pos) {
+                    let out = if hit.snapshot.revision == revision {
+                        Arc::clone(&hit.snapshot)
+                    } else {
+                        let updated = refresh_snapshot_metadata(&hit.snapshot, revision, None);
+                        hit.snapshot = Arc::clone(&updated);
+                        updated
+                    };
+                    self.semantic_query_cache.push_back(hit);
+                    stats.cache_hits += 1;
+                    return Some(SemanticQueryOutcome::Ready {
+                        snapshot: out,
+                        reused: true,
+                    });
+                }
+                None
+            }
+            Ok(CacheReuseCheck::ContentMatchVersions(updated_versions)) => {
+                if let Some(mut hit) = self.semantic_query_cache.remove(pos) {
+                    let updated =
+                        refresh_snapshot_metadata(&hit.snapshot, revision, Some(&updated_versions));
+                    hit.observations = hit.observations.with_updated_versions(&updated_versions);
+                    hit.snapshot = Arc::clone(&updated);
+                    self.semantic_query_cache.push_back(hit);
+                    stats.cache_hits += 1;
+                    return Some(SemanticQueryOutcome::Ready {
+                        snapshot: updated,
+                        reused: true,
+                    });
+                }
+                None
+            }
+            Err(InputConsistencyError::Io(path, msg)) => {
+                Some(SemanticQueryOutcome::NonCommittable {
+                    outcome: DiagnosticOutcome::InternalError,
+                    diagnostics: vec![InputConsistencyError::Io(path, msg).into_diagnostic()],
+                })
+            }
+            Err(InputConsistencyError::Drift(_)) => None,
+        }
     }
 
     fn semantic_query_snapshot_inner(
@@ -278,6 +455,7 @@ impl CompilationSession {
         input: &dyn InputView,
         options: &SemanticQueryOptions,
         stats: &mut SemanticQueryStats,
+        fe_stats: &mut SessionFrontendStats,
     ) -> SemanticQueryOutcome {
         const MAX_DRIFT_RETRIES: usize = 2;
 
@@ -300,59 +478,34 @@ impl CompilationSession {
                 .semantic_query_cache
                 .iter()
                 .position(|c| c.entry == canon_entry_hint && c.options_fp == options_fp)
+            && let Some(outcome) = self.try_reuse_cached_query(
+                pos,
+                input,
+                revision,
+                &options.compile.cancellation,
+                stats,
+            )
         {
-            let obs_ok = self.semantic_query_cache[pos]
-                .observations
-                .verify_against_with_cancel(input, Some(&options.compile.cancellation));
-            if options.compile.cancellation.is_cancelled() {
-                return SemanticQueryOutcome::Cancelled;
-            }
-            match obs_ok {
-                Ok(false) => {
-                    return SemanticQueryOutcome::Cancelled;
-                }
-                Ok(true) => {
-                    if let Some(mut hit) = self.semantic_query_cache.remove(pos) {
-                        let out = if hit.snapshot.revision == revision {
-                            Arc::clone(&hit.snapshot)
-                        } else {
-                            let snap_fp = compute_diagnosis_snapshot_fp(
-                                &hit.snapshot.entry,
-                                revision,
-                                &hit.snapshot.sources,
-                                &hit.snapshot.probed_missing_paths,
-                            );
-                            let updated = Arc::new(SemanticQuerySnapshot {
-                                entry: hit.snapshot.entry.clone(),
-                                revision,
-                                snapshot_fingerprint: snap_fp,
-                                status: hit.snapshot.status,
-                                sources: hit.snapshot.sources.clone(),
-                                probed_missing_paths: hit.snapshot.probed_missing_paths.clone(),
-                                diagnostics: hit.snapshot.diagnostics.clone(),
-                                path_to_file: hit.snapshot.path_to_file.clone(),
-                                index: Arc::clone(&hit.snapshot.index),
-                            });
-                            hit.snapshot = Arc::clone(&updated);
-                            updated
-                        };
-                        self.semantic_query_cache.push_back(hit);
-                        stats.cache_hits += 1;
-                        return SemanticQueryOutcome::Ready {
-                            snapshot: out,
-                            reused: true,
-                        };
-                    }
-                }
-                Err(InputConsistencyError::Io(path, msg)) => {
-                    return SemanticQueryOutcome::NonCommittable {
-                        outcome: DiagnosticOutcome::InternalError,
-                        diagnostics: vec![InputConsistencyError::Io(path, msg).into_diagnostic()],
-                    };
-                }
-                Err(InputConsistencyError::Drift(_)) => {
-                    // Inputs changed since cached snapshot; fall through to rebuild.
-                }
+            return outcome;
+        }
+
+        // If `verify = true` missed, check if an identical `verify = false` entry is
+        // already cached as `PartialWithErrors`: partial snapshots never run Layer-1
+        // verification, so `verified` produces the exact same `PartialWithErrors` result.
+        if self.capacity > 0 && options.verify {
+            let fast_fp = semantic_config_fingerprint(&options.compile, false);
+            if let Some(pos) = self.semantic_query_cache.iter().position(|c| {
+                c.entry == canon_entry_hint
+                    && c.options_fp == fast_fp
+                    && c.snapshot.status == SemanticQueryStatus::PartialWithErrors
+            }) && let Some(outcome) = self.try_reuse_cached_query(
+                pos,
+                input,
+                revision,
+                &options.compile.cancellation,
+                stats,
+            ) {
+                return outcome;
             }
         }
 
@@ -481,12 +634,14 @@ impl CompilationSession {
                 Ok((ast, name_spans, executed)) => {
                     if executed {
                         stats.parse_runs += 1;
+                        fe_stats.parse_name_span_runs += 1;
                     }
                     Some((ast, name_spans))
                 }
                 Err((diags, executed)) => {
                     if executed {
                         stats.parse_runs += 1;
+                        fe_stats.parse_name_span_runs += 1;
                     }
                     if let Some(non_comm) =
                         classify_non_committable(&diags, &options.compile.cancellation)
@@ -671,6 +826,7 @@ impl CompilationSession {
                         Ok((ast, name_spans, executed)) => {
                             if executed {
                                 stats.parse_runs += 1;
+                                fe_stats.parse_name_span_runs += 1;
                             }
                             let idx = loaded.len();
                             by_logical.insert(logical.clone(), idx);
@@ -686,6 +842,7 @@ impl CompilationSession {
                         Err((diags, executed)) => {
                             if executed {
                                 stats.parse_runs += 1;
+                                fe_stats.parse_name_span_runs += 1;
                             }
                             if let Some(nc) =
                                 classify_non_committable(&diags, &options.compile.cancellation)
@@ -740,14 +897,20 @@ impl CompilationSession {
                 instances: options.compile.limits.max_functions,
                 ..zil_typeck::Limits::default()
             };
+            let prev_idx = self.latest_semantic_index_for_entry(&canon_entry, &options.compile);
             stats.typeck_runs += 1;
-            let mut index = match semantic_index::build_semantic_index(
+            let mut index = match semantic_index::build_semantic_index_incremental(
                 &sem_inputs,
                 typeck_limits,
+                prev_idx.as_deref(),
                 Some(&options.compile.cancellation),
             ) {
                 Ok(idx) => {
                     stats.index_builds += 1;
+                    fe_stats.tolerant_fn_infer_runs += idx.tolerant_inferred_fns;
+                    fe_stats.index_builds += 1;
+                    fe_stats.index_reused_fns += idx.reused_fn_fragments;
+                    fe_stats.index_rebuilt_fns += idx.rebuilt_fn_fragments;
                     idx
                 }
                 Err(diags) => {
@@ -796,10 +959,12 @@ impl CompilationSession {
                 ) {
                     FrontendResult::Ready { report, .. } => {
                         stats.verify_runs += report.verification_runs;
+                        fe_stats.verify_runs += report.verification_runs;
                         status = SemanticQueryStatus::Verified;
                     }
                     FrontendResult::Stopped(rep) => {
                         stats.verify_runs += rep.verification_runs;
+                        fe_stats.verify_runs += rep.verification_runs;
                         if rep.status == ResultCategory::Cancelled
                             || options.compile.cancellation.is_cancelled()
                         {

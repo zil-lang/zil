@@ -979,3 +979,325 @@ fn e7_5_observable_stats_and_zero_ordinary_compile_overhead() {
         }
     );
 }
+
+#[test]
+fn incremental_edit_many_fns_reuses_fragments_and_zero_hover_inference() {
+    let root = PathBuf::from("/virtual/e76_102/main.zil");
+    let dep = PathBuf::from("/virtual/e76_102/model.zil");
+    let helpers = PathBuf::from("/virtual/e76_102/helpers.zil");
+
+    let main_src =
+        "import model; import helpers; pub fn main() -> i32 { model.read() + helpers.zero() }";
+    let mut helpers_src = String::from("pub fn zero() -> i32 { 0 }\n");
+    for i in 0..99 {
+        helpers_src.push_str(&format!("pub fn helper{i}() -> i32 {{ {i} }}\n"));
+    }
+
+    let mut session = CompilationSession::new();
+    let opts = CompileOptions::default();
+
+    for rev in 1..=4usize {
+        let dep_src = format!(
+            "{}pub fn read() -> i32 {{ let value: i32 = {}; value }}",
+            "\n".repeat(rev),
+            rev
+        );
+        let view = OverlayInputView::memory_only(
+            rev as u64,
+            [
+                (root.clone(), OverlayEntry::text(main_src, Some(1))),
+                (
+                    dep.clone(),
+                    OverlayEntry::text(dep_src.as_str(), Some(rev as i32)),
+                ),
+                (
+                    helpers.clone(),
+                    OverlayEntry::text(helpers_src.as_str(), Some(1)),
+                ),
+            ],
+        );
+
+        let diag = session.diagnose(&root, &view, &opts);
+        assert_eq!(diag.outcome, DiagnosticOutcome::Success);
+        assert_eq!(diag.report.verification_runs, 1);
+        let diag_fe = session.last_frontend_stats();
+        if rev == 1 {
+            assert_eq!(diag.report.total_typeck_fns, 102);
+            assert_eq!(diag.report.reused_typeck_fns, 0);
+            assert_eq!(diag_fe.fn_infer_runs, 102);
+            assert_eq!(diag_fe.index_builds, 1);
+            assert_eq!(diag_fe.index_reused_fns, 0);
+            assert_eq!(diag_fe.index_rebuilt_fns, 102);
+        } else {
+            assert_eq!(diag.report.total_typeck_fns, 102);
+            assert_eq!(diag.report.reused_typeck_fns, 101);
+            assert_eq!(
+                diag_fe.fn_infer_runs, 1,
+                "rev {rev}: incremental diagnose must infer only the 1 dirty function"
+            );
+            assert_eq!(diag_fe.tolerant_fn_infer_runs, 0);
+            assert_eq!(diag_fe.index_builds, 1);
+            assert_eq!(
+                diag_fe.index_reused_fns, 101,
+                "rev {rev}: 101 unchanged function fragments must be reused without rebuilding"
+            );
+            assert_eq!(diag_fe.index_rebuilt_fns, 1);
+        }
+
+        // First Hover after edit: MUST hit session cache with ZERO extra inference/index/verify.
+        let out = session.semantic_query_snapshot(
+            &root,
+            &view,
+            &SemanticQueryOptions::fast(opts.clone()),
+        );
+        let SemanticQueryOutcome::Ready { snapshot, reused } = out else {
+            panic!("rev {rev}: expected Ready on first hover, got {out:?}");
+        };
+        assert!(
+            reused,
+            "rev {rev}: first hover must reuse diagnose snapshot"
+        );
+        assert_eq!(
+            session.last_semantic_query_stats(),
+            SemanticQueryStats {
+                parse_runs: 0,
+                typeck_runs: 0,
+                index_builds: 0,
+                cache_hits: 1,
+                verify_runs: 0,
+            }
+        );
+        let hover_fe = session.last_frontend_stats();
+        assert_eq!(hover_fe.fn_infer_runs, 0);
+        assert_eq!(hover_fe.tolerant_fn_infer_runs, 0);
+        assert_eq!(hover_fe.index_builds, 0);
+        assert_eq!(hover_fe.verify_runs, 0);
+
+        // Verify navigation targets reflect exact shifted span in model.zil AND hover in dep.
+        let main_fid = snapshot.file_id_for_path(&root).unwrap();
+        let dep_fid = snapshot.file_id_for_path(&dep).unwrap();
+        let def = snapshot
+            .definition_at(main_fid, main_src.find("read").unwrap())
+            .expect("main -> model.read definition");
+        assert_eq!(def.target.file, dep_fid);
+        assert_eq!(
+            def.target.selection_span.start,
+            dep_src.find("read").unwrap()
+        );
+        let hov = snapshot
+            .hover_at(dep_fid, dep_src.rfind("value").unwrap())
+            .expect("hover on local value in edited model.zil");
+        assert_eq!(hov.ty, "i32");
+
+        // Repeat Hover: still zero work.
+        assert!(matches!(
+            session.semantic_query_snapshot(
+                &root,
+                &view,
+                &SemanticQueryOptions::fast(opts.clone()),
+            ),
+            SemanticQueryOutcome::Ready { reused: true, .. }
+        ));
+        assert_eq!(session.last_semantic_query_stats().typeck_runs, 0);
+        assert_eq!(session.last_semantic_query_stats().cache_hits, 1);
+    }
+}
+
+#[test]
+fn identical_text_version_bump_partial_fragment_reuse_and_parse_sharing() {
+    let root = PathBuf::from("/virtual/e76_ver/main.zil");
+    let dep = PathBuf::from("/virtual/e76_ver/model.zil");
+    let helpers = PathBuf::from("/virtual/e76_ver/helpers.zil");
+
+    let main_src =
+        "import model; import helpers; pub fn main() -> i32 { model.read() + helpers.zero() }";
+    let helpers_src = "pub fn zero() -> i32 { 0 } pub fn extra() -> i32 { 1 }";
+    let dep_ok = "pub fn read() -> i32 { 7 }";
+
+    // 1. Stage::Parse followed by Stage::Verify on the same entry file parses ONCE (zero plain parse).
+    let mut parse_session = CompilationSession::new();
+    let v_parse = OverlayInputView::memory_only(
+        1,
+        [
+            (root.clone(), OverlayEntry::text(main_src, Some(1))),
+            (dep.clone(), OverlayEntry::text(dep_ok, Some(1))),
+            (helpers.clone(), OverlayEntry::text(helpers_src, Some(1))),
+        ],
+    );
+    let parse_opts = CompileOptions {
+        stop_after: zil_driver::Stage::Parse,
+        ..CompileOptions::default()
+    };
+    let p_rep = parse_session.diagnose(&root, &v_parse, &parse_opts);
+    assert_eq!(p_rep.outcome, DiagnosticOutcome::Success);
+    assert_eq!(parse_session.last_frontend_stats().parse_plain_runs, 0);
+    assert_eq!(parse_session.last_frontend_stats().parse_name_span_runs, 1);
+    let v_rep = parse_session.diagnose(&root, &v_parse, &CompileOptions::default());
+    assert_eq!(v_rep.outcome, DiagnosticOutcome::Success);
+    assert_eq!(parse_session.last_frontend_stats().parse_plain_runs, 0);
+    // Only the 2 imported modules needed parsing; main.zil hit parse_cache!
+    assert_eq!(parse_session.last_frontend_stats().parse_name_span_runs, 2);
+
+    // 2. Identical text with incremented editor versions: ZERO re-parse/re-typecheck/re-index.
+    let mut session = CompilationSession::new();
+    let opts = CompileOptions::default();
+    for ver in 1..=3u64 {
+        let view = OverlayInputView::memory_only(
+            ver,
+            [
+                (root.clone(), OverlayEntry::text(main_src, Some(1))),
+                (dep.clone(), OverlayEntry::text(dep_ok, Some(ver as i32))),
+                (helpers.clone(), OverlayEntry::text(helpers_src, Some(1))),
+            ],
+        );
+        let d = session.diagnose(&root, &view, &opts);
+        assert_eq!(d.outcome, DiagnosticOutcome::Success);
+        let SemanticQueryOutcome::Ready { snapshot, reused } = session.semantic_query_snapshot(
+            &root,
+            &view,
+            &SemanticQueryOptions::fast(opts.clone()),
+        ) else {
+            panic!("expected Ready on version {ver}");
+        };
+        assert!(reused, "identical text version {ver} must reuse index");
+        assert_eq!(snapshot.revision, ver);
+        let dep_fid = snapshot.file_id_for_path(&dep).unwrap();
+        assert_eq!(snapshot.source(dep_fid).unwrap().version, Some(ver as i32));
+        assert_eq!(session.last_semantic_query_stats().parse_runs, 0);
+        assert_eq!(session.last_semantic_query_stats().typeck_runs, 0);
+        assert_eq!(session.last_semantic_query_stats().index_builds, 0);
+        assert_eq!(session.last_semantic_query_stats().cache_hits, 1);
+    }
+
+    // 3. Valid -> local type error -> recovered valid:
+    //    - partial step only infers the 1 edited function (reusing 3/4 fragments).
+    //    - verified query on partial step reuses cached PartialWithErrors (0 extra inference).
+    //    - recovered valid step hits diagnose-seeded snapshot (0 extra inference on fast & verified).
+    let mut p_session = CompilationSession::new();
+    for (idx, body) in ["1", "true", "2"].iter().enumerate() {
+        let dep_src = format!("pub fn read() -> i32 {{ {body} }}");
+        let view = OverlayInputView::memory_only(
+            (idx + 1) as u64,
+            [
+                (root.clone(), OverlayEntry::text(main_src, Some(1))),
+                (
+                    dep.clone(),
+                    OverlayEntry::text(dep_src.as_str(), Some((idx + 1) as i32)),
+                ),
+                (helpers.clone(), OverlayEntry::text(helpers_src, Some(1))),
+            ],
+        );
+        let _ = p_session.diagnose(&root, &view, &opts);
+        let SemanticQueryOutcome::Ready { snapshot, reused } = p_session.semantic_query_snapshot(
+            &root,
+            &view,
+            &SemanticQueryOptions::fast(opts.clone()),
+        ) else {
+            panic!("step {idx}: expected Ready");
+        };
+        let fe = p_session.last_frontend_stats();
+        if idx == 1 {
+            assert_eq!(snapshot.status, SemanticQueryStatus::PartialWithErrors);
+            assert!(!reused);
+            assert_eq!(
+                fe.tolerant_fn_infer_runs, 1,
+                "partial error must only infer the 1 changed function"
+            );
+            assert_eq!(fe.index_reused_fns, 3);
+            assert_eq!(fe.index_rebuilt_fns, 1);
+        } else {
+            assert_eq!(snapshot.status, SemanticQueryStatus::TypedUnverified);
+            assert!(
+                reused,
+                "valid step {idx} must reuse diagnose-seeded snapshot"
+            );
+            assert_eq!(fe.tolerant_fn_infer_runs, 0);
+            assert_eq!(fe.index_builds, 0);
+        }
+        let SemanticQueryOutcome::Ready {
+            snapshot: strict,
+            reused: strict_reused,
+        } = p_session.semantic_query_snapshot(
+            &root,
+            &view,
+            &SemanticQueryOptions::verified(opts.clone()),
+        )
+        else {
+            panic!("step {idx}: expected strict Ready");
+        };
+        assert_eq!(strict.is_verified(), idx != 1);
+        assert!(
+            strict_reused,
+            "step {idx}: verified query should reuse cached snapshot"
+        );
+    }
+}
+
+#[test]
+fn generic_instance_budget_matches_across_diagnose_verified_and_fast() {
+    let root = PathBuf::from("/virtual/e77_budget/main.zil");
+    let src_ok = "pub fn main() -> i32 { 42 }";
+    let src_generic = "pub fn id<T>(x: T) -> T { x } pub fn main() -> i32 { id(42) }";
+
+    let mut opts = CompileOptions::default();
+    opts.limits.max_functions = 1;
+
+    // 1. Seed a valid cached snapshot first under `max_functions = 1`, then switch to
+    //    `src_generic` (which instantiates `main` + `id<i32>` = 2 > 1).
+    let mut session = CompilationSession::new();
+    let v_ok =
+        OverlayInputView::memory_only(1, [(root.clone(), OverlayEntry::text(src_ok, Some(1)))]);
+    assert_eq!(
+        session.diagnose(&root, &v_ok, &opts).outcome,
+        DiagnosticOutcome::Success
+    );
+    assert!(matches!(
+        session.semantic_query_snapshot(&root, &v_ok, &SemanticQueryOptions::fast(opts.clone())),
+        SemanticQueryOutcome::Ready { reused: true, .. }
+    ));
+
+    let v_gen = OverlayInputView::memory_only(
+        2,
+        [(root.clone(), OverlayEntry::text(src_generic, Some(2)))],
+    );
+    let diag = session.diagnose(&root, &v_gen, &opts);
+    assert_eq!(diag.outcome, DiagnosticOutcome::ResourceLimit);
+
+    let post_fast =
+        session.semantic_query_snapshot(&root, &v_gen, &SemanticQueryOptions::fast(opts.clone()));
+    assert!(
+        matches!(
+            post_fast,
+            SemanticQueryOutcome::NonCommittable {
+                outcome: DiagnosticOutcome::ResourceLimit,
+                ..
+            }
+        ),
+        "same-session fast query after ResourceLimit must stay NonCommittable, got {post_fast:?}"
+    );
+    assert_eq!(session.last_semantic_query_stats().verify_runs, 0);
+
+    // 2. Cold verified and cold fast must both return NonCommittable(ResourceLimit).
+    for verify in [true, false] {
+        let mut cold = CompilationSession::new();
+        let qopts = if verify {
+            SemanticQueryOptions::verified(opts.clone())
+        } else {
+            SemanticQueryOptions::fast(opts.clone())
+        };
+        let out = cold.semantic_query_snapshot(&root, &v_gen, &qopts);
+        assert!(
+            matches!(
+                out,
+                SemanticQueryOutcome::NonCommittable {
+                    outcome: DiagnosticOutcome::ResourceLimit,
+                    ..
+                }
+            ),
+            "cold verify={verify} must enforce generic instance budget, got {out:?}"
+        );
+        if !verify {
+            assert_eq!(cold.last_semantic_query_stats().verify_runs, 0);
+        }
+    }
+}
