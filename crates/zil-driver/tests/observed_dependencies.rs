@@ -2278,3 +2278,289 @@ pub fn main() -> i32 {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn round4_soundness_and_graph_edge_regressions() {
+    let dir = temp_dir("round4-soundness");
+
+    // R4-1: 2-hop concrete caller (`wrap -> h -> p.read_ops()`) in untouched module
+    // `consumer` that does NOT import `ext` (where `impl Ops for Pair` lives).
+    // Editing `ext`'s `read_ops` to suspend MUST NOT leave `wrap` or `main` in
+    // `ReuseImmediate(None)` — `defer { _ = consumer.wrap(p^); }` MUST SafeReject!
+    let r41_dir = dir.join("r41");
+    fs::create_dir_all(&r41_dir).expect("create r41 dir");
+    let iface_path = r41_dir.join("iface.zil");
+    let ext_path = r41_dir.join("ext.zil");
+    let consumer_path = r41_dir.join("consumer.zil");
+    let main_path = r41_dir.join("main.zil");
+    write_file(
+        &iface_path,
+        r#"pub struct Pair {
+    pub a: i32,
+    pub b: i32,
+}
+
+pub trait Ops {
+    fn read_ops(self^) -> i32;
+}
+"#,
+    );
+    write_file(
+        &ext_path,
+        r#"import iface;
+
+impl iface.Ops for iface.Pair {
+    fn read_ops(self^) -> i32 {
+        return self.a + 1;
+    }
+}
+"#,
+    );
+    write_file(
+        &consumer_path,
+        r#"import iface;
+
+fn h(p: iface.Pair^) -> i32 {
+    return p.read_ops();
+}
+
+pub fn wrap(p: iface.Pair^) -> i32 {
+    return h(p);
+}
+"#,
+    );
+    write_file(
+        &main_path,
+        r#"import iface;
+import ext;
+import consumer;
+
+pub fn main() -> i32 {
+    let p = iface.Pair { a: 1, b: 2 };
+    defer {
+        _ = consumer.wrap(p^);
+    }
+    return 0;
+}
+"#,
+    );
+    let mut s_r41 = CompilationSession::with_capacity(32);
+    let r41_r1 = s_r41.compile_path(&main_path, &check_opts());
+    assert_eq!(
+        r41_r1.status,
+        ResultCategory::Success,
+        "R4-1 v1 failed: {:?}",
+        r41_r1.diagnostics
+    );
+
+    // First verify effect-preserving edit in `ext.zil` still reuses `h` / `wrap` via early cutoff!
+    write_file(
+        &ext_path,
+        r#"import iface;
+
+impl iface.Ops for iface.Pair {
+    fn read_ops(self^) -> i32 {
+        return self.a + 2;
+    }
+}
+"#,
+    );
+    let r41_r2 = s_r41.compile_path(&main_path, &check_opts());
+    assert_eq!(
+        r41_r2.status,
+        ResultCategory::Success,
+        "R4-1 effect-preserving edit failed: {:?}",
+        r41_r2.diagnostics
+    );
+    assert!(
+        r41_r2.reused_typeck_fns >= 2,
+        "R4-1: effect-preserving edit should still cut off and reuse untouched h/wrap (reused={}/{}, fallbacks={}, reason={:?})",
+        r41_r2.reused_typeck_fns,
+        r41_r2.total_typeck_fns,
+        r41_r2.full_fallback_rebuilds,
+        r41_r2.fallback_reason,
+    );
+
+    // Now add `yield_now()` in `ext.zil`: must propagate 2 hops through `h -> wrap -> main`!
+    write_file(
+        &ext_path,
+        r#"import iface;
+
+impl iface.Ops for iface.Pair {
+    fn read_ops(self^) -> i32 {
+        yield_now();
+        return self.a;
+    }
+}
+"#,
+    );
+    let r41_inc = s_r41.compile_path(&main_path, &check_opts());
+    let r41_clean = CompilationSession::new().compile_path(&main_path, &check_opts());
+    assert_eq!(r41_clean.status, ResultCategory::SafeReject);
+    assert_eq!(
+        r41_inc.status,
+        ResultCategory::SafeReject,
+        "R4-1: 2-hop concrete caller in non-importing module MUST invalidate when sibling impl starts suspending!"
+    );
+
+    // R4-2: Composite `Outer { h: Handle, g: Guard }` abandoned on error-propagation path
+    // MUST publish BOTH nested `Handle.$abandon` AND `Guard.$drop` edges in `ObservedGraph`
+    // while preserving `edges_complete == true`.
+    let r42_path = dir.join("r42_composite_abandon.zil");
+    let r42_src = r#"struct Handle {
+    x: i32,
+}
+
+impl Handle {
+    fn commit(self) -> i32 {
+        return self.x;
+    }
+}
+
+impl Linear for Handle {
+    fn abandon(self) {}
+}
+
+struct Guard {
+    y: i32,
+}
+
+impl Drop for Guard {
+    fn drop(self~) {}
+}
+
+struct Outer {
+    h: Handle,
+    g: Guard,
+}
+
+fn fail_err() -> i32!i32 {
+    return .err(1);
+}
+
+fn abandon_outer() -> i32!i32 {
+    let o = Outer { h: Handle { x: 1 }, g: Guard { y: 2 } };
+    _ = fail_err()!;
+    let v = o.h.commit();
+    return .ok(v);
+}
+
+pub fn main() -> i32 {
+    let r = abandon_outer();
+    r match {
+        .ok(v) => return v,
+        .err(e) => return e,
+    }
+}
+"#;
+    let mut s_r42 = CompilationSession::with_capacity(32);
+    write_file(&r42_path, r42_src);
+    let r42_res = s_r42.compile_path(&r42_path, &check_opts());
+    assert_eq!(
+        r42_res.status,
+        ResultCategory::Success,
+        "R4-2 failed: {:?}",
+        r42_res.diagnostics
+    );
+    {
+        let gm = s_r42.observed_graph();
+        let (abandon_key, _) = gm
+            .entries()
+            .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "Handle.$abandon")
+            .expect("Handle.$abandon node in ObservedGraph");
+        let (drop_key, _) = gm
+            .entries()
+            .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "Guard.$drop")
+            .expect("Guard.$drop node in ObservedGraph");
+        let (fn_key, fn_entry) = gm
+            .entries()
+            .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "abandon_outer")
+            .expect("abandon_outer node in ObservedGraph");
+        assert!(
+            fn_entry.edges_complete,
+            "R4-2: concrete composite Abandon must keep edges_complete == true"
+        );
+        assert!(
+            fn_entry
+                .edges
+                .iter()
+                .any(|e| &e.producer == abandon_key && e.dimension == Dimension::Effects),
+            "R4-2: abandon_outer must publish nested Handle.$abandon edge: {:?}",
+            fn_entry.edges
+        );
+        assert!(
+            fn_entry
+                .edges
+                .iter()
+                .any(|e| &e.producer == drop_key && e.dimension == Dimension::Effects),
+            "R4-2: abandon_outer must publish nested Guard.$drop edge: {:?}",
+            fn_entry.edges
+        );
+        assert!(
+            gm.consumers_of(abandon_key, Dimension::Effects)
+                .contains(fn_key),
+            "R4-2: reverse index must locate abandon_outer from Handle.$abandon"
+        );
+    }
+
+    // R4-3: `#[inline]` methods declared directly inside a `struct` (`Aggregate.methods`)
+    // MUST preserve visibility/attributes and publish `Dimension::Implementation` edges.
+    let r43_path = dir.join("r43_struct_inline_method.zil");
+    let r43_src = r#"struct Pair {
+    a: i32,
+    b: i32,
+
+    #[inline]
+    pub fn take_field(self^) -> i32 {
+        return self.a;
+    }
+}
+
+fn use_direct(p: Pair^) -> i32 {
+    return p.take_field();
+}
+
+pub fn main() -> i32 {
+    let p = Pair { a: 4, b: 9 };
+    return use_direct(p^);
+}
+"#;
+    let mut s_r43 = CompilationSession::with_capacity(32);
+    write_file(&r43_path, r43_src);
+    let r43_res = s_r43.compile_path(&r43_path, &check_opts());
+    assert_eq!(
+        r43_res.status,
+        ResultCategory::Success,
+        "R4-3 failed: {:?}",
+        r43_res.diagnostics
+    );
+    {
+        let gm = s_r43.observed_graph();
+        let (m_key, m_entry) = gm
+            .entries()
+            .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "Pair::take_field")
+            .expect("Pair::take_field node");
+        let (u_key, u_entry) = gm
+            .entries()
+            .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "use_direct")
+            .expect("use_direct node");
+        let imp_edge = u_entry
+            .edges
+            .iter()
+            .find(|e| &e.producer == m_key && e.dimension == Dimension::Implementation)
+            .expect(
+                "R4-3: struct-body #[inline] method MUST publish Dimension::Implementation edge",
+            );
+        assert_eq!(
+            imp_edge.observed,
+            m_entry.dimension_fp(Dimension::Implementation)
+        );
+        assert!(
+            gm.consumers_of(m_key, Dimension::Implementation)
+                .contains(u_key),
+            "R4-3: reverse index must locate use_direct from Pair::take_field Implementation"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -1183,9 +1183,9 @@ pub(crate) fn build_current_observed_program(
             let members = match &item.kind {
                 ast::ItemKind::Impl(imp) => imp.members.as_slice(),
                 ast::ItemKind::Trait(tr) => tr.members.as_slice(),
+                ast::ItemKind::Aggregate(agg) => agg.methods.as_slice(),
                 ast::ItemKind::Import(_)
                 | ast::ItemKind::Function(_)
-                | ast::ItemKind::Aggregate(_)
                 | ast::ItemKind::Enum(_)
                 | ast::ItemKind::TypeAlias(_)
                 | ast::ItemKind::Const(_)
@@ -1502,36 +1502,30 @@ pub(crate) fn plan_observed_reuse(
                 fn_touches_dirty_impl[i] = true;
             }
         }
-        // Propagate backwards through generic functions so callers of a generic
-        // helper invoking a modified `impl` method also fail closed.
+        // Propagate backwards through ALL non-CT callees (both concrete and generic
+        // top-level functions and `impl` methods) so multi-hop callers in untouched
+        // modules that do not import a sibling `impl` module skip `ReuseImmediate(None)`
+        // and participate in `TentativeReuse` early cutoff instead.
         loop {
             let mut changed = false;
             for (i, meta) in curr.fn_meta.iter().enumerate() {
                 if is_ct_flags[i] || fn_touches_dirty_impl[i] {
                     continue;
                 }
-                let hits_dirty_gen = meta.deps.qualified_reads.iter().any(|(tgt_mod, sym)| {
+                let hits_dirty_callee = meta.deps.qualified_reads.iter().any(|(tgt_mod, sym)| {
                     all_top_fn_index
                         .get(&(tgt_mod.as_str(), sym.as_str()))
-                        .is_some_and(|&g| {
-                            !items.fns[g].generics.is_empty() && fn_touches_dirty_impl[g]
-                        })
+                        .is_some_and(|&c| fn_touches_dirty_impl[c])
                 }) || meta.deps.unqualified_idents.iter().any(|ident| {
                     all_top_fn_index
                         .get(&(meta.module_path.as_str(), ident.as_str()))
-                        .is_some_and(|&g| {
-                            !items.fns[g].generics.is_empty() && fn_touches_dirty_impl[g]
-                        })
+                        .is_some_and(|&c| fn_touches_dirty_impl[c])
                 }) || meta.deps.method_calls.iter().any(|mname| {
                     curr_impl_methods_by_name
                         .get(mname.as_str())
-                        .is_some_and(|cands| {
-                            cands.iter().any(|&g| {
-                                !items.fns[g].generics.is_empty() && fn_touches_dirty_impl[g]
-                            })
-                        })
+                        .is_some_and(|cands| cands.iter().any(|&c| fn_touches_dirty_impl[c]))
                 });
-                if hits_dirty_gen {
+                if hits_dirty_callee {
                     fn_touches_dirty_impl[i] = true;
                     changed = true;
                 }
@@ -4332,43 +4326,44 @@ fn collect_drop_or_abandon_fns(
                 *edges_complete = false;
                 return;
             };
-            if is_abandon {
-                if let Some(af) = module.abandon_fn(*adt) {
-                    out_fns.push(af);
-                } else if def.is_linear {
+            // Matches `emit_cleanup_ptr`: a custom `impl Linear` `abandon(self)` takes
+            // ownership by value and handles its own fields without auto-forwarding.
+            if is_abandon && let Some(af) = module.abandon_fn(*adt) {
+                out_fns.push(af);
+                if def.type_params > 0 {
                     *edges_complete = false;
                 }
-                if def.type_params > 0 && def.is_linear {
-                    *edges_complete = false;
-                }
-            } else {
-                if let Some(df) = module.drop_fn(*adt) {
-                    out_fns.push(df);
-                } else if def.user_drop {
-                    *edges_complete = false;
-                }
-                if def.type_params > 0 && def.user_drop {
-                    *edges_complete = false;
-                }
-                for v in &def.variants {
-                    for f in &v.fields {
-                        let sub_opt = if def.type_params == 0 && def.region_params == 0 {
-                            Some(f.ty)
-                        } else {
-                            module.tys.subst_lookup(f.ty, *args)
-                        };
-                        if let Some(sub) = sub_opt {
-                            collect_drop_or_abandon_fns(
-                                module,
-                                sub,
-                                false,
-                                out_fns,
-                                seen,
-                                edges_complete,
-                            );
-                        } else {
-                            *edges_complete = false;
-                        }
+                return;
+            }
+            if is_abandon && def.is_linear {
+                *edges_complete = false;
+            }
+            if let Some(df) = module.drop_fn(*adt) {
+                out_fns.push(df);
+            } else if def.user_drop {
+                *edges_complete = false;
+            }
+            if def.type_params > 0 && def.user_drop {
+                *edges_complete = false;
+            }
+            for v in &def.variants {
+                for f in &v.fields {
+                    let sub_opt = if def.type_params == 0 && def.region_params == 0 {
+                        Some(f.ty)
+                    } else {
+                        module.tys.subst_lookup(f.ty, *args)
+                    };
+                    if let Some(sub) = sub_opt {
+                        collect_drop_or_abandon_fns(
+                            module,
+                            sub,
+                            is_abandon,
+                            out_fns,
+                            seen,
+                            edges_complete,
+                        );
+                    } else {
+                        *edges_complete = false;
                     }
                 }
             }

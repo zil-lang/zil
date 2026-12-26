@@ -391,8 +391,10 @@ fn build_fresh_observed_baseline(
                 || thir_uncond_susp.get(i).copied().unwrap_or(false)
         })
         .collect();
-    let (thir_fn_may_susp, cl_may_susp) =
+    let (_, cl_may_susp) =
         infer::compute_may_suspend_for_cancel_with_seeds(items, types, thir, &fn_uncond_susp, None);
+    let (exact_fn_susp, _) =
+        infer::finalize::compute_suspend_flags_with_seeds(items, types, thir, &fn_uncond_susp);
     let mut target_fidxs = Vec::new();
     let mut target_fn_ids = Vec::new();
     for (i, id_opt) in root_fn_ids.iter().enumerate() {
@@ -425,7 +427,7 @@ fn build_fresh_observed_baseline(
         let fdecl = &items.fns[i];
         let meta = &curr.fn_meta[i];
         let mod_susp = &susp_summaries[fdecl.module.0 as usize];
-        let may_susp = thir_fn_may_susp.get(i).copied().unwrap_or(false)
+        let may_susp = exact_fn_susp.get(i).copied().unwrap_or(false)
             || fn_uncond_susp.get(i).copied().unwrap_or(false)
             || incremental::body_contains_suspend(&ir_fn.body);
         let susp_conds = observed::suspend_conditions_for_fn(fdecl, mod_susp);
@@ -841,12 +843,21 @@ fn lower_program_with_observed_baseline(
                     || thir_uncond_susp.get(i).copied().unwrap_or(false)
             })
             .collect();
-        let (thir_fn_may_susp, cl_may_susp) = infer::compute_may_suspend_for_cancel_with_seeds(
+        let (_, cl_may_susp) = infer::compute_may_suspend_for_cancel_with_seeds(
             &items,
             &types,
             &thir,
             &fn_uncond_susp,
             Some(&known_susp_mask),
+        );
+        let exact_susp_seed: Vec<bool> = (0..fn_count)
+            .map(|k| fn_uncond_susp[k] || (thir[k].is_none() && !known_susp_mask[k]))
+            .collect();
+        let (exact_fn_susp, _) = infer::finalize::compute_suspend_flags_with_seeds(
+            &items,
+            &types,
+            &thir,
+            &exact_susp_seed,
         );
         let domain_analysis =
             domain_borrow_deps::ProgramDomainBorrowAnalysis::compute_with_seeded_summaries(
@@ -871,7 +882,7 @@ fn lower_program_with_observed_baseline(
             let meta = &curr_obs.fn_meta[i];
             let ir_fn = &pre_parts.module.functions[fn_id.index()];
             let mod_susp = &susp_summaries[fdecl.module.0 as usize];
-            let may_susp = thir_fn_may_susp.get(i).copied().unwrap_or(false)
+            let may_susp = exact_fn_susp.get(i).copied().unwrap_or(false)
                 || fn_uncond_susp.get(i).copied().unwrap_or(false)
                 || incremental::body_contains_suspend(&ir_fn.body);
             let susp_conds = observed::suspend_conditions_for_fn(fdecl, mod_susp);
@@ -1161,12 +1172,21 @@ fn lower_program_with_observed_baseline(
                         || thir_uncond_susp.get(i).copied().unwrap_or(false)
                 })
                 .collect();
-            let (thir_fn_may_susp, cl_may_susp) = infer::compute_may_suspend_for_cancel_with_seeds(
+            let (_, cl_may_susp) = infer::compute_may_suspend_for_cancel_with_seeds(
                 &items,
                 &types,
                 &thir,
                 &fn_uncond_susp,
                 Some(&reused),
+            );
+            let exact_susp_seed: Vec<bool> = (0..fn_count)
+                .map(|k| fn_uncond_susp[k] || (thir[k].is_none() && !reused[k]))
+                .collect();
+            let (exact_fn_susp, _) = infer::finalize::compute_suspend_flags_with_seeds(
+                &items,
+                &types,
+                &thir,
+                &exact_susp_seed,
             );
             let domain_analysis =
                 domain_borrow_deps::ProgramDomainBorrowAnalysis::compute_with_seeded_summaries(
@@ -1182,7 +1202,7 @@ fn lower_program_with_observed_baseline(
             let body_effects =
                 observed::compute_body_effect_summaries(&module, &fb_fn_ids, &seeded_body_effects);
             (
-                Some(thir_fn_may_susp),
+                Some(exact_fn_susp),
                 Some(fn_uncond_susp),
                 Some(domain_analysis),
                 body_effects,
