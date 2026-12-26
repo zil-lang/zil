@@ -188,6 +188,7 @@ struct LoopInvariantCheck {
 #[derive(Clone, Debug)]
 struct ProtocolBinding {
     sat_obligation: String,
+    spec_target: String,
     cb_name: String,
     machine: ProtocolMachine,
     proto_arg_exprs: BTreeMap<String, FormalExpr>,
@@ -217,15 +218,24 @@ struct FnWorkItem {
 // Part 2: Natural Loops, RPO, & Body-IR Program-Point Anchor Binder (R3)
 // ============================================================================
 
+struct LocalizedSubClause {
+    vc_label: String,
+    clause_id: String,
+    concl_smt: String,
+}
+
 struct EmittedVc {
     obligation_key: String,
+    clause_id: String,
     phase: &'static str,
     vc: SmtVc,
     goal_key: ProofGoalKey,
+    sub_clauses: Vec<LocalizedSubClause>,
 }
 
 pub(super) struct ImmediateVcResult {
     pub(super) obligation_key: String,
+    pub(super) clause_id: String,
     pub(super) phase: &'static str,
     pub(super) vc: SmtVc,
     pub(super) res: VcResult,
@@ -346,6 +356,7 @@ impl<'a> UnifiedExecutor<'a> {
                             }
                             self.immediate_results.push(ImmediateVcResult {
                                 obligation_key: inv.obligation.clone(),
+                                clause_id: inv.obligation.clone(),
                                 phase: "loop-invariant",
                                 vc,
                                 res,
@@ -417,7 +428,8 @@ impl<'a> UnifiedExecutor<'a> {
                         if res.is_proved(self.opts.strict) {
                             if let Some(ref mut col) = loop_collector {
                                 col.proved_auto_checks.push(ImmediateVcResult {
-                                    obligation_key: ob,
+                                    obligation_key: ob.clone(),
+                                    clause_id: ob,
                                     phase: "loop-auto-inv",
                                     vc,
                                     res,
@@ -457,7 +469,8 @@ impl<'a> UnifiedExecutor<'a> {
                         if res.is_proved(self.opts.strict) {
                             if let Some(ref mut col) = loop_collector {
                                 col.proved_auto_checks.push(ImmediateVcResult {
-                                    obligation_key: ob,
+                                    obligation_key: ob.clone(),
+                                    clause_id: ob,
                                     phase: "loop-auto-inv",
                                     vc,
                                     res,
@@ -500,7 +513,8 @@ impl<'a> UnifiedExecutor<'a> {
                         if res.is_proved(self.opts.strict) {
                             if let Some(ref mut col) = loop_collector {
                                 col.proved_auto_checks.push(ImmediateVcResult {
-                                    obligation_key: ob,
+                                    obligation_key: ob.clone(),
+                                    clause_id: ob,
                                     phase: "loop-auto-inv",
                                     vc,
                                     res,
@@ -540,7 +554,8 @@ impl<'a> UnifiedExecutor<'a> {
                         if res.is_proved(self.opts.strict) {
                             if let Some(ref mut col) = loop_collector {
                                 col.proved_auto_checks.push(ImmediateVcResult {
-                                    obligation_key: ob,
+                                    obligation_key: ob.clone(),
+                                    clause_id: ob,
                                     phase: "loop-auto-inv",
                                     vc,
                                     res,
@@ -574,7 +589,8 @@ impl<'a> UnifiedExecutor<'a> {
                         if res.is_proved(self.opts.strict) {
                             if let Some(ref mut col) = loop_collector {
                                 col.proved_auto_checks.push(ImmediateVcResult {
-                                    obligation_key: ob,
+                                    obligation_key: ob.clone(),
+                                    clause_id: ob,
                                     phase: "loop-auto-inv",
                                     vc,
                                     res,
@@ -601,14 +617,22 @@ impl<'a> UnifiedExecutor<'a> {
                             .declared
                             .entry(target_sym.clone())
                             .or_insert_with(|| "(Seq Int)".to_owned());
-                        self.push_vc(
-                            &self.work.protocols[*p].sat_obligation,
+                        let ob = self.work.protocols[*p].sat_obligation.clone();
+                        let clause_id = format!(
+                            "spec_clause::{}::protocol::{}::loop_preservation_{gn}",
+                            self.work.protocols[*p].spec_target,
+                            self.work.protocols[*p].machine.name
+                        );
+                        self.push_vc_detailed(
+                            &ob,
+                            &clause_id,
                             "async-protocol",
                             "loop_preservation",
                             &cont_st,
                             &[],
                             format!("(= {gv} {target_sym})"),
                             true,
+                            Vec::new(),
                         );
                     }
                 }
@@ -981,20 +1005,30 @@ impl<'a> UnifiedExecutor<'a> {
                                         break;
                                     }
                                 };
-                                for (guard, assert_smt) in tr.asserts {
+                                for (ai, (guard, assert_smt)) in tr.asserts.into_iter().enumerate()
+                                {
                                     let concl = if guard == "true" {
                                         assert_smt
                                     } else {
                                         format!("(=> {guard} {assert_smt})")
                                     };
-                                    self.push_vc(
-                                        &self.work.protocols[*pi].sat_obligation,
+                                    let ob = self.work.protocols[*pi].sat_obligation.clone();
+                                    let clause_id = format!(
+                                        "spec_clause::{}::protocol::{}::after_{}::assert_{ai}",
+                                        self.work.protocols[*pi].spec_target,
+                                        self.work.protocols[*pi].machine.name,
+                                        h.callee
+                                    );
+                                    self.push_vc_detailed(
+                                        &ob,
+                                        &clause_id,
                                         "async-protocol",
                                         &format!("after_{}", h.callee),
                                         &bst,
                                         &[],
                                         concl,
                                         true,
+                                        Vec::new(),
                                     );
                                 }
                                 pextra = tr.next_state;
@@ -1168,6 +1202,7 @@ impl<'a> UnifiedExecutor<'a> {
 fn record_vc_outcome(
     opts: &VerifyOptions,
     ob: &str,
+    clause_id: &str,
     phase: &'static str,
     vc: &SmtVc,
     res: &VcResult,
@@ -1248,6 +1283,9 @@ fn record_vc_outcome(
         );
         ledger.failures.push(FailureRecord {
             obligation: ob.to_owned(),
+            owner: Some(owner_slice.owner_def.clone()),
+            clause: Some(clause_id.to_owned()),
+            path_id: Some(goal_key.path_id.clone()),
             phase: phase.to_owned(),
             kind: res.failure_kind(),
             reason,
@@ -1380,15 +1418,19 @@ pub fn verify_module_unified_spec_with_cache(
         ) {
             Ok(resolved) => resolved,
             Err(reason) => {
+                let ob = format!("spec_target::{target}");
                 ledger.record_obligation(
-                    format!("spec_target::{target}"),
+                    ob.clone(),
                     "spec-verify",
                     ObligationStatus::Failed,
                     reason.clone(),
                     None,
                 );
                 ledger.failures.push(FailureRecord {
-                    obligation: format!("spec_target::{target}"),
+                    obligation: ob.clone(),
+                    owner: Some(target.clone()),
+                    clause: Some(ob),
+                    path_id: None,
                     phase: "spec-verify".to_owned(),
                     kind: FailureKind::SpecOrInputError,
                     reason,
@@ -1507,7 +1549,10 @@ pub fn verify_module_unified_spec_with_cache(
                     None,
                 );
                 ledger.failures.push(FailureRecord {
-                    obligation: ob,
+                    obligation: ob.clone(),
+                    owner: Some(func.name.clone()),
+                    clause: Some(ob),
+                    path_id: None,
                     phase: "effect-contract".to_owned(),
                     kind: FailureKind::ContractViolation,
                     reason,
@@ -1549,7 +1594,10 @@ pub fn verify_module_unified_spec_with_cache(
                     None,
                 );
                 ledger.failures.push(FailureRecord {
-                    obligation: ob,
+                    obligation: ob.clone(),
+                    owner: Some(func.name.clone()),
+                    clause: Some(ob),
+                    path_id: None,
                     phase: "effect-contract".to_owned(),
                     kind: FailureKind::ContractViolation,
                     reason,
@@ -1585,7 +1633,10 @@ pub fn verify_module_unified_spec_with_cache(
                     None,
                 );
                 ledger.failures.push(FailureRecord {
-                    obligation: ob,
+                    obligation: ob.clone(),
+                    owner: Some(func.name.clone()),
+                    clause: Some(ob),
+                    path_id: None,
                     phase: "domain-stability".to_owned(),
                     kind: FailureKind::ContractViolation,
                     reason: err.reason,
@@ -1616,7 +1667,10 @@ pub fn verify_module_unified_spec_with_cache(
                     None,
                 );
                 ledger.failures.push(FailureRecord {
-                    obligation: sat_ob,
+                    obligation: sat_ob.clone(),
+                    owner: Some(func.name.clone()),
+                    clause: Some(sat_ob),
+                    path_id: None,
                     phase: "async-protocol".to_owned(),
                     kind: FailureKind::SpecOrInputError,
                     reason,
@@ -1639,7 +1693,10 @@ pub fn verify_module_unified_spec_with_cache(
                         None,
                     );
                     ledger.failures.push(FailureRecord {
-                        obligation: sat_ob,
+                        obligation: sat_ob.clone(),
+                        owner: Some(func.name.clone()),
+                        clause: Some(sat_ob),
+                        path_id: None,
                         phase: "async-protocol".to_owned(),
                         kind: FailureKind::SpecOrInputError,
                         reason,
@@ -1733,7 +1790,10 @@ pub fn verify_module_unified_spec_with_cache(
                     None,
                 );
                 ledger.failures.push(FailureRecord {
-                    obligation: sat_ob,
+                    obligation: sat_ob.clone(),
+                    owner: Some(func.name.clone()),
+                    clause: Some(sat_ob),
+                    path_id: None,
                     phase: "async-protocol".to_owned(),
                     kind: FailureKind::SpecOrInputError,
                     reason,
@@ -1796,6 +1856,7 @@ pub fn verify_module_unified_spec_with_cache(
 
             work.protocols.push(ProtocolBinding {
                 sat_obligation: sat_ob,
+                spec_target: target.clone(),
                 cb_name: cb_name.clone(),
                 machine,
                 proto_arg_exprs,
@@ -1847,7 +1908,10 @@ pub fn verify_module_unified_spec_with_cache(
                             None,
                         );
                         ledger.failures.push(FailureRecord {
-                            obligation: ob,
+                            obligation: ob.clone(),
+                            owner: Some(fn_name.clone()),
+                            clause: Some(ob),
+                            path_id: None,
                             phase: "inline-stmt".to_owned(),
                             kind: FailureKind::ContractViolation,
                             reason,
@@ -1870,7 +1934,10 @@ pub fn verify_module_unified_spec_with_cache(
                             None,
                         );
                         ledger.failures.push(FailureRecord {
-                            obligation: ob,
+                            obligation: ob.clone(),
+                            owner: Some(fn_name.clone()),
+                            clause: Some(ob),
+                            path_id: None,
                             phase: "inline-stmt".to_owned(),
                             kind: FailureKind::ContractViolation,
                             reason,
@@ -2230,6 +2297,9 @@ pub fn verify_module_unified_spec_with_cache(
                     ledger.record_obligation(ob.clone(), phase, status, msg.clone(), None);
                     ledger.failures.push(FailureRecord {
                         obligation: ob.clone(),
+                        owner: Some(func.name.clone()),
+                        clause: Some(ob.clone()),
+                        path_id: Some("entry".to_owned()),
                         phase: phase.to_owned(),
                         kind: FailureKind::SpecOrInputError,
                         reason: msg.clone(),
@@ -2247,6 +2317,9 @@ pub fn verify_module_unified_spec_with_cache(
                 );
                 ledger.failures.push(FailureRecord {
                     obligation: pb.sat_obligation.clone(),
+                    owner: Some(func.name.clone()),
+                    clause: Some(pb.sat_obligation.clone()),
+                    path_id: Some("entry".to_owned()),
                     phase: phase.to_owned(),
                     kind: FailureKind::SpecOrInputError,
                     reason: msg.clone(),
@@ -2257,6 +2330,9 @@ pub fn verify_module_unified_spec_with_cache(
                 ledger.record_obligation(ob.clone(), phase, status, msg.clone(), None);
                 ledger.failures.push(FailureRecord {
                     obligation: ob.clone(),
+                    owner: Some(func.name.clone()),
+                    clause: Some(ob.clone()),
+                    path_id: Some("entry".to_owned()),
                     phase: phase.to_owned(),
                     kind: FailureKind::SpecOrInputError,
                     reason: msg.clone(),
@@ -2324,6 +2400,9 @@ pub fn verify_module_unified_spec_with_cache(
                     );
                     ledger.failures.push(FailureRecord {
                         obligation: ob.clone(),
+                        owner: Some(func.name.clone()),
+                        clause: Some(ob.clone()),
+                        path_id: Some("entry".to_owned()),
                         phase: opts.level.as_str().to_owned(),
                         kind: FailureKind::VacuousPremise,
                         reason: reason.clone(),
@@ -2340,6 +2419,9 @@ pub fn verify_module_unified_spec_with_cache(
                     );
                     ledger.failures.push(FailureRecord {
                         obligation: pb.sat_obligation.clone(),
+                        owner: Some(func.name.clone()),
+                        clause: Some(pb.sat_obligation.clone()),
+                        path_id: Some("entry".to_owned()),
                         phase: "async-protocol".to_owned(),
                         kind: FailureKind::VacuousPremise,
                         reason: reason.clone(),
@@ -2356,6 +2438,9 @@ pub fn verify_module_unified_spec_with_cache(
                     );
                     ledger.failures.push(FailureRecord {
                         obligation: ob.clone(),
+                        owner: Some(func.name.clone()),
+                        clause: Some(ob.clone()),
+                        path_id: Some("entry".to_owned()),
                         phase: "inline-stmt".to_owned(),
                         kind: FailureKind::VacuousPremise,
                         reason: reason.clone(),
@@ -2435,6 +2520,7 @@ pub fn verify_module_unified_spec_with_cache(
             let st = record_vc_outcome(
                 opts,
                 &imm.vc.name,
+                &imm.clause_id,
                 imm.phase,
                 &imm.vc,
                 &imm.res,
@@ -2459,20 +2545,147 @@ pub fn verify_module_unified_spec_with_cache(
                 cache,
                 Some(reuse_stats),
             );
-            let st = record_vc_outcome(
-                opts,
-                &item.vc.name,
-                item.phase,
-                &item.vc,
-                &res,
-                origin,
-                &item.goal_key,
-                &owner_slice,
-                ledger,
-                auto_proof_lines,
-                observed_goals,
-            );
-            merge_status(&item.obligation_key, st);
+            let should_localize = !res.is_proved(opts.strict)
+                && !item.sub_clauses.is_empty()
+                && res.vacuity != crate::smt::VacuityStatus::Vacuous
+                && !res.failure_kind().is_tool_or_infra_failure();
+            if should_localize {
+                let mut localized_outcomes = Vec::with_capacity(item.sub_clauses.len());
+                let mut any_sub_unproved = false;
+                for sub in &item.sub_clauses {
+                    let uses_quant = sub.concl_smt.contains("(forall ")
+                        || sub.concl_smt.contains("(exists ")
+                        || item
+                            .vc
+                            .hypotheses
+                            .iter()
+                            .any(|h| h.contains("(forall ") || h.contains("(exists "));
+                    let uses_seq = sub.concl_smt.contains("seq.")
+                        || item.vc.hypotheses.iter().any(|h| h.contains("seq."))
+                        || item.vc.declarations.iter().any(|d| d.contains("(Seq Int)"));
+                    let uses_mul = sub.concl_smt.contains("(* ")
+                        || item.vc.hypotheses.iter().any(|h| h.contains("(* "));
+                    let sub_logic = if uses_quant {
+                        "ALL"
+                    } else if uses_seq {
+                        "QF_SLIA"
+                    } else if uses_mul {
+                        "QF_NIA"
+                    } else {
+                        "QF_LIA"
+                    };
+                    let sub_vc = SmtVc {
+                        name: format!(
+                            "{}::{}_{}",
+                            owner_slice.owner_def, sub.vc_label, item.goal_key.path_id
+                        ),
+                        logic: sub_logic.to_owned(),
+                        declarations: item.vc.declarations.clone(),
+                        hypotheses: item.vc.hypotheses.clone(),
+                        conclusion: sub.concl_smt.clone(),
+                        allow_vacuous: item.vc.allow_vacuous,
+                    };
+                    let sub_goal_key = ProofGoalKey {
+                        owner_def: item.goal_key.owner_def.clone(),
+                        program_point: sub.vc_label.clone(),
+                        obligation_kind: sub.clause_id.clone(),
+                        path_id: item.goal_key.path_id.clone(),
+                        exit_phase: item.goal_key.exit_phase.clone(),
+                    };
+                    let (sub_res, sub_origin) = check_vc_with_cache(
+                        &sub_vc,
+                        &sub_goal_key,
+                        owner_slice.dependency_slice_fp,
+                        pw,
+                        opts.solver,
+                        opts.strict,
+                        cache,
+                        Some(reuse_stats),
+                    );
+                    if !sub_res.is_proved(opts.strict) {
+                        any_sub_unproved = true;
+                    }
+                    localized_outcomes.push((sub, sub_vc, sub_goal_key, sub_res, sub_origin));
+                }
+                if any_sub_unproved {
+                    for (sub, sub_vc, sub_goal_key, sub_res, sub_origin) in localized_outcomes {
+                        if !sub_res.is_proved(opts.strict) {
+                            let st = record_vc_outcome(
+                                opts,
+                                &sub_vc.name,
+                                &sub.clause_id,
+                                item.phase,
+                                &sub_vc,
+                                &sub_res,
+                                sub_origin,
+                                &sub_goal_key,
+                                &owner_slice,
+                                ledger,
+                                auto_proof_lines,
+                                observed_goals,
+                            );
+                            ledger.record_obligation(
+                                sub.clause_id.clone(),
+                                item.phase,
+                                st,
+                                format!("localized protocol clause `{}`", sub.clause_id),
+                                sub_res.counterexample.clone(),
+                            );
+                            merge_status(&item.obligation_key, st);
+                        }
+                    }
+                } else if res.conclusion != SatStatus::Sat {
+                    for (sub, sub_vc, sub_goal_key, sub_res, sub_origin) in localized_outcomes {
+                        let st = record_vc_outcome(
+                            opts,
+                            &sub_vc.name,
+                            &sub.clause_id,
+                            item.phase,
+                            &sub_vc,
+                            &sub_res,
+                            sub_origin,
+                            &sub_goal_key,
+                            &owner_slice,
+                            ledger,
+                            auto_proof_lines,
+                            observed_goals,
+                        );
+                        merge_status(&item.obligation_key, st);
+                    }
+                } else {
+                    let st = record_vc_outcome(
+                        opts,
+                        &item.vc.name,
+                        &item.clause_id,
+                        item.phase,
+                        &item.vc,
+                        &res,
+                        origin,
+                        &item.goal_key,
+                        &owner_slice,
+                        ledger,
+                        auto_proof_lines,
+                        observed_goals,
+                    );
+                    merge_status(&item.obligation_key, st);
+                }
+            } else {
+                let st = record_vc_outcome(
+                    opts,
+                    &item.vc.name,
+                    &item.clause_id,
+                    item.phase,
+                    &item.vc,
+                    &res,
+                    origin,
+                    &item.goal_key,
+                    &owner_slice,
+                    ledger,
+                    auto_proof_lines,
+                    observed_goals,
+                );
+                merge_status(&item.obligation_key, st);
+            }
         }
 
         // Record Typed Logic IR name/type errors as `Failed` (NEVER `Unsupported` or `Proved`!).
@@ -2487,6 +2700,9 @@ pub fn verify_module_unified_spec_with_cache(
             );
             ledger.failures.push(FailureRecord {
                 obligation: ob.clone(),
+                owner: Some(func.name.clone()),
+                clause: Some(ob.clone()),
+                path_id: None,
                 phase: "typed-logic-ir".to_owned(),
                 kind: FailureKind::SpecOrInputError,
                 reason: reason.clone(),
@@ -2509,6 +2725,9 @@ pub fn verify_module_unified_spec_with_cache(
             );
             ledger.failures.push(FailureRecord {
                 obligation: ob.clone(),
+                owner: Some(func.name.clone()),
+                clause: Some(ob.clone()),
+                path_id: None,
                 phase: "unified-verify".to_owned(),
                 kind: FailureKind::SpecOrInputError,
                 reason: reason.clone(),

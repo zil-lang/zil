@@ -382,8 +382,12 @@ pub fn check_proof_kernel_with_cache(
             v.to_string(),
             None,
         );
+        let ob = format!("proof_kernel::{}", spec.module_name);
         ledger.failures.push(FailureRecord {
-            obligation: format!("proof_kernel::{}", spec.module_name),
+            obligation: ob.clone(),
+            owner: Some(spec.module_name.clone()),
+            clause: Some(ob),
+            path_id: None,
             phase: "proof-kernel".to_owned(),
             kind: v.failure_kind(),
             reason: v.to_string(),
@@ -502,8 +506,12 @@ pub fn check_proof_kernel_with_cache(
                     v.to_string(),
                     None,
                 );
+                let ob = format!("lemma::{}", lemma.name);
                 ledger.failures.push(FailureRecord {
-                    obligation: format!("lemma::{}", lemma.name),
+                    obligation: ob.clone(),
+                    owner: Some(lemma.name.clone()),
+                    clause: Some(ob),
+                    path_id: Some(goal_key.path_id.clone()),
                     phase: "proof-kernel".to_owned(),
                     kind: v.failure_kind(),
                     reason: v.to_string(),
@@ -617,7 +625,10 @@ pub fn check_proof_kernel_with_cache(
                     None,
                 );
                 ledger.failures.push(FailureRecord {
-                    obligation: synthetic.name,
+                    obligation: synthetic.name.clone(),
+                    owner: Some(owner_slice.owner_def.clone()),
+                    clause: Some(synthetic.name),
+                    path_id: Some(goal_key.path_id.clone()),
                     phase: "trait-law".to_owned(),
                     kind: v.failure_kind(),
                     reason: v.to_string(),
@@ -661,7 +672,10 @@ pub fn check_proof_kernel_with_cache(
                     None,
                 );
                 ledger.failures.push(FailureRecord {
-                    obligation: ob,
+                    obligation: ob.clone(),
+                    owner: Some(target_name.to_owned()),
+                    clause: Some(ob),
+                    path_id: None,
                     phase: "proof-kernel".to_owned(),
                     kind: v.failure_kind(),
                     reason: v.to_string(),
@@ -705,15 +719,19 @@ pub fn check_proof_kernel_with_cache(
                             req_model.name, tc.trait_name
                         ),
                     };
+                    let ob = format!("trait_impl::{}::{}", ib.trait_name, ib.target_type);
                     ledger.record_obligation(
-                        format!("trait_impl::{}::{}", ib.trait_name, ib.target_type),
+                        ob.clone(),
                         "trait-contract",
                         ObligationStatus::Failed,
                         v.to_string(),
                         None,
                     );
                     ledger.failures.push(FailureRecord {
-                        obligation: format!("trait_impl::{}::{}", ib.trait_name, ib.target_type),
+                        obligation: ob.clone(),
+                        owner: Some(format!("{}::{}", ib.trait_name, ib.target_type)),
+                        clause: Some(ob),
+                        path_id: None,
                         phase: "trait-contract".to_owned(),
                         kind: v.failure_kind(),
                         reason: v.to_string(),

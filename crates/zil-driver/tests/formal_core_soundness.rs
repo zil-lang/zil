@@ -13,10 +13,88 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use zil_base::ResultCategory;
 use zil_driver::{
-    CompilationSession, CompileOptions, FrontendResult, ObligationStatus, ProveCliOptions,
-    ProveOptions, ProveVerdict, SmtSolver, Stage, compile_path, prove_path, prove_source,
-    prove_verified,
+    CompilationSession, CompileOptions, FailureKind, FrontendResult, ObligationStatus,
+    ProveCliOptions, ProveOptions, ProveVerdict, SmtSolver, Stage, compile_path, prove_path,
+    prove_source, prove_verified,
 };
+
+#[derive(Clone, Copy, Debug)]
+struct ExpectedFailureRule<'a> {
+    owner: &'a str,
+    clause: &'a str,
+    phase: &'a str,
+    kind: FailureKind,
+}
+
+fn assert_exact_failure(
+    label: &str,
+    rep: &zil_driver::ProveReport,
+    expected_rules: &[ExpectedFailureRule<'_>],
+) {
+    assert!(
+        !expected_rules.is_empty(),
+        "case `{label}` must specify at least one ExpectedFailureRule"
+    );
+    for rule in expected_rules {
+        assert!(
+            !rule.owner.is_empty(),
+            "case `{label}` rule must specify a non-empty exact owner"
+        );
+        assert!(
+            rule.clause.contains("::")
+                && !rule.clause.starts_with("::")
+                && !rule.clause.ends_with("::"),
+            "case `{label}` clause `{}` MUST be an exact full clause ID",
+            rule.clause
+        );
+    }
+    let proved = rep.proved.as_ref().unwrap_or_else(|| {
+        panic!(
+            "case `{label}` must compile through Layer 1 so Layer 2 rejects the semantic property; diags={:?}",
+            rep.diagnostics
+        )
+    });
+    assert_eq!(
+        rep.verdict(),
+        Some(ProveVerdict::Failed),
+        "case `{label}` must reach ProveVerdict::Failed (got {:?}); failures={:?}, obligations={:?}",
+        rep.verdict(),
+        proved.trust_ledger.failures,
+        proved.trust_ledger.obligations
+    );
+    assert!(
+        !proved.trust_ledger.obligations.is_empty(),
+        "case `{label}` produced 0 obligations; cannot count as a genuine rejection"
+    );
+    let expects_solver_error = expected_rules
+        .iter()
+        .any(|rule| rule.kind == FailureKind::SolverError);
+    if !expects_solver_error {
+        assert!(
+            !proved.trust_ledger.has_tool_or_infra_failure(),
+            "case `{label}` encountered solver/tool failure: failures={:?}",
+            proved.trust_ledger.failures
+        );
+    }
+    let matched = proved.trust_ledger.failures.iter().any(|f| {
+        expected_rules.iter().any(|rule| {
+            let owner_ok = f.owner.as_deref() == Some(rule.owner);
+            let clause_ok = f.clause.as_deref() == Some(rule.clause);
+            let phase_ok = f.phase == rule.phase;
+            let kind_ok = f.kind == rule.kind;
+            let ce_ok = f.kind != FailureKind::Counterexample
+                || f.counterexample
+                    .as_deref()
+                    .is_some_and(|ce| ce.trim_start().starts_with("sat"));
+            owner_ok && clause_ok && phase_ok && kind_ok && ce_ok
+        })
+    });
+    assert!(
+        matched,
+        "case `{label}` did NOT fail on any expected exact (owner, clause, phase, kind, sat) rule on a single FailureRecord! expected={expected_rules:?}; actual={:?}",
+        proved.trust_ledger.failures
+    );
+}
 
 fn unique_temp_dir(label: &str) -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -60,12 +138,15 @@ pub fn main() -> i64 { return 0; }
 
     for opts in [opts_z3(), opts_cvc5_strict()] {
         let rep = prove_source("field_last", src_last, Some(bad_spec), &opts);
-        assert_eq!(
-            rep.verdict(),
-            Some(ProveVerdict::Failed),
-            "field-last must fail on {:?} (strict={})",
-            opts.prove.solver,
-            opts.prove.strict
+        assert_exact_failure(
+            "field_last",
+            &rep,
+            &[ExpectedFailureRule {
+                owner: "extract",
+                clause: "spec_clause::extract::ensures_0",
+                phase: "L3-smt",
+                kind: FailureKind::Counterexample,
+            }],
         );
 
         let rep_ok = prove_source("field_last_valid", src_last, Some(good_spec), &opts);
@@ -88,7 +169,16 @@ pub fn main() -> i64 { return 0; }
 "#;
     for opts in [opts_z3(), opts_cvc5_strict()] {
         let rep = prove_source("field_swapped", src_swapped, Some(bad_spec), &opts);
-        assert_eq!(rep.verdict(), Some(ProveVerdict::Failed));
+        assert_exact_failure(
+            "field_swapped",
+            &rep,
+            &[ExpectedFailureRule {
+                owner: "extract",
+                clause: "spec_clause::extract::ensures_0",
+                phase: "L3-smt",
+                kind: FailureKind::Counterexample,
+            }],
+        );
     }
 
     // 2. `quant-generated`: parameter literally named `__qvar_0_k` must not collide with
@@ -100,12 +190,15 @@ pub fn main() -> i64 { return 0; }
     let spec_quant = "#spec ident { ensures forall k: i64, result == k }";
     for opts in [opts_z3(), opts_cvc5_strict()] {
         let rep = prove_source("quant_generated", src_quant, Some(spec_quant), &opts);
-        assert_eq!(
-            rep.verdict(),
-            Some(ProveVerdict::Failed),
-            "quant-generated must fail on {:?} (strict={})",
-            opts.prove.solver,
-            opts.prove.strict
+        assert_exact_failure(
+            "quant_generated",
+            &rep,
+            &[ExpectedFailureRule {
+                owner: "ident",
+                clause: "spec_clause::ident::ensures_0",
+                phase: "L3-smt",
+                kind: FailureKind::Counterexample,
+            }],
         );
     }
 }
@@ -206,14 +299,27 @@ pub fn main() -> i64 { return 0; }
     for opts in [opts_z3(), opts_cvc5_strict()] {
         for (name, src, sidecar, expected, expect_stability_ledger) in cases {
             let rep = prove_source(name, src, Some(sidecar), &opts);
-            assert_eq!(
-                rep.verdict(),
-                Some(expected),
-                "case `{name}` failed on {:?} (strict={}): {:?}",
-                opts.prove.solver,
-                opts.prove.strict,
-                rep.proved.as_ref().map(|p| &p.trust_ledger.failures)
-            );
+            if expected == ProveVerdict::Failed {
+                assert_exact_failure(
+                    name,
+                    &rep,
+                    &[ExpectedFailureRule {
+                        owner: "scan",
+                        clause: "spec_clause::scan::ensures_0",
+                        phase: "L3-smt",
+                        kind: FailureKind::Counterexample,
+                    }],
+                );
+            } else {
+                assert_eq!(
+                    rep.verdict(),
+                    Some(expected),
+                    "case `{name}` failed on {:?} (strict={}): {:?}",
+                    opts.prove.solver,
+                    opts.prove.strict,
+                    rep.proved.as_ref().map(|p| &p.trust_ledger.failures)
+                );
+            }
             let ledger = &rep.proved.as_ref().expect("proved module").trust_ledger;
             assert_eq!(
                 !ledger.stability_assumptions.is_empty(),
@@ -252,7 +358,16 @@ pub fn main() -> i64 { return 0; }
         Some("#spec scan_loop { requires n > 0\n ensures result == old(catalog.value) }"),
         &opts_cvc5_strict(),
     );
-    assert_eq!(rep_no_stable.verdict(), Some(ProveVerdict::Failed));
+    assert_exact_failure(
+        "loop_yield_unstable",
+        &rep_no_stable,
+        &[ExpectedFailureRule {
+            owner: "scan_loop",
+            clause: "spec_clause::scan_loop::ensures_0",
+            phase: "L3-smt",
+            kind: FailureKind::Counterexample,
+        }],
+    );
 
     let rep_stable = prove_source(
         "loop_yield_stable",
@@ -291,7 +406,16 @@ pub fn main() -> i64 { return 0; }
             Some(spec_zero),
             &opts,
         );
-        assert_eq!(rep.verdict(), Some(ProveVerdict::Failed));
+        assert_exact_failure(
+            "loop_second_iter_bug",
+            &rep,
+            &[ExpectedFailureRule {
+                owner: "mutate",
+                clause: "spec_clause::mutate::ensures_0",
+                phase: "L3-smt",
+                kind: FailureKind::Counterexample,
+            }],
+        );
     }
 
     // Positive control: `pending = 0` kept idempotent across iterations proves cleanly.
@@ -335,7 +459,16 @@ pub fn main() -> i64 { return 0; }
 "#;
     for opts in [opts_z3(), opts_cvc5_strict()] {
         let rep = prove_source("loop_stop_havoc", src_stop_havoc, None, &opts);
-        assert_eq!(rep.verdict(), Some(ProveVerdict::Failed));
+        assert_exact_failure(
+            "loop_stop_havoc",
+            &rep,
+            &[ExpectedFailureRule {
+                owner: "grow_stop",
+                clause: "stmt::grow_stop::assert_0",
+                phase: "inline-stmt",
+                kind: FailureKind::Counterexample,
+            }],
+        );
     }
 
     // 3. Pure Vec-copy loop in header-len, before-loop-len, and body-indexed layouts.
@@ -417,7 +550,16 @@ pub fn main() -> i64 {
     .unwrap();
 
     let rep = prove_path(&entry, &opts_cvc5_strict());
-    assert_eq!(rep.verdict(), Some(ProveVerdict::Failed));
+    assert_exact_failure(
+        "multimod_b_read",
+        &rep,
+        &[ExpectedFailureRule {
+            owner: "b.read",
+            clause: "spec_clause::b.read::ensures_0",
+            phase: "L3-smt",
+            kind: FailureKind::Counterexample,
+        }],
+    );
     let proved = rep.proved.expect("proved report");
     let ob_a = proved
         .trust_ledger
@@ -528,7 +670,16 @@ pub fn main() -> i64 { return 0; }
         Some("#spec f { requires x > 10 && x < 0\n ensures result == 999 }"),
         &opts_cvc5_strict(),
     );
-    assert_eq!(rep_vac.verdict(), Some(ProveVerdict::Failed));
+    assert_exact_failure(
+        "vacuous_spec",
+        &rep_vac,
+        &[ExpectedFailureRule {
+            owner: "f",
+            clause: "spec_clause::f::ensures_0",
+            phase: "L3-smt",
+            kind: FailureKind::VacuousPremise,
+        }],
+    );
 
     // 2. Inline `#axiom` is always disclosed in TrustLedger.axioms (never hidden),
     //    while `#axiom` inside a `.zilp` sidecar is rejected.
@@ -581,12 +732,15 @@ pub fn main() -> i64 { return 0; }
     let bad_spec = "#spec loop_with_call_cond { ensures result == 0 }";
     for opts in [opts_z3(), opts_cvc5_strict()] {
         let rep = prove_source("loop_call_cond_false", src, Some(bad_spec), &opts);
-        assert_eq!(
-            rep.verdict(),
-            Some(ProveVerdict::Failed),
-            "while flip(a) must NOT vacuously prove ensures result == 0 on {:?} (strict={})",
-            opts.prove.solver,
-            opts.prove.strict
+        assert_exact_failure(
+            "loop_call_cond_false",
+            &rep,
+            &[ExpectedFailureRule {
+                owner: "loop_with_call_cond",
+                clause: "spec_clause::loop_with_call_cond::ensures_0",
+                phase: "L3-smt",
+                kind: FailureKind::Counterexample,
+            }],
         );
     }
 }
@@ -602,10 +756,15 @@ fn lemma_smt_isolates_user_params_from_quantifier_binders() {
 pub fn main() -> i64 { return 0; }
 "#;
     let rep = prove_source("lemma_qv0_capture", src, None, &opts_z3());
-    assert_eq!(
-        rep.verdict(),
-        Some(ProveVerdict::Failed),
-        "lemma with param literally named qv0 must NOT prove forall k, qv0 == k"
+    assert_exact_failure(
+        "lemma_qv0_capture",
+        &rep,
+        &[ExpectedFailureRule {
+            owner: "bad_qv0",
+            clause: "lemma::bad_qv0",
+            phase: "proof-kernel",
+            kind: FailureKind::KernelViolation,
+        }],
     );
 
     let src2 = r#"
@@ -616,10 +775,15 @@ pub fn main() -> i64 { return 0; }
 pub fn main() -> i64 { return 0; }
 "#;
     let rep2 = prove_source("lemma_qvar_capture", src2, None, &opts_z3());
-    assert_eq!(
-        rep2.verdict(),
-        Some(ProveVerdict::Failed),
-        "lemma with param literally named __qvar_0_k must NOT prove forall k, __qvar_0_k == k"
+    assert_exact_failure(
+        "lemma_qvar_capture",
+        &rep2,
+        &[ExpectedFailureRule {
+            owner: "bad_qvar",
+            clause: "lemma::bad_qvar",
+            phase: "proof-kernel",
+            kind: FailureKind::KernelViolation,
+        }],
     );
 }
 
@@ -654,10 +818,15 @@ pub fn main() -> i64 { return 0; }
             Some("#spec straight_line { ensures result == 0 }"),
             &opts,
         );
-        assert_eq!(
-            rep1.verdict(),
-            Some(ProveVerdict::Failed),
-            "inc(s~) must havoc local struct field s.value in straight-line code"
+        assert_exact_failure(
+            "local_struct_straight",
+            &rep1,
+            &[ExpectedFailureRule {
+                owner: "straight_line",
+                clause: "spec_clause::straight_line::ensures_0",
+                phase: "L3-smt",
+                kind: FailureKind::Counterexample,
+            }],
         );
         let rep2 = prove_source(
             "local_struct_loop",
@@ -665,10 +834,15 @@ pub fn main() -> i64 { return 0; }
             Some("#spec in_loop { requires n >= 0\n ensures result == 0 }"),
             &opts,
         );
-        assert_eq!(
-            rep2.verdict(),
-            Some(ProveVerdict::Failed),
-            "inc(s~) inside loop must havoc local struct field s.value"
+        assert_exact_failure(
+            "local_struct_loop",
+            &rep2,
+            &[ExpectedFailureRule {
+                owner: "in_loop",
+                clause: "spec_clause::in_loop::ensures_0",
+                phase: "L3-smt",
+                kind: FailureKind::Counterexample,
+            }],
         );
     }
 
@@ -693,10 +867,15 @@ pub fn main() -> i64 { return 0; }
             Some("#spec via_alias { ensures result == catalog.value }"),
             &opts,
         );
-        assert_eq!(
-            rep.verdict(),
-            Some(ProveVerdict::Failed),
-            "bump(alias) via ScopePtr copy alias must havoc catalog.value"
+        assert_exact_failure(
+            "scope_ptr_alias_callee",
+            &rep,
+            &[ExpectedFailureRule {
+                owner: "via_alias",
+                clause: "spec_clause::via_alias::ensures_0",
+                phase: "L3-smt",
+                kind: FailureKind::Counterexample,
+            }],
         );
     }
 }
@@ -722,10 +901,15 @@ pub fn main() -> i64 { return 0; }
         Some("#spec two_regions { stable Catalog.value\n ensures result == y.value }"),
         &opts_z3(),
     );
-    assert_eq!(
-        rep_multi.verdict(),
-        Some(ProveVerdict::Failed),
-        "unqualified type-scope stable must NOT stabilize multi-region ScopePtrs"
+    assert_exact_failure(
+        "multi_region_unqualified_stable",
+        &rep_multi,
+        &[ExpectedFailureRule {
+            owner: "two_regions",
+            clause: "spec_clause::two_regions::ensures_0",
+            phase: "L3-smt",
+            kind: FailureKind::Counterexample,
+        }],
     );
 
     // Loop header suspension must havoc non-stable domain fields.
@@ -750,10 +934,15 @@ pub fn main() -> i64 { return 0; }
         Some("#spec wait_loop { ensures result == catalog.value }"),
         &opts_z3(),
     );
-    assert_eq!(
-        rep_hdr.verdict(),
-        Some(ProveVerdict::Failed),
-        "suspension inside loop header call must havoc non-stable catalog.value"
+    assert_exact_failure(
+        "loop_header_suspend",
+        &rep_hdr,
+        &[ExpectedFailureRule {
+            owner: "wait_loop",
+            clause: "spec_clause::wait_loop::ensures_0",
+            phase: "L3-smt",
+            kind: FailureKind::Counterexample,
+        }],
     );
 }
 
@@ -780,11 +969,15 @@ pub fn main() -> i64 { return 0; }
         Some("#spec copy_div { no_trap }"),
         &opts_z3(),
     );
-    assert_eq!(
-        rep.verdict(),
-        Some(ProveVerdict::Failed),
-        "Vec copy loop with unchecked `10 / d` must fail `no_trap`: diags={:?}",
-        rep.diagnostics
+    assert_exact_failure(
+        "vec_copy_no_trap_div",
+        &rep,
+        &[ExpectedFailureRule {
+            owner: "copy_div",
+            clause: "no_trap::copy_div::bb3_i1_Div",
+            phase: "no-trap-arith",
+            kind: FailureKind::Counterexample,
+        }],
     );
 }
 
@@ -823,10 +1016,15 @@ pub fn main() -> i64 { return a.read() + b.read(); }
     .unwrap();
 
     let rep = prove_path(&entry, &opts_z3());
-    assert_eq!(
-        rep.verdict(),
-        Some(ProveVerdict::Failed),
-        "duplicate #protocol Shared across modules a and b must fail closed"
+    assert_exact_failure(
+        "duplicate_protocol_shared",
+        &rep,
+        &[ExpectedFailureRule {
+            owner: "main",
+            clause: "spec_collision::main::0",
+            phase: "spec-lower",
+            kind: FailureKind::SpecOrInputError,
+        }],
     );
 
     // Now test cross-module sidecar bypass (`a.zilp` trying to specify `#spec b.read`).
@@ -858,10 +1056,15 @@ fn undeclared_qv0_in_lemma_and_loop_header_no_trap_fail_closed() {
 pub fn main() -> i64 { return 0; }
 "#;
     let rep_qv0 = prove_source("lemma_undecl_qv0", src_undecl_qv0, None, &opts_z3());
-    assert_eq!(
-        rep_qv0.verdict(),
-        Some(ProveVerdict::Failed),
-        "undeclared `qv0` inside `#lemma` quantifier must fail closed instead of capturing `qv0`"
+    assert_exact_failure(
+        "lemma_undecl_qv0",
+        &rep_qv0,
+        &[ExpectedFailureRule {
+            owner: "sneak",
+            clause: "lemma::sneak",
+            phase: "proof-kernel",
+            kind: FailureKind::SolverError,
+        }],
     );
 
     // 2. Trapping division inside `while (10 / d) > 0` header MUST fail `no_trap`.
@@ -881,12 +1084,15 @@ pub fn main() -> i64 { return 0; }
             Some("#spec bad_loop_cond { no_trap }"),
             &opts,
         );
-        assert_eq!(
-            rep.verdict(),
-            Some(ProveVerdict::Failed),
-            "trapping `10 / d` in `while` header must fail `no_trap` on {:?} (strict={})",
-            opts.prove.solver,
-            opts.prove.strict
+        assert_exact_failure(
+            "loop_header_div_no_trap",
+            &rep,
+            &[ExpectedFailureRule {
+                owner: "bad_loop_cond",
+                clause: "no_trap::bad_loop_cond::bb1_i0_Div",
+                phase: "no-trap-arith",
+                kind: FailureKind::Counterexample,
+            }],
         );
     }
 
@@ -971,10 +1177,15 @@ fn uninterpreted_calls_cannot_capture_binders_alias_v0_or_inject_smt_ops() {
 }
 pub fn main() -> i64 { return 0; }
 "#;
-    assert_eq!(
-        prove_source("lemma_qv0_call", src_qv0, None, &opts_z3()).verdict(),
-        Some(ProveVerdict::Failed),
-        "qv0() call must NOT capture quantifier binder qv0"
+    assert_exact_failure(
+        "lemma_qv0_call",
+        &prove_source("lemma_qv0_call", src_qv0, None, &opts_z3()),
+        &[ExpectedFailureRule {
+            owner: "sneak_call",
+            clause: "lemma::sneak_call",
+            phase: "proof-kernel",
+            kind: FailureKind::SolverError,
+        }],
     );
 
     // 2. `#lemma alias_param(a: i64) { ensures v0() == a; #proof { smt } }` -> Failed!
@@ -985,10 +1196,15 @@ pub fn main() -> i64 { return 0; }
 }
 pub fn main() -> i64 { return 0; }
 "#;
-    assert_eq!(
-        prove_source("lemma_v0_call", src_v0, None, &opts_z3()).verdict(),
-        Some(ProveVerdict::Failed),
-        "v0() call must NOT alias SymEnv parameter v0"
+    assert_exact_failure(
+        "lemma_v0_call",
+        &prove_source("lemma_v0_call", src_v0, None, &opts_z3()),
+        &[ExpectedFailureRule {
+            owner: "alias_param",
+            clause: "lemma::alias_param",
+            phase: "proof-kernel",
+            kind: FailureKind::SolverError,
+        }],
     );
 
     // 3. `#lemma smt_op() { ensures not(false); #proof { smt } }` -> Failed!
@@ -999,10 +1215,15 @@ pub fn main() -> i64 { return 0; }
 }
 pub fn main() -> i64 { return 0; }
 "#;
-    assert_eq!(
-        prove_source("lemma_smt_op_inject", src_not, None, &opts_z3()).verdict(),
-        Some(ProveVerdict::Failed),
-        "not(false) call must NOT inject SMT built-in `(not false)`"
+    assert_exact_failure(
+        "lemma_smt_op_inject",
+        &prove_source("lemma_smt_op_inject", src_not, None, &opts_z3()),
+        &[ExpectedFailureRule {
+            owner: "smt_op",
+            clause: "lemma::smt_op",
+            phase: "proof-kernel",
+            kind: FailureKind::SolverError,
+        }],
     );
 }
 
@@ -1025,10 +1246,15 @@ pub fn leak(secret: i64) -> i64 {
 }
 pub fn main() -> i64 { return 0; }
 "#;
-    assert_eq!(
-        prove_source("ffi_v0_smuggle", src_v0_smuggle, None, &opts_z3()).verdict(),
-        Some(ProveVerdict::Failed),
-        "extern C `#spec` with undeclared `v0 == 99` must fail closed"
+    assert_exact_failure(
+        "ffi_v0_smuggle",
+        &prove_source("ffi_v0_smuggle", src_v0_smuggle, None, &opts_z3()),
+        &[ExpectedFailureRule {
+            owner: "c_id",
+            clause: "ffi_assumption::c_id",
+            phase: "unsafe-ffi",
+            kind: FailureKind::ContractViolation,
+        }],
     );
 
     // 2. `if true { result == 99 } else { false }` on extern C `#spec` must bind `result`
@@ -1049,10 +1275,15 @@ pub fn leak2(a: i64) -> i64 {
 }
 pub fn main() -> i64 { return 0; }
 "#;
-    assert_eq!(
-        prove_source("ffi_if_result_capture", src_if_result, None, &opts_z3()).verdict(),
-        Some(ProveVerdict::Failed),
-        "extern C `if` postcondition must bind `result` to the FFI call return, not wrapper `result`"
+    assert_exact_failure(
+        "ffi_if_result_capture",
+        &prove_source("ffi_if_result_capture", src_if_result, None, &opts_z3()),
+        &[ExpectedFailureRule {
+            owner: "leak2",
+            clause: "spec_clause::leak2::ensures_0",
+            phase: "unsafe-ffi",
+            kind: FailureKind::Counterexample,
+        }],
     );
 }
 
@@ -1086,12 +1317,15 @@ pub fn main() -> i64 { return 0; }
             Some("#spec nested_mutate { requires src.len() > 0\n ensures result == 0 }"),
             &opts,
         );
-        assert_eq!(
-            rep.verdict(),
-            Some(ProveVerdict::Failed),
-            "inner slice loop writing `s.flag = 1` must NOT preserve stale `s.flag == 0` on {:?} (strict={})",
-            opts.prove.solver,
-            opts.prove.strict
+        assert_exact_failure(
+            "inner_slice_struct_mut",
+            &rep,
+            &[ExpectedFailureRule {
+                owner: "nested_mutate",
+                clause: "spec_clause::nested_mutate::ensures_0",
+                phase: "L3-smt",
+                kind: FailureKind::Counterexample,
+            }],
         );
     }
 }
@@ -1133,10 +1367,15 @@ pub fn main() -> i64 {
     )
     .expect("write main.zil");
     let rep_ambig = prove_path(&entry, &opts_z3());
-    assert_eq!(
-        rep_ambig.verdict(),
-        Some(ProveVerdict::Failed),
-        "ambiguous module-scoped `#spec score` across First/Second must fail closed!"
+    assert_exact_failure(
+        "mod_method_ambig",
+        &rep_ambig,
+        &[ExpectedFailureRule {
+            owner: "m.score",
+            clause: "spec_target::m.score",
+            phase: "spec-verify",
+            kind: FailureKind::SpecOrInputError,
+        }],
     );
 
     // 2. Helper passing `self.xs^` (Shared borrow) preserves `self.xs`, whereas passing `self.xs~`
@@ -1190,10 +1429,15 @@ pub fn main() -> i64 { return 0; }
         Some("#spec Holder.clobber_xs { ensures self.xs.seq() == old(self.xs.seq()) }"),
         &opts_cvc5_strict(),
     );
-    assert_eq!(
-        rep_clobber.verdict(),
-        Some(ProveVerdict::Failed),
-        "Exclusive borrow `self.xs~` passed to mutating helper MUST havoc `self.xs`!"
+    assert_exact_failure(
+        "exclusive_field_borrow_havoced",
+        &rep_clobber,
+        &[ExpectedFailureRule {
+            owner: "Holder::clobber_xs",
+            clause: "spec_clause::Holder.clobber_xs::ensures_0",
+            phase: "L3-smt",
+            kind: FailureKind::Counterexample,
+        }],
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -1212,17 +1456,20 @@ pub fn mutate_arr(a: [i64; 2]) -> i64 {
 pub fn main() -> i64 { return 0; }
 "#;
     for opts in [opts_z3(), opts_cvc5_strict()] {
-        assert_eq!(
-            prove_source(
+        assert_exact_failure(
+            "arr_write_sound",
+            &prove_source(
                 "arr_write_sound",
                 src_arr,
                 Some("#spec mutate_arr { ensures result == 0 }"),
                 &opts,
-            )
-            .verdict(),
-            Some(ProveVerdict::Failed),
-            "owned array write `arr[0] = before +% 1` must havoc `arr` on {:?}",
-            opts.prove.solver
+            ),
+            &[ExpectedFailureRule {
+                owner: "mutate_arr",
+                clause: "spec_clause::mutate_arr::ensures_0",
+                phase: "L3-smt",
+                kind: FailureKind::Counterexample,
+            }],
         );
     }
 
@@ -1242,29 +1489,35 @@ pub fn write_field_arr(st: BoxArr~) -> i64 {
 pub fn main() -> i64 { return 0; }
 "#;
     for opts in [opts_z3(), opts_cvc5_strict()] {
-        assert_eq!(
-            prove_source(
+        assert_exact_failure(
+            "slice_write_sound",
+            &prove_source(
                 "slice_write_sound",
                 src_slice_field,
                 Some("#spec write_slice { requires s.len() > 0\n ensures result == 0 }"),
                 &opts,
-            )
-            .verdict(),
-            Some(ProveVerdict::Failed),
-            "mutable slice write `s[0] = ...` must havoc `s` on {:?}",
-            opts.prove.solver
+            ),
+            &[ExpectedFailureRule {
+                owner: "write_slice",
+                clause: "spec_clause::write_slice::ensures_0",
+                phase: "L3-smt",
+                kind: FailureKind::Counterexample,
+            }],
         );
-        assert_eq!(
-            prove_source(
+        assert_exact_failure(
+            "field_arr_write_sound",
+            &prove_source(
                 "field_arr_write_sound",
                 src_slice_field,
                 Some("#spec write_field_arr { ensures result == 0 }"),
                 &opts,
-            )
-            .verdict(),
-            Some(ProveVerdict::Failed),
-            "struct array-field write `st.arr[0] = ...` must havoc `st.arr` on {:?}",
-            opts.prove.solver
+            ),
+            &[ExpectedFailureRule {
+                owner: "write_field_arr",
+                clause: "spec_clause::write_field_arr::ensures_0",
+                phase: "L3-smt",
+                kind: FailureKind::Counterexample,
+            }],
         );
     }
 
@@ -1285,17 +1538,20 @@ pub fn loop_write_arr(a: [i64; 2], n: i64) -> i64 {
 pub fn main() -> i64 { return 0; }
 "#;
     for opts in [opts_z3(), opts_cvc5_strict()] {
-        assert_eq!(
-            prove_source(
+        assert_exact_failure(
+            "loop_arr_write_sound",
+            &prove_source(
                 "loop_arr_write_sound",
                 src_loop_arr,
                 Some("#spec loop_write_arr { requires n > 0\n ensures result == 0 }"),
                 &opts,
-            )
-            .verdict(),
-            Some(ProveVerdict::Failed),
-            "loop write `arr[i] = ...` must havoc `arr` on {:?}",
-            opts.prove.solver
+            ),
+            &[ExpectedFailureRule {
+                owner: "loop_write_arr",
+                clause: "spec_clause::loop_write_arr::ensures_0",
+                phase: "L3-smt",
+                kind: FailureKind::Counterexample,
+            }],
         );
     }
 
@@ -1340,16 +1596,16 @@ pub fn main() -> i64 { return 0; }
                 Some(&format!("#spec {fn_name} {{ ensures result == 0 }}")),
                 &opts,
             );
-            assert!(
-                rep.proved.is_some(),
-                "{fn_name} must compile through Layer 1: {:?}",
-                rep.diagnostics
-            );
-            assert_eq!(
-                rep.verdict(),
-                Some(ProveVerdict::Failed),
-                "shared ref `(Cell@r)^` copied & mutated in safe helper ({fn_name}) must havoc `c.val` on {:?}",
-                opts.prove.solver
+            let clause = format!("spec_clause::{fn_name}::ensures_0");
+            assert_exact_failure(
+                fn_name,
+                &rep,
+                &[ExpectedFailureRule {
+                    owner: fn_name,
+                    clause: &clause,
+                    phase: "L3-smt",
+                    kind: FailureKind::Counterexample,
+                }],
             );
         }
     }
@@ -1383,15 +1639,15 @@ pub fn main() -> i64 { return 0; }
         Some("#spec Holder2.check_xs { ensures self.xs.seq() == old(self.xs.seq()) }"),
         &opts_z3(),
     );
-    assert!(
-        rep_trust.proved.is_some(),
-        "trust_addrof_shared_reader must pass Layer 1: {:?}",
-        rep_trust.diagnostics
-    );
-    assert_eq!(
-        rep_trust.verdict(),
-        Some(ProveVerdict::Failed),
-        "Callee::Direct taking `Vec<i64>^` with `AddrOf`/`trust`/FFI must NOT be treated as read-only!"
+    assert_exact_failure(
+        "trust_addrof_shared_reader",
+        &rep_trust,
+        &[ExpectedFailureRule {
+            owner: "Holder2::check_xs",
+            clause: "spec_clause::Holder2.check_xs::ensures_0",
+            phase: "L3-smt",
+            kind: FailureKind::Counterexample,
+        }],
     );
 
     // 6a. Cross-submodule `#spec foo` in `m.zilp` MUST be rejected as an orphan sidecar!
@@ -1430,15 +1686,15 @@ pub fn main() -> i64 { return 0; }
     )
     .expect("write inline m.zil");
     let rep_inline_sub = prove_path(&entry, &opts_z3());
-    assert!(
-        rep_inline_sub.proved.is_some(),
-        "inline cross-submodule spec must compile through Layer 1: {:?}",
-        rep_inline_sub.diagnostics
-    );
-    assert_eq!(
-        rep_inline_sub.verdict(),
-        Some(ProveVerdict::Failed),
-        "inline `#spec foo` in `m.zil` MUST NOT silently bind to `m.sub.foo`!"
+    assert_exact_failure(
+        "inline_cross_submod_spec",
+        &rep_inline_sub,
+        &[ExpectedFailureRule {
+            owner: "m.foo",
+            clause: "spec_target::m.foo",
+            phase: "spec-verify",
+            kind: FailureKind::SpecOrInputError,
+        }],
     );
 
     // 6c. User-qualified `#spec Second.score` in `m.zil` MUST NOT fall back to `m.First::score`!
@@ -1452,15 +1708,15 @@ pub struct Second { pub y: i64, }
 pub fn main() -> i64 { return 0; }
 "#;
     let rep_qual = prove_source("qual_mismatch", src_qual_mismatch, None, &opts_z3());
-    assert!(
-        rep_qual.proved.is_some(),
-        "qual_mismatch must compile through Layer 1: {:?}",
-        rep_qual.diagnostics
-    );
-    assert_eq!(
-        rep_qual.verdict(),
-        Some(ProveVerdict::Failed),
-        "qualified `#spec Second.score` MUST NOT silently bind to `First::score`!"
+    assert_exact_failure(
+        "qual_mismatch",
+        &rep_qual,
+        &[ExpectedFailureRule {
+            owner: "Second.score",
+            clause: "spec_target::Second.score",
+            phase: "spec-verify",
+            kind: FailureKind::SpecOrInputError,
+        }],
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -1522,16 +1778,16 @@ pub fn main() -> i64 { return 0; }
                 Some(&format!("#spec {fn_name} {{ ensures result == 0 }}")),
                 &opts,
             );
-            assert!(
-                rep.proved.is_some(),
-                "{fn_name} must pass Layer 1: {:?}",
-                rep.diagnostics
-            );
-            assert_eq!(
-                rep.verdict(),
-                Some(ProveVerdict::Failed),
-                "{fn_name} must fail `ensures result == 0` on {:?}",
-                opts.prove.solver
+            let clause = format!("spec_clause::{fn_name}::ensures_0");
+            assert_exact_failure(
+                fn_name,
+                &rep,
+                &[ExpectedFailureRule {
+                    owner: fn_name,
+                    clause: &clause,
+                    phase: "L3-smt",
+                    kind: FailureKind::Counterexample,
+                }],
             );
         }
     }
@@ -1591,16 +1847,16 @@ pub fn main() -> i64 { return 0; }
                 Some(&format!("#spec {fn_name} {{ ensures result == 0 }}")),
                 &opts,
             );
-            assert!(
-                rep.proved.is_some(),
-                "{fn_name} must pass Layer 1: {:?}",
-                rep.diagnostics
-            );
-            assert_eq!(
-                rep.verdict(),
-                Some(ProveVerdict::Failed),
-                "{fn_name} must havoc same-region aliased ScopePtr on {:?}",
-                opts.prove.solver
+            let clause = format!("spec_clause::{fn_name}::ensures_0");
+            assert_exact_failure(
+                fn_name,
+                &rep,
+                &[ExpectedFailureRule {
+                    owner: fn_name,
+                    clause: &clause,
+                    phase: "L3-smt",
+                    kind: FailureKind::Counterexample,
+                }],
             );
         }
     }
@@ -1652,26 +1908,30 @@ impl Holder3 {
 
 pub fn main() -> i64 { return 0; }
 "#;
-    for (name, spec) in [
+    for (name, owner, clause, spec) in [
         (
             "tuple_escape",
+            "Holder3::check_tuple_escape",
+            "spec_clause::Holder3.check_tuple_escape::ensures_0",
             "#spec Holder3.check_tuple_escape { ensures self.xs.seq() == old(self.xs.seq()) }",
         ),
         (
             "six_hop_escape",
+            "Holder3::check_six_hop_escape",
+            "spec_clause::Holder3.check_six_hop_escape::ensures_0",
             "#spec Holder3.check_six_hop_escape { ensures self.xs.seq() == old(self.xs.seq()) }",
         ),
     ] {
         let rep = prove_source(name, src_alias_escapes, Some(spec), &opts_z3());
-        assert!(
-            rep.proved.is_some(),
-            "{name} must pass Layer 1: {:?}",
-            rep.diagnostics
-        );
-        assert_eq!(
-            rep.verdict(),
-            Some(ProveVerdict::Failed),
-            "{name} MUST NOT treat escaping shared ref as read-only!"
+        assert_exact_failure(
+            name,
+            &rep,
+            &[ExpectedFailureRule {
+                owner,
+                clause,
+                phase: "L3-smt",
+                kind: FailureKind::Counterexample,
+            }],
         );
     }
 }
