@@ -25,7 +25,12 @@
 use crate::ledger::{
     AxiomEntry, FailureRecord, ObligationStatus, ProofRecord, TrustLedger, UnsafeObligationRecord,
 };
-use crate::smt::{SatStatus, SmtSolver, SmtVc, VacuityStatus, check_vc};
+use crate::reuse::{
+    LemmaDepSummary, ObservedProofGoal, OwnerDependencySlice, ProofGoalKey, ProofOrigin,
+    ProofReuseCache, ProofReuseStats, compute_ffi_extern_dependency_slice,
+    compute_fn_dependency_slice, goal_result_fp, normalize_pointer_width,
+};
+use crate::smt::{SatStatus, SmtSolver, SmtVc, VacuityStatus, check_vc_with_cache};
 use crate::spec_ir::SpecModule;
 use std::collections::{BTreeMap, BTreeSet};
 use zil_check::VerifiedModule;
@@ -88,6 +93,39 @@ pub fn verify_unsafe_and_drop_modules(
     strict: bool,
     ledger: &mut TrustLedger,
 ) {
+    let empty_lemmas = BTreeMap::new();
+    let mut stats = ProofReuseStats::default();
+    let mut observed = Vec::new();
+    verify_unsafe_and_drop_modules_with_cache(
+        verified,
+        ast_modules,
+        spec,
+        solver,
+        strict,
+        64,
+        &empty_lemmas,
+        ledger,
+        None,
+        &mut stats,
+        &mut observed,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_unsafe_and_drop_modules_with_cache(
+    verified: &VerifiedModule,
+    ast_modules: &[(&str, &AstModule)],
+    spec: &SpecModule,
+    solver: SmtSolver,
+    strict: bool,
+    pointer_width: u32,
+    lemma_summaries: &BTreeMap<String, LemmaDepSummary>,
+    ledger: &mut TrustLedger,
+    cache: Option<&dyn ProofReuseCache>,
+    stats: &mut ProofReuseStats,
+    observed_goals: &mut Vec<ObservedProofGoal>,
+) {
+    let pw = normalize_pointer_width(pointer_width);
     let ir = verified.module();
     let linear_ghost_types: BTreeSet<&str> = spec
         .ghost_structs
@@ -108,7 +146,8 @@ pub fn verify_unsafe_and_drop_modules(
     }
 
     // 1. Audit every `extern "C"` declaration that carries a `#spec` (external FFI assumptions).
-    let extern_specs = audit_extern_ffi_assumptions(spec, solver, ledger);
+    let extern_specs =
+        audit_extern_ffi_assumptions(spec, solver, pw, ledger, cache, stats, observed_goals);
 
     // 2. Path-sensitive audit of every `Drop` / `Abandon` / `close` method on structs with
     //    `#ghost linear` fields.
@@ -204,6 +243,7 @@ pub fn verify_unsafe_and_drop_modules(
         if called_foreigns.is_empty() && !has_raw_ptr {
             continue;
         }
+        let owner_slice = compute_fn_dependency_slice(func, ir, spec, &[], lemma_summaries, pw);
         verify_ffi_and_raw_buf_obligations(
             func,
             ir,
@@ -213,7 +253,12 @@ pub fn verify_unsafe_and_drop_modules(
             spec,
             solver,
             strict,
+            pw,
+            &owner_slice,
             ledger,
+            cache,
+            stats,
+            observed_goals,
         );
     }
 }
@@ -751,7 +796,11 @@ fn collect_ffi_pred_decls(exprs: &[FormalExpr]) -> Vec<String> {
 fn audit_extern_ffi_assumptions(
     spec: &SpecModule,
     solver: SmtSolver,
+    pointer_width: u32,
     ledger: &mut TrustLedger,
+    cache: Option<&dyn ProofReuseCache>,
+    stats: &mut ProofReuseStats,
+    observed_goals: &mut Vec<ObservedProofGoal>,
 ) -> BTreeMap<String, ExternFfiContract> {
     let mut out: BTreeMap<String, ExternFfiContract> = BTreeMap::new();
     for sp in &spec.specs {
@@ -817,8 +866,14 @@ fn audit_extern_ffi_assumptions(
         let mut all_exprs = requires.clone();
         all_exprs.extend(ensures.iter().cloned());
         let (_free_idents, preds) = collect_ffi_free_idents_and_preds(&all_exprs);
-        let mut sym_env = crate::verify::SymEnv::default();
-        let empty_env = crate::verify::SymEnv::default();
+        let mut sym_env = crate::verify::SymEnv {
+            pointer_width,
+            ..crate::verify::SymEnv::default()
+        };
+        let empty_env = crate::verify::SymEnv {
+            pointer_width,
+            ..crate::verify::SymEnv::default()
+        };
         let mut req_extra = BTreeMap::new();
         for pname in declared_params {
             let sym = sym_env.alloc_sym("Int", format!("ffi_{target}_{pname}"));
@@ -921,7 +976,24 @@ fn audit_extern_ffi_assumptions(
             conclusion: "true".to_owned(),
             allow_vacuous: false,
         };
-        let sat_res = check_vc(&consistency_vc, solver, false);
+        let ext_slice = compute_ffi_extern_dependency_slice(&target, sp, spec, pointer_width);
+        let goal_key = ProofGoalKey {
+            owner_def: ext_slice.owner_def.clone(),
+            program_point: "extern_decl".to_owned(),
+            obligation_kind: "ffi_assumption_sat".to_owned(),
+            path_id: target.clone(),
+            exit_phase: "extern".to_owned(),
+        };
+        let (sat_res, origin) = check_vc_with_cache(
+            &consistency_vc,
+            &goal_key,
+            ext_slice.dependency_slice_fp,
+            pointer_width,
+            solver,
+            false,
+            cache,
+            Some(stats),
+        );
         if sat_res.vacuity == VacuityStatus::Vacuous || sat_res.error.is_some() {
             let reason = sat_res.error.unwrap_or_else(|| {
                 format!(
@@ -941,6 +1013,16 @@ fn audit_extern_ffi_assumptions(
                 reason,
                 counterexample: None,
             });
+            observed_goals.push(ObservedProofGoal {
+                owner_def: ext_slice.owner_def,
+                goal_key,
+                contract_fp: ext_slice.contract_fp,
+                result_fp: goal_result_fp(ObligationStatus::Failed, false, 0),
+                dependency_slice_fp: ext_slice.dependency_slice_fp,
+                deps: ext_slice.deps,
+                status: ObligationStatus::Failed,
+                origin: ProofOrigin::Fresh,
+            });
             continue;
         }
 
@@ -956,6 +1038,16 @@ fn audit_extern_ffi_assumptions(
             format!("external C ABI contract assumed for `extern \"C\" fn {target}`"),
             None,
         );
+        observed_goals.push(ObservedProofGoal {
+            owner_def: ext_slice.owner_def,
+            goal_key,
+            contract_fp: ext_slice.contract_fp,
+            result_fp: goal_result_fp(ObligationStatus::TrustedAxiom, false, 1),
+            dependency_slice_fp: ext_slice.dependency_slice_fp,
+            deps: ext_slice.deps,
+            status: ObligationStatus::TrustedAxiom,
+            origin,
+        });
         let contract = ExternFfiContract { requires, ensures };
         out.insert(short, contract.clone());
         out.insert(target, contract);
@@ -973,7 +1065,12 @@ fn verify_ffi_and_raw_buf_obligations(
     spec: &SpecModule,
     solver: SmtSolver,
     strict: bool,
+    pointer_width: u32,
+    owner_slice: &OwnerDependencySlice,
     ledger: &mut TrustLedger,
+    cache: Option<&dyn ProofReuseCache>,
+    stats: &mut ProofReuseStats,
+    observed_goals: &mut Vec<ObservedProofGoal>,
 ) {
     let has_foreign = !called_foreigns.is_empty();
     let dot_norm = func.name.replace("::", ".");
@@ -1073,7 +1170,7 @@ fn verify_ffi_and_raw_buf_obligations(
     }
     let pred_decls: Vec<String> = collect_ffi_pred_decls(&all_exprs);
 
-    let mut base_env = crate::verify::SymEnv::from_function(func, ir);
+    let mut base_env = crate::verify::SymEnv::from_function_with_width(func, ir, pointer_width);
     let entry_env = base_env.clone();
     let empty_extra: BTreeMap<String, String> = BTreeMap::new();
 
@@ -1126,6 +1223,22 @@ fn verify_ffi_and_raw_buf_obligations(
     let mut truncated = false;
     let mut call_site_counter = 0usize;
 
+    struct FfiReuseCtx<'a> {
+        pointer_width: u32,
+        owner_slice: &'a OwnerDependencySlice,
+        cache: Option<&'a dyn ProofReuseCache>,
+        stats: &'a mut ProofReuseStats,
+        observed_goals: &'a mut Vec<ObservedProofGoal>,
+    }
+
+    let mut reuse_ctx = FfiReuseCtx {
+        pointer_width,
+        owner_slice,
+        cache,
+        stats,
+        observed_goals,
+    };
+
     #[allow(clippy::too_many_arguments)]
     fn walk_ffi_cfg(
         func: &Function,
@@ -1135,6 +1248,7 @@ fn verify_ffi_and_raw_buf_obligations(
         mut env: crate::verify::SymEnv,
         mut hyps: Vec<String>,
         depth: usize,
+        path_sig: &str,
         pred_decls: &[String],
         extern_specs: &BTreeMap<String, ExternFfiContract>,
         spec: &SpecModule,
@@ -1147,6 +1261,7 @@ fn verify_ffi_and_raw_buf_obligations(
         saw_return: &mut bool,
         truncated: &mut bool,
         call_site_counter: &mut usize,
+        reuse: &mut FfiReuseCtx<'_>,
     ) {
         if bi >= func.body.blocks.len() {
             return;
@@ -1201,7 +1316,10 @@ fn verify_ffi_and_raw_buf_obligations(
                     }
 
                     // Check EVERY callee precondition with ACTUAL call-site arguments!
-                    let empty_env = crate::verify::SymEnv::default();
+                    let empty_env = crate::verify::SymEnv {
+                        pointer_width: reuse.pointer_width,
+                        ..crate::verify::SymEnv::default()
+                    };
                     for (ri, creq) in ext.requires.iter().enumerate() {
                         let mut ctx = crate::expr::FormalEvalCtx {
                             cur: &empty_env,
@@ -1270,8 +1388,59 @@ fn verify_ffi_and_raw_buf_obligations(
                             conclusion: req_smt,
                             allow_vacuous: true,
                         };
-                        let res = check_vc(&vc, solver, strict);
-                        if !res.is_proved(strict) {
+                        let pre_goal = ProofGoalKey {
+                            owner_def: reuse.owner_slice.owner_def.clone(),
+                            program_point: format!("bb{bi}::call_site_{site_id}"),
+                            obligation_kind: format!("ffi_pre::{sym}::req_{ri}"),
+                            path_id: path_sig.to_owned(),
+                            exit_phase: "body".to_owned(),
+                        };
+                        let (res, pre_origin) = check_vc_with_cache(
+                            &vc,
+                            &pre_goal,
+                            reuse.owner_slice.dependency_slice_fp,
+                            reuse.pointer_width,
+                            solver,
+                            strict,
+                            reuse.cache,
+                            Some(reuse.stats),
+                        );
+                        let pre_proved = res.is_proved(strict);
+                        let pre_status = if pre_proved {
+                            if res.alethe_report.is_some() {
+                                ObligationStatus::ProvedAlethe
+                            } else {
+                                ObligationStatus::ProvedSmtTrusted
+                            }
+                        } else if res.conclusion == SatStatus::Unknown && res.error.is_none() {
+                            ObligationStatus::Unknown
+                        } else {
+                            ObligationStatus::Failed
+                        };
+                        let pre_steps = if pre_proved {
+                            res.alethe_report.as_ref().map_or(1, |r| r.steps)
+                        } else {
+                            0
+                        };
+                        reuse.observed_goals.push(ObservedProofGoal {
+                            owner_def: reuse.owner_slice.owner_def.clone(),
+                            goal_key: pre_goal,
+                            contract_fp: reuse.owner_slice.contract_fp,
+                            result_fp: goal_result_fp(
+                                pre_status,
+                                res.alethe_report.is_some(),
+                                pre_steps,
+                            ),
+                            dependency_slice_fp: reuse.owner_slice.dependency_slice_fp,
+                            deps: reuse.owner_slice.deps.clone(),
+                            status: pre_status,
+                            origin: if pre_status == ObligationStatus::Unknown {
+                                ProofOrigin::Uncovered
+                            } else {
+                                pre_origin
+                            },
+                        });
+                        if !pre_proved {
                             *all_ok = false;
                             let reason = res.error.unwrap_or_else(|| {
                                 format!(
@@ -1358,6 +1527,7 @@ fn verify_ffi_and_raw_buf_obligations(
                     }
                 }
 
+                let next_path = format!("{path_sig}/bb{}", target.index());
                 walk_ffi_cfg(
                     func,
                     ir,
@@ -1366,6 +1536,7 @@ fn verify_ffi_and_raw_buf_obligations(
                     env,
                     hyps,
                     depth + 1,
+                    &next_path,
                     pred_decls,
                     extern_specs,
                     spec,
@@ -1378,12 +1549,14 @@ fn verify_ffi_and_raw_buf_obligations(
                     saw_return,
                     truncated,
                     call_site_counter,
+                    reuse,
                 );
             }
             Terminator::Call { dest, target, .. } => {
                 if let Some(dloc) = dest.as_local() {
                     env.fresh_sym_for_local(dloc);
                 }
+                let next_path = format!("{path_sig}/bb{}", target.index());
                 walk_ffi_cfg(
                     func,
                     ir,
@@ -1392,6 +1565,7 @@ fn verify_ffi_and_raw_buf_obligations(
                     env,
                     hyps,
                     depth + 1,
+                    &next_path,
                     pred_decls,
                     extern_specs,
                     spec,
@@ -1404,9 +1578,11 @@ fn verify_ffi_and_raw_buf_obligations(
                     saw_return,
                     truncated,
                     call_site_counter,
+                    reuse,
                 );
             }
             Terminator::Goto { target } | Terminator::Assert { target, .. } => {
+                let next_path = format!("{path_sig}/bb{}", target.index());
                 walk_ffi_cfg(
                     func,
                     ir,
@@ -1415,6 +1591,7 @@ fn verify_ffi_and_raw_buf_obligations(
                     env,
                     hyps,
                     depth + 1,
+                    &next_path,
                     pred_decls,
                     extern_specs,
                     spec,
@@ -1427,6 +1604,7 @@ fn verify_ffi_and_raw_buf_obligations(
                     saw_return,
                     truncated,
                     call_site_counter,
+                    reuse,
                 );
             }
             Terminator::Switch {
@@ -1436,7 +1614,7 @@ fn verify_ffi_and_raw_buf_obligations(
             } => {
                 let d_smt = env.operand_smt(discr);
                 let is_bool = env.is_bool_operand(discr);
-                for (val, tgt) in arms {
+                for (arm_idx, (val, tgt)) in arms.iter().enumerate() {
                     let mut bh = hyps.clone();
                     if is_bool {
                         bh.push(if *val == 0 {
@@ -1447,6 +1625,7 @@ fn verify_ffi_and_raw_buf_obligations(
                     } else {
                         bh.push(format!("(= {d_smt} {val})"));
                     }
+                    let arm_path = format!("{path_sig}/sw{bi}_arm{arm_idx}_bb{}", tgt.index());
                     walk_ffi_cfg(
                         func,
                         ir,
@@ -1455,6 +1634,7 @@ fn verify_ffi_and_raw_buf_obligations(
                         env.clone(),
                         bh,
                         depth + 1,
+                        &arm_path,
                         pred_decls,
                         extern_specs,
                         spec,
@@ -1467,6 +1647,7 @@ fn verify_ffi_and_raw_buf_obligations(
                         saw_return,
                         truncated,
                         call_site_counter,
+                        reuse,
                     );
                 }
                 let mut eh = hyps;
@@ -1481,6 +1662,7 @@ fn verify_ffi_and_raw_buf_obligations(
                         eh.push(format!("(not (= {d_smt} {val}))"));
                     }
                 }
+                let else_path = format!("{path_sig}/sw{bi}_else_bb{}", otherwise.index());
                 walk_ffi_cfg(
                     func,
                     ir,
@@ -1489,6 +1671,7 @@ fn verify_ffi_and_raw_buf_obligations(
                     env,
                     eh,
                     depth + 1,
+                    &else_path,
                     pred_decls,
                     extern_specs,
                     spec,
@@ -1501,6 +1684,7 @@ fn verify_ffi_and_raw_buf_obligations(
                     saw_return,
                     truncated,
                     call_site_counter,
+                    reuse,
                 );
             }
             Terminator::Return { value } => {
@@ -1509,7 +1693,7 @@ fn verify_ffi_and_raw_buf_obligations(
                 let mut ret_hyps = hyps;
                 ret_hyps.push(format!("(= result {ret_smt})"));
                 if let Some(zil_ir::body::TyKind::Int(ity)) = ir.tys.get(func.sig.result) {
-                    let (lo, hi) = int_bounds_smt(*ity);
+                    let (lo, hi) = int_bounds_smt(*ity, reuse.pointer_width);
                     ret_hyps.push(format!("(and (<= {lo} result) (<= result {hi}))"));
                 }
                 let mut ret_extra: BTreeMap<String, String> = BTreeMap::new();
@@ -1576,7 +1760,23 @@ fn verify_ffi_and_raw_buf_obligations(
                         conclusion: concl,
                         allow_vacuous: false,
                     };
-                    let res = check_vc(&vc, solver, strict);
+                    let ret_goal = ProofGoalKey {
+                        owner_def: reuse.owner_slice.owner_def.clone(),
+                        program_point: format!("bb{bi}::return"),
+                        obligation_kind: format!("unsafe_ensures_{ei}"),
+                        path_id: path_sig.to_owned(),
+                        exit_phase: "normal_return".to_owned(),
+                    };
+                    let (res, origin) = check_vc_with_cache(
+                        &vc,
+                        &ret_goal,
+                        reuse.owner_slice.dependency_slice_fp,
+                        reuse.pointer_width,
+                        solver,
+                        strict,
+                        reuse.cache,
+                        Some(reuse.stats),
+                    );
                     if res.is_proved(strict) {
                         if let Some(alethe) = &res.alethe_report {
                             ledger.record_obligation(
@@ -1592,6 +1792,21 @@ fn verify_ffi_and_raw_buf_obligations(
                                 steps: alethe.steps,
                                 vacuity_checked: true,
                                 proof_object_checked: true,
+                                origin,
+                            });
+                            reuse.observed_goals.push(ObservedProofGoal {
+                                owner_def: reuse.owner_slice.owner_def.clone(),
+                                goal_key: ret_goal,
+                                contract_fp: reuse.owner_slice.contract_fp,
+                                result_fp: goal_result_fp(
+                                    ObligationStatus::ProvedAlethe,
+                                    true,
+                                    alethe.steps,
+                                ),
+                                dependency_slice_fp: reuse.owner_slice.dependency_slice_fp,
+                                deps: reuse.owner_slice.deps.clone(),
+                                status: ObligationStatus::ProvedAlethe,
+                                origin,
                             });
                         } else {
                             ledger.record_obligation(
@@ -1607,6 +1822,21 @@ fn verify_ffi_and_raw_buf_obligations(
                                 steps: 1,
                                 vacuity_checked: true,
                                 proof_object_checked: false,
+                                origin,
+                            });
+                            reuse.observed_goals.push(ObservedProofGoal {
+                                owner_def: reuse.owner_slice.owner_def.clone(),
+                                goal_key: ret_goal,
+                                contract_fp: reuse.owner_slice.contract_fp,
+                                result_fp: goal_result_fp(
+                                    ObligationStatus::ProvedSmtTrusted,
+                                    false,
+                                    1,
+                                ),
+                                dependency_slice_fp: reuse.owner_slice.dependency_slice_fp,
+                                deps: reuse.owner_slice.deps.clone(),
+                                status: ObligationStatus::ProvedSmtTrusted,
+                                origin,
                             });
                         }
                     } else {
@@ -1643,6 +1873,20 @@ fn verify_ffi_and_raw_buf_obligations(
                             proved: false,
                             detail: reason,
                         });
+                        reuse.observed_goals.push(ObservedProofGoal {
+                            owner_def: reuse.owner_slice.owner_def.clone(),
+                            goal_key: ret_goal,
+                            contract_fp: reuse.owner_slice.contract_fp,
+                            result_fp: goal_result_fp(status, false, 0),
+                            dependency_slice_fp: reuse.owner_slice.dependency_slice_fp,
+                            deps: reuse.owner_slice.deps.clone(),
+                            status,
+                            origin: if status == ObligationStatus::Unknown {
+                                ProofOrigin::Uncovered
+                            } else {
+                                ProofOrigin::Fresh
+                            },
+                        });
                     }
                 }
             }
@@ -1658,6 +1902,7 @@ fn verify_ffi_and_raw_buf_obligations(
         base_env,
         base_hyps,
         0,
+        "bb0",
         &pred_decls,
         extern_specs,
         spec,
@@ -1670,6 +1915,7 @@ fn verify_ffi_and_raw_buf_obligations(
         &mut saw_return,
         &mut truncated,
         &mut call_site_counter,
+        &mut reuse_ctx,
     );
 
     if truncated {
@@ -1729,18 +1975,8 @@ fn verify_ffi_and_raw_buf_obligations(
     }
 }
 
-fn int_bounds_smt(ty: zil_ir::body::IntTy) -> (&'static str, &'static str) {
-    use zil_ir::body::IntTy;
-    match ty {
-        IntTy::I8 => ("(- 128)", "127"),
-        IntTy::I16 => ("(- 32768)", "32767"),
-        IntTy::I32 => ("(- 2147483648)", "2147483647"),
-        IntTy::I64 | IntTy::Isize => ("(- 9223372036854775808)", "9223372036854775807"),
-        IntTy::U8 => ("0", "255"),
-        IntTy::U16 => ("0", "65535"),
-        IntTy::U32 => ("0", "4294967295"),
-        IntTy::U64 | IntTy::Usize => ("0", "18446744073709551615"),
-    }
+fn int_bounds_smt(ty: zil_ir::body::IntTy, pointer_width: u32) -> (String, String) {
+    crate::verify::int_ty_bounds(ty, pointer_width)
 }
 
 fn expr_path_name(e: &FormalExpr) -> String {

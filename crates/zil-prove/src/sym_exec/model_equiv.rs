@@ -249,11 +249,12 @@ pub(super) fn eval_elem_pred_expr(
                 })
                 .collect();
             if matching_fns.len() == 1
-                && let Some(inlined) = inline_pure_fn_with_args(
+                && let Some(inlined) = inline_pure_fn_with_args_for_width(
                     ir,
                     matching_fns[0],
                     &extra_smts,
                     Some("__elem"),
+                    entry_env.pointer_width,
                     decls,
                 )
             {
@@ -395,18 +396,24 @@ pub(super) fn extract_model_transform(
 pub(super) enum ModelEquivOutcome {
     NotEquivalent,
     SyntacticEqual,
-    SmtChecked(Box<(SmtVc, VcResult)>),
+    SmtChecked(Box<(SmtVc, VcResult, ProofOrigin, ProofGoalKey)>),
 }
 
 /// Semantic predicate equivalence check:
 /// enforces `strict` (requiring Alethe proof verification when `--strict` is active) and returns
-/// the `(SmtVc, VcResult)` so EVERY relied-upon SMT equivalence proof is logged in `TrustLedger`!
+/// `(SmtVc, VcResult, ProofOrigin, ProofGoalKey)` so EVERY relied-upon SMT equivalence proof is
+/// logged in `TrustLedger` and safely replayed via `ProofReuseCache`!
+#[allow(clippy::too_many_arguments)]
 pub(super) fn transforms_semantically_equivalent(
     fn_name: &str,
     a: &ModelTransform,
     b: &ModelTransform,
+    dependency_slice_fp: zil_base::Fingerprint,
+    pointer_width: u32,
     solver: SmtSolver,
     strict: bool,
+    cache: Option<&dyn ProofReuseCache>,
+    stats: &mut ProofReuseStats,
 ) -> ModelEquivOutcome {
     if a.map_field != b.map_field {
         return ModelEquivOutcome::NotEquivalent;
@@ -440,9 +447,25 @@ pub(super) fn transforms_semantically_equivalent(
         conclusion: format!("(= {} {})", a.pred_smt, b.pred_smt),
         allow_vacuous: false,
     };
-    let res = check_vc(&vc, solver, strict);
+    let goal_key = ProofGoalKey {
+        owner_def: fn_name.to_owned(),
+        program_point: "model_equiv".to_owned(),
+        obligation_kind: "model_equiv".to_owned(),
+        path_id: tag,
+        exit_phase: "body".to_owned(),
+    };
+    let (res, origin) = check_vc_with_cache(
+        &vc,
+        &goal_key,
+        dependency_slice_fp,
+        pointer_width,
+        solver,
+        strict,
+        cache,
+        Some(stats),
+    );
     if res.is_proved(strict) {
-        ModelEquivOutcome::SmtChecked(Box::new((vc, res)))
+        ModelEquivOutcome::SmtChecked(Box::new((vc, res, origin, goal_key)))
     } else {
         ModelEquivOutcome::NotEquivalent
     }

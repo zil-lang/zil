@@ -869,7 +869,7 @@ pub(super) fn find_after_id_param(
     None
 }
 
-pub(super) fn find_closure_ir_fn(
+pub(crate) fn find_closure_ir_fn(
     ir: &IrModule,
     closure_span: Span,
     closure_ord: usize,
@@ -990,7 +990,7 @@ pub(super) fn collect_scope_ptr_regions(
 /// Recursively verifies from Body IR that direct callee `fid` treats parameter `param_idx` as a
 /// strictly read-only shared reference (no interior `ScopePtr`/`RawPtr`, no `AddrOf`/`PtrCast`,
 /// no writes through aliases, no `Foreign`/opaque/mutating calls on aliases).
-fn callee_param_is_readonly_shared(
+pub(crate) fn callee_param_is_readonly_shared(
     ir: &IrModule,
     fid: zil_ir::body::FnId,
     param_idx: usize,
@@ -1216,7 +1216,7 @@ fn callee_param_is_readonly_shared(
     true
 }
 
-pub(super) fn callee_param_written_fields(
+pub(crate) fn callee_param_written_fields(
     ir: &IrModule,
     fid: zil_ir::body::FnId,
     param_idx: usize,

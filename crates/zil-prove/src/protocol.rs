@@ -14,7 +14,11 @@
 
 use crate::expr::{ExprError, FormalEvalCtx, field_name_for_adt_idx, resolve_formal_ty};
 use crate::ledger::{FailureRecord, ObligationStatus, ProofRecord, TrustLedger};
-use crate::smt::{SatStatus, SmtSolver, SmtVc, VacuityStatus, check_vc};
+use crate::reuse::{
+    ObservedProofGoal, ProofGoalKey, ProofOrigin, ProofReuseCache, ProofReuseStats,
+    compute_protocol_dependency_slice, goal_result_fp, normalize_pointer_width,
+};
+use crate::smt::{SatStatus, SmtSolver, SmtVc, VacuityStatus, check_vc_with_cache};
 use crate::spec_ir::SpecModule;
 use crate::verify::{SymEnv, peel_adt_id};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -906,13 +910,17 @@ pub(crate) fn smt_sort_from_ty_or_init(ty: &str, init: Option<&FormalExpr>) -> S
 pub(crate) fn compile_protocol_machine(
     proto: &ProtocolDecl,
     ir: Option<&IrModule>,
+    pointer_width: u32,
 ) -> Result<ProtocolMachine, ExprError> {
     let mut ghost_vars = Vec::new();
     let mut after_handlers = Vec::new();
     let mut ensures = Vec::new();
     let mut ensures_cancel = Vec::new();
 
-    let empty_env = SymEnv::default();
+    let empty_env = SymEnv {
+        pointer_width: normalize_pointer_width(pointer_width),
+        ..SymEnv::default()
+    };
     let mut base_env = BTreeMap::new();
     let mut base_decls = BTreeMap::new();
 
@@ -1403,16 +1411,28 @@ fn expr_err_to_status(err: ExprError) -> (ObligationStatus, String) {
 /// `ensures_cancel` clauses via the Typed Logic IR (rejecting unresolved names, unknown types,
 /// type mismatches, and inconsistent/contradictory protocol definitions), resolving its
 /// pre-registered `protocol::<Name>` ledger entry.
-pub(crate) fn audit_protocol_spec_clauses(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn audit_protocol_spec_clauses_with_cache(
     spec: &SpecModule,
     ir: Option<&IrModule>,
     solver: SmtSolver,
+    pointer_width: u32,
     ledger: &mut TrustLedger,
+    cache: Option<&dyn ProofReuseCache>,
+    stats: &mut ProofReuseStats,
+    observed_goals: &mut Vec<ObservedProofGoal>,
 ) -> usize {
     let mut checked = 0usize;
-    let empty_env = SymEnv::default();
+    let pw = normalize_pointer_width(pointer_width);
+    let empty_env = SymEnv {
+        pointer_width: pw,
+        ..SymEnv::default()
+    };
     for proto in &spec.protocols {
-        let machine = match compile_protocol_machine(proto, ir) {
+        let proto_slice = compute_protocol_dependency_slice(proto, spec, ir, pw);
+        let mut smt_checks = 0usize;
+        let mut smt_replayed = 0usize;
+        let machine = match compile_protocol_machine(proto, ir, pw) {
             Ok(m) => m,
             Err(err) => {
                 let (status, reason) = expr_err_to_status(err);
@@ -1435,7 +1455,10 @@ pub(crate) fn audit_protocol_spec_clauses(
         };
 
         let mut audit_err: Option<(ObligationStatus, String)> = None;
-        let mut audit_env = SymEnv::default();
+        let mut audit_env = SymEnv {
+            pointer_width: pw,
+            ..SymEnv::default()
+        };
         let mut base_env = BTreeMap::new();
         let mut base_sorts = BTreeMap::new();
         for (pn, pt) in &machine.params {
@@ -1540,7 +1563,27 @@ pub(crate) fn audit_protocol_spec_clauses(
                     conclusion: "true".to_owned(),
                     allow_vacuous: false,
                 };
-                let res = check_vc(&vc, solver, false);
+                let goal_key = ProofGoalKey {
+                    owner_def: proto_slice.owner_def.clone(),
+                    program_point: format!("after_{hi}"),
+                    obligation_kind: "protocol_audit_after".to_owned(),
+                    path_id: ah.callee.clone(),
+                    exit_phase: "protocol-audit".to_owned(),
+                };
+                let (res, origin) = check_vc_with_cache(
+                    &vc,
+                    &goal_key,
+                    proto_slice.dependency_slice_fp,
+                    pw,
+                    solver,
+                    false,
+                    cache,
+                    Some(stats),
+                );
+                smt_checks += 1;
+                if origin == ProofOrigin::Replayed {
+                    smt_replayed += 1;
+                }
                 if res.vacuity == VacuityStatus::Vacuous || res.error.is_some() {
                     let reason = res.error.unwrap_or_else(|| {
                         format!(
@@ -1607,7 +1650,27 @@ pub(crate) fn audit_protocol_spec_clauses(
                     conclusion: "true".to_owned(),
                     allow_vacuous: false,
                 };
-                let res = check_vc(&vc, solver, false);
+                let goal_key = ProofGoalKey {
+                    owner_def: proto_slice.owner_def.clone(),
+                    program_point: "ensures".to_owned(),
+                    obligation_kind: "protocol_audit_ensures".to_owned(),
+                    path_id: "root".to_owned(),
+                    exit_phase: "protocol-audit".to_owned(),
+                };
+                let (res, origin) = check_vc_with_cache(
+                    &vc,
+                    &goal_key,
+                    proto_slice.dependency_slice_fp,
+                    pw,
+                    solver,
+                    false,
+                    cache,
+                    Some(stats),
+                );
+                smt_checks += 1;
+                if origin == ProofOrigin::Replayed {
+                    smt_replayed += 1;
+                }
                 if res.vacuity == VacuityStatus::Vacuous
                     || res.conclusion == SatStatus::Sat
                     || res.error.is_some()
@@ -1649,6 +1712,13 @@ pub(crate) fn audit_protocol_spec_clauses(
         }
 
         let ob = format!("protocol::{}", proto.name);
+        let proto_goal_key = ProofGoalKey {
+            owner_def: proto_slice.owner_def.clone(),
+            program_point: "protocol".to_owned(),
+            obligation_kind: "protocol_audit".to_owned(),
+            path_id: "summary".to_owned(),
+            exit_phase: "protocol-audit".to_owned(),
+        };
         if let Some((status, reason)) = audit_err {
             ledger.record_obligation(ob.clone(), "protocol-audit", status, reason.clone(), None);
             ledger.failures.push(FailureRecord {
@@ -1657,8 +1727,27 @@ pub(crate) fn audit_protocol_spec_clauses(
                 reason,
                 counterexample: None,
             });
+            observed_goals.push(ObservedProofGoal {
+                owner_def: proto_slice.owner_def.clone(),
+                goal_key: proto_goal_key,
+                contract_fp: proto_slice.contract_fp,
+                result_fp: goal_result_fp(status, false, 0),
+                dependency_slice_fp: proto_slice.dependency_slice_fp,
+                deps: proto_slice.deps,
+                status,
+                origin: if status == ObligationStatus::Failed {
+                    ProofOrigin::Fresh
+                } else {
+                    ProofOrigin::Uncovered
+                },
+            });
         } else {
             checked += 1;
+            let origin = if smt_checks > 0 && smt_replayed == smt_checks {
+                ProofOrigin::Replayed
+            } else {
+                ProofOrigin::Fresh
+            };
             ledger.record_obligation(
                 ob.clone(),
                 "protocol-audit",
@@ -1676,6 +1765,21 @@ pub(crate) fn audit_protocol_spec_clauses(
                 steps: proto.clauses.len(),
                 vacuity_checked: true,
                 proof_object_checked: true,
+                origin,
+            });
+            observed_goals.push(ObservedProofGoal {
+                owner_def: proto_slice.owner_def.clone(),
+                goal_key: proto_goal_key,
+                contract_fp: proto_slice.contract_fp,
+                result_fp: goal_result_fp(
+                    ObligationStatus::ProvedKernel,
+                    true,
+                    proto.clauses.len(),
+                ),
+                dependency_slice_fp: proto_slice.dependency_slice_fp,
+                deps: proto_slice.deps,
+                status: ObligationStatus::ProvedKernel,
+                origin,
             });
         }
     }

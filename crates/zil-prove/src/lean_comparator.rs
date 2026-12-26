@@ -18,13 +18,18 @@
 //!    NEVER faking `proof_object_checked = true` without executing Lean!).
 
 use crate::ledger::ProofRecord;
+use crate::reuse::{
+    PROOF_CACHE_ABI_VERSION, PROOF_ENCODER_VERSION, PROOF_KERNEL_VERSION, ProofOrigin,
+    ProofReuseCache, ProofReuseStats,
+};
 use crate::spec_ir::SpecModule;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use zil_base::Fingerprint;
+use std::sync::OnceLock;
+use zil_base::{Fingerprint, FingerprintBuilder};
 use zil_syntax::formal::{FormalBinOp, FormalExpr, FormalUnOp, LemmaDecl, ModelFnDecl};
 
 /// Standard Lean 4 foundational axioms permitted by the Comparator whitelist.
@@ -620,6 +625,60 @@ pub fn resolve_lean_binary() -> Option<PathBuf> {
     None
 }
 
+/// Queries the version line of a specific `lean` executable (or `"lean-unavailable"`).
+pub fn live_lean_version_for_bin(bin_override: Option<&Path>) -> String {
+    let bin = match bin_override {
+        Some(p) => p.to_path_buf(),
+        None => match resolve_lean_binary() {
+            Some(p) => p,
+            None => return "lean-unavailable".to_owned(),
+        },
+    };
+    let Ok(out) = Command::new(&bin).arg("--version").output() else {
+        return "lean-unavailable".to_owned();
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if let Some(line) = stdout.lines().map(str::trim).find(|l| !l.is_empty()) {
+        return line.to_owned();
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if let Some(line) = stderr.lines().map(str::trim).find(|l| !l.is_empty()) {
+        return line.to_owned();
+    }
+    "lean-unavailable".to_owned()
+}
+
+/// Lazily queries and caches the live `lean --version` string once per process so
+/// upgrading Lean invalidates cached L4 proof receipts.
+pub fn live_lean_version() -> &'static str {
+    static LEAN_VERSION: OnceLock<String> = OnceLock::new();
+    LEAN_VERSION
+        .get_or_init(|| live_lean_version_for_bin(None))
+        .as_str()
+}
+
+/// Domain-separated cache key for an exported Lean 4 theorem bound to theorem identity,
+/// canonical statement, transitive definitions, exact `.lean` source SHA-256, live Lean version,
+/// `PROOF_KERNEL_VERSION`, and `PROOF_ENCODER_VERSION`.
+pub fn lean_cache_key(exported: &ExportedLeanTheorem, lean_version: &str) -> Fingerprint {
+    let mut b = FingerprintBuilder::new();
+    let write_str = |b: &mut FingerprintBuilder, s: &str| {
+        b.update(&(s.len() as u64).to_le_bytes());
+        b.update(s.as_bytes());
+    };
+    write_str(&mut b, "zil.prove.lean_receipt.v1");
+    b.update(&PROOF_CACHE_ABI_VERSION.to_le_bytes());
+    b.update(&PROOF_KERNEL_VERSION.to_le_bytes());
+    b.update(&PROOF_ENCODER_VERSION.to_le_bytes());
+    write_str(&mut b, &exported.name);
+    write_str(&mut b, &exported.canonical_statement);
+    write_str(&mut b, &exported.statement_fp);
+    write_str(&mut b, &exported.transitive_defs_fp);
+    write_str(&mut b, &exported.lean_source_sha256);
+    write_str(&mut b, lean_version);
+    b.digest()
+}
+
 /// Strictly parses `#print axioms <name>` output emitted by real Lean 4 execution.
 ///
 /// Enforces exact line-start formatting (`'<name>' does not depend on any axioms` or
@@ -714,6 +773,77 @@ pub fn run_lean_verifier(
     exported: &ExportedLeanTheorem,
 ) -> Result<(LeanProofReceipt, ProofRecord), ComparatorError> {
     run_lean_verifier_with_bin(exported, None)
+}
+
+/// Executes or safely replays an external Lean 4 verification receipt using `cache`.
+///
+/// On cache hit, ALWAYS re-runs all 5 independent checks in [`verify_lean_receipt`] against
+/// the live [`ExportedLeanTheorem`] and live on-disk `.lean` file SHA-256! On any failure
+/// (tampered `.lean` file, mismatched statement/defs, forbidden axiom, etc.), increments
+/// `stats.lean_replay_rejections`, evicts the stale cache entry, and falls back to fresh
+/// [`run_lean_verifier`] execution.
+pub fn run_lean_verifier_with_cache(
+    exported: &ExportedLeanTheorem,
+    cache: Option<&dyn ProofReuseCache>,
+    stats: Option<&mut ProofReuseStats>,
+) -> Result<(LeanProofReceipt, ProofRecord), ComparatorError> {
+    run_lean_verifier_with_bin_and_cache(exported, None, cache, stats)
+}
+
+/// Executes or safely replays an external Lean 4 receipt with an explicit binary override.
+pub fn run_lean_verifier_with_bin_and_cache(
+    exported: &ExportedLeanTheorem,
+    bin_override: Option<&Path>,
+    cache: Option<&dyn ProofReuseCache>,
+    mut stats: Option<&mut ProofReuseStats>,
+) -> Result<(LeanProofReceipt, ProofRecord), ComparatorError> {
+    let lean_ver = match bin_override {
+        Some(p) => live_lean_version_for_bin(Some(p)),
+        None => live_lean_version().to_owned(),
+    };
+    let key = lean_cache_key(exported, &lean_ver);
+
+    // Fail-closed: if the live Lean binary is unavailable, NEVER replay a cached receipt!
+    if lean_ver != "lean-unavailable"
+        && let Some(c) = cache
+    {
+        let cached = c.get_lean_for_version(key, &lean_ver);
+        let corrupt = c.take_corrupt_lean_rejections();
+        if corrupt > 0
+            && let Some(st) = stats.as_deref_mut()
+        {
+            st.lean_replay_rejections += corrupt;
+        }
+        if let Some(receipt) = cached {
+            match verify_lean_receipt(exported, &receipt) {
+                Ok(mut rec) => {
+                    rec.origin = ProofOrigin::Replayed;
+                    if let Some(st) = stats.as_deref_mut() {
+                        st.lean_replayed_receipts += 1;
+                    }
+                    return Ok((receipt, rec));
+                }
+                Err(_) => {
+                    if let Some(st) = stats.as_deref_mut() {
+                        st.lean_replay_rejections += 1;
+                    }
+                    c.evict_lean(key);
+                }
+            }
+        }
+    }
+
+    if let Some(st) = stats {
+        st.lean_fresh_runs += 1;
+    }
+    let (receipt, mut rec) = run_lean_verifier_with_bin(exported, bin_override)?;
+    rec.origin = ProofOrigin::Fresh;
+    if lean_ver != "lean-unavailable"
+        && let Some(c) = cache
+    {
+        c.put_lean_for_version(key, receipt.clone(), &lean_ver);
+    }
+    Ok((receipt, rec))
 }
 
 /// Executes the external Lean 4 verifier using `bin_override` if provided, or [`resolve_lean_binary`].
@@ -862,6 +992,7 @@ pub fn verify_lean_receipt(
         steps: 5,
         vacuity_checked: true,
         proof_object_checked: true,
+        origin: ProofOrigin::Fresh,
     })
 }
 

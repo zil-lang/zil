@@ -29,7 +29,7 @@ const DEFAULT_BACKEND: NativeBackend = if cfg!(feature = "llvm-api") {
 const HELP: &str = concat!(
     "ZIL ",
     env!("CARGO_PKG_VERSION"),
-    " — ZIL 0.10 compiler\n\nUsage:\n  zil check FILE [--stop-after parse|core|types|analyze|verify] [--json]\n  zil build FILE [-o OUTPUT] [--entry NAME] [--emit-dir DIR] [--json]\n  zil run FILE [--entry NAME] [--emit-dir DIR] [--json]\n  zil prove FILE [--mode runtime|bounded|smt|lean] [--strict] [--solver z3|cvc5] [--bounded N] [--export-lean DIR] [--json]\n  zil test [PROJECT] [--test-timeout-ms N] [--json]\n  zil fix PATH [--write] [--check] [--json]\n  zil lock [PROJECT]\n  zil qc [--tool PATH] COMMAND [OPTIONS]\n  zil version\n\nOptions:\n  --resident               Explicit JSON stdio session for check/build; compile/clear/stats/quit\n  --resident-capacity N    Raw query entries, 8..16384 (default: 32; not a byte bound)\n  --resident-reset-after N Drop all retained state every N requests, 1..4096 (default: 64)\n  --cache-dir DIR           Store unverified source candidates\n  --semantic-cache DIR      Trusted-local semantic build cache (opt-in; fresh Verify always runs)\n  --syntax-lock PATH        Read a locked syntax-provider registry\n  --object-cache DIR        Trusted local LLVM API object cache (opt-in)\n  --object-cache-max-mb N   Best-effort soft LRU budget in MiB (default: 32; 0=unlimited; active build objects kept)\n  --backend clang|llvm-api  Object generation strategy (standard build: llvm-api)\n  --clang PATH              LLVM clang executable (default: ZIL_CLANG or clang)\n  --emit-dir DIR            Write actual phase artifacts\n  --target native|win64     Select the checked target ABI\n  --windows-lib PATH        Explicit Win64 import archive (repeatable)\n  --linker PATH             Win64 lld-link executable\n  --closed-executable      Linux build: generated ZIL symbols have no export contract\n  --incremental-o2         O2 build: bounded complete imports or ordinary multi-unit fallback\n  --function-merging MODE   O2 build: off|after|before-and-after (default: off)\n  --opt O0|O2               Native LLVM optimization level\n  --codegen-units N         Maximum native units, 1..64 (default: 1)\n  --codegen-jobs N          Concurrent native compiles, 1..64 (default: 1)\n  --compile-timeout-ms N    Cooperative deadline checked between compiler phases\n  --test-timeout-ms N       Per-test native execution deadline (default: 5000)\n  --profile native|managed  Managed is explicitly Unsupported\n  --work-profile standard|alpha  Bounded compiler work quota (default: alpha)\n  --bare-metal              Bare-metal async target: reject blocking(...) unless --with-blocking-pool\n  --with-blocking-pool      Declare that a bare-metal target supplies a blocking thread pool\n  --no-heap                 Reject reachable general-purpose heap allocation and unbounded go\n  --fallible-capacity       Require static capacity proof for every infallible go\n  --default-task-capacity N Static slot bound for the default task group\n  --ram-budget BYTES        Enforce static async RAM upper bound in bytes\n  --async-capacity-report   Emit static frame/group/RAM upper-bound report\n\nNative run requires an explicit main; it adds no implicit module execution or GC.\nUnsupported language features return Unsupported; they are never silently accepted.\n"
+    " — ZIL 0.10 compiler\n\nUsage:\n  zil check FILE [--stop-after parse|core|types|analyze|verify] [--json]\n  zil build FILE [-o OUTPUT] [--entry NAME] [--emit-dir DIR] [--json]\n  zil run FILE [--entry NAME] [--emit-dir DIR] [--json]\n  zil prove FILE [--mode runtime|bounded|smt|lean] [--strict] [--solver z3|cvc5] [--bounded N] [--export-lean DIR] [--proof-cache DIR] [--json]\n  zil test [PROJECT] [--test-timeout-ms N] [--json]\n  zil fix PATH [--write] [--check] [--json]\n  zil lock [PROJECT]\n  zil qc [--tool PATH] COMMAND [OPTIONS]\n  zil version\n\nOptions:\n  --resident               Explicit JSON stdio session for check/build; compile/clear/stats/quit\n  --resident-capacity N    Raw query entries, 8..16384 (default: 32; not a byte bound)\n  --resident-reset-after N Drop all retained state every N requests, 1..4096 (default: 64)\n  --cache-dir DIR           Store unverified source candidates\n  --semantic-cache DIR      Trusted-local semantic build cache (opt-in; fresh Verify always runs)\n  --proof-cache DIR         Cross-process replayable proof cache for zil prove (Alethe/Lean only)\n  --syntax-lock PATH        Read a locked syntax-provider registry\n  --object-cache DIR        Trusted local LLVM API object cache (opt-in)\n  --object-cache-max-mb N   Best-effort soft LRU budget in MiB (default: 32; 0=unlimited; active build objects kept)\n  --backend clang|llvm-api  Object generation strategy (standard build: llvm-api)\n  --clang PATH              LLVM clang executable (default: ZIL_CLANG or clang)\n  --emit-dir DIR            Write actual phase artifacts\n  --target native|win64     Select the checked target ABI\n  --windows-lib PATH        Explicit Win64 import archive (repeatable)\n  --linker PATH             Win64 lld-link executable\n  --closed-executable      Linux build: generated ZIL symbols have no export contract\n  --incremental-o2         O2 build: bounded complete imports or ordinary multi-unit fallback\n  --function-merging MODE   O2 build: off|after|before-and-after (default: off)\n  --opt O0|O2               Native LLVM optimization level\n  --codegen-units N         Maximum native units, 1..64 (default: 1)\n  --codegen-jobs N          Concurrent native compiles, 1..64 (default: 1)\n  --compile-timeout-ms N    Cooperative deadline checked between compiler phases\n  --test-timeout-ms N       Per-test native execution deadline (default: 5000)\n  --profile native|managed  Managed is explicitly Unsupported\n  --work-profile standard|alpha  Bounded compiler work quota (default: alpha)\n  --bare-metal              Bare-metal async target: reject blocking(...) unless --with-blocking-pool\n  --with-blocking-pool      Declare that a bare-metal target supplies a blocking thread pool\n  --no-heap                 Reject reachable general-purpose heap allocation and unbounded go\n  --fallible-capacity       Require static capacity proof for every infallible go\n  --default-task-capacity N Static slot bound for the default task group\n  --ram-budget BYTES        Enforce static async RAM upper bound in bytes\n  --async-capacity-report   Emit static frame/group/RAM upper-bound report\n\nNative run requires an explicit main; it adds no implicit module execution or GC.\nUnsupported language features return Unsupported; they are never silently accepted.\n"
 );
 fn usage(message: &str, json: bool) -> ExitCode {
     let diagnostic = Diagnostic::error(Phase::Driver, "E-CLI-ARGUMENT", None, message);
@@ -986,6 +986,13 @@ fn run_prove_cli(args: &[String], json: bool) -> ExitCode {
                 };
                 opts.prove.export_lean_dir = Some(PathBuf::from(val));
             }
+            "--proof-cache" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return usage("--proof-cache requires a directory path", json);
+                };
+                opts.proof_cache_dir = Some(PathBuf::from(val));
+            }
             other if other.starts_with('-') => {
                 return usage(&format!("unknown option for zil prove: {other}"), json);
             }
@@ -1015,6 +1022,7 @@ fn run_prove_cli(args: &[String], json: bool) -> ExitCode {
         } else {
             let l = &proved.trust_ledger;
             let m = &proved.metrics;
+            let r = &proved.reuse_stats;
             let verdict = proved.verdict();
             println!(
                 "zil prove [{} | strict={}]: {}",
@@ -1049,6 +1057,29 @@ fn run_prove_cli(args: &[String], json: bool) -> ExitCode {
                 m.trusted_axioms,
                 m.prove_ms
             );
+            if r.vc_replayed_alethe > 0
+                || r.vc_replayed_smt_trusted > 0
+                || r.lean_replayed_receipts > 0
+                || r.vc_replay_rejections > 0
+                || r.vc_strict_trust_rejections > 0
+                || r.lean_replay_rejections > 0
+                || r.revoked_obligations > 0
+                || opts.proof_cache_dir.is_some()
+            {
+                println!(
+                    "  ProofReuse: fresh_vc={} replayed_alethe={} replayed_trusted={} uncovered={} replay_rejects={} strict_rejects={} lean_fresh={} lean_replayed={} lean_rejects={} revoked={}",
+                    r.vc_fresh_solves,
+                    r.vc_replayed_alethe,
+                    r.vc_replayed_smt_trusted,
+                    r.vc_uncovered,
+                    r.vc_replay_rejections,
+                    r.vc_strict_trust_rejections,
+                    r.lean_fresh_runs,
+                    r.lean_replayed_receipts,
+                    r.lean_replay_rejections,
+                    r.revoked_obligations,
+                );
+            }
             println!("  BackendTrust: {}", l.compiler_backend_trust);
             if !report.sidecar_files.is_empty() {
                 let paths: Vec<String> = report
