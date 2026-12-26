@@ -1,5 +1,6 @@
+use std::{fs, path::PathBuf, sync::Arc};
 use zil_base::ResultCategory;
-use zil_driver::CompileOptions;
+use zil_driver::{CompileOptions, ProjectManifest};
 use zil_ide::{
     CheckKind::{Parse, Verify},
     Edit, EditorSession, Outcome, Publication, Workspace,
@@ -324,35 +325,39 @@ fn local_parse_expires_on_own_edit_reopen_or_configuration_change() {
     }
 }
 
-#[test]
-fn disk_project_routes_primary_spans_and_withdraws_the_previous_file() {
-    use std::{fs, sync::Arc};
-    use zil_driver::ProjectManifest;
-    use zil_ide::Unlocated;
+const IMPORTER: &str = "import model;\nfn main() -> i32 { model.read() }\n";
+const BAD_DEP: &str = "pub fn read() -> i32 { true }\n";
+const GOOD_DEP: &str = "pub fn read() -> i32 { 1 }\n";
 
-    let dir = std::env::temp_dir().join(format!("zil-ide-origins-{}", std::process::id()));
+fn disk_project(label: &str) -> (PathBuf, Workspace) {
+    let dir = std::env::temp_dir().join(format!("zil-ide-{label}-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let dir = dir.canonicalize().unwrap();
-    let main = dir.join("main.zil");
-    let model = dir.join("model.zil");
-    let entry = main.to_str().unwrap();
-    let dep = model.to_str().unwrap();
-    let src = "import model;\nfn main() -> i32 { model.read() }\n";
-    let bad_dep = "pub fn read() -> i32 { true }\n";
-    let good_dep = "pub fn read() -> i32 { 1 }\n";
     fs::write(dir.join("Zil.toml"), "[package]\nroot = \"main.zil\"\n").unwrap();
-    fs::write(&main, src).unwrap();
-    fs::write(&model, bad_dep).unwrap();
+    fs::write(dir.join(MAIN), IMPORTER).unwrap();
+    fs::write(dir.join("model.zil"), BAD_DEP).unwrap();
     let options = CompileOptions::default();
     let mut ws = Workspace::default();
-    let mut session = EditorSession::new();
     ws.configure(CompileOptions {
         project: Some(Arc::new(
             ProjectManifest::open(&dir, &options.limits).unwrap(),
         )),
         ..options
     });
-    ws.open(entry, 1, src).unwrap();
+    ws.open(dir.join(MAIN).to_str().unwrap(), 1, IMPORTER)
+        .unwrap();
+    (dir, ws)
+}
+
+#[test]
+fn disk_project_routes_primary_spans_and_withdraws_the_previous_file() {
+    use zil_ide::Unlocated;
+    let (dir, mut ws) = disk_project("origins");
+    let mut session = EditorSession::new();
+    let main = dir.join(MAIN);
+    let model = dir.join("model.zil");
+    let entry = main.to_str().unwrap();
+    let dep = model.to_str().unwrap();
     let first = ws.request(entry, Verify).unwrap().run(&mut session);
     let report = first.report().compiler();
     let span = report.diagnostics[0].span.unwrap();
@@ -384,7 +389,7 @@ fn disk_project_routes_primary_spans_and_withdraws_the_previous_file() {
 
     // A single compiler report has a local warning and a dependency error.
     let mixed = "import model;\nfn main() -> i32 { ; model.read() }\n";
-    fs::write(&model, bad_dep).unwrap();
+    fs::write(&model, BAD_DEP).unwrap();
     ws.change(
         entry,
         2,
@@ -409,7 +414,7 @@ fn disk_project_routes_primary_spans_and_withdraws_the_previous_file() {
     let local = ws.request(entry, Parse).unwrap().run(&mut session);
     assert_eq!(ws.finish(&local), Outcome::Partial);
     assert!(drain(&mut ws).is_empty());
-    fs::write(&model, good_dep).unwrap();
+    fs::write(&model, GOOD_DEP).unwrap();
     ws.invalidate();
     let fixed = ws.request(entry, Verify).unwrap().run(&mut session);
     assert_eq!(ws.finish(&fixed), Outcome::Complete);
@@ -418,8 +423,8 @@ fn disk_project_routes_primary_spans_and_withdraws_the_previous_file() {
     assert_eq!(batch[0].path, dep);
     assert!(batch[0].diagnostics.is_empty());
     // An open buffer alone does not establish which dependency bytes the driver read.
-    ws.open(dep, 7, good_dep).unwrap();
-    fs::write(&model, bad_dep).unwrap();
+    ws.open(dep, 7, GOOD_DEP).unwrap();
+    fs::write(&model, BAD_DEP).unwrap();
     let shadowed = ws.request(entry, Verify).unwrap().run(&mut session);
     assert_eq!(ws.finish(&shadowed), Outcome::Partial);
     let batch = drain(&mut ws);
@@ -453,4 +458,47 @@ fn unassigned_diagnostics_stay_visible_on_the_report() {
         assert_eq!(ws.finish(&check), Outcome::Complete);
         assert_eq!(drain(&mut ws)[0].diagnostics[0].raw, *raw);
     }
+}
+
+#[test]
+fn full_recheck_retracts_old_entry_and_dependency_errors_without_a_watcher() {
+    let (dir, mut ws) = disk_project("unlocated");
+    let mut session = EditorSession::new();
+    let main = dir.join(MAIN);
+    let entry = main.to_str().unwrap();
+    let model = dir.join("model.zil");
+    let revision = ws.revision();
+    for (previous, target) in [("pub fn read() -> bool { true }", &main), (BAD_DEP, &model)] {
+        fs::write(&model, previous).unwrap();
+        let first = ws.request(entry, Verify).unwrap().run(&mut session);
+        ws.finish(&first);
+        let before = drain(&mut ws);
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].path, target.to_str().unwrap());
+        assert_eq!(before[0].diagnostics[0].raw.code, "E-TYPE-MISMATCH");
+
+        fs::write(
+            &model,
+            "pub fn read() -> i32 { var x = 10; let p = x^; x = 11; p.* }",
+        )
+        .unwrap();
+        let next = ws.request(entry, Verify).unwrap().run(&mut session);
+        assert_eq!(ws.revision(), revision);
+        assert_eq!(next.report().compiler().status, ResultCategory::SafeReject);
+        let outcome = ws.finish(&next);
+        let diagnostics = &next.report().compiler().diagnostics;
+        assert!(diagnostics.iter().any(|d| d.code == "E-SAFETY-SOLVE"));
+        if diagnostics.iter().any(|d| d.span.is_none()) {
+            assert_eq!(outcome, Outcome::Partial);
+        }
+        let after = drain(&mut ws);
+        assert!(
+            after.iter().any(|p| p.path == before[0].path
+                && p.diagnostics
+                    .iter()
+                    .all(|d| d.raw.code != "E-TYPE-MISMATCH")),
+            "{after:?}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
 }

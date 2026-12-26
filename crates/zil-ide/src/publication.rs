@@ -23,6 +23,13 @@ pub enum Outcome {
     Stale,
 }
 
+// Only accepted reports can replace contributions. Location quality is independent.
+#[derive(Clone, Copy)]
+enum Coverage {
+    Owner,
+    ReportedFiles,
+}
+
 pub struct CheckRequest {
     owner: Owner,
     document: Arc<Document>,
@@ -138,19 +145,15 @@ impl Publisher {
         });
     }
 
-    fn replace(&mut self, owner: Owner, outcome: Outcome, files: Files) {
-        match outcome {
-            Outcome::Complete => {
-                self.dirty.extend(files.keys().cloned());
+    fn replace(&mut self, owner: Owner, coverage: Coverage, files: Files) {
+        self.dirty.extend(files.keys().cloned());
+        match coverage {
+            Coverage::Owner => {
                 if let Some(previous) = self.contributions.insert(owner, files) {
                     self.dirty.extend(previous.into_keys());
                 }
             }
-            Outcome::Partial => {
-                self.dirty.extend(files.keys().cloned());
-                self.contributions.entry(owner).or_default().extend(files);
-            }
-            Outcome::Failed(_) | Outcome::Cancelled | Outcome::Stale => {}
+            Coverage::ReportedFiles => self.contributions.entry(owner).or_default().extend(files),
         }
     }
 
@@ -228,7 +231,10 @@ impl Workspace {
         }
         // The request owns the set. Each primary span selects its own destination.
         let mut files = Files::new();
-        let mut targets_known = true;
+        let coverage = match req.owner.1 {
+            CheckKind::Parse => Coverage::ReportedFiles,
+            CheckKind::Verify => Coverage::Owner,
+        };
         let mut located = true;
         for item in response.report.diagnostics() {
             let Some(path) = item
@@ -236,23 +242,20 @@ impl Workspace {
                 .span
                 .and_then(|span| report.source_files.get(&span.file))
             else {
-                targets_known = false;
+                located = false;
                 continue;
             };
             located &= item.range.is_ok() && item.related.iter().all(Result::is_ok);
             files.entry(path.clone()).or_default().push(Arc::new(item));
         }
-        if targets_known && files.is_empty() {
+        if report.diagnostics.is_empty() && report.warnings.is_empty() {
             files.insert(req.owner.0.clone(), Vec::new());
         }
-        // Missing coordinates do not prevent withdrawal when all destination files are known.
-        let coverage = if req.owner.1 == CheckKind::Verify && targets_known {
-            Outcome::Complete
-        } else {
-            Outcome::Partial
-        };
         self.publisher.replace(req.owner.clone(), coverage, files);
-        if located { coverage } else { Outcome::Partial }
+        match (coverage, located) {
+            (Coverage::Owner, true) => Outcome::Complete,
+            _ => Outcome::Partial,
+        }
     }
 
     /// Call on the serial event loop at send time. No queued snapshot can outlive an edit.
@@ -329,32 +332,45 @@ mod tests {
     #[test]
     fn complete_moves_between_files_partial_only_replaces_covered_files() {
         let mut ws = Workspace::default();
-        ws.open("main", 1, "").unwrap();
+        let mut options = CompileOptions::default();
+        options.limits.max_tokens = 1;
+        ws.configure(options);
+        ws.open("main", 1, "fn main() -> i32 { 1 }").unwrap();
         ws.open("model", 1, "").unwrap();
         let owner = ("main".to_owned(), CheckKind::Verify);
         let main = || ("main".into(), vec![item(2, "A")]);
         let model = || ("model".into(), vec![item(0, "B")]);
         ws.publisher
-            .replace(owner.clone(), Outcome::Complete, Files::from([main()]));
+            .replace(owner.clone(), Coverage::Owner, Files::from([main()]));
         assert_eq!(take(&mut ws), [("main".into(), vec!["A".into()])]);
         ws.publisher
-            .replace(owner.clone(), Outcome::Complete, Files::from([model()]));
+            .replace(owner.clone(), Coverage::Owner, Files::from([model()]));
         assert_eq!(
             take(&mut ws),
             [("main".into(), vec![]), ("model".into(), vec!["B".into()])]
         );
-        ws.publisher
-            .replace(owner.clone(), Outcome::Partial, Files::from([main()]));
+        ws.publisher.replace(
+            owner.clone(),
+            Coverage::ReportedFiles,
+            Files::from([main()]),
+        );
         assert_eq!(take(&mut ws), [("main".into(), vec!["A".into()])]);
-        for outcome in [
-            Outcome::Partial,
+        ws.publisher
+            .replace(owner.clone(), Coverage::ReportedFiles, Files::new());
+        assert!(take(&mut ws).is_empty());
+        let mut session = EditorSession::new();
+        for expected in [
             Outcome::Cancelled,
-            Outcome::Failed(ResultCategory::InfraError),
+            Outcome::Failed(ResultCategory::ResourceLimit),
         ] {
-            ws.publisher.replace(owner.clone(), outcome, Files::new());
+            let request = ws.request("main", CheckKind::Verify).unwrap();
+            if expected == Outcome::Cancelled {
+                request.cancellation().cancel();
+            }
+            assert_eq!(ws.finish(&request.run(&mut session)), expected);
             assert!(take(&mut ws).is_empty());
         }
-        ws.publisher.replace(owner, Outcome::Complete, Files::new());
+        ws.publisher.replace(owner, Coverage::Owner, Files::new());
         assert_eq!(
             take(&mut ws),
             [("main".into(), vec![]), ("model".into(), vec![])]
@@ -378,8 +394,7 @@ mod tests {
             if !dest.is_empty() {
                 files.insert(dest.into(), vec![item(0, "E")]);
             }
-            ws.publisher
-                .replace(owner.clone(), Outcome::Complete, files);
+            ws.publisher.replace(owner.clone(), Coverage::Owner, files);
             let batch = take(&mut ws);
             let expected = match version {
                 2 => vec![("main".into(), vec!["E".into()])],
@@ -405,15 +420,19 @@ mod tests {
             .push("extra evidence".into());
         ws.publisher.replace(
             check.clone(),
-            Outcome::Complete,
+            Coverage::Owner,
             file(vec![item(2, "B"), item(0, "Z"), item(2, "A"), note]),
         );
-        ws.publisher
-            .replace(parse.clone(), Outcome::Partial, file(vec![item(2, "B")]));
+        ws.publisher.replace(
+            parse.clone(),
+            Coverage::ReportedFiles,
+            file(vec![item(2, "B")]),
+        );
         assert_eq!(take(&mut ws)[0].1, ["Z", "A", "B", "B"]);
-        ws.publisher.replace(check, Outcome::Complete, Files::new());
+        ws.publisher.replace(check, Coverage::Owner, Files::new());
         assert_eq!(take(&mut ws)[0].1, ["B"]);
-        ws.publisher.replace(parse, Outcome::Partial, file(vec![]));
+        ws.publisher
+            .replace(parse, Coverage::ReportedFiles, file(vec![]));
         assert_eq!(take(&mut ws), [("a".into(), vec![])]);
     }
 }
