@@ -197,3 +197,59 @@ fn lsp_columns_use_each_line_end_but_never_split_surrogates() {
         assert_eq!(ws.revision(), revision);
     }
 }
+
+#[test]
+fn project_requests_pin_overlays_while_disk_and_buffer_generations_advance() {
+    use zil_ide::{CheckKind::*, DiskChange, EditorSession, FileInput::*, Outcome};
+    let mut ws = Workspace::default();
+    let main = "main.zil";
+    let dep = "dep.zil";
+    ws.open(main, 4, "fn main() -> i32 { 1 }").unwrap();
+    let entry = ws.snapshot(main).unwrap();
+    let empty = ws.project_snapshot();
+    assert!(matches!(empty.input(dep), Disk));
+    let outstanding = ws.request_project(main).unwrap();
+    let parse = ws.request(main, Parse).unwrap();
+    assert!(parse.project().is_none());
+    ws.files_changed(&[]);
+    assert_eq!(ws.revision(), empty.revision());
+    ws.files_changed(&[
+        (dep.into(), DiskChange::Present),
+        (dep.into(), DiskChange::Deleted),
+    ]);
+    assert_eq!(ws.revision(), empty.revision() + 1);
+    assert!(outstanding.cancellation().is_cancelled());
+    assert!(!parse.cancellation().is_cancelled());
+    assert!(matches!(ws.project_snapshot().input(dep), Deleted));
+    ws.open(dep, 1, "未保存😀").unwrap();
+    let req = ws.request_project(main).unwrap();
+    let project = req.project().unwrap();
+    assert_eq!(req.revision(), project.revision());
+    let Buffer(frozen) = project.input(dep) else {
+        panic!()
+    };
+    assert_eq!(project.documents().count(), 2);
+    ws.change(
+        dep,
+        2,
+        &[Edit {
+            range: None,
+            text: "updated",
+        }],
+    )
+    .unwrap();
+    ws.close(dep).unwrap();
+    assert!(matches!(ws.project_snapshot().input(dep), Deleted));
+    ws.files_changed(&[(dep.into(), DiskChange::Present)]);
+    assert!(matches!(ws.project_snapshot().input(dep), Disk));
+    ws.open(dep, 1, "reopened").unwrap();
+    let current = ws.snapshot(dep).unwrap();
+    assert_eq!(frozen.text(), "未保存😀");
+    assert_eq!(frozen.version(), current.version());
+    assert_ne!(frozen.generation(), current.generation());
+    assert!(Arc::ptr_eq(&entry, &ws.snapshot(main).unwrap()));
+    assert!(matches!(project.input(main), Buffer(d) if std::ptr::eq(d, &*entry)));
+    let mut session = EditorSession::new();
+    assert_eq!(ws.finish(&req.run(&mut session)), Outcome::Stale);
+    assert_eq!(ws.finish(&parse.run(&mut session)), Outcome::Partial);
+}

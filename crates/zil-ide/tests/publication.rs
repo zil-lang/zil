@@ -567,3 +567,54 @@ fn two_reports_share_one_display_until_both_owners_withdraw() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn watcher_preserves_published_errors_but_discards_unsent_results() {
+    use zil_ide::DiskChange::{Deleted, Present};
+
+    let (dir, mut ws) = disk_project("watch");
+    let mut session = EditorSession::new();
+    let entry = dir.join(MAIN);
+    let model = dir.join("model.zil");
+    let dep = model.to_str().unwrap();
+    let mut check = |ws: &mut Workspace| {
+        ws.request(entry.to_str().unwrap(), Verify)
+            .unwrap()
+            .run(&mut session)
+    };
+    let unrelated = [("unrelated.zil".into(), Present)];
+    let initial = check(&mut ws);
+    assert_eq!(ws.finish(&initial), Outcome::Partial);
+    ws.files_changed(&unrelated);
+    assert!(drain(&mut ws).is_empty());
+
+    let visible = check(&mut ws);
+    assert_eq!(ws.finish(&visible), Outcome::Partial);
+    let batch = drain(&mut ws);
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].path, dep);
+    assert_eq!(batch[0].diagnostics[0].raw.code, "E-TYPE-MISMATCH");
+    ws.files_changed(&unrelated);
+    assert!(drain(&mut ws).is_empty());
+
+    fs::write(&model, GOOD_DEP).unwrap();
+    let repair = check(&mut ws);
+    assert_eq!(ws.finish(&repair), Outcome::Complete);
+    let late = check(&mut ws);
+    fs::write(&model, BAD_DEP).unwrap();
+    ws.files_changed(&[(dep.into(), Deleted), (dep.into(), Present)]);
+    assert_eq!(ws.finish(&late), Outcome::Stale);
+    assert!(drain(&mut ws).is_empty());
+    let same = check(&mut ws);
+    assert_eq!(ws.finish(&same), Outcome::Partial);
+    assert!(drain(&mut ws).is_empty());
+
+    ws.files_changed(&[(dep.into(), Deleted)]);
+    let cleared = drain(&mut ws);
+    assert_eq!(cleared.len(), 1);
+    assert_eq!(cleared[0].path, dep);
+    assert!(cleared[0].diagnostics.is_empty());
+    ws.files_changed(&[(dep.into(), Deleted)]);
+    assert!(drain(&mut ws).is_empty());
+    fs::remove_dir_all(dir).unwrap();
+}

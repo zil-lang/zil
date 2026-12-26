@@ -226,7 +226,22 @@ pub fn solve_module_with_prebuilt_cache_and_cancel(
                     certificate.functions.push(cert);
                 }
                 Err(SolveError::Cancelled) => return Err(vec![SolveError::Cancelled]),
-                Err(e) => errors.push(e),
+                Err(e) => {
+                    let is_viol = matches!(e, SolveError::Violation { .. });
+                    errors.push(e);
+                    if is_viol && let Some(first) = errors.last().cloned() {
+                        collect_additional_function_violations(
+                            &kernel,
+                            id,
+                            &first,
+                            &mut errors,
+                            cancel,
+                        );
+                        if is_cancelled() {
+                            return Err(vec![SolveError::Cancelled]);
+                        }
+                    }
+                }
             }
         }
         if is_cancelled() {
@@ -386,6 +401,20 @@ pub fn solve_module_with_prebuilt_cache_and_cancel(
             }) if used <= remaining => {
                 remaining -= used;
                 errors.push(e);
+                if let Some(first) = errors.last().cloned() {
+                    let kernel = Kernel::new(&module.functions[i].body, &module.tys, sigs)
+                        .with_role(module.functions[i].sig.role);
+                    collect_additional_function_violations(
+                        &kernel,
+                        id,
+                        &first,
+                        &mut errors,
+                        cancel,
+                    );
+                    if is_cancelled() {
+                        return Err(vec![SolveError::Cancelled]);
+                    }
+                }
             }
             Some(FnSlot {
                 result: Err(SolveError::ResourceLimit { function }),
@@ -412,7 +441,22 @@ pub fn solve_module_with_prebuilt_cache_and_cancel(
                         certificate.functions.push(c);
                     }
                     Err(SolveError::Cancelled) => return Err(vec![SolveError::Cancelled]),
-                    Err(e) => errors.push(e),
+                    Err(e) => {
+                        let is_viol = matches!(e, SolveError::Violation { .. });
+                        errors.push(e);
+                        if is_viol && let Some(first) = errors.last().cloned() {
+                            collect_additional_function_violations(
+                                &kernel,
+                                id,
+                                &first,
+                                &mut errors,
+                                cancel,
+                            );
+                            if is_cancelled() {
+                                return Err(vec![SolveError::Cancelled]);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -429,6 +473,246 @@ pub fn solve_module_with_prebuilt_cache_and_cancel(
         Ok((certificate, cache_hits))
     } else {
         Err(errors)
+    }
+}
+
+fn violation_place(kind: &zil_semantics::ViolationKind) -> Option<Place> {
+    use zil_semantics::ViolationKind;
+    match kind {
+        ViolationKind::Untracked { place }
+        | ViolationKind::UseOfUninit { place }
+        | ViolationKind::UseOfMaybeUninit { place }
+        | ViolationKind::WriteIntoUninitParent { place }
+        | ViolationKind::OverwriteLive { place }
+        | ViolationKind::UnknownVariant { place, .. }
+        | ViolationKind::LeakedObligation { place }
+        | ViolationKind::LoanConflict { place, .. } => Some(place.clone()),
+        ViolationKind::DropFlagDecl { flag, .. } => Some(Place::local(*flag)),
+        ViolationKind::Constraint(_)
+        | ViolationKind::ReachableUnreachable
+        | ViolationKind::ReturnsLocalBorrow { .. }
+        | ViolationKind::EscapingLocalBorrow { .. }
+        | ViolationKind::RegionEscape { .. }
+        | ViolationKind::Unspecified(_) => None,
+    }
+}
+
+fn places_overlap(a: &Place, b: &Place) -> bool {
+    a.root == b.root && !matches!(a.relation(b), zil_ir::body::PlaceRelation::Disjoint)
+}
+
+fn overlaps_any(place: &Place, reported: &[Place]) -> bool {
+    reported.iter().any(|p| places_overlap(place, p))
+}
+
+fn push_unique_place(places: &mut Vec<Place>, place: Place) {
+    if !places.contains(&place) {
+        places.push(place);
+    }
+}
+
+/// Cold diagnostic-only pass invoked ONLY after [`solve_function`] has already
+/// rejected a function with [`SolveError::Violation`].
+///
+/// Discovers additional independent violations on disjoint places (including
+/// disjoint fields of the same struct) within the same function without ever
+/// altering the compiler's safety acceptance set.
+#[cold]
+#[inline(never)]
+fn collect_additional_function_violations(
+    kernel: &Kernel<'_>,
+    id: FnId,
+    first_err: &SolveError,
+    errors: &mut Vec<SolveError>,
+    cancel: Option<&CancellationToken>,
+) {
+    const MAX_EXTRA_PER_FN: usize = 7;
+    const MAX_RECOVERY_STEPS: u64 = 4096;
+
+    let is_cancelled = || cancel.is_some_and(CancellationToken::is_cancelled);
+    if is_cancelled() {
+        return;
+    }
+
+    let SolveError::Violation {
+        violation: first, ..
+    } = first_err
+    else {
+        return;
+    };
+    if kernel.check_structure().is_err() {
+        return;
+    }
+
+    let mut reported_locs = std::collections::BTreeSet::new();
+    let mut reported_places: Vec<Place> = Vec::new();
+    reported_locs.insert(first.at);
+    if let Some(place) = violation_place(&first.kind) {
+        push_unique_place(&mut reported_places, place);
+    }
+
+    let body = kernel.body;
+    // If a violation occurs while evaluating an instruction/terminator, suppress
+    // cascading diagnostics on its destination place (`UseOfUninit`) and on any
+    // operands it would have moved/dropped (`LeakedObligation`).
+    let poison_failed_op_places = |loc: OpLocation, places: &mut Vec<Place>| {
+        if let Some(blk) = body.blocks.get(loc.block.index()) {
+            if let Some(idx) = loc.instruction {
+                if let Some(inst) = blk.instructions.get(idx as usize) {
+                    for acc in inst.kind.accesses() {
+                        if matches!(
+                            acc.access,
+                            zil_ir::body::PlaceAccess::Init
+                                | zil_ir::body::PlaceAccess::Move
+                                | zil_ir::body::PlaceAccess::Drop
+                                | zil_ir::body::PlaceAccess::CallClosure(
+                                    zil_ir::body::ClosureCallMode::Once
+                                )
+                        ) {
+                            push_unique_place(places, acc.place.as_ref().clone());
+                        }
+                    }
+                }
+            } else {
+                for acc in blk.terminator.accesses() {
+                    if matches!(
+                        acc.access,
+                        zil_ir::body::PlaceAccess::Init
+                            | zil_ir::body::PlaceAccess::Move
+                            | zil_ir::body::PlaceAccess::Drop
+                            | zil_ir::body::PlaceAccess::CallClosure(
+                                zil_ir::body::ClosureCallMode::Once
+                            )
+                    ) {
+                        push_unique_place(places, acc.place.as_ref().clone());
+                    }
+                }
+                if let zil_ir::body::Terminator::Call { dest, .. } = &blk.terminator {
+                    push_unique_place(places, dest.clone());
+                }
+            }
+        }
+    };
+    poison_failed_op_places(first.at, &mut reported_places);
+
+    let loan_holder_already_reported = |kind: &zil_semantics::ViolationKind, places: &[Place]| {
+        if let zil_semantics::ViolationKind::LoanConflict { loan, .. } = kind
+            && let Some(blk) = body.blocks.get(loan.block.index())
+            && let Some(idx) = loan.instruction
+            && let Some(inst) = blk.instructions.get(idx as usize)
+            && let InstructionKind::Assign { dest, .. } = &inst.kind
+        {
+            return overlaps_any(dest, places);
+        }
+        false
+    };
+
+    let (rpo_blocks, block_to_rpo) = compute_rpo(body);
+    let mut entry: Vec<Option<State>> = vec![None; body.blocks.len()];
+    if body.blocks.is_empty() {
+        return;
+    }
+    entry[0] = Some(kernel.entry_state());
+    let mut queued_rpo = BitSet::new(rpo_blocks.len());
+    if !rpo_blocks.is_empty() {
+        queued_rpo.insert(0);
+    }
+
+    let mut extra_found = 0usize;
+    let mut steps = MAX_RECOVERY_STEPS;
+    while let Some(rank) = queued_rpo.first_set() {
+        if extra_found >= MAX_EXTRA_PER_FN || steps == 0 || is_cancelled() {
+            break;
+        }
+        queued_rpo.remove(rank);
+        let b = rpo_blocks[rank];
+        let Some(mut state) = entry[b.index()].clone() else {
+            continue;
+        };
+        let block = &body.blocks[b.index()];
+        for (i, inst) in block.instructions.iter().enumerate() {
+            if extra_found >= MAX_EXTRA_PER_FN || steps == 0 || is_cancelled() {
+                break;
+            }
+            steps -= 1;
+            let loc = OpLocation {
+                block: b,
+                instruction: Some(i as u32),
+            };
+            let pre = state.clone();
+            if let Err(v) = kernel.instruction_with_lin_facts(&mut state, &inst.kind, loc, false) {
+                // Restore pre-instruction state so independent places stay accurate,
+                // and poison this instruction's destination/moved places against cascades.
+                state = pre;
+                let place = violation_place(&v.kind);
+                let is_independent = !reported_locs.contains(&loc)
+                    && place
+                        .as_ref()
+                        .is_none_or(|p| !overlaps_any(p, &reported_places))
+                    && !loan_holder_already_reported(&v.kind, &reported_places);
+                poison_failed_op_places(loc, &mut reported_places);
+                if is_independent {
+                    reported_locs.insert(loc);
+                    if let Some(p) = place {
+                        push_unique_place(&mut reported_places, p);
+                    }
+                    errors.push(SolveError::Violation {
+                        function: id,
+                        violation: v,
+                    });
+                    extra_found += 1;
+                }
+            }
+        }
+        if extra_found >= MAX_EXTRA_PER_FN || steps == 0 || is_cancelled() {
+            break;
+        }
+        steps -= 1;
+        let term_loc = OpLocation {
+            block: b,
+            instruction: None,
+        };
+        match kernel.terminator_with_lin_facts(state, &block.terminator, term_loc, false) {
+            Ok(successors) => {
+                for (_, target, s) in successors {
+                    let Some(s) = s else { continue };
+                    let slot = &mut entry[target.index()];
+                    let changed = match slot {
+                        None => {
+                            *slot = Some(s);
+                            true
+                        }
+                        Some(old) => old.join_with_changed(&s),
+                    };
+                    if changed {
+                        let target_rank = block_to_rpo[target.index()];
+                        if target_rank < rpo_blocks.len() {
+                            queued_rpo.insert(target_rank);
+                        }
+                    }
+                }
+            }
+            Err(v) => {
+                let place = violation_place(&v.kind);
+                let is_independent = !reported_locs.contains(&term_loc)
+                    && place
+                        .as_ref()
+                        .is_none_or(|p| !overlaps_any(p, &reported_places))
+                    && !loan_holder_already_reported(&v.kind, &reported_places);
+                poison_failed_op_places(term_loc, &mut reported_places);
+                if is_independent {
+                    reported_locs.insert(term_loc);
+                    if let Some(p) = place {
+                        push_unique_place(&mut reported_places, p);
+                    }
+                    errors.push(SolveError::Violation {
+                        function: id,
+                        violation: v,
+                    });
+                    extra_found += 1;
+                }
+            }
+        }
     }
 }
 

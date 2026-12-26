@@ -174,3 +174,56 @@ fn multiple_buffers_keep_local_parse_and_resume_verify_only_for_a_single_buffer(
     assert_eq!(sent[2]["uri"], OTHER);
     assert_eq!(sent[2]["diagnostics"], json!([]));
 }
+
+#[test]
+fn watcher_batch_is_atomic_and_invalidates_only_project_checks() {
+    use zil_ide::{FileInput, Outcome};
+    let mut client = Client::default();
+    let mut sink = |_| Ok(());
+    assert!(
+        client
+            .configure(Some(&json!({"zil":{"entries":[URI, "untitled:bad"]}})))
+            .is_err()
+    );
+    assert!(client.scheduler.entries.is_none());
+    client
+        .configure(Some(&json!({"zil":{"entries":[URI]}})))
+        .unwrap();
+    let path = client
+        .scheduler
+        .entries
+        .as_ref()
+        .unwrap()
+        .first()
+        .unwrap()
+        .clone();
+    client.notify(open(URI, 1, NAME), &mut sink).unwrap();
+    let mut session = EditorSession::new();
+    let parse = client.scheduler.dispatch().unwrap();
+    let pending = client.scheduler.workspace.request_project(&path).unwrap();
+    let token = pending.cancellation();
+    let late = pending.run(&mut session);
+    let watch = |other| {
+        Notification::new(
+            "workspace/didChangeWatchedFiles".into(),
+            json!({"changes":[{"uri":URI, "type":3},{"uri":other, "type":1}]}),
+        )
+    };
+    client.notify(watch("untitled:bad"), &mut sink).unwrap();
+    assert_eq!(client.scheduler.workspace.revision(), 1);
+    assert!(!token.is_cancelled());
+    client.notify(watch(OTHER), &mut sink).unwrap();
+    assert!(token.is_cancelled());
+    assert_eq!(client.scheduler.workspace.revision(), 2);
+    assert_eq!(client.scheduler.workspace.finish(&late), Outcome::Stale);
+    assert_eq!(
+        client.scheduler.finish(&parse.run(&mut session, false)),
+        Outcome::Partial
+    );
+    assert!(client.scheduler.wait().is_some());
+    client.notify(close(URI), &mut sink).unwrap();
+    assert!(matches!(
+        client.scheduler.workspace.project_snapshot().input(&path),
+        FileInput::Deleted
+    ));
+}

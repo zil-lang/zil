@@ -1,11 +1,12 @@
 use lsp_types::Uri;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound::{Excluded, Unbounded};
 use std::time::{Duration, Instant};
 use zil_base::ResultCategory;
 use zil_driver::CancellationToken;
 use zil_ide::{
     CheckKind::{self, Parse, Verify},
-    CheckRequest, CheckResponse, EditorSession, Outcome, Workspace,
+    CheckRequest, CheckResponse, DiskChange, EditorSession, Outcome, Workspace,
 };
 
 const QUIET: Duration = Duration::from_millis(100);
@@ -20,7 +21,9 @@ pub struct Buffer {
 pub struct Scheduler {
     pub workspace: Workspace,
     pub buffers: BTreeMap<String, Buffer>,
+    pub entries: Option<BTreeSet<String>>,
     verify_at: Option<Instant>,
+    last_entry: Option<String>,
     active: Option<CancellationToken>,
 }
 
@@ -28,7 +31,7 @@ pub struct Job {
     pub path: String,
     pub kind: CheckKind,
     ready: Instant,
-    version: i32,
+    version: Option<i32>,
     request: CheckRequest,
 }
 
@@ -36,34 +39,36 @@ pub struct Reply {
     path: String,
     kind: CheckKind,
     pub response: CheckResponse,
+    pub trace: Option<serde_json::Value>,
 }
 
 impl Job {
     pub fn run(self, session: &mut EditorSession, trace: bool) -> Reply {
         let start = Instant::now();
-        let token = trace.then(|| self.request.cancellation());
+        let tracking = trace.then(|| (self.request.cancellation(), self.request.revision()));
         let response = self.request.run(session);
-        if let Some(token) = token {
+        let trace = tracking.map(|(token, revision)| {
             let report = response.report().compiler();
-            eprintln!(
-                "{}",
-                serde_json::json!({
-                    "kind": match self.kind { Parse => "parse", Verify => "verify" },
-                    "version": self.version,
-                    "queueUs": start.duration_since(self.ready).as_micros(),
-                    "runUs": start.elapsed().as_micros(),
-                    "status": report.status.as_str(),
-                    "cancelled": token.is_cancelled(),
-                    "verificationRuns": report.verification_runs,
-                    "proverCalls": report.prover_calls,
-                    "externalSolvers": report.external_solver_invocations,
-                })
-            );
-        }
+            serde_json::json!({
+                "path": self.path,
+                "revision": revision,
+                "kind": match self.kind { Parse => "parse", Verify => "verify" },
+                "version": self.version,
+                "queueUs": start.duration_since(self.ready).as_micros(),
+                "runUs": start.elapsed().as_micros(),
+                "status": report.status.as_str(),
+                "cancelled": token.is_cancelled(),
+                "verificationAttempts": report.verification_attempts,
+                "verificationRuns": report.verification_runs,
+                "proverCalls": report.prover_calls,
+                "externalSolvers": report.external_solver_invocations,
+            })
+        });
         Reply {
             path: self.path,
             kind: self.kind,
             response,
+            trace,
         }
     }
 }
@@ -88,8 +93,33 @@ impl Scheduler {
     }
 
     fn arm(&mut self) {
-        // The driver cannot certify an overlay of multiple open sources yet.
-        self.verify_at = (self.buffers.len() == 1).then(|| Instant::now() + QUIET);
+        self.last_entry = None;
+        self.verify_at = Some(Instant::now() + QUIET);
+    }
+
+    pub fn watched(&mut self, changes: &[(String, DiskChange)]) {
+        if !changes.is_empty() {
+            self.workspace.files_changed(changes);
+            self.arm();
+        }
+    }
+
+    fn pending_verify(&self) -> Option<(&str, CheckKind, Instant)> {
+        let deadline = self.verify_at?;
+        if self.buffers.is_empty() {
+            return None;
+        }
+        // One ordered pass per revision, without creating buffers for disk entries.
+        let path = if let Some(entries) = &self.entries {
+            let start = self.last_entry.as_ref().map_or(Unbounded, Excluded);
+            entries
+                .range::<String, _>((start, Unbounded))
+                .find(|path| self.buffers.get(*path).is_none_or(|b| b.parsed))?
+        } else {
+            let (path, buf) = self.buffers.first_key_value()?;
+            (self.buffers.len() == 1 && buf.parsed && self.last_entry.is_none()).then_some(path)?
+        };
+        Some((path, Verify, deadline))
     }
 
     fn next(&self) -> Option<(&str, CheckKind, Instant)> {
@@ -100,11 +130,7 @@ impl Scheduler {
             .iter()
             .filter_map(|(path, buf)| Some((path.as_str(), Parse, buf.parse?)))
             .min_by_key(|job| job.2)
-            .or_else(|| {
-                let deadline = self.verify_at?;
-                let (path, buf) = self.buffers.first_key_value()?;
-                buf.parsed.then_some((path.as_str(), Verify, deadline))
-            })
+            .or_else(|| self.pending_verify())
     }
 
     pub fn wait(&self) -> Option<Duration> {
@@ -118,11 +144,16 @@ impl Scheduler {
             return None;
         }
         let path = path.to_owned();
-        let request = self.workspace.request(&path, kind).expect("open document");
-        let version = self.workspace.snapshot(&path).unwrap().version();
+        let request = if kind == Verify && self.entries.is_some() {
+            self.workspace.request_project(&path)
+        } else {
+            self.workspace.request(&path, kind)
+        }
+        .expect("project entry or open document");
+        let version = self.workspace.snapshot(&path).ok().map(|doc| doc.version());
         match kind {
             Parse => self.buffers.get_mut(&path).unwrap().parse = None,
-            Verify => self.verify_at = None,
+            Verify => self.last_entry = Some(path.clone()),
         }
         self.active = Some(request.cancellation());
         Some(Job {
@@ -148,5 +179,60 @@ impl Scheduler {
         if let Some(token) = &self.active {
             token.cancel();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configured_entries_are_due_once_per_revision_while_buffers_are_open() {
+        let mut s = Scheduler {
+            entries: Some(BTreeSet::from(["a".into(), "b".into()])),
+            ..Scheduler::default()
+        };
+        let mut session = EditorSession::new();
+        for name in ["a", "b", "model"] {
+            s.workspace.open(name, 1, "fn f() -> i32 { 1 }").unwrap();
+            s.edited(name.into(), format!("file:///{name}").parse().unwrap());
+            let parse = s.dispatch().unwrap();
+            assert_eq!(parse.kind, Parse);
+            s.finish(&parse.run(&mut session, false));
+        }
+        for _ in 0..2 {
+            s.verify_at = Some(Instant::now());
+            for entry in ["a", "b"] {
+                let job = s.dispatch().unwrap();
+                assert_eq!((job.path.as_str(), job.kind), (entry, Verify));
+                assert_eq!(
+                    job.request.project().unwrap().revision(),
+                    s.workspace.revision()
+                );
+                let reply = job.run(&mut session, false);
+                assert!(reply.response.report().project().is_some());
+                assert_eq!(s.finish(&reply), Outcome::Complete);
+            }
+            assert!(s.pending_verify().is_none());
+            s.watched(&[("model".into(), DiskChange::Present)]);
+            assert!(s.buffers.values().all(|b| b.parse.is_none()));
+        }
+        s.workspace.close("a").unwrap();
+        s.closed("a");
+        s.verify_at = Some(Instant::now());
+        let disk = s.dispatch().unwrap();
+        assert_eq!(disk.path, "a");
+        assert_eq!(disk.version, None);
+        assert!(disk.request.project().is_some());
+        s.workspace.open("a", 1, "fn f() -> i32 { 2 }").unwrap();
+        s.edited("a".into(), "file:///a".parse().unwrap());
+        assert!(disk.request.cancellation().is_cancelled());
+        assert_eq!(s.finish(&disk.run(&mut session, false)), Outcome::Stale);
+        for name in ["a", "b", "model"] {
+            s.workspace.close(name).unwrap();
+            s.closed(name);
+        }
+        s.watched(&[("model".into(), DiskChange::Present)]);
+        assert!(s.next().is_none());
     }
 }
