@@ -194,12 +194,18 @@ pub fn lower_program_with_observed(
     limits: Limits,
     ct: Option<&mut dyn ConstEvaluator>,
     baseline: Option<IncrementalBaseline<'_>>,
-    observed: Option<ObservedContext<'_>>,
+    mut observed: Option<ObservedContext<'_>>,
 ) -> Result<Lowered, Vec<Diagnostic>> {
     let any_formal = modules.iter().any(|m| m.ast.has_formal_or_ghost);
     let owned_stripped: Vec<Option<ast::Module>>;
     let stripped_inputs: Vec<ModuleInput<'_>>;
     let modules: &[ModuleInput<'_>] = if any_formal {
+        // `ModuleSuspendSummary` is keyed by `*const ast::Function`; stripping
+        // formal/ghost items allocates fresh `ast::Module` nodes, so discard any
+        // precomputed summaries built on unstripped AST pointers.
+        if let Some(ref mut ctx) = observed {
+            ctx.suspend_summaries = None;
+        }
         owned_stripped = modules
             .iter()
             .map(|m| {

@@ -2564,3 +2564,186 @@ pub fn main() -> i32 {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn formal_module_suspend_summary_tracks_callable_param_effects_across_edits() {
+    let dir = temp_dir("formal-susp-summary");
+    let lib_path = dir.join("lib.zil");
+    let main_path = dir.join("main.zil");
+
+    let lib_v1 = r#"#spec {
+    requires true;
+    ensures true;
+}
+
+pub fn apply(cb: fn() -> i32) -> i32 {
+    return 1;
+}
+"#;
+    let lib_v2 = r#"#spec {
+    requires true;
+    ensures true;
+}
+
+pub fn apply(cb: fn() -> i32) -> i32 {
+    return cb();
+}
+"#;
+    let main_src = r#"import lib;
+
+fn zero() -> i32 {
+    return 0;
+}
+
+pub fn main() -> i32 {
+    return lib.apply(zero);
+}
+"#;
+
+    write_file(&lib_path, lib_v1);
+    write_file(&main_path, main_src);
+
+    let mut session = CompilationSession::with_capacity(32);
+    let r1 = session.compile_path(&main_path, &check_opts());
+    assert_eq!(
+        r1.status,
+        ResultCategory::Success,
+        "rev1 failed: {:?}",
+        r1.diagnostics
+    );
+    let eff_v1 = session
+        .observed_graph()
+        .entries()
+        .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "lib.apply")
+        .map(|(_, e)| e.dimension_fp(Dimension::Effects))
+        .expect("lib.apply Effects fp in rev1");
+
+    write_file(&lib_path, lib_v2);
+    let r2 = session.compile_path(&main_path, &check_opts());
+    assert_eq!(
+        r2.status,
+        ResultCategory::Success,
+        "rev2 failed: {:?}",
+        r2.diagnostics
+    );
+    let eff_v2 = session
+        .observed_graph()
+        .entries()
+        .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "lib.apply")
+        .map(|(_, e)| e.dimension_fp(Dimension::Effects))
+        .expect("lib.apply Effects fp in rev2");
+
+    assert_ne!(
+        eff_v1, eff_v2,
+        "formal-annotated module must recompute suspend_summaries on stripped AST so invoking `cb()` updates Dimension::Effects"
+    );
+
+    // Shadow-check against a non-formal copy of lib_v2 to ensure identical Effects fingerprint.
+    let lib_v2_plain = r#"pub fn apply(cb: fn() -> i32) -> i32 {
+    return cb();
+}
+"#;
+    let dir_plain = temp_dir("formal-susp-plain");
+    let lib_plain_path = dir_plain.join("lib.zil");
+    let main_plain_path = dir_plain.join("main.zil");
+    write_file(&lib_plain_path, lib_v2_plain);
+    write_file(&main_plain_path, main_src);
+    let mut plain_session = CompilationSession::with_capacity(32);
+    let rp = plain_session.compile_path(&main_plain_path, &check_opts());
+    assert_eq!(rp.status, ResultCategory::Success);
+    let eff_plain = plain_session
+        .observed_graph()
+        .entries()
+        .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "lib.apply")
+        .map(|(_, e)| e.dimension_fp(Dimension::Effects))
+        .expect("plain lib.apply Effects fp");
+    assert_eq!(
+        eff_v2, eff_plain,
+        "formal-annotated module must produce the exact same Dimension::Effects fingerprint as its unannotated counterpart"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir_plain);
+}
+
+#[test]
+fn unmodified_trait_default_inline_method_publishes_implementation_edge() {
+    let dir = temp_dir("unmodified-trait-default-inline");
+    let lib_path = dir.join("lib.zil");
+    let main_path = dir.join("main.zil");
+
+    let lib_src = r#"pub trait Foo {
+    #[inline]
+    fn def_m(self^) -> i32 {
+        return 1;
+    }
+}
+"#;
+    let main_v1 = r#"import lib;
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let main_v2 = r#"import lib;
+
+struct NewTy {}
+
+impl lib.Foo for NewTy {}
+
+pub fn main() -> i32 {
+    let n = NewTy {};
+    return n.def_m();
+}
+"#;
+
+    write_file(&lib_path, lib_src);
+    write_file(&main_path, main_v1);
+
+    let mut session = CompilationSession::with_capacity(32);
+    let r1 = session.compile_path(&main_path, &check_opts());
+    assert_eq!(
+        r1.status,
+        ResultCategory::Success,
+        "rev1 failed: {:?}",
+        r1.diagnostics
+    );
+
+    // Edit ONLY `main.zil`; `lib.zil` remains unmodified (`mod_same_file == true`).
+    write_file(&main_path, main_v2);
+    let r2 = session.compile_path(&main_path, &check_opts());
+    assert_eq!(
+        r2.status,
+        ResultCategory::Success,
+        "rev2 failed: {:?}",
+        r2.diagnostics
+    );
+
+    let gm = session.observed_graph();
+    let (m_key, m_entry) = gm
+        .entries()
+        .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name.ends_with("::def_m"))
+        .expect("synthesized trait default method node");
+    let (main_key, main_entry) = gm
+        .entries()
+        .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "main")
+        .expect("main node");
+    let imp_edge = main_entry
+        .edges
+        .iter()
+        .find(|e| &e.producer == m_key && e.dimension == Dimension::Implementation)
+        .expect(
+            "newly implemented #[inline] trait default method in unmodified module must publish Dimension::Implementation edge",
+        );
+    assert_eq!(
+        imp_edge.observed,
+        m_entry.dimension_fp(Dimension::Implementation)
+    );
+    assert!(
+        gm.consumers_of(m_key, Dimension::Implementation)
+            .contains(main_key),
+        "reverse index must locate main from trait default #[inline] Implementation edge"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

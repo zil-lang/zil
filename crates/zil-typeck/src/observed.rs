@@ -1255,32 +1255,7 @@ pub(crate) fn build_current_observed_program<'a>(
         compute_transitive_module_fps(&mod_recs, ctx.prev);
 
     let mut member_attrs: HashMap<Span, (bool, &[ast::Attribute])> = HashMap::new();
-    for (mi, m) in modules.iter().enumerate() {
-        if mod_same_file[mi] {
-            continue;
-        }
-        for item in &m.ast.items {
-            let members = match &item.kind {
-                ast::ItemKind::Impl(imp) => imp.members.as_slice(),
-                ast::ItemKind::Trait(tr) => tr.members.as_slice(),
-                ast::ItemKind::Aggregate(agg) => agg.methods.as_slice(),
-                ast::ItemKind::Import(_)
-                | ast::ItemKind::Function(_)
-                | ast::ItemKind::Enum(_)
-                | ast::ItemKind::TypeAlias(_)
-                | ast::ItemKind::Const(_)
-                | ast::ItemKind::Extern { .. }
-                | ast::ItemKind::Meta(_) => continue,
-            };
-            for m_item in members {
-                if let ast::ItemKind::Function(f) = &m_item.kind
-                    && f.span != Span::default()
-                {
-                    member_attrs.insert(f.span, (m_item.public, m_item.attributes.as_slice()));
-                }
-            }
-        }
-    }
+    let mut member_attrs_loaded: Vec<bool> = vec![false; modules.len()];
 
     let mut fn_meta = Vec::with_capacity(items.fns.len());
     for fdecl in &items.fns {
@@ -1326,6 +1301,31 @@ pub(crate) fn build_current_observed_program<'a>(
                     spans: Arc::clone(&pf.spans),
                 });
             } else {
+                if mod_idx < modules.len() && !member_attrs_loaded[mod_idx] {
+                    member_attrs_loaded[mod_idx] = true;
+                    for item in &modules[mod_idx].ast.items {
+                        let members = match &item.kind {
+                            ast::ItemKind::Impl(imp) => imp.members.as_slice(),
+                            ast::ItemKind::Trait(tr) => tr.members.as_slice(),
+                            ast::ItemKind::Aggregate(agg) => agg.methods.as_slice(),
+                            ast::ItemKind::Import(_)
+                            | ast::ItemKind::Function(_)
+                            | ast::ItemKind::Enum(_)
+                            | ast::ItemKind::TypeAlias(_)
+                            | ast::ItemKind::Const(_)
+                            | ast::ItemKind::Extern { .. }
+                            | ast::ItemKind::Meta(_) => continue,
+                        };
+                        for m_item in members {
+                            if let ast::ItemKind::Function(f) = &m_item.kind
+                                && f.span != Span::default()
+                            {
+                                member_attrs
+                                    .insert(f.span, (m_item.public, m_item.attributes.as_slice()));
+                            }
+                        }
+                    }
+                }
                 let empty_imports = BTreeMap::new();
                 let import_targets = mod_rec
                     .map(|mr| &mr.import_targets)
