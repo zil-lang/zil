@@ -378,6 +378,14 @@ pub(crate) struct MonoPreParts {
     mono_distinct_instances: usize,
 }
 
+impl MonoPreParts {
+    pub(crate) fn has_pending_work(&self) -> bool {
+        !self.queue.is_empty()
+            || !self.closure_queue.is_empty()
+            || !self.closure_fn_queue.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct DynKey {
     trait_ref: TraitRef,
@@ -1426,6 +1434,20 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             }
             true
         }
+        let has_any_cancel = self.module.functions.iter().any(|func| {
+            func.body.blocks.iter().any(|b| {
+                matches!(
+                    b.terminator,
+                    Terminator::Call {
+                        cancel: Some(_),
+                        ..
+                    }
+                )
+            })
+        });
+        if !has_any_cancel {
+            return;
+        }
         let n = self.module.functions.len();
         let mut cl_to_fn: HashMap<ClosureId, FnId> = HashMap::new();
         for (i, func) in self.module.functions.iter().enumerate() {
@@ -1466,10 +1488,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             }
         }
 
-        let mut sm_by_fn: HashMap<FnId, usize> = HashMap::new();
-        for (idx, sm) in self.source_map.functions.iter().enumerate() {
-            sm_by_fn.insert(sm.function, idx);
-        }
+        let mut sm_by_fn: Option<HashMap<FnId, usize>> = None;
 
         for fi in 0..n {
             if self.module.functions[fi].body.blocks.is_empty() {
@@ -1587,7 +1606,14 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 }
             }
             body.blocks = new_blocks;
-            if let Some(&sm_idx) = sm_by_fn.get(&FnId::from_index(fi)) {
+            let sm_map = sm_by_fn.get_or_insert_with(|| {
+                let mut m = HashMap::with_capacity(self.source_map.functions.len());
+                for (idx, sm) in self.source_map.functions.iter().enumerate() {
+                    m.insert(sm.function, idx);
+                }
+                m
+            });
+            if let Some(&sm_idx) = sm_map.get(&FnId::from_index(fi)) {
                 let sm = &mut self.source_map.functions[sm_idx];
                 sm.spans.retain_mut(|(loc, _)| {
                     if let Some(new_id) = remap.get(loc.block.index()).copied().flatten() {

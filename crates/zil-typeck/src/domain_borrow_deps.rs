@@ -4542,7 +4542,7 @@ impl ProgramDomainBorrowAnalysis {
         fn_uncond_susp: &[bool],
         cl_may_susp: &[Vec<bool>],
         target_pub_fns: &[usize],
-        seeded_fn_summaries: &[Option<BodyDomainSummary>],
+        seeded_fn_summaries: &[Option<std::sync::Arc<BodyDomainSummary>>],
     ) -> Self {
         #[cfg(test)]
         let t_total = std::time::Instant::now();
@@ -4612,17 +4612,9 @@ impl ProgramDomainBorrowAnalysis {
                     });
                 });
             }
-            let mut fn_summaries = vec![BodyDomainSummary::default(); num_fns];
-            for (fi, seed) in seeded_fn_summaries.iter().enumerate().take(num_fns) {
-                if !thir_has_body[fi]
-                    && let Some(s) = seed
-                {
-                    fn_summaries[fi] = s.clone();
-                }
-            }
             return Self {
                 fn_profiles,
-                fn_summaries,
+                fn_summaries: vec![BodyDomainSummary::default(); num_fns],
                 thir_present,
             };
         }
@@ -4891,7 +4883,7 @@ impl ProgramDomainBorrowAnalysis {
             if !thir_has_body[fi]
                 && let Some(s) = seed
             {
-                fn_summaries[fi] = s.clone();
+                fn_summaries[fi] = (**s).clone();
             }
         }
         let mut cl_summaries: Vec<Vec<BodyDomainSummary>> = cl_cfgs
@@ -5025,12 +5017,12 @@ impl ProgramDomainBorrowAnalysis {
         }
     }
 
-    pub(crate) fn summary_for_fn(&self, fidx: usize) -> Option<BodyDomainSummary> {
+    pub(crate) fn summary_for_fn(&self, fidx: usize) -> Option<std::sync::Arc<BodyDomainSummary>> {
         self.thir_present
             .get(fidx)
             .copied()
             .unwrap_or(false)
-            .then(|| self.fn_summaries[fidx].clone())
+            .then(|| std::sync::Arc::new(self.fn_summaries[fidx].clone()))
     }
 
     pub(crate) fn deps_for_fn(

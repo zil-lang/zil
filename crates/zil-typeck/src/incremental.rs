@@ -84,6 +84,34 @@ pub fn compute_module_dep_records(
     .0
 }
 
+/// Opaque per-module suspend summaries returned alongside module dependency
+/// records so observed-dependency tracking can reuse them without re-walking
+/// every module AST.
+pub struct ProgramSuspendSummaries(pub(crate) Vec<crate::suspend_summary::ModuleSuspendSummary>);
+
+struct CachedModuleExportFp {
+    ast: std::sync::Weak<ast::Module>,
+    text_fp: Fingerprint,
+    susp: crate::suspend_summary::ModuleSuspendSummary,
+    export_fp: Fingerprint,
+    decl_fp: Fingerprint,
+    has_comptime: bool,
+}
+
+/// Session-scoped accelerator caching per-module `(export_fp, decl_fp, has_comptime)`
+/// keyed by exact immutable `Arc<ast::Module>` identity (`Weak` upgrade + `Arc::ptr_eq`),
+/// logical path, `text_fp`, and exact [`ModuleSuspendSummary`] equality.
+#[derive(Default)]
+pub struct ModuleExportFpCache {
+    entries: HashMap<(usize, String), CachedModuleExportFp>,
+}
+
+impl ModuleExportFpCache {
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 /// Computes both [`ModuleDepRecord`]s and per-module fine-grained coherence
 /// fingerprints (`CoherenceIndex`) in a single linear pass.
 pub fn compute_module_dep_records_with_coherence(
@@ -93,39 +121,128 @@ pub fn compute_module_dep_records_with_coherence(
     source_texts: &[&str],
     import_edges: &[Vec<usize>],
 ) -> (Vec<ModuleDepRecord>, Vec<Fingerprint>) {
+    let (recs, cohs, _) = compute_module_dep_records_with_coherence_and_suspend(
+        modules,
+        file_ids,
+        text_fps,
+        source_texts,
+        import_edges,
+    );
+    (recs, cohs)
+}
+
+/// Computes [`ModuleDepRecord`]s, per-module fine-grained coherence fingerprints,
+/// and reusable [`ProgramSuspendSummaries`] in a single linear pass.
+pub fn compute_module_dep_records_with_coherence_and_suspend(
+    modules: &[ModuleInput<'_>],
+    file_ids: &[u32],
+    text_fps: &[Fingerprint],
+    source_texts: &[&str],
+    import_edges: &[Vec<usize>],
+) -> (
+    Vec<ModuleDepRecord>,
+    Vec<Fingerprint>,
+    ProgramSuspendSummaries,
+) {
+    compute_module_dep_records_cached(
+        modules,
+        &[],
+        file_ids,
+        text_fps,
+        source_texts,
+        import_edges,
+        None,
+    )
+}
+
+/// Computes [`ModuleDepRecord`]s, per-module coherence fingerprints, and
+/// [`ProgramSuspendSummaries`], reusing cached per-module export/decl digests
+/// when `ast_arcs[i]` is the exact same immutable `Arc<ast::Module>` allocation
+/// with identical `text_fp` and identical [`ModuleSuspendSummary`].
+#[allow(clippy::too_many_arguments)]
+pub fn compute_module_dep_records_cached(
+    modules: &[ModuleInput<'_>],
+    ast_arcs: &[std::sync::Arc<ast::Module>],
+    file_ids: &[u32],
+    text_fps: &[Fingerprint],
+    source_texts: &[&str],
+    import_edges: &[Vec<usize>],
+    mut cache: Option<&mut ModuleExportFpCache>,
+) -> (
+    Vec<ModuleDepRecord>,
+    Vec<Fingerprint>,
+    ProgramSuspendSummaries,
+) {
     let n = modules.len();
     let suspend_summaries = compute_program_suspend_summaries(modules);
-    let priv_callees: Vec<ModulePrivateCallees> = modules
-        .iter()
-        .enumerate()
-        .map(|(i, m)| {
-            let src = source_texts.get(i).copied().unwrap_or("");
-            ModulePrivateCallees::build(m.ast, src)
-        })
-        .collect();
+    let mut priv_callees: Vec<Option<ModulePrivateCallees>> = Vec::with_capacity(n);
     let mut export_fps = Vec::with_capacity(n);
     let mut decl_export_fps = Vec::with_capacity(n);
     let mut has_comptimes = Vec::with_capacity(n);
 
     for (i, m) in modules.iter().enumerate() {
         let src = source_texts.get(i).copied().unwrap_or("");
-        export_fps.push(module_export_signature_fp_inner(
-            &m.path,
-            m.ast,
-            src,
-            &suspend_summaries[i],
-            &priv_callees[i],
-            true,
-        ));
-        decl_export_fps.push(module_export_signature_fp_inner(
-            &m.path,
-            m.ast,
-            src,
-            &suspend_summaries[i],
-            &priv_callees[i],
-            false,
-        ));
-        has_comptimes.push(module_has_comptime(m.ast));
+        let ast_arc = ast_arcs.get(i);
+        let cached_hit = if let (Some(arc), Some(c)) = (ast_arc, cache.as_deref()) {
+            let ptr_key = std::sync::Arc::as_ptr(arc) as usize;
+            c.entries
+                .get(&(ptr_key, m.path.clone()))
+                .filter(|e| {
+                    e.text_fp == text_fps[i]
+                        && e.ast
+                            .upgrade()
+                            .is_some_and(|a| std::sync::Arc::ptr_eq(&a, arc))
+                        && e.susp == suspend_summaries[i]
+                })
+                .map(|e| (e.export_fp, e.decl_fp, e.has_comptime))
+        } else {
+            None
+        };
+
+        if let Some((exp_fp, decl_fp, has_ct)) = cached_hit {
+            export_fps.push(exp_fp);
+            decl_export_fps.push(decl_fp);
+            has_comptimes.push(has_ct);
+            let mod_has_impl = m
+                .ast
+                .items
+                .iter()
+                .any(|item| matches!(item.kind, ast::ItemKind::Impl(_)));
+            if mod_has_impl {
+                priv_callees.push(Some(ModulePrivateCallees::build(m.ast, src)));
+            } else {
+                priv_callees.push(None);
+            }
+        } else {
+            let pcal = ModulePrivateCallees::build(m.ast, src);
+            let (exp_fp, decl_fp) =
+                module_export_and_decl_fps(&m.path, m.ast, src, &suspend_summaries[i], &pcal);
+            let has_ct = module_has_comptime(m.ast);
+            if let (Some(arc), Some(c)) = (ast_arc, cache.as_deref_mut()) {
+                if c.entries.len() >= 1024 {
+                    c.entries.retain(|_, v| v.ast.strong_count() > 0);
+                    if c.entries.len() >= 1024 {
+                        c.entries.clear();
+                    }
+                }
+                let ptr_key = std::sync::Arc::as_ptr(arc) as usize;
+                c.entries.insert(
+                    (ptr_key, m.path.clone()),
+                    CachedModuleExportFp {
+                        ast: std::sync::Arc::downgrade(arc),
+                        text_fp: text_fps[i],
+                        susp: suspend_summaries[i].clone(),
+                        export_fp: exp_fp,
+                        decl_fp,
+                        has_comptime: has_ct,
+                    },
+                );
+            }
+            export_fps.push(exp_fp);
+            decl_export_fps.push(decl_fp);
+            has_comptimes.push(has_ct);
+            priv_callees.push(Some(pcal));
+        }
     }
 
     let coherence = CoherenceIndex::build(modules, source_texts, &suspend_summaries, &priv_callees);
@@ -315,7 +432,11 @@ pub fn compute_module_dep_records_with_coherence(
         });
     }
 
-    (records, coherence_fps)
+    (
+        records,
+        coherence_fps,
+        ProgramSuspendSummaries(suspend_summaries),
+    )
 }
 
 /// Returns the set of module indices whose source text, `FileId`, and transitive
@@ -1856,26 +1977,22 @@ pub fn module_export_signature_fp(
 ) -> Fingerprint {
     let susp = compute_module_suspend_summary(ast_mod, src);
     let priv_callees = ModulePrivateCallees::build(ast_mod, src);
-    module_export_signature_fp_inner(logical_path, ast_mod, src, &susp, &priv_callees, true)
+    module_export_and_decl_fps(logical_path, ast_mod, src, &susp, &priv_callees).0
 }
 
-fn module_export_signature_fp_inner(
+fn module_export_and_decl_fps(
     logical_path: &str,
     ast_mod: &ast::Module,
     src: &str,
     susp: &ModuleSuspendSummary,
     priv_callees: &ModulePrivateCallees,
-    include_impls: bool,
-) -> Fingerprint {
+) -> (Fingerprint, Fingerprint) {
     let mut h = FingerprintBuilder::new();
-    if include_impls {
-        h.update(b"zil-mod-export-v5\0");
-    } else {
-        h.update(b"zil-mod-decl-export-v5\0");
-    }
+    h.update(b"zil-mod-export-v6\0");
     hash_str(&mut h, logical_path);
 
-    for item in &ast_mod.items {
+    let mut impl_items = Vec::new();
+    for (item_idx, item) in ast_mod.items.iter().enumerate() {
         match &item.kind {
             ast::ItemKind::Import(imp) => {
                 h.update(b"IM");
@@ -1939,9 +2056,7 @@ fn module_export_signature_fp_inner(
                 );
             }
             ast::ItemKind::Impl(imp) => {
-                if include_impls {
-                    hash_impl_entry(&mut h, imp, &item.attributes, src, susp, priv_callees);
-                }
+                impl_items.push((item_idx, item, imp));
             }
             ast::ItemKind::TypeAlias(ta) => {
                 h.update(b"TYA");
@@ -2022,7 +2137,18 @@ fn module_export_signature_fp_inner(
             }
         }
     }
-    h.digest()
+
+    let mut h_decl = h.clone();
+    h_decl.update(b"DECL\0");
+    let decl_fp = h_decl.digest();
+
+    h.update(b"FULL\0");
+    h.update(&(impl_items.len() as u64).to_le_bytes());
+    for (item_idx, item, imp) in impl_items {
+        h.update(&(item_idx as u64).to_le_bytes());
+        hash_impl_entry(&mut h, imp, &item.attributes, src, susp, priv_callees);
+    }
+    (h.digest(), decl_fp)
 }
 
 pub(crate) fn module_has_comptime(ast_mod: &ast::Module) -> bool {
@@ -2356,10 +2482,15 @@ pub(crate) fn close_reused_fn_suspends(
     seeded_fn_susp: &mut [bool],
 ) {
     let fn_len = module.functions.len();
+    let mut any_susp = false;
     let mut fn_id_susp: Vec<bool> = module
         .functions
         .iter()
-        .map(|f| body_contains_suspend(&f.body))
+        .map(|f| {
+            let s = body_contains_suspend(&f.body);
+            any_susp |= s;
+            s
+        })
         .collect();
     for (i, id_opt) in root_fn_ids.iter().enumerate() {
         if seeded_fn_susp.get(i).copied().unwrap_or(false)
@@ -2367,7 +2498,11 @@ pub(crate) fn close_reused_fn_suspends(
             && id.index() < fn_len
         {
             fn_id_susp[id.index()] = true;
+            any_susp = true;
         }
+    }
+    if !any_susp {
+        return;
     }
     let mut changed = true;
     while changed {

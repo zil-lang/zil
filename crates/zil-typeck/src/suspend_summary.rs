@@ -17,7 +17,7 @@ use crate::ModuleInput;
 ///
 /// Keyed by AST function node pointer (`*const ast::Function as usize`) valid
 /// for the lifetime of the input `&ast::Module`s.
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct ModuleSuspendSummary {
     suspending_fns: HashSet<usize>,
     /// Functions that directly or transitively enter a `serial @w { ... }` block.
