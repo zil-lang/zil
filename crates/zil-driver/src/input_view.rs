@@ -453,17 +453,24 @@ impl<'a> RecordedInputView<'a> {
     }
 
     pub(crate) fn verify_consistent(&self) -> Result<(), InputConsistencyError> {
-        let (file_states, dir_states, files) = {
+        let (canon, file_states, dir_states, files) = {
             let guard = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             (
+                guard.canon.clone(),
                 guard.file_states.clone(),
                 guard.dir_states.clone(),
                 guard.files.clone(),
             )
         };
+
+        for (path, expected) in canon {
+            if self.inner.canonicalize(&path) != expected {
+                return Err(InputConsistencyError::Drift(path));
+            }
+        }
 
         for (path, expected_state) in file_states {
             let current = self.inner.file_state(&path);

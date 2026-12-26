@@ -571,3 +571,138 @@ fn c3_2_transient_io_failure_is_non_committable_and_recovers_matching_cold() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+fn assert_symlink_redirect_never_commits_mixed_snapshot(dependency: bool) {
+    use std::os::unix::fs::symlink;
+
+    let label = if dependency {
+        "zil_c3_3_symlink_dep"
+    } else {
+        "zil_c3_3_symlink_entry"
+    };
+    let dir = unique_temp_dir(label);
+    let entry = dir.join("main.zil");
+    let alias = dir.join(if dependency { "model.zil" } else { "main.zil" });
+    let next = dir.join("next_link");
+    let target_a = dir.join("a.zil");
+    let target_b = dir.join("b.zil");
+    let leaf = dir.join("leaf.zil");
+
+    if dependency {
+        fs::write(
+            &entry,
+            "import model;\npub fn main() -> i32 { return model.value(); }\n",
+        )
+        .expect("write entry");
+    }
+    let fn_name = if dependency { "value" } else { "main" };
+    fs::write(
+        &target_a,
+        format!("import leaf;\npub fn {fn_name}() -> i32 {{ return leaf.value(); }}\n"),
+    )
+    .expect("write target_a");
+    fs::write(
+        &target_b,
+        format!(
+            "import leaf;\npub fn {fn_name}() -> i32 {{ let bad: i32 = true; return leaf.value(); }}\n"
+        ),
+    )
+    .expect("write target_b");
+    fs::write(&leaf, "pub fn value() -> bool { return true; }\n").expect("write leaf T0");
+
+    symlink(&target_a, &alias).expect("symlink alias -> a");
+    symlink(&target_b, &next).expect("symlink next -> b");
+
+    let opts = CompileOptions {
+        stop_after: Stage::Verify,
+        ..CompileOptions::default()
+    };
+    let cold = || {
+        CompilationSession::new()
+            .diagnose(&entry, &FsInputView, &opts)
+            .outcome
+    };
+    let before = cold();
+    let mut between = None;
+    let mut parsed = 0usize;
+    let view = OverlayInputView::with_disk_fallback(1, []);
+    let mut session = CompilationSession::new();
+    let r = session.diagnose_with_observer(&entry, &view, &opts, &mut |ev| {
+        if ev.phase == Phase::Parse {
+            parsed += 1;
+            if parsed == if dependency { 2 } else { 1 } {
+                fs::rename(&next, &alias).expect("atomic swap symlink");
+                between = Some(cold());
+                fs::write(&leaf, "pub fn value() -> i32 { return 7; }\n").expect("write leaf T2");
+            }
+        }
+    });
+    let after = cold();
+
+    assert_eq!(before, DiagnosticOutcome::SemanticReject);
+    assert_eq!(between, Some(DiagnosticOutcome::SemanticReject));
+    assert_eq!(after, DiagnosticOutcome::SemanticReject);
+    assert!(
+        r.outcome == after || r.coverage == DiagnosticCoverage::NonCommittable,
+        "dependency={dependency}: must never accept mixed symlink snapshot: outcome={:?} coverage={:?} sources={:?}",
+        r.outcome,
+        r.coverage,
+        r.sources.values().map(|s| &s.path).collect::<Vec<_>>()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn c3_3_redirected_entry_symlink_never_accepts_nonexistent_state() {
+    assert_symlink_redirect_never_commits_mixed_snapshot(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn c3_3_redirected_dependency_symlink_never_accepts_nonexistent_state() {
+    assert_symlink_redirect_never_commits_mixed_snapshot(true);
+}
+
+#[cfg(unix)]
+#[test]
+fn c3_3_continuous_symlink_drift_returns_non_committable() {
+    use std::os::unix::fs::symlink;
+
+    let dir = unique_temp_dir("zil_c3_3_continuous_symlink");
+    let entry = dir.join("main.zil");
+    let target_a = dir.join("a.zil");
+    let target_b = dir.join("b.zil");
+    let swap_tmp = dir.join("swap_tmp");
+    fs::write(&target_a, "pub fn main() -> i32 { return 1; }\n").expect("write a");
+    fs::write(&target_b, "pub fn main() -> i32 { return 2; }\n").expect("write b");
+    symlink(&target_a, &entry).expect("symlink main -> a");
+
+    let opts = CompileOptions {
+        stop_after: Stage::Verify,
+        ..CompileOptions::default()
+    };
+    let view = OverlayInputView::with_disk_fallback(1, []);
+    let mut session = CompilationSession::new();
+    let mut flip = false;
+    let r = session.diagnose_with_observer(&entry, &view, &opts, &mut |ev| {
+        if ev.phase == Phase::Parse {
+            flip = !flip;
+            let _ = fs::remove_file(&swap_tmp);
+            symlink(if flip { &target_b } else { &target_a }, &swap_tmp).expect("symlink swap");
+            fs::rename(&swap_tmp, &entry).expect("atomic swap");
+        }
+    });
+    assert_eq!(r.report.status, ResultCategory::InfraError);
+    assert_eq!(r.outcome, DiagnosticOutcome::InternalError);
+    assert_eq!(r.coverage, DiagnosticCoverage::NonCommittable);
+    assert!(
+        r.diagnostics().iter().any(|d| d.code == "E-INPUT-DRIFT"),
+        "expected E-INPUT-DRIFT, got {:?}",
+        r.diagnostics()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
