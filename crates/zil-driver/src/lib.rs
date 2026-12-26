@@ -3092,14 +3092,17 @@ fn fn_observed_record_graph_eq(
 }
 
 /// Synchronizes `ObservedGraph` directly from `zil-typeck`'s verified
-/// `ObservedBaseline` on every successful revision in `O(|changed|)` time:
+/// `ObservedBaseline` on every successful revision without deferred batch replay:
 /// - On initial publication, scope switch, or recovery from an unavailable graph
 ///   (`prev.is_none()`), performs a clean full publication.
-/// - On incremental revisions (`prev.is_some()`), tombstones deleted definitions,
-///   republishes only changed modules, changed functions, and reverse-index
-///   consumers whose observed producer dimension or lookup existence changed, and
-///   refreshes `verified_at` on unchanged live Layer-1 nodes — producing a graph
-///   bit-for-bit identical to full per-revision publication with zero batch replay.
+/// - On incremental revisions (`prev.is_some()`), tombstones deleted definitions
+///   and republishes only changed modules, changed functions, and reverse-index
+///   consumers whose observed producer dimension or lookup existence changed
+///   (changed-node hashing/publishing is proportional to changed + affected nodes;
+///   unchanged live Layer-1 nodes still advance `verified_at` via an `O(|V|)`
+///   metadata sweep in `refresh_live_layer1_verified_at`, whose elimination is
+///   scheduled separately) — producing a graph bit-for-bit identical to full
+///   per-revision publication on every revision.
 fn sync_observed_graph(
     graph: &mut zil_db::ObservedGraph<Fingerprint>,
     scope_key: Fingerprint,

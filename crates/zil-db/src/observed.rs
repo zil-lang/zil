@@ -432,9 +432,11 @@ impl<V: Clone> ObservedGraph<V> {
     }
 
     /// Advances `verified_at` to `current_revision` for every live, complete Layer-1
-    /// node (`ModuleExports` / `FnBody`) belonging to `scope_key` without cloning
-    /// or re-hashing unchanged entries. Tombstoned nodes (`value.is_none()`) and
-    /// Layer-2 proof nodes are intentionally left untouched.
+    /// node (`ModuleExports` / `FnBody`) belonging to `scope_key` via a lightweight
+    /// `O(|V|)` metadata sweep without cloning or re-hashing unchanged entries.
+    /// Tombstoned nodes (`value.is_none()`) and Layer-2 proof nodes are intentionally
+    /// left untouched. (Replacing this `O(|V|)` metadata sweep with a revision-watermark
+    /// representation is tracked separately.)
     pub fn refresh_live_layer1_verified_at(&mut self, scope_key: Fingerprint) {
         let rev = self.current_revision;
         for (key, entry) in &mut self.entries {
