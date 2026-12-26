@@ -1044,3 +1044,274 @@ fn lexical_initializer_match_guard_and_closure_scope_bindings() {
         );
     }
 }
+
+#[test]
+fn member_applicability_call_disambiguation_and_enum_projection() {
+    let root = PathBuf::from("/virtual/e8_member_rules");
+    let main_path = root.join("main.zil");
+
+    // 1. Specialized inherent impl (`impl BoxCell<i32>`) applies only to `BoxCell<i32>`, not `BoxCell<bool>`.
+    {
+        let (neg_src, neg_cursor) = split_cursor(
+            "pub struct BoxCell<T> { pub value: T, }\n\
+             impl BoxCell<i32> { pub fn read(self^) -> i32 { self.value } }\n\
+             fn use_it(p: BoxCell<bool>) -> i32 { p.re|() }\n\
+             fn main() -> i32 { 0 }\n",
+        );
+        let view = OverlayInputView::memory_only(
+            1,
+            [(main_path.clone(), OverlayEntry::text(neg_src, Some(1)))],
+        );
+        let mut session = CompilationSession::new();
+        let CompletionOutcome::Ready { result, .. } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            neg_cursor,
+            &CompletionOptions::invoked(CompileOptions::default()),
+        ) else {
+            panic!("expected Ready");
+        };
+        assert!(
+            !result.items.iter().any(|c| c.name == "read"),
+            "impl BoxCell<i32> method must not appear on BoxCell<bool>: {:?}",
+            result.items
+        );
+
+        let (pos_src, pos_cursor) = split_cursor(
+            "pub struct BoxCell<T> { pub value: T, }\n\
+             impl BoxCell<i32> { pub fn read(self^) -> i32 { self.value } }\n\
+             fn use_it(p: BoxCell<i32>) -> i32 { p.re|() }\n\
+             fn main() -> i32 { 0 }\n",
+        );
+        let view = OverlayInputView::memory_only(
+            2,
+            [(main_path.clone(), OverlayEntry::text(pos_src, Some(2)))],
+        );
+        let CompletionOutcome::Ready {
+            snapshot, result, ..
+        } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            pos_cursor,
+            &CompletionOptions::invoked(CompileOptions::default()),
+        )
+        else {
+            panic!("expected Ready");
+        };
+        assert_declarations_valid(&snapshot, &result.items);
+        assert!(
+            result
+                .items
+                .iter()
+                .any(|c| c.name == "read" && c.kind == SymbolKind::Method),
+            "impl BoxCell<i32> method must appear on BoxCell<i32>"
+        );
+    }
+
+    // 2. Specialized trait impl (`impl Read for BoxCell<i32>`) applies only to `BoxCell<i32>`, not `BoxCell<bool>`.
+    {
+        let (neg_src, neg_cursor) = split_cursor(
+            "pub struct BoxCell<T> { pub value: T, }\n\
+             trait Read { fn read(self^) -> i32; }\n\
+             impl Read for BoxCell<i32> { fn read(self^) -> i32 { self.value } }\n\
+             fn use_it(p: BoxCell<bool>) -> i32 { p.re|() }\n\
+             fn main() -> i32 { 0 }\n",
+        );
+        let view = OverlayInputView::memory_only(
+            1,
+            [(main_path.clone(), OverlayEntry::text(neg_src, Some(1)))],
+        );
+        let mut session = CompilationSession::new();
+        let CompletionOutcome::Ready { result, .. } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            neg_cursor,
+            &CompletionOptions::invoked(CompileOptions::default()),
+        ) else {
+            panic!("expected Ready");
+        };
+        assert!(
+            !result.items.iter().any(|c| c.name == "read"),
+            "impl Read for BoxCell<i32> must not appear on BoxCell<bool>: {:?}",
+            result.items
+        );
+
+        let (pos_src, pos_cursor) = split_cursor(
+            "pub struct BoxCell<T> { pub value: T, }\n\
+             trait Read { fn read(self^) -> i32; }\n\
+             impl Read for BoxCell<i32> { fn read(self^) -> i32 { self.value } }\n\
+             fn use_it(p: BoxCell<i32>) -> i32 { p.re|() }\n\
+             fn main() -> i32 { 0 }\n",
+        );
+        let view = OverlayInputView::memory_only(
+            2,
+            [(main_path.clone(), OverlayEntry::text(pos_src, Some(2)))],
+        );
+        let CompletionOutcome::Ready {
+            snapshot, result, ..
+        } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            pos_cursor,
+            &CompletionOptions::invoked(CompileOptions::default()),
+        )
+        else {
+            panic!("expected Ready");
+        };
+        assert_declarations_valid(&snapshot, &result.items);
+        assert!(
+            result
+                .items
+                .iter()
+                .any(|c| c.name == "read" && c.kind == SymbolKind::Method),
+            "impl Read for BoxCell<i32> must appear on BoxCell<i32>"
+        );
+    }
+
+    // 3. Same-name field & method: call site `p.va|lue()` returns Method; field site `p.va|lue` returns Field.
+    {
+        let (call_src, call_cursor) = split_cursor(
+            "pub struct Part { pub value: i32, pub fn value(self^) -> i32 { self.value } }\n\
+             fn main() -> i32 { let p = Part { value: 3 }; p.va|lue() }\n",
+        );
+        let method_decl_start = call_src.find("fn value").unwrap() + 3;
+        let view = OverlayInputView::memory_only(
+            1,
+            [(main_path.clone(), OverlayEntry::text(call_src, Some(1)))],
+        );
+        let mut session = CompilationSession::new();
+        let CompletionOutcome::Ready {
+            snapshot, result, ..
+        } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            call_cursor,
+            &CompletionOptions::invoked(CompileOptions::default()),
+        )
+        else {
+            panic!("expected Ready");
+        };
+        assert_declarations_valid(&snapshot, &result.items);
+        let item = result
+            .items
+            .iter()
+            .find(|c| c.name == "value")
+            .expect("call position must suggest method `value`");
+        assert_eq!(item.kind, SymbolKind::Method);
+        assert_eq!(
+            item.declaration.as_ref().map(|d| d.selection_span.start),
+            Some(method_decl_start)
+        );
+
+        let (field_src, field_cursor) = split_cursor(
+            "pub struct Part { pub value: i32, pub fn value(self^) -> i32 { self.value } }\n\
+             fn main() -> i32 { let p = Part { value: 3 }; p.va|lue }\n",
+        );
+        let field_decl_start = field_src.find("value: i32").unwrap();
+        let view = OverlayInputView::memory_only(
+            2,
+            [(main_path.clone(), OverlayEntry::text(field_src, Some(2)))],
+        );
+        let CompletionOutcome::Ready {
+            snapshot, result, ..
+        } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            field_cursor,
+            &CompletionOptions::invoked(CompileOptions::default()),
+        )
+        else {
+            panic!("expected Ready");
+        };
+        assert_declarations_valid(&snapshot, &result.items);
+        let item = result
+            .items
+            .iter()
+            .find(|c| c.name == "value")
+            .expect("field position must suggest field `value`");
+        assert_eq!(item.kind, SymbolKind::Field);
+        assert_eq!(
+            item.declaration.as_ref().map(|d| d.selection_span.start),
+            Some(field_decl_start)
+        );
+    }
+
+    // 4. Enum postfix projection forbids record variants (`c.|` omits `Red { tint }`, keeps `Blue`),
+    //    while static construction (`Color.|`) keeps all variants including record variants.
+    {
+        let (val_src, val_cursor) = split_cursor(
+            "pub enum Color { Red { tint: i32 }, Blue, }\n\
+             fn main() -> i32 { let c = Color.Blue; let _x = c.|; 0 }\n",
+        );
+        let view = OverlayInputView::memory_only(
+            1,
+            [(main_path.clone(), OverlayEntry::text(val_src, Some(1)))],
+        );
+        let mut session = CompilationSession::new();
+        let CompletionOutcome::Ready {
+            snapshot, result, ..
+        } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            val_cursor,
+            &CompletionOptions::after_dot(CompileOptions::default()),
+        )
+        else {
+            panic!("expected Ready");
+        };
+        assert_declarations_valid(&snapshot, &result.items);
+        assert!(
+            !result.items.iter().any(|c| c.name == "Red"),
+            "record variant must not be suggested for enum value projection: {:?}",
+            result.items
+        );
+        assert!(
+            result
+                .items
+                .iter()
+                .any(|c| c.name == "Blue" && c.kind == SymbolKind::EnumVariant)
+        );
+
+        let (static_src, static_cursor) = split_cursor(
+            "pub enum Color { Red { tint: i32 }, Blue, }\n\
+             fn main() -> Color { Color.| }\n",
+        );
+        let view = OverlayInputView::memory_only(
+            2,
+            [(main_path.clone(), OverlayEntry::text(static_src, Some(2)))],
+        );
+        let CompletionOutcome::Ready {
+            snapshot, result, ..
+        } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            static_cursor,
+            &CompletionOptions::after_dot(CompileOptions::default()),
+        )
+        else {
+            panic!("expected Ready");
+        };
+        assert_declarations_valid(&snapshot, &result.items);
+        assert!(
+            result
+                .items
+                .iter()
+                .any(|c| c.name == "Red" && c.kind == SymbolKind::EnumVariant),
+            "static enum completion must retain record variant `Red`"
+        );
+        assert!(
+            result
+                .items
+                .iter()
+                .any(|c| c.name == "Blue" && c.kind == SymbolKind::EnumVariant)
+        );
+    }
+}

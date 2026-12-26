@@ -1040,7 +1040,7 @@ pub fn build_semantic_index_with_prev_candidates(
     let mut builder = IndexBuilder::new(
         &sem_modules,
         &collected,
-        &types,
+        &mut types,
         &thir_fns,
         &fn_receivers,
         program_sigs_fp,
@@ -3009,7 +3009,7 @@ struct IndexBuilder<'a, 'm> {
     file_name_spans: HashMap<FileId, &'m zil_syntax::SyntaxNameSpans>,
     mod_file_ids: Vec<FileId>,
     items: &'a Items<'a>,
-    types: &'a Types,
+    types: &'a mut Types,
     thir_fns: &'a [Option<Rc<ThirFn>>],
     fn_receivers: &'a [HashMap<Span, Ty>],
     item_table_fp: Fingerprint,
@@ -3053,7 +3053,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
     fn new(
         modules: &'a [SemanticModuleInput<'m>],
         items: &'a Items<'a>,
-        types: &'a Types,
+        types: &'a mut Types,
         thir_fns: &'a [Option<Rc<ThirFn>>],
         fn_receivers: &'a [HashMap<Span, Ty>],
         program_sigs_fp: Fingerprint,
@@ -5465,6 +5465,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 decl_module: mod_path.clone(),
                 has_self: false,
                 is_trait_method: false,
+                is_record_variant: false,
             });
         }
         records.sort_by(|a, b| a.name.cmp(&b.name));
@@ -5520,6 +5521,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     decl_module: mod_path,
                     has_self: false,
                     is_trait_method: false,
+                    is_record_variant: false,
                 },
                 scope_span,
                 available_from,
@@ -5712,8 +5714,10 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
         }
 
         // Populate ADT member catalogs (fields, enum variants, inline + inherent + trait methods).
-        for (ai, adt) in self.items.adts.iter().enumerate() {
+        let adt_count = self.items.adts.len();
+        for ai in 0..adt_count {
             let adt_ref = AdtRef(ai as u32);
+            let adt = &self.items.adts[ai];
             let adt_mod_path = self.mod_path(adt.module);
             let adt_key = self.adt_completion_key(adt_ref);
             let container = Some(format!("{} {}", adt_kind_kw(adt.kind), adt.name));
@@ -5753,6 +5757,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         decl_module: adt_mod_path.clone(),
                         has_self: false,
                         is_trait_method: false,
+                        is_record_variant: false,
                     });
                 }
             } else if adt.kind == AdtKind::Enum {
@@ -5778,6 +5783,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         decl_module: adt_mod_path.clone(),
                         has_self: false,
                         is_trait_method: false,
+                        is_record_variant: v.shape == crate::items::VariantShape::Record,
                     });
                 }
             }
@@ -5798,56 +5804,82 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 }
             }
 
-            // Inherent `impl Type { ... }` methods targeting this ADT.
-            for imp in &self.items.inherent_impls {
-                if !matches!(
-                    self.types.data(self.types.shallow(imp.target)),
-                    TyData::Adt { adt: target_adt, .. } if *target_adt == adt_ref
-                ) {
-                    continue;
-                }
-                for m in &imp.methods {
-                    let m_mod = self.mod_path(m.module);
-                    if let Some(rec) = self.build_method_completion_record(
-                        &m.name,
-                        m.fn_ref,
-                        m.public,
-                        m.has_self,
-                        false,
-                        &m_mod,
-                        container.clone(),
-                        None,
-                    ) {
-                        cat.methods.push(rec);
+            // For non-generic ADTs, check formal applicability of inherent and trait impls
+            // against the concrete ADT type via `match_inherent_impl` and `match_impl_in_env`.
+            // Generic ADTs resolve exact impl applicability per receiver in
+            // `build_instantiated_adt_members` so specialized impls (e.g. `impl Cell<i32>`)
+            // never leak onto incompatible instantiations (e.g. `Cell<bool>`).
+            if adt.generics.is_empty() {
+                let region_count = adt.region_params as usize;
+                let concrete_ty = self.types.intern(TyData::Adt {
+                    adt: adt_ref,
+                    args: Vec::new(),
+                    regions: vec![None; region_count],
+                    scope_addrs: vec![ScopeAddrSpec::NATIVE; region_count],
+                });
+                for imp in &self.items.inherent_impls {
+                    let Some(impl_args) =
+                        self.items.match_inherent_impl(imp, concrete_ty, self.types)
+                    else {
+                        continue;
+                    };
+                    for m in &imp.methods {
+                        let m_mod = self.mod_path(m.module);
+                        let fdecl = self.items.func(m.fn_ref);
+                        let subst = if !impl_args.is_empty()
+                            && m.impl_generic_count == impl_args.len()
+                            && fdecl.generics.len() >= m.impl_generic_count
+                        {
+                            Some((impl_args.as_slice(), &[][..]))
+                        } else {
+                            None
+                        };
+                        if let Some(rec) = self.build_method_completion_record(
+                            &m.name,
+                            m.fn_ref,
+                            m.public,
+                            m.has_self,
+                            false,
+                            &m_mod,
+                            container.clone(),
+                            subst,
+                        ) {
+                            cat.methods.push(rec);
+                        }
                     }
                 }
-            }
-
-            // Trait `impl Trait for Type { ... }` methods targeting this ADT.
-            for imp in &self.items.trait_impls {
-                if !matches!(
-                    self.types.data(self.types.shallow(imp.target)),
-                    TyData::Adt { adt: target_adt, .. } if *target_adt == adt_ref
-                ) {
-                    continue;
-                }
-                let trait_name = self.items.traits[imp.trait_ref.0 as usize].name.clone();
-                let trait_container = Some(format!("impl {trait_name} for {}", adt.name));
-                for (mname, fn_ref) in &imp.methods {
-                    let fdecl = self.items.func(*fn_ref);
-                    let has_self = fdecl.params.first().is_some_and(|p| p.name == "self");
-                    let m_mod = self.mod_path(fdecl.module);
-                    if let Some(rec) = self.build_method_completion_record(
-                        mname,
-                        *fn_ref,
-                        true,
-                        has_self,
-                        true,
-                        &m_mod,
-                        trait_container.clone(),
-                        None,
-                    ) {
-                        cat.methods.push(rec);
+                let adt_name = adt.name.clone();
+                for imp in &self.items.trait_impls {
+                    let Some(impl_args) =
+                        self.items
+                            .match_impl_in_env(imp, concrete_ty, &[], self.types)
+                    else {
+                        continue;
+                    };
+                    let trait_name = self.items.traits[imp.trait_ref.0 as usize].name.clone();
+                    let trait_container = Some(format!("impl {trait_name} for {adt_name}"));
+                    for (mname, fn_ref) in &imp.methods {
+                        let fdecl = self.items.func(*fn_ref);
+                        let has_self = fdecl.params.first().is_some_and(|p| p.name == "self");
+                        let m_mod = self.mod_path(fdecl.module);
+                        let subst =
+                            if !impl_args.is_empty() && fdecl.generics.len() >= impl_args.len() {
+                                Some((impl_args.as_slice(), &[][..]))
+                            } else {
+                                None
+                            };
+                        if let Some(rec) = self.build_method_completion_record(
+                            mname,
+                            *fn_ref,
+                            true,
+                            has_self,
+                            true,
+                            &m_mod,
+                            trait_container.clone(),
+                            subst,
+                        ) {
+                            cat.methods.push(rec);
+                        }
                     }
                 }
             }
@@ -5910,6 +5942,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             decl_module: mod_path.to_owned(),
             has_self: false,
             is_trait_method: false,
+            is_record_variant: false,
         });
     }
 
@@ -5950,11 +5983,13 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             decl_module: decl_module.to_owned(),
             has_self,
             is_trait_method,
+            is_record_variant: false,
         })
     }
 
     fn build_instantiated_adt_members(
-        &self,
+        &mut self,
+        self_ty: Ty,
         adt_ref: AdtRef,
         type_args: &[Ty],
         caller_generics: &[crate::items::GenericInfo],
@@ -5962,9 +5997,10 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
     ) -> Vec<CompletionItemRecord> {
         let adt = self.items.adt(adt_ref);
         let adt_mod_path = self.mod_path(adt.module);
-        let container = Some(format!("{} {}", adt_kind_kw(adt.kind), adt.name));
+        let adt_name = adt.name.clone();
+        let container = Some(format!("{} {adt_name}", adt_kind_kw(adt.kind)));
         let mut out = Vec::new();
-        let subst = Some((type_args, caller_generics));
+        let subst = (!type_args.is_empty()).then_some((type_args, caller_generics));
 
         if !static_only
             && adt.kind == AdtKind::Record
@@ -6001,6 +6037,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     decl_module: adt_mod_path.clone(),
                     has_self: false,
                     is_trait_method: false,
+                    is_record_variant: false,
                 });
             }
         }
@@ -6011,10 +6048,10 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 let rec = sym_id.as_ref().and_then(|id| self.lookup_symbol(id));
                 let detail = rec
                     .map(|r| r.label.clone())
-                    .unwrap_or_else(|| format!("{}::{}", adt.name, v.name));
+                    .unwrap_or_else(|| format!("{adt_name}::{}", v.name));
                 let ty_str = rec
                     .map(|r| r.ty.clone())
-                    .unwrap_or_else(|| adt.name.clone());
+                    .unwrap_or_else(|| adt_name.clone());
                 out.push(CompletionItemRecord {
                     name: v.name.clone(),
                     kind: SymbolKind::EnumVariant,
@@ -6028,6 +6065,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     decl_module: adt_mod_path.clone(),
                     has_self: false,
                     is_trait_method: false,
+                    is_record_variant: v.shape == crate::items::VariantShape::Record,
                 });
             }
         }
@@ -6037,7 +6075,8 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 continue;
             }
             let fdecl = self.items.func(m.fn_ref);
-            let method_subst = if m.host_generic_count == type_args.len()
+            let method_subst = if !type_args.is_empty()
+                && m.host_generic_count == type_args.len()
                 && fdecl.generics.len() >= m.host_generic_count
             {
                 Some((type_args, caller_generics))
@@ -6058,20 +6097,23 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             }
         }
 
+        // Reuse the formal inherent-impl matcher (`Items::match_inherent_impl`) so
+        // specialized impls (`impl Cell<i32>`) only match compatible concrete receivers.
         for imp in &self.items.inherent_impls {
-            if !matches!(
-                self.types.data(self.types.shallow(imp.target)),
-                TyData::Adt { adt: target_adt, .. } if *target_adt == adt_ref
-            ) {
+            let Some(impl_args) = self.items.match_inherent_impl(imp, self_ty, self.types) else {
                 continue;
-            }
+            };
             for m in &imp.methods {
                 if static_only == m.has_self {
                     continue;
                 }
                 let m_mod = self.mod_path(m.module);
-                let method_subst = if m.impl_generic_count == type_args.len() {
-                    Some((type_args, caller_generics))
+                let fdecl = self.items.func(m.fn_ref);
+                let method_subst = if !impl_args.is_empty()
+                    && m.impl_generic_count == impl_args.len()
+                    && fdecl.generics.len() >= m.impl_generic_count
+                {
+                    Some((impl_args.as_slice(), caller_generics))
                 } else {
                     None
                 };
@@ -6090,15 +6132,17 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             }
         }
 
+        // Reuse the formal trait-impl matcher (`Items::match_impl_in_env`) so specialized
+        // and bounded trait impls (`impl Read for Cell<i32>`) enforce exact applicability.
         for imp in &self.items.trait_impls {
-            if !matches!(
-                self.types.data(self.types.shallow(imp.target)),
-                TyData::Adt { adt: target_adt, .. } if *target_adt == adt_ref
-            ) {
+            let Some(impl_args) =
+                self.items
+                    .match_impl_in_env(imp, self_ty, caller_generics, self.types)
+            else {
                 continue;
-            }
+            };
             let trait_name = self.items.traits[imp.trait_ref.0 as usize].name.clone();
-            let trait_container = Some(format!("impl {trait_name} for {}", adt.name));
+            let trait_container = Some(format!("impl {trait_name} for {adt_name}"));
             for (mname, fn_ref) in &imp.methods {
                 let fdecl = self.items.func(*fn_ref);
                 let has_self = fdecl.params.first().is_some_and(|p| p.name == "self");
@@ -6106,6 +6150,12 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     continue;
                 }
                 let m_mod = self.mod_path(fdecl.module);
+                let method_subst =
+                    if !impl_args.is_empty() && fdecl.generics.len() >= impl_args.len() {
+                        Some((impl_args.as_slice(), caller_generics))
+                    } else {
+                        None
+                    };
                 if let Some(rec) = self.build_method_completion_record(
                     mname,
                     *fn_ref,
@@ -6114,7 +6164,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     true,
                     &m_mod,
                     trait_container.clone(),
-                    None,
+                    method_subst,
                 ) {
                     out.push(rec);
                 }
@@ -6218,7 +6268,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
     }
 
     fn resolve_member_completion_target(
-        &self,
+        &mut self,
         fdecl: &FnDecl<'a>,
         object: &ast::Expr,
     ) -> Option<MemberCompletionTarget> {
@@ -6248,9 +6298,10 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     self.types.data(self.types.shallow(st)).clone()
             {
                 let adt_key = self.adt_completion_key(adt);
-                let instantiated = (!args.is_empty()).then(|| {
-                    self.build_instantiated_adt_members(adt, &args, &fdecl.generics, true)
-                });
+                let instantiated = (!args.is_empty() || !self.items.adt(adt).generics.is_empty())
+                    .then(|| {
+                        self.build_instantiated_adt_members(st, adt, &args, &fdecl.generics, true)
+                    });
                 return Some(MemberCompletionTarget::StaticAdt {
                     adt_key,
                     instantiated,
@@ -6281,9 +6332,16 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
         match self.types.data(peeled).clone() {
             TyData::Adt { adt, args, .. } => {
                 let adt_key = self.adt_completion_key(adt);
-                let instantiated = (!args.is_empty()).then(|| {
-                    self.build_instantiated_adt_members(adt, &args, &fdecl.generics, false)
-                });
+                let instantiated = (!args.is_empty() || !self.items.adt(adt).generics.is_empty())
+                    .then(|| {
+                        self.build_instantiated_adt_members(
+                            peeled,
+                            adt,
+                            &args,
+                            &fdecl.generics,
+                            false,
+                        )
+                    });
                 Some(MemberCompletionTarget::ValueAdt {
                     adt_key,
                     instantiated,
@@ -6329,6 +6387,15 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
     }
 
     fn collect_expr_member_sites(&mut self, fdecl: &FnDecl<'a>, expr: &ast::Expr) {
+        self.collect_expr_member_sites_ctx(fdecl, expr, false);
+    }
+
+    fn collect_expr_member_sites_ctx(
+        &mut self,
+        fdecl: &FnDecl<'a>,
+        expr: &ast::Expr,
+        in_call_callee: bool,
+    ) {
         match &expr.kind {
             ast::ExprKind::Member { object, .. } => {
                 self.collect_expr_member_sites(fdecl, object);
@@ -6347,6 +6414,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         object_span: object.span,
                         dot_span,
                         member_span,
+                        is_call: in_call_callee,
                         target,
                     });
                 }
@@ -6402,13 +6470,13 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 self.collect_expr_member_sites(fdecl, body);
             }
             ast::ExprKind::Call { callee, arguments } => {
-                self.collect_expr_member_sites(fdecl, callee);
+                self.collect_expr_member_sites_ctx(fdecl, callee, true);
                 for a in arguments {
                     self.collect_expr_member_sites(fdecl, &a.value);
                 }
             }
             ast::ExprKind::TypeApply { callee, .. } => {
-                self.collect_expr_member_sites(fdecl, callee);
+                self.collect_expr_member_sites_ctx(fdecl, callee, in_call_callee);
             }
             ast::ExprKind::Ascribed { value, .. } => {
                 self.collect_expr_member_sites(fdecl, value);

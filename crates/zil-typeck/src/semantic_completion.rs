@@ -108,6 +108,7 @@ pub(crate) struct CompletionItemRecord {
     pub(crate) decl_module: String,
     pub(crate) has_self: bool,
     pub(crate) is_trait_method: bool,
+    pub(crate) is_record_variant: bool,
 }
 
 impl CompletionItemRecord {
@@ -234,6 +235,7 @@ pub(crate) struct MemberAccessSite {
     pub(crate) object_span: Span,
     pub(crate) dot_span: Span,
     pub(crate) member_span: Option<Span>,
+    pub(crate) is_call: bool,
     pub(crate) target: MemberCompletionTarget,
 }
 
@@ -246,6 +248,7 @@ impl MemberAccessSite {
             member_span: self
                 .member_span
                 .map(|sp| shift_span(sp, old_file, new_file, delta)),
+            is_call: self.is_call,
             target: self.target.clone(),
         }
     }
@@ -583,6 +586,7 @@ pub(crate) fn query_completion(
             top_symbols,
             caller_mod,
             &site.target,
+            site.is_call,
             prefix,
             max_items,
         );
@@ -717,11 +721,52 @@ pub(crate) fn query_completion(
     })
 }
 
+fn value_adt_member_tier(item: &CompletionItemRecord, is_call: bool) -> u8 {
+    match item.kind {
+        SymbolKind::Field => {
+            if is_call {
+                2
+            } else {
+                0
+            }
+        }
+        SymbolKind::Method if !item.is_trait_method => {
+            if is_call {
+                0
+            } else {
+                1
+            }
+        }
+        SymbolKind::Method => {
+            if is_call {
+                1
+            } else {
+                2
+            }
+        }
+        SymbolKind::EnumVariant => 3,
+        SymbolKind::Module
+        | SymbolKind::Import
+        | SymbolKind::Function
+        | SymbolKind::ForeignFunction
+        | SymbolKind::Struct
+        | SymbolKind::Enum
+        | SymbolKind::Trait
+        | SymbolKind::TypeAlias
+        | SymbolKind::Const
+        | SymbolKind::Param
+        | SymbolKind::Local
+        | SymbolKind::GenericParam => 4,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_member_candidates(
     catalog: &CompletionCatalog,
     top_symbols: &BTreeMap<SymbolId, SymbolRecord>,
     caller_mod: &str,
     target: &MemberCompletionTarget,
+    is_call: bool,
     prefix: &str,
     max_items: Option<usize>,
 ) -> (Vec<CompletionCandidate>, bool) {
@@ -768,50 +813,28 @@ fn collect_member_candidates(
             adt_key,
             instantiated,
         } => {
+            let mut eligible: Vec<(u8, usize, &CompletionItemRecord)> = Vec::new();
             if let Some(items) = instantiated {
-                for item in items {
+                for (idx, item) in items.iter().enumerate() {
+                    if item.kind == SymbolKind::EnumVariant && (item.is_record_variant || is_call) {
+                        continue;
+                    }
                     let visible = item.is_trait_method
                         || caller_mod == item.decl_module
                         || item.visibility == CompletionVisibility::Public;
-                    if !visible || !seen_names.insert(item.name.clone()) {
+                    if !visible {
                         continue;
                     }
-                    if let Some(mrank) = prefix_match_rank(&item.name, prefix, &prefix_lower) {
-                        let tier = match item.kind {
-                            SymbolKind::Field => 0,
-                            SymbolKind::Method if !item.is_trait_method => 1,
-                            SymbolKind::Method => 2,
-                            SymbolKind::EnumVariant => 3,
-                            SymbolKind::Module
-                            | SymbolKind::Import
-                            | SymbolKind::Function
-                            | SymbolKind::ForeignFunction
-                            | SymbolKind::Struct
-                            | SymbolKind::Enum
-                            | SymbolKind::Trait
-                            | SymbolKind::TypeAlias
-                            | SymbolKind::Const
-                            | SymbolKind::Param
-                            | SymbolKind::Local
-                            | SymbolKind::GenericParam => 4,
-                        };
-                        ranked.push((mrank, tier, order, item.to_candidate(top_symbols)));
-                        order += 1;
-                    }
+                    eligible.push((value_adt_member_tier(item, is_call), idx, item));
                 }
             } else if let Some(adt) = catalog.adt_members.get(adt_key) {
                 let same_adt_mod = caller_mod == adt.module_path;
+                let mut decl_idx = 0usize;
                 for field in &adt.fields {
-                    if !same_adt_mod && field.visibility != CompletionVisibility::Public {
-                        continue;
+                    if same_adt_mod || field.visibility == CompletionVisibility::Public {
+                        eligible.push((value_adt_member_tier(field, is_call), decl_idx, field));
                     }
-                    if !seen_names.insert(field.name.clone()) {
-                        continue;
-                    }
-                    if let Some(mrank) = prefix_match_rank(&field.name, prefix, &prefix_lower) {
-                        ranked.push((mrank, 0, order, field.to_candidate(top_symbols)));
-                        order += 1;
-                    }
+                    decl_idx += 1;
                 }
                 for method in &adt.methods {
                     if !method.has_self {
@@ -820,26 +843,33 @@ fn collect_member_candidates(
                     let visible = method.is_trait_method
                         || caller_mod == method.decl_module
                         || method.visibility == CompletionVisibility::Public;
-                    if !visible || !seen_names.insert(method.name.clone()) {
-                        continue;
+                    if visible {
+                        eligible.push((value_adt_member_tier(method, is_call), decl_idx, method));
                     }
-                    if let Some(mrank) = prefix_match_rank(&method.name, prefix, &prefix_lower) {
-                        let tier = if method.is_trait_method { 2 } else { 1 };
-                        ranked.push((mrank, tier, order, method.to_candidate(top_symbols)));
-                        order += 1;
+                    decl_idx += 1;
+                }
+                if adt.is_enum && !is_call {
+                    for variant in &adt.variants {
+                        if !variant.is_record_variant {
+                            eligible.push((
+                                value_adt_member_tier(variant, is_call),
+                                decl_idx,
+                                variant,
+                            ));
+                        }
+                        decl_idx += 1;
                     }
                 }
-                if adt.is_enum {
-                    for variant in &adt.variants {
-                        if !seen_names.insert(variant.name.clone()) {
-                            continue;
-                        }
-                        if let Some(mrank) = prefix_match_rank(&variant.name, prefix, &prefix_lower)
-                        {
-                            ranked.push((mrank, 3, order, variant.to_candidate(top_symbols)));
-                            order += 1;
-                        }
-                    }
+            }
+            // Apply applicability & call-vs-field resolution priority BEFORE deduplicating by name.
+            eligible.sort_by_key(|&(tier, idx, _)| (tier, idx));
+            for (tier, _, item) in eligible {
+                if !seen_names.insert(item.name.clone()) {
+                    continue;
+                }
+                if let Some(mrank) = prefix_match_rank(&item.name, prefix, &prefix_lower) {
+                    ranked.push((mrank, tier, order, item.to_candidate(top_symbols)));
+                    order += 1;
                 }
             }
         }
