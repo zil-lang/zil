@@ -1,6 +1,6 @@
 use crate::{
     CheckKind, Document, DocumentReport, EditError, EditorDiagnostic, EditorRange, EditorSession,
-    Workspace,
+    Unlocated, Workspace,
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,7 +16,7 @@ type DocumentStamp = Option<(u64, i32)>;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Outcome {
     Complete,
-    /// Only the explicitly reported files of this producer are covered.
+    /// Local parse or incomplete location coverage. Unassigned items remain in the report.
     Partial,
     Cancelled,
     Failed(ResultCategory),
@@ -101,6 +101,7 @@ fn compare(a: &Arc<EditorDiagnostic>, b: &Arc<EditorDiagnostic>) -> Ordering {
             r.phase,
             r.span,
             &r.notes,
+            &d.related_paths,
         )
     }
     fn related(d: &EditorDiagnostic) -> impl Iterator<Item = impl Ord> {
@@ -225,17 +226,33 @@ impl Workspace {
             ResultCategory::SafeReject if !report.diagnostics.is_empty() => {}
             status => return Outcome::Failed(status),
         }
-        let outcome = match req.owner.1 {
-            CheckKind::Parse => Outcome::Partial,
-            CheckKind::Verify => Outcome::Complete,
+        // The request owns the set. Each primary span selects its own destination.
+        let mut files = Files::new();
+        let mut targets_known = true;
+        let mut located = true;
+        for item in response.report.diagnostics() {
+            let Some(path) = item
+                .raw
+                .span
+                .and_then(|span| report.source_files.get(&span.file))
+            else {
+                targets_known = false;
+                continue;
+            };
+            located &= item.range.is_ok() && item.related.iter().all(Result::is_ok);
+            files.entry(path.clone()).or_default().push(Arc::new(item));
+        }
+        if targets_known && files.is_empty() {
+            files.insert(req.owner.0.clone(), Vec::new());
+        }
+        // Missing coordinates do not prevent withdrawal when all destination files are known.
+        let coverage = if req.owner.1 == CheckKind::Verify && targets_known {
+            Outcome::Complete
+        } else {
+            Outcome::Partial
         };
-        let items = response.report.diagnostics().map(Arc::new).collect();
-        self.publisher.replace(
-            req.owner.clone(),
-            outcome,
-            BTreeMap::from([(req.owner.0.clone(), items)]),
-        );
-        outcome
+        self.publisher.replace(req.owner.clone(), coverage, files);
+        if located { coverage } else { Outcome::Partial }
     }
 
     /// Call on the serial event loop at send time. No queued snapshot can outlive an edit.
@@ -243,9 +260,15 @@ impl Workspace {
         let revision = self.revision();
         for path in std::mem::take(&mut self.publisher.dirty) {
             let current = self.publisher.merged(&path);
+            // Imported disk bytes may differ from the open buffer at this path.
+            let has_unbound_source = current
+                .iter()
+                .flatten()
+                .any(|d| matches!(d.range, Err(Unlocated::SourceUnavailable(_))));
             let stamp = self
                 .snapshot(&path)
                 .ok()
+                .filter(|_| !has_unbound_source)
                 .map(|doc| (doc.generation(), doc.version()));
             let sent = &mut self.publisher.sent;
             let diagnostics = if let Some(items) = current {
@@ -288,6 +311,7 @@ mod tests {
             raw: Diagnostic::error(Phase::Types, code, None, "test"),
             range: Ok(at(column)..at(column + 1)),
             related: vec![],
+            related_paths: vec![],
         })
     }
 

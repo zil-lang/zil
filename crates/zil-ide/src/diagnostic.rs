@@ -27,6 +27,8 @@ pub struct EditorDiagnostic {
     pub range: EditorRange,
     /// One entry for each raw related location, including unlocatable ones.
     pub related: Vec<EditorRange>,
+    /// Resolved in this report, since different producers can reuse the same file IDs.
+    pub related_paths: Vec<Option<String>>,
 }
 
 impl EditorDiagnostic {
@@ -51,10 +53,19 @@ impl EditorDiagnostic {
             let end = document.position(span.end).ok_or(Unlocated::InvalidRange)?;
             Ok(start..end)
         };
+        let (related, related_paths) = raw
+            .related
+            .iter()
+            .map(|item| {
+                let origin = item.span.and_then(|span| files.get(&span.file)).cloned();
+                (locate(item.span), origin)
+            })
+            .unzip();
         Self {
             raw: raw.clone(),
             range: locate(raw.span),
-            related: raw.related.iter().map(|item| locate(item.span)).collect(),
+            related,
+            related_paths,
         }
     }
 }
@@ -143,6 +154,11 @@ mod tests {
         }
         let d = EditorDiagnostic::project(&raw, "a", &doc, &files);
         assert_eq!(d.raw, raw);
+        let a = Some("a".to_owned());
+        assert_eq!(
+            d.related_paths,
+            [a.clone(), Some("b".into()), a.clone(), a, None]
+        );
         assert_eq!(
             d.range,
             Ok(doc.position(7).unwrap()..doc.position(8).unwrap())
@@ -157,5 +173,13 @@ mod tests {
                 Err(Unlocated::NoSpan),
             ]
         );
+        raw.span = Some(Span::new(FileId(1), 0, 1));
+        let foreign = EditorDiagnostic::project(&raw, "a", &doc, &files);
+        assert_eq!(
+            foreign.range,
+            Err(Unlocated::SourceUnavailable(Some("b".into())))
+        );
+        assert_eq!(foreign.related_paths[0].as_deref(), Some("a"));
+        assert!(foreign.related[0].is_ok());
     }
 }

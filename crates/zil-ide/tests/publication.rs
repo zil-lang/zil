@@ -323,3 +323,134 @@ fn local_parse_expires_on_own_edit_reopen_or_configuration_change() {
         assert!(batch[0].diagnostics.is_empty(), "{event}");
     }
 }
+
+#[test]
+fn disk_project_routes_primary_spans_and_withdraws_the_previous_file() {
+    use std::{fs, sync::Arc};
+    use zil_driver::ProjectManifest;
+    use zil_ide::Unlocated;
+
+    let dir = std::env::temp_dir().join(format!("zil-ide-origins-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let main = dir.join("main.zil");
+    let model = dir.join("model.zil");
+    let entry = main.to_str().unwrap();
+    let dep = model.to_str().unwrap();
+    let src = "import model;\nfn main() -> i32 { model.read() }\n";
+    let bad_dep = "pub fn read() -> i32 { true }\n";
+    let good_dep = "pub fn read() -> i32 { 1 }\n";
+    fs::write(dir.join("Zil.toml"), "[package]\nroot = \"main.zil\"\n").unwrap();
+    fs::write(&main, src).unwrap();
+    fs::write(&model, bad_dep).unwrap();
+    let options = CompileOptions::default();
+    let mut ws = Workspace::default();
+    let mut session = EditorSession::new();
+    ws.configure(CompileOptions {
+        project: Some(Arc::new(
+            ProjectManifest::open(&dir, &options.limits).unwrap(),
+        )),
+        ..options
+    });
+    ws.open(entry, 1, src).unwrap();
+    let first = ws.request(entry, Verify).unwrap().run(&mut session);
+    let report = first.report().compiler();
+    let span = report.diagnostics[0].span.unwrap();
+    assert_eq!(report.source_files[&span.file], dep);
+    assert_eq!((span.start, span.end), (23, 27));
+    // The disk has already changed. An editor cannot reconstruct the checked snapshot.
+    fs::write(&model, "pub fn read() -> bool { true }\n").unwrap();
+    assert_eq!(ws.finish(&first), Outcome::Partial);
+    let batch = drain(&mut ws);
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].path, dep);
+    assert_eq!(batch[0].version, None);
+    assert_eq!(batch[0].diagnostics[0].raw, report.diagnostics[0]);
+    assert_eq!(
+        batch[0].diagnostics[0].range,
+        Err(Unlocated::SourceUnavailable(Some(dep.into())))
+    );
+
+    // A fresh check can discover a change before a filesystem notification arrives.
+    let next = ws.request(entry, Verify).unwrap().run(&mut session);
+    assert_eq!(ws.finish(&next), Outcome::Complete);
+    let batch = drain(&mut ws);
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0].path, entry);
+    assert_eq!(batch[0].diagnostics[0].raw.code, "E-TYPE-MISMATCH");
+    assert!(batch[0].diagnostics[0].range.is_ok());
+    assert_eq!(batch[1].path, dep);
+    assert!(batch[1].diagnostics.is_empty());
+
+    // A single compiler report has a local warning and a dependency error.
+    let mixed = "import model;\nfn main() -> i32 { ; model.read() }\n";
+    fs::write(&model, bad_dep).unwrap();
+    ws.change(
+        entry,
+        2,
+        &[Edit {
+            range: None,
+            text: mixed,
+        }],
+    )
+    .unwrap();
+    let both = ws.request(entry, Verify).unwrap().run(&mut session);
+    assert_eq!(ws.finish(&both), Outcome::Partial);
+    let batch = drain(&mut ws);
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0].path, entry);
+    assert_eq!(batch[0].diagnostics.len(), 1);
+    assert!(batch[0].diagnostics[0].raw.is_warning());
+    assert!(batch[0].diagnostics[0].range.is_ok());
+    assert_eq!(batch[1].path, dep);
+    assert_eq!(batch[1].diagnostics.len(), 1);
+    assert_eq!(batch[1].diagnostics[0].raw.code, "E-TYPE-MISMATCH");
+
+    let local = ws.request(entry, Parse).unwrap().run(&mut session);
+    assert_eq!(ws.finish(&local), Outcome::Partial);
+    assert!(drain(&mut ws).is_empty());
+    fs::write(&model, good_dep).unwrap();
+    ws.invalidate();
+    let fixed = ws.request(entry, Verify).unwrap().run(&mut session);
+    assert_eq!(ws.finish(&fixed), Outcome::Complete);
+    let batch = drain(&mut ws);
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].path, dep);
+    assert!(batch[0].diagnostics.is_empty());
+    // An open buffer alone does not establish which dependency bytes the driver read.
+    ws.open(dep, 7, good_dep).unwrap();
+    fs::write(&model, bad_dep).unwrap();
+    let shadowed = ws.request(entry, Verify).unwrap().run(&mut session);
+    assert_eq!(ws.finish(&shadowed), Outcome::Partial);
+    let batch = drain(&mut ws);
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].path, dep);
+    assert_eq!((batch[0].generation, batch[0].version), (None, None));
+    assert!(matches!(
+        batch[0].diagnostics[0].range,
+        Err(Unlocated::SourceUnavailable(_))
+    ));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn unassigned_diagnostics_stay_visible_on_the_report() {
+    let mut ws = Workspace::default();
+    let source = "fn main() -> i32 { var x = 10; let p = x^; x = 11; p.* }";
+    ws.open(MAIN, 1, source).unwrap();
+    let check = ws
+        .request(MAIN, Verify)
+        .unwrap()
+        .run(&mut EditorSession::new());
+    let raw = &check.report().compiler().diagnostics[0];
+    let item = check.report().diagnostics().next().unwrap();
+    assert_eq!(&item.raw, raw);
+    if raw.span.is_none() {
+        assert_eq!(item.range, Err(zil_ide::Unlocated::NoSpan));
+        assert_eq!(ws.finish(&check), Outcome::Partial);
+        assert!(drain(&mut ws).is_empty());
+    } else {
+        assert_eq!(ws.finish(&check), Outcome::Complete);
+        assert_eq!(drain(&mut ws)[0].diagnostics[0].raw, *raw);
+    }
+}
