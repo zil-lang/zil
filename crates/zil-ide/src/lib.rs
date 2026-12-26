@@ -2,6 +2,9 @@
 //! Editor requests use the same driver, entry contracts, target and resource
 //! limits as command-line checking. The editor has no second semantic checker.
 
+mod document;
+pub use document::{Document, Edit, EditError, Position, Workspace};
+
 use std::path::Path;
 use zil_base::{Diagnostic, SourceUnit};
 use zil_driver::{CompilationSession, CompileOptions, CompileReport, QueryEvent, Stage};
