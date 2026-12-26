@@ -302,6 +302,18 @@ fn run_solver_raw(solver: SmtSolver, script: &str, extra_args: &[&str]) -> Resul
             err_line.trim()
         ));
     }
+    if sat_line == SatStatus::Sat
+        && script.contains("(get-model)")
+        && let Some(err_line) = stdout
+            .lines()
+            .find(|l| l.trim_start().starts_with("(error "))
+    {
+        return Err(format!(
+            "solver `{}` reported SMT-LIB error during get-model: {}",
+            solver.binary(),
+            err_line.trim()
+        ));
+    }
     let allowed_proof_after_sat_exit = output.status.code() == Some(1)
         && sat_line == SatStatus::Sat
         && script.contains("(get-proof)");
@@ -682,15 +694,49 @@ pub fn check_vc_with_context(
                     },
                     SatStatus::Sat => {
                         let ce_script = vc.render_refutation_script(false, true);
-                        let ce =
-                            run_solver_raw(SmtSolver::Cvc5, &ce_script, &["--produce-models"]).ok();
-                        VcResult {
-                            name: vc.name.clone(),
-                            vacuity,
-                            conclusion: SatStatus::Sat,
-                            counterexample: ce,
-                            alethe_report: None,
-                            error: None,
+                        match run_solver_raw(SmtSolver::Cvc5, &ce_script, &["--produce-models"]) {
+                            Ok(ce_out) if parse_sat_line(&ce_out) == SatStatus::Sat => VcResult {
+                                name: vc.name.clone(),
+                                vacuity,
+                                conclusion: SatStatus::Sat,
+                                counterexample: Some(ce_out),
+                                alethe_report: None,
+                                error: None,
+                            },
+                            Ok(ce_out) => {
+                                let st = parse_sat_line(&ce_out);
+                                let msg = if st == SatStatus::Unknown {
+                                    format!(
+                                        "cvc5 returned unknown while fetching counterexample model for `{}`",
+                                        vc.name
+                                    )
+                                } else {
+                                    format!(
+                                        "counterexample model fetch for `{}` did not return sat: {}",
+                                        vc.name,
+                                        ce_out.lines().next().unwrap_or("<empty>").trim()
+                                    )
+                                };
+                                VcResult {
+                                    name: vc.name.clone(),
+                                    vacuity,
+                                    conclusion: SatStatus::Sat,
+                                    counterexample: None,
+                                    alethe_report: None,
+                                    error: Some(msg),
+                                }
+                            }
+                            Err(e) => VcResult {
+                                name: vc.name.clone(),
+                                vacuity,
+                                conclusion: SatStatus::Sat,
+                                counterexample: None,
+                                alethe_report: None,
+                                error: Some(format!(
+                                    "counterexample model fetch failed for `{}`: {e}",
+                                    vc.name
+                                )),
+                            },
                         }
                     }
                     SatStatus::Unknown => VcResult {
@@ -717,22 +763,65 @@ pub fn check_vc_with_context(
         match run_solver_raw(solver, &script, &[]) {
             Ok(out) => {
                 let status = parse_sat_line(&out);
-                let ce = if status == SatStatus::Sat {
+                if status == SatStatus::Sat {
                     let extra = match solver {
                         SmtSolver::Z3 => &[][..],
                         SmtSolver::Cvc5 => &["--produce-models"][..],
                     };
-                    run_solver_raw(solver, &vc.render_refutation_script(false, true), extra).ok()
+                    match run_solver_raw(solver, &vc.render_refutation_script(false, true), extra) {
+                        Ok(ce_out) if parse_sat_line(&ce_out) == SatStatus::Sat => VcResult {
+                            name: vc.name.clone(),
+                            vacuity,
+                            conclusion: SatStatus::Sat,
+                            counterexample: Some(ce_out),
+                            alethe_report: None,
+                            error: None,
+                        },
+                        Ok(ce_out) => {
+                            let st = parse_sat_line(&ce_out);
+                            let msg = if st == SatStatus::Unknown {
+                                format!(
+                                    "{} returned unknown while fetching counterexample model for `{}`",
+                                    solver.name(),
+                                    vc.name
+                                )
+                            } else {
+                                format!(
+                                    "counterexample model fetch for `{}` did not return sat: {}",
+                                    vc.name,
+                                    ce_out.lines().next().unwrap_or("<empty>").trim()
+                                )
+                            };
+                            VcResult {
+                                name: vc.name.clone(),
+                                vacuity,
+                                conclusion: SatStatus::Sat,
+                                counterexample: None,
+                                alethe_report: None,
+                                error: Some(msg),
+                            }
+                        }
+                        Err(e) => VcResult {
+                            name: vc.name.clone(),
+                            vacuity,
+                            conclusion: SatStatus::Sat,
+                            counterexample: None,
+                            alethe_report: None,
+                            error: Some(format!(
+                                "counterexample model fetch failed for `{}`: {e}",
+                                vc.name
+                            )),
+                        },
+                    }
                 } else {
-                    None
-                };
-                VcResult {
-                    name: vc.name.clone(),
-                    vacuity,
-                    conclusion: status,
-                    counterexample: ce,
-                    alethe_report: None,
-                    error: None,
+                    VcResult {
+                        name: vc.name.clone(),
+                        vacuity,
+                        conclusion: status,
+                        counterexample: None,
+                        alethe_report: None,
+                        error: None,
+                    }
                 }
             }
             Err(e) => VcResult {

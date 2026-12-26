@@ -243,15 +243,19 @@ pub fn prove_program_with_cache(
                 Ok(s) => s,
                 Err(errs) => {
                     for e in errs {
+                        let ob = format!("spec_ir::{mod_label}");
                         ledger.record_obligation(
-                            format!("spec_ir::{mod_label}"),
+                            ob.clone(),
                             "spec-lower",
                             ObligationStatus::Failed,
                             e.message.clone(),
                             None,
                         );
                         ledger.failures.push(FailureRecord {
-                            obligation: format!("spec_ir::{mod_label}"),
+                            obligation: ob.clone(),
+                            owner: Some(mod_label.to_owned()),
+                            clause: Some(ob),
+                            path_id: None,
                             phase: "spec-lower".to_owned(),
                             kind: FailureKind::SpecOrInputError,
                             reason: e.message,
@@ -264,15 +268,19 @@ pub fn prove_program_with_cache(
         if let Err(e) =
             check_spec_fidelity_with_source(m.ast, m.raw_source, m.sidecar_items, &mod_spec)
         {
+            let ob = format!("spec_fidelity::{mod_label}");
             ledger.record_obligation(
-                format!("spec_fidelity::{mod_label}"),
+                ob.clone(),
                 "spec-fidelity",
                 ObligationStatus::Failed,
                 e.message.clone(),
                 None,
             );
             ledger.failures.push(FailureRecord {
-                obligation: format!("spec_fidelity::{mod_label}"),
+                obligation: ob.clone(),
+                owner: Some(mod_label.to_owned()),
+                clause: Some(ob),
+                path_id: None,
                 phase: "spec-fidelity".to_owned(),
                 kind: FailureKind::SpecOrInputError,
                 reason: e.message,
@@ -294,7 +302,10 @@ pub fn prove_program_with_cache(
             None,
         );
         ledger.failures.push(FailureRecord {
-            obligation: ob,
+            obligation: ob.clone(),
+            owner: Some(module_name.to_owned()),
+            clause: Some(ob),
+            path_id: None,
             phase: "spec-lower".to_owned(),
             kind: FailureKind::SpecOrInputError,
             reason: reason.clone(),
@@ -387,8 +398,12 @@ pub fn prove_program_with_cache(
                     e.clone(),
                     None,
                 );
+                let ob = format!("lean_export::{module_name}");
                 ledger.failures.push(FailureRecord {
-                    obligation: format!("lean_export::{module_name}"),
+                    obligation: ob.clone(),
+                    owner: Some(module_name.to_owned()),
+                    clause: Some(ob),
+                    path_id: None,
                     phase: "lean-export".to_owned(),
                     kind: FailureKind::SpecOrInputError,
                     reason: e,
@@ -488,8 +503,12 @@ pub fn prove_program_with_cache(
                         err.to_string(),
                         None,
                     );
+                    let ob = format!("lean::{}", thm.name);
                     ledger.failures.push(FailureRecord {
-                        obligation: format!("lean::{}", thm.name),
+                        obligation: ob.clone(),
+                        owner: Some(thm.name.clone()),
+                        clause: Some(ob),
+                        path_id: None,
                         phase: "lean4-comparator".to_owned(),
                         kind,
                         reason: err.to_string(),

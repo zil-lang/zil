@@ -1445,7 +1445,10 @@ pub(crate) fn audit_protocol_spec_clauses_with_cache(
                     None,
                 );
                 ledger.failures.push(FailureRecord {
-                    obligation: ob,
+                    obligation: ob.clone(),
+                    owner: Some(proto.name.clone()),
+                    clause: Some(ob),
+                    path_id: None,
                     phase: "protocol-audit".to_owned(),
                     kind: FailureKind::SpecOrInputError,
                     reason,
@@ -1734,7 +1737,10 @@ pub(crate) fn audit_protocol_spec_clauses_with_cache(
         if let Some((status, kind, reason)) = audit_err {
             ledger.record_obligation(ob.clone(), "protocol-audit", status, reason.clone(), None);
             ledger.failures.push(FailureRecord {
-                obligation: ob,
+                obligation: ob.clone(),
+                owner: Some(proto.name.clone()),
+                clause: Some(ob),
+                path_id: Some(proto_goal_key.path_id.clone()),
                 phase: "protocol-audit".to_owned(),
                 kind,
                 reason,

@@ -1468,6 +1468,7 @@ impl<'a> UnifiedExecutor<'a> {
             for (vc, res, origin, goal_key) in summary.equiv_proofs {
                 self.immediate_results.push(ImmediateVcResult {
                     obligation_key: vc.name.clone(),
+                    clause_id: vc.name.clone(),
                     phase: "model-equiv",
                     vc,
                     res,
@@ -1537,6 +1538,7 @@ impl<'a> UnifiedExecutor<'a> {
             let (sum_vc, sum_res, sum_origin, sum_goal_key) = vcsum.summary_vc;
             self.immediate_results.push(ImmediateVcResult {
                 obligation_key: sum_vc.name.clone(),
+                clause_id: sum_vc.name.clone(),
                 phase: "loop-auto-inv",
                 vc: sum_vc,
                 res: sum_res,
@@ -1621,6 +1623,7 @@ impl<'a> UnifiedExecutor<'a> {
                     user_invs_init_ok.push(ok);
                     self.immediate_results.push(ImmediateVcResult {
                         obligation_key: inv.obligation.clone(),
+                        clause_id: inv.obligation.clone(),
                         phase: "loop-invariant",
                         vc,
                         res,
@@ -2179,6 +2182,7 @@ impl<'a> UnifiedExecutor<'a> {
             for (vc, res, origin, goal_key) in inner_slice_equiv_proofs {
                 self.immediate_results.push(ImmediateVcResult {
                     obligation_key: vc.name.clone(),
+                    clause_id: vc.name.clone(),
                     phase: "model-equiv",
                     vc,
                     res,
