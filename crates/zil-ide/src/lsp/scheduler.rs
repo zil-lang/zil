@@ -1,5 +1,6 @@
 use lsp_types::Uri;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound::{Excluded, Unbounded};
 use std::time::{Duration, Instant};
 use zil_base::ResultCategory;
 use zil_driver::CancellationToken;
@@ -14,7 +15,6 @@ pub struct Buffer {
     pub uri: Uri,
     parse: Option<Instant>,
     parsed: bool,
-    dispatched: Option<u64>,
 }
 
 #[derive(Default)]
@@ -23,6 +23,7 @@ pub struct Scheduler {
     pub buffers: BTreeMap<String, Buffer>,
     pub entries: Option<BTreeSet<String>>,
     verify_at: Option<Instant>,
+    last_entry: Option<String>,
     active: Option<CancellationToken>,
 }
 
@@ -30,7 +31,7 @@ pub struct Job {
     pub path: String,
     pub kind: CheckKind,
     ready: Instant,
-    version: i32,
+    version: Option<i32>,
     request: CheckRequest,
 }
 
@@ -81,7 +82,6 @@ impl Scheduler {
                 uri,
                 parse: Some(Instant::now()),
                 parsed: false,
-                dispatched: None,
             },
         );
         self.arm();
@@ -93,6 +93,7 @@ impl Scheduler {
     }
 
     fn arm(&mut self) {
+        self.last_entry = None;
         self.verify_at = Some(Instant::now() + QUIET);
     }
 
@@ -105,18 +106,20 @@ impl Scheduler {
 
     fn pending_verify(&self) -> Option<(&str, CheckKind, Instant)> {
         let deadline = self.verify_at?;
-        let revision = self.workspace.revision();
-        self.buffers.iter().find_map(|(path, buf)| {
-            let entry = self
-                .entries
-                .as_ref()
-                .map_or(self.buffers.len() == 1, |roots| roots.contains(path));
-            (entry && buf.parsed && buf.dispatched != Some(revision)).then_some((
-                path.as_str(),
-                Verify,
-                deadline,
-            ))
-        })
+        if self.buffers.is_empty() {
+            return None;
+        }
+        // One ordered pass per revision, without creating buffers for disk entries.
+        let path = if let Some(entries) = &self.entries {
+            let start = self.last_entry.as_ref().map_or(Unbounded, Excluded);
+            entries
+                .range::<String, _>((start, Unbounded))
+                .find(|path| self.buffers.get(*path).is_none_or(|b| b.parsed))?
+        } else {
+            let (path, buf) = self.buffers.first_key_value()?;
+            (self.buffers.len() == 1 && buf.parsed && self.last_entry.is_none()).then_some(path)?
+        };
+        Some((path, Verify, deadline))
     }
 
     fn next(&self) -> Option<(&str, CheckKind, Instant)> {
@@ -146,11 +149,11 @@ impl Scheduler {
         } else {
             self.workspace.request(&path, kind)
         }
-        .expect("open document");
-        let version = self.workspace.snapshot(&path).unwrap().version();
+        .expect("project entry or open document");
+        let version = self.workspace.snapshot(&path).ok().map(|doc| doc.version());
         match kind {
             Parse => self.buffers.get_mut(&path).unwrap().parse = None,
-            Verify => self.buffers.get_mut(&path).unwrap().dispatched = Some(request.revision()),
+            Verify => self.last_entry = Some(path.clone()),
         }
         self.active = Some(request.cancellation());
         Some(Job {
@@ -184,7 +187,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_open_entries_are_due_once_per_revision_after_dependency_changes() {
+    fn configured_entries_are_due_once_per_revision_while_buffers_are_open() {
         let mut s = Scheduler {
             entries: Some(BTreeSet::from(["a".into(), "b".into()])),
             ..Scheduler::default()
@@ -216,6 +219,20 @@ mod tests {
         }
         s.workspace.close("a").unwrap();
         s.closed("a");
-        assert_eq!(s.pending_verify().unwrap().0, "b");
+        s.verify_at = Some(Instant::now());
+        let disk = s.dispatch().unwrap();
+        assert_eq!(disk.path, "a");
+        assert_eq!(disk.version, None);
+        assert!(disk.request.project().is_some());
+        s.workspace.open("a", 1, "fn f() -> i32 { 2 }").unwrap();
+        s.edited("a".into(), "file:///a".parse().unwrap());
+        assert!(disk.request.cancellation().is_cancelled());
+        assert_eq!(s.finish(&disk.run(&mut session, false)), Outcome::Stale);
+        for name in ["a", "b", "model"] {
+            s.workspace.close(name).unwrap();
+            s.closed(name);
+        }
+        s.watched(&[("model".into(), DiskChange::Present)]);
+        assert!(s.next().is_none());
     }
 }

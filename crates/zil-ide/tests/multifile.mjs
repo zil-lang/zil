@@ -85,7 +85,7 @@ async function diskErrors() {
 async function inspect(s, docs, revision, entries, expected, missing) {
   for (const file of entries) {
     const job = await s.wait(() => s.jobs.find(j => j.kind === 'verify' && j.path === s.path(file)
-      && j.revision === revision && j.version === docs.get(file).version), 'joint Verify ' + file + ' revision ' + revision)
+      && j.revision === revision && (j.version ?? undefined) === docs.get(file)?.version), 'joint Verify ' + file + ' revision ' + revision)
     assert.equal(job.cancelled, false)
     assert.equal(job.outcome, 'Complete')
     assert.equal(job.status, expected ? 'SafeReject' : 'Success')
@@ -95,7 +95,7 @@ async function inspect(s, docs, revision, entries, expected, missing) {
   const items = []
   for (const file of new Set(s.published.map(p => p.file))) {
     const p = latest(s, file)
-    if (p.diagnostics.length) assert.equal(p.version, docs.get(file).version)
+    if (p.diagnostics.length) assert.equal(p.version, docs.get(file)?.version)
     for (const {code, range, severity, message, relatedInformation = []} of p.diagnostics) {
       const related = relatedInformation.map(r => {
         const source = [...docs.keys()].find(f => s.uri(f) === r.location.uri)
@@ -114,13 +114,14 @@ async function inspect(s, docs, revision, entries, expected, missing) {
     else assert.equal(code, mismatch)
     const line = expected === main && !missing ? 1 : 0
     const token = missing ? 'import model;' : expected === main ? 'model.read()' : 'true'
-    const character = docs.get(expected).text.split('\n')[line].indexOf(token)
+    const character = (docs.get(expected)?.text ?? disk[expected]).split('\n')[line].indexOf(token)
     assert.deepEqual(range, {start: {line, character}, end: {line, character: character + token.length}})
   }
   return items
 }
 
-async function project(entries, missing = false) {
+async function project(entries, scenario) {
+  const missing = scenario === 'missing'
   const initial = {...disk}
   if (missing) {
     initial.pending = initial[model]
@@ -155,6 +156,22 @@ async function project(entries, missing = false) {
       }, entries)
       assert.deepEqual(current, cold)
       cases.push({name, revision, current, cold})
+    }
+    if (scenario === 'closed') {
+      open(model, bad)
+      await check('only the unsaved dependency is open', model)
+      edit(good)
+      await check('repaired with entry closed')
+      edit(bool)
+      await check('unversioned disk entry mismatch', main)
+      open(main, 'fn main() -> i32 { 0 }')
+      await check('entry buffer overrides disk')
+      close(main)
+      await check('closed entry reads disk again', main)
+      close(model)
+      await s.barrier()
+      assert.deepEqual(latest(s, main).diagnostics, [])
+      return
     }
     for (const file of entries) open(file, disk[file])
     if (missing) {
@@ -207,8 +224,9 @@ try {
   } else {
     await project([main])
     await project([main, other])
-    await project([main], true)
+    await project([main], 'missing')
     await diskErrors()
+    await project([main], 'closed')
   }
 } catch (e) {
   error = e.stack

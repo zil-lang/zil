@@ -195,3 +195,48 @@ fn changed_compiler_snapshot_expires_old_errors_without_a_watcher() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn opening_an_unchanged_disk_entry_keeps_dependency_errors_without_accepting_late_checks() {
+    let dir = std::env::temp_dir().join(format!("zil-disk-entry-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let entry = dir.join("main.zil");
+    let dep = dir.join("model.zil");
+    let entry = entry.to_str().unwrap();
+    let dep = dep.to_str().unwrap();
+    fs::write(entry, MAIN).unwrap();
+    fs::write(dep, GOOD).unwrap();
+    let mut ws = Workspace::default();
+    let mut session = EditorSession::new();
+    ws.open(dep, 7, BAD).unwrap();
+    for (text, unchanged) in [(MAIN, true), ("fn main() -> i32 { 1 }", false)] {
+        let reply = ws.request_project(entry).unwrap().run(&mut session);
+        assert_eq!(ws.finish(&reply), Outcome::Complete);
+        let visible = take(&mut ws);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(
+            (visible[0].path.as_str(), visible[0].version),
+            (dep, Some(7))
+        );
+        assert_eq!(visible[0].diagnostics[0].raw.code, "E-TYPE-MISMATCH");
+        let late = ws.request_project(entry).unwrap().run(&mut session);
+        ws.open(entry, 1, text).unwrap();
+        assert_eq!(ws.finish(&late), Outcome::Stale);
+        let updates = take(&mut ws);
+        if unchanged {
+            assert!(
+                updates.is_empty(),
+                "opening identical bytes withdrew a live diagnostic"
+            );
+        } else {
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].path, dep);
+            assert!(updates[0].diagnostics.is_empty());
+        }
+        ws.close(entry).unwrap();
+        take(&mut ws);
+    }
+    assert_eq!(fs::read_to_string(dep).unwrap(), GOOD);
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -5,8 +5,10 @@ use crate::{
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use zil_base::{Fingerprint, Phase, ResultCategory, Span};
-use zil_driver::{CancellationToken, CompileOptions, DiagnosticCoverage, DiagnosticOutcome, Stage};
+use zil_base::{FileId, Fingerprint, Phase, ResultCategory, Span};
+use zil_driver::{
+    CancellationToken, CompileOptions, DiagnosticCoverage, DiagnosticOutcome, SourceOrigin, Stage,
+};
 
 type Owner = (String, CheckKind);
 type Items = Vec<Arc<EditorDiagnostic>>;
@@ -30,11 +32,15 @@ enum Coverage {
     ReportedFiles,
 }
 
+enum CheckInput {
+    Document(Arc<Document>),
+    Project(ProjectSnapshot),
+}
+
 pub struct CheckRequest {
     owner: Owner,
-    document: Arc<Document>,
+    input: CheckInput,
     revision: u64,
-    project: Option<ProjectSnapshot>,
     config: Arc<CompileOptions>,
     sequence: u64,
     token: CancellationToken,
@@ -54,7 +60,10 @@ impl CheckResponse {
 impl CheckRequest {
     /// Parse depends only on its own document and never pins the workspace.
     pub fn project(&self) -> Option<&ProjectSnapshot> {
-        self.project.as_ref()
+        match &self.input {
+            CheckInput::Project(snapshot) => Some(snapshot),
+            CheckInput::Document(_) => None,
+        }
     }
 
     pub fn revision(&self) -> u64 {
@@ -74,8 +83,8 @@ impl CheckRequest {
             cancellation: self.token.clone(),
             ..(*self.config).clone()
         };
-        let report = match &self.project {
-            Some(project) => session.check_project(
+        let report = match &self.input {
+            CheckInput::Project(project) => session.check_project(
                 &self.owner.0,
                 project,
                 &CompileOptions {
@@ -84,8 +93,8 @@ impl CheckRequest {
                     ..options
                 },
             ),
-            None => {
-                session.check_document(&self.owner.0, self.document.clone(), self.owner.1, &options)
+            CheckInput::Document(document) => {
+                session.check_document(&self.owner.0, document.clone(), self.owner.1, &options)
             }
         };
         CheckResponse {
@@ -105,9 +114,15 @@ pub struct Publication {
     pub diagnostics: Vec<Arc<EditorDiagnostic>>,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct ProjectStamp {
+    snapshot: Fingerprint,
+    disk_entry: Option<Fingerprint>,
+}
+
 #[derive(Default)]
 struct Contribution {
-    snapshot: Option<Fingerprint>,
+    snapshot: Option<ProjectStamp>,
     files: Files,
 }
 
@@ -116,7 +131,7 @@ pub(crate) struct Publisher {
     config: Arc<CompileOptions>,
     sequence: u64,
     pending: BTreeMap<Owner, (u64, CancellationToken)>,
-    ready: BTreeMap<Owner, (Coverage, Files, Option<Fingerprint>)>,
+    ready: BTreeMap<Owner, (Coverage, Files, Option<ProjectStamp>)>,
     contributions: BTreeMap<Owner, Contribution>,
     dirty: BTreeSet<String>,
     sent: BTreeMap<String, (DocumentStamp, Items)>,
@@ -192,14 +207,21 @@ impl Publisher {
         }
     }
 
-    pub(crate) fn invalidate(&mut self, invalidate_parse: impl Fn(&str) -> bool) {
+    pub(crate) fn invalidate(
+        &mut self,
+        invalidate_parse: impl Fn(&str) -> bool,
+        opened: Option<(&str, &str)>,
+    ) {
         self.cancel_checks(&invalidate_parse);
         self.contributions.retain(|(path, kind), contribution| {
-            if *kind == CheckKind::Verify || invalidate_parse(path) {
-                self.dirty.extend(contribution.files.keys().cloned());
-                return false;
+            if *kind == CheckKind::Parse && !invalidate_parse(path) {
+                return true;
             }
-            true
+            self.dirty.extend(contribution.files.keys().cloned());
+            // Rebind unchanged disk diagnostics to the new buffer without clearing its dependents.
+            matches!(opened, Some((entry, text)) if entry == path
+                && contribution.snapshot.and_then(|s| s.disk_entry)
+                    .is_some_and(|fp| fp == Fingerprint::of(text.as_bytes())))
         });
     }
 
@@ -208,7 +230,7 @@ impl Publisher {
         owner: Owner,
         coverage: Coverage,
         files: Files,
-        snapshot: Option<Fingerprint>,
+        snapshot: Option<ProjectStamp>,
     ) {
         self.dirty.extend(files.keys().cloned());
         let current = self.contributions.entry(owner).or_default();
@@ -246,6 +268,16 @@ impl Workspace {
 
     pub fn request(&mut self, path: &str, kind: CheckKind) -> Result<CheckRequest, EditError> {
         let document = self.snapshot(path)?;
+        Ok(self.begin(path, kind, CheckInput::Document(document)))
+    }
+
+    /// An unopened entry is resolved by the compiler through the same project view as imports.
+    pub fn request_project(&mut self, entry: &str) -> Result<CheckRequest, EditError> {
+        let input = CheckInput::Project(self.project_snapshot());
+        Ok(self.begin(entry, CheckKind::Verify, input))
+    }
+
+    fn begin(&mut self, path: &str, kind: CheckKind, input: CheckInput) -> CheckRequest {
         let owner = (path.to_owned(), kind);
         let token = CancellationToken::new();
         let state = &mut self.publisher;
@@ -256,22 +288,14 @@ impl Workspace {
         {
             previous.cancel();
         }
-        Ok(CheckRequest {
+        CheckRequest {
             owner,
-            document,
+            input,
             revision: self.revision(),
-            project: None,
             config: self.publisher.config.clone(),
             sequence: self.publisher.sequence,
             token,
-        })
-    }
-
-    /// Joint checks use canonical absolute paths and the same owner as standalone Verify.
-    pub fn request_project(&mut self, entry: &str) -> Result<CheckRequest, EditError> {
-        let mut request = self.request(entry, CheckKind::Verify)?;
-        request.project = Some(self.project_snapshot());
-        Ok(request)
+        }
     }
 
     /// Consume a sequence once. Cancellation alone cannot prevent a late successful return.
@@ -279,9 +303,8 @@ impl Workspace {
         let req = &response.request;
         if (req.owner.1 == CheckKind::Verify && req.revision != self.revision())
             || !Arc::ptr_eq(&req.config, &self.publisher.config)
-            || !self
-                .snapshot(&req.owner.0)
-                .is_ok_and(|doc| Arc::ptr_eq(&doc, &req.document))
+            || matches!(&req.input, CheckInput::Document(doc)
+                if !self.snapshot(&req.owner.0).is_ok_and(|current| Arc::ptr_eq(&current, doc)))
             || self.publisher.pending.get(&req.owner).map(|p| p.0) != Some(req.sequence)
         {
             return Outcome::Stale;
@@ -342,10 +365,13 @@ impl Workspace {
         if report.diagnostics.is_empty() && report.warnings.is_empty() {
             files.insert(req.owner.0.clone(), Vec::new());
         }
-        let snapshot = response
-            .report
-            .project()
-            .map(|result| result.snapshot_fingerprint);
+        let snapshot = response.report.project().map(|result| ProjectStamp {
+            snapshot: result.snapshot_fingerprint,
+            disk_entry: result
+                .source(FileId(0))
+                .filter(|s| s.origin == SourceOrigin::Disk && s.display_path == req.owner.0)
+                .map(|s| s.fingerprint),
+        });
         // A watcher may supersede a completed check before the next publish.
         if matches!(coverage, Coverage::ReportedFiles)
             && let Some((_, prior, stamp)) = self.publisher.ready.get_mut(&req.owner)

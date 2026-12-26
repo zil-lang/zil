@@ -127,7 +127,7 @@ fn serve(
                 "initialized" if state == State::Initializing => {
                     state = State::Running;
                     let message = if client.scheduler.entries.is_some() {
-                        "ZIL checks open project entries with unsaved dependencies."
+                        "ZIL checks configured project entries with unsaved buffers."
                     } else {
                         "ZIL checks one standalone buffer. With multiple open documents only local syntax diagnostics are available."
                     };

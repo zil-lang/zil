@@ -259,7 +259,7 @@ impl Workspace {
 
     pub(crate) fn advance(&mut self, invalidate_parse: impl Fn(&str) -> bool) {
         self.project.revision += 1;
-        self.publisher.invalidate(invalidate_parse);
+        self.publisher.invalidate(invalidate_parse, None);
     }
 
     pub fn snapshot(&self, path: &str) -> Result<Arc<Document>, EditError> {
@@ -279,8 +279,10 @@ impl Workspace {
         if self.project.documents.contains_key(path) {
             return Err(EditError::AlreadyOpen);
         }
-        self.advance(|parsed| parsed == path);
+        self.project.revision += 1;
         let document = Document::new(self.revision(), version, text.into());
+        self.publisher
+            .invalidate(|parsed| parsed == path, Some((path, document.text())));
         Arc::make_mut(&mut self.project.documents).insert(path.into(), Arc::new(document));
         Ok(())
     }
