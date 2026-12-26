@@ -107,7 +107,9 @@ impl Parser<'_> {
             }
             self.newlines();
             let value = self.expr(true)?;
-            self.end()?;
+            if !self.expr_ends_in_incomplete_member(&value) || self.at(Symbol::Semicolon) {
+                self.end()?;
+            }
             return Ok(BlockItem::Stmt(Stmt {
                 semantic: Default::default(),
                 kind: StmtKind::Binding {
@@ -288,7 +290,9 @@ impl Parser<'_> {
             self.bump();
             self.newlines();
             let value = self.expr(true)?;
-            self.end()?;
+            if !self.expr_ends_in_incomplete_member(&value) || self.at(Symbol::Semicolon) {
+                self.end()?;
+            }
             let stmt_kind = match kind {
                 AssignKind::Op(op) => StmtKind::Assign { target, op, value },
                 AssignKind::Xor => StmtKind::XorAssign { target, value },
@@ -312,6 +316,7 @@ impl Parser<'_> {
         }
         if in_block && self.at(Symbol::RBrace) {
             if !self.legacy_09_compat
+                && !self.expr_ends_in_incomplete_member(&target)
                 && matches!(
                     target.kind,
                     ExprKind::Return(_) | ExprKind::Break { .. } | ExprKind::Continue(_)
@@ -323,6 +328,16 @@ impl Parser<'_> {
                 );
             }
             return Ok(BlockItem::Tail(target));
+        }
+        if self.expr_ends_in_incomplete_member(&target) {
+            return Ok(BlockItem::Stmt(Stmt {
+                semantic: Default::default(),
+                kind: StmtKind::Expression {
+                    expr: target,
+                    has_semi: false,
+                },
+                span: self.span_from(start),
+            }));
         }
         if self.legacy_09_compat {
             self.end()?;
@@ -397,13 +412,16 @@ impl Parser<'_> {
             } else if p.eat(Symbol::LParen) {
                 PatternKind::Tuple(p.pattern_list()?)
             } else {
-                let path = p.qualified()?;
+                let (path, path_spans) = p.qualified_with_spans()?;
                 if p.eat(Symbol::LParen) {
-                    PatternKind::Constructor {
+                    let kind = PatternKind::Constructor {
                         path,
                         arguments: p.pattern_list()?,
                         has_parens: true,
-                    }
+                    };
+                    let pat_span = p.span_from(start);
+                    p.record_pattern_path(pat_span, path_spans);
+                    kind
                 } else if p.eat(Symbol::LBrace) {
                     let (fields, rest) = p.scoped(true, |p| {
                         let mut fields = Vec::new();
@@ -420,6 +438,7 @@ impl Parser<'_> {
                             let start = p.peek().span;
                             let name =
                                 p.ident_kind(QuoteNameNamespace::Member, QuoteNameRole::Reference)?;
+                            let name_span = p.last;
                             let pattern = if p.eat(Symbol::Colon) {
                                 p.pattern()?
                             } else {
@@ -428,10 +447,12 @@ impl Parser<'_> {
                                     span: p.span_from(start),
                                 }
                             };
+                            let field_span = p.span_from(start);
+                            p.record_decl_name(field_span, name_span);
                             fields.push(RecordPatternField {
                                 name,
                                 pattern,
-                                span: p.span_from(start),
+                                span: field_span,
                             });
                             p.newlines();
                             if !p.eat(Symbol::Comma) {
@@ -442,10 +463,14 @@ impl Parser<'_> {
                         p.expect(Symbol::RBrace)?;
                         Ok((fields, rest))
                     })?;
+                    let pat_span = p.span_from(start);
+                    p.record_pattern_path(pat_span, path_spans);
                     PatternKind::RecordConstructor { path, fields, rest }
                 } else if path.len() == 1 {
                     PatternKind::Name(path.into_iter().next().expect("nonempty path"))
                 } else {
+                    let pat_span = p.span_from(start);
+                    p.record_pattern_path(pat_span, path_spans);
                     PatternKind::Constructor {
                         path,
                         arguments: Vec::new(),
@@ -459,27 +484,51 @@ impl Parser<'_> {
             };
             loop {
                 if p.eat(Symbol::Caret) {
+                    let inner_name = p.decl_name_span(pat.span).or(match &pat.kind {
+                        PatternKind::Name(_) => Some(pat.span),
+                        _ => None,
+                    });
+                    let next_span = p.span_from(start);
+                    if let Some(ns) = inner_name {
+                        p.record_decl_name(next_span, ns);
+                    }
                     pat = Pattern {
                         kind: PatternKind::BindRef {
                             unique: false,
                             pattern: Box::new(pat),
                         },
-                        span: p.span_from(start),
+                        span: next_span,
                     };
                 } else if p.eat(Symbol::Tilde) {
+                    let inner_name = p.decl_name_span(pat.span).or(match &pat.kind {
+                        PatternKind::Name(_) => Some(pat.span),
+                        _ => None,
+                    });
+                    let next_span = p.span_from(start);
+                    if let Some(ns) = inner_name {
+                        p.record_decl_name(next_span, ns);
+                    }
                     pat = Pattern {
                         kind: PatternKind::BindRef {
                             unique: true,
                             pattern: Box::new(pat),
                         },
-                        span: p.span_from(start),
+                        span: next_span,
                     };
                 } else if p.eat(Symbol::Question) {
+                    let inner_name = p.decl_name_span(pat.span).or(match &pat.kind {
+                        PatternKind::Name(_) => Some(pat.span),
+                        _ => None,
+                    });
+                    let next_span = p.span_from(start);
+                    if let Some(ns) = inner_name {
+                        p.record_decl_name(next_span, ns);
+                    }
                     pat = Pattern {
                         kind: PatternKind::BindSome {
                             pattern: Box::new(pat),
                         },
-                        span: p.span_from(start),
+                        span: next_span,
                     };
                 } else {
                     break;

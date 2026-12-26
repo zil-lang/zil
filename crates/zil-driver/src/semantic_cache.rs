@@ -129,6 +129,98 @@ fn hash_limits(h: &mut FingerprintBuilder, limits: &Limits) {
     h.update(&(limits.max_call_depth as u64).to_le_bytes());
 }
 
+/// Complete semantic/verification configuration identity for in-session semantic
+/// caches (E7.1). Binds ABI/wire/compiler versions, execution profile, target,
+/// ALL budget limits via [`hash_limits`], expansion budget, test harness, entry,
+/// project manifest, scoped imports, build inputs, syntax lock, async deployment
+/// policy, and whether Layer-1 verification is requested.
+pub(crate) fn semantic_config_fingerprint(
+    options: &crate::CompileOptions,
+    verify: bool,
+) -> Fingerprint {
+    let mut h = FingerprintBuilder::new();
+    h.update(b"zil-sem-config-v1\0");
+    h.update(&SEMANTIC_CACHE_ABI_VERSION.to_le_bytes());
+    h.update(&WIRE_VERSION.to_le_bytes());
+    h.update(env!("CARGO_PKG_VERSION").as_bytes());
+    h.update(b"\0");
+    h.update(&[u8::from(verify)]);
+    let profile_tag: u8 = match options.profile {
+        crate::ExecutionProfile::Native => 0,
+        crate::ExecutionProfile::Managed => 1,
+    };
+    h.update(&[profile_tag]);
+    h.update(options.target.triple.as_bytes());
+    h.update(b"\0");
+    h.update(&options.target.pointer_width.to_le_bytes());
+    hash_limits(&mut h, &options.limits);
+    h.update(&(options.max_expansion_bytes as u64).to_le_bytes());
+    h.update(&[u8::from(options.test_harness)]);
+    match options.entry.as_deref() {
+        Some(e) => {
+            h.update(&[1]);
+            h.update(e.as_bytes());
+            h.update(b"\0");
+        }
+        None => h.update(&[0]),
+    }
+    match options.project.as_deref() {
+        Some(proj) => {
+            h.update(&[1]);
+            h.update(&proj.fingerprint.0);
+        }
+        None => h.update(&[0]),
+    }
+    match options.scoped_imports.as_deref() {
+        Some(si) => {
+            h.update(&[1]);
+            h.update(&(si.len() as u64).to_le_bytes());
+            for ((from_mod, path), to_mod) in si {
+                h.update(&from_mod.0.to_le_bytes());
+                h.update(&(path.len() as u64).to_le_bytes());
+                for seg in path {
+                    h.update(seg.as_bytes());
+                    h.update(b"\0");
+                }
+                h.update(&to_mod.0.to_le_bytes());
+            }
+        }
+        None => h.update(&[0]),
+    }
+    h.update(&options.build_inputs.0);
+    match options.syntax_lock.as_ref() {
+        Some(lock) => {
+            h.update(&[1]);
+            h.update(lock.raw.as_bytes());
+            h.update(b"\0");
+        }
+        None => h.update(&[0]),
+    }
+    let ap = &options.async_policy;
+    h.update(&[
+        u8::from(ap.bare_metal),
+        u8::from(ap.has_blocking_pool),
+        u8::from(ap.no_heap),
+        u8::from(ap.fallible_capacity),
+        u8::from(ap.emit_capacity_report),
+    ]);
+    match ap.default_group_capacity {
+        Some(c) => {
+            h.update(&[1]);
+            h.update(&c.to_le_bytes());
+        }
+        None => h.update(&[0]),
+    }
+    match ap.ram_budget_bytes {
+        Some(b) => {
+            h.update(&[1]);
+            h.update(&b.to_le_bytes());
+        }
+        None => h.update(&[0]),
+    }
+    h.digest()
+}
+
 pub(crate) fn sem_snapshot_path(dir: &Path, key: Fingerprint) -> PathBuf {
     dir.join(format!("sem-{}.zsem", key.to_hex()))
 }

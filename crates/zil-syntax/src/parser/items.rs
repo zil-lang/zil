@@ -25,58 +25,132 @@ impl Parser<'_> {
                 let _ = p.eat(Symbol::Semicolon);
                 return Ok(Item{kind:ItemKind::Meta(MetaItem::Emit(p.quote_dummy(p.span_from(start)))),attributes,public,span:p.span_from(start)});
             }
-            let kind = if p.at_word("fn") { ItemKind::Function(p.function()?) }
-                else if p.at_word("struct") { ItemKind::Aggregate(p.aggregate()?) }
-                else if p.at_word("resource") || p.at_word("package") {
-                    return p.fail(
-                        "E-PARSE-RETIRED-AGGREGATE",
-                        "`resource` and `package` have been removed; declare an owned `struct` with `Drop` or `Linear` (or `struct @S` for grouped scope teardown)",
-                    );
-                }
-                else if p.at_word("enum") { ItemKind::Enum(p.enum_decl()?) }
-                else if p.at_word("trait") { ItemKind::Trait(p.trait_decl()?) }
-                else if p.at_word("impl") { ItemKind::Impl(p.impl_block()?) }
-                else if p.at_word("type") { ItemKind::TypeAlias(p.type_alias(associated)?) }
-                else if p.at_word("const") { ItemKind::Const(p.const_decl(associated)?) }
-                else if p.eat_word("trust") {
-                    if p.eat_word("extern") {
-                        if p.peek().kind != TokenKind::String { return p.fail("E-PARSE-EXTERN-ABI", "extern requires a string ABI"); }
-                        let token = p.bump();
-                        let abi = p.text(&token).to_owned();
-                        ItemKind::Extern { abi, trusted: true, function: p.function()? }
-                    } else if p.at_word("impl") {
-                        return p.fail("E-PARSE-TRUST-IMPL-UNSUPPORTED", "`trust impl` is not supported in ZIL 0.10");
-                    } else {
-                        return p.fail("E-PARSE-EXPECTED", "`trust` at item level is only allowed before `extern`");
+            let mut decl_name_span: Option<Span> = None;
+            let mut import_spans: Option<(Vec<Span>, Option<Span>)> = None;
+            let kind = if p.at_word("fn") {
+                let f = p.function()?;
+                decl_name_span = p.decl_name_span(f.span);
+                ItemKind::Function(f)
+            } else if p.at_word("struct") {
+                let (agg, name_span) = p.aggregate()?;
+                decl_name_span = Some(name_span);
+                ItemKind::Aggregate(agg)
+            } else if p.at_word("resource") || p.at_word("package") {
+                return p.fail(
+                    "E-PARSE-RETIRED-AGGREGATE",
+                    "`resource` and `package` have been removed; declare an owned `struct` with `Drop` or `Linear` (or `struct @S` for grouped scope teardown)",
+                );
+            } else if p.at_word("enum") {
+                let (en, name_span) = p.enum_decl()?;
+                decl_name_span = Some(name_span);
+                ItemKind::Enum(en)
+            } else if p.at_word("trait") {
+                let (tr, name_span) = p.trait_decl()?;
+                decl_name_span = Some(name_span);
+                ItemKind::Trait(tr)
+            } else if p.at_word("impl") {
+                ItemKind::Impl(p.impl_block()?)
+            } else if p.at_word("type") {
+                let (ta, name_span) = p.type_alias(associated)?;
+                decl_name_span = Some(name_span);
+                ItemKind::TypeAlias(ta)
+            } else if p.at_word("const") {
+                let (cd, name_span) = p.const_decl(associated)?;
+                decl_name_span = Some(name_span);
+                ItemKind::Const(cd)
+            } else if p.eat_word("trust") {
+                if p.eat_word("extern") {
+                    if p.peek().kind != TokenKind::String {
+                        return p.fail("E-PARSE-EXTERN-ABI", "extern requires a string ABI");
                     }
-                }
-                else if p.eat_word("extern") {
-                    if p.peek().kind != TokenKind::String { return p.fail("E-PARSE-EXTERN-ABI", "extern requires a string ABI"); }
                     let token = p.bump();
                     let abi = p.text(&token).to_owned();
-                    ItemKind::Extern { abi, trusted: false, function: p.function()? }
-                } else if p.at_word("import") || p.at_word("syntax") {
-                    if public || !attributes.is_empty() { return p.fail("E-PARSE-IMPORT-MODIFIER", "import does not accept item attributes or pub"); }
-                    ItemKind::Import(p.import()?)
-                } else if p.at(Symbol::Hash) {
-                    let is_formal = p.formal_item_kind_ahead().is_some();
-                    if !is_formal && !attributes.is_empty() {
-                        return p.fail("E-PARSE-META-MODIFIER", "compile-time declaration does not accept item attributes");
+                    let f = p.function()?;
+                    decl_name_span = p.decl_name_span(f.span);
+                    ItemKind::Extern {
+                        abi,
+                        trusted: true,
+                        function: f,
                     }
-                    let meta = p.meta_item()?;
-                    let pub_allowed = matches!(&meta, MetaItem::Spec { .. })
-                        || matches!(&meta, MetaItem::Formal(f) if f.kind != FormalItemKind::Proof);
-                    if public && !pub_allowed {
-                        return p.fail("E-PARSE-META-MODIFIER", "only `#spec` may be declared `pub`; `#proof` and compile-time `#if`/`#for` declarations cannot be `pub`");
-                    }
-                    ItemKind::Meta(meta)
-                } else if !attributes.is_empty() {
-                    return p.fail("E-PARSE-ATTRIBUTE-ATTACHMENT", "attributes require a following declaration, field, variant, or parameter");
-                } else { return p.fail("E-PARSE-MODULE-STATEMENT", "module scope requires a declaration; executable statements belong inside a function"); };
-            Ok(Item { kind, attributes, public, span: p.span_from(start) })
+                } else if p.at_word("impl") {
+                    return p.fail(
+                        "E-PARSE-TRUST-IMPL-UNSUPPORTED",
+                        "`trust impl` is not supported in ZIL 0.10",
+                    );
+                } else {
+                    return p.fail(
+                        "E-PARSE-EXPECTED",
+                        "`trust` at item level is only allowed before `extern`",
+                    );
+                }
+            } else if p.eat_word("extern") {
+                if p.peek().kind != TokenKind::String {
+                    return p.fail("E-PARSE-EXTERN-ABI", "extern requires a string ABI");
+                }
+                let token = p.bump();
+                let abi = p.text(&token).to_owned();
+                let f = p.function()?;
+                decl_name_span = p.decl_name_span(f.span);
+                ItemKind::Extern {
+                    abi,
+                    trusted: false,
+                    function: f,
+                }
+            } else if p.at_word("import") || p.at_word("syntax") {
+                if public || !attributes.is_empty() {
+                    return p.fail(
+                        "E-PARSE-IMPORT-MODIFIER",
+                        "import does not accept item attributes or pub",
+                    );
+                }
+                let (imp, seg_spans, alias_span) = p.import()?;
+                import_spans = Some((seg_spans, alias_span));
+                ItemKind::Import(imp)
+            } else if p.at(Symbol::Hash) {
+                let is_formal = p.formal_item_kind_ahead().is_some();
+                if !is_formal && !attributes.is_empty() {
+                    return p.fail(
+                        "E-PARSE-META-MODIFIER",
+                        "compile-time declaration does not accept item attributes",
+                    );
+                }
+                let meta = p.meta_item()?;
+                let pub_allowed = matches!(&meta, MetaItem::Spec { .. })
+                    || matches!(&meta, MetaItem::Formal(f) if f.kind != FormalItemKind::Proof);
+                if public && !pub_allowed {
+                    return p.fail(
+                        "E-PARSE-META-MODIFIER",
+                        "only `#spec` may be declared `pub`; `#proof` and compile-time `#if`/`#for` declarations cannot be `pub`",
+                    );
+                }
+                ItemKind::Meta(meta)
+            } else if !attributes.is_empty() {
+                return p.fail(
+                    "E-PARSE-ATTRIBUTE-ATTACHMENT",
+                    "attributes require a following declaration, field, variant, or parameter",
+                );
+            } else {
+                return p.fail(
+                    "E-PARSE-MODULE-STATEMENT",
+                    "module scope requires a declaration; executable statements belong inside a function",
+                );
+            };
+            let item_span = p.span_from(start);
+            if let Some(name_span) = decl_name_span {
+                p.record_decl_name(item_span, name_span);
+            }
+            if let Some((seg_spans, alias_span)) = import_spans {
+                p.record_import(item_span, seg_spans, alias_span);
+            }
+            Ok(Item {
+                kind,
+                attributes,
+                public,
+                span: item_span,
+            })
         })
     }
-    fn import(&mut self) -> P<Import> {
+    fn import(&mut self) -> P<(Import, Vec<Span>, Option<Span>)> {
         let syntax = self.eat_word("syntax");
         if syntax {
             self.expect_word("use")?;
@@ -84,9 +158,17 @@ impl Parser<'_> {
             self.expect_word("import")?;
         }
         let mut path = vec![self.ident_kind(QuoteNameNamespace::Module, QuoteNameRole::Reference)?];
+        let mut path_spans = if self.name_spans.is_some() {
+            vec![self.last]
+        } else {
+            Vec::new()
+        };
         while self.eat(Symbol::Dot) {
             self.newlines();
             path.push(self.ident_kind(QuoteNameNamespace::Module, QuoteNameRole::Reference)?);
+            if self.name_spans.is_some() {
+                path_spans.push(self.last);
+            }
         }
         if self.at(Symbol::Slash) {
             return self.fail(
@@ -94,8 +176,11 @@ impl Parser<'_> {
                 "module paths use dots; replace '/' with '.' (for example import a.b)",
             );
         }
+        let mut alias_span = None;
         let alias = if self.eat_word("as") {
-            Some(self.ident_kind(QuoteNameNamespace::Module, QuoteNameRole::Binding)?)
+            let name = self.ident_kind(QuoteNameNamespace::Module, QuoteNameRole::Binding)?;
+            alias_span = Some(self.last);
+            Some(name)
         } else if syntax {
             return self.fail(
                 "E-PARSE-SYNTAX-ALIAS",
@@ -105,11 +190,15 @@ impl Parser<'_> {
             None
         };
         self.end()?;
-        Ok(Import {
-            path,
-            alias,
-            syntax,
-        })
+        Ok((
+            Import {
+                path,
+                alias,
+                syntax,
+            },
+            path_spans,
+            alias_span,
+        ))
     }
     pub(super) fn attributes(&mut self) -> P<Vec<Attribute>> {
         let mut attributes = Vec::new();
@@ -173,6 +262,7 @@ impl Parser<'_> {
     pub(super) fn function(&mut self) -> P<Function> {
         let start = self.expect_word("fn")?.span;
         let name = self.ident_kind(QuoteNameNamespace::Value, QuoteNameRole::Binding)?;
+        let name_span = self.last;
         let generics = self.generics()?;
         self.expect(Symbol::LParen)?;
         let params = self.scoped(true, |p| {
@@ -237,6 +327,8 @@ impl Parser<'_> {
                 "function requires a block, arrow expression, or declaration semicolon",
             );
         };
+        let fn_span = self.span_from(start);
+        self.record_decl_name(fn_span, name_span);
         Ok(Function {
             semantic: Default::default(),
             name,
@@ -246,7 +338,7 @@ impl Parser<'_> {
             where_clause,
             with_contract,
             body,
-            span: self.span_from(start),
+            span: fn_span,
         })
     }
     pub(super) fn with_contract(&mut self) -> P<Option<Contract>> {
@@ -405,6 +497,7 @@ impl Parser<'_> {
         }
         let mutable = self.eat_word("var");
         let name = self.ident_kind(QuoteNameNamespace::Value, QuoteNameRole::Binding)?;
+        let name_span = self.last;
         if mutable && name == "self" {
             return self.fail(
                 "E-PARSE-VAR-SELF",
@@ -531,20 +624,23 @@ impl Parser<'_> {
                 self.ty()?
             }
         };
+        let param_span = self.span_from(start);
+        self.record_decl_name(param_span, name_span);
         Ok(Param {
             mutable,
             ghost,
             name,
             ty,
             attributes,
-            span: self.span_from(start),
+            span: param_span,
         })
     }
-    fn aggregate(&mut self) -> P<Aggregate> {
+    fn aggregate(&mut self) -> P<(Aggregate, Span)> {
         self.expect_word("struct")?;
         let kind = AggregateKind::Struct;
         let has_scope_at = self.eat(Symbol::At);
         let name = self.ident_kind(QuoteNameNamespace::Type, QuoteNameRole::Binding)?;
+        let name_span = self.last;
         let generics = self.generics()?;
         let scope_addr = if has_scope_at {
             if self.eat(Symbol::Colon) {
@@ -580,11 +676,15 @@ impl Parser<'_> {
                 let public = p.eat_word("pub");
                 if p.at_word("fn") {
                     let function = p.function()?;
+                    let method_span = p.span_from(start);
+                    if let Some(fn_name_span) = p.decl_name_span(function.span) {
+                        p.record_decl_name(method_span, fn_name_span);
+                    }
                     methods.push(Item {
                         kind: ItemKind::Function(function),
                         attributes,
                         public,
-                        span: p.span_from(start),
+                        span: method_span,
                     });
                 } else if p.formal_item_kind_ahead().is_some() {
                     let meta = p.meta_item()?;
@@ -626,14 +726,17 @@ impl Parser<'_> {
                 p.separators();
             }
             p.expect(Symbol::RBrace)?;
-            Ok(Aggregate {
-                kind,
-                scope_addr,
-                name,
-                generics,
-                fields,
-                methods,
-            })
+            Ok((
+                Aggregate {
+                    kind,
+                    scope_addr,
+                    name,
+                    generics,
+                    fields,
+                    methods,
+                },
+                name_span,
+            ))
         })
     }
     fn field_after_prefix(
@@ -652,6 +755,7 @@ impl Parser<'_> {
             self.has_formal_or_ghost = true;
         }
         let name = self.ident_kind(QuoteNameNamespace::Member, QuoteNameRole::Binding)?;
+        let name_span = self.last;
         self.expect(Symbol::Colon)?;
         let ty = self.ty()?;
         let default = if self.eat(Symbol::Eq) {
@@ -661,6 +765,8 @@ impl Parser<'_> {
             None
         };
         self.field_end()?;
+        let field_span = self.span_from(start);
+        self.record_decl_name(field_span, name_span);
         Ok(Field {
             name,
             ty,
@@ -668,12 +774,13 @@ impl Parser<'_> {
             public,
             ghost,
             attributes,
-            span: self.span_from(start),
+            span: field_span,
         })
     }
-    fn enum_decl(&mut self) -> P<EnumDecl> {
+    fn enum_decl(&mut self) -> P<(EnumDecl, Span)> {
         self.expect_word("enum")?;
         let name = self.ident_kind(QuoteNameNamespace::Type, QuoteNameRole::Binding)?;
+        let name_span = self.last;
         let generics = self.generics()?;
         self.newlines();
         self.expect(Symbol::LBrace)?;
@@ -684,6 +791,7 @@ impl Parser<'_> {
                 let start = p.peek().span;
                 let attributes = p.attributes()?;
                 let name = p.ident_kind(QuoteNameNamespace::Member, QuoteNameRole::Binding)?;
+                let variant_name_span = p.last;
                 let fields = if p.eat(Symbol::LParen) {
                     let fields = p.scoped(true, |p| {
                         let mut fields = Vec::new();
@@ -733,25 +841,31 @@ impl Parser<'_> {
                     VariantFields::Unit
                 };
                 p.field_end()?;
+                let variant_span = p.span_from(start);
+                p.record_decl_name(variant_span, variant_name_span);
                 variants.push(Variant {
                     name,
                     fields,
                     attributes,
-                    span: p.span_from(start),
+                    span: variant_span,
                 });
                 p.separators();
             }
             p.expect(Symbol::RBrace)?;
-            Ok(EnumDecl {
-                name,
-                generics,
-                variants,
-            })
+            Ok((
+                EnumDecl {
+                    name,
+                    generics,
+                    variants,
+                },
+                name_span,
+            ))
         })
     }
-    fn trait_decl(&mut self) -> P<TraitDecl> {
+    fn trait_decl(&mut self) -> P<(TraitDecl, Span)> {
         self.expect_word("trait")?;
         let name = self.ident_kind(QuoteNameNamespace::Type, QuoteNameRole::Binding)?;
+        let name_span = self.last;
         let generics = self.generics()?;
         let bounds = if self.eat(Symbol::Colon) {
             self.bounds()?
@@ -760,12 +874,15 @@ impl Parser<'_> {
         };
         self.newlines();
         let members = self.members()?;
-        Ok(TraitDecl {
-            name,
-            generics,
-            bounds,
-            members,
-        })
+        Ok((
+            TraitDecl {
+                name,
+                generics,
+                bounds,
+                members,
+            },
+            name_span,
+        ))
     }
     fn impl_block(&mut self) -> P<ImplBlock> {
         self.expect_word("impl")?;
@@ -844,9 +961,10 @@ impl Parser<'_> {
             Ok(members)
         })
     }
-    fn type_alias(&mut self, associated: bool) -> P<TypeAlias> {
+    fn type_alias(&mut self, associated: bool) -> P<(TypeAlias, Span)> {
         self.expect_word("type")?;
         let name = self.ident_kind(QuoteNameNamespace::Type, QuoteNameRole::Binding)?;
+        let name_span = self.last;
         let generics = self.generics()?;
         let bounds = if associated && self.eat(Symbol::Colon) {
             self.bounds()?
@@ -875,12 +993,15 @@ impl Parser<'_> {
             return self.fail("E-PARSE-TYPE-ALIAS", "module type alias requires a value");
         };
         self.end()?;
-        Ok(TypeAlias {
-            name,
-            generics,
-            bounds,
-            value,
-        })
+        Ok((
+            TypeAlias {
+                name,
+                generics,
+                bounds,
+                value,
+            },
+            name_span,
+        ))
     }
     fn dyn_bindings(&mut self) -> P<Vec<DynBinding>> {
         self.expect(Symbol::LBrace)?;
@@ -942,9 +1063,10 @@ impl Parser<'_> {
             Ok(bindings)
         })
     }
-    fn const_decl(&mut self, associated: bool) -> P<ConstDecl> {
+    fn const_decl(&mut self, associated: bool) -> P<(ConstDecl, Span)> {
         self.expect_word("const")?;
         let name = self.ident_kind(QuoteNameNamespace::Value, QuoteNameRole::Binding)?;
+        let name_span = self.last;
         let mut consumed_eq = false;
         let ty = if self.eat(Symbol::Colon) {
             let (t, eq) = self.ty_before_binding_eq()?;
@@ -967,7 +1089,7 @@ impl Parser<'_> {
             return self.fail("E-PARSE-CONST", "module constant requires an initializer");
         };
         self.end()?;
-        Ok(ConstDecl { name, ty, value })
+        Ok((ConstDecl { name, ty, value }, name_span))
     }
     pub(super) fn formal_item_kind_ahead(&mut self) -> Option<FormalItemKind> {
         if !self.at(Symbol::Hash) {

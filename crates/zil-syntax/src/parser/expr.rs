@@ -101,15 +101,18 @@ impl Parser<'_> {
                         let start = p.peek().span;
                         let name =
                             p.ident_kind(QuoteNameNamespace::Value, QuoteNameRole::Binding)?;
+                        let name_span = p.last;
                         let ty = if p.eat(Symbol::Colon) {
                             Some(p.ty()?)
                         } else {
                             None
                         };
+                        let param_span = p.span_from(start);
+                        p.record_decl_name(param_span, name_span);
                         params.push(ClosureParam {
                             name,
                             ty,
-                            span: p.span_from(start),
+                            span: param_span,
                         });
                         if !p.eat(Symbol::Comma) || p.at(Symbol::RParen) {
                             break;
@@ -122,10 +125,13 @@ impl Parser<'_> {
         } else {
             let param_start = self.peek().span;
             let name = self.ident_kind(QuoteNameNamespace::Value, QuoteNameRole::Binding)?;
+            let name_span = self.last;
+            let param_span = self.span_from(param_start);
+            self.record_decl_name(param_span, name_span);
             vec![ClosureParam {
                 name,
                 ty: None,
-                span: self.span_from(param_start),
+                span: param_span,
             }]
         };
         let return_type = if self.eat(Symbol::Arrow) {
@@ -1455,9 +1461,34 @@ impl Parser<'_> {
             }
             let start = object.span;
             let obj_end = object.span.end;
+            let mut recorded_member_span: Option<(Span, Span, Option<Span>)> = None;
+            let mut recorded_call_callee: Option<Span> = None;
+            let mut recorded_type_apply_callee: Option<Span> = None;
             let kind = if self.eat(Symbol::Dot) {
+                let dot_span = self.last;
                 self.newlines();
-                let member = self.parse_member_name()?;
+                let member = match self.parse_member_name() {
+                    Ok(member) => member,
+                    Err(()) if self.name_spans.is_some() => {
+                        // Opt-in local recovery for trailing-dot member expressions (`p.`,
+                        // `make().`, `model.`). `parse_member_name` already emitted the exact
+                        // syntax error diagnostic, so validity and safety admission are unchanged.
+                        let expr_span = start.join(dot_span);
+                        let obj_span = object.span;
+                        self.record_incomplete_member(expr_span, obj_span, dot_span);
+                        return Ok(Expr {
+                            semantic: Default::default(),
+                            kind: ExprKind::Member {
+                                object: Box::new(object),
+                                member: MemberName::Name(String::new()),
+                            },
+                            span: expr_span,
+                        });
+                    }
+                    Err(()) => return Err(()),
+                };
+                let member_span = matches!(member, MemberName::Name(_)).then_some(self.last);
+                recorded_member_span = Some((object.span, dot_span, member_span));
                 ExprKind::Member {
                     object: Box::new(object),
                     member,
@@ -1503,6 +1534,7 @@ impl Parser<'_> {
                     scope,
                 }
             } else if self.eat(Symbol::DotLt) {
+                recorded_type_apply_callee = Some(object.span);
                 let arguments = self.type_args_after_lt()?;
                 ExprKind::TypeApply {
                     callee: Box::new(object),
@@ -1511,6 +1543,7 @@ impl Parser<'_> {
             } else if self.at(Symbol::ColonColon) {
                 if self.legacy_09_compat {
                     self.bump();
+                    recorded_type_apply_callee = Some(object.span);
                     let arguments = self.type_args()?;
                     ExprKind::TypeApply {
                         callee: Box::new(object),
@@ -1530,6 +1563,7 @@ impl Parser<'_> {
                     target_span,
                 }
             } else if self.eat(Symbol::LParen) {
+                recorded_call_callee = Some(object.span);
                 let arguments = self.parse_call_args()?;
                 ExprKind::Call {
                     callee: Box::new(object),
@@ -1587,17 +1621,28 @@ impl Parser<'_> {
             } else {
                 break;
             };
+            let expr_span = self.span_from(start);
+            if let Some((obj_span, dot_span, member_span)) = recorded_member_span {
+                self.record_member(expr_span, obj_span, dot_span, member_span);
+            }
+            if let Some(callee_span) = recorded_call_callee {
+                self.record_call(expr_span, callee_span);
+            }
+            if let Some(callee_span) = recorded_type_apply_callee {
+                self.record_type_apply(expr_span, callee_span);
+            }
             object = Expr {
                 semantic: Default::default(),
                 kind,
-                span: self.span_from(start),
+                span: expr_span,
             };
             chain_depth += 1;
         }
         Ok(object)
     }
     fn record(&mut self, ty: Option<Expr>) -> P<Expr> {
-        let start = ty.as_ref().map_or_else(|| self.peek().span, |t| t.span);
+        let ty_span = ty.as_ref().map(|t| t.span);
+        let start = ty_span.unwrap_or_else(|| self.peek().span);
         self.expect(Symbol::LBrace)?;
         let (base, fields) = self.scoped(true, |p| {
             let mut base = None;
@@ -1626,16 +1671,19 @@ impl Parser<'_> {
                     p.has_formal_or_ghost = true;
                 }
                 let name = p.ident_kind(QuoteNameNamespace::Member, QuoteNameRole::Reference)?;
+                let name_span = p.last;
                 let value = if p.eat(Symbol::Colon) {
                     Some(p.expr(true)?)
                 } else {
                     None
                 };
+                let field_span = p.span_from(start);
+                p.record_decl_name(field_span, name_span);
                 fields.push(RecordField {
                     name,
                     value,
                     ghost,
-                    span: p.span_from(start),
+                    span: field_span,
                 });
                 if !p.eat(Symbol::Comma) {
                     break;
@@ -1644,6 +1692,10 @@ impl Parser<'_> {
             p.expect(Symbol::RBrace)?;
             Ok((base, fields))
         })?;
+        let expr_span = self.span_from(start);
+        if let Some(ty_span) = ty_span {
+            self.record_record_type(expr_span, ty_span);
+        }
         Ok(Expr {
             semantic: Default::default(),
             kind: ExprKind::Record {
@@ -1651,7 +1703,7 @@ impl Parser<'_> {
                 base,
                 fields,
             },
-            span: self.span_from(start),
+            span: expr_span,
         })
     }
     pub(super) fn token_tree(&mut self) -> P<TokenTree> {

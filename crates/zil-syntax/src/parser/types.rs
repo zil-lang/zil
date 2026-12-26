@@ -332,7 +332,7 @@ impl Parser<'_> {
                 Ok(TypeKind::Array { element, length })
             })?
         } else if self.eat_word("dyn") {
-            let path = self.qualified_kind(QuoteNameNamespace::Type)?;
+            let (path, path_spans) = self.qualified_kind_with_spans(QuoteNameNamespace::Type)?;
             let name_end = self.last.end;
             let args = if let Some(TypeKind::Callable {
                 mode,
@@ -360,11 +360,16 @@ impl Parser<'_> {
             } else {
                 self.nominal_type_args(&path)?
             };
-            TypeKind::Dyn {
-                path,
-                args,
-                bindings: Vec::new(),
-            }
+            let ty_span = self.span_from(start);
+            self.record_type_path(ty_span, path_spans);
+            return Ok(TypeRef {
+                kind: TypeKind::Dyn {
+                    path,
+                    args,
+                    bindings: Vec::new(),
+                },
+                span: ty_span,
+            });
         } else if self.eat_word("for") {
             self.expect(Symbol::Lt)?;
             let scope = self.scoped(true, |p| {
@@ -412,7 +417,7 @@ impl Parser<'_> {
                 );
             }
         } else {
-            let path = self.qualified_kind(QuoteNameNamespace::Type)?;
+            let (path, path_spans) = self.qualified_kind_with_spans(QuoteNameNamespace::Type)?;
             let name_end = self.last.end;
             if let Some(callable_kind) = self.parse_callable_if_fn(&path, name_end)? {
                 callable_kind
@@ -425,7 +430,12 @@ impl Parser<'_> {
                         "`void` type has been replaced by `()` (FFI raw pointers still use `c_void`; run `zil fix` to migrate)",
                     );
                 }
-                TypeKind::Named { path, args }
+                let ty_span = self.span_from(start);
+                self.record_type_path(ty_span, path_spans);
+                return Ok(TypeRef {
+                    kind: TypeKind::Named { path, args },
+                    span: ty_span,
+                });
             }
         };
         Ok(TypeRef {
@@ -558,13 +568,18 @@ impl Parser<'_> {
                 span: self.span_from(start),
             });
         }
-        let path = self.qualified_kind(QuoteNameNamespace::Type)?;
+        let (path, path_spans) = self.qualified_kind_with_spans(QuoteNameNamespace::Type)?;
         let name_end = self.last.end;
         let kind = if let Some(callable_kind) = self.parse_callable_if_fn(&path, name_end)? {
             callable_kind
         } else {
             let args = self.nominal_type_args(&path)?;
-            TypeKind::Named { path, args }
+            let ty_span = self.span_from(start);
+            self.record_type_path(ty_span, path_spans);
+            return Ok(TypeRef {
+                kind: TypeKind::Named { path, args },
+                span: ty_span,
+            });
         };
         Ok(TypeRef {
             kind,
@@ -716,32 +731,35 @@ impl Parser<'_> {
             let mut params = Vec::new();
             loop {
                 let start = p.peek().span;
-                let (name, kind) = if p.eat_word("life") {
+                let (name, name_span, kind) = if p.eat_word("life") {
                     let hint = migration_hint(NodeForm::ScopeParam)
                         .unwrap_or("use `<@a>` instead of `<life a>`");
                     return p.fail("E-PARSE-LEGACY-LIFE", hint);
                 } else if p.eat(Symbol::At) {
-                    (
-                        p.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Binding)?,
-                        GenericParamKind::Scope,
-                    )
+                    let name = p.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Binding)?;
+                    let name_span = p.last;
+                    (name, name_span, GenericParamKind::Scope)
                 } else if p.eat(Symbol::Hash) {
                     let name = p.ident_kind(QuoteNameNamespace::Value, QuoteNameRole::Binding)?;
+                    let name_span = p.last;
                     p.expect(Symbol::Colon)?;
-                    (name, GenericParamKind::Const(p.ty()?))
+                    (name, name_span, GenericParamKind::Const(p.ty()?))
                 } else {
                     let name = p.ident_kind(QuoteNameNamespace::Type, QuoteNameRole::Binding)?;
+                    let name_span = p.last;
                     let bounds = if p.eat(Symbol::Colon) {
                         p.bounds()?
                     } else {
                         Vec::new()
                     };
-                    (name, GenericParamKind::Type(bounds))
+                    (name, name_span, GenericParamKind::Type(bounds))
                 };
+                let param_span = p.span_from(start);
+                p.record_decl_name(param_span, name_span);
                 params.push(GenericParam {
                     name,
                     kind,
-                    span: p.span_from(start),
+                    span: param_span,
                 });
                 if !p.eat(Symbol::Comma) || p.at_angle_close() {
                     break;
