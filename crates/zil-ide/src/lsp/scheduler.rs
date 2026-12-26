@@ -127,13 +127,7 @@ impl Scheduler {
             .iter()
             .filter_map(|(path, buf)| Some((path.as_str(), Parse, buf.parse?)))
             .min_by_key(|job| job.2)
-            .or_else(|| {
-                // Never send an explicit project to the single-source driver.
-                if self.entries.is_some() {
-                    return None;
-                }
-                self.pending_verify()
-            })
+            .or_else(|| self.pending_verify())
     }
 
     pub fn wait(&self) -> Option<Duration> {
@@ -147,7 +141,12 @@ impl Scheduler {
             return None;
         }
         let path = path.to_owned();
-        let request = self.workspace.request(&path, kind).expect("open document");
+        let request = if kind == Verify && self.entries.is_some() {
+            self.workspace.request_project(&path)
+        } else {
+            self.workspace.request(&path, kind)
+        }
+        .expect("open document");
         let version = self.workspace.snapshot(&path).unwrap().version();
         match kind {
             Parse => self.buffers.get_mut(&path).unwrap().parse = None,
@@ -199,9 +198,17 @@ mod tests {
             s.finish(&parse.run(&mut session, false));
         }
         for _ in 0..2 {
+            s.verify_at = Some(Instant::now());
             for entry in ["a", "b"] {
-                assert_eq!(s.pending_verify().unwrap().0, entry);
-                s.buffers.get_mut(entry).unwrap().dispatched = Some(s.workspace.revision());
+                let job = s.dispatch().unwrap();
+                assert_eq!((job.path.as_str(), job.kind), (entry, Verify));
+                assert_eq!(
+                    job.request.project().unwrap().revision(),
+                    s.workspace.revision()
+                );
+                let reply = job.run(&mut session, false);
+                assert!(reply.response.report().project().is_some());
+                assert_eq!(s.finish(&reply), Outcome::Complete);
             }
             assert!(s.pending_verify().is_none());
             s.watched(&[("model".into(), DiskChange::Present)]);

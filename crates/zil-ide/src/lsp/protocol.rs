@@ -7,12 +7,13 @@ use lsp_types::{
     PublishDiagnosticsParams, Range, Uri,
 };
 use serde_json::json;
-use std::io;
+use std::{io, path::Path, sync::Arc};
+use zil_driver::{CompileOptions, ProjectManifest};
 use zil_ide::{DiskChange, Edit, EditorDiagnostic, Outcome, Position as Point};
 
 pub type SendMessage<'a> = dyn FnMut(Message) -> io::Result<()> + 'a;
 
-fn file_path(uri: &Uri) -> Result<String, String> {
+fn decoded_path(uri: &Uri) -> Result<String, String> {
     if !uri.scheme().is_some_and(|s| s.eq_lowercase("file"))
         || uri.query().is_some()
         || uri.fragment().is_some()
@@ -45,6 +46,38 @@ fn file_path(uri: &Uri) -> Result<String, String> {
     }
     #[cfg(not(windows))]
     Ok(path.into_owned())
+}
+
+fn file_path(uri: &Uri) -> Result<String, String> {
+    let path = decoded_path(uri)?;
+    zil_driver::normalize_input_path(std::path::Path::new(&path))
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "non-UTF8 file path".into())
+}
+
+fn disk_uri(path: &str) -> Option<Uri> {
+    if !Path::new(path).is_absolute() {
+        return None;
+    }
+    #[cfg(windows)]
+    let path = path
+        .strip_prefix(r"\\?\")
+        .unwrap_or(path)
+        .replace('\\', "/");
+    let mut uri = String::from("file://");
+    if !path.starts_with('/') {
+        uri.push('/');
+    }
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~:".contains(&b) {
+            uri.push(b as char);
+        } else {
+            use std::fmt::Write;
+            write!(uri, "%{b:02X}").ok()?;
+        }
+    }
+    uri.parse().ok()
 }
 
 fn point(p: Position) -> Point {
@@ -160,6 +193,33 @@ pub struct Client {
 }
 
 impl Client {
+    pub fn load_manifest(&mut self, root: &Uri) -> Result<(), String> {
+        let Ok(root) = file_path(root) else {
+            return Ok(());
+        };
+        let path = Path::new(&root).join("Zil.toml");
+        if !path.is_file() {
+            return Ok(());
+        }
+        let mut options = CompileOptions::default();
+        let project = ProjectManifest::open(&path, &options.limits).map_err(|errors| {
+            errors
+                .iter()
+                .map(|d| format!("{} {}", d.code, d.message))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })?;
+        self.scheduler.entries.get_or_insert_with(|| {
+            std::iter::once(&project.entry)
+                .chain(&project.tests)
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect()
+        });
+        options.project = Some(Arc::new(project));
+        self.scheduler.workspace.configure(options);
+        Ok(())
+    }
+
     pub fn configure(&mut self, options: Option<&serde_json::Value>) -> Result<(), String> {
         if let Some(entries) = options.and_then(|v| v.pointer("/zil/entries")) {
             let uris: Vec<Uri> =
@@ -176,7 +236,14 @@ impl Client {
         let state = &mut self.scheduler;
         let mut result = Ok(());
         state.workspace.publish(|p| {
-            let Some(buf) = state.buffers.get(&p.path) else {
+            let resolve = |path: &str| {
+                state
+                    .buffers
+                    .get(path)
+                    .map(|b| b.uri.clone())
+                    .or_else(|| disk_uri(path))
+            };
+            let Some(uri) = resolve(&p.path) else {
                 return;
             };
             let version = p
@@ -185,13 +252,9 @@ impl Client {
             let items = p
                 .diagnostics
                 .iter()
-                .filter_map(|d| {
-                    diagnostic(d, &self.caps, |path| {
-                        state.buffers.get(path).map(|b| b.uri.clone())
-                    })
-                })
+                .filter_map(|d| diagnostic(d, &self.caps, resolve))
                 .collect();
-            let params = PublishDiagnosticsParams::new(buf.uri.clone(), items, version);
+            let params = PublishDiagnosticsParams::new(uri, items, version);
             if result.is_ok() {
                 result = send(
                     Notification::new("textDocument/publishDiagnostics".into(), params).into(),

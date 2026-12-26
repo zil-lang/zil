@@ -5,8 +5,8 @@ use crate::{
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use zil_base::{Phase, ResultCategory, Span};
-use zil_driver::{CancellationToken, CompileOptions};
+use zil_base::{Fingerprint, Phase, ResultCategory, Span};
+use zil_driver::{CancellationToken, CompileOptions, DiagnosticCoverage, DiagnosticOutcome, Stage};
 
 type Owner = (String, CheckKind);
 type Items = Vec<Arc<EditorDiagnostic>>;
@@ -74,8 +74,20 @@ impl CheckRequest {
             cancellation: self.token.clone(),
             ..(*self.config).clone()
         };
-        let report =
-            session.check_document(&self.owner.0, self.document.clone(), self.owner.1, &options);
+        let report = match &self.project {
+            Some(project) => session.check_project(
+                &self.owner.0,
+                project,
+                &CompileOptions {
+                    stop_after: Stage::Verify,
+                    output: None,
+                    ..options
+                },
+            ),
+            None => {
+                session.check_document(&self.owner.0, self.document.clone(), self.owner.1, &options)
+            }
+        };
         CheckResponse {
             request: self,
             report,
@@ -94,12 +106,18 @@ pub struct Publication {
 }
 
 #[derive(Default)]
+struct Contribution {
+    snapshot: Option<Fingerprint>,
+    files: Files,
+}
+
+#[derive(Default)]
 pub(crate) struct Publisher {
     config: Arc<CompileOptions>,
     sequence: u64,
     pending: BTreeMap<Owner, (u64, CancellationToken)>,
-    ready: BTreeMap<Owner, (Coverage, Files)>,
-    contributions: BTreeMap<Owner, Files>,
+    ready: BTreeMap<Owner, (Coverage, Files, Option<Fingerprint>)>,
+    contributions: BTreeMap<Owner, Contribution>,
     dirty: BTreeSet<String>,
     sent: BTreeMap<String, (DocumentStamp, Items)>,
 }
@@ -167,8 +185,8 @@ impl Publisher {
     }
 
     pub(crate) fn withdraw_target(&mut self, path: &str) {
-        for files in self.contributions.values_mut() {
-            if files.remove(path).is_some() {
+        for contribution in self.contributions.values_mut() {
+            if contribution.files.remove(path).is_some() {
                 self.dirty.insert(path.to_owned());
             }
         }
@@ -176,24 +194,31 @@ impl Publisher {
 
     pub(crate) fn invalidate(&mut self, invalidate_parse: impl Fn(&str) -> bool) {
         self.cancel_checks(&invalidate_parse);
-        self.contributions.retain(|(path, kind), files| {
+        self.contributions.retain(|(path, kind), contribution| {
             if *kind == CheckKind::Verify || invalidate_parse(path) {
-                self.dirty.extend(files.keys().cloned());
+                self.dirty.extend(contribution.files.keys().cloned());
                 return false;
             }
             true
         });
     }
 
-    fn replace(&mut self, owner: Owner, coverage: Coverage, files: Files) {
+    fn replace(
+        &mut self,
+        owner: Owner,
+        coverage: Coverage,
+        files: Files,
+        snapshot: Option<Fingerprint>,
+    ) {
         self.dirty.extend(files.keys().cloned());
-        match coverage {
-            Coverage::Owner => {
-                if let Some(previous) = self.contributions.insert(owner, files) {
-                    self.dirty.extend(previous.into_keys());
-                }
-            }
-            Coverage::ReportedFiles => self.contributions.entry(owner).or_default().extend(files),
+        let current = self.contributions.entry(owner).or_default();
+        // A disk edit may reach the compiler before its watcher notification.
+        if matches!(coverage, Coverage::Owner) || current.snapshot != snapshot {
+            self.dirty.extend(current.files.keys().cloned());
+            current.files = files;
+            current.snapshot = snapshot;
+        } else {
+            current.files.extend(files);
         }
     }
 
@@ -201,7 +226,7 @@ impl Publisher {
         let mut groups = self
             .contributions
             .values()
-            .filter_map(|files| files.get(path))
+            .filter_map(|contribution| contribution.files.get(path))
             .peekable();
         groups.peek()?;
         let mut items: Items = groups.flatten().cloned().collect();
@@ -235,11 +260,18 @@ impl Workspace {
             owner,
             document,
             revision: self.revision(),
-            project: (kind == CheckKind::Verify).then(|| self.project_snapshot()),
+            project: None,
             config: self.publisher.config.clone(),
             sequence: self.publisher.sequence,
             token,
         })
+    }
+
+    /// Joint checks use canonical absolute paths and the same owner as standalone Verify.
+    pub fn request_project(&mut self, entry: &str) -> Result<CheckRequest, EditError> {
+        let mut request = self.request(entry, CheckKind::Verify)?;
+        request.project = Some(self.project_snapshot());
+        Ok(request)
     }
 
     /// Consume a sequence once. Cancellation alone cannot prevent a late successful return.
@@ -262,21 +294,38 @@ impl Workspace {
         {
             return Outcome::Cancelled;
         }
-        match report.status {
-            ResultCategory::Success
-                if matches!(
-                    (req.owner.1, report.phase),
-                    (CheckKind::Parse, Phase::Parse) | (CheckKind::Verify, Phase::Verify)
-                ) => {}
-            ResultCategory::SafeReject if !report.diagnostics.is_empty() => {}
-            status => return Outcome::Failed(status),
-        }
+        let coverage = if let Some(result) = response.report.project() {
+            if result.revision != req.revision {
+                return Outcome::Stale;
+            }
+            match result.outcome {
+                DiagnosticOutcome::Success if report.phase == Phase::Verify => {}
+                DiagnosticOutcome::SemanticReject | DiagnosticOutcome::Unsupported
+                    if !report.diagnostics.is_empty() => {}
+                _ => return Outcome::Failed(report.status),
+            }
+            match result.coverage {
+                DiagnosticCoverage::FullReplacement => Coverage::Owner,
+                DiagnosticCoverage::PartialReplacement => Coverage::ReportedFiles,
+                DiagnosticCoverage::NonCommittable => return Outcome::Failed(report.status),
+            }
+        } else {
+            match report.status {
+                ResultCategory::Success
+                    if matches!(
+                        (req.owner.1, report.phase),
+                        (CheckKind::Parse, Phase::Parse) | (CheckKind::Verify, Phase::Verify)
+                    ) => {}
+                ResultCategory::SafeReject if !report.diagnostics.is_empty() => {}
+                status => return Outcome::Failed(status),
+            }
+            match req.owner.1 {
+                CheckKind::Parse => Coverage::ReportedFiles,
+                CheckKind::Verify => Coverage::Owner,
+            }
+        };
         // The request owns the set. Each primary span selects its own destination.
         let mut files = Files::new();
-        let coverage = match req.owner.1 {
-            CheckKind::Parse => Coverage::ReportedFiles,
-            CheckKind::Verify => Coverage::Owner,
-        };
         let mut located = true;
         for item in response.report.diagnostics() {
             let Some(path) = item
@@ -293,10 +342,21 @@ impl Workspace {
         if report.diagnostics.is_empty() && report.warnings.is_empty() {
             files.insert(req.owner.0.clone(), Vec::new());
         }
+        let snapshot = response
+            .report
+            .project()
+            .map(|result| result.snapshot_fingerprint);
         // A watcher may supersede a completed check before the next publish.
-        self.publisher
-            .ready
-            .insert(req.owner.clone(), (coverage, files));
+        if matches!(coverage, Coverage::ReportedFiles)
+            && let Some((_, prior, stamp)) = self.publisher.ready.get_mut(&req.owner)
+            && *stamp == snapshot
+        {
+            prior.extend(files);
+        } else {
+            self.publisher
+                .ready
+                .insert(req.owner.clone(), (coverage, files, snapshot));
+        }
         match (coverage, located) {
             (Coverage::Owner, true) => Outcome::Complete,
             _ => Outcome::Partial,
@@ -306,8 +366,8 @@ impl Workspace {
     /// Call on the serial event loop at send time. No queued snapshot can outlive an edit.
     pub fn publish(&mut self, mut send: impl FnMut(Publication)) {
         let revision = self.revision();
-        for (owner, (coverage, files)) in std::mem::take(&mut self.publisher.ready) {
-            self.publisher.replace(owner, coverage, files);
+        for (owner, (coverage, files, snapshot)) in std::mem::take(&mut self.publisher.ready) {
+            self.publisher.replace(owner, coverage, files, snapshot);
         }
         for path in std::mem::take(&mut self.publisher.dirty) {
             let current = self.publisher.merged(&path);
@@ -462,10 +522,10 @@ mod tests {
         let main = || ("main".into(), vec![item(2, "A")]);
         let model = || ("model".into(), vec![item(0, "B")]);
         ws.publisher
-            .replace(owner.clone(), Coverage::Owner, Files::from([main()]));
+            .replace(owner.clone(), Coverage::Owner, Files::from([main()]), None);
         assert_eq!(take(&mut ws), [("main".into(), vec!["A".into()])]);
         ws.publisher
-            .replace(owner.clone(), Coverage::Owner, Files::from([model()]));
+            .replace(owner.clone(), Coverage::Owner, Files::from([model()]), None);
         assert_eq!(
             take(&mut ws),
             [("main".into(), vec![]), ("model".into(), vec!["B".into()])]
@@ -474,10 +534,11 @@ mod tests {
             owner.clone(),
             Coverage::ReportedFiles,
             Files::from([main()]),
+            None,
         );
         assert_eq!(take(&mut ws), [("main".into(), vec!["A".into()])]);
         ws.publisher
-            .replace(owner.clone(), Coverage::ReportedFiles, Files::new());
+            .replace(owner.clone(), Coverage::ReportedFiles, Files::new(), None);
         assert!(take(&mut ws).is_empty());
         let mut session = EditorSession::new();
         for expected in [
@@ -491,7 +552,8 @@ mod tests {
             assert_eq!(ws.finish(&request.run(&mut session)), expected);
             assert!(take(&mut ws).is_empty());
         }
-        ws.publisher.replace(owner, Coverage::Owner, Files::new());
+        ws.publisher
+            .replace(owner, Coverage::Owner, Files::new(), None);
         assert_eq!(
             take(&mut ws),
             [("main".into(), vec![]), ("model".into(), vec![])]
@@ -515,7 +577,8 @@ mod tests {
             if !dest.is_empty() {
                 files.insert(dest.into(), vec![item(0, "E")]);
             }
-            ws.publisher.replace(owner.clone(), Coverage::Owner, files);
+            ws.publisher
+                .replace(owner.clone(), Coverage::Owner, files, None);
             let batch = take(&mut ws);
             let expected = match version {
                 2 => vec![("main".into(), vec!["E".into()])],
@@ -543,17 +606,20 @@ mod tests {
             check.clone(),
             Coverage::Owner,
             file(vec![item(2, "B"), item(0, "Z"), item(2, "A"), note]),
+            None,
         );
         ws.publisher.replace(
             parse.clone(),
             Coverage::ReportedFiles,
             file(vec![item(2, "B")]),
+            None,
         );
         assert_eq!(take(&mut ws)[0].1, ["Z", "A", "B", "B"]);
-        ws.publisher.replace(check, Coverage::Owner, Files::new());
+        ws.publisher
+            .replace(check, Coverage::Owner, Files::new(), None);
         assert_eq!(take(&mut ws)[0].1, ["B"]);
         ws.publisher
-            .replace(parse, Coverage::ReportedFiles, file(vec![]));
+            .replace(parse, Coverage::ReportedFiles, file(vec![]), None);
         assert_eq!(take(&mut ws), [("a".into(), vec![])]);
     }
 

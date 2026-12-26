@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use zil_driver::{OverlayEntry, OverlayInputView};
 
 /// Zero-based line and UTF-16 code units within the line.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -30,6 +31,7 @@ pub struct Document {
     generation: u64,
     version: i32,
     text: String,
+    shared: OnceLock<Arc<str>>,
     starts: Vec<usize>,
 }
 
@@ -42,12 +44,13 @@ fn line_breaks(text: &str) -> impl Iterator<Item = usize> + '_ {
 }
 
 impl Document {
-    fn new(generation: u64, version: i32, text: String) -> Self {
+    pub(crate) fn new(generation: u64, version: i32, text: String) -> Self {
         let starts = std::iter::once(0).chain(line_breaks(&text)).collect();
         Self {
             generation,
             version,
             text,
+            shared: OnceLock::new(),
             starts,
         }
     }
@@ -128,6 +131,7 @@ impl Document {
 
         // Include the preceding line in case the edit joins a CR to a new LF.
         let doc = Arc::make_mut(document);
+        doc.shared.take();
         let first = (range.start.line as usize).saturating_sub(1);
         let after = range.end.line as usize + 1;
         let left = doc.starts[first];
@@ -168,6 +172,26 @@ pub enum DiskChange {
 }
 
 impl ProjectSnapshot {
+    // Share immutable text across entries and revisions until this particular buffer changes.
+    pub(crate) fn view(&self) -> OverlayInputView {
+        let deleted = self
+            .deleted
+            .iter()
+            .map(|p| (p.as_ref().into(), OverlayEntry::Deleted));
+        let open = self.documents.iter().map(|(p, doc)| {
+            let text = doc.shared.get_or_init(|| Arc::from(doc.text()));
+            (
+                p.as_ref().into(),
+                OverlayEntry::text(text.clone(), Some(doc.version())),
+            )
+        });
+        OverlayInputView::with_disk_fallback(self.revision, deleted.chain(open))
+    }
+
+    pub(crate) fn document(&self, path: &str) -> Option<&Arc<Document>> {
+        self.documents.get(path)
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }

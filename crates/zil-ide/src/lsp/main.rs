@@ -37,6 +37,18 @@ fn request(client: &mut Client, state: &mut State, req: Request) -> Response {
             if let Err(e) = client.configure(init.initialization_options.as_ref()) {
                 return fail(ErrorCode::InvalidParams, &e);
             }
+            #[allow(deprecated)]
+            let root = match init.workspace_folders.as_deref() {
+                Some([folder]) => Some(&folder.uri),
+                None | Some([]) => init.root_uri.as_ref(),
+                _ => None,
+            };
+            if let Some(root) = root
+                && let Err(e) = client.load_manifest(root)
+            {
+                client.scheduler.entries = None;
+                return fail(ErrorCode::InvalidParams, &e);
+            }
             client.caps = init
                 .capabilities
                 .text_document
@@ -115,7 +127,7 @@ fn serve(
                 "initialized" if state == State::Initializing => {
                     state = State::Running;
                     let message = if client.scheduler.entries.is_some() {
-                        "ZIL project inputs are unavailable. Only local syntax diagnostics are enabled."
+                        "ZIL checks open project entries with unsaved dependencies."
                     } else {
                         "ZIL checks one standalone buffer. With multiple open documents only local syntax diagnostics are available."
                     };

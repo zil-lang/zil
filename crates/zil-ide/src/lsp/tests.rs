@@ -200,7 +200,7 @@ fn watcher_batch_is_atomic_and_invalidates_only_project_checks() {
     client.notify(open(URI, 1, NAME), &mut sink).unwrap();
     let mut session = EditorSession::new();
     let parse = client.scheduler.dispatch().unwrap();
-    let pending = client.scheduler.workspace.request(&path, Verify).unwrap();
+    let pending = client.scheduler.workspace.request_project(&path).unwrap();
     let token = pending.cancellation();
     let late = pending.run(&mut session);
     let watch = |other| {
@@ -220,7 +220,7 @@ fn watcher_batch_is_atomic_and_invalidates_only_project_checks() {
         client.scheduler.finish(&parse.run(&mut session, false)),
         Outcome::Partial
     );
-    assert_eq!(client.scheduler.wait(), None);
+    assert!(client.scheduler.wait().is_some());
     client.notify(close(URI), &mut sink).unwrap();
     assert!(matches!(
         client.scheduler.workspace.project_snapshot().input(&path),

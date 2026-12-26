@@ -208,7 +208,7 @@ fn project_requests_pin_overlays_while_disk_and_buffer_generations_advance() {
     let entry = ws.snapshot(main).unwrap();
     let empty = ws.project_snapshot();
     assert!(matches!(empty.input(dep), Disk));
-    let outstanding = ws.request(main, Verify).unwrap();
+    let outstanding = ws.request_project(main).unwrap();
     let parse = ws.request(main, Parse).unwrap();
     assert!(parse.project().is_none());
     ws.files_changed(&[]);
@@ -222,7 +222,7 @@ fn project_requests_pin_overlays_while_disk_and_buffer_generations_advance() {
     assert!(!parse.cancellation().is_cancelled());
     assert!(matches!(ws.project_snapshot().input(dep), Deleted));
     ws.open(dep, 1, "未保存😀").unwrap();
-    let req = ws.request(main, Verify).unwrap();
+    let req = ws.request_project(main).unwrap();
     let project = req.project().unwrap();
     assert_eq!(req.revision(), project.revision());
     let Buffer(frozen) = project.input(dep) else {

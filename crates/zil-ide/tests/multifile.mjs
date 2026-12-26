@@ -23,10 +23,10 @@ const mismatch = 'E-TYPE-MISMATCH', parseError = 'E-PARSE-EXPRESSION'
 const latest = (s, file) => s.published.findLast(p => p.file === file)
 const cases = []
 
-async function fallback(entries) {
-  await withServer(exe, disk, async s => {
+async function fallback() {
+  await withServer(exe, {[main]: disk[main], [model]: disk[model]}, async s => {
     s.open(main, 'fn main() -> i32 { false }')
-    if (!entries.length) await s.wait(() => s.jobs.some(j => j.kind === 'verify')
+    await s.wait(() => s.jobs.some(j => j.kind === 'verify')
       && latest(s, main)?.diagnostics[0]?.code === mismatch)
     const start = s.jobs.length
     s.open(model, syntax, 2)
@@ -51,20 +51,34 @@ async function fallback(entries) {
     s.close(model)
     await s.barrier()
     assert.deepEqual(latest(s, model).diagnostics, [])
-    if (entries.length) {
-      s.open(model, good, 2)
-      await s.wait(() => latest(s, model)?.version === 2, 'reopen')
-      assert.deepEqual(latest(s, model).diagnostics, [])
-      s.close(model)
-      await delay(200)
+    await s.wait(() => latest(s, main)?.diagnostics[0]?.code === mismatch, 'restored single-file Verify')
+    cases.push({name: 'standalone restoration', jobs: s.jobs, logs: s.logs})
+  })
+}
+
+async function diskErrors() {
+  await withServer(exe, {...disk, [model]: bad}, async s => {
+    s.open(main, disk[main])
+    async function onDisk(revision) {
+      await s.wait(() => s.jobs.some(j => j.revision === revision && j.kind === 'verify' && j.outcome === 'Complete'))
       await s.barrier()
-      assert(s.jobs.every(j => j.kind === 'parse'))
-      assert(s.logs.length)
-    } else {
-      await s.wait(() => latest(s, main)?.diagnostics[0]?.code === mismatch, 'restored single-file Verify')
+      const p = latest(s, model)
+      assert.equal(p.version, undefined)
+      assert.equal(p.diagnostics[0].code, mismatch)
+      assert.equal(p.diagnostics[0].range.start.character, bad.indexOf('true'))
     }
-    cases.push({name: entries.length ? 'explicit roots only parse' : 'standalone restoration', jobs: s.jobs, logs: s.logs})
-  }, entries)
+    await onDisk(2)
+    s.open(model, good)
+    await s.wait(() => s.jobs.some(j => j.revision === 3 && j.kind === 'verify' && j.status === 'Success'))
+    await s.barrier()
+    assert.deepEqual(latest(s, model).diagnostics, [])
+    s.close(model)
+    await onDisk(4)
+    s.close(main)
+    await s.barrier()
+    assert.deepEqual(latest(s, model).diagnostics, [])
+    cases.push({name: 'manifest entries and unopened disk error', jobs: s.jobs, published: s.published})
+  })
 }
 
 // A clean parse or an old Verify on the unchanged entry is insufficient.
@@ -114,7 +128,7 @@ async function project(entries, missing = false) {
   }
   await withServer(exe, initial, async s => {
     const docs = new Map()
-    let revision = 0
+    let revision = 1 // Initial project configuration.
     function open(file, text) {
       s.open(file, text)
       docs.set(file, {text, version: 1})
@@ -137,7 +151,7 @@ async function project(entries, missing = false) {
       // A separate process starts from the same disk fixtures plus the current unsaved buffers.
       const cold = await withServer(exe, files, async fresh => {
         for (const [file, doc] of docs) fresh.open(file, doc.text, doc.version)
-        return inspect(fresh, docs, docs.size, entries, expected, missing)
+        return inspect(fresh, docs, docs.size + 1, entries, expected, missing)
       }, entries)
       assert.deepEqual(current, cold)
       cases.push({name, revision, current, cold})
@@ -189,12 +203,12 @@ async function project(entries, missing = false) {
 let error
 try {
   if (mode) {
-    await fallback([])
-    await fallback([main])
+    await fallback()
   } else {
     await project([main])
     await project([main, other])
     await project([main], true)
+    await diskErrors()
   }
 } catch (e) {
   error = e.stack

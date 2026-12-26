@@ -1,9 +1,9 @@
-use crate::{Document, EditorSession, Position};
+use crate::{Document, EditorSession, Position, ProjectSnapshot};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 use zil_base::{Diagnostic, FileId, ModuleId, SourceUnit, Span};
-use zil_driver::{CompileOptions, CompileReport, Stage};
+use zil_driver::{CompileOptions, CompileReport, DiagnosticReport, SourceOrigin, Stage};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum CheckKind {
@@ -71,7 +71,12 @@ impl EditorDiagnostic {
 /// Keeps the exact input alive, even when a newer buffer is already open.
 pub struct DocumentReport {
     inputs: BTreeMap<FileId, Arc<Document>>,
-    compiler: CompileReport,
+    compiler: Report,
+}
+
+enum Report {
+    Single(CompileReport),
+    Project(DiagnosticReport),
 }
 
 impl DocumentReport {
@@ -86,23 +91,89 @@ impl DocumentReport {
                 (compiler.source_files.get(&id)?.as_str() == path).then_some((id, doc))
             })
             .collect();
-        Self { compiler, inputs }
+        Self {
+            compiler: Report::Single(compiler),
+            inputs,
+        }
+    }
+
+    fn from_project(result: DiagnosticReport, snapshot: &ProjectSnapshot) -> Self {
+        let mut inputs = BTreeMap::new();
+        for d in result.diagnostics().iter().chain(result.warnings()) {
+            for span in d
+                .span
+                .into_iter()
+                .chain(d.related.iter().filter_map(|r| r.span))
+            {
+                let Some(src) = result.source(span.file) else {
+                    continue;
+                };
+                if inputs.contains_key(&span.file)
+                    || result.report.source_files.get(&span.file) != Some(&src.display_path)
+                {
+                    continue;
+                }
+                let doc = match src.origin {
+                    SourceOrigin::Overlay => {
+                        let Some(doc) = snapshot.document(&src.display_path) else {
+                            continue;
+                        };
+                        if Some(doc.version()) != src.version || doc.text() != &*src.text {
+                            continue;
+                        }
+                        doc.clone()
+                    }
+                    SourceOrigin::Disk if snapshot.document(&src.display_path).is_none() => {
+                        Arc::new(Document::new(0, 0, src.text.to_string()))
+                    }
+                    _ => continue,
+                };
+                inputs.insert(span.file, doc);
+            }
+        }
+        Self {
+            compiler: Report::Project(result),
+            inputs,
+        }
+    }
+
+    pub fn project(&self) -> Option<&DiagnosticReport> {
+        match &self.compiler {
+            Report::Project(result) => Some(result),
+            Report::Single(_) => None,
+        }
     }
 
     pub fn compiler(&self) -> &CompileReport {
-        &self.compiler
+        match &self.compiler {
+            Report::Project(result) => &result.report,
+            Report::Single(report) => report,
+        }
     }
 
     pub fn diagnostics(&self) -> impl Iterator<Item = EditorDiagnostic> {
-        self.compiler
+        let report = self.compiler();
+        report
             .diagnostics
             .iter()
-            .chain(&self.compiler.warnings)
-            .map(|d| EditorDiagnostic::project(d, &self.compiler.source_files, &self.inputs))
+            .chain(&report.warnings)
+            .map(|d| EditorDiagnostic::project(d, &report.source_files, &self.inputs))
     }
 }
 
 impl EditorSession {
+    pub(crate) fn check_project(
+        &mut self,
+        entry: &str,
+        project: &ProjectSnapshot,
+        options: &CompileOptions,
+    ) -> DocumentReport {
+        let result = self
+            .compiler
+            .diagnose(std::path::Path::new(entry), &project.view(), options);
+        DocumentReport::from_project(result, project)
+    }
+
     /// Single in-memory entry. Parsing stops before import discovery and verification.
     pub fn check_document(
         &mut self,
