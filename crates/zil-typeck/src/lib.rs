@@ -40,8 +40,10 @@ pub use formal_interface::{
     verify_formal_interface,
 };
 pub use incremental::{
-    IncrementalBaseline, ModuleDepRecord, compute_module_dep_records,
-    compute_module_dep_records_with_coherence, compute_reusable_modules,
+    IncrementalBaseline, ModuleDepRecord, ModuleExportFpCache, ProgramSuspendSummaries,
+    compute_module_dep_records, compute_module_dep_records_cached,
+    compute_module_dep_records_with_coherence,
+    compute_module_dep_records_with_coherence_and_suspend, compute_reusable_modules,
     module_export_signature_fp,
 };
 pub use observed::{
@@ -51,6 +53,7 @@ pub use observed::{
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use zil_base::{Diagnostic, FileId, ModuleId, SourceUnit, Span};
 use zil_ir::body::{FloatTy, FnId, FunctionCertificate, IntTy, Module, SourceMap};
 use zil_syntax::ast;
@@ -191,12 +194,18 @@ pub fn lower_program_with_observed(
     limits: Limits,
     ct: Option<&mut dyn ConstEvaluator>,
     baseline: Option<IncrementalBaseline<'_>>,
-    observed: Option<ObservedContext<'_>>,
+    mut observed: Option<ObservedContext<'_>>,
 ) -> Result<Lowered, Vec<Diagnostic>> {
     let any_formal = modules.iter().any(|m| m.ast.has_formal_or_ghost);
     let owned_stripped: Vec<Option<ast::Module>>;
     let stripped_inputs: Vec<ModuleInput<'_>>;
     let modules: &[ModuleInput<'_>] = if any_formal {
+        // `ModuleSuspendSummary` is keyed by `*const ast::Function`; stripping
+        // formal/ghost items allocates fresh `ast::Module` nodes, so discard any
+        // precomputed summaries built on unstripped AST pointers.
+        if let Some(ref mut ctx) = observed {
+            ctx.suspend_summaries = None;
+        }
         owned_stripped = modules
             .iter()
             .map(|m| {
@@ -379,7 +388,14 @@ fn build_fresh_observed_baseline(
     obs_ctx: &ObservedContext<'_>,
 ) -> ObservedBaseline {
     let curr = observed::build_current_observed_program(modules, items, obs_ctx);
-    let susp_summaries = suspend_summary::compute_program_suspend_summaries(modules);
+    let owned_susp_summaries;
+    let susp_summaries: &[suspend_summary::ModuleSuspendSummary] =
+        if let Some(precomputed) = obs_ctx.suspend_summaries {
+            &precomputed.0
+        } else {
+            owned_susp_summaries = suspend_summary::compute_program_suspend_summaries(modules);
+            &owned_susp_summaries
+        };
     let thir_uncond_susp =
         infer::finalize::compute_thir_unconditional_dyn_suspend(items, types, thir);
     let fn_uncond_susp: Vec<bool> = items
@@ -407,14 +423,13 @@ fn build_fresh_observed_baseline(
         items,
         types,
         thir,
-        &susp_summaries,
+        susp_summaries,
         &fn_uncond_susp,
         &cl_may_susp,
         &target_fidxs,
     );
-    let body_effects_map =
-        observed::compute_body_effect_summaries(module, &target_fn_ids, &HashMap::new());
-    let dep_index = observed::ResolvedFnDepIndex::build(items, &curr, root_fn_ids);
+    let body_effects_map = observed::compute_body_effect_summaries(module, &target_fn_ids, &[]);
+    let mut dep_index: Option<observed::ResolvedFnDepIndex<'_>> = None;
 
     let mut fns = std::collections::BTreeMap::new();
     for (i, id_opt) in root_fn_ids.iter().enumerate() {
@@ -445,27 +460,34 @@ fn build_fresh_observed_baseline(
             &domain_deps,
             &body_effects,
         );
-        let (resolved_fn_deps, edges_complete) =
-            observed::extract_resolved_fn_deps(i, fn_id, module, items, &curr, &dep_index);
+        let (resolved_fn_deps, edges_complete) = observed::extract_resolved_fn_deps(
+            i,
+            fn_id,
+            module,
+            items,
+            &curr,
+            root_fn_ids,
+            &mut dep_index,
+        );
         fns.insert(
-            fdecl.name.clone(),
-            FnObservedRecord {
-                module_path: meta.module_path.clone(),
-                bare_name: meta.bare_name.clone(),
+            Arc::from(fdecl.name.as_str()),
+            Arc::new(FnObservedRecord {
+                module_path: meta.module_path.to_string(),
+                bare_name: meta.bare_name.to_string(),
                 public: meta.public,
                 is_top_level: meta.is_top_level,
                 is_generic_or_ct_or_inline: meta.is_generic_or_ct_or_inline,
                 runtime_ast_fp: meta.runtime_ast_fp,
-                spans: meta.spans.clone(),
+                spans: Arc::clone(&meta.spans),
                 sig_fp,
                 effect_fp,
                 may_suspend: may_susp,
-                deps: meta.deps.clone(),
+                deps: Arc::clone(&meta.deps),
                 resolved_fn_deps,
                 edges_complete,
                 domain_summary: domain_analysis.summary_for_fn(i),
-                body_effects,
-            },
+                body_effects: Arc::new(body_effects),
+            }),
         );
     }
 
@@ -491,8 +513,21 @@ fn lower_program_with_observed_baseline(
 ) -> Result<Lowered, Vec<Diagnostic>> {
     let mut diags = Vec::new();
     let curr_obs = observed::build_current_observed_program(modules, &items, obs_ctx);
-    let mut plan = observed::plan_observed_reuse(&items, &is_ct_flags, &curr_obs, prev_obs);
-    let susp_summaries = suspend_summary::compute_program_suspend_summaries(modules);
+    let prev_fn_recs: Vec<Option<&Arc<FnObservedRecord>>> = items
+        .fns
+        .iter()
+        .map(|f| prev_obs.fns.get(f.name.as_str()))
+        .collect();
+    let mut plan =
+        observed::plan_observed_reuse(&items, &is_ct_flags, &curr_obs, prev_obs, &prev_fn_recs);
+    let owned_susp_summaries;
+    let susp_summaries: &[suspend_summary::ModuleSuspendSummary] =
+        if let Some(precomputed) = obs_ctx.suspend_summaries {
+            &precomputed.0
+        } else {
+            owned_susp_summaries = suspend_summary::compute_program_suspend_summaries(modules);
+            &owned_susp_summaries
+        };
     let prev_idx =
         incremental::PrevModuleIndex::new(base.prev_module, base.prev_source_map, base.prev_cert);
 
@@ -502,13 +537,15 @@ fn lower_program_with_observed_baseline(
     let mut pre_mono = build::Mono::new(&items, &mut types, &empty_thir, &mut diags, limits, None);
     pre_mono.lower_foreigns();
     let mut pre = incremental::pre_register_non_generic_items(&mut pre_mono, &is_ct_flags);
-    let dep_index = observed::ResolvedFnDepIndex::build(&items, &curr_obs, &pre.root_fn_ids);
+    let mut dep_index: Option<observed::ResolvedFnDepIndex<'_>> = None;
 
     let fn_count = items.fns.len();
     let mut reused = vec![false; fn_count];
     let mut lowered_dirty = vec![false; fn_count];
     let mut seeded_fn_susp = vec![false; fn_count];
     let mut phase_a_demoted: Vec<usize> = Vec::new();
+    let mut clean_closure_demoted = vec![false; fn_count];
+    let mut non_clean_phase_a_demoted = false;
     let mut reused_certs: Vec<Option<FunctionCertificate>> =
         vec![None; pre_mono.module.functions.len()];
     let mut reused_fns = 0usize;
@@ -523,6 +560,7 @@ fn lower_program_with_observed_baseline(
         };
         total_root_fns += 1;
         let is_imm = matches!(plan.status[i], observed::FnReuseStatus::ReuseImmediate(_));
+        let is_clean_closure_imm = plan.clean_closure[i];
         if is_imm {
             eligible_roots += 1;
             if prev_idx.has_unique_candidate(&f.name) {
@@ -550,7 +588,7 @@ fn lower_program_with_observed_baseline(
                 }
                 let func = &pre_mono.module.functions[curr_fn_id.index()];
                 if incremental::body_contains_suspend(&func.body)
-                    || prev_obs.fns.get(&f.name).is_some_and(|r| r.may_suspend)
+                    || prev_fn_recs[i].is_some_and(|r| r.may_suspend)
                 {
                     seeded_fn_susp[i] = true;
                 }
@@ -558,34 +596,46 @@ fn lower_program_with_observed_baseline(
                 // Fail-closed rollback: demote to Dirty!
                 plan.status[i] = observed::FnReuseStatus::Dirty;
                 phase_a_demoted.push(i);
+                if is_clean_closure_imm && prev_fn_recs[i].is_some() {
+                    clean_closure_demoted[i] = true;
+                } else {
+                    non_clean_phase_a_demoted = true;
+                }
             }
         }
     }
 
-    incremental::close_reused_fn_suspends(
-        &pre_mono.module,
-        &pre.root_fn_ids,
-        &reused,
-        &mut seeded_fn_susp,
-    );
+    if seeded_fn_susp.iter().any(|&s| s) {
+        incremental::close_reused_fn_suspends(
+            &pre_mono.module,
+            &pre.root_fn_ids,
+            &reused,
+            &mut seeded_fn_susp,
+        );
+    }
     let mut pre_parts = pre_mono.into_pre_parts();
     if !diags.is_empty() {
         return Err(diags);
     }
 
     // Pre-seed baseline `BodyDomainSummary` and `BodyEffectSummary` ONLY for
-    // already-settled Phase-A reused roots (`reused[i]`). `TentativeReuse` nodes
-    // must NOT be trusted until their own SCC level settles without invalidation.
-    let mut seeded_domain_summaries: Vec<Option<domain_borrow_deps::BodyDomainSummary>> =
+    // already-settled Phase-A reused roots and unmodified clean-closure roots whose
+    // IR could not be directly remapped (`clean_closure_demoted`). `TentativeReuse`
+    // nodes must NOT be trusted until their own SCC level settles without invalidation.
+    let mut seeded_domain_summaries: Vec<Option<Arc<domain_borrow_deps::BodyDomainSummary>>> =
         vec![None; fn_count];
-    let mut seeded_body_effects: HashMap<FnId, BodyEffectSummary> = HashMap::new();
-    for (i, fdecl) in items.fns.iter().enumerate() {
-        if reused[i]
-            && let Some(prev_rec) = prev_obs.fns.get(&fdecl.name)
+    let mut seeded_body_effects: Vec<Option<Arc<BodyEffectSummary>>> =
+        vec![None; pre_parts.module.functions.len()];
+    for i in 0..fn_count {
+        if (reused[i] || clean_closure_demoted[i])
+            && let Some(prev_rec) = prev_fn_recs[i]
         {
             seeded_domain_summaries[i] = prev_rec.domain_summary.clone();
-            if let Some(fid) = pre.root_fn_ids[i] {
-                seeded_body_effects.insert(fid, prev_rec.body_effects.clone());
+            seeded_fn_susp[i] |= prev_rec.may_suspend;
+            if let Some(fid) = pre.root_fn_ids[i]
+                && let Some(slot) = seeded_body_effects.get_mut(fid.index())
+            {
+                *slot = Some(Arc::clone(&prev_rec.body_effects));
             }
         }
     }
@@ -638,17 +688,18 @@ fn lower_program_with_observed_baseline(
 
     let mut inferred_generic_mods: HashSet<usize> = HashSet::new();
     let mut scc_dirty = plan.scc_initially_dirty.clone();
-    if !phase_a_demoted.is_empty() {
-        // Fail closed if any `ReuseImmediate` root failed Phase A remapping.
+    if non_clean_phase_a_demoted {
+        // Fail closed if any span-remapped `ReuseImmediate` root failed Phase A remapping.
         scc_dirty.fill(true);
     }
     let mut settled_tentative = vec![false; fn_count];
-    let mut wave_computed_records: HashMap<usize, FnObservedRecord> = HashMap::new();
+    let mut wave_computed_records: Vec<Option<Arc<FnObservedRecord>>> = vec![None; fn_count];
+    let mut deferred_dirty: Vec<usize> = Vec::new();
     let mut total_phase_c_reinferred = 0usize;
     let mut total_rebuilt_instances = 0usize;
     let mut total_missing_maps = 0usize;
 
-    for level_sccs in &plan.scc_levels {
+    for (level_idx, level_sccs) in plan.scc_levels.iter().enumerate() {
         // Settle all surviving `!scc_dirty` tentative SCCs at this level first:
         // every producer SCC strictly below this level has already finalized with
         // unchanged `(sig_fp, effect_fp)`, so their baseline summaries are exact.
@@ -658,13 +709,15 @@ fn lower_program_with_observed_baseline(
                     if matches!(
                         plan.status[member],
                         observed::FnReuseStatus::TentativeReuse(_)
-                    ) && let Some(prev_rec) = prev_obs.fns.get(&items.fns[member].name)
+                    ) && let Some(prev_rec) = prev_fn_recs[member]
                     {
                         settled_tentative[member] = true;
                         seeded_domain_summaries[member] = prev_rec.domain_summary.clone();
                         seeded_fn_susp[member] = prev_rec.may_suspend;
-                        if let Some(mfid) = pre.root_fn_ids[member] {
-                            seeded_body_effects.insert(mfid, prev_rec.body_effects.clone());
+                        if let Some(mfid) = pre.root_fn_ids[member]
+                            && let Some(slot) = seeded_body_effects.get_mut(mfid.index())
+                        {
+                            *slot = Some(Arc::clone(&prev_rec.body_effects));
                         }
                     }
                 }
@@ -690,8 +743,10 @@ fn lower_program_with_observed_baseline(
                     plan.status[member] = observed::FnReuseStatus::Dirty;
                     seeded_domain_summaries[member] = None;
                     seeded_fn_susp[member] = false;
-                    if let Some(mfid) = pre.root_fn_ids[member] {
-                        seeded_body_effects.remove(&mfid);
+                    if let Some(mfid) = pre.root_fn_ids[member]
+                        && let Some(slot) = seeded_body_effects.get_mut(mfid.index())
+                    {
+                        *slot = None;
                     }
                 }
                 wave_dirty.push(member);
@@ -701,10 +756,10 @@ fn lower_program_with_observed_baseline(
         wave_dirty.dedup();
 
         // Functions whose `seeded_fn_susp` is known exact during this level:
-        // ONLY Phase-A reused roots and already-settled tentative roots (never
-        // unsettled higher-level `TentativeReuse` nodes whose producers may still flip).
+        // ONLY Phase-A reused/clean-closure roots and already-settled tentative roots
+        // (never unsettled higher-level `TentativeReuse` nodes whose producers may flip).
         let known_susp_mask: Vec<bool> = (0..fn_count)
-            .map(|k| reused[k] || settled_tentative[k])
+            .map(|k| reused[k] || clean_closure_demoted[k] || settled_tentative[k])
             .collect();
 
         // Infer generic templates in modules transitively imported by this level's dirty fns.
@@ -775,6 +830,23 @@ fn lower_program_with_observed_baseline(
         }
         if !diags.is_empty() {
             return Err(diags);
+        }
+
+        // Fast path: if no unsettled `TentativeReuse` SCCs exist in any strictly higher
+        // level, no consumer can be early-cut-off by this wave. Defer lowering to the
+        // single Phase D `final_mono` pass and compute exact observed records once after
+        // final lowering, eliminating redundant intermediate `Mono` & fixed-point passes.
+        let has_higher_tentative = plan.scc_levels[level_idx + 1..].iter().any(|lvl| {
+            lvl.iter().any(|&cid| {
+                !scc_dirty[cid]
+                    && plan.scc_members[cid].iter().any(|&m| {
+                        matches!(plan.status[m], observed::FnReuseStatus::TentativeReuse(_))
+                    })
+            })
+        });
+        if !has_higher_tentative {
+            deferred_dirty.extend(wave_dirty.iter().copied());
+            continue;
         }
 
         // Lower ONLY this level's dirty root functions (without final cancel pruning yet).
@@ -864,7 +936,7 @@ fn lower_program_with_observed_baseline(
                 &items,
                 &types,
                 &thir,
-                &susp_summaries,
+                susp_summaries,
                 &fn_uncond_susp,
                 &cl_may_susp,
                 &wave_fidxs,
@@ -907,15 +979,19 @@ fn lower_program_with_observed_baseline(
                 &body_effects,
             );
             let domain_summary = domain_analysis.summary_for_fn(i);
+            let body_effects_arc = Arc::new(body_effects);
             seeded_domain_summaries[i] = domain_summary.clone();
-            seeded_body_effects.insert(fn_id, body_effects.clone());
+            if fn_id.index() >= seeded_body_effects.len() {
+                seeded_body_effects.resize(fn_id.index() + 1, None);
+            }
+            seeded_body_effects[fn_id.index()] = Some(Arc::clone(&body_effects_arc));
             seeded_fn_susp[i] = may_susp;
 
-            let changed = match prev_obs.fns.get(&fdecl.name) {
+            let changed = match prev_fn_recs[i] {
                 Some(prev_rec) => {
                     prev_rec.sig_fp != sig_fp
                         || prev_rec.effect_fp != effect_fp
-                        || body_effects.has_unmodeled_effect
+                        || body_effects_arc.has_unmodeled_effect
                 }
                 None => true,
             };
@@ -929,28 +1005,26 @@ fn lower_program_with_observed_baseline(
                 &pre_parts.module,
                 &items,
                 &curr_obs,
-                &dep_index,
+                &pre.root_fn_ids,
+                &mut dep_index,
             );
-            wave_computed_records.insert(
-                i,
-                FnObservedRecord {
-                    module_path: meta.module_path.clone(),
-                    bare_name: meta.bare_name.clone(),
-                    public: meta.public,
-                    is_top_level: meta.is_top_level,
-                    is_generic_or_ct_or_inline: meta.is_generic_or_ct_or_inline,
-                    runtime_ast_fp: meta.runtime_ast_fp,
-                    spans: meta.spans.clone(),
-                    sig_fp,
-                    effect_fp,
-                    may_suspend: may_susp,
-                    deps: meta.deps.clone(),
-                    resolved_fn_deps,
-                    edges_complete,
-                    domain_summary,
-                    body_effects,
-                },
-            );
+            wave_computed_records[i] = Some(Arc::new(FnObservedRecord {
+                module_path: meta.module_path.to_string(),
+                bare_name: meta.bare_name.to_string(),
+                public: meta.public,
+                is_top_level: meta.is_top_level,
+                is_generic_or_ct_or_inline: meta.is_generic_or_ct_or_inline,
+                runtime_ast_fp: meta.runtime_ast_fp,
+                spans: Arc::clone(&meta.spans),
+                sig_fp,
+                effect_fp,
+                may_suspend: may_susp,
+                deps: Arc::clone(&meta.deps),
+                resolved_fn_deps,
+                edges_complete,
+                domain_summary,
+                body_effects: body_effects_arc,
+            }));
         }
 
         for &cid in &wave_sccs {
@@ -968,12 +1042,18 @@ fn lower_program_with_observed_baseline(
     // Phase C: Commit all surviving `TentativeReuse` functions via transactional remapping!
     // Any function whose remapping fails rolls back cleanly and is freshly inferred + lowered.
     let mut fallback_dirty: Vec<usize> = phase_a_demoted;
-    {
+    fallback_dirty.extend(deferred_dirty);
+    let has_tentative_to_commit = plan
+        .status
+        .iter()
+        .any(|s| matches!(s, observed::FnReuseStatus::TentativeReuse(_)));
+    if has_tentative_to_commit {
+        let mut empty_commit_thir: [Option<Rc<thir::ThirFn>>; 0] = [];
         let mut commit_mono = build::Mono::resume_from_pre_parts(
             pre_parts,
             &items,
             &mut types,
-            &mut thir,
+            &mut empty_commit_thir,
             seeded_fn_susp.clone(),
             reused.clone(),
             &mut diags,
@@ -1019,24 +1099,30 @@ fn lower_program_with_observed_baseline(
                     plan.status[i] = observed::FnReuseStatus::Dirty;
                     seeded_domain_summaries[i] = None;
                     seeded_fn_susp[i] = false;
-                    seeded_body_effects.remove(&curr_fn_id);
+                    if let Some(slot) = seeded_body_effects.get_mut(curr_fn_id.index()) {
+                        *slot = None;
+                    }
                     fallback_dirty.push(i);
                 }
             }
         }
-        incremental::close_reused_fn_suspends(
-            &commit_mono.module,
-            &pre.root_fn_ids,
-            &reused,
-            &mut seeded_fn_susp,
-        );
+        if seeded_fn_susp.iter().any(|&s| s)
+            || commit_mono.module.functions.len() > pre.root_fn_ids.len()
+        {
+            incremental::close_reused_fn_suspends(
+                &commit_mono.module,
+                &pre.root_fn_ids,
+                &reused,
+                &mut seeded_fn_susp,
+            );
+        }
         pre_parts = commit_mono.into_pre_parts();
     }
     if !diags.is_empty() {
         return Err(diags);
     }
 
-    // Infer any rare fallback-rolled-back functions before final lowering.
+    // Infer any fallback-rolled-back functions before final lowering.
     for &i in &fallback_dirty {
         if !is_ct_flags[i] && thir[i].is_none() {
             let ct_ref: Option<&mut dyn ConstEvaluator> = match &mut ct {
@@ -1080,12 +1166,25 @@ fn lower_program_with_observed_baseline(
         .filter(|&(i, &was_reused)| was_reused && thir[i].is_some())
         .count();
 
-    // Phase D: Enqueue any fallback dirty roots, drain queues, and run whole-module cancel pruning.
+    // Phase D: Enqueue any deferred or fallback dirty roots, drain queues, and run
+    // whole-module cancel pruning. When no lowering work remains, pass an empty
+    // THIR slice so `resume_from_pre_parts` skips redundant suspend pre-analysis.
+    let phase_d_has_work = pre_parts.has_pending_work()
+        || fallback_dirty.iter().any(|&i| {
+            let f = &items.fns[i];
+            f.generics.is_empty() && !is_ct_flags[i] && !lowered_dirty[i]
+        });
+    let mut empty_final_thir: [Option<Rc<thir::ThirFn>>; 0] = [];
+    let final_thir: &mut [Option<Rc<thir::ThirFn>>] = if phase_d_has_work {
+        &mut thir
+    } else {
+        &mut empty_final_thir
+    };
     let mut final_mono = build::Mono::resume_from_pre_parts(
         pre_parts,
         &items,
         &mut types,
-        &mut thir,
+        final_thir,
         seeded_fn_susp.clone(),
         reused.clone(),
         &mut diags,
@@ -1093,11 +1192,20 @@ fn lower_program_with_observed_baseline(
         ct,
     );
     for &i in &fallback_dirty {
-        if let Some(id) = pre.root_fn_ids[i]
-            && !lowered_dirty[i]
-        {
+        let f = &items.fns[i];
+        if !f.generics.is_empty() || is_ct_flags[i] || lowered_dirty[i] {
+            continue;
+        }
+        if let Some(id) = pre.root_fn_ids[i] {
             final_mono.enqueue_registered_root(thir::FnRef(i as u32), id);
             lowered_dirty[i] = true;
+        } else if let Some(id) = final_mono.instance(thir::FnRef(i as u32), Vec::new(), f.ast.span)
+        {
+            total_root_fns += 1;
+            lowered_dirty[i] = true;
+            if f.role == items::FnRoleSpec::Normal {
+                pre.roots.push((f.name.clone(), id));
+            }
         }
     }
     final_mono.run();
@@ -1138,15 +1246,17 @@ fn lower_program_with_observed_baseline(
         }
     }
 
-    // Compute exact domain + body effect summaries for any rare Phase D fallback roots.
+    // Compute exact domain + body effect summaries ONLY for genuinely dirty roots
+    // lowered in Phase D (skipping unmodified clean-closure roots whose exact
+    // observed summaries are already valid in `prev_obs.fns`).
     let fallback_roots: Vec<(usize, FnId)> = pre
         .root_fn_ids
         .iter()
         .enumerate()
         .filter_map(|(i, id_opt)| {
             let fn_id = (*id_opt)?;
-            if !wave_computed_records.contains_key(&i)
-                && !(reused[i] && prev_obs.fns.contains_key(&items.fns[i].name))
+            if wave_computed_records[i].is_none()
+                && !((reused[i] || clean_closure_demoted[i]) && prev_fn_recs[i].is_some())
                 && thir[i].is_some()
                 && module.functions.get(fn_id.index()).is_some()
             {
@@ -1193,7 +1303,7 @@ fn lower_program_with_observed_baseline(
                     &items,
                     &types,
                     &thir,
-                    &susp_summaries,
+                    susp_summaries,
                     &fn_uncond_susp,
                     &cl_may_susp,
                     &fb_fidxs,
@@ -1211,31 +1321,62 @@ fn lower_program_with_observed_baseline(
             (None, None, None, HashMap::new())
         };
 
-    // Assemble the next `ObservedBaseline` incrementally in O(dirty + reused_meta):
-    // reused functions retain their verified `sig_fp`, `effect_fp`, `domain_summary`, and
-    // `body_effects`, refreshing only `spans` (in case a sibling/comment shifted offsets).
-    let mut next_fns = std::collections::BTreeMap::new();
+    // Assemble the next `ObservedBaseline` incrementally. When the unique root
+    // function name set is identical to `prev_obs.fns` (pigeonhole check via
+    // `pre.root_by_name`) and every root produces a record, clone `prev_obs.fns`
+    // (zero `String` heap allocations via `Arc<str>` keys) and patch ONLY changed
+    // or span-refreshed entries in O(dirty).
+    let can_patch_prev_fns = pre.root_by_name.len() == prev_obs.fns.len()
+        && pre.root_by_name.values().all(Option::is_some)
+        && pre.root_fn_ids.iter().enumerate().all(|(i, id_opt)| {
+            let Some(fn_id) = *id_opt else {
+                return true;
+            };
+            prev_fn_recs[i].is_some()
+                && (wave_computed_records[i].is_some()
+                    || reused[i]
+                    || clean_closure_demoted[i]
+                    || (fb_domain_analysis.is_some()
+                        && thir[i].is_some()
+                        && module.functions.get(fn_id.index()).is_some()))
+        });
+
+    let mut next_fns = if can_patch_prev_fns {
+        prev_obs.fns.clone()
+    } else {
+        std::collections::BTreeMap::new()
+    };
+
     for (i, id_opt) in pre.root_fn_ids.iter().enumerate() {
         let Some(fn_id) = *id_opt else {
             continue;
         };
         let fdecl = &items.fns[i];
         let meta = &curr_obs.fn_meta[i];
-        if let Some(rec) = wave_computed_records.remove(&i) {
-            next_fns.insert(fdecl.name.clone(), rec);
-        } else if reused[i]
-            && let Some(prev_rec) = prev_obs.fns.get(&fdecl.name)
+        if let Some(rec) = wave_computed_records[i].take() {
+            next_fns.insert(Arc::from(fdecl.name.as_str()), rec);
+        } else if (reused[i] || clean_closure_demoted[i])
+            && let Some(prev_rec) = prev_fn_recs[i]
         {
-            let mut updated = prev_rec.clone();
-            updated.spans = meta.spans.clone();
-            updated.deps = meta.deps.clone();
-            updated.runtime_ast_fp = meta.runtime_ast_fp;
-            next_fns.insert(fdecl.name.clone(), updated);
+            if Arc::ptr_eq(&prev_rec.spans, &meta.spans)
+                && Arc::ptr_eq(&prev_rec.deps, &meta.deps)
+                && prev_rec.runtime_ast_fp == meta.runtime_ast_fp
+            {
+                if !can_patch_prev_fns {
+                    next_fns.insert(Arc::from(fdecl.name.as_str()), Arc::clone(prev_rec));
+                }
+            } else {
+                let mut updated = (**prev_rec).clone();
+                updated.spans = Arc::clone(&meta.spans);
+                updated.deps = Arc::clone(&meta.deps);
+                updated.runtime_ast_fp = meta.runtime_ast_fp;
+                next_fns.insert(Arc::from(fdecl.name.as_str()), Arc::new(updated));
+            }
         } else if let Some(ref domain_analysis) = fb_domain_analysis
             && thir[i].is_some()
             && let Some(ir_fn) = module.functions.get(fn_id.index())
         {
-            // Fallback dirty fn lowered in Phase D: compute exact record with full domain analysis.
+            // Fallback or deferred dirty fn lowered in Phase D: compute exact record with full domain analysis.
             let body_effects = fb_body_effects.get(&fn_id).cloned().unwrap_or_default();
             let mod_susp = &susp_summaries[fdecl.module.0 as usize];
             let may_susp = fb_fn_may_susp
@@ -1262,27 +1403,33 @@ fn lower_program_with_observed_baseline(
                 &body_effects,
             );
             let (resolved_fn_deps, edges_complete) = observed::extract_resolved_fn_deps(
-                i, fn_id, &module, &items, &curr_obs, &dep_index,
+                i,
+                fn_id,
+                &module,
+                &items,
+                &curr_obs,
+                &pre.root_fn_ids,
+                &mut dep_index,
             );
             next_fns.insert(
-                fdecl.name.clone(),
-                FnObservedRecord {
-                    module_path: meta.module_path.clone(),
-                    bare_name: meta.bare_name.clone(),
+                Arc::from(fdecl.name.as_str()),
+                Arc::new(FnObservedRecord {
+                    module_path: meta.module_path.to_string(),
+                    bare_name: meta.bare_name.to_string(),
                     public: meta.public,
                     is_top_level: meta.is_top_level,
                     is_generic_or_ct_or_inline: meta.is_generic_or_ct_or_inline,
                     runtime_ast_fp: meta.runtime_ast_fp,
-                    spans: meta.spans.clone(),
+                    spans: Arc::clone(&meta.spans),
                     sig_fp,
                     effect_fp,
                     may_suspend: may_susp,
-                    deps: meta.deps.clone(),
+                    deps: Arc::clone(&meta.deps),
                     resolved_fn_deps,
                     edges_complete,
                     domain_summary: domain_analysis.summary_for_fn(i),
-                    body_effects,
-                },
+                    body_effects: Arc::new(body_effects),
+                }),
             );
         }
         // Fail-closed: if a fallback root had no THIR, omit it from `next_fns` so

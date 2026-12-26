@@ -527,6 +527,30 @@ impl ParseCacheKey {
 
 type ParseCacheEntry = Result<(Arc<zil_syntax::ast::Module>, Vec<Diagnostic>), Vec<Diagnostic>>;
 
+const MAX_PENDING_GRAPH_OPS: usize = 64;
+
+enum PendingGraphOp {
+    Sync {
+        scope_key: Fingerprint,
+        snapshot_key: Fingerprint,
+        prev: Option<Arc<zil_typeck::ObservedBaseline>>,
+        curr: Arc<zil_typeck::ObservedBaseline>,
+    },
+}
+
+fn apply_pending_graph_op(graph: &mut zil_db::ObservedGraph<Fingerprint>, op: &PendingGraphOp) {
+    match op {
+        PendingGraphOp::Sync {
+            scope_key,
+            snapshot_key,
+            prev,
+            curr,
+        } => {
+            sync_observed_graph(graph, *scope_key, *snapshot_key, prev.as_deref(), curr);
+        }
+    }
+}
+
 /// Bounded in-memory session caching parse snapshots (keyed by source content,
 /// `FileId`, `ModuleId`, and all parser limits) and trusted-local semantic /
 /// certificate candidates. Fresh verification (`verify_ct_original_definitions`,
@@ -537,7 +561,11 @@ pub struct CompilationSession {
     parse_order: VecDeque<ParseCacheKey>,
     semantic_snapshots: VecDeque<SemanticSnapshot>,
     fn_cert_cache: RwLock<HashMap<CertCacheKey, zil_ir::body::FunctionCertificate>>,
-    observed_graph: zil_db::ObservedGraph<Fingerprint>,
+    module_export_fp_cache: zil_typeck::ModuleExportFpCache,
+    observed_graph_base: zil_db::ObservedGraph<Fingerprint>,
+    observed_graph_pending: Vec<PendingGraphOp>,
+    observed_graph_cache: std::sync::OnceLock<zil_db::ObservedGraph<Fingerprint>>,
+    observed_graph_bound: Option<Fingerprint>,
     /// `(inc_scope_key, baseline)` currently reflected by `observed_graph`.
     last_published_baseline: Option<(Fingerprint, Arc<zil_typeck::ObservedBaseline>)>,
     /// Optional Layer-2 in-memory incremental proof cache; NEVER touched by
@@ -564,7 +592,11 @@ impl CompilationSession {
             parse_order: VecDeque::new(),
             semantic_snapshots: VecDeque::new(),
             fn_cert_cache: RwLock::new(HashMap::new()),
-            observed_graph: zil_db::ObservedGraph::new(),
+            module_export_fp_cache: zil_typeck::ModuleExportFpCache::default(),
+            observed_graph_base: zil_db::ObservedGraph::new(),
+            observed_graph_pending: Vec::new(),
+            observed_graph_cache: std::sync::OnceLock::new(),
+            observed_graph_bound: None,
             last_published_baseline: None,
             #[cfg(feature = "formal")]
             proof_cache: Arc::new(zil_prove::SessionProofCache::new()),
@@ -580,19 +612,88 @@ impl CompilationSession {
             parse_order: VecDeque::new(),
             semantic_snapshots: VecDeque::new(),
             fn_cert_cache: RwLock::new(HashMap::new()),
-            observed_graph: zil_db::ObservedGraph::new(),
+            module_export_fp_cache: zil_typeck::ModuleExportFpCache::default(),
+            observed_graph_base: zil_db::ObservedGraph::new(),
+            observed_graph_pending: Vec::new(),
+            observed_graph_cache: std::sync::OnceLock::new(),
+            observed_graph_bound: None,
             last_published_baseline: None,
             #[cfg(feature = "formal")]
             proof_cache: Arc::new(zil_prove::SessionProofCache::new()),
         }
     }
 
+    fn reset_observed_graph(&mut self) {
+        let _ = self.observed_graph_cache.take();
+        self.observed_graph_pending.clear();
+        self.observed_graph_base = zil_db::ObservedGraph::new();
+        self.observed_graph_bound = None;
+        self.last_published_baseline = None;
+    }
+
+    fn mark_observed_graph_unavailable(&mut self) {
+        if let Some(g) = self.observed_graph_cache.take() {
+            self.observed_graph_base = g;
+            self.observed_graph_pending.clear();
+        } else {
+            for _ in self.observed_graph_pending.drain(..) {
+                self.observed_graph_base.advance_revision();
+            }
+        }
+        self.observed_graph_base.mark_unavailable();
+        self.observed_graph_bound = None;
+        self.last_published_baseline = None;
+    }
+
+    fn enqueue_observed_graph_sync(
+        &mut self,
+        scope_key: Fingerprint,
+        snapshot_key: Fingerprint,
+        curr: Arc<zil_typeck::ObservedBaseline>,
+    ) {
+        if let Some(g) = self.observed_graph_cache.take() {
+            self.observed_graph_base = g;
+            self.observed_graph_pending.clear();
+        }
+        let prev = if self.observed_graph_bound.is_some() {
+            self.last_published_baseline
+                .as_ref()
+                .filter(|(sk, _)| *sk == scope_key)
+                .map(|(_, o)| Arc::clone(o))
+        } else {
+            None
+        };
+        self.observed_graph_pending.push(PendingGraphOp::Sync {
+            scope_key,
+            snapshot_key,
+            prev,
+            curr: Arc::clone(&curr),
+        });
+        self.observed_graph_bound = Some(snapshot_key);
+        self.last_published_baseline = Some((scope_key, curr));
+        if self.observed_graph_pending.len() >= MAX_PENDING_GRAPH_OPS {
+            self.flush_observed_graph_mut();
+        }
+    }
+
+    fn flush_observed_graph_mut(&mut self) -> &mut zil_db::ObservedGraph<Fingerprint> {
+        if let Some(g) = self.observed_graph_cache.take() {
+            self.observed_graph_base = g;
+            self.observed_graph_pending.clear();
+        } else if !self.observed_graph_pending.is_empty() {
+            for op in self.observed_graph_pending.drain(..) {
+                apply_pending_graph_op(&mut self.observed_graph_base, &op);
+            }
+        }
+        &mut self.observed_graph_base
+    }
+
     pub fn clear(&mut self) {
         self.parse_cache.clear();
         self.parse_order.clear();
         self.semantic_snapshots.clear();
-        self.observed_graph = zil_db::ObservedGraph::new();
-        self.last_published_baseline = None;
+        self.module_export_fp_cache.clear();
+        self.reset_observed_graph();
         #[cfg(feature = "formal")]
         {
             self.proof_cache = Arc::new(zil_prove::SessionProofCache::new());
@@ -614,8 +715,8 @@ impl CompilationSession {
         if let Ok(mut guard) = self.fn_cert_cache.write() {
             guard.clear();
         }
-        self.observed_graph.mark_unavailable();
-        self.last_published_baseline = None;
+        self.module_export_fp_cache.clear();
+        self.mark_observed_graph_unavailable();
         #[cfg(feature = "formal")]
         {
             self.proof_cache = Arc::new(zil_prove::SessionProofCache::new());
@@ -634,7 +735,16 @@ impl CompilationSession {
     /// Read-only view of the session's observed-dependency query graph (`verified_at`,
     /// per-dimension `changed_at`, reverse dependency index, and tombstones).
     pub fn observed_graph(&self) -> &zil_db::ObservedGraph<Fingerprint> {
-        &self.observed_graph
+        if self.observed_graph_pending.is_empty() {
+            return &self.observed_graph_base;
+        }
+        self.observed_graph_cache.get_or_init(|| {
+            let mut g = self.observed_graph_base.clone();
+            for op in &self.observed_graph_pending {
+                apply_pending_graph_op(&mut g, op);
+            }
+            g
+        })
     }
 
     /// Session-scoped in-memory Layer-2 proof reuse cache.
@@ -750,7 +860,7 @@ impl CompilationSession {
             );
         }
 
-        if self.observed_graph.is_valid_for(program.snapshot_key()) {
+        if self.observed_graph_bound == Some(program.snapshot_key()) {
             let scope_key = self
                 .last_published_baseline
                 .as_ref()
@@ -761,8 +871,9 @@ impl CompilationSession {
                 .as_ref()
                 .map(|p| p.observed_goals.as_slice())
                 .unwrap_or(&[]);
+            let graph = self.flush_observed_graph_mut();
             prove::sync_observed_proof_goals(
-                &mut self.observed_graph,
+                graph,
                 program.snapshot_key(),
                 scope_key,
                 module_name,
@@ -1595,8 +1706,7 @@ impl CompilationSession {
                                     cand_cert,
                                     None,
                                 );
-                                self.observed_graph.mark_unavailable();
-                                self.last_published_baseline = None;
+                                self.mark_observed_graph_unavailable();
                                 smap_for_prog
                             } else {
                                 if !from_disk {
@@ -1611,33 +1721,18 @@ impl CompilationSession {
                                         self.semantic_snapshots.push_back(hit);
                                     }
                                     if let Some(hit_obs) = cand_obs {
-                                        if !self.observed_graph.is_valid_for(program_sem_key) {
-                                            let prev_graph_obs =
-                                                if self.observed_graph.is_available() {
-                                                    self.last_published_baseline
-                                                        .as_ref()
-                                                        .filter(|(sk, _)| *sk == inc_scope_key)
-                                                        .map(|(_, o)| o.as_ref())
-                                                } else {
-                                                    None
-                                                };
-                                            sync_observed_graph(
-                                                &mut self.observed_graph,
+                                        if self.observed_graph_bound != Some(program_sem_key) {
+                                            self.enqueue_observed_graph_sync(
                                                 inc_scope_key,
                                                 program_sem_key,
-                                                prev_graph_obs,
-                                                &hit_obs,
+                                                hit_obs,
                                             );
-                                            self.last_published_baseline =
-                                                Some((inc_scope_key, hit_obs));
                                         }
                                     } else {
-                                        self.observed_graph.mark_unavailable();
-                                        self.last_published_baseline = None;
+                                        self.mark_observed_graph_unavailable();
                                     }
                                 } else {
-                                    self.observed_graph.mark_unavailable();
-                                    self.last_published_baseline = None;
+                                    self.mark_observed_graph_unavailable();
                                 }
                                 retain_sources.then_some(cand_smap)
                             };
@@ -1698,14 +1793,17 @@ impl CompilationSession {
             // Compute export-signature dependency records when incremental reuse
             // (in-RAM resident session or explicit `--semantic-cache DIR`) is active.
             let inc_enabled = self.capacity > 0 || options.semantic_cache.is_some();
-            let (file_ids, text_fps, curr_dep_records, curr_coherence_fps) = if inc_enabled {
-                let file_ids: Vec<u32> = loaded.iter().map(|m| m.file_id).collect();
-                let text_fps: Vec<Fingerprint> = loaded.iter().map(|m| m.fingerprint).collect();
-                let source_texts: Vec<&str> = loaded.iter().map(|m| m.text.as_str()).collect();
-                let import_edges: Vec<Vec<usize>> = loaded
-                    .iter()
-                    .map(|m| {
-                        m.imports
+            let obs_enabled = self.capacity > 0;
+            let (file_ids, text_fps, curr_dep_records, curr_coherence_fps, curr_suspend_summaries) =
+                if inc_enabled {
+                    let file_ids: Vec<u32> = loaded.iter().map(|m| m.file_id).collect();
+                    let text_fps: Vec<Fingerprint> = loaded.iter().map(|m| m.fingerprint).collect();
+                    let source_texts: Vec<&str> = loaded.iter().map(|m| m.text.as_str()).collect();
+                    let import_edges: Vec<Vec<usize>> =
+                        loaded
+                            .iter()
+                            .map(|m| {
+                                m.imports
                             .iter()
                             .filter_map(|(_, tgt)| match tgt {
                                 zil_check::ct_original::CtOriginalImportTarget::Module(mid) => {
@@ -1715,19 +1813,26 @@ impl CompilationSession {
                                 | zil_check::ct_original::CtOriginalImportTarget::Syntax => None,
                             })
                             .collect()
-                    })
-                    .collect();
-                let (recs, cohs) = zil_typeck::compute_module_dep_records_with_coherence(
-                    &mod_inputs,
-                    &file_ids,
-                    &text_fps,
-                    &source_texts,
-                    &import_edges,
-                );
-                (file_ids, text_fps, recs, cohs)
-            } else {
-                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
-            };
+                            })
+                            .collect();
+                    let ast_arcs: Vec<Arc<zil_syntax::ast::Module>> = if obs_enabled {
+                        loaded.iter().map(|m| Arc::clone(&m.ast)).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let (recs, cohs, susps) = zil_typeck::compute_module_dep_records_cached(
+                        &mod_inputs,
+                        &ast_arcs,
+                        &file_ids,
+                        &text_fps,
+                        &source_texts,
+                        &import_edges,
+                        obs_enabled.then_some(&mut self.module_export_fp_cache),
+                    );
+                    (file_ids, text_fps, recs, cohs, Some(susps))
+                } else {
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None)
+                };
 
             // Fast-Path B: look for an incremental baseline (in-RAM session first,
             // then disk `base-<scope>.zbase` when `--semantic-cache DIR` is active),
@@ -1785,11 +1890,12 @@ impl CompilationSession {
             {
                 let reusable = zil_typeck::compute_reusable_modules(&curr_dep_records, base_recs);
                 if !reusable.is_empty() || base_obs.is_some() {
-                    let obs_ctx = inc_enabled.then(|| zil_typeck::ObservedContext {
+                    let obs_ctx = obs_enabled.then(|| zil_typeck::ObservedContext {
                         file_ids: &file_ids,
                         text_fps: &text_fps,
                         coherence_fps: &curr_coherence_fps,
                         prev: base_obs.as_deref(),
+                        suspend_summaries: curr_suspend_summaries.as_ref(),
                     });
                     match zil_typeck::lower_program_with_observed(
                         &mod_inputs,
@@ -1812,11 +1918,12 @@ impl CompilationSession {
                             // Only treat this as an incremental candidate rejection (and purge
                             // the baseline) when the fresh build succeeds; genuine user type
                             // errors must NOT destroy a valid baseline.
-                            let fresh_obs_ctx = inc_enabled.then(|| zil_typeck::ObservedContext {
+                            let fresh_obs_ctx = obs_enabled.then(|| zil_typeck::ObservedContext {
                                 file_ids: &file_ids,
                                 text_fps: &text_fps,
                                 coherence_fps: &curr_coherence_fps,
                                 prev: None,
+                                suspend_summaries: curr_suspend_summaries.as_ref(),
                             });
                             match zil_typeck::lower_program_with_observed(
                                 &mod_inputs,
@@ -1849,11 +1956,12 @@ impl CompilationSession {
                         }
                     }
                 } else {
-                    let fresh_obs_ctx = inc_enabled.then(|| zil_typeck::ObservedContext {
+                    let fresh_obs_ctx = obs_enabled.then(|| zil_typeck::ObservedContext {
                         file_ids: &file_ids,
                         text_fps: &text_fps,
                         coherence_fps: &curr_coherence_fps,
                         prev: None,
+                        suspend_summaries: curr_suspend_summaries.as_ref(),
                     });
                     match zil_typeck::lower_program_with_observed(
                         &mod_inputs,
@@ -1873,11 +1981,12 @@ impl CompilationSession {
                     }
                 }
             } else {
-                let fresh_obs_ctx = inc_enabled.then(|| zil_typeck::ObservedContext {
+                let fresh_obs_ctx = obs_enabled.then(|| zil_typeck::ObservedContext {
                     file_ids: &file_ids,
                     text_fps: &text_fps,
                     coherence_fps: &curr_coherence_fps,
                     prev: None,
+                    suspend_summaries: curr_suspend_summaries.as_ref(),
                 });
                 match zil_typeck::lower_program_with_observed(
                     &mod_inputs,
@@ -1921,11 +2030,12 @@ impl CompilationSession {
                         inc_scope_key,
                         options.semantic_cache.as_deref(),
                     );
-                    let fresh_obs_ctx = inc_enabled.then(|| zil_typeck::ObservedContext {
+                    let fresh_obs_ctx = obs_enabled.then(|| zil_typeck::ObservedContext {
                         file_ids: &file_ids,
                         text_fps: &text_fps,
                         coherence_fps: &curr_coherence_fps,
                         prev: None,
+                        suspend_summaries: curr_suspend_summaries.as_ref(),
                     });
                     lowered = match zil_typeck::lower_program_with_observed(
                         &mod_inputs,
@@ -2003,11 +2113,12 @@ impl CompilationSession {
                 Err(e) => {
                     if used_incremental {
                         used_incremental = false;
-                        let fresh_obs_ctx = inc_enabled.then(|| zil_typeck::ObservedContext {
+                        let fresh_obs_ctx = obs_enabled.then(|| zil_typeck::ObservedContext {
                             file_ids: &file_ids,
                             text_fps: &text_fps,
                             coherence_fps: &curr_coherence_fps,
                             prev: None,
+                            suspend_summaries: curr_suspend_summaries.as_ref(),
                         });
                         lowered = match zil_typeck::lower_program_with_observed(
                             &mod_inputs,
@@ -2143,11 +2254,12 @@ impl CompilationSession {
                             g.clear();
                         }
                         let (fresh_mod, fresh_meta) = if used_incremental {
-                            let fresh_obs_ctx = inc_enabled.then(|| zil_typeck::ObservedContext {
+                            let fresh_obs_ctx = obs_enabled.then(|| zil_typeck::ObservedContext {
                                 file_ids: &file_ids,
                                 text_fps: &text_fps,
                                 coherence_fps: &curr_coherence_fps,
                                 prev: None,
+                                suspend_summaries: curr_suspend_summaries.as_ref(),
                             });
                             let fresh = match zil_typeck::lower_program_with_observed(
                                 &mod_inputs,
@@ -2349,25 +2461,13 @@ impl CompilationSession {
                 let smap_for_prog = retain_sources.then(|| Arc::clone(&smap_arc));
                 let next_obs_arc = lowered.observed_baseline.map(Arc::new);
                 if let Some(ref next_obs) = next_obs_arc {
-                    let prev_graph_obs = if self.observed_graph.is_available() {
-                        self.last_published_baseline
-                            .as_ref()
-                            .filter(|(sk, _)| *sk == inc_scope_key)
-                            .map(|(_, o)| o.as_ref())
-                    } else {
-                        None
-                    };
-                    sync_observed_graph(
-                        &mut self.observed_graph,
+                    self.enqueue_observed_graph_sync(
                         inc_scope_key,
                         program_sem_key,
-                        prev_graph_obs,
-                        next_obs,
+                        Arc::clone(next_obs),
                     );
-                    self.last_published_baseline = Some((inc_scope_key, Arc::clone(next_obs)));
                 } else {
-                    self.observed_graph.mark_unavailable();
-                    self.last_published_baseline = None;
+                    self.mark_observed_graph_unavailable();
                 }
                 self.store_semantic_snapshot(
                     program_sem_key,
@@ -2380,8 +2480,7 @@ impl CompilationSession {
                 );
                 smap_for_prog
             } else {
-                self.observed_graph.mark_unavailable();
-                self.last_published_baseline = None;
+                self.mark_observed_graph_unavailable();
                 retain_sources.then_some(smap_arc)
             };
             (verified, retained_smap)
@@ -2395,15 +2494,13 @@ impl CompilationSession {
         report.query_events.push(verify_ev);
 
         let Ok(deployment) = apply_async_deployment_check(&verified, options, &mut report) else {
-            self.observed_graph.mark_unavailable();
-            self.last_published_baseline = None;
+            self.mark_observed_graph_unavailable();
             report.seconds = start.elapsed().as_secs_f64();
             return FrontendResult::Stopped(report);
         };
 
         if options.cancellation.is_cancelled() {
-            self.observed_graph.mark_unavailable();
-            self.last_published_baseline = None;
+            self.mark_observed_graph_unavailable();
             report.phase = Phase::Verify;
             report.status = ResultCategory::Cancelled;
             report.diagnostics.push(Diagnostic::new(
@@ -2959,7 +3056,7 @@ fn sync_observed_graph(
         // Publish resolved producer function & method edges directly from typeck facts.
         for dep in &frec.resolved_fn_deps {
             let fk = fn_node_key(&dep.producer_module, &dep.producer_name);
-            if let Some(callee) = curr.fns.get(&dep.producer_name) {
+            if let Some(callee) = curr.fns.get(dep.producer_name.as_str()) {
                 recorder.record(fk.clone(), Dimension::Signature, callee.sig_fp);
                 recorder.record(fk.clone(), Dimension::Effects, callee.effect_fp);
                 if dep.observes_implementation || callee.is_generic_or_ct_or_inline {
@@ -2977,7 +3074,7 @@ fn sync_observed_graph(
             } else {
                 format!("{tgt_mod}.{sym}")
             };
-            if curr.fns.contains_key(&canon) {
+            if curr.fns.contains_key(canon.as_str()) {
                 continue;
             }
             if let Some(mrec) = curr.modules.get(tgt_mod)

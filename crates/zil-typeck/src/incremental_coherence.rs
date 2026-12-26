@@ -161,8 +161,37 @@ impl CoherenceIndex {
         modules: &[ModuleInput<'_>],
         source_texts: &[&str],
         suspend_summaries: &[ModuleSuspendSummary],
-        priv_callees: &[ModulePrivateCallees],
+        priv_callees: &[Option<ModulePrivateCallees>],
     ) -> Self {
+        let has_any_impl = modules.iter().any(|m| {
+            m.ast
+                .items
+                .iter()
+                .any(|item| matches!(item.kind, ast::ItemKind::Impl(_)))
+        });
+        if !has_any_impl {
+            static EMPTY_COHERENCE_FP: std::sync::OnceLock<Fingerprint> =
+                std::sync::OnceLock::new();
+            let empty_mod_coherence_fp = *EMPTY_COHERENCE_FP.get_or_init(|| {
+                let mut hfb = FingerprintBuilder::new();
+                hfb.update(b"zil-coh-fb-v3\0");
+                hfb.update(&0u64.to_le_bytes());
+                let global_fallback_fp = hfb.digest();
+                let mut hc = FingerprintBuilder::new();
+                hc.update(b"zil-mod-coherence-v3\0");
+                hc.update(&global_fallback_fp.0);
+                hc.update(&0u64.to_le_bytes());
+                hc.update(&0u64.to_le_bytes());
+                hc.update(&0u64.to_le_bytes());
+                hc.digest()
+            });
+            return Self {
+                empty_mod_coherence_fp,
+                has_any_bucket: false,
+                module_coherence_fps: Vec::new(),
+            };
+        }
+
         let mod_count = modules.len();
         let mut path_to_mod: HashMap<&str, usize> = HashMap::with_capacity(mod_count);
         for (i, m) in modules.iter().enumerate() {
@@ -247,7 +276,10 @@ impl CoherenceIndex {
         for (mi, m) in modules.iter().enumerate() {
             let src = source_texts.get(mi).copied().unwrap_or("");
             let susp = suspend_summaries.get(mi).unwrap_or(&empty_susp);
-            let pcal = priv_callees.get(mi).unwrap_or(&empty_priv);
+            let pcal = priv_callees
+                .get(mi)
+                .and_then(Option::as_ref)
+                .unwrap_or(&empty_priv);
             for item in &m.ast.items {
                 let ast::ItemKind::Impl(imp) = &item.kind else {
                     continue;

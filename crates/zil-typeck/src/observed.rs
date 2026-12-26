@@ -18,6 +18,7 @@ use crate::items::{FnDecl, FnRoleSpec, Items, TraitBound};
 use crate::suspend_summary::ModuleSuspendSummary;
 use crate::ty::{AdtRef, OpaqueKind, Ty, TyData, Types};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 use zil_base::{Fingerprint, FingerprintBuilder, NodeId, Span};
 use zil_ir::body::{
     AdtId, AdtKind, AggregateKind, Body, Callee, DynId, FnId, FnRole, FnSig, InstructionKind,
@@ -33,6 +34,7 @@ pub struct ObservedContext<'b> {
     pub text_fps: &'b [Fingerprint],
     pub coherence_fps: &'b [Fingerprint],
     pub prev: Option<&'b ObservedBaseline>,
+    pub suspend_summaries: Option<&'b crate::ProgramSuspendSummaries>,
 }
 
 /// Fail-closed 1-to-1 span and `NodeId` bijection between a baseline function
@@ -186,11 +188,11 @@ pub struct FnObservedRecord {
     pub is_top_level: bool,
     pub is_generic_or_ct_or_inline: bool,
     pub runtime_ast_fp: Fingerprint,
-    pub spans: Vec<Span>,
+    pub spans: Arc<[Span]>,
     pub sig_fp: Fingerprint,
     pub effect_fp: Fingerprint,
     pub may_suspend: bool,
-    pub deps: FnObservedDeps,
+    pub deps: Arc<FnObservedDeps>,
     /// Resolved producer function edges produced directly by typeck/lowering so
     /// graph publication never re-derives method/function resolution heuristics.
     pub resolved_fn_deps: Vec<ResolvedFnDep>,
@@ -198,8 +200,8 @@ pub struct FnObservedRecord {
     /// `false` when conservative candidate sets or indirect/dyn/closure/generic
     /// dispatch was present.
     pub edges_complete: bool,
-    pub(crate) domain_summary: Option<BodyDomainSummary>,
-    pub body_effects: BodyEffectSummary,
+    pub(crate) domain_summary: Option<Arc<BodyDomainSummary>>,
+    pub body_effects: Arc<BodyEffectSummary>,
 }
 
 /// Per-top-level-function lightweight syntax record inside [`ModuleObservedRecord`].
@@ -208,8 +210,8 @@ pub struct TopFnSyntaxRecord {
     pub public: bool,
     pub is_generic_or_ct_or_inline: bool,
     pub runtime_ast_fp: Fingerprint,
-    pub deps: FnObservedDeps,
-    pub spans: Vec<Span>,
+    pub deps: Arc<FnObservedDeps>,
+    pub spans: Arc<[Span]>,
 }
 
 /// Per-module structural record persisted in [`ObservedBaseline`].
@@ -236,31 +238,32 @@ pub struct ModuleObservedRecord {
 /// and retained in session snapshots once `zil-check::verify` succeeds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ObservedBaseline {
-    pub modules: BTreeMap<String, ModuleObservedRecord>,
+    pub modules: BTreeMap<String, Arc<ModuleObservedRecord>>,
     pub module_transitive_non_fn_fps: BTreeMap<String, Fingerprint>,
     pub module_transitive_text_fps: BTreeMap<String, Fingerprint>,
-    pub fns: BTreeMap<String, FnObservedRecord>,
+    pub fns: BTreeMap<Arc<str>, Arc<FnObservedRecord>>,
 }
 
 /// Current-compilation structural snapshot built before function inference.
-pub(crate) struct CurrentObservedProgram {
-    pub(crate) modules: BTreeMap<String, ModuleObservedRecord>,
+pub(crate) struct CurrentObservedProgram<'a> {
+    pub(crate) modules: BTreeMap<String, Arc<ModuleObservedRecord>>,
+    pub(crate) mod_by_idx: Vec<Arc<ModuleObservedRecord>>,
     pub(crate) module_transitive_non_fn_fps: BTreeMap<String, Fingerprint>,
     pub(crate) module_transitive_text_fps: BTreeMap<String, Fingerprint>,
     /// Per `items.fns[i]` metadata.
-    pub(crate) fn_meta: Vec<CurrentFnMeta>,
+    pub(crate) fn_meta: Vec<CurrentFnMeta<'a>>,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct CurrentFnMeta {
-    pub(crate) module_path: String,
-    pub(crate) bare_name: String,
+pub(crate) struct CurrentFnMeta<'a> {
+    pub(crate) module_path: &'a str,
+    pub(crate) bare_name: &'a str,
     pub(crate) public: bool,
     pub(crate) is_top_level: bool,
     pub(crate) is_generic_or_ct_or_inline: bool,
     pub(crate) runtime_ast_fp: Fingerprint,
-    pub(crate) deps: FnObservedDeps,
-    pub(crate) spans: Vec<Span>,
+    pub(crate) deps: Arc<FnObservedDeps>,
+    pub(crate) spans: Arc<[Span]>,
 }
 
 /// Initial classification of every `items.fns[i]` root function before Phase B.
@@ -278,6 +281,9 @@ pub(crate) enum FnReuseStatus {
 /// Planned reuse, dirty generic templates, and active SCC condensation DAG levels.
 pub(crate) struct ObservedPlan {
     pub(crate) status: Vec<FnReuseStatus>,
+    /// True only when `items.fns[i]` took the exact unchanged transitive text + coherence
+    /// closure fast path (independent of whether `span_remap` is `None`).
+    pub(crate) clean_closure: Vec<bool>,
     /// Member `items.fns` indices for each active SCC ID `cid`.
     pub(crate) scc_members: Vec<Vec<usize>>,
     /// Reverse edges: `scc_consumers[prod_cid]` lists consumer SCC IDs observing `prod_cid`.
@@ -981,16 +987,20 @@ fn build_module_observed_record(
     file_id: u32,
     text_fp: Fingerprint,
     coherence_fp: Fingerprint,
-    prev: Option<&ModuleObservedRecord>,
-) -> ModuleObservedRecord {
-    // Fast path: unmodified file reuses cached AST prints, span tables, and dep sets!
+    prev: Option<&Arc<ModuleObservedRecord>>,
+) -> Arc<ModuleObservedRecord> {
+    // Fast path: unmodified file reuses cached AST prints, span tables, and dep sets
+    // in O(1) via `Arc::clone` when coherence also matches!
     if let Some(p) = prev
         && p.file_id == file_id
         && p.text_fp == text_fp
     {
-        let mut cloned = p.clone();
+        if p.coherence_fp == coherence_fp {
+            return Arc::clone(p);
+        }
+        let mut cloned = (**p).clone();
         cloned.coherence_fp = coherence_fp;
-        return cloned;
+        return Arc::new(cloned);
     }
 
     let has_comptime = module_has_comptime(m.ast);
@@ -1079,12 +1089,27 @@ fn build_module_observed_record(
         }
     }
 
+    let same_imports = prev.is_some_and(|p| p.import_targets == import_targets);
     let mut top_fns = BTreeMap::new();
     for (item, f) in top_fn_items {
         let is_gci = fn_is_generic_or_ct_or_inline(f, &item.attributes);
         let runtime_ast_fp = compute_fn_runtime_ast_fp(item.public, &item.attributes, f);
-        let deps = extract_fn_observed_deps(f, &import_targets);
-        let spans = zil_syntax::print::collect_fn_spans(f);
+        let prev_tf = prev
+            .and_then(|p| p.top_fns.get(&f.name))
+            .filter(|ptf| ptf.runtime_ast_fp == runtime_ast_fp);
+        let deps = if same_imports && let Some(ptf) = prev_tf {
+            Arc::clone(&ptf.deps)
+        } else {
+            Arc::new(extract_fn_observed_deps(f, &import_targets))
+        };
+        let raw_spans = zil_syntax::print::collect_fn_spans(f);
+        let spans: Arc<[Span]> = if let Some(ptf) = prev_tf
+            && ptf.spans.as_ref() == raw_spans.as_slice()
+        {
+            Arc::clone(&ptf.spans)
+        } else {
+            Arc::from(raw_spans)
+        };
         top_fns.insert(
             f.name.clone(),
             TopFnSyntaxRecord {
@@ -1097,7 +1122,7 @@ fn build_module_observed_record(
         );
     }
 
-    ModuleObservedRecord {
+    Arc::new(ModuleObservedRecord {
         logical_path: m.path.clone(),
         file_id,
         text_fp,
@@ -1110,28 +1135,75 @@ fn build_module_observed_record(
         pub_fn_names,
         local_fn_names,
         top_fns,
-    }
+    })
 }
 
 fn compute_transitive_module_fps(
-    modules: &BTreeMap<String, ModuleObservedRecord>,
+    modules: &BTreeMap<String, Arc<ModuleObservedRecord>>,
+    prev: Option<&ObservedBaseline>,
 ) -> (BTreeMap<String, Fingerprint>, BTreeMap<String, Fingerprint>) {
     let mut non_fn_out = BTreeMap::new();
     let mut text_out = BTreeMap::new();
-    for path in modules.keys() {
+    for (path, root_rec) in modules {
+        // Ultra-fast path for leaf modules (no imports) whose `ModuleObservedRecord`
+        // was reused directly from `prev` via `Arc::ptr_eq`.
+        if root_rec.import_targets.is_empty()
+            && let Some(p) = prev
+            && p.modules
+                .get(path)
+                .is_some_and(|pm| Arc::ptr_eq(root_rec, pm))
+            && let (Some(&nf), Some(&tf)) = (
+                p.module_transitive_non_fn_fps.get(path),
+                p.module_transitive_text_fps.get(path),
+            )
+        {
+            non_fn_out.insert(path.clone(), nf);
+            text_out.insert(path.clone(), tf);
+            continue;
+        }
+
         let mut visited: BTreeSet<&str> = BTreeSet::new();
         let mut stack: Vec<&str> = vec![path.as_str()];
+        let mut all_unchanged = prev.is_some();
         while let Some(cur) = stack.pop() {
             if !visited.insert(cur) {
                 continue;
             }
             if let Some(rec) = modules.get(cur) {
+                if all_unchanged {
+                    let prev_base = prev.expect("checked");
+                    if !prev_base
+                        .modules
+                        .get(cur)
+                        .is_some_and(|pm| Arc::ptr_eq(rec, pm))
+                    {
+                        all_unchanged = false;
+                    }
+                }
                 for target in rec.import_targets.values() {
-                    if modules.contains_key(target) && !visited.contains(target.as_str()) {
+                    let in_curr = modules.contains_key(target);
+                    if all_unchanged {
+                        let prev_base = prev.expect("checked");
+                        if prev_base.modules.contains_key(target) != in_curr {
+                            all_unchanged = false;
+                        }
+                    }
+                    if in_curr && !visited.contains(target.as_str()) {
                         stack.push(target.as_str());
                     }
                 }
             }
+        }
+        if all_unchanged
+            && let Some(p) = prev
+            && let (Some(&nf), Some(&tf)) = (
+                p.module_transitive_non_fn_fps.get(path),
+                p.module_transitive_text_fps.get(path),
+            )
+        {
+            non_fn_out.insert(path.clone(), nf);
+            text_out.insert(path.clone(), tf);
+            continue;
         }
         let mut h_non_fn = FingerprintBuilder::new();
         h_non_fn.update(b"ZIL-TRANS-NONFN-V1\0");
@@ -1156,12 +1228,14 @@ fn compute_transitive_module_fps(
 }
 
 /// Builds the current compilation's structural observed snapshot.
-pub(crate) fn build_current_observed_program(
-    modules: &[ModuleInput<'_>],
-    items: &Items<'_>,
+pub(crate) fn build_current_observed_program<'a>(
+    modules: &'a [ModuleInput<'a>],
+    items: &'a Items<'a>,
     ctx: &ObservedContext<'_>,
-) -> CurrentObservedProgram {
+) -> CurrentObservedProgram<'a> {
     let mut mod_recs = BTreeMap::new();
+    let mut mod_recs_by_idx: Vec<Arc<ModuleObservedRecord>> = Vec::with_capacity(modules.len());
+    let mut mod_same_file: Vec<bool> = Vec::with_capacity(modules.len());
     for (i, m) in modules.iter().enumerate() {
         let file_id = ctx.file_ids.get(i).copied().unwrap_or(i as u32);
         let text_fp = ctx.text_fps.get(i).copied().unwrap_or(Fingerprint::ZERO);
@@ -1171,57 +1245,33 @@ pub(crate) fn build_current_observed_program(
             .copied()
             .unwrap_or(Fingerprint::ZERO);
         let prev_mod = ctx.prev.and_then(|p| p.modules.get(&m.path));
+        let same_file = prev_mod.is_some_and(|pm| pm.file_id == file_id && pm.text_fp == text_fp);
         let rec = build_module_observed_record(m, file_id, text_fp, coherence_fp, prev_mod);
+        mod_same_file.push(same_file);
+        mod_recs_by_idx.push(Arc::clone(&rec));
         mod_recs.insert(m.path.clone(), rec);
     }
     let (module_transitive_non_fn_fps, module_transitive_text_fps) =
-        compute_transitive_module_fps(&mod_recs);
+        compute_transitive_module_fps(&mod_recs, ctx.prev);
 
     let mut member_attrs: HashMap<Span, (bool, &[ast::Attribute])> = HashMap::new();
-    for m in modules {
-        for item in &m.ast.items {
-            let members = match &item.kind {
-                ast::ItemKind::Impl(imp) => imp.members.as_slice(),
-                ast::ItemKind::Trait(tr) => tr.members.as_slice(),
-                ast::ItemKind::Aggregate(agg) => agg.methods.as_slice(),
-                ast::ItemKind::Import(_)
-                | ast::ItemKind::Function(_)
-                | ast::ItemKind::Enum(_)
-                | ast::ItemKind::TypeAlias(_)
-                | ast::ItemKind::Const(_)
-                | ast::ItemKind::Extern { .. }
-                | ast::ItemKind::Meta(_) => continue,
-            };
-            for m_item in members {
-                if let ast::ItemKind::Function(f) = &m_item.kind
-                    && f.span != Span::default()
-                {
-                    member_attrs.insert(f.span, (m_item.public, m_item.attributes.as_slice()));
-                }
-            }
-        }
-    }
+    let mut member_attrs_loaded: Vec<bool> = vec![false; modules.len()];
 
     let mut fn_meta = Vec::with_capacity(items.fns.len());
     for fdecl in &items.fns {
         let mod_idx = fdecl.module.0 as usize;
-        let mod_path = modules
-            .get(mod_idx)
-            .map(|m| m.path.clone())
-            .unwrap_or_default();
-        let bare_name = fdecl.ast.name.clone();
-        let is_top_level = fdecl.role == FnRoleSpec::Normal
-            && fdecl.self_ty.is_none()
-            && mod_recs
-                .get(&mod_path)
-                .and_then(|mr| mr.top_fns.get(&bare_name))
-                .is_some_and(|tf| tf.spans.first().copied() == Some(fdecl.ast.span));
+        let mod_rec = mod_recs_by_idx.get(mod_idx);
+        let mod_path: &'a str = modules.get(mod_idx).map(|m| m.path.as_str()).unwrap_or("");
+        let bare_name: &'a str = fdecl.ast.name.as_str();
+        let top_fn = if fdecl.role == FnRoleSpec::Normal && fdecl.self_ty.is_none() {
+            mod_rec
+                .and_then(|mr| mr.top_fns.get(bare_name))
+                .filter(|tf| tf.spans.first().copied() == Some(fdecl.ast.span))
+        } else {
+            None
+        };
 
-        if is_top_level
-            && let Some(tf) = mod_recs
-                .get(&mod_path)
-                .and_then(|mr| mr.top_fns.get(&bare_name))
-        {
+        if let Some(tf) = top_fn {
             fn_meta.push(CurrentFnMeta {
                 module_path: mod_path,
                 bare_name,
@@ -1229,17 +1279,17 @@ pub(crate) fn build_current_observed_program(
                 is_top_level: true,
                 is_generic_or_ct_or_inline: tf.is_generic_or_ct_or_inline,
                 runtime_ast_fp: tf.runtime_ast_fp,
-                deps: tf.deps.clone(),
-                spans: tf.spans.clone(),
+                deps: Arc::clone(&tf.deps),
+                spans: Arc::clone(&tf.spans),
             });
         } else {
-            let prev_fn = ctx.prev.and_then(|p| p.fns.get(&fdecl.name));
-            let same_file = ctx
-                .prev
-                .and_then(|p| p.modules.get(&mod_path))
-                .zip(mod_recs.get(&mod_path))
-                .is_some_and(|(pm, cm)| pm.file_id == cm.file_id && pm.text_fp == cm.text_fp);
-            if same_file && let Some(pf) = prev_fn {
+            let same_file = mod_same_file.get(mod_idx).copied().unwrap_or(false);
+            let prev_fn = if same_file {
+                ctx.prev.and_then(|p| p.fns.get(fdecl.name.as_str()))
+            } else {
+                None
+            };
+            if let Some(pf) = prev_fn {
                 fn_meta.push(CurrentFnMeta {
                     module_path: mod_path,
                     bare_name,
@@ -1247,15 +1297,39 @@ pub(crate) fn build_current_observed_program(
                     is_top_level: false,
                     is_generic_or_ct_or_inline: pf.is_generic_or_ct_or_inline,
                     runtime_ast_fp: pf.runtime_ast_fp,
-                    deps: pf.deps.clone(),
-                    spans: pf.spans.clone(),
+                    deps: Arc::clone(&pf.deps),
+                    spans: Arc::clone(&pf.spans),
                 });
             } else {
-                let import_targets = mod_recs
-                    .get(&mod_path)
+                if mod_idx < modules.len() && !member_attrs_loaded[mod_idx] {
+                    member_attrs_loaded[mod_idx] = true;
+                    for item in &modules[mod_idx].ast.items {
+                        let members = match &item.kind {
+                            ast::ItemKind::Impl(imp) => imp.members.as_slice(),
+                            ast::ItemKind::Trait(tr) => tr.members.as_slice(),
+                            ast::ItemKind::Aggregate(agg) => agg.methods.as_slice(),
+                            ast::ItemKind::Import(_)
+                            | ast::ItemKind::Function(_)
+                            | ast::ItemKind::Enum(_)
+                            | ast::ItemKind::TypeAlias(_)
+                            | ast::ItemKind::Const(_)
+                            | ast::ItemKind::Extern { .. }
+                            | ast::ItemKind::Meta(_) => continue,
+                        };
+                        for m_item in members {
+                            if let ast::ItemKind::Function(f) = &m_item.kind
+                                && f.span != Span::default()
+                            {
+                                member_attrs
+                                    .insert(f.span, (m_item.public, m_item.attributes.as_slice()));
+                            }
+                        }
+                    }
+                }
+                let empty_imports = BTreeMap::new();
+                let import_targets = mod_rec
                     .map(|mr| &mr.import_targets)
-                    .cloned()
-                    .unwrap_or_default();
+                    .unwrap_or(&empty_imports);
                 let (m_pub, m_attrs) = member_attrs
                     .get(&fdecl.ast.span)
                     .copied()
@@ -1263,8 +1337,8 @@ pub(crate) fn build_current_observed_program(
                 let is_gci =
                     !fdecl.generics.is_empty() || fn_is_generic_or_ct_or_inline(fdecl.ast, m_attrs);
                 let runtime_ast_fp = compute_fn_runtime_ast_fp(m_pub, m_attrs, fdecl.ast);
-                let deps = extract_fn_observed_deps(fdecl.ast, &import_targets);
-                let spans = zil_syntax::print::collect_fn_spans(fdecl.ast);
+                let deps = Arc::new(extract_fn_observed_deps(fdecl.ast, import_targets));
+                let spans: Arc<[Span]> = Arc::from(zil_syntax::print::collect_fn_spans(fdecl.ast));
                 fn_meta.push(CurrentFnMeta {
                     module_path: mod_path,
                     bare_name,
@@ -1281,6 +1355,7 @@ pub(crate) fn build_current_observed_program(
 
     CurrentObservedProgram {
         modules: mod_recs,
+        mod_by_idx: mod_recs_by_idx,
         module_transitive_non_fn_fps,
         module_transitive_text_fps,
         fn_meta,
@@ -1435,31 +1510,77 @@ fn compute_active_scc_graph(
 pub(crate) fn plan_observed_reuse(
     items: &Items<'_>,
     is_ct_flags: &[bool],
-    curr: &CurrentObservedProgram,
+    curr: &CurrentObservedProgram<'_>,
     prev: &ObservedBaseline,
+    prev_fn_recs: &[Option<&Arc<FnObservedRecord>>],
 ) -> ObservedPlan {
     let n = items.fns.len();
     let mut status = vec![FnReuseStatus::Dirty; n];
+    let mut clean_closure = vec![false; n];
     let mut dirty_generic_fns: Vec<usize> = Vec::new();
 
-    // Map `(module_path, bare_name) -> fidx` for top-level non-generic root functions,
-    // `all_top_fn_index` for all non-CT top-level functions (including generics so
-    // generic-mediated edges `d -> g<X> -> t` preserve SCC ordering), and
-    // `bare_method_name -> Vec<fidx>` for all `impl` methods (including generic/CT
-    // ones so callers fail closed if a generic/inline method's module changed).
-    let mut curr_top_fn_index: HashMap<(&str, &str), usize> = HashMap::with_capacity(n);
+    // Precompute per-module reuse prerequisites ONCE per module (O(|modules|)) instead
+    // of repeating BTreeMap<String> lookups for every function in the program.
+    struct ModPlanInfo<'a> {
+        curr_mod: &'a Arc<ModuleObservedRecord>,
+        prev_mod: Option<&'a Arc<ModuleObservedRecord>>,
+        closure_unchanged: bool,
+        non_fn_prereqs_ok: bool,
+        sym_diff: BTreeSet<&'a str>,
+    }
+    let mod_info: Vec<ModPlanInfo<'_>> = curr
+        .mod_by_idx
+        .iter()
+        .map(|cm| {
+            let mpath = cm.logical_path.as_str();
+            let pm = prev.modules.get(mpath);
+            let trans_text_eq = curr.module_transitive_text_fps.get(mpath)
+                == prev.module_transitive_text_fps.get(mpath);
+            let closure_unchanged = pm.is_some_and(|p| {
+                cm.file_id == p.file_id && cm.coherence_fp == p.coherence_fp && trans_text_eq
+            });
+            let non_fn_prereqs_ok = pm.is_some_and(|p| {
+                !cm.has_comptime
+                    && !p.has_comptime
+                    && !cm.has_duplicate_fn_names
+                    && !p.has_duplicate_fn_names
+                    && cm.file_id == p.file_id
+                    && cm.imports_fp == p.imports_fp
+                    && cm.non_fn_items_fp == p.non_fn_items_fp
+                    && cm.coherence_fp == p.coherence_fp
+                    && curr.module_transitive_non_fn_fps.get(mpath)
+                        == prev.module_transitive_non_fn_fps.get(mpath)
+            });
+            let mut sym_diff = BTreeSet::new();
+            if !closure_unchanged && let Some(p) = pm {
+                for name in cm.local_fn_names.symmetric_difference(&p.local_fn_names) {
+                    sym_diff.insert(name.as_str());
+                }
+            }
+            ModPlanInfo {
+                curr_mod: cm,
+                prev_mod: pm,
+                closure_unchanged,
+                non_fn_prereqs_ok,
+                sym_diff,
+            }
+        })
+        .collect();
+
+    // Map `(module_path, bare_name) -> fidx` for all non-CT top-level functions
+    // (including generics so generic-mediated edges `d -> g<X> -> t` preserve SCC
+    // ordering; non-generic checks verify `items.fns[idx].generics.is_empty()`),
+    // and `bare_method_name -> Vec<fidx>` for all `impl` methods (including
+    // generic/CT ones so callers fail closed if a generic/inline method's module changed).
     let mut all_top_fn_index: HashMap<(&str, &str), usize> = HashMap::with_capacity(n);
     let mut curr_impl_methods_by_name: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, fdecl) in items.fns.iter().enumerate() {
         let meta = &curr.fn_meta[i];
         if meta.is_top_level && !is_ct_flags[i] {
-            all_top_fn_index.insert((meta.module_path.as_str(), meta.bare_name.as_str()), i);
-            if fdecl.generics.is_empty() {
-                curr_top_fn_index.insert((meta.module_path.as_str(), meta.bare_name.as_str()), i);
-            }
+            all_top_fn_index.insert((meta.module_path, meta.bare_name), i);
         } else if fdecl.self_ty.is_some() {
             curr_impl_methods_by_name
-                .entry(meta.bare_name.as_str())
+                .entry(meta.bare_name)
                 .or_default()
                 .push(i);
         }
@@ -1474,8 +1595,8 @@ pub(crate) fn plan_observed_reuse(
     for (&mname, midxs) in &curr_impl_methods_by_name {
         for &midx in midxs {
             let mmeta = &curr.fn_meta[midx];
-            if curr.module_transitive_text_fps.get(&mmeta.module_path)
-                != prev.module_transitive_text_fps.get(&mmeta.module_path)
+            if curr.module_transitive_text_fps.get(mmeta.module_path)
+                != prev.module_transitive_text_fps.get(mmeta.module_path)
             {
                 dirty_impl_method_names.insert(mname);
                 if matches!(
@@ -1518,7 +1639,7 @@ pub(crate) fn plan_observed_reuse(
                         .is_some_and(|&c| fn_touches_dirty_impl[c])
                 }) || meta.deps.unqualified_idents.iter().any(|ident| {
                     all_top_fn_index
-                        .get(&(meta.module_path.as_str(), ident.as_str()))
+                        .get(&(meta.module_path, ident.as_str()))
                         .is_some_and(|&c| fn_touches_dirty_impl[c])
                 }) || meta.deps.method_calls.iter().any(|mname| {
                     curr_impl_methods_by_name
@@ -1536,18 +1657,6 @@ pub(crate) fn plan_observed_reuse(
         }
     }
 
-    // Track per-module added/removed top-level fn names for shadowing detection.
-    let mut mod_fn_sym_diff: HashMap<&str, BTreeSet<&str>> = HashMap::new();
-    for (mpath, cm) in &curr.modules {
-        let mut diff = BTreeSet::new();
-        if let Some(pm) = prev.modules.get(mpath) {
-            for name in cm.local_fn_names.symmetric_difference(&pm.local_fn_names) {
-                diff.insert(name.as_str());
-            }
-        }
-        mod_fn_sym_diff.insert(mpath.as_str(), diff);
-    }
-
     // Pending dependency edges `(consumer_fidx -> vec![producer_fidx])` for tentative nodes.
     let mut pending_edges: Vec<(usize, Vec<usize>)> = Vec::new();
 
@@ -1557,73 +1666,45 @@ pub(crate) fn plan_observed_reuse(
         }
         let meta = &curr.fn_meta[i];
         let blocked_by_dirty_impl = fn_touches_dirty_impl[i];
+        let Some(minfo) = mod_info.get(fdecl.module.0 as usize) else {
+            if !fdecl.generics.is_empty() {
+                dirty_generic_fns.push(i);
+            }
+            continue;
+        };
 
         if !fdecl.generics.is_empty() {
             // Uninstantiated generic functions in changed/affected modules (or calling
             // modified `impl` methods) must still be typechecked so errors in uncalled
             // generics are never silently skipped, while untouched modules' generics stay
             // lazy for Phase C on-demand recovery.
-            let closure_unchanged = match (
-                curr.modules.get(&meta.module_path),
-                prev.modules.get(&meta.module_path),
-            ) {
-                (Some(cm), Some(pm)) => {
-                    cm.file_id == pm.file_id
-                        && cm.coherence_fp == pm.coherence_fp
-                        && curr.module_transitive_text_fps.get(&meta.module_path)
-                            == prev.module_transitive_text_fps.get(&meta.module_path)
-                }
-                _ => false,
-            };
-            if !closure_unchanged || blocked_by_dirty_impl {
+            if !minfo.closure_unchanged || blocked_by_dirty_impl {
                 dirty_generic_fns.push(i);
             }
             continue;
         }
 
-        let Some(curr_mod) = curr.modules.get(&meta.module_path) else {
-            continue;
-        };
-        let Some(prev_mod) = prev.modules.get(&meta.module_path) else {
-            continue;
-        };
-        let Some(prev_fn) = prev.fns.get(&fdecl.name) else {
+        let Some(prev_fn) = prev_fn_recs.get(i).copied().flatten() else {
             continue;
         };
 
         // Exact fast path: untouched module whose entire transitive import closure
         // has unchanged file text and unchanged coherence buckets, and is not affected
         // by any non-imported cross-module `impl` body edit.
-        if !blocked_by_dirty_impl
-            && curr_mod.file_id == prev_mod.file_id
-            && curr_mod.coherence_fp == prev_mod.coherence_fp
-            && curr.module_transitive_text_fps.get(&meta.module_path)
-                == prev.module_transitive_text_fps.get(&meta.module_path)
-        {
+        if !blocked_by_dirty_impl && minfo.closure_unchanged {
             status[i] = FnReuseStatus::ReuseImmediate(None);
+            clean_closure[i] = true;
             continue;
         }
 
         // Fail closed when any `Drop`/`Abandon` impl body changed (implicit call sites).
-        if any_drop_or_abandon_dirty {
+        if any_drop_or_abandon_dirty || !minfo.non_fn_prereqs_ok {
             continue;
         }
-
-        // Module-level prerequisites: no comptime, no duplicate fn names, unchanged
-        // imports, unchanged non-fn items (transitive), unchanged coherence buckets.
-        if curr_mod.has_comptime
-            || prev_mod.has_comptime
-            || curr_mod.has_duplicate_fn_names
-            || prev_mod.has_duplicate_fn_names
-            || curr_mod.file_id != prev_mod.file_id
-            || curr_mod.imports_fp != prev_mod.imports_fp
-            || curr_mod.non_fn_items_fp != prev_mod.non_fn_items_fp
-            || curr_mod.coherence_fp != prev_mod.coherence_fp
-            || curr.module_transitive_non_fn_fps.get(&meta.module_path)
-                != prev.module_transitive_non_fn_fps.get(&meta.module_path)
-        {
+        let curr_mod = minfo.curr_mod;
+        let Some(prev_mod) = minfo.prev_mod else {
             continue;
-        }
+        };
 
         // Own AST & unmodeled-feature check.
         if meta.deps.uses_unmodeled_feature
@@ -1639,19 +1720,21 @@ pub(crate) fn plan_observed_reuse(
         // Shadowing check: if any top-level function was added/removed/renamed in
         // this module whose name appears in this function's unqualified identifiers,
         // invalidate conservatively!
-        if let Some(diff) = mod_fn_sym_diff.get(meta.module_path.as_str())
+        if !minfo.sym_diff.is_empty()
             && meta
                 .deps
                 .unqualified_idents
                 .iter()
-                .any(|id| diff.contains(id.as_str()))
+                .any(|id| minfo.sym_diff.contains(id.as_str()))
         {
             continue;
         }
 
-        // Span remap: `None` when file text is unchanged; fail-closed 1-to-1 bijection
-        // when this function's own file was edited (comment / formal / unrelated sibling).
-        let span_remap = if curr_mod.text_fp == prev_mod.text_fp {
+        // Span remap: `None` when file text or function spans are byte-identical;
+        // fail-closed 1-to-1 bijection when this function's own file was shifted.
+        let span_remap = if curr_mod.text_fp == prev_mod.text_fp
+            || prev_fn.spans.as_ref() == meta.spans.as_ref()
+        {
             None
         } else {
             match FnSpanRemap::build(&prev_fn.spans, &meta.spans) {
@@ -1728,7 +1811,10 @@ pub(crate) fn plan_observed_reuse(
                 }
                 continue;
             }
-            if let Some(&prod_idx) = curr_top_fn_index.get(&(tgt_mod.as_str(), sym.as_str())) {
+            if let Some(&prod_idx) = all_top_fn_index
+                .get(&(tgt_mod.as_str(), sym.as_str()))
+                .filter(|&&idx| items.fns[idx].generics.is_empty())
+            {
                 watched_producers.push(prod_idx);
             } else {
                 must_be_dirty = true;
@@ -1757,26 +1843,27 @@ pub(crate) fn plan_observed_reuse(
             };
             if cfn.is_generic_or_ct_or_inline || pfn.is_generic_or_ct_or_inline {
                 let gen_touches_impl = all_top_fn_index
-                    .get(&(meta.module_path.as_str(), ident.as_str()))
+                    .get(&(meta.module_path, ident.as_str()))
                     .is_some_and(|&g| fn_touches_dirty_impl[g]);
                 if cfn.runtime_ast_fp != pfn.runtime_ast_fp
                     || gen_touches_impl
-                    || curr.module_transitive_text_fps.get(&meta.module_path)
-                        != prev.module_transitive_text_fps.get(&meta.module_path)
+                    || curr.module_transitive_text_fps.get(meta.module_path)
+                        != prev.module_transitive_text_fps.get(meta.module_path)
                 {
                     must_be_dirty = true;
                     break;
                 }
                 continue;
             }
-            if let Some(&prod_idx) =
-                curr_top_fn_index.get(&(meta.module_path.as_str(), ident.as_str()))
+            if let Some(&prod_idx) = all_top_fn_index
+                .get(&(meta.module_path, ident.as_str()))
+                .filter(|&&idx| items.fns[idx].generics.is_empty())
             {
                 if prod_idx != i {
                     watched_producers.push(prod_idx);
                 }
             } else {
-                // Fail closed if a local fn was excluded from `curr_top_fn_index`
+                // Fail closed if a local fn was excluded from `all_top_fn_index`
                 // (e.g. a CT function whose `Type` parameter came via a type alias).
                 must_be_dirty = true;
                 break;
@@ -1803,8 +1890,8 @@ pub(crate) fn plan_observed_reuse(
                     || mmeta.is_generic_or_ct_or_inline
                 {
                     if fn_touches_dirty_impl[midx]
-                        || curr.module_transitive_text_fps.get(&mmeta.module_path)
-                            != prev.module_transitive_text_fps.get(&mmeta.module_path)
+                        || curr.module_transitive_text_fps.get(mmeta.module_path)
+                            != prev.module_transitive_text_fps.get(mmeta.module_path)
                     {
                         must_be_dirty = true;
                         break;
@@ -1906,7 +1993,7 @@ pub(crate) fn plan_observed_reuse(
                 }
             }
             for ident in &meta.deps.unqualified_idents {
-                if let Some(&g) = all_top_fn_index.get(&(meta.module_path.as_str(), ident.as_str()))
+                if let Some(&g) = all_top_fn_index.get(&(meta.module_path, ident.as_str()))
                     && !is_ct_flags[g]
                     && !items.fns[g].generics.is_empty()
                     && visited_gen.insert(g)
@@ -1933,8 +2020,7 @@ pub(crate) fn plan_observed_reuse(
                 }
             }
             for ident in &meta.deps.unqualified_idents {
-                if let Some(&p) = all_top_fn_index.get(&(meta.module_path.as_str(), ident.as_str()))
-                {
+                if let Some(&p) = all_top_fn_index.get(&(meta.module_path, ident.as_str())) {
                     visit_target(p, prods, &mut gen_stack, &mut visited_gen);
                 }
             }
@@ -1955,9 +2041,7 @@ pub(crate) fn plan_observed_reuse(
                 }
             }
             for ident in &gmeta.deps.unqualified_idents {
-                if let Some(&p) =
-                    all_top_fn_index.get(&(gmeta.module_path.as_str(), ident.as_str()))
-                {
+                if let Some(&p) = all_top_fn_index.get(&(gmeta.module_path, ident.as_str())) {
                     visit_target(p, prods, &mut gen_stack, &mut visited_gen);
                 }
             }
@@ -1983,6 +2067,7 @@ pub(crate) fn plan_observed_reuse(
 
     ObservedPlan {
         status,
+        clean_closure,
         scc_members,
         scc_consumers,
         scc_initially_dirty,
@@ -2655,7 +2740,7 @@ fn hash_typeck_ty(
 /// Computes the canonical semantic **Signature** fingerprint of a root function.
 pub(crate) fn compute_fn_sig_fp(
     fdecl: &FnDecl<'_>,
-    meta: &CurrentFnMeta,
+    meta: &CurrentFnMeta<'_>,
     items: &Items<'_>,
     types: &Types,
     sig: &FnSig,
@@ -3274,6 +3359,16 @@ fn place_access_writes(acc: PlaceAccess) -> bool {
     }
 }
 
+fn lookup_body_effect<'a>(
+    fid: FnId,
+    local: &'a HashMap<FnId, BodyEffectSummary>,
+    seeded: &'a [Option<Arc<BodyEffectSummary>>],
+) -> Option<&'a BodyEffectSummary> {
+    local
+        .get(&fid)
+        .or_else(|| seeded.get(fid.index()).and_then(Option::as_deref))
+}
+
 /// Computes exact per-field receiver access footprint on param 0 matching
 /// `zil_semantics`'s `compute_return_summaries` (single-def copy & reborrow
 /// aliases, plus `inst.kind.accesses()` / `terminator.accesses()` /
@@ -3281,7 +3376,8 @@ fn place_access_writes(acc: PlaceAccess) -> bool {
 fn compute_exact_receiver_fields(
     module: &Module,
     func: &zil_ir::body::Function,
-    known: &HashMap<FnId, BodyEffectSummary>,
+    local: &HashMap<FnId, BodyEffectSummary>,
+    seeded: &[Option<Arc<BodyEffectSummary>>],
 ) -> Option<Vec<(u32, bool)>> {
     let adt = param0_record_adt(module, func)?;
     let body = &func.body;
@@ -3447,7 +3543,7 @@ fn compute_exact_receiver_fields(
                     .and_then(|gf| param0_record_adt(module, gf))
                     == Some(adt)
             {
-                let csum = known.get(g)?;
+                let csum = lookup_body_effect(*g, local, seeded)?;
                 let cfields = csum.receiver_fields.as_ref()?;
                 for &(fidx, w) in cfields {
                     let entry = fields.entry(fidx).or_insert(false);
@@ -3486,11 +3582,14 @@ fn compute_exact_receiver_fields(
 pub(crate) fn compute_body_effect_summaries(
     module: &Module,
     target_fn_ids: &[FnId],
-    seeded: &HashMap<FnId, BodyEffectSummary>,
+    seeded: &[Option<Arc<BodyEffectSummary>>],
 ) -> HashMap<FnId, BodyEffectSummary> {
-    let mut summaries: HashMap<FnId, BodyEffectSummary> = seeded.clone();
+    let mut local: HashMap<FnId, BodyEffectSummary> = HashMap::with_capacity(target_fn_ids.len());
     for &fid in target_fn_ids {
-        summaries.entry(fid).or_insert_with(|| {
+        local.entry(fid).or_insert_with(|| {
+            if let Some(s) = seeded.get(fid.index()).and_then(Option::as_deref) {
+                return s.clone();
+            }
             let init_recv = module
                 .functions
                 .get(fid.index())
@@ -3514,9 +3613,9 @@ pub(crate) fn compute_body_effect_summaries(
             if func.body.blocks.is_empty() {
                 continue;
             }
-            let next = analyze_single_body_effects(module, func, &summaries);
-            if summaries.get(&fid) != Some(&next) {
-                summaries.insert(fid, next);
+            let next = analyze_single_body_effects(module, func, &local, seeded);
+            if local.get(&fid) != Some(&next) {
+                local.insert(fid, next);
                 changed = true;
             }
         }
@@ -3524,13 +3623,14 @@ pub(crate) fn compute_body_effect_summaries(
             break;
         }
     }
-    summaries
+    local
 }
 
 fn analyze_single_body_effects(
     module: &Module,
     func: &zil_ir::body::Function,
-    known: &HashMap<FnId, BodyEffectSummary>,
+    local: &HashMap<FnId, BodyEffectSummary>,
+    seeded: &[Option<Arc<BodyEffectSummary>>],
 ) -> BodyEffectSummary {
     let body = &func.body;
     let mut out = BodyEffectSummary {
@@ -3828,7 +3928,7 @@ fn analyze_single_body_effects(
                     let mut call_ret_fields = FieldMasks::Top;
                     let ret_mask = match callee {
                         Callee::Direct(cid) => {
-                            if let Some(csum) = known.get(cid) {
+                            if let Some(csum) = lookup_body_effect(*cid, local, seeded) {
                                 if csum.may_suspend_ir {
                                     out.may_suspend_ir = true;
                                 }
@@ -3956,7 +4056,7 @@ fn analyze_single_body_effects(
         FieldMasks::Known(v) => Some(v),
         FieldMasks::Bottom | FieldMasks::Top => None,
     };
-    out.receiver_fields = compute_exact_receiver_fields(module, func, known);
+    out.receiver_fields = compute_exact_receiver_fields(module, func, local, seeded);
     out
 }
 
@@ -3964,7 +4064,7 @@ fn analyze_single_body_effects(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_fn_effect_fp(
     fdecl: &FnDecl<'_>,
-    meta: &CurrentFnMeta,
+    meta: &CurrentFnMeta<'_>,
     types: &Types,
     susp: &ModuleSuspendSummary,
     fn_may_suspend: bool,
@@ -4068,7 +4168,7 @@ pub(crate) struct ResolvedFnDepIndex<'a> {
 impl<'a> ResolvedFnDepIndex<'a> {
     pub(crate) fn build(
         items: &'a Items<'a>,
-        curr: &'a CurrentObservedProgram,
+        curr: &'a CurrentObservedProgram<'a>,
         root_fn_ids: &[Option<FnId>],
     ) -> Self {
         let mut root_name_to_idx: HashMap<&'a str, usize> = HashMap::with_capacity(items.fns.len());
@@ -4079,7 +4179,7 @@ impl<'a> ResolvedFnDepIndex<'a> {
             }
             if fdecl.self_ty.is_some() {
                 impl_methods_by_name
-                    .entry(curr.fn_meta[i].bare_name.as_str())
+                    .entry(curr.fn_meta[i].bare_name)
                     .or_default()
                     .push(i);
             }
@@ -4101,13 +4201,15 @@ impl<'a> ResolvedFnDepIndex<'a> {
 /// - Any `method_calls` name without a direct IR target falls back conservatively to
 ///   matching `impl` candidates and marks `edges_complete = false` when ambiguous or
 ///   when indirect / `dyn` / closure / generic dispatch is present.
-pub(crate) fn extract_resolved_fn_deps(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extract_resolved_fn_deps<'a>(
     fidx: usize,
     fn_id: FnId,
     module: &Module,
-    items: &Items<'_>,
-    curr: &CurrentObservedProgram,
-    index: &ResolvedFnDepIndex<'_>,
+    items: &'a Items<'a>,
+    curr: &'a CurrentObservedProgram<'a>,
+    root_fn_ids: &[Option<FnId>],
+    index_slot: &mut Option<ResolvedFnDepIndex<'a>>,
 ) -> (Vec<ResolvedFnDep>, bool) {
     let meta = &curr.fn_meta[fidx];
     let mut edges_complete = !meta.deps.uses_unmodeled_feature;
@@ -4124,7 +4226,7 @@ pub(crate) fn extract_resolved_fn_deps(
             .entry(tdecl.name.clone())
             .or_insert_with(|| ResolvedFnDep {
                 producer_name: tdecl.name.clone(),
-                producer_module: tmeta.module_path.clone(),
+                producer_module: tmeta.module_path.to_string(),
                 observes_implementation: tmeta.is_generic_or_ct_or_inline,
                 conservative,
             });
@@ -4151,11 +4253,14 @@ pub(crate) fn extract_resolved_fn_deps(
                         if *cid != fn_id
                             && let Some(cf) = module.functions.get(cid.index())
                         {
-                            if let Some(&tidx) = index.root_name_to_idx.get(cf.name.as_str()) {
+                            let idx = index_slot.get_or_insert_with(|| {
+                                ResolvedFnDepIndex::build(items, curr, root_fn_ids)
+                            });
+                            if let Some(&tidx) = idx.root_name_to_idx.get(cf.name.as_str()) {
                                 add_producer(tidx, false);
                                 if items.fns[tidx].self_ty.is_some() {
                                     resolved_impl_method_bare_names
-                                        .insert(curr.fn_meta[tidx].bare_name.as_str());
+                                        .insert(curr.fn_meta[tidx].bare_name);
                                 }
                             } else {
                                 edges_complete = false;
@@ -4180,8 +4285,11 @@ pub(crate) fn extract_resolved_fn_deps(
                                     if *cid != fn_id
                                         && let Some(cf) = module.functions.get(cid.index())
                                     {
+                                        let idx = index_slot.get_or_insert_with(|| {
+                                            ResolvedFnDepIndex::build(items, curr, root_fn_ids)
+                                        });
                                         if let Some(&tidx) =
-                                            index.root_name_to_idx.get(cf.name.as_str())
+                                            idx.root_name_to_idx.get(cf.name.as_str())
                                         {
                                             add_producer(tidx, false);
                                         } else {
@@ -4217,11 +4325,14 @@ pub(crate) fn extract_resolved_fn_deps(
                         if *cid != fn_id
                             && let Some(cf) = module.functions.get(cid.index())
                         {
-                            if let Some(&tidx) = index.root_name_to_idx.get(cf.name.as_str()) {
+                            let idx = index_slot.get_or_insert_with(|| {
+                                ResolvedFnDepIndex::build(items, curr, root_fn_ids)
+                            });
+                            if let Some(&tidx) = idx.root_name_to_idx.get(cf.name.as_str()) {
                                 add_producer(tidx, false);
                                 if items.fns[tidx].self_ty.is_some() {
                                     resolved_impl_method_bare_names
-                                        .insert(curr.fn_meta[tidx].bare_name.as_str());
+                                        .insert(curr.fn_meta[tidx].bare_name);
                                 }
                             } else {
                                 edges_complete = false;
@@ -4250,7 +4361,9 @@ pub(crate) fn extract_resolved_fn_deps(
         } else {
             format!("{tgt_mod}.{sym}")
         };
-        if let Some(&tidx) = index.root_name_to_idx.get(canon.as_str()) {
+        let idx =
+            index_slot.get_or_insert_with(|| ResolvedFnDepIndex::build(items, curr, root_fn_ids));
+        if let Some(&tidx) = idx.root_name_to_idx.get(canon.as_str()) {
             add_producer(tidx, false);
         } else if curr
             .modules
@@ -4261,7 +4374,7 @@ pub(crate) fn extract_resolved_fn_deps(
             edges_complete = false;
         }
     }
-    if let Some(mrec) = curr.modules.get(&meta.module_path) {
+    if let Some(mrec) = curr.mod_by_idx.get(items.fns[fidx].module.0 as usize) {
         for ident in &meta.deps.unqualified_idents {
             if mrec.local_fn_names.contains(ident) {
                 let canon = if meta.module_path.is_empty() {
@@ -4269,7 +4382,9 @@ pub(crate) fn extract_resolved_fn_deps(
                 } else {
                     format!("{}.{ident}", meta.module_path)
                 };
-                if let Some(&tidx) = index.root_name_to_idx.get(canon.as_str()) {
+                let idx = index_slot
+                    .get_or_insert_with(|| ResolvedFnDepIndex::build(items, curr, root_fn_ids));
+                if let Some(&tidx) = idx.root_name_to_idx.get(canon.as_str()) {
                     add_producer(tidx, false);
                 } else if mrec.top_fns.contains_key(ident) {
                     edges_complete = false;
@@ -4283,10 +4398,12 @@ pub(crate) fn extract_resolved_fn_deps(
         if resolved_impl_method_bare_names.contains(mname.as_str()) {
             continue;
         }
-        if let Some(cands) = index.impl_methods_by_name.get(mname.as_str()) {
+        let idx =
+            index_slot.get_or_insert_with(|| ResolvedFnDepIndex::build(items, curr, root_fn_ids));
+        if let Some(cands) = idx.impl_methods_by_name.get(mname.as_str()) {
             let mut concrete_count = 0usize;
             for &midx in cands {
-                if index
+                if idx
                     .root_name_to_idx
                     .contains_key(items.fns[midx].name.as_str())
                 {
