@@ -1,4 +1,3 @@
-// Run all compiler contracts with cargo test -p zil-ide --test check_outcomes -- --include-ignored
 use std::{fs, sync::Arc};
 use zil_base::{FileId, ModuleId, Phase, ResultCategory::*, SourceUnit};
 use zil_driver::{CompileOptions, ProjectManifest};
@@ -44,7 +43,6 @@ fn sufficient_budget_accepts_updates_and_rejects_a_real_loan_conflict() {
 }
 
 #[test]
-#[ignore = "driver still classifies solver budget exhaustion as a safety violation"]
 fn solver_limit_is_an_incomplete_check_on_cold_and_resident_paths() {
     let text = updates();
     let src = SourceUnit::new(FileId(0), ModuleId(0), MAIN, text.as_str());
@@ -161,7 +159,6 @@ fn cancelling_at_entry_parse_skips_verify_and_allows_a_clean_retry() {
 }
 
 #[test]
-#[ignore = "driver still enters verification when cancelled while parsing a dependency"]
 fn cancelling_at_dependency_parse_skips_verify_and_allows_a_clean_retry() {
     cancel_after_parse(2);
 }
