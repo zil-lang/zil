@@ -751,11 +751,13 @@ impl CompilationSession {
                     diagnostics.extend(diags);
                     // Opt-in best-effort parse recovery strictly for PartialWithErrors
                     // semantic snapshots (navigation/completion around trailing dots or
-                    // local syntax errors). Never enters `parse_cache` or `Verified`.
-                    let (raw, recovered_spans) = zil_syntax::parse_with_limits_and_name_spans(
-                        &entry_unit,
-                        &options.compile.limits,
-                    );
+                    // unclosed EOF blocks). Never enters `parse_cache`, formal diagnostics,
+                    // or `Verified`.
+                    let (raw, recovered_spans) =
+                        zil_syntax::parse_with_limits_and_name_spans_for_recovery(
+                            &entry_unit,
+                            &options.compile.limits,
+                        );
                     stats.parse_runs += 1;
                     fe_stats.parse_name_span_runs += 1;
                     Some((Arc::new(raw.module), Arc::new(recovered_spans)))
@@ -961,7 +963,7 @@ impl CompilationSession {
                             had_parse_error = true;
                             diagnostics.extend(diags);
                             let (raw, recovered_spans) =
-                                zil_syntax::parse_with_limits_and_name_spans(
+                                zil_syntax::parse_with_limits_and_name_spans_for_recovery(
                                     &unit,
                                     &options.compile.limits,
                                 );

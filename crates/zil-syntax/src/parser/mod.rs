@@ -16,7 +16,7 @@ pub(crate) fn module(
     raw: &[Token],
     limits: &Limits,
 ) -> (Module, Vec<Diagnostic>, Vec<Diagnostic>, usize, bool) {
-    let mut parser = make_parser(source, raw, limits, false, false);
+    let mut parser = make_parser(source, raw, limits, false, false, false);
     let items = parser.item_list(false);
     (
         Module {
@@ -34,10 +34,14 @@ pub(crate) fn module(
 
 /// Opt-in parser entry point that records exact identifier token spans in
 /// [`crate::SyntaxNameSpans`] without altering ordinary [`module`] parsing.
+///
+/// When `recover_incomplete_syntax` is `false`, the parse tree and diagnostics are
+/// identical to [`module`]. Only partial semantic snapshot recovery sets it to `true`.
 pub(crate) fn module_with_name_spans(
     source: &SourceUnit,
     raw: &[Token],
     limits: &Limits,
+    recover_incomplete_syntax: bool,
 ) -> (
     Module,
     Vec<Diagnostic>,
@@ -46,7 +50,7 @@ pub(crate) fn module_with_name_spans(
     bool,
     crate::SyntaxNameSpans,
 ) {
-    let mut parser = make_parser(source, raw, limits, false, true);
+    let mut parser = make_parser(source, raw, limits, false, true, recover_incomplete_syntax);
     let items = parser.item_list(false);
     let name_spans = parser.name_spans.take().unwrap_or_default();
     (
@@ -72,7 +76,7 @@ pub(crate) fn module_for_09_migrate(
     raw: &[Token],
     limits: &Limits,
 ) -> (Module, Vec<Diagnostic>, Vec<Diagnostic>, usize, bool) {
-    let mut parser = make_parser(source, raw, limits, true, false);
+    let mut parser = make_parser(source, raw, limits, true, false, false);
     let items = parser.item_list(false);
     (
         Module {
@@ -94,6 +98,7 @@ fn make_parser<'a>(
     limits: &'a Limits,
     legacy_09_compat: bool,
     collect_name_spans: bool,
+    recover_incomplete_syntax: bool,
 ) -> Parser<'a> {
     let mut tokens = Vec::new();
     for token in raw {
@@ -151,6 +156,7 @@ fn make_parser<'a>(
         } else {
             None
         },
+        recover_incomplete_syntax,
     }
 }
 
@@ -191,6 +197,9 @@ struct Parser<'a> {
     /// Opt-in exact identifier token span table for semantic indexing (E7.3).
     /// Always `None` during ordinary compilation.
     name_spans: Option<crate::SyntaxNameSpans>,
+    /// True strictly during `PartialWithErrors` semantic snapshot recovery after formal
+    /// parsing has already failed; always `false` for ordinary compilation and formal `diagnose`.
+    recover_incomplete_syntax: bool,
 }
 
 impl Parser<'_> {
@@ -470,6 +479,9 @@ impl Parser<'_> {
         }
     }
     pub(super) fn expr_ends_in_incomplete_member(&self, expr: &Expr) -> bool {
+        if !self.recover_incomplete_syntax {
+            return false;
+        }
         let Some(ns) = self.name_spans.as_ref() else {
             return false;
         };
@@ -988,7 +1000,7 @@ pub(crate) fn generated(
     usize,
     bool,
 ) {
-    let mut p = make_parser(source, raw, limits, false, false);
+    let mut p = make_parser(source, raw, limits, false, false, false);
     p.newlines();
     let syntax = match category {
         SyntaxCategory::Expr => p.expr(true).map(crate::GeneratedSyntax::Expr),

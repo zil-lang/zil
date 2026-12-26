@@ -35,7 +35,7 @@ impl Parser<'_> {
                     }
                 }
                 let span = if p.expect(Symbol::RBrace).is_err() {
-                    if p.name_spans.is_some() && p.peek().kind == TokenKind::Eof {
+                    if p.recover_incomplete_syntax && p.peek().kind == TokenKind::Eof {
                         p.last = p.peek().span;
                         p.span_from(start)
                     } else {
@@ -360,7 +360,7 @@ impl Parser<'_> {
             }));
         }
         if self.end().is_err()
-            && !(self.name_spans.is_some() && in_block && self.peek().kind == TokenKind::Eof)
+            && !(self.recover_incomplete_syntax && in_block && self.peek().kind == TokenKind::Eof)
         {
             return Err(());
         }

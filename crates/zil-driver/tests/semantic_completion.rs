@@ -633,7 +633,16 @@ fn incomplete_dot_recovery_preserves_syntax_rejection_and_ordinary_cli_isolation
     let (with_spans, name_spans) =
         zil_syntax::parse_with_limits_and_name_spans(&unit, &zil_base::Limits::default());
     assert_eq!(plain.diagnostics, with_spans.diagnostics);
-    assert_eq!(name_spans.incomplete_members.len(), 1);
+    assert!(
+        name_spans.incomplete_members.is_empty(),
+        "formal name_spans parse must never perform incomplete-syntax recovery"
+    );
+
+    let (_recovered, recovered_spans) = zil_syntax::parse_with_limits_and_name_spans_for_recovery(
+        &unit,
+        &zil_base::Limits::default(),
+    );
+    assert_eq!(recovered_spans.incomplete_members.len(), 1);
 
     let view =
         OverlayInputView::memory_only(1, [(main_path.clone(), OverlayEntry::text(src, Some(1)))]);
@@ -1537,4 +1546,136 @@ fn generic_static_method_completion_matches_explicit_and_bare_receivers() {
             );
         }
     }
+}
+
+#[test]
+fn eof_recovery_isolated_from_formal_diagnostics() {
+    let root = PathBuf::from("/virtual/eof_diag_isolation");
+    let main_path = root.join("main.zil");
+    let dep_path = root.join("dep.zil");
+    let opts = CompileOptions::default();
+
+    for (idx, src) in [
+        "fn main() -> i32 { 7",
+        "fn main() -> i32 { { 7",
+        "fn main() -> i32 { let x = 1; x.",
+        "fn main() -> i32 { let x = 1; if true { x.",
+        "fn main() -> i32 { let x = 1; if true { x",
+        "fn main() -> i32 { let x = 1; if true { x } else { x.",
+        "fn main() -> i32 { let f = (a: i32) => { a.",
+        "fn main() -> i32 { 1 }",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let rev = (idx + 1) as i32;
+        let unit = SourceUnit::new(
+            FileId(0),
+            ModuleId(0),
+            main_path.display().to_string(),
+            *src,
+        );
+        let plain = zil_syntax::parse_with_limits(&unit, &opts.limits);
+        let (with_spans, _) = zil_syntax::parse_with_limits_and_name_spans(&unit, &opts.limits);
+        let input = OverlayInputView::memory_only(
+            rev as u64,
+            [(
+                main_path.clone(),
+                OverlayEntry::text((*src).to_owned(), Some(rev)),
+            )],
+        );
+        let mut session = CompilationSession::new();
+        let diag = session.diagnose(&main_path, &input, &opts);
+        let project = |d: &zil_base::Diagnostic| (d.code.clone(), d.message.clone(), d.span);
+        let plain_diags: Vec<_> = plain.diagnostics.iter().map(project).collect();
+        let span_diags: Vec<_> = with_spans.diagnostics.iter().map(project).collect();
+        let cached_diags: Vec<_> = diag.report.diagnostics.iter().map(project).collect();
+        assert_eq!(
+            plain_diags, span_diags,
+            "parse_with_limits_and_name_spans diverged for {src:?}"
+        );
+        assert_eq!(
+            plain_diags, cached_diags,
+            "resident diagnose diverged for {src:?}"
+        );
+    }
+
+    // Dependency file edited to unclosed EOF trailing dot:
+    // 1. Resident `diagnose` matches plain `parse_with_limits` (no extra E-PARSE-TERMINATOR).
+    // 2. Partial semantic snapshot recovery still provides member completion in that dependency.
+    let main_src = "import dep;\nfn main() -> i32 { dep.read() }\n";
+    let (dep_eof_src, dep_cursor) = split_cursor(
+        "pub struct Part { pub value: i32, }\npub fn read() -> i32 { let p = Part { value: 3 }; p.|",
+    );
+    let dep_closure_eof = "pub fn read() -> i32 { let f = (a: i32) => { a.";
+    let dep_unit = SourceUnit::new(
+        FileId(1),
+        ModuleId(1),
+        dep_path.display().to_string(),
+        dep_closure_eof,
+    );
+    let plain_dep = zil_syntax::parse_with_limits(&dep_unit, &opts.limits);
+    let view_closure = OverlayInputView::memory_only(
+        10,
+        [
+            (
+                main_path.clone(),
+                OverlayEntry::text(main_src.to_owned(), Some(1)),
+            ),
+            (
+                dep_path.clone(),
+                OverlayEntry::text(dep_closure_eof.to_owned(), Some(2)),
+            ),
+        ],
+    );
+    let mut session = CompilationSession::new();
+    let diag_dep = session.diagnose(&main_path, &view_closure, &opts);
+    let plain_codes: Vec<_> = plain_dep
+        .diagnostics
+        .iter()
+        .map(|d| (d.code.as_str(), d.message.as_str()))
+        .collect();
+    let cached_codes: Vec<_> = diag_dep
+        .report
+        .diagnostics
+        .iter()
+        .map(|d| (d.code.as_str(), d.message.as_str()))
+        .collect();
+    assert_eq!(
+        plain_codes, cached_codes,
+        "resident dependency diagnose must match plain parse_with_limits"
+    );
+
+    let view_dep_dot = OverlayInputView::memory_only(
+        11,
+        [
+            (
+                main_path.clone(),
+                OverlayEntry::text(main_src.to_owned(), Some(1)),
+            ),
+            (dep_path.clone(), OverlayEntry::text(dep_eof_src, Some(3))),
+        ],
+    );
+    let CompletionOutcome::Ready {
+        snapshot, result, ..
+    } = session.complete_at(
+        &main_path,
+        &view_dep_dot,
+        &dep_path,
+        dep_cursor,
+        &CompletionOptions::after_dot(opts),
+    )
+    else {
+        panic!("expected Ready for dependency EOF trailing-dot completion");
+    };
+    assert_eq!(snapshot.status, SemanticQueryStatus::PartialWithErrors);
+    assert_declarations_valid(&snapshot, &result.items);
+    assert!(
+        result
+            .items
+            .iter()
+            .any(|c| c.name == "value" && c.kind == SymbolKind::Field),
+        "dependency EOF trailing-dot recovery must still suggest `value`: {:?}",
+        result.items
+    );
 }
