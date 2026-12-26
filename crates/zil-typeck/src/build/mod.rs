@@ -1198,18 +1198,39 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
 
     /// Builds every requested function and closure instance and prunes dead cancel edges.
     pub fn run(&mut self) {
-        self.drain_queues();
+        let _ = self.run_with_cancel(None);
+    }
+
+    /// Cancellation-aware variant of [`Self::run`]. Returns `true` if cancelled.
+    pub fn run_with_cancel(&mut self, cancel: Option<&zil_base::CancellationToken>) -> bool {
+        if self.drain_queues_with_cancel(cancel) {
+            return true;
+        }
+        if cancel.is_some_and(zil_base::CancellationToken::is_cancelled) {
+            return true;
+        }
         self.prune_non_suspending_cancel_edges();
+        cancel.is_some_and(zil_base::CancellationToken::is_cancelled)
     }
 
     /// Drains the function, closure, and closure-fn lowering queues without yet
     /// running whole-module cancel-edge pruning (used between incremental waves).
-    pub(crate) fn drain_queues(&mut self) {
+    pub(crate) fn drain_queues_with_cancel(
+        &mut self,
+        cancel: Option<&zil_base::CancellationToken>,
+    ) -> bool {
+        let is_cancelled = || cancel.is_some_and(zil_base::CancellationToken::is_cancelled);
         while !self.queue.is_empty()
             || !self.closure_queue.is_empty()
             || !self.closure_fn_queue.is_empty()
         {
+            if is_cancelled() {
+                return true;
+            }
             while let Some((key, id)) = self.queue.pop_front() {
+                if is_cancelled() {
+                    return true;
+                }
                 let f = key.fn_ref;
                 let Some(thir) = self.ensure_thir(f) else {
                     self.missing_maps += 1;
@@ -1234,6 +1255,9 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 self.rebuilt_instances += 1;
             }
             while let Some((key, def_id)) = self.closure_queue.pop_front() {
+                if is_cancelled() {
+                    return true;
+                }
                 let owner = key.owner;
                 let cid = key.cid;
                 let Some(thir) = self.ensure_thir(owner) else {
@@ -1320,6 +1344,9 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 self.rebuilt_instances += 1;
             }
             while let Some((key, fn_id)) = self.closure_fn_queue.pop_front() {
+                if is_cancelled() {
+                    return true;
+                }
                 let owner = key.owner;
                 let cid = key.cid;
                 let Some(thir) = self.ensure_thir(owner) else {
@@ -1364,6 +1391,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 self.rebuilt_instances += 1;
             }
         }
+        false
     }
 
     /// Strips conservative `Terminator::Call { cancel: Some(...) }` edges whose
