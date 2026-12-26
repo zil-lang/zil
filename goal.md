@@ -31,7 +31,7 @@
 
 | 编号 | 事项 | 分支 / PR | 当前状态 | 退出条件 |
 | --- | --- | --- | --- | --- |
-| **G10.11** | 编译专项提速与一等形式化（基于 `v0.10.0` / `fd29a73`，冻结提速基线 `B` `0fa88bd`） | [#274](https://github.com/zil-lang/zil/pull/274) 至 [#282](https://github.com/zil-lang/zil/pull/282)、[#284](https://github.com/zil-lang/zil/pull/284) | ✅ 全部代码已合入 `main`（`c59bae4`），Linux 隔离验收与形式化证据已交付，待 Boss 终态签收 | Boss 终态签收（含可选 Windows 物理机性能重放） |
+| **G10.11** | 编译专项提速与一等形式化（基于 `v0.10.0` / `fd29a73`，冻结提速基线 `B` `0fa88bd`） | [zil-lang/zil#274](https://github.com/zil-lang/zil/pull/274) 至 [zil-lang/zil#282](https://github.com/zil-lang/zil/pull/282)、[zil-lang/zil#284](https://github.com/zil-lang/zil/pull/284) | 🔄 代码已合入 `main`（`c59bae4`），终验退回。常驻编译周期性停顿，部分计量缺少实测，证明负例会误收工具故障 | 消除集中回放，补齐真实计数与逐义务复核。独立核验保持，区分未决性能项与未测平台 |
 
 ---
 
