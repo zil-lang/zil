@@ -34,6 +34,9 @@ fn request(client: &mut Client, state: &mut State, req: Request) -> Response {
             let Ok(init) = serde_json::from_value::<InitializeParams>(req.params) else {
                 return fail(ErrorCode::InvalidParams, "invalid initialize parameters");
             };
+            if let Err(e) = client.configure(init.initialization_options.as_ref()) {
+                return fail(ErrorCode::InvalidParams, &e);
+            }
             client.caps = init
                 .capabilities
                 .text_document
@@ -111,10 +114,12 @@ fn serve(
                 }
                 "initialized" if state == State::Initializing => {
                     state = State::Running;
-                    protocol::log(
-                        send,
-                        "ZIL checks one standalone buffer. With multiple open documents only local syntax diagnostics are available.",
-                    )?;
+                    let message = if client.scheduler.entries.is_some() {
+                        "ZIL project inputs are unavailable. Only local syntax diagnostics are enabled."
+                    } else {
+                        "ZIL checks one standalone buffer. With multiple open documents only local syntax diagnostics are available."
+                    };
+                    protocol::log(send, message)?;
                 }
                 _ if state == State::Running => client.notify(note, send)?,
                 _ => {}

@@ -2,11 +2,12 @@ use super::scheduler::{Reply, Scheduler};
 use lsp_server::{Message, Notification};
 use lsp_types::{
     Diagnostic, DiagnosticRelatedInformation, DiagnosticSeverity, DidChangeTextDocumentParams,
-    DidCloseTextDocumentParams, DidOpenTextDocumentParams, Location, NumberOrString, Position,
-    PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams, Range, Uri,
+    DidChangeWatchedFilesParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+    FileChangeType, Location, NumberOrString, Position, PublishDiagnosticsClientCapabilities,
+    PublishDiagnosticsParams, Range, Uri,
 };
 use std::io;
-use zil_ide::{Edit, EditorDiagnostic, Outcome, Position as Point};
+use zil_ide::{DiskChange, Edit, EditorDiagnostic, Outcome, Position as Point};
 
 pub type SendMessage<'a> = dyn FnMut(Message) -> io::Result<()> + 'a;
 
@@ -113,6 +114,18 @@ pub struct Client {
 }
 
 impl Client {
+    pub fn configure(&mut self, options: Option<&serde_json::Value>) -> Result<(), String> {
+        if let Some(entries) = options.and_then(|v| v.pointer("/zil/entries")) {
+            let uris: Vec<Uri> =
+                serde_json::from_value(entries.clone()).map_err(|e| e.to_string())?;
+            if uris.is_empty() {
+                return Err("expected at least one ZIL entry URI".into());
+            }
+            self.scheduler.entries = Some(uris.iter().map(file_path).collect::<Result<_, _>>()?);
+        }
+        Ok(())
+    }
+
     fn publish(&mut self, send: &mut SendMessage) -> io::Result<()> {
         let state = &mut self.scheduler;
         let mut result = Ok(());
@@ -143,7 +156,7 @@ impl Client {
         let outcome = self.scheduler.finish(&reply);
         let report = reply.response.report();
         match outcome {
-            Outcome::Cancelled | Outcome::Stale => return Ok(()),
+            Outcome::Cancelled | Outcome::Stale => {}
             Outcome::Failed(status) => {
                 log(send, &format!("ZIL check incomplete ({status})"))?;
                 for d in &report.compiler().diagnostics {
@@ -164,11 +177,19 @@ impl Client {
             }
             Outcome::Complete => {}
         }
-        self.publish(send)
+        if !matches!(outcome, Outcome::Cancelled | Outcome::Stale) {
+            self.publish(send)?;
+        }
+        if let Some(mut trace) = reply.trace {
+            trace["outcome"] = format!("{outcome:?}").into();
+            eprintln!("{trace}");
+        }
+        Ok(())
     }
 
     pub fn notify(&mut self, note: Notification, send: &mut SendMessage) -> io::Result<()> {
         let previous_count = self.scheduler.buffers.len();
+        let watched = note.method == "workspace/didChangeWatchedFiles";
         match self.edit(note) {
             Err(message) => return log(send, &format!("ZIL ignored edit: {message}")),
             Ok(Some(path)) => {
@@ -181,12 +202,17 @@ impl Client {
         }
         // Let the next Parse replace the old list in one publication. A second open
         // document invalidates Verify on the first one without scheduling another Parse there.
-        if previous_count == 1 && self.scheduler.buffers.len() == 2 {
+        if previous_count == 1
+            && self.scheduler.buffers.len() == 2
+            && self.scheduler.entries.is_none()
+        {
             self.publish(send)?;
             log(
                 send,
                 "ZIL switched to syntax diagnostics. Unsaved dependencies cannot be verified together yet.",
             )?;
+        } else if watched {
+            self.publish(send)?;
         }
         Ok(())
     }
@@ -194,6 +220,25 @@ impl Client {
     fn edit(&mut self, note: Notification) -> Result<Option<String>, String> {
         let ws = &mut self.scheduler.workspace;
         match note.method.as_str() {
+            "workspace/didChangeWatchedFiles" => {
+                let p: DidChangeWatchedFilesParams =
+                    serde_json::from_value(note.params).map_err(|e| e.to_string())?;
+                let changes = p
+                    .changes
+                    .iter()
+                    .map(|event| {
+                        let change = match event.typ {
+                            FileChangeType::CREATED | FileChangeType::CHANGED => {
+                                DiskChange::Present
+                            }
+                            FileChangeType::DELETED => DiskChange::Deleted,
+                            _ => return Err("unknown file change type".to_owned()),
+                        };
+                        Ok((file_path(&event.uri)?, change))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                self.scheduler.watched(&changes);
+            }
             "textDocument/didOpen" => {
                 let p: DidOpenTextDocumentParams =
                     serde_json::from_value(note.params).map_err(|e| e.to_string())?;

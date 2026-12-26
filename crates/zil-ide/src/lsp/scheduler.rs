@@ -1,11 +1,11 @@
 use lsp_types::Uri;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 use zil_base::ResultCategory;
 use zil_driver::CancellationToken;
 use zil_ide::{
     CheckKind::{self, Parse, Verify},
-    CheckRequest, CheckResponse, EditorSession, Outcome, Workspace,
+    CheckRequest, CheckResponse, DiskChange, EditorSession, Outcome, Workspace,
 };
 
 const QUIET: Duration = Duration::from_millis(100);
@@ -14,12 +14,14 @@ pub struct Buffer {
     pub uri: Uri,
     parse: Option<Instant>,
     parsed: bool,
+    dispatched: Option<u64>,
 }
 
 #[derive(Default)]
 pub struct Scheduler {
     pub workspace: Workspace,
     pub buffers: BTreeMap<String, Buffer>,
+    pub entries: Option<BTreeSet<String>>,
     verify_at: Option<Instant>,
     active: Option<CancellationToken>,
 }
@@ -36,34 +38,36 @@ pub struct Reply {
     path: String,
     kind: CheckKind,
     pub response: CheckResponse,
+    pub trace: Option<serde_json::Value>,
 }
 
 impl Job {
     pub fn run(self, session: &mut EditorSession, trace: bool) -> Reply {
         let start = Instant::now();
-        let token = trace.then(|| self.request.cancellation());
+        let tracking = trace.then(|| (self.request.cancellation(), self.request.revision()));
         let response = self.request.run(session);
-        if let Some(token) = token {
+        let trace = tracking.map(|(token, revision)| {
             let report = response.report().compiler();
-            eprintln!(
-                "{}",
-                serde_json::json!({
-                    "kind": match self.kind { Parse => "parse", Verify => "verify" },
-                    "version": self.version,
-                    "queueUs": start.duration_since(self.ready).as_micros(),
-                    "runUs": start.elapsed().as_micros(),
-                    "status": report.status.as_str(),
-                    "cancelled": token.is_cancelled(),
-                    "verificationRuns": report.verification_runs,
-                    "proverCalls": report.prover_calls,
-                    "externalSolvers": report.external_solver_invocations,
-                })
-            );
-        }
+            serde_json::json!({
+                "path": self.path,
+                "revision": revision,
+                "kind": match self.kind { Parse => "parse", Verify => "verify" },
+                "version": self.version,
+                "queueUs": start.duration_since(self.ready).as_micros(),
+                "runUs": start.elapsed().as_micros(),
+                "status": report.status.as_str(),
+                "cancelled": token.is_cancelled(),
+                "verificationAttempts": report.verification_attempts,
+                "verificationRuns": report.verification_runs,
+                "proverCalls": report.prover_calls,
+                "externalSolvers": report.external_solver_invocations,
+            })
+        });
         Reply {
             path: self.path,
             kind: self.kind,
             response,
+            trace,
         }
     }
 }
@@ -77,6 +81,7 @@ impl Scheduler {
                 uri,
                 parse: Some(Instant::now()),
                 parsed: false,
+                dispatched: None,
             },
         );
         self.arm();
@@ -88,8 +93,30 @@ impl Scheduler {
     }
 
     fn arm(&mut self) {
-        // The driver cannot certify an overlay of multiple open sources yet.
-        self.verify_at = (self.buffers.len() == 1).then(|| Instant::now() + QUIET);
+        self.verify_at = Some(Instant::now() + QUIET);
+    }
+
+    pub fn watched(&mut self, changes: &[(String, DiskChange)]) {
+        if !changes.is_empty() {
+            self.workspace.files_changed(changes);
+            self.arm();
+        }
+    }
+
+    fn pending_verify(&self) -> Option<(&str, CheckKind, Instant)> {
+        let deadline = self.verify_at?;
+        let revision = self.workspace.revision();
+        self.buffers.iter().find_map(|(path, buf)| {
+            let entry = self
+                .entries
+                .as_ref()
+                .map_or(self.buffers.len() == 1, |roots| roots.contains(path));
+            (entry && buf.parsed && buf.dispatched != Some(revision)).then_some((
+                path.as_str(),
+                Verify,
+                deadline,
+            ))
+        })
     }
 
     fn next(&self) -> Option<(&str, CheckKind, Instant)> {
@@ -101,9 +128,11 @@ impl Scheduler {
             .filter_map(|(path, buf)| Some((path.as_str(), Parse, buf.parse?)))
             .min_by_key(|job| job.2)
             .or_else(|| {
-                let deadline = self.verify_at?;
-                let (path, buf) = self.buffers.first_key_value()?;
-                buf.parsed.then_some((path.as_str(), Verify, deadline))
+                // Never send an explicit project to the single-source driver.
+                if self.entries.is_some() {
+                    return None;
+                }
+                self.pending_verify()
             })
     }
 
@@ -122,7 +151,7 @@ impl Scheduler {
         let version = self.workspace.snapshot(&path).unwrap().version();
         match kind {
             Parse => self.buffers.get_mut(&path).unwrap().parse = None,
-            Verify => self.verify_at = None,
+            Verify => self.buffers.get_mut(&path).unwrap().dispatched = Some(request.revision()),
         }
         self.active = Some(request.cancellation());
         Some(Job {
@@ -148,5 +177,38 @@ impl Scheduler {
         if let Some(token) = &self.active {
             token.cancel();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_open_entries_are_due_once_per_revision_after_dependency_changes() {
+        let mut s = Scheduler {
+            entries: Some(BTreeSet::from(["a".into(), "b".into()])),
+            ..Scheduler::default()
+        };
+        let mut session = EditorSession::new();
+        for name in ["a", "b", "model"] {
+            s.workspace.open(name, 1, "fn f() -> i32 { 1 }").unwrap();
+            s.edited(name.into(), format!("file:///{name}").parse().unwrap());
+            let parse = s.dispatch().unwrap();
+            assert_eq!(parse.kind, Parse);
+            s.finish(&parse.run(&mut session, false));
+        }
+        for _ in 0..2 {
+            for entry in ["a", "b"] {
+                assert_eq!(s.pending_verify().unwrap().0, entry);
+                s.buffers.get_mut(entry).unwrap().dispatched = Some(s.workspace.revision());
+            }
+            assert!(s.pending_verify().is_none());
+            s.watched(&[("model".into(), DiskChange::Present)]);
+            assert!(s.buffers.values().all(|b| b.parse.is_none()));
+        }
+        s.workspace.close("a").unwrap();
+        s.closed("a");
+        assert_eq!(s.pending_verify().unwrap().0, "b");
     }
 }
