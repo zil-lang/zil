@@ -119,6 +119,13 @@ impl ArtifactCache {
                 }
             })
     }
+    pub fn remove_candidate(&self, key: Fingerprint) -> io::Result<()> {
+        match fs::remove_file(self.path(key)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
     pub fn write_candidate_cancellable(
         &self,
         key: Fingerprint,

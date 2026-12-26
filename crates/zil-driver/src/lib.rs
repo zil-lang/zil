@@ -18,7 +18,10 @@ mod verified_program;
 pub use body_pipeline::{BodyCompileError, build_body_source_native, verify_body_program};
 pub use project_manifest::ProjectManifest;
 #[cfg(feature = "formal")]
-pub use prove::{ProveCliOptions, ProveReport, prove_path, prove_source, prove_verified};
+pub use prove::{
+    ProveCliOptions, ProveReport, prove_path, prove_source, prove_verified,
+    prove_verified_with_cache,
+};
 pub use verified_program::{
     ContextKey, DeploymentResult, FrontendResult, SourceModuleSnapshot, SourceSnapshot,
     VerifiedProgram,
@@ -31,8 +34,9 @@ pub use zil_base::{AsyncCapacityReport, AsyncDeploymentPolicy, AsyncEntryLayout}
 pub use zil_db::CancellationToken;
 #[cfg(feature = "formal")]
 pub use zil_prove::{
-    ObligationStatus, ProveMetrics, ProveModuleInput, ProveOptions, ProveVerdict, ProvedModule,
-    SmtSolver, StabilityAssumption, TrustLedger, VerificationLevel,
+    ObligationStatus, ProofOrigin, ProofReuseStats, ProveMetrics, ProveModuleInput, ProveOptions,
+    ProveVerdict, ProvedModule, SessionProofCache, SmtSolver, StabilityAssumption, TrustLedger,
+    VerificationLevel,
 };
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -536,6 +540,10 @@ pub struct CompilationSession {
     observed_graph: zil_db::ObservedGraph<Fingerprint>,
     /// `(inc_scope_key, baseline)` currently reflected by `observed_graph`.
     last_published_baseline: Option<(Fingerprint, Arc<zil_typeck::ObservedBaseline>)>,
+    /// Optional Layer-2 in-memory incremental proof cache; NEVER touched by
+    /// ordinary `compile_*` / `check` / `build` / `prepare_verified*` calls.
+    #[cfg(feature = "formal")]
+    proof_cache: Arc<zil_prove::SessionProofCache>,
 }
 
 impl Default for CompilationSession {
@@ -558,6 +566,8 @@ impl CompilationSession {
             fn_cert_cache: RwLock::new(HashMap::new()),
             observed_graph: zil_db::ObservedGraph::new(),
             last_published_baseline: None,
+            #[cfg(feature = "formal")]
+            proof_cache: Arc::new(zil_prove::SessionProofCache::new()),
         }
     }
 
@@ -572,6 +582,8 @@ impl CompilationSession {
             fn_cert_cache: RwLock::new(HashMap::new()),
             observed_graph: zil_db::ObservedGraph::new(),
             last_published_baseline: None,
+            #[cfg(feature = "formal")]
+            proof_cache: Arc::new(zil_prove::SessionProofCache::new()),
         }
     }
 
@@ -581,14 +593,18 @@ impl CompilationSession {
         self.semantic_snapshots.clear();
         self.observed_graph = zil_db::ObservedGraph::new();
         self.last_published_baseline = None;
+        #[cfg(feature = "formal")]
+        {
+            self.proof_cache = Arc::new(zil_prove::SessionProofCache::new());
+        }
         if let Ok(mut guard) = self.fn_cert_cache.write() {
             guard.clear();
         }
     }
 
     /// Purges all session incremental state (certificate cache, observed dependency
-    /// graph, in-RAM semantic snapshots, and optional disk cache files) for a
-    /// rejected or poisoned candidate fail-closed.
+    /// graph, in-RAM semantic snapshots, proof cache, and optional disk cache files)
+    /// for a rejected or poisoned candidate fail-closed.
     fn purge_incremental_state(
         &mut self,
         program_sem_key: Option<Fingerprint>,
@@ -600,6 +616,10 @@ impl CompilationSession {
         }
         self.observed_graph.mark_unavailable();
         self.last_published_baseline = None;
+        #[cfg(feature = "formal")]
+        {
+            self.proof_cache = Arc::new(zil_prove::SessionProofCache::new());
+        }
         self.semantic_snapshots.retain(|s| {
             s.scope_key != inc_scope_key && program_sem_key.is_none_or(|pk| s.key != pk)
         });
@@ -615,6 +635,131 @@ impl CompilationSession {
     /// per-dimension `changed_at`, reverse dependency index, and tombstones).
     pub fn observed_graph(&self) -> &zil_db::ObservedGraph<Fingerprint> {
         &self.observed_graph
+    }
+
+    /// Session-scoped in-memory Layer-2 proof reuse cache.
+    #[cfg(feature = "formal")]
+    pub fn proof_cache(&self) -> &Arc<zil_prove::SessionProofCache> {
+        &self.proof_cache
+    }
+
+    /// Runs Layer-1 safety verification (reusing this session's Layer-1 parse,
+    /// observed-dependency, and certificate caches) followed by Layer-2 incremental
+    /// formal verification (`zil prove`) on a filesystem `.zil` entrypoint.
+    #[cfg(feature = "formal")]
+    pub fn prove_path(&mut self, path: &Path, options: &ProveCliOptions) -> ProveReport {
+        let start = Instant::now();
+        let mut compile_opts = options.compile.clone();
+        compile_opts.stop_after = Stage::Verify;
+        let mod_name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("main")
+            .to_owned();
+        match self.prepare_verified_path(path, &compile_opts, true) {
+            FrontendResult::Stopped(report) => ProveReport {
+                proved: None,
+                diagnostics: report.diagnostics,
+                phase: report.phase,
+                status: report.status,
+                seconds: start.elapsed().as_secs_f64(),
+                sidecar_files: Vec::new(),
+            },
+            FrontendResult::Ready { program, .. } => {
+                let mut res = self.prove_verified(&mod_name, &program, None, options);
+                res.seconds = start.elapsed().as_secs_f64();
+                res
+            }
+        }
+    }
+
+    /// Runs Layer-1 safety verification followed by Layer-2 incremental formal
+    /// verification on an in-memory `.zil` source string plus optional inline
+    /// `.zilp` sidecar text, reusing this session's Layer-1 and Layer-2 caches.
+    #[cfg(feature = "formal")]
+    pub fn prove_source(
+        &mut self,
+        module_name: &str,
+        source_text: &str,
+        sidecar_text: Option<&str>,
+        options: &ProveCliOptions,
+    ) -> ProveReport {
+        let start = Instant::now();
+        let mut compile_opts = options.compile.clone();
+        compile_opts.stop_after = Stage::Verify;
+        let unit = SourceUnit::new(
+            FileId(0),
+            ModuleId(0),
+            format!("{module_name}.zil"),
+            source_text.to_owned(),
+        );
+        match self.prepare_verified_source_with_observer(&unit, &compile_opts, true, &mut |_| {}) {
+            FrontendResult::Stopped(report) => ProveReport {
+                proved: None,
+                diagnostics: report.diagnostics,
+                phase: report.phase,
+                status: report.status,
+                seconds: start.elapsed().as_secs_f64(),
+                sidecar_files: Vec::new(),
+            },
+            FrontendResult::Ready { program, .. } => {
+                let mut res = self.prove_verified(module_name, &program, sidecar_text, options);
+                res.seconds = start.elapsed().as_secs_f64();
+                res
+            }
+        }
+    }
+
+    /// Runs Layer-2 incremental formal verification directly on an already-prepared
+    /// Layer-1 [`VerifiedProgram`] using this session's proof reuse cache (plus
+    /// optional cross-process `--proof-cache <DIR>`) and publishes observed proof
+    /// goals into `self.observed_graph` ONLY when the graph is valid and bound to
+    /// `program.snapshot_key()`.
+    #[cfg(feature = "formal")]
+    pub fn prove_verified(
+        &mut self,
+        module_name: &str,
+        program: &VerifiedProgram,
+        inline_sidecar: Option<&str>,
+        options: &ProveCliOptions,
+    ) -> ProveReport {
+        let report = if let Some(dir) = &options.proof_cache_dir {
+            let layered = prove::DiskProofReuseCache::new(Some(Arc::clone(&self.proof_cache)), dir);
+            prove_verified_with_cache(
+                module_name,
+                program,
+                inline_sidecar,
+                &options.prove,
+                Some(&layered),
+            )
+        } else {
+            prove_verified_with_cache(
+                module_name,
+                program,
+                inline_sidecar,
+                &options.prove,
+                Some(&*self.proof_cache),
+            )
+        };
+
+        if let Some(proved) = &report.proved
+            && self.observed_graph.is_valid_for(program.snapshot_key())
+        {
+            let scope_key = self
+                .last_published_baseline
+                .as_ref()
+                .map(|(sk, _)| *sk)
+                .unwrap_or_else(|| program.snapshot_key());
+            prove::sync_observed_proof_goals(
+                &mut self.observed_graph,
+                program.snapshot_key(),
+                scope_key,
+                module_name,
+                &proved.observed_goals,
+            );
+        }
+
+        report
     }
 
     pub fn cached_query_count(&self) -> usize {

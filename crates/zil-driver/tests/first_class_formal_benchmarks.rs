@@ -818,6 +818,7 @@ fn run_zui_source_mutation(
         strict: false,
         export_lean_dir: None,
         require_empty_catalog_done: true,
+        ..ProveOptions::default()
     };
     let rep = prove_path(&mdir.join("main.zil"), &opts);
     // Mutation must still pass Layer 1 so Layer 2 specifically rejects the semantic violation.
@@ -855,6 +856,7 @@ fn b3_real_zui_bug_detection_and_patched_strict_alethe_proof() {
         strict: true,
         export_lean_dir: None,
         require_empty_catalog_done: true,
+        ..ProveOptions::default()
     };
 
     let raw_rep = prove_path(&unpatched_tmp.join("main.zil"), &strict_opts);
