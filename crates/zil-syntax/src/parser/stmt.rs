@@ -107,7 +107,9 @@ impl Parser<'_> {
             }
             self.newlines();
             let value = self.expr(true)?;
-            self.end()?;
+            if !self.expr_ends_in_incomplete_member(&value) || self.at(Symbol::Semicolon) {
+                self.end()?;
+            }
             return Ok(BlockItem::Stmt(Stmt {
                 semantic: Default::default(),
                 kind: StmtKind::Binding {
@@ -288,7 +290,9 @@ impl Parser<'_> {
             self.bump();
             self.newlines();
             let value = self.expr(true)?;
-            self.end()?;
+            if !self.expr_ends_in_incomplete_member(&value) || self.at(Symbol::Semicolon) {
+                self.end()?;
+            }
             let stmt_kind = match kind {
                 AssignKind::Op(op) => StmtKind::Assign { target, op, value },
                 AssignKind::Xor => StmtKind::XorAssign { target, value },
@@ -312,6 +316,7 @@ impl Parser<'_> {
         }
         if in_block && self.at(Symbol::RBrace) {
             if !self.legacy_09_compat
+                && !self.expr_ends_in_incomplete_member(&target)
                 && matches!(
                     target.kind,
                     ExprKind::Return(_) | ExprKind::Break { .. } | ExprKind::Continue(_)
@@ -323,6 +328,16 @@ impl Parser<'_> {
                 );
             }
             return Ok(BlockItem::Tail(target));
+        }
+        if self.expr_ends_in_incomplete_member(&target) {
+            return Ok(BlockItem::Stmt(Stmt {
+                semantic: Default::default(),
+                kind: StmtKind::Expression {
+                    expr: target,
+                    has_semi: false,
+                },
+                span: self.span_from(start),
+            }));
         }
         if self.legacy_09_compat {
             self.end()?;

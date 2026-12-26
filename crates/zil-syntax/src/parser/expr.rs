@@ -1461,15 +1461,34 @@ impl Parser<'_> {
             }
             let start = object.span;
             let obj_end = object.span.end;
-            let mut recorded_member_span: Option<(Span, Span)> = None;
+            let mut recorded_member_span: Option<(Span, Span, Option<Span>)> = None;
             let mut recorded_call_callee: Option<Span> = None;
             let mut recorded_type_apply_callee: Option<Span> = None;
             let kind = if self.eat(Symbol::Dot) {
+                let dot_span = self.last;
                 self.newlines();
-                let member = self.parse_member_name()?;
-                if matches!(member, MemberName::Name(_)) {
-                    recorded_member_span = Some((object.span, self.last));
-                }
+                let member = match self.parse_member_name() {
+                    Ok(member) => member,
+                    Err(()) if self.name_spans.is_some() => {
+                        // Opt-in local recovery for trailing-dot member expressions (`p.`,
+                        // `make().`, `model.`). `parse_member_name` already emitted the exact
+                        // syntax error diagnostic, so validity and safety admission are unchanged.
+                        let expr_span = start.join(dot_span);
+                        let obj_span = object.span;
+                        self.record_incomplete_member(expr_span, obj_span, dot_span);
+                        return Ok(Expr {
+                            semantic: Default::default(),
+                            kind: ExprKind::Member {
+                                object: Box::new(object),
+                                member: MemberName::Name(String::new()),
+                            },
+                            span: expr_span,
+                        });
+                    }
+                    Err(()) => return Err(()),
+                };
+                let member_span = matches!(member, MemberName::Name(_)).then_some(self.last);
+                recorded_member_span = Some((object.span, dot_span, member_span));
                 ExprKind::Member {
                     object: Box::new(object),
                     member,
@@ -1603,8 +1622,8 @@ impl Parser<'_> {
                 break;
             };
             let expr_span = self.span_from(start);
-            if let Some((obj_span, member_span)) = recorded_member_span {
-                self.record_member(expr_span, obj_span, member_span);
+            if let Some((obj_span, dot_span, member_span)) = recorded_member_span {
+                self.record_member(expr_span, obj_span, dot_span, member_span);
             }
             if let Some(callee_span) = recorded_call_callee {
                 self.record_call(expr_span, callee_span);

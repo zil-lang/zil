@@ -24,6 +24,10 @@ use zil_base::{Diagnostic, FileId, Fingerprint, ModuleId, ResultCategory, Source
 use zil_syntax::SyntaxNameSpans;
 use zil_typeck::semantic_index::{self, SemanticIndex, SemanticModuleInput};
 
+pub use zil_typeck::semantic_completion::{
+    CompletionCandidate, CompletionResult, CompletionTrigger, CompletionUnavailableReason,
+    CompletionVisibility,
+};
 pub use zil_typeck::semantic_index::{
     DefinitionResult, GenericInstantiation, HoverResult, SymbolId, SymbolKind, SymbolLocation,
     SymbolRecord, TypeQueryResult,
@@ -96,6 +100,63 @@ pub enum SemanticQueryOutcome {
     Cancelled,
     /// Non-committable failure (transient I/O fault, continuous input drift, or
     /// resource budget exhaustion). Editors MUST preserve any previously valid snapshot.
+    NonCommittable {
+        outcome: DiagnosticOutcome,
+        diagnostics: Vec<Diagnostic>,
+    },
+}
+
+/// Options controlling [`CompilationSession::complete_at`] (E8-B).
+#[derive(Clone, Debug, Default)]
+pub struct CompletionOptions {
+    /// Underlying compiler options (target, limits, profile, manifest, cancellation token).
+    pub compile: CompileOptions,
+    /// How completion was triggered (`Invoked`, `TriggerCharacter('.')`, `Incomplete`).
+    pub trigger: CompletionTrigger,
+    /// Optional cap on returned candidates (`None` = unlimited). When truncated,
+    /// [`CompletionResult::is_incomplete`] is `true`.
+    pub max_items: Option<usize>,
+}
+
+impl CompletionOptions {
+    pub fn invoked(compile: CompileOptions) -> Self {
+        Self {
+            compile,
+            trigger: CompletionTrigger::Invoked,
+            max_items: None,
+        }
+    }
+
+    pub fn after_dot(compile: CompileOptions) -> Self {
+        Self {
+            compile,
+            trigger: CompletionTrigger::TriggerCharacter('.'),
+            max_items: None,
+        }
+    }
+}
+
+/// Outcome of [`CompilationSession::complete_at`] (E8-B).
+#[derive(Clone, Debug)]
+pub enum CompletionOutcome {
+    /// Completion evaluated against a valid snapshot (note: `result.items` may be empty).
+    Ready {
+        snapshot: Arc<SemanticQuerySnapshot>,
+        /// `true` when served directly from the session semantic cache with zero re-typecheck.
+        reused_snapshot: bool,
+        result: CompletionResult,
+    },
+    /// Snapshot is valid, but the requested cursor could not be resolved
+    /// (target file not in the entry's module graph, or invalid byte offset).
+    Unavailable {
+        snapshot: Arc<SemanticQuerySnapshot>,
+        reused_snapshot: bool,
+        reason: CompletionUnavailableReason,
+    },
+    /// Request was cancelled via [`CompileOptions::cancellation`].
+    Cancelled,
+    /// Non-committable failure (transient I/O fault, continuous input drift, or
+    /// resource budget exhaustion).
     NonCommittable {
         outcome: DiagnosticOutcome,
         diagnostics: Vec<Diagnostic>,
@@ -192,6 +253,22 @@ impl SemanticQuerySnapshot {
     /// Queries rich hover information at `(file, byte_offset)`.
     pub fn hover_at(&self, file: FileId, byte_offset: usize) -> Option<HoverResult> {
         self.index.hover_at(file, byte_offset)
+    }
+
+    /// Evaluates semantic completion at `(file, byte_offset)` directly on this
+    /// immutable snapshot with zero recompilation and zero Layer-1 verification (E8-B).
+    pub fn complete_at(
+        &self,
+        file: FileId,
+        byte_offset: usize,
+        trigger: CompletionTrigger,
+        max_items: Option<usize>,
+    ) -> Result<CompletionResult, CompletionUnavailableReason> {
+        let Some(src) = self.sources.get(&file) else {
+            return Err(CompletionUnavailableReason::TargetFileNotInProject);
+        };
+        self.index
+            .complete_at(file, &src.text, byte_offset, trigger, max_items)
     }
 
     /// Looks up a declared symbol record by its stable [`SymbolId`].
@@ -672,7 +749,16 @@ impl CompilationSession {
                     }
                     had_parse_error = true;
                     diagnostics.extend(diags);
-                    None
+                    // Opt-in best-effort parse recovery strictly for PartialWithErrors
+                    // semantic snapshots (navigation/completion around trailing dots or
+                    // local syntax errors). Never enters `parse_cache` or `Verified`.
+                    let (raw, recovered_spans) = zil_syntax::parse_with_limits_and_name_spans(
+                        &entry_unit,
+                        &options.compile.limits,
+                    );
+                    stats.parse_runs += 1;
+                    fe_stats.parse_name_span_runs += 1;
+                    Some((Arc::new(raw.module), Arc::new(recovered_spans)))
                 }
             };
 
@@ -874,6 +960,23 @@ impl CompilationSession {
                             }
                             had_parse_error = true;
                             diagnostics.extend(diags);
+                            let (raw, recovered_spans) =
+                                zil_syntax::parse_with_limits_and_name_spans(
+                                    &unit,
+                                    &options.compile.limits,
+                                );
+                            stats.parse_runs += 1;
+                            fe_stats.parse_name_span_runs += 1;
+                            let idx = loaded.len();
+                            by_logical.insert(logical.clone(), idx);
+                            loaded.push(LoadedSemanticModule {
+                                logical_path: logical,
+                                fs_path,
+                                file_id,
+                                text: text_arc,
+                                ast: Arc::new(raw.module),
+                                name_spans: Arc::new(recovered_spans),
+                            });
                         }
                     }
                 }
@@ -1156,6 +1259,71 @@ impl CompilationSession {
                 observations,
                 verified_snap,
             );
+        }
+    }
+
+    /// Evaluates semantic completion for `(target_file, byte_offset)` under project
+    /// `entry` and unified [`InputView`] (E8-B).
+    ///
+    /// Reuses any valid cached [`SemanticQuerySnapshot`] for `(entry, options)` and
+    /// never executes Layer-1 `zil-check` verification by default.
+    pub fn complete_at(
+        &mut self,
+        entry: &Path,
+        input: &dyn InputView,
+        target_file: &Path,
+        byte_offset: usize,
+        options: &CompletionOptions,
+    ) -> CompletionOutcome {
+        if options.compile.cancellation.is_cancelled() {
+            return CompletionOutcome::Cancelled;
+        }
+        let query_opts = SemanticQueryOptions::fast(options.compile.clone());
+        match self.semantic_query_snapshot(entry, input, &query_opts) {
+            SemanticQueryOutcome::Cancelled => CompletionOutcome::Cancelled,
+            SemanticQueryOutcome::NonCommittable {
+                outcome,
+                diagnostics,
+            } => CompletionOutcome::NonCommittable {
+                outcome,
+                diagnostics,
+            },
+            SemanticQueryOutcome::Ready { snapshot, reused } => {
+                if options.compile.cancellation.is_cancelled() {
+                    return CompletionOutcome::Cancelled;
+                }
+                let canon_target = input.canonicalize(target_file);
+                if options.compile.cancellation.is_cancelled() {
+                    return CompletionOutcome::Cancelled;
+                }
+                let Some(fid) = snapshot
+                    .file_id_for_path(target_file)
+                    .or_else(|| snapshot.file_id_for_path(&canon_target))
+                else {
+                    return CompletionOutcome::Unavailable {
+                        snapshot,
+                        reused_snapshot: reused,
+                        reason: CompletionUnavailableReason::TargetFileNotInProject,
+                    };
+                };
+                match snapshot.complete_at(fid, byte_offset, options.trigger, options.max_items) {
+                    Ok(result) => {
+                        if options.compile.cancellation.is_cancelled() {
+                            return CompletionOutcome::Cancelled;
+                        }
+                        CompletionOutcome::Ready {
+                            snapshot,
+                            reused_snapshot: reused,
+                            result,
+                        }
+                    }
+                    Err(reason) => CompletionOutcome::Unavailable {
+                        snapshot,
+                        reused_snapshot: reused,
+                        reason,
+                    },
+                }
+            }
         }
     }
 

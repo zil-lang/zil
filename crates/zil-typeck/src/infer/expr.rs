@@ -2677,6 +2677,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             }
         }
         let base = self.infer(object);
+        if let Some(map) = self.tolerant_member_receivers.as_mut() {
+            map.insert(object.span, base.ty);
+        }
         self.member_on_kind(base, member, span)
     }
 
