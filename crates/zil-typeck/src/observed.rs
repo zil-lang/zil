@@ -390,7 +390,7 @@ fn fn_is_generic_or_ct_or_inline(f: &ast::Function, attrs: &[ast::Attribute]) ->
             .is_some_and(type_ref_has_ct_or_anon_bound)
 }
 
-fn compute_fn_runtime_ast_fp(
+pub(crate) fn compute_fn_runtime_ast_fp(
     public: bool,
     attrs: &[ast::Attribute],
     f: &ast::Function,
