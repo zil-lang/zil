@@ -25,7 +25,7 @@ pub struct Scheduler {
     pub entries: Option<Arc<BTreeSet<String>>>,
     verify_at: Option<Instant>,
     last_entry: Option<String>,
-    active: Option<CancellationToken>,
+    pub(super) active: Option<CancellationToken>,
 }
 
 pub struct Job {

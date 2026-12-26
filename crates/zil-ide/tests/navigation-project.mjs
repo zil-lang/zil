@@ -111,3 +111,31 @@ test('equal signatures in different entry roots cannot identify a shared definit
     }, roots.map(root => root + '/main.zil'))
   }
 })
+
+test('local navigation tracks shifted positions across partial type errors and repair', async () => {
+  const source = 'fn main() -> i32 { /*中😀*/ let n = 11; n }'
+  await withServer(exe, {[main]: 'fn main() -> i32 { 42 }'}, async s => {
+    const at = (line, character) => ({textDocument: {uri: s.uri(main)}, position: {line, character}})
+    const inspect = async (line, version, status) => {
+      const args = at(line, source.lastIndexOf('n'))
+      const d = await s.request('textDocument/definition', args)
+      const h = await s.request('textDocument/hover', args)
+      const character = source.indexOf('n =')
+      assert.deepEqual(d.result, {uri: s.uri(main), range: {
+        start: {line, character}, end: {line, character: character + 1}
+      }})
+      assert.match(h.result.contents.value, /i32/)
+      await verify(s, version, main, status)
+    }
+    s.open(main, source, 1)
+    await inspect(0, 1, 'Success')
+    const invalid = at(0, source.indexOf('😀') + 1)
+    assert.equal((await s.request('textDocument/hover', invalid)).error.code, -32602)
+    s.change(main, 2, 'fn broken() -> i32 { false }\r\n' + source)
+    await inspect(1, 2, 'SafeReject')
+    assert.equal(s.published.at(-1).diagnostics[0].code, 'E-TYPE-MISMATCH')
+    s.change(main, 3, source)
+    await inspect(0, 3, 'Success')
+    assert.deepEqual(s.published.at(-1).diagnostics, [])
+  })
+})

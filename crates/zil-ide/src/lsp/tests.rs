@@ -64,7 +64,9 @@ fn delayed_verify_cannot_publish_after_a_burst_reopen_close_or_shutdown() {
     };
     let mut compiler = EditorSession::new();
     let mut run = |kind| {
-        let job = work.recv_timeout(WAIT).unwrap();
+        let Work::Check(job) = work.recv_timeout(WAIT).unwrap() else {
+            panic!("unexpected navigation")
+        };
         assert_eq!(job.kind, kind);
         let reply = job.run(&mut compiler, false);
         let report = reply.response.report().compiler();
@@ -226,4 +228,80 @@ fn watcher_batch_is_atomic_and_invalidates_only_project_checks() {
         client.scheduler.workspace.project_snapshot().input(&path),
         FileInput::Deleted
     ));
+}
+
+#[test]
+fn navigation_cancellation_and_reopen_fence_delayed_worker_replies() {
+    let (tx, events) = mpsc::channel();
+    let (jobs, work) = mpsc::sync_channel(1);
+    let (output, rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        serve(events, jobs, &mut |msg| {
+            output.send(msg).unwrap();
+            Ok(())
+        })
+        .unwrap()
+    });
+    let send = |msg| tx.send(Event::Input(msg)).unwrap();
+    let request =
+        |id: i32, method: &str, params| send(Request::new(id.into(), method.into(), params).into());
+    let response = |id: i32| loop {
+        if let Message::Response(r) = rx.recv_timeout(WAIT).unwrap() {
+            assert_eq!(r.id, id.into());
+            break r.response_result;
+        }
+    };
+    request(1, "initialize", json!({"capabilities":{}}));
+    response(1).unwrap();
+    send(Notification::new("initialized".into(), json!({})).into());
+    let text = "fn main() -> i32 { let value = 9; value }";
+    send(open(URI, 1, text).into());
+    let query = || {
+        request(
+            7,
+            "textDocument/hover",
+            json!({"textDocument":{"uri":URI},
+        "position":{"line":0,"character":text.rfind("value").unwrap()}}),
+        )
+    };
+    let mut session = EditorSession::new();
+    let mut lookups = lookup::Lookups::default();
+    let mut next_query = || loop {
+        match work.recv_timeout(WAIT).unwrap() {
+            Work::Check(job) => tx
+                .send(Event::Done(Box::new(job.run(&mut session, false))))
+                .unwrap(),
+            Work::Navigate(q) => {
+                let answer = lookups.run(&mut session, &q, false);
+                assert!(matches!(answer, Ok(Some(_))), "{answer:?}");
+                break (q, answer);
+            }
+        }
+    };
+    query();
+    let (cancelled, late) = next_query();
+    send(Notification::new("$/cancelRequest".into(), json!({"id":7})).into());
+    assert_eq!(response(7).unwrap_err().code, -32800);
+    assert!(cancelled.cancel.is_cancelled());
+    query();
+    tx.send(Event::Navigation(cancelled, late)).unwrap();
+    let (stale, late) = next_query();
+    send(close(URI).into());
+    send(open(URI, 1, text).into());
+    assert_eq!(response(7).unwrap_err().code, -32801);
+    assert!(stale.cancel.is_cancelled());
+    query();
+    tx.send(Event::Navigation(stale, late)).unwrap();
+    let (current, answer) = next_query();
+    tx.send(Event::Navigation(current, answer)).unwrap();
+    assert!(
+        response(7).unwrap()["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("i32")
+    );
+    request(8, "shutdown", Value::Null);
+    response(8).unwrap();
+    send(Notification::new("exit".into(), Value::Null).into());
+    assert_eq!(server.join().unwrap(), ExitCode::SUCCESS);
 }

@@ -178,7 +178,7 @@ pub enum DiskChange {
 
 impl ProjectSnapshot {
     // Share immutable text across entries and revisions until this particular buffer changes.
-    pub(crate) fn view(&self) -> OverlayInputView {
+    pub fn view(&self) -> OverlayInputView {
         let deleted = self
             .deleted
             .iter()

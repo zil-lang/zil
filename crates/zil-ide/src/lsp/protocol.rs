@@ -11,7 +11,6 @@ use std::{io, path::Path, sync::Arc};
 use zil_driver::{CompileOptions, ProjectManifest};
 use zil_ide::{DiskChange, Edit, EditorDiagnostic, Outcome, Position as Point};
 
-#[cfg(test)]
 #[path = "navigation.rs"]
 pub mod navigation;
 
