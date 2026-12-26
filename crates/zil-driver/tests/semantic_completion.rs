@@ -1315,3 +1315,116 @@ fn member_applicability_call_disambiguation_and_enum_projection() {
         );
     }
 }
+
+#[test]
+fn unknown_member_across_line_comment_and_eof_trailing_dot_recovery() {
+    let root = PathBuf::from("/virtual/member_context_and_eof");
+    let main_path = root.join("main.zil");
+
+    // 1. Unknown receiver separated by a line comment must stay in member position and never leak locals.
+    for (rev, template) in [
+        (
+            1i32,
+            "fn main() -> i32 { let value = 3; missing. // comment\n va| }",
+        ),
+        (2i32, "fn main() -> i32 { let value = 3; missing.va| }"),
+    ] {
+        let (src, cursor) = split_cursor(template);
+        let view = OverlayInputView::memory_only(
+            rev as u64,
+            [(main_path.clone(), OverlayEntry::text(src, Some(rev)))],
+        );
+        let mut session = CompilationSession::new();
+        let CompletionOutcome::Ready { result, .. } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            cursor,
+            &CompletionOptions::invoked(CompileOptions::default()),
+        ) else {
+            panic!("expected Ready for unknown member template rev={rev}");
+        };
+        assert!(
+            !result.items.iter().any(|c| c.name == "value"),
+            "unknown member context must never suggest lexical local `value` (rev={rev}): {:?}",
+            result.items
+        );
+    }
+
+    // 2. Trailing dot at EOF without closing `}` recovers member completion while preserving exact syntax rejection.
+    {
+        let (src, cursor) = split_cursor(
+            "pub struct Part { pub value: i32, } fn main() -> i32 { let p = Part { value: 3 }; p.|",
+        );
+        let value_start = src.find("value: i32").unwrap();
+
+        let source_unit = SourceUnit {
+            file_id: FileId(1),
+            module_id: ModuleId(0),
+            path: main_path.to_string_lossy().into_owned(),
+            text: src.clone(),
+        };
+        let plain = zil_syntax::parse_with_limits(&source_unit, &Default::default());
+        let (with_spans, _) =
+            zil_syntax::parse_with_limits_and_name_spans(&source_unit, &Default::default());
+        assert_eq!(
+            plain.diagnostics.len(),
+            with_spans.diagnostics.len(),
+            "EOF recovery must emit the exact same syntax diagnostic count as ordinary parsing"
+        );
+        assert_eq!(
+            plain
+                .diagnostics
+                .iter()
+                .map(|d| (d.code.as_str(), d.span))
+                .collect::<Vec<_>>(),
+            with_spans
+                .diagnostics
+                .iter()
+                .map(|d| (d.code.as_str(), d.span))
+                .collect::<Vec<_>>(),
+            "EOF recovery must preserve exact syntax diagnostic codes and spans"
+        );
+        assert!(
+            !plain.diagnostics.is_empty(),
+            "EOF trailing dot without closing brace must remain a syntax error"
+        );
+
+        let view = OverlayInputView::memory_only(
+            3,
+            [(main_path.clone(), OverlayEntry::text(src, Some(3)))],
+        );
+        let mut session = CompilationSession::new();
+        let diag = session.diagnose(&main_path, &view, &CompileOptions::default());
+        assert_eq!(
+            diag.outcome,
+            DiagnosticOutcome::SemanticReject,
+            "ordinary diagnose must still reject unclosed EOF trailing-dot input"
+        );
+
+        let CompletionOutcome::Ready {
+            snapshot, result, ..
+        } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            cursor,
+            &CompletionOptions::after_dot(CompileOptions::default()),
+        )
+        else {
+            panic!("expected Ready for EOF trailing-dot completion");
+        };
+        assert_eq!(snapshot.status, SemanticQueryStatus::PartialWithErrors);
+        assert_declarations_valid(&snapshot, &result.items);
+        let item = result
+            .items
+            .iter()
+            .find(|c| c.name == "value")
+            .unwrap_or_else(|| panic!("expected `value` field at EOF `p.|`: {:?}", result.items));
+        assert_eq!(item.kind, SymbolKind::Field);
+        assert_eq!(
+            item.declaration.as_ref().map(|d| d.selection_span.start),
+            Some(value_start)
+        );
+    }
+}

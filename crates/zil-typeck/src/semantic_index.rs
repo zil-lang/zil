@@ -6406,17 +6406,21 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     .name_spans(expr.span.file)
                     .and_then(|ns| ns.member_names.get(&expr.span).copied());
                 if let Some(dot_span) = dot_span
-                    && let Some(target) = self.resolve_member_completion_target(fdecl, object)
-                    && let Some(frag) = self.active_frag.as_mut()
+                    && self.active_frag.is_some()
                 {
-                    frag.completion.member_sites.push(MemberAccessSite {
-                        expr_span: expr.span,
-                        object_span: object.span,
-                        dot_span,
-                        member_span,
-                        is_call: in_call_callee,
-                        target,
-                    });
+                    let target = self
+                        .resolve_member_completion_target(fdecl, object)
+                        .unwrap_or(MemberCompletionTarget::Unresolved);
+                    if let Some(frag) = self.active_frag.as_mut() {
+                        frag.completion.member_sites.push(MemberAccessSite {
+                            expr_span: expr.span,
+                            object_span: object.span,
+                            dot_span,
+                            member_span,
+                            is_call: in_call_callee,
+                            target,
+                        });
+                    }
                 }
             }
             ast::ExprKind::Block { block, .. }

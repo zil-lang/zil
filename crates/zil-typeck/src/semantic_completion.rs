@@ -226,6 +226,10 @@ pub(crate) enum MemberCompletionTarget {
     },
     /// Tuple value (`tup.0`, `tup.1`).
     Tuple { elem_tys: Vec<String> },
+    /// Member expression whose receiver could not be resolved to a known
+    /// module, ADT, or tuple (for example `missing.`). Preserving a
+    /// parser-anchored site prevents falling back to unrelated lexical locals.
+    Unresolved,
 }
 
 /// One parser-anchored dot/member expression inside a function body.
@@ -457,35 +461,86 @@ fn offset_in_comment_or_string(text: &str, byte_offset: usize) -> bool {
 /// single `.` member operator (and not a `..` range operator).
 fn preceded_by_member_dot(text: &str, ident_start: usize) -> bool {
     let bytes = text.as_bytes();
-    let mut i = ident_start.min(bytes.len());
-    loop {
-        while i > 0 && bytes[i - 1].is_ascii_whitespace() {
-            i -= 1;
+    let limit = ident_start.min(bytes.len());
+    let mut i = 0usize;
+    let mut last_non_trivia: Option<usize> = None;
+    let mut prev_non_trivia: Option<usize> = None;
+    while i < limit {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
         }
-        if i >= 2 && bytes[i - 2] == b'*' && bytes[i - 1] == b'/' {
-            // Walk back across a block comment.
+        if i + 1 < limit && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < limit && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < limit && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
             let mut depth = 1usize;
-            i -= 2;
-            while i >= 2 && depth > 0 {
-                if bytes[i - 2] == b'*' && bytes[i - 1] == b'/' {
+            while i < limit && depth > 0 {
+                if i + 1 < limit && bytes[i] == b'/' && bytes[i + 1] == b'*' {
                     depth += 1;
-                    i -= 2;
-                } else if bytes[i - 2] == b'/' && bytes[i - 1] == b'*' {
+                    i += 2;
+                } else if i + 1 < limit && bytes[i] == b'*' && bytes[i + 1] == b'/' {
                     depth -= 1;
-                    i -= 2;
+                    i += 2;
                 } else {
-                    i -= 1;
+                    i += 1;
                 }
             }
             continue;
         }
-        break;
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < limit {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(limit);
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            prev_non_trivia = last_non_trivia;
+            last_non_trivia = Some(start);
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            let start = i;
+            i += 1;
+            while i < limit && bytes[i] != b'\n' {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(limit);
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            prev_non_trivia = last_non_trivia;
+            last_non_trivia = Some(start);
+            continue;
+        }
+        prev_non_trivia = last_non_trivia;
+        last_non_trivia = Some(i);
+        i += 1;
     }
-    if i == 0 || bytes[i - 1] != b'.' {
+    let Some(dot_idx) = last_non_trivia else {
+        return false;
+    };
+    if bytes[dot_idx] != b'.' {
         return false;
     }
-    // Reject `..` / `..=` range operators.
-    if i >= 2 && bytes[i - 2] == b'.' {
+    // Reject `..` / `..=` range operators (adjacent `.` bytes).
+    if prev_non_trivia.is_some_and(|p| p + 1 == dot_idx && bytes[p] == b'.') {
         return false;
     }
     true
@@ -963,6 +1018,7 @@ fn collect_member_candidates(
                 }
             }
         }
+        MemberCompletionTarget::Unresolved => {}
     }
 
     finalize_ranked_candidates(ranked, max_items)
