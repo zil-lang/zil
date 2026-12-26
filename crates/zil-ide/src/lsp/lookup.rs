@@ -26,7 +26,7 @@ struct Candidate {
 }
 
 impl Entry {
-    fn document(&mut self, q: &Query, file: FileId) -> Option<&Document> {
+    fn document(&mut self, q: &Query, file: FileId) -> Option<&Arc<Document>> {
         use std::collections::btree_map::Entry::*;
         let doc = match self.documents.entry(file) {
             Occupied(item) => item.into_mut(),
@@ -36,15 +36,6 @@ impl Entry {
     }
 
     fn lookup(&mut self, q: &Query, file: FileId) -> Option<Candidate> {
-        // Accept offsets only for the exact buffer represented in this snapshot.
-        if !self
-            .snapshot
-            .source(file)
-            .is_some_and(|s| s.path == Path::new(&q.path))
-            || self.document(q, file).is_none()
-        {
-            return None;
-        }
         let (hit, target, ty, instance) = match q.kind {
             Kind::Completion(_) => return None,
             Kind::Definition => {
@@ -154,10 +145,6 @@ impl Lookups {
             .flat_map(|r| r.iter())
             .chain(roots.is_none().then_some(&q.path));
         let input = self.view.get_or_insert_with(|| q.input.view());
-        if let Kind::Completion(trigger) = q.kind {
-            // Completion can recover a cursor even when the file has no navigation index.
-            return completion::resolve(session, paths, input, q, trigger);
-        }
         let mut answer = None;
         for path in paths {
             if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
@@ -177,6 +164,11 @@ impl Lookups {
                         snapshot
                     }
                     SemanticQueryOutcome::Cancelled => return Err(ErrorCode::RequestCanceled),
+                    SemanticQueryOutcome::NonCommittable { outcome, .. }
+                        if matches!(q.kind, Kind::Completion(_)) =>
+                    {
+                        return completion::failure(outcome);
+                    }
                     SemanticQueryOutcome::NonCommittable { .. } => {
                         return Err(ErrorCode::RequestFailed);
                     }
@@ -196,10 +188,36 @@ impl Lookups {
             let Some(file) = entry.snapshot.file_id_for_path(Path::new(&q.path)) else {
                 continue;
             };
-            let Some(hit) = entry.lookup(q, file) else {
+            // A partial snapshot can answer completion even if the cursor has no navigation hit.
+            if !entry
+                .snapshot
+                .source(file)
+                .is_some_and(|src| src.path == Path::new(&q.path) && src.display_path == q.path)
+            {
+                return Err(ErrorCode::ContentModified);
+            }
+            let doc = entry.document(q, file).ok_or(ErrorCode::ContentModified)?;
+            let candidate = if let Kind::Completion(trigger) = q.kind {
+                let doc = doc.clone();
+                let projected = completion::project(q, &entry.snapshot, file, &doc, trigger)?;
+                if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
+                    return Err(ErrorCode::RequestCanceled);
+                }
+                projected.map(|result| Candidate {
+                    hit: Hit::Completion(result),
+                    declaration: None,
+                    ty: None,
+                    instance: None,
+                })
+            } else {
+                entry.lookup(q, file)
+            };
+            let Some(hit) = candidate else {
                 return Ok(None);
             };
-            if answer.as_ref().is_some_and(|prior| prior != &hit) {
+            if answer.as_ref().is_some_and(|prior| {
+                prior != &hit || matches!(&hit.hit, Hit::Completion(p) if p.has_unresolved_origin())
+            }) {
                 return Ok(None);
             }
             answer = Some(hit);

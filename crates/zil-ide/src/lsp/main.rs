@@ -247,9 +247,12 @@ fn main() -> io::Result<ExitCode> {
             }
         })?;
     let mut stdout = io::stdout().lock();
-    serve(None, events, jobs, &mut |message| {
-        message.write(&mut stdout)
-    })
+    serve(
+        Some(completion::compiler_batch),
+        events,
+        jobs,
+        &mut |message| message.write(&mut stdout),
+    )
 }
 
 #[cfg(test)]
