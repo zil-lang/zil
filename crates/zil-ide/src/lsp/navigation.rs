@@ -35,6 +35,28 @@ pub type Answer = Result<Option<Hit>, ErrorCode>;
 #[derive(Default)]
 pub struct Pending(VecDeque<Arc<Query>>);
 
+#[cfg(test)]
+#[path = "completion.rs"]
+mod completion;
+
+fn cursor(client: &Client, params: TextDocumentPositionParams) -> Result<(String, usize), String> {
+    let uri = params.text_document.uri;
+    // Keep cursor motion off the filesystem, including URI aliases bound at didOpen.
+    let ws = &client.scheduler.workspace;
+    let mut path = super::decoded_path(&uri)?;
+    if !client.scheduler.buffers.contains_key(&path)
+        && let Some((bound, _)) = client.scheduler.buffers.iter().find(|(_, b)| b.uri == uri)
+    {
+        path = bound.clone();
+    }
+    let offset = ws
+        .snapshot(&path)
+        .ok()
+        .and_then(|d| d.offset_lsp(point(params.position)))
+        .ok_or("invalid cursor")?;
+    Ok((path, offset))
+}
+
 impl Pending {
     pub fn front(&self) -> Option<&Arc<Query>> {
         self.0.front()
@@ -50,21 +72,9 @@ impl Pending {
         };
         let params: TextDocumentPositionParams = serde_json::from_value(req.params)
             .map_err(|_| error(ErrorCode::InvalidParams, "invalid document position"))?;
-        let uri = params.text_document.uri;
-        // Keep cursor motion off the filesystem, including URI aliases bound at didOpen.
+        let (path, offset) =
+            cursor(client, params).map_err(|e| error(ErrorCode::InvalidParams, &e))?;
         let ws = &client.scheduler.workspace;
-        let mut path =
-            super::decoded_path(&uri).map_err(|e| error(ErrorCode::InvalidParams, &e))?;
-        if !client.scheduler.buffers.contains_key(&path)
-            && let Some((bound, _)) = client.scheduler.buffers.iter().find(|(_, b)| b.uri == uri)
-        {
-            path = bound.clone();
-        }
-        let offset = ws
-            .snapshot(&path)
-            .ok()
-            .and_then(|d| d.offset_lsp(point(params.position)))
-            .ok_or_else(|| error(ErrorCode::InvalidParams, "invalid cursor"))?;
         if self.0.iter().any(|q| q.id == req.id) {
             return Err(error(ErrorCode::InvalidRequest, "request ID in use"));
         }
