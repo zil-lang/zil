@@ -423,43 +423,43 @@ fn collect_additional_function_violations(
     }
 
     let body = kernel.body;
-    // If the first violation occurred while evaluating an instruction/terminator
-    // that initializes a destination local (e.g. `let m = x~;` failing with
-    // `LoanConflict` on `x`), suppress cascading `UseOfUninit` on `m`.
-    let poison_op_dest =
+    // If a violation occurs while evaluating an instruction/terminator, suppress
+    // cascading diagnostics on its destination local (`UseOfUninit`) and on any
+    // operands it would have moved/dropped (`LeakedObligation`).
+    let poison_failed_op_roots =
         |loc: OpLocation, roots: &mut std::collections::BTreeSet<zil_ir::body::PlaceRoot>| {
             if let Some(blk) = body.blocks.get(loc.block.index()) {
                 if let Some(idx) = loc.instruction {
                     if let Some(inst) = blk.instructions.get(idx as usize) {
-                        match &inst.kind {
-                            InstructionKind::Assign { dest, .. } => {
-                                roots.insert(dest.root);
+                        for acc in inst.kind.accesses() {
+                            if matches!(
+                                acc.access,
+                                zil_ir::body::PlaceAccess::Init
+                                    | zil_ir::body::PlaceAccess::Move
+                                    | zil_ir::body::PlaceAccess::Drop
+                            ) {
+                                roots.insert(acc.place.root);
                             }
-                            InstructionKind::Replace { old, .. } => {
-                                roots.insert(zil_ir::body::PlaceRoot::Local(*old));
-                            }
-                            InstructionKind::Drop { .. }
-                            | InstructionKind::Abandon { .. }
-                            | InstructionKind::Swap { .. }
-                            | InstructionKind::StorageLive(_)
-                            | InstructionKind::StorageDead(_)
-                            | InstructionKind::ScopeEnter(_)
-                            | InstructionKind::ScopeExit { .. }
-                            | InstructionKind::UnsafeEnter
-                            | InstructionKind::UnsafeExit
-                            | InstructionKind::SyncEnter
-                            | InstructionKind::SyncExit
-                            | InstructionKind::SerialEnter { .. }
-                            | InstructionKind::SerialExit { .. }
-                            | InstructionKind::RegisterDefer { .. } => {}
                         }
                     }
-                } else if let zil_ir::body::Terminator::Call { dest, .. } = &blk.terminator {
-                    roots.insert(dest.root);
+                } else {
+                    for acc in blk.terminator.accesses() {
+                        if matches!(
+                            acc.access,
+                            zil_ir::body::PlaceAccess::Init
+                                | zil_ir::body::PlaceAccess::Move
+                                | zil_ir::body::PlaceAccess::Drop
+                        ) {
+                            roots.insert(acc.place.root);
+                        }
+                    }
+                    if let zil_ir::body::Terminator::Call { dest, .. } = &blk.terminator {
+                        roots.insert(dest.root);
+                    }
                 }
             }
         };
-    poison_op_dest(first.at, &mut reported_roots);
+    poison_failed_op_roots(first.at, &mut reported_roots);
 
     let loan_holder_already_reported =
         |kind: &zil_semantics::ViolationKind,
@@ -510,13 +510,13 @@ fn collect_additional_function_violations(
             let pre = state.clone();
             if let Err(v) = kernel.instruction_with_lin_facts(&mut state, &inst.kind, loc, false) {
                 // Restore pre-instruction state so independent places stay accurate,
-                // and poison this instruction's destination root against cascading errors.
+                // and poison this instruction's destination/moved roots against cascades.
                 state = pre;
                 let root = violation_place_root(&v.kind);
                 let is_independent = !reported_locs.contains(&loc)
                     && root.is_none_or(|r| !reported_roots.contains(&r))
                     && !loan_holder_already_reported(&v.kind, &reported_roots);
-                poison_op_dest(loc, &mut reported_roots);
+                poison_failed_op_roots(loc, &mut reported_roots);
                 if is_independent {
                     reported_locs.insert(loc);
                     if let Some(r) = root {
