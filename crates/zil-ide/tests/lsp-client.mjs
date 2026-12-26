@@ -36,8 +36,8 @@ export async function withServer(exe, initialFiles, run, entries = []) {
       await delay(2)
     }
   }
-  const startRequest = (method, params = null) => {
-    const key = ++id
+  const startRequest = (method, params = null, key = ++id) => {
+    replies.delete(key)
     send({id: key, method, params})
     return {reply: wait(() => replies.get(key), method),
       cancel: () => send({method: '$/cancelRequest', params: {id: key}})}
@@ -80,7 +80,10 @@ export async function withServer(exe, initialFiles, run, entries = []) {
           assert.equal(msg.params.uri, uri(file))
           published.push({...msg.params, file, at: performance.now()})
         } else if (msg.method === 'window/logMessage') logs.push(msg.params.message)
-        else if (msg.id !== undefined) replies.set(msg.id, msg)
+        else if (msg.id !== undefined) {
+          assert(!replies.has(msg.id), 'duplicate response for ' + msg.id)
+          replies.set(msg.id, msg)
+        }
       }
     }))
     const init = await request('initialize', {rootUri: uri(''), workspaceFolders: [{uri: uri(''), name: 'probe'}],
