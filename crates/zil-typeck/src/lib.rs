@@ -194,8 +194,32 @@ pub fn lower_program_with_observed(
     limits: Limits,
     ct: Option<&mut dyn ConstEvaluator>,
     baseline: Option<IncrementalBaseline<'_>>,
-    mut observed: Option<ObservedContext<'_>>,
+    observed: Option<ObservedContext<'_>>,
 ) -> Result<Lowered, Vec<Diagnostic>> {
+    lower_program_with_observed_and_cancel(modules, limits, ct, baseline, observed, None)
+}
+
+#[inline]
+fn check_typeck_cancel(
+    cancel: Option<&zil_base::CancellationToken>,
+) -> Result<(), Vec<Diagnostic>> {
+    if let Some(tok) = cancel {
+        tok.check(zil_base::Phase::Types).map_err(|d| vec![d])
+    } else {
+        Ok(())
+    }
+}
+
+/// Cancellation-aware variant of [`lower_program_with_observed`].
+pub fn lower_program_with_observed_and_cancel(
+    modules: &[ModuleInput<'_>],
+    limits: Limits,
+    ct: Option<&mut dyn ConstEvaluator>,
+    baseline: Option<IncrementalBaseline<'_>>,
+    mut observed: Option<ObservedContext<'_>>,
+    cancel: Option<&zil_base::CancellationToken>,
+) -> Result<Lowered, Vec<Diagnostic>> {
+    check_typeck_cancel(cancel)?;
     let any_formal = modules.iter().any(|m| m.ast.has_formal_or_ghost);
     let owned_stripped: Vec<Option<ast::Module>>;
     let stripped_inputs: Vec<ModuleInput<'_>>;
@@ -232,6 +256,7 @@ pub fn lower_program_with_observed(
     if !diags.is_empty() {
         return Err(diags);
     }
+    check_typeck_cancel(cancel)?;
 
     let is_ct_type_fn = |f: &items::FnDecl<'_>, types: &ty::Types| -> bool {
         matches!(types.data(f.result), ty::TyData::Type)
@@ -256,6 +281,7 @@ pub fn lower_program_with_observed(
                 base,
                 obs_ctx,
                 prev_obs,
+                cancel,
             );
         }
         // Fast path 2: module-level incremental reuse (e.g. cold disk `--semantic-cache` baseline).
@@ -269,6 +295,7 @@ pub fn lower_program_with_observed(
                 ct,
                 base,
                 observed.as_ref(),
+                cancel,
             );
         }
     }
@@ -280,6 +307,7 @@ pub fn lower_program_with_observed(
     let mut empty_ct_thir: [Option<Rc<thir::ThirFn>>; 0] = [];
     for (i, _) in items.fns.iter().enumerate() {
         if is_ct_flags[i] {
+            check_typeck_cancel(cancel)?;
             thir[i] = infer::infer_fn(
                 &items,
                 &mut types,
@@ -295,6 +323,7 @@ pub fn lower_program_with_observed(
     // Pass 2: infer all remaining functions with access to completed CT-Type THIR.
     for (i, _) in items.fns.iter().enumerate() {
         if !is_ct_flags[i] {
+            check_typeck_cancel(cancel)?;
             let ct_ref: Option<&mut dyn ConstEvaluator> = match &mut ct {
                 Some(c) => Some(&mut **c),
                 None => None,
@@ -314,6 +343,7 @@ pub fn lower_program_with_observed(
     if !diags.is_empty() {
         return Err(diags);
     }
+    check_typeck_cancel(cancel)?;
     infer::check_opaque_return_cycles(&items, &types, &thir, &mut diags);
     if !diags.is_empty() {
         return Err(diags);
@@ -322,6 +352,7 @@ pub fn lower_program_with_observed(
     if !diags.is_empty() {
         return Err(diags);
     }
+    check_typeck_cancel(cancel)?;
     let mut mono = build::Mono::new(&items, &mut types, &thir, &mut diags, limits, ct);
     mono.lower_foreigns();
     let mut roots = Vec::new();
@@ -339,7 +370,9 @@ pub fn lower_program_with_observed(
             }
         }
     }
-    mono.run();
+    if mono.run_with_cancel(cancel) {
+        check_typeck_cancel(cancel)?;
+    }
     let module = std::mem::take(&mut mono.module);
     let source_map = std::mem::take(&mut mono.source_map);
     let mono_shared_hits = mono.mono_shared_hits;
@@ -353,6 +386,7 @@ pub fn lower_program_with_observed(
     if !diags.is_empty() {
         return Err(diags);
     }
+    check_typeck_cancel(cancel)?;
     let observed_baseline = observed.as_ref().map(|obs_ctx| {
         build_fresh_observed_baseline(
             modules,
@@ -510,7 +544,9 @@ fn lower_program_with_observed_baseline(
     base: IncrementalBaseline<'_>,
     obs_ctx: &ObservedContext<'_>,
     prev_obs: &ObservedBaseline,
+    cancel: Option<&zil_base::CancellationToken>,
 ) -> Result<Lowered, Vec<Diagnostic>> {
+    check_typeck_cancel(cancel)?;
     let mut diags = Vec::new();
     let curr_obs = observed::build_current_observed_program(modules, &items, obs_ctx);
     let prev_fn_recs: Vec<Option<&Arc<FnObservedRecord>>> = items
@@ -646,6 +682,7 @@ fn lower_program_with_observed_baseline(
     let mut empty_ct_thir: [Option<Rc<thir::ThirFn>>; 0] = [];
     for i in 0..fn_count {
         if is_ct_flags[i] {
+            check_typeck_cancel(cancel)?;
             thir[i] = infer::infer_fn(
                 &items,
                 &mut types,
@@ -666,6 +703,7 @@ fn lower_program_with_observed_baseline(
     // may call modified `impl` methods so errors in uncalled generics are never skipped.
     for &i in &plan.dirty_generic_fns {
         if !is_ct_flags[i] && thir[i].is_none() {
+            check_typeck_cancel(cancel)?;
             let ct_ref: Option<&mut dyn ConstEvaluator> = match &mut ct {
                 Some(c) => Some(&mut **c),
                 None => None,
@@ -700,6 +738,7 @@ fn lower_program_with_observed_baseline(
     let mut total_missing_maps = 0usize;
 
     for (level_idx, level_sccs) in plan.scc_levels.iter().enumerate() {
+        check_typeck_cancel(cancel)?;
         // Settle all surviving `!scc_dirty` tentative SCCs at this level first:
         // every producer SCC strictly below this level has already finalized with
         // unchanged `(sig_fp, effect_fp)`, so their baseline summaries are exact.
@@ -806,6 +845,7 @@ fn lower_program_with_observed_baseline(
         }
         // Infer all non-generic dirty functions in this level.
         for &i in &wave_dirty {
+            check_typeck_cancel(cancel)?;
             if is_ct_flags[i] || thir[i].is_some() {
                 continue;
             }
@@ -884,7 +924,9 @@ fn lower_program_with_observed_baseline(
                     }
                 }
             }
-            mono.drain_queues();
+            if mono.drain_queues_with_cancel(cancel) {
+                check_typeck_cancel(cancel)?;
+            }
             total_phase_c_reinferred += mono.reinferred_roots;
             total_rebuilt_instances += mono.rebuilt_instances;
             total_missing_maps += mono.missing_maps;
@@ -1208,7 +1250,9 @@ fn lower_program_with_observed_baseline(
             }
         }
     }
-    final_mono.run();
+    if final_mono.run_with_cancel(cancel) {
+        check_typeck_cancel(cancel)?;
+    }
     let module = std::mem::take(&mut final_mono.module);
     let source_map = std::mem::take(&mut final_mono.source_map);
     let mono_shared_hits = final_mono.mono_shared_hits;
@@ -1475,7 +1519,9 @@ fn lower_program_with_baseline(
     mut ct: Option<&mut dyn ConstEvaluator>,
     base: IncrementalBaseline<'_>,
     observed: Option<&ObservedContext<'_>>,
+    cancel: Option<&zil_base::CancellationToken>,
 ) -> Result<Lowered, Vec<Diagnostic>> {
+    check_typeck_cancel(cancel)?;
     let mut diags = Vec::new();
     let prev_idx =
         incremental::PrevModuleIndex::new(base.prev_module, base.prev_source_map, base.prev_cert);
@@ -1574,6 +1620,7 @@ fn lower_program_with_baseline(
     let mut empty_ct_thir: [Option<Rc<thir::ThirFn>>; 0] = [];
     for i in 0..fn_count {
         if is_ct_flags[i] {
+            check_typeck_cancel(cancel)?;
             thir[i] = infer::infer_fn(
                 &items,
                 &mut types,
@@ -1590,6 +1637,7 @@ fn lower_program_with_baseline(
         if is_ct_flags[i] || reused[i] {
             continue;
         }
+        check_typeck_cancel(cancel)?;
         let f = &items.fns[i];
         if !f.generics.is_empty()
             && base.reusable_modules.contains(&(f.module.0 as usize))
@@ -1665,7 +1713,9 @@ fn lower_program_with_baseline(
             }
         }
     }
-    mono.run();
+    if mono.run_with_cancel(cancel) {
+        check_typeck_cancel(cancel)?;
+    }
     let module = std::mem::take(&mut mono.module);
     let source_map = std::mem::take(&mut mono.source_map);
     let mono_shared_hits = mono.mono_shared_hits;

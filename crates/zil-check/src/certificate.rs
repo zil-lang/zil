@@ -13,6 +13,7 @@
 //!    resolved against the checker's own loan table); region contracts of
 //!    calls arrive with P4.
 
+use zil_base::CancellationToken;
 use zil_ir::body::{
     BlockArithCert, BlockId, Body, FnId, FunctionCertificate, OpLocation, PlaceTypes, Sigs, TyKind,
     TyTable, type_place,
@@ -50,6 +51,7 @@ pub enum CheckErrorKind {
     /// An arithmetic refutation certificate failed independent TCB verification.
     InvalidArithCert(&'static str),
     ResourceLimit,
+    Cancelled,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,7 +68,22 @@ pub fn check_function(
     cert: &FunctionCertificate,
     budget: &mut CheckBudget,
 ) -> Result<(), CheckError> {
+    check_function_with_cancel(body, tys, sigs, id, cert, budget, None)
+}
+
+pub fn check_function_with_cancel(
+    body: &Body,
+    tys: &TyTable,
+    sigs: Sigs<'_>,
+    id: FnId,
+    cert: &FunctionCertificate,
+    budget: &mut CheckBudget,
+    cancel: Option<&CancellationToken>,
+) -> Result<(), CheckError> {
     let err = |kind| CheckError { function: id, kind };
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(err(CheckErrorKind::Cancelled));
+    }
     let role = sigs
         .functions
         .get(id.index())
@@ -302,7 +319,12 @@ pub fn check_function(
         }
     }
     let mut visited = vec![false; n];
+    let mut visits = 0u32;
     while let Some((b, mut state)) = work.pop() {
+        visits = visits.wrapping_add(1);
+        if (visits & 15) == 0 && cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(err(CheckErrorKind::Cancelled));
+        }
         // Each uncertified block has one predecessor, so it is reached at
         // most once; a second visit means a malformed CFG reading.
         if visited[b.index()] {
