@@ -5,8 +5,8 @@ use std::path::Path;
 use std::sync::Arc;
 use zil_base::{FileId, Fingerprint};
 use zil_driver::{
-    CompileOptions, GenericInstantiation, SemanticQueryOptions, SemanticQueryOutcome,
-    SemanticQuerySnapshot,
+    CompileOptions, GenericInstantiation, OverlayInputView, SemanticQueryOptions,
+    SemanticQueryOutcome, SemanticQuerySnapshot,
 };
 use zil_ide::{Document, EditorSession};
 
@@ -35,7 +35,7 @@ impl Entry {
         Some(doc)
     }
 
-    fn lookup(&mut self, q: &Query, file: FileId) -> Result<Option<Candidate>, ErrorCode> {
+    fn lookup(&mut self, q: &Query, file: FileId) -> Option<Candidate> {
         // Accept offsets only for the exact buffer represented in this snapshot.
         if !self
             .snapshot
@@ -43,38 +43,10 @@ impl Entry {
             .is_some_and(|s| s.path == Path::new(&q.path))
             || self.document(q, file).is_none()
         {
-            return Ok(None);
+            return None;
         }
-        let batch = if let Kind::Completion(trigger) = q.kind {
-            let provider = q.completion.ok_or(ErrorCode::MethodNotFound)?;
-            let result = provider(&self.snapshot, file, q.offset, trigger, &q.cancel)?;
-            if q.cancel.is_cancelled() {
-                return Err(ErrorCode::RequestCanceled);
-            }
-            result
-        } else {
-            None
-        };
-        Ok(self.project(q, file, batch))
-    }
-
-    fn project(
-        &mut self,
-        q: &Query,
-        file: FileId,
-        batch: Option<completion::Batch>,
-    ) -> Option<Candidate> {
         let (hit, target, ty, instance) = match q.kind {
-            Kind::Completion(_) => {
-                let result = completion::project(
-                    &self.snapshot,
-                    file,
-                    self.documents.get(&file)?,
-                    q,
-                    batch?,
-                )?;
-                (Hit::Completion(result), None, None, None)
-            }
+            Kind::Completion(_) => return None,
             Kind::Definition => {
                 let d = self.snapshot.definition_at(file, q.offset)?;
                 if d.origin_span.file != file {
@@ -143,6 +115,7 @@ pub struct Lookups {
     revision: u64,
     config: Option<Arc<CompileOptions>>,
     entries: BTreeMap<String, Entry>,
+    view: Option<OverlayInputView>,
 }
 
 impl Lookups {
@@ -170,27 +143,28 @@ impl Lookups {
                 .is_some_and(|c| Arc::ptr_eq(c, &q.config))
         {
             self.entries.clear();
+            self.view = None;
             self.revision = q.input.revision();
             self.config = Some(q.config.clone());
         }
         // A configured entry owns its own file. Shared dependencies need agreement.
         let roots = q.entries.as_ref().filter(|roots| !roots.contains(&q.path));
-        let mut answer = None;
-        let mut view = None;
-        for path in roots
+        let paths = roots
             .into_iter()
             .flat_map(|r| r.iter())
-            .chain(roots.is_none().then_some(&q.path))
-        {
+            .chain(roots.is_none().then_some(&q.path));
+        let input = self.view.get_or_insert_with(|| q.input.view());
+        if let Kind::Completion(trigger) = q.kind {
+            // Completion can recover a cursor even when the file has no navigation index.
+            return completion::resolve(session, paths, input, q, trigger);
+        }
+        let mut answer = None;
+        for path in paths {
             if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
                 return Err(ErrorCode::RequestCanceled);
             }
             if !self.entries.contains_key(path) {
-                let options = SemanticQueryOptions::fast(CompileOptions {
-                    cancellation: q.cancel.clone(),
-                    ..(*q.config).clone()
-                });
-                let input = view.get_or_insert_with(|| q.input.view());
+                let options = SemanticQueryOptions::fast(q.options());
                 stats.requests += 1;
                 stats.verify_requests += usize::from(options.verify);
                 let result = session.semantic_snapshot(Path::new(path), input, &options);
@@ -222,7 +196,7 @@ impl Lookups {
             let Some(file) = entry.snapshot.file_id_for_path(Path::new(&q.path)) else {
                 continue;
             };
-            let Some(hit) = entry.lookup(q, file)? else {
+            let Some(hit) = entry.lookup(q, file) else {
                 return Ok(None);
             };
             if answer.as_ref().is_some_and(|prior| prior != &hit) {

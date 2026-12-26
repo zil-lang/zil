@@ -235,31 +235,57 @@ fn navigation_cancellation_and_reopen_fence_delayed_worker_replies() {
     delayed_query(None);
 }
 
+fn completion_input(
+    session: &mut EditorSession,
+    entry: &std::path::Path,
+    input: &dyn zil_driver::InputView,
+    target: &std::path::Path,
+    options: zil_driver::CompileOptions,
+) -> (
+    Arc<zil_driver::SemanticQuerySnapshot>,
+    zil_driver::SourceIdentity,
+) {
+    let options = zil_driver::SemanticQueryOptions::fast(options);
+    let zil_driver::SemanticQueryOutcome::Ready { snapshot, .. } =
+        session.semantic_snapshot(entry, input, &options)
+    else {
+        panic!("expected real source information")
+    };
+    let source = snapshot
+        .source(snapshot.file_id_for_path(target).unwrap())
+        .unwrap()
+        .clone();
+    (snapshot, source)
+}
+
 #[test]
 fn completion_survives_a_parse_error_and_fences_late_replies() {
     use zil_base::Span;
-    delayed_query(Some(|snapshot, file, offset, trigger, cancel| {
-        assert_eq!(
-            snapshot.status,
-            zil_driver::SemanticQueryStatus::PartialWithErrors
-        );
-        assert_eq!(trigger, lsp_types::CompletionTriggerKind::TRIGGER_CHARACTER);
-        assert!(!cancel.is_cancelled());
-        assert_eq!(
-            snapshot.source(file).unwrap().text.get(offset..),
-            Some(" }")
-        );
-        Ok(Some(completion::Batch {
-            replace: Span::new(file, offset, offset),
-            incomplete: true,
-            items: vec![completion::Suggestion {
-                kind: zil_driver::SymbolKind::Field,
-                name: "value".into(),
-                detail: "i32".into(),
-                declaration: Span::new(file, 22, 27),
-            }],
-        }))
-    }));
+    delayed_query(Some(
+        |session, entry, input, target, offset, trigger, options| {
+            assert!(!options.cancellation.is_cancelled());
+            let (snapshot, source) = completion_input(session, entry, input, target, options);
+            let file = source.file_id;
+            assert_eq!(
+                snapshot.status,
+                zil_driver::SemanticQueryStatus::PartialWithErrors
+            );
+            assert_eq!(trigger, lsp_types::CompletionTriggerKind::TRIGGER_CHARACTER);
+            assert_eq!(source.text.get(offset..), Some(" }"));
+            Ok(Some(completion::Batch {
+                revision: snapshot.revision,
+                target: source.clone(),
+                replace: Span::new(file, offset, offset),
+                incomplete: true,
+                items: vec![completion::Suggestion {
+                    kind: zil_driver::SymbolKind::Field,
+                    name: "value".into(),
+                    detail: "i32".into(),
+                    declaration: (source.display_path, source.fingerprint, 22, 27),
+                }],
+            }))
+        },
+    ));
 }
 
 fn delayed_query(provider: Option<completion::Provider>) {
@@ -372,14 +398,20 @@ fn shared_completion_requires_identical_origins_and_document_revision() {
     use protocol::navigation::Hit;
     use zil_base::Span;
     let mut client = Client {
-        completion: Some(|snapshot, file, offset, trigger, _| {
-            let entry = snapshot.file_id_for_path(&snapshot.entry).unwrap();
-            let origin = match trigger {
-                lsp_types::CompletionTriggerKind::INVOKED => Span::new(file, 7, 11),
-                _ => Span::new(entry, 17, 21),
+        completion: Some(|session, entry, input, target, offset, trigger, options| {
+            let (snapshot, source) = completion_input(session, entry, input, target, options);
+            let origin = if trigger == lsp_types::CompletionTriggerKind::INVOKED {
+                (source.display_path.clone(), source.fingerprint, 7, 11)
+            } else {
+                let root = snapshot
+                    .source(snapshot.file_id_for_path(entry).unwrap())
+                    .unwrap();
+                (root.display_path.clone(), root.fingerprint, 17, 21)
             };
             Ok(Some(completion::Batch {
-                replace: Span::new(file, offset, offset),
+                revision: snapshot.revision,
+                replace: Span::new(source.file_id, offset, offset),
+                target: source,
                 incomplete: false,
                 items: vec![completion::Suggestion {
                     kind: zil_driver::SymbolKind::Function,
@@ -432,4 +464,76 @@ fn shared_completion_requires_identical_origins_and_document_revision() {
     client.notify(close(OTHER), &mut |_| Ok(())).unwrap();
     let response = pending.finish(&client, &q, answer).unwrap();
     assert_eq!(response.response_result.unwrap_err().code, -32801);
+}
+
+#[test]
+fn completion_distinguishes_empty_unavailable_and_invalid_results() {
+    use zil_driver::DiagnosticOutcome::{Cancelled, InternalError, ResourceLimit, Unsupported};
+    let mut client = Client::default();
+    client.notify(open(URI, 1, NAME), &mut |_| Ok(())).unwrap();
+    let mut pending = Pending::default();
+    let mut session = EditorSession::new();
+    let mut lookups = lookup::Lookups::default();
+    let mut ask = |provider: completion::Provider| {
+        client.completion = Some(provider);
+        let req = Request::new(
+            3.into(),
+            "textDocument/completion".into(),
+            json!({
+                "textDocument":{"uri":URI},"position":{"line":0,"character":0}
+            }),
+        );
+        let q = pending.start(&client, req).unwrap();
+        let answer = lookups.run(&mut session, &q, false);
+        pending.finish(&client, &q, answer).unwrap().response_result
+    };
+    fn empty(
+        session: &mut EditorSession,
+        entry: &std::path::Path,
+        input: &dyn zil_driver::InputView,
+        target: &std::path::Path,
+        offset: usize,
+        _: lsp_types::CompletionTriggerKind,
+        options: zil_driver::CompileOptions,
+    ) -> Result<Option<completion::Batch>, zil_driver::DiagnosticOutcome> {
+        let (_, target) = completion_input(session, entry, input, target, options);
+        Ok(Some(completion::Batch {
+            revision: input.revision(),
+            replace: zil_base::Span::new(target.file_id, offset, offset),
+            target,
+            incomplete: false,
+            items: vec![],
+        }))
+    }
+    assert_eq!(
+        ask(empty).unwrap(),
+        json!({"isIncomplete":false,"items":[]})
+    );
+    assert_eq!(
+        ask(|_, _, _, _, _, _, _| Err(Unsupported)).unwrap(),
+        Value::Null
+    );
+    assert_eq!(
+        ask(|_, _, _, _, _, _, _| Err(Cancelled)).unwrap_err().code,
+        -32800
+    );
+    assert_eq!(
+        ask(|_, _, _, _, _, _, _| Err(ResourceLimit))
+            .unwrap_err()
+            .code,
+        -32803
+    );
+    assert_eq!(
+        ask(|_, _, _, _, _, _, _| Err(InternalError))
+            .unwrap_err()
+            .code,
+        -32603
+    );
+    let stale = ask(|session, entry, input, target, offset, trigger, options| {
+        let mut batch = empty(session, entry, input, target, offset, trigger, options)?.unwrap();
+        batch.target.version = Some(0);
+        Ok(Some(batch))
+    });
+    assert_eq!(stale.unwrap_err().code, -32801);
+    assert_eq!(ask(empty).unwrap()["items"], json!([]));
 }

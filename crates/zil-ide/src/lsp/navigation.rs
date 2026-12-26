@@ -26,6 +26,15 @@ pub struct Query {
     pub completion: Option<completion::Provider>,
 }
 
+impl Query {
+    pub fn options(&self) -> CompileOptions {
+        CompileOptions {
+            cancellation: self.cancel.clone(),
+            ..(*self.config).clone()
+        }
+    }
+}
+
 #[derive(PartialEq, Debug)]
 pub enum Hit {
     Definition { path: String, range: Range },

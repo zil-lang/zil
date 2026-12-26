@@ -1,32 +1,40 @@
-use super::{Document, Query, selection};
+use super::{Answer, Document, Hit, Query, selection};
 use lsp_server::ErrorCode;
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionList, CompletionParams,
     CompletionTriggerKind as Trigger, TextDocumentPositionParams, TextEdit,
 };
-use zil_base::{FileId, Fingerprint, Span};
-use zil_driver::{CancellationToken, SemanticQuerySnapshot, SymbolKind};
+use std::path::Path;
+use zil_base::{Fingerprint, Span};
+use zil_driver::{CompileOptions, DiagnosticOutcome, InputView, SourceIdentity, SymbolKind};
+use zil_ide::EditorSession;
 
-// Private adapter. Only a compiler provider can supply candidates or replacement spans.
+// Only an unrelated root returns None. A relevant root can have an empty list.
 pub type Provider = fn(
-    &SemanticQuerySnapshot,
-    FileId,
+    &mut EditorSession,
+    &Path,
+    &dyn InputView,
+    &Path,
     usize,
     Trigger,
-    &CancellationToken,
-) -> Result<Option<Batch>, ErrorCode>;
+    CompileOptions,
+) -> Result<Option<Batch>, DiagnosticOutcome>;
 
 pub struct Batch {
+    pub revision: u64,
+    pub target: SourceIdentity,
     pub replace: Span,
     pub incomplete: bool,
     pub items: Vec<Suggestion>,
 }
 
+pub type Origin = (String, Fingerprint, usize, usize);
+
 pub struct Suggestion {
     pub kind: SymbolKind,
     pub name: String,
     pub detail: String,
-    pub declaration: Span,
+    pub declaration: Origin,
 }
 
 pub fn params(value: serde_json::Value) -> Option<(Trigger, TextDocumentPositionParams)> {
@@ -65,47 +73,80 @@ fn item_kind(kind: SymbolKind) -> CompletionItemKind {
 pub struct Projected {
     pub list: CompletionList,
     // Compare declarations across roots without exposing compiler identities to the client.
-    origins: Vec<(String, Fingerprint, usize, usize)>,
+    origins: Vec<Origin>,
 }
 
-pub fn project(
-    snapshot: &SemanticQuerySnapshot,
-    file: FileId,
-    doc: &Document,
+pub fn resolve<'a>(
+    session: &mut EditorSession,
+    paths: impl Iterator<Item = &'a String>,
+    input: &dyn InputView,
     q: &Query,
-    batch: Batch,
-) -> Option<Projected> {
-    if file != batch.replace.file {
-        return None;
-    }
-    let mut origins = Vec::new();
-    if q.entries
-        .as_ref()
-        .is_some_and(|e| e.len() > 1 && !e.contains(&q.path))
-    {
-        for item in &batch.items {
-            let span = item.declaration;
-            let src = snapshot.source(span.file)?;
-            src.text.get(span.start..span.end)?;
-            origins.push((
-                src.display_path.clone(),
-                src.fingerprint,
-                span.start,
-                span.end,
-            ));
+    trigger: Trigger,
+) -> Answer {
+    let provider = q.completion.ok_or(ErrorCode::MethodNotFound)?;
+    let target = Path::new(&q.path);
+    let cancelled = || q.cancel.is_cancelled() || q.config.cancellation.is_cancelled();
+    let mut answer = None;
+    for path in paths {
+        if cancelled() {
+            return Err(ErrorCode::RequestCanceled);
         }
+        let result = provider(
+            session,
+            Path::new(path),
+            input,
+            target,
+            q.offset,
+            trigger,
+            q.options(),
+        );
+        if cancelled() {
+            return Err(ErrorCode::RequestCanceled);
+        }
+        let batch = match result {
+            Ok(Some(batch)) => batch,
+            Ok(None) => continue,
+            Err(DiagnosticOutcome::Cancelled) => return Err(ErrorCode::RequestCanceled),
+            Err(DiagnosticOutcome::Unsupported) => return Ok(None),
+            Err(DiagnosticOutcome::InternalError) => return Err(ErrorCode::InternalError),
+            Err(_) => return Err(ErrorCode::RequestFailed),
+        };
+        if batch.revision != q.input.revision()
+            || batch.target.path != target
+            || batch.target.display_path != q.path
+            || batch.target.file_id != batch.replace.file
+        {
+            return Err(ErrorCode::ContentModified);
+        }
+        let doc = q
+            .input
+            .source_document(&batch.target)
+            .ok_or(ErrorCode::ContentModified)?;
+        let shared = q
+            .entries
+            .as_ref()
+            .is_some_and(|e| e.len() > 1 && !e.contains(&q.path));
+        let mut origins = Vec::new();
+        let list = list(
+            &doc,
+            q.offset,
+            batch.replace.start..batch.replace.end,
+            batch.incomplete,
+            batch.items.into_iter().map(|i| {
+                if shared {
+                    origins.push(i.declaration);
+                }
+                (item_kind(i.kind), i.name, i.detail)
+            }),
+        )
+        .ok_or(ErrorCode::RequestFailed)?;
+        let projected = Projected { list, origins };
+        if answer.as_ref().is_some_and(|prior| prior != &projected) {
+            return Ok(None);
+        }
+        answer = Some(projected);
     }
-    let list = list(
-        doc,
-        q.offset,
-        batch.replace.start..batch.replace.end,
-        batch.incomplete,
-        batch
-            .items
-            .into_iter()
-            .map(|i| (item_kind(i.kind), i.name, i.detail)),
-    )?;
-    Some(Projected { list, origins })
+    Ok(answer.map(Hit::Completion))
 }
 
 fn list(
