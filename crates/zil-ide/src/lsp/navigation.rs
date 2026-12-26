@@ -11,6 +11,7 @@ use zil_ide::{Document, ProjectSnapshot};
 pub enum Kind {
     Definition,
     Hover,
+    Completion(lsp_types::CompletionTriggerKind),
 }
 
 pub struct Query {
@@ -22,12 +23,14 @@ pub struct Query {
     pub config: Arc<CompileOptions>,
     pub entries: Option<Arc<BTreeSet<String>>>,
     pub cancel: CancellationToken,
+    pub completion: Option<completion::Provider>,
 }
 
 #[derive(PartialEq, Debug)]
 pub enum Hit {
     Definition { path: String, range: Range },
     Hover { label: String, range: Range },
+    Completion(completion::Projected),
 }
 
 pub type Answer = Result<Option<Hit>, ErrorCode>;
@@ -35,9 +38,8 @@ pub type Answer = Result<Option<Hit>, ErrorCode>;
 #[derive(Default)]
 pub struct Pending(VecDeque<Arc<Query>>);
 
-#[cfg(test)]
 #[path = "completion.rs"]
-mod completion;
+pub mod completion;
 
 fn cursor(client: &Client, params: TextDocumentPositionParams) -> Result<(String, usize), String> {
     let uri = params.text_document.uri;
@@ -65,13 +67,24 @@ impl Pending {
     pub fn start(&mut self, client: &Client, req: Request) -> Result<Arc<Query>, Response> {
         let error =
             |code: ErrorCode, msg: &str| Response::new_err(req.id.clone(), code as i32, msg.into());
-        let kind = match req.method.as_str() {
-            "textDocument/definition" => Kind::Definition,
-            "textDocument/hover" => Kind::Hover,
+        let (kind, params) = match req.method.as_str() {
+            "textDocument/completion" if client.completion.is_some() => {
+                let (trigger, params) = completion::params(req.params)
+                    .ok_or_else(|| error(ErrorCode::InvalidParams, "invalid completion request"))?;
+                (Kind::Completion(trigger), params)
+            }
+            "textDocument/definition" | "textDocument/hover" => {
+                let kind = if req.method == "textDocument/hover" {
+                    Kind::Hover
+                } else {
+                    Kind::Definition
+                };
+                let params = serde_json::from_value(req.params)
+                    .map_err(|_| error(ErrorCode::InvalidParams, "invalid document position"))?;
+                (kind, params)
+            }
             _ => return Err(error(ErrorCode::MethodNotFound, "unsupported query")),
         };
-        let params: TextDocumentPositionParams = serde_json::from_value(req.params)
-            .map_err(|_| error(ErrorCode::InvalidParams, "invalid document position"))?;
         let (path, offset) =
             cursor(client, params).map_err(|e| error(ErrorCode::InvalidParams, &e))?;
         let ws = &client.scheduler.workspace;
@@ -90,6 +103,7 @@ impl Pending {
             config: ws.configuration(),
             entries: client.scheduler.entries.clone(),
             cancel: CancellationToken::new(),
+            completion: client.completion,
         });
         self.0.push_back(q.clone());
         Ok(q)
@@ -146,6 +160,7 @@ impl Pending {
         Some(match answer {
             Err(code) => Response::new_err(id, code as i32, "navigation unavailable".into()),
             Ok(None) => Response::new_ok(id, ()),
+            Ok(Some(Hit::Completion(result))) => Response::new_ok(id, result.list),
             Ok(Some(Hit::Definition { path, range })) => {
                 let uri = client
                     .scheduler

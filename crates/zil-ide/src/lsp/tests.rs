@@ -32,7 +32,7 @@ fn delayed_verify_cannot_publish_after_a_burst_reopen_close_or_shutdown() {
     let (jobs, work) = mpsc::sync_channel(1);
     let (output, rx) = mpsc::channel();
     let server = thread::spawn(move || {
-        serve(events, jobs, &mut |msg| {
+        serve(None, events, jobs, &mut |msg| {
             output.send(msg).unwrap();
             Ok(())
         })
@@ -232,11 +232,42 @@ fn watcher_batch_is_atomic_and_invalidates_only_project_checks() {
 
 #[test]
 fn navigation_cancellation_and_reopen_fence_delayed_worker_replies() {
+    delayed_query(None);
+}
+
+#[test]
+fn completion_survives_a_parse_error_and_fences_late_replies() {
+    use zil_base::Span;
+    delayed_query(Some(|snapshot, file, offset, trigger, cancel| {
+        assert_eq!(
+            snapshot.status,
+            zil_driver::SemanticQueryStatus::PartialWithErrors
+        );
+        assert_eq!(trigger, lsp_types::CompletionTriggerKind::TRIGGER_CHARACTER);
+        assert!(!cancel.is_cancelled());
+        assert_eq!(
+            snapshot.source(file).unwrap().text.get(offset..),
+            Some(" }")
+        );
+        Ok(Some(completion::Batch {
+            replace: Span::new(file, offset, offset),
+            incomplete: true,
+            items: vec![completion::Suggestion {
+                kind: zil_driver::SymbolKind::Field,
+                name: "value".into(),
+                detail: "i32".into(),
+                declaration: Span::new(file, 22, 27),
+            }],
+        }))
+    }));
+}
+
+fn delayed_query(provider: Option<completion::Provider>) {
     let (tx, events) = mpsc::channel();
     let (jobs, work) = mpsc::sync_channel(1);
     let (output, rx) = mpsc::channel();
     let server = thread::spawn(move || {
-        serve(events, jobs, &mut |msg| {
+        serve(provider, events, jobs, &mut |msg| {
             output.send(msg).unwrap();
             Ok(())
         })
@@ -252,18 +283,33 @@ fn navigation_cancellation_and_reopen_fence_delayed_worker_replies() {
         }
     };
     request(1, "initialize", json!({"capabilities":{}}));
-    response(1).unwrap();
+    let caps = &response(1).unwrap()["capabilities"];
     send(Notification::new("initialized".into(), json!({})).into());
-    let text = "fn main() -> i32 { let value = 9; value }";
-    send(open(URI, 1, text).into());
-    let query = || {
-        request(
-            7,
+    let prefix = "fn main() -> i32 { let p = Part { value: 1 }; /*中😀*/ p.";
+    let position = json!({"line":1,"character":prefix.encode_utf16().count()});
+    let (text, method, params) = if provider.is_some() {
+        assert_eq!(
+            caps["completionProvider"]["triggerCharacters"],
+            json!(["."])
+        );
+        (
+            format!("pub struct Part {{ pub value: i32, }}\r\n{prefix} }}"),
+            "textDocument/completion",
+            json!({"textDocument":{"uri":URI},"position":position,
+             "context":{"triggerKind":2,"triggerCharacter":"."}}),
+        )
+    } else {
+        assert!(caps.get("completionProvider").is_none());
+        let text = "fn main() -> i32 { let value = 9; value }";
+        (
+            text.to_owned(),
             "textDocument/hover",
             json!({"textDocument":{"uri":URI},
-        "position":{"line":0,"character":text.rfind("value").unwrap()}}),
+            "position":{"line":0,"character":text.rfind("value").unwrap()}}),
         )
     };
+    send(open(URI, 1, &text).into());
+    let query = || request(7, method, params.clone());
     let mut session = EditorSession::new();
     let mut lookups = lookup::Lookups::default();
     let mut next_query = || loop {
@@ -280,6 +326,9 @@ fn navigation_cancellation_and_reopen_fence_delayed_worker_replies() {
     };
     query();
     let (cancelled, late) = next_query();
+    request(9, method, params.clone());
+    send(Notification::new("$/cancelRequest".into(), json!({"id":9})).into());
+    assert_eq!(response(9).unwrap_err().code, -32800);
     send(Notification::new("$/cancelRequest".into(), json!({"id":7})).into());
     assert_eq!(response(7).unwrap_err().code, -32800);
     assert!(cancelled.cancel.is_cancelled());
@@ -287,21 +336,100 @@ fn navigation_cancellation_and_reopen_fence_delayed_worker_replies() {
     tx.send(Event::Navigation(cancelled, late)).unwrap();
     let (stale, late) = next_query();
     send(close(URI).into());
-    send(open(URI, 1, text).into());
+    send(open(URI, 1, &text).into());
     assert_eq!(response(7).unwrap_err().code, -32801);
     assert!(stale.cancel.is_cancelled());
     query();
     tx.send(Event::Navigation(stale, late)).unwrap();
     let (current, answer) = next_query();
     tx.send(Event::Navigation(current, answer)).unwrap();
-    assert!(
-        response(7).unwrap()["contents"]["value"]
-            .as_str()
-            .unwrap()
-            .contains("i32")
-    );
+    let result = response(7).unwrap();
+    if provider.is_some() {
+        assert_eq!(result["isIncomplete"], true);
+        assert_eq!(
+            result["items"][0]["textEdit"],
+            json!({
+                "newText":"value","range":{"start":position,"end":position}
+            })
+        );
+        assert_eq!(result["items"][0]["kind"], 5);
+    } else {
+        assert!(
+            result["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("i32")
+        );
+    }
     request(8, "shutdown", Value::Null);
     response(8).unwrap();
     send(Notification::new("exit".into(), Value::Null).into());
     assert_eq!(server.join().unwrap(), ExitCode::SUCCESS);
+}
+
+#[test]
+fn shared_completion_requires_identical_origins_and_document_revision() {
+    use protocol::navigation::Hit;
+    use zil_base::Span;
+    let mut client = Client {
+        completion: Some(|snapshot, file, offset, trigger, _| {
+            let entry = snapshot.file_id_for_path(&snapshot.entry).unwrap();
+            let origin = match trigger {
+                lsp_types::CompletionTriggerKind::INVOKED => Span::new(file, 7, 11),
+                _ => Span::new(entry, 17, 21),
+            };
+            Ok(Some(completion::Batch {
+                replace: Span::new(file, offset, offset),
+                incomplete: false,
+                items: vec![completion::Suggestion {
+                    kind: zil_driver::SymbolKind::Function,
+                    name: "read".into(),
+                    detail: "fn read() -> i32".into(),
+                    declaration: origin,
+                }],
+            }))
+        }),
+        ..Default::default()
+    };
+    let model = "file:///C:/work/model.zil";
+    client
+        .configure(Some(&json!({"zil":{"entries":[URI,OTHER]}})))
+        .unwrap();
+    for entry in [URI, OTHER] {
+        client
+            .notify(
+                open(entry, 1, "import model; fn read() -> i32 { model.read() }"),
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+    }
+    client
+        .notify(
+            open(model, 1, "pub fn read() -> i32 { 2 }"),
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+    let mut session = EditorSession::new();
+    let mut lookups = lookup::Lookups::default();
+    let mut pending = Pending::default();
+    let req = |kind: i32| {
+        Request::new(
+            7.into(),
+            "textDocument/completion".into(),
+            json!({
+                "textDocument":{"uri":model},"position":{"line":0,"character":7},"context":{"triggerKind":kind}
+            }),
+        )
+    };
+    for kind in [1, 3] {
+        let q = pending.start(&client, req(kind)).unwrap();
+        let answer = lookups.run(&mut session, &q, false).unwrap();
+        assert_eq!(matches!(answer, Some(Hit::Completion(_))), kind == 1);
+        pending.finish(&client, &q, Ok(answer)).unwrap();
+    }
+    let q = pending.start(&client, req(1)).unwrap();
+    let answer = lookups.run(&mut session, &q, false);
+    client.notify(close(OTHER), &mut |_| Ok(())).unwrap();
+    let response = pending.finish(&client, &q, answer).unwrap();
+    assert_eq!(response.response_result.unwrap_err().code, -32801);
 }

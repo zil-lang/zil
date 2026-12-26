@@ -1,4 +1,4 @@
-use super::protocol::navigation::{Answer, Hit, Kind, Query, selection};
+use super::protocol::navigation::{Answer, Hit, Kind, Query, completion, selection};
 use lsp_server::ErrorCode;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -35,13 +35,46 @@ impl Entry {
         Some(doc)
     }
 
-    fn lookup(&mut self, q: &Query, file: FileId) -> Option<Candidate> {
+    fn lookup(&mut self, q: &Query, file: FileId) -> Result<Option<Candidate>, ErrorCode> {
         // Accept offsets only for the exact buffer represented in this snapshot.
-        if self.snapshot.source(file)?.path != Path::new(&q.path) {
-            return None;
+        if !self
+            .snapshot
+            .source(file)
+            .is_some_and(|s| s.path == Path::new(&q.path))
+            || self.document(q, file).is_none()
+        {
+            return Ok(None);
         }
-        self.document(q, file)?;
+        let batch = if let Kind::Completion(trigger) = q.kind {
+            let provider = q.completion.ok_or(ErrorCode::MethodNotFound)?;
+            let result = provider(&self.snapshot, file, q.offset, trigger, &q.cancel)?;
+            if q.cancel.is_cancelled() {
+                return Err(ErrorCode::RequestCanceled);
+            }
+            result
+        } else {
+            None
+        };
+        Ok(self.project(q, file, batch))
+    }
+
+    fn project(
+        &mut self,
+        q: &Query,
+        file: FileId,
+        batch: Option<completion::Batch>,
+    ) -> Option<Candidate> {
         let (hit, target, ty, instance) = match q.kind {
+            Kind::Completion(_) => {
+                let result = completion::project(
+                    &self.snapshot,
+                    file,
+                    self.documents.get(&file)?,
+                    q,
+                    batch?,
+                )?;
+                (Hit::Completion(result), None, None, None)
+            }
             Kind::Definition => {
                 let d = self.snapshot.definition_at(file, q.offset)?;
                 if d.origin_span.file != file {
@@ -189,7 +222,7 @@ impl Lookups {
             let Some(file) = entry.snapshot.file_id_for_path(Path::new(&q.path)) else {
                 continue;
             };
-            let Some(hit) = entry.lookup(q, file) else {
+            let Some(hit) = entry.lookup(q, file)? else {
                 return Ok(None);
             };
             if answer.as_ref().is_some_and(|prior| prior != &hit) {

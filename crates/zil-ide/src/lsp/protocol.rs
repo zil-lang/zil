@@ -191,6 +191,7 @@ pub fn log(send: &mut SendMessage, message: &str) -> io::Result<()> {
 
 #[derive(Default)]
 pub struct Client {
+    pub completion: Option<navigation::completion::Provider>,
     pub scheduler: Scheduler,
     pub caps: PublishDiagnosticsClientCapabilities,
 }
