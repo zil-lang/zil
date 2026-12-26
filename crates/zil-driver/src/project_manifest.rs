@@ -406,16 +406,53 @@ impl ProjectManifest {
         logical: &[String],
         span: zil_base::Span,
     ) -> CompileResult<PathBuf> {
+        let mut ignored = BTreeSet::new();
+        self.resolve_with_input(importer, logical, span, &FsInputView, &mut ignored)
+    }
+
+    pub(super) fn resolve_with_input(
+        &self,
+        importer: &Path,
+        logical: &[String],
+        span: zil_base::Span,
+        input: &dyn InputView,
+        probed_missing: &mut BTreeSet<PathBuf>,
+    ) -> CompileResult<PathBuf> {
         let owner = self.owner(importer)?;
         let package = &self.packages[owner];
         if let Some(&dependency) = package.dependencies.get(&logical[0]) {
             let dependency = &self.packages[dependency];
             if logical.len() == 1 {
-                return Ok(dependency.entry.clone());
+                let entry = input.canonicalize(&dependency.entry);
+                if input.file_state(&entry).exists() {
+                    return Ok(entry);
+                }
+                probed_missing.insert(entry.clone());
+                return Err(vec![Diagnostic::error(
+                    Phase::Driver,
+                    "E-IMPORT-NOT-FOUND",
+                    Some(span),
+                    format!(
+                        "dependency entry `{}` not found in input snapshot",
+                        entry.display()
+                    ),
+                )]);
             }
-            return super::project::resolve_file_module(&dependency.directory, &logical[1..], span);
+            return super::project::resolve_file_module_with_input(
+                &dependency.directory,
+                &logical[1..],
+                span,
+                input,
+                probed_missing,
+            );
         }
-        super::project::resolve_file_module(&package.directory, logical, span)
+        super::project::resolve_file_module_with_input(
+            &package.directory,
+            logical,
+            span,
+            input,
+            probed_missing,
+        )
     }
     pub(super) fn owner(&self, importer: &Path) -> CompileResult<usize> {
         self.packages

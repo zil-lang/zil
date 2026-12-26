@@ -69,46 +69,103 @@ fn copy_dir_files(src: &Path, dst: &Path) {
     }
 }
 
-/// Fail-closed assertion that a negative/mutation benchmark was rejected by the
-/// specific expected stable obligation clause, phase, and genuine semantic
-/// `FailureKind`, NEVER by a solver crash (`SolverError`), missing tool
-/// (`ToolUnavailable`), parse/Layer-1 error, `Incomplete` verdict, zero-obligation
-/// run, or a different contract clause on the same function.
+/// Complete single-record failure expectation binding `(owner, exact clause, phase, kind)`
+/// (plus `sat` counterexample when `kind == FailureKind::Counterexample`) on the SAME
+/// `FailureRecord`.
 ///
-/// Matching rules for `expected_obligation_ids`:
-/// - Exact obligation ID (contains `::`, neither leading nor trailing `::`):
-///   requires `f.obligation == *expected` (e.g.
-///   `"event_loop.AppController::apply_search_update::spec_ensures_2"`).
-/// - Clause-qualified prefix (ends with `::`, e.g. `"no_trap::search.has_item_prefix_digits::"`
-///   or `"ffi_pre::open_c_path::"`): requires `f.obligation.starts_with(expected)`.
-/// - Protocol/VC clause suffix (starts with `::`, e.g. `"::return_ensures"` or
-///   `"::after_on_chunk"`): requires the segment after `::` to equal the clause name
-///   or start with `<clause>_` (e.g. `fn::after_on_chunk_1`), NEVER matching a bare
-///   function name!
-fn obligation_matches_stable_id(actual: &str, expected: &str) -> bool {
+/// When a mutation can legally fail on multiple distinct causes, list explicit complete
+/// `ExpectedFailureRule` alternatives rather than cross-combining arrays of phases, clauses,
+/// or failure kinds.
+#[derive(Clone, Copy, Debug)]
+struct ExpectedFailureRule {
+    owner: &'static str,
+    clause: &'static str,
+    phase: &'static str,
+    kind: FailureKind,
+}
+
+fn validate_exact_clause_id(clause: &str) {
     assert!(
-        expected.contains("::"),
-        "expected obligation matcher `{expected}` MUST be a stable clause ID containing `::`, never a bare function name"
+        clause.contains("::") && !clause.starts_with("::") && !clause.ends_with("::"),
+        "expected clause `{clause}` MUST be an exact full clause ID (no bare names, no leading/trailing `::` wildcards)"
     );
-    if expected.ends_with("::") {
-        actual.starts_with(expected)
-    } else if let Some(clause) = expected.strip_prefix("::") {
-        actual
-            .rsplit("::")
-            .next()
-            .is_some_and(|tail| tail == clause || tail.starts_with(&format!("{clause}_")))
+}
+
+fn owner_matches_exact_clause(owner: &str, clause: &str) -> bool {
+    if owner.is_empty() {
+        return false;
+    }
+    if let Some(rest) = clause.strip_prefix("spec_clause::") {
+        let Some(target) = rest.split("::").next() else {
+            return false;
+        };
+        if owner == target {
+            return true;
+        }
+        if let Some((module_prefix, method_name)) = target.rsplit_once('.') {
+            owner.starts_with(&format!("{module_prefix}."))
+                && owner.ends_with(&format!("::{method_name}"))
+        } else {
+            !owner.contains('.') && owner.ends_with(&format!("::{target}"))
+        }
+    } else if let Some(proto) = clause.strip_prefix("protocol::") {
+        owner == proto
+    } else if let Some(rest) = clause.strip_prefix("no_trap::") {
+        rest.split("::").next().is_some_and(|func| owner == func)
+    } else if let Some(func) = clause.strip_prefix("drop_linear::") {
+        owner == func
+    } else if let Some(func) = clause.strip_prefix("ffi_nul::") {
+        owner == func
+    } else if let Some(func) = clause.strip_prefix("ffi_assumption::") {
+        owner == func
+    } else if let Some(rest) = clause.strip_prefix("ffi_pre::") {
+        rest.split("::").next().is_some_and(|func| owner == func)
+    } else if let Some(name) = clause.strip_prefix("lemma::") {
+        owner == name
+    } else if let Some(name) = clause.strip_prefix("proof_kernel::") {
+        owner == name
     } else {
-        actual == expected
+        false
     }
 }
 
-fn assert_genuine_rejection(
+fn failure_record_matches_rule(f: &zil_prove::FailureRecord, rule: &ExpectedFailureRule) -> bool {
+    let owner_ok = f.owner.as_deref() == Some(rule.owner);
+    let clause_ok = f.clause.as_deref() == Some(rule.clause);
+    let phase_ok = f.phase == rule.phase;
+    let kind_ok = f.kind == rule.kind && f.kind.is_genuine_property_rejection();
+    let ce_ok = f.kind != FailureKind::Counterexample
+        || f.counterexample
+            .as_deref()
+            .is_some_and(|ce| ce.trim_start().starts_with("sat"));
+    owner_ok && clause_ok && phase_ok && kind_ok && ce_ok
+}
+
+/// Fail-closed assertion requiring that the SAME single `FailureRecord` binds the exact
+/// `(owner, clause, phase, kind)` and required `sat` counterexample for one of the explicit
+/// complete `expected_rules`, NEVER accepting solver/tool errors, `Incomplete`, zero-obligation
+/// runs, wildcard clause patterns, or cross-clause matches.
+fn assert_exact_failure(
     label: &str,
     rep: &zil_driver::ProveReport,
-    expected_phases: &[&str],
-    expected_obligation_ids: &[&str],
-    allowed_kinds: &[FailureKind],
+    expected_rules: &[ExpectedFailureRule],
 ) {
+    assert!(
+        !expected_rules.is_empty(),
+        "mutation `{label}` must specify at least one ExpectedFailureRule"
+    );
+    for rule in expected_rules {
+        assert!(
+            !rule.owner.is_empty(),
+            "mutation `{label}` rule must specify a non-empty exact owner"
+        );
+        validate_exact_clause_id(rule.clause);
+        assert!(
+            rule.kind.is_genuine_property_rejection(),
+            "mutation `{label}` rule kind {:?} must be a genuine property rejection",
+            rule.kind
+        );
+    }
     let proved = rep.proved.as_ref().unwrap_or_else(|| {
         panic!(
             "mutation `{label}` must compile through Layer 1 so Layer 2 rejects the semantic property; diags={:?}",
@@ -132,41 +189,101 @@ fn assert_genuine_rejection(
         "mutation `{label}` encountered solver/tool failure (cannot pass as property refutation!): failures={:?}",
         proved.trust_ledger.failures
     );
-    let matched = expected_obligation_ids.iter().any(|expected| {
-        if expected.starts_with("spec_clause::") {
-            let clause_failed = proved.trust_ledger.obligations.iter().any(|o| {
-                o.name == *expected
-                    && o.status == ObligationStatus::Failed
-                    && expected_phases.iter().any(|p| o.phase == *p)
-            });
-            let genuine_failure = proved.trust_ledger.failures.iter().any(|f| {
-                let phase_ok = expected_phases.iter().any(|p| f.phase == *p);
-                let kind_ok =
-                    allowed_kinds.contains(&f.kind) && f.kind.is_genuine_property_rejection();
-                let ce_ok = f.kind != FailureKind::Counterexample
-                    || f.counterexample
-                        .as_deref()
-                        .is_some_and(|ce| ce.trim_start().starts_with("sat"));
-                phase_ok && kind_ok && ce_ok
-            });
-            clause_failed && genuine_failure
-        } else {
-            proved.trust_ledger.failures.iter().any(|f| {
-                let phase_ok = expected_phases.iter().any(|p| f.phase == *p);
-                let ob_ok = obligation_matches_stable_id(&f.obligation, expected);
-                let kind_ok =
-                    allowed_kinds.contains(&f.kind) && f.kind.is_genuine_property_rejection();
-                let ce_ok = f.kind != FailureKind::Counterexample
-                    || f.counterexample
-                        .as_deref()
-                        .is_some_and(|ce| ce.trim_start().starts_with("sat"));
-                phase_ok && ob_ok && kind_ok && ce_ok
-            })
-        }
+    let matched = proved.trust_ledger.failures.iter().any(|f| {
+        expected_rules
+            .iter()
+            .any(|rule| failure_record_matches_rule(f, rule))
     });
     assert!(
         matched,
-        "mutation `{label}` did NOT fail on expected exact obligation/phase/kind! expected phases={expected_phases:?}, obligations={expected_obligation_ids:?}, kinds={allowed_kinds:?}; actual failures={:?}; failed obligations={:?}",
+        "mutation `{label}` did NOT fail on any expected exact (owner, clause, phase, kind, sat) rule on a single FailureRecord! expected rules={expected_rules:?}; actual failures={:?}; failed obligations={:?}",
+        proved.trust_ledger.failures,
+        proved
+            .trust_ledger
+            .obligations
+            .iter()
+            .filter(|o| o.status == ObligationStatus::Failed)
+            .map(|o| (&o.name, &o.phase))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// Fail-closed single-target assertion binding `(owner, exact clause, phase, kind, sat)` on the
+/// SAME single `FailureRecord`. Rejects wildcard/suffix/prefix patterns (`::...`, `...::`),
+/// bare names, and multi-element Cartesian-product arrays.
+fn assert_genuine_rejection(
+    label: &str,
+    rep: &zil_driver::ProveReport,
+    expected_phases: &[&str],
+    expected_obligation_ids: &[&str],
+    allowed_kinds: &[FailureKind],
+) {
+    assert_eq!(
+        expected_phases.len(),
+        1,
+        "mutation `{label}` must specify exactly 1 phase in assert_genuine_rejection (use assert_exact_failure for explicit complete alternatives); got {expected_phases:?}"
+    );
+    assert_eq!(
+        expected_obligation_ids.len(),
+        1,
+        "mutation `{label}` must specify exactly 1 exact clause ID in assert_genuine_rejection (use assert_exact_failure for explicit complete alternatives); got {expected_obligation_ids:?}"
+    );
+    assert_eq!(
+        allowed_kinds.len(),
+        1,
+        "mutation `{label}` must specify exactly 1 FailureKind in assert_genuine_rejection (use assert_exact_failure for explicit complete alternatives); got {allowed_kinds:?}"
+    );
+    let expected_phase = expected_phases[0];
+    let expected_clause = expected_obligation_ids[0];
+    let expected_kind = allowed_kinds[0];
+    validate_exact_clause_id(expected_clause);
+    assert!(
+        expected_kind.is_genuine_property_rejection(),
+        "mutation `{label}` expected kind {expected_kind:?} must be a genuine property rejection"
+    );
+
+    let proved = rep.proved.as_ref().unwrap_or_else(|| {
+        panic!(
+            "mutation `{label}` must compile through Layer 1 so Layer 2 rejects the semantic property; diags={:?}",
+            rep.diagnostics
+        )
+    });
+    assert_eq!(
+        rep.verdict(),
+        Some(ProveVerdict::Failed),
+        "mutation `{label}` must reach ProveVerdict::Failed (got {:?}); failures={:?}, obligations={:?}",
+        rep.verdict(),
+        proved.trust_ledger.failures,
+        proved.trust_ledger.obligations
+    );
+    assert!(
+        !proved.trust_ledger.obligations.is_empty(),
+        "mutation `{label}` produced 0 obligations; cannot count as a genuine rejection"
+    );
+    assert!(
+        !proved.trust_ledger.has_tool_or_infra_failure(),
+        "mutation `{label}` encountered solver/tool failure (cannot pass as property refutation!): failures={:?}",
+        proved.trust_ledger.failures
+    );
+    // Single-record evidence binding: owner, exact clause ID, phase, FailureKind, and required
+    // `sat` counterexample MUST all come from the SAME SINGLE FailureRecord.
+    let matched = proved.trust_ledger.failures.iter().any(|f| {
+        let owner_ok = f
+            .owner
+            .as_deref()
+            .is_some_and(|owner| owner_matches_exact_clause(owner, expected_clause));
+        let clause_ok = f.clause.as_deref() == Some(expected_clause);
+        let phase_ok = f.phase == expected_phase;
+        let kind_ok = f.kind == expected_kind && f.kind.is_genuine_property_rejection();
+        let ce_ok = f.kind != FailureKind::Counterexample
+            || f.counterexample
+                .as_deref()
+                .is_some_and(|ce| ce.trim_start().starts_with("sat"));
+        owner_ok && clause_ok && phase_ok && kind_ok && ce_ok
+    });
+    assert!(
+        matched,
+        "mutation `{label}` did NOT fail on expected exact (owner, clause, phase, kind, sat) on a single FailureRecord! expected phase={expected_phase:?}, clause={expected_clause:?}, kind={expected_kind:?}; actual failures={:?}; failed obligations={:?}",
         proved.trust_ledger.failures,
         proved
             .trust_ledger
@@ -494,12 +611,15 @@ fn b1_adversarial_kernel_k1_to_k8_and_sidecar_rejections() {
 pub fn main() -> i64 { return 0; }
 "#;
     let r = prove_source("unrelated_apply", unrelated_apply, None, &opts);
-    assert_genuine_rejection(
+    assert_exact_failure(
         "unrelated_apply",
         &r,
-        &["proof-kernel"],
-        &["lemma::unrelated"],
-        &[FailureKind::KernelViolation],
+        &[ExpectedFailureRule {
+            owner: "unrelated",
+            clause: "lemma::unrelated",
+            phase: "proof-kernel",
+            kind: FailureKind::KernelViolation,
+        }],
     );
 
     // Multi-ensures: second `ensures false` MUST NOT be dropped.
@@ -512,12 +632,15 @@ pub fn main() -> i64 { return 0; }
 pub fn main() -> i64 { return 0; }
 "#;
     let r_multi = prove_source("multi_ensures", multi_ensures, None, &opts);
-    assert_genuine_rejection(
+    assert_exact_failure(
         "multi_ensures",
         &r_multi,
-        &["proof-kernel"],
-        &["lemma::two_ensures"],
-        &[FailureKind::KernelViolation],
+        &[ExpectedFailureRule {
+            owner: "two_ensures",
+            clause: "lemma::two_ensures",
+            phase: "proof-kernel",
+            kind: FailureKind::KernelViolation,
+        }],
     );
 
     // `calc` chain with mismatched endpoints MUST be rejected.
@@ -529,12 +652,15 @@ pub fn main() -> i64 { return 0; }
 pub fn main() -> i64 { return 0; }
 "#;
     let r_calc = prove_source("bad_calc", bad_calc, None, &opts);
-    assert_genuine_rejection(
+    assert_exact_failure(
         "bad_calc",
         &r_calc,
-        &["proof-kernel"],
-        &["lemma::bad_calc"],
-        &[FailureKind::KernelViolation],
+        &[ExpectedFailureRule {
+            owner: "bad_calc",
+            clause: "lemma::bad_calc",
+            phase: "proof-kernel",
+            kind: FailureKind::KernelViolation,
+        }],
     );
 
     // K2: Non-terminating self-recursion MUST be rejected.
@@ -548,12 +674,15 @@ pub fn main() -> i64 { return 0; }
 pub fn main() -> i64 { return 0; }
 "#;
     let r_k2_loop = prove_source("k2_loop", k2_loop, None, &opts);
-    assert_genuine_rejection(
+    assert_exact_failure(
         "k2_loop",
         &r_k2_loop,
-        &["proof-kernel"],
-        &["lemma::impossible"],
-        &[FailureKind::KernelViolation],
+        &[ExpectedFailureRule {
+            owner: "impossible",
+            clause: "lemma::impossible",
+            phase: "proof-kernel",
+            kind: FailureKind::KernelViolation,
+        }],
     );
 
     // K2: Non-decreasing induction hypothesis `ih(a)` instead of `ih(tail)` MUST be rejected.
@@ -573,12 +702,15 @@ pub fn main() -> i64 { return 0; }
 pub fn main() -> i64 { return 0; }
 "#;
     let r_k2_ih = prove_source("k2_bad_ih", k2_bad_ih, None, &opts);
-    assert_genuine_rejection(
+    assert_exact_failure(
         "k2_bad_ih",
         &r_k2_ih,
-        &["proof-kernel"],
-        &["lemma::bad_split"],
-        &[FailureKind::KernelViolation],
+        &[ExpectedFailureRule {
+            owner: "bad_split",
+            clause: "lemma::bad_split",
+            phase: "proof-kernel",
+            kind: FailureKind::KernelViolation,
+        }],
     );
 
     // K3, K5, K6, K7 checks.
@@ -602,12 +734,15 @@ pub fn main() -> i64 { return 0; }
 pub fn main() -> i64 { return 0; }
 "#;
     let r_k6 = prove_source("k6_cycle", k6_cycle, None, &opts);
-    assert_genuine_rejection(
+    assert_exact_failure(
         "k6_cycle",
         &r_k6,
-        &["proof-kernel"],
-        &["proof_kernel::k6_cycle"],
-        &[FailureKind::KernelViolation],
+        &[ExpectedFailureRule {
+            owner: "k6_cycle",
+            clause: "proof_kernel::k6_cycle",
+            phase: "proof-kernel",
+            kind: FailureKind::KernelViolation,
+        }],
     );
 
     let k7_dup = r#"
@@ -620,12 +755,15 @@ pub fn sneaky(x: i64, ghost p: Proof<FdPerm>) -> i64 {
 pub fn main() -> i64 { return sneaky(1, ghost 0); }
 "#;
     let r_k7 = prove_source("k7_dup", k7_dup, None, &opts);
-    assert_genuine_rejection(
+    assert_exact_failure(
         "k7_dup",
         &r_k7,
-        &["proof-kernel"],
-        &["proof_kernel::k7_dup"],
-        &[FailureKind::KernelViolation],
+        &[ExpectedFailureRule {
+            owner: "k7_dup",
+            clause: "proof_kernel::k7_dup",
+            phase: "proof-kernel",
+            kind: FailureKind::KernelViolation,
+        }],
     );
 
     // Sidecar orphan rule & `#axiom` prohibition.
@@ -961,13 +1099,10 @@ fn prepare_patched_zui_dir(prefix: &str) -> PathBuf {
     tmp
 }
 
-fn run_zui_source_mutation(
+fn run_zui_source_mutation_raw(
     patched_dir: &Path,
     label: &str,
     rel_file: &str,
-    expected_phases: &[&str],
-    expected_obligations: &[&str],
-    allowed_kinds: &[FailureKind],
     mutate: impl FnOnce(&str) -> String,
 ) -> zil_driver::ProveReport {
     let mdir = unique_temp_dir(&format!("zil_b3_mut_{label}"));
@@ -992,6 +1127,20 @@ fn run_zui_source_mutation(
         ..ProveOptions::default()
     };
     let rep = prove_path(&mdir.join("main.zil"), &opts);
+    let _ = fs::remove_dir_all(&mdir);
+    rep
+}
+
+fn run_zui_source_mutation(
+    patched_dir: &Path,
+    label: &str,
+    rel_file: &str,
+    expected_phases: &[&str],
+    expected_obligations: &[&str],
+    allowed_kinds: &[FailureKind],
+    mutate: impl FnOnce(&str) -> String,
+) -> zil_driver::ProveReport {
+    let rep = run_zui_source_mutation_raw(patched_dir, label, rel_file, mutate);
     assert_genuine_rejection(
         label,
         &rep,
@@ -999,7 +1148,18 @@ fn run_zui_source_mutation(
         expected_obligations,
         allowed_kinds,
     );
-    let _ = fs::remove_dir_all(&mdir);
+    rep
+}
+
+fn run_zui_source_mutation_exact(
+    patched_dir: &Path,
+    label: &str,
+    rel_file: &str,
+    expected_rules: &[ExpectedFailureRule],
+    mutate: impl FnOnce(&str) -> String,
+) -> zil_driver::ProveReport {
+    let rep = run_zui_source_mutation_raw(patched_dir, label, rel_file, mutate);
+    assert_exact_failure(label, &rep, expected_rules);
     rep
 }
 
@@ -1029,19 +1189,25 @@ fn b3_real_zui_bug_detection_and_patched_strict_alethe_proof() {
 
     let raw_rep = prove_path(&unpatched_tmp.join("main.zil"), &strict_opts);
     let raw_proved = raw_rep.proved.as_ref().expect("unpatched ZUI report");
-    assert_genuine_rejection(
+    assert_exact_failure(
         "b3_unpatched_prefix_overflow",
         &raw_rep,
-        &["no-trap-arith"],
-        &["no_trap::search.has_item_prefix_digits::"],
-        &[FailureKind::Counterexample],
+        &[ExpectedFailureRule {
+            owner: "search.has_item_prefix_digits",
+            clause: "no_trap::search.has_item_prefix_digits::bb0_i4_Add",
+            phase: "no-trap-arith",
+            kind: FailureKind::Counterexample,
+        }],
     );
-    assert_genuine_rejection(
+    assert_exact_failure(
         "b3_unpatched_empty_catalog",
         &raw_rep,
-        &["async-protocol"],
-        &["::return_ensures"],
-        &[FailureKind::Counterexample],
+        &[ExpectedFailureRule {
+            owner: "search.run_chunked_search",
+            clause: "spec_clause::search.run_chunked_search::protocol::OrderedChunks::ensures_1",
+            phase: "async-protocol",
+            kind: FailureKind::Counterexample,
+        }],
     );
     let unpatched_loc = raw_proved.metrics.program_loc;
     assert!(
@@ -1121,14 +1287,17 @@ fn b3_real_zui_bug_detection_and_patched_strict_alethe_proof() {
     );
 
     // Part C1: Producer real `.zil` source mutations + defer delivery checks + scoped stability.
-    // 1. Remove empty-catalog guard in `search.zil`
-    run_zui_source_mutation(
+    // 1. Remove empty-catalog guard in `search.zil` -> violates `OrderedChunks::ensures_1` (`success == finished`)
+    run_zui_source_mutation_exact(
         &tmp,
         "no_empty_done",
         "search.zil",
-        &["async-protocol"],
-        &["::return_ensures"],
-        &[FailureKind::Counterexample],
+        &[ExpectedFailureRule {
+            owner: "search.run_chunked_search",
+            clause: "spec_clause::search.run_chunked_search::protocol::OrderedChunks::ensures_1",
+            phase: "async-protocol",
+            kind: FailureKind::Counterexample,
+        }],
         |s| {
             s.replace(
                 "    if total == 0 {\n        var empty_batch: Vec<i64> = Vec.new();\n        if !on_chunk(gen, empty_batch, true) {\n            aborted = true;\n            return false;\n        }\n        return true;\n    }\n\n",
@@ -1136,24 +1305,30 @@ fn b3_real_zui_bug_detection_and_patched_strict_alethe_proof() {
             )
         },
     );
-    // 2. Wrong generation in `is_gen_active(gen + 1u64)` in `search.zil`
-    run_zui_source_mutation(
+    // 2. Wrong generation in `is_gen_active(gen + 1u64)` in `search.zil` -> violates `OrderedChunks::ensures_3` (`!success ==> abort`)
+    run_zui_source_mutation_exact(
         &tmp,
         "wrong_gen_check",
         "search.zil",
-        &["async-protocol"],
-        &["::after_on_chunk", "::return_ensures"],
-        &[FailureKind::Counterexample],
+        &[ExpectedFailureRule {
+            owner: "search.run_chunked_search",
+            clause: "spec_clause::search.run_chunked_search::protocol::OrderedChunks::ensures_3",
+            phase: "async-protocol",
+            kind: FailureKind::Counterexample,
+        }],
         |s| s.replacen("is_gen_active(gen)", "is_gen_active(gen + 1u64)", 1),
     );
-    // 3. Remove `if cursor < total` guard before `yield_now()` (allows cancel AFTER done=true!)
-    run_zui_source_mutation(
+    // 3. Remove `if cursor < total` guard before `yield_now()` (allows cancel AFTER done=true!) -> violates `OrderedChunks::ensures_cancel_0`
+    run_zui_source_mutation_exact(
         &tmp,
         "cancel_after_done",
         "search.zil",
-        &["async-protocol"],
-        &["::cancel_edge", "::return_ensures"],
-        &[FailureKind::Counterexample],
+        &[ExpectedFailureRule {
+            owner: "search.run_chunked_search",
+            clause: "spec_clause::search.run_chunked_search::protocol::OrderedChunks::ensures_cancel_0",
+            phase: "async-protocol",
+            kind: FailureKind::Counterexample,
+        }],
         |s| {
             s.replace(
                 "        if cursor < total {\n            yield_now();",
@@ -1183,7 +1358,7 @@ fn b3_real_zui_bug_detection_and_patched_strict_alethe_proof() {
         let _ = fs::remove_dir_all(&mdir);
     }
     // 4b. Real `.zil` source mutation with a `with sync` `on_chunk` called inside `defer`
-    //     (passes Layer 1 cleanly, MUST be rejected by Layer 2 protocol enforcement).
+    //     (passes Layer 1 cleanly, MUST be rejected by Layer 2 protocol enforcement on `assert !finished && !rejected`).
     {
         let sync_defer_src = r#"
 fn on_chunk(gen: u64, batch: Vec<i64>, done: bool) -> bool with sync {
@@ -1233,36 +1408,43 @@ pub fn main() -> i64 {
             Some(sync_defer_zilp),
             &strict_opts,
         );
-        assert_genuine_rejection(
+        assert_exact_failure(
             "b3_sync_defer_on_chunk",
             &rep,
-            &["async-protocol"],
-            &[
-                "::cleanup_after_on_chunk",
-                "::after_on_chunk",
-                "::cancel_edge",
-            ],
-            &[FailureKind::Counterexample],
+            &[ExpectedFailureRule {
+                owner: "run_chunked_search",
+                clause: "spec_clause::run_chunked_search::protocol::SimpleStream::after_on_chunk::assert_1",
+                phase: "async-protocol",
+                kind: FailureKind::Counterexample,
+            }],
         );
     }
     // 5. Corrupt inner loop element `batch.push(item.id)` -> `batch.push(0)` in `search.zil`
-    run_zui_source_mutation(
+    //    Violates `OrderedChunks::after_on_chunk::assert_2` (`delivered.is_prefix_of(expected)`).
+    run_zui_source_mutation_exact(
         &tmp,
         "corrupt_batch_push",
         "search.zil",
-        &["async-protocol"],
-        &["::loop_inv_step", "::return_ensures", "::after_on_chunk"],
-        &[FailureKind::Counterexample],
+        &[ExpectedFailureRule {
+            owner: "search.run_chunked_search",
+            clause: "spec_clause::search.run_chunked_search::protocol::OrderedChunks::after_on_chunk::assert_2",
+            phase: "async-protocol",
+            kind: FailureKind::Counterexample,
+        }],
         |s| s.replace("batch.push(item.id);", "batch.push(0);"),
     );
     // 6. Ignore rejected `on_chunk` return value in `search.zil`
-    run_zui_source_mutation(
+    //    Violates `OrderedChunks::after_on_chunk::assert_1` (`!finished && !rejected`).
+    run_zui_source_mutation_exact(
         &tmp,
         "ignore_on_chunk_reject",
         "search.zil",
-        &["async-protocol"],
-        &["::after_on_chunk", "::return_ensures", "::loop_inv_step"],
-        &[FailureKind::Counterexample],
+        &[ExpectedFailureRule {
+            owner: "search.run_chunked_search",
+            clause: "spec_clause::search.run_chunked_search::protocol::OrderedChunks::after_on_chunk::assert_1",
+            phase: "async-protocol",
+            kind: FailureKind::Counterexample,
+        }],
         |s| {
             s.replace(
                 "        if !on_chunk(gen, batch, is_done) {\n            aborted = true;\n            return false;\n        }",
@@ -1270,14 +1452,17 @@ pub fn main() -> i64 {
             )
         },
     );
-    // 7. Trivial `return false` producer in `search.zil`
-    run_zui_source_mutation(
+    // 7. Trivial `return false` producer in `search.zil` -> violates `OrderedChunks::ensures_3` (`!success ==> abort`)
+    run_zui_source_mutation_exact(
         &tmp,
         "trivial_return_false",
         "search.zil",
-        &["async-protocol"],
-        &["::return_ensures"],
-        &[FailureKind::Counterexample],
+        &[ExpectedFailureRule {
+            owner: "search.run_chunked_search",
+            clause: "spec_clause::search.run_chunked_search::protocol::OrderedChunks::ensures_3",
+            phase: "async-protocol",
+            kind: FailureKind::Counterexample,
+        }],
         |s| {
             s.replace(
                 "    if total == 0 {",
@@ -1339,6 +1524,7 @@ pub fn main() -> i64 {
 fn b3_real_zui_consumer_and_protocol_source_mutations() {
     let tmp = prepare_patched_zui_dir("zil_b3_mut_consumer_proto");
 
+    const APPLY_OWNER: &str = "event_loop.AppController::apply_search_update";
     const APPLY_ENSURES_1: &str = "spec_clause::event_loop.apply_search_update::ensures_0";
     const APPLY_ENSURES_2: &str = "spec_clause::event_loop.apply_search_update::ensures_1";
     const APPLY_ENSURES_3: &str = "spec_clause::event_loop.apply_search_update::ensures_2";
@@ -1346,13 +1532,16 @@ fn b3_real_zui_consumer_and_protocol_source_mutations() {
 
     // 8. Consumer `apply_search_update` swallows all chunks (`return true`) in `event_loop.zil`
     //    Violates clause 0 (`result == old(self.is_gen_active(gen))`).
-    run_zui_source_mutation(
+    run_zui_source_mutation_exact(
         &tmp,
         "consumer_swallows_chunks",
         "event_loop.zil",
-        &["L3-smt"],
-        &[APPLY_ENSURES_1],
-        &[FailureKind::Counterexample],
+        &[ExpectedFailureRule {
+            owner: APPLY_OWNER,
+            clause: APPLY_ENSURES_1,
+            phase: "L3-smt",
+            kind: FailureKind::Counterexample,
+        }],
         |s| {
             s.replace(
                 "        if self.closing || gen != self.query_gen {",
@@ -1371,6 +1560,16 @@ fn b3_real_zui_consumer_and_protocol_source_mutations() {
         &[FailureKind::Counterexample],
         |s| s.replace("self.matches.push(id);", "self.matches.push(0);"),
     );
+    assert_exact_failure(
+        "consumer_corrupt_push_owner",
+        &rep_corrupt_push,
+        &[ExpectedFailureRule {
+            owner: APPLY_OWNER,
+            clause: APPLY_ENSURES_2,
+            phase: "L3-smt",
+            kind: FailureKind::Counterexample,
+        }],
+    );
     // 10. Consumer `apply_search_update` omits `if done { self.searching = false; }` in `event_loop.zil`
     //     Violates ONLY clause 2 (`self.searching == ...`), NEVER clause 1 (`self.matches.seq()`).
     let rep_no_clear_searching = run_zui_source_mutation(
@@ -1387,8 +1586,18 @@ fn b3_real_zui_consumer_and_protocol_source_mutations() {
             )
         },
     );
-    // Cross-clause exclusivity control: swapping `consumer_corrupt_push` and
-    // `consumer_no_clear_searching` MUST NOT cross-match each other's contract clause ID.
+    assert_exact_failure(
+        "consumer_no_clear_searching_owner",
+        &rep_no_clear_searching,
+        &[ExpectedFailureRule {
+            owner: APPLY_OWNER,
+            clause: APPLY_ENSURES_3,
+            phase: "L3-smt",
+            kind: FailureKind::Counterexample,
+        }],
+    );
+    // Cross-clause exclusivity control: swapping `consumer_corrupt_push` (`ensures_1`) and
+    // `consumer_no_clear_searching` (`ensures_2`) MUST NOT cross-match each other's clause ID.
     assert!(
         !rep_corrupt_push
             .proved
@@ -1411,48 +1620,103 @@ fn b3_real_zui_consumer_and_protocol_source_mutations() {
             .any(|o| o.name == APPLY_ENSURES_2 && o.status == ObligationStatus::Failed),
         "consumer_no_clear_searching must NOT fail APPLY_ENSURES_2 ({APPLY_ENSURES_2})"
     );
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_exact_failure(
+                "b3_corrupt_checked_as_clear",
+                &rep_corrupt_push,
+                &[ExpectedFailureRule {
+                    owner: APPLY_OWNER,
+                    clause: APPLY_ENSURES_3,
+                    phase: "L3-smt",
+                    kind: FailureKind::Counterexample,
+                }],
+            );
+        }))
+        .is_err(),
+        "consumer_corrupt_push (`ensures_1`) MUST NOT be accepted as `ensures_2`!"
+    );
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_exact_failure(
+                "b3_clear_checked_as_corrupt",
+                &rep_no_clear_searching,
+                &[ExpectedFailureRule {
+                    owner: APPLY_OWNER,
+                    clause: APPLY_ENSURES_2,
+                    phase: "L3-smt",
+                    kind: FailureKind::Counterexample,
+                }],
+            );
+        }))
+        .is_err(),
+        "consumer_no_clear_searching (`ensures_2`) MUST NOT be accepted as `ensures_1`!"
+    );
 
     // 11. Consumer `apply_search_update` omits `self.stale_discarded += 1;` on rejection!
     //     Violates clause 4 (`self.stale_discarded == ...`).
-    run_zui_source_mutation(
+    run_zui_source_mutation_exact(
         &tmp,
         "consumer_no_stale_counter",
         "event_loop.zil",
-        &["L3-smt"],
-        &[APPLY_ENSURES_4],
-        &[FailureKind::Counterexample],
+        &[ExpectedFailureRule {
+            owner: APPLY_OWNER,
+            clause: APPLY_ENSURES_4,
+            phase: "L3-smt",
+            kind: FailureKind::Counterexample,
+        }],
         |s| s.replace("            self.stale_discarded += 1;\n", ""),
     );
     // 12. Protocol observer mutation: `assert g == gen` -> `assert false` in `search.zilp`
-    run_zui_source_mutation(
+    //     Triggers BOTH protocol-audit VacuousPremise AND async-protocol `after_on_chunk::assert_0` Counterexample.
+    let rep_proto_assert_false = run_zui_source_mutation_exact(
         &tmp,
         "protocol_assert_false",
         "search.zilp",
-        &["protocol-audit", "async-protocol"],
-        &["protocol::OrderedChunks", "::after_on_chunk"],
-        &[FailureKind::VacuousPremise, FailureKind::Counterexample],
+        &[ExpectedFailureRule {
+            owner: "OrderedChunks",
+            clause: "protocol::OrderedChunks",
+            phase: "protocol-audit",
+            kind: FailureKind::VacuousPremise,
+        }],
         |s| s.replace("assert g == gen", "assert false"),
+    );
+    assert_exact_failure(
+        "protocol_assert_false_async",
+        &rep_proto_assert_false,
+        &[ExpectedFailureRule {
+            owner: "search.run_chunked_search",
+            clause: "spec_clause::search.run_chunked_search::protocol::OrderedChunks::after_on_chunk::assert_0",
+            phase: "async-protocol",
+            kind: FailureKind::Counterexample,
+        }],
     );
     // 13. Consumer flips `gen != self.query_gen` -> `gen == self.query_gen`
     //     Violates clause 1 (`result == old(self.is_gen_active(gen))`).
-    run_zui_source_mutation(
+    run_zui_source_mutation_exact(
         &tmp,
         "consumer_gen_eq_flip",
         "event_loop.zil",
-        &["L3-smt"],
-        &[APPLY_ENSURES_1],
-        &[FailureKind::Counterexample],
+        &[ExpectedFailureRule {
+            owner: APPLY_OWNER,
+            clause: APPLY_ENSURES_1,
+            phase: "L3-smt",
+            kind: FailureKind::Counterexample,
+        }],
         |s| s.replace("gen != self.query_gen", "gen == self.query_gen"),
     );
     // 14. Consumer duplicates every item (`self.matches.push(id);` twice)
     //     Violates clause 2 (`self.matches.seq() == ...`).
-    run_zui_source_mutation(
+    run_zui_source_mutation_exact(
         &tmp,
         "consumer_double_push",
         "event_loop.zil",
-        &["L3-smt"],
-        &[APPLY_ENSURES_2],
-        &[FailureKind::Counterexample],
+        &[ExpectedFailureRule {
+            owner: APPLY_OWNER,
+            clause: APPLY_ENSURES_2,
+            phase: "L3-smt",
+            kind: FailureKind::Counterexample,
+        }],
         |s| {
             s.replace(
                 "self.matches.push(id);",
@@ -1461,13 +1725,16 @@ fn b3_real_zui_consumer_and_protocol_source_mutations() {
         },
     );
     // 15. Consumer contract clause 1 mutated to `ensures false`
-    run_zui_source_mutation(
+    run_zui_source_mutation_exact(
         &tmp,
         "consumer_ensures_false",
         "event_loop.zilp",
-        &["L3-smt"],
-        &[APPLY_ENSURES_1],
-        &[FailureKind::Counterexample],
+        &[ExpectedFailureRule {
+            owner: APPLY_OWNER,
+            clause: APPLY_ENSURES_1,
+            phase: "L3-smt",
+            kind: FailureKind::Counterexample,
+        }],
         |s| {
             s.replace(
                 "ensures result == old(self.is_gen_active(gen))",
@@ -1476,33 +1743,55 @@ fn b3_real_zui_consumer_and_protocol_source_mutations() {
         },
     );
     // 16. Protocol `ensures success == finished` mutated to `ensures false`
-    run_zui_source_mutation(
+    //     Triggers BOTH protocol-audit VacuousPremise AND async-protocol `OrderedChunks::ensures_1` Counterexample.
+    let rep_proto_ensures_false = run_zui_source_mutation_exact(
         &tmp,
         "protocol_ensures_false",
         "search.zilp",
-        &["protocol-audit", "async-protocol"],
-        &["protocol::OrderedChunks", "::return_ensures"],
-        &[FailureKind::VacuousPremise, FailureKind::Counterexample],
+        &[ExpectedFailureRule {
+            owner: "OrderedChunks",
+            clause: "protocol::OrderedChunks",
+            phase: "protocol-audit",
+            kind: FailureKind::VacuousPremise,
+        }],
         |s| s.replace("ensures success == finished", "ensures false"),
     );
+    assert_exact_failure(
+        "protocol_ensures_false_async",
+        &rep_proto_ensures_false,
+        &[ExpectedFailureRule {
+            owner: "search.run_chunked_search",
+            clause: "spec_clause::search.run_chunked_search::protocol::OrderedChunks::ensures_1",
+            phase: "async-protocol",
+            kind: FailureKind::Counterexample,
+        }],
+    );
     // 17. Protocol `delivered = delivered ++ xs` mutated to `delivered = delivered`
-    run_zui_source_mutation(
+    //     Violates `OrderedChunks::loop_preservation_delivered` (and `ensures_2`).
+    run_zui_source_mutation_exact(
         &tmp,
         "protocol_delivered_noop",
         "search.zilp",
-        &["async-protocol"],
-        &["::loop_inv_step", "::return_ensures"],
-        &[FailureKind::Counterexample],
+        &[ExpectedFailureRule {
+            owner: "search.run_chunked_search",
+            clause: "spec_clause::search.run_chunked_search::protocol::OrderedChunks::loop_preservation_delivered",
+            phase: "async-protocol",
+            kind: FailureKind::Counterexample,
+        }],
         |s| s.replace("delivered = delivered ++ xs", "delivered = delivered"),
     );
     // 18. Protocol has contradictory `assert g == gen` AND `assert g != gen`
-    run_zui_source_mutation(
+    //     Triggers BOTH protocol-audit VacuousPremise AND async-protocol `after_on_chunk::assert_1` Counterexample.
+    let rep_proto_contra = run_zui_source_mutation_exact(
         &tmp,
         "protocol_contradictory_asserts",
         "search.zilp",
-        &["protocol-audit", "async-protocol"],
-        &["protocol::OrderedChunks", "::after_on_chunk"],
-        &[FailureKind::VacuousPremise, FailureKind::Counterexample],
+        &[ExpectedFailureRule {
+            owner: "OrderedChunks",
+            clause: "protocol::OrderedChunks",
+            phase: "protocol-audit",
+            kind: FailureKind::VacuousPremise,
+        }],
         |s| {
             s.replace(
                 "assert g == gen",
@@ -1510,9 +1799,19 @@ fn b3_real_zui_consumer_and_protocol_source_mutations() {
             )
         },
     );
+    assert_exact_failure(
+        "protocol_contradictory_asserts_async",
+        &rep_proto_contra,
+        &[ExpectedFailureRule {
+            owner: "search.run_chunked_search",
+            clause: "spec_clause::search.run_chunked_search::protocol::OrderedChunks::after_on_chunk::assert_1",
+            phase: "async-protocol",
+            kind: FailureKind::Counterexample,
+        }],
+    );
 
     println!(
-        "[B3-C2] ALL 11 consumer & protocol real .zil/.zilp source mutations (8..18) REJECTED with exact target clause ID + genuine FailureKind!"
+        "[B3-C2] ALL 11 consumer & protocol real .zil/.zilp source mutations (8..18) REJECTED with exact (owner, clause, phase, kind, sat) binding!"
     );
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -1604,12 +1903,15 @@ pub fn main() -> i64 {
         "        } else {\n            #ghost consume self.perm\n        }",
         "        }",
     );
-    assert_genuine_rejection(
+    assert_exact_failure(
         "b4_single_branch",
         &prove_source("b4_single_branch", &single_branch, None, &opts),
-        &["unsafe-drop"],
-        &["drop_linear::"],
-        &[FailureKind::ContractViolation],
+        &[ExpectedFailureRule {
+            owner: "File::close",
+            clause: "drop_linear::File::close",
+            phase: "unsafe-drop",
+            kind: FailureKind::ContractViolation,
+        }],
     );
 
     // Mutation 2: Early return before consume -> REJECTED.
@@ -1617,12 +1919,15 @@ pub fn main() -> i64 {
         "        if flag {\n            #ghost consume self.perm\n        } else {\n            #ghost consume self.perm\n        }",
         "        if flag {\n            return -1i32;\n        }\n        #ghost consume self.perm",
     );
-    assert_genuine_rejection(
+    assert_exact_failure(
         "b4_early_ret",
         &prove_source("b4_early_ret", &early_ret, None, &opts),
-        &["unsafe-drop"],
-        &["drop_linear::"],
-        &[FailureKind::ContractViolation],
+        &[ExpectedFailureRule {
+            owner: "File::close",
+            clause: "drop_linear::File::close",
+            phase: "unsafe-drop",
+            kind: FailureKind::ContractViolation,
+        }],
     );
 
     // Mutation 3: Double-consume -> REJECTED.
@@ -1630,32 +1935,41 @@ pub fn main() -> i64 {
         "        if flag {\n            #ghost consume self.perm\n        } else {\n            #ghost consume self.perm\n        }",
         "        #ghost consume self.perm\n        #ghost consume self.perm",
     );
-    assert_genuine_rejection(
+    assert_exact_failure(
         "b4_double_close",
         &prove_source("b4_double_close", &double_close, None, &opts),
-        &["unsafe-drop"],
-        &["drop_linear::"],
-        &[FailureKind::ContractViolation],
+        &[ExpectedFailureRule {
+            owner: "File::close",
+            clause: "drop_linear::File::close",
+            phase: "unsafe-drop",
+            kind: FailureKind::ContractViolation,
+        }],
     );
 
     // Mutation 4: Unconditional leak -> REJECTED.
     let leak_src = valid_src.replace("#ghost consume self.perm", "");
-    assert_genuine_rejection(
+    assert_exact_failure(
         "b4_leak",
         &prove_source("b4_leak", &leak_src, None, &opts),
-        &["unsafe-drop"],
-        &["drop_linear::"],
-        &[FailureKind::ContractViolation],
+        &[ExpectedFailureRule {
+            owner: "File::close",
+            clause: "drop_linear::File::close",
+            phase: "unsafe-drop",
+            kind: FailureKind::ContractViolation,
+        }],
     );
 
     // Mutation 5: Missing `has_nul(buf)` precondition -> REJECTED.
     let missing_nul = valid_src.replace("has_nul(buf) && ", "");
-    assert_genuine_rejection(
+    assert_exact_failure(
         "b4_missing_nul",
         &prove_source("b4_missing_nul", &missing_nul, None, &opts),
-        &["unsafe-ffi"],
-        &["ffi_nul::open_c_path", "ffi_pre::open_c_path::"],
-        &[FailureKind::ContractViolation, FailureKind::Counterexample],
+        &[ExpectedFailureRule {
+            owner: "open_c_path",
+            clause: "ffi_nul::open_c_path",
+            phase: "unsafe-ffi",
+            kind: FailureKind::ContractViolation,
+        }],
     );
 
     // Mutation 6: FFI wrapper claiming `ensures false` -> REJECTED.
@@ -1663,12 +1977,15 @@ pub fn main() -> i64 {
         "#spec open_c_path {\n    requires has_nul(buf) && raw_buf_valid(buf, len) && len > 0\n    ensures result >= -1\n}",
         "#spec open_c_path {\n    requires has_nul(buf) && raw_buf_valid(buf, len) && len > 0\n    ensures false\n}",
     );
-    assert_genuine_rejection(
+    assert_exact_failure(
         "b4_ensures_false",
         &prove_source("b4_ensures_false", &ensures_false, None, &opts),
-        &["unsafe-ffi"],
-        &["spec_clause::open_c_path::ensures_0"],
-        &[FailureKind::Counterexample, FailureKind::ContractViolation],
+        &[ExpectedFailureRule {
+            owner: "open_c_path",
+            clause: "spec_clause::open_c_path::ensures_0",
+            phase: "unsafe-ffi",
+            kind: FailureKind::Counterexample,
+        }],
     );
 
     // Mutation 7: FFI wrapper with NO `#spec` -> Incomplete (never clean, zero solver crashes).
@@ -1693,12 +2010,15 @@ pub fn main() -> i64 {
         "#spec c_open_stub {\n    requires has_nul(p)\n    ensures result >= -1\n}",
         "#spec c_open_stub {\n    requires has_nul(p)\n    ensures false\n}",
     );
-    assert_genuine_rejection(
+    assert_exact_failure(
         "b4_bad_extern_spec",
         &prove_source("b4_bad_extern_spec", &bad_extern_spec, None, &opts),
-        &["unsafe-ffi"],
-        &["ffi_assumption::c_open_stub"],
-        &[FailureKind::VacuousPremise, FailureKind::ContractViolation],
+        &[ExpectedFailureRule {
+            owner: "c_open_stub",
+            clause: "ffi_assumption::c_open_stub",
+            phase: "unsafe-ffi",
+            kind: FailureKind::VacuousPremise,
+        }],
     );
 
     // Bonus: `defer { #ghost consume self.perm }` settles across early return cleanly.
@@ -2152,7 +2472,7 @@ fn b7_reusable_async_paged_stream_zero_adapter_loc() {
             "is_stream_open(stream_id)",
             "is_stream_open(stream_id + 1u64)",
             &["async-protocol"],
-            &["::after_emit_page", "::return_ensures"],
+            &["spec_clause::load_all_pages::protocol::PagedStream::ensures_3"],
             &[FailureKind::Counterexample],
         ),
         (
@@ -2161,7 +2481,7 @@ fn b7_reusable_async_paged_stream_zero_adapter_loc() {
             "    if count == 0 {\n        var empty_page: Vec<i64> = Vec.new();\n        if !emit_page(stream_id, empty_page, true) {\n            stopped = true;\n            return false;\n        }\n        return true;\n    }\n",
             "",
             &["async-protocol"],
-            &["::return_ensures"],
+            &["spec_clause::load_all_pages::protocol::PagedStream::ensures_1"],
             &[FailureKind::Counterexample],
         ),
         (
@@ -2170,7 +2490,7 @@ fn b7_reusable_async_paged_stream_zero_adapter_loc() {
             "        if pos < count {\n            yield_now();",
             "        if count >= 0 {\n            yield_now();",
             &["async-protocol"],
-            &["::cancel_edge", "::return_ensures"],
+            &["spec_clause::load_all_pages::protocol::PagedStream::ensures_cancel_0"],
             &[FailureKind::Counterexample],
         ),
         (
@@ -2179,7 +2499,7 @@ fn b7_reusable_async_paged_stream_zero_adapter_loc() {
             "received = received ++ pg",
             "received = received",
             &["async-protocol"],
-            &["::loop_inv_step", "::return_ensures"],
+            &["spec_clause::load_all_pages::protocol::PagedStream::loop_preservation_received"],
             &[FailureKind::Counterexample],
         ),
         (
@@ -2187,9 +2507,9 @@ fn b7_reusable_async_paged_stream_zero_adapter_loc() {
             true,
             "ensures ok_done == closed",
             "ensures false",
-            &["protocol-audit", "async-protocol"],
-            &["protocol::PagedStream", "::return_ensures"],
-            &[FailureKind::VacuousPremise, FailureKind::Counterexample],
+            &["protocol-audit"],
+            &["protocol::PagedStream"],
+            &[FailureKind::VacuousPremise],
         ),
         (
             "sink_double_push",
@@ -2219,8 +2539,21 @@ fn b7_reusable_async_paged_stream_zero_adapter_loc() {
             &[FailureKind::Counterexample],
         ),
     ];
+    let expected_owners: [&str; 8] = [
+        "load_all_pages",
+        "load_all_pages",
+        "load_all_pages",
+        "load_all_pages",
+        "PagedStream",
+        "PageSink::accept_page",
+        "PageSink::accept_page",
+        "PageSink::accept_page",
+    ];
 
-    for (label, mutate_zilp, from, to, phases, obligations, kinds) in mutations {
+    let mut missing_empty_eof_report = None;
+    for (idx, (label, mutate_zilp, from, to, phases, obligations, kinds)) in
+        mutations.into_iter().enumerate()
+    {
         let (zil, zilp) = if mutate_zilp {
             let m = PAGED_STREAM_ZILP.replacen(from, to, 1);
             assert_ne!(m, PAGED_STREAM_ZILP, "B7 mutation `{label}` must apply");
@@ -2232,10 +2565,136 @@ fn b7_reusable_async_paged_stream_zero_adapter_loc() {
         };
         let mrep = prove_source(&format!("b7_mut_{label}"), &zil, Some(&zilp), &strict_opts);
         assert_genuine_rejection(label, &mrep, phases, obligations, kinds);
+        assert_exact_failure(
+            label,
+            &mrep,
+            &[ExpectedFailureRule {
+                owner: expected_owners[idx],
+                clause: obligations[0],
+                phase: phases[0],
+                kind: kinds[0],
+            }],
+        );
+        if label == "protocol_ensures_false" {
+            assert_exact_failure(
+                "protocol_ensures_false_async",
+                &mrep,
+                &[ExpectedFailureRule {
+                    owner: "load_all_pages",
+                    clause: "spec_clause::load_all_pages::protocol::PagedStream::ensures_1",
+                    phase: "async-protocol",
+                    kind: FailureKind::Counterexample,
+                }],
+            );
+        }
+        if label == "missing_empty_eof" {
+            missing_empty_eof_report = Some(mrep);
+        }
+    }
+
+    // Same-protocol cross-clause negative control for B7 (`PagedStream::ensures_1` vs `ensures_3`):
+    // keeping the implementation intact and flipping `ensures !ok_done ==> aborted` (`ensures_3`)
+    // MUST fail ONLY on `ensures_3`, MUST be disjoint from `missing_empty_eof` (`ensures_1`), and
+    // MUST BE REJECTED when checked against `missing_empty_eof`'s target (and vice versa).
+    const PAGED_ENSURES_1: &str = "spec_clause::load_all_pages::protocol::PagedStream::ensures_1";
+    const PAGED_ENSURES_3: &str = "spec_clause::load_all_pages::protocol::PagedStream::ensures_3";
+    let missing_eof_rep = missing_empty_eof_report.expect("missing_empty_eof report");
+    let wrong_abort_zilp = PAGED_STREAM_ZILP.replacen(
+        "ensures !ok_done ==> aborted",
+        "ensures !ok_done ==> !aborted",
+        1,
+    );
+    assert_ne!(wrong_abort_zilp, PAGED_STREAM_ZILP);
+    let wrong_abort_rep = prove_source(
+        "b7_intact_body_wrong_abort",
+        PAGED_STREAM_ZIL,
+        Some(&wrong_abort_zilp),
+        &strict_opts,
+    );
+    assert_exact_failure(
+        "b7_intact_body_wrong_abort_on_ensures_3",
+        &wrong_abort_rep,
+        &[ExpectedFailureRule {
+            owner: "load_all_pages",
+            clause: PAGED_ENSURES_3,
+            phase: "async-protocol",
+            kind: FailureKind::Counterexample,
+        }],
+    );
+    let eof_clauses: BTreeSet<_> = missing_eof_rep
+        .proved
+        .as_ref()
+        .unwrap()
+        .trust_ledger
+        .failures
+        .iter()
+        .map(|f| f.clause.clone())
+        .collect();
+    let abort_clauses: BTreeSet<_> = wrong_abort_rep
+        .proved
+        .as_ref()
+        .unwrap()
+        .trust_ledger
+        .failures
+        .iter()
+        .map(|f| f.clause.clone())
+        .collect();
+    assert!(
+        eof_clauses.is_disjoint(&abort_clauses),
+        "missing_empty_eof ({eof_clauses:?}) and wrong_abort ({abort_clauses:?}) must have disjoint failure clauses"
+    );
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_genuine_rejection(
+                "b7_wrong_abort_checked_as_missing_empty_eof",
+                &wrong_abort_rep,
+                &["async-protocol"],
+                &[PAGED_ENSURES_1],
+                &[FailureKind::Counterexample],
+            );
+        }))
+        .is_err(),
+        "PagedStream `ensures_3` failure MUST NOT be accepted as `missing_empty_eof` (`ensures_1`)!"
+    );
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_exact_failure(
+                "b7_missing_empty_eof_checked_as_ensures_3",
+                &missing_eof_rep,
+                &[ExpectedFailureRule {
+                    owner: "load_all_pages",
+                    clause: PAGED_ENSURES_3,
+                    phase: "async-protocol",
+                    kind: FailureKind::Counterexample,
+                }],
+            );
+        }))
+        .is_err(),
+        "PagedStream `ensures_1` failure MUST NOT be accepted as `ensures_3`!"
+    );
+    // Broad/coarse wildcard patterns MUST be rejected by `assert_genuine_rejection` itself.
+    for coarse in [
+        "::return_ensures",
+        "spec_clause::load_all_pages::",
+        "load_all_pages",
+    ] {
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert_genuine_rejection(
+                    "b7_reject_coarse_matcher",
+                    &missing_eof_rep,
+                    &["async-protocol"],
+                    &[coarse],
+                    &[FailureKind::Counterexample],
+                );
+            }))
+            .is_err(),
+            "coarse matcher `{coarse}` MUST be rejected!"
+        );
     }
 
     println!(
-        "[B7] Reusable async `PagedStream` PROVED (L3 --strict semantic Alethe, alethe_checked={}) + ALL 8 real source mutations REJECTED with exact target clause ID + genuine FailureKind!",
+        "[B7] Reusable async `PagedStream` PROVED (L3 --strict semantic Alethe, alethe_checked={}) + ALL 8 real source mutations REJECTED with exact (owner, clause, phase, kind, sat) binding + cross-clause negative controls!",
         proved.trust_ledger.smt_checked_proofs.len()
     );
 }
@@ -2316,12 +2775,15 @@ pub fn main() -> i64 { return 0; }
     );
     assert_ne!(count_mut, count_zil);
     let rep_a_mut = prove_source("b8a_count_mut", &count_mut, Some(count_zilp), &strict_opts);
-    assert_genuine_rejection(
+    assert_exact_failure(
         "b8a_count_mut",
         &rep_a_mut,
-        &["async-protocol"],
-        &["::return_ensures"],
-        &[FailureKind::Counterexample],
+        &[ExpectedFailureRule {
+            owner: "emit_all",
+            clause: "spec_clause::emit_all::protocol::CountPages::ensures_0",
+            phase: "async-protocol",
+            kind: FailureKind::Counterexample,
+        }],
     );
 
     // --- B8b: Request-Response protocol (`RequestResponse`: 2 distinct handlers) ---
@@ -2385,33 +2847,60 @@ pub fn main() -> i64 { return 0; }
         "B8b RequestResponse MUST PROVE under --strict Alethe! failures={:?}",
         proved_b.trust_ledger.failures
     );
-    let rpc_mutations: [(&str, &str, &str, &[&str]); 4] = [
+    const RPC_ENSURES_0: &str = "spec_clause::dispatch_rpc::protocol::RequestResponse::ensures_0";
+    const RPC_ENSURES_2: &str = "spec_clause::dispatch_rpc::protocol::RequestResponse::ensures_2";
+    const RPC_AFTER_RESP_0: &str =
+        "spec_clause::dispatch_rpc::protocol::RequestResponse::after_send_resp::assert_0";
+    const RPC_AFTER_RESP_1: &str =
+        "spec_clause::dispatch_rpc::protocol::RequestResponse::after_send_resp::assert_1";
+
+    let rpc_mutations: [(&str, &str, &str, ExpectedFailureRule); 4] = [
         (
             "double_response",
             "    return true;",
             "    let _ = send_resp(req_id, 200);\n    return true;",
-            &["::after_send_resp", "::return_ensures"],
+            ExpectedFailureRule {
+                owner: "dispatch_rpc",
+                clause: RPC_AFTER_RESP_0,
+                phase: "async-protocol",
+                kind: FailureKind::Counterexample,
+            },
         ),
         (
             "wrong_resp_id",
             "send_resp(req_id, 200)",
             "send_resp(req_id + 1u64, 200)",
-            &["::after_send_resp"],
+            ExpectedFailureRule {
+                owner: "dispatch_rpc",
+                clause: RPC_AFTER_RESP_1,
+                phase: "async-protocol",
+                kind: FailureKind::Counterexample,
+            },
         ),
         (
             "missing_response_returns_true",
             "    if !send_resp(req_id, 200) {\n        return false;\n    }\n",
             "",
-            &["::return_ensures"],
+            ExpectedFailureRule {
+                owner: "dispatch_rpc",
+                clause: RPC_ENSURES_2,
+                phase: "async-protocol",
+                kind: FailureKind::Counterexample,
+            },
         ),
         (
             "resp_before_req",
             "    if !send_req(req_id) {",
             "    let _ = send_resp(req_id, 200);\n    if !send_req(req_id) {",
-            &["::after_send_resp"],
+            ExpectedFailureRule {
+                owner: "dispatch_rpc",
+                clause: RPC_AFTER_RESP_0,
+                phase: "async-protocol",
+                kind: FailureKind::Counterexample,
+            },
         ),
     ];
-    for (label, from, to, obligations) in rpc_mutations {
+    for (label, from, to, rule) in rpc_mutations {
         let m = rpc_zil.replacen(from, to, 1);
         assert_ne!(m, rpc_zil, "B8b mutation `{label}` must apply");
         let mr = prove_source(
@@ -2420,14 +2909,45 @@ pub fn main() -> i64 { return 0; }
             Some(rpc_zilp),
             &strict_opts,
         );
-        assert_genuine_rejection(
-            label,
-            &mr,
-            &["async-protocol"],
-            obligations,
-            &[FailureKind::Counterexample],
-        );
+        assert_exact_failure(label, &mr, &[rule]);
     }
+    // Negative control: mutating `ensures resps <= reqs` (`ensures_0`) to `ensures resps < reqs`
+    // on the clean implementation MUST fail ONLY on `ensures_0`, and MUST BE REJECTED when checked
+    // against `missing_response_returns_true`'s target (`ensures_2`: `replied == (resps == 1)`).
+    let rpc_diff_zilp = rpc_zilp.replacen("ensures resps <= reqs", "ensures resps < reqs", 1);
+    assert_ne!(rpc_diff_zilp, rpc_zilp);
+    let rep_b_diff = prove_source(
+        "b8b_diff_clause",
+        rpc_zil,
+        Some(&rpc_diff_zilp),
+        &strict_opts,
+    );
+    assert_exact_failure(
+        "b8b_diff_clause_on_ensures_0",
+        &rep_b_diff,
+        &[ExpectedFailureRule {
+            owner: "dispatch_rpc",
+            clause: RPC_ENSURES_0,
+            phase: "async-protocol",
+            kind: FailureKind::Counterexample,
+        }],
+    );
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_exact_failure(
+                "b8b_diff_clause_checked_as_ensures_2",
+                &rep_b_diff,
+                &[ExpectedFailureRule {
+                    owner: "dispatch_rpc",
+                    clause: RPC_ENSURES_2,
+                    phase: "async-protocol",
+                    kind: FailureKind::Counterexample,
+                }],
+            );
+        }))
+        .is_err(),
+        "protocol failure on `ensures_0` MUST NOT be accepted as `ensures_2`!"
+    );
 
     // --- B8c: Resource Lifecycle protocol (`OpenUseClose`: 3 distinct handlers + loop) ---
     let res_zil = r#"
@@ -2487,33 +3007,53 @@ pub fn main() -> i64 { return 0; }
         "B8c OpenUseClose MUST PROVE under --strict Alethe! failures={:?}",
         proved_c.trust_ledger.failures
     );
-    let res_mutations: [(&str, &str, &str, &[&str]); 4] = [
+    let res_mutations: [(&str, &str, &str, ExpectedFailureRule); 4] = [
         (
             "use_before_open",
             "    if !open_res() {",
             "    let _ = use_res();\n    if !open_res() {",
-            &["::after_use_res"],
+            ExpectedFailureRule {
+                owner: "run_lifecycle",
+                clause: "spec_clause::run_lifecycle::protocol::OpenUseClose::after_use_res::assert_0",
+                phase: "async-protocol",
+                kind: FailureKind::Counterexample,
+            },
         ),
         (
             "missing_close",
             "    let _ = close_res();\n",
             "",
-            &["::return_ensures"],
+            ExpectedFailureRule {
+                owner: "run_lifecycle",
+                clause: "spec_clause::run_lifecycle::protocol::OpenUseClose::ensures_0",
+                phase: "async-protocol",
+                kind: FailureKind::Counterexample,
+            },
         ),
         (
             "double_close",
             "    let _ = close_res();",
             "    let _ = close_res();\n    let _ = close_res();",
-            &["::after_close_res"],
+            ExpectedFailureRule {
+                owner: "run_lifecycle",
+                clause: "spec_clause::run_lifecycle::protocol::OpenUseClose::after_close_res::assert_0",
+                phase: "async-protocol",
+                kind: FailureKind::Counterexample,
+            },
         ),
         (
             "use_after_close",
             "    let _ = close_res();",
             "    let _ = close_res();\n    let _ = use_res();",
-            &["::after_use_res"],
+            ExpectedFailureRule {
+                owner: "run_lifecycle",
+                clause: "spec_clause::run_lifecycle::protocol::OpenUseClose::after_use_res::assert_0",
+                phase: "async-protocol",
+                kind: FailureKind::Counterexample,
+            },
         ),
     ];
-    for (label, from, to, obligations) in res_mutations {
+    for (label, from, to, rule) in res_mutations {
         let m = res_zil.replacen(from, to, 1);
         assert_ne!(m, res_zil, "B8c mutation `{label}` must apply");
         let mr = prove_source(
@@ -2522,17 +3062,11 @@ pub fn main() -> i64 { return 0; }
             Some(res_zilp),
             &strict_opts,
         );
-        assert_genuine_rejection(
-            label,
-            &mr,
-            &["async-protocol"],
-            obligations,
-            &[FailureKind::Counterexample],
-        );
+        assert_exact_failure(label, &mr, &[rule]);
     }
 
     println!(
-        "[B8] 3 structurally distinct protocols PROVED under --strict Alethe: CountPages ({} VCs), RequestResponse ({} VCs), OpenUseClose ({} VCs) + ALL 9 mutations REJECTED with target obligation + genuine FailureKind!",
+        "[B8] 3 structurally distinct protocols PROVED under --strict Alethe: CountPages ({} VCs), RequestResponse ({} VCs), OpenUseClose ({} VCs) + ALL 9 mutations REJECTED with exact (owner, clause, phase, kind, sat) binding!",
         proved_a.trust_ledger.smt_checked_proofs.len(),
         proved_b.trust_ledger.smt_checked_proofs.len(),
         proved_c.trust_ledger.smt_checked_proofs.len(),

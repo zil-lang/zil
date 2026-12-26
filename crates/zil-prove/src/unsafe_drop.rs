@@ -648,8 +648,12 @@ fn verify_method_linear_settlement(
                 proved: false,
                 detail: msg.clone(),
             });
+            let ob = format!("drop_linear::{}", func.name);
             ledger.failures.push(FailureRecord {
-                obligation: format!("drop_linear::{}", func.name),
+                obligation: ob.clone(),
+                owner: Some(func.name.clone()),
+                clause: Some(ob),
+                path_id: None,
                 phase: "unsafe-drop".to_owned(),
                 kind: FailureKind::ContractViolation,
                 reason: msg,
@@ -822,8 +826,12 @@ fn audit_extern_ffi_assumptions(
                 reason.clone(),
                 None,
             );
+            let ob = format!("ffi_assumption::{target}");
             ledger.failures.push(FailureRecord {
-                obligation: format!("ffi_assumption::{target}"),
+                obligation: ob.clone(),
+                owner: Some(target.clone()),
+                clause: Some(ob),
+                path_id: None,
                 phase: "unsafe-ffi".to_owned(),
                 kind: FailureKind::ContractViolation,
                 reason,
@@ -856,8 +864,12 @@ fn audit_extern_ffi_assumptions(
                 reason.clone(),
                 None,
             );
+            let ob = format!("ffi_assumption::{target}");
             ledger.failures.push(FailureRecord {
-                obligation: format!("ffi_assumption::{target}"),
+                obligation: ob.clone(),
+                owner: Some(target.clone()),
+                clause: Some(ob),
+                path_id: None,
                 phase: "unsafe-ffi".to_owned(),
                 kind: FailureKind::ContractViolation,
                 reason,
@@ -944,8 +956,12 @@ fn audit_extern_ffi_assumptions(
                 reason.clone(),
                 None,
             );
+            let ob = format!("ffi_assumption::{target}");
             ledger.failures.push(FailureRecord {
-                obligation: format!("ffi_assumption::{target}"),
+                obligation: ob.clone(),
+                owner: Some(target.clone()),
+                clause: Some(ob),
+                path_id: None,
                 phase: "unsafe-ffi".to_owned(),
                 kind: FailureKind::ContractViolation,
                 reason,
@@ -1006,15 +1022,19 @@ fn audit_extern_ffi_assumptions(
                     "inconsistent `extern \"C\"` FFI specification for `{target}`: `requires ∧ ensures` is unsatisfiable"
                 )
             });
+            let ob = format!("ffi_assumption::{target}");
             ledger.record_obligation(
-                format!("ffi_assumption::{target}"),
+                ob.clone(),
                 "unsafe-ffi",
                 ObligationStatus::Failed,
                 reason.clone(),
                 None,
             );
             ledger.failures.push(FailureRecord {
-                obligation: format!("ffi_assumption::{target}"),
+                obligation: ob.clone(),
+                owner: Some(target.clone()),
+                clause: Some(ob),
+                path_id: Some(goal_key.path_id.clone()),
                 phase: "unsafe-ffi".to_owned(),
                 kind: fkind,
                 reason,
@@ -1153,8 +1173,12 @@ fn verify_ffi_and_raw_buf_obligations(
             proved: false,
             detail: reason.clone(),
         });
+        let ob = format!("ffi_nul::{}", func.name);
         ledger.failures.push(FailureRecord {
-            obligation: format!("ffi_nul::{}", func.name),
+            obligation: ob.clone(),
+            owner: Some(func.name.clone()),
+            clause: Some(ob),
+            path_id: None,
             phase: "unsafe-ffi".to_owned(),
             kind: FailureKind::ContractViolation,
             reason,
@@ -1215,7 +1239,10 @@ fn verify_ffi_and_raw_buf_obligations(
                     None,
                 );
                 ledger.failures.push(FailureRecord {
-                    obligation: ob,
+                    obligation: ob.clone(),
+                    owner: Some(func.name.clone()),
+                    clause: Some(ob),
+                    path_id: None,
                     phase: "unsafe-ffi".to_owned(),
                     kind: FailureKind::ContractViolation,
                     reason,
@@ -1233,6 +1260,7 @@ fn verify_ffi_and_raw_buf_obligations(
     let mut call_site_counter = 0usize;
 
     struct FfiReuseCtx<'a> {
+        spec_target: &'a str,
         pointer_width: u32,
         owner_slice: &'a OwnerDependencySlice,
         cache: Option<&'a dyn ProofReuseCache>,
@@ -1241,6 +1269,7 @@ fn verify_ffi_and_raw_buf_obligations(
     }
 
     let mut reuse_ctx = FfiReuseCtx {
+        spec_target: &spec_target,
         pointer_width,
         owner_slice,
         cache,
@@ -1368,7 +1397,10 @@ fn verify_ffi_and_raw_buf_obligations(
                                     detail: reason.clone(),
                                 });
                                 ledger.failures.push(FailureRecord {
-                                    obligation: ob,
+                                    obligation: ob.clone(),
+                                    owner: Some(func.name.clone()),
+                                    clause: Some(ob),
+                                    path_id: Some(path_sig.to_owned()),
                                     phase: "unsafe-ffi".to_owned(),
                                     kind: FailureKind::ContractViolation,
                                     reason,
@@ -1473,7 +1505,10 @@ fn verify_ffi_and_raw_buf_obligations(
                                 detail: reason.clone(),
                             });
                             ledger.failures.push(FailureRecord {
-                                obligation: vc.name,
+                                obligation: vc.name.clone(),
+                                owner: Some(func.name.clone()),
+                                clause: Some(vc.name),
+                                path_id: Some(path_sig.to_owned()),
                                 phase: "unsafe-ffi".to_owned(),
                                 kind: fkind,
                                 reason,
@@ -1523,7 +1558,10 @@ fn verify_ffi_and_raw_buf_obligations(
                                     None,
                                 );
                                 ledger.failures.push(FailureRecord {
-                                    obligation: ob,
+                                    obligation: ob.clone(),
+                                    owner: Some(func.name.clone()),
+                                    clause: Some(ob),
+                                    path_id: Some(path_sig.to_owned()),
                                     phase: "unsafe-ffi".to_owned(),
                                     kind: FailureKind::ContractViolation,
                                     reason,
@@ -1745,8 +1783,13 @@ fn verify_ffi_and_raw_buf_obligations(
                                 reason.clone(),
                                 None,
                             );
+                            let clause_id =
+                                format!("spec_clause::{}::ensures_{ei}", reuse.spec_target);
                             ledger.failures.push(FailureRecord {
                                 obligation: ob,
+                                owner: Some(func.name.clone()),
+                                clause: Some(clause_id),
+                                path_id: Some(path_sig.to_owned()),
                                 phase: "unsafe-ffi".to_owned(),
                                 kind: FailureKind::ContractViolation,
                                 reason,
@@ -1876,8 +1919,12 @@ fn verify_ffi_and_raw_buf_obligations(
                             reason.clone(),
                             res.counterexample.clone(),
                         );
+                        let clause_id = format!("spec_clause::{}::ensures_{ei}", reuse.spec_target);
                         ledger.failures.push(FailureRecord {
                             obligation: vc.name,
+                            owner: Some(func.name.clone()),
+                            clause: Some(clause_id),
+                            path_id: Some(ret_goal.path_id.clone()),
                             phase: "unsafe-ffi".to_owned(),
                             kind: fkind,
                             reason: reason.clone(),
