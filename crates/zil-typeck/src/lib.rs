@@ -19,6 +19,7 @@ mod infer;
 mod items;
 mod literal;
 pub mod observed;
+pub mod semantic_index;
 mod suspend_summary;
 mod thir;
 mod ty;

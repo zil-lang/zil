@@ -14,6 +14,7 @@ mod project_manifest;
 #[cfg(feature = "formal")]
 pub mod prove;
 mod semantic_cache;
+pub mod semantic_query;
 mod verified_program;
 
 pub use body_pipeline::{BodyCompileError, build_body_source_native, verify_body_program};
@@ -28,6 +29,11 @@ pub use project_manifest::ProjectManifest;
 pub use prove::{
     ProveCliOptions, ProveReport, prove_path, prove_source, prove_verified,
     prove_verified_with_cache,
+};
+pub use semantic_query::{
+    DefinitionResult, GenericInstantiation, HoverResult, SemanticQueryOptions,
+    SemanticQueryOutcome, SemanticQuerySnapshot, SemanticQueryStatus, SymbolId, SymbolKind,
+    SymbolLocation, SymbolRecord, TypeQueryResult,
 };
 pub use verified_program::{
     ContextKey, DeploymentResult, FrontendResult, SourceModuleSnapshot, SourceSnapshot,
@@ -568,6 +574,9 @@ pub struct CompilationSession {
     /// ordinary `compile_*` / `check` / `build` / `prepare_verified*` calls.
     #[cfg(feature = "formal")]
     proof_cache: Arc<zil_prove::SessionProofCache>,
+    /// Opt-in E7 semantic query snapshot cache; NEVER allocated or touched by
+    /// ordinary `compile_*`, `check`, `build`, `prove`, or `diagnose` calls.
+    semantic_query_cache: VecDeque<semantic_query::CachedSemanticQuery>,
 }
 
 impl Default for CompilationSession {
@@ -593,6 +602,7 @@ impl CompilationSession {
             last_published_baseline: None,
             #[cfg(feature = "formal")]
             proof_cache: Arc::new(zil_prove::SessionProofCache::new()),
+            semantic_query_cache: VecDeque::new(),
         }
     }
 
@@ -610,6 +620,7 @@ impl CompilationSession {
             last_published_baseline: None,
             #[cfg(feature = "formal")]
             proof_cache: Arc::new(zil_prove::SessionProofCache::new()),
+            semantic_query_cache: VecDeque::new(),
         }
     }
 

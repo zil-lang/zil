@@ -239,6 +239,37 @@ pub fn infer_fn<'a>(
     limits: crate::build::Limits,
     f: FnRef,
 ) -> Option<ThirFn> {
+    infer_fn_inner(items, types, diags, completed_thir, ct, limits, f, false)
+}
+
+/// Opt-in best-effort variant used exclusively by `semantic_index` for IDE
+/// semantic snapshots: retains zonked THIR even when the function body has
+/// local type errors so navigation/hover continue working around errors.
+/// Never called by ordinary compilation or verification paths.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn infer_fn_tolerant<'a>(
+    items: &Items<'a>,
+    types: &mut Types,
+    diags: &mut Vec<Diagnostic>,
+    completed_thir: &mut [Option<Rc<ThirFn>>],
+    ct: Option<&mut dyn crate::ConstEvaluator>,
+    limits: crate::build::Limits,
+    f: FnRef,
+) -> Option<ThirFn> {
+    infer_fn_inner(items, types, diags, completed_thir, ct, limits, f, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn infer_fn_inner<'a>(
+    items: &Items<'a>,
+    types: &mut Types,
+    diags: &mut Vec<Diagnostic>,
+    completed_thir: &mut [Option<Rc<ThirFn>>],
+    ct: Option<&mut dyn crate::ConstEvaluator>,
+    limits: crate::build::Limits,
+    f: FnRef,
+    retain_on_error: bool,
+) -> Option<ThirFn> {
     let decl = items.func(f);
     let errors_before = diags.len();
     let mut cx = FnCx {
@@ -394,6 +425,9 @@ pub fn infer_fn<'a>(
         opaque_return_ty: cx.opaque_return_ty,
     };
     if diags.len() > errors_before {
+        if retain_on_error {
+            return Some(thir);
+        }
         return None;
     }
     let explicit_direct = decl.ast.with_contract.as_ref().is_some_and(|c| {
@@ -432,6 +466,8 @@ pub fn infer_fn<'a>(
             &mut thir,
             &explicit_scope_overrides,
         );
+        Some(thir)
+    } else if retain_on_error {
         Some(thir)
     } else {
         None

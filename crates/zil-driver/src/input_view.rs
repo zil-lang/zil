@@ -452,71 +452,91 @@ impl<'a> RecordedInputView<'a> {
         }
     }
 
+    pub(crate) fn observations(&self) -> RecordedObservations {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        RecordedObservations {
+            canon: guard.canon.clone(),
+            file_states: guard.file_states.clone(),
+            dir_states: guard.dir_states.clone(),
+            files: guard.files.clone(),
+        }
+    }
+
     pub(crate) fn verify_consistent(&self) -> Result<(), InputConsistencyError> {
-        let (canon, file_states, dir_states, files) = {
-            let guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (
-                guard.canon.clone(),
-                guard.file_states.clone(),
-                guard.dir_states.clone(),
-                guard.files.clone(),
-            )
-        };
+        self.observations().verify_against(self.inner)
+    }
+}
 
-        for (path, expected) in canon {
-            if self.inner.canonicalize(&path) != expected {
-                return Err(InputConsistencyError::Drift(path));
+/// Immutable snapshot of every `InputView` observation made during a request.
+/// Reused both for pre-commit drift checking (C3.1/C3.3) and O(|observed|)
+/// semantic-query cache hit validation (E7).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RecordedObservations {
+    canon: BTreeMap<PathBuf, PathBuf>,
+    file_states: BTreeMap<PathBuf, InputFileState>,
+    dir_states: BTreeMap<PathBuf, bool>,
+    files: BTreeMap<PathBuf, (usize, Result<InputSource, InputError>)>,
+}
+
+impl RecordedObservations {
+    pub(crate) fn verify_against(
+        &self,
+        input: &dyn InputView,
+    ) -> Result<(), InputConsistencyError> {
+        for (path, expected) in &self.canon {
+            if input.canonicalize(path) != *expected {
+                return Err(InputConsistencyError::Drift(path.clone()));
             }
         }
 
-        for (path, expected_state) in file_states {
-            let current = self.inner.file_state(&path);
-            if current != expected_state {
-                return Err(InputConsistencyError::Drift(path));
+        for (path, expected_state) in &self.file_states {
+            let current = input.file_state(path);
+            if current != *expected_state {
+                return Err(InputConsistencyError::Drift(path.clone()));
             }
         }
 
-        for (path, expected_is_dir) in dir_states {
-            let current = self.inner.is_dir(&path);
-            if current != expected_is_dir {
-                return Err(InputConsistencyError::Drift(path));
+        for (path, expected_is_dir) in &self.dir_states {
+            let current = input.is_dir(path);
+            if current != *expected_is_dir {
+                return Err(InputConsistencyError::Drift(path.clone()));
             }
         }
 
-        for (path, (max_bytes, expected_res)) in files {
+        for (path, (max_bytes, expected_res)) in &self.files {
             match expected_res {
                 Ok(src) => {
                     if src.origin == SourceOrigin::EmbeddedStd {
                         continue;
                     }
-                    match self.inner.read_file(&path, max_bytes) {
+                    match input.read_file(path, *max_bytes) {
                         Ok(fresh)
                             if fresh.origin == src.origin
                                 && fresh.fingerprint == src.fingerprint
                                 && fresh.version == src.version => {}
                         Err(InputError::Io(msg)) => {
-                            return Err(InputConsistencyError::Io(path, msg));
+                            return Err(InputConsistencyError::Io(path.clone(), msg));
                         }
-                        _ => return Err(InputConsistencyError::Drift(path)),
+                        _ => return Err(InputConsistencyError::Drift(path.clone())),
                     }
                 }
                 Err(InputError::NotFound) => {
-                    if self.inner.file_state(&path) != InputFileState::Missing {
-                        return Err(InputConsistencyError::Drift(path));
+                    if input.file_state(path) != InputFileState::Missing {
+                        return Err(InputConsistencyError::Drift(path.clone()));
                     }
                 }
                 Err(InputError::Io(_)) => {
                     // Already surfaced as a non-committable I/O failure.
                 }
-                Err(expected_err) => match self.inner.read_file(&path, max_bytes) {
+                Err(expected_err) => match input.read_file(path, *max_bytes) {
                     Err(InputError::Io(msg)) => {
-                        return Err(InputConsistencyError::Io(path, msg));
+                        return Err(InputConsistencyError::Io(path.clone(), msg));
                     }
-                    Err(fresh_err) if fresh_err == expected_err => {}
-                    _ => return Err(InputConsistencyError::Drift(path)),
+                    Err(fresh_err) if fresh_err == *expected_err => {}
+                    _ => return Err(InputConsistencyError::Drift(path.clone())),
                 },
             }
         }
