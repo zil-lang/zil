@@ -14,7 +14,7 @@ export async function withServer(exe, initialFiles, run, entries = []) {
   const checkDisk = (files = initialFiles) => {
     assert.deepEqual(readdirSync(root).sort(), Object.keys(files).sort())
     for (const [file, text] of Object.entries(files))
-      assert.equal(readFileSync(path(file), 'utf8'), text, file)
+      assert.deepEqual(readFileSync(path(file)), Buffer.from(text), file)
   }
   const jobs = [], published = [], logs = [], replies = new Map()
   let id = 0, stderr = '', buffer = Buffer.alloc(0), child, closed, failure
@@ -81,7 +81,7 @@ export async function withServer(exe, initialFiles, run, entries = []) {
       }
     }))
     const init = await request('initialize', {rootUri: uri(''), workspaceFolders: [{uri: uri(''), name: 'probe'}],
-      capabilities: {textDocument: {publishDiagnostics: {versionSupport: true, relatedInformation: true}}},
+      capabilities: {textDocument: {publishDiagnostics: {versionSupport: true, relatedInformation: true, dataSupport: true}}},
       initializationOptions: entries.length ? {zil: {entries: entries.map(uri)}} : undefined})
     assert.equal(init.result.capabilities.positionEncoding ?? 'utf-16', 'utf-16')
     assert.equal(init.result.capabilities.textDocumentSync.change, 2)
