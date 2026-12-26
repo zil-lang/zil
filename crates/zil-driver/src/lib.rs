@@ -13,6 +13,7 @@ pub mod input_view;
 mod project_manifest;
 #[cfg(feature = "formal")]
 pub mod prove;
+mod safety_diag;
 mod semantic_cache;
 mod verified_program;
 
@@ -2810,19 +2811,29 @@ impl CompilationSession {
                             }
                             Err(se) => {
                                 // Genuine safety rejection or limit/cancel on the user's edited
-                                // program; preserve the previous verified baseline.
-                                let (cat, diag) = classify_solve_errors(&se);
+                                // program; preserve the previous verified baseline so fixing the
+                                // error still reuses it.
+                                let (cat, diags) = safety_diag::format_solve_errors(
+                                    &se,
+                                    &lowered.module,
+                                    &lowered.source_map,
+                                );
                                 report.phase = Phase::Analyze;
                                 report.status = cat;
-                                report.diagnostics.push(diag);
+                                report.diagnostics.extend(diags);
                                 report.seconds = start.elapsed().as_secs_f64();
                                 return FrontendResult::Stopped(report);
                             }
                         }
                     } else {
+                        let (cat, diags) = safety_diag::format_solve_errors(
+                            &e,
+                            &lowered.module,
+                            &lowered.source_map,
+                        );
                         report.phase = Phase::Analyze;
                         report.status = cat;
-                        report.diagnostics.push(diag);
+                        report.diagnostics.extend(diags);
                         report.seconds = start.elapsed().as_secs_f64();
                         return FrontendResult::Stopped(report);
                     }
@@ -3039,7 +3050,7 @@ impl CompilationSession {
                                 }
                             }
                             Err(se) => {
-                                let (cat2, diag2) = classify_solve_errors(&se);
+                                let (cat2, _) = classify_solve_errors(&se);
                                 if !matches!(
                                     cat2,
                                     ResultCategory::Cancelled
@@ -3066,9 +3077,15 @@ impl CompilationSession {
                                             Some("cert_cache_masked_solver_error".to_string());
                                     }
                                 }
+                                let smap_ref = fresh_meta
+                                    .as_ref()
+                                    .map(|(sm, _, _, _)| sm)
+                                    .unwrap_or(&lowered.source_map);
+                                let (cat, diags) =
+                                    safety_diag::format_solve_errors(&se, &fresh_mod, smap_ref);
                                 report.phase = Phase::Analyze;
-                                report.status = cat2;
-                                report.diagnostics.push(diag2);
+                                report.status = cat;
+                                report.diagnostics.extend(diags);
                                 report.seconds = start.elapsed().as_secs_f64();
                                 return FrontendResult::Stopped(report);
                             }
