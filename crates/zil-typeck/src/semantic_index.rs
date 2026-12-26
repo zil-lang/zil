@@ -6361,12 +6361,12 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
         object: &ast::Expr,
     ) -> Option<MemberCompletionTarget> {
         let midx = fdecl.module;
-        let (host_expr, explicit_type_args) = match &object.kind {
-            ast::ExprKind::TypeApply { callee, arguments } => {
+        let (host_expr, explicit_type_args) =
+            if let ast::ExprKind::TypeApply { callee, arguments } = &object.kind {
                 (callee.as_ref(), Some(arguments.as_slice()))
-            }
-            _ => (object, None),
-        };
+            } else {
+                (object, None)
+            };
         let mut obj_path = Vec::new();
         extract_expr_path(host_expr, &mut obj_path);
 
