@@ -192,7 +192,13 @@ pub fn solve_module_with_prebuilt_and_cache(
                     }
                     certificate.functions.push(cert);
                 }
-                Err(e) => errors.push(e),
+                Err(e) => {
+                    let is_viol = matches!(e, SolveError::Violation { .. });
+                    errors.push(e);
+                    if is_viol && let Some(first) = errors.last().cloned() {
+                        collect_additional_function_violations(&kernel, id, &first, &mut errors);
+                    }
+                }
             }
         }
         return if errors.is_empty() {
@@ -320,6 +326,11 @@ pub fn solve_module_with_prebuilt_and_cache(
             }) if used <= remaining => {
                 remaining -= used;
                 errors.push(e);
+                if let Some(first) = errors.last().cloned() {
+                    let kernel = Kernel::new(&module.functions[i].body, &module.tys, sigs)
+                        .with_role(module.functions[i].sig.role);
+                    collect_additional_function_violations(&kernel, id, &first, &mut errors);
+                }
             }
             Some(FnSlot {
                 result: Err(SolveError::ResourceLimit { function }),
@@ -334,7 +345,18 @@ pub fn solve_module_with_prebuilt_and_cache(
                     .with_role(module.functions[i].sig.role);
                 match solve_function(&kernel, id, &mut remaining) {
                     Ok(c) => certificate.functions.push(c),
-                    Err(e) => errors.push(e),
+                    Err(e) => {
+                        let is_viol = matches!(e, SolveError::Violation { .. });
+                        errors.push(e);
+                        if is_viol && let Some(first) = errors.last().cloned() {
+                            collect_additional_function_violations(
+                                &kernel,
+                                id,
+                                &first,
+                                &mut errors,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -343,6 +365,217 @@ pub fn solve_module_with_prebuilt_and_cache(
         Ok((certificate, cache_hits))
     } else {
         Err(errors)
+    }
+}
+
+fn violation_place_root(kind: &zil_semantics::ViolationKind) -> Option<zil_ir::body::PlaceRoot> {
+    use zil_semantics::ViolationKind;
+    match kind {
+        ViolationKind::Untracked { place }
+        | ViolationKind::UseOfUninit { place }
+        | ViolationKind::UseOfMaybeUninit { place }
+        | ViolationKind::WriteIntoUninitParent { place }
+        | ViolationKind::OverwriteLive { place }
+        | ViolationKind::UnknownVariant { place, .. }
+        | ViolationKind::LeakedObligation { place }
+        | ViolationKind::LoanConflict { place, .. } => Some(place.root),
+        ViolationKind::DropFlagDecl { flag, .. } => Some(zil_ir::body::PlaceRoot::Local(*flag)),
+        ViolationKind::Constraint(_)
+        | ViolationKind::ReachableUnreachable
+        | ViolationKind::ReturnsLocalBorrow { .. }
+        | ViolationKind::EscapingLocalBorrow { .. }
+        | ViolationKind::RegionEscape { .. }
+        | ViolationKind::Unspecified(_) => None,
+    }
+}
+
+/// Cold diagnostic-only pass invoked ONLY after [`solve_function`] has already
+/// rejected a function with [`SolveError::Violation`].
+///
+/// Discovers additional independent violations on disjoint root places within
+/// the same function without ever altering the compiler's safety acceptance set.
+#[cold]
+#[inline(never)]
+fn collect_additional_function_violations(
+    kernel: &Kernel<'_>,
+    id: FnId,
+    first_err: &SolveError,
+    errors: &mut Vec<SolveError>,
+) {
+    const MAX_EXTRA_PER_FN: usize = 7;
+    const MAX_RECOVERY_STEPS: u64 = 4096;
+
+    let SolveError::Violation {
+        violation: first, ..
+    } = first_err
+    else {
+        return;
+    };
+    if kernel.check_structure().is_err() {
+        return;
+    }
+
+    let mut reported_locs = std::collections::BTreeSet::new();
+    let mut reported_roots = std::collections::BTreeSet::new();
+    reported_locs.insert(first.at);
+    if let Some(root) = violation_place_root(&first.kind) {
+        reported_roots.insert(root);
+    }
+
+    let body = kernel.body;
+    // If the first violation occurred while evaluating an instruction/terminator
+    // that initializes a destination local (e.g. `let m = x~;` failing with
+    // `LoanConflict` on `x`), suppress cascading `UseOfUninit` on `m`.
+    let poison_op_dest =
+        |loc: OpLocation, roots: &mut std::collections::BTreeSet<zil_ir::body::PlaceRoot>| {
+            if let Some(blk) = body.blocks.get(loc.block.index()) {
+                if let Some(idx) = loc.instruction {
+                    if let Some(inst) = blk.instructions.get(idx as usize) {
+                        match &inst.kind {
+                            InstructionKind::Assign { dest, .. } => {
+                                roots.insert(dest.root);
+                            }
+                            InstructionKind::Replace { old, .. } => {
+                                roots.insert(zil_ir::body::PlaceRoot::Local(*old));
+                            }
+                            InstructionKind::Drop { .. }
+                            | InstructionKind::Abandon { .. }
+                            | InstructionKind::Swap { .. }
+                            | InstructionKind::StorageLive(_)
+                            | InstructionKind::StorageDead(_)
+                            | InstructionKind::ScopeEnter(_)
+                            | InstructionKind::ScopeExit { .. }
+                            | InstructionKind::UnsafeEnter
+                            | InstructionKind::UnsafeExit
+                            | InstructionKind::SyncEnter
+                            | InstructionKind::SyncExit
+                            | InstructionKind::SerialEnter { .. }
+                            | InstructionKind::SerialExit { .. }
+                            | InstructionKind::RegisterDefer { .. } => {}
+                        }
+                    }
+                } else if let zil_ir::body::Terminator::Call { dest, .. } = &blk.terminator {
+                    roots.insert(dest.root);
+                }
+            }
+        };
+    poison_op_dest(first.at, &mut reported_roots);
+
+    let loan_holder_already_reported =
+        |kind: &zil_semantics::ViolationKind,
+         roots: &std::collections::BTreeSet<zil_ir::body::PlaceRoot>| {
+            if let zil_semantics::ViolationKind::LoanConflict { loan, .. } = kind
+                && let Some(blk) = body.blocks.get(loan.block.index())
+                && let Some(idx) = loan.instruction
+                && let Some(inst) = blk.instructions.get(idx as usize)
+                && let InstructionKind::Assign { dest, .. } = &inst.kind
+            {
+                return roots.contains(&dest.root);
+            }
+            false
+        };
+
+    let (rpo_blocks, block_to_rpo) = compute_rpo(body);
+    let mut entry: Vec<Option<State>> = vec![None; body.blocks.len()];
+    if body.blocks.is_empty() {
+        return;
+    }
+    entry[0] = Some(kernel.entry_state());
+    let mut queued_rpo = BitSet::new(rpo_blocks.len());
+    if !rpo_blocks.is_empty() {
+        queued_rpo.insert(0);
+    }
+
+    let mut extra_found = 0usize;
+    let mut steps = MAX_RECOVERY_STEPS;
+    while let Some(rank) = queued_rpo.first_set() {
+        if extra_found >= MAX_EXTRA_PER_FN || steps == 0 {
+            break;
+        }
+        queued_rpo.remove(rank);
+        let b = rpo_blocks[rank];
+        let Some(mut state) = entry[b.index()].clone() else {
+            continue;
+        };
+        let block = &body.blocks[b.index()];
+        for (i, inst) in block.instructions.iter().enumerate() {
+            if extra_found >= MAX_EXTRA_PER_FN || steps == 0 {
+                break;
+            }
+            steps -= 1;
+            let loc = OpLocation {
+                block: b,
+                instruction: Some(i as u32),
+            };
+            let pre = state.clone();
+            if let Err(v) = kernel.instruction_with_lin_facts(&mut state, &inst.kind, loc, false) {
+                // Restore pre-instruction state so independent places stay accurate,
+                // and poison this instruction's destination root against cascading errors.
+                state = pre;
+                let root = violation_place_root(&v.kind);
+                let is_independent = !reported_locs.contains(&loc)
+                    && root.is_none_or(|r| !reported_roots.contains(&r))
+                    && !loan_holder_already_reported(&v.kind, &reported_roots);
+                poison_op_dest(loc, &mut reported_roots);
+                if is_independent {
+                    reported_locs.insert(loc);
+                    if let Some(r) = root {
+                        reported_roots.insert(r);
+                    }
+                    errors.push(SolveError::Violation {
+                        function: id,
+                        violation: v,
+                    });
+                    extra_found += 1;
+                }
+            }
+        }
+        if extra_found >= MAX_EXTRA_PER_FN || steps == 0 {
+            break;
+        }
+        steps -= 1;
+        let term_loc = OpLocation {
+            block: b,
+            instruction: None,
+        };
+        match kernel.terminator_with_lin_facts(state, &block.terminator, term_loc, false) {
+            Ok(successors) => {
+                for (_, target, s) in successors {
+                    let Some(s) = s else { continue };
+                    let slot = &mut entry[target.index()];
+                    let changed = match slot {
+                        None => {
+                            *slot = Some(s);
+                            true
+                        }
+                        Some(old) => old.join_with_changed(&s),
+                    };
+                    if changed {
+                        let target_rank = block_to_rpo[target.index()];
+                        if target_rank < rpo_blocks.len() {
+                            queued_rpo.insert(target_rank);
+                        }
+                    }
+                }
+            }
+            Err(v) => {
+                let root = violation_place_root(&v.kind);
+                let is_independent = !reported_locs.contains(&term_loc)
+                    && root.is_none_or(|r| !reported_roots.contains(&r))
+                    && !loan_holder_already_reported(&v.kind, &reported_roots);
+                if is_independent {
+                    reported_locs.insert(term_loc);
+                    if let Some(r) = root {
+                        reported_roots.insert(r);
+                    }
+                    errors.push(SolveError::Violation {
+                        function: id,
+                        violation: v,
+                    });
+                    extra_found += 1;
+                }
+            }
+        }
     }
 }
 
