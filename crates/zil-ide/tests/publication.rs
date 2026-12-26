@@ -326,6 +326,8 @@ fn local_parse_expires_on_own_edit_reopen_or_configuration_change() {
 }
 
 const IMPORTER: &str = "import model;\nfn main() -> i32 { model.read() }\n";
+const OTHER_IMPORTER: &str =
+    "import extra;\nimport model;\nfn main() -> i32 { extra.zero() + model.read() }\n";
 const BAD_DEP: &str = "pub fn read() -> i32 { true }\n";
 const GOOD_DEP: &str = "pub fn read() -> i32 { 1 }\n";
 
@@ -333,7 +335,13 @@ fn disk_project(label: &str) -> (PathBuf, Workspace) {
     let dir = std::env::temp_dir().join(format!("zil-ide-{label}-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let dir = dir.canonicalize().unwrap();
-    fs::write(dir.join("Zil.toml"), "[package]\nroot = \"main.zil\"\n").unwrap();
+    fs::write(
+        dir.join("Zil.toml"),
+        "[package]\nroot = \"main.zil\"\ntests = [\"other.zil\"]\n",
+    )
+    .unwrap();
+    fs::write(dir.join("other.zil"), OTHER_IMPORTER).unwrap();
+    fs::write(dir.join("extra.zil"), "pub fn zero() -> i32 { 0 }").unwrap();
     fs::write(dir.join(MAIN), IMPORTER).unwrap();
     fs::write(dir.join("model.zil"), BAD_DEP).unwrap();
     let options = CompileOptions::default();
@@ -499,6 +507,63 @@ fn full_recheck_retracts_old_entry_and_dependency_errors_without_a_watcher() {
                     .all(|d| d.raw.code != "E-TYPE-MISMATCH")),
             "{after:?}"
         );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn two_reports_share_one_display_until_both_owners_withdraw() {
+    let (dir, mut ws) = disk_project("shared");
+    let main = dir.join(MAIN);
+    let other = dir.join("other.zil");
+    let model = dir.join("model.zil");
+    let (a, b, dep) = (
+        main.to_str().unwrap(),
+        other.to_str().unwrap(),
+        model.to_str().unwrap(),
+    );
+    ws.open(b, 1, OTHER_IMPORTER).unwrap();
+    let mut session = EditorSession::new();
+    for flush_first in [false, true] {
+        fs::write(&model, BAD_DEP).unwrap();
+        let mut ids = vec![];
+        for entry in [b, a] {
+            let response = ws.request(entry, Verify).unwrap().run(&mut session);
+            let report = response.report().compiler();
+            let span = report.diagnostics[0].span.unwrap();
+            assert_eq!(report.source_files[&span.file], dep);
+            assert_eq!((span.start, span.end), (23, 27));
+            ids.push(span.file);
+            assert_eq!(ws.finish(&response), Outcome::Partial);
+            if flush_first || entry == a {
+                let batch = drain(&mut ws);
+                if flush_first && entry == a {
+                    assert!(
+                        batch.is_empty(),
+                        "changing the representative must not resend"
+                    );
+                } else {
+                    assert_eq!(batch.len(), 1);
+                    assert_eq!(batch[0].path, dep);
+                    assert_eq!(batch[0].diagnostics.len(), 1);
+                    assert_eq!(batch[0].diagnostics[0].raw.code, "E-TYPE-MISMATCH");
+                }
+            }
+        }
+        assert_ne!(ids[0], ids[1]);
+
+        fs::write(&model, GOOD_DEP).unwrap();
+        for entry in [a, b] {
+            let fixed = ws.request(entry, Verify).unwrap().run(&mut session);
+            assert_eq!(ws.finish(&fixed), Outcome::Complete);
+            let batch = drain(&mut ws);
+            let update = batch.iter().find(|p| p.path == dep);
+            if entry == a {
+                assert!(update.is_none(), "the other owner still reports the error");
+            } else {
+                assert!(update.unwrap().diagnostics.is_empty());
+            }
+        }
     }
     fs::remove_dir_all(dir).unwrap();
 }

@@ -5,7 +5,7 @@ use crate::{
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use zil_base::{Phase, ResultCategory};
+use zil_base::{Phase, ResultCategory, Span};
 use zil_driver::{CancellationToken, CompileOptions};
 
 type Owner = (String, CheckKind);
@@ -97,7 +97,14 @@ fn bounds(range: &EditorRange) -> impl Ord + '_ {
     range.as_ref().map(|r| (r.start, r.end))
 }
 
-fn compare(a: &Arc<EditorDiagnostic>, b: &Arc<EditorDiagnostic>) -> Ordering {
+// The primary path is the publication key. File IDs are local to each report.
+fn display_order(a: &Arc<EditorDiagnostic>, b: &Arc<EditorDiagnostic>) -> Option<Ordering> {
+    if Arc::ptr_eq(a, b) {
+        return Some(Ordering::Equal);
+    }
+    fn bytes(span: Option<Span>) -> Option<(usize, usize)> {
+        span.map(|s| (s.start, s.end))
+    }
     fn key(d: &EditorDiagnostic) -> impl Ord + '_ {
         let r = &d.raw;
         (
@@ -106,7 +113,7 @@ fn compare(a: &Arc<EditorDiagnostic>, b: &Arc<EditorDiagnostic>) -> Ordering {
             &r.code,
             &r.message,
             r.phase,
-            r.span,
+            bytes(r.span),
             &r.notes,
             &d.related_paths,
         )
@@ -115,14 +122,23 @@ fn compare(a: &Arc<EditorDiagnostic>, b: &Arc<EditorDiagnostic>) -> Ordering {
         d.raw.related.iter().zip(&d.related).map(|(r, range)| {
             (
                 bounds(range),
-                r.span,
+                bytes(r.span),
                 r.role.as_str(),
                 &r.message,
                 r.ir.map(|at| (at.function, at.block, at.instruction)),
             )
         })
     }
-    key(a).cmp(&key(b)).then_with(|| related(a).cmp(related(b)))
+    let order = key(a).cmp(&key(b)).then_with(|| related(a).cmp(related(b)));
+    // Unresolved related sources cannot establish equality across reports.
+    if order.is_eq() && a.related_paths.contains(&None) {
+        return None;
+    }
+    Some(order)
+}
+
+fn same_display(a: &Arc<EditorDiagnostic>, b: &Arc<EditorDiagnostic>) -> bool {
+    display_order(a, b) == Some(Ordering::Equal)
 }
 
 impl Publisher {
@@ -165,8 +181,9 @@ impl Publisher {
             .peekable();
         groups.peek()?;
         let mut items: Items = groups.flatten().cloned().collect();
-        items.sort_unstable_by(compare);
-        items.dedup();
+        // Stable ties retain owner order when sources are incomparable.
+        items.sort_by(|a, b| display_order(a, b).unwrap_or(Ordering::Equal));
+        items.dedup_by(|a, b| same_display(a, b));
         Some(items)
     }
 }
@@ -275,10 +292,11 @@ impl Workspace {
                 .map(|doc| (doc.generation(), doc.version()));
             let sent = &mut self.publisher.sent;
             let diagnostics = if let Some(items) = current {
-                if sent
-                    .get(&path)
-                    .is_some_and(|(id, old)| *id == stamp && *old == items)
-                {
+                if sent.get(&path).is_some_and(|(id, old)| {
+                    *id == stamp
+                        && old.len() == items.len()
+                        && old.iter().zip(&items).all(|(a, b)| same_display(a, b))
+                }) {
                     continue;
                 }
                 sent.insert(path.clone(), (stamp, items.clone()));
@@ -434,5 +452,43 @@ mod tests {
         ws.publisher
             .replace(parse, Coverage::ReportedFiles, file(vec![]));
         assert_eq!(take(&mut ws), [("a".into(), vec![])]);
+    }
+
+    #[test]
+    fn display_identity_uses_related_sources_ranges_and_evidence() {
+        use zil_base::{DiagnosticRole, FileId};
+
+        let make = |id, path: Option<&str>, start, role| {
+            let mut d = item(1, "E");
+            let value = Arc::make_mut(&mut d);
+            value.raw.span = Some(Span::new(FileId(id), 1, 2));
+            value.raw.relate(
+                role,
+                Some(Span::new(FileId(id + 1), start, start + 1)),
+                None,
+                "origin",
+            );
+            let path = path.map(str::to_owned);
+            value
+                .related
+                .push(Err(Unlocated::SourceUnavailable(path.clone())));
+            value.related_paths.push(path);
+            d
+        };
+        let role = DiagnosticRole::BorrowCreated;
+        let a = make(1, Some("source"), 3, role);
+        let b = make(7, Some("source"), 3, role);
+        assert_ne!(a.raw, b.raw);
+        assert!(same_display(&a, &b));
+        for different in [
+            make(1, Some("other"), 3, role),
+            make(1, Some("source"), 4, role),
+            make(1, Some("source"), 3, DiagnosticRole::LaterUse),
+        ] {
+            assert!(!same_display(&a, &different));
+        }
+        let unknown = make(1, None, 3, role);
+        assert!(!same_display(&unknown, &make(1, None, 3, role)));
+        assert!(same_display(&unknown, &unknown));
     }
 }
