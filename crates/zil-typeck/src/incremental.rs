@@ -31,7 +31,7 @@ use crate::suspend_summary::{
 };
 use crate::thir::FnRef;
 use std::collections::{HashMap, HashSet};
-use zil_base::{Fingerprint, FingerprintBuilder, Span};
+use zil_base::{Fingerprint, FingerprintBuilder, NodeId, Span};
 use zil_ir::body::{
     AdtDef, AdtId, AggregateKind, ArgsId, Block, BlockInvariant, Body, Callee, Certificate,
     DropFlag, FieldRef, FlagClaim, FnId, FnRole, FnSig, ForeignId, Function, FunctionCertificate,
@@ -74,6 +74,25 @@ pub fn compute_module_dep_records(
     source_texts: &[&str],
     import_edges: &[Vec<usize>],
 ) -> Vec<ModuleDepRecord> {
+    compute_module_dep_records_with_coherence(
+        modules,
+        file_ids,
+        text_fps,
+        source_texts,
+        import_edges,
+    )
+    .0
+}
+
+/// Computes both [`ModuleDepRecord`]s and per-module fine-grained coherence
+/// fingerprints (`CoherenceIndex`) in a single linear pass.
+pub fn compute_module_dep_records_with_coherence(
+    modules: &[ModuleInput<'_>],
+    file_ids: &[u32],
+    text_fps: &[Fingerprint],
+    source_texts: &[&str],
+    import_edges: &[Vec<usize>],
+) -> (Vec<ModuleDepRecord>, Vec<Fingerprint>) {
     let n = modules.len();
     let suspend_summaries = compute_program_suspend_summaries(modules);
     let priv_callees: Vec<ModulePrivateCallees> = modules
@@ -244,6 +263,7 @@ pub fn compute_module_dep_records(
     //    sorted direct imports (each carrying its entire transitive SCC non-impl export
     //    digest), and if the module belongs to a cycle (SCC size > 1), its own SCC digest.
     let mut records = Vec::with_capacity(n);
+    let mut coherence_fps = Vec::with_capacity(n);
     let mut direct_imports: Vec<usize> = Vec::new();
     for i in 0..n {
         direct_imports.clear();
@@ -258,6 +278,7 @@ pub fn compute_module_dep_records(
         direct_imports.dedup();
 
         let mod_coherence = coherence.module_coherence_fp(i);
+        coherence_fps.push(mod_coherence);
 
         let mut h = FingerprintBuilder::new();
         h.update(b"zil-mod-dep-v3\0");
@@ -294,7 +315,7 @@ pub fn compute_module_dep_records(
         });
     }
 
-    records
+    (records, coherence_fps)
 }
 
 /// Returns the set of module indices whose source text, `FileId`, and transitive
@@ -821,7 +842,7 @@ fn has_scope_generics(gs: &[ast::GenericParam]) -> bool {
         .any(|g| matches!(g.kind, ast::GenericParamKind::Scope))
 }
 
-fn attrs_has_inline(attrs: &[ast::Attribute]) -> bool {
+pub(crate) fn attrs_has_inline(attrs: &[ast::Attribute]) -> bool {
     attrs
         .iter()
         .any(|a| a.path.last().map(String::as_str) == Some("inline"))
@@ -1410,9 +1431,9 @@ fn hash_fn_signature(
     hash_attrs(h, attrs, src);
     hash_str(h, &f.name);
     hash_generic_params(h, &f.generics, src);
-    let runtime_params: Vec<&ast::Param> = f.params.iter().filter(|p| !p.ghost).collect();
-    h.update(&(runtime_params.len() as u64).to_le_bytes());
-    for p in runtime_params {
+    let runtime_param_count = f.params.iter().filter(|p| !p.ghost).count();
+    h.update(&(runtime_param_count as u64).to_le_bytes());
+    for p in f.params.iter().filter(|p| !p.ghost) {
         hash_str(h, &p.name);
         hash_attrs(h, &p.attributes, src);
         hash_type_ref(h, &p.ty, src);
@@ -1568,9 +1589,9 @@ fn hash_aggregate(
     hash_attrs(h, attrs, src);
     hash_str(h, &agg.name);
     hash_generic_params(h, &agg.generics, src);
-    let runtime_fields: Vec<&ast::Field> = agg.fields.iter().filter(|f| !f.ghost).collect();
-    h.update(&(runtime_fields.len() as u64).to_le_bytes());
-    for f in runtime_fields {
+    let runtime_field_count = agg.fields.iter().filter(|f| !f.ghost).count();
+    h.update(&(runtime_field_count as u64).to_le_bytes());
+    for f in agg.fields.iter().filter(|f| !f.ghost) {
         hash_field(h, f, src);
     }
     let mut encl = Vec::new();
@@ -1582,22 +1603,17 @@ fn hash_aggregate(
     let encl_scope = has_scope_generics(&agg.generics);
     // Include candidate-selection headers for private inline methods (shadowing affects
     // external method lookup -> `E-VISIBILITY`) while keeping their bodies isolated.
-    let runtime_methods: Vec<&ast::Item> = agg
-        .methods
-        .iter()
-        .filter(|m| {
-            !matches!(
-                m.kind,
-                ast::ItemKind::Meta(
-                    ast::MetaItem::Formal(_)
-                        | ast::MetaItem::Spec { .. }
-                        | ast::MetaItem::Proof { .. }
-                )
+    let is_runtime_method = |m: &&ast::Item| {
+        !matches!(
+            m.kind,
+            ast::ItemKind::Meta(
+                ast::MetaItem::Formal(_) | ast::MetaItem::Spec { .. } | ast::MetaItem::Proof { .. }
             )
-        })
-        .collect();
-    h.update(&(runtime_methods.len() as u64).to_le_bytes());
-    for m in runtime_methods {
+        )
+    };
+    let runtime_method_count = agg.methods.iter().filter(is_runtime_method).count();
+    h.update(&(runtime_method_count as u64).to_le_bytes());
+    for m in agg.methods.iter().filter(is_runtime_method) {
         if let ast::ItemKind::Function(f) = &m.kind {
             if !m.public {
                 hash_private_method_shadow_header(h, f, m.public);
@@ -2009,7 +2025,7 @@ fn module_export_signature_fp_inner(
     h.digest()
 }
 
-fn module_has_comptime(ast_mod: &ast::Module) -> bool {
+pub(crate) fn module_has_comptime(ast_mod: &ast::Module) -> bool {
     for item in &ast_mod.items {
         match &item.kind {
             ast::ItemKind::Meta(
@@ -2329,49 +2345,61 @@ pub(crate) fn body_contains_suspend(body: &Body) -> bool {
     false
 }
 
-/// Transitively closes `seeded_fn_susp` across reused root functions in `module`
-/// so a reused function with no live scopes (whose direct call has `cancel: None`)
-/// still inherits suspension from a suspending reused callee.
+/// Transitively closes `seeded_fn_susp` across ALL functions in `module`
+/// (including monomorphized generic/closure instances) so a reused function
+/// calling a suspending callee directly or through a monomorphized instance
+/// always inherits suspension.
 pub(crate) fn close_reused_fn_suspends(
     module: &Module,
     root_fn_ids: &[Option<FnId>],
     reused: &[bool],
     seeded_fn_susp: &mut [bool],
 ) {
-    let mut fn_id_to_ref: HashMap<FnId, usize> = HashMap::new();
+    let fn_len = module.functions.len();
+    let mut fn_id_susp: Vec<bool> = module
+        .functions
+        .iter()
+        .map(|f| body_contains_suspend(&f.body))
+        .collect();
     for (i, id_opt) in root_fn_ids.iter().enumerate() {
-        if reused.get(i).copied().unwrap_or(false)
+        if seeded_fn_susp.get(i).copied().unwrap_or(false)
             && let Some(id) = *id_opt
+            && id.index() < fn_len
         {
-            fn_id_to_ref.insert(id, i);
+            fn_id_susp[id.index()] = true;
         }
     }
     let mut changed = true;
     while changed {
         changed = false;
-        for (i, id_opt) in root_fn_ids.iter().enumerate() {
-            if !reused.get(i).copied().unwrap_or(false) || seeded_fn_susp[i] {
+        for fid in 0..fn_len {
+            if fn_id_susp[fid] {
                 continue;
             }
-            let Some(id) = *id_opt else { continue };
-            let body = &module.functions[id.index()].body;
+            let body = &module.functions[fid].body;
             let calls_susp = body.blocks.iter().any(|blk| {
                 if let Terminator::Call {
                     callee: Callee::Direct(target),
                     ..
                 } = &blk.terminator
                 {
-                    fn_id_to_ref
-                        .get(target)
-                        .is_some_and(|&ti| seeded_fn_susp[ti])
+                    fn_id_susp.get(target.index()).copied().unwrap_or(false)
                 } else {
                     false
                 }
             });
             if calls_susp {
-                seeded_fn_susp[i] = true;
+                fn_id_susp[fid] = true;
                 changed = true;
             }
+        }
+    }
+    for (i, id_opt) in root_fn_ids.iter().enumerate() {
+        if reused.get(i).copied().unwrap_or(false)
+            && let Some(id) = *id_opt
+            && fn_id_susp.get(id.index()).copied().unwrap_or(false)
+        {
+            seeded_fn_susp[i] = true;
         }
     }
 }
@@ -2383,6 +2411,7 @@ pub(crate) fn close_reused_fn_suspends(
 /// Returns `Some(remapped_cert)` when the body & source map were reused cleanly,
 /// or `None` after rolling back cleanly so the caller runs normal `infer_fn` +
 /// `Mono::lower_fn`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn try_reuse_root_fn(
     prev_idx: &PrevModuleIndex<'_>,
     fn_name: &str,
@@ -2390,6 +2419,7 @@ pub(crate) fn try_reuse_root_fn(
     curr_root_by_name: &HashMap<String, Option<FnId>>,
     curr_adt_by_name: &HashMap<String, Option<AdtId>>,
     curr_foreign_by_sym: &HashMap<String, Option<ForeignId>>,
+    span_remap: Option<&crate::observed::FnSpanRemap>,
     mono: &mut Mono<'_, '_, '_>,
 ) -> Option<Option<FunctionCertificate>> {
     let &Some(prev_fn_id) = prev_idx.prev_fn_by_name.get(fn_name)? else {
@@ -2409,6 +2439,7 @@ pub(crate) fn try_reuse_root_fn(
         curr_root_by_name,
         curr_adt_by_name,
         curr_foreign_by_sym,
+        span_remap,
         ty_map: HashMap::new(),
         args_map: HashMap::new(),
         adt_verified: HashMap::new(),
@@ -2452,6 +2483,7 @@ struct FnRemapper<'m, 'c, 'a, 'e, 'b> {
     curr_root_by_name: &'b HashMap<String, Option<FnId>>,
     curr_adt_by_name: &'b HashMap<String, Option<AdtId>>,
     curr_foreign_by_sym: &'b HashMap<String, Option<ForeignId>>,
+    span_remap: Option<&'b crate::observed::FnSpanRemap>,
     ty_map: HashMap<TyId, TyId>,
     args_map: HashMap<ArgsId, ArgsId>,
     adt_verified: HashMap<AdtId, AdtId>,
@@ -2460,6 +2492,14 @@ struct FnRemapper<'m, 'c, 'a, 'e, 'b> {
 }
 
 impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
+    #[inline]
+    fn remap_span(&self, sp: Span) -> Option<Span> {
+        match self.span_remap {
+            None => Some(sp),
+            Some(sr) => sr.remap_span(sp),
+        }
+    }
+
     fn rollback(&mut self, checkpoint_statics: usize, checkpoint_smaps: usize) {
         self.deferred_ensure_tys.clear();
         self.mono.module.statics.truncate(checkpoint_statics);
@@ -2959,7 +2999,7 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                 };
                 instructions.push(Instruction {
                     kind,
-                    span: inst.span,
+                    span: self.remap_span(inst.span)?,
                 });
             }
             let terminator = match &blk.terminator {
@@ -3042,7 +3082,7 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
             blocks.push(Block {
                 instructions,
                 terminator,
-                terminator_span: blk.terminator_span,
+                terminator_span: self.remap_span(blk.terminator_span)?,
             });
         }
         Some(Body {
@@ -3062,35 +3102,91 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
         prev_smap: &FunctionSourceMap,
         curr_fn_id: FnId,
     ) -> Option<FunctionSourceMap> {
+        let Some(sr) = self.span_remap else {
+            let mut relations = Vec::with_capacity(prev_smap.relations.len());
+            for rel in &prev_smap.relations {
+                let r = match rel {
+                    SourceRelation::Binding { node, local } => SourceRelation::Binding {
+                        node: *node,
+                        local: *local,
+                    },
+                    SourceRelation::FieldSelect { node, field, at } => {
+                        SourceRelation::FieldSelect {
+                            node: *node,
+                            field: self.remap_field_ref(*field)?,
+                            at: *at,
+                        }
+                    }
+                    SourceRelation::Evaluation { node, ordinal, at } => {
+                        SourceRelation::Evaluation {
+                            node: *node,
+                            ordinal: *ordinal,
+                            at: *at,
+                        }
+                    }
+                    SourceRelation::ResourceOp { node, at } => SourceRelation::ResourceOp {
+                        node: *node,
+                        at: *at,
+                    },
+                };
+                relations.push(r);
+            }
+            return Some(FunctionSourceMap {
+                function: curr_fn_id,
+                declaration: prev_smap.declaration,
+                relations,
+                spans: prev_smap.spans.clone(),
+            });
+        };
+
+        if prev_smap.declaration != sr.prev_decl_node() {
+            return None;
+        }
+        let declaration = sr.curr_decl_node();
+        let curr_decl_start = declaration.0;
+        let mut spans = Vec::with_capacity(prev_smap.spans.len());
+        let mut span_by_loc: HashMap<OpLocation, Span> =
+            HashMap::with_capacity(prev_smap.spans.len());
+        for &(at, sp) in &prev_smap.spans {
+            let nsp = sr.remap_span(sp)?;
+            spans.push((at, nsp));
+            span_by_loc.insert(at, nsp);
+        }
         let mut relations = Vec::with_capacity(prev_smap.relations.len());
         for rel in &prev_smap.relations {
             let r = match rel {
-                SourceRelation::Binding { node, local } => SourceRelation::Binding {
-                    node: *node,
+                SourceRelation::Binding { local, .. } => SourceRelation::Binding {
+                    node: NodeId(curr_decl_start.saturating_add(local.index() as u32)),
                     local: *local,
                 },
-                SourceRelation::FieldSelect { node, field, at } => SourceRelation::FieldSelect {
-                    node: *node,
-                    field: self.remap_field_ref(*field)?,
-                    at: *at,
-                },
+                SourceRelation::FieldSelect { field, at, .. } => {
+                    let nsp = span_by_loc.get(at)?;
+                    SourceRelation::FieldSelect {
+                        node: NodeId(u32::try_from(nsp.start).unwrap_or(u32::MAX)),
+                        field: self.remap_field_ref(*field)?,
+                        at: *at,
+                    }
+                }
                 SourceRelation::Evaluation { node, ordinal, at } => SourceRelation::Evaluation {
-                    node: *node,
+                    node: sr.remap_node_start(*node)?,
                     ordinal: *ordinal,
                     at: *at,
                 },
-                SourceRelation::ResourceOp { node, at } => SourceRelation::ResourceOp {
-                    node: *node,
-                    at: *at,
-                },
+                SourceRelation::ResourceOp { at, .. } => {
+                    let nsp = span_by_loc.get(at)?;
+                    SourceRelation::ResourceOp {
+                        node: NodeId(u32::try_from(nsp.start).unwrap_or(u32::MAX)),
+                        at: *at,
+                    }
+                }
             };
             relations.push(r);
         }
         Some(FunctionSourceMap {
             function: curr_fn_id,
-            declaration: prev_smap.declaration,
+            declaration,
             relations,
-            spans: prev_smap.spans.clone(),
+            spans,
         })
     }
 
@@ -4660,6 +4756,7 @@ pub fn touch(v: Item) -> i64 {
             &pre.root_by_name,
             &pre.adt_by_name,
             &pre.foreign_by_sym,
+            None,
             &mut mono,
         );
         assert!(
@@ -4682,6 +4779,7 @@ pub fn touch(v: Item) -> i64 {
             &pre.root_by_name,
             &dup_adts,
             &pre.foreign_by_sym,
+            None,
             &mut mono,
         );
         assert!(
@@ -4700,6 +4798,7 @@ pub fn touch(v: Item) -> i64 {
             &pre.root_by_name,
             &pre.adt_by_name,
             &pre.foreign_by_sym,
+            None,
             &mut mono,
         );
         assert!(

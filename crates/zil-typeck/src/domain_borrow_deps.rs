@@ -26,7 +26,7 @@ use crate::thir::{Expr, ExprKind, FnRef, Pat, PatKind, ScopeTarget, Stmt, ThirFn
 use crate::ty::{OpaqueKind, Ty, TyData, Types};
 
 /// Unbounded dynamic bitset for fast liveness computation over arbitrary slot counts.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct BitSet {
     words: Vec<u64>,
 }
@@ -111,7 +111,7 @@ impl BitSet {
 /// Monotone bitset with an inline 64-bit fast path and normalized heap spillover for bits >= 64.
 /// Because bits are never removed, `hi` is `Some(v)` iff at least one bit >= 64 is set and
 /// `v.last()` is always non-zero, making structural equality exact.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct SmallBitSet {
     lo: u64,
     hi: Option<Box<BitSet>>,
@@ -3586,8 +3586,8 @@ impl SlotOrigin {
     }
 }
 
-#[derive(Default, Clone, PartialEq, Eq)]
-struct BodyDomainSummary {
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BodyDomainSummary {
     pins_param_ptr_domain: SmallBitSet,
     pins_param_borrow: SmallBitSet,
     pins_capture_ptr_domain: SmallBitSet,
@@ -4511,6 +4511,7 @@ fn compute_fn_profiles(
 }
 
 impl ProgramDomainBorrowAnalysis {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn compute(
         items: &Items<'_>,
         types: &Types,
@@ -4520,16 +4521,48 @@ impl ProgramDomainBorrowAnalysis {
         cl_may_susp: &[Vec<bool>],
         target_pub_fns: &[usize],
     ) -> Self {
+        Self::compute_with_seeded_summaries(
+            items,
+            types,
+            thir_fns,
+            summaries,
+            fn_uncond_susp,
+            cl_may_susp,
+            target_pub_fns,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compute_with_seeded_summaries(
+        items: &Items<'_>,
+        types: &Types,
+        thir_fns: &[Option<std::rc::Rc<ThirFn>>],
+        summaries: &[ModuleSuspendSummary],
+        fn_uncond_susp: &[bool],
+        cl_may_susp: &[Vec<bool>],
+        target_pub_fns: &[usize],
+        seeded_fn_summaries: &[Option<BodyDomainSummary>],
+    ) -> Self {
         #[cfg(test)]
         let t_total = std::time::Instant::now();
         let num_fns = items.fns.len();
         let mut ty_cache = TyCarryCache::default();
         let mut fn_profiles: Vec<Vec<ParamDomainProfile>> = vec![Vec::new(); num_fns];
         let mut profile_computed = vec![false; num_fns];
-        // Initialize `thir_present` from `thir_fns` up front so any callee skipped because its
-        // signature cannot originate domain origins still resolves as a known empty summary
+        let thir_has_body: Vec<bool> = thir_fns.iter().map(Option::is_some).collect();
+        // Initialize `thir_present` from `thir_fns` and any verified incremental seeds up front
+        // so skipped non-domain callees and reused callees resolve to their exact summary
         // rather than triggering the body-less conservative fallback.
-        let thir_present: Vec<bool> = thir_fns.iter().map(Option::is_some).collect();
+        let thir_present: Vec<bool> = (0..num_fns)
+            .map(|i| {
+                thir_has_body[i]
+                    || seeded_fn_summaries
+                        .get(i)
+                        .and_then(Option::as_ref)
+                        .is_some()
+            })
+            .collect();
         let mut needed_fn = vec![false; num_fns];
         let mut reach_stack: Vec<usize> = Vec::new();
 
@@ -4546,7 +4579,7 @@ impl ProgramDomainBorrowAnalysis {
                 fn_profiles[fi] = compute_fn_profiles(&items.fns[fi], items, types);
                 profile_computed[fi] = true;
             }
-            if thir_present[fi]
+            if thir_has_body[fi]
                 && fn_can_originate_domain_dep(
                     &items.fns[fi],
                     &fn_profiles[fi],
@@ -4579,9 +4612,17 @@ impl ProgramDomainBorrowAnalysis {
                     });
                 });
             }
+            let mut fn_summaries = vec![BodyDomainSummary::default(); num_fns];
+            for (fi, seed) in seeded_fn_summaries.iter().enumerate().take(num_fns) {
+                if !thir_has_body[fi]
+                    && let Some(s) = seed
+                {
+                    fn_summaries[fi] = s.clone();
+                }
+            }
             return Self {
                 fn_profiles,
-                fn_summaries: vec![BodyDomainSummary::default(); num_fns],
+                fn_summaries,
                 thir_present,
             };
         }
@@ -4612,7 +4653,7 @@ impl ProgramDomainBorrowAnalysis {
                 );
             }
             for &callee in &callees_scratch {
-                if callee >= num_fns || needed_fn[callee] || !thir_present[callee] {
+                if callee >= num_fns || needed_fn[callee] || !thir_has_body[callee] {
                     continue;
                 }
                 if !profile_computed[callee] {
@@ -4631,7 +4672,7 @@ impl ProgramDomainBorrowAnalysis {
                 }
             }
             for &owner in &cl_owners_scratch {
-                if owner >= num_fns || needed_fn[owner] || !thir_present[owner] {
+                if owner >= num_fns || needed_fn[owner] || !thir_has_body[owner] {
                     continue;
                 }
                 if !profile_computed[owner] {
@@ -4846,6 +4887,13 @@ impl ProgramDomainBorrowAnalysis {
         }
 
         let mut fn_summaries = vec![BodyDomainSummary::default(); num_fns];
+        for (fi, seed) in seeded_fn_summaries.iter().enumerate().take(num_fns) {
+            if !thir_has_body[fi]
+                && let Some(s) = seed
+            {
+                fn_summaries[fi] = s.clone();
+            }
+        }
         let mut cl_summaries: Vec<Vec<BodyDomainSummary>> = cl_cfgs
             .iter()
             .map(|cs| vec![BodyDomainSummary::default(); cs.len()])
@@ -4975,6 +5023,14 @@ impl ProgramDomainBorrowAnalysis {
             fn_summaries,
             thir_present,
         }
+    }
+
+    pub(crate) fn summary_for_fn(&self, fidx: usize) -> Option<BodyDomainSummary> {
+        self.thir_present
+            .get(fidx)
+            .copied()
+            .unwrap_or(false)
+            .then(|| self.fn_summaries[fidx].clone())
     }
 
     pub(crate) fn deps_for_fn(
