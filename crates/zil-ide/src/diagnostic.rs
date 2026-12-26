@@ -1,9 +1,9 @@
-use crate::{Document, EditorSession, Position};
+use crate::{Document, EditorSession, Position, ProjectSnapshot};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 use zil_base::{Diagnostic, FileId, ModuleId, SourceUnit, Span};
-use zil_driver::{CompileOptions, CompileReport, Stage};
+use zil_driver::{CompileOptions, CompileReport, DiagnosticReport, SourceOrigin, Stage};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum CheckKind {
@@ -34,16 +34,14 @@ pub struct EditorDiagnostic {
 impl EditorDiagnostic {
     fn project(
         raw: &Diagnostic,
-        path: &str,
-        document: &Document,
         files: &BTreeMap<FileId, String>,
+        inputs: &BTreeMap<FileId, Arc<Document>>,
     ) -> Self {
         let locate = |span: Option<Span>| {
             let span = span.ok_or(Unlocated::NoSpan)?;
-            let file = files.get(&span.file);
-            if span.file != FileId(0) || file.map(String::as_str) != Some(path) {
-                return Err(Unlocated::SourceUnavailable(file.cloned()));
-            }
+            let document = inputs
+                .get(&span.file)
+                .ok_or_else(|| Unlocated::SourceUnavailable(files.get(&span.file).cloned()))?;
             if span.start > span.end {
                 return Err(Unlocated::InvalidRange);
             }
@@ -72,33 +70,110 @@ impl EditorDiagnostic {
 
 /// Keeps the exact input alive, even when a newer buffer is already open.
 pub struct DocumentReport {
-    path: String,
-    document: Arc<Document>,
-    compiler: CompileReport,
+    inputs: BTreeMap<FileId, Arc<Document>>,
+    compiler: Report,
+}
+
+enum Report {
+    Single(CompileReport),
+    Project(DiagnosticReport),
 }
 
 impl DocumentReport {
+    // Bind only bytes supplied to this compilation. A matching open path alone proves nothing.
+    pub(crate) fn from_inputs<'a>(
+        compiler: CompileReport,
+        inputs: impl IntoIterator<Item = (FileId, &'a str, Arc<Document>)>,
+    ) -> Self {
+        let inputs = inputs
+            .into_iter()
+            .filter_map(|(id, path, doc)| {
+                (compiler.source_files.get(&id)?.as_str() == path).then_some((id, doc))
+            })
+            .collect();
+        Self {
+            compiler: Report::Single(compiler),
+            inputs,
+        }
+    }
+
+    fn from_project(result: DiagnosticReport, snapshot: &ProjectSnapshot) -> Self {
+        let mut inputs = BTreeMap::new();
+        for d in result.diagnostics().iter().chain(result.warnings()) {
+            for span in d
+                .span
+                .into_iter()
+                .chain(d.related.iter().filter_map(|r| r.span))
+            {
+                let Some(src) = result.source(span.file) else {
+                    continue;
+                };
+                if inputs.contains_key(&span.file)
+                    || result.report.source_files.get(&span.file) != Some(&src.display_path)
+                {
+                    continue;
+                }
+                let doc = match src.origin {
+                    SourceOrigin::Overlay => {
+                        let Some(doc) = snapshot.document(&src.display_path) else {
+                            continue;
+                        };
+                        if Some(doc.version()) != src.version || doc.text() != &*src.text {
+                            continue;
+                        }
+                        doc.clone()
+                    }
+                    SourceOrigin::Disk if snapshot.document(&src.display_path).is_none() => {
+                        Arc::new(Document::new(0, 0, src.text.to_string()))
+                    }
+                    _ => continue,
+                };
+                inputs.insert(span.file, doc);
+            }
+        }
+        Self {
+            compiler: Report::Project(result),
+            inputs,
+        }
+    }
+
+    pub fn project(&self) -> Option<&DiagnosticReport> {
+        match &self.compiler {
+            Report::Project(result) => Some(result),
+            Report::Single(_) => None,
+        }
+    }
+
     pub fn compiler(&self) -> &CompileReport {
-        &self.compiler
+        match &self.compiler {
+            Report::Project(result) => &result.report,
+            Report::Single(report) => report,
+        }
     }
 
     pub fn diagnostics(&self) -> impl Iterator<Item = EditorDiagnostic> {
-        self.compiler
+        let report = self.compiler();
+        report
             .diagnostics
             .iter()
-            .chain(&self.compiler.warnings)
-            .map(|d| {
-                EditorDiagnostic::project(
-                    d,
-                    &self.path,
-                    &self.document,
-                    &self.compiler.source_files,
-                )
-            })
+            .chain(&report.warnings)
+            .map(|d| EditorDiagnostic::project(d, &report.source_files, &self.inputs))
     }
 }
 
 impl EditorSession {
+    pub(crate) fn check_project(
+        &mut self,
+        entry: &str,
+        project: &ProjectSnapshot,
+        options: &CompileOptions,
+    ) -> DocumentReport {
+        let result = self
+            .compiler
+            .diagnose(std::path::Path::new(entry), &project.view(), options);
+        DocumentReport::from_project(result, project)
+    }
+
     /// Single in-memory entry. Parsing stops before import discovery and verification.
     pub fn check_document(
         &mut self,
@@ -120,11 +195,7 @@ impl EditorSession {
             }
             CheckKind::Verify => self.analyze(&source, options),
         };
-        DocumentReport {
-            path: path.into(),
-            document,
-            compiler,
-        }
+        DocumentReport::from_inputs(compiler, [(source.file_id, path, document)])
     }
 }
 
@@ -152,7 +223,8 @@ mod tests {
         ] {
             raw.relate(DiagnosticRole::Input, span, None, "input");
         }
-        let d = EditorDiagnostic::project(&raw, "a", &doc, &files);
+        let inputs = BTreeMap::from([(FileId(0), doc.clone())]);
+        let d = EditorDiagnostic::project(&raw, &files, &inputs);
         assert_eq!(d.raw, raw);
         let a = Some("a".to_owned());
         assert_eq!(
@@ -174,7 +246,7 @@ mod tests {
             ]
         );
         raw.span = Some(Span::new(FileId(1), 0, 1));
-        let foreign = EditorDiagnostic::project(&raw, "a", &doc, &files);
+        let foreign = EditorDiagnostic::project(&raw, &files, &inputs);
         assert_eq!(
             foreign.range,
             Err(Unlocated::SourceUnavailable(Some("b".into())))

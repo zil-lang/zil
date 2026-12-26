@@ -9,6 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
+use zil_base::{FileId, ModuleId, SourceUnit};
 
 const CLEAN: &str = "fn main() -> i32 { 42 }";
 const TYPES: &str = "fn f() -> i32 { true }\nfn g() -> i32 { false }\nfn main() -> i32 { f()+g() }";
@@ -187,15 +188,31 @@ fn unsaved_incremental_diagnostics_over_split_and_concatenated_frames() {
     s.published(Some(1), &types);
     s.change(2, json!([{"text":CLEAN}]));
     s.published(Some(2), &[]);
-    s.change(
-        3,
-        json!([{"text":"fn main() -> i32 { var x = 10; let p = x^; x = 11; p.* }"}]),
-    );
+    let conflict = "fn main() -> i32 { var x = 10; let p = x^; x = 11; p.* }";
+    let unit = SourceUnit::new(FileId(0), ModuleId(0), "main.zil", conflict);
+    let errors = zil_ide::diagnostics(&unit);
+    assert_eq!(errors.len(), 1);
+    let error = &errors[0];
+    assert_eq!(error.code, "E-SAFETY-SOLVE");
+    s.change(3, json!([{"text":conflict}]));
     s.published(Some(3), &[]);
-    assert!(
-        matches!(s.read(),Message::Notification(n) if n.method=="window/logMessage" &&
-        n.params["message"].as_str().unwrap().contains("E-SAFETY-SOLVE"))
-    );
+    if let Some(span) = error.span {
+        let borrow = s.published(Some(3), &[("E-SAFETY-SOLVE", 1)]);
+        let item = &borrow["diagnostics"][0];
+        assert_eq!(&conflict[span.start..span.end], "x = 11;");
+        assert_eq!(
+            item["range"],
+            json!({
+                "start":{"line":0,"character":span.start},"end":{"line":0,"character":span.end}
+            })
+        );
+        assert!(item["message"].as_str().unwrap().contains(&error.message));
+    } else {
+        assert!(
+            matches!(s.read(), Message::Notification(n) if n.method == "window/logMessage" &&
+            n.params["message"].as_str().unwrap().contains("E-SAFETY-SOLVE (no confirmed source range)"))
+        );
+    }
     s.send(
         &[
             close,
@@ -203,6 +220,9 @@ fn unsaved_incremental_diagnostics_over_split_and_concatenated_frames() {
         ]
         .concat(),
     );
+    if error.span.is_some() {
+        s.published(None, &[]);
+    }
     assert!(
         matches!(s.read(),Message::Response(r) if matches!(r.response_result, Ok(Value::Null)))
     );

@@ -1,6 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use zil_driver::{OverlayEntry, OverlayInputView};
 
 /// Zero-based line and UTF-16 code units within the line.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -30,6 +31,7 @@ pub struct Document {
     generation: u64,
     version: i32,
     text: String,
+    shared: OnceLock<Arc<str>>,
     starts: Vec<usize>,
 }
 
@@ -42,12 +44,13 @@ fn line_breaks(text: &str) -> impl Iterator<Item = usize> + '_ {
 }
 
 impl Document {
-    fn new(generation: u64, version: i32, text: String) -> Self {
+    pub(crate) fn new(generation: u64, version: i32, text: String) -> Self {
         let starts = std::iter::once(0).chain(line_breaks(&text)).collect();
         Self {
             generation,
             version,
             text,
+            shared: OnceLock::new(),
             starts,
         }
     }
@@ -128,6 +131,7 @@ impl Document {
 
         // Include the preceding line in case the edit joins a CR to a new LF.
         let doc = Arc::make_mut(document);
+        doc.shared.take();
         let first = (range.start.line as usize).saturating_sub(1);
         let after = range.end.line as usize + 1;
         let left = doc.starts[first];
@@ -146,17 +150,106 @@ impl Document {
     }
 }
 
+/// Editor inputs only. Disk reads and module resolution belong to the compiler.
+#[derive(Clone, Default)]
+pub struct ProjectSnapshot {
+    revision: u64,
+    documents: Arc<BTreeMap<Arc<str>, Arc<Document>>>,
+    deleted: Arc<BTreeSet<Arc<str>>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum FileInput<'a> {
+    Buffer(&'a Document),
+    Deleted,
+    Disk,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskChange {
+    Present,
+    Deleted,
+}
+
+impl ProjectSnapshot {
+    // Share immutable text across entries and revisions until this particular buffer changes.
+    pub(crate) fn view(&self) -> OverlayInputView {
+        let deleted = self
+            .deleted
+            .iter()
+            .map(|p| (p.as_ref().into(), OverlayEntry::Deleted));
+        let open = self.documents.iter().map(|(p, doc)| {
+            let text = doc.shared.get_or_init(|| Arc::from(doc.text()));
+            (
+                p.as_ref().into(),
+                OverlayEntry::text(text.clone(), Some(doc.version())),
+            )
+        });
+        OverlayInputView::with_disk_fallback(self.revision, deleted.chain(open))
+    }
+
+    pub(crate) fn document(&self, path: &str) -> Option<&Arc<Document>> {
+        self.documents.get(path)
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn input(&self, path: &str) -> FileInput<'_> {
+        if let Some(doc) = self.documents.get(path) {
+            FileInput::Buffer(doc)
+        } else if self.deleted.contains(path) {
+            FileInput::Deleted
+        } else {
+            FileInput::Disk
+        }
+    }
+
+    pub fn documents(&self) -> impl Iterator<Item = (&str, &Document)> {
+        self.documents.iter().map(|(path, doc)| (&**path, &**doc))
+    }
+}
+
 /// One serial editor event stream. Keys are canonical paths supplied by the host.
 #[derive(Default)]
 pub struct Workspace {
     pub(crate) publisher: crate::publication::Publisher,
-    revision: u64,
-    documents: BTreeMap<String, Arc<Document>>,
+    project: ProjectSnapshot,
 }
 
 impl Workspace {
     pub fn revision(&self) -> u64 {
-        self.revision
+        self.project.revision
+    }
+
+    pub fn project_snapshot(&self) -> ProjectSnapshot {
+        self.project.clone()
+    }
+
+    /// One watcher batch advances the workspace once, including newly resolvable files.
+    pub fn files_changed(&mut self, changes: &[(String, DiskChange)]) {
+        if changes.is_empty() {
+            return;
+        }
+        let deleted = Arc::make_mut(&mut self.project.deleted);
+        for (path, change) in changes {
+            match change {
+                DiskChange::Deleted => {
+                    deleted.insert(path.as_str().into());
+                }
+                DiskChange::Present => {
+                    deleted.remove(path.as_str());
+                }
+            }
+        }
+        self.project.revision += 1;
+        self.publisher.cancel_checks(|_| false);
+        for (path, _) in changes {
+            if matches!(self.project.input(path), FileInput::Deleted) {
+                self.publisher.withdraw_target(path);
+            }
+        }
     }
 
     /// Also call for changes to external inputs, including unopened dependencies.
@@ -165,12 +258,16 @@ impl Workspace {
     }
 
     pub(crate) fn advance(&mut self, invalidate_parse: impl Fn(&str) -> bool) {
-        self.revision += 1;
-        self.publisher.invalidate(invalidate_parse);
+        self.project.revision += 1;
+        self.publisher.invalidate(invalidate_parse, None);
     }
 
     pub fn snapshot(&self, path: &str) -> Result<Arc<Document>, EditError> {
-        self.documents.get(path).cloned().ok_or(EditError::NotOpen)
+        self.project
+            .documents
+            .get(path)
+            .cloned()
+            .ok_or(EditError::NotOpen)
     }
 
     pub fn open(
@@ -179,12 +276,14 @@ impl Workspace {
         version: i32,
         text: impl Into<String>,
     ) -> Result<(), EditError> {
-        if self.documents.contains_key(path) {
+        if self.project.documents.contains_key(path) {
             return Err(EditError::AlreadyOpen);
         }
-        self.advance(|parsed| parsed == path);
-        let document = Document::new(self.revision, version, text.into());
-        self.documents.insert(path.to_owned(), Arc::new(document));
+        self.project.revision += 1;
+        let document = Document::new(self.revision(), version, text.into());
+        self.publisher
+            .invalidate(|parsed| parsed == path, Some((path, Some(document.text()))));
+        Arc::make_mut(&mut self.project.documents).insert(path.into(), Arc::new(document));
         Ok(())
     }
 
@@ -215,7 +314,9 @@ impl Workspace {
         edits: &[Edit<'_>],
         clamp_column: bool,
     ) -> Result<(), EditError> {
-        let doc = self.documents.get_mut(path).ok_or(EditError::NotOpen)?;
+        let doc = Arc::make_mut(&mut self.project.documents)
+            .get_mut(path)
+            .ok_or(EditError::NotOpen)?;
         if version <= doc.version {
             return Err(EditError::StaleVersion);
         }
@@ -237,8 +338,13 @@ impl Workspace {
     }
 
     pub fn close(&mut self, path: &str) -> Result<(), EditError> {
-        self.documents.remove(path).ok_or(EditError::NotOpen)?;
-        self.advance(|parsed| parsed == path);
+        Arc::make_mut(&mut self.project.documents)
+            .remove(path)
+            .ok_or(EditError::NotOpen)?;
+        let transition = (!self.project.documents.is_empty()).then_some((path, None));
+        self.project.revision += 1;
+        self.publisher
+            .invalidate(|parsed| parsed == path, transition);
         Ok(())
     }
 }
