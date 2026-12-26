@@ -1319,10 +1319,7 @@ impl CompilationSession {
         for attempt in 0..=MAX_DRIFT_RETRIES {
             let recorded = RecordedInputView::new(input);
             let canon_entry = recorded.canonicalize(entry);
-            let mut meta = DiagnosisMeta {
-                canon_entry: canon_entry.clone(),
-                ..DiagnosisMeta::default()
-            };
+            let mut meta = DiagnosisMeta::default();
 
             if diag_opts.cancellation.is_cancelled() {
                 let diag = Diagnostic::new(
@@ -2612,6 +2609,7 @@ impl CompilationSession {
                             Arc::clone(&s.source_map),
                             Arc::clone(&s.cert),
                             s.observed_baseline.clone(),
+                            s.semantic_index.clone(),
                         )
                     })
             };
@@ -2627,6 +2625,7 @@ impl CompilationSession {
                                     Arc::new(m),
                                     Arc::new(sm),
                                     Arc::new(c),
+                                    None,
                                     None,
                                 )
                             },
@@ -2661,13 +2660,6 @@ impl CompilationSession {
                 } else {
                     Vec::new()
                 };
-            let prev_sem_index: Option<Arc<zil_typeck::semantic_index::SemanticIndex>> =
-                if !sem_inputs.is_empty() {
-                    meta.as_deref()
-                        .and_then(|m| self.latest_semantic_index_for_entry(&m.canon_entry, options))
-                } else {
-                    None
-                };
             let mut used_incremental = false;
             let mut captured_idx = None;
             let mut lowered = if let Some((
@@ -2676,6 +2668,7 @@ impl CompilationSession {
                 ref base_smap,
                 ref base_cert,
                 ref base_obs,
+                ref base_sem_index,
             )) = baseline
             {
                 let reusable = zil_typeck::compute_reusable_modules(&curr_dep_records, base_recs);
@@ -2687,10 +2680,12 @@ impl CompilationSession {
                         prev: base_obs.as_deref(),
                         suspend_summaries: curr_suspend_summaries.as_ref(),
                     });
+                    // E7.9: bind `prev_index` strictly to the exact verified compilation
+                    // baseline selected above (never an unrelated fast/partial query index).
                     let capture =
                         (!sem_inputs.is_empty()).then(|| zil_typeck::SemanticCaptureInput {
                             modules: &sem_inputs,
-                            prev_index: prev_sem_index.as_deref(),
+                            prev_index: base_sem_index.as_deref(),
                             out: &mut captured_idx,
                         });
                     match zil_typeck::lower_program_with_semantic_capture(
@@ -2787,7 +2782,7 @@ impl CompilationSession {
                     let capture =
                         (!sem_inputs.is_empty()).then(|| zil_typeck::SemanticCaptureInput {
                             modules: &sem_inputs,
-                            prev_index: prev_sem_index.as_deref(),
+                            prev_index: None,
                             out: &mut captured_idx,
                         });
                     match zil_typeck::lower_program_with_semantic_capture(
@@ -2819,7 +2814,7 @@ impl CompilationSession {
                 });
                 let capture = (!sem_inputs.is_empty()).then(|| zil_typeck::SemanticCaptureInput {
                     modules: &sem_inputs,
-                    prev_index: prev_sem_index.as_deref(),
+                    prev_index: None,
                     out: &mut captured_idx,
                 });
                 match zil_typeck::lower_program_with_semantic_capture(
@@ -2880,6 +2875,9 @@ impl CompilationSession {
                     }
                     // Fail-closed fallback: purge baseline and re-lower freshly.
                     used_incremental = false;
+                    if let Some(m) = meta.as_deref_mut() {
+                        m.captured_semantic_index = None;
+                    }
                     report.candidate_rejections += 1;
                     report.full_fallback_rebuilds += 1;
                     report.fallback_reason = Some(format!("fidelity_mismatch:{:?}", e.reason));
@@ -2997,6 +2995,9 @@ impl CompilationSession {
                             return stop_cancelled(report, Phase::Analyze, start);
                         }
                         used_incremental = false;
+                        if let Some(m) = meta.as_deref_mut() {
+                            m.captured_semantic_index = None;
+                        }
                         let fresh_obs_ctx = obs_enabled.then(|| zil_typeck::ObservedContext {
                             file_ids: &file_ids,
                             text_fps: &text_fps,
@@ -3185,6 +3186,9 @@ impl CompilationSession {
                             g.clear();
                         }
                         let (fresh_mod, fresh_meta) = if used_incremental {
+                            if let Some(m) = meta.as_deref_mut() {
+                                m.captured_semantic_index = None;
+                            }
                             let fresh_obs_ctx = obs_enabled.then(|| zil_typeck::ObservedContext {
                                 file_ids: &file_ids,
                                 text_fps: &text_fps,
@@ -4014,7 +4018,6 @@ pub(crate) fn resolve_import_target(
 
 #[derive(Default)]
 struct DiagnosisMeta {
-    canon_entry: PathBuf,
     sources: BTreeMap<FileId, SourceIdentity>,
     probed_missing_paths: BTreeSet<PathBuf>,
     captured_semantic_index: Option<Arc<zil_typeck::semantic_index::SemanticIndex>>,

@@ -223,15 +223,17 @@ pub struct SemanticCaptureInput<'a> {
     pub out: &'a mut Option<semantic_index::SemanticIndex>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_semantic_index<'a>(
     capture: SemanticCaptureInput<'_>,
     modules: &[ModuleInput<'_>],
     items: &items::Items<'a>,
-    types: &ty::Types,
+    types: &mut ty::Types,
     thir: &[Option<Rc<thir::ThirFn>>],
     reused_roots: Option<&[bool]>,
+    limits: Limits,
     cancel: Option<&zil_base::CancellationToken>,
-) -> Result<(), Vec<Diagnostic>> {
+) -> Result<usize, Vec<Diagnostic>> {
     // When formal/ghost items were stripped, pass the exact stripped ASTs that
     // `items` borrows so `IndexBuilder` matches `Items` one-to-one.
     let cap_inputs: Vec<semantic_index::SemanticModuleInput<'_>> = capture
@@ -253,14 +255,18 @@ fn capture_semantic_index<'a>(
         thir,
         reused_roots,
         capture.prev_index,
+        limits,
         cancel,
     ) {
-        Ok(Some(idx)) => {
+        Ok(Some((idx, extra_inferred))) => {
             *capture.out = Some(idx);
-            Ok(())
+            Ok(extra_inferred)
         }
-        Ok(None) => Ok(()),
-        Err(_) => check_typeck_cancel(cancel),
+        Ok(None) => Ok(0),
+        Err(_) => {
+            check_typeck_cancel(cancel)?;
+            Ok(0)
+        }
     }
 }
 
@@ -483,7 +489,9 @@ fn lower_program_inner(
     }
     check_typeck_cancel(cancel)?;
     if let Some(capture) = semantic_capture {
-        capture_semantic_index(capture, modules, &items, &types, &thir, None, cancel)?;
+        inferred_fns += capture_semantic_index(
+            capture, modules, &items, &mut types, &thir, None, limits, cancel,
+        )?;
     }
     let observed_baseline = observed.as_ref().map(|obs_ctx| {
         build_fresh_observed_baseline(
@@ -1580,18 +1588,20 @@ fn lower_program_with_observed_baseline(
         // the next compilation treats it as Dirty rather than caching incomplete summaries.
     }
 
+    let mut extra_inferred = 0usize;
     if let Some(capture) = semantic_capture {
-        capture_semantic_index(
+        extra_inferred = capture_semantic_index(
             capture,
             modules,
             &items,
-            &types,
+            &mut types,
             &thir,
             Some(&reused),
+            limits,
             cancel,
         )?;
     }
-    let inferred_fns = thir.iter().filter(|o| o.is_some()).count();
+    let inferred_fns = thir.iter().filter(|o| o.is_some()).count() + extra_inferred;
 
     let next_observed = ObservedBaseline {
         modules: curr_obs.modules,
@@ -1867,18 +1877,20 @@ fn lower_program_with_baseline(
             *slot = None;
         }
     }
+    let mut extra_inferred = 0usize;
     if let Some(capture) = semantic_capture {
-        capture_semantic_index(
+        extra_inferred = capture_semantic_index(
             capture,
             modules,
             &items,
-            &types,
+            &mut types,
             &thir,
             Some(&reused),
+            limits,
             cancel,
         )?;
     }
-    let inferred_fns = thir.iter().filter(|o| o.is_some()).count();
+    let inferred_fns = thir.iter().filter(|o| o.is_some()).count() + extra_inferred;
     let observed_baseline = observed.map(|obs_ctx| {
         build_fresh_observed_baseline(
             modules,

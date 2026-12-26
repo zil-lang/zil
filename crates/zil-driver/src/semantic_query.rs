@@ -340,24 +340,46 @@ impl CompilationSession {
         });
     }
 
-    /// Returns the most recent cached [`SemanticIndex`] for `(canon_entry, options)`
-    /// (ignoring the `verify` flag since both modes share the same typecheck index)
-    /// so incremental `diagnose` and partial queries can reuse unchanged
-    /// `FnSemanticFragment`s (E7.6).
-    pub(crate) fn latest_semantic_index_for_entry(
+    /// Returns candidate previous [`SemanticIndex`] snapshots (ordered from most
+    /// recent to oldest) from `semantic_query_cache` and verified `semantic_snapshots`
+    /// for `(canon_entry, options)`.
+    ///
+    /// Callers MUST match `program_sigs_fp` before reusing any fragment (E7.9);
+    /// incremental `diagnose` never calls this helper and instead binds strictly
+    /// to its chosen verified `SemanticSnapshot` baseline.
+    fn prev_semantic_indices_for_entry(
         &self,
         canon_entry: &Path,
         options: &CompileOptions,
-    ) -> Option<Arc<SemanticIndex>> {
+    ) -> Vec<Arc<SemanticIndex>> {
         let fast_fp = semantic_config_fingerprint(options, false);
         let verified_fp = semantic_config_fingerprint(options, true);
-        self.semantic_query_cache
-            .iter()
-            .rev()
-            .find(|c| {
-                c.entry == canon_entry && (c.options_fp == fast_fp || c.options_fp == verified_fp)
-            })
-            .map(|c| Arc::clone(&c.snapshot.index))
+        let entry_str = canon_entry.to_string_lossy();
+        let scope_key = crate::semantic_cache::baseline_scope_key(
+            entry_str.as_ref(),
+            &options.target,
+            &options.limits,
+        );
+        let mut out: Vec<Arc<SemanticIndex>> = Vec::new();
+        for c in self.semantic_query_cache.iter().rev() {
+            if c.entry == canon_entry
+                && (c.options_fp == fast_fp || c.options_fp == verified_fp)
+                && !out
+                    .iter()
+                    .any(|existing| Arc::ptr_eq(existing, &c.snapshot.index))
+            {
+                out.push(Arc::clone(&c.snapshot.index));
+            }
+        }
+        for s in self.semantic_snapshots.iter().rev() {
+            if s.scope_key == scope_key
+                && let Some(idx) = s.semantic_index.as_ref()
+                && !out.iter().any(|existing| Arc::ptr_eq(existing, idx))
+            {
+                out.push(Arc::clone(idx));
+            }
+        }
+        out
     }
 
     /// Builds or incrementally reuses an opt-in [`SemanticQuerySnapshot`] over
@@ -897,12 +919,13 @@ impl CompilationSession {
                 instances: options.compile.limits.max_functions,
                 ..zil_typeck::Limits::default()
             };
-            let prev_idx = self.latest_semantic_index_for_entry(&canon_entry, &options.compile);
+            let prev_indices = self.prev_semantic_indices_for_entry(&canon_entry, &options.compile);
+            let prev_refs: Vec<&SemanticIndex> = prev_indices.iter().map(Arc::as_ref).collect();
             stats.typeck_runs += 1;
-            let mut index = match semantic_index::build_semantic_index_incremental(
+            let mut index = match semantic_index::build_semantic_index_with_prev_candidates(
                 &sem_inputs,
                 typeck_limits,
-                prev_idx.as_deref(),
+                &prev_refs,
                 Some(&options.compile.cancellation),
             ) {
                 Ok(idx) => {

@@ -1301,3 +1301,282 @@ fn generic_instance_budget_matches_across_diagnose_verified_and_fast() {
         }
     }
 }
+
+#[test]
+fn cross_version_signature_edits_preserve_baseline_semantic_index() {
+    let root = PathBuf::from("/virtual/cross_ver/main.zil");
+    let dep = PathBuf::from("/virtual/cross_ver/model.zil");
+    let helpers = PathBuf::from("/virtual/cross_ver/helpers.zil");
+
+    let main_src = "import model; import helpers; pub fn main() -> i32 { let value = model.read(); return helpers.zero(); }";
+    let dep_i32_v1 = "pub fn read() -> i32 { 1 }";
+    let dep_bool_ok = "pub fn read() -> bool { true }";
+    let dep_bool_err = "pub fn read() -> bool { 1 }";
+    let dep_i32_v3 = "pub fn read() -> i32 { 2 }";
+    let mut helpers_base = String::from("pub fn zero() -> i32 { 0 }\n");
+    for i in 0..99 {
+        helpers_base.push_str(&format!("pub fn helper{i}() -> i32 {{ {i} }}\n"));
+    }
+    let helpers_v3 = helpers_base.replacen("{ 0 }", "{ 2 }", 1);
+
+    let make_view = |rev: u64, d: &str, h: &str| {
+        OverlayInputView::memory_only(
+            rev,
+            [
+                (root.clone(), OverlayEntry::text(main_src, Some(1))),
+                (dep.clone(), OverlayEntry::text(d, Some(rev as i32))),
+                (helpers.clone(), OverlayEntry::text(h, Some(rev as i32))),
+            ],
+        )
+    };
+
+    // Cover all four cross-version interleavings:
+    // (early, same dep), (partial, same dep), (early, revert dep + edit other), (partial, revert dep + edit other).
+    for (middle_err, do_middle_diag, edit_other) in [
+        (false, false, false),
+        (true, true, false),
+        (false, false, true),
+        (true, true, true),
+    ] {
+        let mut session = CompilationSession::new();
+        let opts = CompileOptions::default();
+
+        let v1 = make_view(1, dep_i32_v1, &helpers_base);
+        let d1 = session.diagnose(&root, &v1, &opts);
+        assert_eq!(d1.outcome, DiagnosticOutcome::Success);
+
+        let v2 = make_view(
+            2,
+            if middle_err {
+                dep_bool_err
+            } else {
+                dep_bool_ok
+            },
+            &helpers_base,
+        );
+        if do_middle_diag {
+            let d2 = session.diagnose(&root, &v2, &opts);
+            assert_eq!(
+                d2.outcome,
+                if middle_err {
+                    DiagnosticOutcome::SemanticReject
+                } else {
+                    DiagnosticOutcome::Success
+                }
+            );
+        }
+        // Populate semantic_query_cache with v2 (`value: bool`).
+        let q2 =
+            session.semantic_query_snapshot(&root, &v2, &SemanticQueryOptions::fast(opts.clone()));
+        let SemanticQueryOutcome::Ready { snapshot: s2, .. } = q2 else {
+            panic!("v2 query failed: {q2:?}");
+        };
+        let h2 = s2
+            .hover_at(
+                s2.file_id_for_path(&root).unwrap(),
+                main_src.find("value").unwrap(),
+            )
+            .expect("v2 hover");
+        assert_eq!(h2.ty, "bool");
+
+        // v3: incremental diagnose against v1 baseline reuses 101/102 roots (including `main`),
+        // and MUST reuse v1's baseline semantic index (never v2's query-cache index!).
+        let v3 = if edit_other {
+            make_view(3, dep_i32_v1, &helpers_v3)
+        } else {
+            make_view(3, dep_i32_v3, &helpers_base)
+        };
+        let d3 = session.diagnose(&root, &v3, &opts);
+        assert_eq!(d3.outcome, DiagnosticOutcome::Success);
+        assert_eq!(d3.report.total_typeck_fns, 102);
+        assert_eq!(d3.report.reused_typeck_fns, 101);
+        let fe3 = session.last_frontend_stats();
+        assert_eq!(fe3.fn_infer_runs, 1);
+        assert_eq!(fe3.tolerant_fn_infer_runs, 0);
+        assert_eq!(fe3.index_builds, 1);
+        assert_eq!(fe3.index_reused_fns, 101);
+        assert_eq!(fe3.index_rebuilt_fns, 1);
+
+        // Both fast and verified queries on v3 MUST hit cache with zero extra inference and report `i32`.
+        let q3_fast =
+            session.semantic_query_snapshot(&root, &v3, &SemanticQueryOptions::fast(opts.clone()));
+        let SemanticQueryOutcome::Ready {
+            snapshot: s3_fast,
+            reused: fast_hit,
+        } = q3_fast
+        else {
+            panic!("v3 fast failed: {q3_fast:?}");
+        };
+        assert!(fast_hit);
+        assert_eq!(session.last_frontend_stats().tolerant_fn_infer_runs, 0);
+        assert_eq!(session.last_frontend_stats().fn_infer_runs, 0);
+        let h3_fast = s3_fast
+            .hover_at(
+                s3_fast.file_id_for_path(&root).unwrap(),
+                main_src.find("value").unwrap(),
+            )
+            .expect("v3 fast hover");
+        assert_eq!(h3_fast.ty, "i32");
+
+        let q3_ver = session.semantic_query_snapshot(
+            &root,
+            &v3,
+            &SemanticQueryOptions::verified(opts.clone()),
+        );
+        let SemanticQueryOutcome::Ready {
+            snapshot: s3_ver,
+            reused: ver_hit,
+        } = q3_ver
+        else {
+            panic!("v3 verified failed: {q3_ver:?}");
+        };
+        assert!(ver_hit);
+        assert!(s3_ver.is_verified());
+        let h3_ver = s3_ver
+            .hover_at(
+                s3_ver.file_id_for_path(&root).unwrap(),
+                main_src.find("value").unwrap(),
+            )
+            .expect("v3 verified hover");
+        assert_eq!(h3_ver.ty, "i32");
+    }
+}
+
+#[test]
+fn reused_fragments_enforce_exact_reachable_instance_budget() {
+    let root = PathBuf::from("/virtual/budget_reused/main.zil");
+
+    // Case 1: Large N (exceeding any small fixed threshold) with direct generic calls in reused `base()`.
+    let build_direct = |n: usize, add: usize| -> String {
+        let mut t = "pub fn id<T>(x: T) -> T { x }\n".to_owned();
+        for i in 0..(n + 2) {
+            t += &format!("pub struct S{i} {{ pub value: i32, }}\n");
+        }
+        t += "pub fn base() -> i32 {\n";
+        for i in 0..n {
+            t += &format!("let _x{i} = id(S{i} {{ value: 1 }});\n");
+        }
+        t += "return 1; }\npub fn main() -> i32 {\n";
+        for i in n..(n + add) {
+            t += &format!("let _x{i} = id(S{i} {{ value: 2 }});\n");
+        }
+        t += "return base(); }\n";
+        t
+    };
+
+    for n in [75usize, 80] {
+        let mut opts = CompileOptions::default();
+        opts.limits.max_functions = n + 2;
+        let before = OverlayInputView::memory_only(
+            1,
+            [(
+                root.clone(),
+                OverlayEntry::text(build_direct(n, 0), Some(1)),
+            )],
+        );
+        let after = OverlayInputView::memory_only(
+            2,
+            [(
+                root.clone(),
+                OverlayEntry::text(build_direct(n, 1), Some(2)),
+            )],
+        );
+
+        let mut session = CompilationSession::new();
+        let d_before = session.diagnose(&root, &before, &opts);
+        assert_eq!(d_before.outcome, DiagnosticOutcome::Success);
+
+        // Warm fast query BEFORE diagnose reuses `base()`'s fragment and MUST still detect ResourceLimit.
+        let warm_fast = session.semantic_query_snapshot(
+            &root,
+            &after,
+            &SemanticQueryOptions::fast(opts.clone()),
+        );
+        assert!(
+            matches!(
+                warm_fast,
+                SemanticQueryOutcome::NonCommittable {
+                    outcome: DiagnosticOutcome::ResourceLimit,
+                    ..
+                }
+            ),
+            "n={n}: warm fast query before diagnose must enforce reachable budget, got {warm_fast:?}"
+        );
+        assert_eq!(session.last_semantic_query_stats().verify_runs, 0);
+
+        // Repeat warm fast query must NOT have cached a bogus Ready result.
+        let repeat_fast = session.semantic_query_snapshot(
+            &root,
+            &after,
+            &SemanticQueryOptions::fast(opts.clone()),
+        );
+        assert!(matches!(
+            repeat_fast,
+            SemanticQueryOutcome::NonCommittable {
+                outcome: DiagnosticOutcome::ResourceLimit,
+                ..
+            }
+        ));
+    }
+
+    // Case 2: Transitive generic chain `base() -> wrap<T>() -> leaf<T>()` where BOTH
+    // `base` and `wrap` are reused fragments, plus `main()` adding one more instantiation.
+    let build_chain = |n: usize, add: usize| -> String {
+        let mut t =
+            "pub fn leaf<T>(x: T) -> T { x }\npub fn wrap<T>(x: T) -> T { leaf(x) }\n".to_owned();
+        for i in 0..(n + 2) {
+            t += &format!("pub struct C{i} {{ pub v: i32, }}\n");
+        }
+        t += "pub fn base() -> i32 {\n";
+        for i in 0..n {
+            t += &format!("let _x{i} = wrap(C{i} {{ v: 1 }});\n");
+        }
+        t += "return 1; }\npub fn main() -> i32 {\n";
+        for i in n..(n + add) {
+            t += &format!("let _x{i} = wrap(C{i} {{ v: 2 }});\n");
+        }
+        t += "return base(); }\n";
+        t
+    };
+
+    // Total instances for `n=40, add=0`: 2 roots (`base`, `main`) + 40 `wrap<C_i>` + 40 `leaf<C_i>` = 82.
+    let mut chain_opts = CompileOptions::default();
+    chain_opts.limits.max_functions = 82;
+    let chain_before = OverlayInputView::memory_only(
+        1,
+        [(
+            root.clone(),
+            OverlayEntry::text(build_chain(40, 0), Some(1)),
+        )],
+    );
+    let chain_after = OverlayInputView::memory_only(
+        2,
+        [(
+            root.clone(),
+            OverlayEntry::text(build_chain(40, 1), Some(2)),
+        )],
+    );
+    let mut chain_session = CompilationSession::new();
+    assert_eq!(
+        chain_session
+            .diagnose(&root, &chain_before, &chain_opts)
+            .outcome,
+        DiagnosticOutcome::Success
+    );
+    let chain_fast = chain_session.semantic_query_snapshot(
+        &root,
+        &chain_after,
+        &SemanticQueryOptions::fast(chain_opts.clone()),
+    );
+    assert!(
+        matches!(
+            chain_fast,
+            SemanticQueryOutcome::NonCommittable {
+                outcome: DiagnosticOutcome::ResourceLimit,
+                ..
+            }
+        ),
+        "transitive generic chain across reused fragments must enforce exact budget, got {chain_fast:?}"
+    );
+    assert_eq!(chain_session.last_semantic_query_stats().verify_runs, 0);
+}
