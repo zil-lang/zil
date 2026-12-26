@@ -1,11 +1,11 @@
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use zil_base::{FileId, Phase, ResultCategory};
 use zil_driver::{
     CancellationToken, CompilationSession, CompileOptions, DiagnosticCoverage, DiagnosticOutcome,
-    FsInputView, InputFileState, InputView, OverlayEntry, OverlayInputView, SourceOrigin, Stage,
-    normalize_input_path,
+    FsInputView, InputError, InputFileState, InputSource, InputView, OverlayEntry,
+    OverlayInputView, SourceOrigin, Stage, normalize_input_path,
 };
 
 fn unique_temp_dir(prefix: &str) -> PathBuf {
@@ -365,6 +365,209 @@ fn c3_multi_entry_shared_error_and_overlaid_manifest() {
             .values()
             .any(|s| s.path == normalize_input_path(&pkg_entry) && s.origin == SourceOrigin::Disk)
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn c3_1_disk_drift_never_commits_nonexistent_mixed_snapshot_or_cache() {
+    let dir = unique_temp_dir("zil_c3_1_disk_drift");
+    let main_path = dir.join("main.zil");
+    let model_path = dir.join("model.zil");
+
+    // T0: main expects i32, model returns bool -> invalid
+    let a = "import model;\npub fn main() -> i32 { return model.value(); }\n";
+    // T1: main has an unconditional type error, model returns bool -> invalid
+    let b = "import model;\npub fn main() -> i32 { let bad: i32 = true; return model.value(); }\n";
+    let c = "pub fn value() -> bool { return true; }\n";
+    // T2: main still has `bad: i32 = true`, model returns i32 -> invalid
+    let e = "pub fn value() -> i32 { return 7; }\n";
+
+    fs::write(&main_path, a).expect("write T0 main");
+    fs::write(&model_path, c).expect("write T0 model");
+
+    let opts = CompileOptions {
+        stop_after: Stage::Verify,
+        ..CompileOptions::default()
+    };
+    let view = OverlayInputView::with_disk_fallback(1, []);
+    let mut session = CompilationSession::new();
+    let mut mutated = false;
+    let r = session.diagnose_with_observer(&main_path, &view, &opts, &mut |ev| {
+        if !mutated && ev.phase == Phase::Parse {
+            mutated = true;
+            // Transition directly across T1 -> T2 while main(T0) was just parsed.
+            fs::write(&main_path, b).expect("write T2 main");
+            fs::write(&model_path, e).expect("write T2 model");
+        }
+    });
+    assert!(mutated);
+    assert_eq!(
+        r.outcome,
+        DiagnosticOutcome::SemanticReject,
+        "must never accept nonexistent mixed (T0 main, T2 model) snapshot"
+    );
+    let texts: Vec<&str> = r.sources.values().map(|s| s.text.as_ref()).collect();
+    assert!(
+        texts.contains(&b) && texts.contains(&e),
+        "re-snapshotted diagnosis must observe consistent T2 files: {texts:?}"
+    );
+
+    // Continuous drift across all retry attempts must return NonCommittable InternalError
+    // without polluting any cached semantic snapshot.
+    let mut counter = 0usize;
+    let r_drift = session.diagnose_with_observer(&main_path, &view, &opts, &mut |ev| {
+        if ev.phase == Phase::Parse {
+            counter += 1;
+            let body = format!("pub fn value() -> i32 {{ return {}; }}\n", 10 + counter);
+            fs::write(&model_path, body).expect("write drifting model");
+        }
+    });
+    assert_eq!(r_drift.report.status, ResultCategory::InfraError);
+    assert_eq!(r_drift.outcome, DiagnosticOutcome::InternalError);
+    assert_eq!(r_drift.coverage, DiagnosticCoverage::NonCommittable);
+    assert!(
+        r_drift
+            .diagnostics()
+            .iter()
+            .any(|d| d.code == "E-INPUT-DRIFT"),
+        "expected E-INPUT-DRIFT diagnostic, got {:?}",
+        r_drift.diagnostics()
+    );
+
+    // Missing-candidate appearance mid-request must also trigger consistent re-snapshot.
+    let extra_path = dir.join("extra.zil");
+    let main_with_extra = "import model;\nimport extra;\npub fn main() -> i32 { return model.value() + extra.v(); }\n";
+    fs::write(&main_path, main_with_extra).expect("write main_with_extra");
+    fs::write(&model_path, e).expect("write stable model");
+    let _ = fs::remove_file(&extra_path);
+
+    let mut created_extra = false;
+    let r_appear = session.diagnose_with_observer(&main_path, &view, &opts, &mut |ev| {
+        if !created_extra && ev.phase == Phase::Parse {
+            created_extra = true;
+            fs::write(&extra_path, "pub fn v() -> i32 { return 3; }\n").expect("write extra");
+        }
+    });
+    assert!(created_extra);
+    assert_eq!(
+        r_appear.outcome,
+        DiagnosticOutcome::Success,
+        "after missing candidate appears mid-request, re-snapshot should succeed cleanly: {:?}",
+        r_appear.diagnostics()
+    );
+    assert_eq!(r_appear.coverage, DiagnosticCoverage::FullReplacement);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+struct ToggleIoFaultView<'a> {
+    inner: &'a dyn InputView,
+    fault_target: PathBuf,
+    fault_enabled: &'a AtomicBool,
+}
+
+impl InputView for ToggleIoFaultView<'_> {
+    fn revision(&self) -> u64 {
+        self.inner.revision()
+    }
+
+    fn file_state(&self, path: &Path) -> InputFileState {
+        self.inner.file_state(path)
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        self.inner.is_dir(path)
+    }
+
+    fn read_file(&self, path: &Path, max_bytes: usize) -> Result<InputSource, InputError> {
+        let key = normalize_input_path(path);
+        if self.fault_enabled.load(Ordering::SeqCst) && key == self.fault_target {
+            return Err(InputError::Io("transient read I/O failure".to_owned()));
+        }
+        self.inner.read_file(path, max_bytes)
+    }
+}
+
+#[test]
+fn c3_2_transient_io_failure_is_non_committable_and_recovers_matching_cold() {
+    let dir = unique_temp_dir("zil_c3_2_io_fault");
+    let main_path = dir.join("main.zil");
+    let dep_path = dir.join("model.zil");
+    let main_src = "import model;\npub fn main() -> i32 { return model.value(); }\n";
+    let dep_ok = "pub fn value() -> i32 { return 42; }\n";
+    let dep_bad = "pub fn value() -> bool { return true; }\n";
+    fs::write(&main_path, main_src).expect("write main");
+    fs::write(&dep_path, dep_ok).expect("write dep");
+
+    let opts = CompileOptions {
+        stop_after: Stage::Verify,
+        ..CompileOptions::default()
+    };
+    let mut session = CompilationSession::new();
+
+    // 1. Baseline valid diagnosis on resident session.
+    let base = session.diagnose(&main_path, &FsInputView, &opts);
+    assert_eq!(base.outcome, DiagnosticOutcome::Success);
+    assert_eq!(base.coverage, DiagnosticCoverage::FullReplacement);
+
+    // 2. Entry-file transient I/O fault -> InfraError / InternalError / NonCommittable.
+    let entry_fault_on = AtomicBool::new(true);
+    let entry_fault_view = ToggleIoFaultView {
+        inner: &FsInputView,
+        fault_target: normalize_input_path(&main_path),
+        fault_enabled: &entry_fault_on,
+    };
+    let r_entry_io = session.diagnose(&main_path, &entry_fault_view, &opts);
+    assert_eq!(r_entry_io.report.status, ResultCategory::InfraError);
+    assert_eq!(r_entry_io.outcome, DiagnosticOutcome::InternalError);
+    assert_eq!(r_entry_io.coverage, DiagnosticCoverage::NonCommittable);
+    assert!(!r_entry_io.is_committable());
+
+    // 3. Dependency-file transient I/O fault -> InfraError / InternalError / NonCommittable
+    //    (strictly distinct from a genuinely missing module, which stays SemanticReject).
+    let dep_fault_on = AtomicBool::new(true);
+    let dep_fault_view = ToggleIoFaultView {
+        inner: &FsInputView,
+        fault_target: normalize_input_path(&dep_path),
+        fault_enabled: &dep_fault_on,
+    };
+    let r_dep_io = session.diagnose(&main_path, &dep_fault_view, &opts);
+    assert_eq!(r_dep_io.report.status, ResultCategory::InfraError);
+    assert_eq!(r_dep_io.outcome, DiagnosticOutcome::InternalError);
+    assert_eq!(r_dep_io.coverage, DiagnosticCoverage::NonCommittable);
+    assert!(!r_dep_io.is_committable());
+
+    // 4. Missing module (deleted tombstone) still classifies as SafeReject / SemanticReject.
+    let v_missing =
+        OverlayInputView::with_disk_fallback(2, [(dep_path.clone(), OverlayEntry::Deleted)]);
+    let r_missing = session.diagnose(&main_path, &v_missing, &opts);
+    assert_eq!(r_missing.report.status, ResultCategory::SafeReject);
+    assert_eq!(r_missing.outcome, DiagnosticOutcome::SemanticReject);
+    assert_eq!(r_missing.coverage, DiagnosticCoverage::FullReplacement);
+    assert!(
+        !r_missing.diagnostics().is_empty()
+            && r_missing.diagnostics().iter().all(|d| d.code != "E-IO"),
+        "expected semantic missing-module diagnostic (not E-IO), got {:?}",
+        r_missing.diagnostics()
+    );
+
+    // 5. Once I/O fault clears, resident session matches cold session (unchanged & modified).
+    dep_fault_on.store(false, Ordering::SeqCst);
+    let r_recovered_ok = session.diagnose(&main_path, &dep_fault_view, &opts);
+    let cold_ok = CompilationSession::new().diagnose(&main_path, &FsInputView, &opts);
+    assert_eq!(r_recovered_ok.outcome, cold_ok.outcome);
+    assert_eq!(r_recovered_ok.coverage, cold_ok.coverage);
+    assert_eq!(r_recovered_ok.diagnostics(), cold_ok.diagnostics());
+    assert_eq!(r_recovered_ok.report.verification_runs, 1);
+
+    fs::write(&dep_path, dep_bad).expect("write bad dep");
+    let r_recovered_bad = session.diagnose(&main_path, &dep_fault_view, &opts);
+    let cold_bad = CompilationSession::new().diagnose(&main_path, &FsInputView, &opts);
+    assert_eq!(r_recovered_bad.outcome, DiagnosticOutcome::SemanticReject);
+    assert_eq!(r_recovered_bad.outcome, cold_bad.outcome);
+    assert_eq!(r_recovered_bad.coverage, cold_bad.coverage);
+    assert_eq!(r_recovered_bad.diagnostics(), cold_bad.diagnostics());
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use zil_base::{Diagnostic, FileId, Fingerprint, ModuleId, Phase, ResultCategory};
 
 use crate::CompileReport;
@@ -107,11 +107,12 @@ impl InputError {
                 format!("{} is not valid UTF-8", path.display()),
             ),
             Self::ResourceLimit(msg) => Diagnostic::limit(Phase::Parse, msg, None),
-            Self::Io(msg) => Diagnostic::error(
+            Self::Io(msg) => Diagnostic::new(
                 Phase::Driver,
+                ResultCategory::InfraError,
                 "E-IO",
-                None,
                 format!("failed to read {}: {msg}", path.display()),
+                None,
             ),
         }
     }
@@ -382,6 +383,252 @@ impl InputView for OverlayInputView {
                 }
             }
         }
+    }
+}
+
+/// Result of verifying that every input observed during a single diagnosis
+/// request still matches the underlying [`InputView`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum InputConsistencyError {
+    /// At least one observed file, existence probe, directory probe, or
+    /// missing-candidate probe changed during the request.
+    Drift(PathBuf),
+    /// A transient I/O error occurred while re-validating an observed file.
+    Io(PathBuf, String),
+}
+
+impl InputConsistencyError {
+    pub(crate) fn into_diagnostic(self) -> Diagnostic {
+        match self {
+            Self::Drift(path) => Diagnostic::new(
+                Phase::Driver,
+                ResultCategory::InfraError,
+                "E-INPUT-DRIFT",
+                format!(
+                    "input snapshot changed during diagnosis: {}",
+                    path.display()
+                ),
+                None,
+            ),
+            Self::Io(path, msg) => Diagnostic::new(
+                Phase::Driver,
+                ResultCategory::InfraError,
+                "E-IO",
+                format!("failed to read {}: {msg}", path.display()),
+                None,
+            ),
+        }
+    }
+}
+
+#[derive(Default)]
+struct RecordedInputState {
+    canon: BTreeMap<PathBuf, PathBuf>,
+    file_states: BTreeMap<PathBuf, InputFileState>,
+    dir_states: BTreeMap<PathBuf, bool>,
+    files: BTreeMap<PathBuf, (usize, Result<InputSource, InputError>)>,
+}
+
+/// Request-scoped memoizing wrapper around `&dyn InputView`.
+///
+/// Guarantees that:
+/// 1. Repeated `canonicalize`, `file_state`, `is_dir`, and `read_file` queries
+///    for the same path within a single diagnosis request observe identical
+///    results (even across parallel read workers).
+/// 2. [`Self::verify_consistent`] re-validates ONLY the paths actually observed
+///    during this request (`O(|observed|)`, zero full-repo scans) before any
+///    diagnostics, semantic snapshots, observed-dependency graphs, or disk
+///    caches are committed.
+pub(crate) struct RecordedInputView<'a> {
+    inner: &'a dyn InputView,
+    state: Mutex<RecordedInputState>,
+}
+
+impl<'a> RecordedInputView<'a> {
+    pub(crate) fn new(inner: &'a dyn InputView) -> Self {
+        Self {
+            inner,
+            state: Mutex::new(RecordedInputState::default()),
+        }
+    }
+
+    pub(crate) fn verify_consistent(&self) -> Result<(), InputConsistencyError> {
+        let (file_states, dir_states, files) = {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                guard.file_states.clone(),
+                guard.dir_states.clone(),
+                guard.files.clone(),
+            )
+        };
+
+        for (path, expected_state) in file_states {
+            let current = self.inner.file_state(&path);
+            if current != expected_state {
+                return Err(InputConsistencyError::Drift(path));
+            }
+        }
+
+        for (path, expected_is_dir) in dir_states {
+            let current = self.inner.is_dir(&path);
+            if current != expected_is_dir {
+                return Err(InputConsistencyError::Drift(path));
+            }
+        }
+
+        for (path, (max_bytes, expected_res)) in files {
+            match expected_res {
+                Ok(src) => {
+                    if src.origin == SourceOrigin::EmbeddedStd {
+                        continue;
+                    }
+                    match self.inner.read_file(&path, max_bytes) {
+                        Ok(fresh)
+                            if fresh.origin == src.origin
+                                && fresh.fingerprint == src.fingerprint
+                                && fresh.version == src.version => {}
+                        Err(InputError::Io(msg)) => {
+                            return Err(InputConsistencyError::Io(path, msg));
+                        }
+                        _ => return Err(InputConsistencyError::Drift(path)),
+                    }
+                }
+                Err(InputError::NotFound) => {
+                    if self.inner.file_state(&path) != InputFileState::Missing {
+                        return Err(InputConsistencyError::Drift(path));
+                    }
+                }
+                Err(InputError::Io(_)) => {
+                    // Already surfaced as a non-committable I/O failure.
+                }
+                Err(expected_err) => match self.inner.read_file(&path, max_bytes) {
+                    Err(InputError::Io(msg)) => {
+                        return Err(InputConsistencyError::Io(path, msg));
+                    }
+                    Err(fresh_err) if fresh_err == expected_err => {}
+                    _ => return Err(InputConsistencyError::Drift(path)),
+                },
+            }
+        }
+
+        Ok(())
+    }
+}
+
+impl InputView for RecordedInputView<'_> {
+    fn revision(&self) -> u64 {
+        self.inner.revision()
+    }
+
+    fn canonicalize(&self, path: &Path) -> PathBuf {
+        {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = guard.canon.get(path) {
+                return cached.clone();
+            }
+        }
+        let resolved = self.inner.canonicalize(path);
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .canon
+            .entry(path.to_path_buf())
+            .or_insert(resolved)
+            .clone()
+    }
+
+    fn file_state(&self, path: &Path) -> InputFileState {
+        let key = self.canonicalize(path);
+        {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = guard.file_states.get(&key) {
+                return *cached;
+            }
+        }
+        let observed = self.inner.file_state(&key);
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard.file_states.entry(key).or_insert(observed)
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        let key = self.canonicalize(path);
+        {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = guard.dir_states.get(&key) {
+                return *cached;
+            }
+        }
+        let observed = self.inner.is_dir(&key);
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard.dir_states.entry(key).or_insert(observed)
+    }
+
+    fn read_file(&self, path: &Path, max_bytes: usize) -> Result<InputSource, InputError> {
+        let key = self.canonicalize(path);
+        {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((cached_max, cached_res)) = guard.files.get(&key)
+                && *cached_max == max_bytes
+            {
+                return cached_res.clone();
+            }
+        }
+        let observed = self.inner.read_file(&key, max_bytes);
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let recorded = match guard.files.get(&key) {
+            Some((cached_max, cached_res)) if *cached_max == max_bytes => cached_res.clone(),
+            _ => {
+                guard
+                    .files
+                    .insert(key.clone(), (max_bytes, observed.clone()));
+                observed
+            }
+        };
+        // Keep `file_states` consistent with `read_file` for any later probe of
+        // the same path inside this request.
+        match &recorded {
+            Ok(src) => {
+                let implied = match src.origin {
+                    SourceOrigin::Overlay => InputFileState::Overlay,
+                    SourceOrigin::Disk | SourceOrigin::EmbeddedStd => InputFileState::Disk,
+                };
+                guard.file_states.entry(key).or_insert(implied);
+            }
+            Err(InputError::NotFound) => {
+                guard
+                    .file_states
+                    .entry(key)
+                    .or_insert(InputFileState::Missing);
+            }
+            Err(_) => {}
+        }
+        recorded
     }
 }
 

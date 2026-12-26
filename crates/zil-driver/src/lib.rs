@@ -22,6 +22,7 @@ pub use input_view::{
     InputFileState, InputSource, InputView, OverlayEntry, OverlayInputView, SourceIdentity,
     SourceOrigin, normalize_input_path,
 };
+use input_view::{InputConsistencyError, RecordedInputView};
 pub use project_manifest::ProjectManifest;
 #[cfg(feature = "formal")]
 pub use prove::{
@@ -58,9 +59,9 @@ use zil_base::{
 };
 use zil_check::{
     CheckBudget, VerifiedModule, check_async_deployment, check_fidelity_with_modules,
-    check_module_shared,
+    check_module_shared_with_cancel,
 };
-use zil_solve::{Budget as SolveBudget, CertCacheKey, solve_module};
+use zil_solve::{Budget as SolveBudget, CertCacheKey};
 use zil_syntax::parse_with_limits;
 use zil_typeck::{Limits as TypeckLimits, ModuleInput};
 
@@ -1136,9 +1137,10 @@ impl CompilationSession {
         options: &CompileOptions,
         observer: &mut dyn FnMut(&QueryEvent),
     ) -> DiagnosticReport {
+        const MAX_DRIFT_RETRIES: usize = 2;
+
         let telemetry = zil_base::telemetry::InvocationScope::begin();
         let start = Instant::now();
-        let canon_entry = input.canonicalize(entry);
         let revision = input.revision();
         let diag_opts = CompileOptions {
             stop_after: options.stop_after.min(Stage::Verify),
@@ -1146,19 +1148,17 @@ impl CompilationSession {
             ..options.clone()
         };
 
-        let mut meta = DiagnosisMeta::default();
-        if diag_opts.cancellation.is_cancelled() {
-            let counts = telemetry.elapsed();
-            let mut report = CompileReport {
-                status: ResultCategory::Cancelled,
-                phase: Phase::Driver,
-                diagnostics: vec![Diagnostic::new(
-                    Phase::Driver,
-                    ResultCategory::Cancelled,
-                    "E-CANCELLED",
-                    "compilation cancelled",
-                    None,
-                )],
+        let make_non_committable = |canon_entry: PathBuf,
+                                    meta: DiagnosisMeta,
+                                    diag: Diagnostic,
+                                    counts: zil_base::telemetry::InvocationCounts|
+         -> DiagnosticReport {
+            let status = diag.category;
+            let phase = diag.phase;
+            let report = CompileReport {
+                status,
+                phase,
+                diagnostics: vec![diag],
                 warnings: Vec::new(),
                 artifacts: BTreeMap::new(),
                 input_fingerprint: Fingerprint::ZERO,
@@ -1186,71 +1186,185 @@ impl CompilationSession {
                 )]),
                 async_capacity_report: None,
             };
-            report.seconds = start.elapsed().as_secs_f64();
+            let outcome = DiagnosticOutcome::from_result_category(status);
             let snapshot_fingerprint = compute_diagnosis_snapshot_fp(
                 &canon_entry,
                 revision,
                 &meta.sources,
                 &meta.probed_missing_paths,
             );
-            return DiagnosticReport {
+            DiagnosticReport {
                 entry: canon_entry,
                 revision,
-                outcome: DiagnosticOutcome::Cancelled,
+                outcome,
                 coverage: DiagnosticCoverage::NonCommittable,
                 sources: meta.sources,
                 probed_missing_paths: meta.probed_missing_paths,
                 snapshot_fingerprint,
                 report,
-            };
-        }
+            }
+        };
 
-        let entry_src = match input.read_file(&canon_entry, diag_opts.limits.max_source_bytes) {
-            Ok(src) => src,
-            Err(err) => {
-                let diag = err.into_diagnostic(&canon_entry);
-                let status = diag.category;
-                let phase = diag.phase;
-                let counts = telemetry.elapsed();
-                let report = CompileReport {
-                    status,
-                    phase,
-                    diagnostics: vec![diag],
-                    warnings: Vec::new(),
-                    artifacts: BTreeMap::new(),
-                    input_fingerprint: Fingerprint::ZERO,
-                    seconds: start.elapsed().as_secs_f64(),
-                    cache_hit: false,
-                    commands: Vec::new(),
-                    native_codegen: None,
-                    disk_cache: DiskCacheStatus::Disabled,
-                    query_events: Vec::new(),
-                    verification_runs: 0,
-                    verification_attempts: 0,
-                    candidate_rejections: 0,
-                    deployment_checks: 0,
-                    full_fallback_rebuilds: 0,
-                    prover_calls: counts.prover_calls,
-                    external_solver_invocations: counts.external_solver_invocations,
-                    reused_typeck_fns: 0,
-                    total_typeck_fns: 0,
-                    reused_cert_fns: 0,
-                    incremental_reuse: zil_typeck::IncrementalReuseStats::default(),
-                    fallback_reason: None,
-                    source_files: BTreeMap::from([(
-                        FileId(0),
-                        canon_entry.to_string_lossy().into_owned(),
-                    )]),
-                    async_capacity_report: None,
-                };
-                meta.probed_missing_paths.insert(canon_entry.clone());
-                let outcome = DiagnosticOutcome::from_result_category(status);
-                let coverage = classify_diagnostic_coverage(
-                    outcome,
-                    &report,
-                    diag_opts.stop_after,
-                    &meta.sources,
+        for attempt in 0..=MAX_DRIFT_RETRIES {
+            let recorded = RecordedInputView::new(input);
+            let canon_entry = recorded.canonicalize(entry);
+            let mut meta = DiagnosisMeta::default();
+
+            if diag_opts.cancellation.is_cancelled() {
+                let diag = Diagnostic::new(
+                    Phase::Driver,
+                    ResultCategory::Cancelled,
+                    "E-CANCELLED",
+                    "compilation cancelled",
+                    None,
                 );
+                return make_non_committable(canon_entry, meta, diag, telemetry.elapsed());
+            }
+
+            let entry_src =
+                match recorded.read_file(&canon_entry, diag_opts.limits.max_source_bytes) {
+                    Ok(src) => src,
+                    Err(err) => {
+                        let is_not_found = matches!(err, InputError::NotFound);
+                        let is_io = matches!(err, InputError::Io(_));
+                        if is_not_found {
+                            meta.probed_missing_paths.insert(canon_entry.clone());
+                        }
+                        if !is_io {
+                            match recorded.verify_consistent() {
+                                Ok(()) => {}
+                                Err(InputConsistencyError::Drift(_))
+                                    if attempt < MAX_DRIFT_RETRIES
+                                        && !diag_opts.cancellation.is_cancelled() =>
+                                {
+                                    continue;
+                                }
+                                Err(consistency_err) => {
+                                    return make_non_committable(
+                                        canon_entry,
+                                        meta,
+                                        consistency_err.into_diagnostic(),
+                                        telemetry.elapsed(),
+                                    );
+                                }
+                            }
+                        }
+                        let diag = err.into_diagnostic(&canon_entry);
+                        let status = diag.category;
+                        let phase = diag.phase;
+                        let counts = telemetry.elapsed();
+                        let report = CompileReport {
+                            status,
+                            phase,
+                            diagnostics: vec![diag],
+                            warnings: Vec::new(),
+                            artifacts: BTreeMap::new(),
+                            input_fingerprint: Fingerprint::ZERO,
+                            seconds: start.elapsed().as_secs_f64(),
+                            cache_hit: false,
+                            commands: Vec::new(),
+                            native_codegen: None,
+                            disk_cache: DiskCacheStatus::Disabled,
+                            query_events: Vec::new(),
+                            verification_runs: 0,
+                            verification_attempts: 0,
+                            candidate_rejections: 0,
+                            deployment_checks: 0,
+                            full_fallback_rebuilds: 0,
+                            prover_calls: counts.prover_calls,
+                            external_solver_invocations: counts.external_solver_invocations,
+                            reused_typeck_fns: 0,
+                            total_typeck_fns: 0,
+                            reused_cert_fns: 0,
+                            incremental_reuse: zil_typeck::IncrementalReuseStats::default(),
+                            fallback_reason: None,
+                            source_files: BTreeMap::from([(
+                                FileId(0),
+                                canon_entry.to_string_lossy().into_owned(),
+                            )]),
+                            async_capacity_report: None,
+                        };
+                        let outcome = DiagnosticOutcome::from_result_category(status);
+                        let coverage = classify_diagnostic_coverage(
+                            outcome,
+                            &report,
+                            diag_opts.stop_after,
+                            &meta.sources,
+                        );
+                        let snapshot_fingerprint = compute_diagnosis_snapshot_fp(
+                            &canon_entry,
+                            revision,
+                            &meta.sources,
+                            &meta.probed_missing_paths,
+                        );
+                        return DiagnosticReport {
+                            entry: canon_entry,
+                            revision,
+                            outcome,
+                            coverage,
+                            sources: meta.sources,
+                            probed_missing_paths: meta.probed_missing_paths,
+                            snapshot_fingerprint,
+                            report,
+                        };
+                    }
+                };
+
+            let display_entry = canon_entry.to_string_lossy().into_owned();
+            meta.sources.insert(
+                FileId(0),
+                SourceIdentity {
+                    file_id: FileId(0),
+                    module_id: ModuleId(0),
+                    logical_path: String::new(),
+                    path: canon_entry.clone(),
+                    display_path: display_entry.clone(),
+                    origin: entry_src.origin,
+                    version: entry_src.version,
+                    fingerprint: entry_src.fingerprint,
+                    text: Arc::clone(&entry_src.text),
+                },
+            );
+            let entry_unit = SourceUnit::new(
+                FileId(0),
+                ModuleId(0),
+                display_entry,
+                entry_src.text.as_ref().to_owned(),
+            );
+            let entry_dir = canon_entry
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+
+            let check_consistent = || recorded.verify_consistent();
+            let mut report = match self.prepare_verified_with_input(
+                &entry_unit,
+                Some(&entry_dir),
+                &diag_opts,
+                false,
+                observer,
+                &recorded,
+                Some(&mut meta),
+                Some(&check_consistent),
+            ) {
+                FrontendResult::Stopped(report) | FrontendResult::Ready { report, .. } => report,
+            };
+
+            if report.status == ResultCategory::Cancelled || diag_opts.cancellation.is_cancelled() {
+                if report.status != ResultCategory::Cancelled {
+                    let diag = Diagnostic::new(
+                        report.phase,
+                        ResultCategory::Cancelled,
+                        "E-CANCELLED",
+                        "compilation cancelled",
+                        None,
+                    );
+                    return make_non_committable(canon_entry, meta, diag, telemetry.elapsed());
+                }
+                let counts = telemetry.elapsed();
+                report.prover_calls = counts.prover_calls;
+                report.external_solver_invocations = counts.external_solver_invocations;
+                report.seconds = start.elapsed().as_secs_f64();
                 let snapshot_fingerprint = compute_diagnosis_snapshot_fp(
                     &canon_entry,
                     revision,
@@ -1260,77 +1374,88 @@ impl CompilationSession {
                 return DiagnosticReport {
                     entry: canon_entry,
                     revision,
-                    outcome,
-                    coverage,
+                    outcome: DiagnosticOutcome::Cancelled,
+                    coverage: DiagnosticCoverage::NonCommittable,
                     sources: meta.sources,
                     probed_missing_paths: meta.probed_missing_paths,
                     snapshot_fingerprint,
                     report,
                 };
             }
-        };
 
-        let display_entry = canon_entry.to_string_lossy().into_owned();
-        meta.sources.insert(
-            FileId(0),
-            SourceIdentity {
-                file_id: FileId(0),
-                module_id: ModuleId(0),
-                logical_path: String::new(),
-                path: canon_entry.clone(),
-                display_path: display_entry.clone(),
-                origin: entry_src.origin,
-                version: entry_src.version,
-                fingerprint: entry_src.fingerprint,
-                text: Arc::clone(&entry_src.text),
-            },
-        );
-        let entry_unit = SourceUnit::new(
-            FileId(0),
-            ModuleId(0),
-            display_entry,
-            entry_src.text.as_ref().to_owned(),
-        );
-        let entry_dir = canon_entry
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
+            let drifted_inside = report.diagnostics.iter().any(|d| d.code == "E-INPUT-DRIFT");
+            if drifted_inside {
+                if attempt < MAX_DRIFT_RETRIES {
+                    continue;
+                }
+                let counts = telemetry.elapsed();
+                report.prover_calls = counts.prover_calls;
+                report.external_solver_invocations = counts.external_solver_invocations;
+                report.seconds = start.elapsed().as_secs_f64();
+                let snapshot_fingerprint = compute_diagnosis_snapshot_fp(
+                    &canon_entry,
+                    revision,
+                    &meta.sources,
+                    &meta.probed_missing_paths,
+                );
+                return DiagnosticReport {
+                    entry: canon_entry,
+                    revision,
+                    outcome: DiagnosticOutcome::InternalError,
+                    coverage: DiagnosticCoverage::NonCommittable,
+                    sources: meta.sources,
+                    probed_missing_paths: meta.probed_missing_paths,
+                    snapshot_fingerprint,
+                    report,
+                };
+            }
 
-        let mut report = match self.prepare_verified_with_input(
-            &entry_unit,
-            Some(&entry_dir),
-            &diag_opts,
-            false,
-            observer,
-            input,
-            Some(&mut meta),
-        ) {
-            FrontendResult::Stopped(report) | FrontendResult::Ready { report, .. } => report,
-        };
-        let counts = telemetry.elapsed();
-        report.prover_calls = counts.prover_calls;
-        report.external_solver_invocations = counts.external_solver_invocations;
-        report.seconds = start.elapsed().as_secs_f64();
+            // Preserve non-drift infrastructure errors (such as transient I/O failures)
+            // directly as NonCommittable InternalError without pointless retries.
+            if report.status != ResultCategory::InfraError {
+                match recorded.verify_consistent() {
+                    Ok(()) => {}
+                    Err(InputConsistencyError::Drift(_)) if attempt < MAX_DRIFT_RETRIES => {
+                        continue;
+                    }
+                    Err(consistency_err) => {
+                        return make_non_committable(
+                            canon_entry,
+                            meta,
+                            consistency_err.into_diagnostic(),
+                            telemetry.elapsed(),
+                        );
+                    }
+                }
+            }
 
-        let outcome = DiagnosticOutcome::from_result_category(report.status);
-        let coverage =
-            classify_diagnostic_coverage(outcome, &report, diag_opts.stop_after, &meta.sources);
-        let snapshot_fingerprint = compute_diagnosis_snapshot_fp(
-            &canon_entry,
-            revision,
-            &meta.sources,
-            &meta.probed_missing_paths,
-        );
-        DiagnosticReport {
-            entry: canon_entry,
-            revision,
-            outcome,
-            coverage,
-            sources: meta.sources,
-            probed_missing_paths: meta.probed_missing_paths,
-            snapshot_fingerprint,
-            report,
+            let counts = telemetry.elapsed();
+            report.prover_calls = counts.prover_calls;
+            report.external_solver_invocations = counts.external_solver_invocations;
+            report.seconds = start.elapsed().as_secs_f64();
+
+            let outcome = DiagnosticOutcome::from_result_category(report.status);
+            let coverage =
+                classify_diagnostic_coverage(outcome, &report, diag_opts.stop_after, &meta.sources);
+            let snapshot_fingerprint = compute_diagnosis_snapshot_fp(
+                &canon_entry,
+                revision,
+                &meta.sources,
+                &meta.probed_missing_paths,
+            );
+            return DiagnosticReport {
+                entry: canon_entry,
+                revision,
+                outcome,
+                coverage,
+                sources: meta.sources,
+                probed_missing_paths: meta.probed_missing_paths,
+                snapshot_fingerprint,
+                report,
+            };
         }
+
+        unreachable!("diagnose_with_observer loop always returns on final attempt")
     }
 
     /// Runs the shared Layer-1 compilation pipeline (`Syntax -> CT -> Typeck ->
@@ -1354,6 +1479,7 @@ impl CompilationSession {
             observer,
             &FsInputView,
             None,
+            None,
         )
     }
 
@@ -1367,6 +1493,7 @@ impl CompilationSession {
         observer: &mut dyn FnMut(&QueryEvent),
         input: &dyn InputView,
         meta: Option<&mut DiagnosisMeta>,
+        consistency_check: Option<&dyn Fn() -> Result<(), InputConsistencyError>>,
     ) -> FrontendResult {
         let telemetry = zil_base::telemetry::InvocationScope::begin();
         let mut res = self.prepare_verified_inner(
@@ -1377,6 +1504,7 @@ impl CompilationSession {
             observer,
             input,
             meta,
+            consistency_check,
         );
         let counts = telemetry.elapsed();
         match &mut res {
@@ -1398,6 +1526,7 @@ impl CompilationSession {
         observer: &mut dyn FnMut(&QueryEvent),
         input: &dyn InputView,
         mut meta: Option<&mut DiagnosisMeta>,
+        consistency_check: Option<&dyn Fn() -> Result<(), InputConsistencyError>>,
     ) -> FrontendResult {
         let start = Instant::now();
         let mut report = CompileReport::new(source);
@@ -1458,10 +1587,7 @@ impl CompilationSession {
         }
 
         if options.cancellation.is_cancelled() {
-            report.status = ResultCategory::Cancelled;
-            report.phase = Phase::Types;
-            report.seconds = start.elapsed().as_secs_f64();
-            return FrontendResult::Stopped(report);
+            return stop_cancelled(report, Phase::Types, start);
         }
 
         // Recursively discover imported modules when compiling from a filesystem path.
@@ -1509,9 +1635,15 @@ impl CompilationSession {
 
         let mut frontier_start = 0usize;
         while frontier_start < loaded.len() {
+            if options.cancellation.is_cancelled() {
+                return stop_cancelled(report, Phase::Parse, start);
+            }
             let frontier_end = loaded.len();
             let mut pending: Vec<PendingLoad> = Vec::new();
             for idx in frontier_start..frontier_end {
+                if options.cancellation.is_cancelled() {
+                    return stop_cancelled(report, Phase::Parse, start);
+                }
                 let raw_imports: Vec<(Vec<String>, String, Span)> = loaded[idx]
                     .ast
                     .items
@@ -1704,6 +1836,9 @@ impl CompilationSession {
                     for _ in 0..w {
                         scope.spawn(|| {
                             loop {
+                                if options.cancellation.is_cancelled() {
+                                    break;
+                                }
                                 let i = next.fetch_add(1, Ordering::Relaxed);
                                 if i >= n {
                                     break;
@@ -1716,11 +1851,18 @@ impl CompilationSession {
                         });
                     }
                 });
+                if options.cancellation.is_cancelled() {
+                    return stop_cancelled(report, Phase::Parse, start);
+                }
                 for slot in slots {
                     if let Some(res) = slot.into_inner().ok().flatten() {
                         read_results.push(res);
                     }
                 }
+            }
+
+            if options.cancellation.is_cancelled() {
+                return stop_cancelled(report, Phase::Parse, start);
             }
 
             let mut units: Vec<(String, ReadUnit)> = Vec::with_capacity(pending.len());
@@ -1768,6 +1910,9 @@ impl CompilationSession {
             // Phase B: parse all uncached source units (parallelized when batch is large).
             if parse_workers <= 1 || units.len() < 8 {
                 for (logical, ru) in units {
+                    if options.cancellation.is_cancelled() {
+                        return stop_cancelled(report, Phase::Parse, start);
+                    }
                     let mod_unit = ru.unit;
                     let mod_ast = match self.parse_cached(&mod_unit, options, &mut report, observer)
                     {
@@ -1825,6 +1970,9 @@ impl CompilationSession {
                         for _ in 0..w {
                             scope.spawn(|| {
                                 loop {
+                                    if options.cancellation.is_cancelled() {
+                                        break;
+                                    }
                                     let pos = next.fetch_add(1, Ordering::Relaxed);
                                     if pos >= m {
                                         break;
@@ -1840,6 +1988,9 @@ impl CompilationSession {
                             });
                         }
                     });
+                    if options.cancellation.is_cancelled() {
+                        return stop_cancelled(report, Phase::Parse, start);
+                    }
                     for (pos, slot) in slots.into_iter().enumerate() {
                         parsed_misses[pos] = slot.into_inner().ok().flatten();
                     }
@@ -1909,6 +2060,12 @@ impl CompilationSession {
                 .extend(probed_missing_paths.iter().cloned());
         }
 
+        if let Some(check_consistent) = consistency_check
+            && let Err(err) = check_consistent()
+        {
+            return stop_input_consistency(report, Phase::Parse, start, err);
+        }
+
         // Reject user declarations of reserved built-in type family `Option`.
         for m in &loaded {
             for item in &m.ast.items {
@@ -1957,6 +2114,9 @@ impl CompilationSession {
                 imports: imps.as_slice(),
             })
             .collect();
+        if options.cancellation.is_cancelled() {
+            return stop_cancelled(report, Phase::Ct, start);
+        }
         let mut ct_meter = zil_check::ct_original::CtVerificationMeter::new(
             options.limits.max_analysis_steps as u64,
         );
@@ -1972,6 +2132,9 @@ impl CompilationSession {
             report.diagnostics = ct_diags;
             report.seconds = start.elapsed().as_secs_f64();
             return FrontendResult::Stopped(report);
+        }
+        if options.cancellation.is_cancelled() {
+            return stop_cancelled(report, Phase::Ct, start);
         }
 
         let mod_fps: Vec<(&str, Fingerprint)> = loaded
@@ -2026,18 +2189,33 @@ impl CompilationSession {
             });
             let analysis_steps = options.limits.max_analysis_steps as u64;
             if let Some((cand_mod, cand_smap, cand_cert, cand_obs)) = candidate {
+                if options.cancellation.is_cancelled() {
+                    return stop_cancelled(report, Phase::Verify, start);
+                }
                 let fidelity_ok =
                     check_fidelity_with_modules(&cand_mod, &cand_smap, &ast_pairs).is_ok();
                 if fidelity_ok {
+                    if options.cancellation.is_cancelled() {
+                        return stop_cancelled(report, Phase::Verify, start);
+                    }
                     report.verification_attempts += 1;
-                    match check_module_shared(
+                    match check_module_shared_with_cancel(
                         cand_mod,
                         &cand_cert,
                         CheckBudget {
                             steps: analysis_steps,
                         },
+                        Some(&options.cancellation),
                     ) {
                         Ok(v) => {
+                            if options.cancellation.is_cancelled() {
+                                return stop_cancelled(report, Phase::Verify, start);
+                            }
+                            if let Some(check_consistent) = consistency_check
+                                && let Err(err) = check_consistent()
+                            {
+                                return stop_input_consistency(report, Phase::Verify, start, err);
+                            }
                             report.verification_runs += 1;
                             let fn_cnt = v.module().functions.len();
                             report.reused_typeck_fns = fn_cnt;
@@ -2099,7 +2277,20 @@ impl CompilationSession {
                             report.cache_hit = true;
                             verified_from_semantic_cache = Some((v, retained_smap));
                         }
-                        Err(_) => {
+                        Err(e) => {
+                            let (cat, diag) = classify_check_error(&e);
+                            if matches!(
+                                cat,
+                                ResultCategory::Cancelled
+                                    | ResultCategory::ResourceLimit
+                                    | ResultCategory::InfraError
+                            ) {
+                                report.phase = Phase::Verify;
+                                report.status = cat;
+                                report.diagnostics.push(diag);
+                                report.seconds = start.elapsed().as_secs_f64();
+                                return FrontendResult::Stopped(report);
+                            }
                             report.candidate_rejections += 1;
                             report.full_fallback_rebuilds += 1;
                             report.fallback_reason =
@@ -2222,6 +2413,9 @@ impl CompilationSession {
                 })
             };
 
+            if options.cancellation.is_cancelled() {
+                return stop_cancelled(report, Phase::Types, start);
+            }
             let typeck_limits = TypeckLimits {
                 instances: options.limits.max_functions,
                 ..TypeckLimits::default()
@@ -2245,7 +2439,7 @@ impl CompilationSession {
                         prev: base_obs.as_deref(),
                         suspend_summaries: curr_suspend_summaries.as_ref(),
                     });
-                    match zil_typeck::lower_program_with_observed(
+                    match zil_typeck::lower_program_with_observed_and_cancel(
                         &mod_inputs,
                         typeck_limits,
                         Some(&mut ct),
@@ -2256,12 +2450,26 @@ impl CompilationSession {
                             reusable_modules: &reusable,
                         }),
                         obs_ctx,
+                        Some(&options.cancellation),
                     ) {
                         Ok(l) => {
                             used_incremental = l.reused_fns > 0;
                             l
                         }
-                        Err(_) => {
+                        Err(diags) => {
+                            let cat = highest_category(&diags);
+                            if matches!(
+                                cat,
+                                ResultCategory::Cancelled
+                                    | ResultCategory::ResourceLimit
+                                    | ResultCategory::InfraError
+                            ) {
+                                report.phase = Phase::Types;
+                                report.status = cat;
+                                report.diagnostics = diags;
+                                report.seconds = start.elapsed().as_secs_f64();
+                                return FrontendResult::Stopped(report);
+                            }
                             // Fail-closed: run a fresh lowering for exact diagnostics.
                             // Only treat this as an incremental candidate rejection (and purge
                             // the baseline) when the fresh build succeeds; genuine user type
@@ -2273,12 +2481,13 @@ impl CompilationSession {
                                 prev: None,
                                 suspend_summaries: curr_suspend_summaries.as_ref(),
                             });
-                            match zil_typeck::lower_program_with_observed(
+                            match zil_typeck::lower_program_with_observed_and_cancel(
                                 &mod_inputs,
                                 typeck_limits,
                                 Some(&mut ct),
                                 None,
                                 fresh_obs_ctx,
+                                Some(&options.cancellation),
                             ) {
                                 Ok(l) => {
                                     report.candidate_rejections += 1;
@@ -2311,12 +2520,13 @@ impl CompilationSession {
                         prev: None,
                         suspend_summaries: curr_suspend_summaries.as_ref(),
                     });
-                    match zil_typeck::lower_program_with_observed(
+                    match zil_typeck::lower_program_with_observed_and_cancel(
                         &mod_inputs,
                         typeck_limits,
                         Some(&mut ct),
                         None,
                         fresh_obs_ctx,
+                        Some(&options.cancellation),
                     ) {
                         Ok(l) => l,
                         Err(diags) => {
@@ -2336,12 +2546,13 @@ impl CompilationSession {
                     prev: None,
                     suspend_summaries: curr_suspend_summaries.as_ref(),
                 });
-                match zil_typeck::lower_program_with_observed(
+                match zil_typeck::lower_program_with_observed_and_cancel(
                     &mod_inputs,
                     typeck_limits,
                     Some(&mut ct),
                     None,
                     fresh_obs_ctx,
+                    Some(&options.cancellation),
                 ) {
                     Ok(l) => l,
                     Err(diags) => {
@@ -2353,6 +2564,17 @@ impl CompilationSession {
                     }
                 }
             };
+
+            let types_ev = QueryEvent {
+                phase: Phase::Types,
+                disposition: QueryDisposition::Executed,
+            };
+            observer(&types_ev);
+            report.query_events.push(types_ev);
+
+            if options.cancellation.is_cancelled() {
+                return stop_cancelled(report, Phase::Types, start);
+            }
 
             if options.stop_after <= Stage::Types {
                 report.reused_typeck_fns = lowered.reused_fns;
@@ -2367,6 +2589,9 @@ impl CompilationSession {
                 check_fidelity_with_modules(&lowered.module, &lowered.source_map, &ast_pairs)
             {
                 if used_incremental {
+                    if options.cancellation.is_cancelled() {
+                        return stop_cancelled(report, Phase::Verify, start);
+                    }
                     // Fail-closed fallback: purge baseline and re-lower freshly.
                     used_incremental = false;
                     report.candidate_rejections += 1;
@@ -2385,12 +2610,13 @@ impl CompilationSession {
                         prev: None,
                         suspend_summaries: curr_suspend_summaries.as_ref(),
                     });
-                    lowered = match zil_typeck::lower_program_with_observed(
+                    lowered = match zil_typeck::lower_program_with_observed_and_cancel(
                         &mod_inputs,
                         typeck_limits,
                         Some(&mut ct),
                         None,
                         fresh_obs_ctx,
+                        Some(&options.cancellation),
                     ) {
                         Ok(l) => l,
                         Err(diags) => {
@@ -2401,6 +2627,9 @@ impl CompilationSession {
                             return FrontendResult::Stopped(report);
                         }
                     };
+                    if options.cancellation.is_cancelled() {
+                        return stop_cancelled(report, Phase::Verify, start);
+                    }
                     if let Err(e2) = check_fidelity_with_modules(
                         &lowered.module,
                         &lowered.source_map,
@@ -2443,7 +2672,11 @@ impl CompilationSession {
                 zil_solve::seed_certificate_cache(&prev.module, &prev.cert, &cert_cache);
             }
 
-            let solve_res = zil_solve::solve_module_with_prebuilt_and_cache(
+            if options.cancellation.is_cancelled() {
+                return stop_cancelled(report, Phase::Analyze, start);
+            }
+
+            let solve_res = zil_solve::solve_module_with_prebuilt_cache_and_cancel(
                 &lowered.module,
                 SolveBudget {
                     steps: analysis_steps,
@@ -2454,12 +2687,29 @@ impl CompilationSession {
                 } else {
                     None
                 },
+                Some(&options.cancellation),
             );
 
             let (mut cert, mut cert_hits) = match solve_res {
                 Ok(pair) => pair,
                 Err(e) => {
+                    let (cat, diag) = classify_solve_errors(&e);
+                    if matches!(
+                        cat,
+                        ResultCategory::Cancelled
+                            | ResultCategory::ResourceLimit
+                            | ResultCategory::InfraError
+                    ) {
+                        report.phase = Phase::Analyze;
+                        report.status = cat;
+                        report.diagnostics.push(diag);
+                        report.seconds = start.elapsed().as_secs_f64();
+                        return FrontendResult::Stopped(report);
+                    }
                     if used_incremental {
+                        if options.cancellation.is_cancelled() {
+                            return stop_cancelled(report, Phase::Analyze, start);
+                        }
                         used_incremental = false;
                         let fresh_obs_ctx = obs_enabled.then(|| zil_typeck::ObservedContext {
                             file_ids: &file_ids,
@@ -2468,33 +2718,45 @@ impl CompilationSession {
                             prev: None,
                             suspend_summaries: curr_suspend_summaries.as_ref(),
                         });
-                        lowered = match zil_typeck::lower_program_with_observed(
+                        lowered = match zil_typeck::lower_program_with_observed_and_cancel(
                             &mod_inputs,
                             typeck_limits,
                             Some(&mut ct),
                             None,
                             fresh_obs_ctx,
+                            Some(&options.cancellation),
                         ) {
                             Ok(l) => l,
                             Err(diags) => {
-                                // Incremental lowering succeeded yet fresh lowering errored:
-                                // purge the divergent baseline fail-closed.
-                                report.candidate_rejections += 1;
-                                report.full_fallback_rebuilds += 1;
-                                report.fallback_reason =
-                                    Some("incremental_diverged_typeck".to_string());
-                                self.purge_incremental_state(
-                                    None,
-                                    inc_scope_key,
-                                    options.semantic_cache.as_deref(),
-                                );
+                                let cat = highest_category(&diags);
+                                if !matches!(
+                                    cat,
+                                    ResultCategory::Cancelled
+                                        | ResultCategory::ResourceLimit
+                                        | ResultCategory::InfraError
+                                ) {
+                                    // Incremental lowering succeeded yet fresh lowering errored:
+                                    // purge the divergent baseline fail-closed.
+                                    report.candidate_rejections += 1;
+                                    report.full_fallback_rebuilds += 1;
+                                    report.fallback_reason =
+                                        Some("incremental_diverged_typeck".to_string());
+                                    self.purge_incremental_state(
+                                        None,
+                                        inc_scope_key,
+                                        options.semantic_cache.as_deref(),
+                                    );
+                                }
                                 report.phase = Phase::Types;
-                                report.status = highest_category(&diags);
+                                report.status = cat;
                                 report.diagnostics = diags;
                                 report.seconds = start.elapsed().as_secs_f64();
                                 return FrontendResult::Stopped(report);
                             }
                         };
+                        if options.cancellation.is_cancelled() {
+                            return stop_cancelled(report, Phase::Analyze, start);
+                        }
                         if let Err(ef) = check_fidelity_with_modules(
                             &lowered.module,
                             &lowered.source_map,
@@ -2523,13 +2785,16 @@ impl CompilationSession {
                             report.seconds = start.elapsed().as_secs_f64();
                             return FrontendResult::Stopped(report);
                         }
-                        match solve_module(
+                        match zil_solve::solve_module_with_prebuilt_cache_and_cancel(
                             &lowered.module,
                             SolveBudget {
                                 steps: analysis_steps,
                             },
+                            &[],
+                            None,
+                            Some(&options.cancellation),
                         ) {
-                            Ok(fresh_cert) => {
+                            Ok((fresh_cert, _)) => {
                                 // Fresh build solved cleanly while the incremental candidate failed:
                                 // purge the defective baseline and record the fallback.
                                 report.candidate_rejections += 1;
@@ -2544,34 +2809,36 @@ impl CompilationSession {
                                 (fresh_cert, 0)
                             }
                             Err(se) => {
-                                // Genuine safety rejection on the user's edited program; preserve
-                                // the previous verified baseline so fixing the error still reuses it.
+                                // Genuine safety rejection or limit/cancel on the user's edited
+                                // program; preserve the previous verified baseline.
+                                let (cat, diag) = classify_solve_errors(&se);
                                 report.phase = Phase::Analyze;
-                                report.status = ResultCategory::SafeReject;
-                                report.diagnostics.push(Diagnostic::error(
-                                    Phase::Analyze,
-                                    "E-SAFETY-SOLVE",
-                                    None,
-                                    format!("solver rejected: {se:?}"),
-                                ));
+                                report.status = cat;
+                                report.diagnostics.push(diag);
                                 report.seconds = start.elapsed().as_secs_f64();
                                 return FrontendResult::Stopped(report);
                             }
                         }
                     } else {
                         report.phase = Phase::Analyze;
-                        report.status = ResultCategory::SafeReject;
-                        report.diagnostics.push(Diagnostic::error(
-                            Phase::Analyze,
-                            "E-SAFETY-SOLVE",
-                            None,
-                            format!("solver rejected: {e:?}"),
-                        ));
+                        report.status = cat;
+                        report.diagnostics.push(diag);
                         report.seconds = start.elapsed().as_secs_f64();
                         return FrontendResult::Stopped(report);
                     }
                 }
             };
+
+            let analyze_ev = QueryEvent {
+                phase: Phase::Analyze,
+                disposition: QueryDisposition::Executed,
+            };
+            observer(&analyze_ev);
+            report.query_events.push(analyze_ev);
+
+            if options.cancellation.is_cancelled() {
+                return stop_cancelled(report, Phase::Analyze, start);
+            }
 
             if options.stop_after <= Stage::Analyze {
                 report.reused_typeck_fns = lowered.reused_fns;
@@ -2584,20 +2851,40 @@ impl CompilationSession {
             }
 
             let lowered_mod = Arc::new(lowered.module);
+            if options.cancellation.is_cancelled() {
+                return stop_cancelled(report, Phase::Verify, start);
+            }
             report.verification_attempts += 1;
-            let verified = match check_module_shared(
+            let verified = match check_module_shared_with_cancel(
                 Arc::clone(&lowered_mod),
                 &cert,
                 CheckBudget {
                     steps: analysis_steps,
                 },
+                Some(&options.cancellation),
             ) {
                 Ok(v) => {
                     report.verification_runs += 1;
                     v
                 }
                 Err(e) => {
+                    let (cat, diag) = classify_check_error(&e);
+                    if matches!(
+                        cat,
+                        ResultCategory::Cancelled
+                            | ResultCategory::ResourceLimit
+                            | ResultCategory::InfraError
+                    ) {
+                        report.phase = Phase::Verify;
+                        report.status = cat;
+                        report.diagnostics.push(diag);
+                        report.seconds = start.elapsed().as_secs_f64();
+                        return FrontendResult::Stopped(report);
+                    }
                     if cert_hits > 0 || used_incremental {
+                        if options.cancellation.is_cancelled() {
+                            return stop_cancelled(report, Phase::Verify, start);
+                        }
                         if let Ok(mut g) = self.fn_cert_cache.write() {
                             g.clear();
                         }
@@ -2609,33 +2896,45 @@ impl CompilationSession {
                                 prev: None,
                                 suspend_summaries: curr_suspend_summaries.as_ref(),
                             });
-                            let fresh = match zil_typeck::lower_program_with_observed(
+                            let fresh = match zil_typeck::lower_program_with_observed_and_cancel(
                                 &mod_inputs,
                                 typeck_limits,
                                 Some(&mut ct),
                                 None,
                                 fresh_obs_ctx,
+                                Some(&options.cancellation),
                             ) {
                                 Ok(l) => l,
                                 Err(diags) => {
-                                    // Incremental lowering + solve succeeded yet fresh lowering
-                                    // errored: purge the corrupted baseline fail-closed.
-                                    report.candidate_rejections += 1;
-                                    report.full_fallback_rebuilds += 1;
-                                    report.fallback_reason =
-                                        Some("incremental_diverged_typeck".to_string());
-                                    self.purge_incremental_state(
-                                        None,
-                                        inc_scope_key,
-                                        options.semantic_cache.as_deref(),
-                                    );
+                                    let cat = highest_category(&diags);
+                                    if !matches!(
+                                        cat,
+                                        ResultCategory::Cancelled
+                                            | ResultCategory::ResourceLimit
+                                            | ResultCategory::InfraError
+                                    ) {
+                                        // Incremental lowering + solve succeeded yet fresh lowering
+                                        // errored: purge the corrupted baseline fail-closed.
+                                        report.candidate_rejections += 1;
+                                        report.full_fallback_rebuilds += 1;
+                                        report.fallback_reason =
+                                            Some("incremental_diverged_typeck".to_string());
+                                        self.purge_incremental_state(
+                                            None,
+                                            inc_scope_key,
+                                            options.semantic_cache.as_deref(),
+                                        );
+                                    }
                                     report.phase = Phase::Types;
-                                    report.status = highest_category(&diags);
+                                    report.status = cat;
                                     report.diagnostics = diags;
                                     report.seconds = start.elapsed().as_secs_f64();
                                     return FrontendResult::Stopped(report);
                                 }
                             };
+                            if options.cancellation.is_cancelled() {
+                                return stop_cancelled(report, Phase::Verify, start);
+                            }
                             if let Err(ef) = check_fidelity_with_modules(
                                 &fresh.module,
                                 &fresh.source_map,
@@ -2677,21 +2976,28 @@ impl CompilationSession {
                             (Arc::clone(&lowered_mod), None)
                         };
                         cert_hits = 0;
-                        match solve_module(
+                        match zil_solve::solve_module_with_prebuilt_cache_and_cancel(
                             &fresh_mod,
                             SolveBudget {
                                 steps: analysis_steps,
                             },
+                            &[],
+                            None,
+                            Some(&options.cancellation),
                         ) {
-                            Ok(fresh_cert) => {
+                            Ok((fresh_cert, _)) => {
                                 cert = fresh_cert;
+                                if options.cancellation.is_cancelled() {
+                                    return stop_cancelled(report, Phase::Verify, start);
+                                }
                                 report.verification_attempts += 1;
-                                match check_module_shared(
+                                match check_module_shared_with_cancel(
                                     fresh_mod,
                                     &cert,
                                     CheckBudget {
                                         steps: analysis_steps,
                                     },
+                                    Some(&options.cancellation),
                                 ) {
                                     Ok(v) => {
                                         report.candidate_rejections += 1;
@@ -2723,64 +3029,68 @@ impl CompilationSession {
                                         v
                                     }
                                     Err(e2) => {
+                                        let (cat2, diag2) = classify_check_error(&e2);
                                         report.phase = Phase::Verify;
-                                        report.status = ResultCategory::SafeReject;
-                                        report.diagnostics.push(Diagnostic::error(
-                                            Phase::Verify,
-                                            "E-SAFETY-CHECK",
-                                            None,
-                                            format!("checker rejected: {e2:?}"),
-                                        ));
+                                        report.status = cat2;
+                                        report.diagnostics.push(diag2);
                                         report.seconds = start.elapsed().as_secs_f64();
                                         return FrontendResult::Stopped(report);
                                     }
                                 }
                             }
                             Err(se) => {
-                                // `solve_module_with_prebuilt_and_cache` succeeded earlier, yet
-                                // fresh `solve_module` rejected: a cached/prebuilt cert masked a
-                                // real safety error, so purge the defective baseline fail-closed.
-                                report.candidate_rejections += 1;
-                                if used_incremental {
-                                    report.full_fallback_rebuilds += 1;
-                                    report.fallback_reason = Some(
-                                        "incremental_forged_cert_masked_solver_error".to_string(),
-                                    );
-                                    self.purge_incremental_state(
-                                        None,
-                                        inc_scope_key,
-                                        options.semantic_cache.as_deref(),
-                                    );
-                                } else {
-                                    report.fallback_reason =
-                                        Some("cert_cache_masked_solver_error".to_string());
+                                let (cat2, diag2) = classify_solve_errors(&se);
+                                if !matches!(
+                                    cat2,
+                                    ResultCategory::Cancelled
+                                        | ResultCategory::ResourceLimit
+                                        | ResultCategory::InfraError
+                                ) {
+                                    // `solve_module_with_prebuilt_and_cache` succeeded earlier, yet
+                                    // fresh `solve_module` rejected: a cached/prebuilt cert masked a
+                                    // real safety error, so purge the defective baseline fail-closed.
+                                    report.candidate_rejections += 1;
+                                    if used_incremental {
+                                        report.full_fallback_rebuilds += 1;
+                                        report.fallback_reason = Some(
+                                            "incremental_forged_cert_masked_solver_error"
+                                                .to_string(),
+                                        );
+                                        self.purge_incremental_state(
+                                            None,
+                                            inc_scope_key,
+                                            options.semantic_cache.as_deref(),
+                                        );
+                                    } else {
+                                        report.fallback_reason =
+                                            Some("cert_cache_masked_solver_error".to_string());
+                                    }
                                 }
                                 report.phase = Phase::Analyze;
-                                report.status = ResultCategory::SafeReject;
-                                report.diagnostics.push(Diagnostic::error(
-                                    Phase::Analyze,
-                                    "E-SAFETY-SOLVE",
-                                    None,
-                                    format!("solver rejected: {se:?}"),
-                                ));
+                                report.status = cat2;
+                                report.diagnostics.push(diag2);
                                 report.seconds = start.elapsed().as_secs_f64();
                                 return FrontendResult::Stopped(report);
                             }
                         }
                     } else {
                         report.phase = Phase::Verify;
-                        report.status = ResultCategory::SafeReject;
-                        report.diagnostics.push(Diagnostic::error(
-                            Phase::Verify,
-                            "E-SAFETY-CHECK",
-                            None,
-                            format!("checker rejected: {e:?}"),
-                        ));
+                        report.status = cat;
+                        report.diagnostics.push(diag);
                         report.seconds = start.elapsed().as_secs_f64();
                         return FrontendResult::Stopped(report);
                     }
                 }
             };
+
+            if options.cancellation.is_cancelled() {
+                return stop_cancelled(report, Phase::Verify, start);
+            }
+            if let Some(check_consistent) = consistency_check
+                && let Err(err) = check_consistent()
+            {
+                return stop_input_consistency(report, Phase::Verify, start, err);
+            }
 
             report.reused_typeck_fns = lowered.reused_fns;
             report.total_typeck_fns = lowered.total_root_fns;
@@ -3207,8 +3517,123 @@ fn validate_project_std_modules(
     Ok(())
 }
 
+pub(crate) fn classify_solve_errors(
+    errors: &[zil_solve::SolveError],
+) -> (ResultCategory, Diagnostic) {
+    if errors
+        .iter()
+        .any(|e| matches!(e, zil_solve::SolveError::Cancelled))
+    {
+        return (
+            ResultCategory::Cancelled,
+            Diagnostic::new(
+                Phase::Analyze,
+                ResultCategory::Cancelled,
+                "E-CANCELLED",
+                "compilation cancelled during safety analysis",
+                None,
+            ),
+        );
+    }
+    if let Some(zil_solve::SolveError::ResourceLimit { function }) = errors
+        .iter()
+        .find(|e| matches!(e, zil_solve::SolveError::ResourceLimit { .. }))
+    {
+        return (
+            ResultCategory::ResourceLimit,
+            Diagnostic::limit(
+                Phase::Analyze,
+                format!("safety solver exhausted analysis step budget in {function:?}"),
+                None,
+            ),
+        );
+    }
+    (
+        ResultCategory::SafeReject,
+        Diagnostic::error(
+            Phase::Analyze,
+            "E-SAFETY-SOLVE",
+            None,
+            format!("solver rejected: {errors:?}"),
+        ),
+    )
+}
+
+pub(crate) fn classify_check_error(error: &zil_check::CheckError) -> (ResultCategory, Diagnostic) {
+    match error.kind {
+        zil_check::CheckErrorKind::Cancelled => (
+            ResultCategory::Cancelled,
+            Diagnostic::new(
+                Phase::Verify,
+                ResultCategory::Cancelled,
+                "E-CANCELLED",
+                "compilation cancelled during independent verification",
+                None,
+            ),
+        ),
+        zil_check::CheckErrorKind::ResourceLimit => (
+            ResultCategory::ResourceLimit,
+            Diagnostic::limit(
+                Phase::Verify,
+                format!(
+                    "independent verifier exhausted verification step budget in {:?}",
+                    error.function
+                ),
+                None,
+            ),
+        ),
+        _ => (
+            ResultCategory::SafeReject,
+            Diagnostic::error(
+                Phase::Verify,
+                "E-SAFETY-CHECK",
+                None,
+                format!("checker rejected: {error:?}"),
+            ),
+        ),
+    }
+}
+
+fn stop_cancelled(mut report: CompileReport, phase: Phase, start: Instant) -> FrontendResult {
+    report.phase = phase;
+    report.status = ResultCategory::Cancelled;
+    report.diagnostics.push(Diagnostic::new(
+        phase,
+        ResultCategory::Cancelled,
+        "E-CANCELLED",
+        "compilation cancelled",
+        None,
+    ));
+    report.seconds = start.elapsed().as_secs_f64();
+    FrontendResult::Stopped(report)
+}
+
+fn stop_input_consistency(
+    mut report: CompileReport,
+    phase: Phase,
+    start: Instant,
+    err: InputConsistencyError,
+) -> FrontendResult {
+    let diag = err.into_diagnostic();
+    report.phase = phase;
+    report.status = diag.category;
+    report.diagnostics = vec![diag];
+    report.seconds = start.elapsed().as_secs_f64();
+    FrontendResult::Stopped(report)
+}
+
 fn highest_category(diags: &[Diagnostic]) -> ResultCategory {
     if diags
+        .iter()
+        .any(|d| d.category == ResultCategory::Cancelled)
+    {
+        ResultCategory::Cancelled
+    } else if diags
+        .iter()
+        .any(|d| d.category == ResultCategory::InfraError)
+    {
+        ResultCategory::InfraError
+    } else if diags
         .iter()
         .any(|d| d.category == ResultCategory::ResourceLimit)
     {
@@ -3218,11 +3643,6 @@ fn highest_category(diags: &[Diagnostic]) -> ResultCategory {
         .any(|d| d.category == ResultCategory::Unsupported)
     {
         ResultCategory::Unsupported
-    } else if diags
-        .iter()
-        .any(|d| d.category == ResultCategory::Cancelled)
-    {
-        ResultCategory::Cancelled
     } else {
         ResultCategory::SafeReject
     }
