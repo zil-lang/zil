@@ -1580,3 +1580,205 @@ fn reused_fragments_enforce_exact_reachable_instance_budget() {
     );
     assert_eq!(chain_session.last_semantic_query_stats().verify_runs, 0);
 }
+
+#[test]
+fn scoped_domain_instance_budget_matches_mono_across_alias_compact_and_forwarding() {
+    let root = PathBuf::from("/virtual/domain_budget/main.zil");
+    let make_pair = |aliased: bool, compact: bool, indirect: bool| -> String {
+        let mut src = r#"struct Node { val: i64, }
+struct @Left { v: i64, }
+struct @Right { v: i64, }
+fn read<@a, @b>(x: Node@a, y: Node@b) -> i64 { x.val + y.val }
+pub fn main() -> i32 {
+    var left = Left { v: 0 };
+    var right = Right { v: 0 };
+    let x = Node { val: 4 }@left;
+    let y = Node { val: 5 }@right;
+    let a = read(x, y);
+    let b = read(x, y);
+    return (a + b) :> i32;
+}"#
+        .to_string();
+        if aliased {
+            src = src.replace("let b = read(x, y)", "let b = read(x, x)");
+        }
+        if compact {
+            src = src.replace("struct @Right {", "struct @Right: u32 {");
+        }
+        if indirect {
+            src = src
+                .replace(
+                    "fn read<",
+                    "fn inner<@p, @q>(x: Node@p, y: Node@q) -> i64 { x.val + y.val }\nfn read<",
+                )
+                .replace(
+                    "Node@b) -> i64 { x.val + y.val }",
+                    "Node@b) -> i64 { inner(x, y) }",
+                );
+        }
+        src
+    };
+
+    let scenarios = [
+        (
+            "distinct",
+            make_pair(false, false, false),
+            make_pair(false, false, false).replace("val: 4", "val: 1"),
+            2usize,
+        ),
+        (
+            "alias",
+            make_pair(false, false, false),
+            make_pair(true, false, false),
+            3usize,
+        ),
+        (
+            "compact_u32",
+            make_pair(false, false, false),
+            make_pair(false, true, false),
+            3usize,
+        ),
+        (
+            "forward_alias",
+            make_pair(false, false, true),
+            make_pair(true, false, true),
+            5usize,
+        ),
+    ];
+
+    for (label, before_src, after_src, expected_min_ok) in scenarios {
+        let v0 = OverlayInputView::memory_only(
+            1,
+            [(root.clone(), OverlayEntry::text(before_src, Some(1)))],
+        );
+        let v1 = OverlayInputView::memory_only(
+            2,
+            [(root.clone(), OverlayEntry::text(after_src, Some(2)))],
+        );
+        for limit in [expected_min_ok - 1, expected_min_ok] {
+            let mut opts = CompileOptions::default();
+            opts.limits.max_functions = limit;
+            let mut warm = CompilationSession::new();
+            let _ = warm.diagnose(&root, &v0, &opts);
+            let ref_diag = CompilationSession::new().diagnose(&root, &v1, &opts);
+            let expect_limit = limit < expected_min_ok;
+            assert_eq!(
+                ref_diag.outcome,
+                if expect_limit {
+                    DiagnosticOutcome::ResourceLimit
+                } else {
+                    DiagnosticOutcome::Success
+                },
+                "{label} limit={limit}: unexpected reference diagnose outcome"
+            );
+
+            let cold_fast = CompilationSession::new().semantic_query_snapshot(
+                &root,
+                &v1,
+                &SemanticQueryOptions::fast(opts.clone()),
+            );
+            let early_fast =
+                warm.semantic_query_snapshot(&root, &v1, &SemanticQueryOptions::fast(opts.clone()));
+            let repeat_fast =
+                warm.semantic_query_snapshot(&root, &v1, &SemanticQueryOptions::fast(opts.clone()));
+            let verified = CompilationSession::new().semantic_query_snapshot(
+                &root,
+                &v1,
+                &SemanticQueryOptions::verified(opts.clone()),
+            );
+            assert_eq!(warm.last_semantic_query_stats().verify_runs, 0);
+
+            if expect_limit {
+                for (tag, out) in [
+                    ("cold_fast", cold_fast),
+                    ("early_fast", early_fast),
+                    ("repeat_fast", repeat_fast),
+                    ("verified", verified),
+                ] {
+                    assert!(
+                        matches!(
+                            out,
+                            SemanticQueryOutcome::NonCommittable {
+                                outcome: DiagnosticOutcome::ResourceLimit,
+                                ..
+                            }
+                        ),
+                        "{label} limit={limit} {tag}: expected ResourceLimit, got {out:?}"
+                    );
+                }
+            } else {
+                for (tag, out) in [
+                    ("cold_fast", cold_fast),
+                    ("early_fast", early_fast),
+                    ("repeat_fast", repeat_fast),
+                ] {
+                    assert!(
+                        matches!(
+                            out,
+                            SemanticQueryOutcome::Ready { ref snapshot, .. }
+                                if snapshot.status == SemanticQueryStatus::TypedUnverified
+                        ),
+                        "{label} limit={limit} {tag}: expected TypedUnverified, got {out:?}"
+                    );
+                }
+                assert!(
+                    matches!(
+                        verified,
+                        SemanticQueryOutcome::Ready { snapshot, .. }
+                            if snapshot.status == SemanticQueryStatus::Verified
+                    ),
+                    "{label} limit={limit} verified: expected Verified"
+                );
+            }
+        }
+    }
+
+    // Scaled budget boundary (126 padding roots + read default + main + aliased read = 129).
+    let padding: String = (0..126)
+        .map(|i| format!("fn pad{i}() -> i32 {{ {i} }}\n"))
+        .collect();
+    let scaled_src = padding + &make_pair(true, false, false);
+    let v_scaled =
+        OverlayInputView::memory_only(1, [(root.clone(), OverlayEntry::text(scaled_src, Some(1)))]);
+    for (limit, expect_limit) in [(128usize, true), (129usize, false)] {
+        let mut opts = CompileOptions::default();
+        opts.limits.max_functions = limit;
+        let cold_fast = CompilationSession::new().semantic_query_snapshot(
+            &root,
+            &v_scaled,
+            &SemanticQueryOptions::fast(opts.clone()),
+        );
+        let cold_verified = CompilationSession::new().semantic_query_snapshot(
+            &root,
+            &v_scaled,
+            &SemanticQueryOptions::verified(opts),
+        );
+        if expect_limit {
+            assert!(matches!(
+                cold_fast,
+                SemanticQueryOutcome::NonCommittable {
+                    outcome: DiagnosticOutcome::ResourceLimit,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                cold_verified,
+                SemanticQueryOutcome::NonCommittable {
+                    outcome: DiagnosticOutcome::ResourceLimit,
+                    ..
+                }
+            ));
+        } else {
+            assert!(matches!(
+                cold_fast,
+                SemanticQueryOutcome::Ready { snapshot, .. }
+                    if snapshot.status == SemanticQueryStatus::TypedUnverified
+            ));
+            assert!(matches!(
+                cold_verified,
+                SemanticQueryOutcome::Ready { snapshot, .. }
+                    if snapshot.status == SemanticQueryStatus::Verified
+            ));
+        }
+    }
+}

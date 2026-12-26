@@ -22,8 +22,12 @@ use zil_base::{
 use zil_ir::body::{AdtKind, ClosureKind, FloatTy, IntTy, ScopeAddr, SyncCellKind};
 use zil_syntax::ast;
 
+use crate::build::{
+    MonoClosureKey, MonoFnKey, canonicalize_mono_closure_key, canonicalize_mono_fn_key,
+    close_ty_in_scope_ctx, resolve_call_scope_context,
+};
 use crate::items::{AdtDecl, FnDecl, ItemRef, Items, ModIdx};
-use crate::thir::{Expr, ExprKind, FnRef, LocalId, Pat, PatKind, Stmt, ThirFn};
+use crate::thir::{Expr, ExprKind, FnRef, LocalId, Pat, PatKind, ScopeTarget, Stmt, ThirFn};
 use crate::ty::{AdtRef, ClosureRef, OpaqueKind, ScopeAddrSpec, TraitRef, Ty, TyData, Types};
 use crate::{Limits, ModuleInput, infer, items, observed};
 
@@ -314,6 +318,13 @@ enum BudgetEdgeKind {
     FnCall {
         callee: FnRef,
         type_args: Vec<BudgetTy>,
+        /// Populated only when `callee` declares scope/region parameters (`region_params`),
+        /// preserving exact call-site domain addressing and aliasing provenance across
+        /// reused `FnSemanticFragment`s (E7.10).
+        arg_tys: Vec<BudgetTy>,
+        scope_addrs: Vec<BudgetScopeAddrSpec>,
+        scope_args: Vec<(u32, ScopeTarget)>,
+        scope_alias_unknown: Vec<u32>,
     },
     TraitCall {
         trait_ref: TraitRef,
@@ -957,8 +968,13 @@ pub fn build_semantic_index_with_prev_candidates(
         vec![None; collected.fns.len()];
     for (i, thir_opt) in thir_fns.iter().enumerate() {
         if let Some(thir) = thir_opt.as_deref() {
-            let (edges, complete) =
-                extract_budget_edges(&types, thir, collected.fns[i].ast.span, fn_had_error[i]);
+            let (edges, complete) = extract_budget_edges(
+                &collected,
+                &types,
+                thir,
+                collected.fns[i].ast.span,
+                fn_had_error[i],
+            );
             fresh_budget_edges[i] = Some((edges, complete));
         }
     }
@@ -1124,7 +1140,7 @@ pub(crate) fn build_semantic_index_from_parts<'a>(
         .enumerate()
         .map(|(i, thir_opt)| {
             thir_opt.as_deref().map(|thir| {
-                extract_budget_edges(types, thir, items.fns[i].ast.span, fn_had_error[i])
+                extract_budget_edges(items, types, thir, items.fns[i].ast.span, fn_had_error[i])
             })
         })
         .collect();
@@ -1619,6 +1635,7 @@ fn import_budget_ty(types: &mut Types, bty: &BudgetTy) -> Ty {
 }
 
 fn extract_budget_edges(
+    items: &Items<'_>,
     types: &Types,
     thir: &ThirFn,
     fn_span: Span,
@@ -1629,6 +1646,7 @@ fn extract_budget_edges(
     let mut visited_closures: HashSet<u32> = HashSet::new();
     let mut complete = !had_error;
     extract_budget_edges_expr(
+        items,
         types,
         thir,
         &thir.body,
@@ -1662,6 +1680,7 @@ fn push_budget_edge(
 
 #[allow(clippy::too_many_arguments)]
 fn extract_budget_edges_expr(
+    items: &Items<'_>,
     types: &Types,
     thir: &ThirFn,
     expr: &Expr,
@@ -1677,6 +1696,7 @@ fn extract_budget_edges_expr(
                 out: &mut Vec<BudgetEdge>,
                 complete: &mut bool| {
         extract_budget_edges_expr(
+            items,
             types,
             thir,
             e,
@@ -1691,21 +1711,54 @@ fn extract_budget_edges_expr(
         ExprKind::Call {
             callee,
             type_args,
+            scope_addrs,
+            scope_args,
+            scope_alias_unknown,
             args,
             ..
         } => {
             for a in args {
                 walk(a, visited_closures, dedup, out, complete);
             }
-            if let Some(bargs) = type_args
+            let callee_has_regions = items
+                .fns
+                .get(callee.0 as usize)
+                .is_some_and(|f| !f.region_params.is_empty());
+            let b_type_args = type_args
                 .iter()
                 .map(|&t| export_budget_ty(types, t, 0))
-                .collect::<Option<Vec<_>>>()
-            {
+                .collect::<Option<Vec<_>>>();
+            let b_arg_tys = if callee_has_regions {
+                args.iter()
+                    .map(|a| export_budget_ty(types, a.ty, 0))
+                    .collect::<Option<Vec<_>>>()
+            } else {
+                Some(Vec::new())
+            };
+            if let (Some(bargs), Some(arg_tys)) = (b_type_args, b_arg_tys) {
+                let (b_scope_addrs, b_scope_args, b_alias_unknown) = if callee_has_regions {
+                    (
+                        scope_addrs
+                            .iter()
+                            .map(|&s| export_scope_addr(types, s))
+                            .collect(),
+                        scope_args
+                            .iter()
+                            .map(|&(r, target, _)| (r, target))
+                            .collect(),
+                        scope_alias_unknown.clone(),
+                    )
+                } else {
+                    (Vec::new(), Vec::new(), Vec::new())
+                };
                 push_budget_edge(
                     BudgetEdgeKind::FnCall {
                         callee: *callee,
                         type_args: bargs,
+                        arg_tys,
+                        scope_addrs: b_scope_addrs,
+                        scope_args: b_scope_args,
+                        scope_alias_unknown: b_alias_unknown,
                     },
                     expr.span,
                     fn_span,
@@ -1726,6 +1779,10 @@ fn extract_budget_edges_expr(
                     BudgetEdgeKind::FnCall {
                         callee: *func,
                         type_args: bargs,
+                        arg_tys: Vec::new(),
+                        scope_addrs: Vec::new(),
+                        scope_args: Vec::new(),
+                        scope_alias_unknown: Vec::new(),
                     },
                     expr.span,
                     fn_span,
@@ -2027,16 +2084,28 @@ fn check_instance_budget(
     limits: Limits,
     cancel: Option<&CancellationToken>,
 ) -> Result<(), Vec<Diagnostic>> {
-    let mut seen_fns: HashSet<(FnRef, Vec<Ty>)> = HashSet::new();
-    let mut seen_closure_fns: HashSet<(FnRef, Vec<Ty>, u32)> = HashSet::new();
+    let mut seen_fns: HashSet<MonoFnKey> = HashSet::new();
+    let mut seen_closure_fns: HashSet<MonoClosureKey> = HashSet::new();
     let mut seen_dyn_slots: HashSet<(TraitRef, Vec<Ty>, Ty, u32)> = HashSet::new();
-    let mut queue: VecDeque<(FnRef, Vec<Ty>)> = VecDeque::new();
+    let mut queue: VecDeque<MonoFnKey> = VecDeque::new();
     let mut total_instances = 0usize;
 
     for (i, f) in items.fns.iter().enumerate() {
         if f.generics.is_empty() && !is_ct_flags[i] {
             let fref = FnRef(i as u32);
-            if seen_fns.insert((fref, Vec::new())) {
+            let root_key = canonicalize_mono_fn_key(
+                items,
+                types,
+                limits,
+                fref,
+                Vec::new(),
+                &[],
+                &[],
+                &[],
+                &[],
+                None,
+            );
+            if seen_fns.insert(root_key.clone()) {
                 total_instances += 1;
                 if total_instances > limits.instances {
                     return Err(vec![Diagnostic::limit(
@@ -2045,13 +2114,14 @@ fn check_instance_budget(
                         Some(f.ast.span),
                     )]);
                 }
-                queue.push_back((fref, Vec::new()));
+                queue.push_back(root_key);
             }
         }
     }
 
-    while let Some((fref, subst_args)) = queue.pop_front() {
+    while let Some(caller_key) = queue.pop_front() {
         check_cancel(cancel)?;
+        let fref = caller_key.fn_ref;
         let idx = fref.0 as usize;
         if idx >= items.fns.len() {
             continue;
@@ -2076,7 +2146,7 @@ fn check_instance_budget(
             let had_err = diags.len() > before;
             fn_had_error[idx] = had_err;
             if let Some(thir) = thir_fns[idx].as_deref() {
-                let (e, complete) = extract_budget_edges(types, thir, fn_span, had_err);
+                let (e, complete) = extract_budget_edges(items, types, thir, fn_span, had_err);
                 fresh_budget_edges[idx] = Some((Arc::clone(&e), complete));
                 e
             } else {
@@ -2088,20 +2158,99 @@ fn check_instance_budget(
             check_cancel(cancel)?;
             let span = edge.span_in(fn_span);
             match &edge.kind {
-                BudgetEdgeKind::FnCall { callee, type_args } => {
+                BudgetEdgeKind::FnCall {
+                    callee,
+                    type_args,
+                    arg_tys,
+                    scope_addrs,
+                    scope_args,
+                    scope_alias_unknown,
+                } => {
                     if (callee.0 as usize) >= items.fns.len() {
                         continue;
                     }
-                    let raw_args: Vec<Ty> = type_args
+                    let closed_type_args: Vec<Ty> = type_args
                         .iter()
-                        .map(|a| import_budget_ty(types, a))
+                        .map(|a| {
+                            let imp = import_budget_ty(types, a);
+                            close_ty_in_scope_ctx(
+                                items,
+                                types,
+                                imp,
+                                fref,
+                                &caller_key.args,
+                                &caller_key.scope_addrs,
+                                &caller_key.scope_eq,
+                            )
+                        })
                         .collect();
-                    record_budget_fn(
-                        items,
-                        types,
-                        *callee,
-                        &raw_args,
-                        &subst_args,
+                    if closed_type_args
+                        .iter()
+                        .any(|&t| ty_is_open_or_err(types, t, 0))
+                    {
+                        continue;
+                    }
+                    let callee_has_regions = !items.func(*callee).region_params.is_empty();
+                    let key = if callee_has_regions {
+                        let closed_arg_tys: Vec<Ty> = arg_tys
+                            .iter()
+                            .map(|a| {
+                                let imp = import_budget_ty(types, a);
+                                close_ty_in_scope_ctx(
+                                    items,
+                                    types,
+                                    imp,
+                                    fref,
+                                    &caller_key.args,
+                                    &caller_key.scope_addrs,
+                                    &caller_key.scope_eq,
+                                )
+                            })
+                            .collect();
+                        let call_addr_specs: Vec<ScopeAddrSpec> =
+                            scope_addrs.iter().map(|&s| import_scope_addr(s)).collect();
+                        let resolved = resolve_call_scope_context(
+                            items,
+                            types,
+                            limits,
+                            fref,
+                            &caller_key.scope_addrs,
+                            &caller_key.scope_eq,
+                            *callee,
+                            &closed_type_args,
+                            &closed_arg_tys,
+                            &call_addr_specs,
+                            scope_args,
+                            scope_alias_unknown,
+                        );
+                        canonicalize_mono_fn_key(
+                            items,
+                            types,
+                            limits,
+                            *callee,
+                            closed_type_args,
+                            &resolved.closed_scope_addrs,
+                            &resolved.callee_scope_eq,
+                            &caller_key.scope_eq,
+                            &resolved.seeded_region_map,
+                            resolved.unshared_tag,
+                        )
+                    } else {
+                        canonicalize_mono_fn_key(
+                            items,
+                            types,
+                            limits,
+                            *callee,
+                            closed_type_args,
+                            &[],
+                            &[],
+                            &caller_key.scope_eq,
+                            &[],
+                            None,
+                        )
+                    };
+                    record_budget_key(
+                        key,
                         limits,
                         span,
                         &mut seen_fns,
@@ -2117,14 +2266,15 @@ fn check_instance_budget(
                     method,
                 } => {
                     let imported_self = import_budget_ty(types, self_ty);
-                    let closed_self = {
-                        let s = if subst_args.is_empty() {
-                            imported_self
-                        } else {
-                            types.subst(imported_self, &subst_args)
-                        };
-                        items.normalize_ty(s, types)
-                    };
+                    let closed_self = close_ty_in_scope_ctx(
+                        items,
+                        types,
+                        imported_self,
+                        fref,
+                        &caller_key.args,
+                        &caller_key.scope_addrs,
+                        &caller_key.scope_eq,
+                    );
                     if ty_is_open_or_err(types, closed_self, 0) {
                         continue;
                     }
@@ -2132,24 +2282,30 @@ fn check_instance_budget(
                         .iter()
                         .map(|t| {
                             let imp = import_budget_ty(types, t);
-                            let s = if subst_args.is_empty() {
-                                imp
-                            } else {
-                                types.subst(imp, &subst_args)
-                            };
-                            items.normalize_ty(s, types)
+                            close_ty_in_scope_ctx(
+                                items,
+                                types,
+                                imp,
+                                fref,
+                                &caller_key.args,
+                                &caller_key.scope_addrs,
+                                &caller_key.scope_eq,
+                            )
                         })
                         .collect();
                     let closed_margs: Vec<Ty> = method_args
                         .iter()
                         .map(|t| {
                             let imp = import_budget_ty(types, t);
-                            let s = if subst_args.is_empty() {
-                                imp
-                            } else {
-                                types.subst(imp, &subst_args)
-                            };
-                            items.normalize_ty(s, types)
+                            close_ty_in_scope_ctx(
+                                items,
+                                types,
+                                imp,
+                                fref,
+                                &caller_key.args,
+                                &caller_key.scope_addrs,
+                                &caller_key.scope_eq,
+                            )
                         })
                         .collect();
                     for imp in &items.trait_impls {
@@ -2172,12 +2328,23 @@ fn check_instance_budget(
                         }
                         if let Some((_, fn_ref)) = imp.methods.iter().find(|(n, _)| n == method) {
                             impl_args.extend(closed_margs);
-                            record_budget_fn(
+                            if impl_args.iter().any(|&t| ty_is_open_or_err(types, t, 0)) {
+                                break;
+                            }
+                            let key = canonicalize_mono_fn_key(
                                 items,
                                 types,
+                                limits,
                                 *fn_ref,
-                                &impl_args,
+                                impl_args,
                                 &[],
+                                &[],
+                                &caller_key.scope_eq,
+                                &[],
+                                None,
+                            );
+                            record_budget_key(
+                                key,
                                 limits,
                                 span,
                                 &mut seen_fns,
@@ -2189,18 +2356,17 @@ fn check_instance_budget(
                     }
                 }
                 BudgetEdgeKind::ClosureFnRef { closure_id } => {
-                    let owner_region_count = items.func(fref).region_params.len() as u32;
-                    let canon_subst = if limits.share_generics && !subst_args.is_empty() {
-                        types.canonicalize_regions_for_sharing(
-                            &subst_args,
-                            owner_region_count,
-                            &[],
-                            &[],
-                        )
-                    } else {
-                        subst_args.clone()
-                    };
-                    if seen_closure_fns.insert((fref, canon_subst, *closure_id)) {
+                    let key = canonicalize_mono_closure_key(
+                        items,
+                        types,
+                        limits,
+                        fref,
+                        caller_key.args.clone(),
+                        &caller_key.scope_addrs,
+                        &caller_key.scope_eq,
+                        ClosureRef(*closure_id),
+                    );
+                    if seen_closure_fns.insert(key) {
                         total_instances += 1;
                         if total_instances > limits.instances {
                             return Err(vec![Diagnostic::limit(
@@ -2216,23 +2382,25 @@ fn check_instance_budget(
                     dyn_ty,
                 } => {
                     let imp_concrete = import_budget_ty(types, concrete_ty);
-                    let closed_concrete = {
-                        let s = if subst_args.is_empty() {
-                            imp_concrete
-                        } else {
-                            types.subst(imp_concrete, &subst_args)
-                        };
-                        items.normalize_ty(s, types)
-                    };
+                    let closed_concrete = close_ty_in_scope_ctx(
+                        items,
+                        types,
+                        imp_concrete,
+                        fref,
+                        &caller_key.args,
+                        &caller_key.scope_addrs,
+                        &caller_key.scope_eq,
+                    );
                     let imp_dyn = import_budget_ty(types, dyn_ty);
-                    let closed_dyn = {
-                        let s = if subst_args.is_empty() {
-                            imp_dyn
-                        } else {
-                            types.subst(imp_dyn, &subst_args)
-                        };
-                        items.normalize_ty(s, types)
-                    };
+                    let closed_dyn = close_ty_in_scope_ctx(
+                        items,
+                        types,
+                        imp_dyn,
+                        fref,
+                        &caller_key.args,
+                        &caller_key.scope_addrs,
+                        &caller_key.scope_eq,
+                    );
                     if ty_is_open_or_err(types, closed_concrete, 0)
                         || ty_is_open_or_err(types, closed_dyn, 0)
                     {
@@ -2305,20 +2473,20 @@ fn check_instance_budget(
                                     )]);
                                 }
                                 // Enqueue method body so callees inside the vtable method are counted.
-                                let decl_region_count =
-                                    items.func(*fn_ref).region_params.len() as u32;
-                                let body_args = if limits.share_generics && !impl_args.is_empty() {
-                                    types.canonicalize_regions_for_sharing(
-                                        &impl_args,
-                                        decl_region_count,
-                                        &[],
-                                        &[],
-                                    )
-                                } else {
-                                    impl_args.clone()
-                                };
-                                if seen_fns.insert((*fn_ref, body_args.clone())) {
-                                    queue.push_back((*fn_ref, body_args));
+                                let body_key = canonicalize_mono_fn_key(
+                                    items,
+                                    types,
+                                    limits,
+                                    *fn_ref,
+                                    impl_args.clone(),
+                                    &[],
+                                    &[],
+                                    &[],
+                                    &[],
+                                    None,
+                                );
+                                if seen_fns.insert(body_key.clone()) {
+                                    queue.push_back(body_key);
                                 }
                             }
                         }
@@ -2332,38 +2500,15 @@ fn check_instance_budget(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_budget_fn(
-    items: &Items<'_>,
-    types: &mut Types,
-    callee: FnRef,
-    raw_args: &[Ty],
-    caller_subst: &[Ty],
+fn record_budget_key(
+    key: MonoFnKey,
     limits: Limits,
     span: Span,
-    seen_fns: &mut HashSet<(FnRef, Vec<Ty>)>,
-    queue: &mut VecDeque<(FnRef, Vec<Ty>)>,
+    seen_fns: &mut HashSet<MonoFnKey>,
+    queue: &mut VecDeque<MonoFnKey>,
     total_instances: &mut usize,
 ) -> Result<(), Vec<Diagnostic>> {
-    let mut inst_args: Vec<Ty> = raw_args
-        .iter()
-        .map(|&t| {
-            let s = if caller_subst.is_empty() {
-                t
-            } else {
-                types.subst(t, caller_subst)
-            };
-            items.normalize_ty(s, types)
-        })
-        .collect();
-    if inst_args.iter().any(|&t| ty_is_open_or_err(types, t, 0)) {
-        return Ok(());
-    }
-    let decl_region_count = items.func(callee).region_params.len() as u32;
-    if limits.share_generics && !inst_args.is_empty() {
-        inst_args = types.canonicalize_regions_for_sharing(&inst_args, decl_region_count, &[], &[]);
-    }
-    if seen_fns.insert((callee, inst_args.clone())) {
+    if seen_fns.insert(key.clone()) {
         *total_instances += 1;
         if *total_instances > limits.instances {
             return Err(vec![Diagnostic::limit(
@@ -2372,7 +2517,7 @@ fn record_budget_fn(
                 Some(span),
             )]);
         }
-        queue.push_back((callee, inst_args));
+        queue.push_back(key);
     }
     Ok(())
 }
