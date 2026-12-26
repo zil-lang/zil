@@ -15,6 +15,7 @@ mod project_manifest;
 pub mod prove;
 mod safety_diag;
 mod semantic_cache;
+pub mod semantic_query;
 mod verified_program;
 
 pub use body_pipeline::{BodyCompileError, build_body_source_native, verify_body_program};
@@ -29,6 +30,11 @@ pub use project_manifest::ProjectManifest;
 pub use prove::{
     ProveCliOptions, ProveReport, prove_path, prove_source, prove_verified,
     prove_verified_with_cache,
+};
+pub use semantic_query::{
+    DefinitionResult, GenericInstantiation, HoverResult, SemanticQueryOptions,
+    SemanticQueryOutcome, SemanticQuerySnapshot, SemanticQueryStats, SemanticQueryStatus,
+    SessionFrontendStats, SymbolId, SymbolKind, SymbolLocation, SymbolRecord, TypeQueryResult,
 };
 pub use verified_program::{
     ContextKey, DeploymentResult, FrontendResult, SourceModuleSnapshot, SourceSnapshot,
@@ -63,7 +69,7 @@ use zil_check::{
     check_module_shared_with_cancel,
 };
 use zil_solve::{Budget as SolveBudget, CertCacheKey};
-use zil_syntax::parse_with_limits;
+use zil_syntax::{SyntaxNameSpans, parse_with_limits, parse_with_limits_and_name_spans};
 use zil_typeck::{Limits as TypeckLimits, ModuleInput};
 
 #[allow(dead_code)]
@@ -522,6 +528,7 @@ struct SemanticSnapshot {
     source_map: Arc<zil_ir::body::SourceMap>,
     cert: Arc<zil_ir::body::Certificate>,
     observed_baseline: Option<Arc<zil_typeck::ObservedBaseline>>,
+    semantic_index: Option<Arc<zil_typeck::semantic_index::SemanticIndex>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -549,7 +556,17 @@ impl ParseCacheKey {
     }
 }
 
-type ParseCacheEntry = Result<(Arc<zil_syntax::ast::Module>, Vec<Diagnostic>), Vec<Diagnostic>>;
+type ParseCacheEntry = Result<
+    (
+        Arc<zil_syntax::ast::Module>,
+        Vec<Diagnostic>,
+        Option<Arc<SyntaxNameSpans>>,
+    ),
+    Vec<Diagnostic>,
+>;
+
+type ParsedWithSpans =
+    Result<(Arc<zil_syntax::ast::Module>, Arc<SyntaxNameSpans>, bool), (Vec<Diagnostic>, bool)>;
 
 /// Bounded in-memory session caching parse snapshots (keyed by source content,
 /// `FileId`, `ModuleId`, and all parser limits) and trusted-local semantic /
@@ -569,6 +586,17 @@ pub struct CompilationSession {
     /// ordinary `compile_*` / `check` / `build` / `prepare_verified*` calls.
     #[cfg(feature = "formal")]
     proof_cache: Arc<zil_prove::SessionProofCache>,
+    /// Opt-in E7 semantic query snapshot cache; NEVER allocated or touched by
+    /// ordinary `compile_*`, `check`, `build`, or `prove` calls.
+    semantic_query_cache: VecDeque<semantic_query::CachedSemanticQuery>,
+    /// E7.5 execution counters for the most recent `semantic_query_snapshot` call.
+    last_semantic_query_stats: semantic_query::SemanticQueryStats,
+    /// E7.5 cumulative counters across all `semantic_query_snapshot` calls in this session.
+    semantic_query_totals: semantic_query::SemanticQueryStats,
+    /// E7.6 truthful frontend counters for the most recent `diagnose` or `semantic_query_snapshot`.
+    last_frontend_stats: semantic_query::SessionFrontendStats,
+    /// E7.6 cumulative frontend counters across this session.
+    session_frontend_totals: semantic_query::SessionFrontendStats,
 }
 
 impl Default for CompilationSession {
@@ -594,6 +622,11 @@ impl CompilationSession {
             last_published_baseline: None,
             #[cfg(feature = "formal")]
             proof_cache: Arc::new(zil_prove::SessionProofCache::new()),
+            semantic_query_cache: VecDeque::new(),
+            last_semantic_query_stats: semantic_query::SemanticQueryStats::default(),
+            semantic_query_totals: semantic_query::SemanticQueryStats::default(),
+            last_frontend_stats: semantic_query::SessionFrontendStats::default(),
+            session_frontend_totals: semantic_query::SessionFrontendStats::default(),
         }
     }
 
@@ -611,6 +644,11 @@ impl CompilationSession {
             last_published_baseline: None,
             #[cfg(feature = "formal")]
             proof_cache: Arc::new(zil_prove::SessionProofCache::new()),
+            semantic_query_cache: VecDeque::new(),
+            last_semantic_query_stats: semantic_query::SemanticQueryStats::default(),
+            semantic_query_totals: semantic_query::SemanticQueryStats::default(),
+            last_frontend_stats: semantic_query::SessionFrontendStats::default(),
+            session_frontend_totals: semantic_query::SessionFrontendStats::default(),
         }
     }
 
@@ -652,6 +690,7 @@ impl CompilationSession {
         self.parse_cache.clear();
         self.parse_order.clear();
         self.semantic_snapshots.clear();
+        self.semantic_query_cache.clear();
         self.module_export_fp_cache.clear();
         self.reset_observed_graph();
         #[cfg(feature = "formal")]
@@ -895,6 +934,7 @@ impl CompilationSession {
         source_map: Arc<zil_ir::body::SourceMap>,
         cert: Arc<zil_ir::body::Certificate>,
         observed_baseline: Option<Arc<zil_typeck::ObservedBaseline>>,
+        semantic_index: Option<Arc<zil_typeck::semantic_index::SemanticIndex>>,
     ) {
         self.semantic_snapshots.retain(|s| s.key != key);
         while self.semantic_snapshots.len() >= 4 {
@@ -908,6 +948,7 @@ impl CompilationSession {
             source_map,
             cert,
             observed_baseline,
+            semantic_index,
         });
     }
 
@@ -1058,7 +1099,7 @@ impl CompilationSession {
         } else {
             let raw = parse_with_limits(source, &options.limits);
             let warnings = raw.warnings.clone();
-            let parsed = raw.into_result().map(|m| (Arc::new(m), warnings));
+            let parsed = raw.into_result().map(|m| (Arc::new(m), warnings, None));
             let ev = QueryEvent {
                 phase: Phase::Parse,
                 disposition: QueryDisposition::Executed,
@@ -1071,11 +1112,80 @@ impl CompilationSession {
             parsed
         };
         match entry {
-            Ok((m, warnings)) => {
+            Ok((m, warnings, _)) => {
                 report.warnings.extend(warnings);
                 Ok(m)
             }
             Err(diags) => Err(diags),
+        }
+    }
+
+    /// Opt-in cached parse that also preserves parser-emitted [`SyntaxNameSpans`]
+    /// (E7.3/E7.4). Returns `Ok((ast, name_spans, executed_fresh_parse))` or
+    /// `Err((diagnostics, executed_fresh_parse))`. Ordinary CLI compilation uses
+    /// [`Self::parse_cached`] and never allocates `SyntaxNameSpans`.
+    pub(crate) fn parse_cached_with_spans(
+        &mut self,
+        source: &SourceUnit,
+        options: &CompileOptions,
+        report: &mut CompileReport,
+        observer: &mut dyn FnMut(&QueryEvent),
+    ) -> ParsedWithSpans {
+        let cache_key = ParseCacheKey::from_source(source, &options.limits);
+        if let Some(cached) = self.parse_cache.get(&cache_key).cloned() {
+            match cached {
+                Ok((m, warnings, Some(spans))) => {
+                    let ev = QueryEvent {
+                        phase: Phase::Parse,
+                        disposition: QueryDisposition::Reused,
+                    };
+                    observer(&ev);
+                    report.query_events.push(ev);
+                    report.cache_hit = true;
+                    report.warnings.extend(warnings);
+                    return Ok((m, spans, false));
+                }
+                Err(diags) => {
+                    let ev = QueryEvent {
+                        phase: Phase::Parse,
+                        disposition: QueryDisposition::Reused,
+                    };
+                    observer(&ev);
+                    report.query_events.push(ev);
+                    report.cache_hit = true;
+                    return Err((diags, false));
+                }
+                Ok((_, _, None)) => {
+                    // Cached entry came from an ordinary compile without name spans;
+                    // upgrade it with exact parser token spans once.
+                }
+            }
+        }
+        let (raw, spans) = parse_with_limits_and_name_spans(source, &options.limits);
+        let warnings = raw.warnings.clone();
+        let spans_arc = Arc::new(spans);
+        let parsed = raw
+            .into_result()
+            .map(|m| (Arc::new(m), warnings, Some(Arc::clone(&spans_arc))));
+        let ev = QueryEvent {
+            phase: Phase::Parse,
+            disposition: QueryDisposition::Executed,
+        };
+        observer(&ev);
+        report.query_events.push(ev);
+        if self.capacity > 0 {
+            self.insert_parse_cache(cache_key, parsed.clone());
+        }
+        match parsed {
+            Ok((m, warnings, Some(spans))) => {
+                report.warnings.extend(warnings);
+                Ok((m, spans, true))
+            }
+            Ok((m, warnings, None)) => {
+                report.warnings.extend(warnings);
+                Ok((m, spans_arc, true))
+            }
+            Err(diags) => Err((diags, true)),
         }
     }
 
@@ -1414,8 +1524,18 @@ impl CompilationSession {
             // Preserve non-drift infrastructure errors (such as transient I/O failures)
             // directly as NonCommittable InternalError without pointless retries.
             if report.status != ResultCategory::InfraError {
-                match recorded.verify_consistent() {
-                    Ok(()) => {}
+                match recorded.verify_consistent_with_cancel(Some(&diag_opts.cancellation)) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let diag = Diagnostic::new(
+                            report.phase,
+                            ResultCategory::Cancelled,
+                            "E-CANCELLED",
+                            "compilation cancelled",
+                            None,
+                        );
+                        return make_non_committable(canon_entry, meta, diag, telemetry.elapsed());
+                    }
                     Err(InputConsistencyError::Drift(_)) if attempt < MAX_DRIFT_RETRIES => {
                         continue;
                     }
@@ -1428,6 +1548,16 @@ impl CompilationSession {
                         );
                     }
                 }
+            }
+            if diag_opts.cancellation.is_cancelled() {
+                let diag = Diagnostic::new(
+                    report.phase,
+                    ResultCategory::Cancelled,
+                    "E-CANCELLED",
+                    "compilation cancelled",
+                    None,
+                );
+                return make_non_committable(canon_entry, meta, diag, telemetry.elapsed());
             }
 
             let counts = telemetry.elapsed();
@@ -1444,6 +1574,28 @@ impl CompilationSession {
                 &meta.sources,
                 &meta.probed_missing_paths,
             );
+            if outcome == DiagnosticOutcome::ResourceLimit {
+                self.evict_semantic_query_for_entry(&canon_entry, &diag_opts);
+            }
+            meta.frontend_stats.verify_runs += report.verification_runs;
+            self.last_frontend_stats = meta.frontend_stats;
+            self.session_frontend_totals.add_assign(meta.frontend_stats);
+            if coverage != DiagnosticCoverage::NonCommittable
+                && let Some(captured_index) = meta.captured_semantic_index.take()
+            {
+                self.seed_semantic_query_from_diagnose(
+                    &canon_entry,
+                    revision,
+                    snapshot_fingerprint,
+                    &diag_opts,
+                    recorded.observations(),
+                    &meta.sources,
+                    &meta.probed_missing_paths,
+                    outcome,
+                    &report.diagnostics,
+                    captured_index,
+                );
+            }
             return DiagnosticReport {
                 entry: canon_entry,
                 revision,
@@ -1570,14 +1722,53 @@ impl CompilationSession {
             return FrontendResult::Stopped(report);
         }
 
-        let entry_ast = match self.parse_cached(source, options, &mut report, observer) {
-            Ok(ast) => ast,
-            Err(diags) => {
-                report.phase = Phase::Parse;
-                report.status = highest_category(&diags);
-                report.diagnostics = diags;
-                report.seconds = start.elapsed().as_secs_f64();
-                return FrontendResult::Stopped(report);
+        let want_name_spans = meta.is_some() && self.capacity > 0;
+        let (entry_ast, entry_name_spans) = if want_name_spans {
+            match self.parse_cached_with_spans(source, options, &mut report, observer) {
+                Ok((ast, spans, executed)) => {
+                    if executed && let Some(m) = meta.as_deref_mut() {
+                        m.frontend_stats.parse_name_span_runs += 1;
+                    }
+                    (ast, Some(spans))
+                }
+                Err((diags, executed)) => {
+                    if executed && let Some(m) = meta.as_deref_mut() {
+                        m.frontend_stats.parse_name_span_runs += 1;
+                    }
+                    report.phase = Phase::Parse;
+                    report.status = highest_category(&diags);
+                    report.diagnostics = diags;
+                    report.seconds = start.elapsed().as_secs_f64();
+                    return FrontendResult::Stopped(report);
+                }
+            }
+        } else {
+            let events_before = report.query_events.len();
+            match self.parse_cached(source, options, &mut report, observer) {
+                Ok(ast) => {
+                    if let Some(m) = meta.as_deref_mut()
+                        && report.query_events[events_before..]
+                            .iter()
+                            .any(|e| e.disposition == QueryDisposition::Executed)
+                    {
+                        m.frontend_stats.parse_plain_runs += 1;
+                    }
+                    (ast, None)
+                }
+                Err(diags) => {
+                    if let Some(m) = meta.as_deref_mut()
+                        && report.query_events[events_before..]
+                            .iter()
+                            .any(|e| e.disposition == QueryDisposition::Executed)
+                    {
+                        m.frontend_stats.parse_plain_runs += 1;
+                    }
+                    report.phase = Phase::Parse;
+                    report.status = highest_category(&diags);
+                    report.diagnostics = diags;
+                    report.seconds = start.elapsed().as_secs_f64();
+                    return FrontendResult::Stopped(report);
+                }
             }
         };
 
@@ -1599,6 +1790,7 @@ impl CompilationSession {
             fingerprint: Fingerprint,
             text: String,
             ast: Arc<zil_syntax::ast::Module>,
+            name_spans: Option<Arc<SyntaxNameSpans>>,
             imports: Vec<(String, zil_check::ct_original::CtOriginalImportTarget)>,
         }
         let mut probed_missing_paths: BTreeSet<PathBuf> = BTreeSet::new();
@@ -1611,6 +1803,7 @@ impl CompilationSession {
             fingerprint: source.fingerprint(),
             text: source.text.clone(),
             ast: entry_ast,
+            name_spans: entry_name_spans,
             imports: Vec::new(),
         }];
         let mut by_logical: HashMap<String, ModuleId> = HashMap::new();
@@ -1684,70 +1877,34 @@ impl CompilationSession {
                         continue;
                     }
                     let next_id = (loaded.len() + pending.len()) as u32;
-                    let pending_src = if imp_path.first().map(String::as_str) == Some("std") {
-                        if let Some((virtual_path, text)) =
-                            embedded_std_source(&imp_path[1..], &options.target)
-                        {
-                            if text.len() > options.limits.max_source_bytes {
-                                report.phase = Phase::Parse;
-                                report.status = ResultCategory::ResourceLimit;
-                                report.diagnostics = vec![Diagnostic::limit(
-                                    Phase::Parse,
-                                    "source exceeds max_source_bytes limit",
-                                    None,
-                                )];
-                                report.seconds = start.elapsed().as_secs_f64();
-                                return FrontendResult::Stopped(report);
-                            }
-                            PendingSource::Embedded(SourceUnit::new(
-                                FileId(next_id),
-                                ModuleId(next_id),
-                                virtual_path,
-                                text.to_string(),
-                            ))
-                        } else {
-                            // Leave unresolved for typeck to report a clean E-NAME-UNRESOLVED.
-                            continue;
+                    let resolved = match resolve_import_target(
+                        &imp_path,
+                        imp_span,
+                        FileId(next_id),
+                        ModuleId(next_id),
+                        loaded[idx].fs_path.as_deref(),
+                        search_root,
+                        options,
+                        input,
+                        &mut probed_missing_paths,
+                    ) {
+                        Ok(Some(r)) => r,
+                        Ok(None) => continue,
+                        Err(diag) => {
+                            report.phase = diag.phase;
+                            report.status = diag.category;
+                            report.diagnostics = vec![diag];
+                            report.seconds = start.elapsed().as_secs_f64();
+                            return FrontendResult::Stopped(report);
                         }
-                    } else if let Some(project) = options.project.as_deref()
-                        && let Some(importer_path) = loaded[idx].fs_path.as_deref()
-                    {
-                        let Some(mod_file) = project
-                            .resolve_with_input(
-                                importer_path,
-                                &imp_path,
-                                imp_span,
-                                input,
-                                &mut probed_missing_paths,
-                            )
-                            .ok()
-                        else {
-                            continue;
-                        };
-                        PendingSource::File {
-                            path: mod_file,
+                    };
+                    let pending_src = match resolved {
+                        ResolvedImportSource::Embedded(unit) => PendingSource::Embedded(unit),
+                        ResolvedImportSource::File(path) => PendingSource::File {
+                            path,
                             file_id: FileId(next_id),
                             module_id: ModuleId(next_id),
-                        }
-                    } else if let Some(root_dir) = search_root {
-                        let Some(mod_file) = project::resolve_file_module_with_input(
-                            root_dir,
-                            &imp_path,
-                            imp_span,
-                            input,
-                            &mut probed_missing_paths,
-                        )
-                        .ok() else {
-                            // Leave unresolved for typeck to report a clean E-NAME-UNRESOLVED.
-                            continue;
-                        };
-                        PendingSource::File {
-                            path: mod_file,
-                            file_id: FileId(next_id),
-                            module_id: ModuleId(next_id),
-                        }
-                    } else {
-                        continue;
+                        },
                     };
                     let mid = ModuleId(next_id);
                     by_logical.insert(logical.clone(), mid);
@@ -1915,19 +2072,48 @@ impl CompilationSession {
                         return stop_cancelled(report, Phase::Parse, start);
                     }
                     let mod_unit = ru.unit;
-                    let mod_ast = match self.parse_cached(&mod_unit, options, &mut report, observer)
-                    {
-                        Ok(ast) => ast,
-                        Err(diags) => {
-                            if let Some(m) = meta.as_deref_mut() {
-                                m.probed_missing_paths
-                                    .extend(probed_missing_paths.iter().cloned());
+                    let (mod_ast, mod_spans) = if want_name_spans {
+                        match self.parse_cached_with_spans(
+                            &mod_unit,
+                            options,
+                            &mut report,
+                            observer,
+                        ) {
+                            Ok((ast, spans, executed)) => {
+                                if executed && let Some(m) = meta.as_deref_mut() {
+                                    m.frontend_stats.parse_name_span_runs += 1;
+                                }
+                                (ast, Some(spans))
                             }
-                            report.phase = Phase::Parse;
-                            report.status = highest_category(&diags);
-                            report.diagnostics = diags;
-                            report.seconds = start.elapsed().as_secs_f64();
-                            return FrontendResult::Stopped(report);
+                            Err((diags, executed)) => {
+                                if let Some(m) = meta.as_deref_mut() {
+                                    if executed {
+                                        m.frontend_stats.parse_name_span_runs += 1;
+                                    }
+                                    m.probed_missing_paths
+                                        .extend(probed_missing_paths.iter().cloned());
+                                }
+                                report.phase = Phase::Parse;
+                                report.status = highest_category(&diags);
+                                report.diagnostics = diags;
+                                report.seconds = start.elapsed().as_secs_f64();
+                                return FrontendResult::Stopped(report);
+                            }
+                        }
+                    } else {
+                        match self.parse_cached(&mod_unit, options, &mut report, observer) {
+                            Ok(ast) => (ast, None),
+                            Err(diags) => {
+                                if let Some(m) = meta.as_deref_mut() {
+                                    m.probed_missing_paths
+                                        .extend(probed_missing_paths.iter().cloned());
+                                }
+                                report.phase = Phase::Parse;
+                                report.status = highest_category(&diags);
+                                report.diagnostics = diags;
+                                report.seconds = start.elapsed().as_secs_f64();
+                                return FrontendResult::Stopped(report);
+                            }
                         }
                     };
                     loaded.push(LoadedMod {
@@ -1937,6 +2123,7 @@ impl CompilationSession {
                         fingerprint: ru.fp,
                         text: mod_unit.text,
                         ast: mod_ast,
+                        name_spans: mod_spans,
                         imports: Vec::new(),
                     });
                 }
@@ -1952,7 +2139,14 @@ impl CompilationSession {
                     let key = ParseCacheKey::from_source(&ru.unit, &options.limits);
                     keys.push(key);
                     if let Some(hit) = self.parse_cache.get(&key) {
-                        cached_hits.push(Some(hit.clone()));
+                        let usable =
+                            !want_name_spans || matches!(hit, Err(_) | Ok((_, _, Some(_))));
+                        if usable {
+                            cached_hits.push(Some(hit.clone()));
+                        } else {
+                            cached_hits.push(None);
+                            miss_indices.push(i);
+                        }
                     } else {
                         cached_hits.push(None);
                         miss_indices.push(i);
@@ -1979,9 +2173,18 @@ impl CompilationSession {
                                         break;
                                     }
                                     let u = &units[miss_indices[pos]].1.unit;
-                                    let raw = parse_with_limits(u, &options.limits);
-                                    let warnings = raw.warnings.clone();
-                                    let parsed = raw.into_result().map(|m| (Arc::new(m), warnings));
+                                    let parsed = if want_name_spans {
+                                        let (raw, spans) =
+                                            parse_with_limits_and_name_spans(u, &options.limits);
+                                        let warnings = raw.warnings.clone();
+                                        let spans_arc = Arc::new(spans);
+                                        raw.into_result()
+                                            .map(|m| (Arc::new(m), warnings, Some(spans_arc)))
+                                    } else {
+                                        let raw = parse_with_limits(u, &options.limits);
+                                        let warnings = raw.warnings.clone();
+                                        raw.into_result().map(|m| (Arc::new(m), warnings, None))
+                                    };
                                     if let Ok(mut guard) = slots[pos].lock() {
                                         *guard = Some(parsed);
                                     }
@@ -2011,9 +2214,18 @@ impl CompilationSession {
                         hit
                     } else {
                         let res = parsed_misses[miss_cursor].take().unwrap_or_else(|| {
-                            let raw = parse_with_limits(&mod_unit, &options.limits);
-                            let warnings = raw.warnings.clone();
-                            raw.into_result().map(|m| (Arc::new(m), warnings))
+                            if want_name_spans {
+                                let (raw, spans) =
+                                    parse_with_limits_and_name_spans(&mod_unit, &options.limits);
+                                let warnings = raw.warnings.clone();
+                                let spans_arc = Arc::new(spans);
+                                raw.into_result()
+                                    .map(|m| (Arc::new(m), warnings, Some(spans_arc)))
+                            } else {
+                                let raw = parse_with_limits(&mod_unit, &options.limits);
+                                let warnings = raw.warnings.clone();
+                                raw.into_result().map(|m| (Arc::new(m), warnings, None))
+                            }
                         });
                         miss_cursor += 1;
                         let ev = QueryEvent {
@@ -2027,10 +2239,10 @@ impl CompilationSession {
                         }
                         res
                     };
-                    let mod_ast = match parsed {
-                        Ok((ast, warnings)) => {
+                    let (mod_ast, mod_spans) = match parsed {
+                        Ok((ast, warnings, spans)) => {
                             report.warnings.extend(warnings);
-                            ast
+                            (ast, spans)
                         }
                         Err(diags) => {
                             if let Some(m) = meta.as_deref_mut() {
@@ -2051,12 +2263,13 @@ impl CompilationSession {
                         fingerprint: ru.fp,
                         text: mod_unit.text,
                         ast: mod_ast,
+                        name_spans: mod_spans,
                         imports: Vec::new(),
                     });
                 }
             }
         }
-        if let Some(m) = meta {
+        if let Some(m) = meta.as_deref_mut() {
             m.probed_missing_paths
                 .extend(probed_missing_paths.iter().cloned());
         }
@@ -2179,17 +2392,18 @@ impl CompilationSession {
                         Arc::clone(&s.source_map),
                         Arc::clone(&s.cert),
                         s.observed_baseline.clone(),
+                        s.semantic_index.clone(),
                     )
                 });
             let from_disk = mem_candidate.is_none();
             let candidate = mem_candidate.or_else(|| {
                 options.semantic_cache.as_deref().and_then(|dir| {
                     semantic_cache::read_disk_semantic_candidate(dir, program_sem_key)
-                        .map(|(m, sm, c)| (Arc::new(m), Arc::new(sm), Arc::new(c), None))
+                        .map(|(m, sm, c)| (Arc::new(m), Arc::new(sm), Arc::new(c), None, None))
                 })
             });
             let analysis_steps = options.limits.max_analysis_steps as u64;
-            if let Some((cand_mod, cand_smap, cand_cert, cand_obs)) = candidate {
+            if let Some((cand_mod, cand_smap, cand_cert, cand_obs, cand_sem_idx)) = candidate {
                 if options.cancellation.is_cancelled() {
                     return stop_cancelled(report, Phase::Verify, start);
                 }
@@ -2222,6 +2436,9 @@ impl CompilationSession {
                             report.reused_typeck_fns = fn_cnt;
                             report.total_typeck_fns = fn_cnt;
                             report.reused_cert_fns = fn_cnt;
+                            if let (Some(m), Some(idx)) = (meta.as_deref_mut(), cand_sem_idx) {
+                                m.captured_semantic_index = Some(idx);
+                            }
                             let retained_smap = if from_disk && self.capacity > 0 {
                                 let smap_for_prog = retain_sources.then(|| Arc::clone(&cand_smap));
                                 self.store_semantic_snapshot(
@@ -2231,6 +2448,7 @@ impl CompilationSession {
                                     v.shared_module(),
                                     cand_smap,
                                     cand_cert,
+                                    None,
                                     None,
                                 );
                                 self.mark_observed_graph_unavailable();
@@ -2391,6 +2609,7 @@ impl CompilationSession {
                             Arc::clone(&s.source_map),
                             Arc::clone(&s.cert),
                             s.observed_baseline.clone(),
+                            s.semantic_index.clone(),
                         )
                     })
             };
@@ -2407,6 +2626,7 @@ impl CompilationSession {
                                     Arc::new(sm),
                                     Arc::new(c),
                                     None,
+                                    None,
                                 )
                             },
                         )
@@ -2422,13 +2642,33 @@ impl CompilationSession {
                 ..TypeckLimits::default()
             };
             let analysis_steps = options.limits.max_analysis_steps as u64;
+            let sem_inputs: Vec<zil_typeck::semantic_index::SemanticModuleInput<'_>> =
+                if want_name_spans && loaded.iter().all(|m| m.name_spans.is_some()) {
+                    loaded
+                        .iter()
+                        .map(|m| zil_typeck::semantic_index::SemanticModuleInput {
+                            path: m.logical_path.clone(),
+                            file_id: FileId(m.file_id),
+                            text: m.text.as_str(),
+                            ast: m.ast.as_ref(),
+                            name_spans: m
+                                .name_spans
+                                .as_deref()
+                                .expect("checked all name_spans Some"),
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
             let mut used_incremental = false;
+            let mut captured_idx = None;
             let mut lowered = if let Some((
                 ref base_recs,
                 ref base_mod,
                 ref base_smap,
                 ref base_cert,
                 ref base_obs,
+                ref base_sem_index,
             )) = baseline
             {
                 let reusable = zil_typeck::compute_reusable_modules(&curr_dep_records, base_recs);
@@ -2440,7 +2680,15 @@ impl CompilationSession {
                         prev: base_obs.as_deref(),
                         suspend_summaries: curr_suspend_summaries.as_ref(),
                     });
-                    match zil_typeck::lower_program_with_observed_and_cancel(
+                    // E7.9: bind `prev_index` strictly to the exact verified compilation
+                    // baseline selected above (never an unrelated fast/partial query index).
+                    let capture =
+                        (!sem_inputs.is_empty()).then(|| zil_typeck::SemanticCaptureInput {
+                            modules: &sem_inputs,
+                            prev_index: base_sem_index.as_deref(),
+                            out: &mut captured_idx,
+                        });
+                    match zil_typeck::lower_program_with_semantic_capture(
                         &mod_inputs,
                         typeck_limits,
                         Some(&mut ct),
@@ -2452,6 +2700,7 @@ impl CompilationSession {
                         }),
                         obs_ctx,
                         Some(&options.cancellation),
+                        capture,
                     ) {
                         Ok(l) => {
                             used_incremental = l.reused_fns > 0;
@@ -2475,6 +2724,7 @@ impl CompilationSession {
                             // Only treat this as an incremental candidate rejection (and purge
                             // the baseline) when the fresh build succeeds; genuine user type
                             // errors must NOT destroy a valid baseline.
+                            captured_idx = None;
                             let fresh_obs_ctx = obs_enabled.then(|| zil_typeck::ObservedContext {
                                 file_ids: &file_ids,
                                 text_fps: &text_fps,
@@ -2482,13 +2732,21 @@ impl CompilationSession {
                                 prev: None,
                                 suspend_summaries: curr_suspend_summaries.as_ref(),
                             });
-                            match zil_typeck::lower_program_with_observed_and_cancel(
+                            let fresh_capture = (!sem_inputs.is_empty()).then(|| {
+                                zil_typeck::SemanticCaptureInput {
+                                    modules: &sem_inputs,
+                                    prev_index: None,
+                                    out: &mut captured_idx,
+                                }
+                            });
+                            match zil_typeck::lower_program_with_semantic_capture(
                                 &mod_inputs,
                                 typeck_limits,
                                 Some(&mut ct),
                                 None,
                                 fresh_obs_ctx,
                                 Some(&options.cancellation),
+                                fresh_capture,
                             ) {
                                 Ok(l) => {
                                     report.candidate_rejections += 1;
@@ -2521,13 +2779,20 @@ impl CompilationSession {
                         prev: None,
                         suspend_summaries: curr_suspend_summaries.as_ref(),
                     });
-                    match zil_typeck::lower_program_with_observed_and_cancel(
+                    let capture =
+                        (!sem_inputs.is_empty()).then(|| zil_typeck::SemanticCaptureInput {
+                            modules: &sem_inputs,
+                            prev_index: None,
+                            out: &mut captured_idx,
+                        });
+                    match zil_typeck::lower_program_with_semantic_capture(
                         &mod_inputs,
                         typeck_limits,
                         Some(&mut ct),
                         None,
                         fresh_obs_ctx,
                         Some(&options.cancellation),
+                        capture,
                     ) {
                         Ok(l) => l,
                         Err(diags) => {
@@ -2547,13 +2812,19 @@ impl CompilationSession {
                     prev: None,
                     suspend_summaries: curr_suspend_summaries.as_ref(),
                 });
-                match zil_typeck::lower_program_with_observed_and_cancel(
+                let capture = (!sem_inputs.is_empty()).then(|| zil_typeck::SemanticCaptureInput {
+                    modules: &sem_inputs,
+                    prev_index: None,
+                    out: &mut captured_idx,
+                });
+                match zil_typeck::lower_program_with_semantic_capture(
                     &mod_inputs,
                     typeck_limits,
                     Some(&mut ct),
                     None,
                     fresh_obs_ctx,
                     Some(&options.cancellation),
+                    capture,
                 ) {
                     Ok(l) => l,
                     Err(diags) => {
@@ -2565,6 +2836,15 @@ impl CompilationSession {
                     }
                 }
             };
+            if let Some(m) = meta.as_deref_mut() {
+                m.frontend_stats.fn_infer_runs += lowered.inferred_fns;
+                if let Some(idx) = captured_idx.take() {
+                    m.frontend_stats.index_builds += 1;
+                    m.frontend_stats.index_reused_fns += idx.reused_fn_fragments;
+                    m.frontend_stats.index_rebuilt_fns += idx.rebuilt_fn_fragments;
+                    m.captured_semantic_index = Some(Arc::new(idx));
+                }
+            }
 
             let types_ev = QueryEvent {
                 phase: Phase::Types,
@@ -2595,6 +2875,9 @@ impl CompilationSession {
                     }
                     // Fail-closed fallback: purge baseline and re-lower freshly.
                     used_incremental = false;
+                    if let Some(m) = meta.as_deref_mut() {
+                        m.captured_semantic_index = None;
+                    }
                     report.candidate_rejections += 1;
                     report.full_fallback_rebuilds += 1;
                     report.fallback_reason = Some(format!("fidelity_mismatch:{:?}", e.reason));
@@ -2712,6 +2995,9 @@ impl CompilationSession {
                             return stop_cancelled(report, Phase::Analyze, start);
                         }
                         used_incremental = false;
+                        if let Some(m) = meta.as_deref_mut() {
+                            m.captured_semantic_index = None;
+                        }
                         let fresh_obs_ctx = obs_enabled.then(|| zil_typeck::ObservedContext {
                             file_ids: &file_ids,
                             text_fps: &text_fps,
@@ -2900,6 +3186,9 @@ impl CompilationSession {
                             g.clear();
                         }
                         let (fresh_mod, fresh_meta) = if used_incremental {
+                            if let Some(m) = meta.as_deref_mut() {
+                                m.captured_semantic_index = None;
+                            }
                             let fresh_obs_ctx = obs_enabled.then(|| zil_typeck::ObservedContext {
                                 file_ids: &file_ids,
                                 text_fps: &text_fps,
@@ -3152,6 +3441,8 @@ impl CompilationSession {
                     smap_arc,
                     cert_arc,
                     next_obs_arc,
+                    meta.as_deref()
+                        .and_then(|m| m.captured_semantic_index.clone()),
                 );
                 smap_for_prog
             } else {
@@ -3639,7 +3930,7 @@ fn stop_input_consistency(
     FrontendResult::Stopped(report)
 }
 
-fn highest_category(diags: &[Diagnostic]) -> ResultCategory {
+pub(crate) fn highest_category(diags: &[Diagnostic]) -> ResultCategory {
     if diags
         .iter()
         .any(|d| d.category == ResultCategory::Cancelled)
@@ -3665,10 +3956,72 @@ fn highest_category(diags: &[Diagnostic]) -> ResultCategory {
     }
 }
 
+pub(crate) enum ResolvedImportSource {
+    Embedded(SourceUnit),
+    File(PathBuf),
+}
+
+/// Shared single-authority import resolution helper used by both
+/// `prepare_verified_inner` and `semantic_query_snapshot` (E7.4).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_import_target(
+    imp_path: &[String],
+    imp_span: Span,
+    file_id: FileId,
+    module_id: ModuleId,
+    importer_path: Option<&Path>,
+    search_root: Option<&Path>,
+    options: &CompileOptions,
+    input: &dyn InputView,
+    probed_missing_paths: &mut BTreeSet<PathBuf>,
+) -> Result<Option<ResolvedImportSource>, Diagnostic> {
+    if imp_path.first().map(String::as_str) == Some("std") {
+        let Some((virtual_path, text)) = embedded_std_source(&imp_path[1..], &options.target)
+        else {
+            return Ok(None);
+        };
+        if text.len() > options.limits.max_source_bytes {
+            return Err(Diagnostic::limit(
+                Phase::Parse,
+                "source exceeds max_source_bytes limit",
+                None,
+            ));
+        }
+        return Ok(Some(ResolvedImportSource::Embedded(SourceUnit::new(
+            file_id,
+            module_id,
+            virtual_path,
+            text.to_string(),
+        ))));
+    }
+    if let Some(proj) = options.project.as_deref()
+        && let Some(imp_fs) = importer_path
+    {
+        let resolved = proj
+            .resolve_with_input(imp_fs, imp_path, imp_span, input, probed_missing_paths)
+            .ok();
+        return Ok(resolved.map(ResolvedImportSource::File));
+    }
+    if let Some(root_dir) = search_root {
+        let resolved = project::resolve_file_module_with_input(
+            root_dir,
+            imp_path,
+            imp_span,
+            input,
+            probed_missing_paths,
+        )
+        .ok();
+        return Ok(resolved.map(ResolvedImportSource::File));
+    }
+    Ok(None)
+}
+
 #[derive(Default)]
 struct DiagnosisMeta {
     sources: BTreeMap<FileId, SourceIdentity>,
     probed_missing_paths: BTreeSet<PathBuf>,
+    captured_semantic_index: Option<Arc<zil_typeck::semantic_index::SemanticIndex>>,
+    frontend_stats: semantic_query::SessionFrontendStats,
 }
 
 fn classify_diagnostic_coverage(

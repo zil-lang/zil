@@ -8,6 +8,7 @@ pub mod fix;
 pub mod formal;
 pub mod format;
 pub mod lexer;
+pub mod name_spans;
 mod parser;
 pub mod print;
 pub mod syntax_table;
@@ -15,6 +16,7 @@ pub mod token;
 pub mod unicode;
 
 pub use formal::strip_formal_and_ghost;
+pub use name_spans::SyntaxNameSpans;
 
 use zil_base::{CompileResult, Diagnostic, Limits, SourceUnit, Span};
 
@@ -280,6 +282,43 @@ pub fn parse_with_attribute_context(
         },
         type_meta_candidate,
     }
+}
+
+/// Opt-in variant of [`parse_with_limits`] that also records parser-emitted exact
+/// identifier token spans (`SyntaxNameSpans`) for semantic indexing (E7.3).
+/// Ordinary compilation paths (`parse`, `parse_with_limits`, `parse_with_attribute_context`)
+/// never allocate or populate `SyntaxNameSpans`.
+pub fn parse_with_limits_and_name_spans(
+    source: &SourceUnit,
+    limits: &Limits,
+) -> (ParseResult, SyntaxNameSpans) {
+    let context = attributes::AttributeContext::default();
+    let lexed = lexer::lex_with_limits(source, limits);
+    let (module, mut diagnostics, warnings, parser_nodes, type_meta_candidate, name_spans) =
+        parser::module_with_name_spans(source, &lexed.tokens, limits);
+    let mut all = lexed.diagnostics;
+    all.append(&mut diagnostics);
+    let (validation, attribute_work) = if all.is_empty() {
+        attributes::validate_with_usage(&module, &context, limits)
+    } else {
+        (attributes::AttributeValidation::default(), 0)
+    };
+    all.extend(validation.diagnostics);
+    (
+        ParseResult {
+            module,
+            tokens: lexed.tokens,
+            diagnostics: all,
+            warnings,
+            deferred_attributes: validation.deferred,
+            cfg_removed: validation.removed,
+            usage: ParseUsage {
+                nodes_required: parser_nodes.max(attribute_work),
+            },
+            type_meta_candidate,
+        },
+        name_spans,
+    )
 }
 
 pub fn parse_for_09_migrate(source: &SourceUnit, limits: &Limits) -> ParseResult {

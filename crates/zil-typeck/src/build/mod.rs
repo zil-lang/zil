@@ -41,7 +41,7 @@ pub(super) enum UnionLowered {
     Adt(AdtId, Vec<TyId>),
 }
 
-fn canonicalize_scope_addrs(addrs: &[ScopeAddr]) -> Vec<ScopeAddr> {
+pub(crate) fn canonicalize_scope_addrs(addrs: &[ScopeAddr]) -> Vec<ScopeAddr> {
     if addrs.iter().all(|&a| a == ScopeAddr::Native) {
         Vec::new()
     } else {
@@ -49,7 +49,7 @@ fn canonicalize_scope_addrs(addrs: &[ScopeAddr]) -> Vec<ScopeAddr> {
     }
 }
 
-fn resolve_scope_addr_spec(spec: ScopeAddrSpec, env: &[ScopeAddr]) -> ScopeAddr {
+pub(crate) fn resolve_scope_addr_spec(spec: ScopeAddrSpec, env: &[ScopeAddr]) -> ScopeAddr {
     match spec {
         ScopeAddrSpec::Concrete(a) => a,
         ScopeAddrSpec::Param(r) => env.get(r as usize).copied().unwrap_or(ScopeAddr::Native),
@@ -79,7 +79,7 @@ fn format_scope_addr_tag(addrs: &[ScopeAddr]) -> String {
 /// (the common identity partition `[0, 1, ..., n-1]`), and a non-empty
 /// canonical partition (e.g. `[0, 0]`, `[0, 1, 0]`) whenever two or more
 /// scope parameters alias the same runtime scope.
-pub(super) fn canonicalize_scope_eq(eq: &[u32]) -> Vec<u32> {
+pub(crate) fn canonicalize_scope_eq(eq: &[u32]) -> Vec<u32> {
     if eq.len() <= 1 {
         return Vec::new();
     }
@@ -132,12 +132,315 @@ pub(crate) struct MonoFnKey {
 /// (`scope_eq`) so closures never conflate `Native`/`U32`/`U16` captures or
 /// aliased vs distinct scope partitions.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct MonoClosureKey {
+pub(crate) struct MonoClosureKey {
+    pub(crate) owner: FnRef,
+    pub(crate) args: Vec<Ty>,
+    pub(crate) scope_addrs: Vec<ScopeAddr>,
+    pub(crate) scope_eq: Vec<u32>,
+    pub(crate) cid: ClosureRef,
+}
+
+/// Canonicalizes a function instantiation identity using the single shared
+/// monomorphization sharing policy (used by both `build::Mono` and `semantic_index`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn canonicalize_mono_fn_key(
+    items: &Items<'_>,
+    types: &mut Types,
+    limits: Limits,
+    f: FnRef,
+    args: Vec<Ty>,
+    scope_addrs: &[ScopeAddr],
+    scope_eq: &[u32],
+    caller_scope_eq: &[u32],
+    seeded_region_map: &[(u32, u32)],
+    unshared_tag: Option<u64>,
+) -> MonoFnKey {
+    let decl_region_count = items.func(f).region_params.len() as u32;
+    let canon_args = if limits.share_generics && !args.is_empty() {
+        types.canonicalize_regions_for_sharing(
+            &args,
+            decl_region_count,
+            caller_scope_eq,
+            seeded_region_map,
+        )
+    } else {
+        args
+    };
+    let canon_addrs = canonicalize_scope_addrs(scope_addrs);
+    let canon_eq = canonicalize_scope_eq(scope_eq);
+    let effective_unshared = if limits.share_generics {
+        None
+    } else {
+        unshared_tag
+    };
+    MonoFnKey {
+        fn_ref: f,
+        args: canon_args,
+        scope_addrs: canon_addrs,
+        scope_eq: canon_eq,
+        unshared_tag: effective_unshared,
+    }
+}
+
+/// Canonicalizes a closure instantiation identity using the single shared
+/// monomorphization sharing policy (used by both `build::Mono` and `semantic_index`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn canonicalize_mono_closure_key(
+    items: &Items<'_>,
+    types: &mut Types,
+    limits: Limits,
     owner: FnRef,
     args: Vec<Ty>,
-    scope_addrs: Vec<ScopeAddr>,
-    scope_eq: Vec<u32>,
+    scope_addrs: &[ScopeAddr],
+    scope_eq: &[u32],
     cid: ClosureRef,
+) -> MonoClosureKey {
+    let owner_region_count = items.func(owner).region_params.len() as u32;
+    let canon_addrs = canonicalize_scope_addrs(scope_addrs);
+    let canon_eq = canonicalize_scope_eq(scope_eq);
+    let canon_args = if limits.share_generics && !args.is_empty() {
+        types.canonicalize_regions_for_sharing(&args, owner_region_count, &canon_eq, &[])
+    } else {
+        args
+    };
+    MonoClosureKey {
+        owner,
+        args: canon_args,
+        scope_addrs: canon_addrs,
+        scope_eq: canon_eq,
+        cid,
+    }
+}
+
+/// Substitutes type arguments, scope addressing modes, and closure owner scope
+/// context into `ty` and normalizes associated projections (mirrors `Builder::closed`
+/// without requiring opaque-return MIR lowering).
+pub(crate) fn close_ty_in_scope_ctx(
+    items: &Items<'_>,
+    types: &mut Types,
+    ty: Ty,
+    owner_fn: FnRef,
+    subst: &[Ty],
+    scope_addrs: &[ScopeAddr],
+    scope_eq: &[u32],
+) -> Ty {
+    let mut t = if subst.is_empty() {
+        ty
+    } else {
+        types.subst(ty, subst)
+    };
+    let owner_regions = items.func(owner_fn).region_params.len();
+    let addr_len = owner_regions.max(scope_addrs.len());
+    if addr_len > 0 {
+        let specs: Vec<ScopeAddrSpec> = (0..addr_len)
+            .map(|i| {
+                ScopeAddrSpec::Concrete(scope_addrs.get(i).copied().unwrap_or(ScopeAddr::Native))
+            })
+            .collect();
+        t = types.subst_scope_addrs(t, &specs);
+    }
+    if !scope_addrs.is_empty() || !scope_eq.is_empty() {
+        t = types.bind_closure_owner_scope_ctx(t, owner_fn, scope_addrs, scope_eq);
+    }
+    items.normalize_ty(t, types)
+}
+
+/// Resolved call-site scope addressing, aliasing partition, seeded region mapping,
+/// and unshared tag for calling `callee` from `owner_fn`.
+pub(crate) struct ResolvedCallScope {
+    pub(crate) closed_scope_addrs: Vec<ScopeAddr>,
+    pub(crate) callee_scope_eq: Vec<u32>,
+    pub(crate) seeded_region_map: Vec<(u32, u32)>,
+    pub(crate) unshared_tag: Option<u64>,
+}
+
+/// Single shared call-site scope-argument, addressing, and aliasing-partition
+/// resolver used by both `build::expr` lowering and `semantic_index` budget checking.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_call_scope_context(
+    items: &Items<'_>,
+    types: &mut Types,
+    limits: Limits,
+    owner_fn: FnRef,
+    caller_scope_addrs: &[ScopeAddr],
+    caller_scope_eq: &[u32],
+    callee: FnRef,
+    closed_type_args: &[Ty],
+    closed_arg_tys: &[Ty],
+    call_scope_addrs: &[ScopeAddrSpec],
+    call_scope_args: &[(u32, ScopeTarget)],
+    scope_alias_unknown: &[u32],
+) -> ResolvedCallScope {
+    let closed_scope_addrs: Vec<ScopeAddr> = call_scope_addrs
+        .iter()
+        .map(|&s| resolve_scope_addr_spec(s, caller_scope_addrs))
+        .collect();
+    let decl = items.func(callee);
+    let callee_regions = decl.region_params.len() as u32;
+    let mut callee_scope_eq = Vec::new();
+    let mut seeded_region_map: Vec<(u32, u32)> = Vec::new();
+    let mut unshared_tag: Option<u64> = None;
+
+    if callee_regions > 0 {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum CallScopeOrigin {
+            LocalArena(LocalId),
+            StructLocal(LocalId),
+            ParamClass(u32),
+            /// Scope provenance could not be statically proven to be a specific
+            /// concrete arena or caller scope parameter; conservatively treated
+            /// as potentially aliasing every other scope parameter of the same
+            /// addressing representation.
+            Unknown,
+        }
+
+        let callee_param_tys: Vec<Ty> = decl.params.iter().map(|p| p.ty).collect();
+        let mut region_bindings: Vec<Option<Option<u32>>> = vec![None; callee_regions as usize];
+        let addr_specs: Vec<ScopeAddrSpec> = closed_scope_addrs
+            .iter()
+            .map(|&a| ScopeAddrSpec::Concrete(a))
+            .collect();
+        for (&p_ty, &a_ty) in callee_param_tys.iter().zip(closed_arg_tys) {
+            let mut p_sub = types.subst(p_ty, closed_type_args);
+            if !addr_specs.is_empty() {
+                p_sub = types.subst_scope_addrs(p_sub, &addr_specs);
+            }
+            types.collect_region_bindings(p_sub, a_ty, &mut region_bindings);
+        }
+
+        let mut origins: Vec<CallScopeOrigin> = Vec::with_capacity(callee_regions as usize);
+        let mut origin_addrs: Vec<ScopeAddr> = Vec::with_capacity(callee_regions as usize);
+        for r_idx in 0..callee_regions {
+            let addr = closed_scope_addrs
+                .get(r_idx as usize)
+                .copied()
+                .unwrap_or(ScopeAddr::Native);
+            let origin = if scope_alias_unknown.contains(&r_idx) {
+                // Whole-function conservative alias analysis marked this scope
+                // parameter uncertain: force conservative `$seq_...` aliasing
+                // without disturbing the flow-sensitive compact arena base.
+                CallScopeOrigin::Unknown
+            } else if let Some(&(_, target)) = call_scope_args.iter().find(|(r, _)| *r == r_idx) {
+                match target {
+                    ScopeTarget::LocalArena(lid) => CallScopeOrigin::LocalArena(lid),
+                    ScopeTarget::StructLocal { local, .. } => CallScopeOrigin::StructLocal(local),
+                    ScopeTarget::ParamArena(caller_r) => {
+                        let rep = caller_scope_eq
+                            .get(caller_r as usize)
+                            .copied()
+                            .unwrap_or(caller_r);
+                        CallScopeOrigin::ParamClass(rep)
+                    }
+                }
+            } else if let Some(caller_r) = region_bindings
+                .get(r_idx as usize)
+                .copied()
+                .flatten()
+                .flatten()
+            {
+                let rep = caller_scope_eq
+                    .get(caller_r as usize)
+                    .copied()
+                    .unwrap_or(caller_r);
+                CallScopeOrigin::ParamClass(rep)
+            } else {
+                // Never compare local variable IDs or guess `Distinct`:
+                // unknown scope provenance must conservatively assume aliasing.
+                CallScopeOrigin::Unknown
+            };
+            if let CallScopeOrigin::ParamClass(caller_rep) = origin
+                && !seeded_region_map.iter().any(|&(src, _)| src == caller_rep)
+            {
+                seeded_region_map.push((caller_rep, r_idx));
+            }
+            origins.push(origin);
+            origin_addrs.push(addr);
+        }
+
+        if callee_regions >= 2 {
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum EffectiveOrigin {
+                Known(CallScopeOrigin, ScopeAddr),
+                ConservativeAliased(ScopeAddr),
+            }
+            let mut unknown_native = false;
+            let mut unknown_u32 = false;
+            let mut unknown_u16 = false;
+            for (&orig, &addr) in origins.iter().zip(&origin_addrs) {
+                if orig == CallScopeOrigin::Unknown {
+                    match addr {
+                        ScopeAddr::Native => unknown_native = true,
+                        ScopeAddr::U32 => unknown_u32 = true,
+                        ScopeAddr::U16 => unknown_u16 = true,
+                    }
+                }
+            }
+            let effective: Vec<EffectiveOrigin> = origins
+                .iter()
+                .zip(&origin_addrs)
+                .map(|(&orig, &addr)| {
+                    let has_unknown = match addr {
+                        ScopeAddr::Native => unknown_native,
+                        ScopeAddr::U32 => unknown_u32,
+                        ScopeAddr::U16 => unknown_u16,
+                    };
+                    if has_unknown {
+                        EffectiveOrigin::ConservativeAliased(addr)
+                    } else {
+                        EffectiveOrigin::Known(orig, addr)
+                    }
+                })
+                .collect();
+            callee_scope_eq = effective
+                .iter()
+                .map(|o| {
+                    effective
+                        .iter()
+                        .position(|x| x == o)
+                        .expect("effective origin present") as u32
+                })
+                .collect();
+        }
+
+        if !limits.share_generics {
+            // Deterministic FNV-1a 64-bit tag of caller + concrete scope origins
+            // to simulate per-scope unshared monomorphization in unit checks.
+            let mut h: u64 = 0xcbf29ce484222325;
+            let mut mix = |v: u64| {
+                h ^= v;
+                h = h.wrapping_mul(0x100000001b3);
+            };
+            mix(u64::from(owner_fn.0));
+            for (idx, &o) in origins.iter().enumerate() {
+                match o {
+                    CallScopeOrigin::LocalArena(lid) => {
+                        mix(1);
+                        mix(u64::from(lid.0));
+                    }
+                    CallScopeOrigin::StructLocal(lid) => {
+                        mix(2);
+                        mix(u64::from(lid.0));
+                    }
+                    CallScopeOrigin::ParamClass(c) => {
+                        mix(3);
+                        mix(u64::from(c));
+                    }
+                    CallScopeOrigin::Unknown => {
+                        mix(4);
+                        mix(idx as u64);
+                    }
+                }
+            }
+            unshared_tag = Some(h);
+        }
+    }
+
+    ResolvedCallScope {
+        closed_scope_addrs,
+        callee_scope_eq,
+        seeded_region_map,
+        unshared_tag,
+    }
 }
 
 /// Work limits of one lowering request.
@@ -708,30 +1011,18 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
     ) -> Option<FnId> {
         let decl_region_count = self.items.func(f).region_params.len() as u32;
         let is_generic_or_scoped = !self.items.func(f).generics.is_empty() || decl_region_count > 0;
-        let canon_args = if self.limits.share_generics && !args.is_empty() {
-            self.types.canonicalize_regions_for_sharing(
-                &args,
-                decl_region_count,
-                caller_scope_eq,
-                seeded_region_map,
-            )
-        } else {
-            args
-        };
-        let canon_addrs = canonicalize_scope_addrs(&scope_addrs);
-        let canon_eq = canonicalize_scope_eq(scope_eq);
-        let effective_unshared = if self.limits.share_generics {
-            None
-        } else {
-            unshared_tag
-        };
-        let key = MonoFnKey {
-            fn_ref: f,
-            args: canon_args,
-            scope_addrs: canon_addrs,
-            scope_eq: canon_eq,
-            unshared_tag: effective_unshared,
-        };
+        let key = canonicalize_mono_fn_key(
+            self.items,
+            self.types,
+            self.limits,
+            f,
+            args,
+            &scope_addrs,
+            scope_eq,
+            caller_scope_eq,
+            seeded_region_map,
+            unshared_tag,
+        );
         if let Some(id) = self.instances.get(&key) {
             if is_generic_or_scoped {
                 self.mono_shared_hits += 1;
@@ -1091,21 +1382,16 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
         span: Span,
     ) -> Option<FnId> {
         let owner_region_count = self.items.func(owner).region_params.len() as u32;
-        let canon_addrs = canonicalize_scope_addrs(scope_addrs);
-        let canon_eq = canonicalize_scope_eq(scope_eq);
-        let canon_args = if self.limits.share_generics && !args.is_empty() {
-            self.types
-                .canonicalize_regions_for_sharing(&args, owner_region_count, &canon_eq, &[])
-        } else {
-            args
-        };
-        let key = MonoClosureKey {
+        let key = canonicalize_mono_closure_key(
+            self.items,
+            self.types,
+            self.limits,
             owner,
-            args: canon_args,
-            scope_addrs: canon_addrs,
-            scope_eq: canon_eq,
+            args,
+            scope_addrs,
+            scope_eq,
             cid,
-        };
+        );
         if let Some(&id) = self.closure_fns.get(&key) {
             if !key.args.is_empty() || owner_region_count > 0 {
                 self.mono_shared_hits += 1;
