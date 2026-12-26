@@ -1201,3 +1201,420 @@ pub fn main() -> i32 {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn adversarial_uninstantiated_generics_same_file_and_cross_module_rejected() {
+    let dir = temp_dir("adv-uninstantiated-generics");
+
+    // Part A: Same-file edit introduces a type error inside an uninstantiated generic fn.
+    let same_main = dir.join("same_main.zil");
+    write_file(
+        &same_main,
+        r#"pub fn unused_gen<T>(x: T) -> i32 {
+    _ = x;
+    return 1;
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#,
+    );
+    let mut s_same = CompilationSession::with_capacity(32);
+    let r0 = s_same.compile_path(&same_main, &check_opts());
+    assert_eq!(
+        r0.status,
+        ResultCategory::Success,
+        "same v1 failed: {:?}",
+        r0.diagnostics
+    );
+
+    write_file(
+        &same_main,
+        r#"pub fn unused_gen<T>(x: T) -> i32 {
+    _ = x;
+    let bad: i32 = true;
+    return bad;
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#,
+    );
+    let r1_inc = s_same.compile_path(&same_main, &check_opts());
+    let r1_clean = CompilationSession::new().compile_path(&same_main, &check_opts());
+    assert_eq!(r1_clean.status, ResultCategory::SafeReject);
+    assert_eq!(
+        r1_inc.status,
+        ResultCategory::SafeReject,
+        "type error in edited uninstantiated generic MUST NOT be silently skipped"
+    );
+
+    // Part B: Cross-module edit flips `leaf.f()` return type `i32 -> bool`, breaking
+    // uninstantiated generic `mid.gen_use<T>` in an untouched importing module.
+    let leaf = dir.join("gen_leaf.zil");
+    let mid = dir.join("gen_mid.zil");
+    let main = dir.join("gen_main.zil");
+    write_file(&leaf, "pub fn f() -> i32 {\n    return 7;\n}\n");
+    write_file(
+        &mid,
+        r#"import gen_leaf;
+
+pub fn gen_use<T>(x: T) -> i32 {
+    _ = x;
+    return gen_leaf.f();
+}
+
+pub fn live() -> i32 {
+    return 1;
+}
+"#,
+    );
+    write_file(
+        &main,
+        r#"import gen_mid;
+
+pub fn main() -> i32 {
+    return gen_mid.live();
+}
+"#,
+    );
+    let mut s_cross = CompilationSession::with_capacity(32);
+    let c0 = s_cross.compile_path(&main, &check_opts());
+    assert_eq!(
+        c0.status,
+        ResultCategory::Success,
+        "cross v1 failed: {:?}",
+        c0.diagnostics
+    );
+
+    write_file(&leaf, "pub fn f() -> bool {\n    return true;\n}\n");
+    let c1_inc = s_cross.compile_path(&main, &check_opts());
+    let c1_clean = CompilationSession::new().compile_path(&main, &check_opts());
+    assert_eq!(c1_clean.status, ResultCategory::SafeReject);
+    assert_eq!(
+        c1_inc.status,
+        ResultCategory::SafeReject,
+        "cross-module signature flip breaking uninstantiated generic MUST be rejected"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn adversarial_unequal_depth_diamond_no_stale_seed_or_baseline_poisoning() {
+    let dir = temp_dir("adv-unequal-diamond");
+    let leaf = dir.join("dia_leaf.zil");
+    let m1 = dir.join("dia_m1.zil");
+    let m2 = dir.join("dia_m2.zil");
+    let agg = dir.join("dia_agg.zil");
+    let main = dir.join("dia_main.zil");
+
+    // Unequal-depth diamond:
+    //   d (level 0)
+    //   m1 -> d (level 1)
+    //   m2 -> m1 (level 2)
+    //   a -> {d(dummy^), m2(p)} (level 3; receiver_fields on `p` comes strictly from `m2`)
+    //   main -> a (level 4)
+    write_file(
+        &leaf,
+        r#"pub struct Pair {
+    pub a: i32,
+    pub b: i32,
+}
+
+pub fn d(p: Pair^) -> i32 {
+    return p.a;
+}
+"#,
+    );
+    write_file(
+        &m1,
+        r#"import dia_leaf;
+
+pub fn m1(p: dia_leaf.Pair^) -> i32 {
+    return dia_leaf.d(p);
+}
+"#,
+    );
+    write_file(
+        &m2,
+        r#"import dia_leaf;
+import dia_m1;
+
+pub fn m2(p: dia_leaf.Pair^) -> i32 {
+    return dia_m1.m1(p);
+}
+"#,
+    );
+    write_file(
+        &agg,
+        r#"import dia_leaf;
+import dia_m2;
+
+pub fn a(p: dia_leaf.Pair^) -> i32 {
+    let dummy = dia_leaf.Pair { a: 1, b: 2 };
+    let _ = dia_leaf.d(dummy^);
+    return dia_m2.m2(p);
+}
+"#,
+    );
+    write_file(
+        &main,
+        r#"import dia_leaf;
+import dia_agg;
+
+pub fn main() -> i32 {
+    var p = dia_leaf.Pair { a: 3, b: 4 };
+    let bm: i32~ = p.b~;
+    let x = dia_agg.a(p^);
+    bm.* = 9;
+    return x + p.b;
+}
+"#,
+    );
+
+    // Part A: Immediate rejection when `d` flips `p.a -> p.b` across unequal-depth diamond.
+    let mut sess = CompilationSession::with_capacity(32);
+    let r0 = sess.compile_path(&main, &check_opts());
+    assert_eq!(
+        r0.status,
+        ResultCategory::Success,
+        "diamond v1 failed: {:?}",
+        r0.diagnostics
+    );
+
+    write_file(
+        &leaf,
+        r#"pub struct Pair {
+    pub a: i32,
+    pub b: i32,
+}
+
+pub fn d(p: Pair^) -> i32 {
+    return p.b;
+}
+"#,
+    );
+    let r1_inc = sess.compile_path(&main, &check_opts());
+    let r1_clean = CompilationSession::new().compile_path(&main, &check_opts());
+    assert_eq!(r1_clean.status, ResultCategory::SafeReject);
+    assert_eq!(
+        r1_inc.status,
+        ResultCategory::SafeReject,
+        "unequal-depth diamond MUST finalize m2 before evaluating a and invalidate main"
+    );
+    assert_eq!(r1_inc.full_fallback_rebuilds, 0);
+    assert_eq!(r1_inc.candidate_rejections, 0);
+
+    // Part B: Verify persisted baseline for `a` is NOT poisoned on a succeeding Rev 2,
+    // so a subsequent Rev 3 adding a conflicting borrow on `p.b~` is rejected without fallback.
+    let main_ok = dir.join("dia_main_ok.zil");
+    write_file(
+        &leaf,
+        r#"pub struct Pair {
+    pub a: i32,
+    pub b: i32,
+}
+
+pub fn d(p: Pair^) -> i32 {
+    return p.a;
+}
+"#,
+    );
+    write_file(
+        &main_ok,
+        r#"import dia_leaf;
+import dia_agg;
+
+pub fn main() -> i32 {
+    var p = dia_leaf.Pair { a: 3, b: 4 };
+    return dia_agg.a(p^);
+}
+"#,
+    );
+    let mut sess_b = CompilationSession::with_capacity(32);
+    let b0 = sess_b.compile_path(&main_ok, &check_opts());
+    assert_eq!(
+        b0.status,
+        ResultCategory::Success,
+        "diamond part B v1 failed: {:?}",
+        b0.diagnostics
+    );
+
+    // Rev 2: flip `d` from `p.a` to `p.b` while `main_ok` succeeds (commits next_observed).
+    write_file(
+        &leaf,
+        r#"pub struct Pair {
+    pub a: i32,
+    pub b: i32,
+}
+
+pub fn d(p: Pair^) -> i32 {
+    return p.b;
+}
+"#,
+    );
+    let b1 = sess_b.compile_path(&main_ok, &check_opts());
+    assert_eq!(
+        b1.status,
+        ResultCategory::Success,
+        "diamond part B v2 failed: {:?}",
+        b1.diagnostics
+    );
+    assert_eq!(b1.full_fallback_rebuilds, 0);
+
+    // Rev 3: introduce `p.b~` conflict in `main_ok`; `dia_agg.a` stays reused with its
+    // freshly computed Rev-2 summary `{b}`, so solver MUST reject cleanly without fallback.
+    write_file(
+        &main_ok,
+        r#"import dia_leaf;
+import dia_agg;
+
+pub fn main() -> i32 {
+    var p = dia_leaf.Pair { a: 3, b: 4 };
+    let bm: i32~ = p.b~;
+    let x = dia_agg.a(p^);
+    bm.* = 9;
+    return x + p.b;
+}
+"#,
+    );
+    let b2_inc = sess_b.compile_path(&main_ok, &check_opts());
+    let b2_clean = CompilationSession::new().compile_path(&main_ok, &check_opts());
+    assert_eq!(b2_clean.status, ResultCategory::SafeReject);
+    assert_eq!(
+        b2_inc.status,
+        ResultCategory::SafeReject,
+        "Rev-2 persisted baseline for `dia_agg.a` must reflect updated `{{b}}` receiver footprint"
+    );
+    assert_eq!(b2_inc.full_fallback_rebuilds, 0);
+    assert_eq!(b2_inc.candidate_rejections, 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn adversarial_non_imported_cross_module_trait_impl_body_effect_invalidates() {
+    let dir = temp_dir("adv-non-imported-impl");
+    let iface = dir.join("ni_iface.zil");
+    let ext = dir.join("ni_ext.zil");
+    let consumer = dir.join("ni_consumer.zil");
+    let main = dir.join("ni_main.zil");
+
+    write_file(
+        &iface,
+        r#"pub struct Pair {
+    pub a: i32,
+    pub b: i32,
+}
+
+pub trait Ops {
+    fn read_ops(self^) -> i32;
+}
+"#,
+    );
+    write_file(
+        &ext,
+        r#"import ni_iface;
+
+impl ni_iface.Ops for ni_iface.Pair {
+    fn read_ops(self^) -> i32 {
+        return self.a;
+    }
+}
+"#,
+    );
+    // `consumer` imports ONLY `ni_iface` (NOT `ni_ext`)!
+    write_file(
+        &consumer,
+        r#"import ni_iface;
+
+pub fn use_ops(p: ni_iface.Pair^) -> i32 {
+    return p.read_ops();
+}
+"#,
+    );
+    write_file(
+        &main,
+        r#"import ni_iface;
+import ni_ext;
+import ni_consumer;
+
+pub fn main() -> i32 {
+    var p = ni_iface.Pair { a: 3, b: 4 };
+    let bm: i32~ = p.b~;
+    let x = ni_consumer.use_ops(p^);
+    bm.* = 9;
+    return x + p.b;
+}
+"#,
+    );
+
+    let mut sess = CompilationSession::with_capacity(32);
+    let r0 = sess.compile_path(&main, &check_opts());
+    assert_eq!(
+        r0.status,
+        ResultCategory::Success,
+        "ni_impl v1 failed: {:?}",
+        r0.diagnostics
+    );
+
+    // Rev 2a: Effect-preserving edit in `ni_ext` (`self.a -> self.a + 1`) still hits early cutoff!
+    write_file(
+        &ext,
+        r#"import ni_iface;
+
+impl ni_iface.Ops for ni_iface.Pair {
+    fn read_ops(self^) -> i32 {
+        return self.a + 1;
+    }
+}
+"#,
+    );
+    let r1 = sess.compile_path(&main, &check_opts());
+    assert_eq!(
+        r1.status,
+        ResultCategory::Success,
+        "ni_impl v2a failed: {:?}",
+        r1.diagnostics
+    );
+    assert_eq!(
+        r1.reused_typeck_fns, 1,
+        "effect-preserving trait impl body edit should reuse non-importing consumer via early cutoff, got {}/{}",
+        r1.reused_typeck_fns, r1.total_typeck_fns
+    );
+    assert_eq!(r1.full_fallback_rebuilds, 0);
+
+    // Rev 2b: Effect-changing edit in `ni_ext` (`self.a + 1 -> self.b`) MUST bypass
+    // untouched-closure `ReuseImmediate` on `ni_consumer`, invalidate `ni_consumer.use_ops`
+    // and `main`, and reject cleanly without fallback.
+    write_file(
+        &ext,
+        r#"import ni_iface;
+
+impl ni_iface.Ops for ni_iface.Pair {
+    fn read_ops(self^) -> i32 {
+        return self.b;
+    }
+}
+"#,
+    );
+    let r2_inc = sess.compile_path(&main, &check_opts());
+    let r2_clean = CompilationSession::new().compile_path(&main, &check_opts());
+    assert_eq!(r2_clean.status, ResultCategory::SafeReject);
+    assert_eq!(
+        r2_inc.status,
+        ResultCategory::SafeReject,
+        "non-imported trait impl body edit `self.a -> self.b` MUST invalidate consumer & main"
+    );
+    assert_eq!(
+        r2_inc.reused_typeck_fns, 0,
+        "effect-changing trait impl body edit MUST invalidate non-importing consumer too"
+    );
+    assert_eq!(r2_inc.full_fallback_rebuilds, 0);
+    assert_eq!(r2_inc.candidate_rejections, 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}

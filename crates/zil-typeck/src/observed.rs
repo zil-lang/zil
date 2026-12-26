@@ -173,6 +173,7 @@ pub struct FnObservedRecord {
     pub spans: Vec<Span>,
     pub sig_fp: Fingerprint,
     pub effect_fp: Fingerprint,
+    pub may_suspend: bool,
     pub deps: FnObservedDeps,
     pub(crate) domain_summary: Option<BodyDomainSummary>,
     pub body_effects: BodyEffectSummary,
@@ -239,7 +240,7 @@ pub(crate) struct CurrentFnMeta {
     pub(crate) spans: Vec<Span>,
 }
 
-/// Initial classification of every `items.fns[i]` root function before Wave 0.
+/// Initial classification of every `items.fns[i]` root function before Phase B.
 #[derive(Clone, Debug)]
 pub(crate) enum FnReuseStatus {
     /// Function and all its transitive inputs are unchanged; reuse immediately.
@@ -251,14 +252,20 @@ pub(crate) enum FnReuseStatus {
     Dirty,
 }
 
-/// Planned reuse + reverse dependency edges + tentative mutual-recursion SCCs.
+/// Planned reuse, dirty generic templates, and active SCC condensation DAG levels.
 pub(crate) struct ObservedPlan {
     pub(crate) status: Vec<FnReuseStatus>,
-    /// `tentative_consumers[producer_fidx]` lists all `TentativeReuse` functions observing `producer_fidx`.
-    pub(crate) tentative_consumers: Vec<Vec<usize>>,
-    /// `scc_members[fidx]` lists every `TentativeReuse` function in the same mutual-recursion SCC
-    /// as `fidx` so promoting any member promotes the entire SCC in one joint wave.
+    /// Member `items.fns` indices for each active SCC ID `cid`.
     pub(crate) scc_members: Vec<Vec<usize>>,
+    /// Reverse edges: `scc_consumers[prod_cid]` lists consumer SCC IDs observing `prod_cid`.
+    pub(crate) scc_consumers: Vec<Vec<usize>>,
+    /// True when `cid` contains at least one initially `Dirty` function.
+    pub(crate) scc_initially_dirty: Vec<bool>,
+    /// Strictly bottom-up topological levels of active SCC IDs (`prod_level < cons_level`).
+    pub(crate) scc_levels: Vec<Vec<usize>>,
+    /// Non-CT generic functions in changed/affected module closures (or calling modified
+    /// `impl` methods) that must be eagerly typechecked even if uninstantiated.
+    pub(crate) dirty_generic_fns: Vec<usize>,
 }
 
 fn hash_bytes(h: &mut FingerprintBuilder, s: &str) {
@@ -901,10 +908,39 @@ fn visit_expr_deps(
         | ast::ExprKind::SyncBlock { block: body }
         | ast::ExprKind::SerialBlock { body, .. }
         | ast::ExprKind::Block { block: body, .. } => visit_block_deps(body, import_targets, out),
-        ast::ExprKind::Go { .. }
-        | ast::ExprKind::Select { .. }
-        | ast::ExprKind::Closure { .. }
-        | ast::ExprKind::MetaEval(_)
+        ast::ExprKind::Go { body, .. } => {
+            out.uses_unmodeled_feature = true;
+            match body {
+                ast::GoBody::Expr(inner) => visit_expr_deps(inner, import_targets, out),
+                ast::GoBody::Block(block) => visit_block_deps(block, import_targets, out),
+            }
+        }
+        ast::ExprKind::Select { arms } => {
+            out.uses_unmodeled_feature = true;
+            for arm in arms {
+                visit_pat_deps(&arm.pattern, import_targets, out);
+                visit_expr_deps(&arm.candidate, import_targets, out);
+                visit_expr_deps(&arm.handler, import_targets, out);
+            }
+        }
+        ast::ExprKind::Closure {
+            params,
+            return_type,
+            body,
+            ..
+        } => {
+            out.uses_unmodeled_feature = true;
+            for p in params {
+                if let Some(t) = &p.ty {
+                    visit_ty_deps(t, import_targets, out);
+                }
+            }
+            if let Some(r) = return_type {
+                visit_ty_deps(r, import_targets, out);
+            }
+            visit_expr_deps(body, import_targets, out);
+        }
+        ast::ExprKind::MetaEval(_)
         | ast::ExprKind::MetaSplice(_)
         | ast::ExprKind::MetaBlock { .. }
         | ast::ExprKind::Quote { .. }
@@ -1196,22 +1232,35 @@ pub(crate) fn build_current_observed_program(
     }
 }
 
-/// Computes iterative Tarjan SCCs over surviving `TentativeReuse` nodes so
-/// promoting any member of a tentative mutual-recursion cycle promotes the
-/// entire SCC in the same wave.
-fn compute_tentative_sccs(status: &[FnReuseStatus], prod_of: &[Vec<usize>]) -> Vec<Vec<usize>> {
+struct ActiveSccGraph {
+    scc_members: Vec<Vec<usize>>,
+    scc_consumers: Vec<Vec<usize>>,
+    scc_initially_dirty: Vec<bool>,
+    scc_levels: Vec<Vec<usize>>,
+}
+
+/// Computes iterative Tarjan SCCs over all active (`Dirty ∪ TentativeReuse`)
+/// non-CT, non-generic root functions, promoting every member of any SCC
+/// containing a `Dirty` node to `Dirty`, and groups SCCs into strictly
+/// bottom-up topological levels (`prod_level < cons_level`) so every producer
+/// SCC is finalized before any consumer SCC evaluates.
+fn compute_active_scc_graph(
+    is_active: &[bool],
+    status: &mut [FnReuseStatus],
+    active_prods: &[Vec<usize>],
+) -> ActiveSccGraph {
     let n = status.len();
-    let is_tentative = |u: usize| matches!(status[u], FnReuseStatus::TentativeReuse(_));
     let mut index_counter = 0usize;
     let mut indices = vec![usize::MAX; n];
     let mut lowlink = vec![0usize; n];
     let mut on_stack = vec![false; n];
     let mut tarjan_stack: Vec<usize> = Vec::new();
     let mut call_stack: Vec<(usize, usize)> = Vec::new();
-    let mut scc_members: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut scc_members: Vec<Vec<usize>> = Vec::new();
+    let mut fn_scc = vec![usize::MAX; n];
 
     for start in 0..n {
-        if !is_tentative(start) || indices[start] != usize::MAX {
+        if !is_active[start] || indices[start] != usize::MAX {
             continue;
         }
         indices[start] = index_counter;
@@ -1223,10 +1272,10 @@ fn compute_tentative_sccs(status: &[FnReuseStatus], prod_of: &[Vec<usize>]) -> V
 
         while let Some((v, next_edge)) = call_stack.last_mut() {
             let v = *v;
-            if *next_edge < prod_of[v].len() {
-                let w = prod_of[v][*next_edge];
+            if *next_edge < active_prods[v].len() {
+                let w = active_prods[v][*next_edge];
                 *next_edge += 1;
-                if !is_tentative(w) {
+                if !is_active[w] {
                     continue;
                 }
                 if indices[w] == usize::MAX {
@@ -1245,26 +1294,89 @@ fn compute_tentative_sccs(status: &[FnReuseStatus], prod_of: &[Vec<usize>]) -> V
                     lowlink[parent] = lowlink[parent].min(lowlink[v]);
                 }
                 if lowlink[v] == indices[v] {
+                    let cid = scc_members.len();
                     let mut comp = Vec::new();
                     while let Some(w) = tarjan_stack.pop() {
                         on_stack[w] = false;
+                        fn_scc[w] = cid;
                         comp.push(w);
                         if w == v {
                             break;
                         }
                     }
                     comp.sort_unstable();
-                    for &member in &comp {
-                        scc_members[member] = comp.clone();
-                    }
+                    scc_members.push(comp);
                 }
             }
         }
     }
-    scc_members
+
+    let num_sccs = scc_members.len();
+    let mut scc_initially_dirty = vec![false; num_sccs];
+    for (cid, comp) in scc_members.iter().enumerate() {
+        if comp
+            .iter()
+            .any(|&u| matches!(status[u], FnReuseStatus::Dirty))
+        {
+            scc_initially_dirty[cid] = true;
+            for &u in comp {
+                status[u] = FnReuseStatus::Dirty;
+            }
+        }
+    }
+
+    // Tarjan emits SCCs in reverse topological order of edge traversal: since edges
+    // point `consumer -> producer`, every distinct producer SCC has `prod_cid < cid`.
+    let mut scc_consumers: Vec<Vec<usize>> = vec![Vec::new(); num_sccs];
+    let mut scc_level = vec![0usize; num_sccs];
+    let mut max_level = 0usize;
+    for (cid, comp) in scc_members.iter().enumerate() {
+        let mut prod_cids: Vec<usize> = Vec::new();
+        for &u in comp {
+            for &p in &active_prods[u] {
+                let pcid = fn_scc[p];
+                if pcid != usize::MAX && pcid != cid {
+                    prod_cids.push(pcid);
+                }
+            }
+        }
+        prod_cids.sort_unstable();
+        prod_cids.dedup();
+        let mut lvl = 0usize;
+        for pcid in prod_cids {
+            debug_assert!(
+                pcid < cid,
+                "Tarjan SCC condensation must emit producers before consumers"
+            );
+            scc_consumers[pcid].push(cid);
+            lvl = lvl.max(scc_level[pcid] + 1);
+        }
+        scc_level[cid] = lvl;
+        max_level = max_level.max(lvl);
+    }
+    for list in &mut scc_consumers {
+        list.sort_unstable();
+        list.dedup();
+    }
+
+    let mut scc_levels: Vec<Vec<usize>> = if num_sccs == 0 {
+        Vec::new()
+    } else {
+        vec![Vec::new(); max_level + 1]
+    };
+    for (cid, &lvl) in scc_level.iter().enumerate() {
+        scc_levels[lvl].push(cid);
+    }
+
+    ActiveSccGraph {
+        scc_members,
+        scc_consumers,
+        scc_initially_dirty,
+        scc_levels,
+    }
 }
 
-/// Plans per-function reuse status and reverse dependency edges for Wave 0.
+/// Plans per-function reuse status, dirty generic templates, and topological SCC levels.
 pub(crate) fn plan_observed_reuse(
     items: &Items<'_>,
     is_ct_flags: &[bool],
@@ -1273,7 +1385,7 @@ pub(crate) fn plan_observed_reuse(
 ) -> ObservedPlan {
     let n = items.fns.len();
     let mut status = vec![FnReuseStatus::Dirty; n];
-    let mut tentative_consumers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut dirty_generic_fns: Vec<usize> = Vec::new();
 
     // Map `(module_path, bare_name) -> fidx` for top-level non-generic root functions,
     // and `bare_method_name -> Vec<fidx>` for all `impl` methods (including generic/CT
@@ -1289,6 +1401,29 @@ pub(crate) fn plan_observed_reuse(
                 .entry(meta.bare_name.as_str())
                 .or_default()
                 .push(i);
+        }
+    }
+
+    // Precompute bare names of any `impl` method whose owning module's transitive
+    // text changed, plus whether any `Drop`/`Abandon` impl body changed. This prevents
+    // untouched-closure callers that do not import an orphan/sibling `impl` module from
+    // bypassing method-level body-effect tracking via `ReuseImmediate(None)`.
+    let mut dirty_impl_method_names: HashSet<&str> = HashSet::new();
+    let mut any_drop_or_abandon_dirty = false;
+    for (&mname, midxs) in &curr_impl_methods_by_name {
+        for &midx in midxs {
+            let mmeta = &curr.fn_meta[midx];
+            if curr.module_transitive_text_fps.get(&mmeta.module_path)
+                != prev.module_transitive_text_fps.get(&mmeta.module_path)
+            {
+                dirty_impl_method_names.insert(mname);
+                if matches!(
+                    items.fns[midx].role,
+                    FnRoleSpec::Drop(_) | FnRoleSpec::Abandon(_)
+                ) {
+                    any_drop_or_abandon_dirty = true;
+                }
+            }
         }
     }
 
@@ -1308,10 +1443,42 @@ pub(crate) fn plan_observed_reuse(
     let mut pending_edges: Vec<(usize, Vec<usize>)> = Vec::new();
 
     for (i, fdecl) in items.fns.iter().enumerate() {
-        if !fdecl.generics.is_empty() || is_ct_flags[i] {
+        if is_ct_flags[i] {
             continue;
         }
         let meta = &curr.fn_meta[i];
+        let blocked_by_dirty_impl = any_drop_or_abandon_dirty
+            || (!dirty_impl_method_names.is_empty()
+                && (meta.deps.uses_unmodeled_feature
+                    || meta
+                        .deps
+                        .method_calls
+                        .iter()
+                        .any(|m| dirty_impl_method_names.contains(m.as_str()))));
+
+        if !fdecl.generics.is_empty() {
+            // Uninstantiated generic functions in changed/affected modules (or calling
+            // modified `impl` methods) must still be typechecked so errors in uncalled
+            // generics are never silently skipped, while untouched modules' generics stay
+            // lazy for Phase C on-demand recovery.
+            let closure_unchanged = match (
+                curr.modules.get(&meta.module_path),
+                prev.modules.get(&meta.module_path),
+            ) {
+                (Some(cm), Some(pm)) => {
+                    cm.file_id == pm.file_id
+                        && cm.coherence_fp == pm.coherence_fp
+                        && curr.module_transitive_text_fps.get(&meta.module_path)
+                            == prev.module_transitive_text_fps.get(&meta.module_path)
+                }
+                _ => false,
+            };
+            if !closure_unchanged || blocked_by_dirty_impl {
+                dirty_generic_fns.push(i);
+            }
+            continue;
+        }
+
         let Some(curr_mod) = curr.modules.get(&meta.module_path) else {
             continue;
         };
@@ -1323,13 +1490,20 @@ pub(crate) fn plan_observed_reuse(
         };
 
         // Exact fast path: untouched module whose entire transitive import closure
-        // has unchanged file text and unchanged coherence buckets.
-        if curr_mod.file_id == prev_mod.file_id
+        // has unchanged file text and unchanged coherence buckets, and is not affected
+        // by any non-imported cross-module `impl` body edit.
+        if !blocked_by_dirty_impl
+            && curr_mod.file_id == prev_mod.file_id
             && curr_mod.coherence_fp == prev_mod.coherence_fp
             && curr.module_transitive_text_fps.get(&meta.module_path)
                 == prev.module_transitive_text_fps.get(&meta.module_path)
         {
             status[i] = FnReuseStatus::ReuseImmediate(None);
+            continue;
+        }
+
+        // Fail closed when any `Drop`/`Abandon` impl body changed (implicit call sites).
+        if any_drop_or_abandon_dirty {
             continue;
         }
 
@@ -1502,8 +1676,8 @@ pub(crate) fn plan_observed_reuse(
             continue;
         }
 
-        // 4) Method / member reads matching `impl` methods (tracks concrete inherent
-        //    `impl` method bodies for early cutoff and fails closed on generic/inline methods).
+        // 4) Method / member reads matching `impl` methods (tracks concrete inherent &
+        //    trait `impl` method bodies for early cutoff and fails closed on generic/inline methods).
         for mname in &meta.deps.method_calls {
             let Some(cands) = curr_impl_methods_by_name.get(mname.as_str()) else {
                 continue;
@@ -1547,15 +1721,12 @@ pub(crate) fn plan_observed_reuse(
     }
 
     // Refine `TentativeReuse`: any tentative node whose watched producers are ALL
-    // `ReuseImmediate` (transitively) can be promoted to `ReuseImmediate` right now!
-    // Also detect any tentative node reachable FROM a `Dirty` node (mutual recursion
-    // SCC) and mark it `Dirty` up front so Wave 0 never has dirty -> tentative calls.
+    // `ReuseImmediate` (transitively) can be promoted to `ReuseImmediate` right now.
     let mut prod_of: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (cons, prods) in pending_edges {
         prod_of[cons] = prods;
     }
 
-    // Fixed-point promotion of tentative nodes whose dependencies are all ReuseImmediate.
     loop {
         let mut promoted = false;
         for i in 0..n {
@@ -1576,78 +1747,74 @@ pub(crate) fn plan_observed_reuse(
         }
     }
 
-    // Build reverse edges for remaining `TentativeReuse` nodes, and detect cycles
-    // between `Dirty` and `TentativeReuse` (any tentative node directly or transitively
-    // called by a `Dirty` node is marked `Dirty` so mutual recursion runs in one SCC wave).
-    let mut dirty_callees: Vec<Vec<usize>> = vec![Vec::new(); n];
+    // Build directed producer edges over all active (`Dirty ∪ TentativeReuse`)
+    // non-CT, non-generic root functions for SCC condensation DAG level scheduling.
+    let is_active: Vec<bool> = (0..n)
+        .map(|i| {
+            !is_ct_flags[i]
+                && items.fns[i].generics.is_empty()
+                && !matches!(status[i], FnReuseStatus::ReuseImmediate(_))
+        })
+        .collect();
+
+    let mut active_prods: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (i, meta) in curr.fn_meta.iter().enumerate() {
-        if matches!(status[i], FnReuseStatus::Dirty) {
+        if !is_active[i] {
+            continue;
+        }
+        if matches!(status[i], FnReuseStatus::TentativeReuse(_)) {
+            active_prods[i] = prod_of[i]
+                .iter()
+                .copied()
+                .filter(|&p| p != i && is_active[p])
+                .collect();
+        } else {
+            let prods = &mut active_prods[i];
             for (tgt_mod, sym) in &meta.deps.qualified_reads {
                 if let Some(&p) = curr_top_fn_index.get(&(tgt_mod.as_str(), sym.as_str()))
                     && p != i
+                    && is_active[p]
                 {
-                    dirty_callees[i].push(p);
+                    prods.push(p);
                 }
             }
             for ident in &meta.deps.unqualified_idents {
                 if let Some(&p) =
                     curr_top_fn_index.get(&(meta.module_path.as_str(), ident.as_str()))
                     && p != i
+                    && is_active[p]
                 {
-                    dirty_callees[i].push(p);
+                    prods.push(p);
                 }
             }
             for mname in &meta.deps.method_calls {
                 if let Some(cands) = curr_impl_methods_by_name.get(mname.as_str()) {
                     for &p in cands {
-                        if p != i {
-                            dirty_callees[i].push(p);
+                        if p != i && is_active[p] {
+                            prods.push(p);
                         }
                     }
                 }
             }
-        }
-    }
-    let mut stack: Vec<usize> = (0..n)
-        .filter(|&i| matches!(status[i], FnReuseStatus::Dirty))
-        .collect();
-    while let Some(u) = stack.pop() {
-        let callees: Vec<usize> = if !dirty_callees[u].is_empty() {
-            dirty_callees[u].clone()
-        } else {
-            prod_of[u].clone()
-        };
-        for v in callees {
-            if matches!(status[v], FnReuseStatus::TentativeReuse(_)) {
-                status[v] = FnReuseStatus::Dirty;
-                stack.push(v);
-            }
+            prods.sort_unstable();
+            prods.dedup();
         }
     }
 
-    // Compute SCCs on surviving `TentativeReuse` nodes so wave invalidation promotes
-    // an entire mutual-recursion SCC together rather than splitting it across waves.
-    let scc_members = compute_tentative_sccs(&status, &prod_of);
-
-    // Populate `tentative_consumers` for all surviving `TentativeReuse` functions.
-    for (cons, prods) in prod_of.into_iter().enumerate() {
-        if matches!(status[cons], FnReuseStatus::TentativeReuse(_)) {
-            for p in prods {
-                if !matches!(status[p], FnReuseStatus::ReuseImmediate(_)) {
-                    tentative_consumers[p].push(cons);
-                }
-            }
-        }
-    }
-    for list in &mut tentative_consumers {
-        list.sort_unstable();
-        list.dedup();
-    }
+    let ActiveSccGraph {
+        scc_members,
+        scc_consumers,
+        scc_initially_dirty,
+        scc_levels,
+    } = compute_active_scc_graph(&is_active, &mut status, &active_prods);
 
     ObservedPlan {
         status,
-        tentative_consumers,
         scc_members,
+        scc_consumers,
+        scc_initially_dirty,
+        scc_levels,
+        dirty_generic_fns,
     }
 }
 
@@ -2898,10 +3065,12 @@ fn join_field_masks(dst: &mut FieldMasks, src: &FieldMasks) -> bool {
     }
 }
 
-fn param0_record_adt(module: &Module, body: &Body) -> Option<AdtId> {
-    let p0 = body.params().next()?;
-    let decl = body.locals.get(p0.index())?;
-    let TyKind::Ref { pointee, .. } = module.tys.get(decl.ty)? else {
+fn param0_record_adt(module: &Module, func: &zil_ir::body::Function) -> Option<AdtId> {
+    let p0_ty = func.sig.params.first().copied().or_else(|| {
+        let p0 = func.body.params().next()?;
+        func.body.locals.get(p0.index()).map(|d| d.ty)
+    })?;
+    let TyKind::Ref { pointee, .. } = module.tys.get(p0_ty)? else {
         return None;
     };
     let TyKind::Adt { adt, .. } = module.tys.get(*pointee)? else {
@@ -2938,10 +3107,11 @@ fn place_access_writes(acc: PlaceAccess) -> bool {
 /// `terminator.edge_accesses()`).
 fn compute_exact_receiver_fields(
     module: &Module,
-    body: &Body,
+    func: &zil_ir::body::Function,
     known: &HashMap<FnId, BodyEffectSummary>,
 ) -> Option<Vec<(u32, bool)>> {
-    let adt = param0_record_adt(module, body)?;
+    let adt = param0_record_adt(module, func)?;
+    let body = &func.body;
     let p0 = body.params().next()?;
 
     let mut def_counts = vec![0u32; body.locals.len()];
@@ -3101,7 +3271,7 @@ fn compute_exact_receiver_fields(
                 && module
                     .functions
                     .get(g.index())
-                    .and_then(|gf| param0_record_adt(module, &gf.body))
+                    .and_then(|gf| param0_record_adt(module, gf))
                     == Some(adt)
             {
                 let csum = known.get(g)?;
@@ -3152,7 +3322,7 @@ pub(crate) fn compute_body_effect_summaries(
                 .functions
                 .get(fid.index())
                 .filter(|f| !f.body.blocks.is_empty())
-                .and_then(|f| param0_record_adt(module, &f.body))
+                .and_then(|f| param0_record_adt(module, f))
                 .map(|_| Vec::new());
             BodyEffectSummary {
                 receiver_fields: init_recv,
@@ -3168,11 +3338,10 @@ pub(crate) fn compute_body_effect_summaries(
             let Some(func) = module.functions.get(fid.index()) else {
                 continue;
             };
-            let body = &func.body;
-            if body.blocks.is_empty() {
+            if func.body.blocks.is_empty() {
                 continue;
             }
-            let next = analyze_single_body_effects(module, body, &summaries);
+            let next = analyze_single_body_effects(module, func, &summaries);
             if summaries.get(&fid) != Some(&next) {
                 summaries.insert(fid, next);
                 changed = true;
@@ -3187,9 +3356,10 @@ pub(crate) fn compute_body_effect_summaries(
 
 fn analyze_single_body_effects(
     module: &Module,
-    body: &Body,
+    func: &zil_ir::body::Function,
     known: &HashMap<FnId, BodyEffectSummary>,
 ) -> BodyEffectSummary {
+    let body = &func.body;
     let mut out = BodyEffectSummary {
         may_suspend_ir: body_contains_suspend(body),
         has_unmodeled_effect: body.param_count >= 64
@@ -3290,11 +3460,15 @@ fn analyze_single_body_effects(
                             // Propagate indirect writes through dereferenced parameters into
                             // any local aliasing those parameter pointers.
                             if target_mask != 0 && rhs_mask != 0 {
-                                for slot in &mut deps {
+                                for (k, slot) in deps.iter_mut().enumerate() {
                                     if (*slot & target_mask) != 0 {
                                         let merged = *slot | rhs_mask;
                                         if merged != *slot {
                                             *slot = merged;
+                                            local_changed = true;
+                                        }
+                                        if join_field_masks(&mut local_fields[k], &FieldMasks::Top)
+                                        {
                                             local_changed = true;
                                         }
                                     }
@@ -3609,7 +3783,7 @@ fn analyze_single_body_effects(
         FieldMasks::Known(v) => Some(v),
         FieldMasks::Bottom | FieldMasks::Top => None,
     };
-    out.receiver_fields = compute_exact_receiver_fields(module, body, known);
+    out.receiver_fields = compute_exact_receiver_fields(module, func, known);
     out
 }
 

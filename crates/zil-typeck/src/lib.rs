@@ -425,7 +425,8 @@ fn build_fresh_observed_baseline(
         let meta = &curr.fn_meta[i];
         let mod_susp = &susp_summaries[fdecl.module.0 as usize];
         let may_susp = thir_fn_may_susp.get(i).copied().unwrap_or(false)
-            || fn_uncond_susp.get(i).copied().unwrap_or(false);
+            || fn_uncond_susp.get(i).copied().unwrap_or(false)
+            || incremental::body_contains_suspend(&ir_fn.body);
         let susp_conds = observed::suspend_conditions_for_fn(fdecl, mod_susp);
         let domain_deps =
             domain_analysis.deps_for_fn(i, fdecl, items, types, may_susp, &susp_conds);
@@ -453,6 +454,7 @@ fn build_fresh_observed_baseline(
                 spans: meta.spans.clone(),
                 sig_fp,
                 effect_fp,
+                may_suspend: may_susp,
                 deps: meta.deps.clone(),
                 domain_summary: domain_analysis.summary_for_fn(i),
                 body_effects,
@@ -498,6 +500,7 @@ fn lower_program_with_observed_baseline(
     let mut reused = vec![false; fn_count];
     let mut lowered_dirty = vec![false; fn_count];
     let mut seeded_fn_susp = vec![false; fn_count];
+    let mut phase_a_demoted: Vec<usize> = Vec::new();
     let mut reused_certs: Vec<Option<FunctionCertificate>> =
         vec![None; pre_mono.module.functions.len()];
     let mut reused_fns = 0usize;
@@ -544,6 +547,7 @@ fn lower_program_with_observed_baseline(
             } else {
                 // Fail-closed rollback: demote to Dirty!
                 plan.status[i] = observed::FnReuseStatus::Dirty;
+                phase_a_demoted.push(i);
             }
         }
     }
@@ -559,8 +563,9 @@ fn lower_program_with_observed_baseline(
         return Err(diags);
     }
 
-    // Pre-seed baseline `BodyDomainSummary` and `BodyEffectSummary` for non-dirty functions
-    // so dirty waves calling reused helpers compute exact summaries without re-inferring them.
+    // Pre-seed baseline `BodyDomainSummary`, `BodyEffectSummary`, and `may_suspend` for
+    // non-dirty functions so dirty SCC levels calling reused/tentative helpers compute
+    // exact summaries without re-inferring them.
     let mut seeded_domain_summaries: Vec<Option<domain_borrow_deps::BodyDomainSummary>> =
         vec![None; fn_count];
     let mut seeded_body_effects: HashMap<FnId, BodyEffectSummary> = HashMap::new();
@@ -572,10 +577,14 @@ fn lower_program_with_observed_baseline(
             if let Some(fid) = pre.root_fn_ids[i] {
                 seeded_body_effects.insert(fid, prev_rec.body_effects.clone());
             }
+            if matches!(plan.status[i], observed::FnReuseStatus::TentativeReuse(_)) {
+                seeded_fn_susp[i] = prev_rec.may_suspend;
+            }
         }
     }
 
-    // Phase B: Multi-wave dirty-producer inference, lowering, and semantic early cutoff.
+    // Phase B: CT pass, dirty generic typechecking, and strictly bottom-up SCC
+    // condensation DAG level scheduling with semantic early cutoff.
     let mut thir: Vec<Option<Rc<thir::ThirFn>>> = vec![None; fn_count];
     let mut empty_ct_thir: [Option<Rc<thir::ThirFn>>; 0] = [];
     for i in 0..fn_count {
@@ -596,21 +605,81 @@ fn lower_program_with_observed_baseline(
         return Err(diags);
     }
 
+    // Typecheck uninstantiated generic templates whose module closure changed or that
+    // may call modified `impl` methods so errors in uncalled generics are never skipped.
+    for &i in &plan.dirty_generic_fns {
+        if !is_ct_flags[i] && thir[i].is_none() {
+            let ct_ref: Option<&mut dyn ConstEvaluator> = match &mut ct {
+                Some(c) => Some(&mut **c),
+                None => None,
+            };
+            thir[i] = infer::infer_fn(
+                &items,
+                &mut types,
+                &mut diags,
+                &mut thir,
+                ct_ref,
+                limits,
+                thir::FnRef(i as u32),
+            )
+            .map(Rc::new);
+        }
+    }
+    if !diags.is_empty() {
+        return Err(diags);
+    }
+
     let mut inferred_generic_mods: HashSet<usize> = HashSet::new();
-    let mut wave_dirty: Vec<usize> = (0..fn_count)
-        .filter(|&i| {
-            !is_ct_flags[i]
-                && items.fns[i].generics.is_empty()
-                && matches!(plan.status[i], observed::FnReuseStatus::Dirty)
-        })
-        .collect();
+    let mut scc_dirty = plan.scc_initially_dirty.clone();
+    if !phase_a_demoted.is_empty() {
+        // Fail closed if any `ReuseImmediate` root failed Phase A remapping.
+        scc_dirty.fill(true);
+    }
     let mut wave_computed_records: HashMap<usize, FnObservedRecord> = HashMap::new();
     let mut total_phase_c_reinferred = 0usize;
     let mut total_rebuilt_instances = 0usize;
     let mut total_missing_maps = 0usize;
 
-    while !wave_dirty.is_empty() {
-        // Infer generic templates in modules transitively imported by this wave's dirty fns.
+    for level_sccs in &plan.scc_levels {
+        let wave_sccs: Vec<usize> = level_sccs
+            .iter()
+            .copied()
+            .filter(|&cid| scc_dirty[cid])
+            .collect();
+        if wave_sccs.is_empty() {
+            continue;
+        }
+
+        let mut wave_dirty: Vec<usize> = Vec::new();
+        for &cid in &wave_sccs {
+            for &member in &plan.scc_members[cid] {
+                if matches!(
+                    plan.status[member],
+                    observed::FnReuseStatus::TentativeReuse(_)
+                ) {
+                    plan.status[member] = observed::FnReuseStatus::Dirty;
+                    seeded_domain_summaries[member] = None;
+                    seeded_fn_susp[member] = false;
+                    if let Some(mfid) = pre.root_fn_ids[member] {
+                        seeded_body_effects.remove(&mfid);
+                    }
+                }
+                wave_dirty.push(member);
+            }
+        }
+        wave_dirty.sort_unstable();
+        wave_dirty.dedup();
+
+        // Functions whose `seeded_fn_susp` is known exact during this level:
+        // Phase-A reused roots plus surviving `TentativeReuse` roots (strictly lower
+        // or disjoint SCCs that were not invalidated).
+        let known_susp_mask: Vec<bool> = (0..fn_count)
+            .map(|k| {
+                reused[k] || matches!(plan.status[k], observed::FnReuseStatus::TentativeReuse(_))
+            })
+            .collect();
+
+        // Infer generic templates in modules transitively imported by this level's dirty fns.
         let mut work: Vec<usize> = Vec::new();
         for &i in &wave_dirty {
             let m = items.fns[i].module.0 as usize;
@@ -652,7 +721,7 @@ fn lower_program_with_observed_baseline(
                 .map(Rc::new);
             }
         }
-        // Infer all non-generic dirty functions in this wave.
+        // Infer all non-generic dirty functions in this level.
         for &i in &wave_dirty {
             if is_ct_flags[i] || thir[i].is_some() {
                 continue;
@@ -680,7 +749,7 @@ fn lower_program_with_observed_baseline(
             return Err(diags);
         }
 
-        // Lower ONLY this wave's dirty root functions (without final cancel pruning yet).
+        // Lower ONLY this level's dirty root functions (without final cancel pruning yet).
         {
             let ct_ref: Option<&mut dyn ConstEvaluator> = match &mut ct {
                 Some(c) => Some(&mut **c),
@@ -692,7 +761,7 @@ fn lower_program_with_observed_baseline(
                 &mut types,
                 &mut thir,
                 seeded_fn_susp.clone(),
-                reused.clone(),
+                known_susp_mask.clone(),
                 &mut diags,
                 limits,
                 ct_ref,
@@ -725,8 +794,8 @@ fn lower_program_with_observed_baseline(
             return Err(diags);
         }
 
-        // Compute fresh semantic `(sig_fp, effect_fp)` for this wave's lowered root fns
-        // and propagate invalidation to `TentativeReuse` consumers ONLY when changed!
+        // Compute fresh semantic `(sig_fp, effect_fp)` for this level's lowered root fns
+        // and propagate invalidation strictly upward to consumer SCCs ONLY when changed.
         let wave_roots: Vec<(usize, FnId)> = wave_dirty
             .iter()
             .filter_map(|&i| pre.root_fn_ids[i].map(|id| (i, id)))
@@ -751,7 +820,7 @@ fn lower_program_with_observed_baseline(
             &types,
             &thir,
             &fn_uncond_susp,
-            Some(&reused),
+            Some(&known_susp_mask),
         );
         let domain_analysis =
             domain_borrow_deps::ProgramDomainBorrowAnalysis::compute_with_seeded_summaries(
@@ -770,14 +839,15 @@ fn lower_program_with_observed_baseline(
             &seeded_body_effects,
         );
 
-        let mut next_wave_dirty: Vec<usize> = Vec::new();
+        let mut fn_changed: HashSet<usize> = HashSet::new();
         for &(i, fn_id) in &wave_roots {
             let fdecl = &items.fns[i];
             let meta = &curr_obs.fn_meta[i];
             let ir_fn = &pre_parts.module.functions[fn_id.index()];
             let mod_susp = &susp_summaries[fdecl.module.0 as usize];
             let may_susp = thir_fn_may_susp.get(i).copied().unwrap_or(false)
-                || fn_uncond_susp.get(i).copied().unwrap_or(false);
+                || fn_uncond_susp.get(i).copied().unwrap_or(false)
+                || incremental::body_contains_suspend(&ir_fn.body);
             let susp_conds = observed::suspend_conditions_for_fn(fdecl, mod_susp);
             let domain_deps =
                 domain_analysis.deps_for_fn(i, fdecl, &items, &types, may_susp, &susp_conds);
@@ -802,9 +872,7 @@ fn lower_program_with_observed_baseline(
             let domain_summary = domain_analysis.summary_for_fn(i);
             seeded_domain_summaries[i] = domain_summary.clone();
             seeded_body_effects.insert(fn_id, body_effects.clone());
-            if may_susp || incremental::body_contains_suspend(&ir_fn.body) {
-                seeded_fn_susp[i] = true;
-            }
+            seeded_fn_susp[i] = may_susp;
 
             let changed = match prev_obs.fns.get(&fdecl.name) {
                 Some(prev_rec) => {
@@ -814,6 +882,9 @@ fn lower_program_with_observed_baseline(
                 }
                 None => true,
             };
+            if changed {
+                fn_changed.insert(i);
+            }
 
             wave_computed_records.insert(
                 i,
@@ -827,48 +898,29 @@ fn lower_program_with_observed_baseline(
                     spans: meta.spans.clone(),
                     sig_fp,
                     effect_fp,
+                    may_suspend: may_susp,
                     deps: meta.deps.clone(),
                     domain_summary,
                     body_effects,
                 },
             );
+        }
 
-            if changed {
-                for &cons in &plan.tentative_consumers[i] {
-                    if matches!(
-                        plan.status[cons],
-                        observed::FnReuseStatus::TentativeReuse(_)
-                    ) {
-                        let members: &[usize] = if plan.scc_members[cons].is_empty() {
-                            std::slice::from_ref(&cons)
-                        } else {
-                            &plan.scc_members[cons]
-                        };
-                        for &member in members {
-                            if matches!(
-                                plan.status[member],
-                                observed::FnReuseStatus::TentativeReuse(_)
-                            ) {
-                                plan.status[member] = observed::FnReuseStatus::Dirty;
-                                seeded_domain_summaries[member] = None;
-                                if let Some(mfid) = pre.root_fn_ids[member] {
-                                    seeded_body_effects.remove(&mfid);
-                                }
-                                next_wave_dirty.push(member);
-                            }
-                        }
-                    }
+        for &cid in &wave_sccs {
+            let scc_changed = plan.scc_members[cid]
+                .iter()
+                .any(|&m| pre.root_fn_ids[m].is_none() || fn_changed.contains(&m));
+            if scc_changed {
+                for &cons_cid in &plan.scc_consumers[cid] {
+                    scc_dirty[cons_cid] = true;
                 }
             }
         }
-        next_wave_dirty.sort_unstable();
-        next_wave_dirty.dedup();
-        wave_dirty = next_wave_dirty;
     }
 
     // Phase C: Commit all surviving `TentativeReuse` functions via transactional remapping!
     // Any function whose remapping fails rolls back cleanly and is freshly inferred + lowered.
-    let mut fallback_dirty: Vec<usize> = Vec::new();
+    let mut fallback_dirty: Vec<usize> = phase_a_demoted;
     {
         let mut commit_mono = build::Mono::resume_from_pre_parts(
             pre_parts,
@@ -919,6 +971,7 @@ fn lower_program_with_observed_baseline(
                 } else {
                     plan.status[i] = observed::FnReuseStatus::Dirty;
                     seeded_domain_summaries[i] = None;
+                    seeded_fn_susp[i] = false;
                     seeded_body_effects.remove(&curr_fn_id);
                     fallback_dirty.push(i);
                 }
@@ -1136,7 +1189,8 @@ fn lower_program_with_observed_baseline(
                 || fb_fn_uncond_susp
                     .as_ref()
                     .and_then(|v| v.get(i).copied())
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                || incremental::body_contains_suspend(&ir_fn.body);
             let susp_conds = observed::suspend_conditions_for_fn(fdecl, mod_susp);
             let domain_deps =
                 domain_analysis.deps_for_fn(i, fdecl, &items, &types, may_susp, &susp_conds);
@@ -1163,6 +1217,7 @@ fn lower_program_with_observed_baseline(
                     spans: meta.spans.clone(),
                     sig_fp,
                     effect_fp,
+                    may_suspend: may_susp,
                     deps: meta.deps.clone(),
                     domain_summary: domain_analysis.summary_for_fn(i),
                     body_effects,

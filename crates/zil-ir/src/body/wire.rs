@@ -2666,13 +2666,27 @@ pub fn function_solve_cache_key(
                     }
                     if let Some(rs) = return_summaries.get(cid.index()) {
                         w.opt(rs.closure.as_ref(), |w, c| w.u32(c.0));
+                        w.opt(rs.forwarded_receiver.as_ref(), |w, &(cap, fid)| {
+                            w.u32(cap);
+                            w.u32(fid.0);
+                        });
                         w.u64(rs.param_mask);
                         w.u64(rs.capture_mask);
+                        w.vec(&rs.pool_capture_pairs, |w, &(a, b)| {
+                            w.u32(a);
+                            w.u32(b);
+                        });
                         w.vec(&rs.ret_field_param_masks, |w, m| w.u64(*m));
                         w.u64(rs.mutating_params);
                         w.u64(rs.mutating_captures);
                         w.u64(rs.addr_store_params);
                         w.u64(rs.addr_store_captures);
+                        w.opt(rs.receiver_fields.as_ref(), |w, fields| {
+                            w.vec(fields, |w, f| {
+                                w.u32(f.field.0);
+                                w.bool(f.write);
+                            });
+                        });
                     }
                 }
                 Callee::Foreign(fid) => {
@@ -2689,12 +2703,27 @@ pub fn function_solve_cache_key(
                     for rs in return_summaries {
                         if let Some(cid) = rs.closure {
                             w.u32(cid.0);
+                            w.opt(rs.forwarded_receiver.as_ref(), |w, &(cap, fid)| {
+                                w.u32(cap);
+                                w.u32(fid.0);
+                            });
                             w.u64(rs.param_mask);
                             w.u64(rs.capture_mask);
+                            w.vec(&rs.pool_capture_pairs, |w, &(a, b)| {
+                                w.u32(a);
+                                w.u32(b);
+                            });
+                            w.vec(&rs.ret_field_param_masks, |w, m| w.u64(*m));
                             w.u64(rs.mutating_params);
                             w.u64(rs.mutating_captures);
                             w.u64(rs.addr_store_params);
                             w.u64(rs.addr_store_captures);
+                            w.opt(rs.receiver_fields.as_ref(), |w, fields| {
+                                w.vec(fields, |w, f| {
+                                    w.u32(f.field.0);
+                                    w.bool(f.write);
+                                });
+                            });
                         }
                     }
                 }
