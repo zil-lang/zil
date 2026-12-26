@@ -370,3 +370,101 @@ fn poisoned_disk_candidate_counts_rejection_and_two_real_attempts() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn telemetry_zero_vs_nonzero_control_and_real_prove_metrics() {
+    let src = "pub fn echo(x: i64) -> i64 { return x; }\npub fn main() -> i32 { return 0; }\n";
+    let unit = SourceUnit::new(FileId(0), ModuleId(0), "ctrl.zil", src);
+    let mut session = CompilationSession::new();
+
+    // 1. Ordinary Layer-1 check must observe 0 prover calls and 0 external solver invocations
+    //    via the live thread-local telemetry scope (not a hardcoded constant).
+    let check_opts = CompileOptions {
+        stop_after: Stage::Verify,
+        ..CompileOptions::default()
+    };
+    let check_rep = session.compile_source_with_observer(&unit, &check_opts, &mut |_| {});
+    assert_eq!(check_rep.status, ResultCategory::Success);
+    assert_eq!(check_rep.verification_runs, 1);
+    assert_eq!(check_rep.prover_calls, 0);
+    assert_eq!(check_rep.external_solver_invocations, 0);
+
+    // 2. Nonzero control: invoking the exact same telemetry hooks inside an observer during
+    //    `compile_source_with_observer` MUST surface directly on `CompileReport`!
+    let ctrl_rep = session.compile_source_with_observer(&unit, &check_opts, &mut |ev| {
+        if ev.phase == Phase::Parse {
+            zil_base::telemetry::record_prover_call();
+            zil_base::telemetry::record_external_solver_invocation();
+            zil_base::telemetry::record_external_solver_invocation();
+        }
+    });
+    assert_eq!(ctrl_rep.status, ResultCategory::Success);
+    assert_eq!(
+        ctrl_rep.prover_calls, 1,
+        "CompileReport.prover_calls must reflect live call-site telemetry, not a hardcoded 0"
+    );
+    assert_eq!(
+        ctrl_rep.external_solver_invocations, 2,
+        "CompileReport.external_solver_invocations must reflect live call-site telemetry, not a hardcoded 0"
+    );
+
+    // 3. Real Layer-2 `prove_source` control (when compiled with `--features formal`):
+    //    must report nonzero prover_calls, nonzero external_solver_invocations,
+    //    `verifier_adapter_loc == None`, and exact real SMT line counts separate from steps.
+    #[cfg(feature = "formal")]
+    {
+        let sidecar = "#spec echo {\n    ensures result == x\n}\n";
+        let mut prove_opts = zil_driver::ProveCliOptions::default();
+        prove_opts.prove.level = zil_prove::VerificationLevel::Smt;
+        prove_opts.prove.solver = zil_prove::SmtSolver::Cvc5;
+        prove_opts.prove.strict = true;
+        let rep = zil_driver::prove_source("ctrl", src, Some(sidecar), &prove_opts);
+        let proved = rep.proved.as_ref().expect("proved module");
+        assert_eq!(rep.verdict(), Some(zil_prove::ProveVerdict::Proved));
+        assert_eq!(rep.verification_runs, 1);
+        assert!(
+            rep.prover_calls >= 1,
+            "expected >= 1 real prover_calls, got {}",
+            rep.prover_calls
+        );
+        assert!(
+            rep.external_solver_invocations >= 1,
+            "expected >= 1 real external_solver_invocations, got {}",
+            rep.external_solver_invocations
+        );
+        assert_eq!(
+            proved.metrics.verifier_adapter_loc, None,
+            "verifier_adapter_loc must not be hardcoded to 0 at runtime"
+        );
+        assert!(proved.metrics.generated_vc_count >= 1);
+        assert!(proved.metrics.generated_smt_lines > 0);
+        assert_eq!(
+            proved.metrics.auto_generated_proof_loc,
+            proved.metrics.generated_smt_lines + proved.metrics.exported_lean_lines
+        );
+        assert!(proved.metrics.alethe_proof_steps > 0);
+        let json = proved.trust_ledger.to_json_with_telemetry(
+            &proved.metrics,
+            proved.level,
+            proved.strict,
+            Some(rep.verification_runs),
+            Some(zil_base::telemetry::InvocationCounts {
+                prover_calls: rep.prover_calls,
+                external_solver_invocations: rep.external_solver_invocations,
+            }),
+        );
+        assert!(json.contains("\"verifier_adapter_loc\":null"), "{json}");
+        assert!(json.contains("\"verification_runs\":1"), "{json}");
+        assert!(
+            json.contains(&format!("\"prover_calls\":{}", rep.prover_calls)),
+            "{json}"
+        );
+        assert!(
+            json.contains(&format!(
+                "\"external_solver_invocations\":{}",
+                rep.external_solver_invocations
+            )),
+            "{json}"
+        );
+    }
+}

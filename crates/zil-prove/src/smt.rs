@@ -45,6 +45,7 @@ pub fn live_solver_version(solver: SmtSolver) -> &'static str {
     };
     slot.get_or_init(|| {
         let fallback = format!("{}-unavailable", solver.binary());
+        zil_base::telemetry::record_external_solver_invocation();
         let Ok(out) = Command::new(solver.binary()).arg("--version").output() else {
             return fallback;
         };
@@ -187,9 +188,62 @@ impl SmtVc {
         }
         s
     }
+
+    /// Counts real non-empty lines of the rendered SMT-LIB2 refutation script
+    /// (without any constant per-VC bias or Alethe proof step conflation).
+    pub fn generated_smt_lines(&self, produce_proofs: bool) -> usize {
+        self.render_refutation_script(produce_proofs, false)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .count()
+    }
+}
+
+std::thread_local! {
+    static GENERATED_VC_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static GENERATED_SMT_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct VcMetricCounts {
+    pub generated_vc_count: usize,
+    pub generated_smt_lines: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VcMetricScope {
+    start_vcs: usize,
+    start_lines: usize,
+}
+
+impl VcMetricScope {
+    pub(crate) fn begin() -> Self {
+        Self {
+            start_vcs: GENERATED_VC_COUNT.with(std::cell::Cell::get),
+            start_lines: GENERATED_SMT_LINES.with(std::cell::Cell::get),
+        }
+    }
+
+    pub(crate) fn elapsed(&self) -> VcMetricCounts {
+        VcMetricCounts {
+            generated_vc_count: GENERATED_VC_COUNT
+                .with(std::cell::Cell::get)
+                .saturating_sub(self.start_vcs),
+            generated_smt_lines: GENERATED_SMT_LINES
+                .with(std::cell::Cell::get)
+                .saturating_sub(self.start_lines),
+        }
+    }
+}
+
+#[inline]
+fn record_generated_vc(smt_lines: usize) {
+    GENERATED_VC_COUNT.with(|c| c.set(c.get().saturating_add(1)));
+    GENERATED_SMT_LINES.with(|c| c.set(c.get().saturating_add(smt_lines)));
 }
 
 fn run_solver_raw(solver: SmtSolver, script: &str, extra_args: &[&str]) -> Result<String, String> {
+    zil_base::telemetry::record_external_solver_invocation();
     let mut cmd = Command::new(solver.binary());
     match solver {
         SmtSolver::Z3 => {
@@ -333,6 +387,7 @@ pub fn check_vc_with_context(
 ) -> (VcResult, ProofOrigin) {
     let solver = ctx.solver;
     let strict = ctx.strict;
+    record_generated_vc(vc.generated_smt_lines(strict));
     let pointer_width = normalize_pointer_width(ctx.pointer_width);
     let cache_key = ProofCacheKey::from_goal_and_context(goal, ctx);
     let solver_ver = live_solver_version(solver);

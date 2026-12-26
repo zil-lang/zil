@@ -634,6 +634,7 @@ pub fn live_lean_version_for_bin(bin_override: Option<&Path>) -> String {
             None => return "lean-unavailable".to_owned(),
         },
     };
+    zil_base::telemetry::record_external_solver_invocation();
     let Ok(out) = Command::new(&bin).arg("--version").output() else {
         return "lean-unavailable".to_owned();
     };
@@ -875,6 +876,7 @@ pub fn run_lean_verifier_with_bin(
         })?,
     };
 
+    zil_base::telemetry::record_external_solver_invocation();
     let output = Command::new(&lean_bin)
         .arg(&exported.file_path)
         .output()

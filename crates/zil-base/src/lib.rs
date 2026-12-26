@@ -3,6 +3,7 @@
 //! Stable identities, diagnostics, limits, and byte-compatible SHA-256 fingerprints.
 
 pub mod numeric;
+pub mod telemetry;
 
 mod sha256;
 #[cfg(test)]

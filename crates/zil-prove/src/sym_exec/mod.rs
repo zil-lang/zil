@@ -1178,10 +1178,9 @@ fn record_vc_outcome(
     auto_proof_lines: &mut usize,
     observed_goals: &mut Vec<ObservedProofGoal>,
 ) -> ObligationStatus {
-    *auto_proof_lines += 2;
+    *auto_proof_lines += vc.generated_smt_lines(opts.strict);
     let status = if res.is_proved(opts.strict) {
         if let Some(alethe) = &res.alethe_report {
-            *auto_proof_lines += alethe.steps;
             let status = if opts.level == VerificationLevel::Bounded {
                 ObligationStatus::BoundedOnly
             } else {
