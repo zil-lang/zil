@@ -360,7 +360,7 @@ pub struct Mono<'c, 'a, 'e> {
 /// Owned pre-registered state extracted from `Mono` before running `infer_fn` on
 /// dirty functions during incremental lowering.
 pub(crate) struct MonoPreParts {
-    module: Module,
+    pub(crate) module: Module,
     source_map: SourceMap,
     instances: HashMap<MonoFnKey, FnId>,
     queue: VecDeque<(MonoFnKey, FnId)>,
@@ -1188,8 +1188,15 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
         Some(id)
     }
 
-    /// Builds every requested function and closure instance.
+    /// Builds every requested function and closure instance and prunes dead cancel edges.
     pub fn run(&mut self) {
+        self.drain_queues();
+        self.prune_non_suspending_cancel_edges();
+    }
+
+    /// Drains the function, closure, and closure-fn lowering queues without yet
+    /// running whole-module cancel-edge pruning (used between incremental waves).
+    pub(crate) fn drain_queues(&mut self) {
         while !self.queue.is_empty()
             || !self.closure_queue.is_empty()
             || !self.closure_fn_queue.is_empty()
@@ -1349,7 +1356,6 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 self.rebuilt_instances += 1;
             }
         }
-        self.prune_non_suspending_cancel_edges();
     }
 
     /// Strips conservative `Terminator::Call { cancel: Some(...) }` edges whose

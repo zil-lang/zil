@@ -18,6 +18,7 @@ mod incremental_coherence;
 mod infer;
 mod items;
 mod literal;
+pub mod observed;
 mod suspend_summary;
 mod thir;
 mod ty;
@@ -39,11 +40,16 @@ pub use formal_interface::{
     verify_formal_interface,
 };
 pub use incremental::{
-    IncrementalBaseline, ModuleDepRecord, compute_module_dep_records, compute_reusable_modules,
+    IncrementalBaseline, ModuleDepRecord, compute_module_dep_records,
+    compute_module_dep_records_with_coherence, compute_reusable_modules,
     module_export_signature_fp,
 };
+pub use observed::{
+    BodyEffectSummary, FnObservedDeps, FnObservedRecord, ModuleObservedRecord, ObservedBaseline,
+    ObservedContext, TopFnSyntaxRecord,
+};
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use zil_base::{Diagnostic, FileId, ModuleId, SourceUnit, Span};
 use zil_ir::body::{FloatTy, FnId, FunctionCertificate, IntTy, Module, SourceMap};
@@ -123,6 +129,9 @@ pub struct Lowered {
     pub mono_distinct_instances: usize,
     /// Detailed root vs instance incremental reuse telemetry.
     pub incremental_stats: IncrementalReuseStats,
+    /// Optional function-level observed-dependency baseline captured when
+    /// resident or `--semantic-cache` incremental tracking is active.
+    pub observed_baseline: Option<ObservedBaseline>,
 }
 
 /// One parsed source module in a multi-module program.
@@ -172,6 +181,18 @@ pub fn lower_program_incremental(
     ct: Option<&mut dyn ConstEvaluator>,
     baseline: Option<IncrementalBaseline<'_>>,
 ) -> Result<Lowered, Vec<Diagnostic>> {
+    lower_program_with_observed(modules, limits, ct, baseline, None)
+}
+
+/// Lowers a multi-module program with optional function-level observed-dependency
+/// tracking, two-phase dirty-producer early cutoff, and fail-closed span remapping.
+pub fn lower_program_with_observed(
+    modules: &[ModuleInput<'_>],
+    limits: Limits,
+    ct: Option<&mut dyn ConstEvaluator>,
+    baseline: Option<IncrementalBaseline<'_>>,
+    observed: Option<ObservedContext<'_>>,
+) -> Result<Lowered, Vec<Diagnostic>> {
     let any_formal = modules.iter().any(|m| m.ast.has_formal_or_ghost);
     let owned_stripped: Vec<Option<ast::Module>>;
     let stripped_inputs: Vec<ModuleInput<'_>>;
@@ -211,14 +232,36 @@ pub fn lower_program_incremental(
     };
     let is_ct_flags: Vec<bool> = items.fns.iter().map(|f| is_ct_type_fn(f, &types)).collect();
 
-    // Fast path: when an incremental baseline is supplied with reusable modules,
-    // pre-register all non-generic root functions & ADTs in `Mono` and remap
-    // unchanged root functions directly from `prev_module`, skipping `infer_fn`,
-    // `Mono::lower_fn`, and `drop_elab` for every reused function!
-    if let Some(base) = baseline
-        && !base.reusable_modules.is_empty()
-    {
-        return lower_program_with_baseline(items, types, is_ct_flags, limits, ct, base);
+    // Fast path 1: function-level observed-dependency early-cutoff + span remapping.
+    if let Some(base) = baseline {
+        if let Some(obs_ctx) = observed.as_ref()
+            && let Some(prev_obs) = obs_ctx.prev
+        {
+            return lower_program_with_observed_baseline(
+                modules,
+                items,
+                types,
+                is_ct_flags,
+                limits,
+                ct,
+                base,
+                obs_ctx,
+                prev_obs,
+            );
+        }
+        // Fast path 2: module-level incremental reuse (e.g. cold disk `--semantic-cache` baseline).
+        if !base.reusable_modules.is_empty() {
+            return lower_program_with_baseline(
+                modules,
+                items,
+                types,
+                is_ct_flags,
+                limits,
+                ct,
+                base,
+                observed.as_ref(),
+            );
+        }
     }
 
     let mut ct = ct;
@@ -273,12 +316,14 @@ pub fn lower_program_incremental(
     let mut mono = build::Mono::new(&items, &mut types, &thir, &mut diags, limits, ct);
     mono.lower_foreigns();
     let mut roots = Vec::new();
+    let mut root_fn_ids: Vec<Option<FnId>> = vec![None; items.fns.len()];
     let mut total_root_fns = 0usize;
     for (i, f) in items.fns.iter().enumerate() {
         if f.generics.is_empty()
             && !is_ct_flags[i]
             && let Some(id) = mono.instance(thir::FnRef(i as u32), Vec::new(), f.ast.span)
         {
+            root_fn_ids[i] = Some(id);
             total_root_fns += 1;
             if f.role == items::FnRoleSpec::Normal {
                 roots.push((f.name.clone(), id));
@@ -299,6 +344,17 @@ pub fn lower_program_incremental(
     if !diags.is_empty() {
         return Err(diags);
     }
+    let observed_baseline = observed.as_ref().map(|obs_ctx| {
+        build_fresh_observed_baseline(
+            modules,
+            &items,
+            &types,
+            &thir,
+            &module,
+            &root_fn_ids,
+            obs_ctx,
+        )
+    });
     Ok(Lowered {
         module,
         source_map,
@@ -309,16 +365,749 @@ pub fn lower_program_incremental(
         mono_shared_hits,
         mono_distinct_instances,
         incremental_stats,
+        observed_baseline,
     })
 }
 
-fn lower_program_with_baseline(
+fn build_fresh_observed_baseline(
+    modules: &[ModuleInput<'_>],
+    items: &items::Items<'_>,
+    types: &ty::Types,
+    thir: &[Option<Rc<thir::ThirFn>>],
+    module: &Module,
+    root_fn_ids: &[Option<FnId>],
+    obs_ctx: &ObservedContext<'_>,
+) -> ObservedBaseline {
+    let curr = observed::build_current_observed_program(modules, items, obs_ctx);
+    let susp_summaries = suspend_summary::compute_program_suspend_summaries(modules);
+    let thir_uncond_susp =
+        infer::finalize::compute_thir_unconditional_dyn_suspend(items, types, thir);
+    let fn_uncond_susp: Vec<bool> = items
+        .fns
+        .iter()
+        .enumerate()
+        .map(|(i, fdecl)| {
+            susp_summaries[fdecl.module.0 as usize].may_suspend(fdecl.ast)
+                || thir_uncond_susp.get(i).copied().unwrap_or(false)
+        })
+        .collect();
+    let (thir_fn_may_susp, cl_may_susp) =
+        infer::compute_may_suspend_for_cancel_with_seeds(items, types, thir, &fn_uncond_susp, None);
+    let mut target_fidxs = Vec::new();
+    let mut target_fn_ids = Vec::new();
+    for (i, id_opt) in root_fn_ids.iter().enumerate() {
+        if let Some(id) = *id_opt {
+            target_fidxs.push(i);
+            target_fn_ids.push(id);
+        }
+    }
+    let domain_analysis = domain_borrow_deps::ProgramDomainBorrowAnalysis::compute(
+        items,
+        types,
+        thir,
+        &susp_summaries,
+        &fn_uncond_susp,
+        &cl_may_susp,
+        &target_fidxs,
+    );
+    let body_effects_map =
+        observed::compute_body_effect_summaries(module, &target_fn_ids, &HashMap::new());
+
+    let mut fns = std::collections::BTreeMap::new();
+    for (i, id_opt) in root_fn_ids.iter().enumerate() {
+        let Some(fn_id) = *id_opt else {
+            continue;
+        };
+        let Some(ir_fn) = module.functions.get(fn_id.index()) else {
+            continue;
+        };
+        let fdecl = &items.fns[i];
+        let meta = &curr.fn_meta[i];
+        let mod_susp = &susp_summaries[fdecl.module.0 as usize];
+        let may_susp = thir_fn_may_susp.get(i).copied().unwrap_or(false)
+            || fn_uncond_susp.get(i).copied().unwrap_or(false);
+        let susp_conds = observed::suspend_conditions_for_fn(fdecl, mod_susp);
+        let domain_deps =
+            domain_analysis.deps_for_fn(i, fdecl, items, types, may_susp, &susp_conds);
+        let body_effects = body_effects_map.get(&fn_id).cloned().unwrap_or_default();
+        let sig_fp = observed::compute_fn_sig_fp(fdecl, meta, &ir_fn.sig, &module.tys);
+        let effect_fp = observed::compute_fn_effect_fp(
+            fdecl,
+            meta,
+            types,
+            mod_susp,
+            may_susp,
+            &domain_deps,
+            &body_effects,
+        );
+        fns.insert(
+            fdecl.name.clone(),
+            FnObservedRecord {
+                module_path: meta.module_path.clone(),
+                bare_name: meta.bare_name.clone(),
+                public: meta.public,
+                is_top_level: meta.is_top_level,
+                is_generic_or_ct_or_inline: meta.is_generic_or_ct_or_inline,
+                runtime_ast_fp: meta.runtime_ast_fp,
+                spans: meta.spans.clone(),
+                sig_fp,
+                effect_fp,
+                deps: meta.deps.clone(),
+                domain_summary: domain_analysis.summary_for_fn(i),
+                body_effects,
+            },
+        );
+    }
+
+    ObservedBaseline {
+        modules: curr.modules,
+        module_transitive_non_fn_fps: curr.module_transitive_non_fn_fps,
+        fns,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_program_with_observed_baseline(
+    modules: &[ModuleInput<'_>],
     items: items::Items<'_>,
     mut types: ty::Types,
     is_ct_flags: Vec<bool>,
     limits: Limits,
     mut ct: Option<&mut dyn ConstEvaluator>,
     base: IncrementalBaseline<'_>,
+    obs_ctx: &ObservedContext<'_>,
+    prev_obs: &ObservedBaseline,
+) -> Result<Lowered, Vec<Diagnostic>> {
+    let mut diags = Vec::new();
+    let curr_obs = observed::build_current_observed_program(modules, &items, obs_ctx);
+    let mut plan = observed::plan_observed_reuse(
+        &items,
+        &is_ct_flags,
+        base.reusable_modules,
+        &curr_obs,
+        prev_obs,
+    );
+    let susp_summaries = suspend_summary::compute_program_suspend_summaries(modules);
+    let prev_idx =
+        incremental::PrevModuleIndex::new(base.prev_module, base.prev_source_map, base.prev_cert);
+
+    // Phase A: pre-register all non-generic ADTs, foreigns, and root functions,
+    // and immediately remap all `ReuseImmediate` root functions.
+    let empty_thir: [Option<Rc<thir::ThirFn>>; 0] = [];
+    let mut pre_mono = build::Mono::new(&items, &mut types, &empty_thir, &mut diags, limits, None);
+    pre_mono.lower_foreigns();
+    let mut pre = incremental::pre_register_non_generic_items(&mut pre_mono, &is_ct_flags);
+
+    let fn_count = items.fns.len();
+    let mut reused = vec![false; fn_count];
+    let mut lowered_dirty = vec![false; fn_count];
+    let mut seeded_fn_susp = vec![false; fn_count];
+    let mut reused_certs: Vec<Option<FunctionCertificate>> =
+        vec![None; pre_mono.module.functions.len()];
+    let mut reused_fns = 0usize;
+    let mut total_root_fns = 0usize;
+    let mut eligible_roots = 0usize;
+    let mut candidate_roots = 0usize;
+    let mut committed_roots = 0usize;
+
+    for (i, f) in items.fns.iter().enumerate() {
+        let Some(curr_fn_id) = pre.root_fn_ids[i] else {
+            continue;
+        };
+        total_root_fns += 1;
+        let is_imm = matches!(plan.status[i], observed::FnReuseStatus::ReuseImmediate(_));
+        if is_imm {
+            eligible_roots += 1;
+            if prev_idx.has_unique_candidate(&f.name) {
+                candidate_roots += 1;
+            }
+            let sr = match &plan.status[i] {
+                observed::FnReuseStatus::ReuseImmediate(sr) => sr.as_ref(),
+                observed::FnReuseStatus::TentativeReuse(_) | observed::FnReuseStatus::Dirty => None,
+            };
+            if let Some(remapped_cert) = incremental::try_reuse_root_fn(
+                &prev_idx,
+                &f.name,
+                curr_fn_id,
+                &pre.root_by_name,
+                &pre.adt_by_name,
+                &pre.foreign_by_sym,
+                sr,
+                &mut pre_mono,
+            ) {
+                reused[i] = true;
+                reused_fns += 1;
+                committed_roots += 1;
+                if let Some(slot) = reused_certs.get_mut(curr_fn_id.index()) {
+                    *slot = remapped_cert;
+                }
+                let func = &pre_mono.module.functions[curr_fn_id.index()];
+                if incremental::body_contains_suspend(&func.body) {
+                    seeded_fn_susp[i] = true;
+                }
+            } else {
+                // Fail-closed rollback: demote to Dirty!
+                plan.status[i] = observed::FnReuseStatus::Dirty;
+            }
+        }
+    }
+
+    let mut pre_parts = pre_mono.into_pre_parts();
+    if !diags.is_empty() {
+        return Err(diags);
+    }
+
+    // Pre-seed baseline `BodyDomainSummary` and `BodyEffectSummary` for non-dirty functions
+    // so dirty waves calling reused helpers compute exact summaries without re-inferring them.
+    let mut seeded_domain_summaries: Vec<Option<domain_borrow_deps::BodyDomainSummary>> =
+        vec![None; fn_count];
+    let mut seeded_body_effects: HashMap<FnId, BodyEffectSummary> = HashMap::new();
+    for (i, fdecl) in items.fns.iter().enumerate() {
+        if !matches!(plan.status[i], observed::FnReuseStatus::Dirty)
+            && let Some(prev_rec) = prev_obs.fns.get(&fdecl.name)
+        {
+            seeded_domain_summaries[i] = prev_rec.domain_summary.clone();
+            if let Some(fid) = pre.root_fn_ids[i] {
+                seeded_body_effects.insert(fid, prev_rec.body_effects.clone());
+            }
+        }
+    }
+
+    // Phase B: Multi-wave dirty-producer inference, lowering, and semantic early cutoff.
+    let mut thir: Vec<Option<Rc<thir::ThirFn>>> = vec![None; fn_count];
+    let mut empty_ct_thir: [Option<Rc<thir::ThirFn>>; 0] = [];
+    for i in 0..fn_count {
+        if is_ct_flags[i] {
+            thir[i] = infer::infer_fn(
+                &items,
+                &mut types,
+                &mut diags,
+                &mut empty_ct_thir,
+                None,
+                limits,
+                thir::FnRef(i as u32),
+            )
+            .map(Rc::new);
+        }
+    }
+    if !diags.is_empty() {
+        return Err(diags);
+    }
+
+    let mut inferred_generic_mods: HashSet<usize> = HashSet::new();
+    let mut wave_dirty: Vec<usize> = (0..fn_count)
+        .filter(|&i| !is_ct_flags[i] && matches!(plan.status[i], observed::FnReuseStatus::Dirty))
+        .collect();
+    let mut wave_computed_records: HashMap<usize, FnObservedRecord> = HashMap::new();
+    let mut total_phase_c_reinferred = 0usize;
+    let mut total_rebuilt_instances = 0usize;
+    let mut total_missing_maps = 0usize;
+
+    while !wave_dirty.is_empty() {
+        // Infer generic templates in modules transitively imported by this wave's dirty fns.
+        let mut work: Vec<usize> = Vec::new();
+        for &i in &wave_dirty {
+            let m = items.fns[i].module.0 as usize;
+            if inferred_generic_mods.insert(m) {
+                work.push(m);
+            }
+        }
+        let mut new_generic_mods: Vec<usize> = work.clone();
+        while let Some(m) = work.pop() {
+            if let Some(scope) = items.modules.get(m) {
+                for &imp_mid in scope.imports.values() {
+                    let idx = imp_mid.0 as usize;
+                    if inferred_generic_mods.insert(idx) {
+                        work.push(idx);
+                        new_generic_mods.push(idx);
+                    }
+                }
+            }
+        }
+        for (i, f) in items.fns.iter().enumerate() {
+            if !is_ct_flags[i]
+                && !f.generics.is_empty()
+                && thir[i].is_none()
+                && new_generic_mods.contains(&(f.module.0 as usize))
+            {
+                let ct_ref: Option<&mut dyn ConstEvaluator> = match &mut ct {
+                    Some(c) => Some(&mut **c),
+                    None => None,
+                };
+                thir[i] = infer::infer_fn(
+                    &items,
+                    &mut types,
+                    &mut diags,
+                    &mut thir,
+                    ct_ref,
+                    limits,
+                    thir::FnRef(i as u32),
+                )
+                .map(Rc::new);
+            }
+        }
+        // Infer all non-generic dirty functions in this wave.
+        for &i in &wave_dirty {
+            if is_ct_flags[i] || thir[i].is_some() {
+                continue;
+            }
+            let f = &items.fns[i];
+            if !f.generics.is_empty() {
+                continue;
+            }
+            let ct_ref: Option<&mut dyn ConstEvaluator> = match &mut ct {
+                Some(c) => Some(&mut **c),
+                None => None,
+            };
+            thir[i] = infer::infer_fn(
+                &items,
+                &mut types,
+                &mut diags,
+                &mut thir,
+                ct_ref,
+                limits,
+                thir::FnRef(i as u32),
+            )
+            .map(Rc::new);
+        }
+        if !diags.is_empty() {
+            return Err(diags);
+        }
+
+        // Lower ONLY this wave's dirty root functions (without final cancel pruning yet).
+        {
+            let ct_ref: Option<&mut dyn ConstEvaluator> = match &mut ct {
+                Some(c) => Some(&mut **c),
+                None => None,
+            };
+            let mut mono = build::Mono::resume_from_pre_parts(
+                pre_parts,
+                &items,
+                &mut types,
+                &mut thir,
+                seeded_fn_susp.clone(),
+                reused.clone(),
+                &mut diags,
+                limits,
+                ct_ref,
+            );
+            for &i in &wave_dirty {
+                let f = &items.fns[i];
+                if !f.generics.is_empty() || is_ct_flags[i] || lowered_dirty[i] {
+                    continue;
+                }
+                if let Some(id) = pre.root_fn_ids[i] {
+                    mono.enqueue_registered_root(thir::FnRef(i as u32), id);
+                    lowered_dirty[i] = true;
+                } else if let Some(id) =
+                    mono.instance(thir::FnRef(i as u32), Vec::new(), f.ast.span)
+                {
+                    total_root_fns += 1;
+                    lowered_dirty[i] = true;
+                    if f.role == items::FnRoleSpec::Normal {
+                        pre.roots.push((f.name.clone(), id));
+                    }
+                }
+            }
+            mono.drain_queues();
+            total_phase_c_reinferred += mono.reinferred_roots;
+            total_rebuilt_instances += mono.rebuilt_instances;
+            total_missing_maps += mono.missing_maps;
+            pre_parts = mono.into_pre_parts();
+        }
+        if !diags.is_empty() {
+            return Err(diags);
+        }
+
+        // Compute fresh semantic `(sig_fp, effect_fp)` for this wave's lowered root fns
+        // and propagate invalidation to `TentativeReuse` consumers ONLY when changed!
+        let wave_roots: Vec<(usize, FnId)> = wave_dirty
+            .iter()
+            .filter_map(|&i| pre.root_fn_ids[i].map(|id| (i, id)))
+            .collect();
+        let wave_fidxs: Vec<usize> = wave_roots.iter().map(|&(i, _)| i).collect();
+        let wave_fn_ids: Vec<FnId> = wave_roots.iter().map(|&(_, id)| id).collect();
+
+        let thir_uncond_susp =
+            infer::finalize::compute_thir_unconditional_dyn_suspend(&items, &types, &thir);
+        let fn_uncond_susp: Vec<bool> = items
+            .fns
+            .iter()
+            .enumerate()
+            .map(|(i, fdecl)| {
+                seeded_fn_susp[i]
+                    || susp_summaries[fdecl.module.0 as usize].may_suspend(fdecl.ast)
+                    || thir_uncond_susp.get(i).copied().unwrap_or(false)
+            })
+            .collect();
+        let (thir_fn_may_susp, cl_may_susp) = infer::compute_may_suspend_for_cancel_with_seeds(
+            &items,
+            &types,
+            &thir,
+            &fn_uncond_susp,
+            Some(&reused),
+        );
+        let domain_analysis =
+            domain_borrow_deps::ProgramDomainBorrowAnalysis::compute_with_seeded_summaries(
+                &items,
+                &types,
+                &thir,
+                &susp_summaries,
+                &fn_uncond_susp,
+                &cl_may_susp,
+                &wave_fidxs,
+                &seeded_domain_summaries,
+            );
+        let wave_body_effects = observed::compute_body_effect_summaries(
+            &pre_parts.module,
+            &wave_fn_ids,
+            &seeded_body_effects,
+        );
+
+        let mut next_wave_dirty: Vec<usize> = Vec::new();
+        for &(i, fn_id) in &wave_roots {
+            let fdecl = &items.fns[i];
+            let meta = &curr_obs.fn_meta[i];
+            let ir_fn = &pre_parts.module.functions[fn_id.index()];
+            let mod_susp = &susp_summaries[fdecl.module.0 as usize];
+            let may_susp = thir_fn_may_susp.get(i).copied().unwrap_or(false)
+                || fn_uncond_susp.get(i).copied().unwrap_or(false);
+            let susp_conds = observed::suspend_conditions_for_fn(fdecl, mod_susp);
+            let domain_deps =
+                domain_analysis.deps_for_fn(i, fdecl, &items, &types, may_susp, &susp_conds);
+            let body_effects = wave_body_effects.get(&fn_id).cloned().unwrap_or_default();
+            let sig_fp =
+                observed::compute_fn_sig_fp(fdecl, meta, &ir_fn.sig, &pre_parts.module.tys);
+            let effect_fp = observed::compute_fn_effect_fp(
+                fdecl,
+                meta,
+                &types,
+                mod_susp,
+                may_susp,
+                &domain_deps,
+                &body_effects,
+            );
+            let domain_summary = domain_analysis.summary_for_fn(i);
+            seeded_domain_summaries[i] = domain_summary.clone();
+            seeded_body_effects.insert(fn_id, body_effects.clone());
+            if incremental::body_contains_suspend(&ir_fn.body) {
+                seeded_fn_susp[i] = true;
+            }
+
+            let changed = match prev_obs.fns.get(&fdecl.name) {
+                Some(prev_rec) => {
+                    prev_rec.sig_fp != sig_fp
+                        || prev_rec.effect_fp != effect_fp
+                        || body_effects.has_unmodeled_effect
+                }
+                None => true,
+            };
+
+            wave_computed_records.insert(
+                i,
+                FnObservedRecord {
+                    module_path: meta.module_path.clone(),
+                    bare_name: meta.bare_name.clone(),
+                    public: meta.public,
+                    is_top_level: meta.is_top_level,
+                    is_generic_or_ct_or_inline: meta.is_generic_or_ct_or_inline,
+                    runtime_ast_fp: meta.runtime_ast_fp,
+                    spans: meta.spans.clone(),
+                    sig_fp,
+                    effect_fp,
+                    deps: meta.deps.clone(),
+                    domain_summary,
+                    body_effects,
+                },
+            );
+
+            if changed {
+                for &cons in &plan.tentative_consumers[i] {
+                    if matches!(
+                        plan.status[cons],
+                        observed::FnReuseStatus::TentativeReuse(_)
+                    ) {
+                        plan.status[cons] = observed::FnReuseStatus::Dirty;
+                        seeded_domain_summaries[cons] = None;
+                        if let Some(cfid) = pre.root_fn_ids[cons] {
+                            seeded_body_effects.remove(&cfid);
+                        }
+                        next_wave_dirty.push(cons);
+                    }
+                }
+            }
+        }
+        next_wave_dirty.sort_unstable();
+        next_wave_dirty.dedup();
+        wave_dirty = next_wave_dirty;
+    }
+
+    // Phase C: Commit all surviving `TentativeReuse` functions via transactional remapping!
+    // Any function whose remapping fails rolls back cleanly and is freshly inferred + lowered.
+    let mut fallback_dirty: Vec<usize> = Vec::new();
+    {
+        let mut commit_mono = build::Mono::resume_from_pre_parts(
+            pre_parts,
+            &items,
+            &mut types,
+            &mut thir,
+            seeded_fn_susp.clone(),
+            reused.clone(),
+            &mut diags,
+            limits,
+            None,
+        );
+        for (i, f) in items.fns.iter().enumerate() {
+            let Some(curr_fn_id) = pre.root_fn_ids[i] else {
+                continue;
+            };
+            if matches!(plan.status[i], observed::FnReuseStatus::TentativeReuse(_)) {
+                eligible_roots += 1;
+                if prev_idx.has_unique_candidate(&f.name) {
+                    candidate_roots += 1;
+                }
+                let sr = match &plan.status[i] {
+                    observed::FnReuseStatus::TentativeReuse(sr) => sr.as_ref(),
+                    observed::FnReuseStatus::ReuseImmediate(_) | observed::FnReuseStatus::Dirty => {
+                        None
+                    }
+                };
+                if let Some(remapped_cert) = incremental::try_reuse_root_fn(
+                    &prev_idx,
+                    &f.name,
+                    curr_fn_id,
+                    &pre.root_by_name,
+                    &pre.adt_by_name,
+                    &pre.foreign_by_sym,
+                    sr,
+                    &mut commit_mono,
+                ) {
+                    reused[i] = true;
+                    reused_fns += 1;
+                    committed_roots += 1;
+                    if let Some(slot) = reused_certs.get_mut(curr_fn_id.index()) {
+                        *slot = remapped_cert;
+                    }
+                    let func = &commit_mono.module.functions[curr_fn_id.index()];
+                    if incremental::body_contains_suspend(&func.body) {
+                        seeded_fn_susp[i] = true;
+                    }
+                } else {
+                    plan.status[i] = observed::FnReuseStatus::Dirty;
+                    fallback_dirty.push(i);
+                }
+            }
+        }
+        incremental::close_reused_fn_suspends(
+            &commit_mono.module,
+            &pre.root_fn_ids,
+            &reused,
+            &mut seeded_fn_susp,
+        );
+        pre_parts = commit_mono.into_pre_parts();
+    }
+    if !diags.is_empty() {
+        return Err(diags);
+    }
+
+    // Infer any rare fallback-rolled-back functions before final lowering.
+    for &i in &fallback_dirty {
+        if !is_ct_flags[i] && thir[i].is_none() {
+            let ct_ref: Option<&mut dyn ConstEvaluator> = match &mut ct {
+                Some(c) => Some(&mut **c),
+                None => None,
+            };
+            thir[i] = infer::infer_fn(
+                &items,
+                &mut types,
+                &mut diags,
+                &mut thir,
+                ct_ref,
+                limits,
+                thir::FnRef(i as u32),
+            )
+            .map(Rc::new);
+        }
+    }
+    if !diags.is_empty() {
+        return Err(diags);
+    }
+
+    infer::check_opaque_return_cycles(&items, &types, &thir, &mut diags);
+    if !diags.is_empty() {
+        return Err(diags);
+    }
+    infer::check_defer_suspend_effects_with_seeds(
+        &items,
+        &types,
+        &thir,
+        &seeded_fn_susp,
+        &mut diags,
+    );
+    if !diags.is_empty() {
+        return Err(diags);
+    }
+
+    let phase_b_reinferred = reused
+        .iter()
+        .enumerate()
+        .filter(|&(i, &was_reused)| was_reused && thir[i].is_some())
+        .count();
+
+    // Phase D: Enqueue any fallback dirty roots, drain queues, and run whole-module cancel pruning.
+    let mut final_mono = build::Mono::resume_from_pre_parts(
+        pre_parts,
+        &items,
+        &mut types,
+        &mut thir,
+        seeded_fn_susp.clone(),
+        reused.clone(),
+        &mut diags,
+        limits,
+        ct,
+    );
+    for &i in &fallback_dirty {
+        if let Some(id) = pre.root_fn_ids[i]
+            && !lowered_dirty[i]
+        {
+            final_mono.enqueue_registered_root(thir::FnRef(i as u32), id);
+            lowered_dirty[i] = true;
+        }
+    }
+    final_mono.run();
+    let module = std::mem::take(&mut final_mono.module);
+    let source_map = std::mem::take(&mut final_mono.source_map);
+    let mono_shared_hits = final_mono.mono_shared_hits;
+    let mono_distinct_instances = final_mono.mono_distinct_instances;
+    let phase_c_reinferred = total_phase_c_reinferred + final_mono.reinferred_roots;
+    let reinferred_roots = phase_b_reinferred + phase_c_reinferred;
+    let rebuilt_instances = total_rebuilt_instances + final_mono.rebuilt_instances;
+    let missing_maps = total_missing_maps + final_mono.missing_maps;
+    let pruned_cancel_fns = std::mem::take(&mut final_mono.pruned_cancel_fns);
+    drop(final_mono);
+
+    if !diags.is_empty() {
+        return Err(diags);
+    }
+    if phase_c_reinferred > 0 {
+        infer::check_opaque_return_cycles(&items, &types, &thir, &mut diags);
+        if !diags.is_empty() {
+            return Err(diags);
+        }
+        infer::check_defer_suspend_effects_with_seeds(
+            &items,
+            &types,
+            &thir,
+            &seeded_fn_susp,
+            &mut diags,
+        );
+        if !diags.is_empty() {
+            return Err(diags);
+        }
+    }
+    reused_certs.resize(module.functions.len(), None);
+    for fn_id in pruned_cancel_fns {
+        if let Some(slot) = reused_certs.get_mut(fn_id.index()) {
+            *slot = None;
+        }
+    }
+
+    // Assemble the next `ObservedBaseline` incrementally in O(dirty + reused_meta):
+    // reused functions retain their verified `sig_fp`, `effect_fp`, `domain_summary`, and
+    // `body_effects`, refreshing only `spans` (in case a sibling/comment shifted offsets).
+    let mut next_fns = std::collections::BTreeMap::new();
+    for (i, id_opt) in pre.root_fn_ids.iter().enumerate() {
+        let Some(fn_id) = *id_opt else {
+            continue;
+        };
+        let fdecl = &items.fns[i];
+        let meta = &curr_obs.fn_meta[i];
+        if let Some(rec) = wave_computed_records.remove(&i) {
+            next_fns.insert(fdecl.name.clone(), rec);
+        } else if reused[i]
+            && let Some(prev_rec) = prev_obs.fns.get(&fdecl.name)
+        {
+            let mut updated = prev_rec.clone();
+            updated.spans = meta.spans.clone();
+            updated.deps = meta.deps.clone();
+            updated.runtime_ast_fp = meta.runtime_ast_fp;
+            next_fns.insert(fdecl.name.clone(), updated);
+        } else if let Some(ir_fn) = module.functions.get(fn_id.index()) {
+            // Fallback dirty fn lowered in Phase D: compute fresh record.
+            let body_effects =
+                observed::compute_body_effect_summaries(&module, &[fn_id], &seeded_body_effects)
+                    .remove(&fn_id)
+                    .unwrap_or_default();
+            let mod_susp = &susp_summaries[fdecl.module.0 as usize];
+            let may_susp = seeded_fn_susp[i] || mod_susp.may_suspend(fdecl.ast);
+            let sig_fp = observed::compute_fn_sig_fp(fdecl, meta, &ir_fn.sig, &module.tys);
+            let effect_fp = observed::compute_fn_effect_fp(
+                fdecl,
+                meta,
+                &types,
+                mod_susp,
+                may_susp,
+                &[],
+                &body_effects,
+            );
+            next_fns.insert(
+                fdecl.name.clone(),
+                FnObservedRecord {
+                    module_path: meta.module_path.clone(),
+                    bare_name: meta.bare_name.clone(),
+                    public: meta.public,
+                    is_top_level: meta.is_top_level,
+                    is_generic_or_ct_or_inline: meta.is_generic_or_ct_or_inline,
+                    runtime_ast_fp: meta.runtime_ast_fp,
+                    spans: meta.spans.clone(),
+                    sig_fp,
+                    effect_fp,
+                    deps: meta.deps.clone(),
+                    domain_summary: None,
+                    body_effects,
+                },
+            );
+        }
+    }
+
+    let next_observed = ObservedBaseline {
+        modules: curr_obs.modules,
+        module_transitive_non_fn_fps: curr_obs.module_transitive_non_fn_fps,
+        fns: next_fns,
+    };
+
+    Ok(Lowered {
+        module,
+        source_map,
+        roots: pre.roots,
+        reused_fns,
+        total_root_fns,
+        reused_certs,
+        mono_shared_hits,
+        mono_distinct_instances,
+        incremental_stats: IncrementalReuseStats {
+            eligible_roots,
+            candidate_roots,
+            committed_roots,
+            reinferred_roots,
+            rebuilt_instances,
+            remapped_instances: committed_roots,
+            missing_maps,
+        },
+        observed_baseline: Some(next_observed),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_program_with_baseline(
+    modules: &[ModuleInput<'_>],
+    items: items::Items<'_>,
+    mut types: ty::Types,
+    is_ct_flags: Vec<bool>,
+    limits: Limits,
+    mut ct: Option<&mut dyn ConstEvaluator>,
+    base: IncrementalBaseline<'_>,
+    observed: Option<&ObservedContext<'_>>,
 ) -> Result<Lowered, Vec<Diagnostic>> {
     let mut diags = Vec::new();
     let prev_idx =
@@ -359,6 +1148,7 @@ fn lower_program_with_baseline(
                 &pre.root_by_name,
                 &pre.adt_by_name,
                 &pre.foreign_by_sym,
+                None,
                 &mut pre_mono,
             ) {
                 reused[i] = true;
@@ -545,6 +1335,17 @@ fn lower_program_with_baseline(
             *slot = None;
         }
     }
+    let observed_baseline = observed.map(|obs_ctx| {
+        build_fresh_observed_baseline(
+            modules,
+            &items,
+            &types,
+            &thir,
+            &module,
+            &pre.root_fn_ids,
+            obs_ctx,
+        )
+    });
     Ok(Lowered {
         module,
         source_map,
@@ -563,6 +1364,7 @@ fn lower_program_with_baseline(
             remapped_instances: committed_roots,
             missing_maps,
         },
+        observed_baseline,
     })
 }
 

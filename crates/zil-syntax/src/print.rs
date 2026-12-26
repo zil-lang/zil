@@ -31,6 +31,18 @@ pub fn print_pattern(pat: &Pattern) -> String {
     p.out
 }
 
+pub fn print_item(item: &Item) -> String {
+    let mut p = Printer::new();
+    p.item(item);
+    p.out
+}
+
+pub fn print_function(func: &Function) -> String {
+    let mut p = Printer::new();
+    p.function(func);
+    p.out
+}
+
 struct Printer {
     out: String,
     indent: usize,
@@ -2486,6 +2498,543 @@ fn strip_quote_tree(tree: &mut QuoteTokenTree, z: Span) {
                 *span = z
             }
             QuoteTokenTreeEntry::Tree(t) => strip_quote_tree(t, z),
+        }
+    }
+}
+
+/// Collects every `Span` inside `func` in deterministic DFS pre-order without cloning.
+/// Two structurally identical functions (same canonical `print_function`) yield equal-length
+/// span sequences forming a 1-to-1 bijection for refreshing `Body` and `FunctionSourceMap`
+/// byte spans after comments, erased formal items, or unrelated siblings shift offsets.
+pub fn collect_fn_spans(func: &Function) -> Vec<Span> {
+    let mut out = Vec::new();
+    collect_fn_spans_into(func, &mut out);
+    out
+}
+
+fn collect_fn_spans_into(f: &Function, out: &mut Vec<Span>) {
+    out.push(f.span);
+    for g in &f.generics {
+        collect_generic_param_spans(g, out);
+    }
+    for p in &f.params {
+        collect_param_spans(p, out);
+    }
+    if let Some(r) = &f.return_type {
+        collect_ty_spans(r, out);
+    }
+    for w in &f.where_clause {
+        collect_bound_spans(w, out);
+    }
+    if let Some(c) = &f.with_contract {
+        collect_contract_spans(c, out);
+    }
+    match &f.body {
+        FunctionBody::Block(b) => collect_block_spans(b, out),
+        FunctionBody::Expression(e) => collect_expr_spans(e, out),
+        FunctionBody::Declaration => {}
+    }
+}
+
+fn collect_attr_spans(a: &Attribute, out: &mut Vec<Span>) {
+    out.push(a.span);
+    for arg in &a.arguments {
+        collect_expr_spans(arg, out);
+    }
+}
+
+fn collect_contract_spans(c: &Contract, out: &mut Vec<Span>) {
+    out.push(c.span);
+    for item in &c.items {
+        match item {
+            ContractItem::Sync(s) | ContractItem::Trust(s) => out.push(*s),
+            ContractItem::Access(a) => {
+                out.push(a.span);
+                if let AccessMode::Fields(fs) = &a.mode {
+                    for f in fs {
+                        match f {
+                            FieldAccess::Place(s) | FieldAccess::Field { span: s, .. } => {
+                                out.push(*s)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_param_spans(p: &Param, out: &mut Vec<Span>) {
+    out.push(p.span);
+    for a in &p.attributes {
+        collect_attr_spans(a, out);
+    }
+    collect_ty_spans(&p.ty, out);
+}
+
+fn collect_generic_param_spans(g: &GenericParam, out: &mut Vec<Span>) {
+    out.push(g.span);
+    match &g.kind {
+        GenericParamKind::Type(bs) => {
+            for b in bs {
+                collect_ty_spans(b, out);
+            }
+        }
+        GenericParamKind::Scope => {}
+        GenericParamKind::Const(t) => collect_ty_spans(t, out),
+    }
+}
+
+fn collect_generic_arg_spans(a: &GenericArg, out: &mut Vec<Span>) {
+    match a {
+        GenericArg::Scope(_) => {}
+        GenericArg::Type(t) => collect_ty_spans(t, out),
+        GenericArg::Const(e) => collect_expr_spans(e, out),
+        GenericArg::AssociatedBinding(b) => collect_dyn_binding_spans(b, out),
+    }
+}
+
+fn collect_dyn_binding_spans(b: &DynBinding, out: &mut Vec<Span>) {
+    out.push(b.span);
+    match &b.kind {
+        DynBindingKind::Type { value, .. } => collect_ty_spans(value, out),
+        DynBindingKind::Constant { ty, value, .. } => {
+            collect_ty_spans(ty, out);
+            collect_expr_spans(value, out);
+        }
+        DynBindingKind::Method { arguments, .. } => {
+            for a in arguments {
+                collect_generic_arg_spans(a, out);
+            }
+        }
+    }
+}
+
+fn collect_bound_spans(b: &BoundClause, out: &mut Vec<Span>) {
+    out.push(b.span);
+    if let BoundSubject::Type(t) = &b.subject {
+        collect_ty_spans(t, out);
+    }
+    for t in &b.bounds {
+        collect_ty_spans(t, out);
+    }
+}
+
+fn collect_ty_spans(t: &TypeRef, out: &mut Vec<Span>) {
+    out.push(t.span);
+    match &t.kind {
+        TypeKind::Named { args, .. } => {
+            for a in args {
+                collect_generic_arg_spans(a, out);
+            }
+        }
+        TypeKind::Ref { ty, .. }
+        | TypeKind::ScopePtr { ty, .. }
+        | TypeKind::RawPtr { ty, .. }
+        | TypeKind::Optional { ty }
+        | TypeKind::Relaxed(ty)
+        | TypeKind::ForScope { ty, .. }
+        | TypeKind::Group(ty) => collect_ty_spans(ty, out),
+        TypeKind::ErrorUnion { ok, err } => {
+            collect_ty_spans(ok, out);
+            collect_ty_spans(err, out);
+        }
+        TypeKind::Tuple(ts) | TypeKind::Union(ts) | TypeKind::AnonymousBound(ts) => {
+            for x in ts {
+                collect_ty_spans(x, out);
+            }
+        }
+        TypeKind::Callable { params, result, .. } => {
+            for p in params {
+                collect_ty_spans(p, out);
+            }
+            collect_ty_spans(result, out);
+        }
+        TypeKind::Wildcard => {}
+        TypeKind::Array { element, length } => {
+            collect_ty_spans(element, out);
+            if let Some(l) = length {
+                collect_expr_spans(l, out);
+            }
+        }
+        TypeKind::Function {
+            params,
+            result,
+            contract,
+        } => {
+            for p in params {
+                collect_ty_spans(p, out);
+            }
+            collect_ty_spans(result, out);
+            if let Some(c) = contract {
+                collect_contract_spans(c, out);
+            }
+        }
+        TypeKind::ForeignFunction { params, result, .. } => {
+            for p in params {
+                collect_ty_spans(p, out);
+            }
+            collect_ty_spans(result, out);
+        }
+        TypeKind::Dyn { args, bindings, .. } => {
+            for a in args {
+                collect_generic_arg_spans(a, out);
+            }
+            for b in bindings {
+                collect_dyn_binding_spans(b, out);
+            }
+        }
+        TypeKind::MetaEval(e) | TypeKind::MetaSplice(e) => collect_expr_spans(e, out),
+        TypeKind::MetaBlock(b) => collect_block_spans(b, out),
+    }
+}
+
+fn collect_block_spans(b: &Block, out: &mut Vec<Span>) {
+    out.push(b.span);
+    for s in &b.statements {
+        collect_stmt_spans(s, out);
+    }
+    if let Some(tail) = &b.tail {
+        collect_expr_spans(tail, out);
+    }
+}
+
+fn collect_stmt_spans(s: &Stmt, out: &mut Vec<Span>) {
+    out.push(s.span);
+    match &s.kind {
+        StmtKind::Empty => {}
+        StmtKind::Binding {
+            pattern, ty, value, ..
+        } => {
+            collect_pat_spans(pattern, out);
+            if let Some(t) = ty {
+                collect_ty_spans(t, out);
+            }
+            collect_expr_spans(value, out);
+        }
+        StmtKind::Discard(e) | StmtKind::Expression { expr: e, .. } => collect_expr_spans(e, out),
+        StmtKind::Defer(b) => collect_block_spans(b, out),
+        StmtKind::Assign { target, value, .. }
+        | StmtKind::CoalesceAssign { target, value }
+        | StmtKind::XorAssign { target, value } => {
+            collect_expr_spans(target, out);
+            collect_expr_spans(value, out);
+        }
+        StmtKind::Meta(m) => match m {
+            MetaStatement::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                collect_expr_spans(condition, out);
+                collect_block_spans(then_body, out);
+                if let Some(eb) = else_body {
+                    collect_block_spans(eb, out);
+                }
+            }
+            MetaStatement::For { iterable, body, .. } => {
+                collect_expr_spans(iterable, out);
+                collect_block_spans(body, out);
+            }
+            MetaStatement::Emit(e) => collect_expr_spans(e, out),
+            MetaStatement::Formal(f) => out.push(f.span),
+        },
+    }
+}
+
+fn collect_cond_spans(c: &Condition, out: &mut Vec<Span>) {
+    match c {
+        Condition::Expression(e) => collect_expr_spans(e, out),
+        Condition::Let { pattern, value } => {
+            collect_pat_spans(pattern, out);
+            collect_expr_spans(value, out);
+        }
+    }
+}
+
+fn collect_pat_spans(p: &Pattern, out: &mut Vec<Span>) {
+    out.push(p.span);
+    match &p.kind {
+        PatternKind::Name(_) | PatternKind::Wildcard | PatternKind::Literal(_) => {}
+        PatternKind::BindRef { pattern, .. }
+        | PatternKind::BindSome { pattern }
+        | PatternKind::Deref { pattern, .. }
+        | PatternKind::ErrorArm { pattern, .. } => collect_pat_spans(pattern, out),
+        PatternKind::Tuple(ps) | PatternKind::Constructor { arguments: ps, .. } => {
+            for x in ps {
+                collect_pat_spans(x, out);
+            }
+        }
+        PatternKind::RecordConstructor { fields, .. } => {
+            for f in fields {
+                out.push(f.span);
+                collect_pat_spans(&f.pattern, out);
+            }
+        }
+    }
+}
+
+fn collect_expr_spans(e: &Expr, out: &mut Vec<Span>) {
+    out.push(e.span);
+    match &e.kind {
+        ExprKind::Literal(_)
+        | ExprKind::Name(_)
+        | ExprKind::ReceiverMember(_)
+        | ExprKind::Continue(_) => {}
+        ExprKind::Group(x)
+        | ExprKind::Not { expr: x }
+        | ExprKind::Neg { expr: x }
+        | ExprKind::Borrow { expr: x, .. }
+        | ExprKind::Deref { expr: x }
+        | ExprKind::Place { expr: x, .. }
+        | ExprKind::AddrOf { expr: x, .. }
+        | ExprKind::Propagate { expr: x }
+        | ExprKind::MetaEval(x)
+        | ExprKind::MetaSplice(x) => collect_expr_spans(x, out),
+        ExprKind::Return(opt) | ExprKind::Break { value: opt, .. } => {
+            if let Some(x) = opt {
+                collect_expr_spans(x, out);
+            }
+        }
+        ExprKind::Ascribed { ty, value } => {
+            collect_ty_spans(ty, out);
+            collect_expr_spans(value, out);
+        }
+        ExprKind::Tuple(xs) | ExprKind::Array(xs) => {
+            for x in xs {
+                collect_expr_spans(x, out);
+            }
+        }
+        ExprKind::OptionalChain { expr, postfix } => {
+            collect_expr_spans(expr, out);
+            for step in postfix {
+                match step {
+                    ChainStep::Member { span, member, .. } => {
+                        out.push(*span);
+                        if let MemberName::Constrained { owner, .. } = member {
+                            collect_ty_spans(owner, out);
+                        }
+                    }
+                    ChainStep::Index { index, span, .. } => {
+                        out.push(*span);
+                        collect_expr_spans(index, out);
+                    }
+                    ChainStep::Slice {
+                        start, end, span, ..
+                    } => {
+                        out.push(*span);
+                        if let Some(s) = start {
+                            collect_expr_spans(s, out);
+                        }
+                        if let Some(e) = end {
+                            collect_expr_spans(e, out);
+                        }
+                    }
+                    ChainStep::Call {
+                        arguments, span, ..
+                    } => {
+                        out.push(*span);
+                        for a in arguments {
+                            out.push(a.span);
+                            collect_expr_spans(&a.value, out);
+                        }
+                    }
+                    ChainStep::TypeApply { arguments, span } => {
+                        out.push(*span);
+                        for a in arguments {
+                            collect_generic_arg_spans(a, out);
+                        }
+                    }
+                    ChainStep::NumericCast {
+                        target_span, span, ..
+                    } => {
+                        out.push(*target_span);
+                        out.push(*span);
+                    }
+                    ChainStep::Propagate { span }
+                    | ChainStep::Deref { span }
+                    | ChainStep::Borrow { span, .. }
+                    | ChainStep::AddrOf { span, .. }
+                    | ChainStep::Place { span, .. } => out.push(*span),
+                }
+            }
+        }
+        ExprKind::Coalesce { expr, else_expr } => {
+            collect_expr_spans(expr, out);
+            collect_expr_spans(else_expr, out);
+        }
+        ExprKind::Xor { left, right } | ExprKind::Binary { left, right, .. } => {
+            collect_expr_spans(left, out);
+            collect_expr_spans(right, out);
+        }
+        ExprKind::Pipeline { input, target } => {
+            collect_expr_spans(input, out);
+            collect_expr_spans(target, out);
+        }
+        ExprKind::Match { value, arms } => {
+            collect_expr_spans(value, out);
+            for arm in arms {
+                out.push(arm.span);
+                collect_pat_spans(&arm.pattern, out);
+                if let Some(g) = &arm.guard {
+                    collect_expr_spans(g, out);
+                }
+                collect_expr_spans(&arm.body, out);
+            }
+        }
+        ExprKind::Member { object, member } => {
+            collect_expr_spans(object, out);
+            if let MemberName::Constrained { owner, .. } = member {
+                collect_ty_spans(owner, out);
+            }
+        }
+        ExprKind::TypeApply { callee, arguments } => {
+            collect_expr_spans(callee, out);
+            for a in arguments {
+                collect_generic_arg_spans(a, out);
+            }
+        }
+        ExprKind::NumericCast {
+            expr, target_span, ..
+        } => {
+            out.push(*target_span);
+            collect_expr_spans(expr, out);
+        }
+        ExprKind::Call { callee, arguments } => {
+            collect_expr_spans(callee, out);
+            for a in arguments {
+                out.push(a.span);
+                collect_expr_spans(&a.value, out);
+            }
+        }
+        ExprKind::Index { object, index } => {
+            collect_expr_spans(object, out);
+            collect_expr_spans(index, out);
+        }
+        ExprKind::Slice {
+            object, start, end, ..
+        } => {
+            collect_expr_spans(object, out);
+            if let Some(s) = start {
+                collect_expr_spans(s, out);
+            }
+            if let Some(e) = end {
+                collect_expr_spans(e, out);
+            }
+        }
+        ExprKind::ArrayRepeat { value, length } => {
+            collect_expr_spans(value, out);
+            collect_expr_spans(length, out);
+        }
+        ExprKind::Record { ty, base, fields } => {
+            if let Some(t) = ty {
+                collect_expr_spans(t, out);
+            }
+            if let Some(b) = base {
+                collect_expr_spans(b, out);
+            }
+            for f in fields {
+                out.push(f.span);
+                if let Some(v) = &f.value {
+                    collect_expr_spans(v, out);
+                }
+            }
+        }
+        ExprKind::Closure {
+            params,
+            return_type,
+            body,
+            ..
+        } => {
+            for p in params {
+                out.push(p.span);
+                if let Some(t) = &p.ty {
+                    collect_ty_spans(t, out);
+                }
+            }
+            if let Some(r) = return_type {
+                collect_ty_spans(r, out);
+            }
+            collect_expr_spans(body, out);
+        }
+        ExprKind::If {
+            condition,
+            then_body,
+            else_body,
+        } => {
+            collect_cond_spans(condition, out);
+            collect_block_spans(then_body, out);
+            if let Some(eb) = else_body {
+                collect_expr_spans(eb, out);
+            }
+        }
+        ExprKind::While {
+            condition, body, ..
+        } => {
+            collect_cond_spans(condition, out);
+            collect_block_spans(body, out);
+        }
+        ExprKind::For {
+            pattern,
+            iterable,
+            body,
+            ..
+        } => {
+            collect_pat_spans(pattern, out);
+            collect_expr_spans(iterable, out);
+            collect_block_spans(body, out);
+        }
+        ExprKind::Loop { body, .. }
+        | ExprKind::Unsafe(body)
+        | ExprKind::Merge { body, .. }
+        | ExprKind::SyncBlock { block: body }
+        | ExprKind::SerialBlock { body, .. }
+        | ExprKind::Block { block: body, .. }
+        | ExprKind::MetaBlock { block: body, .. } => collect_block_spans(body, out),
+        ExprKind::Go { body, .. } => match body {
+            GoBody::Expr(e) => collect_expr_spans(e, out),
+            GoBody::Block(b) => collect_block_spans(b, out),
+        },
+        ExprKind::Select { arms } => {
+            for arm in arms {
+                out.push(arm.span);
+                collect_pat_spans(&arm.pattern, out);
+                collect_expr_spans(&arm.candidate, out);
+                collect_expr_spans(&arm.handler, out);
+            }
+        }
+        ExprKind::Quote { template, .. } => {
+            collect_quote_tree_spans(&template.tree, out);
+            for h in &template.holes {
+                out.push(h.span);
+                collect_expr_spans(&h.value, out);
+            }
+            for s in &template.name_sites {
+                out.push(s.span);
+            }
+        }
+        ExprKind::SyntaxExt { tree, .. } => collect_token_tree_spans(tree, out),
+    }
+}
+
+fn collect_token_tree_spans(tree: &TokenTree, out: &mut Vec<Span>) {
+    out.push(tree.span);
+    for c in &tree.children {
+        match c {
+            TokenTreeEntry::Token { span, .. } => out.push(*span),
+            TokenTreeEntry::Tree(t) => collect_token_tree_spans(t, out),
+        }
+    }
+}
+
+fn collect_quote_tree_spans(tree: &QuoteTokenTree, out: &mut Vec<Span>) {
+    out.push(tree.span);
+    for c in &tree.children {
+        match c {
+            QuoteTokenTreeEntry::Token { span, .. } | QuoteTokenTreeEntry::Hole { span, .. } => {
+                out.push(*span)
+            }
+            QuoteTokenTreeEntry::Tree(t) => collect_quote_tree_spans(t, out),
         }
     }
 }
