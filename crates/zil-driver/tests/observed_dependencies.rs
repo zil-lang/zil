@@ -1974,3 +1974,307 @@ pub fn main() -> i32 {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn round3_soundness_and_graph_edge_regressions() {
+    let dir = temp_dir("round3-soundness");
+
+    // R3-1: Generic-mediated active chain `d -> g<X> -> t -> d2` where Rev 2 edits
+    // BOTH `d2` (adding `yield_now()`) and `d` while leaving `t` untouched (`TentativeReuse`).
+    // `d` MUST NOT lower before `t` settles or trust unsettled `t.may_suspend == false`,
+    // so Rev 3 adding `defer { _ = d(); }` in `main` (with `d` reused) MUST SafeReject!
+    let r31_path = dir.join("r31_gen_scc.zil");
+    let r31_v1 = r#"fn d2(x: i32) -> i32 {
+    return x + 1;
+}
+
+fn t(x: i32) -> i32 {
+    return d2(x);
+}
+
+fn g<T>(x: T) -> i32 {
+    _ = x;
+    return t(1);
+}
+
+fn d() -> i32 {
+    return g(1);
+}
+
+pub fn main() -> i32 {
+    return d();
+}
+"#;
+    let r31_v2 = r#"fn d2(x: i32) -> i32 {
+    yield_now();
+    return x + 1;
+}
+
+fn t(x: i32) -> i32 {
+    return d2(x);
+}
+
+fn g<T>(x: T) -> i32 {
+    _ = x;
+    return t(1);
+}
+
+fn d() -> i32 {
+    return g(2);
+}
+
+pub fn main() -> i32 {
+    return d();
+}
+"#;
+    let r31_v3 = r#"fn d2(x: i32) -> i32 {
+    yield_now();
+    return x + 1;
+}
+
+fn t(x: i32) -> i32 {
+    return d2(x);
+}
+
+fn g<T>(x: T) -> i32 {
+    _ = x;
+    return t(1);
+}
+
+fn d() -> i32 {
+    return g(2);
+}
+
+pub fn main() -> i32 {
+    defer {
+        _ = d();
+    }
+    return 0;
+}
+"#;
+    let mut s_r31 = CompilationSession::with_capacity(32);
+    write_file(&r31_path, r31_v1);
+    let r31_r1 = s_r31.compile_path(&r31_path, &check_opts());
+    assert_eq!(
+        r31_r1.status,
+        ResultCategory::Success,
+        "R3-1 v1 failed: {:?}",
+        r31_r1.diagnostics
+    );
+    write_file(&r31_path, r31_v2);
+    let r31_r2 = s_r31.compile_path(&r31_path, &check_opts());
+    assert_eq!(
+        r31_r2.status,
+        ResultCategory::Success,
+        "R3-1 v2 failed: {:?}",
+        r31_r2.diagnostics
+    );
+    write_file(&r31_path, r31_v3);
+    let r31_inc = s_r31.compile_path(&r31_path, &check_opts());
+    let r31_clean = CompilationSession::new().compile_path(&r31_path, &check_opts());
+    assert_eq!(r31_clean.status, ResultCategory::SafeReject);
+    assert_eq!(
+        r31_inc.status,
+        ResultCategory::SafeReject,
+        "R3-1: generic-mediated chain d -> g<i32> -> t -> d2 MUST propagate suspension into reused d for Rev 3 defer check!"
+    );
+
+    // R3-2: Single-file `for x in c` implicitly invokes `Counter::next`. Editing `next`
+    // to suspend while `drain` and `main` are untouched MUST invalidate `drain` and reject `defer`.
+    let r32_path = dir.join("r32_for_next.zil");
+    let r32_v1 = r#"struct Counter {
+    n: i32,
+}
+
+impl Counter {
+    fn next(self~) -> Option<i32> {
+        if self.n <= 0 {
+            return Option.None;
+        }
+        let v = self.n;
+        self.n = self.n - 1;
+        return Option.Some(v);
+    }
+}
+
+fn drain() -> i32 {
+    var c = Counter { n: 2 };
+    var sum: i32 = 0;
+    for x in c {
+        sum = sum + x;
+    }
+    return sum;
+}
+
+pub fn main() -> i32 {
+    defer {
+        _ = drain();
+    }
+    return 0;
+}
+"#;
+    let r32_v2 = r32_v1.replace("if self.n <= 0 {", "yield_now();\n        if self.n <= 0 {");
+    let mut s_r32 = CompilationSession::with_capacity(32);
+    write_file(&r32_path, r32_v1);
+    let r32_r1 = s_r32.compile_path(&r32_path, &check_opts());
+    assert_eq!(
+        r32_r1.status,
+        ResultCategory::Success,
+        "R3-2 v1 failed: {:?}",
+        r32_r1.diagnostics
+    );
+    write_file(&r32_path, &r32_v2);
+    let r32_inc = s_r32.compile_path(&r32_path, &check_opts());
+    let r32_clean = CompilationSession::new().compile_path(&r32_path, &check_opts());
+    assert_eq!(r32_clean.status, ResultCategory::SafeReject);
+    assert_eq!(
+        r32_inc.status,
+        ResultCategory::SafeReject,
+        "R3-2: implicit `for`-loop `next` suspension MUST invalidate `drain` and reject `defer`!"
+    );
+
+    // R3-3: Implicit `Drop` calls MUST appear in `ObservedGraph` while keeping `edges_complete == true`.
+    let r33_path = dir.join("r33_drop_edge.zil");
+    let r33_src = r#"struct Guard {
+    x: i32,
+}
+
+impl Drop for Guard {
+    fn drop(self~) {
+    }
+}
+
+fn use_guard() -> i32 {
+    let g = Guard { x: 7 };
+    return g.x;
+}
+
+pub fn main() -> i32 {
+    return use_guard();
+}
+"#;
+    let mut s_r33 = CompilationSession::with_capacity(32);
+    write_file(&r33_path, r33_src);
+    let r33_res = s_r33.compile_path(&r33_path, &check_opts());
+    assert_eq!(
+        r33_res.status,
+        ResultCategory::Success,
+        "R3-3 failed: {:?}",
+        r33_res.diagnostics
+    );
+    {
+        let gm = s_r33.observed_graph();
+        let (drop_key, _) = gm
+            .entries()
+            .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "Guard.$drop")
+            .expect("Guard.$drop node in ObservedGraph");
+        let (use_key, use_entry) = gm
+            .entries()
+            .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "use_guard")
+            .expect("use_guard node in ObservedGraph");
+        assert!(
+            use_entry.edges_complete,
+            "direct concrete Drop must keep edges_complete == true"
+        );
+        assert!(
+            use_entry
+                .edges
+                .iter()
+                .any(|e| &e.producer == drop_key && e.dimension == Dimension::Effects),
+            "R3-3: use_guard must publish implicit Guard.$drop edge: {:?}",
+            use_entry.edges
+        );
+        assert!(
+            gm.consumers_of(drop_key, Dimension::Effects)
+                .contains(use_key),
+            "R3-3: reverse index must locate use_guard from Guard.$drop"
+        );
+    }
+
+    // R3-4: `#[inline]` `impl` methods MUST preserve attributes so callers publish
+    // `Dimension::Implementation` edges and refresh on body edits.
+    let r34_path = dir.join("r34_inline_method.zil");
+    let r34_v1 = r#"struct Pair {
+    a: i32,
+    b: i32,
+}
+
+impl Pair {
+    #[inline]
+    fn take_field(self^) -> i32 {
+        return self.a;
+    }
+}
+
+fn use_direct(p: Pair^) -> i32 {
+    return p.take_field();
+}
+
+pub fn main() -> i32 {
+    let p = Pair { a: 4, b: 9 };
+    return use_direct(p^);
+}
+"#;
+    let r34_v2 = r34_v1.replace("return self.a;", "return self.b;");
+    let mut s_r34 = CompilationSession::with_capacity(32);
+    write_file(&r34_path, r34_v1);
+    let r34_r1 = s_r34.compile_path(&r34_path, &check_opts());
+    assert_eq!(
+        r34_r1.status,
+        ResultCategory::Success,
+        "R3-4 v1 failed: {:?}",
+        r34_r1.diagnostics
+    );
+    {
+        let gm = s_r34.observed_graph();
+        let (m_key, m_entry) = gm
+            .entries()
+            .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "Pair::take_field")
+            .expect("Pair::take_field node");
+        let (u_key, u_entry) = gm
+            .entries()
+            .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "use_direct")
+            .expect("use_direct node");
+        let imp_edge = u_entry
+            .edges
+            .iter()
+            .find(|e| &e.producer == m_key && e.dimension == Dimension::Implementation)
+            .expect("R3-4: #[inline] impl method call MUST publish Dimension::Implementation edge");
+        assert_eq!(
+            imp_edge.observed,
+            m_entry.dimension_fp(Dimension::Implementation)
+        );
+        assert!(
+            gm.consumers_of(m_key, Dimension::Implementation)
+                .contains(u_key),
+            "R3-4: reverse index must locate use_direct from Pair::take_field Implementation"
+        );
+    }
+    write_file(&r34_path, &r34_v2);
+    let r34_r2 = s_r34.compile_path(&r34_path, &check_opts());
+    assert_eq!(r34_r2.status, ResultCategory::Success);
+    {
+        let gm = s_r34.observed_graph();
+        let rev = gm.current_revision();
+        let (m_key, m_entry) = gm
+            .entries()
+            .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "Pair::take_field")
+            .expect("Pair::take_field node v2");
+        let (_, u_entry) = gm
+            .entries()
+            .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "use_direct")
+            .expect("use_direct node v2");
+        assert_eq!(m_entry.changed_at(Dimension::Implementation), rev);
+        let imp_edge = u_entry
+            .edges
+            .iter()
+            .find(|e| &e.producer == m_key && e.dimension == Dimension::Implementation)
+            .expect("R3-4: updated Implementation edge");
+        assert_eq!(
+            imp_edge.observed,
+            m_entry.dimension_fp(Dimension::Implementation)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

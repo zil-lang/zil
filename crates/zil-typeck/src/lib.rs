@@ -547,7 +547,9 @@ fn lower_program_with_observed_baseline(
                     *slot = remapped_cert;
                 }
                 let func = &pre_mono.module.functions[curr_fn_id.index()];
-                if incremental::body_contains_suspend(&func.body) {
+                if incremental::body_contains_suspend(&func.body)
+                    || prev_obs.fns.get(&f.name).is_some_and(|r| r.may_suspend)
+                {
                     seeded_fn_susp[i] = true;
                 }
             } else {
@@ -569,22 +571,19 @@ fn lower_program_with_observed_baseline(
         return Err(diags);
     }
 
-    // Pre-seed baseline `BodyDomainSummary`, `BodyEffectSummary`, and `may_suspend` for
-    // non-dirty functions so dirty SCC levels calling reused/tentative helpers compute
-    // exact summaries without re-inferring them.
+    // Pre-seed baseline `BodyDomainSummary` and `BodyEffectSummary` ONLY for
+    // already-settled Phase-A reused roots (`reused[i]`). `TentativeReuse` nodes
+    // must NOT be trusted until their own SCC level settles without invalidation.
     let mut seeded_domain_summaries: Vec<Option<domain_borrow_deps::BodyDomainSummary>> =
         vec![None; fn_count];
     let mut seeded_body_effects: HashMap<FnId, BodyEffectSummary> = HashMap::new();
     for (i, fdecl) in items.fns.iter().enumerate() {
-        if !matches!(plan.status[i], observed::FnReuseStatus::Dirty)
+        if reused[i]
             && let Some(prev_rec) = prev_obs.fns.get(&fdecl.name)
         {
             seeded_domain_summaries[i] = prev_rec.domain_summary.clone();
             if let Some(fid) = pre.root_fn_ids[i] {
                 seeded_body_effects.insert(fid, prev_rec.body_effects.clone());
-            }
-            if matches!(plan.status[i], observed::FnReuseStatus::TentativeReuse(_)) {
-                seeded_fn_susp[i] = prev_rec.may_suspend;
             }
         }
     }
@@ -641,12 +640,35 @@ fn lower_program_with_observed_baseline(
         // Fail closed if any `ReuseImmediate` root failed Phase A remapping.
         scc_dirty.fill(true);
     }
+    let mut settled_tentative = vec![false; fn_count];
     let mut wave_computed_records: HashMap<usize, FnObservedRecord> = HashMap::new();
     let mut total_phase_c_reinferred = 0usize;
     let mut total_rebuilt_instances = 0usize;
     let mut total_missing_maps = 0usize;
 
     for level_sccs in &plan.scc_levels {
+        // Settle all surviving `!scc_dirty` tentative SCCs at this level first:
+        // every producer SCC strictly below this level has already finalized with
+        // unchanged `(sig_fp, effect_fp)`, so their baseline summaries are exact.
+        for &cid in level_sccs {
+            if !scc_dirty[cid] {
+                for &member in &plan.scc_members[cid] {
+                    if matches!(
+                        plan.status[member],
+                        observed::FnReuseStatus::TentativeReuse(_)
+                    ) && let Some(prev_rec) = prev_obs.fns.get(&items.fns[member].name)
+                    {
+                        settled_tentative[member] = true;
+                        seeded_domain_summaries[member] = prev_rec.domain_summary.clone();
+                        seeded_fn_susp[member] = prev_rec.may_suspend;
+                        if let Some(mfid) = pre.root_fn_ids[member] {
+                            seeded_body_effects.insert(mfid, prev_rec.body_effects.clone());
+                        }
+                    }
+                }
+            }
+        }
+
         let wave_sccs: Vec<usize> = level_sccs
             .iter()
             .copied()
@@ -677,12 +699,10 @@ fn lower_program_with_observed_baseline(
         wave_dirty.dedup();
 
         // Functions whose `seeded_fn_susp` is known exact during this level:
-        // Phase-A reused roots plus surviving `TentativeReuse` roots (strictly lower
-        // or disjoint SCCs that were not invalidated).
+        // ONLY Phase-A reused roots and already-settled tentative roots (never
+        // unsettled higher-level `TentativeReuse` nodes whose producers may still flip).
         let known_susp_mask: Vec<bool> = (0..fn_count)
-            .map(|k| {
-                reused[k] || matches!(plan.status[k], observed::FnReuseStatus::TentativeReuse(_))
-            })
+            .map(|k| reused[k] || settled_tentative[k])
             .collect();
 
         // Infer generic templates in modules transitively imported by this level's dirty fns.

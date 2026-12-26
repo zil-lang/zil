@@ -2345,49 +2345,61 @@ pub(crate) fn body_contains_suspend(body: &Body) -> bool {
     false
 }
 
-/// Transitively closes `seeded_fn_susp` across reused root functions in `module`
-/// so a reused function with no live scopes (whose direct call has `cancel: None`)
-/// still inherits suspension from a suspending reused callee.
+/// Transitively closes `seeded_fn_susp` across ALL functions in `module`
+/// (including monomorphized generic/closure instances) so a reused function
+/// calling a suspending callee directly or through a monomorphized instance
+/// always inherits suspension.
 pub(crate) fn close_reused_fn_suspends(
     module: &Module,
     root_fn_ids: &[Option<FnId>],
     reused: &[bool],
     seeded_fn_susp: &mut [bool],
 ) {
-    let mut fn_id_to_ref: HashMap<FnId, usize> = HashMap::new();
+    let fn_len = module.functions.len();
+    let mut fn_id_susp: Vec<bool> = module
+        .functions
+        .iter()
+        .map(|f| body_contains_suspend(&f.body))
+        .collect();
     for (i, id_opt) in root_fn_ids.iter().enumerate() {
-        if reused.get(i).copied().unwrap_or(false)
+        if seeded_fn_susp.get(i).copied().unwrap_or(false)
             && let Some(id) = *id_opt
+            && id.index() < fn_len
         {
-            fn_id_to_ref.insert(id, i);
+            fn_id_susp[id.index()] = true;
         }
     }
     let mut changed = true;
     while changed {
         changed = false;
-        for (i, id_opt) in root_fn_ids.iter().enumerate() {
-            if !reused.get(i).copied().unwrap_or(false) || seeded_fn_susp[i] {
+        for fid in 0..fn_len {
+            if fn_id_susp[fid] {
                 continue;
             }
-            let Some(id) = *id_opt else { continue };
-            let body = &module.functions[id.index()].body;
+            let body = &module.functions[fid].body;
             let calls_susp = body.blocks.iter().any(|blk| {
                 if let Terminator::Call {
                     callee: Callee::Direct(target),
                     ..
                 } = &blk.terminator
                 {
-                    fn_id_to_ref
-                        .get(target)
-                        .is_some_and(|&ti| seeded_fn_susp[ti])
+                    fn_id_susp.get(target.index()).copied().unwrap_or(false)
                 } else {
                     false
                 }
             });
             if calls_susp {
-                seeded_fn_susp[i] = true;
+                fn_id_susp[fid] = true;
                 changed = true;
             }
+        }
+    }
+    for (i, id_opt) in root_fn_ids.iter().enumerate() {
+        if reused.get(i).copied().unwrap_or(false)
+            && let Some(id) = *id_opt
+            && fn_id_susp.get(id.index()).copied().unwrap_or(false)
+        {
+            seeded_fn_susp[i] = true;
         }
     }
 }

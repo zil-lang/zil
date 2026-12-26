@@ -921,6 +921,9 @@ fn visit_expr_deps(
             body,
             ..
         } => {
+            // `for` loops implicitly desugar to `next` and optional `Close::close` method calls.
+            out.method_calls.insert("next".to_owned());
+            out.method_calls.insert("close".to_owned());
             visit_pat_deps(pattern, import_targets, out);
             visit_expr_deps(iterable, import_targets, out);
             visit_block_deps(body, import_targets, out);
@@ -1174,6 +1177,31 @@ pub(crate) fn build_current_observed_program(
     let (module_transitive_non_fn_fps, module_transitive_text_fps) =
         compute_transitive_module_fps(&mod_recs);
 
+    let mut member_attrs: HashMap<Span, (bool, &[ast::Attribute])> = HashMap::new();
+    for m in modules {
+        for item in &m.ast.items {
+            let members = match &item.kind {
+                ast::ItemKind::Impl(imp) => imp.members.as_slice(),
+                ast::ItemKind::Trait(tr) => tr.members.as_slice(),
+                ast::ItemKind::Import(_)
+                | ast::ItemKind::Function(_)
+                | ast::ItemKind::Aggregate(_)
+                | ast::ItemKind::Enum(_)
+                | ast::ItemKind::TypeAlias(_)
+                | ast::ItemKind::Const(_)
+                | ast::ItemKind::Extern { .. }
+                | ast::ItemKind::Meta(_) => continue,
+            };
+            for m_item in members {
+                if let ast::ItemKind::Function(f) = &m_item.kind
+                    && f.span != Span::default()
+                {
+                    member_attrs.insert(f.span, (m_item.public, m_item.attributes.as_slice()));
+                }
+            }
+        }
+    }
+
     let mut fn_meta = Vec::with_capacity(items.fns.len());
     for fdecl in &items.fns {
         let mod_idx = fdecl.module.0 as usize;
@@ -1228,15 +1256,19 @@ pub(crate) fn build_current_observed_program(
                     .map(|mr| &mr.import_targets)
                     .cloned()
                     .unwrap_or_default();
+                let (m_pub, m_attrs) = member_attrs
+                    .get(&fdecl.ast.span)
+                    .copied()
+                    .unwrap_or((false, &[]));
                 let is_gci =
-                    !fdecl.generics.is_empty() || fn_is_generic_or_ct_or_inline(fdecl.ast, &[]);
-                let runtime_ast_fp = compute_fn_runtime_ast_fp(false, &[], fdecl.ast);
+                    !fdecl.generics.is_empty() || fn_is_generic_or_ct_or_inline(fdecl.ast, m_attrs);
+                let runtime_ast_fp = compute_fn_runtime_ast_fp(m_pub, m_attrs, fdecl.ast);
                 let deps = extract_fn_observed_deps(fdecl.ast, &import_targets);
                 let spans = zil_syntax::print::collect_fn_spans(fdecl.ast);
                 fn_meta.push(CurrentFnMeta {
                     module_path: mod_path,
                     bare_name,
-                    public: false,
+                    public: m_pub,
                     is_top_level: false,
                     is_generic_or_ct_or_inline: is_gci,
                     runtime_ast_fp,
@@ -1411,14 +1443,20 @@ pub(crate) fn plan_observed_reuse(
     let mut dirty_generic_fns: Vec<usize> = Vec::new();
 
     // Map `(module_path, bare_name) -> fidx` for top-level non-generic root functions,
-    // and `bare_method_name -> Vec<fidx>` for all `impl` methods (including generic/CT
+    // `all_top_fn_index` for all non-CT top-level functions (including generics so
+    // generic-mediated edges `d -> g<X> -> t` preserve SCC ordering), and
+    // `bare_method_name -> Vec<fidx>` for all `impl` methods (including generic/CT
     // ones so callers fail closed if a generic/inline method's module changed).
     let mut curr_top_fn_index: HashMap<(&str, &str), usize> = HashMap::with_capacity(n);
+    let mut all_top_fn_index: HashMap<(&str, &str), usize> = HashMap::with_capacity(n);
     let mut curr_impl_methods_by_name: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, fdecl) in items.fns.iter().enumerate() {
         let meta = &curr.fn_meta[i];
-        if meta.is_top_level && fdecl.generics.is_empty() && !is_ct_flags[i] {
-            curr_top_fn_index.insert((meta.module_path.as_str(), meta.bare_name.as_str()), i);
+        if meta.is_top_level && !is_ct_flags[i] {
+            all_top_fn_index.insert((meta.module_path.as_str(), meta.bare_name.as_str()), i);
+            if fdecl.generics.is_empty() {
+                curr_top_fn_index.insert((meta.module_path.as_str(), meta.bare_name.as_str()), i);
+            }
         } else if fdecl.self_ty.is_some() {
             curr_impl_methods_by_name
                 .entry(meta.bare_name.as_str())
@@ -1450,6 +1488,60 @@ pub(crate) fn plan_observed_reuse(
         }
     }
 
+    let mut fn_touches_dirty_impl = vec![any_drop_or_abandon_dirty; n];
+    if !any_drop_or_abandon_dirty && !dirty_impl_method_names.is_empty() {
+        for (i, meta) in curr.fn_meta.iter().enumerate() {
+            if !is_ct_flags[i]
+                && (meta.deps.uses_unmodeled_feature
+                    || meta
+                        .deps
+                        .method_calls
+                        .iter()
+                        .any(|m| dirty_impl_method_names.contains(m.as_str())))
+            {
+                fn_touches_dirty_impl[i] = true;
+            }
+        }
+        // Propagate backwards through generic functions so callers of a generic
+        // helper invoking a modified `impl` method also fail closed.
+        loop {
+            let mut changed = false;
+            for (i, meta) in curr.fn_meta.iter().enumerate() {
+                if is_ct_flags[i] || fn_touches_dirty_impl[i] {
+                    continue;
+                }
+                let hits_dirty_gen = meta.deps.qualified_reads.iter().any(|(tgt_mod, sym)| {
+                    all_top_fn_index
+                        .get(&(tgt_mod.as_str(), sym.as_str()))
+                        .is_some_and(|&g| {
+                            !items.fns[g].generics.is_empty() && fn_touches_dirty_impl[g]
+                        })
+                }) || meta.deps.unqualified_idents.iter().any(|ident| {
+                    all_top_fn_index
+                        .get(&(meta.module_path.as_str(), ident.as_str()))
+                        .is_some_and(|&g| {
+                            !items.fns[g].generics.is_empty() && fn_touches_dirty_impl[g]
+                        })
+                }) || meta.deps.method_calls.iter().any(|mname| {
+                    curr_impl_methods_by_name
+                        .get(mname.as_str())
+                        .is_some_and(|cands| {
+                            cands.iter().any(|&g| {
+                                !items.fns[g].generics.is_empty() && fn_touches_dirty_impl[g]
+                            })
+                        })
+                });
+                if hits_dirty_gen {
+                    fn_touches_dirty_impl[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     // Track per-module added/removed top-level fn names for shadowing detection.
     let mut mod_fn_sym_diff: HashMap<&str, BTreeSet<&str>> = HashMap::new();
     for (mpath, cm) in &curr.modules {
@@ -1470,14 +1562,7 @@ pub(crate) fn plan_observed_reuse(
             continue;
         }
         let meta = &curr.fn_meta[i];
-        let blocked_by_dirty_impl = any_drop_or_abandon_dirty
-            || (!dirty_impl_method_names.is_empty()
-                && (meta.deps.uses_unmodeled_feature
-                    || meta
-                        .deps
-                        .method_calls
-                        .iter()
-                        .any(|m| dirty_impl_method_names.contains(m.as_str()))));
+        let blocked_by_dirty_impl = fn_touches_dirty_impl[i];
 
         if !fdecl.generics.is_empty() {
             // Uninstantiated generic functions in changed/affected modules (or calling
@@ -1636,7 +1721,11 @@ pub(crate) fn plan_observed_reuse(
             if cfn.is_generic_or_ct_or_inline || pfn.is_generic_or_ct_or_inline {
                 // Generic, `#[inline]`, or CT callees expand into the caller and may
                 // transitively call private/imported helpers in `tgt_mod`'s closure.
+                let gen_touches_impl = all_top_fn_index
+                    .get(&(tgt_mod.as_str(), sym.as_str()))
+                    .is_some_and(|&g| fn_touches_dirty_impl[g]);
                 if cfn.runtime_ast_fp != pfn.runtime_ast_fp
+                    || gen_touches_impl
                     || curr.module_transitive_text_fps.get(tgt_mod)
                         != prev.module_transitive_text_fps.get(tgt_mod)
                 {
@@ -1673,7 +1762,11 @@ pub(crate) fn plan_observed_reuse(
                 break;
             };
             if cfn.is_generic_or_ct_or_inline || pfn.is_generic_or_ct_or_inline {
+                let gen_touches_impl = all_top_fn_index
+                    .get(&(meta.module_path.as_str(), ident.as_str()))
+                    .is_some_and(|&g| fn_touches_dirty_impl[g]);
                 if cfn.runtime_ast_fp != pfn.runtime_ast_fp
+                    || gen_touches_impl
                     || curr.module_transitive_text_fps.get(&meta.module_path)
                         != prev.module_transitive_text_fps.get(&meta.module_path)
                 {
@@ -1715,8 +1808,9 @@ pub(crate) fn plan_observed_reuse(
                     || is_ct_flags[midx]
                     || mmeta.is_generic_or_ct_or_inline
                 {
-                    if curr.module_transitive_text_fps.get(&mmeta.module_path)
-                        != prev.module_transitive_text_fps.get(&mmeta.module_path)
+                    if fn_touches_dirty_impl[midx]
+                        || curr.module_transitive_text_fps.get(&mmeta.module_path)
+                            != prev.module_transitive_text_fps.get(&mmeta.module_path)
                     {
                         must_be_dirty = true;
                         break;
@@ -1771,7 +1865,9 @@ pub(crate) fn plan_observed_reuse(
     }
 
     // Build directed producer edges over all active (`Dirty ∪ TentativeReuse`)
-    // non-CT, non-generic root functions for SCC condensation DAG level scheduling.
+    // non-CT, non-generic root functions for SCC condensation DAG level scheduling,
+    // expanding transitively through non-CT generic functions (`d -> g<X> -> t`)
+    // so generic-mediated call chains preserve bottom-up SCC ordering.
     let is_active: Vec<bool> = (0..n)
         .map(|i| {
             !is_ct_flags[i]
@@ -1785,43 +1881,103 @@ pub(crate) fn plan_observed_reuse(
         if !is_active[i] {
             continue;
         }
+        let prods = &mut active_prods[i];
+        let mut gen_stack: Vec<usize> = Vec::new();
+        let mut visited_gen: HashSet<usize> = HashSet::new();
+        let visit_target = |p: usize,
+                            prods: &mut Vec<usize>,
+                            gen_stack: &mut Vec<usize>,
+                            visited_gen: &mut HashSet<usize>| {
+            if p != i && is_active[p] {
+                prods.push(p);
+            } else if !is_ct_flags[p] && !items.fns[p].generics.is_empty() && visited_gen.insert(p)
+            {
+                gen_stack.push(p);
+            }
+        };
+
         if matches!(status[i], FnReuseStatus::TentativeReuse(_)) {
-            active_prods[i] = prod_of[i]
-                .iter()
-                .copied()
-                .filter(|&p| p != i && is_active[p])
-                .collect();
-        } else {
-            let prods = &mut active_prods[i];
-            for (tgt_mod, sym) in &meta.deps.qualified_reads {
-                if let Some(&p) = curr_top_fn_index.get(&(tgt_mod.as_str(), sym.as_str()))
-                    && p != i
-                    && is_active[p]
-                {
+            for &p in &prod_of[i] {
+                if p != i && is_active[p] {
                     prods.push(p);
                 }
             }
-            for ident in &meta.deps.unqualified_idents {
-                if let Some(&p) =
-                    curr_top_fn_index.get(&(meta.module_path.as_str(), ident.as_str()))
-                    && p != i
-                    && is_active[p]
+            for (tgt_mod, sym) in &meta.deps.qualified_reads {
+                if let Some(&g) = all_top_fn_index.get(&(tgt_mod.as_str(), sym.as_str()))
+                    && !is_ct_flags[g]
+                    && !items.fns[g].generics.is_empty()
+                    && visited_gen.insert(g)
                 {
-                    prods.push(p);
+                    gen_stack.push(g);
+                }
+            }
+            for ident in &meta.deps.unqualified_idents {
+                if let Some(&g) = all_top_fn_index.get(&(meta.module_path.as_str(), ident.as_str()))
+                    && !is_ct_flags[g]
+                    && !items.fns[g].generics.is_empty()
+                    && visited_gen.insert(g)
+                {
+                    gen_stack.push(g);
+                }
+            }
+            for mname in &meta.deps.method_calls {
+                if let Some(cands) = curr_impl_methods_by_name.get(mname.as_str()) {
+                    for &g in cands {
+                        if !is_ct_flags[g]
+                            && !items.fns[g].generics.is_empty()
+                            && visited_gen.insert(g)
+                        {
+                            gen_stack.push(g);
+                        }
+                    }
+                }
+            }
+        } else {
+            for (tgt_mod, sym) in &meta.deps.qualified_reads {
+                if let Some(&p) = all_top_fn_index.get(&(tgt_mod.as_str(), sym.as_str())) {
+                    visit_target(p, prods, &mut gen_stack, &mut visited_gen);
+                }
+            }
+            for ident in &meta.deps.unqualified_idents {
+                if let Some(&p) = all_top_fn_index.get(&(meta.module_path.as_str(), ident.as_str()))
+                {
+                    visit_target(p, prods, &mut gen_stack, &mut visited_gen);
                 }
             }
             for mname in &meta.deps.method_calls {
                 if let Some(cands) = curr_impl_methods_by_name.get(mname.as_str()) {
                     for &p in cands {
-                        if p != i && is_active[p] {
-                            prods.push(p);
-                        }
+                        visit_target(p, prods, &mut gen_stack, &mut visited_gen);
                     }
                 }
             }
-            prods.sort_unstable();
-            prods.dedup();
         }
+
+        while let Some(g) = gen_stack.pop() {
+            let gmeta = &curr.fn_meta[g];
+            for (tgt_mod, sym) in &gmeta.deps.qualified_reads {
+                if let Some(&p) = all_top_fn_index.get(&(tgt_mod.as_str(), sym.as_str())) {
+                    visit_target(p, prods, &mut gen_stack, &mut visited_gen);
+                }
+            }
+            for ident in &gmeta.deps.unqualified_idents {
+                if let Some(&p) =
+                    all_top_fn_index.get(&(gmeta.module_path.as_str(), ident.as_str()))
+                {
+                    visit_target(p, prods, &mut gen_stack, &mut visited_gen);
+                }
+            }
+            for mname in &gmeta.deps.method_calls {
+                if let Some(cands) = curr_impl_methods_by_name.get(mname.as_str()) {
+                    for &p in cands {
+                        visit_target(p, prods, &mut gen_stack, &mut visited_gen);
+                    }
+                }
+            }
+        }
+
+        prods.sort_unstable();
+        prods.dedup();
     }
 
     let ActiveSccGraph {
@@ -3982,26 +4138,83 @@ pub(crate) fn extract_resolved_fn_deps(
         entry.conservative &= conservative;
     };
 
-    // Pass A: Exact resolved direct calls and function-pointer references in Body IR.
+    // Pass A: Exact resolved direct calls, function-pointer references, and implicit
+    // Drop / Abandon glue in Body IR.
     if let Some(ir_fn) = module.functions.get(fn_id.index()) {
+        let body_cx = zil_ir::body::BodyCx {
+            body: &ir_fn.body,
+            tys: &module.tys,
+        };
+        let mut drop_fns: Vec<FnId> = Vec::new();
+        let mut seen_drop_tys: HashSet<TyId> = HashSet::new();
         for block in &ir_fn.body.blocks {
             for inst in &block.instructions {
-                if let InstructionKind::Assign {
-                    value: Rvalue::FnRef(cid),
-                    ..
-                } = &inst.kind
-                    && *cid != fn_id
-                    && let Some(cf) = module.functions.get(cid.index())
-                {
-                    if let Some(&tidx) = index.root_name_to_idx.get(cf.name.as_str()) {
-                        add_producer(tidx, false);
-                        if items.fns[tidx].self_ty.is_some() {
-                            resolved_impl_method_bare_names
-                                .insert(curr.fn_meta[tidx].bare_name.as_str());
+                match &inst.kind {
+                    InstructionKind::Assign {
+                        value: Rvalue::FnRef(cid),
+                        ..
+                    } => {
+                        if *cid != fn_id
+                            && let Some(cf) = module.functions.get(cid.index())
+                        {
+                            if let Some(&tidx) = index.root_name_to_idx.get(cf.name.as_str()) {
+                                add_producer(tidx, false);
+                                if items.fns[tidx].self_ty.is_some() {
+                                    resolved_impl_method_bare_names
+                                        .insert(curr.fn_meta[tidx].bare_name.as_str());
+                                }
+                            } else {
+                                edges_complete = false;
+                            }
                         }
-                    } else {
-                        edges_complete = false;
                     }
+                    InstructionKind::Drop { place } | InstructionKind::Abandon { place } => {
+                        let is_abandon = matches!(inst.kind, InstructionKind::Abandon { .. });
+                        match zil_ir::body::type_place(place, &body_cx) {
+                            Ok(pt) => {
+                                drop_fns.clear();
+                                seen_drop_tys.clear();
+                                collect_drop_or_abandon_fns(
+                                    module,
+                                    pt.ty(),
+                                    is_abandon,
+                                    &mut drop_fns,
+                                    &mut seen_drop_tys,
+                                    &mut edges_complete,
+                                );
+                                for cid in &drop_fns {
+                                    if *cid != fn_id
+                                        && let Some(cf) = module.functions.get(cid.index())
+                                    {
+                                        if let Some(&tidx) =
+                                            index.root_name_to_idx.get(cf.name.as_str())
+                                        {
+                                            add_producer(tidx, false);
+                                        } else {
+                                            edges_complete = false;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                edges_complete = false;
+                            }
+                        }
+                    }
+                    InstructionKind::Assign { .. }
+                    | InstructionKind::Replace { .. }
+                    | InstructionKind::Swap { .. }
+                    | InstructionKind::StorageLive(_)
+                    | InstructionKind::StorageDead(_)
+                    | InstructionKind::ScopeEnter(_)
+                    | InstructionKind::ScopeExit { .. }
+                    | InstructionKind::UnsafeEnter
+                    | InstructionKind::UnsafeExit
+                    | InstructionKind::SyncEnter
+                    | InstructionKind::SyncExit
+                    | InstructionKind::SerialEnter { .. }
+                    | InstructionKind::SerialExit { .. }
+                    | InstructionKind::RegisterDefer { .. } => {}
                 }
             }
             match &block.terminator {
@@ -4096,4 +4309,111 @@ pub(crate) fn extract_resolved_fn_deps(
     }
 
     (by_producer.into_values().collect(), edges_complete)
+}
+
+fn collect_drop_or_abandon_fns(
+    module: &Module,
+    ty: TyId,
+    is_abandon: bool,
+    out_fns: &mut Vec<FnId>,
+    seen: &mut HashSet<TyId>,
+    edges_complete: &mut bool,
+) {
+    if !seen.insert(ty) {
+        return;
+    }
+    let Some(kind) = module.tys.get(ty) else {
+        *edges_complete = false;
+        return;
+    };
+    match kind {
+        TyKind::Adt { adt, args } => {
+            let Some(def) = module.tys.get_adt(*adt) else {
+                *edges_complete = false;
+                return;
+            };
+            if is_abandon {
+                if let Some(af) = module.abandon_fn(*adt) {
+                    out_fns.push(af);
+                } else if def.is_linear {
+                    *edges_complete = false;
+                }
+                if def.type_params > 0 && def.is_linear {
+                    *edges_complete = false;
+                }
+            } else {
+                if let Some(df) = module.drop_fn(*adt) {
+                    out_fns.push(df);
+                } else if def.user_drop {
+                    *edges_complete = false;
+                }
+                if def.type_params > 0 && def.user_drop {
+                    *edges_complete = false;
+                }
+                for v in &def.variants {
+                    for f in &v.fields {
+                        let sub_opt = if def.type_params == 0 && def.region_params == 0 {
+                            Some(f.ty)
+                        } else {
+                            module.tys.subst_lookup(f.ty, *args)
+                        };
+                        if let Some(sub) = sub_opt {
+                            collect_drop_or_abandon_fns(
+                                module,
+                                sub,
+                                false,
+                                out_fns,
+                                seen,
+                                edges_complete,
+                            );
+                        } else {
+                            *edges_complete = false;
+                        }
+                    }
+                }
+            }
+        }
+        TyKind::Tuple(elems) => {
+            for &elem in elems {
+                collect_drop_or_abandon_fns(
+                    module,
+                    elem,
+                    is_abandon,
+                    out_fns,
+                    seen,
+                    edges_complete,
+                );
+            }
+        }
+        TyKind::Array { element, .. } | TyKind::Slice(element) => {
+            collect_drop_or_abandon_fns(
+                module,
+                *element,
+                is_abandon,
+                out_fns,
+                seen,
+                edges_complete,
+            );
+        }
+        TyKind::ErrorUnion { ok, err } => {
+            collect_drop_or_abandon_fns(module, *ok, is_abandon, out_fns, seen, edges_complete);
+            collect_drop_or_abandon_fns(module, *err, is_abandon, out_fns, seen, edges_complete);
+        }
+        TyKind::BoxDyn { .. }
+        | TyKind::Dyn { .. }
+        | TyKind::Closure { .. }
+        | TyKind::Opaque(_)
+        | TyKind::Param(_) => {
+            *edges_complete = false;
+        }
+        TyKind::Unit
+        | TyKind::Bool
+        | TyKind::Never
+        | TyKind::Int(_)
+        | TyKind::Float(_)
+        | TyKind::Ref { .. }
+        | TyKind::ScopePtr { .. }
+        | TyKind::RawPtr { .. }
+        | TyKind::FnPtr { .. } => {}
+    }
 }
