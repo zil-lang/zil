@@ -123,6 +123,7 @@ pub struct VerifiedProgram {
     source_map: Option<Arc<SourceMap>>,
     context: ContextKey,
     deployment: DeploymentResult,
+    snapshot_key: Fingerprint,
 }
 
 impl VerifiedProgram {
@@ -132,6 +133,7 @@ impl VerifiedProgram {
         source_map: Option<Arc<SourceMap>>,
         context: ContextKey,
         deployment: DeploymentResult,
+        snapshot_key: Fingerprint,
     ) -> Self {
         Self {
             checked,
@@ -139,7 +141,14 @@ impl VerifiedProgram {
             source_map,
             context,
             deployment,
+            snapshot_key,
         }
+    }
+
+    /// Identity of the verified input snapshot (`program_semantic_key`) used to bind
+    /// this verified program to [`crate::CompilationSession::observed_graph`].
+    pub fn snapshot_key(&self) -> Fingerprint {
+        self.snapshot_key
     }
 
     /// The underlying independently verified module capability from `zil-check`.

@@ -52,7 +52,7 @@ use zil_check::{
 };
 use zil_solve::{Budget as SolveBudget, CertCacheKey, solve_module};
 use zil_syntax::parse_with_limits;
-use zil_typeck::{Limits as TypeckLimits, ModuleInput, lower_program};
+use zil_typeck::{Limits as TypeckLimits, ModuleInput};
 
 #[allow(dead_code)]
 pub(crate) mod project {
@@ -493,6 +493,7 @@ struct SemanticSnapshot {
     module: Arc<zil_ir::body::Module>,
     source_map: Arc<zil_ir::body::SourceMap>,
     cert: Arc<zil_ir::body::Certificate>,
+    observed_baseline: Option<Arc<zil_typeck::ObservedBaseline>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -532,6 +533,9 @@ pub struct CompilationSession {
     parse_order: VecDeque<ParseCacheKey>,
     semantic_snapshots: VecDeque<SemanticSnapshot>,
     fn_cert_cache: RwLock<HashMap<CertCacheKey, zil_ir::body::FunctionCertificate>>,
+    observed_graph: zil_db::ObservedGraph<Fingerprint>,
+    /// `(inc_scope_key, baseline)` currently reflected by `observed_graph`.
+    last_published_baseline: Option<(Fingerprint, Arc<zil_typeck::ObservedBaseline>)>,
 }
 
 impl Default for CompilationSession {
@@ -552,6 +556,8 @@ impl CompilationSession {
             parse_order: VecDeque::new(),
             semantic_snapshots: VecDeque::new(),
             fn_cert_cache: RwLock::new(HashMap::new()),
+            observed_graph: zil_db::ObservedGraph::new(),
+            last_published_baseline: None,
         }
     }
 
@@ -564,6 +570,8 @@ impl CompilationSession {
             parse_order: VecDeque::new(),
             semantic_snapshots: VecDeque::new(),
             fn_cert_cache: RwLock::new(HashMap::new()),
+            observed_graph: zil_db::ObservedGraph::new(),
+            last_published_baseline: None,
         }
     }
 
@@ -571,9 +579,42 @@ impl CompilationSession {
         self.parse_cache.clear();
         self.parse_order.clear();
         self.semantic_snapshots.clear();
+        self.observed_graph = zil_db::ObservedGraph::new();
+        self.last_published_baseline = None;
         if let Ok(mut guard) = self.fn_cert_cache.write() {
             guard.clear();
         }
+    }
+
+    /// Purges all session incremental state (certificate cache, observed dependency
+    /// graph, in-RAM semantic snapshots, and optional disk cache files) for a
+    /// rejected or poisoned candidate fail-closed.
+    fn purge_incremental_state(
+        &mut self,
+        program_sem_key: Option<Fingerprint>,
+        inc_scope_key: Fingerprint,
+        semantic_cache_dir: Option<&Path>,
+    ) {
+        if let Ok(mut guard) = self.fn_cert_cache.write() {
+            guard.clear();
+        }
+        self.observed_graph.mark_unavailable();
+        self.last_published_baseline = None;
+        self.semantic_snapshots.retain(|s| {
+            s.scope_key != inc_scope_key && program_sem_key.is_none_or(|pk| s.key != pk)
+        });
+        if let Some(dir) = semantic_cache_dir {
+            if let Some(pk) = program_sem_key {
+                semantic_cache::remove_disk_semantic_candidate(dir, pk);
+            }
+            semantic_cache::remove_disk_incremental_baseline(dir, inc_scope_key);
+        }
+    }
+
+    /// Read-only view of the session's observed-dependency query graph (`verified_at`,
+    /// per-dimension `changed_at`, reverse dependency index, and tombstones).
+    pub fn observed_graph(&self) -> &zil_db::ObservedGraph<Fingerprint> {
+        &self.observed_graph
     }
 
     pub fn cached_query_count(&self) -> usize {
@@ -604,6 +645,7 @@ impl CompilationSession {
         self.parse_order.push_back(key);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn store_semantic_snapshot(
         &mut self,
         key: Fingerprint,
@@ -612,6 +654,7 @@ impl CompilationSession {
         module: Arc<zil_ir::body::Module>,
         source_map: Arc<zil_ir::body::SourceMap>,
         cert: Arc<zil_ir::body::Certificate>,
+        observed_baseline: Option<Arc<zil_typeck::ObservedBaseline>>,
     ) {
         self.semantic_snapshots.retain(|s| s.key != key);
         while self.semantic_snapshots.len() >= 4 {
@@ -624,6 +667,7 @@ impl CompilationSession {
             module,
             source_map,
             cert,
+            observed_baseline,
         });
     }
 
@@ -1355,17 +1399,18 @@ impl CompilationSession {
                         Arc::clone(&s.module),
                         Arc::clone(&s.source_map),
                         Arc::clone(&s.cert),
+                        s.observed_baseline.clone(),
                     )
                 });
             let from_disk = mem_candidate.is_none();
             let candidate = mem_candidate.or_else(|| {
                 options.semantic_cache.as_deref().and_then(|dir| {
                     semantic_cache::read_disk_semantic_candidate(dir, program_sem_key)
-                        .map(|(m, sm, c)| (Arc::new(m), Arc::new(sm), Arc::new(c)))
+                        .map(|(m, sm, c)| (Arc::new(m), Arc::new(sm), Arc::new(c), None))
                 })
             });
             let analysis_steps = options.limits.max_analysis_steps as u64;
-            if let Some((cand_mod, cand_smap, cand_cert)) = candidate {
+            if let Some((cand_mod, cand_smap, cand_cert, cand_obs)) = candidate {
                 let fidelity_ok =
                     check_fidelity_with_modules(&cand_mod, &cand_smap, &ast_pairs).is_ok();
                 if fidelity_ok {
@@ -1392,9 +1437,52 @@ impl CompilationSession {
                                     v.shared_module(),
                                     cand_smap,
                                     cand_cert,
+                                    None,
                                 );
+                                self.observed_graph.mark_unavailable();
+                                self.last_published_baseline = None;
                                 smap_for_prog
                             } else {
+                                if !from_disk {
+                                    // Promote exact hit snapshot to MRU so subsequent edits diff
+                                    // against this restored state (A -> B -> A -> C).
+                                    if let Some(pos) = self
+                                        .semantic_snapshots
+                                        .iter()
+                                        .position(|s| s.key == program_sem_key)
+                                        && let Some(hit) = self.semantic_snapshots.remove(pos)
+                                    {
+                                        self.semantic_snapshots.push_back(hit);
+                                    }
+                                    if let Some(hit_obs) = cand_obs {
+                                        if !self.observed_graph.is_valid_for(program_sem_key) {
+                                            let prev_graph_obs =
+                                                if self.observed_graph.is_available() {
+                                                    self.last_published_baseline
+                                                        .as_ref()
+                                                        .filter(|(sk, _)| *sk == inc_scope_key)
+                                                        .map(|(_, o)| o.as_ref())
+                                                } else {
+                                                    None
+                                                };
+                                            sync_observed_graph(
+                                                &mut self.observed_graph,
+                                                inc_scope_key,
+                                                program_sem_key,
+                                                prev_graph_obs,
+                                                &hit_obs,
+                                            );
+                                            self.last_published_baseline =
+                                                Some((inc_scope_key, hit_obs));
+                                        }
+                                    } else {
+                                        self.observed_graph.mark_unavailable();
+                                        self.last_published_baseline = None;
+                                    }
+                                } else {
+                                    self.observed_graph.mark_unavailable();
+                                    self.last_published_baseline = None;
+                                }
                                 retain_sources.then_some(cand_smap)
                             };
                             let types_ev = QueryEvent {
@@ -1418,22 +1506,11 @@ impl CompilationSession {
                             report.fallback_reason =
                                 Some("cached_candidate_check_rejected".to_string());
                             semantic_cache_poisoned = true;
-                            if let Ok(mut g) = self.fn_cert_cache.write() {
-                                g.clear();
-                            }
-                            self.semantic_snapshots.retain(|s| {
-                                s.key != program_sem_key && s.scope_key != inc_scope_key
-                            });
-                            if let Some(dir) = options.semantic_cache.as_deref() {
-                                semantic_cache::remove_disk_semantic_candidate(
-                                    dir,
-                                    program_sem_key,
-                                );
-                                semantic_cache::remove_disk_incremental_baseline(
-                                    dir,
-                                    inc_scope_key,
-                                );
-                            }
+                            self.purge_incremental_state(
+                                Some(program_sem_key),
+                                inc_scope_key,
+                                options.semantic_cache.as_deref(),
+                            );
                         }
                     }
                 } else {
@@ -1441,15 +1518,11 @@ impl CompilationSession {
                     report.full_fallback_rebuilds += 1;
                     report.fallback_reason = Some("cached_candidate_fidelity_rejected".to_string());
                     semantic_cache_poisoned = true;
-                    if let Ok(mut g) = self.fn_cert_cache.write() {
-                        g.clear();
-                    }
-                    self.semantic_snapshots
-                        .retain(|s| s.key != program_sem_key && s.scope_key != inc_scope_key);
-                    if let Some(dir) = options.semantic_cache.as_deref() {
-                        semantic_cache::remove_disk_semantic_candidate(dir, program_sem_key);
-                        semantic_cache::remove_disk_incremental_baseline(dir, inc_scope_key);
-                    }
+                    self.purge_incremental_state(
+                        Some(program_sem_key),
+                        inc_scope_key,
+                        options.semantic_cache.as_deref(),
+                    );
                 }
             }
         }
@@ -1469,7 +1542,7 @@ impl CompilationSession {
             // Compute export-signature dependency records when incremental reuse
             // (in-RAM resident session or explicit `--semantic-cache DIR`) is active.
             let inc_enabled = self.capacity > 0 || options.semantic_cache.is_some();
-            let curr_dep_records = if inc_enabled {
+            let (file_ids, text_fps, curr_dep_records, curr_coherence_fps) = if inc_enabled {
                 let file_ids: Vec<u32> = loaded.iter().map(|m| m.file_id).collect();
                 let text_fps: Vec<Fingerprint> = loaded.iter().map(|m| m.fingerprint).collect();
                 let source_texts: Vec<&str> = loaded.iter().map(|m| m.text.as_str()).collect();
@@ -1488,15 +1561,16 @@ impl CompilationSession {
                             .collect()
                     })
                     .collect();
-                zil_typeck::compute_module_dep_records(
+                let (recs, cohs) = zil_typeck::compute_module_dep_records_with_coherence(
                     &mod_inputs,
                     &file_ids,
                     &text_fps,
                     &source_texts,
                     &import_edges,
-                )
+                );
+                (file_ids, text_fps, recs, cohs)
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
             };
 
             // Fast-Path B: look for an incremental baseline (in-RAM session first,
@@ -1515,6 +1589,7 @@ impl CompilationSession {
                             Arc::clone(&s.module),
                             Arc::clone(&s.source_map),
                             Arc::clone(&s.cert),
+                            s.observed_baseline.clone(),
                         )
                     })
             };
@@ -1525,7 +1600,13 @@ impl CompilationSession {
                     options.semantic_cache.as_deref().and_then(|dir| {
                         semantic_cache::read_disk_incremental_baseline(dir, inc_scope_key).map(
                             |(recs, m, sm, c)| {
-                                (Arc::from(recs), Arc::new(m), Arc::new(sm), Arc::new(c))
+                                (
+                                    Arc::from(recs),
+                                    Arc::new(m),
+                                    Arc::new(sm),
+                                    Arc::new(c),
+                                    None,
+                                )
                             },
                         )
                     })
@@ -1538,76 +1619,93 @@ impl CompilationSession {
             };
             let analysis_steps = options.limits.max_analysis_steps as u64;
             let mut used_incremental = false;
-            let mut lowered =
-                if let Some((ref base_recs, ref base_mod, ref base_smap, ref base_cert)) = baseline
-                {
-                    let reusable =
-                        zil_typeck::compute_reusable_modules(&curr_dep_records, base_recs);
-                    if !reusable.is_empty() {
-                        match zil_typeck::lower_program_incremental(
-                            &mod_inputs,
-                            typeck_limits,
-                            Some(&mut ct),
-                            Some(zil_typeck::IncrementalBaseline {
-                                prev_module: base_mod,
-                                prev_source_map: base_smap,
-                                prev_cert: Some(base_cert.as_ref()),
-                                reusable_modules: &reusable,
-                            }),
-                        ) {
-                            Ok(l) => {
-                                used_incremental = l.reused_fns > 0;
-                                l
-                            }
-                            Err(_) => {
-                                // Fail-closed: run a fresh `lower_program` for exact diagnostics.
-                                // Only treat this as an incremental candidate rejection (and purge
-                                // the baseline) when the fresh build succeeds; genuine user type
-                                // errors must NOT destroy a valid baseline.
-                                match lower_program(&mod_inputs, typeck_limits, Some(&mut ct)) {
-                                    Ok(l) => {
-                                        report.candidate_rejections += 1;
-                                        report.full_fallback_rebuilds += 1;
-                                        report.fallback_reason =
-                                            Some("incremental_typeck_error".to_string());
-                                        semantic_cache_poisoned = true;
-                                        if let Ok(mut g) = self.fn_cert_cache.write() {
-                                            g.clear();
-                                        }
-                                        self.semantic_snapshots
-                                            .retain(|s| s.scope_key != inc_scope_key);
-                                        if let Some(dir) = options.semantic_cache.as_deref() {
-                                            semantic_cache::remove_disk_incremental_baseline(
-                                                dir,
-                                                inc_scope_key,
-                                            );
-                                        }
-                                        l
-                                    }
-                                    Err(diags) => {
-                                        report.phase = Phase::Types;
-                                        report.status = highest_category(&diags);
-                                        report.diagnostics = diags;
-                                        report.seconds = start.elapsed().as_secs_f64();
-                                        return FrontendResult::Stopped(report);
-                                    }
-                                }
-                            }
+            let mut lowered = if let Some((
+                ref base_recs,
+                ref base_mod,
+                ref base_smap,
+                ref base_cert,
+                ref base_obs,
+            )) = baseline
+            {
+                let reusable = zil_typeck::compute_reusable_modules(&curr_dep_records, base_recs);
+                if !reusable.is_empty() || base_obs.is_some() {
+                    let obs_ctx = inc_enabled.then(|| zil_typeck::ObservedContext {
+                        file_ids: &file_ids,
+                        text_fps: &text_fps,
+                        coherence_fps: &curr_coherence_fps,
+                        prev: base_obs.as_deref(),
+                    });
+                    match zil_typeck::lower_program_with_observed(
+                        &mod_inputs,
+                        typeck_limits,
+                        Some(&mut ct),
+                        Some(zil_typeck::IncrementalBaseline {
+                            prev_module: base_mod,
+                            prev_source_map: base_smap,
+                            prev_cert: Some(base_cert.as_ref()),
+                            reusable_modules: &reusable,
+                        }),
+                        obs_ctx,
+                    ) {
+                        Ok(l) => {
+                            used_incremental = l.reused_fns > 0;
+                            l
                         }
-                    } else {
-                        match lower_program(&mod_inputs, typeck_limits, Some(&mut ct)) {
-                            Ok(l) => l,
-                            Err(diags) => {
-                                report.phase = Phase::Types;
-                                report.status = highest_category(&diags);
-                                report.diagnostics = diags;
-                                report.seconds = start.elapsed().as_secs_f64();
-                                return FrontendResult::Stopped(report);
+                        Err(_) => {
+                            // Fail-closed: run a fresh lowering for exact diagnostics.
+                            // Only treat this as an incremental candidate rejection (and purge
+                            // the baseline) when the fresh build succeeds; genuine user type
+                            // errors must NOT destroy a valid baseline.
+                            let fresh_obs_ctx = inc_enabled.then(|| zil_typeck::ObservedContext {
+                                file_ids: &file_ids,
+                                text_fps: &text_fps,
+                                coherence_fps: &curr_coherence_fps,
+                                prev: None,
+                            });
+                            match zil_typeck::lower_program_with_observed(
+                                &mod_inputs,
+                                typeck_limits,
+                                Some(&mut ct),
+                                None,
+                                fresh_obs_ctx,
+                            ) {
+                                Ok(l) => {
+                                    report.candidate_rejections += 1;
+                                    report.full_fallback_rebuilds += 1;
+                                    report.fallback_reason =
+                                        Some("incremental_typeck_error".to_string());
+                                    semantic_cache_poisoned = true;
+                                    self.purge_incremental_state(
+                                        None,
+                                        inc_scope_key,
+                                        options.semantic_cache.as_deref(),
+                                    );
+                                    l
+                                }
+                                Err(diags) => {
+                                    report.phase = Phase::Types;
+                                    report.status = highest_category(&diags);
+                                    report.diagnostics = diags;
+                                    report.seconds = start.elapsed().as_secs_f64();
+                                    return FrontendResult::Stopped(report);
+                                }
                             }
                         }
                     }
                 } else {
-                    match lower_program(&mod_inputs, typeck_limits, Some(&mut ct)) {
+                    let fresh_obs_ctx = inc_enabled.then(|| zil_typeck::ObservedContext {
+                        file_ids: &file_ids,
+                        text_fps: &text_fps,
+                        coherence_fps: &curr_coherence_fps,
+                        prev: None,
+                    });
+                    match zil_typeck::lower_program_with_observed(
+                        &mod_inputs,
+                        typeck_limits,
+                        Some(&mut ct),
+                        None,
+                        fresh_obs_ctx,
+                    ) {
                         Ok(l) => l,
                         Err(diags) => {
                             report.phase = Phase::Types;
@@ -1617,7 +1715,31 @@ impl CompilationSession {
                             return FrontendResult::Stopped(report);
                         }
                     }
-                };
+                }
+            } else {
+                let fresh_obs_ctx = inc_enabled.then(|| zil_typeck::ObservedContext {
+                    file_ids: &file_ids,
+                    text_fps: &text_fps,
+                    coherence_fps: &curr_coherence_fps,
+                    prev: None,
+                });
+                match zil_typeck::lower_program_with_observed(
+                    &mod_inputs,
+                    typeck_limits,
+                    Some(&mut ct),
+                    None,
+                    fresh_obs_ctx,
+                ) {
+                    Ok(l) => l,
+                    Err(diags) => {
+                        report.phase = Phase::Types;
+                        report.status = highest_category(&diags);
+                        report.diagnostics = diags;
+                        report.seconds = start.elapsed().as_secs_f64();
+                        return FrontendResult::Stopped(report);
+                    }
+                }
+            };
 
             if options.stop_after <= Stage::Types {
                 report.reused_typeck_fns = lowered.reused_fns;
@@ -1638,15 +1760,24 @@ impl CompilationSession {
                     report.full_fallback_rebuilds += 1;
                     report.fallback_reason = Some(format!("fidelity_mismatch:{:?}", e.reason));
                     semantic_cache_poisoned = true;
-                    if let Ok(mut g) = self.fn_cert_cache.write() {
-                        g.clear();
-                    }
-                    self.semantic_snapshots
-                        .retain(|s| s.scope_key != inc_scope_key);
-                    if let Some(dir) = options.semantic_cache.as_deref() {
-                        semantic_cache::remove_disk_incremental_baseline(dir, inc_scope_key);
-                    }
-                    lowered = match lower_program(&mod_inputs, typeck_limits, Some(&mut ct)) {
+                    self.purge_incremental_state(
+                        None,
+                        inc_scope_key,
+                        options.semantic_cache.as_deref(),
+                    );
+                    let fresh_obs_ctx = inc_enabled.then(|| zil_typeck::ObservedContext {
+                        file_ids: &file_ids,
+                        text_fps: &text_fps,
+                        coherence_fps: &curr_coherence_fps,
+                        prev: None,
+                    });
+                    lowered = match zil_typeck::lower_program_with_observed(
+                        &mod_inputs,
+                        typeck_limits,
+                        Some(&mut ct),
+                        None,
+                        fresh_obs_ctx,
+                    ) {
                         Ok(l) => l,
                         Err(diags) => {
                             report.phase = Phase::Types;
@@ -1698,7 +1829,7 @@ impl CompilationSession {
                 zil_solve::seed_certificate_cache(&prev.module, &prev.cert, &cert_cache);
             }
 
-            let (mut cert, mut cert_hits) = match zil_solve::solve_module_with_prebuilt_and_cache(
+            let solve_res = zil_solve::solve_module_with_prebuilt_and_cache(
                 &lowered.module,
                 SolveBudget {
                     steps: analysis_steps,
@@ -1709,12 +1840,26 @@ impl CompilationSession {
                 } else {
                     None
                 },
-            ) {
+            );
+
+            let (mut cert, mut cert_hits) = match solve_res {
                 Ok(pair) => pair,
                 Err(e) => {
                     if used_incremental {
                         used_incremental = false;
-                        lowered = match lower_program(&mod_inputs, typeck_limits, Some(&mut ct)) {
+                        let fresh_obs_ctx = inc_enabled.then(|| zil_typeck::ObservedContext {
+                            file_ids: &file_ids,
+                            text_fps: &text_fps,
+                            coherence_fps: &curr_coherence_fps,
+                            prev: None,
+                        });
+                        lowered = match zil_typeck::lower_program_with_observed(
+                            &mod_inputs,
+                            typeck_limits,
+                            Some(&mut ct),
+                            None,
+                            fresh_obs_ctx,
+                        ) {
                             Ok(l) => l,
                             Err(diags) => {
                                 // Incremental lowering succeeded yet fresh lowering errored:
@@ -1723,15 +1868,11 @@ impl CompilationSession {
                                 report.full_fallback_rebuilds += 1;
                                 report.fallback_reason =
                                     Some("incremental_diverged_typeck".to_string());
-                                cert_cache.purge_all();
-                                self.semantic_snapshots
-                                    .retain(|s| s.scope_key != inc_scope_key);
-                                if let Some(dir) = options.semantic_cache.as_deref() {
-                                    semantic_cache::remove_disk_incremental_baseline(
-                                        dir,
-                                        inc_scope_key,
-                                    );
-                                }
+                                self.purge_incremental_state(
+                                    None,
+                                    inc_scope_key,
+                                    options.semantic_cache.as_deref(),
+                                );
                                 report.phase = Phase::Types;
                                 report.status = highest_category(&diags);
                                 report.diagnostics = diags;
@@ -1748,15 +1889,11 @@ impl CompilationSession {
                             report.full_fallback_rebuilds += 1;
                             report.fallback_reason =
                                 Some("incremental_diverged_fidelity".to_string());
-                            cert_cache.purge_all();
-                            self.semantic_snapshots
-                                .retain(|s| s.scope_key != inc_scope_key);
-                            if let Some(dir) = options.semantic_cache.as_deref() {
-                                semantic_cache::remove_disk_incremental_baseline(
-                                    dir,
-                                    inc_scope_key,
-                                );
-                            }
+                            self.purge_incremental_state(
+                                None,
+                                inc_scope_key,
+                                options.semantic_cache.as_deref(),
+                            );
                             report.phase = Phase::Verify;
                             report.status = ResultCategory::SafeReject;
                             report.diagnostics.push(Diagnostic::error(
@@ -1784,15 +1921,11 @@ impl CompilationSession {
                                 report.full_fallback_rebuilds += 1;
                                 report.fallback_reason =
                                     Some("solver_rejected_incremental".to_string());
-                                cert_cache.purge_all();
-                                self.semantic_snapshots
-                                    .retain(|s| s.scope_key != inc_scope_key);
-                                if let Some(dir) = options.semantic_cache.as_deref() {
-                                    semantic_cache::remove_disk_incremental_baseline(
-                                        dir,
-                                        inc_scope_key,
-                                    );
-                                }
+                                self.purge_incremental_state(
+                                    None,
+                                    inc_scope_key,
+                                    options.semantic_cache.as_deref(),
+                                );
                                 (fresh_cert, 0)
                             }
                             Err(se) => {
@@ -1850,33 +1983,43 @@ impl CompilationSession {
                 }
                 Err(e) => {
                     if cert_hits > 0 || used_incremental {
-                        cert_cache.purge_all();
+                        if let Ok(mut g) = self.fn_cert_cache.write() {
+                            g.clear();
+                        }
                         let (fresh_mod, fresh_meta) = if used_incremental {
-                            let fresh =
-                                match lower_program(&mod_inputs, typeck_limits, Some(&mut ct)) {
-                                    Ok(l) => l,
-                                    Err(diags) => {
-                                        // Incremental lowering + solve succeeded yet fresh lowering
-                                        // errored: purge the corrupted baseline fail-closed.
-                                        report.candidate_rejections += 1;
-                                        report.full_fallback_rebuilds += 1;
-                                        report.fallback_reason =
-                                            Some("incremental_diverged_typeck".to_string());
-                                        self.semantic_snapshots
-                                            .retain(|s| s.scope_key != inc_scope_key);
-                                        if let Some(dir) = options.semantic_cache.as_deref() {
-                                            semantic_cache::remove_disk_incremental_baseline(
-                                                dir,
-                                                inc_scope_key,
-                                            );
-                                        }
-                                        report.phase = Phase::Types;
-                                        report.status = highest_category(&diags);
-                                        report.diagnostics = diags;
-                                        report.seconds = start.elapsed().as_secs_f64();
-                                        return FrontendResult::Stopped(report);
-                                    }
-                                };
+                            let fresh_obs_ctx = inc_enabled.then(|| zil_typeck::ObservedContext {
+                                file_ids: &file_ids,
+                                text_fps: &text_fps,
+                                coherence_fps: &curr_coherence_fps,
+                                prev: None,
+                            });
+                            let fresh = match zil_typeck::lower_program_with_observed(
+                                &mod_inputs,
+                                typeck_limits,
+                                Some(&mut ct),
+                                None,
+                                fresh_obs_ctx,
+                            ) {
+                                Ok(l) => l,
+                                Err(diags) => {
+                                    // Incremental lowering + solve succeeded yet fresh lowering
+                                    // errored: purge the corrupted baseline fail-closed.
+                                    report.candidate_rejections += 1;
+                                    report.full_fallback_rebuilds += 1;
+                                    report.fallback_reason =
+                                        Some("incremental_diverged_typeck".to_string());
+                                    self.purge_incremental_state(
+                                        None,
+                                        inc_scope_key,
+                                        options.semantic_cache.as_deref(),
+                                    );
+                                    report.phase = Phase::Types;
+                                    report.status = highest_category(&diags);
+                                    report.diagnostics = diags;
+                                    report.seconds = start.elapsed().as_secs_f64();
+                                    return FrontendResult::Stopped(report);
+                                }
+                            };
                             if let Err(ef) = check_fidelity_with_modules(
                                 &fresh.module,
                                 &fresh.source_map,
@@ -1886,14 +2029,11 @@ impl CompilationSession {
                                 report.full_fallback_rebuilds += 1;
                                 report.fallback_reason =
                                     Some("incremental_diverged_fidelity".to_string());
-                                self.semantic_snapshots
-                                    .retain(|s| s.scope_key != inc_scope_key);
-                                if let Some(dir) = options.semantic_cache.as_deref() {
-                                    semantic_cache::remove_disk_incremental_baseline(
-                                        dir,
-                                        inc_scope_key,
-                                    );
-                                }
+                                self.purge_incremental_state(
+                                    None,
+                                    inc_scope_key,
+                                    options.semantic_cache.as_deref(),
+                                );
                                 report.phase = Phase::Verify;
                                 report.status = ResultCategory::SafeReject;
                                 report.diagnostics.push(Diagnostic::error(
@@ -1914,6 +2054,7 @@ impl CompilationSession {
                                     fresh.source_map,
                                     fresh.total_root_fns,
                                     fresh.incremental_stats,
+                                    fresh.observed_baseline,
                                 )),
                             )
                         } else {
@@ -1938,24 +2079,26 @@ impl CompilationSession {
                                 ) {
                                     Ok(v) => {
                                         report.candidate_rejections += 1;
-                                        if let Some((fresh_smap, fresh_total, fresh_stats)) =
-                                            fresh_meta
+                                        if let Some((
+                                            fresh_smap,
+                                            fresh_total,
+                                            fresh_stats,
+                                            fresh_obs,
+                                        )) = fresh_meta
                                         {
                                             report.full_fallback_rebuilds += 1;
                                             report.fallback_reason =
                                                 Some("checker_rejected_incremental".to_string());
-                                            self.semantic_snapshots
-                                                .retain(|s| s.scope_key != inc_scope_key);
-                                            if let Some(dir) = options.semantic_cache.as_deref() {
-                                                semantic_cache::remove_disk_incremental_baseline(
-                                                    dir,
-                                                    inc_scope_key,
-                                                );
-                                            }
+                                            self.purge_incremental_state(
+                                                None,
+                                                inc_scope_key,
+                                                options.semantic_cache.as_deref(),
+                                            );
                                             lowered.source_map = fresh_smap;
                                             lowered.reused_fns = 0;
                                             lowered.total_root_fns = fresh_total;
                                             lowered.incremental_stats = fresh_stats;
+                                            lowered.observed_baseline = fresh_obs;
                                         } else {
                                             report.fallback_reason =
                                                 Some("cert_cache_rejected".to_string());
@@ -1987,14 +2130,11 @@ impl CompilationSession {
                                     report.fallback_reason = Some(
                                         "incremental_forged_cert_masked_solver_error".to_string(),
                                     );
-                                    self.semantic_snapshots
-                                        .retain(|s| s.scope_key != inc_scope_key);
-                                    if let Some(dir) = options.semantic_cache.as_deref() {
-                                        semantic_cache::remove_disk_incremental_baseline(
-                                            dir,
-                                            inc_scope_key,
-                                        );
-                                    }
+                                    self.purge_incremental_state(
+                                        None,
+                                        inc_scope_key,
+                                        options.semantic_cache.as_deref(),
+                                    );
                                 } else {
                                     report.fallback_reason =
                                         Some("cert_cache_masked_solver_error".to_string());
@@ -2047,10 +2187,32 @@ impl CompilationSession {
                     &cert_arc,
                 );
             }
-            // Populate in-memory session snapshot & function certs for subsequent
-            // resident/session compilations.
+            // Populate in-memory session snapshot & observed-dependency graph for
+            // subsequent resident/session compilations.
             let retained_smap = if self.capacity > 0 {
                 let smap_for_prog = retain_sources.then(|| Arc::clone(&smap_arc));
+                let next_obs_arc = lowered.observed_baseline.map(Arc::new);
+                if let Some(ref next_obs) = next_obs_arc {
+                    let prev_graph_obs = if self.observed_graph.is_available() {
+                        self.last_published_baseline
+                            .as_ref()
+                            .filter(|(sk, _)| *sk == inc_scope_key)
+                            .map(|(_, o)| o.as_ref())
+                    } else {
+                        None
+                    };
+                    sync_observed_graph(
+                        &mut self.observed_graph,
+                        inc_scope_key,
+                        program_sem_key,
+                        prev_graph_obs,
+                        next_obs,
+                    );
+                    self.last_published_baseline = Some((inc_scope_key, Arc::clone(next_obs)));
+                } else {
+                    self.observed_graph.mark_unavailable();
+                    self.last_published_baseline = None;
+                }
                 self.store_semantic_snapshot(
                     program_sem_key,
                     inc_scope_key,
@@ -2058,9 +2220,12 @@ impl CompilationSession {
                     verified.shared_module(),
                     smap_arc,
                     cert_arc,
+                    next_obs_arc,
                 );
                 smap_for_prog
             } else {
+                self.observed_graph.mark_unavailable();
+                self.last_published_baseline = None;
                 retain_sources.then_some(smap_arc)
             };
             (verified, retained_smap)
@@ -2074,11 +2239,15 @@ impl CompilationSession {
         report.query_events.push(verify_ev);
 
         let Ok(deployment) = apply_async_deployment_check(&verified, options, &mut report) else {
+            self.observed_graph.mark_unavailable();
+            self.last_published_baseline = None;
             report.seconds = start.elapsed().as_secs_f64();
             return FrontendResult::Stopped(report);
         };
 
         if options.cancellation.is_cancelled() {
+            self.observed_graph.mark_unavailable();
+            self.last_published_baseline = None;
             report.phase = Phase::Verify;
             report.status = ResultCategory::Cancelled;
             report.diagnostics.push(Diagnostic::new(
@@ -2123,6 +2292,7 @@ impl CompilationSession {
                 retained_smap,
                 context,
                 deployment,
+                program_sem_key,
             )),
             report,
         }
@@ -2505,6 +2675,180 @@ fn read_source_unit(
         path.to_string_lossy().into_owned(),
         text,
     ))
+}
+
+/// Synchronizes `ObservedGraph` with the freshly verified `ObservedBaseline`,
+/// publishing tombstones for deleted definitions, refreshing all live modules
+/// and functions (preserving `changed_at` for unchanged dimensions while
+/// advancing `verified_at` and updating read edges to current producer
+/// fingerprints), and binding the graph to `snapshot_key`.
+fn sync_observed_graph(
+    graph: &mut zil_db::ObservedGraph<Fingerprint>,
+    scope_key: Fingerprint,
+    snapshot_key: Fingerprint,
+    prev: Option<&zil_typeck::ObservedBaseline>,
+    curr: &zil_typeck::ObservedBaseline,
+) {
+    use zil_base::FingerprintBuilder;
+    use zil_db::{
+        ComputedNode, DefKey, Dimension, EdgeRecorder, NodeKey, QueryKind, tombstone_fingerprint,
+    };
+
+    if prev.is_none() {
+        // Switching scopes or recovering from an unavailable/uninitialized graph:
+        // start from a clean slate so no nodes from another scope can linger.
+        graph.clear();
+    }
+    let _rev = graph.advance_revision();
+    let mod_node_key =
+        |path: &str| NodeKey::new(DefKey::module(path), QueryKind::ModuleExports, scope_key);
+    let fn_node_key = |mod_path: &str, canonical_name: &str| {
+        NodeKey::new(
+            DefKey::symbol(mod_path, "val", "fn", canonical_name),
+            QueryKind::FnBody,
+            scope_key,
+        )
+    };
+    let hash_spans = |spans: &[zil_base::Span]| -> Fingerprint {
+        let mut h = FingerprintBuilder::new();
+        h.update(b"ZIL-SPANS-V1\0");
+        h.update(&(spans.len() as u64).to_le_bytes());
+        for sp in spans {
+            h.update(&sp.file.0.to_le_bytes());
+            h.update(&(sp.start as u64).to_le_bytes());
+            h.update(&(sp.end as u64).to_le_bytes());
+        }
+        h.digest()
+    };
+
+    // 1. Tombstone removed modules and functions.
+    if let Some(p) = prev {
+        for mpath in p.modules.keys() {
+            if !curr.modules.contains_key(mpath) {
+                graph.publish_tombstone(mod_node_key(mpath), tombstone_fingerprint());
+            }
+        }
+        for (fname, prec) in &p.fns {
+            if !curr.fns.contains_key(fname) {
+                graph.publish_tombstone(
+                    fn_node_key(&prec.module_path, fname),
+                    tombstone_fingerprint(),
+                );
+            }
+        }
+    }
+
+    // 2. Publish every live module (preserving `changed_at` for unchanged dimensions
+    //    while confirming `verified_at == rev`).
+    for (mpath, mrec) in &curr.modules {
+        let mut dims = BTreeMap::new();
+        let mut nv_h = FingerprintBuilder::new();
+        nv_h.update(b"ZIL-MOD-NV-V1\0");
+        nv_h.update(&(mrec.pub_fn_names.len() as u64).to_le_bytes());
+        for name in &mrec.pub_fn_names {
+            nv_h.update(&(name.len() as u64).to_le_bytes());
+            nv_h.update(name.as_bytes());
+        }
+        dims.insert(Dimension::NameVisibility, nv_h.digest());
+        dims.insert(Dimension::LayoutAbi, mrec.coherence_fp);
+        dims.insert(Dimension::BuildInputs, mrec.non_fn_items_fp);
+        dims.insert(Dimension::SourcePositions, mrec.text_fp);
+        let key = mod_node_key(mpath);
+        graph.publish(
+            key,
+            mrec.text_fp,
+            ComputedNode {
+                value: Some(mrec.non_fn_items_fp),
+                dimensions: dims,
+                edges: Vec::new(),
+            },
+        );
+    }
+
+    // 3. Publish every live function directly from `zil-typeck`'s authoritative
+    //    `resolved_fn_deps` and `edges_complete` facts, ensuring every live read edge
+    //    carries the producer's current dimension fingerprint while preserving
+    //    `changed_at` on unchanged output dimensions and advancing `verified_at`.
+    for (fname, frec) in &curr.fns {
+        let mut dims = BTreeMap::new();
+        let nv_fp = {
+            let mut h = FingerprintBuilder::new();
+            h.update(b"ZIL-FN-NV-V1\0");
+            h.update(&[u8::from(frec.public)]);
+            h.update(fname.as_bytes());
+            h.digest()
+        };
+        dims.insert(Dimension::NameVisibility, nv_fp);
+        dims.insert(Dimension::Signature, frec.sig_fp);
+        dims.insert(Dimension::Effects, frec.effect_fp);
+        dims.insert(Dimension::Implementation, frec.runtime_ast_fp);
+        dims.insert(Dimension::SourcePositions, hash_spans(&frec.spans));
+
+        let mut recorder = EdgeRecorder::new();
+        // Record enclosing module coherence + non-fn dependency.
+        if let Some(mrec) = curr.modules.get(&frec.module_path) {
+            let mk = mod_node_key(&frec.module_path);
+            recorder.record(mk.clone(), Dimension::LayoutAbi, mrec.coherence_fp);
+            recorder.record(mk, Dimension::BuildInputs, mrec.non_fn_items_fp);
+        }
+        // Record touched imported modules' non-fn items.
+        for tgt in &frec.deps.imported_mods_touched {
+            let mk = mod_node_key(tgt);
+            if let Some(mrec) = curr.modules.get(tgt) {
+                recorder.record(mk, Dimension::BuildInputs, mrec.non_fn_items_fp);
+            } else {
+                recorder.record_negative(mk, Dimension::BuildInputs);
+            }
+        }
+        // Publish resolved producer function & method edges directly from typeck facts.
+        for dep in &frec.resolved_fn_deps {
+            let fk = fn_node_key(&dep.producer_module, &dep.producer_name);
+            if let Some(callee) = curr.fns.get(&dep.producer_name) {
+                recorder.record(fk.clone(), Dimension::Signature, callee.sig_fp);
+                recorder.record(fk.clone(), Dimension::Effects, callee.effect_fp);
+                if dep.observes_implementation || callee.is_generic_or_ct_or_inline {
+                    recorder.record(fk, Dimension::Implementation, callee.runtime_ast_fp);
+                }
+            } else {
+                recorder.record_negative(fk, Dimension::NameVisibility);
+            }
+        }
+        // Record negative lookup tombstones (or module text deps for generic/CT top fns)
+        // for qualified symbol reads not resolved to a concrete root in `curr.fns`.
+        for (tgt_mod, sym) in &frec.deps.qualified_reads {
+            let canon = if tgt_mod.is_empty() {
+                sym.clone()
+            } else {
+                format!("{tgt_mod}.{sym}")
+            };
+            if curr.fns.contains_key(&canon) {
+                continue;
+            }
+            if let Some(mrec) = curr.modules.get(tgt_mod)
+                && mrec.top_fns.contains_key(sym)
+            {
+                let mk = mod_node_key(tgt_mod);
+                recorder.record(mk, Dimension::SourcePositions, mrec.text_fp);
+            } else {
+                let fk = fn_node_key(tgt_mod, &canon);
+                recorder.record_negative(fk, Dimension::NameVisibility);
+            }
+        }
+
+        let key = fn_node_key(&frec.module_path, fname);
+        graph.publish_with_completeness(
+            key,
+            frec.runtime_ast_fp,
+            ComputedNode {
+                value: Some(frec.effect_fp),
+                dimensions: dims,
+                edges: recorder.finish(),
+            },
+            frec.edges_complete,
+        );
+    }
+
+    graph.bind_snapshot(snapshot_key);
 }
 
 pub fn compile_source(source: &SourceUnit, options: &CompileOptions) -> CompileReport {

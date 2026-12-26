@@ -6,7 +6,13 @@
 //! cached bytes can manufacture a verifier capability.
 
 mod cache;
+pub mod observed;
 pub use cache::{ArtifactCache, CacheCorruption, CacheRead, CacheWriteError};
+pub use observed::{
+    ComputedNode, DefKey, Dimension, EdgeRecorder, EnsureOutcome, NodeEntry, NodeKey, NodeRevision,
+    ObservedEdge, ObservedGraph, PublishDiff, QueryKind, SccMode, SccSolveResult,
+    compute_tarjan_sccs, solve_scc_fixed_point, tombstone_fingerprint,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
