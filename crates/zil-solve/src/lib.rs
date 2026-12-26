@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::wildcard_enum_match_arm)]
 
+use zil_base::CancellationToken;
 use zil_ir::body::{
     ArithGoal, BlockArithCert, BlockId, BlockInvariant, Body, Certificate, FlagClaim, FnId,
     FunctionCertificate, InitClaim, InstructionKind, LoanClaim, LoanIdxFreshClaim, LoanOrigin,
@@ -27,6 +28,7 @@ pub enum SolveError {
     ResourceLimit {
         function: FnId,
     },
+    Cancelled,
 }
 
 /// Opaque 32-byte key identifying a function's exact solver input closure.
@@ -78,6 +80,24 @@ pub fn solve_module_with_prebuilt_and_cache(
     prebuilt: &[Option<FunctionCertificate>],
     cache: Option<&dyn CertificateCache>,
 ) -> Result<(Certificate, usize), Vec<SolveError>> {
+    solve_module_with_prebuilt_cache_and_cancel(module, budget, prebuilt, cache, None)
+}
+
+/// Cancellation-aware variant of [`solve_module_with_prebuilt_and_cache`].
+///
+/// Checks `cancel` at stage boundaries, per function, and inside fixpoint loops.
+/// Never commits partial certificates into `cache` when cancelled or failing.
+pub fn solve_module_with_prebuilt_cache_and_cancel(
+    module: &Module,
+    budget: Budget,
+    prebuilt: &[Option<FunctionCertificate>],
+    cache: Option<&dyn CertificateCache>,
+    cancel: Option<&CancellationToken>,
+) -> Result<(Certificate, usize), Vec<SolveError>> {
+    let is_cancelled = || cancel.is_some_and(CancellationToken::is_cancelled);
+    if is_cancelled() {
+        return Err(vec![SolveError::Cancelled]);
+    }
     if let Err((function, reason)) = zil_semantics::check_dyn_impl_region_contract(module) {
         return Err(vec![SolveError::Violation {
             function,
@@ -92,8 +112,14 @@ pub fn solve_module_with_prebuilt_and_cache(
             },
         }]);
     }
+    if is_cancelled() {
+        return Err(vec![SolveError::Cancelled]);
+    }
     let fn_sigs = module.fn_sigs();
     let return_summaries = zil_semantics::compute_return_summaries(module);
+    if is_cancelled() {
+        return Err(vec![SolveError::Cancelled]);
+    }
     if let Err((function, _field, _write)) =
         zil_semantics::verify_receiver_contracts(module, &return_summaries)
     {
@@ -144,6 +170,9 @@ pub fn solve_module_with_prebuilt_and_cache(
             },
         }]);
     }
+    if is_cancelled() {
+        return Err(vec![SolveError::Cancelled]);
+    }
     let sigs = Sigs {
         functions: &fn_sigs,
         foreigns: &module.foreigns,
@@ -163,7 +192,11 @@ pub fn solve_module_with_prebuilt_and_cache(
         let mut certificate = Certificate::default();
         let mut errors = Vec::new();
         let mut cache_hits = 0usize;
+        let mut pending_cache_puts: Vec<(CertCacheKey, usize)> = Vec::new();
         for (i, function) in module.functions.iter().enumerate() {
+            if is_cancelled() {
+                return Err(vec![SolveError::Cancelled]);
+            }
             let id = FnId::from_index(i);
             if let Some(Some(pre)) = prebuilt.get(i) {
                 let mut hit = pre.clone();
@@ -185,23 +218,41 @@ pub fn solve_module_with_prebuilt_and_cache(
             }
             let kernel =
                 Kernel::new(&function.body, &module.tys, sigs).with_role(function.sig.role);
-            match solve_function(&kernel, id, &mut remaining) {
+            match solve_function_with_cancel(&kernel, id, &mut remaining, cancel) {
                 Ok(cert) => {
-                    if let (Some(c), Some(key)) = (cache, cache_key) {
-                        c.put(key, &cert);
+                    if let Some(key) = cache_key {
+                        pending_cache_puts.push((key, certificate.functions.len()));
                     }
                     certificate.functions.push(cert);
                 }
+                Err(SolveError::Cancelled) => return Err(vec![SolveError::Cancelled]),
                 Err(e) => {
                     let is_viol = matches!(e, SolveError::Violation { .. });
                     errors.push(e);
                     if is_viol && let Some(first) = errors.last().cloned() {
-                        collect_additional_function_violations(&kernel, id, &first, &mut errors);
+                        collect_additional_function_violations(
+                            &kernel,
+                            id,
+                            &first,
+                            &mut errors,
+                            cancel,
+                        );
+                        if is_cancelled() {
+                            return Err(vec![SolveError::Cancelled]);
+                        }
                     }
                 }
             }
         }
+        if is_cancelled() {
+            return Err(vec![SolveError::Cancelled]);
+        }
         return if errors.is_empty() {
+            if let Some(c) = cache {
+                for (key, idx) in pending_cache_puts {
+                    c.put(key, &certificate.functions[idx]);
+                }
+            }
             Ok((certificate, cache_hits))
         } else {
             Err(errors)
@@ -216,6 +267,7 @@ pub fn solve_module_with_prebuilt_and_cache(
         used: u64,
         budget_at_start: u64,
         from_cache: bool,
+        cache_key: Option<CertCacheKey>,
     }
 
     let shared_budget = AtomicU64::new(budget.steps);
@@ -226,6 +278,9 @@ pub fn solve_module_with_prebuilt_and_cache(
         for _ in 0..workers {
             scope.spawn(|| {
                 loop {
+                    if is_cancelled() {
+                        break;
+                    }
                     let i = next_idx.fetch_add(1, Ordering::Relaxed);
                     if i >= n {
                         break;
@@ -240,6 +295,7 @@ pub fn solve_module_with_prebuilt_and_cache(
                                 used: 0,
                                 budget_at_start: budget.steps,
                                 from_cache: true,
+                                cache_key: None,
                             });
                         }
                         continue;
@@ -257,6 +313,7 @@ pub fn solve_module_with_prebuilt_and_cache(
                                 used: 0,
                                 budget_at_start: budget.steps,
                                 from_cache: true,
+                                cache_key: None,
                             });
                         }
                         continue;
@@ -268,11 +325,11 @@ pub fn solve_module_with_prebuilt_and_cache(
                     let kernel = Kernel::new(&module.functions[i].body, &module.tys, sigs)
                         .with_role(module.functions[i].sig.role);
                     let mut local_rem = avail;
-                    let result = solve_function(&kernel, id, &mut local_rem);
-                    let used = avail.saturating_sub(local_rem);
-                    if let (Ok(cert), Some(c), Some(key)) = (&result, cache, cache_key) {
-                        c.put(key, cert);
+                    let result = solve_function_with_cancel(&kernel, id, &mut local_rem, cancel);
+                    if matches!(result, Err(SolveError::Cancelled)) {
+                        break;
                     }
+                    let used = avail.saturating_sub(local_rem);
                     let mut cur = shared_budget.load(Ordering::Relaxed);
                     while let Err(next) = shared_budget.compare_exchange_weak(
                         cur,
@@ -288,12 +345,17 @@ pub fn solve_module_with_prebuilt_and_cache(
                             used,
                             budget_at_start: avail,
                             from_cache: false,
+                            cache_key,
                         });
                     }
                 }
             });
         }
     });
+
+    if is_cancelled() {
+        return Err(vec![SolveError::Cancelled]);
+    }
 
     // Deterministic replay in exact `FnId` order so certificates, diagnostics,
     // and budget exhaustion match sequential execution bit-for-bit.
@@ -303,7 +365,11 @@ pub fn solve_module_with_prebuilt_and_cache(
     };
     let mut errors = Vec::new();
     let mut cache_hits = 0usize;
+    let mut pending_cache_puts: Vec<(CertCacheKey, usize)> = Vec::new();
     for (i, slot_mutex) in slots.into_iter().enumerate() {
+        if is_cancelled() {
+            return Err(vec![SolveError::Cancelled]);
+        }
         let id = FnId::from_index(i);
         let slot = slot_mutex.into_inner().ok().flatten();
         match slot {
@@ -311,13 +377,22 @@ pub fn solve_module_with_prebuilt_and_cache(
                 result: Ok(cert),
                 used,
                 from_cache,
+                cache_key,
                 ..
             }) if used <= remaining => {
                 remaining -= used;
                 if from_cache {
                     cache_hits += 1;
+                } else if let Some(key) = cache_key {
+                    pending_cache_puts.push((key, certificate.functions.len()));
                 }
                 certificate.functions.push(cert);
+            }
+            Some(FnSlot {
+                result: Err(SolveError::Cancelled),
+                ..
+            }) => {
+                return Err(vec![SolveError::Cancelled]);
             }
             Some(FnSlot {
                 result: Err(e @ SolveError::Violation { .. }),
@@ -329,7 +404,16 @@ pub fn solve_module_with_prebuilt_and_cache(
                 if let Some(first) = errors.last().cloned() {
                     let kernel = Kernel::new(&module.functions[i].body, &module.tys, sigs)
                         .with_role(module.functions[i].sig.role);
-                    collect_additional_function_violations(&kernel, id, &first, &mut errors);
+                    collect_additional_function_violations(
+                        &kernel,
+                        id,
+                        &first,
+                        &mut errors,
+                        cancel,
+                    );
+                    if is_cancelled() {
+                        return Err(vec![SolveError::Cancelled]);
+                    }
                 }
             }
             Some(FnSlot {
@@ -343,8 +427,20 @@ pub fn solve_module_with_prebuilt_and_cache(
             _ => {
                 let kernel = Kernel::new(&module.functions[i].body, &module.tys, sigs)
                     .with_role(module.functions[i].sig.role);
-                match solve_function(&kernel, id, &mut remaining) {
-                    Ok(c) => certificate.functions.push(c),
+                match solve_function_with_cancel(&kernel, id, &mut remaining, cancel) {
+                    Ok(c) => {
+                        if let Some(fp) = ty_fp.as_ref() {
+                            let key = zil_ir::body::function_solve_cache_key(
+                                module,
+                                i,
+                                fp,
+                                &return_summaries,
+                            );
+                            pending_cache_puts.push((key, certificate.functions.len()));
+                        }
+                        certificate.functions.push(c);
+                    }
+                    Err(SolveError::Cancelled) => return Err(vec![SolveError::Cancelled]),
                     Err(e) => {
                         let is_viol = matches!(e, SolveError::Violation { .. });
                         errors.push(e);
@@ -354,21 +450,33 @@ pub fn solve_module_with_prebuilt_and_cache(
                                 id,
                                 &first,
                                 &mut errors,
+                                cancel,
                             );
+                            if is_cancelled() {
+                                return Err(vec![SolveError::Cancelled]);
+                            }
                         }
                     }
                 }
             }
         }
     }
+    if is_cancelled() {
+        return Err(vec![SolveError::Cancelled]);
+    }
     if errors.is_empty() {
+        if let Some(c) = cache {
+            for (key, idx) in pending_cache_puts {
+                c.put(key, &certificate.functions[idx]);
+            }
+        }
         Ok((certificate, cache_hits))
     } else {
         Err(errors)
     }
 }
 
-fn violation_place_root(kind: &zil_semantics::ViolationKind) -> Option<zil_ir::body::PlaceRoot> {
+fn violation_place(kind: &zil_semantics::ViolationKind) -> Option<Place> {
     use zil_semantics::ViolationKind;
     match kind {
         ViolationKind::Untracked { place }
@@ -378,8 +486,8 @@ fn violation_place_root(kind: &zil_semantics::ViolationKind) -> Option<zil_ir::b
         | ViolationKind::OverwriteLive { place }
         | ViolationKind::UnknownVariant { place, .. }
         | ViolationKind::LeakedObligation { place }
-        | ViolationKind::LoanConflict { place, .. } => Some(place.root),
-        ViolationKind::DropFlagDecl { flag, .. } => Some(zil_ir::body::PlaceRoot::Local(*flag)),
+        | ViolationKind::LoanConflict { place, .. } => Some(place.clone()),
+        ViolationKind::DropFlagDecl { flag, .. } => Some(Place::local(*flag)),
         ViolationKind::Constraint(_)
         | ViolationKind::ReachableUnreachable
         | ViolationKind::ReturnsLocalBorrow { .. }
@@ -389,11 +497,26 @@ fn violation_place_root(kind: &zil_semantics::ViolationKind) -> Option<zil_ir::b
     }
 }
 
+fn places_overlap(a: &Place, b: &Place) -> bool {
+    a.root == b.root && !matches!(a.relation(b), zil_ir::body::PlaceRelation::Disjoint)
+}
+
+fn overlaps_any(place: &Place, reported: &[Place]) -> bool {
+    reported.iter().any(|p| places_overlap(place, p))
+}
+
+fn push_unique_place(places: &mut Vec<Place>, place: Place) {
+    if !places.contains(&place) {
+        places.push(place);
+    }
+}
+
 /// Cold diagnostic-only pass invoked ONLY after [`solve_function`] has already
 /// rejected a function with [`SolveError::Violation`].
 ///
-/// Discovers additional independent violations on disjoint root places within
-/// the same function without ever altering the compiler's safety acceptance set.
+/// Discovers additional independent violations on disjoint places (including
+/// disjoint fields of the same struct) within the same function without ever
+/// altering the compiler's safety acceptance set.
 #[cold]
 #[inline(never)]
 fn collect_additional_function_violations(
@@ -401,9 +524,15 @@ fn collect_additional_function_violations(
     id: FnId,
     first_err: &SolveError,
     errors: &mut Vec<SolveError>,
+    cancel: Option<&CancellationToken>,
 ) {
     const MAX_EXTRA_PER_FN: usize = 7;
     const MAX_RECOVERY_STEPS: u64 = 4096;
+
+    let is_cancelled = || cancel.is_some_and(CancellationToken::is_cancelled);
+    if is_cancelled() {
+        return;
+    }
 
     let SolveError::Violation {
         violation: first, ..
@@ -416,64 +545,67 @@ fn collect_additional_function_violations(
     }
 
     let mut reported_locs = std::collections::BTreeSet::new();
-    let mut reported_roots = std::collections::BTreeSet::new();
+    let mut reported_places: Vec<Place> = Vec::new();
     reported_locs.insert(first.at);
-    if let Some(root) = violation_place_root(&first.kind) {
-        reported_roots.insert(root);
+    if let Some(place) = violation_place(&first.kind) {
+        push_unique_place(&mut reported_places, place);
     }
 
     let body = kernel.body;
     // If a violation occurs while evaluating an instruction/terminator, suppress
-    // cascading diagnostics on its destination local (`UseOfUninit`) and on any
+    // cascading diagnostics on its destination place (`UseOfUninit`) and on any
     // operands it would have moved/dropped (`LeakedObligation`).
-    let poison_failed_op_roots =
-        |loc: OpLocation, roots: &mut std::collections::BTreeSet<zil_ir::body::PlaceRoot>| {
-            if let Some(blk) = body.blocks.get(loc.block.index()) {
-                if let Some(idx) = loc.instruction {
-                    if let Some(inst) = blk.instructions.get(idx as usize) {
-                        for acc in inst.kind.accesses() {
-                            if matches!(
-                                acc.access,
-                                zil_ir::body::PlaceAccess::Init
-                                    | zil_ir::body::PlaceAccess::Move
-                                    | zil_ir::body::PlaceAccess::Drop
-                            ) {
-                                roots.insert(acc.place.root);
-                            }
-                        }
-                    }
-                } else {
-                    for acc in blk.terminator.accesses() {
+    let poison_failed_op_places = |loc: OpLocation, places: &mut Vec<Place>| {
+        if let Some(blk) = body.blocks.get(loc.block.index()) {
+            if let Some(idx) = loc.instruction {
+                if let Some(inst) = blk.instructions.get(idx as usize) {
+                    for acc in inst.kind.accesses() {
                         if matches!(
                             acc.access,
                             zil_ir::body::PlaceAccess::Init
                                 | zil_ir::body::PlaceAccess::Move
                                 | zil_ir::body::PlaceAccess::Drop
+                                | zil_ir::body::PlaceAccess::CallClosure(
+                                    zil_ir::body::ClosureCallMode::Once
+                                )
                         ) {
-                            roots.insert(acc.place.root);
+                            push_unique_place(places, acc.place.as_ref().clone());
                         }
                     }
-                    if let zil_ir::body::Terminator::Call { dest, .. } = &blk.terminator {
-                        roots.insert(dest.root);
+                }
+            } else {
+                for acc in blk.terminator.accesses() {
+                    if matches!(
+                        acc.access,
+                        zil_ir::body::PlaceAccess::Init
+                            | zil_ir::body::PlaceAccess::Move
+                            | zil_ir::body::PlaceAccess::Drop
+                            | zil_ir::body::PlaceAccess::CallClosure(
+                                zil_ir::body::ClosureCallMode::Once
+                            )
+                    ) {
+                        push_unique_place(places, acc.place.as_ref().clone());
                     }
                 }
+                if let zil_ir::body::Terminator::Call { dest, .. } = &blk.terminator {
+                    push_unique_place(places, dest.clone());
+                }
             }
-        };
-    poison_failed_op_roots(first.at, &mut reported_roots);
+        }
+    };
+    poison_failed_op_places(first.at, &mut reported_places);
 
-    let loan_holder_already_reported =
-        |kind: &zil_semantics::ViolationKind,
-         roots: &std::collections::BTreeSet<zil_ir::body::PlaceRoot>| {
-            if let zil_semantics::ViolationKind::LoanConflict { loan, .. } = kind
-                && let Some(blk) = body.blocks.get(loan.block.index())
-                && let Some(idx) = loan.instruction
-                && let Some(inst) = blk.instructions.get(idx as usize)
-                && let InstructionKind::Assign { dest, .. } = &inst.kind
-            {
-                return roots.contains(&dest.root);
-            }
-            false
-        };
+    let loan_holder_already_reported = |kind: &zil_semantics::ViolationKind, places: &[Place]| {
+        if let zil_semantics::ViolationKind::LoanConflict { loan, .. } = kind
+            && let Some(blk) = body.blocks.get(loan.block.index())
+            && let Some(idx) = loan.instruction
+            && let Some(inst) = blk.instructions.get(idx as usize)
+            && let InstructionKind::Assign { dest, .. } = &inst.kind
+        {
+            return overlaps_any(dest, places);
+        }
+        false
+    };
 
     let (rpo_blocks, block_to_rpo) = compute_rpo(body);
     let mut entry: Vec<Option<State>> = vec![None; body.blocks.len()];
@@ -489,7 +621,7 @@ fn collect_additional_function_violations(
     let mut extra_found = 0usize;
     let mut steps = MAX_RECOVERY_STEPS;
     while let Some(rank) = queued_rpo.first_set() {
-        if extra_found >= MAX_EXTRA_PER_FN || steps == 0 {
+        if extra_found >= MAX_EXTRA_PER_FN || steps == 0 || is_cancelled() {
             break;
         }
         queued_rpo.remove(rank);
@@ -499,7 +631,7 @@ fn collect_additional_function_violations(
         };
         let block = &body.blocks[b.index()];
         for (i, inst) in block.instructions.iter().enumerate() {
-            if extra_found >= MAX_EXTRA_PER_FN || steps == 0 {
+            if extra_found >= MAX_EXTRA_PER_FN || steps == 0 || is_cancelled() {
                 break;
             }
             steps -= 1;
@@ -510,17 +642,19 @@ fn collect_additional_function_violations(
             let pre = state.clone();
             if let Err(v) = kernel.instruction_with_lin_facts(&mut state, &inst.kind, loc, false) {
                 // Restore pre-instruction state so independent places stay accurate,
-                // and poison this instruction's destination/moved roots against cascades.
+                // and poison this instruction's destination/moved places against cascades.
                 state = pre;
-                let root = violation_place_root(&v.kind);
+                let place = violation_place(&v.kind);
                 let is_independent = !reported_locs.contains(&loc)
-                    && root.is_none_or(|r| !reported_roots.contains(&r))
-                    && !loan_holder_already_reported(&v.kind, &reported_roots);
-                poison_failed_op_roots(loc, &mut reported_roots);
+                    && place
+                        .as_ref()
+                        .is_none_or(|p| !overlaps_any(p, &reported_places))
+                    && !loan_holder_already_reported(&v.kind, &reported_places);
+                poison_failed_op_places(loc, &mut reported_places);
                 if is_independent {
                     reported_locs.insert(loc);
-                    if let Some(r) = root {
-                        reported_roots.insert(r);
+                    if let Some(p) = place {
+                        push_unique_place(&mut reported_places, p);
                     }
                     errors.push(SolveError::Violation {
                         function: id,
@@ -530,7 +664,7 @@ fn collect_additional_function_violations(
                 }
             }
         }
-        if extra_found >= MAX_EXTRA_PER_FN || steps == 0 {
+        if extra_found >= MAX_EXTRA_PER_FN || steps == 0 || is_cancelled() {
             break;
         }
         steps -= 1;
@@ -559,14 +693,17 @@ fn collect_additional_function_violations(
                 }
             }
             Err(v) => {
-                let root = violation_place_root(&v.kind);
+                let place = violation_place(&v.kind);
                 let is_independent = !reported_locs.contains(&term_loc)
-                    && root.is_none_or(|r| !reported_roots.contains(&r))
-                    && !loan_holder_already_reported(&v.kind, &reported_roots);
+                    && place
+                        .as_ref()
+                        .is_none_or(|p| !overlaps_any(p, &reported_places))
+                    && !loan_holder_already_reported(&v.kind, &reported_places);
+                poison_failed_op_places(term_loc, &mut reported_places);
                 if is_independent {
                     reported_locs.insert(term_loc);
-                    if let Some(r) = root {
-                        reported_roots.insert(r);
+                    if let Some(p) = place {
+                        push_unique_place(&mut reported_places, p);
                     }
                     errors.push(SolveError::Violation {
                         function: id,
@@ -642,6 +779,18 @@ pub fn solve_function(
     id: FnId,
     remaining: &mut u64,
 ) -> Result<FunctionCertificate, SolveError> {
+    solve_function_with_cancel(kernel, id, remaining, None)
+}
+
+pub fn solve_function_with_cancel(
+    kernel: &Kernel<'_>,
+    id: FnId,
+    remaining: &mut u64,
+    cancel: Option<&CancellationToken>,
+) -> Result<FunctionCertificate, SolveError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(SolveError::Cancelled);
+    }
     let violation = |violation| SolveError::Violation {
         function: id,
         violation,
@@ -651,7 +800,7 @@ pub fn solve_function(
     let (rpo_blocks, block_to_rpo) = compute_rpo(body);
 
     // Pass 1 (fast path): ordinary solve with linear arithmetic tracking disabled.
-    match solve_function_fast(kernel, id, &rpo_blocks, &block_to_rpo, remaining) {
+    match solve_function_fast(kernel, id, &rpo_blocks, &block_to_rpo, remaining, cancel) {
         Ok(cert) => Ok(cert),
         Err(orig_err) => {
             let can_retry_arith = matches!(
@@ -670,9 +819,16 @@ pub fn solve_function(
             // Pass 2 (on-demand): clean re-solve from entry with checked linear facts
             // enabled, sharing the remaining budget. If Pass 2 still fails with a
             // violation, preserve the original Pass-1 diagnostic.
-            match solve_function_with_lin_facts(kernel, id, &rpo_blocks, &block_to_rpo, remaining) {
+            match solve_function_with_lin_facts(
+                kernel,
+                id,
+                &rpo_blocks,
+                &block_to_rpo,
+                remaining,
+                cancel,
+            ) {
                 Ok(cert) => Ok(cert),
-                Err(e @ SolveError::ResourceLimit { .. }) => Err(e),
+                Err(e @ (SolveError::ResourceLimit { .. } | SolveError::Cancelled)) => Err(e),
                 Err(SolveError::Violation { .. }) => Err(orig_err),
             }
         }
@@ -685,6 +841,7 @@ fn solve_function_fast(
     rpo_blocks: &[BlockId],
     block_to_rpo: &[usize],
     remaining: &mut u64,
+    cancel: Option<&CancellationToken>,
 ) -> Result<FunctionCertificate, SolveError> {
     let violation = |violation| SolveError::Violation {
         function: id,
@@ -697,7 +854,12 @@ fn solve_function_fast(
     if !rpo_blocks.is_empty() {
         queued_rpo.insert(0);
     }
+    let mut visits = 0u32;
     while let Some(rank) = queued_rpo.first_set() {
+        visits = visits.wrapping_add(1);
+        if (visits & 15) == 0 && cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(SolveError::Cancelled);
+        }
         queued_rpo.remove(rank);
         let b = rpo_blocks[rank];
         let Some(mut state) = entry[b.index()].clone() else {
@@ -752,6 +914,9 @@ fn solve_function_fast(
             }
         }
     }
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(SolveError::Cancelled);
+    }
     let certified = certified_blocks(body);
     let invariants = entry
         .iter()
@@ -780,6 +945,7 @@ fn solve_function_with_lin_facts(
     rpo_blocks: &[BlockId],
     block_to_rpo: &[usize],
     remaining: &mut u64,
+    cancel: Option<&CancellationToken>,
 ) -> Result<FunctionCertificate, SolveError> {
     let violation = |violation| SolveError::Violation {
         function: id,
@@ -793,7 +959,12 @@ fn solve_function_with_lin_facts(
         queued_rpo.insert(0);
     }
     let mut block_arith_certs: Vec<Vec<BlockArithCert>> = vec![Vec::new(); body.blocks.len()];
+    let mut visits = 0u32;
     while let Some(rank) = queued_rpo.first_set() {
+        visits = visits.wrapping_add(1);
+        if (visits & 15) == 0 && cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(SolveError::Cancelled);
+        }
         queued_rpo.remove(rank);
         let b = rpo_blocks[rank];
         let Some(mut state) = entry[b.index()].clone() else {

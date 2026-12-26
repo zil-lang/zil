@@ -6,27 +6,31 @@
 //! (`BorrowCreated`, `ConflictingAccess`, `LaterUse`, `Input`), and raw IR
 //! evidence fallback whenever source mapping is unavailable.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use zil_base::{
     Diagnostic, DiagnosticIrLocation, DiagnosticRelatedLocation, DiagnosticRole, Phase,
     ResultCategory, Span,
 };
 use zil_check::{Violation, ViolationKind};
 use zil_ir::body::{
-    Body, ConstraintError, FnId, FunctionSourceMap, InstructionKind, Local, Module, Mutability,
-    OpLocation, Place, PlaceAccess, PlaceRelation, PlaceRoot, Projection, Rvalue, SourceMap,
-    TyTable,
+    BlockId, Body, ClosureCallMode, ConstraintError, FnId, FunctionSourceMap, InstructionKind,
+    Local, Module, Mutability, OpLocation, Place, PlaceAccess, PlaceRelation, PlaceRoot,
+    Projection, Rvalue, SourceMap, TyTable,
 };
 use zil_solve::SolveError;
 
 /// Formats all solver errors into structured diagnostics, preserving compatible
-/// error codes (`E-SAFETY-SOLVE` / `E-RESOURCE-LIMIT`), exact primary spans,
+/// error codes (`E-SAFETY-SOLVE` / `E-RESOURCE-LIMIT` / `E-CANCELLED`), exact primary spans,
 /// rule notes, related locations, and raw fallback evidence.
 pub(crate) fn format_solve_errors(
     errors: &[SolveError],
     module: &Module,
     source_map: &SourceMap,
 ) -> (ResultCategory, Vec<Diagnostic>) {
+    if errors.iter().any(|e| matches!(e, SolveError::Cancelled)) {
+        let (category, diag) = crate::classify_solve_errors(errors);
+        return (category, vec![diag]);
+    }
     if let Some(SolveError::ResourceLimit { function }) = errors
         .iter()
         .find(|e| matches!(e, SolveError::ResourceLimit { .. }))
@@ -44,6 +48,7 @@ pub(crate) fn format_solve_errors(
     let mut out = Vec::with_capacity(errors.len());
     for err in errors {
         let diag = match err {
+            SolveError::Cancelled => continue,
             SolveError::Violation {
                 function,
                 violation,
@@ -125,6 +130,7 @@ pub(crate) fn format_violation(
             )
         }
         ViolationKind::UseOfUninit { place } | ViolationKind::UseOfMaybeUninit { place } => {
+            const MAX_REACHING_DEINITS: usize = 4;
             let maybe = matches!(violation.kind, ViolationKind::UseOfMaybeUninit { .. });
             let kind_tag = if maybe {
                 "UseOfMaybeUninit"
@@ -133,37 +139,75 @@ pub(crate) fn format_violation(
             };
             let place_str = format_place(place, func.map(|f| &f.body), &module.tys);
             let mut rels = Vec::new();
-            let prior = func.and_then(|f| find_prior_deinit(&f.body, violation.at, place));
-            let (rule, msg, origin) = if let Some((deinit_loc, was_drop)) = prior {
-                let deinit_span = fmap.and_then(|m| lookup_span(m, deinit_loc));
-                rels.push(DiagnosticRelatedLocation {
-                    role: DiagnosticRole::ConflictingAccess,
-                    span: deinit_span,
-                    ir: Some(ir_location(function, deinit_loc)),
-                    message: if was_drop {
-                        format!("value `{place_str}` dropped here")
-                    } else {
-                        format!("value `{place_str}` moved here")
-                    },
-                });
-                let rule = if was_drop {
+            let mut reaching: Vec<(OpLocation, bool, Option<Span>)> = func
+                .map(|f| find_reaching_deinits(&f.body, violation.at, place))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(loc, was_drop)| (loc, was_drop, fmap.and_then(|m| lookup_span(m, loc))))
+                .collect();
+            reaching.sort_by_key(|(loc, _, span)| {
+                (
+                    span.map_or(usize::MAX, |s| s.start),
+                    span.map_or(usize::MAX, |s| s.end),
+                    loc.block.0,
+                    loc.instruction.unwrap_or(u32::MAX),
+                )
+            });
+            let mut seen_spans: Vec<Span> = Vec::new();
+            let mut emitted: Vec<(OpLocation, bool, Option<Span>)> = Vec::new();
+            for (deinit_loc, was_drop, deinit_span) in reaching {
+                if let Some(sp) = deinit_span {
+                    if seen_spans.contains(&sp) {
+                        continue;
+                    }
+                    seen_spans.push(sp);
+                }
+                emitted.push((deinit_loc, was_drop, deinit_span));
+                if emitted.len() >= MAX_REACHING_DEINITS {
+                    break;
+                }
+            }
+            let (rule, msg, origin) = if !emitted.is_empty() {
+                for &(deinit_loc, was_drop, deinit_span) in &emitted {
+                    rels.push(DiagnosticRelatedLocation {
+                        role: DiagnosticRole::ConflictingAccess,
+                        span: deinit_span,
+                        ir: Some(ir_location(function, deinit_loc)),
+                        message: if was_drop {
+                            format!("value `{place_str}` dropped here")
+                        } else {
+                            format!("value `{place_str}` moved here")
+                        },
+                    });
+                }
+                let all_drops = emitted.iter().all(|&(_, was_drop, _)| was_drop);
+                let rule = if all_drops {
                     "use-after-drop"
                 } else {
                     "use-after-move"
                 };
-                let verb = if was_drop { "dropped" } else { "moved" };
+                let verb = if all_drops { "dropped" } else { "moved" };
                 let qualifier = if maybe { "possibly " } else { "" };
+                let locs_str = emitted
+                    .iter()
+                    .map(|(deinit_loc, _, _)| {
+                        format!(
+                            "bb{}:{}",
+                            deinit_loc.block.0,
+                            deinit_loc
+                                .instruction
+                                .map_or_else(|| "term".to_string(), |i| i.to_string())
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
                 (
                     rule,
                     format!(
                         "use of {qualifier}{verb} value `{place_str}` ({kind_tag}) in `{fn_name}`"
                     ),
                     Some(format!(
-                        "origin: place=`{place_str}` prior_{verb}=bb{}:{}",
-                        deinit_loc.block.0,
-                        deinit_loc
-                            .instruction
-                            .map_or_else(|| "term".to_string(), |i| i.to_string())
+                        "origin: place=`{place_str}` prior_{verb}={locs_str}"
                     )),
                 )
             } else {
@@ -479,90 +523,225 @@ fn find_later_use_of_local(body: &Body, after: OpLocation, local: Local) -> Opti
 }
 
 fn places_overlap(a: &Place, b: &Place) -> bool {
-    !matches!(a.relation(b), PlaceRelation::Disjoint)
+    a.root == b.root && !matches!(a.relation(b), PlaceRelation::Disjoint)
 }
 
-/// Finds the nearest prior `Move` or `Drop` of a place overlapping `target`
-/// reaching `at`. Returns `(location, was_drop)`.
-fn find_prior_deinit(body: &Body, at: OpLocation, target: &Place) -> Option<(OpLocation, bool)> {
-    let check_accesses = |accesses: &[zil_ir::body::Access<'_>]| -> Option<bool> {
-        for acc in accesses {
-            match acc.access {
-                PlaceAccess::Move if places_overlap(&acc.place, target) => return Some(false),
-                PlaceAccess::Drop if places_overlap(&acc.place, target) => return Some(true),
-                _ => {}
-            }
-        }
-        None
-    };
+fn is_direct_tracked_place(place: &Place) -> bool {
+    !place.projections.iter().any(|p| {
+        matches!(
+            p,
+            Projection::Deref
+                | Projection::CompactDeref(_)
+                | Projection::Index(_)
+                | Projection::ConstIndex(_)
+        )
+    })
+}
 
-    // 1. Scan earlier instructions in the same block in reverse order.
-    let blk = body.blocks.get(at.block.index())?;
-    let limit = at
-        .instruction
-        .map_or(blk.instructions.len(), |i| i as usize);
-    for i in (0..limit).rev() {
-        if let Some(was_drop) = check_accesses(&blk.instructions[i].kind.accesses()) {
-            return Some((
-                OpLocation {
-                    block: at.block,
-                    instruction: Some(i as u32),
-                },
-                was_drop,
-            ));
-        }
-    }
+fn tracked_prefix(place: &Place) -> Place {
+    let len = place
+        .projections
+        .iter()
+        .position(|p| {
+            matches!(
+                p,
+                Projection::Deref
+                    | Projection::CompactDeref(_)
+                    | Projection::Index(_)
+                    | Projection::ConstIndex(_)
+            )
+        })
+        .unwrap_or(place.projections.len());
+    place.prefix(len)
+}
 
-    // 2. BFS backward through predecessor blocks.
-    let preds = body.predecessors();
-    let mut visited = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    if let Some(ps) = preds.get(at.block.index()) {
-        for &(p, _) in ps {
-            if visited.insert(p) {
-                queue.push_back(p);
-            }
-        }
-    }
-    while let Some(b) = queue.pop_front() {
-        let Some(pblk) = body.blocks.get(b.index()) else {
-            continue;
-        };
-        if let Some(was_drop) = check_accesses(&pblk.terminator.accesses()) {
-            return Some((
-                OpLocation {
-                    block: b,
-                    instruction: None,
-                },
-                was_drop,
-            ));
-        }
-        for i in (0..pblk.instructions.len()).rev() {
-            if let Some(was_drop) = check_accesses(&pblk.instructions[i].kind.accesses()) {
-                return Some((
-                    OpLocation {
-                        block: b,
-                        instruction: Some(i as u32),
-                    },
-                    was_drop,
-                ));
-            }
-        }
-        if let Some(ps) = preds.get(b.index()) {
-            for &(p, _) in ps {
-                if visited.insert(p) {
-                    queue.push_back(p);
+fn place_covers(writer: &Place, place: &Place) -> bool {
+    writer.root == place.root
+        && matches!(
+            writer.relation(place),
+            PlaceRelation::Equal | PlaceRelation::Contains
+        )
+}
+
+type DeinitState = BTreeMap<(OpLocation, Place), bool>;
+
+fn apply_deinit_accesses(
+    state: &mut DeinitState,
+    loc: OpLocation,
+    accesses: &[zil_ir::body::Access<'_>],
+    target: &Place,
+) {
+    for acc in accesses {
+        match acc.access {
+            PlaceAccess::Init => {
+                if is_direct_tracked_place(&acc.place) {
+                    let covers_target = place_covers(&acc.place, target);
+                    state.retain(|(_, prev_place), _| {
+                        !covers_target && !place_covers(&acc.place, prev_place)
+                    });
                 }
             }
+            PlaceAccess::Move | PlaceAccess::CallClosure(ClosureCallMode::Once) => {
+                let p = tracked_prefix(&acc.place);
+                if places_overlap(&p, target) {
+                    state.insert((loc, p), false);
+                }
+            }
+            PlaceAccess::Drop => {
+                let p = tracked_prefix(&acc.place);
+                if places_overlap(&p, target) {
+                    state.insert((loc, p), true);
+                }
+            }
+            PlaceAccess::Copy
+            | PlaceAccess::Borrow(_)
+            | PlaceAccess::AddrOf { .. }
+            | PlaceAccess::ReplaceInstance
+            | PlaceAccess::InspectTag
+            | PlaceAccess::InspectLen
+            | PlaceAccess::CallClosure(ClosureCallMode::Shared | ClosureCallMode::Mut) => {}
         }
     }
-    None
+}
+
+fn apply_deinit_instruction(
+    state: &mut DeinitState,
+    loc: OpLocation,
+    kind: &InstructionKind,
+    target: &Place,
+) {
+    match kind {
+        InstructionKind::StorageLive(l) | InstructionKind::StorageDead(l) => {
+            let local_place = Place::local(*l);
+            let covers_target = place_covers(&local_place, target);
+            state.retain(|(_, prev_place), _| {
+                !covers_target && !place_covers(&local_place, prev_place)
+            });
+        }
+        _ => {
+            apply_deinit_accesses(state, loc, &kind.accesses(), target);
+        }
+    }
+}
+
+/// Forward reaching-deinit dataflow over `body` returning every `(OpLocation, was_drop)`
+/// deinitialization of a place overlapping `target` that reaches `at` along at least
+/// one CFG path without being killed by an intervening re-initialization.
+fn find_reaching_deinits(body: &Body, at: OpLocation, target: &Place) -> Vec<(OpLocation, bool)> {
+    let n = body.blocks.len();
+    if n == 0 || at.block.index() >= n {
+        return Vec::new();
+    }
+
+    let target_tracked = tracked_prefix(target);
+    let mut entry: Vec<Option<DeinitState>> = vec![None; n];
+    entry[0] = Some(BTreeMap::new());
+
+    let mut worklist = VecDeque::new();
+    let mut in_worklist = vec![false; n];
+    worklist.push_back(BlockId(0));
+    in_worklist[0] = true;
+
+    let max_iters = n.saturating_mul(64).max(4096);
+    let mut iters = 0usize;
+
+    while let Some(b) = worklist.pop_front() {
+        in_worklist[b.index()] = false;
+        iters += 1;
+        if iters > max_iters {
+            return Vec::new();
+        }
+        let Some(mut state) = entry[b.index()].clone() else {
+            continue;
+        };
+        let blk = &body.blocks[b.index()];
+        for (i, inst) in blk.instructions.iter().enumerate() {
+            let loc = OpLocation {
+                block: b,
+                instruction: Some(i as u32),
+            };
+            apply_deinit_instruction(&mut state, loc, &inst.kind, &target_tracked);
+        }
+        let term_loc = OpLocation {
+            block: b,
+            instruction: None,
+        };
+        apply_deinit_accesses(
+            &mut state,
+            term_loc,
+            &blk.terminator.accesses(),
+            &target_tracked,
+        );
+
+        for (edge_kind, succ) in blk.terminator.edges() {
+            if succ.index() >= n {
+                continue;
+            }
+            let edge_acc = blk.terminator.edge_accesses(edge_kind);
+            let edge_state = if edge_acc.is_empty() {
+                state.clone()
+            } else {
+                let mut s = state.clone();
+                apply_deinit_accesses(&mut s, term_loc, &edge_acc, &target_tracked);
+                s
+            };
+            let changed = match &mut entry[succ.index()] {
+                None => {
+                    entry[succ.index()] = Some(edge_state);
+                    true
+                }
+                Some(old) => {
+                    let mut c = false;
+                    for (k, v) in edge_state {
+                        match old.entry(k) {
+                            std::collections::btree_map::Entry::Vacant(e) => {
+                                e.insert(v);
+                                c = true;
+                            }
+                            std::collections::btree_map::Entry::Occupied(mut e) => {
+                                if *e.get() != v {
+                                    *e.get_mut() = v;
+                                    c = true;
+                                }
+                            }
+                        }
+                    }
+                    c
+                }
+            };
+            if changed && !in_worklist[succ.index()] {
+                in_worklist[succ.index()] = true;
+                worklist.push_back(succ);
+            }
+        }
+    }
+
+    let Some(mut state) = entry[at.block.index()].clone() else {
+        return Vec::new();
+    };
+    let blk = &body.blocks[at.block.index()];
+    let limit = at.instruction.map_or(blk.instructions.len(), |i| {
+        (i as usize).min(blk.instructions.len())
+    });
+    for (i, inst) in blk.instructions.iter().enumerate().take(limit) {
+        let loc = OpLocation {
+            block: at.block,
+            instruction: Some(i as u32),
+        };
+        apply_deinit_instruction(&mut state, loc, &inst.kind, &target_tracked);
+    }
+
+    let mut ordered: BTreeMap<(u32, u32), (OpLocation, bool)> = BTreeMap::new();
+    for ((loc, _), was_drop) in state {
+        let key = (loc.block.0, loc.instruction.unwrap_or(u32::MAX));
+        ordered.entry(key).or_insert((loc, was_drop));
+    }
+    ordered.into_values().collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zil_ir::body::BlockId;
 
     #[test]
     fn unlocatable_span_preserves_code_ir_and_raw_evidence() {
@@ -613,5 +792,34 @@ mod tests {
                 instruction: Some(1),
             })
         );
+    }
+
+    #[test]
+    fn empty_reaching_deinits_falls_back_to_use_of_uninitialized_without_false_origin() {
+        let empty_module = Module::default();
+        let empty_smap = SourceMap::default();
+        let violation = Violation {
+            at: OpLocation {
+                block: BlockId(0),
+                instruction: Some(0),
+            },
+            kind: ViolationKind::UseOfUninit {
+                place: Place::local(Local(0)),
+            },
+        };
+        let (cat, diags) = format_solve_errors(
+            &[SolveError::Violation {
+                function: FnId(0),
+                violation,
+            }],
+            &empty_module,
+            &empty_smap,
+        );
+        assert_eq!(cat, ResultCategory::SafeReject);
+        assert_eq!(diags.len(), 1);
+        let d = &diags[0];
+        assert_eq!(d.code, "E-SAFETY-SOLVE");
+        assert!(d.notes.iter().any(|n| n == "rule: use-of-uninitialized"));
+        assert!(d.related.is_empty());
     }
 }
