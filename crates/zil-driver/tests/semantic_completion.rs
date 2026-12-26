@@ -1428,3 +1428,113 @@ fn unknown_member_across_line_comment_and_eof_trailing_dot_recovery() {
         );
     }
 }
+
+#[test]
+fn generic_static_method_completion_matches_explicit_and_bare_receivers() {
+    let root = PathBuf::from("/virtual/generic_static_methods");
+    let main_path = root.join("main.zil");
+
+    let cases: &[(&str, &str, bool)] = &[
+        (
+            "explicit_specialized_match",
+            "pub struct Cell<T> { pub value: T, }\n\
+             impl Cell<i32> { pub fn make() -> i32 { 7 } }\n\
+             fn main() -> i32 { Cell.<i32>.ma|ke() }\n",
+            true,
+        ),
+        (
+            "explicit_specialized_mismatch",
+            "pub struct Cell<T> { pub value: T, }\n\
+             impl Cell<i32> { pub fn make() -> i32 { 7 } }\n\
+             fn main() -> i32 { Cell.<bool>.ma|ke() }\n",
+            false,
+        ),
+        (
+            "explicit_generic_impl",
+            "pub struct Cell<T> { pub value: T, }\n\
+             impl<T> Cell<T> { pub fn make(x: T) -> T { x } }\n\
+             fn main() -> i32 { Cell.<i32>.ma|ke(2) }\n",
+            true,
+        ),
+        (
+            "bare_specialized_impl",
+            "pub struct Cell<T> { pub value: T, }\n\
+             impl Cell<i32> { pub fn make() -> i32 { 7 } }\n\
+             fn main() -> i32 { Cell.ma|ke() }\n",
+            true,
+        ),
+        (
+            "bare_generic_impl",
+            "pub struct Cell<T> { pub value: T, }\n\
+             impl<T> Cell<T> { pub fn make(x: T) -> T { x } }\n\
+             fn main() -> i32 { Cell.ma|ke(2) }\n",
+            true,
+        ),
+        (
+            "inline_generic_static",
+            "pub struct Cell<T> { pub value: T, pub fn make(x: T) -> T { x } }\n\
+             fn main() -> i32 { Cell.<i32>.ma|ke(2) }\n",
+            true,
+        ),
+        (
+            "type_alias_specialized_match",
+            "pub struct Cell<T> { pub value: T, }\n\
+             type IntCell = Cell<i32>;\n\
+             impl Cell<i32> { pub fn make() -> i32 { 7 } }\n\
+             fn main() -> i32 { IntCell.ma|ke() }\n",
+            true,
+        ),
+        (
+            "type_alias_specialized_mismatch",
+            "pub struct Cell<T> { pub value: T, }\n\
+             type BoolCell = Cell<bool>;\n\
+             impl Cell<i32> { pub fn make() -> i32 { 7 } }\n\
+             fn main() -> i32 { BoolCell.ma|ke() }\n",
+            false,
+        ),
+    ];
+
+    for (idx, &(label, template, expect_make)) in cases.iter().enumerate() {
+        let rev = (idx + 1) as i32;
+        let (src, cursor) = split_cursor(template);
+        let make_start = src.find("fn make").map(|i| i + 3).unwrap();
+        let view = OverlayInputView::memory_only(
+            rev as u64,
+            [(main_path.clone(), OverlayEntry::text(src, Some(rev)))],
+        );
+        let mut session = CompilationSession::new();
+        let CompletionOutcome::Ready {
+            snapshot, result, ..
+        } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            cursor,
+            &CompletionOptions::invoked(CompileOptions::default()),
+        )
+        else {
+            panic!("{label}: expected Ready");
+        };
+        assert_eq!(session.last_semantic_query_stats().verify_runs, 0);
+        assert_declarations_valid(&snapshot, &result.items);
+        if expect_make {
+            let item = result
+                .items
+                .iter()
+                .find(|c| c.name == "make")
+                .unwrap_or_else(|| panic!("{label}: expected `make`, got {:?}", result.items));
+            assert_eq!(item.kind, SymbolKind::Method, "{label}");
+            assert_eq!(
+                item.declaration.as_ref().map(|d| d.selection_span.start),
+                Some(make_start),
+                "{label}"
+            );
+        } else {
+            assert!(
+                !result.items.iter().any(|c| c.name == "make"),
+                "{label}: unexpected `make` in {:?}",
+                result.items
+            );
+        }
+    }
+}
