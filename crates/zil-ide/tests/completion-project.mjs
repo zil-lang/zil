@@ -123,3 +123,55 @@ test((mode ? 'control ' : 'completion ') + 'module exports follow unsaved edits 
     assert.equal((await verify(s, 8)).status, 'Success')
   }, [main])
 })
+
+if (!mode) test('tuple slots require only one participating entry', async () => {
+  const mainText = 'import model; fn main() -> i32 { model.read() }'
+  const prefix = 'pub fn read() -> i32 { let p = (4, true); /*雪😀*/ p.'
+  const position = point(0, prefix.length)
+  const other = 'other.zil'
+  await withServer(exe, {[main]: mainText, [other]: original, [model]: original}, async s => {
+    s.open(model, prefix + ' }')
+    const ask = async () => {
+      const response = await s.request('textDocument/completion', {
+        textDocument: {uri: s.uri(model)}, position, context: {triggerKind: 2, triggerCharacter: '.'}
+      })
+      assert(!response.error, JSON.stringify(response.error))
+      return response.result
+    }
+    const slots = await ask()
+    assert.deepEqual(slots.items.map(i => [i.label, i.kind, i.detail]), [['0', 5, 'i32'], ['1', 5, 'bool']])
+    for (const item of slots.items) {
+      assert.deepEqual(item.textEdit, {range: {start: position, end: position}, newText: item.label})
+    }
+    s.open(other, mainText)
+    assert.equal(await ask(), null)
+    s.close(other)
+    assert.deepEqual(await ask(), slots)
+  }, [main, other])
+})
+
+if (!mode) test('completion and hover share each entry snapshot across requests', async () => {
+  const other = 'other.zil'
+  const entry = 'import model; fn main() -> i32 { model.read() }'
+  const prefix = 'pub fn read() -> i32 { let local = 7; /*😀*/ loc'
+  await withServer(exe, {[main]: entry, [other]: 'import extra; ' + entry,
+    'extra.zil': 'pub fn zero() -> i32 { 0 }', [model]: original}, async s => {
+    s.open(model, prefix + 'al }')
+    const cursor = {textDocument: {uri: s.uri(model)}, position: point(0, prefix.length)}
+    const complete = () => s.request('textDocument/completion', cursor)
+    const hover = () => s.request('textDocument/hover', cursor)
+    const result = (await complete()).result
+    const local = result.items.find(i => i.label === 'local')
+    const edit = {range: range(point(0, prefix.length - 3), 5), newText: 'local'}
+    assert.deepEqual(local.textEdit, edit)
+    assert.match((await hover()).result.contents.value, /i32/)
+    assert.deepEqual((await complete()).result, result)
+    s.change(model, 2, prefix.replace('7', '8') + 'al }')
+    assert.match((await hover()).result.contents.value, /i32/)
+    assert.deepEqual((await complete()).result, result)
+    await s.wait(() => s.queries.length >= 5, 'shared query traces')
+    assert.deepEqual(s.queries.map(q => q.snapshotRequests), [2, 0, 0, 2, 0])
+    assert(s.queries.every(q => q.verificationRequests === 0))
+    console.log(JSON.stringify(s.queries.map(q => [q.revision, q.query, q.snapshotRequests])))
+  }, [main, other])
+})
