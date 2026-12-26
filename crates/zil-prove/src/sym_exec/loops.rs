@@ -28,7 +28,7 @@ pub(super) struct LoopRunCollector {
     pub(super) failed_idempotent_fields: BTreeSet<(Local, FieldIdx)>,
     pub(super) failed_proto_int_lbs: BTreeSet<(usize, String)>,
     pub(super) failed_proto_bool_framed: BTreeSet<(usize, String)>,
-    pub(super) proved_auto_checks: Vec<(String, &'static str, SmtVc, VcResult)>,
+    pub(super) proved_auto_checks: Vec<ImmediateVcResult>,
     pub(super) exit_states: Vec<SymbolicState>,
 }
 
@@ -50,7 +50,7 @@ pub(super) struct InnerSliceLoopSummary {
     pub(super) hi_smt: String,
     pub(super) verified_transform: Option<ModelTransform>,
     pub(super) modified_locals: BTreeSet<Local>,
-    pub(super) equiv_proofs: Vec<(SmtVc, VcResult)>,
+    pub(super) equiv_proofs: Vec<(SmtVc, VcResult, ProofOrigin, ProofGoalKey)>,
 }
 
 pub(super) struct VecCopySummary {
@@ -60,7 +60,7 @@ pub(super) struct VecCopySummary {
     pub(super) const_fields_on_nonempty: Vec<(Local, FieldIdx, String)>,
     pub(super) havoc_fields: Vec<(Local, FieldIdx)>,
     pub(super) modified_locals: BTreeSet<Local>,
-    pub(super) summary_vc: (SmtVc, VcResult),
+    pub(super) summary_vc: (SmtVc, VcResult, ProofOrigin, ProofGoalKey),
 }
 
 impl<'a> UnifiedExecutor<'a> {
@@ -943,7 +943,13 @@ impl<'a> UnifiedExecutor<'a> {
             step_concl,
             false,
         );
-        let summary_res = check_vc(&summary_vc, self.opts.solver, self.opts.strict);
+        let (summary_res, summary_origin, summary_goal_key) = self.check_vc_cached(
+            &summary_vc,
+            format!("hdr_{hdr}::vec_copy_summary"),
+            "vec_copy_summary",
+            summary_vc.name.clone(),
+            inv_st.phase,
+        );
         if !summary_res.is_proved(self.opts.strict) {
             return None;
         }
@@ -955,7 +961,7 @@ impl<'a> UnifiedExecutor<'a> {
             const_fields_on_nonempty,
             havoc_fields,
             modified_locals: w_locals,
-            summary_vc: (summary_vc, summary_res),
+            summary_vc: (summary_vc, summary_res, summary_origin, summary_goal_key),
         })
     }
 
@@ -1365,16 +1371,20 @@ impl<'a> UnifiedExecutor<'a> {
                     &self.func.name,
                     tr,
                     &mb.transform,
+                    self.owner_slice.dependency_slice_fp,
+                    self.opts.pointer_width,
                     self.opts.solver,
                     self.opts.strict,
+                    self.cache,
+                    self.reuse_stats,
                 ) {
                     ModelEquivOutcome::NotEquivalent => {}
                     ModelEquivOutcome::SyntacticEqual => {
                         tr.op_tag = mb.transform.op_tag.clone();
                         break;
                     }
-                    ModelEquivOutcome::SmtChecked(pair) => {
-                        equiv_proofs.push(*pair);
+                    ModelEquivOutcome::SmtChecked(quad) => {
+                        equiv_proofs.push(*quad);
                         tr.op_tag = mb.transform.op_tag.clone();
                         break;
                     }
@@ -1454,9 +1464,15 @@ impl<'a> UnifiedExecutor<'a> {
             && !has_inline_in_loop
             && let Some(summary) = self.try_summarize_inner_slice_loop(hdr, &st)
         {
-            for (vc, res) in summary.equiv_proofs {
-                self.immediate_results
-                    .push((vc.name.clone(), "model-equiv", vc, res));
+            for (vc, res, origin, goal_key) in summary.equiv_proofs {
+                self.immediate_results.push(ImmediateVcResult {
+                    obligation_key: vc.name.clone(),
+                    phase: "model-equiv",
+                    vc,
+                    res,
+                    origin,
+                    goal_key,
+                });
             }
             let mut next_st = st;
             for &ml in &summary.modified_locals {
@@ -1517,9 +1533,15 @@ impl<'a> UnifiedExecutor<'a> {
                 &st,
             )
         {
-            let (sum_vc, sum_res) = vcsum.summary_vc;
-            self.immediate_results
-                .push((sum_vc.name.clone(), "loop-auto-inv", sum_vc, sum_res));
+            let (sum_vc, sum_res, sum_origin, sum_goal_key) = vcsum.summary_vc;
+            self.immediate_results.push(ImmediateVcResult {
+                obligation_key: sum_vc.name.clone(),
+                phase: "loop-auto-inv",
+                vc: sum_vc,
+                res: sum_res,
+                origin: sum_origin,
+                goal_key: sum_goal_key,
+            });
 
             let pre_dst = st
                 .env
@@ -1587,15 +1609,23 @@ impl<'a> UnifiedExecutor<'a> {
                         concl,
                         false,
                     );
-                    let res = check_vc(&vc, self.opts.solver, self.opts.strict);
+                    let (res, origin, goal_key) = self.check_vc_cached(
+                        &vc,
+                        format!("hdr_{hdr}::entry"),
+                        "loop_inv_init",
+                        inv.obligation.clone(),
+                        init_check_st.phase,
+                    );
                     let ok = res.is_proved(self.opts.strict);
                     user_invs_init_ok.push(ok);
-                    self.immediate_results.push((
-                        inv.obligation.clone(),
-                        "loop-invariant",
+                    self.immediate_results.push(ImmediateVcResult {
+                        obligation_key: inv.obligation.clone(),
+                        phase: "loop-invariant",
                         vc,
                         res,
-                    ));
+                        origin,
+                        goal_key,
+                    });
                 }
                 Err(err) => {
                     user_invs_init_ok.push(false);
@@ -1695,7 +1725,11 @@ impl<'a> UnifiedExecutor<'a> {
         }
 
         // Probe whether `loop_blocks` contains an inner slice-building loop for sequence protocols!
-        type InnerSliceProbe = (VecSlot, ModelTransform, Vec<(SmtVc, VcResult)>);
+        type InnerSliceProbe = (
+            VecSlot,
+            ModelTransform,
+            Vec<(SmtVc, VcResult, ProofOrigin, ProofGoalKey)>,
+        );
         let inner_slice_probe: Option<InnerSliceProbe> = if let Some(c_loc) = cursor_loc {
             let sub_hdrs: Vec<usize> = loop_blocks
                 .iter()
@@ -2141,9 +2175,15 @@ impl<'a> UnifiedExecutor<'a> {
         self.immediate_results
             .append(&mut collector.proved_auto_checks);
         if used_proto_seq_targets {
-            for (vc, res) in inner_slice_equiv_proofs {
-                self.immediate_results
-                    .push((vc.name.clone(), "model-equiv", vc, res));
+            for (vc, res, origin, goal_key) in inner_slice_equiv_proofs {
+                self.immediate_results.push(ImmediateVcResult {
+                    obligation_key: vc.name.clone(),
+                    phase: "model-equiv",
+                    vc,
+                    res,
+                    origin,
+                    goal_key,
+                });
             }
         }
 

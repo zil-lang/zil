@@ -2,8 +2,15 @@
 //! `--strict` Alethe proof-object verification.
 
 use crate::alethe::{AletheCheckReport, verify_alethe_proof};
+use crate::reuse::{
+    CachedProofArtifact, PROOF_ENCODER_VERSION, PROOF_KERNEL_VERSION, ProofCacheKey, ProofGoalKey,
+    ProofOrigin, ProofReuseCache, ProofReuseStats, ProofValueContext, canonical_premise_fp,
+    canonical_vc_fp, expected_asserts_fp, normalize_pointer_width, premise_cache_key,
+};
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use zil_base::Fingerprint;
 use zil_syntax::formal::FormalExpr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +32,33 @@ impl SmtSolver {
             SmtSolver::Cvc5 => "cvc5",
         }
     }
+}
+
+/// Lazily queries and caches the live SMT solver version string once per process so
+/// upgrading `z3` or `cvc5` invalidates session `SmtTrusted` and `SAT(H)` caches.
+pub fn live_solver_version(solver: SmtSolver) -> &'static str {
+    static Z3_VERSION: OnceLock<String> = OnceLock::new();
+    static CVC5_VERSION: OnceLock<String> = OnceLock::new();
+    let slot = match solver {
+        SmtSolver::Z3 => &Z3_VERSION,
+        SmtSolver::Cvc5 => &CVC5_VERSION,
+    };
+    slot.get_or_init(|| {
+        let fallback = format!("{}-unavailable", solver.binary());
+        let Ok(out) = Command::new(solver.binary()).arg("--version").output() else {
+            return fallback;
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if let Some(line) = stdout.lines().map(str::trim).find(|l| !l.is_empty()) {
+            return line.to_owned();
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if let Some(line) = stderr.lines().map(str::trim).find(|l| !l.is_empty()) {
+            return line.to_owned();
+        }
+        fallback
+    })
+    .as_str()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,48 +254,275 @@ fn parse_sat_line(out: &str) -> SatStatus {
 /// When `strict == true`, uses `cvc5 --produce-proofs --proof-format-mode=alethe` and
 /// independently verifies the emitted Alethe proof object!
 pub fn check_vc(vc: &SmtVc, solver: SmtSolver, strict: bool) -> VcResult {
-    // Step 1: Graded anti-vacuity check `SAT(H)` (required whenever `allow_vacuous == false`).
-    // When `allow_vacuous == true` (path-conditioned CFG branch VCs where infeasible branches are
-    // legitimately vacuous), both `Sat` and `Unsat` map to `Satisfiable`, so spawning a separate
-    // premise-only solver process is pure overhead.
+    let dummy_goal = ProofGoalKey {
+        owner_def: String::new(),
+        program_point: String::new(),
+        obligation_kind: String::new(),
+        path_id: String::new(),
+        exit_phase: String::new(),
+    };
+    let (res, _) = check_vc_with_cache(
+        vc,
+        &dummy_goal,
+        Fingerprint::of(b"uncached"),
+        64,
+        solver,
+        strict,
+        None,
+        None,
+    );
+    res
+}
+
+/// Checks one verification condition with soundness-first proof reuse, trust isolation,
+/// live anti-vacuity enforcement on cross-process replay, and full Alethe re-verification.
+#[allow(clippy::too_many_arguments)]
+pub fn check_vc_with_cache(
+    vc: &SmtVc,
+    goal: &ProofGoalKey,
+    dependency_slice_fp: Fingerprint,
+    pointer_width: u32,
+    solver: SmtSolver,
+    strict: bool,
+    cache: Option<&dyn ProofReuseCache>,
+    stats: Option<&mut ProofReuseStats>,
+) -> (VcResult, ProofOrigin) {
+    let ctx = ProofValueContext {
+        canonical_vc_fp: canonical_vc_fp(vc),
+        premise_fp: canonical_premise_fp(vc),
+        pointer_width: normalize_pointer_width(pointer_width),
+        solver,
+        strict,
+        kernel_version: PROOF_KERNEL_VERSION,
+        encoder_version: PROOF_ENCODER_VERSION,
+        dependency_slice_fp,
+    };
+    check_vc_with_context(vc, goal, &ctx, cache, stats)
+}
+
+/// Checks one verification condition against an explicit [`ProofValueContext`] and optional
+/// [`ProofReuseCache`], returning `(VcResult, ProofOrigin)`.
+pub fn check_vc_with_context(
+    vc: &SmtVc,
+    goal: &ProofGoalKey,
+    ctx: &ProofValueContext,
+    cache: Option<&dyn ProofReuseCache>,
+    mut stats: Option<&mut ProofReuseStats>,
+) -> (VcResult, ProofOrigin) {
+    let solver = ctx.solver;
+    let strict = ctx.strict;
+    let pointer_width = normalize_pointer_width(ctx.pointer_width);
+    let cache_key = ProofCacheKey::from_goal_and_context(goal, ctx);
+    let solver_ver = live_solver_version(solver);
+    let premise_key = premise_cache_key(ctx.premise_fp, solver, solver_ver, pointer_width);
+
+    let mut expected_asserts = vc.hypotheses.clone();
+    expected_asserts.push(format!("(not {})", vc.conclusion));
+    let live_expected_asserts_fp = expected_asserts_fp(&expected_asserts);
+
+    // Peek cache first so we know whether any candidate hit is trusted in-memory vs cross-process.
+    let cached_hit = cache.and_then(|c| c.get_vc(cache_key));
+    let allow_cached_premise_sat = cached_hit
+        .as_ref()
+        .is_none_or(|&(_, in_memory_trusted)| in_memory_trusted);
+
+    // Step 1: Graded anti-vacuity check `SAT(H)`.
+    // On cross-process replay (`in_memory_trusted == false`), NEVER trust a serialized `SAT(H)` flag —
+    // ALWAYS run the live premise `SAT(H)` check!
     let vacuity = if vc.hypotheses.is_empty() || vc.allow_vacuous {
+        VacuityStatus::Satisfiable
+    } else if allow_cached_premise_sat
+        && let Some(VacuityStatus::Satisfiable) = cache.and_then(|c| c.get_premise_sat(premise_key))
+    {
         VacuityStatus::Satisfiable
     } else {
         match run_solver_raw(solver, &vc.render_premise_script(), &[]) {
             Ok(out) => match parse_sat_line(&out) {
-                SatStatus::Sat => VacuityStatus::Satisfiable,
+                SatStatus::Sat => {
+                    if let Some(c) = cache {
+                        c.put_premise_sat(premise_key, VacuityStatus::Satisfiable);
+                    }
+                    VacuityStatus::Satisfiable
+                }
                 SatStatus::Unsat => VacuityStatus::Vacuous,
                 SatStatus::Unknown => VacuityStatus::Unknown,
             },
             Err(e) => {
-                return VcResult {
-                    name: vc.name.clone(),
-                    vacuity: VacuityStatus::Unknown,
-                    conclusion: SatStatus::Unknown,
-                    counterexample: None,
-                    alethe_report: None,
-                    error: Some(e),
-                };
+                if let Some(st) = stats.as_deref_mut() {
+                    st.vc_fresh_solves += 1;
+                }
+                return (
+                    VcResult {
+                        name: vc.name.clone(),
+                        vacuity: VacuityStatus::Unknown,
+                        conclusion: SatStatus::Unknown,
+                        counterexample: None,
+                        alethe_report: None,
+                        error: Some(e),
+                    },
+                    ProofOrigin::Fresh,
+                );
             }
         }
     };
 
     if vacuity == VacuityStatus::Vacuous {
-        return VcResult {
-            name: vc.name.clone(),
-            vacuity,
-            conclusion: SatStatus::Unsat,
-            counterexample: None,
-            alethe_report: None,
-            error: Some(format!(
-                "vacuous VC `{}`: premises are unsatisfiable (UNSAT(H))",
-                vc.name
-            )),
-        };
+        if let Some(st) = stats.as_deref_mut() {
+            st.vc_fresh_solves += 1;
+        }
+        return (
+            VcResult {
+                name: vc.name.clone(),
+                vacuity,
+                conclusion: SatStatus::Unsat,
+                counterexample: None,
+                alethe_report: None,
+                error: Some(format!(
+                    "vacuous VC `{}`: premises are unsatisfiable (UNSAT(H))",
+                    vc.name
+                )),
+            },
+            ProofOrigin::Fresh,
+        );
     }
 
-    // Step 2: Check `UNSAT(H ∧ ¬C)`.
-    if strict {
+    // Step 2: Soundness-first replay check on cache hit.
+    if let Some((artifact, in_memory_trusted)) = cached_hit {
+        if strict {
+            match artifact {
+                CachedProofArtifact::SmtTrusted { .. } => {
+                    // `--strict` MUST NEVER accept an unchecked `SmtTrusted` verdict!
+                    if let Some(st) = stats.as_deref_mut() {
+                        st.vc_strict_trust_rejections += 1;
+                    }
+                }
+                CachedProofArtifact::AletheProof {
+                    proof_text,
+                    expected_asserts_fp: cached_asserts_fp,
+                    ..
+                } => {
+                    if vacuity == VacuityStatus::Satisfiable
+                        && cached_asserts_fp == live_expected_asserts_fp
+                        && let Ok(report) = verify_alethe_proof(&proof_text, &expected_asserts)
+                    {
+                        if let Some(st) = stats.as_deref_mut() {
+                            st.vc_replayed_alethe += 1;
+                        }
+                        return (
+                            VcResult {
+                                name: vc.name.clone(),
+                                vacuity,
+                                conclusion: SatStatus::Unsat,
+                                counterexample: None,
+                                alethe_report: Some(report),
+                                error: None,
+                            },
+                            ProofOrigin::Replayed,
+                        );
+                    }
+                    // Any hash mismatch, failed Alethe verification, or non-SAT vacuity rejects & evicts!
+                    if let Some(st) = stats.as_deref_mut() {
+                        st.vc_replay_rejections += 1;
+                    }
+                    if let Some(c) = cache {
+                        c.evict_vc(cache_key);
+                    }
+                }
+                CachedProofArtifact::LeanExternal { .. } => {
+                    if let Some(st) = stats.as_deref_mut() {
+                        st.vc_replay_rejections += 1;
+                    }
+                    if let Some(c) = cache {
+                        c.evict_vc(cache_key);
+                    }
+                }
+            }
+        } else {
+            match artifact {
+                CachedProofArtifact::AletheProof {
+                    proof_text,
+                    expected_asserts_fp: cached_asserts_fp,
+                    ..
+                } => {
+                    if cached_asserts_fp == live_expected_asserts_fp
+                        && let Ok(report) = verify_alethe_proof(&proof_text, &expected_asserts)
+                    {
+                        if let Some(st) = stats.as_deref_mut() {
+                            st.vc_replayed_alethe += 1;
+                        }
+                        return (
+                            VcResult {
+                                name: vc.name.clone(),
+                                vacuity,
+                                conclusion: SatStatus::Unsat,
+                                counterexample: None,
+                                alethe_report: Some(report),
+                                error: None,
+                            },
+                            ProofOrigin::Replayed,
+                        );
+                    }
+                    if let Some(st) = stats.as_deref_mut() {
+                        st.vc_replay_rejections += 1;
+                    }
+                    if let Some(c) = cache {
+                        c.evict_vc(cache_key);
+                    }
+                }
+                CachedProofArtifact::SmtTrusted {
+                    solver: cached_solver,
+                    solver_version: cached_ver,
+                    vacuity: cached_vac,
+                } => {
+                    if in_memory_trusted
+                        && cached_solver == solver
+                        && cached_ver == solver_ver
+                        && cached_vac != VacuityStatus::Vacuous
+                        && (vc.allow_vacuous || cached_vac == vacuity)
+                    {
+                        if let Some(st) = stats.as_deref_mut() {
+                            st.vc_replayed_smt_trusted += 1;
+                        }
+                        return (
+                            VcResult {
+                                name: vc.name.clone(),
+                                vacuity,
+                                conclusion: SatStatus::Unsat,
+                                counterexample: None,
+                                alethe_report: None,
+                                error: None,
+                            },
+                            ProofOrigin::Replayed,
+                        );
+                    }
+                    if !in_memory_trusted {
+                        if let Some(st) = stats.as_deref_mut() {
+                            st.vc_replay_rejections += 1;
+                        }
+                        if let Some(c) = cache {
+                            c.evict_vc(cache_key);
+                        }
+                    }
+                }
+                CachedProofArtifact::LeanExternal { .. } => {
+                    if let Some(st) = stats.as_deref_mut() {
+                        st.vc_replay_rejections += 1;
+                    }
+                    if let Some(c) = cache {
+                        c.evict_vc(cache_key);
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 3: Fresh SMT solve (`UNSAT(H ∧ ¬C)`).
+    if let Some(st) = stats {
+        st.vc_fresh_solves += 1;
+    }
+
+    let mut captured_alethe: Option<(String, bool)> = None;
+    let res = if strict {
         let script = vc.render_refutation_script(true, false);
         match run_solver_raw(
             SmtSolver::Cvc5,
@@ -271,46 +532,46 @@ pub fn check_vc(vc: &SmtVc, solver: SmtSolver, strict: bool) -> VcResult {
             Ok(out) => {
                 let status = parse_sat_line(&out);
                 match status {
-                    SatStatus::Unsat => {
-                        let mut expected_asserts = vc.hypotheses.clone();
-                        expected_asserts.push(format!("(not {})", vc.conclusion));
-                        match verify_alethe_proof(&out, &expected_asserts) {
-                            Ok(report) => VcResult {
+                    SatStatus::Unsat => match verify_alethe_proof(&out, &expected_asserts) {
+                        Ok(report) => {
+                            captured_alethe = Some((out, false));
+                            VcResult {
                                 name: vc.name.clone(),
                                 vacuity,
                                 conclusion: SatStatus::Unsat,
                                 counterexample: None,
                                 alethe_report: Some(report),
                                 error: None,
-                            },
-                            Err(e) => {
-                                // If cvc5's default arithmetic equality preprocessor emitted an
-                                // unverified `:rule hole`, retry once with `--no-arith-rewrite-equalities`
-                                // so cvc5 emits a real Farkas (`la_generic`) proof, then STILL enforce
-                                // full independent hole-free Alethe verification!
-                                if e.message.contains(":rule hole")
-                                    && let Ok(out2) = run_solver_raw(
-                                        SmtSolver::Cvc5,
-                                        &script,
-                                        &[
-                                            "--produce-proofs",
-                                            "--proof-format-mode=alethe",
-                                            "--no-arith-rewrite-equalities",
-                                        ],
-                                    )
-                                    && parse_sat_line(&out2) == SatStatus::Unsat
-                                    && let Ok(report2) =
-                                        verify_alethe_proof(&out2, &expected_asserts)
-                                {
-                                    return VcResult {
-                                        name: vc.name.clone(),
-                                        vacuity,
-                                        conclusion: SatStatus::Unsat,
-                                        counterexample: None,
-                                        alethe_report: Some(report2),
-                                        error: None,
-                                    };
+                            }
+                        }
+                        Err(e) => {
+                            // If cvc5's default arithmetic equality preprocessor emitted an
+                            // unverified `:rule hole`, retry once with `--no-arith-rewrite-equalities`
+                            // so cvc5 emits a real Farkas (`la_generic`) proof, then STILL enforce
+                            // full independent hole-free Alethe verification!
+                            if e.message.contains(":rule hole")
+                                && let Ok(out2) = run_solver_raw(
+                                    SmtSolver::Cvc5,
+                                    &script,
+                                    &[
+                                        "--produce-proofs",
+                                        "--proof-format-mode=alethe",
+                                        "--no-arith-rewrite-equalities",
+                                    ],
+                                )
+                                && parse_sat_line(&out2) == SatStatus::Unsat
+                                && let Ok(report2) = verify_alethe_proof(&out2, &expected_asserts)
+                            {
+                                captured_alethe = Some((out2, true));
+                                VcResult {
+                                    name: vc.name.clone(),
+                                    vacuity,
+                                    conclusion: SatStatus::Unsat,
+                                    counterexample: None,
+                                    alethe_report: Some(report2),
+                                    error: None,
                                 }
+                            } else {
                                 VcResult {
                                     name: vc.name.clone(),
                                     vacuity,
@@ -324,7 +585,7 @@ pub fn check_vc(vc: &SmtVc, solver: SmtSolver, strict: bool) -> VcResult {
                                 }
                             }
                         }
-                    }
+                    },
                     SatStatus::Sat => {
                         let ce_script = vc.render_refutation_script(false, true);
                         let ce =
@@ -389,7 +650,37 @@ pub fn check_vc(vc: &SmtVc, solver: SmtSolver, strict: bool) -> VcResult {
                 error: Some(e),
             },
         }
+    };
+
+    // Store ONLY verified passing proofs — NEVER store failed, unknown, vacuous, or error results!
+    if let Some(c) = cache
+        && res.is_proved(strict)
+        && res.error.is_none()
+    {
+        if strict {
+            if let Some((proof_text, retried_no_arith_rewrite)) = captured_alethe {
+                c.put_vc(
+                    cache_key,
+                    CachedProofArtifact::AletheProof {
+                        proof_text,
+                        expected_asserts_fp: live_expected_asserts_fp,
+                        retried_no_arith_rewrite,
+                    },
+                );
+            }
+        } else {
+            c.put_vc(
+                cache_key,
+                CachedProofArtifact::SmtTrusted {
+                    solver,
+                    solver_version: solver_ver.to_owned(),
+                    vacuity: res.vacuity,
+                },
+            );
+        }
     }
+
+    (res, ProofOrigin::Fresh)
 }
 
 /// Exact ZIL integer division (truncation toward zero, matching `zil-interp/src/arith.rs`).
@@ -407,9 +698,10 @@ pub fn smt_trunc_rem(l: &str, r: &str) -> String {
     format!("(- {l} (* {r} {q}))")
 }
 
-/// Exact ZIL wrapping arithmetic modulo `2^N` (matching `zil-interp/src/arith.rs` `wrap`).
-pub fn smt_wrap_int(expr: &str, ty: zil_ir::body::IntTy) -> String {
-    let bits = ty.bits(64);
+/// Exact ZIL wrapping arithmetic modulo `2^N` parameterized by target `pointer_width`.
+pub fn smt_wrap_int_for_width(expr: &str, ty: zil_ir::body::IntTy, pointer_width: u32) -> String {
+    let pw = normalize_pointer_width(pointer_width);
+    let bits = ty.bits(pw);
     let modulus = 1u128 << bits;
     if ty.signed() {
         let half = 1u128 << (bits - 1);
@@ -417,6 +709,11 @@ pub fn smt_wrap_int(expr: &str, ty: zil_ir::body::IntTy) -> String {
     } else {
         format!("(mod {expr} {modulus})")
     }
+}
+
+/// Exact ZIL wrapping arithmetic modulo `2^N` (matching `zil-interp/src/arith.rs` `wrap`) on 64-bit targets.
+pub fn smt_wrap_int(expr: &str, ty: zil_ir::body::IntTy) -> String {
+    smt_wrap_int_for_width(expr, ty, 64)
 }
 
 /// Fail-closed SMT-LIB2 encoder delegating directly to the single unified typed encoder

@@ -10,7 +10,7 @@
 //! been deleted.
 
 use crate::ledger::VerificationLevel;
-use crate::smt::{SmtSolver, smt_trunc_div, smt_trunc_rem, smt_wrap_int};
+use crate::smt::{SmtSolver, smt_trunc_div, smt_trunc_rem, smt_wrap_int_for_width};
 use std::collections::{BTreeMap, BTreeSet};
 use zil_ir::body::{
     BinOp, ConstValue, FieldIdx, Function, IntTy, Local, Module as IrModule, Operand, Place,
@@ -151,6 +151,19 @@ pub struct VerifyOptions {
     pub bounded_steps: usize,
     pub solver: SmtSolver,
     pub strict: bool,
+    pub pointer_width: u32,
+}
+
+impl Default for VerifyOptions {
+    fn default() -> Self {
+        Self {
+            level: VerificationLevel::Smt,
+            bounded_steps: 12,
+            solver: SmtSolver::Z3,
+            strict: false,
+            pointer_width: 64,
+        }
+    }
 }
 
 /// Splits a ZIL function/method name (`mod.Struct::method`, `Struct.method`, `fn_name`) into
@@ -401,7 +414,7 @@ pub enum BinderId {
     Fresh(u32),
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct SymEnv {
     pub(crate) local_expr: BTreeMap<Local, String>,
     pub(crate) local_is_bool: BTreeSet<Local>,
@@ -431,6 +444,39 @@ pub(crate) struct SymEnv {
     pub(crate) sym_labels: BTreeMap<String, String>,
     pub(crate) heap_version: HeapVersion,
     pub(crate) counter: u32,
+    pub(crate) pointer_width: u32,
+}
+
+impl Default for SymEnv {
+    fn default() -> Self {
+        Self {
+            local_expr: BTreeMap::new(),
+            local_is_bool: BTreeSet::new(),
+            local_is_int: BTreeSet::new(),
+            local_is_seq: BTreeSet::new(),
+            local_is_ref: BTreeSet::new(),
+            local_is_scope_ptr: BTreeSet::new(),
+            local_scope_region: BTreeMap::new(),
+            local_int_ty: BTreeMap::new(),
+            local_adt: BTreeMap::new(),
+            local_bounds: BTreeMap::new(),
+            sym_bounds: BTreeMap::new(),
+            field_expr: BTreeMap::new(),
+            field_sort: BTreeMap::new(),
+            field_bounds: BTreeMap::new(),
+            field_version: BTreeMap::new(),
+            adt_field_names: BTreeMap::new(),
+            name_to_local: BTreeMap::new(),
+            ref_alias: BTreeMap::new(),
+            indexed_ref_alias: BTreeMap::new(),
+            len_cache: BTreeMap::new(),
+            declared: BTreeMap::new(),
+            sym_labels: BTreeMap::new(),
+            heap_version: HeapVersion::default(),
+            counter: 0,
+            pointer_width: 64,
+        }
+    }
 }
 
 impl SymEnv {
@@ -453,9 +499,17 @@ impl SymEnv {
         self.alloc_sym("Int", label)
     }
 
-    pub(crate) fn from_function(func: &Function, ir: &IrModule) -> Self {
+    pub(crate) fn from_function_with_width(
+        func: &Function,
+        ir: &IrModule,
+        pointer_width: u32,
+    ) -> Self {
         let tys = &ir.tys;
-        let mut env = Self::default();
+        let pw = crate::reuse::normalize_pointer_width(pointer_width);
+        let mut env = Self {
+            pointer_width: pw,
+            ..Self::default()
+        };
         for (i, decl) in func.body.locals.iter().enumerate() {
             let loc = Local::from_index(i);
             let label = decl.name.clone().unwrap_or_else(|| format!("local_{i}"));
@@ -481,7 +535,7 @@ impl SymEnv {
                         env.local_expr.insert(loc, sym);
                     }
                     Some(TyKind::Int(ity)) => {
-                        let bounds = int_ty_bounds(*ity);
+                        let bounds = int_ty_bounds(*ity, pw);
                         env.local_is_int.insert(loc);
                         env.local_int_ty.insert(loc, *ity);
                         env.local_bounds.insert(loc, bounds.clone());
@@ -519,7 +573,7 @@ impl SymEnv {
                 self.field_expr.insert((loc, fidx), fsym.clone());
                 self.field_version.insert((loc, fidx), self.heap_version);
                 if let Some(TyKind::Int(ity)) = tys.get(f.ty) {
-                    let b = int_ty_bounds(*ity);
+                    let b = int_ty_bounds(*ity, self.pointer_width);
                     self.field_bounds.insert((loc, fidx), b.clone());
                     self.sym_bounds.insert(fsym, b);
                 }
@@ -802,19 +856,14 @@ impl SymEnv {
     pub(crate) fn int_bounds_for_place(&self, p: &Place) -> (String, String) {
         p.as_local()
             .and_then(|l| self.local_bounds.get(&l).cloned())
-            .unwrap_or_else(|| {
-                (
-                    "(- 9223372036854775808)".to_owned(),
-                    "9223372036854775807".to_owned(),
-                )
-            })
+            .unwrap_or_else(|| int_ty_bounds(IntTy::Isize, self.pointer_width))
     }
 
     pub(crate) fn operand_smt(&self, op: &Operand) -> String {
         match op {
             Operand::Const(ConstValue::Bool(b)) => if *b { "true" } else { "false" }.to_owned(),
             Operand::Const(ConstValue::Int { ty, bits }) => {
-                let signed = sign_extend(*ty, *bits);
+                let signed = sign_extend(*ty, *bits, self.pointer_width);
                 if signed < 0 {
                     format!("(- {})", signed.unsigned_abs())
                 } else {
@@ -1229,7 +1278,7 @@ impl SymEnv {
                         if let Some(ity) =
                             dest_local.and_then(|l| self.local_int_ty.get(&l).copied())
                         {
-                            smt_wrap_int(&format!("(- {inner})"), ity)
+                            smt_wrap_int_for_width(&format!("(- {inner})"), ity, self.pointer_width)
                         } else if let Some(dl) = dest_local {
                             self.fresh_sym_for_local(dl)
                         } else {
@@ -1253,6 +1302,7 @@ impl SymEnv {
                 let l = self.eval_operand_with_sort(lhs, "Int");
                 let r = self.eval_operand_with_sort(rhs, "Int");
                 let dst_int_ty = dest_local.and_then(|l| self.local_int_ty.get(&l).copied());
+                let pw = self.pointer_width;
                 match op {
                     BinOp::Add => format!("(+ {l} {r})"),
                     BinOp::Sub => format!("(- {l} {r})"),
@@ -1260,13 +1310,13 @@ impl SymEnv {
                     BinOp::Div => smt_trunc_div(&l, &r),
                     BinOp::Rem => smt_trunc_rem(&l, &r),
                     BinOp::WrappingAdd => dst_int_ty
-                        .map(|ity| smt_wrap_int(&format!("(+ {l} {r})"), ity))
+                        .map(|ity| smt_wrap_int_for_width(&format!("(+ {l} {r})"), ity, pw))
                         .unwrap_or_else(|| format!("(+ {l} {r})")),
                     BinOp::WrappingSub => dst_int_ty
-                        .map(|ity| smt_wrap_int(&format!("(- {l} {r})"), ity))
+                        .map(|ity| smt_wrap_int_for_width(&format!("(- {l} {r})"), ity, pw))
                         .unwrap_or_else(|| format!("(- {l} {r})")),
                     BinOp::WrappingMul => dst_int_ty
-                        .map(|ity| smt_wrap_int(&format!("(* {l} {r})"), ity))
+                        .map(|ity| smt_wrap_int_for_width(&format!("(* {l} {r})"), ity, pw))
                         .unwrap_or_else(|| format!("(* {l} {r})")),
                     BinOp::Eq => format!("(= {l} {r})"),
                     BinOp::Ne => format!("(not (= {l} {r}))"),
@@ -1280,15 +1330,15 @@ impl SymEnv {
                 }
             }
             Rvalue::Len(place) => {
+                let pw = crate::reuse::normalize_pointer_width(self.pointer_width);
+                let max_len = ((1u128 << (pw - 1)) - 1).to_string();
                 if let PlaceRoot::Local(src_loc) = place.root {
                     if let Some(existing) = self.len_cache.get(&src_loc).cloned() {
                         existing
                     } else if let Some(dl) = dest_local {
                         let sym = self.fresh_sym_for_local(dl);
-                        self.sym_bounds.insert(
-                            sym.clone(),
-                            ("0".to_owned(), "9223372036854775807".to_owned()),
-                        );
+                        self.sym_bounds
+                            .insert(sym.clone(), ("0".to_owned(), max_len));
                         self.len_cache.insert(src_loc, sym.clone());
                         sym
                     } else {
@@ -1296,10 +1346,8 @@ impl SymEnv {
                     }
                 } else if let Some(dl) = dest_local {
                     let sym = self.fresh_sym_for_local(dl);
-                    self.sym_bounds.insert(
-                        sym.clone(),
-                        ("0".to_owned(), "9223372036854775807".to_owned()),
-                    );
+                    self.sym_bounds
+                        .insert(sym.clone(), ("0".to_owned(), max_len));
                     sym
                 } else {
                     "0".to_owned()
@@ -1312,32 +1360,47 @@ impl SymEnv {
     }
 }
 
-fn int_ty_bounds(ty: IntTy) -> (String, String) {
+pub(crate) fn int_ty_bounds(ty: IntTy, pointer_width: u32) -> (String, String) {
+    let pw = crate::reuse::normalize_pointer_width(pointer_width);
     match ty {
         IntTy::I8 => ("(- 128)".to_owned(), "127".to_owned()),
         IntTy::I16 => ("(- 32768)".to_owned(), "32767".to_owned()),
         IntTy::I32 => ("(- 2147483648)".to_owned(), "2147483647".to_owned()),
-        IntTy::I64 | IntTy::Isize => (
+        IntTy::I64 => (
             "(- 9223372036854775808)".to_owned(),
             "9223372036854775807".to_owned(),
         ),
+        IntTy::Isize => {
+            let half = 1u128 << (pw - 1);
+            (format!("(- {half})"), (half - 1).to_string())
+        }
         IntTy::U8 => ("0".to_owned(), "255".to_owned()),
         IntTy::U16 => ("0".to_owned(), "65535".to_owned()),
         IntTy::U32 => ("0".to_owned(), "4294967295".to_owned()),
-        IntTy::U64 | IntTy::Usize => ("0".to_owned(), "18446744073709551615".to_owned()),
+        IntTy::U64 => ("0".to_owned(), "18446744073709551615".to_owned()),
+        IntTy::Usize => ("0".to_owned(), ((1u128 << pw) - 1).to_string()),
     }
 }
 
-fn sign_extend(ty: IntTy, bits: u128) -> i128 {
+fn sign_extend(ty: IntTy, bits: u128, pointer_width: u32) -> i128 {
+    let pw = crate::reuse::normalize_pointer_width(pointer_width);
     match ty {
         IntTy::I8 => i128::from(bits as i8),
         IntTy::I16 => i128::from(bits as i16),
         IntTy::I32 => i128::from(bits as i32),
-        IntTy::I64 | IntTy::Isize => i128::from(bits as i64),
+        IntTy::I64 => i128::from(bits as i64),
+        IntTy::Isize => {
+            let shift = 128 - pw;
+            ((bits << shift) as i128) >> shift
+        }
         IntTy::U8 => i128::from(bits as u8),
         IntTy::U16 => i128::from(bits as u16),
         IntTy::U32 => i128::from(bits as u32),
-        IntTy::U64 | IntTy::Usize => i128::from(bits as u64),
+        IntTy::U64 => i128::from(bits as u64),
+        IntTy::Usize => {
+            let mask = (1u128 << pw) - 1;
+            (bits & mask) as i128
+        }
     }
 }
 

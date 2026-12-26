@@ -19,24 +19,29 @@ pub mod kernel;
 pub mod lean_comparator;
 pub mod ledger;
 pub mod protocol;
+pub mod reuse;
 pub mod smt;
 pub mod spec_ir;
 pub mod sym_exec;
 pub mod unsafe_drop;
 pub mod verify;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Instant;
+use zil_base::Fingerprint;
 use zil_check::VerifiedModule;
 use zil_syntax::ast::{FormalItem, Module};
 
 pub use classify::{ArithTrapSite, FnSemanticProfile, classify_module};
 pub use kernel::{
     KernelViolation, StateVersionTracker, check_k3_strict_positivity, check_proof_kernel,
+    check_proof_kernel_with_cache,
 };
 pub use lean_comparator::{
-    ComparatorError, ExportedLeanTheorem, LeanProofReceipt, export_lean_module,
-    resolve_lean_binary, run_lean_verifier, run_lean_verifier_with_bin, verify_lean_receipt,
+    ComparatorError, ExportedLeanTheorem, LeanProofReceipt, export_lean_module, lean_cache_key,
+    live_lean_version, resolve_lean_binary, run_lean_verifier, run_lean_verifier_with_bin,
+    run_lean_verifier_with_bin_and_cache, run_lean_verifier_with_cache, verify_lean_receipt,
 };
 pub use ledger::{
     AxiomEntry, FailureRecord, ObligationEntry, ObligationStatus, ProofRecord, ProveMetrics,
@@ -46,7 +51,21 @@ pub use protocol::{
     DomainReadFootprint, ProtocolCheckOptions, check_domain_stability,
     extract_domain_read_footprint,
 };
-pub use smt::{SatStatus, SmtSolver, SmtVc, VacuityStatus, VcResult, check_vc};
+pub use reuse::{
+    CachedProofArtifact, CrossProcessReplayCache, LemmaDepSummary, ObservedProofDep,
+    ObservedProofGoal, OwnerDependencySlice, PROOF_CACHE_ABI_VERSION, PROOF_ENCODER_VERSION,
+    PROOF_KERNEL_VERSION, ProofCacheKey, ProofGoalKey, ProofOrigin, ProofReuseCache,
+    ProofReuseStats, ProofValueContext, ProofWireError, SessionProofCache, canonical_premise_fp,
+    canonical_vc_fp, compute_fn_dependency_slice, compute_law_dependency_slice,
+    compute_lean_dependency_slice, compute_lemma_dependency_slice,
+    compute_protocol_dependency_slice, count_revoked_goals, decode_replayable_artifact,
+    encode_replayable_artifact, expected_asserts_fp, goal_result_fp, normalize_pointer_width,
+    premise_cache_key,
+};
+pub use smt::{
+    SatStatus, SmtSolver, SmtVc, VacuityStatus, VcResult, check_vc, check_vc_with_cache,
+    check_vc_with_context, live_solver_version, smt_wrap_int, smt_wrap_int_for_width,
+};
 pub use spec_ir::{
     SpecError, SpecModule, check_spec_fidelity, check_spec_fidelity_with_source, lower_spec_module,
     lower_spec_module_with_source, preregister_spec_obligations,
@@ -63,6 +82,7 @@ pub struct ProveOptions {
     pub strict: bool,
     pub export_lean_dir: Option<PathBuf>,
     pub require_empty_catalog_done: bool,
+    pub pointer_width: u32,
 }
 
 impl Default for ProveOptions {
@@ -74,12 +94,14 @@ impl Default for ProveOptions {
             strict: false,
             export_lean_dir: None,
             require_empty_catalog_done: true,
+            pointer_width: 64,
         }
     }
 }
 
 /// Complete output of Layer-2 verification: `VerifiedModule` provenance + `SpecIR` +
-/// semantic classification + exported Lean theorems + `TrustLedger` + 8-metric scorecard.
+/// semantic classification + exported Lean theorems + `TrustLedger` + 8-metric scorecard +
+/// incremental proof reuse telemetry & observed proof goals.
 #[derive(Clone, Debug)]
 pub struct ProvedModule {
     pub module_name: String,
@@ -89,6 +111,8 @@ pub struct ProvedModule {
     pub exported_lean: Vec<ExportedLeanTheorem>,
     pub trust_ledger: TrustLedger,
     pub metrics: ProveMetrics,
+    pub reuse_stats: ProofReuseStats,
+    pub observed_goals: Vec<ObservedProofGoal>,
 }
 
 impl ProvedModule {
@@ -122,13 +146,35 @@ pub fn prove_module(
     sidecar_items: &[FormalItem],
     opts: &ProveOptions,
 ) -> ProvedModule {
+    prove_module_with_cache(
+        module_name,
+        verified,
+        ast_mod,
+        raw_source,
+        sidecar_items,
+        opts,
+        None,
+    )
+}
+
+/// Runs Layer-2 formal verification over a single verified module with an optional
+/// [`ProofReuseCache`] for incremental proof replay and dependency cutoff.
+pub fn prove_module_with_cache(
+    module_name: &str,
+    verified: &VerifiedModule,
+    ast_mod: &Module,
+    raw_source: &str,
+    sidecar_items: &[FormalItem],
+    opts: &ProveOptions,
+    cache: Option<&dyn ProofReuseCache>,
+) -> ProvedModule {
     let single = [ProveModuleInput {
         logical_path: "",
         ast: ast_mod,
         raw_source,
         sidecar_items,
     }];
-    prove_program(module_name, verified, &single, opts)
+    prove_program_with_cache(module_name, verified, &single, opts, cache)
 }
 
 /// Runs the complete Layer-2 formal verification pipeline over a multi-module verified
@@ -141,7 +187,22 @@ pub fn prove_program(
     modules: &[ProveModuleInput<'_>],
     opts: &ProveOptions,
 ) -> ProvedModule {
+    prove_program_with_cache(module_name, verified, modules, opts, None)
+}
+
+/// Runs the complete Layer-2 formal verification pipeline with incremental proof reuse,
+/// per-owner dependency slicing, trust-isolated evidence replay, and revocation accounting.
+pub fn prove_program_with_cache(
+    module_name: &str,
+    verified: &VerifiedModule,
+    modules: &[ProveModuleInput<'_>],
+    opts: &ProveOptions,
+    cache: Option<&dyn ProofReuseCache>,
+) -> ProvedModule {
     let start = Instant::now();
+    let pw = normalize_pointer_width(opts.pointer_width);
+    let mut reuse_stats = ProofReuseStats::default();
+    let mut observed_goals: Vec<ObservedProofGoal> = Vec::new();
     let mut ledger = TrustLedger {
         compiler_backend_trust:
             "L5-unverified-llvm-backend + std.*-runtime-ffi (Body IR -> LLVM IR -> clang/lld and embedded std.* runtime FFI are outside formal proof boundary; source-to-Body-IR fidelity checked by zil-check)"
@@ -238,9 +299,18 @@ pub fn prove_program(
     //     verifier runs so NO formal clause or inline statement can ever be silently dropped!
     preregister_spec_obligations(&spec, &mut ledger);
 
-    // 2. Minimal First-Class Proof Kernel (K1–K8).
-    let _kernel_violations =
-        check_proof_kernel(&spec, Some(verified), opts.solver, opts.strict, &mut ledger);
+    // 2. Minimal First-Class Proof Kernel (K1–K8) with incremental lemma/law reuse.
+    let (_kernel_violations, lemma_summaries) = check_proof_kernel_with_cache(
+        &spec,
+        Some(verified),
+        opts.solver,
+        opts.strict,
+        pw,
+        &mut ledger,
+        cache,
+        &mut reuse_stats,
+        &mut observed_goals,
+    );
 
     let mut auto_proof_lines = 0usize;
 
@@ -254,23 +324,33 @@ pub fn prove_program(
         bounded_steps: opts.bounded_steps,
         solver: opts.solver,
         strict: opts.strict,
+        pointer_width: pw,
     };
-    let profiles = sym_exec::verify_module_unified_spec(
+    let profiles = sym_exec::verify_module_unified_spec_with_cache(
         verified,
         &spec,
         &vopts,
+        &lemma_summaries,
         &mut ledger,
         &mut auto_proof_lines,
+        cache,
+        &mut reuse_stats,
+        &mut observed_goals,
     );
 
     // 5. Path-sensitive `unsafe` + `ghost linear` + `Drop` / call-site FFI verification (per-module AST lookup).
-    unsafe_drop::verify_unsafe_and_drop_modules(
+    unsafe_drop::verify_unsafe_and_drop_modules_with_cache(
         verified,
         &ast_modules,
         &spec,
         opts.solver,
         opts.strict,
+        pw,
+        &lemma_summaries,
         &mut ledger,
+        cache,
+        &mut reuse_stats,
+        &mut observed_goals,
     );
 
     // 6. Level-4 Lean 4 export (if requested via `--export-lean DIR` or `--mode lean`)
@@ -325,9 +405,20 @@ pub fn prove_program(
                 None,
             );
         }
+        let lean_ver = live_lean_version();
         for thm in &exported_lean {
-            match run_lean_verifier(thm) {
+            let lean_slice = compute_lean_dependency_slice(thm, &spec, lean_ver, pw);
+            let lean_goal = ProofGoalKey {
+                owner_def: lean_slice.owner_def.clone(),
+                program_point: "lean_export".to_owned(),
+                obligation_kind: "lean_theorem".to_owned(),
+                path_id: thm.name.clone(),
+                exit_phase: "lean4-comparator".to_owned(),
+            };
+            match run_lean_verifier_with_cache(thm, cache, Some(&mut reuse_stats)) {
                 Ok((_, rec)) => {
+                    let origin = rec.origin;
+                    let steps = rec.steps;
                     ledger.record_obligation(
                         rec.obligation.clone(),
                         "lean4-comparator",
@@ -339,6 +430,19 @@ pub fn prove_program(
                         None,
                     );
                     ledger.lean_checked_theorems.push(rec);
+                    observed_goals.push(ObservedProofGoal {
+                        owner_def: lean_slice.owner_def,
+                        goal_key: lean_goal,
+                        contract_fp: lean_slice.contract_fp,
+                        result_fp: goal_result_fp(
+                            ObligationStatus::ProvedLeanExternal,
+                            true,
+                            steps,
+                        ),
+                        dependency_slice_fp: lean_slice.dependency_slice_fp,
+                        deps: lean_slice.deps,
+                        origin,
+                    });
                 }
                 Err(ComparatorError::LeanBinaryNotFound { detail }) => {
                     ledger.record_obligation(
@@ -351,6 +455,15 @@ pub fn prove_program(
                         ),
                         None,
                     );
+                    observed_goals.push(ObservedProofGoal {
+                        owner_def: lean_slice.owner_def,
+                        goal_key: lean_goal,
+                        contract_fp: lean_slice.contract_fp,
+                        result_fp: goal_result_fp(ObligationStatus::Unsupported, false, 0),
+                        dependency_slice_fp: lean_slice.dependency_slice_fp,
+                        deps: lean_slice.deps,
+                        origin: ProofOrigin::Uncovered,
+                    });
                 }
                 Err(err) => {
                     ledger.record_obligation(
@@ -366,10 +479,70 @@ pub fn prove_program(
                         reason: err.to_string(),
                         counterexample: None,
                     });
+                    observed_goals.push(ObservedProofGoal {
+                        owner_def: lean_slice.owner_def,
+                        goal_key: lean_goal,
+                        contract_fp: lean_slice.contract_fp,
+                        result_fp: goal_result_fp(ObligationStatus::Failed, false, 0),
+                        dependency_slice_fp: lean_slice.dependency_slice_fp,
+                        deps: lean_slice.deps,
+                        origin: ProofOrigin::Fresh,
+                    });
                 }
             }
         }
     }
+
+    // 6b. Record `vc_uncovered` for every obligation ending in Unproved/Unsupported/Unknown/Truncated
+    //     and compute `revoked_obligations` against any prior session goal snapshot.
+    let mut observed_kinds: BTreeSet<String> = observed_goals
+        .iter()
+        .map(|g| g.goal_key.obligation_kind.clone())
+        .collect();
+    for ob in &ledger.obligations {
+        if matches!(
+            ob.status,
+            ObligationStatus::Unproved
+                | ObligationStatus::Unsupported
+                | ObligationStatus::Unknown
+                | ObligationStatus::Truncated
+        ) {
+            reuse_stats.vc_uncovered += 1;
+            if observed_kinds.insert(ob.name.clone()) {
+                let fp = Fingerprint::of(ob.name.as_bytes());
+                observed_goals.push(ObservedProofGoal {
+                    owner_def: ob.name.clone(),
+                    goal_key: ProofGoalKey {
+                        owner_def: ob.name.clone(),
+                        program_point: ob.phase.clone(),
+                        obligation_kind: ob.name.clone(),
+                        path_id: "uncovered".to_owned(),
+                        exit_phase: ob.phase.clone(),
+                    },
+                    contract_fp: fp,
+                    result_fp: goal_result_fp(ob.status, false, 0),
+                    dependency_slice_fp: fp,
+                    deps: Vec::new(),
+                    origin: ProofOrigin::Uncovered,
+                });
+            }
+        }
+    }
+
+    if let Some(c) = cache {
+        if let Some(prev_proved) = c.get_module_goals(module_name) {
+            reuse_stats.revoked_obligations += count_revoked_goals(&prev_proved, &observed_goals);
+        }
+        let failed_fp = goal_result_fp(ObligationStatus::Failed, false, 0);
+        let currently_proved: Vec<ObservedProofGoal> = observed_goals
+            .iter()
+            .filter(|g| g.origin != ProofOrigin::Uncovered && g.result_fp != failed_fp)
+            .cloned()
+            .collect();
+        c.put_module_goals(module_name, currently_proved);
+    }
+
+    ledger.reuse_stats = reuse_stats.clone();
 
     // 7. Compute exact, honest 8-metric scorecard.
     // `raw_source` contains ONLY `.zil` source files (never `.zilp` sidecars), so subtract
@@ -398,5 +571,7 @@ pub fn prove_program(
         exported_lean,
         trust_ledger: ledger,
         metrics,
+        reuse_stats,
+        observed_goals,
     }
 }

@@ -10,6 +10,7 @@
 //!   `BoundedOnly` are ALSO rejected; only independently verified proofs
 //!   (`ProvedKernel`, `ProvedAlethe`, `ProvedLeanExternal`) satisfy `--strict`.
 
+use crate::reuse::{ProofOrigin, ProofReuseStats};
 use zil_base::json_string;
 
 /// Four progressive verification levels (L1..L4) plus explicit L5 backend boundary.
@@ -158,6 +159,7 @@ pub struct ProofRecord {
     pub steps: usize,
     pub vacuity_checked: bool,
     pub proof_object_checked: bool,
+    pub origin: ProofOrigin,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -208,6 +210,8 @@ pub struct TrustLedger {
     pub compiler_backend_trust: String,
     /// Unproved obligations or counterexamples found.
     pub failures: Vec<FailureRecord>,
+    /// Proof reuse counters (fresh solves, replayed Alethe/SMT/Lean evidence, rejections, revocations).
+    pub reuse_stats: ProofReuseStats,
 }
 
 /// The mandatory 8-metric proof scorecard.
@@ -395,6 +399,38 @@ impl TrustLedger {
             + self.unsafe_obligations.iter().filter(|u| u.proved).count()
     }
 
+    /// Semantic cold-vs-warm parity check: verifies identical obligations, axioms,
+    /// stability assumptions, unsafe obligations, failures, backend trust disclosure, and
+    /// proof records (ignoring only `ProofRecord.origin` and `reuse_stats`).
+    pub fn semantic_eq(&self, other: &Self) -> bool {
+        fn strip_origin(xs: &[ProofRecord]) -> Vec<(&str, &str, usize, bool, bool)> {
+            xs.iter()
+                .map(|r| {
+                    (
+                        r.obligation.as_str(),
+                        r.engine.as_str(),
+                        r.steps,
+                        r.vacuity_checked,
+                        r.proof_object_checked,
+                    )
+                })
+                .collect()
+        }
+        self.obligations == other.obligations
+            && self.axioms == other.axioms
+            && self.stability_assumptions == other.stability_assumptions
+            && strip_origin(&self.kernel_checked_lemmas)
+                == strip_origin(&other.kernel_checked_lemmas)
+            && strip_origin(&self.smt_checked_proofs) == strip_origin(&other.smt_checked_proofs)
+            && strip_origin(&self.smt_trusted_vcs) == strip_origin(&other.smt_trusted_vcs)
+            && strip_origin(&self.bounded_checks) == strip_origin(&other.bounded_checks)
+            && strip_origin(&self.lean_checked_theorems)
+                == strip_origin(&other.lean_checked_theorems)
+            && self.unsafe_obligations == other.unsafe_obligations
+            && self.compiler_backend_trust == other.compiler_backend_trust
+            && self.failures == other.failures
+    }
+
     pub fn to_json(
         &self,
         metrics: &ProveMetrics,
@@ -461,6 +497,33 @@ impl TrustLedger {
                 )
             })
             .collect();
+        let all_records = self
+            .kernel_checked_lemmas
+            .iter()
+            .chain(self.smt_checked_proofs.iter())
+            .chain(self.smt_trusted_vcs.iter())
+            .chain(self.bounded_checks.iter())
+            .chain(self.lean_checked_theorems.iter());
+        let mut fresh_records = 0usize;
+        let mut replayed_records = 0usize;
+        let mut uncovered_records = 0usize;
+        let mut proof_records_json: Vec<String> = Vec::new();
+        for rec in all_records {
+            match rec.origin {
+                ProofOrigin::Fresh => fresh_records += 1,
+                ProofOrigin::Replayed => replayed_records += 1,
+                ProofOrigin::Uncovered => uncovered_records += 1,
+            }
+            proof_records_json.push(format!(
+                "{{\"obligation\":{},\"engine\":{},\"steps\":{},\"vacuity_checked\":{},\"proof_object_checked\":{},\"origin\":{}}}",
+                json_string(&rec.obligation),
+                json_string(&rec.engine),
+                rec.steps,
+                rec.vacuity_checked,
+                rec.proof_object_checked,
+                json_string(rec.origin.as_str()),
+            ));
+        }
         format!(
             concat!(
                 "{{\"status\":{},\"level\":{},\"strict\":{},",
@@ -479,6 +542,22 @@ impl TrustLedger {
                 "\"unsupported_obligations\":{},",
                 "\"unproved_obligations\":{},",
                 "\"compiler_backend_trust\":{},",
+                "\"proof_records\":[{}],",
+                "\"reuse\":{{",
+                "\"fresh_proof_records\":{},",
+                "\"replayed_proof_records\":{},",
+                "\"uncovered_proof_records\":{},",
+                "\"vc_fresh_solves\":{},",
+                "\"vc_replayed_alethe\":{},",
+                "\"vc_replayed_smt_trusted\":{},",
+                "\"vc_uncovered\":{},",
+                "\"vc_replay_rejections\":{},",
+                "\"vc_strict_trust_rejections\":{},",
+                "\"lean_fresh_runs\":{},",
+                "\"lean_replayed_receipts\":{},",
+                "\"lean_replay_rejections\":{},",
+                "\"revoked_obligations\":{}",
+                "}},",
                 "\"obligations\":[{}],",
                 "\"failures\":[{}]",
                 "}},",
@@ -510,6 +589,20 @@ impl TrustLedger {
             self.count_by_status(ObligationStatus::Unsupported),
             self.count_by_status(ObligationStatus::Unproved),
             json_string(&self.compiler_backend_trust),
+            proof_records_json.join(","),
+            fresh_records,
+            replayed_records,
+            uncovered_records,
+            self.reuse_stats.vc_fresh_solves,
+            self.reuse_stats.vc_replayed_alethe,
+            self.reuse_stats.vc_replayed_smt_trusted,
+            self.reuse_stats.vc_uncovered,
+            self.reuse_stats.vc_replay_rejections,
+            self.reuse_stats.vc_strict_trust_rejections,
+            self.reuse_stats.lean_fresh_runs,
+            self.reuse_stats.lean_replayed_receipts,
+            self.reuse_stats.lean_replay_rejections,
+            self.reuse_stats.revoked_obligations,
             obligations_json.join(","),
             failures_json.join(","),
             metrics.program_loc,

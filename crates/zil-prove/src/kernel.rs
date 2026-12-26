@@ -23,11 +23,19 @@
 //!   Trait method contracts / `#law` obligations.
 
 use crate::ledger::{AxiomEntry, FailureRecord, ObligationStatus, ProofRecord, TrustLedger};
-use crate::smt::{SmtSolver, SmtVc, check_vc};
+use crate::reuse::{
+    LemmaDepSummary, ObservedProofGoal, OwnerDependencySlice, ProofGoalKey, ProofOrigin,
+    ProofReuseCache, ProofReuseStats, collect_proof_step_refs, compute_law_dependency_slice,
+    compute_lemma_dependency_slice, fp_law_contract, fp_lemma_contract, goal_result_fp,
+    normalize_pointer_width,
+};
+use crate::smt::{SmtSolver, SmtVc, check_vc_with_cache};
 use crate::spec_ir::SpecModule;
 use std::collections::{BTreeMap, BTreeSet};
 use zil_check::VerifiedModule;
-use zil_syntax::formal::{FormalBinOp, FormalExpr, FormalUnOp, LemmaDecl, ModelFnDecl, ProofStep};
+use zil_syntax::formal::{
+    FormalBinOp, FormalClause, FormalExpr, FormalUnOp, LemmaDecl, ModelFnDecl, ProofStep,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KernelViolation {
@@ -178,7 +186,39 @@ pub fn check_proof_kernel(
     strict: bool,
     ledger: &mut TrustLedger,
 ) -> Vec<KernelViolation> {
+    let mut stats = ProofReuseStats::default();
+    let mut observed = Vec::new();
+    let (violations, _) = check_proof_kernel_with_cache(
+        spec,
+        verified,
+        solver,
+        strict,
+        64,
+        ledger,
+        None,
+        &mut stats,
+        &mut observed,
+    );
+    violations
+}
+
+/// Runs the full K1–K8 Proof Kernel with incremental proof reuse, per-lemma dependency slices,
+/// and target `pointer_width`, returning `(violations, lemma_summaries)`.
+#[allow(clippy::too_many_arguments)]
+pub fn check_proof_kernel_with_cache(
+    spec: &SpecModule,
+    verified: Option<&VerifiedModule>,
+    solver: SmtSolver,
+    strict: bool,
+    pointer_width: u32,
+    ledger: &mut TrustLedger,
+    cache: Option<&dyn ProofReuseCache>,
+    stats: &mut ProofReuseStats,
+    observed_goals: &mut Vec<ObservedProofGoal>,
+) -> (Vec<KernelViolation>, BTreeMap<String, LemmaDepSummary>) {
+    let pw = normalize_pointer_width(pointer_width);
     let mut violations = Vec::new();
+    let mut lemma_summaries: BTreeMap<String, LemmaDepSummary> = BTreeMap::new();
 
     // Register every audited `#axiom` explicitly in TrustLedger (never hidden).
     for ax in &spec.axioms {
@@ -357,17 +397,54 @@ pub fn check_proof_kernel(
 
     // K1 + K2 + K8: Check every `#lemma` (ALL ensures clauses!).
     for lemma in &spec.lemmas {
+        let contract_fp = fp_lemma_contract(lemma);
         if cyclic_lemmas.contains(&lemma.name) {
+            lemma_summaries.insert(
+                lemma.name.clone(),
+                LemmaDepSummary {
+                    contract_fp,
+                    proved: false,
+                    satisfies_strict: false,
+                },
+            );
             continue;
         }
-        match check_single_lemma(lemma, &models, &proved_theorems, solver, strict) {
+        let owner_slice = compute_lemma_dependency_slice(lemma, spec, &lemma_summaries, pw);
+        let goal_key = ProofGoalKey {
+            owner_def: owner_slice.owner_def.clone(),
+            program_point: "lemma".to_owned(),
+            obligation_kind: "lemma".to_owned(),
+            path_id: "summary".to_owned(),
+            exit_phase: "kernel".to_owned(),
+        };
+        match check_single_lemma(
+            lemma,
+            &models,
+            &proved_theorems,
+            &owner_slice,
+            pw,
+            solver,
+            strict,
+            cache,
+            stats,
+        ) {
             Ok((rec, status)) => {
+                let origin = rec.origin;
+                let steps = rec.steps;
                 proved_theorems.insert(
                     lemma.name.clone(),
                     ProvedTheorem {
                         params: lemma.params.iter().map(|(n, _)| n.clone()).collect(),
                         requires: lemma.requires.clone(),
                         ensures: lemma.ensures.clone(),
+                    },
+                );
+                lemma_summaries.insert(
+                    lemma.name.clone(),
+                    LemmaDepSummary {
+                        contract_fp,
+                        proved: status.satisfies_unbounded(strict),
+                        satisfies_strict: status.satisfies_strict(),
                     },
                 );
                 ledger.record_obligation(
@@ -378,8 +455,25 @@ pub fn check_proof_kernel(
                     None,
                 );
                 ledger.kernel_checked_lemmas.push(rec);
+                observed_goals.push(ObservedProofGoal {
+                    owner_def: owner_slice.owner_def,
+                    goal_key,
+                    contract_fp,
+                    result_fp: goal_result_fp(status, status.satisfies_strict(), steps),
+                    dependency_slice_fp: owner_slice.dependency_slice_fp,
+                    deps: owner_slice.deps,
+                    origin,
+                });
             }
             Err(v) => {
+                lemma_summaries.insert(
+                    lemma.name.clone(),
+                    LemmaDepSummary {
+                        contract_fp,
+                        proved: false,
+                        satisfies_strict: false,
+                    },
+                );
                 ledger.record_obligation(
                     format!("lemma::{}", lemma.name),
                     "proof-kernel",
@@ -392,6 +486,15 @@ pub fn check_proof_kernel(
                     phase: "proof-kernel".to_owned(),
                     reason: v.to_string(),
                     counterexample: None,
+                });
+                observed_goals.push(ObservedProofGoal {
+                    owner_def: owner_slice.owner_def,
+                    goal_key,
+                    contract_fp,
+                    result_fp: goal_result_fp(ObligationStatus::Failed, false, 0),
+                    dependency_slice_fp: owner_slice.dependency_slice_fp,
+                    deps: owner_slice.deps,
+                    origin: ProofOrigin::Fresh,
                 });
                 violations.push(v);
             }
@@ -416,14 +519,43 @@ pub fn check_proof_kernel(
             body_expr: None,
             span: law.span,
         };
-        match check_single_lemma(&synthetic, &models, &proved_theorems, solver, strict) {
+        let contract_fp = fp_law_contract(law);
+        let owner_slice = compute_law_dependency_slice(law, spec, &lemma_summaries, pw);
+        let goal_key = ProofGoalKey {
+            owner_def: owner_slice.owner_def.clone(),
+            program_point: "law".to_owned(),
+            obligation_kind: "law".to_owned(),
+            path_id: "summary".to_owned(),
+            exit_phase: "kernel".to_owned(),
+        };
+        match check_single_lemma(
+            &synthetic,
+            &models,
+            &proved_theorems,
+            &owner_slice,
+            pw,
+            solver,
+            strict,
+            cache,
+            stats,
+        ) {
             Ok((rec, status)) => {
+                let origin = rec.origin;
+                let steps = rec.steps;
                 proved_theorems.insert(
                     law.name.clone(),
                     ProvedTheorem {
                         params: law.params.iter().map(|(n, _)| n.clone()).collect(),
                         requires: Vec::new(),
                         ensures: vec![law.prop.clone()],
+                    },
+                );
+                lemma_summaries.insert(
+                    law.name.clone(),
+                    LemmaDepSummary {
+                        contract_fp,
+                        proved: status.satisfies_unbounded(strict),
+                        satisfies_strict: status.satisfies_strict(),
                     },
                 );
                 ledger.record_obligation(
@@ -434,8 +566,25 @@ pub fn check_proof_kernel(
                     None,
                 );
                 ledger.kernel_checked_lemmas.push(rec);
+                observed_goals.push(ObservedProofGoal {
+                    owner_def: owner_slice.owner_def,
+                    goal_key,
+                    contract_fp,
+                    result_fp: goal_result_fp(status, status.satisfies_strict(), steps),
+                    dependency_slice_fp: owner_slice.dependency_slice_fp,
+                    deps: owner_slice.deps,
+                    origin,
+                });
             }
             Err(v) => {
+                lemma_summaries.insert(
+                    law.name.clone(),
+                    LemmaDepSummary {
+                        contract_fp,
+                        proved: false,
+                        satisfies_strict: false,
+                    },
+                );
                 ledger.record_obligation(
                     synthetic.name.clone(),
                     "trait-law",
@@ -449,7 +598,66 @@ pub fn check_proof_kernel(
                     reason: v.to_string(),
                     counterexample: None,
                 });
+                observed_goals.push(ObservedProofGoal {
+                    owner_def: owner_slice.owner_def,
+                    goal_key,
+                    contract_fp,
+                    result_fp: goal_result_fp(ObligationStatus::Failed, false, 0),
+                    dependency_slice_fp: owner_slice.dependency_slice_fp,
+                    deps: owner_slice.deps,
+                    origin: ProofOrigin::Fresh,
+                });
                 violations.push(v);
+            }
+        }
+    }
+
+    // K1: Audit lemma references (`apply` / `rw`) inside function `#spec` `#proof` blocks and
+    // standalone `#proof <target>` decls so deleting or revoking a consumed `#lemma` fails closed!
+    let mut check_attached_proof_lemmas = |target_name: &str, steps: &[ProofStep]| {
+        let mut referenced_lemmas = BTreeSet::new();
+        let mut _expr_refs = BTreeSet::new();
+        collect_proof_step_refs(steps, &mut referenced_lemmas, &mut _expr_refs);
+        for dep in referenced_lemmas {
+            if !proved_theorems.contains_key(&dep) {
+                let v = KernelViolation::K1UnconstructedProof {
+                    name: target_name.to_owned(),
+                    reason: format!(
+                        "`#proof` on `{target_name}` references missing or unproved lemma `{dep}`"
+                    ),
+                };
+                let ob = format!("proof_dep::{target_name}::{dep}");
+                ledger.record_obligation(
+                    ob.clone(),
+                    "proof-kernel",
+                    ObligationStatus::Failed,
+                    v.to_string(),
+                    None,
+                );
+                ledger.failures.push(FailureRecord {
+                    obligation: ob,
+                    phase: "proof-kernel".to_owned(),
+                    reason: v.to_string(),
+                    counterexample: None,
+                });
+                violations.push(v);
+            }
+        }
+    };
+    for sp in &spec.specs {
+        let target_name = sp.target.join(".");
+        for cl in &sp.clauses {
+            if let FormalClause::ProofBlock(steps) = cl {
+                check_attached_proof_lemmas(&target_name, steps);
+            }
+        }
+    }
+    for pf in &spec.proofs {
+        let target_name = pf.target.join(".");
+        check_attached_proof_lemmas(&target_name, &pf.steps);
+        for cl in &pf.clauses {
+            if let FormalClause::ProofBlock(steps) = cl {
+                check_attached_proof_lemmas(&target_name, steps);
             }
         }
     }
@@ -489,7 +697,7 @@ pub fn check_proof_kernel(
         }
     }
 
-    violations
+    (violations, lemma_summaries)
 }
 
 /// Verified statement of an already-checked lemma, law, axiom, or local `have` hypothesis.
@@ -500,12 +708,31 @@ struct ProvedTheorem {
     ensures: Vec<FormalExpr>,
 }
 
+struct KernelStepState<'a> {
+    owner_slice: &'a OwnerDependencySlice,
+    pointer_width: u32,
+    solver: SmtSolver,
+    strict: bool,
+    cache: Option<&'a dyn ProofReuseCache>,
+    stats: &'a mut ProofReuseStats,
+    step_count: usize,
+    used_smt_alethe: bool,
+    used_smt_trusted: bool,
+    smt_total: usize,
+    smt_replayed: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn check_single_lemma(
     lemma: &LemmaDecl,
     models: &BTreeMap<String, &ModelFnDecl>,
     proved: &BTreeMap<String, ProvedTheorem>,
+    owner_slice: &OwnerDependencySlice,
+    pointer_width: u32,
     solver: SmtSolver,
     strict: bool,
+    cache: Option<&dyn ProofReuseCache>,
+    stats: &mut ProofReuseStats,
 ) -> Result<(ProofRecord, ObligationStatus), KernelViolation> {
     // K2: Reject bare recursive body without termination proof (`#lemma impossible() -> Proof<False> { impossible() }`).
     if let Some(body) = &lemma.body_expr {
@@ -552,10 +779,20 @@ fn check_single_lemma(
     }
 
     // Execute K8 proof-term checker on EVERY `ensures` clause (never silently drop `ensures[1..]`).
-    let mut step_count = 0usize;
-    let mut used_smt_alethe = false;
-    let mut used_smt_trusted = false;
-    for goal in &lemma.ensures {
+    let mut kstate = KernelStepState {
+        owner_slice,
+        pointer_width,
+        solver,
+        strict,
+        cache,
+        stats,
+        step_count: 0,
+        used_smt_alethe: false,
+        used_smt_trusted: false,
+        smt_total: 0,
+        smt_replayed: 0,
+    };
+    for (goal_idx, goal) in lemma.ensures.iter().enumerate() {
         check_proof_steps(
             &lemma.name,
             &lemma.params,
@@ -565,21 +802,19 @@ fn check_single_lemma(
             models,
             proved,
             None,
-            solver,
-            strict,
-            &mut step_count,
-            &mut used_smt_alethe,
-            &mut used_smt_trusted,
+            goal_idx,
+            "root",
+            &mut kstate,
         )?;
     }
 
-    let (engine, status, proof_object_checked) = if used_smt_trusted {
+    let (engine, status, proof_object_checked) = if kstate.used_smt_trusted {
         (
             format!("kernel+{}", solver.name()),
             ObligationStatus::ProvedSmtTrusted,
             false,
         )
-    } else if used_smt_alethe {
+    } else if kstate.used_smt_alethe {
         (
             "kernel+alethe".to_owned(),
             ObligationStatus::ProvedAlethe,
@@ -592,14 +827,20 @@ fn check_single_lemma(
             true,
         )
     };
+    let origin = if kstate.smt_total > 0 && kstate.smt_replayed == kstate.smt_total {
+        ProofOrigin::Replayed
+    } else {
+        ProofOrigin::Fresh
+    };
 
     Ok((
         ProofRecord {
             obligation: format!("lemma::{}", lemma.name),
             engine,
-            steps: step_count.max(1),
+            steps: kstate.step_count.max(1),
             vacuity_checked: true,
             proof_object_checked,
+            origin,
         },
         status,
     ))
@@ -623,11 +864,9 @@ fn check_proof_steps(
     models: &BTreeMap<String, &ModelFnDecl>,
     proved: &BTreeMap<String, ProvedTheorem>,
     ind_ctx: Option<&InductCtx>,
-    solver: SmtSolver,
-    strict: bool,
-    step_count: &mut usize,
-    used_smt_alethe: &mut bool,
-    used_smt_trusted: &mut bool,
+    goal_idx: usize,
+    path_tag: &str,
+    kstate: &mut KernelStepState<'_>,
 ) -> Result<(), KernelViolation> {
     if steps.is_empty() {
         return Err(KernelViolation::K8ProofStepFailed {
@@ -641,7 +880,7 @@ fn check_proof_steps(
     let mut local_proved: BTreeMap<String, ProvedTheorem> = proved.clone();
 
     for (idx, step) in steps.iter().enumerate() {
-        *step_count += 1;
+        kstate.step_count += 1;
         let is_last = idx + 1 == steps.len();
         match step {
             ProofStep::Refl => {
@@ -683,6 +922,7 @@ fn check_proof_steps(
                     .iter()
                     .map(|h| subst_var(h, var, &FormalExpr::EmptySeq))
                     .collect();
+                let base_path = format!("{path_tag}/induct_{idx}_base");
                 check_proof_steps(
                     lemma_name,
                     params,
@@ -692,11 +932,9 @@ fn check_proof_steps(
                     models,
                     &local_proved,
                     None,
-                    solver,
-                    strict,
-                    step_count,
-                    used_smt_alethe,
-                    used_smt_trusted,
+                    goal_idx,
+                    &base_path,
+                    kstate,
                 )?;
 
                 // 2. Step case: substitute `var -> [head] ++ tail`, granting strict sub-term IH on `tail`!
@@ -720,6 +958,7 @@ fn check_proof_steps(
                     tail_var,
                     ih_goal,
                 };
+                let step_path = format!("{path_tag}/induct_{idx}_step");
                 check_proof_steps(
                     lemma_name,
                     params,
@@ -729,11 +968,9 @@ fn check_proof_steps(
                     models,
                     &local_proved,
                     Some(&ctx),
-                    solver,
-                    strict,
-                    step_count,
-                    used_smt_alethe,
-                    used_smt_trusted,
+                    goal_idx,
+                    &step_path,
+                    kstate,
                 )?;
                 return Ok(());
             }
@@ -762,6 +999,7 @@ fn check_proof_steps(
                     let mut assumptions = BTreeMap::new();
                     assumptions.insert(expr_key(expr), assume_val);
                     let reduced = normalize_expr(&cur_goal, models, &assumptions, ind_ctx);
+                    let case_path = format!("{path_tag}/cases_{idx}_{label}");
                     check_proof_steps(
                         lemma_name,
                         params,
@@ -771,11 +1009,9 @@ fn check_proof_steps(
                         models,
                         &local_proved,
                         ind_ctx,
-                        solver,
-                        strict,
-                        step_count,
-                        used_smt_alethe,
-                        used_smt_trusted,
+                        goal_idx,
+                        &case_path,
+                        kstate,
                     )?;
                 }
                 if !(saw_true && saw_false) {
@@ -936,9 +1172,36 @@ fn check_proof_steps(
                 }
             }
             ProofStep::Smt => {
-                let vc = build_lemma_smt_vc(lemma_name, params, &local_hyps, &cur_goal);
-                let res = check_vc(&vc, solver, strict);
-                if !res.is_proved(strict) {
+                let vc = build_lemma_smt_vc(
+                    lemma_name,
+                    params,
+                    &local_hyps,
+                    &cur_goal,
+                    models,
+                    kstate.pointer_width,
+                );
+                let gkey = ProofGoalKey {
+                    owner_def: kstate.owner_slice.owner_def.clone(),
+                    program_point: format!("ensures_{goal_idx}::step_{idx}"),
+                    obligation_kind: "lemma_smt".to_owned(),
+                    path_id: path_tag.to_owned(),
+                    exit_phase: "kernel".to_owned(),
+                };
+                let (res, origin) = check_vc_with_cache(
+                    &vc,
+                    &gkey,
+                    kstate.owner_slice.dependency_slice_fp,
+                    kstate.pointer_width,
+                    kstate.solver,
+                    kstate.strict,
+                    kstate.cache,
+                    Some(kstate.stats),
+                );
+                kstate.smt_total += 1;
+                if origin == ProofOrigin::Replayed {
+                    kstate.smt_replayed += 1;
+                }
+                if !res.is_proved(kstate.strict) {
                     return Err(KernelViolation::K8ProofStepFailed {
                         lemma: lemma_name.to_owned(),
                         reason: res.error.unwrap_or_else(|| {
@@ -950,9 +1213,9 @@ fn check_proof_steps(
                     });
                 }
                 if res.alethe_report.is_some() {
-                    *used_smt_alethe = true;
+                    kstate.used_smt_alethe = true;
                 } else {
-                    *used_smt_trusted = true;
+                    kstate.used_smt_trusted = true;
                 }
                 return Ok(());
             }
@@ -990,7 +1253,7 @@ fn check_proof_steps(
                         ),
                     });
                 }
-                for pair in chain.windows(2) {
+                for (pair_idx, pair) in chain.windows(2).enumerate() {
                     let eq = FormalExpr::Binary {
                         op: FormalBinOp::Eq,
                         lhs: Box::new(pair[0].clone()),
@@ -999,23 +1262,51 @@ fn check_proof_steps(
                     if is_refl_eq(&normalize_expr(&eq, models, &BTreeMap::new(), ind_ctx)) {
                         continue;
                     }
-                    let vc = build_lemma_smt_vc(lemma_name, params, &local_hyps, &eq);
-                    let res = check_vc(&vc, solver, strict);
-                    if !res.is_proved(strict) {
+                    let vc = build_lemma_smt_vc(
+                        lemma_name,
+                        params,
+                        &local_hyps,
+                        &eq,
+                        models,
+                        kstate.pointer_width,
+                    );
+                    let gkey = ProofGoalKey {
+                        owner_def: kstate.owner_slice.owner_def.clone(),
+                        program_point: format!("ensures_{goal_idx}::step_{idx}::calc_{pair_idx}"),
+                        obligation_kind: "lemma_calc".to_owned(),
+                        path_id: path_tag.to_owned(),
+                        exit_phase: "kernel".to_owned(),
+                    };
+                    let (res, origin) = check_vc_with_cache(
+                        &vc,
+                        &gkey,
+                        kstate.owner_slice.dependency_slice_fp,
+                        kstate.pointer_width,
+                        kstate.solver,
+                        kstate.strict,
+                        kstate.cache,
+                        Some(kstate.stats),
+                    );
+                    kstate.smt_total += 1;
+                    if origin == ProofOrigin::Replayed {
+                        kstate.smt_replayed += 1;
+                    }
+                    if !res.is_proved(kstate.strict) {
                         return Err(KernelViolation::K8ProofStepFailed {
                             lemma: lemma_name.to_owned(),
                             reason: "adjacent step in `calc` chain is not valid".to_owned(),
                         });
                     }
                     if res.alethe_report.is_some() {
-                        *used_smt_alethe = true;
+                        kstate.used_smt_alethe = true;
                     } else {
-                        *used_smt_trusted = true;
+                        kstate.used_smt_trusted = true;
                     }
                 }
                 return Ok(());
             }
             ProofStep::Have { name, prop, by } => {
+                let have_path = format!("{path_tag}/have_{idx}_{name}");
                 check_proof_steps(
                     lemma_name,
                     params,
@@ -1025,11 +1316,9 @@ fn check_proof_steps(
                     models,
                     &local_proved,
                     ind_ctx,
-                    solver,
-                    strict,
-                    step_count,
-                    used_smt_alethe,
-                    used_smt_trusted,
+                    goal_idx,
+                    &have_path,
+                    kstate,
                 )?;
                 local_hyps.push(prop.clone());
                 if !name.is_empty() {
@@ -1045,18 +1334,45 @@ fn check_proof_steps(
             }
             ProofStep::Assert(e) => {
                 if !is_refl_eq(&normalize_expr(e, models, &BTreeMap::new(), ind_ctx)) {
-                    let vc = build_lemma_smt_vc(lemma_name, params, &local_hyps, e);
-                    let res = check_vc(&vc, solver, strict);
-                    if !res.is_proved(strict) {
+                    let vc = build_lemma_smt_vc(
+                        lemma_name,
+                        params,
+                        &local_hyps,
+                        e,
+                        models,
+                        kstate.pointer_width,
+                    );
+                    let gkey = ProofGoalKey {
+                        owner_def: kstate.owner_slice.owner_def.clone(),
+                        program_point: format!("ensures_{goal_idx}::step_{idx}::assert"),
+                        obligation_kind: "lemma_assert".to_owned(),
+                        path_id: path_tag.to_owned(),
+                        exit_phase: "kernel".to_owned(),
+                    };
+                    let (res, origin) = check_vc_with_cache(
+                        &vc,
+                        &gkey,
+                        kstate.owner_slice.dependency_slice_fp,
+                        kstate.pointer_width,
+                        kstate.solver,
+                        kstate.strict,
+                        kstate.cache,
+                        Some(kstate.stats),
+                    );
+                    kstate.smt_total += 1;
+                    if origin == ProofOrigin::Replayed {
+                        kstate.smt_replayed += 1;
+                    }
+                    if !res.is_proved(kstate.strict) {
                         return Err(KernelViolation::K8ProofStepFailed {
                             lemma: lemma_name.to_owned(),
                             reason: "proof `assert` failed SMT verification".to_owned(),
                         });
                     }
                     if res.alethe_report.is_some() {
-                        *used_smt_alethe = true;
+                        kstate.used_smt_alethe = true;
                     } else {
-                        *used_smt_trusted = true;
+                        kstate.used_smt_trusted = true;
                     }
                 }
                 local_hyps.push(e.clone());
@@ -1260,13 +1576,78 @@ fn rewrite_with_pattern(
     }
 }
 
+fn expr_has_lambda(e: &FormalExpr) -> bool {
+    match e {
+        FormalExpr::Lambda { .. } => true,
+        FormalExpr::Unary { expr, .. }
+        | FormalExpr::Field { base: expr, .. }
+        | FormalExpr::Deref(expr)
+        | FormalExpr::Old(expr)
+        | FormalExpr::Final(expr)
+        | FormalExpr::Contribution(expr)
+        | FormalExpr::Quant { body: expr, .. } => expr_has_lambda(expr),
+        FormalExpr::Binary { lhs, rhs, .. }
+        | FormalExpr::Index {
+            base: lhs,
+            index: rhs,
+        } => expr_has_lambda(lhs) || expr_has_lambda(rhs),
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => expr_has_lambda(cond) || expr_has_lambda(then_br) || expr_has_lambda(else_br),
+        FormalExpr::Slice { base, start, end } => {
+            expr_has_lambda(base)
+                || start.as_deref().is_some_and(expr_has_lambda)
+                || end.as_deref().is_some_and(expr_has_lambda)
+        }
+        FormalExpr::Call { args, .. } | FormalExpr::ListLit(args) => {
+            args.iter().any(expr_has_lambda)
+        }
+        FormalExpr::MethodCall { receiver, args, .. } => {
+            expr_has_lambda(receiver) || args.iter().any(expr_has_lambda)
+        }
+        FormalExpr::Bool(_)
+        | FormalExpr::Int(_)
+        | FormalExpr::Str(_)
+        | FormalExpr::EmptySeq
+        | FormalExpr::Ident(_) => false,
+    }
+}
+
+fn unfold_smt_models(e: &FormalExpr, models: &BTreeMap<String, &ModelFnDecl>) -> FormalExpr {
+    let smt_models: BTreeMap<String, &ModelFnDecl> = models
+        .iter()
+        .filter(|(_, m)| m.body.as_ref().is_some_and(|b| !expr_has_lambda(b)))
+        .map(|(k, &v)| (k.clone(), v))
+        .collect();
+    if smt_models.is_empty() {
+        return e.clone();
+    }
+    let mut cur = e.clone();
+    for _ in 0..8 {
+        let next = unfold_non_recursive_models(&cur, &smt_models);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
 fn build_lemma_smt_vc(
     name: &str,
     params: &[(String, String)],
     requires: &[FormalExpr],
     goal: &FormalExpr,
+    models: &BTreeMap<String, &ModelFnDecl>,
+    pointer_width: u32,
 ) -> SmtVc {
-    let mut env = crate::verify::SymEnv::default();
+    let pw = normalize_pointer_width(pointer_width);
+    let mut env = crate::verify::SymEnv {
+        pointer_width: pw,
+        ..crate::verify::SymEnv::default()
+    };
     let mut param_map: BTreeMap<String, String> = BTreeMap::new();
     let mut uses_seq = false;
     for (p, ty) in params {
@@ -1281,8 +1662,12 @@ fn build_lemma_smt_vc(
         let sym = env.alloc_sym(smt_ty, p.clone());
         param_map.insert(p.clone(), sym);
     }
-    let empty_env = crate::verify::SymEnv::default();
+    let empty_env = crate::verify::SymEnv {
+        pointer_width: pw,
+        ..crate::verify::SymEnv::default()
+    };
     let mut encode_in_lemma = |e: &FormalExpr| -> String {
+        let unfolded = unfold_smt_models(e, models);
         let mut ctx = crate::expr::FormalEvalCtx {
             cur: &empty_env,
             entry: &empty_env,
@@ -1296,7 +1681,7 @@ fn build_lemma_smt_vc(
             allow_standalone_idents: false,
             allow_uninterpreted_calls: false,
         };
-        ctx.lower_and_emit(e)
+        ctx.lower_and_emit(&unfolded)
             .unwrap_or_else(|_| "__unsupported_formal_expr".to_owned())
     };
     let concl = encode_in_lemma(goal);

@@ -28,20 +28,26 @@
 use crate::classify::{FnSemanticProfile, classify_function};
 use crate::expr::{
     ExprError, FormalEvalCtx, collect_all_contribution_targets, expr_has_contribution,
-    field_name_for_adt_idx, find_adt_field_idx, inline_pure_fn_with_args, resolve_vec_source_slot,
-    sanitize_smt_ident,
+    field_name_for_adt_idx, find_adt_field_idx, inline_pure_fn_with_args,
+    inline_pure_fn_with_args_for_width, resolve_vec_source_slot, sanitize_smt_ident,
 };
 use crate::ledger::{
     FailureRecord, ObligationStatus, ProofRecord, StabilityAssumption, TrustLedger,
     VerificationLevel,
 };
 use crate::protocol::{
-    ProtocolMachine, audit_protocol_spec_clauses, check_domain_stability_with_type_aliases,
-    collect_host_written_scopes, collect_written_ghost_vars, compile_after_transition,
-    compile_protocol_machine, compute_may_suspend_fns, extract_domain_read_footprint,
-    first_field_proj, stmts_branch_on_ident,
+    ProtocolMachine, audit_protocol_spec_clauses_with_cache,
+    check_domain_stability_with_type_aliases, collect_host_written_scopes,
+    collect_written_ghost_vars, compile_after_transition, compile_protocol_machine,
+    compute_may_suspend_fns, extract_domain_read_footprint, first_field_proj,
+    stmts_branch_on_ident,
 };
-use crate::smt::{SatStatus, SmtSolver, SmtVc, VcResult, check_vc};
+use crate::reuse::{
+    LemmaDepSummary, ObservedProofGoal, OwnerDependencySlice, ProofGoalKey, ProofOrigin,
+    ProofReuseCache, ProofReuseStats, compute_fn_dependency_slice, goal_result_fp,
+    normalize_pointer_width,
+};
+use crate::smt::{SatStatus, SmtSolver, SmtVc, VcResult, check_vc_with_cache};
 use crate::spec_ir::{
     AstControlStep, AstNeighborHint, FnDeferInfo, FnFormalStmtRecord, SpecModule,
 };
@@ -79,6 +85,14 @@ pub(crate) enum ExecutionPhase {
 }
 
 impl ExecutionPhase {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            ExecutionPhase::Body => "body",
+            ExecutionPhase::NormalCleanup => "normal_cleanup",
+            ExecutionPhase::CancelCleanup => "cancel_cleanup",
+        }
+    }
+
     fn matches_after(self, phase: AfterPhase) -> bool {
         match phase {
             AfterPhase::All => true,
@@ -131,6 +145,7 @@ type SliceVecInfo = (VecSlot, String, String, ModelTransform);
 #[derive(Clone, Debug)]
 pub(crate) struct SymbolicState {
     pub env: SymEnv,
+    pub pointer_width: u32,
     pub facts: Vec<String>,
     /// Ghost state per active protocol instance attached to the function.
     pub proto_ghosts: Vec<BTreeMap<String, String>>,
@@ -203,6 +218,16 @@ struct EmittedVc {
     obligation_key: String,
     phase: &'static str,
     vc: SmtVc,
+    goal_key: ProofGoalKey,
+}
+
+pub(super) struct ImmediateVcResult {
+    pub(super) obligation_key: String,
+    pub(super) phase: &'static str,
+    pub(super) vc: SmtVc,
+    pub(super) res: VcResult,
+    pub(super) origin: ProofOrigin,
+    pub(super) goal_key: ProofGoalKey,
 }
 
 struct UnifiedExecutor<'a> {
@@ -210,6 +235,9 @@ struct UnifiedExecutor<'a> {
     ir: &'a IrModule,
     work: &'a FnWorkItem,
     opts: &'a VerifyOptions,
+    owner_slice: &'a OwnerDependencySlice,
+    cache: Option<&'a dyn ProofReuseCache>,
+    reuse_stats: &'a mut ProofReuseStats,
     entry_env: SymEnv,
     param_names: BTreeMap<Local, String>,
     may_suspend_fns: BTreeSet<usize>,
@@ -221,7 +249,7 @@ struct UnifiedExecutor<'a> {
     visited_inline_obs: BTreeSet<String>,
     emitted_vcs: Vec<EmittedVc>,
     /// Immediate SMT results for obligations checked inline (loop invariants, auto-invariants, model_equiv).
-    immediate_results: Vec<(String, &'static str, SmtVc, VcResult)>,
+    immediate_results: Vec<ImmediateVcResult>,
     checked_trap_sites: BTreeSet<(usize, usize)>,
     failed_trap_sites: BTreeSet<(usize, usize)>,
     unsupported_obs: BTreeMap<String, String>,
@@ -233,6 +261,34 @@ struct UnifiedExecutor<'a> {
 }
 
 impl<'a> UnifiedExecutor<'a> {
+    pub(super) fn check_vc_cached(
+        &mut self,
+        vc: &SmtVc,
+        program_point: impl Into<String>,
+        obligation_kind: impl Into<String>,
+        path_id: impl Into<String>,
+        exit_phase: ExecutionPhase,
+    ) -> (VcResult, ProofOrigin, ProofGoalKey) {
+        let goal_key = ProofGoalKey {
+            owner_def: self.owner_slice.owner_def.clone(),
+            program_point: program_point.into(),
+            obligation_kind: obligation_kind.into(),
+            path_id: path_id.into(),
+            exit_phase: exit_phase.as_str().to_owned(),
+        };
+        let (res, origin) = check_vc_with_cache(
+            vc,
+            &goal_key,
+            self.owner_slice.dependency_slice_fp,
+            self.opts.pointer_width,
+            self.opts.solver,
+            self.opts.strict,
+            self.cache,
+            Some(self.reuse_stats),
+        );
+        (res, origin, goal_key)
+    }
+
     /// THE ONE Unified Body-IR CFG Executor (R1 / R2)!
     fn walk_cfg(
         &mut self,
@@ -273,18 +329,26 @@ impl<'a> UnifiedExecutor<'a> {
                                 concl,
                                 true,
                             );
-                            let res = check_vc(&vc, self.opts.solver, self.opts.strict);
+                            let (res, origin, goal_key) = self.check_vc_cached(
+                                &vc,
+                                format!("hdr_{}::backedge", lp.hdr),
+                                "loop_inv_pres",
+                                inv.obligation.clone(),
+                                st.phase,
+                            );
                             if !res.is_proved(self.opts.strict)
                                 && let Some(ref mut col) = loop_collector
                             {
                                 col.any_user_inv_pres_failed = true;
                             }
-                            self.immediate_results.push((
-                                inv.obligation.clone(),
-                                "loop-invariant",
+                            self.immediate_results.push(ImmediateVcResult {
+                                obligation_key: inv.obligation.clone(),
+                                phase: "loop-invariant",
                                 vc,
                                 res,
-                            ));
+                                origin,
+                                goal_key,
+                            });
                         }
                         Err(err) => {
                             if let Some(ref mut col) = loop_collector {
@@ -340,10 +404,23 @@ impl<'a> UnifiedExecutor<'a> {
                             format!("(<= {c_entry} {np})"),
                             true,
                         );
-                        let res = check_vc(&vc, self.opts.solver, self.opts.strict);
+                        let (res, origin, goal_key) = self.check_vc_cached(
+                            &vc,
+                            format!("hdr_{}::auto_cursor_lb", lp.hdr),
+                            "loop_auto_inv",
+                            ob.clone(),
+                            cont_st.phase,
+                        );
                         if res.is_proved(self.opts.strict) {
                             if let Some(ref mut col) = loop_collector {
-                                col.proved_auto_checks.push((ob, "loop-auto-inv", vc, res));
+                                col.proved_auto_checks.push(ImmediateVcResult {
+                                    obligation_key: ob,
+                                    phase: "loop-auto-inv",
+                                    vc,
+                                    res,
+                                    origin,
+                                    goal_key,
+                                });
                             }
                         } else if let Some(ref mut col) = loop_collector {
                             col.cursor_lb_failed = true;
@@ -367,10 +444,23 @@ impl<'a> UnifiedExecutor<'a> {
                             format!("(= {lv} {expected_val})"),
                             true,
                         );
-                        let res = check_vc(&vc, self.opts.solver, self.opts.strict);
+                        let (res, origin, goal_key) = self.check_vc_cached(
+                            &vc,
+                            format!("hdr_{}::auto_local_{}", lp.hdr, ml.0),
+                            "loop_auto_inv",
+                            ob.clone(),
+                            cont_st.phase,
+                        );
                         if res.is_proved(self.opts.strict) {
                             if let Some(ref mut col) = loop_collector {
-                                col.proved_auto_checks.push((ob, "loop-auto-inv", vc, res));
+                                col.proved_auto_checks.push(ImmediateVcResult {
+                                    obligation_key: ob,
+                                    phase: "loop-auto-inv",
+                                    vc,
+                                    res,
+                                    origin,
+                                    goal_key,
+                                });
                             }
                         } else if let Some(ref mut col) = loop_collector {
                             col.failed_local_framed.insert(*ml);
@@ -397,10 +487,23 @@ impl<'a> UnifiedExecutor<'a> {
                             format!("(=> (> {np} {c_entry}) (= {fv} {cv}))"),
                             true,
                         );
-                        let res = check_vc(&vc, self.opts.solver, self.opts.strict);
+                        let (res, origin, goal_key) = self.check_vc_cached(
+                            &vc,
+                            format!("hdr_{}::auto_idem_{}_{}", lp.hdr, root.0, fi.0),
+                            "loop_auto_inv",
+                            ob.clone(),
+                            cont_st.phase,
+                        );
                         if res.is_proved(self.opts.strict) {
                             if let Some(ref mut col) = loop_collector {
-                                col.proved_auto_checks.push((ob, "loop-auto-inv", vc, res));
+                                col.proved_auto_checks.push(ImmediateVcResult {
+                                    obligation_key: ob,
+                                    phase: "loop-auto-inv",
+                                    vc,
+                                    res,
+                                    origin,
+                                    goal_key,
+                                });
                             }
                         } else if let Some(ref mut col) = loop_collector {
                             col.failed_idempotent_fields.insert((*root, *fi));
@@ -424,10 +527,23 @@ impl<'a> UnifiedExecutor<'a> {
                             format!("(>= {gv} {lb})"),
                             true,
                         );
-                        let res = check_vc(&vc, self.opts.solver, self.opts.strict);
+                        let (res, origin, goal_key) = self.check_vc_cached(
+                            &vc,
+                            format!("hdr_{}::auto_proto_{p}_{gn}_lb", lp.hdr),
+                            "loop_auto_inv",
+                            ob.clone(),
+                            cont_st.phase,
+                        );
                         if res.is_proved(self.opts.strict) {
                             if let Some(ref mut col) = loop_collector {
-                                col.proved_auto_checks.push((ob, "loop-auto-inv", vc, res));
+                                col.proved_auto_checks.push(ImmediateVcResult {
+                                    obligation_key: ob,
+                                    phase: "loop-auto-inv",
+                                    vc,
+                                    res,
+                                    origin,
+                                    goal_key,
+                                });
                             }
                         } else if let Some(ref mut col) = loop_collector {
                             col.failed_proto_int_lbs.insert((*p, gn.clone()));
@@ -445,10 +561,23 @@ impl<'a> UnifiedExecutor<'a> {
                         );
                         let vc =
                             self.make_vc(ob.clone(), &cont_st, &[], format!("(= {gv} {eb})"), true);
-                        let res = check_vc(&vc, self.opts.solver, self.opts.strict);
+                        let (res, origin, goal_key) = self.check_vc_cached(
+                            &vc,
+                            format!("hdr_{}::auto_proto_{p}_{gn}_frame", lp.hdr),
+                            "loop_auto_inv",
+                            ob.clone(),
+                            cont_st.phase,
+                        );
                         if res.is_proved(self.opts.strict) {
                             if let Some(ref mut col) = loop_collector {
-                                col.proved_auto_checks.push((ob, "loop-auto-inv", vc, res));
+                                col.proved_auto_checks.push(ImmediateVcResult {
+                                    obligation_key: ob,
+                                    phase: "loop-auto-inv",
+                                    vc,
+                                    res,
+                                    origin,
+                                    goal_key,
+                                });
                             }
                         } else if let Some(ref mut col) = loop_collector {
                             col.failed_proto_bool_framed.insert((*p, gn.clone()));
@@ -987,11 +1116,12 @@ impl<'a> UnifiedExecutor<'a> {
                             } else {
                                 let all_args: Vec<String> =
                                     args.iter().map(|a| st.env.operand_smt(a)).collect();
-                                if let Some(inlined) = inline_pure_fn_with_args(
+                                if let Some(inlined) = inline_pure_fn_with_args_for_width(
                                     self.ir,
                                     cf,
                                     &all_args,
                                     None,
+                                    self.opts.pointer_width,
                                     &mut st.env.declared,
                                 ) {
                                     st.env.local_expr.insert(dl, inlined);
@@ -1031,17 +1161,22 @@ impl<'a> UnifiedExecutor<'a> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_vc_outcome(
     opts: &VerifyOptions,
     ob: &str,
     phase: &'static str,
     vc: &SmtVc,
     res: &VcResult,
+    origin: ProofOrigin,
+    goal_key: &ProofGoalKey,
+    owner_slice: &OwnerDependencySlice,
     ledger: &mut TrustLedger,
     auto_proof_lines: &mut usize,
+    observed_goals: &mut Vec<ObservedProofGoal>,
 ) -> ObligationStatus {
     *auto_proof_lines += 2;
-    if res.is_proved(opts.strict) {
+    let status = if res.is_proved(opts.strict) {
         if let Some(alethe) = &res.alethe_report {
             *auto_proof_lines += alethe.steps;
             let status = if opts.level == VerificationLevel::Bounded {
@@ -1062,6 +1197,7 @@ fn record_vc_outcome(
                 steps: alethe.steps,
                 vacuity_checked: true,
                 proof_object_checked: true,
+                origin,
             });
             status
         } else {
@@ -1083,6 +1219,7 @@ fn record_vc_outcome(
                 steps: 1,
                 vacuity_checked: true,
                 proof_object_checked: false,
+                origin,
             });
             status
         }
@@ -1114,7 +1251,23 @@ fn record_vc_outcome(
             counterexample: res.counterexample.clone(),
         });
         ObligationStatus::Failed
-    }
+    };
+    let steps = res.alethe_report.as_ref().map_or(1, |r| r.steps);
+    let obs_origin = if status.is_unproved_or_incomplete() && status != ObligationStatus::Failed {
+        ProofOrigin::Uncovered
+    } else {
+        origin
+    };
+    observed_goals.push(ObservedProofGoal {
+        owner_def: owner_slice.owner_def.clone(),
+        goal_key: goal_key.clone(),
+        contract_fp: owner_slice.contract_fp,
+        result_fp: goal_result_fp(status, status.satisfies_strict(), steps),
+        dependency_slice_fp: owner_slice.dependency_slice_fp,
+        deps: owner_slice.deps.clone(),
+        origin: obs_origin,
+    });
+    status
 }
 
 pub fn verify_module_unified(
@@ -1135,6 +1288,35 @@ pub fn verify_module_unified_spec(
     ledger: &mut TrustLedger,
     auto_proof_lines: &mut usize,
 ) -> Vec<FnSemanticProfile> {
+    let empty_lemmas = BTreeMap::new();
+    let mut stats = ProofReuseStats::default();
+    let mut observed = Vec::new();
+    verify_module_unified_spec_with_cache(
+        verified,
+        spec,
+        opts,
+        &empty_lemmas,
+        ledger,
+        auto_proof_lines,
+        None,
+        &mut stats,
+        &mut observed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_module_unified_spec_with_cache(
+    verified: &VerifiedModule,
+    spec: &SpecModule,
+    opts: &VerifyOptions,
+    lemma_summaries: &BTreeMap<String, LemmaDepSummary>,
+    ledger: &mut TrustLedger,
+    auto_proof_lines: &mut usize,
+    cache: Option<&dyn ProofReuseCache>,
+    reuse_stats: &mut ProofReuseStats,
+    observed_goals: &mut Vec<ObservedProofGoal>,
+) -> Vec<FnSemanticProfile> {
+    let pw = normalize_pointer_width(opts.pointer_width);
     let ir = verified.module();
     let profiles: Vec<FnSemanticProfile> = ir
         .functions
@@ -1143,7 +1325,16 @@ pub fn verify_module_unified_spec(
         .collect();
 
     // 1. Audit `#protocol` declarations for typed name/type resolution & SAT consistency.
-    let _ = audit_protocol_spec_clauses(spec, Some(ir), opts.solver, ledger);
+    let _ = audit_protocol_spec_clauses_with_cache(
+        spec,
+        Some(ir),
+        opts.solver,
+        pw,
+        ledger,
+        cache,
+        reuse_stats,
+        observed_goals,
+    );
 
     // 2. Collect module-wide host-written scopes (both param-named & type-qualified)
     //    and transitively suspending functions.
@@ -1198,7 +1389,7 @@ pub fn verify_module_unified_spec(
             }
         };
         let profile = &profiles[fi];
-        let fn_entry_env = SymEnv::from_function(func, ir);
+        let fn_entry_env = SymEnv::from_function_with_width(func, ir, pw);
         let work = fn_work.entry(fi).or_default();
         work.uses_unsafe_or_ffi = profile.uses_unsafe_or_ffi;
 
@@ -1292,6 +1483,7 @@ pub fn verify_module_unified_spec(
                     steps: 1,
                     vacuity_checked: true,
                     proof_object_checked: true,
+                    origin: ProofOrigin::Fresh,
                 });
             } else {
                 let reason = format!(
@@ -1332,6 +1524,7 @@ pub fn verify_module_unified_spec(
                     steps: 1,
                     vacuity_checked: true,
                     proof_object_checked: true,
+                    origin: ProofOrigin::Fresh,
                 });
             } else {
                 let reason = format!(
@@ -1914,10 +2107,20 @@ pub fn verify_module_unified_spec(
             }
         }
 
+        // Compute exact per-owner dependency slice BEFORE running any SMT checks for `func`.
+        let owner_slice = compute_fn_dependency_slice(
+            func,
+            ir,
+            spec,
+            &work.explicit_stables,
+            lemma_summaries,
+            pw,
+        );
+
         // Build THE ONE shared entry `SymbolicState` (R1 / R4):
         // initializes `SymEnv`, ALL `#spec` `requires` (shared by ordinary + inline + protocol + no_trap!),
         // and ALL active protocol ghost states!
-        let entry_env = SymEnv::from_function(func, ir);
+        let entry_env = SymEnv::from_function_with_width(func, ir, pw);
         let mut param_names = BTreeMap::new();
         for (i, ld) in func
             .body
@@ -1932,6 +2135,7 @@ pub fn verify_module_unified_spec(
         }
         let mut init_st = SymbolicState {
             env: entry_env.clone(),
+            pointer_width: pw,
             facts: Vec::new(),
             proto_ghosts: work
                 .protocols
@@ -2068,7 +2272,23 @@ pub fn verify_module_unified_spec(
                 conclusion: "true".to_owned(),
                 allow_vacuous: false,
             };
-            let req_res = check_vc(&req_vc, opts.solver, false);
+            let req_goal = ProofGoalKey {
+                owner_def: owner_slice.owner_def.clone(),
+                program_point: "entry".to_owned(),
+                obligation_kind: "requires_sat".to_owned(),
+                path_id: "entry".to_owned(),
+                exit_phase: "entry".to_owned(),
+            };
+            let (req_res, _req_origin) = check_vc_with_cache(
+                &req_vc,
+                &req_goal,
+                owner_slice.dependency_slice_fp,
+                pw,
+                opts.solver,
+                false,
+                cache,
+                Some(reuse_stats),
+            );
             if req_res.vacuity == crate::smt::VacuityStatus::Vacuous {
                 let reason = format!(
                     "vacuous `#spec` preconditions (`requires`) on `{}` are unsatisfiable (UNSAT)",
@@ -2133,6 +2353,9 @@ pub fn verify_module_unified_spec(
             ir,
             work,
             opts,
+            owner_slice: &owner_slice,
+            cache,
+            reuse_stats,
             entry_env,
             param_names,
             may_suspend_fns: may_suspend_fns.clone(),
@@ -2156,6 +2379,16 @@ pub fn verify_module_unified_spec(
 
         exec.walk_cfg(0, init_st, 0, None, None);
 
+        let emitted_vcs = std::mem::take(&mut exec.emitted_vcs);
+        let immediate_results = std::mem::take(&mut exec.immediate_results);
+        let exec_failed_expr_obs = std::mem::take(&mut exec.failed_expr_obs);
+        let exec_unsupported_obs = std::mem::take(&mut exec.unsupported_obs);
+        let exec_truncated = exec.truncated;
+        let exec_visited_inline_obs = std::mem::take(&mut exec.visited_inline_obs);
+        let exec_checked_trap_sites = std::mem::take(&mut exec.checked_trap_sites);
+        let exec_failed_trap_sites = std::mem::take(&mut exec.failed_trap_sites);
+        drop(exec);
+
         // 5. Discharge all emitted & immediate VCs and update `TrustLedger` per obligation!
         let mut ob_vc_counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut ob_worst_status: BTreeMap<String, ObligationStatus> = BTreeMap::new();
@@ -2172,30 +2405,56 @@ pub fn verify_module_unified_spec(
         };
 
         let mut seen_immediate_vcs: BTreeSet<String> = BTreeSet::new();
-        for (ob, phase, vc, res) in &exec.immediate_results {
-            if !seen_immediate_vcs.insert(vc.name.clone()) {
+        for imm in &immediate_results {
+            if !seen_immediate_vcs.insert(imm.vc.name.clone()) {
                 continue;
             }
-            let st = record_vc_outcome(opts, &vc.name, phase, vc, res, ledger, auto_proof_lines);
-            merge_status(ob, st);
+            let st = record_vc_outcome(
+                opts,
+                &imm.vc.name,
+                imm.phase,
+                &imm.vc,
+                &imm.res,
+                imm.origin,
+                &imm.goal_key,
+                &owner_slice,
+                ledger,
+                auto_proof_lines,
+                observed_goals,
+            );
+            merge_status(&imm.obligation_key, st);
         }
 
-        for item in &exec.emitted_vcs {
-            let res = check_vc(&item.vc, opts.solver, opts.strict);
+        for item in &emitted_vcs {
+            let (res, origin) = check_vc_with_cache(
+                &item.vc,
+                &item.goal_key,
+                owner_slice.dependency_slice_fp,
+                pw,
+                opts.solver,
+                opts.strict,
+                cache,
+                Some(reuse_stats),
+            );
             let st = record_vc_outcome(
                 opts,
                 &item.vc.name,
                 item.phase,
                 &item.vc,
                 &res,
+                origin,
+                &item.goal_key,
+                &owner_slice,
                 ledger,
                 auto_proof_lines,
+                observed_goals,
             );
             merge_status(&item.obligation_key, st);
         }
 
         // Record Typed Logic IR name/type errors as `Failed` (NEVER `Unsupported` or `Proved`!).
-        for (ob, reason) in &exec.failed_expr_obs {
+        let _ = &exec_visited_inline_obs;
+        for (ob, reason) in &exec_failed_expr_obs {
             ledger.record_obligation(
                 ob.clone(),
                 "typed-logic-ir",
@@ -2213,8 +2472,8 @@ pub fn verify_module_unified_spec(
         }
 
         // Record genuinely unsupported constructs cleanly (fail-closed!).
-        for (ob, reason) in &exec.unsupported_obs {
-            if exec.failed_expr_obs.contains_key(ob) {
+        for (ob, reason) in &exec_unsupported_obs {
+            if exec_failed_expr_obs.contains_key(ob) {
                 continue;
             }
             ledger.record_obligation(
@@ -2236,10 +2495,10 @@ pub fn verify_module_unified_spec(
         // Summarize every ordinary `ensures` obligation!
         if !work.uses_unsafe_or_ffi {
             for (ob, _) in &work.ensures {
-                if exec.failed_expr_obs.contains_key(ob) || exec.unsupported_obs.contains_key(ob) {
+                if exec_failed_expr_obs.contains_key(ob) || exec_unsupported_obs.contains_key(ob) {
                     continue;
                 }
-                if exec.truncated {
+                if exec_truncated {
                     ledger.record_obligation(
                         ob.clone(),
                         opts.level.as_str(),
@@ -2271,10 +2530,10 @@ pub fn verify_module_unified_spec(
         // Summarize every `#protocol` `satisfies` obligation!
         for pb in &work.protocols {
             let ob = &pb.sat_obligation;
-            if exec.failed_expr_obs.contains_key(ob) || exec.unsupported_obs.contains_key(ob) {
+            if exec_failed_expr_obs.contains_key(ob) || exec_unsupported_obs.contains_key(ob) {
                 continue;
             }
-            if exec.truncated {
+            if exec_truncated {
                 ledger.record_obligation(
                     ob.clone(),
                     "async-protocol",
@@ -2313,10 +2572,10 @@ pub fn verify_module_unified_spec(
 
         // Summarize every `#spec` `ensures_cancel` obligation!
         for (ob, _) in &work.ensures_cancel {
-            if exec.failed_expr_obs.contains_key(ob) || exec.unsupported_obs.contains_key(ob) {
+            if exec_failed_expr_obs.contains_key(ob) || exec_unsupported_obs.contains_key(ob) {
                 continue;
             }
-            if exec.truncated {
+            if exec_truncated {
                 ledger.record_obligation(
                     ob.clone(),
                     "async-protocol",
@@ -2352,7 +2611,7 @@ pub fn verify_module_unified_spec(
 
         // Summarize every anchored inline `#assert` / `#invariant` / `#proof` obligation!
         for ob in &expected_inline_obs {
-            if exec.failed_expr_obs.contains_key(ob) || exec.unsupported_obs.contains_key(ob) {
+            if exec_failed_expr_obs.contains_key(ob) || exec_unsupported_obs.contains_key(ob) {
                 continue;
             }
             if let Some(&st) = ob_worst_status.get(ob) {
@@ -2364,7 +2623,7 @@ pub fn verify_module_unified_spec(
                     format!("verified {count} program-point VC(s) in `{}`", func.name),
                     None,
                 );
-            } else if exec.truncated {
+            } else if exec_truncated {
                 ledger.record_obligation(
                     ob.clone(),
                     "inline-stmt",
@@ -2388,7 +2647,7 @@ pub fn verify_module_unified_spec(
 
         // Summarize `no_trap` obligations!
         for ob in &work.no_trap_obs {
-            if !exec.truncated && exec.failed_trap_sites.is_empty() {
+            if !exec_truncated && exec_failed_trap_sites.is_empty() {
                 let st = if opts.level == VerificationLevel::Bounded {
                     ObligationStatus::BoundedOnly
                 } else if opts.strict {
@@ -2402,7 +2661,7 @@ pub fn verify_module_unified_spec(
                     st,
                     format!(
                         "all {} checked arithmetic site(s) in `{}` verified trap-free",
-                        exec.checked_trap_sites.len(),
+                        exec_checked_trap_sites.len(),
                         func.name
                     ),
                 );

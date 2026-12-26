@@ -458,6 +458,13 @@ impl<'a> UnifiedExecutor<'a> {
         concl: String,
         allow_vacuous: bool,
     ) {
+        let goal_key = ProofGoalKey {
+            owner_def: self.func.name.clone(),
+            program_point: vc_label.to_owned(),
+            obligation_kind: ob_key.to_owned(),
+            path_id: format!("vc_{}", self.vc_counter),
+            exit_phase: st.phase.as_str().to_owned(),
+        };
         let vc = self.make_vc(
             format!("{}::{vc_label}", self.func.name),
             st,
@@ -469,6 +476,7 @@ impl<'a> UnifiedExecutor<'a> {
             obligation_key: ob_key.to_owned(),
             phase,
             vc,
+            goal_key,
         });
     }
 
@@ -643,7 +651,8 @@ impl<'a> UnifiedExecutor<'a> {
                 let l_smt = st.env.operand_smt(lhs);
                 let r_smt = st.env.operand_smt(rhs);
                 let is_signed = int_ty.is_none_or(IntTy::signed);
-                let width = int_ty.map_or(64, |t| t.bits(64));
+                let pw = normalize_pointer_width(st.pointer_width);
+                let width = int_ty.map_or(pw, |t| t.bits(pw));
                 let expr = match op {
                     BinOp::Add => format!(
                         "(and (<= {min_b} (+ {l_smt} {r_smt})) (<= (+ {l_smt} {r_smt}) {max_b}))"
@@ -692,12 +701,25 @@ impl<'a> UnifiedExecutor<'a> {
         };
         let ob = format!("no_trap::{}::bb{bi}_i{ii}_{tag}", self.func.name);
         let vc = self.make_vc(ob.clone(), st, &[], obligation_expr, true);
-        let res = check_vc(&vc, self.opts.solver, self.opts.strict);
+        let (res, origin, goal_key) = self.check_vc_cached(
+            &vc,
+            format!("bb{bi}::i{ii}"),
+            format!("no_trap::{tag}"),
+            ob.clone(),
+            st.phase,
+        );
         if !res.is_proved(self.opts.strict) {
             self.failed_trap_sites.insert((bi, ii));
         }
         self.checked_trap_sites.insert((bi, ii));
-        self.immediate_results.push((ob, "no-trap-arith", vc, res));
+        self.immediate_results.push(ImmediateVcResult {
+            obligation_key: ob,
+            phase: "no-trap-arith",
+            vc,
+            res,
+            origin,
+            goal_key,
+        });
     }
 
     /// Runs cleanup CFG paths on a cancel edge with `is_cancelled() == true`, updating live

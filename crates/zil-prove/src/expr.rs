@@ -50,19 +50,32 @@ pub enum IntWidth {
 }
 
 impl IntWidth {
-    pub fn range_guard(self, smt_var: &str) -> Option<String> {
-        let (lo, hi) = match self {
-            IntWidth::U8 => ("0", "255"),
-            IntWidth::I8 => ("(- 128)", "127"),
-            IntWidth::U16 => ("0", "65535"),
-            IntWidth::I16 => ("(- 32768)", "32767"),
-            IntWidth::U32 => ("0", "4294967295"),
-            IntWidth::I32 => ("(- 2147483648)", "2147483647"),
-            IntWidth::U64 | IntWidth::Usize => ("0", "18446744073709551615"),
-            IntWidth::I64 | IntWidth::Isize => ("(- 9223372036854775808)", "9223372036854775807"),
+    pub fn range_guard_for_width(self, smt_var: &str, pointer_width: u32) -> Option<String> {
+        let pw = crate::reuse::normalize_pointer_width(pointer_width);
+        let (lo, hi): (String, String) = match self {
+            IntWidth::U8 => ("0".to_owned(), "255".to_owned()),
+            IntWidth::I8 => ("(- 128)".to_owned(), "127".to_owned()),
+            IntWidth::U16 => ("0".to_owned(), "65535".to_owned()),
+            IntWidth::I16 => ("(- 32768)".to_owned(), "32767".to_owned()),
+            IntWidth::U32 => ("0".to_owned(), "4294967295".to_owned()),
+            IntWidth::I32 => ("(- 2147483648)".to_owned(), "2147483647".to_owned()),
+            IntWidth::U64 => ("0".to_owned(), "18446744073709551615".to_owned()),
+            IntWidth::I64 => (
+                "(- 9223372036854775808)".to_owned(),
+                "9223372036854775807".to_owned(),
+            ),
+            IntWidth::Usize => ("0".to_owned(), ((1u128 << pw) - 1).to_string()),
+            IntWidth::Isize => {
+                let half = 1u128 << (pw - 1);
+                (format!("(- {half})"), (half - 1).to_string())
+            }
             IntWidth::MathInt => return None,
         };
         Some(format!("(and (<= {lo} {smt_var}) (<= {smt_var} {hi}))"))
+    }
+
+    pub fn range_guard(self, smt_var: &str) -> Option<String> {
+        self.range_guard_for_width(smt_var, 64)
     }
 }
 
@@ -90,11 +103,15 @@ impl LogicTy {
         }
     }
 
-    pub fn range_guard(&self, smt_var: &str) -> Option<String> {
+    pub fn range_guard_for_width(&self, smt_var: &str, pointer_width: u32) -> Option<String> {
         match self {
-            LogicTy::Int(w) => w.range_guard(smt_var),
+            LogicTy::Int(w) => w.range_guard_for_width(smt_var, pointer_width),
             _ => None,
         }
+    }
+
+    pub fn range_guard(&self, smt_var: &str) -> Option<String> {
+        self.range_guard_for_width(smt_var, 64)
     }
 
     fn is_bool_compat(&self) -> bool {
@@ -223,6 +240,11 @@ impl LogicExpr {
 
     /// Emits a sound, capture-free SMT-LIB2 string from a fully resolved & type-checked `LogicExpr`.
     pub fn emit_smt(&self) -> String {
+        self.emit_smt_for_width(64)
+    }
+
+    /// Emits a sound, capture-free SMT-LIB2 string parameterized by target `pointer_width`.
+    pub fn emit_smt_for_width(&self, pointer_width: u32) -> String {
         match self {
             LogicExpr::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
             LogicExpr::Int(v) => {
@@ -238,26 +260,26 @@ impl LogicExpr {
                 if xs.is_empty() {
                     "(as seq.empty (Seq Int))".to_owned()
                 } else if xs.len() == 1 {
-                    format!("(seq.unit {})", xs[0].emit_smt())
+                    format!("(seq.unit {})", xs[0].emit_smt_for_width(pointer_width))
                 } else {
                     let parts: Vec<String> = xs
                         .iter()
-                        .map(|x| format!("(seq.unit {})", x.emit_smt()))
+                        .map(|x| format!("(seq.unit {})", x.emit_smt_for_width(pointer_width)))
                         .collect();
                     format!("(seq.++ {})", parts.join(" "))
                 }
             }
             LogicExpr::BoundVar { sym, .. } | LogicExpr::Term { smt: sym, .. } => sym.clone(),
             LogicExpr::Unary { op, expr, .. } => {
-                let inner = expr.emit_smt();
+                let inner = expr.emit_smt_for_width(pointer_width);
                 match op {
                     FormalUnOp::Not => format!("(not {inner})"),
                     FormalUnOp::Neg => format!("(- {inner})"),
                 }
             }
             LogicExpr::Binary { op, lhs, rhs, .. } => {
-                let l = lhs.emit_smt();
-                let r = rhs.emit_smt();
+                let l = lhs.emit_smt_for_width(pointer_width);
+                let r = rhs.emit_smt_for_width(pointer_width);
                 match op {
                     FormalBinOp::Add => format!("(+ {l} {r})"),
                     FormalBinOp::Sub => format!("(- {l} {r})"),
@@ -283,9 +305,9 @@ impl LogicExpr {
                 ..
             } => format!(
                 "(ite {} {} {})",
-                cond.emit_smt(),
-                then_br.emit_smt(),
-                else_br.emit_smt()
+                cond.emit_smt_for_width(pointer_width),
+                then_br.emit_smt_for_width(pointer_width),
+                else_br.emit_smt_for_width(pointer_width)
             ),
             LogicExpr::Quant {
                 kind,
@@ -298,8 +320,8 @@ impl LogicExpr {
                     FormalQuant::Exists => "exists",
                 };
                 let sort = var_ty.smt_sort();
-                let b = body.emit_smt();
-                if let Some(guard) = var_ty.range_guard(var_sym) {
+                let b = body.emit_smt_for_width(pointer_width);
+                if let Some(guard) = var_ty.range_guard_for_width(var_sym, pointer_width) {
                     let guarded = match kind {
                         FormalQuant::Forall => format!("(=> {guard} {b})"),
                         FormalQuant::Exists => format!("(and {guard} {b})"),
@@ -309,18 +331,26 @@ impl LogicExpr {
                     format!("({q} (({var_sym} {sort})) {b})")
                 }
             }
-            LogicExpr::SeqLen(e) => format!("(seq.len {})", e.emit_smt()),
+            LogicExpr::SeqLen(e) => format!("(seq.len {})", e.emit_smt_for_width(pointer_width)),
             LogicExpr::SeqPrefixOf(a, b) => {
-                format!("(seq.prefixof {} {})", a.emit_smt(), b.emit_smt())
+                format!(
+                    "(seq.prefixof {} {})",
+                    a.emit_smt_for_width(pointer_width),
+                    b.emit_smt_for_width(pointer_width)
+                )
             }
             LogicExpr::SeqIndex(base, idx) => {
-                format!("(seq.nth {} {})", base.emit_smt(), idx.emit_smt())
+                format!(
+                    "(seq.nth {} {})",
+                    base.emit_smt_for_width(pointer_width),
+                    idx.emit_smt_for_width(pointer_width)
+                )
             }
             LogicExpr::SeqSlice { base, start, end } => {
-                let b = base.emit_smt();
-                let s = start.emit_smt();
+                let b = base.emit_smt_for_width(pointer_width);
+                let s = start.emit_smt_for_width(pointer_width);
                 let len = match end {
-                    Some(e) => format!("(- {} {s})", e.emit_smt()),
+                    Some(e) => format!("(- {} {s})", e.emit_smt_for_width(pointer_width)),
                     None => format!("(- (seq.len {b}) {s})"),
                 };
                 format!("(seq.extract {b} {s} {len})")
@@ -476,12 +506,18 @@ pub fn smt_sort_for_formal_ty(ty: &str) -> &'static str {
         .unwrap_or("Int")
 }
 
+/// Returns the exact SMT-LIB range predicate for a machine integer type name (`u8`..`isize`)
+/// at the requested `pointer_width` (32 or 64).
+pub fn int_type_range_guard_for_width(ty: &str, var: &str, pointer_width: u32) -> Option<String> {
+    resolve_formal_ty(ty, None)
+        .ok()
+        .and_then(|lt| lt.range_guard_for_width(var, pointer_width))
+}
+
 /// Returns the exact SMT-LIB range predicate for a machine integer type name (`u8`..`isize`).
 /// Unbounded mathematical `int`/`Int`, `bool`, and `Seq<...>` return `None`.
 pub fn int_type_range_guard(ty: &str, var: &str) -> Option<String> {
-    resolve_formal_ty(ty, None)
-        .ok()
-        .and_then(|lt| lt.range_guard(var))
+    int_type_range_guard_for_width(ty, var, 64)
 }
 
 pub fn sanitize_smt_ident(s: &str) -> String {
@@ -769,7 +805,7 @@ impl<'a> FormalEvalCtx<'a> {
     /// Lowers `expr` into the Typed Logic IR ([`LogicExpr`]) and emits capture-free SMT-LIB.
     pub fn lower_and_emit(&mut self, expr: &FormalExpr) -> Result<String, ExprError> {
         let logic = self.lower_inner(expr, false)?;
-        Ok(logic.emit_smt())
+        Ok(logic.emit_smt_for_width(self.cur.pointer_width))
     }
 
     pub fn eval(&mut self, expr: &FormalExpr) -> Result<String, String> {
@@ -1427,7 +1463,18 @@ fn formal_field_path(e: &FormalExpr) -> Option<String> {
 /// `unsafe_drop.rs`). Enforces strict type resolution (`resolve_formal_ty`), capture-avoiding
 /// quantifier binders (`__qvar_N_x`), and machine integer range guards.
 pub fn eval_standalone_formal_expr(expr: &FormalExpr) -> Result<String, String> {
-    let empty_env = SymEnv::default();
+    eval_standalone_formal_expr_for_width(expr, 64)
+}
+
+/// Standalone fail-closed SMT expression encoder parameterized by target `pointer_width`.
+pub fn eval_standalone_formal_expr_for_width(
+    expr: &FormalExpr,
+    pointer_width: u32,
+) -> Result<String, String> {
+    let empty_env = SymEnv {
+        pointer_width: crate::reuse::normalize_pointer_width(pointer_width),
+        ..SymEnv::default()
+    };
     let empty_extra = BTreeMap::new();
     let mut declared = BTreeMap::new();
     let mut ctx = FormalEvalCtx {
@@ -1456,7 +1503,7 @@ pub(crate) fn inline_pure_method_on_receiver(
     arg_smts: &[String],
     out_declared: &mut BTreeMap<String, String>,
 ) -> Option<String> {
-    let mut cenv = SymEnv::from_function(callee_fn, ir);
+    let mut cenv = SymEnv::from_function_with_width(callee_fn, ir, caller_env.pointer_width);
     // Map `self` (Local(0)) fields in `callee_fn` directly to `caller_env`'s live field values!
     for ((loc, fname), &caller_fi) in &caller_env.adt_field_names {
         if *loc == receiver_root
@@ -1488,7 +1535,18 @@ pub(crate) fn inline_pure_fn_with_args(
     elem_param_prefix: Option<&str>,
     out_declared: &mut BTreeMap<String, String>,
 ) -> Option<String> {
-    let mut cenv = SymEnv::from_function(callee_fn, ir);
+    inline_pure_fn_with_args_for_width(ir, callee_fn, arg_smts, elem_param_prefix, 64, out_declared)
+}
+
+pub(crate) fn inline_pure_fn_with_args_for_width(
+    ir: &IrModule,
+    callee_fn: &Function,
+    arg_smts: &[String],
+    elem_param_prefix: Option<&str>,
+    pointer_width: u32,
+    out_declared: &mut BTreeMap<String, String>,
+) -> Option<String> {
+    let mut cenv = SymEnv::from_function_with_width(callee_fn, ir, pointer_width);
     if let Some(prefix) = elem_param_prefix
         && let Some(ld0) = callee_fn.body.locals.first()
         && let Some(adt_id) = peel_adt_id(&ir.tys, ld0.ty)
