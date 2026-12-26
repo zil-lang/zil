@@ -1,6 +1,7 @@
 use lsp_types::Uri;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zil_base::ResultCategory;
 use zil_driver::CancellationToken;
@@ -21,7 +22,7 @@ pub struct Buffer {
 pub struct Scheduler {
     pub workspace: Workspace,
     pub buffers: BTreeMap<String, Buffer>,
-    pub entries: Option<BTreeSet<String>>,
+    pub entries: Option<Arc<BTreeSet<String>>>,
     verify_at: Option<Instant>,
     last_entry: Option<String>,
     active: Option<CancellationToken>,
@@ -189,7 +190,7 @@ mod tests {
     #[test]
     fn configured_entries_are_due_once_per_revision_while_buffers_are_open() {
         let mut s = Scheduler {
-            entries: Some(BTreeSet::from(["a".into(), "b".into()])),
+            entries: Some(Arc::new(BTreeSet::from(["a".into(), "b".into()]))),
             ..Scheduler::default()
         };
         let mut session = EditorSession::new();

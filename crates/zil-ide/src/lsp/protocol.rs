@@ -11,6 +11,10 @@ use std::{io, path::Path, sync::Arc};
 use zil_driver::{CompileOptions, ProjectManifest};
 use zil_ide::{DiskChange, Edit, EditorDiagnostic, Outcome, Position as Point};
 
+#[cfg(test)]
+#[path = "navigation.rs"]
+pub mod navigation;
+
 pub type SendMessage<'a> = dyn FnMut(Message) -> io::Result<()> + 'a;
 
 fn decoded_path(uri: &Uri) -> Result<String, String> {
@@ -210,10 +214,12 @@ impl Client {
                 .join("\n")
         })?;
         self.scheduler.entries.get_or_insert_with(|| {
-            std::iter::once(&project.entry)
-                .chain(&project.tests)
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect()
+            Arc::new(
+                std::iter::once(&project.entry)
+                    .chain(&project.tests)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+            )
         });
         options.project = Some(Arc::new(project));
         self.scheduler.workspace.configure(options);
@@ -227,7 +233,9 @@ impl Client {
             if uris.is_empty() {
                 return Err("expected at least one ZIL entry URI".into());
             }
-            self.scheduler.entries = Some(uris.iter().map(file_path).collect::<Result<_, _>>()?);
+            self.scheduler.entries = Some(Arc::new(
+                uris.iter().map(file_path).collect::<Result<_, _>>()?,
+            ));
         }
         Ok(())
     }
@@ -452,8 +460,3 @@ mod tests {
         );
     }
 }
-
-// Enable dispatch only once the compiler query interface is available.
-#[cfg(test)]
-#[path = "navigation.rs"]
-mod navigation;

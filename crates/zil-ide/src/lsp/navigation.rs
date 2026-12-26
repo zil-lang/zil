@@ -2,30 +2,45 @@ use super::{Client, disk_uri, point, range};
 use lsp_server::{ErrorCode, Request, RequestId, Response};
 use lsp_types::{Location, Range, TextDocumentPositionParams};
 use serde_json::json;
-use std::{collections::BTreeMap, sync::Arc};
-use zil_driver::{CancellationToken, SourceIdentity};
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::Arc;
+use zil_driver::{CancellationToken, CompileOptions};
 use zil_ide::{Document, ProjectSnapshot};
 
 #[derive(PartialEq, Debug)]
-enum Kind {
+pub enum Kind {
     Definition,
     Hover,
 }
 
-struct Query {
+pub struct Query {
     id: RequestId,
-    kind: Kind,
-    path: String,
-    offset: usize,
-    input: ProjectSnapshot,
-    cancel: CancellationToken,
+    pub kind: Kind,
+    pub path: String,
+    pub offset: usize,
+    pub input: ProjectSnapshot,
+    pub config: Arc<CompileOptions>,
+    pub entries: Option<Arc<BTreeSet<String>>>,
+    pub cancel: CancellationToken,
 }
 
+#[derive(PartialEq, Debug)]
+pub enum Hit {
+    Definition { path: String, range: Range },
+    Hover { label: String, range: Range },
+}
+
+pub type Answer = Result<Option<Hit>, ErrorCode>;
+
 #[derive(Default)]
-struct Pending(BTreeMap<RequestId, Arc<Query>>);
+pub struct Pending(VecDeque<Arc<Query>>);
 
 impl Pending {
-    fn start(&mut self, client: &Client, req: Request) -> Result<Arc<Query>, Response> {
+    pub fn front(&self) -> Option<&Arc<Query>> {
+        self.0.front()
+    }
+
+    pub fn start(&mut self, client: &Client, req: Request) -> Result<Arc<Query>, Response> {
         let error =
             |code: ErrorCode, msg: &str| Response::new_err(req.id.clone(), code as i32, msg.into());
         let kind = match req.method.as_str() {
@@ -35,16 +50,26 @@ impl Pending {
         };
         let params: TextDocumentPositionParams = serde_json::from_value(req.params)
             .map_err(|_| error(ErrorCode::InvalidParams, "invalid document position"))?;
-        let path = super::file_path(&params.text_document.uri)
-            .map_err(|e| error(ErrorCode::InvalidParams, &e))?;
+        let uri = params.text_document.uri;
+        // Keep cursor motion off the filesystem, including URI aliases bound at didOpen.
         let ws = &client.scheduler.workspace;
+        let mut path =
+            super::decoded_path(&uri).map_err(|e| error(ErrorCode::InvalidParams, &e))?;
+        if !client.scheduler.buffers.contains_key(&path)
+            && let Some((bound, _)) = client.scheduler.buffers.iter().find(|(_, b)| b.uri == uri)
+        {
+            path = bound.clone();
+        }
         let offset = ws
             .snapshot(&path)
             .ok()
             .and_then(|d| d.offset_lsp(point(params.position)))
             .ok_or_else(|| error(ErrorCode::InvalidParams, "invalid cursor"))?;
-        if self.0.contains_key(&req.id) {
+        if self.0.iter().any(|q| q.id == req.id) {
             return Err(error(ErrorCode::InvalidRequest, "request ID in use"));
+        }
+        if self.0.len() >= 128 {
+            return Err(error(ErrorCode::RequestFailed, "navigation queue full"));
         }
         let q = Arc::new(Query {
             id: req.id,
@@ -52,26 +77,18 @@ impl Pending {
             path,
             offset,
             input: ws.project_snapshot(),
+            config: ws.configuration(),
+            entries: client.scheduler.entries.clone(),
             cancel: CancellationToken::new(),
         });
-        self.0.insert(q.id.clone(), q.clone());
+        self.0.push_back(q.clone());
         Ok(q)
     }
 
-    fn changed(&self, client: &Client) {
-        for q in self.0.values() {
-            if q.input.revision() != client.scheduler.workspace.revision() {
-                q.cancel.cancel();
-            }
-        }
-    }
-
-    fn cancel(&mut self, note: lsp_server::Notification) -> Option<Response> {
-        if note.method != "$/cancelRequest" {
-            return None;
-        }
+    pub fn cancel(&mut self, note: lsp_server::Notification) -> Option<Response> {
         let id: RequestId = serde_json::from_value(note.params.get("id")?.clone()).ok()?;
-        self.0.remove(&id)?.cancel.cancel();
+        let index = self.0.iter().position(|q| q.id == id)?;
+        self.0.remove(index)?.cancel.cancel();
         Some(Response::new_err(
             id,
             ErrorCode::RequestCanceled as i32,
@@ -79,72 +96,71 @@ impl Pending {
         ))
     }
 
-    fn finish(
+    pub fn clear(
         &mut self,
-        client: &Client,
-        q: &Arc<Query>,
-        render: impl FnOnce() -> Option<serde_json::Value>,
-    ) -> Option<Response> {
+        reason: ErrorCode,
+        send: &mut super::SendMessage,
+    ) -> std::io::Result<()> {
+        for q in self.0.drain(..) {
+            q.cancel.cancel();
+            send(
+                Response::new_err(q.id.clone(), reason as i32, "navigation superseded".into())
+                    .into(),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(&mut self, client: &Client, q: &Arc<Query>, answer: Answer) -> Option<Response> {
         // A cancelled request can return after the client has reused its ID.
-        if !Arc::ptr_eq(self.0.get(&q.id)?, q) {
+        if !Arc::ptr_eq(self.front()?, q) {
             return None;
         }
-        self.0.remove(&q.id);
+        self.0.pop_front();
         let id = q.id.clone();
-        Some(
-            if q.input.revision() != client.scheduler.workspace.revision() {
-                Response::new_err(
-                    id,
-                    ErrorCode::ContentModified as i32,
-                    "workspace changed".into(),
-                )
-            } else if q.cancel.is_cancelled() {
-                Response::new_err(
-                    id,
-                    ErrorCode::RequestCanceled as i32,
-                    "request cancelled".into(),
-                )
-            } else {
-                Response::new_ok(id, render())
-            },
-        )
+        let ws = &client.scheduler.workspace;
+        if q.input.revision() != ws.revision() || !Arc::ptr_eq(&q.config, &ws.configuration()) {
+            return Some(Response::new_err(
+                id,
+                ErrorCode::ContentModified as i32,
+                "workspace changed".into(),
+            ));
+        }
+        if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
+            return Some(Response::new_err(
+                id,
+                ErrorCode::RequestCanceled as i32,
+                "request cancelled".into(),
+            ));
+        }
+        Some(match answer {
+            Err(code) => Response::new_err(id, code as i32, "navigation unavailable".into()),
+            Ok(None) => Response::new_ok(id, ()),
+            Ok(Some(Hit::Definition { path, range })) => {
+                let uri = client
+                    .scheduler
+                    .buffers
+                    .get(&path)
+                    .map(|b| b.uri.clone())
+                    .or_else(|| disk_uri(&path));
+                Response::new_ok(id, uri.map(|uri| Location::new(uri, range)))
+            }
+            Ok(Some(Hit::Hover { label, range })) => Response::new_ok(
+                id,
+                json!({
+                    "contents":{"kind":"plaintext","value":label},"range":range
+                }),
+            ),
+        })
     }
 }
 
-fn selection(doc: &Document, bytes: std::ops::Range<usize>) -> Option<Range> {
+pub fn selection(doc: &Document, bytes: std::ops::Range<usize>) -> Option<Range> {
     (bytes.start <= bytes.end).then_some(())?;
     Some(range(
         &(doc.position(bytes.start)?..doc.position(bytes.end)?),
     ))
 }
-
-impl Query {
-    fn definition(
-        &self,
-        client: &Client,
-        source: &SourceIdentity,
-        bytes: std::ops::Range<usize>,
-    ) -> Option<Location> {
-        let doc = self.input.source_document(source)?;
-        let uri = client
-            .scheduler
-            .buffers
-            .get(&source.display_path)
-            .map(|b| b.uri.clone())
-            .or_else(|| disk_uri(&source.display_path))?;
-        Some(Location::new(uri, selection(&doc, bytes)?))
-    }
-
-    fn hover(&self, bytes: std::ops::Range<usize>, display: &str) -> Option<serde_json::Value> {
-        let zil_ide::FileInput::Buffer(doc) = self.input.input(&self.path) else {
-            return None;
-        };
-        Some(
-            json!({"contents":{"kind":"plaintext","value":display}, "range":selection(doc, bytes)?}),
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,7 +213,13 @@ mod tests {
         assert_eq!(q.kind, Kind::Definition);
         assert_eq!(q.offset, byte);
         let start = model.find("read").unwrap();
-        let loc = q.definition(&c, src, start..start + 4).unwrap();
+        let doc = q.input.source_document(src).unwrap();
+        let target = Hit::Definition {
+            path: src.display_path.clone(),
+            range: selection(&doc, start..start + 4).unwrap(),
+        };
+        let reply = pending.finish(&c, &q, Ok(Some(target))).unwrap();
+        let loc: Location = serde_json::from_value(reply.response_result.unwrap()).unwrap();
         assert_eq!(
             super::super::file_path(&loc.uri).unwrap(),
             dep.to_str().unwrap()
@@ -206,20 +228,24 @@ mod tests {
             (loc.range.start.character, loc.range.end.character),
             (15, 19)
         );
-        assert!(q.definition(&c, src, 3..5).is_none());
-        assert!(
-            pending
-                .finish(&c, &q, || Some(json!(loc)))
-                .unwrap()
-                .response_result
-                .is_ok()
-        );
+        assert!(selection(&doc, 3..5).is_none());
         let q = pending
             .start(&c, request(2, "hover", &uri, 1, col))
             .unwrap();
         assert_eq!(q.kind, Kind::Hover);
         let value = pending
-            .finish(&c, &q, || q.hover(byte..byte + 4, "T<&>"))
+            .finish(
+                &c,
+                &q,
+                Ok(Some(Hit::Hover {
+                    label: "T<&>".into(),
+                    range: selection(
+                        &c.scheduler.workspace.snapshot(path).unwrap(),
+                        byte..byte + 4,
+                    )
+                    .unwrap(),
+                })),
+            )
             .unwrap()
             .response_result
             .unwrap();
@@ -230,6 +256,50 @@ mod tests {
         assert_eq!(value["range"]["start"]["character"], col);
         assert_eq!(value["range"]["end"]["character"], col + 4);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn queued_queries_share_entry_configuration_and_expire_together() {
+        let mut c = Client::default();
+        let uri = "file:///C:/work/main.zil".parse().unwrap();
+        let path = super::super::file_path(&uri).unwrap();
+        c.scheduler
+            .workspace
+            .open(&path, 1, "fn main() -> i32 { 1 }")
+            .unwrap();
+        c.scheduler.entries = Some(Arc::new(BTreeSet::from([path.clone()])));
+        let mut pending = Pending::default();
+        let mut queued = vec![];
+        for id in [2, 3] {
+            let q = pending.start(&c, request(id, "hover", &uri, 0, 4)).unwrap();
+            assert_eq!(q.path, path);
+            assert!(Arc::ptr_eq(
+                q.entries.as_ref().unwrap(),
+                c.scheduler.entries.as_ref().unwrap()
+            ));
+            assert!(Arc::ptr_eq(
+                &q.config,
+                &c.scheduler.workspace.configuration()
+            ));
+            queued.push(q);
+        }
+        c.scheduler.workspace.configure(CompileOptions::default());
+        let mut sent = vec![];
+        pending
+            .clear(ErrorCode::ContentModified, &mut |m| {
+                let lsp_server::Message::Response(r) = m else {
+                    panic!("expected response")
+                };
+                assert_eq!(r.response_result.unwrap_err().code, -32801);
+                sent.push(r.id);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(sent, [2.into(), 3.into()]);
+        for q in queued {
+            assert!(q.cancel.is_cancelled());
+            assert!(pending.finish(&c, &q, Ok(None)).is_none());
+        }
     }
 
     #[test]
@@ -268,9 +338,9 @@ mod tests {
         );
         assert!(old.cancel.is_cancelled());
         let new = start(&mut p, &c);
-        assert!(p.finish(&c, &old, || panic!()).is_none());
+        assert!(p.finish(&c, &old, Ok(None)).is_none());
         assert_eq!(
-            p.finish(&c, &new, || None)
+            p.finish(&c, &new, Ok(None))
                 .unwrap()
                 .response_result
                 .unwrap(),
@@ -285,10 +355,9 @@ mod tests {
             } else {
                 ws.files_changed(&[("model.zil".into(), DiskChange::Present)]);
             }
-            p.changed(&c);
-            assert!(q.cancel.is_cancelled());
+
             assert_eq!(
-                p.finish(&c, &q, || panic!())
+                p.finish(&c, &q, Ok(None))
                     .unwrap()
                     .response_result
                     .unwrap_err()
