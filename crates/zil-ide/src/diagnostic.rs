@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 use zil_base::{Diagnostic, FileId, ModuleId, SourceUnit, Span};
-use zil_driver::{CompileOptions, CompileReport, DiagnosticReport, SourceOrigin, Stage};
+use zil_driver::{
+    CompileOptions, CompileReport, DiagnosticReport, SourceIdentity, SourceOrigin, Stage,
+};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum CheckKind {
@@ -79,6 +81,23 @@ enum Report {
     Project(DiagnosticReport),
 }
 
+impl ProjectSnapshot {
+    /// Bind a compiler source without reopening the file.
+    pub fn source_document(&self, src: &SourceIdentity) -> Option<Arc<Document>> {
+        match (src.origin, self.input(&src.display_path)) {
+            (SourceOrigin::Overlay, crate::FileInput::Buffer(doc))
+                if Some(doc.version()) == src.version && doc.text() == &*src.text =>
+            {
+                self.document(&src.display_path).cloned()
+            }
+            (SourceOrigin::Disk, crate::FileInput::Disk) => {
+                Some(Arc::new(Document::new(0, 0, src.text.to_string())))
+            }
+            _ => None,
+        }
+    }
+}
+
 impl DocumentReport {
     // Bind only bytes supplied to this compilation. A matching open path alone proves nothing.
     pub(crate) fn from_inputs<'a>(
@@ -113,20 +132,8 @@ impl DocumentReport {
                 {
                     continue;
                 }
-                let doc = match src.origin {
-                    SourceOrigin::Overlay => {
-                        let Some(doc) = snapshot.document(&src.display_path) else {
-                            continue;
-                        };
-                        if Some(doc.version()) != src.version || doc.text() != &*src.text {
-                            continue;
-                        }
-                        doc.clone()
-                    }
-                    SourceOrigin::Disk if snapshot.document(&src.display_path).is_none() => {
-                        Arc::new(Document::new(0, 0, src.text.to_string()))
-                    }
-                    _ => continue,
+                let Some(doc) = snapshot.source_document(src) else {
+                    continue;
                 };
                 inputs.insert(span.file, doc);
             }

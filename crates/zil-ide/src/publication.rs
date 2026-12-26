@@ -276,6 +276,11 @@ impl Publisher {
 }
 
 impl Workspace {
+    /// Shared by diagnostics and read-only editor queries for this revision.
+    pub fn configuration(&self) -> Arc<CompileOptions> {
+        self.publisher.config.clone()
+    }
+
     /// Replacing the immutable configuration also invalidates all in-flight results.
     pub fn configure(&mut self, options: CompileOptions) {
         self.publisher.config = Arc::new(options);

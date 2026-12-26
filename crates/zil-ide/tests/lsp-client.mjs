@@ -16,7 +16,7 @@ export async function withServer(exe, initialFiles, run, entries = []) {
     for (const [file, text] of Object.entries(files))
       assert.deepEqual(readFileSync(path(file)), Buffer.from(text), file)
   }
-  const jobs = [], published = [], logs = [], replies = new Map()
+  const jobs = [], queries = [], published = [], logs = [], replies = new Map()
   let id = 0, stderr = '', buffer = Buffer.alloc(0), child, closed, failure
   const guard = f => data => {
     try { f(data) } catch (e) { failure ??= e }
@@ -36,11 +36,13 @@ export async function withServer(exe, initialFiles, run, entries = []) {
       await delay(2)
     }
   }
-  const request = (method, params = null) => {
+  const startRequest = (method, params = null) => {
     const key = ++id
     send({id: key, method, params})
-    return wait(() => replies.get(key), method)
+    return {reply: wait(() => replies.get(key), method),
+      cancel: () => send({method: '$/cancelRequest', params: {id: key}})}
   }
+  const request = (method, params) => startRequest(method, params).reply
   const barrier = async () => assert.equal((await request('test/barrier')).error.code, -32601)
   const open = (file, text, version = 1) => send({method: 'textDocument/didOpen',
     params: {textDocument: {uri: uri(file), languageId: 'zil', version, text}}})
@@ -59,6 +61,7 @@ export async function withServer(exe, initialFiles, run, entries = []) {
       stderr = lines.pop()
       for (const line of lines) {
         const event = JSON.parse(line)
+        if (event.query) queries.push(event)
         if (event.kind) jobs.push({...event, at: performance.now()})
       }
     }))
@@ -86,7 +89,8 @@ export async function withServer(exe, initialFiles, run, entries = []) {
     assert.equal(init.result.capabilities.positionEncoding ?? 'utf-16', 'utf-16')
     assert.equal(init.result.capabilities.textDocumentSync.change, 2)
     send({method: 'initialized', params: {}})
-    const result = await run({open, change, close, watched, jobs, published, logs, wait, barrier, uri, path, checkDisk})
+    const result = await run({open, change, close, watched, jobs, queries, published, logs, wait, barrier, uri, path,
+      checkDisk, request, startRequest, capabilities: init.result.capabilities})
     assert.equal((await request('shutdown')).result, null)
     send({method: 'exit', params: null})
     assert.deepEqual(await Promise.race([closed, delay(3000, null, {ref: false})]), [0, null])

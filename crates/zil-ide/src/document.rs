@@ -92,6 +92,11 @@ impl Document {
         self.resolve_offset(position, false)
     }
 
+    #[cfg(feature = "lsp")]
+    pub fn offset_lsp(&self, position: Position) -> Option<usize> {
+        self.resolve_offset(position, true)
+    }
+
     fn resolve_offset(&self, position: Position, clamp_column: bool) -> Option<usize> {
         let line = position.line as usize;
         let text = self.line(line)?;
