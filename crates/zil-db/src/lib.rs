@@ -15,58 +15,9 @@ pub use observed::{
 };
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+pub use zil_base::CancellationToken;
 use zil_base::{Diagnostic, Fingerprint, ModuleId, Phase, ResultCategory};
-
-#[derive(Clone, Debug, Default)]
-pub struct CancellationToken {
-    state: Arc<CancellationState>,
-}
-#[derive(Debug, Default)]
-struct CancellationState {
-    requested: AtomicBool,
-    deadline: Option<Instant>,
-}
-impl CancellationToken {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    pub fn with_timeout(timeout: Duration) -> Self {
-        Self {
-            state: Arc::new(CancellationState {
-                requested: AtomicBool::new(false),
-                deadline: Instant::now().checked_add(timeout),
-            }),
-        }
-    }
-    pub fn cancel(&self) {
-        self.state.requested.store(true, Ordering::Release);
-    }
-    pub fn is_cancelled(&self) -> bool {
-        self.state.requested.load(Ordering::Acquire)
-            || self
-                .state
-                .deadline
-                .is_some_and(|deadline| Instant::now() >= deadline)
-    }
-    pub fn check(&self, phase: Phase) -> Result<(), Diagnostic> {
-        if self.is_cancelled() {
-            Err(Diagnostic::new(
-                phase,
-                ResultCategory::Cancelled,
-                "E-CANCELLED",
-                "compilation was cancelled before publishing this phase",
-                None,
-            ))
-        } else {
-            Ok(())
-        }
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct QueryKey {

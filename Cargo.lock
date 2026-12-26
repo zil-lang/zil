@@ -388,6 +388,7 @@ dependencies = [
 name = "zil-solve"
 version = "0.10.0"
 dependencies = [
+ "zil-base",
  "zil-ir",
  "zil-semantics",
 ]

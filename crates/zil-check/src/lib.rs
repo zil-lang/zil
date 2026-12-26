@@ -13,7 +13,9 @@ mod provenance;
 pub mod scc;
 mod structural;
 
-pub use certificate::{CheckBudget, CheckError, CheckErrorKind, check_function};
+pub use certificate::{
+    CheckBudget, CheckError, CheckErrorKind, check_function, check_function_with_cancel,
+};
 pub use fidelity::{FidelityError, check_fidelity, check_fidelity_with_modules};
 pub use scc::{CallScc, SccContractError, call_graph_sccs, validate_scc_contracts};
 pub use zil_semantics::{
@@ -30,15 +32,15 @@ pub use zil_semantics::{
 
 use std::sync::Arc;
 
-use zil_base::{AsyncCapacityReport, AsyncDeploymentPolicy};
+use zil_base::{AsyncCapacityReport, AsyncDeploymentPolicy, CancellationToken};
 use zil_ir::body::{Certificate, FnId, Module, Sigs};
 
 use crate::contracts::check_contracts;
 use crate::structural::{check_drop_bindings, check_dyn_impls};
 
 /// A module whose every function passed the checker. The only constructors
-/// are [`check_module`] and [`check_module_shared`]; the fields are private so
-/// no other crate can forge one.
+/// are [`check_module`], [`check_module_shared`], and [`check_module_shared_with_cancel`];
+/// the fields are private so no other crate can forge one.
 #[derive(Debug)]
 pub struct VerifiedModule {
     module: Arc<Module>,
@@ -81,12 +83,36 @@ pub fn check_module_shared(
     certificate: &Certificate,
     budget: CheckBudget,
 ) -> Result<VerifiedModule, CheckError> {
+    check_module_shared_with_cancel(module, certificate, budget, None)
+}
+
+/// Cancellation-aware variant of [`check_module_shared`].
+///
+/// Checks `cancel` at structural/contract boundaries, per function, and inside
+/// block verification loops. Never returns [`VerifiedModule`] if cancelled.
+pub fn check_module_shared_with_cancel(
+    module: Arc<Module>,
+    certificate: &Certificate,
+    budget: CheckBudget,
+    cancel: Option<&CancellationToken>,
+) -> Result<VerifiedModule, CheckError> {
+    let is_cancelled = || cancel.is_some_and(CancellationToken::is_cancelled);
+    let cancelled_err = || CheckError {
+        function: FnId(0),
+        kind: CheckErrorKind::Cancelled,
+    };
+    if is_cancelled() {
+        return Err(cancelled_err());
+    }
     check_drop_bindings(&module)?;
     structural::check_abandon_bindings(&module)?;
     structural::check_linear_abandon_paths(&module)?;
     check_dyn_impls(&module)?;
     structural::check_unsafe_raw_pointer_ops(&module)?;
     structural::check_ghost_reserve_anchors(&module)?;
+    if is_cancelled() {
+        return Err(cancelled_err());
+    }
     let sccs = validate_scc_contracts(&module).map_err(|e| CheckError {
         function: e.function,
         kind: CheckErrorKind::CertificateShape(e.reason),
@@ -97,9 +123,18 @@ pub fn check_module_shared(
             kind: CheckErrorKind::CertificateShape(reason),
         },
     )?;
+    if is_cancelled() {
+        return Err(cancelled_err());
+    }
     check_contracts(&module, &can_suspend, budget)?;
+    if is_cancelled() {
+        return Err(cancelled_err());
+    }
     let fn_sigs = module.fn_sigs();
     let return_summaries = zil_semantics::compute_return_summaries(&module);
+    if is_cancelled() {
+        return Err(cancelled_err());
+    }
     if let Err((function, _field, _write)) =
         zil_semantics::verify_receiver_contracts(&module, &return_summaries)
     {
@@ -119,6 +154,9 @@ pub fn check_module_shared(
                 "function or Drop cleanup violates declared scope access contract",
             ),
         });
+    }
+    if is_cancelled() {
+        return Err(cancelled_err());
     }
     let sigs = Sigs {
         functions: &fn_sigs,
@@ -156,9 +194,26 @@ pub fn check_module_shared(
 
     if workers <= 1 || ordered_ids.len() < 16 {
         for id in ordered_ids {
+            if is_cancelled() {
+                return Err(CheckError {
+                    function: id,
+                    kind: CheckErrorKind::Cancelled,
+                });
+            }
             let function = &module.functions[id.index()];
             let cert = &certificate.functions[id.index()];
-            check_function(&function.body, &module.tys, sigs, id, cert, &mut remaining)?;
+            check_function_with_cancel(
+                &function.body,
+                &module.tys,
+                sigs,
+                id,
+                cert,
+                &mut remaining,
+                cancel,
+            )?;
+        }
+        if is_cancelled() {
+            return Err(cancelled_err());
         }
         return Ok(VerifiedModule { module });
     }
@@ -182,7 +237,7 @@ pub fn check_module_shared(
         for _ in 0..workers {
             scope.spawn(|| {
                 loop {
-                    if any_failed.load(Ordering::Relaxed) {
+                    if any_failed.load(Ordering::Relaxed) || is_cancelled() {
                         break;
                     }
                     let pos = next_idx.fetch_add(1, Ordering::Relaxed);
@@ -197,14 +252,25 @@ pub fn check_module_shared(
                     let function = &module.functions[id.index()];
                     let cert = &certificate.functions[id.index()];
                     let mut local_budget = CheckBudget { steps: avail };
-                    let result = check_function(
+                    let result = check_function_with_cancel(
                         &function.body,
                         &module.tys,
                         sigs,
                         id,
                         cert,
                         &mut local_budget,
+                        cancel,
                     );
+                    if matches!(
+                        result,
+                        Err(CheckError {
+                            kind: CheckErrorKind::Cancelled,
+                            ..
+                        })
+                    ) {
+                        any_failed.store(true, Ordering::Relaxed);
+                        break;
+                    }
                     let used = avail.saturating_sub(local_budget.steps);
                     let mut cur = shared_budget.load(Ordering::Relaxed);
                     while let Err(next) = shared_budget.compare_exchange_weak(
@@ -230,9 +296,16 @@ pub fn check_module_shared(
         }
     });
 
+    if is_cancelled() {
+        return Err(cancelled_err());
+    }
+
     // Deterministic replay in exact SCC order so the first failing function and
     // budget exhaustion match sequential execution bit-for-bit.
     for (pos, slot_mutex) in slots.into_iter().enumerate() {
+        if is_cancelled() {
+            return Err(cancelled_err());
+        }
         let id = ordered_ids[pos];
         let slot = slot_mutex.into_inner().ok().flatten();
         match slot {
@@ -242,6 +315,18 @@ pub fn check_module_shared(
                 ..
             }) if used <= remaining.steps => {
                 remaining.steps -= used;
+            }
+            Some(CheckSlot {
+                result:
+                    Err(
+                        e @ CheckError {
+                            kind: CheckErrorKind::Cancelled,
+                            ..
+                        },
+                    ),
+                ..
+            }) => {
+                return Err(e);
             }
             Some(CheckSlot {
                 result: Err(e),
@@ -262,9 +347,20 @@ pub fn check_module_shared(
             _ => {
                 let function = &module.functions[id.index()];
                 let cert = &certificate.functions[id.index()];
-                check_function(&function.body, &module.tys, sigs, id, cert, &mut remaining)?;
+                check_function_with_cancel(
+                    &function.body,
+                    &module.tys,
+                    sigs,
+                    id,
+                    cert,
+                    &mut remaining,
+                    cancel,
+                )?;
             }
         }
+    }
+    if is_cancelled() {
+        return Err(cancelled_err());
     }
     Ok(VerifiedModule { module })
 }

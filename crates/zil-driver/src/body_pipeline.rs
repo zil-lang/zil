@@ -22,22 +22,58 @@ pub(crate) struct InterpCtEvaluator;
 
 impl ConstEvaluator for InterpCtEvaluator {
     fn eval(&mut self, module: Module, entry: FnId, span: Span) -> Result<CtValue, Diagnostic> {
-        let cert = solve_module(&module, SolveBudget { steps: 1_000_000 }).map_err(|e| {
-            Diagnostic::error(
-                Phase::Ct,
-                "E-CT-VERIFY",
-                Some(span),
-                format!("CT solver rejected: {e:?}"),
-            )
-        })?;
-        let verified =
-            check_module(module, &cert, CheckBudget { steps: 1_000_000 }).map_err(|e| {
+        let cert = solve_module(&module, SolveBudget { steps: 1_000_000 }).map_err(|errs| {
+            if errs
+                .iter()
+                .any(|e| matches!(e, zil_solve::SolveError::Cancelled))
+            {
+                Diagnostic::new(
+                    Phase::Ct,
+                    zil_base::ResultCategory::Cancelled,
+                    "E-CANCELLED",
+                    "CT verification cancelled",
+                    Some(span),
+                )
+            } else if errs
+                .iter()
+                .any(|e| matches!(e, zil_solve::SolveError::ResourceLimit { .. }))
+            {
+                Diagnostic::limit(
+                    Phase::Ct,
+                    "CT solver exhausted analysis step budget",
+                    Some(span),
+                )
+            } else {
                 Diagnostic::error(
                     Phase::Ct,
                     "E-CT-VERIFY",
                     Some(span),
-                    format!("CT checker rejected: {e:?}"),
+                    format!("CT solver rejected: {errs:?}"),
                 )
+            }
+        })?;
+        let verified =
+            check_module(module, &cert, CheckBudget { steps: 1_000_000 }).map_err(|e| {
+                match e.kind {
+                    zil_check::CheckErrorKind::Cancelled => Diagnostic::new(
+                        Phase::Ct,
+                        zil_base::ResultCategory::Cancelled,
+                        "E-CANCELLED",
+                        "CT verification cancelled",
+                        Some(span),
+                    ),
+                    zil_check::CheckErrorKind::ResourceLimit => Diagnostic::limit(
+                        Phase::Ct,
+                        "CT checker exhausted verification step budget",
+                        Some(span),
+                    ),
+                    _ => Diagnostic::error(
+                        Phase::Ct,
+                        "E-CT-VERIFY",
+                        Some(span),
+                        format!("CT checker rejected: {e:?}"),
+                    ),
+                }
             })?;
         let val = evaluate(
             &verified,
@@ -48,13 +84,32 @@ impl ConstEvaluator for InterpCtEvaluator {
                 call_depth: 64,
             },
         )
-        .map_err(|e| {
-            Diagnostic::error(
+        .map_err(|e| match e {
+            zil_interp::EvalError::ResourceLimit { resource } => Diagnostic::limit(
+                Phase::Ct,
+                format!("CT evaluation exhausted {resource:?} budget"),
+                Some(span),
+            ),
+            zil_interp::EvalError::Unsupported { what, .. } => Diagnostic::new(
+                Phase::Ct,
+                zil_base::ResultCategory::Unsupported,
+                "E-CT-UNSUPPORTED",
+                format!("CT evaluation unsupported: {what}"),
+                Some(span),
+            ),
+            zil_interp::EvalError::Internal { what, .. } => Diagnostic::new(
+                Phase::Ct,
+                zil_base::ResultCategory::InfraError,
+                "E-CT-INTERNAL",
+                format!("CT evaluation internal error: {what}"),
+                Some(span),
+            ),
+            other => Diagnostic::error(
                 Phase::Ct,
                 "E-CT-EVAL",
                 Some(span),
-                format!("CT evaluation failed: {e:?}"),
-            )
+                format!("CT evaluation failed: {other:?}"),
+            ),
         })?;
         value_to_ct(val, span)
     }
@@ -282,19 +337,21 @@ pub(crate) fn verify_body_program_counted(
     })?;
 
     let cert = solve_module(&lowered.module, SolveBudget { steps: 1_000_000 }).map_err(|e| {
+        let diag = crate::classify_solve_errors(&e).1;
         BodyCompileError {
             phase: Phase::Analyze,
             message: format!("solver rejected: {e:?}"),
-            diagnostics: Vec::new(),
+            diagnostics: vec![diag],
         }
     })?;
 
     *verification_attempts += 1;
     check_module(lowered.module, &cert, CheckBudget { steps: 1_000_000 }).map_err(|e| {
+        let diag = crate::classify_check_error(&e).1;
         BodyCompileError {
             phase: Phase::Verify,
             message: format!("checker rejected: {e:?}"),
-            diagnostics: Vec::new(),
+            diagnostics: vec![diag],
         }
     })
 }

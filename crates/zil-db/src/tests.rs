@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Duration;
 fn key(n: u8) -> QueryKey {
     QueryKey {
         module: ModuleId(n as u32),

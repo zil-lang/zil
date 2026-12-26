@@ -5,6 +5,8 @@
 pub mod numeric;
 pub mod telemetry;
 
+mod cancellation;
+pub use cancellation::CancellationToken;
 mod sha256;
 #[cfg(test)]
 mod sha256_scalar_reference;
