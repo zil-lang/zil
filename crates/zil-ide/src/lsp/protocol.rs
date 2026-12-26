@@ -452,3 +452,8 @@ mod tests {
         );
     }
 }
+
+// Enable dispatch only once the compiler query interface is available.
+#[cfg(test)]
+#[path = "navigation.rs"]
+mod navigation;
