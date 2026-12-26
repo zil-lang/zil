@@ -1,0 +1,488 @@
+//! Unified immutable project input snapshot (`InputView`) and diagnostic report
+//! contract (`DiagnosticReport`) for multi-file editor/LSP diagnostics and CLI
+//! compilation.
+//!
+//! Design invariants:
+//! - Single request consistency: one [`CompilationSession::diagnose`] call reads
+//!   the entry file, module discovery probes, directory checks, and all imported
+//!   sources exclusively through the supplied immutable `&dyn InputView`.
+//! - Zero full-project copying per edit: callers (such as `zil-ide`) can implement
+//!   [`InputView`] directly over their `Arc<str>` document store or construct a
+//!   lightweight [`OverlayInputView`] referencing `Arc<str>` overlays.
+//! - Deletion masking: [`OverlayEntry::Deleted`] hides existing disk files so
+//!   unsaved deletions behave identically to on-disk removals.
+//! - Complete source indexing: [`DiagnosticReport::sources`] records the exact
+//!   [`SourceIdentity`] (including `Arc<str>` text, `origin`, `version`, and
+//!   `fingerprint`) of every source read during the request on BOTH success and
+//!   failure, enabling exact UTF-16 primary and cross-file related span mapping.
+//! - Explicit coverage and outcome semantics: [`DiagnosticOutcome`] and
+//!   [`DiagnosticCoverage`] keep `Success`, `SemanticReject`, `Unsupported`,
+//!   `Cancelled`, `ResourceLimit`, and `InternalError` strictly distinct so editors
+//!   never overwrite valid diagnostics on non-committable failures.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use zil_base::{Diagnostic, FileId, Fingerprint, ModuleId, Phase, ResultCategory};
+
+use crate::CompileReport;
+
+/// Existence classification of a path within an immutable [`InputView`] snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputFileState {
+    /// Provided by an in-memory unsaved overlay (takes precedence over disk).
+    Overlay,
+    /// Backed by an existing regular file on disk.
+    Disk,
+    /// Absent in this snapshot (not on disk, or explicitly masked as deleted).
+    Missing,
+}
+
+impl InputFileState {
+    #[inline]
+    pub const fn exists(self) -> bool {
+        !matches!(self, Self::Missing)
+    }
+}
+
+/// Origin of a source text loaded during compilation or diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SourceOrigin {
+    Overlay,
+    Disk,
+    EmbeddedStd,
+}
+
+/// Immutable UTF-8 source payload returned by [`InputView::read_file`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputSource {
+    pub text: Arc<str>,
+    pub origin: SourceOrigin,
+    /// Optional caller-assigned document version (for example, an LSP document version).
+    pub version: Option<i32>,
+    /// SHA-256 content fingerprint of `text.as_bytes()`.
+    pub fingerprint: Fingerprint,
+}
+
+impl InputSource {
+    pub fn from_arc(text: Arc<str>, origin: SourceOrigin, version: Option<i32>) -> Self {
+        let fingerprint = Fingerprint::of(text.as_bytes());
+        Self {
+            text,
+            origin,
+            version,
+            fingerprint,
+        }
+    }
+
+    pub fn from_string(text: String, origin: SourceOrigin, version: Option<i32>) -> Self {
+        Self::from_arc(Arc::from(text), origin, version)
+    }
+}
+
+/// Structured read error from [`InputView::read_file`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InputError {
+    NotFound,
+    NotUtf8,
+    ResourceLimit(String),
+    Io(String),
+}
+
+impl InputError {
+    pub(crate) fn into_diagnostic(self, path: &Path) -> Diagnostic {
+        match self {
+            Self::NotFound => Diagnostic::error(
+                Phase::Driver,
+                "E-IO",
+                None,
+                format!("file not found in input snapshot: {}", path.display()),
+            ),
+            Self::NotUtf8 => Diagnostic::error(
+                Phase::Parse,
+                "E-UTF8",
+                None,
+                format!("{} is not valid UTF-8", path.display()),
+            ),
+            Self::ResourceLimit(msg) => Diagnostic::limit(Phase::Parse, msg, None),
+            Self::Io(msg) => Diagnostic::error(
+                Phase::Driver,
+                "E-IO",
+                None,
+                format!("failed to read {}: {msg}", path.display()),
+            ),
+        }
+    }
+}
+
+/// Normalizes a path into a deterministic lookup key without requiring the leaf
+/// file to exist on disk.
+///
+/// If an ancestor directory exists on disk, its real canonical prefix is preserved
+/// (so symlinks match `fs::canonicalize`), while non-existent trailing segments
+/// are normalized lexically (`.`, `..`).
+pub fn normalize_input_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    // Lexical normalization first so `..` components collapse cleanly.
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(comp.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+
+    // Canonicalize the deepest existing ancestor so symlinked roots (e.g. /tmp -> /private/tmp)
+    // unify with `fs::canonicalize` paths on disk.
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = normalized.as_path();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            return normalized;
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return normalized;
+        };
+        cur = parent;
+    }
+    let Ok(mut base) = fs::canonicalize(cur) else {
+        return normalized;
+    };
+    for seg in suffix.into_iter().rev() {
+        base.push(seg);
+    }
+    base
+}
+
+/// Read-only immutable project input snapshot consumed by [`crate::CompilationSession::diagnose`].
+///
+/// Every file existence probe, directory probe, module search, and file read during
+/// a single diagnosis request goes strictly through this trait.
+pub trait InputView: Send + Sync {
+    /// Snapshot revision identifier bound to this immutable view.
+    fn revision(&self) -> u64;
+
+    /// Normalizes `path` into this view's canonical lookup path (must succeed for
+    /// both on-disk files and unsaved in-memory-only files).
+    fn canonicalize(&self, path: &Path) -> PathBuf {
+        normalize_input_path(path)
+    }
+
+    /// Queries whether `path` is overlaid in memory, present on disk, or missing/deleted.
+    fn file_state(&self, path: &Path) -> InputFileState;
+
+    /// Queries whether `path` is a directory in this snapshot (including virtual
+    /// parent directories implied by overlaid files).
+    fn is_dir(&self, path: &Path) -> bool;
+
+    /// Reads the UTF-8 source text of `path`, enforcing `max_bytes`.
+    fn read_file(&self, path: &Path, max_bytes: usize) -> Result<InputSource, InputError>;
+}
+
+/// Zero-overhead filesystem-backed [`InputView`] used by ordinary CLI compilation.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FsInputView;
+
+impl FsInputView {
+    pub(crate) fn read_disk_file(path: &Path, max_bytes: usize) -> Result<InputSource, InputError> {
+        let mut file = File::open(path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                InputError::NotFound
+            } else {
+                InputError::Io(e.to_string())
+            }
+        })?;
+        let mut bytes = Vec::new();
+        let cap = max_bytes.saturating_add(1);
+        file.by_ref()
+            .take(cap as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| InputError::Io(e.to_string()))?;
+        if bytes.len() > max_bytes {
+            return Err(InputError::ResourceLimit(
+                "source exceeds max_source_bytes limit".to_owned(),
+            ));
+        }
+        let text = String::from_utf8(bytes).map_err(|_| InputError::NotUtf8)?;
+        Ok(InputSource::from_string(text, SourceOrigin::Disk, None))
+    }
+}
+
+impl InputView for FsInputView {
+    fn revision(&self) -> u64 {
+        0
+    }
+
+    fn file_state(&self, path: &Path) -> InputFileState {
+        if path.is_file() {
+            InputFileState::Disk
+        } else {
+            InputFileState::Missing
+        }
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        path.is_dir()
+    }
+
+    fn read_file(&self, path: &Path, max_bytes: usize) -> Result<InputSource, InputError> {
+        Self::read_disk_file(path, max_bytes)
+    }
+}
+
+/// One entry in an [`OverlayInputView`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OverlayEntry {
+    /// Unsaved in-memory file content overriding any file on disk.
+    Text {
+        text: Arc<str>,
+        version: Option<i32>,
+    },
+    /// Explicit deletion tombstone masking any existing file on disk.
+    Deleted,
+}
+
+impl OverlayEntry {
+    pub fn text(text: impl Into<Arc<str>>, version: Option<i32>) -> Self {
+        Self::Text {
+            text: text.into(),
+            version,
+        }
+    }
+}
+
+/// Lightweight immutable overlay snapshot layering unsaved edits and deletion
+/// tombstones over optional disk fallback, sharing `Arc<str>` buffers with zero
+/// full-project copying.
+#[derive(Clone, Debug)]
+pub struct OverlayInputView {
+    revision: u64,
+    disk_fallback: bool,
+    entries: Arc<BTreeMap<PathBuf, OverlayEntry>>,
+}
+
+impl OverlayInputView {
+    /// Creates an immutable snapshot backed by disk for non-overlaid paths.
+    pub fn with_disk_fallback(
+        revision: u64,
+        overlays: impl IntoIterator<Item = (PathBuf, OverlayEntry)>,
+    ) -> Self {
+        let mut map = BTreeMap::new();
+        for (path, entry) in overlays {
+            map.insert(normalize_input_path(&path), entry);
+        }
+        Self {
+            revision,
+            disk_fallback: true,
+            entries: Arc::new(map),
+        }
+    }
+
+    /// Creates a pure in-memory snapshot with no disk reads at all.
+    pub fn memory_only(
+        revision: u64,
+        overlays: impl IntoIterator<Item = (PathBuf, OverlayEntry)>,
+    ) -> Self {
+        let mut map = BTreeMap::new();
+        for (path, entry) in overlays {
+            map.insert(normalize_input_path(&path), entry);
+        }
+        Self {
+            revision,
+            disk_fallback: false,
+            entries: Arc::new(map),
+        }
+    }
+
+    /// Creates a snapshot directly from a pre-normalized `Arc<BTreeMap<...>>` without cloning.
+    pub fn from_shared(
+        revision: u64,
+        disk_fallback: bool,
+        entries: Arc<BTreeMap<PathBuf, OverlayEntry>>,
+    ) -> Self {
+        Self {
+            revision,
+            disk_fallback,
+            entries,
+        }
+    }
+}
+
+impl InputView for OverlayInputView {
+    fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn file_state(&self, path: &Path) -> InputFileState {
+        let key = normalize_input_path(path);
+        match self.entries.get(&key) {
+            Some(OverlayEntry::Text { .. }) => InputFileState::Overlay,
+            Some(OverlayEntry::Deleted) => InputFileState::Missing,
+            None => {
+                if self.disk_fallback && key.is_file() {
+                    InputFileState::Disk
+                } else {
+                    InputFileState::Missing
+                }
+            }
+        }
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        let key = normalize_input_path(path);
+        // Any live overlaid file nested under `key` implies `key` exists as a directory.
+        let has_live_child = self.entries.iter().any(|(p, entry)| {
+            matches!(entry, OverlayEntry::Text { .. }) && p != &key && p.starts_with(&key)
+        });
+        if has_live_child {
+            return true;
+        }
+        self.disk_fallback && key.is_dir()
+    }
+
+    fn read_file(&self, path: &Path, max_bytes: usize) -> Result<InputSource, InputError> {
+        let key = normalize_input_path(path);
+        match self.entries.get(&key) {
+            Some(OverlayEntry::Text { text, version }) => {
+                if text.len() > max_bytes {
+                    return Err(InputError::ResourceLimit(
+                        "source exceeds max_source_bytes limit".to_owned(),
+                    ));
+                }
+                Ok(InputSource::from_arc(
+                    Arc::clone(text),
+                    SourceOrigin::Overlay,
+                    *version,
+                ))
+            }
+            Some(OverlayEntry::Deleted) => Err(InputError::NotFound),
+            None => {
+                if self.disk_fallback {
+                    FsInputView::read_disk_file(&key, max_bytes)
+                } else {
+                    Err(InputError::NotFound)
+                }
+            }
+        }
+    }
+}
+
+/// Exact immutable source identity loaded during a single [`crate::CompilationSession::diagnose`]
+/// request. Present on BOTH success and failure reports so primary and cross-file
+/// related spans always resolve to exact bytes and UTF-16 positions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceIdentity {
+    pub file_id: FileId,
+    pub module_id: ModuleId,
+    pub logical_path: String,
+    pub path: PathBuf,
+    pub display_path: String,
+    pub origin: SourceOrigin,
+    pub version: Option<i32>,
+    pub fingerprint: Fingerprint,
+    pub text: Arc<str>,
+}
+
+/// Distinct execution outcome classification for [`DiagnosticReport`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiagnosticOutcome {
+    /// Request completed cleanly with no errors.
+    Success,
+    /// Compiler validly rejected the user's program (parse, CT, type, or safety error).
+    SemanticReject,
+    /// Program used an unsupported feature/profile.
+    Unsupported,
+    /// Request was cancelled via [`crate::CancellationToken`].
+    Cancelled,
+    /// Request exhausted a configured resource or solver budget.
+    ResourceLimit,
+    /// Internal compiler failure (distinct from user semantic errors).
+    InternalError,
+}
+
+impl DiagnosticOutcome {
+    pub const fn from_result_category(cat: ResultCategory) -> Self {
+        match cat {
+            ResultCategory::Success => Self::Success,
+            ResultCategory::SafeReject => Self::SemanticReject,
+            ResultCategory::Unsupported => Self::Unsupported,
+            ResultCategory::Cancelled => Self::Cancelled,
+            ResultCategory::ResourceLimit => Self::ResourceLimit,
+            ResultCategory::InfraError => Self::InternalError,
+        }
+    }
+}
+
+/// Diagnostic replacement scope telling editors how to publish [`DiagnosticReport`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiagnosticCoverage {
+    /// Complete diagnosis over the entry and all discovered dependencies; safe to
+    /// replace all prior diagnostics owned by this entry (withdrawing cleared ones).
+    FullReplacement,
+    /// Partial diagnosis (e.g. `stop_after < Stage::Verify`, syntax rejection before
+    /// full import discovery, or diagnostics lacking source spans); update only
+    /// reported files rather than withdrawing unrelated files.
+    PartialReplacement,
+    /// Non-committable outcome (`Cancelled`, `ResourceLimit`, `InternalError`);
+    /// editor MUST NOT overwrite or clear existing valid diagnostics.
+    NonCommittable,
+}
+
+/// Result of [`crate::CompilationSession::diagnose`] over an immutable [`InputView`].
+#[derive(Clone, Debug)]
+pub struct DiagnosticReport {
+    pub entry: PathBuf,
+    pub revision: u64,
+    pub outcome: DiagnosticOutcome,
+    pub coverage: DiagnosticCoverage,
+    /// Exact immutable source index of every file read during this request
+    /// (entry + discovered user/std modules), retained on BOTH success and failure.
+    pub sources: BTreeMap<FileId, SourceIdentity>,
+    /// Candidate module file paths probed and found missing during import discovery.
+    pub probed_missing_paths: BTreeSet<PathBuf>,
+    /// Combined snapshot fingerprint of all loaded sources and probed missing paths.
+    pub snapshot_fingerprint: Fingerprint,
+    /// Underlying compiler report (`diagnostics`, `warnings`, `phase`, `verification_runs`,
+    /// `query_events`, incremental reuse stats, telemetry).
+    pub report: CompileReport,
+}
+
+impl DiagnosticReport {
+    #[inline]
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        &self.report.diagnostics
+    }
+
+    #[inline]
+    pub fn warnings(&self) -> &[Diagnostic] {
+        &self.report.warnings
+    }
+
+    #[inline]
+    pub fn source(&self, file_id: FileId) -> Option<&SourceIdentity> {
+        self.sources.get(&file_id)
+    }
+
+    #[inline]
+    pub const fn is_committable(&self) -> bool {
+        !matches!(self.coverage, DiagnosticCoverage::NonCommittable)
+    }
+}

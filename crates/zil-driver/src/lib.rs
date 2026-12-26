@@ -8,6 +8,7 @@
 //! obtains a fresh `VerifiedModule` from `zil-check`.
 
 pub mod body_pipeline;
+pub mod input_view;
 #[allow(dead_code)]
 mod project_manifest;
 #[cfg(feature = "formal")]
@@ -16,6 +17,11 @@ mod semantic_cache;
 mod verified_program;
 
 pub use body_pipeline::{BodyCompileError, build_body_source_native, verify_body_program};
+pub use input_view::{
+    DiagnosticCoverage, DiagnosticOutcome, DiagnosticReport, FsInputView, InputError,
+    InputFileState, InputSource, InputView, OverlayEntry, OverlayInputView, SourceIdentity,
+    SourceOrigin, normalize_input_path,
+};
 pub use project_manifest::ProjectManifest;
 #[cfg(feature = "formal")]
 pub use prove::{
@@ -39,7 +45,7 @@ pub use zil_prove::{
     TrustLedger, VerificationLevel,
 };
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -76,6 +82,17 @@ pub(crate) mod project {
         logical: &[String],
         span: Span,
     ) -> CompileResult<PathBuf> {
+        let mut ignored = BTreeSet::new();
+        resolve_file_module_with_input(root, logical, span, &FsInputView, &mut ignored)
+    }
+
+    pub(crate) fn resolve_file_module_with_input(
+        root: &Path,
+        logical: &[String],
+        span: Span,
+        input: &dyn InputView,
+        probed_missing: &mut BTreeSet<PathBuf>,
+    ) -> CompileResult<PathBuf> {
         if logical.is_empty() || logical.iter().any(|seg| !valid_segment(seg)) {
             return Err(vec![Diagnostic::error(
                 Phase::Driver,
@@ -88,14 +105,19 @@ pub(crate) mod project {
         for seg in logical {
             path.push(seg);
         }
-        let file = path.with_extension("zil");
-        if file.is_file() {
+        let file = input.canonicalize(&path.with_extension("zil"));
+        if input.file_state(&file).exists() {
             return Ok(file);
         }
-        let mod_file = path.join("mod.zil");
-        if mod_file.is_file() {
+        probed_missing.insert(file);
+
+        let dir_path = input.canonicalize(&path);
+        let mod_file = input.canonicalize(&path.join("mod.zil"));
+        if input.is_dir(&dir_path) && input.file_state(&mod_file).exists() {
             return Ok(mod_file);
         }
+        probed_missing.insert(mod_file);
+
         Err(vec![Diagnostic::error(
             Phase::Driver,
             "E-IMPORT-NOT-FOUND",
@@ -1088,6 +1110,229 @@ impl CompilationSession {
         report
     }
 
+    /// Diagnoses a project entry against an immutable [`InputView`] snapshot,
+    /// reusing this session's parse cache, incremental typecheck/observed-dependency
+    /// baselines, and independent `zil-check` verification.
+    ///
+    /// Every file read, existence check, directory probe, and module import search
+    /// goes exclusively through `input` (unsaved overlays override disk, and
+    /// `OverlayEntry::Deleted` masks existing disk files). Both success and failure
+    /// reports populate [`DiagnosticReport::sources`] with the exact immutable
+    /// [`SourceIdentity`] snapshots actually read during this request.
+    pub fn diagnose(
+        &mut self,
+        entry: &Path,
+        input: &dyn InputView,
+        options: &CompileOptions,
+    ) -> DiagnosticReport {
+        self.diagnose_with_observer(entry, input, options, &mut |_| {})
+    }
+
+    /// Variant of [`Self::diagnose`] that also forwards [`QueryEvent`] observations.
+    pub fn diagnose_with_observer(
+        &mut self,
+        entry: &Path,
+        input: &dyn InputView,
+        options: &CompileOptions,
+        observer: &mut dyn FnMut(&QueryEvent),
+    ) -> DiagnosticReport {
+        let telemetry = zil_base::telemetry::InvocationScope::begin();
+        let start = Instant::now();
+        let canon_entry = input.canonicalize(entry);
+        let revision = input.revision();
+        let diag_opts = CompileOptions {
+            stop_after: options.stop_after.min(Stage::Verify),
+            output: None,
+            ..options.clone()
+        };
+
+        let mut meta = DiagnosisMeta::default();
+        if diag_opts.cancellation.is_cancelled() {
+            let counts = telemetry.elapsed();
+            let mut report = CompileReport {
+                status: ResultCategory::Cancelled,
+                phase: Phase::Driver,
+                diagnostics: vec![Diagnostic::new(
+                    Phase::Driver,
+                    ResultCategory::Cancelled,
+                    "E-CANCELLED",
+                    "compilation cancelled",
+                    None,
+                )],
+                warnings: Vec::new(),
+                artifacts: BTreeMap::new(),
+                input_fingerprint: Fingerprint::ZERO,
+                seconds: start.elapsed().as_secs_f64(),
+                cache_hit: false,
+                commands: Vec::new(),
+                native_codegen: None,
+                disk_cache: DiskCacheStatus::Disabled,
+                query_events: Vec::new(),
+                verification_runs: 0,
+                verification_attempts: 0,
+                candidate_rejections: 0,
+                deployment_checks: 0,
+                full_fallback_rebuilds: 0,
+                prover_calls: counts.prover_calls,
+                external_solver_invocations: counts.external_solver_invocations,
+                reused_typeck_fns: 0,
+                total_typeck_fns: 0,
+                reused_cert_fns: 0,
+                incremental_reuse: zil_typeck::IncrementalReuseStats::default(),
+                fallback_reason: None,
+                source_files: BTreeMap::from([(
+                    FileId(0),
+                    canon_entry.to_string_lossy().into_owned(),
+                )]),
+                async_capacity_report: None,
+            };
+            report.seconds = start.elapsed().as_secs_f64();
+            let snapshot_fingerprint = compute_diagnosis_snapshot_fp(
+                &canon_entry,
+                revision,
+                &meta.sources,
+                &meta.probed_missing_paths,
+            );
+            return DiagnosticReport {
+                entry: canon_entry,
+                revision,
+                outcome: DiagnosticOutcome::Cancelled,
+                coverage: DiagnosticCoverage::NonCommittable,
+                sources: meta.sources,
+                probed_missing_paths: meta.probed_missing_paths,
+                snapshot_fingerprint,
+                report,
+            };
+        }
+
+        let entry_src = match input.read_file(&canon_entry, diag_opts.limits.max_source_bytes) {
+            Ok(src) => src,
+            Err(err) => {
+                let diag = err.into_diagnostic(&canon_entry);
+                let status = diag.category;
+                let phase = diag.phase;
+                let counts = telemetry.elapsed();
+                let report = CompileReport {
+                    status,
+                    phase,
+                    diagnostics: vec![diag],
+                    warnings: Vec::new(),
+                    artifacts: BTreeMap::new(),
+                    input_fingerprint: Fingerprint::ZERO,
+                    seconds: start.elapsed().as_secs_f64(),
+                    cache_hit: false,
+                    commands: Vec::new(),
+                    native_codegen: None,
+                    disk_cache: DiskCacheStatus::Disabled,
+                    query_events: Vec::new(),
+                    verification_runs: 0,
+                    verification_attempts: 0,
+                    candidate_rejections: 0,
+                    deployment_checks: 0,
+                    full_fallback_rebuilds: 0,
+                    prover_calls: counts.prover_calls,
+                    external_solver_invocations: counts.external_solver_invocations,
+                    reused_typeck_fns: 0,
+                    total_typeck_fns: 0,
+                    reused_cert_fns: 0,
+                    incremental_reuse: zil_typeck::IncrementalReuseStats::default(),
+                    fallback_reason: None,
+                    source_files: BTreeMap::from([(
+                        FileId(0),
+                        canon_entry.to_string_lossy().into_owned(),
+                    )]),
+                    async_capacity_report: None,
+                };
+                meta.probed_missing_paths.insert(canon_entry.clone());
+                let outcome = DiagnosticOutcome::from_result_category(status);
+                let coverage = classify_diagnostic_coverage(
+                    outcome,
+                    &report,
+                    diag_opts.stop_after,
+                    &meta.sources,
+                );
+                let snapshot_fingerprint = compute_diagnosis_snapshot_fp(
+                    &canon_entry,
+                    revision,
+                    &meta.sources,
+                    &meta.probed_missing_paths,
+                );
+                return DiagnosticReport {
+                    entry: canon_entry,
+                    revision,
+                    outcome,
+                    coverage,
+                    sources: meta.sources,
+                    probed_missing_paths: meta.probed_missing_paths,
+                    snapshot_fingerprint,
+                    report,
+                };
+            }
+        };
+
+        let display_entry = canon_entry.to_string_lossy().into_owned();
+        meta.sources.insert(
+            FileId(0),
+            SourceIdentity {
+                file_id: FileId(0),
+                module_id: ModuleId(0),
+                logical_path: String::new(),
+                path: canon_entry.clone(),
+                display_path: display_entry.clone(),
+                origin: entry_src.origin,
+                version: entry_src.version,
+                fingerprint: entry_src.fingerprint,
+                text: Arc::clone(&entry_src.text),
+            },
+        );
+        let entry_unit = SourceUnit::new(
+            FileId(0),
+            ModuleId(0),
+            display_entry,
+            entry_src.text.as_ref().to_owned(),
+        );
+        let entry_dir = canon_entry
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        let mut report = match self.prepare_verified_with_input(
+            &entry_unit,
+            Some(&entry_dir),
+            &diag_opts,
+            false,
+            observer,
+            input,
+            Some(&mut meta),
+        ) {
+            FrontendResult::Stopped(report) | FrontendResult::Ready { report, .. } => report,
+        };
+        let counts = telemetry.elapsed();
+        report.prover_calls = counts.prover_calls;
+        report.external_solver_invocations = counts.external_solver_invocations;
+        report.seconds = start.elapsed().as_secs_f64();
+
+        let outcome = DiagnosticOutcome::from_result_category(report.status);
+        let coverage =
+            classify_diagnostic_coverage(outcome, &report, diag_opts.stop_after, &meta.sources);
+        let snapshot_fingerprint = compute_diagnosis_snapshot_fp(
+            &canon_entry,
+            revision,
+            &meta.sources,
+            &meta.probed_missing_paths,
+        );
+        DiagnosticReport {
+            entry: canon_entry,
+            revision,
+            outcome,
+            coverage,
+            sources: meta.sources,
+            probed_missing_paths: meta.probed_missing_paths,
+            snapshot_fingerprint,
+            report,
+        }
+    }
+
     /// Runs the shared Layer-1 compilation pipeline (`Syntax -> CT -> Typeck ->
     /// SourceFidelity -> Solve -> Check -> Deployment`) and returns a private
     /// [`VerifiedProgram`] capability on full verification, or [`FrontendResult::Stopped`]
@@ -1101,9 +1346,38 @@ impl CompilationSession {
         retain_sources: bool,
         observer: &mut dyn FnMut(&QueryEvent),
     ) -> FrontendResult {
+        self.prepare_verified_with_input(
+            source,
+            search_root,
+            options,
+            retain_sources,
+            observer,
+            &FsInputView,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_verified_with_input(
+        &mut self,
+        source: &SourceUnit,
+        search_root: Option<&Path>,
+        options: &CompileOptions,
+        retain_sources: bool,
+        observer: &mut dyn FnMut(&QueryEvent),
+        input: &dyn InputView,
+        meta: Option<&mut DiagnosisMeta>,
+    ) -> FrontendResult {
         let telemetry = zil_base::telemetry::InvocationScope::begin();
-        let mut res =
-            self.prepare_verified_inner(source, search_root, options, retain_sources, observer);
+        let mut res = self.prepare_verified_inner(
+            source,
+            search_root,
+            options,
+            retain_sources,
+            observer,
+            input,
+            meta,
+        );
         let counts = telemetry.elapsed();
         match &mut res {
             FrontendResult::Stopped(report) | FrontendResult::Ready { report, .. } => {
@@ -1114,6 +1388,7 @@ impl CompilationSession {
         res
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_verified_inner(
         &mut self,
         source: &SourceUnit,
@@ -1121,6 +1396,8 @@ impl CompilationSession {
         options: &CompileOptions,
         retain_sources: bool,
         observer: &mut dyn FnMut(&QueryEvent),
+        input: &dyn InputView,
+        mut meta: Option<&mut DiagnosisMeta>,
     ) -> FrontendResult {
         let start = Instant::now();
         let mut report = CompileReport::new(source);
@@ -1197,9 +1474,12 @@ impl CompilationSession {
             ast: Arc<zil_syntax::ast::Module>,
             imports: Vec<(String, zil_check::ct_original::CtOriginalImportTarget)>,
         }
+        let mut probed_missing_paths: BTreeSet<PathBuf> = BTreeSet::new();
         let mut loaded: Vec<LoadedMod> = vec![LoadedMod {
             logical_path: String::new(),
-            fs_path: fs::canonicalize(&source.path).ok(),
+            fs_path: search_root
+                .map(|_| input.canonicalize(Path::new(&source.path)))
+                .or_else(|| fs::canonicalize(&source.path).ok()),
             file_id: source.file_id.0,
             fingerprint: source.fingerprint(),
             text: source.text.clone(),
@@ -1299,8 +1579,15 @@ impl CompilationSession {
                     } else if let Some(project) = options.project.as_deref()
                         && let Some(importer_path) = loaded[idx].fs_path.as_deref()
                     {
-                        let Some(mod_file) =
-                            project.resolve(importer_path, &imp_path, imp_span).ok()
+                        let Some(mod_file) = project
+                            .resolve_with_input(
+                                importer_path,
+                                &imp_path,
+                                imp_span,
+                                input,
+                                &mut probed_missing_paths,
+                            )
+                            .ok()
                         else {
                             continue;
                         };
@@ -1310,9 +1597,14 @@ impl CompilationSession {
                             module_id: ModuleId(next_id),
                         }
                     } else if let Some(root_dir) = search_root {
-                        let Some(mod_file) =
-                            project::resolve_file_module(root_dir, &imp_path, imp_span).ok()
-                        else {
+                        let Some(mod_file) = project::resolve_file_module_with_input(
+                            root_dir,
+                            &imp_path,
+                            imp_span,
+                            input,
+                            &mut probed_missing_paths,
+                        )
+                        .ok() else {
                             // Leave unresolved for typeck to report a clean E-NAME-UNRESOLVED.
                             continue;
                         };
@@ -1343,20 +1635,61 @@ impl CompilationSession {
                 break;
             }
 
-            // Phase A: read source units (parallelized when batch is large).
-            let mut read_results: Vec<Result<SourceUnit, Diagnostic>> =
+            // Phase A: read source units through `input` (parallelized when batch is large).
+            struct ReadUnit {
+                unit: SourceUnit,
+                fs_path: Option<PathBuf>,
+                origin: SourceOrigin,
+                version: Option<i32>,
+                text_arc: Arc<str>,
+                fp: Fingerprint,
+            }
+            let mut read_results: Vec<Result<ReadUnit, Diagnostic>> =
                 Vec::with_capacity(pending.len());
+            let read_one = |src: &PendingSource| -> Result<ReadUnit, Diagnostic> {
+                match src {
+                    PendingSource::Embedded(u) => {
+                        let text_arc: Arc<str> = Arc::from(u.text.as_str());
+                        let fp = u.fingerprint();
+                        Ok(ReadUnit {
+                            unit: u.clone(),
+                            fs_path: None,
+                            origin: SourceOrigin::EmbeddedStd,
+                            version: None,
+                            text_arc,
+                            fp,
+                        })
+                    }
+                    PendingSource::File {
+                        path,
+                        file_id,
+                        module_id,
+                    } => {
+                        let canon = input.canonicalize(path);
+                        let src_data = input
+                            .read_file(&canon, options.limits.max_source_bytes)
+                            .map_err(|e| e.into_diagnostic(&canon))?;
+                        let display = canon.to_string_lossy().into_owned();
+                        let unit = SourceUnit::new(
+                            *file_id,
+                            *module_id,
+                            display,
+                            src_data.text.as_ref().to_owned(),
+                        );
+                        Ok(ReadUnit {
+                            unit,
+                            fs_path: Some(canon),
+                            origin: src_data.origin,
+                            version: src_data.version,
+                            text_arc: src_data.text,
+                            fp: src_data.fingerprint,
+                        })
+                    }
+                }
+            };
             if parse_workers <= 1 || pending.len() < 8 {
                 for item in &pending {
-                    let res = match &item.source {
-                        PendingSource::Embedded(u) => Ok(u.clone()),
-                        PendingSource::File {
-                            path,
-                            file_id,
-                            module_id,
-                        } => read_source_unit(path, *file_id, *module_id, &options.limits),
-                    };
-                    read_results.push(res);
+                    read_results.push(read_one(&item.source));
                 }
             } else {
                 use std::sync::Mutex;
@@ -1364,7 +1697,7 @@ impl CompilationSession {
 
                 let n = pending.len();
                 let next = AtomicUsize::new(0);
-                let slots: Vec<Mutex<Option<Result<SourceUnit, Diagnostic>>>> =
+                let slots: Vec<Mutex<Option<Result<ReadUnit, Diagnostic>>>> =
                     (0..n).map(|_| Mutex::new(None)).collect();
                 let w = parse_workers.min(n);
                 std::thread::scope(|scope| {
@@ -1375,19 +1708,7 @@ impl CompilationSession {
                                 if i >= n {
                                     break;
                                 }
-                                let res = match &pending[i].source {
-                                    PendingSource::Embedded(u) => Ok(u.clone()),
-                                    PendingSource::File {
-                                        path,
-                                        file_id,
-                                        module_id,
-                                    } => read_source_unit(
-                                        path,
-                                        *file_id,
-                                        *module_id,
-                                        &options.limits,
-                                    ),
-                                };
+                                let res = read_one(&pending[i].source);
                                 if let Ok(mut guard) = slots[i].lock() {
                                     *guard = Some(res);
                                 }
@@ -1402,11 +1723,39 @@ impl CompilationSession {
                 }
             }
 
-            let mut units: Vec<(String, SourceUnit)> = Vec::with_capacity(pending.len());
+            let mut units: Vec<(String, ReadUnit)> = Vec::with_capacity(pending.len());
             for (item, res) in pending.into_iter().zip(read_results) {
                 match res {
-                    Ok(u) => units.push((item.logical, u)),
+                    Ok(ru) => {
+                        report
+                            .source_files
+                            .insert(ru.unit.file_id, ru.unit.path.clone());
+                        if let Some(m) = meta.as_deref_mut() {
+                            m.sources.insert(
+                                ru.unit.file_id,
+                                SourceIdentity {
+                                    file_id: ru.unit.file_id,
+                                    module_id: ru.unit.module_id,
+                                    logical_path: item.logical.clone(),
+                                    path: ru
+                                        .fs_path
+                                        .clone()
+                                        .unwrap_or_else(|| PathBuf::from(&ru.unit.path)),
+                                    display_path: ru.unit.path.clone(),
+                                    origin: ru.origin,
+                                    version: ru.version,
+                                    fingerprint: ru.fp,
+                                    text: Arc::clone(&ru.text_arc),
+                                },
+                            );
+                        }
+                        units.push((item.logical, ru));
+                    }
                     Err(diag) => {
+                        if let Some(m) = meta.as_deref_mut() {
+                            m.probed_missing_paths
+                                .extend(probed_missing_paths.iter().cloned());
+                        }
                         report.phase = diag.phase;
                         report.status = diag.category;
                         report.diagnostics = vec![diag];
@@ -1418,14 +1767,16 @@ impl CompilationSession {
 
             // Phase B: parse all uncached source units (parallelized when batch is large).
             if parse_workers <= 1 || units.len() < 8 {
-                for (logical, mod_unit) in units {
-                    report
-                        .source_files
-                        .insert(mod_unit.file_id, mod_unit.path.clone());
+                for (logical, ru) in units {
+                    let mod_unit = ru.unit;
                     let mod_ast = match self.parse_cached(&mod_unit, options, &mut report, observer)
                     {
                         Ok(ast) => ast,
                         Err(diags) => {
+                            if let Some(m) = meta.as_deref_mut() {
+                                m.probed_missing_paths
+                                    .extend(probed_missing_paths.iter().cloned());
+                            }
                             report.phase = Phase::Parse;
                             report.status = highest_category(&diags);
                             report.diagnostics = diags;
@@ -1433,12 +1784,11 @@ impl CompilationSession {
                             return FrontendResult::Stopped(report);
                         }
                     };
-                    let mod_fs_path = fs::canonicalize(&mod_unit.path).ok();
                     loaded.push(LoadedMod {
                         logical_path: logical,
-                        fs_path: mod_fs_path,
+                        fs_path: ru.fs_path,
                         file_id: mod_unit.file_id.0,
-                        fingerprint: mod_unit.fingerprint(),
+                        fingerprint: ru.fp,
                         text: mod_unit.text,
                         ast: mod_ast,
                         imports: Vec::new(),
@@ -1452,8 +1802,8 @@ impl CompilationSession {
                 let mut keys: Vec<ParseCacheKey> = Vec::with_capacity(n);
                 let mut cached_hits: Vec<Option<ParseCacheEntry>> = Vec::with_capacity(n);
                 let mut miss_indices: Vec<usize> = Vec::new();
-                for (i, (_, u)) in units.iter().enumerate() {
-                    let key = ParseCacheKey::from_source(u, &options.limits);
+                for (i, (_, ru)) in units.iter().enumerate() {
+                    let key = ParseCacheKey::from_source(&ru.unit, &options.limits);
                     keys.push(key);
                     if let Some(hit) = self.parse_cache.get(&key) {
                         cached_hits.push(Some(hit.clone()));
@@ -1479,7 +1829,7 @@ impl CompilationSession {
                                     if pos >= m {
                                         break;
                                     }
-                                    let u = &units[miss_indices[pos]].1;
+                                    let u = &units[miss_indices[pos]].1.unit;
                                     let raw = parse_with_limits(u, &options.limits);
                                     let warnings = raw.warnings.clone();
                                     let parsed = raw.into_result().map(|m| (Arc::new(m), warnings));
@@ -1496,10 +1846,8 @@ impl CompilationSession {
                 }
 
                 let mut miss_cursor = 0usize;
-                for (i, (logical, mod_unit)) in units.into_iter().enumerate() {
-                    report
-                        .source_files
-                        .insert(mod_unit.file_id, mod_unit.path.clone());
+                for (i, (logical, ru)) in units.into_iter().enumerate() {
+                    let mod_unit = ru.unit;
                     let parsed = if let Some(hit) = cached_hits[i].take() {
                         let ev = QueryEvent {
                             phase: Phase::Parse,
@@ -1533,6 +1881,10 @@ impl CompilationSession {
                             ast
                         }
                         Err(diags) => {
+                            if let Some(m) = meta.as_deref_mut() {
+                                m.probed_missing_paths
+                                    .extend(probed_missing_paths.iter().cloned());
+                            }
                             report.phase = Phase::Parse;
                             report.status = highest_category(&diags);
                             report.diagnostics = diags;
@@ -1540,18 +1892,21 @@ impl CompilationSession {
                             return FrontendResult::Stopped(report);
                         }
                     };
-                    let mod_fs_path = fs::canonicalize(&mod_unit.path).ok();
                     loaded.push(LoadedMod {
                         logical_path: logical,
-                        fs_path: mod_fs_path,
+                        fs_path: ru.fs_path,
                         file_id: mod_unit.file_id.0,
-                        fingerprint: keys[i].text_fp,
+                        fingerprint: ru.fp,
                         text: mod_unit.text,
                         ast: mod_ast,
                         imports: Vec::new(),
                     });
                 }
             }
+        }
+        if let Some(m) = meta {
+            m.probed_missing_paths
+                .extend(probed_missing_paths.iter().cloned());
         }
 
         // Reject user declarations of reserved built-in type family `Option`.
@@ -1623,8 +1978,20 @@ impl CompilationSession {
             .iter()
             .map(|m| (m.logical_path.as_str(), m.fingerprint))
             .collect();
-        let program_sem_key =
+        let base_sem_key =
             semantic_cache::program_semantic_key(&mod_fps, &options.target, &options.limits);
+        let program_sem_key = if probed_missing_paths.is_empty() {
+            base_sem_key
+        } else {
+            let mut h = zil_base::FingerprintBuilder::new();
+            h.update(b"zil.driver.sem_key.missing.v1\0");
+            h.update(&base_sem_key.0);
+            for p in &probed_missing_paths {
+                h.update(p.to_string_lossy().as_bytes());
+                h.update(b"\0");
+            }
+            h.digest()
+        };
         let inc_scope_key =
             semantic_cache::baseline_scope_key(&source.path, &options.target, &options.limits);
 
@@ -2859,6 +3226,70 @@ fn highest_category(diags: &[Diagnostic]) -> ResultCategory {
     } else {
         ResultCategory::SafeReject
     }
+}
+
+#[derive(Default)]
+struct DiagnosisMeta {
+    sources: BTreeMap<FileId, SourceIdentity>,
+    probed_missing_paths: BTreeSet<PathBuf>,
+}
+
+fn classify_diagnostic_coverage(
+    outcome: DiagnosticOutcome,
+    report: &CompileReport,
+    requested_stop: Stage,
+    sources: &BTreeMap<FileId, SourceIdentity>,
+) -> DiagnosticCoverage {
+    match outcome {
+        DiagnosticOutcome::Cancelled
+        | DiagnosticOutcome::ResourceLimit
+        | DiagnosticOutcome::InternalError => DiagnosticCoverage::NonCommittable,
+        DiagnosticOutcome::Unsupported => DiagnosticCoverage::PartialReplacement,
+        DiagnosticOutcome::Success => {
+            if requested_stop >= Stage::Verify && report.phase == Phase::Verify {
+                DiagnosticCoverage::FullReplacement
+            } else {
+                DiagnosticCoverage::PartialReplacement
+            }
+        }
+        DiagnosticOutcome::SemanticReject => {
+            let all_located = !report.diagnostics.is_empty()
+                && report
+                    .diagnostics
+                    .iter()
+                    .all(|d| d.span.is_some_and(|s| sources.contains_key(&s.file)));
+            if requested_stop >= Stage::Verify && report.phase != Phase::Parse && all_located {
+                DiagnosticCoverage::FullReplacement
+            } else {
+                DiagnosticCoverage::PartialReplacement
+            }
+        }
+    }
+}
+
+fn compute_diagnosis_snapshot_fp(
+    entry: &Path,
+    revision: u64,
+    sources: &BTreeMap<FileId, SourceIdentity>,
+    probed_missing_paths: &BTreeSet<PathBuf>,
+) -> Fingerprint {
+    let mut h = zil_base::FingerprintBuilder::new();
+    h.update(b"zil.driver.diagnosis.snapshot.v1\0");
+    h.update(&revision.to_le_bytes());
+    h.update(entry.to_string_lossy().as_bytes());
+    h.update(b"\0");
+    for (fid, src) in sources {
+        h.update(&fid.0.to_le_bytes());
+        h.update(src.path.to_string_lossy().as_bytes());
+        h.update(b"\0");
+        h.update(&src.fingerprint.0);
+    }
+    h.update(b"missing\0");
+    for p in probed_missing_paths {
+        h.update(p.to_string_lossy().as_bytes());
+        h.update(b"\0");
+    }
+    h.digest()
 }
 
 fn read_source_unit(
