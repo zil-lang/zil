@@ -10,4 +10,15 @@ workspace = true
 
 [dependencies]
 zil-base.workspace = true
-zil-driver.workspace = true
+zil-driver = { workspace = true, default-features = false }
+lsp-server = { version = "0.10", optional = true }
+lsp-types = { version = "0.97", optional = true }
+serde_json = { version = "1", optional = true }
+
+[features]
+lsp = ["dep:lsp-server", "dep:lsp-types", "dep:serde_json"]
+
+[[bin]]
+name = "zil-lsp"
+path = "src/lsp/main.rs"
+required-features = ["lsp"]
