@@ -150,8 +150,12 @@ impl Workspace {
 
     /// Also call for changes to external inputs, including unopened dependencies.
     pub fn invalidate(&mut self) {
+        self.advance(|_| false);
+    }
+
+    pub(crate) fn advance(&mut self, invalidate_parse: impl Fn(&str) -> bool) {
         self.revision += 1;
-        self.publisher.invalidate();
+        self.publisher.invalidate(invalidate_parse);
     }
 
     pub fn snapshot(&self, path: &str) -> Result<Arc<Document>, EditError> {
@@ -167,7 +171,7 @@ impl Workspace {
         if self.documents.contains_key(path) {
             return Err(EditError::AlreadyOpen);
         }
-        self.invalidate();
+        self.advance(|parsed| parsed == path);
         let document = Document::new(self.revision, version, text.into());
         self.documents.insert(path.to_owned(), Arc::new(document));
         Ok(())
@@ -196,13 +200,13 @@ impl Workspace {
             }
         }
         Arc::make_mut(doc).version = version;
-        self.invalidate();
+        self.advance(|parsed| parsed == path);
         Ok(())
     }
 
     pub fn close(&mut self, path: &str) -> Result<(), EditError> {
         self.documents.remove(path).ok_or(EditError::NotOpen)?;
-        self.invalidate();
+        self.advance(|parsed| parsed == path);
         Ok(())
     }
 }

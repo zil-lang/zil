@@ -11,6 +11,7 @@ use zil_driver::{CancellationToken, CompileOptions};
 type Owner = (String, CheckKind);
 type Items = Vec<Arc<EditorDiagnostic>>;
 type Files = BTreeMap<String, Items>;
+type DocumentStamp = Option<(u64, i32)>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Outcome {
@@ -82,7 +83,7 @@ pub(crate) struct Publisher {
     pending: BTreeMap<Owner, (u64, CancellationToken)>,
     contributions: BTreeMap<Owner, Files>,
     dirty: BTreeSet<String>,
-    sent: BTreeMap<String, (u64, Items)>,
+    sent: BTreeMap<String, (DocumentStamp, Items)>,
 }
 
 fn bounds(range: &EditorRange) -> impl Ord + '_ {
@@ -117,16 +118,23 @@ fn compare(a: &Arc<EditorDiagnostic>, b: &Arc<EditorDiagnostic>) -> Ordering {
 }
 
 impl Publisher {
-    pub(crate) fn invalidate(&mut self) {
-        for (_, token) in self.pending.values() {
-            token.cancel();
-        }
-        self.pending.clear();
-        self.contributions.clear();
-        self.dirty.clear();
-        // Withdraw only what the client actually saw, including files no longer open.
-        self.sent.retain(|_, (_, items)| !items.is_empty());
-        self.dirty.extend(self.sent.keys().cloned());
+    pub(crate) fn invalidate(&mut self, invalidate_parse: impl Fn(&str) -> bool) {
+        // Parse stops before import discovery. Verify can depend on any workspace input.
+        let affected = |(path, kind): &Owner| *kind == CheckKind::Verify || invalidate_parse(path);
+        self.pending.retain(|owner, (_, token)| {
+            if affected(owner) {
+                token.cancel();
+                return false;
+            }
+            true
+        });
+        self.contributions.retain(|owner, files| {
+            if affected(owner) {
+                self.dirty.extend(files.keys().cloned());
+                return false;
+            }
+            true
+        });
     }
 
     fn replace(&mut self, owner: Owner, outcome: Outcome, files: Files) {
@@ -145,17 +153,17 @@ impl Publisher {
         }
     }
 
-    fn merged(&self, path: &str) -> Items {
-        let mut items: Items = self
+    fn merged(&self, path: &str) -> Option<Items> {
+        let mut groups = self
             .contributions
             .values()
             .filter_map(|files| files.get(path))
-            .flatten()
-            .cloned()
-            .collect();
+            .peekable();
+        groups.peek()?;
+        let mut items: Items = groups.flatten().cloned().collect();
         items.sort_unstable_by(compare);
         items.dedup();
-        items
+        Some(items)
     }
 }
 
@@ -163,7 +171,7 @@ impl Workspace {
     /// Replacing the immutable configuration also invalidates all in-flight results.
     pub fn configure(&mut self, options: CompileOptions) {
         self.publisher.config = Arc::new(options);
-        self.invalidate();
+        self.advance(|_| true);
     }
 
     pub fn request(&mut self, path: &str, kind: CheckKind) -> Result<CheckRequest, EditError> {
@@ -191,7 +199,7 @@ impl Workspace {
     /// Consume a sequence once. Cancellation alone cannot prevent a late successful return.
     pub fn finish(&mut self, response: &CheckResponse) -> Outcome {
         let req = &response.request;
-        if req.revision != self.revision()
+        if (req.owner.1 == CheckKind::Verify && req.revision != self.revision())
             || !Arc::ptr_eq(&req.config, &self.publisher.config)
             || !self
                 .snapshot(&req.owner.0)
@@ -234,21 +242,33 @@ impl Workspace {
     pub fn publish(&mut self, mut send: impl FnMut(Publication)) {
         let revision = self.revision();
         for path in std::mem::take(&mut self.publisher.dirty) {
-            let diagnostics = self.publisher.merged(&path);
-            let doc = self.snapshot(&path).ok();
+            let current = self.publisher.merged(&path);
+            let stamp = self
+                .snapshot(&path)
+                .ok()
+                .map(|doc| (doc.generation(), doc.version()));
             let sent = &mut self.publisher.sent;
-            if sent
-                .get(&path)
-                .is_some_and(|(rev, old)| *rev == revision && old == &diagnostics)
-            {
-                continue;
-            }
-            sent.insert(path.clone(), (revision, diagnostics.clone()));
+            let diagnostics = if let Some(items) = current {
+                if sent
+                    .get(&path)
+                    .is_some_and(|(id, old)| *id == stamp && *old == items)
+                {
+                    continue;
+                }
+                sent.insert(path.clone(), (stamp, items.clone()));
+                items
+            } else {
+                // Do not withdraw results that never reached the client.
+                if sent.remove(&path).is_none_or(|(_, old)| old.is_empty()) {
+                    continue;
+                }
+                Vec::new()
+            };
             send(Publication {
                 path,
                 revision,
-                version: doc.as_ref().map(|d| d.version()),
-                generation: doc.as_ref().map(|d| d.generation()),
+                version: stamp.map(|(_, version)| version),
+                generation: stamp.map(|(generation, _)| generation),
                 diagnostics,
             });
         }

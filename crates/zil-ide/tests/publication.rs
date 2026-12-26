@@ -235,3 +235,91 @@ fn matching_counters_do_not_authorize_a_different_workspace() {
     assert_eq!(b.finish(&skipped), Outcome::Stale);
     assert_eq!(b.finish(&latest.run(&mut session)), Outcome::Complete);
 }
+
+const SYNTAX: &str = "fn main() -> i32 { let x = ; 1 }";
+
+#[test]
+fn unrelated_events_preserve_pending_queued_and_published_parse() {
+    let mut session = EditorSession::new();
+    let mut ws = Workspace::default();
+    ws.open(MAIN, 1, SYNTAX).unwrap();
+    let parse = ws.request(MAIN, Parse).unwrap();
+    let token = parse.cancellation();
+    let verify = ws.request(MAIN, Verify).unwrap();
+    ws.open("b", 1, OK).unwrap();
+    assert!(!token.is_cancelled());
+    assert!(verify.cancellation().is_cancelled());
+    let reply = parse.run(&mut session);
+    ws.change(
+        "b",
+        2,
+        &[Edit {
+            range: None,
+            text: BAD,
+        }],
+    )
+    .unwrap();
+    ws.close("b").unwrap();
+    assert_eq!(ws.finish(&reply), Outcome::Partial);
+    ws.open("b", 1, OK).unwrap();
+    let batch = drain(&mut ws);
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].path, MAIN);
+    assert_eq!(batch[0].diagnostics[0].raw.code, "E-PARSE-EXPRESSION");
+
+    ws.change(
+        "b",
+        2,
+        &[Edit {
+            range: None,
+            text: SYNTAX,
+        }],
+    )
+    .unwrap();
+    let b = ws.request("b", Parse).unwrap().run(&mut session);
+    assert_eq!(ws.finish(&b), Outcome::Partial);
+    let batch = drain(&mut ws);
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].path, "b");
+    ws.close("b").unwrap();
+    let batch = drain(&mut ws);
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].path, "b");
+    assert!(batch[0].diagnostics.is_empty());
+    ws.open("c", 1, OK).unwrap();
+    ws.invalidate();
+    assert!(drain(&mut ws).is_empty());
+    ws.close(MAIN).unwrap();
+    let batch = drain(&mut ws);
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].path, MAIN);
+    assert!(batch[0].diagnostics.is_empty());
+}
+
+#[test]
+fn local_parse_expires_on_own_edit_reopen_or_configuration_change() {
+    let mut session = EditorSession::new();
+    for event in ["edit", "reopen", "configure"] {
+        let mut ws = Workspace::default();
+        ws.open(MAIN, 1, SYNTAX).unwrap();
+        let first = ws.request(MAIN, Parse).unwrap().run(&mut session);
+        assert_eq!(ws.finish(&first), Outcome::Partial);
+        assert_eq!(drain(&mut ws)[0].diagnostics.len(), 1);
+        let request = ws.request(MAIN, Parse).unwrap();
+        let token = request.cancellation();
+        let late = request.run(&mut session);
+        match event {
+            "edit" => replace(&mut ws, 2, OK),
+            "reopen" => {
+                ws.close(MAIN).unwrap();
+                ws.open(MAIN, 1, OK).unwrap();
+            }
+            _ => ws.configure(CompileOptions::default()),
+        }
+        assert!(token.is_cancelled(), "{event}");
+        assert_eq!(ws.finish(&late), Outcome::Stale, "{event}");
+        let batch = drain(&mut ws);
+        assert_eq!(batch.len(), 1, "{event}");
+        assert!(batch[0].diagnostics.is_empty(), "{event}");
+    }
+}
