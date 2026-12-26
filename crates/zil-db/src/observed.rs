@@ -190,7 +190,11 @@ pub struct NodeEntry<V> {
     pub input_fp: Fingerprint,
     pub dimensions: BTreeMap<Dimension, Fingerprint>,
     pub edges: Vec<ObservedEdge>,
+    /// True when the node computation completed cleanly (not failed/invalidated).
     pub complete: bool,
+    /// True when `edges` covers every producer read exactly; `false` when conservative
+    /// candidate sets or unmodeled dispatch (e.g. `dyn`, indirect, closures) were present.
+    pub edges_complete: bool,
     pub revision: NodeRevision,
 }
 
@@ -284,10 +288,12 @@ impl<V> EnsureOutcome<V> {
 }
 
 /// Observed-dependency query graph with early cutoff, reverse dependency index,
-/// negative lookups / tombstones, and failure isolation.
+/// negative lookups / tombstones, snapshot binding, and failure isolation.
 #[derive(Clone, Debug)]
 pub struct ObservedGraph<V> {
     current_revision: u64,
+    bound_snapshot: Option<Fingerprint>,
+    graph_available: bool,
     entries: BTreeMap<NodeKey, NodeEntry<V>>,
     reverse_index: BTreeMap<(NodeKey, Dimension), BTreeSet<NodeKey>>,
     active: BTreeSet<NodeKey>,
@@ -297,6 +303,8 @@ impl<V> Default for ObservedGraph<V> {
     fn default() -> Self {
         Self {
             current_revision: 1,
+            bound_snapshot: None,
+            graph_available: false,
             entries: BTreeMap::new(),
             reverse_index: BTreeMap::new(),
             active: BTreeSet::new(),
@@ -315,6 +323,43 @@ impl<V: Clone> ObservedGraph<V> {
 
     pub fn current_revision(&self) -> u64 {
         self.current_revision
+    }
+
+    /// Snapshot identity currently described by this graph, if bound and available.
+    pub fn bound_snapshot(&self) -> Option<Fingerprint> {
+        self.graph_available
+            .then_some(self.bound_snapshot)
+            .flatten()
+    }
+
+    /// Whether the graph currently holds valid dependency facts for its bound snapshot.
+    pub fn is_available(&self) -> bool {
+        self.graph_available && self.bound_snapshot.is_some()
+    }
+
+    /// True ONLY when this graph is available and explicitly bound to `snapshot_key`.
+    /// Downstream consumers (such as proof reuse) must require `is_valid_for(key)`
+    /// before trusting any node or edge in the graph.
+    pub fn is_valid_for(&self, snapshot_key: Fingerprint) -> bool {
+        self.graph_available && self.bound_snapshot == Some(snapshot_key)
+    }
+
+    /// Binds this graph to `snapshot_key` and marks it available.
+    pub fn bind_snapshot(&mut self, snapshot_key: Fingerprint) {
+        self.bound_snapshot = Some(snapshot_key);
+        self.graph_available = true;
+    }
+
+    /// Marks the graph explicitly unavailable (e.g. after a disk cache hit without
+    /// observed dependency facts or a fail-closed purge), clearing entries and
+    /// advancing the revision so stale nodes can never be read back.
+    pub fn mark_unavailable(&mut self) {
+        self.entries.clear();
+        self.reverse_index.clear();
+        self.active.clear();
+        self.bound_snapshot = None;
+        self.graph_available = false;
+        self.current_revision = self.current_revision.saturating_add(1);
     }
 
     /// Advances the global logical revision for a new immutable input snapshot.
@@ -347,6 +392,8 @@ impl<V: Clone> ObservedGraph<V> {
         self.entries.clear();
         self.reverse_index.clear();
         self.active.clear();
+        self.bound_snapshot = None;
+        self.graph_available = false;
     }
 
     /// Observe `(producer, dimension)` from the graph (recording into `recorder`).
@@ -416,15 +463,29 @@ impl<V: Clone> ObservedGraph<V> {
         }
     }
 
-    /// Atomically publishes a completed node value or tombstone, comparing each
-    /// output dimension individually against the prior entry to preserve
-    /// unchanged `changed_at` timestamps and replacing edges/reverse_index
-    /// atomically (even when outputs match and only read edges changed).
+    /// Atomically publishes a completed node value or tombstone with exact edges
+    /// (`edges_complete = true`).
     pub fn publish(
         &mut self,
         node: NodeKey,
         input_fp: Fingerprint,
         computed: ComputedNode<V>,
+    ) -> PublishDiff {
+        self.publish_with_completeness(node, input_fp, computed, true)
+    }
+
+    /// Atomically publishes a completed node value or tombstone, comparing each
+    /// output dimension individually against the prior entry to preserve
+    /// unchanged `changed_at` timestamps and replacing edges/reverse_index
+    /// atomically (even when outputs match and only read edges changed), while
+    /// recording whether `edges` is exact (`edges_complete = true`) or
+    /// conservative/partial (`edges_complete = false`).
+    pub fn publish_with_completeness(
+        &mut self,
+        node: NodeKey,
+        input_fp: Fingerprint,
+        computed: ComputedNode<V>,
+        edges_complete: bool,
     ) -> PublishDiff {
         let rev = self.current_revision;
         let old = self.entries.get(&node).cloned();
@@ -464,6 +525,7 @@ impl<V: Clone> ObservedGraph<V> {
             dimensions: computed.dimensions,
             edges: computed.edges,
             complete: true,
+            edges_complete,
             revision: NodeRevision {
                 verified_at: rev,
                 changed_at,

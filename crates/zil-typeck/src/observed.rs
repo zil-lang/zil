@@ -161,6 +161,22 @@ pub struct BodyEffectSummary {
     pub has_unmodeled_effect: bool,
 }
 
+/// Canonical resolved producer function dependency emitted by `zil-typeck` for
+/// direct publication into `zil_db::ObservedGraph`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ResolvedFnDep {
+    /// Canonical `items.fns` name of the producer (e.g. `"Item::take_x"`, `"leaf.f"`).
+    pub producer_name: String,
+    /// Logical module path of the producer function.
+    pub producer_module: String,
+    /// True when the consumer observes the producer's `Implementation` dimension
+    /// (generic, `#[inline]`, or compile-time expanded callee).
+    pub observes_implementation: bool,
+    /// True when the edge comes from a conservative candidate set rather than
+    /// a uniquely resolved IR call site.
+    pub conservative: bool,
+}
+
 /// Per-function observed record persisted in [`ObservedBaseline`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FnObservedRecord {
@@ -175,6 +191,13 @@ pub struct FnObservedRecord {
     pub effect_fp: Fingerprint,
     pub may_suspend: bool,
     pub deps: FnObservedDeps,
+    /// Resolved producer function edges produced directly by typeck/lowering so
+    /// graph publication never re-derives method/function resolution heuristics.
+    pub resolved_fn_deps: Vec<ResolvedFnDep>,
+    /// True when `resolved_fn_deps` covers all function/method calls exactly;
+    /// `false` when conservative candidate sets or indirect/dyn/closure/generic
+    /// dispatch was present.
+    pub edges_complete: bool,
     pub(crate) domain_summary: Option<BodyDomainSummary>,
     pub body_effects: BodyEffectSummary,
 }
@@ -3882,4 +3905,195 @@ pub(crate) fn suspend_conditions_for_fn(
         });
     }
     out
+}
+
+/// Lookup index of all concrete root functions and `impl` methods in the current
+/// program used by [`extract_resolved_fn_deps`] so `zil-typeck` produces one
+/// authoritative set of resolved producer edges for graph publication.
+pub(crate) struct ResolvedFnDepIndex<'a> {
+    root_name_to_idx: HashMap<&'a str, usize>,
+    impl_methods_by_name: HashMap<&'a str, Vec<usize>>,
+}
+
+impl<'a> ResolvedFnDepIndex<'a> {
+    pub(crate) fn build(
+        items: &'a Items<'a>,
+        curr: &'a CurrentObservedProgram,
+        root_fn_ids: &[Option<FnId>],
+    ) -> Self {
+        let mut root_name_to_idx: HashMap<&'a str, usize> = HashMap::with_capacity(items.fns.len());
+        let mut impl_methods_by_name: HashMap<&'a str, Vec<usize>> = HashMap::new();
+        for (i, fdecl) in items.fns.iter().enumerate() {
+            if root_fn_ids.get(i).copied().flatten().is_some() {
+                root_name_to_idx.insert(fdecl.name.as_str(), i);
+            }
+            if fdecl.self_ty.is_some() {
+                impl_methods_by_name
+                    .entry(curr.fn_meta[i].bare_name.as_str())
+                    .or_default()
+                    .push(i);
+            }
+        }
+        Self {
+            root_name_to_idx,
+            impl_methods_by_name,
+        }
+    }
+}
+
+/// Extracts canonical resolved producer function dependencies and edge completeness
+/// directly from the lowered IR body of `fn_id` combined with observed AST reads.
+///
+/// - Direct IR `Callee::Direct` / `Rvalue::FnRef` calls record exact resolved targets
+///   (free functions, inherent `impl` methods, and trait `impl` methods).
+/// - Syntactic top-level reads retain `#[inline]` / expanded callees even when the
+///   inliner removes the call site.
+/// - Any `method_calls` name without a direct IR target falls back conservatively to
+///   matching `impl` candidates and marks `edges_complete = false` when ambiguous or
+///   when indirect / `dyn` / closure / generic dispatch is present.
+pub(crate) fn extract_resolved_fn_deps(
+    fidx: usize,
+    fn_id: FnId,
+    module: &Module,
+    items: &Items<'_>,
+    curr: &CurrentObservedProgram,
+    index: &ResolvedFnDepIndex<'_>,
+) -> (Vec<ResolvedFnDep>, bool) {
+    let meta = &curr.fn_meta[fidx];
+    let mut edges_complete = !meta.deps.uses_unmodeled_feature;
+    let mut by_producer: BTreeMap<String, ResolvedFnDep> = BTreeMap::new();
+    let mut resolved_impl_method_bare_names: HashSet<&str> = HashSet::new();
+
+    let mut add_producer = |target_idx: usize, conservative: bool| {
+        if target_idx == fidx {
+            return;
+        }
+        let tdecl = &items.fns[target_idx];
+        let tmeta = &curr.fn_meta[target_idx];
+        let entry = by_producer
+            .entry(tdecl.name.clone())
+            .or_insert_with(|| ResolvedFnDep {
+                producer_name: tdecl.name.clone(),
+                producer_module: tmeta.module_path.clone(),
+                observes_implementation: tmeta.is_generic_or_ct_or_inline,
+                conservative,
+            });
+        entry.observes_implementation |= tmeta.is_generic_or_ct_or_inline;
+        entry.conservative &= conservative;
+    };
+
+    // Pass A: Exact resolved direct calls and function-pointer references in Body IR.
+    if let Some(ir_fn) = module.functions.get(fn_id.index()) {
+        for block in &ir_fn.body.blocks {
+            for inst in &block.instructions {
+                if let InstructionKind::Assign {
+                    value: Rvalue::FnRef(cid),
+                    ..
+                } = &inst.kind
+                    && *cid != fn_id
+                    && let Some(cf) = module.functions.get(cid.index())
+                {
+                    if let Some(&tidx) = index.root_name_to_idx.get(cf.name.as_str()) {
+                        add_producer(tidx, false);
+                        if items.fns[tidx].self_ty.is_some() {
+                            resolved_impl_method_bare_names
+                                .insert(curr.fn_meta[tidx].bare_name.as_str());
+                        }
+                    } else {
+                        edges_complete = false;
+                    }
+                }
+            }
+            match &block.terminator {
+                Terminator::Call { callee, .. } => match callee {
+                    Callee::Direct(cid) => {
+                        if *cid != fn_id
+                            && let Some(cf) = module.functions.get(cid.index())
+                        {
+                            if let Some(&tidx) = index.root_name_to_idx.get(cf.name.as_str()) {
+                                add_producer(tidx, false);
+                                if items.fns[tidx].self_ty.is_some() {
+                                    resolved_impl_method_bare_names
+                                        .insert(curr.fn_meta[tidx].bare_name.as_str());
+                                }
+                            } else {
+                                edges_complete = false;
+                            }
+                        }
+                    }
+                    Callee::Indirect(_) | Callee::Closure { .. } | Callee::DynSlot { .. } => {
+                        edges_complete = false;
+                    }
+                    Callee::Foreign(_) | Callee::Intrinsic(_) => {}
+                },
+                Terminator::Goto { .. }
+                | Terminator::Switch { .. }
+                | Terminator::Assert { .. }
+                | Terminator::Return { .. }
+                | Terminator::Unreachable
+                | Terminator::Trap(_) => {}
+            }
+        }
+    }
+
+    // Pass B: Syntactic top-level reads (preserves `#[inline]` / expanded callees).
+    for (tgt_mod, sym) in &meta.deps.qualified_reads {
+        let canon = if tgt_mod.is_empty() {
+            sym.clone()
+        } else {
+            format!("{tgt_mod}.{sym}")
+        };
+        if let Some(&tidx) = index.root_name_to_idx.get(canon.as_str()) {
+            add_producer(tidx, false);
+        } else if curr
+            .modules
+            .get(tgt_mod)
+            .is_some_and(|m| m.top_fns.contains_key(sym))
+        {
+            // Generic or CT top-level callee expands into this caller.
+            edges_complete = false;
+        }
+    }
+    if let Some(mrec) = curr.modules.get(&meta.module_path) {
+        for ident in &meta.deps.unqualified_idents {
+            if mrec.local_fn_names.contains(ident) {
+                let canon = if meta.module_path.is_empty() {
+                    ident.clone()
+                } else {
+                    format!("{}.{ident}", meta.module_path)
+                };
+                if let Some(&tidx) = index.root_name_to_idx.get(canon.as_str()) {
+                    add_producer(tidx, false);
+                } else if mrec.top_fns.contains_key(ident) {
+                    edges_complete = false;
+                }
+            }
+        }
+    }
+
+    // Pass C: Conservative candidate fallback for unresolved / dynamic / generic method calls.
+    for mname in &meta.deps.method_calls {
+        if resolved_impl_method_bare_names.contains(mname.as_str()) {
+            continue;
+        }
+        if let Some(cands) = index.impl_methods_by_name.get(mname.as_str()) {
+            let mut concrete_count = 0usize;
+            for &midx in cands {
+                if index
+                    .root_name_to_idx
+                    .contains_key(items.fns[midx].name.as_str())
+                {
+                    add_producer(midx, true);
+                    concrete_count += 1;
+                } else {
+                    edges_complete = false;
+                }
+            }
+            if concrete_count > 1 || (concrete_count > 0 && !edges_complete) {
+                edges_complete = false;
+            }
+        }
+    }
+
+    (by_producer.into_values().collect(), edges_complete)
 }

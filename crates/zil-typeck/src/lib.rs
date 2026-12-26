@@ -46,7 +46,7 @@ pub use incremental::{
 };
 pub use observed::{
     BodyEffectSummary, FnObservedDeps, FnObservedRecord, ModuleObservedRecord, ObservedBaseline,
-    ObservedContext, TopFnSyntaxRecord,
+    ObservedContext, ResolvedFnDep, TopFnSyntaxRecord,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -412,6 +412,7 @@ fn build_fresh_observed_baseline(
     );
     let body_effects_map =
         observed::compute_body_effect_summaries(module, &target_fn_ids, &HashMap::new());
+    let dep_index = observed::ResolvedFnDepIndex::build(items, &curr, root_fn_ids);
 
     let mut fns = std::collections::BTreeMap::new();
     for (i, id_opt) in root_fn_ids.iter().enumerate() {
@@ -442,6 +443,8 @@ fn build_fresh_observed_baseline(
             &domain_deps,
             &body_effects,
         );
+        let (resolved_fn_deps, edges_complete) =
+            observed::extract_resolved_fn_deps(i, fn_id, module, items, &curr, &dep_index);
         fns.insert(
             fdecl.name.clone(),
             FnObservedRecord {
@@ -456,6 +459,8 @@ fn build_fresh_observed_baseline(
                 effect_fp,
                 may_suspend: may_susp,
                 deps: meta.deps.clone(),
+                resolved_fn_deps,
+                edges_complete,
                 domain_summary: domain_analysis.summary_for_fn(i),
                 body_effects,
             },
@@ -495,6 +500,7 @@ fn lower_program_with_observed_baseline(
     let mut pre_mono = build::Mono::new(&items, &mut types, &empty_thir, &mut diags, limits, None);
     pre_mono.lower_foreigns();
     let mut pre = incremental::pre_register_non_generic_items(&mut pre_mono, &is_ct_flags);
+    let dep_index = observed::ResolvedFnDepIndex::build(&items, &curr_obs, &pre.root_fn_ids);
 
     let fn_count = items.fns.len();
     let mut reused = vec![false; fn_count];
@@ -886,6 +892,14 @@ fn lower_program_with_observed_baseline(
                 fn_changed.insert(i);
             }
 
+            let (resolved_fn_deps, edges_complete) = observed::extract_resolved_fn_deps(
+                i,
+                fn_id,
+                &pre_parts.module,
+                &items,
+                &curr_obs,
+                &dep_index,
+            );
             wave_computed_records.insert(
                 i,
                 FnObservedRecord {
@@ -900,6 +914,8 @@ fn lower_program_with_observed_baseline(
                     effect_fp,
                     may_suspend: may_susp,
                     deps: meta.deps.clone(),
+                    resolved_fn_deps,
+                    edges_complete,
                     domain_summary,
                     body_effects,
                 },
@@ -1205,6 +1221,9 @@ fn lower_program_with_observed_baseline(
                 &domain_deps,
                 &body_effects,
             );
+            let (resolved_fn_deps, edges_complete) = observed::extract_resolved_fn_deps(
+                i, fn_id, &module, &items, &curr_obs, &dep_index,
+            );
             next_fns.insert(
                 fdecl.name.clone(),
                 FnObservedRecord {
@@ -1219,6 +1238,8 @@ fn lower_program_with_observed_baseline(
                     effect_fp,
                     may_suspend: may_susp,
                     deps: meta.deps.clone(),
+                    resolved_fn_deps,
+                    edges_complete,
                     domain_summary: domain_analysis.summary_for_fn(i),
                     body_effects,
                 },

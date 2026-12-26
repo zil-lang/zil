@@ -534,6 +534,8 @@ pub struct CompilationSession {
     semantic_snapshots: VecDeque<SemanticSnapshot>,
     fn_cert_cache: RwLock<HashMap<CertCacheKey, zil_ir::body::FunctionCertificate>>,
     observed_graph: zil_db::ObservedGraph<Fingerprint>,
+    /// `(inc_scope_key, baseline)` currently reflected by `observed_graph`.
+    last_published_baseline: Option<(Fingerprint, Arc<zil_typeck::ObservedBaseline>)>,
 }
 
 impl Default for CompilationSession {
@@ -555,6 +557,7 @@ impl CompilationSession {
             semantic_snapshots: VecDeque::new(),
             fn_cert_cache: RwLock::new(HashMap::new()),
             observed_graph: zil_db::ObservedGraph::new(),
+            last_published_baseline: None,
         }
     }
 
@@ -568,6 +571,7 @@ impl CompilationSession {
             semantic_snapshots: VecDeque::new(),
             fn_cert_cache: RwLock::new(HashMap::new()),
             observed_graph: zil_db::ObservedGraph::new(),
+            last_published_baseline: None,
         }
     }
 
@@ -576,6 +580,7 @@ impl CompilationSession {
         self.parse_order.clear();
         self.semantic_snapshots.clear();
         self.observed_graph = zil_db::ObservedGraph::new();
+        self.last_published_baseline = None;
         if let Ok(mut guard) = self.fn_cert_cache.write() {
             guard.clear();
         }
@@ -593,7 +598,8 @@ impl CompilationSession {
         if let Ok(mut guard) = self.fn_cert_cache.write() {
             guard.clear();
         }
-        self.observed_graph = zil_db::ObservedGraph::new();
+        self.observed_graph.mark_unavailable();
+        self.last_published_baseline = None;
         self.semantic_snapshots.retain(|s| {
             s.scope_key != inc_scope_key && program_sem_key.is_none_or(|pk| s.key != pk)
         });
@@ -1393,17 +1399,18 @@ impl CompilationSession {
                         Arc::clone(&s.module),
                         Arc::clone(&s.source_map),
                         Arc::clone(&s.cert),
+                        s.observed_baseline.clone(),
                     )
                 });
             let from_disk = mem_candidate.is_none();
             let candidate = mem_candidate.or_else(|| {
                 options.semantic_cache.as_deref().and_then(|dir| {
                     semantic_cache::read_disk_semantic_candidate(dir, program_sem_key)
-                        .map(|(m, sm, c)| (Arc::new(m), Arc::new(sm), Arc::new(c)))
+                        .map(|(m, sm, c)| (Arc::new(m), Arc::new(sm), Arc::new(c), None))
                 })
             });
             let analysis_steps = options.limits.max_analysis_steps as u64;
-            if let Some((cand_mod, cand_smap, cand_cert)) = candidate {
+            if let Some((cand_mod, cand_smap, cand_cert, cand_obs)) = candidate {
                 let fidelity_ok =
                     check_fidelity_with_modules(&cand_mod, &cand_smap, &ast_pairs).is_ok();
                 if fidelity_ok {
@@ -1432,8 +1439,50 @@ impl CompilationSession {
                                     cand_cert,
                                     None,
                                 );
+                                self.observed_graph.mark_unavailable();
+                                self.last_published_baseline = None;
                                 smap_for_prog
                             } else {
+                                if !from_disk {
+                                    // Promote exact hit snapshot to MRU so subsequent edits diff
+                                    // against this restored state (A -> B -> A -> C).
+                                    if let Some(pos) = self
+                                        .semantic_snapshots
+                                        .iter()
+                                        .position(|s| s.key == program_sem_key)
+                                        && let Some(hit) = self.semantic_snapshots.remove(pos)
+                                    {
+                                        self.semantic_snapshots.push_back(hit);
+                                    }
+                                    if let Some(hit_obs) = cand_obs {
+                                        if !self.observed_graph.is_valid_for(program_sem_key) {
+                                            let prev_graph_obs =
+                                                if self.observed_graph.is_available() {
+                                                    self.last_published_baseline
+                                                        .as_ref()
+                                                        .filter(|(sk, _)| *sk == inc_scope_key)
+                                                        .map(|(_, o)| o.as_ref())
+                                                } else {
+                                                    None
+                                                };
+                                            sync_observed_graph(
+                                                &mut self.observed_graph,
+                                                inc_scope_key,
+                                                program_sem_key,
+                                                prev_graph_obs,
+                                                &hit_obs,
+                                            );
+                                            self.last_published_baseline =
+                                                Some((inc_scope_key, hit_obs));
+                                        }
+                                    } else {
+                                        self.observed_graph.mark_unavailable();
+                                        self.last_published_baseline = None;
+                                    }
+                                } else {
+                                    self.observed_graph.mark_unavailable();
+                                    self.last_published_baseline = None;
+                                }
                                 retain_sources.then_some(cand_smap)
                             };
                             let types_ev = QueryEvent {
@@ -1570,7 +1619,6 @@ impl CompilationSession {
             };
             let analysis_steps = options.limits.max_analysis_steps as u64;
             let mut used_incremental = false;
-            let prev_obs_for_sync = baseline.as_ref().and_then(|(_, _, _, _, obs)| obs.clone());
             let mut lowered = if let Some((
                 ref base_recs,
                 ref base_mod,
@@ -2145,12 +2193,25 @@ impl CompilationSession {
                 let smap_for_prog = retain_sources.then(|| Arc::clone(&smap_arc));
                 let next_obs_arc = lowered.observed_baseline.map(Arc::new);
                 if let Some(ref next_obs) = next_obs_arc {
+                    let prev_graph_obs = if self.observed_graph.is_available() {
+                        self.last_published_baseline
+                            .as_ref()
+                            .filter(|(sk, _)| *sk == inc_scope_key)
+                            .map(|(_, o)| o.as_ref())
+                    } else {
+                        None
+                    };
                     sync_observed_graph(
                         &mut self.observed_graph,
                         inc_scope_key,
-                        prev_obs_for_sync.as_deref(),
+                        program_sem_key,
+                        prev_graph_obs,
                         next_obs,
                     );
+                    self.last_published_baseline = Some((inc_scope_key, Arc::clone(next_obs)));
+                } else {
+                    self.observed_graph.mark_unavailable();
+                    self.last_published_baseline = None;
                 }
                 self.store_semantic_snapshot(
                     program_sem_key,
@@ -2163,6 +2224,8 @@ impl CompilationSession {
                 );
                 smap_for_prog
             } else {
+                self.observed_graph.mark_unavailable();
+                self.last_published_baseline = None;
                 retain_sources.then_some(smap_arc)
             };
             (verified, retained_smap)
@@ -2176,11 +2239,15 @@ impl CompilationSession {
         report.query_events.push(verify_ev);
 
         let Ok(deployment) = apply_async_deployment_check(&verified, options, &mut report) else {
+            self.observed_graph.mark_unavailable();
+            self.last_published_baseline = None;
             report.seconds = start.elapsed().as_secs_f64();
             return FrontendResult::Stopped(report);
         };
 
         if options.cancellation.is_cancelled() {
+            self.observed_graph.mark_unavailable();
+            self.last_published_baseline = None;
             report.phase = Phase::Verify;
             report.status = ResultCategory::Cancelled;
             report.diagnostics.push(Diagnostic::new(
@@ -2225,6 +2292,7 @@ impl CompilationSession {
                 retained_smap,
                 context,
                 deployment,
+                program_sem_key,
             )),
             report,
         }
@@ -2609,13 +2677,15 @@ fn read_source_unit(
     ))
 }
 
-/// Synchronizes a freshly verified [`zil_typeck::ObservedBaseline`] into the
-/// session's [`zil_db::ObservedGraph`] in `O(dirty)` time, advancing `changed_at`
-/// only for facets whose canonical fingerprint changed and publishing tombstones
-/// for deleted modules or functions.
+/// Synchronizes `ObservedGraph` with the freshly verified `ObservedBaseline`,
+/// publishing tombstones for deleted definitions, refreshing all live modules
+/// and functions (preserving `changed_at` for unchanged dimensions while
+/// advancing `verified_at` and updating read edges to current producer
+/// fingerprints), and binding the graph to `snapshot_key`.
 fn sync_observed_graph(
     graph: &mut zil_db::ObservedGraph<Fingerprint>,
     scope_key: Fingerprint,
+    snapshot_key: Fingerprint,
     prev: Option<&zil_typeck::ObservedBaseline>,
     curr: &zil_typeck::ObservedBaseline,
 ) {
@@ -2624,6 +2694,11 @@ fn sync_observed_graph(
         ComputedNode, DefKey, Dimension, EdgeRecorder, NodeKey, QueryKind, tombstone_fingerprint,
     };
 
+    if prev.is_none() {
+        // Switching scopes or recovering from an unavailable/uninitialized graph:
+        // start from a clean slate so no nodes from another scope can linger.
+        graph.clear();
+    }
     let _rev = graph.advance_revision();
     let mod_node_key =
         |path: &str| NodeKey::new(DefKey::module(path), QueryKind::ModuleExports, scope_key);
@@ -2663,14 +2738,9 @@ fn sync_observed_graph(
         }
     }
 
-    // 2. Publish new or changed modules.
+    // 2. Publish every live module (preserving `changed_at` for unchanged dimensions
+    //    while confirming `verified_at == rev`).
     for (mpath, mrec) in &curr.modules {
-        let unchanged = prev
-            .and_then(|p| p.modules.get(mpath))
-            .is_some_and(|pm| pm == mrec);
-        if unchanged {
-            continue;
-        }
         let mut dims = BTreeMap::new();
         let mut nv_h = FingerprintBuilder::new();
         nv_h.update(b"ZIL-MOD-NV-V1\0");
@@ -2695,19 +2765,11 @@ fn sync_observed_graph(
         );
     }
 
-    // 3. Publish new or changed functions along with their exact observed read edges.
+    // 3. Publish every live function directly from `zil-typeck`'s authoritative
+    //    `resolved_fn_deps` and `edges_complete` facts, ensuring every live read edge
+    //    carries the producer's current dimension fingerprint while preserving
+    //    `changed_at` on unchanged output dimensions and advancing `verified_at`.
     for (fname, frec) in &curr.fns {
-        let unchanged = prev.and_then(|p| p.fns.get(fname)).is_some_and(|pf| {
-            pf.runtime_ast_fp == frec.runtime_ast_fp
-                && pf.sig_fp == frec.sig_fp
-                && pf.effect_fp == frec.effect_fp
-                && pf.public == frec.public
-                && pf.spans == frec.spans
-                && pf.deps == frec.deps
-        });
-        if unchanged {
-            continue;
-        }
         let mut dims = BTreeMap::new();
         let nv_fp = {
             let mut h = FingerprintBuilder::new();
@@ -2738,49 +2800,43 @@ fn sync_observed_graph(
                 recorder.record_negative(mk, Dimension::BuildInputs);
             }
         }
-        // Record qualified symbol reads (positive Signature/Effects or negative tombstone!).
-        for (tgt_mod, sym) in &frec.deps.qualified_reads {
-            let canon = if tgt_mod.is_empty() {
-                sym.clone()
-            } else {
-                format!("{tgt_mod}.{sym}")
-            };
-            let fk = fn_node_key(tgt_mod, &canon);
-            if let Some(callee) = curr.fns.get(&canon) {
+        // Publish resolved producer function & method edges directly from typeck facts.
+        for dep in &frec.resolved_fn_deps {
+            let fk = fn_node_key(&dep.producer_module, &dep.producer_name);
+            if let Some(callee) = curr.fns.get(&dep.producer_name) {
                 recorder.record(fk.clone(), Dimension::Signature, callee.sig_fp);
                 recorder.record(fk.clone(), Dimension::Effects, callee.effect_fp);
-                if callee.is_generic_or_ct_or_inline {
+                if dep.observes_implementation || callee.is_generic_or_ct_or_inline {
                     recorder.record(fk, Dimension::Implementation, callee.runtime_ast_fp);
                 }
             } else {
                 recorder.record_negative(fk, Dimension::NameVisibility);
             }
         }
-        // Record same-module local function reads.
-        if let Some(mrec) = curr.modules.get(&frec.module_path) {
-            for ident in &frec.deps.unqualified_idents {
-                if mrec.local_fn_names.contains(ident) {
-                    let canon = if frec.module_path.is_empty() {
-                        ident.clone()
-                    } else {
-                        format!("{}.{ident}", frec.module_path)
-                    };
-                    if canon != *fname
-                        && let Some(callee) = curr.fns.get(&canon)
-                    {
-                        let fk = fn_node_key(&frec.module_path, &canon);
-                        recorder.record(fk.clone(), Dimension::Signature, callee.sig_fp);
-                        recorder.record(fk.clone(), Dimension::Effects, callee.effect_fp);
-                        if callee.is_generic_or_ct_or_inline {
-                            recorder.record(fk, Dimension::Implementation, callee.runtime_ast_fp);
-                        }
-                    }
-                }
+        // Record negative lookup tombstones (or module text deps for generic/CT top fns)
+        // for qualified symbol reads not resolved to a concrete root in `curr.fns`.
+        for (tgt_mod, sym) in &frec.deps.qualified_reads {
+            let canon = if tgt_mod.is_empty() {
+                sym.clone()
+            } else {
+                format!("{tgt_mod}.{sym}")
+            };
+            if curr.fns.contains_key(&canon) {
+                continue;
+            }
+            if let Some(mrec) = curr.modules.get(tgt_mod)
+                && mrec.top_fns.contains_key(sym)
+            {
+                let mk = mod_node_key(tgt_mod);
+                recorder.record(mk, Dimension::SourcePositions, mrec.text_fp);
+            } else {
+                let fk = fn_node_key(tgt_mod, &canon);
+                recorder.record_negative(fk, Dimension::NameVisibility);
             }
         }
 
         let key = fn_node_key(&frec.module_path, fname);
-        graph.publish(
+        graph.publish_with_completeness(
             key,
             frec.runtime_ast_fp,
             ComputedNode {
@@ -2788,8 +2844,11 @@ fn sync_observed_graph(
                 dimensions: dims,
                 edges: recorder.finish(),
             },
+            frec.edges_complete,
         );
     }
+
+    graph.bind_snapshot(snapshot_key);
 }
 
 pub fn compile_source(source: &SourceUnit, options: &CompileOptions) -> CompileReport {

@@ -1618,3 +1618,359 @@ impl ni_iface.Ops for ni_iface.Pair {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn graph_handoff_snapshot_binding_inline_refresh_and_method_effects() {
+    let dir = temp_dir("graph-handoff");
+
+    // Part A: A -> B -> A exact restore + A -> B -> A -> C diffing against A (not B!)
+    // + VerifiedProgram::snapshot_key binding + disk cache hit marking graph unavailable.
+    let restore_main = dir.join("restore_main.zil");
+    let sem_cache = dir.join("sem-cache");
+    let src_a = r#"fn only_in_a() -> i32 {
+    return 10;
+}
+
+fn stable_fn() -> i32 {
+    return 1;
+}
+
+pub fn main() -> i32 {
+    return only_in_a() + stable_fn();
+}
+"#;
+    let src_b = r#"fn only_in_b() -> i32 {
+    return 20;
+}
+
+fn stable_fn() -> i32 {
+    return 2;
+}
+
+pub fn main() -> i32 {
+    return only_in_b() + stable_fn();
+}
+"#;
+    let src_c = r#"fn only_in_a() -> i32 {
+    return 11;
+}
+
+fn stable_fn() -> i32 {
+    return 1;
+}
+
+pub fn main() -> i32 {
+    return only_in_a() + stable_fn();
+}
+"#;
+
+    let mut sess = CompilationSession::with_capacity(32);
+    let mut disk_opts = check_opts();
+    disk_opts.semantic_cache = Some(sem_cache.clone());
+
+    write_file(&restore_main, src_a);
+    let prog_a = match sess.prepare_verified_path(&restore_main, &disk_opts, false) {
+        zil_driver::FrontendResult::Ready { program, report } => {
+            assert_eq!(report.status, ResultCategory::Success);
+            assert_eq!(report.verification_runs, 1);
+            program
+        }
+        zil_driver::FrontendResult::Stopped(r) => panic!("A failed: {:?}", r.diagnostics),
+    };
+    assert!(sess.observed_graph().is_valid_for(prog_a.snapshot_key()));
+    let fp_a_main = sess
+        .observed_graph()
+        .entries()
+        .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "main")
+        .unwrap()
+        .1
+        .dimension_fp(Dimension::Implementation);
+
+    // Move to B.
+    write_file(&restore_main, src_b);
+    let prog_b = match sess.prepare_verified_path(&restore_main, &disk_opts, false) {
+        zil_driver::FrontendResult::Ready { program, report } => {
+            assert_eq!(report.status, ResultCategory::Success);
+            program
+        }
+        zil_driver::FrontendResult::Stopped(r) => panic!("B failed: {:?}", r.diagnostics),
+    };
+    assert!(sess.observed_graph().is_valid_for(prog_b.snapshot_key()));
+    assert!(!sess.observed_graph().is_valid_for(prog_a.snapshot_key()));
+    let fp_b_main = sess
+        .observed_graph()
+        .entries()
+        .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "main")
+        .unwrap()
+        .1
+        .dimension_fp(Dimension::Implementation);
+    assert_ne!(fp_a_main, fp_b_main);
+
+    // Return to A (exact memory cache hit!): graph MUST restore A's facts and tombstone `only_in_b`.
+    write_file(&restore_main, src_a);
+    let prog_a2 = match sess.prepare_verified_path(&restore_main, &disk_opts, false) {
+        zil_driver::FrontendResult::Ready { program, report } => {
+            assert_eq!(report.status, ResultCategory::Success);
+            assert_eq!(report.verification_runs, 1);
+            assert!(report.cache_hit);
+            program
+        }
+        zil_driver::FrontendResult::Stopped(r) => panic!("A2 failed: {:?}", r.diagnostics),
+    };
+    assert_eq!(prog_a2.snapshot_key(), prog_a.snapshot_key());
+    assert!(sess.observed_graph().is_valid_for(prog_a2.snapshot_key()));
+    let fp_a2_main = sess
+        .observed_graph()
+        .entries()
+        .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "main")
+        .unwrap()
+        .1
+        .dimension_fp(Dimension::Implementation);
+    assert_eq!(
+        fp_a2_main, fp_a_main,
+        "A -> B -> A must restore A's graph facts"
+    );
+    let only_b_entry = sess
+        .observed_graph()
+        .entries()
+        .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "only_in_b")
+        .map(|(_, e)| e)
+        .expect("only_in_b tombstoned after returning to A");
+    assert!(only_b_entry.value.is_none());
+
+    // Edit A -> C: MUST diff against restored A (NOT B!), so `stable_fn` keeps unchanged `changed_at`.
+    let rev_a2 = sess.observed_graph().current_revision();
+    write_file(&restore_main, src_c);
+    let prog_c = match sess.prepare_verified_path(&restore_main, &disk_opts, false) {
+        zil_driver::FrontendResult::Ready { program, report } => {
+            assert_eq!(report.status, ResultCategory::Success);
+            assert_eq!(report.full_fallback_rebuilds, 0);
+            program
+        }
+        zil_driver::FrontendResult::Stopped(r) => panic!("C failed: {:?}", r.diagnostics),
+    };
+    assert!(sess.observed_graph().is_valid_for(prog_c.snapshot_key()));
+    let rev_c = sess.observed_graph().current_revision();
+    assert!(rev_c > rev_a2);
+    let stable_c = sess
+        .observed_graph()
+        .entries()
+        .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "stable_fn")
+        .unwrap()
+        .1;
+    assert!(
+        stable_c.changed_at(Dimension::Implementation) < rev_c,
+        "A -> B -> A -> C must diff against A so unchanged `stable_fn` does not change at rev_c"
+    );
+    assert_eq!(stable_c.revision.verified_at, rev_c);
+    let only_a_c = sess
+        .observed_graph()
+        .entries()
+        .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "only_in_a")
+        .unwrap()
+        .1;
+    assert_eq!(only_a_c.changed_at(Dimension::Implementation), rev_c);
+
+    // Fresh session hitting disk semantic cache for A lacks observed dependency facts ->
+    // MUST explicitly report graph unavailable so downstream consumers recompute conservatively.
+    write_file(&restore_main, src_a);
+    let mut disk_sess = CompilationSession::with_capacity(32);
+    let prog_disk = match disk_sess.prepare_verified_path(&restore_main, &disk_opts, false) {
+        zil_driver::FrontendResult::Ready { program, report } => {
+            assert_eq!(report.status, ResultCategory::Success);
+            assert_eq!(report.verification_runs, 1);
+            assert!(report.cache_hit, "expected disk semantic cache hit");
+            program
+        }
+        zil_driver::FrontendResult::Stopped(r) => panic!("disk hit failed: {:?}", r.diagnostics),
+    };
+    assert!(
+        !disk_sess.observed_graph().is_available(),
+        "disk-only cache hit without observed facts must mark graph unavailable"
+    );
+    assert!(
+        !disk_sess
+            .observed_graph()
+            .is_valid_for(prog_disk.snapshot_key()),
+        "consumer must reject unavailable graph for disk-hit VerifiedProgram"
+    );
+
+    // Part B: `#[inline]` callee body change refreshes caller's read edge & `verified_at`
+    // while preserving caller's unchanged `changed_at`.
+    let inline_main = dir.join("inline_main.zil");
+    let inline_v1 =
+        "#[inline]\nfn helper() -> i32 { return 1; }\npub fn main() -> i32 { return helper(); }\n";
+    let inline_v2 =
+        "#[inline]\nfn helper() -> i32 { return 2; }\npub fn main() -> i32 { return helper(); }\n";
+    let mut inline_sess = CompilationSession::with_capacity(32);
+    write_file(&inline_main, inline_v1);
+    assert_eq!(
+        inline_sess.compile_path(&inline_main, &check_opts()).status,
+        ResultCategory::Success
+    );
+    let main_rev1_impl_changed = inline_sess
+        .observed_graph()
+        .entries()
+        .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "main")
+        .unwrap()
+        .1
+        .changed_at(Dimension::Implementation);
+    write_file(&inline_main, inline_v2);
+    assert_eq!(
+        inline_sess.compile_path(&inline_main, &check_opts()).status,
+        ResultCategory::Success
+    );
+    let g_inline = inline_sess.observed_graph();
+    let rev2 = g_inline.current_revision();
+    let (_, caller) = g_inline
+        .entries()
+        .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "main")
+        .unwrap();
+    assert_eq!(caller.revision.verified_at, rev2);
+    assert_eq!(
+        caller.changed_at(Dimension::Implementation),
+        main_rev1_impl_changed,
+        "recomputed caller with unchanged outputs must preserve changed_at"
+    );
+    let inline_edge = caller
+        .edges
+        .iter()
+        .find(|e| e.producer.def.name == "helper" && e.dimension == Dimension::Implementation)
+        .expect("inline implementation edge");
+    assert_eq!(
+        inline_edge.observed,
+        g_inline
+            .get(&inline_edge.producer)
+            .unwrap()
+            .dimension_fp(Dimension::Implementation),
+        "inline read edge must carry helper's updated implementation fingerprint"
+    );
+
+    // Part C: Receiver method call publishes Signature + Effects edges from typeck facts,
+    // reverse lookup finds untouched call site when method body & effects change,
+    // and direct resolved calls report `edges_complete == true` while `dyn` calls report `false`.
+    let method_main = dir.join("method_main.zil");
+    let method_v1 = r#"struct Pair {
+    a: i32,
+    b: i32,
+}
+
+trait Reader {
+    fn get(self^) -> i32;
+}
+
+impl Pair {
+    fn take_field(self^) -> i32 {
+        return self.a;
+    }
+}
+
+impl Reader for Pair {
+    fn get(self^) -> i32 {
+        return self.a;
+    }
+}
+
+fn use_direct(p: Pair^) -> i32 {
+    return p.take_field();
+}
+
+fn use_dyn(r: (dyn Reader)^) -> i32 {
+    return r.get();
+}
+
+pub fn main() -> i32 {
+    let p = Pair { a: 8, b: 9 };
+    return use_direct(p^) + use_dyn(p^);
+}
+"#;
+    let method_v2 = method_v1.replace(
+        "return self.a;\n    }\n}\n\nimpl Reader",
+        "return self.b;\n    }\n}\n\nimpl Reader",
+    );
+    let mut method_sess = CompilationSession::with_capacity(32);
+    write_file(&method_main, method_v1);
+    assert_eq!(
+        method_sess.compile_path(&method_main, &check_opts()).status,
+        ResultCategory::Success
+    );
+    {
+        let gm = method_sess.observed_graph();
+        let (method_key, _) = gm
+            .entries()
+            .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "Pair::take_field")
+            .expect("Pair::take_field node");
+        let (use_direct_key, use_direct_entry) = gm
+            .entries()
+            .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "use_direct")
+            .expect("use_direct node");
+        assert!(
+            use_direct_entry.edges_complete,
+            "direct method call must be edges_complete"
+        );
+        assert!(
+            use_direct_entry
+                .edges
+                .iter()
+                .any(|e| &e.producer == method_key && e.dimension == Dimension::Signature),
+            "missing method Signature edge"
+        );
+        assert!(
+            use_direct_entry
+                .edges
+                .iter()
+                .any(|e| &e.producer == method_key && e.dimension == Dimension::Effects),
+            "missing method Effects edge"
+        );
+        assert!(
+            gm.consumers_of(method_key, Dimension::Effects)
+                .contains(use_direct_key),
+            "reverse index must find use_direct from Pair::take_field Effects"
+        );
+        let (_, use_dyn_entry) = gm
+            .entries()
+            .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "use_dyn")
+            .expect("use_dyn node");
+        assert!(
+            !use_dyn_entry.edges_complete,
+            "dyn dispatch call must report conservative edges_complete == false"
+        );
+    }
+
+    // Mutate `Pair::take_field` body & effect (`self.a -> self.b`) while `use_direct` is untouched.
+    write_file(&method_main, &method_v2);
+    assert_eq!(
+        method_sess.compile_path(&method_main, &check_opts()).status,
+        ResultCategory::Success
+    );
+    {
+        let gm = method_sess.observed_graph();
+        let rev = gm.current_revision();
+        let (method_key, method_entry) = gm
+            .entries()
+            .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "Pair::take_field")
+            .expect("Pair::take_field node v2");
+        let (use_direct_key, use_direct_entry) = gm
+            .entries()
+            .find(|(k, _)| k.kind == QueryKind::FnBody && k.def.name == "use_direct")
+            .expect("use_direct node v2");
+        assert_eq!(method_entry.changed_at(Dimension::Effects), rev);
+        assert!(
+            gm.consumers_of(method_key, Dimension::Effects)
+                .contains(use_direct_key),
+            "reverse index must still locate untouched call site consumer after method effect edit"
+        );
+        let eff_edge = use_direct_entry
+            .edges
+            .iter()
+            .find(|e| &e.producer == method_key && e.dimension == Dimension::Effects)
+            .expect("updated method Effects edge");
+        assert_eq!(
+            eff_edge.observed,
+            method_entry.dimension_fp(Dimension::Effects),
+            "caller method Effects edge must refresh to updated producer Effects fp"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
