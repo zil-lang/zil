@@ -897,7 +897,7 @@ impl<'a> FormalEvalCtx<'a> {
             FormalExpr::Final(inner) => {
                 let lowered = self.lower_inner(inner, use_entry)?;
                 let ty = lowered.ty();
-                let s = lowered.emit_smt();
+                let s = lowered.emit_smt_for_width(self.cur.pointer_width);
                 Ok(LogicExpr::Term {
                     smt: format!("final_{}", sanitize_smt_ident(&s)),
                     ty,
@@ -925,7 +925,9 @@ impl<'a> FormalEvalCtx<'a> {
                         ty: LogicTy::Int(IntWidth::I64),
                     });
                 }
-                let inner_s = self.lower_inner(inner, use_entry)?.emit_smt();
+                let inner_s = self
+                    .lower_inner(inner, use_entry)?
+                    .emit_smt_for_width(self.cur.pointer_width);
                 let sym = format!("contrib_{}", sanitize_smt_ident(&inner_s));
                 self.declared
                     .entry(sym.clone())
@@ -965,7 +967,7 @@ impl<'a> FormalEvalCtx<'a> {
                 }
                 // Allow protocol/model param field projection (`req.gen`) ONLY if `base` itself resolves!
                 let base_logic = self.lower_inner(base, use_entry)?;
-                let b = base_logic.emit_smt();
+                let b = base_logic.emit_smt_for_width(self.cur.pointer_width);
                 if matches!(base_logic, LogicExpr::BoundVar { .. })
                     || self.smt_mentions_bound_qvar(&b)
                 {
@@ -1168,7 +1170,7 @@ impl<'a> FormalEvalCtx<'a> {
                 match method.as_str() {
                     "seq" | "view" if args.is_empty() => {
                         let r = self.lower_inner(receiver, use_entry)?;
-                        let smt = r.emit_smt();
+                        let smt = r.emit_smt_for_width(self.cur.pointer_width);
                         Ok(LogicExpr::Term {
                             smt,
                             ty: LogicTy::Seq(Box::new(LogicTy::Int(IntWidth::MathInt))),
@@ -1234,7 +1236,10 @@ impl<'a> FormalEvalCtx<'a> {
                     let uf = isolated_uf_sym(callee, args.len());
                     let mut rendered = Vec::with_capacity(args.len());
                     for a in args {
-                        rendered.push(self.lower_inner(a, use_entry)?.emit_smt());
+                        rendered.push(
+                            self.lower_inner(a, use_entry)?
+                                .emit_smt_for_width(self.cur.pointer_width),
+                        );
                     }
                     return Ok(LogicExpr::Term {
                         smt: format!("({uf} {})", rendered.join(" ")),
@@ -1396,7 +1401,10 @@ impl<'a> FormalEvalCtx<'a> {
         }
         let mut arg_smts = Vec::with_capacity(args.len());
         for a in args {
-            arg_smts.push(self.lower_inner(a, use_entry)?.emit_smt());
+            arg_smts.push(
+                self.lower_inner(a, use_entry)?
+                    .emit_smt_for_width(self.cur.pointer_width),
+            );
         }
         let ret_ty = logic_ty_from_ir(ir, callee_fn.sig.result);
         Ok(
@@ -1432,13 +1440,21 @@ impl<'a> FormalEvalCtx<'a> {
         }
         let mut arg_smts = Vec::with_capacity(args.len());
         for a in args {
-            arg_smts.push(self.lower_inner(a, use_entry)?.emit_smt());
+            arg_smts.push(
+                self.lower_inner(a, use_entry)?
+                    .emit_smt_for_width(self.cur.pointer_width),
+            );
         }
         let ret_ty = logic_ty_from_ir(ir, callee_fn.sig.result);
-        Ok(
-            inline_pure_fn_with_args(ir, callee_fn, &arg_smts, None, self.declared)
-                .map(|s| (s, ret_ty)),
+        Ok(inline_pure_fn_with_args_for_width(
+            ir,
+            callee_fn,
+            &arg_smts,
+            None,
+            self.cur.pointer_width,
+            self.declared,
         )
+        .map(|s| (s, ret_ty)))
     }
 }
 
@@ -1528,16 +1544,6 @@ pub(crate) fn inline_pure_method_on_receiver(
 /// When `elem_param_prefix` is `Some(prefix)`, parameter 0's ADT fields are bound to
 /// `<prefix>_<field_name>` (e.g. `__elem_seq_no`) so model predicates and loop predicates
 /// produce semantically comparable SMT formulas!
-pub(crate) fn inline_pure_fn_with_args(
-    ir: &IrModule,
-    callee_fn: &Function,
-    arg_smts: &[String],
-    elem_param_prefix: Option<&str>,
-    out_declared: &mut BTreeMap<String, String>,
-) -> Option<String> {
-    inline_pure_fn_with_args_for_width(ir, callee_fn, arg_smts, elem_param_prefix, 64, out_declared)
-}
-
 pub(crate) fn inline_pure_fn_with_args_for_width(
     ir: &IrModule,
     callee_fn: &Function,

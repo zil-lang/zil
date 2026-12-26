@@ -1270,11 +1270,12 @@ impl<'a> UnifiedExecutor<'a> {
                                     .collect();
                                 let mut pdecls = BTreeMap::new();
                                 // Try pure Body-IR inlining first (`pick_row(rec, 1)` -> `(= __elem_seq_no 1)`)!
-                                let pred_smt = inline_pure_fn_with_args(
+                                let pred_smt = inline_pure_fn_with_args_for_width(
                                     self.ir,
                                     cf,
                                     &extra_args,
                                     Some("__elem"),
+                                    ist.pointer_width,
                                     &mut pdecls,
                                 )
                                 .unwrap_or_else(|| {
@@ -1613,7 +1614,7 @@ impl<'a> UnifiedExecutor<'a> {
                         &vc,
                         format!("hdr_{hdr}::entry"),
                         "loop_inv_init",
-                        inv.obligation.clone(),
+                        vc.name.clone(),
                         init_check_st.phase,
                     );
                     let ok = res.is_proved(self.opts.strict);

@@ -28,8 +28,8 @@
 use crate::classify::{FnSemanticProfile, classify_function};
 use crate::expr::{
     ExprError, FormalEvalCtx, collect_all_contribution_targets, expr_has_contribution,
-    field_name_for_adt_idx, find_adt_field_idx, inline_pure_fn_with_args,
-    inline_pure_fn_with_args_for_width, resolve_vec_source_slot, sanitize_smt_ident,
+    field_name_for_adt_idx, find_adt_field_idx, inline_pure_fn_with_args_for_width,
+    resolve_vec_source_slot, sanitize_smt_ident,
 };
 use crate::ledger::{
     FailureRecord, ObligationStatus, ProofRecord, StabilityAssumption, TrustLedger,
@@ -52,6 +52,9 @@ use crate::spec_ir::{
     AstControlStep, AstNeighborHint, FnDeferInfo, FnFormalStmtRecord, SpecModule,
 };
 use crate::verify::{SymEnv, VerifyOptions, peel_adt_id, resolve_ir_function, split_path_segments};
+pub(crate) use cfg_points::{
+    callee_param_is_readonly_shared, callee_param_written_fields, find_closure_ir_fn,
+};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use zil_base::Span;
 use zil_check::VerifiedModule;
@@ -333,7 +336,7 @@ impl<'a> UnifiedExecutor<'a> {
                                 &vc,
                                 format!("hdr_{}::backedge", lp.hdr),
                                 "loop_inv_pres",
-                                inv.obligation.clone(),
+                                vc.name.clone(),
                                 st.phase,
                             );
                             if !res.is_proved(self.opts.strict)
@@ -408,7 +411,7 @@ impl<'a> UnifiedExecutor<'a> {
                             &vc,
                             format!("hdr_{}::auto_cursor_lb", lp.hdr),
                             "loop_auto_inv",
-                            ob.clone(),
+                            vc.name.clone(),
                             cont_st.phase,
                         );
                         if res.is_proved(self.opts.strict) {
@@ -448,7 +451,7 @@ impl<'a> UnifiedExecutor<'a> {
                             &vc,
                             format!("hdr_{}::auto_local_{}", lp.hdr, ml.0),
                             "loop_auto_inv",
-                            ob.clone(),
+                            vc.name.clone(),
                             cont_st.phase,
                         );
                         if res.is_proved(self.opts.strict) {
@@ -491,7 +494,7 @@ impl<'a> UnifiedExecutor<'a> {
                             &vc,
                             format!("hdr_{}::auto_idem_{}_{}", lp.hdr, root.0, fi.0),
                             "loop_auto_inv",
-                            ob.clone(),
+                            vc.name.clone(),
                             cont_st.phase,
                         );
                         if res.is_proved(self.opts.strict) {
@@ -531,7 +534,7 @@ impl<'a> UnifiedExecutor<'a> {
                             &vc,
                             format!("hdr_{}::auto_proto_{p}_{gn}_lb", lp.hdr),
                             "loop_auto_inv",
-                            ob.clone(),
+                            vc.name.clone(),
                             cont_st.phase,
                         );
                         if res.is_proved(self.opts.strict) {
@@ -565,7 +568,7 @@ impl<'a> UnifiedExecutor<'a> {
                             &vc,
                             format!("hdr_{}::auto_proto_{p}_{gn}_frame", lp.hdr),
                             "loop_auto_inv",
-                            ob.clone(),
+                            vc.name.clone(),
                             cont_st.phase,
                         );
                         if res.is_proved(self.opts.strict) {
@@ -1252,7 +1255,11 @@ fn record_vc_outcome(
         });
         ObligationStatus::Failed
     };
-    let steps = res.alethe_report.as_ref().map_or(1, |r| r.steps);
+    let steps = if status.is_unproved_or_incomplete() {
+        0
+    } else {
+        res.alethe_report.as_ref().map_or(1, |r| r.steps)
+    };
     let obs_origin = if status.is_unproved_or_incomplete() && status != ObligationStatus::Failed {
         ProofOrigin::Uncovered
     } else {
@@ -1265,6 +1272,7 @@ fn record_vc_outcome(
         result_fp: goal_result_fp(status, status.satisfies_strict(), steps),
         dependency_slice_fp: owner_slice.dependency_slice_fp,
         deps: owner_slice.deps.clone(),
+        status,
         origin: obs_origin,
     });
     status
@@ -1611,7 +1619,7 @@ pub fn verify_module_unified_spec_with_cache(
                 });
                 continue;
             };
-            let machine = match compile_protocol_machine(proto, Some(ir)) {
+            let machine = match compile_protocol_machine(proto, Some(ir), pw) {
                 Ok(m) => m,
                 Err(err) => {
                     let (status, reason) = match err {

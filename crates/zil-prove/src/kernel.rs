@@ -462,6 +462,7 @@ pub fn check_proof_kernel_with_cache(
                     result_fp: goal_result_fp(status, status.satisfies_strict(), steps),
                     dependency_slice_fp: owner_slice.dependency_slice_fp,
                     deps: owner_slice.deps,
+                    status,
                     origin,
                 });
             }
@@ -494,6 +495,7 @@ pub fn check_proof_kernel_with_cache(
                     result_fp: goal_result_fp(ObligationStatus::Failed, false, 0),
                     dependency_slice_fp: owner_slice.dependency_slice_fp,
                     deps: owner_slice.deps,
+                    status: ObligationStatus::Failed,
                     origin: ProofOrigin::Fresh,
                 });
                 violations.push(v);
@@ -573,6 +575,7 @@ pub fn check_proof_kernel_with_cache(
                     result_fp: goal_result_fp(status, status.satisfies_strict(), steps),
                     dependency_slice_fp: owner_slice.dependency_slice_fp,
                     deps: owner_slice.deps,
+                    status,
                     origin,
                 });
             }
@@ -605,6 +608,7 @@ pub fn check_proof_kernel_with_cache(
                     result_fp: goal_result_fp(ObligationStatus::Failed, false, 0),
                     dependency_slice_fp: owner_slice.dependency_slice_fp,
                     deps: owner_slice.deps,
+                    status: ObligationStatus::Failed,
                     origin: ProofOrigin::Fresh,
                 });
                 violations.push(v);

@@ -55,12 +55,13 @@ pub use reuse::{
     CachedProofArtifact, CrossProcessReplayCache, LemmaDepSummary, ObservedProofDep,
     ObservedProofGoal, OwnerDependencySlice, PROOF_CACHE_ABI_VERSION, PROOF_ENCODER_VERSION,
     PROOF_KERNEL_VERSION, ProofCacheKey, ProofGoalKey, ProofOrigin, ProofReuseCache,
-    ProofReuseStats, ProofValueContext, ProofWireError, SessionProofCache, canonical_premise_fp,
-    canonical_vc_fp, compute_fn_dependency_slice, compute_law_dependency_slice,
-    compute_lean_dependency_slice, compute_lemma_dependency_slice,
-    compute_protocol_dependency_slice, count_revoked_goals, decode_replayable_artifact,
-    encode_replayable_artifact, expected_asserts_fp, goal_result_fp, normalize_pointer_width,
-    premise_cache_key,
+    ProofReuseStats, ProofValueContext, ProofWireError, SessionProofCache,
+    aggregate_unbounded_proved_goals, canonical_premise_fp, canonical_vc_fp,
+    compute_fn_dependency_slice, compute_law_dependency_slice, compute_lean_dependency_slice,
+    compute_lemma_dependency_slice, compute_protocol_dependency_slice, count_revoked_goals,
+    decode_replayable_artifact, encode_replayable_artifact, expected_asserts_fp, goal_result_fp,
+    is_pure_inlinable_ir_fn, normalize_pointer_width, premise_cache_key,
+    status_is_unbounded_proved,
 };
 pub use smt::{
     SatStatus, SmtSolver, SmtVc, VacuityStatus, VcResult, check_vc, check_vc_with_cache,
@@ -441,6 +442,7 @@ pub fn prove_program_with_cache(
                         ),
                         dependency_slice_fp: lean_slice.dependency_slice_fp,
                         deps: lean_slice.deps,
+                        status: ObligationStatus::ProvedLeanExternal,
                         origin,
                     });
                 }
@@ -462,6 +464,7 @@ pub fn prove_program_with_cache(
                         result_fp: goal_result_fp(ObligationStatus::Unsupported, false, 0),
                         dependency_slice_fp: lean_slice.dependency_slice_fp,
                         deps: lean_slice.deps,
+                        status: ObligationStatus::Unsupported,
                         origin: ProofOrigin::Uncovered,
                     });
                 }
@@ -486,6 +489,7 @@ pub fn prove_program_with_cache(
                         result_fp: goal_result_fp(ObligationStatus::Failed, false, 0),
                         dependency_slice_fp: lean_slice.dependency_slice_fp,
                         deps: lean_slice.deps,
+                        status: ObligationStatus::Failed,
                         origin: ProofOrigin::Fresh,
                     });
                 }
@@ -523,6 +527,7 @@ pub fn prove_program_with_cache(
                     result_fp: goal_result_fp(ob.status, false, 0),
                     dependency_slice_fp: fp,
                     deps: Vec::new(),
+                    status: ob.status,
                     origin: ProofOrigin::Uncovered,
                 });
             }
@@ -533,12 +538,7 @@ pub fn prove_program_with_cache(
         if let Some(prev_proved) = c.get_module_goals(module_name) {
             reuse_stats.revoked_obligations += count_revoked_goals(&prev_proved, &observed_goals);
         }
-        let failed_fp = goal_result_fp(ObligationStatus::Failed, false, 0);
-        let currently_proved: Vec<ObservedProofGoal> = observed_goals
-            .iter()
-            .filter(|g| g.origin != ProofOrigin::Uncovered && g.result_fp != failed_fp)
-            .cloned()
-            .collect();
+        let currently_proved = aggregate_unbounded_proved_goals(&observed_goals);
         c.put_module_goals(module_name, currently_proved);
     }
 

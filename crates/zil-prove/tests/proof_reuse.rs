@@ -1,8 +1,8 @@
-//! Comprehensive S7 Incremental Proof Reuse Integration & Soundness Test Suite.
+//! Comprehensive Incremental Proof Reuse Integration & Soundness Test Suite.
 //!
 //! Exercises REAL `z3`, REAL `cvc5 --produce-proofs --proof-format-mode=alethe`,
 //! REAL `lean` (4.37.1), REAL `zil_syntax::parse`, and REAL `zil_check::check_module`
-//! (`VerifiedModule`) across all 11 S7 acceptance gates:
+//! (`VerifiedModule`) across all 11 incremental proof reuse acceptance gates:
 //!
 //! 1. Independent targets + provider/consumer private `#proof` edit cutoff + cold/warm parity
 //! 2. Editing an unfolded `#model` body invalidates dependent goals (and catches regressions)
@@ -47,7 +47,8 @@ fn dummy_span() -> Span {
 fn temp_dir(tag: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     let id = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("zil_s7_reuse_{tag}_{}_{id}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("zil_proof_reuse_{tag}_{}_{id}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp dir");
     dir
@@ -1511,6 +1512,11 @@ fn gate8_cross_process_replay_persists_alethe_refuses_smt_trusted_and_runs_live_
     );
     assert_eq!(after_corrupt.verdict(), ProveVerdict::Proved);
     assert_eq!(after_corrupt.reuse_stats.vc_replayed_alethe, 0);
+    assert!(
+        after_corrupt.reuse_stats.vc_replay_rejections >= 1,
+        "corrupted VC wire blob MUST increment vc_replay_rejections, got {:?}",
+        after_corrupt.reuse_stats
+    );
     assert!(after_corrupt.reuse_stats.vc_fresh_solves >= 1);
 }
 
@@ -2361,4 +2367,1293 @@ fn gate8b_untrusted_cache_forged_smt_trusted_and_premise_sat_are_rejected() {
     assert_eq!(origin_false, ProofOrigin::Fresh);
     assert!(st2.vc_replay_rejections >= 1);
     assert_eq!(st2.vc_replayed_smt_trusted, 0);
+}
+
+// ============================================================================
+// Targeted Formal-Core Audit Regression Tests (Findings 1–6)
+// ============================================================================
+
+#[test]
+fn audit1_untrusted_cache_miss_ignores_forged_premise_sat() {
+    use zil_base::Fingerprint;
+    use zil_prove::{
+        LeanProofReceipt, ProofCacheKey, ProofGoalKey, SmtVc, VacuityStatus, check_vc_with_cache,
+    };
+
+    /// Untrusted cache (`is_in_memory_trusted() == false` by default) that returns `None`
+    /// on `get_vc` (cache MISS!) while forging `Some(VacuityStatus::Satisfiable)` from
+    /// `get_premise_sat`.
+    struct MissForgingPremiseCache;
+
+    impl ProofReuseCache for MissForgingPremiseCache {
+        fn get_vc(&self, _key: ProofCacheKey) -> Option<(CachedProofArtifact, bool)> {
+            None
+        }
+        fn put_vc(&self, _key: ProofCacheKey, _artifact: CachedProofArtifact) {}
+        fn evict_vc(&self, _key: ProofCacheKey) {}
+        fn get_premise_sat(&self, _premise_key: Fingerprint) -> Option<VacuityStatus> {
+            Some(VacuityStatus::Satisfiable)
+        }
+        fn put_premise_sat(&self, _premise_key: Fingerprint, _status: VacuityStatus) {}
+        fn get_lean(&self, _key: Fingerprint) -> Option<LeanProofReceipt> {
+            None
+        }
+        fn put_lean(&self, _key: Fingerprint, _receipt: LeanProofReceipt) {}
+        fn evict_lean(&self, _key: Fingerprint) {}
+    }
+
+    assert!(!MissForgingPremiseCache.is_in_memory_trusted());
+    assert!(SessionProofCache::new().is_in_memory_trusted());
+    assert!(!CrossProcessReplayCache::new().is_in_memory_trusted());
+
+    let goal = ProofGoalKey {
+        owner_def: "audit1".to_owned(),
+        program_point: "pt".to_owned(),
+        obligation_kind: "ensures".to_owned(),
+        path_id: "0".to_owned(),
+        exit_phase: "body".to_owned(),
+    };
+    let vac_vc = SmtVc {
+        name: "audit1_vac_miss".to_owned(),
+        logic: "QF_LIA".to_owned(),
+        declarations: vec!["(declare-const x Int)".to_owned()],
+        hypotheses: vec!["(> x 10)".to_owned(), "(< x 5)".to_owned()],
+        conclusion: "false".to_owned(),
+        allow_vacuous: false,
+    };
+    let mut stats = ProofReuseStats::default();
+    let (res, origin) = check_vc_with_cache(
+        &vac_vc,
+        &goal,
+        Fingerprint::of(b"audit1_dep"),
+        64,
+        SmtSolver::Z3,
+        false,
+        Some(&MissForgingPremiseCache),
+        Some(&mut stats),
+    );
+    assert_eq!(
+        res.vacuity,
+        VacuityStatus::Vacuous,
+        "untrusted cache miss MUST run live SAT(H) and catch vacuity"
+    );
+    assert!(!res.is_proved(false));
+    assert_eq!(origin, ProofOrigin::Fresh);
+    assert_eq!(stats.vc_replayed_smt_trusted, 0);
+}
+
+#[test]
+fn audit2_pointer_width_in_pure_inlined_helper_and_extern_spec() {
+    use zil_ir::body::{ForeignAbi, ForeignDecl, ForeignId};
+
+    // Part A: Pure-inlined helper `wrap_u(x: usize) -> usize { x.wrapping_add(1) }` referenced
+    // directly inside `#spec target_wrap { ensures wrap_u(4294967295) == 0 }`.
+    // At pointer_width = 32: wraps mod 2^32 to 0 -> Proved!
+    // At pointer_width = 64: equals 4294967296 != 0 -> Failed!
+    let mut tys = TyTable::new();
+    let ty_usize = tys.intern(TyKind::Int(IntTy::Usize));
+    let sp = dummy_span();
+    let wrap_u = Function {
+        name: "wrap_u".to_owned(),
+        sig: FnSig {
+            params: vec![ty_usize],
+            result: ty_usize,
+            type_params: 0,
+            region_params: 0,
+            role: FnRole::Normal,
+            resume_mode: ResumeMode::Local,
+            state_contracts: Vec::new(),
+        },
+        body: Body {
+            param_count: 1,
+            locals: vec![
+                LocalDecl {
+                    ty: ty_usize,
+                    name: Some("x".to_owned()),
+                },
+                LocalDecl {
+                    ty: ty_usize,
+                    name: Some("out".to_owned()),
+                },
+            ],
+            captures: Vec::new(),
+            closure: None,
+            result: ty_usize,
+            param_env: ParamEnv::default(),
+            drop_flags: Vec::new(),
+            blocks: vec![Block {
+                instructions: vec![
+                    Instruction {
+                        kind: InstructionKind::StorageLive(Local(1)),
+                        span: sp,
+                    },
+                    Instruction {
+                        kind: InstructionKind::Assign {
+                            dest: Place::local(Local(1)),
+                            value: Rvalue::Binary {
+                                op: BinOp::WrappingAdd,
+                                lhs: Operand::Copy(Place::local(Local(0))),
+                                rhs: Operand::Const(ConstValue::Int {
+                                    ty: IntTy::Usize,
+                                    bits: 1,
+                                }),
+                            },
+                        },
+                        span: sp,
+                    },
+                ],
+                terminator: Terminator::Return {
+                    value: Operand::Copy(Place::local(Local(1))),
+                },
+                terminator_span: sp,
+            }],
+        },
+    };
+    let target_wrap = Function {
+        name: "target_wrap".to_owned(),
+        sig: FnSig {
+            params: vec![ty_usize],
+            result: ty_usize,
+            type_params: 0,
+            region_params: 0,
+            role: FnRole::Normal,
+            resume_mode: ResumeMode::Local,
+            state_contracts: Vec::new(),
+        },
+        body: Body {
+            param_count: 1,
+            locals: vec![LocalDecl {
+                ty: ty_usize,
+                name: Some("n".to_owned()),
+            }],
+            captures: Vec::new(),
+            closure: None,
+            result: ty_usize,
+            param_env: ParamEnv::default(),
+            drop_flags: Vec::new(),
+            blocks: vec![Block {
+                instructions: Vec::new(),
+                terminator: Terminator::Return {
+                    value: Operand::Copy(Place::local(Local(0))),
+                },
+                terminator_span: sp,
+            }],
+        },
+    };
+    let verified_wrap = verify_ir(IrModule {
+        tys,
+        functions: vec![wrap_u, target_wrap],
+        foreigns: Vec::new(),
+        statics: Vec::new(),
+        dyn_impls: Vec::new(),
+    });
+    let wrap_src = r#"
+#spec target_wrap {
+    ensures wrap_u(4294967295) == 0
+}
+"#;
+    let wrap_ast = parse_zil(wrap_src);
+    let cache_wrap = SessionProofCache::new();
+    let opts32 = ProveOptions {
+        solver: SmtSolver::Z3,
+        strict: false,
+        pointer_width: 32,
+        ..ProveOptions::default()
+    };
+    let opts64 = ProveOptions {
+        solver: SmtSolver::Z3,
+        strict: false,
+        pointer_width: 64,
+        ..ProveOptions::default()
+    };
+    let rw32 = prove_module_with_cache(
+        "audit2_wrap",
+        &verified_wrap,
+        &wrap_ast,
+        wrap_src,
+        &[],
+        &opts32,
+        Some(&cache_wrap),
+    );
+    assert_eq!(
+        rw32.verdict(),
+        ProveVerdict::Proved,
+        "wrap_u(u32::MAX) == 0 must hold at 32-bit: {:?}",
+        rw32.trust_ledger.failures
+    );
+    let rw64 = prove_module_with_cache(
+        "audit2_wrap",
+        &verified_wrap,
+        &wrap_ast,
+        wrap_src,
+        &[],
+        &opts64,
+        Some(&cache_wrap),
+    );
+    assert_eq!(
+        rw64.verdict(),
+        ProveVerdict::Failed,
+        "wrap_u(u32::MAX) == 0 MUST fail at 64-bit"
+    );
+    assert_eq!(rw64.reuse_stats.vc_replayed_smt_trusted, 0);
+
+    // Part B: `extern "C"` `#spec` precondition with `forall k: usize, k <= 4294967295`
+    // checked inside `walk_ffi_cfg` (`unsafe_drop.rs` empty_env.pointer_width).
+    let mut ftys = TyTable::new();
+    let f_usize = ftys.intern(TyKind::Int(IntTy::Usize));
+    let f_i64 = ftys.intern(TyKind::Int(IntTy::I64));
+    let call_c = Function {
+        name: "call_c".to_owned(),
+        sig: FnSig {
+            params: vec![f_usize],
+            result: f_i64,
+            type_params: 0,
+            region_params: 0,
+            role: FnRole::Normal,
+            resume_mode: ResumeMode::Local,
+            state_contracts: Vec::new(),
+        },
+        body: Body {
+            param_count: 1,
+            locals: vec![
+                LocalDecl {
+                    ty: f_usize,
+                    name: Some("n".to_owned()),
+                },
+                LocalDecl {
+                    ty: f_i64,
+                    name: Some("res".to_owned()),
+                },
+            ],
+            captures: Vec::new(),
+            closure: None,
+            result: f_i64,
+            param_env: ParamEnv::default(),
+            drop_flags: Vec::new(),
+            blocks: vec![
+                Block {
+                    instructions: vec![Instruction {
+                        kind: InstructionKind::StorageLive(Local(1)),
+                        span: sp,
+                    }],
+                    terminator: Terminator::Call {
+                        callee: Callee::Foreign(ForeignId(0)),
+                        args: vec![Operand::Copy(Place::local(Local(0)))],
+                        dest: Place::local(Local(1)),
+                        target: BlockId(1),
+                        cancel: None,
+                    },
+                    terminator_span: sp,
+                },
+                Block {
+                    instructions: Vec::new(),
+                    terminator: Terminator::Return {
+                        value: Operand::Copy(Place::local(Local(1))),
+                    },
+                    terminator_span: sp,
+                },
+            ],
+        },
+    };
+    let verified_ffi = verify_ir(IrModule {
+        tys: ftys,
+        functions: vec![call_c],
+        foreigns: vec![ForeignDecl {
+            symbol: "c_check".to_owned(),
+            abi: ForeignAbi::C,
+            params: vec![f_usize],
+            result: f_i64,
+            noescape_params: Vec::new(),
+            callback_role: None,
+            thread_async_driver_transfer: false,
+        }],
+        statics: Vec::new(),
+        dyn_impls: Vec::new(),
+    });
+    let ffi_src = r#"
+extern "C" fn c_check(n: usize) -> i64;
+
+#spec c_check {
+    requires forall k: usize, k <= 4294967295
+    ensures result >= 0
+}
+
+#spec call_c {
+    requires n >= 0
+    ensures result >= 0
+}
+"#;
+    let ffi_ast = parse_zil(ffi_src);
+    let cache_ffi = SessionProofCache::new();
+    let rf32 = prove_module_with_cache(
+        "audit2_ffi",
+        &verified_ffi,
+        &ffi_ast,
+        ffi_src,
+        &[],
+        &opts32,
+        Some(&cache_ffi),
+    );
+    assert_eq!(
+        rf32.verdict(),
+        ProveVerdict::Proved,
+        "extern C usize <= u32::MAX precondition must hold at 32-bit: {:?}",
+        rf32.trust_ledger.failures
+    );
+    let rf64 = prove_module_with_cache(
+        "audit2_ffi",
+        &verified_ffi,
+        &ffi_ast,
+        ffi_src,
+        &[],
+        &opts64,
+        Some(&cache_ffi),
+    );
+    assert_eq!(
+        rf64.verdict(),
+        ProveVerdict::Failed,
+        "extern C usize <= u32::MAX precondition MUST fail at 64-bit"
+    );
+}
+
+#[test]
+fn audit3_revoked_obligations_on_broken_fn_spec_and_worst_status_aggregation() {
+    use zil_base::Fingerprint;
+    use zil_prove::{
+        ObservedProofGoal, ProofGoalKey, aggregate_unbounded_proved_goals, count_revoked_goals,
+        goal_result_fp, status_is_unbounded_proved,
+    };
+
+    // Part A: Breaking a previously proved function `#spec` MUST increment `revoked_obligations >= 1`
+    // and MUST NOT store the failed goal back into `currently_proved`.
+    let verified = mk_two_target_verified();
+    let cache = SessionProofCache::new();
+    let opts = strict_cvc5_opts();
+
+    let src_ok = r#"
+#spec target_a {
+    requires x >= 0
+    ensures result > 0
+}
+"#;
+    let ast_ok = parse_zil(src_ok);
+    let r1 = prove_module_with_cache(
+        "audit3",
+        &verified,
+        &ast_ok,
+        src_ok,
+        &[],
+        &opts,
+        Some(&cache),
+    );
+    assert_eq!(r1.verdict(), ProveVerdict::Proved);
+    let saved_after_r1 = cache
+        .get_module_goals("audit3")
+        .expect("saved goals after run 1");
+    assert!(
+        saved_after_r1
+            .iter()
+            .any(|g| g.owner_def == "target_a" && status_is_unbounded_proved(g.status)),
+        "proved target_a must be saved in module goals"
+    );
+
+    let src_broken = r#"
+#spec target_a {
+    requires x >= 0
+    ensures result < 0
+}
+"#;
+    let ast_broken = parse_zil(src_broken);
+    let r2 = prove_module_with_cache(
+        "audit3",
+        &verified,
+        &ast_broken,
+        src_broken,
+        &[],
+        &opts,
+        Some(&cache),
+    );
+    assert_eq!(r2.verdict(), ProveVerdict::Failed);
+    assert!(
+        r2.reuse_stats.revoked_obligations >= 1,
+        "breaking previously proved function #spec MUST report revoked_obligations >= 1, got {:?}",
+        r2.reuse_stats
+    );
+    let saved_after_r2 = cache
+        .get_module_goals("audit3")
+        .expect("saved goals after run 2");
+    assert!(
+        saved_after_r2.iter().all(|g| g.owner_def != "target_a"),
+        "failed target_a MUST NOT pollute currently_proved: {saved_after_r2:?}"
+    );
+
+    // Run 3 still broken: revoked_obligations == 0 because target_a was already evicted from proved set.
+    let r3 = prove_module_with_cache(
+        "audit3",
+        &verified,
+        &ast_broken,
+        src_broken,
+        &[],
+        &opts,
+        Some(&cache),
+    );
+    assert_eq!(r3.verdict(), ProveVerdict::Failed);
+    assert_eq!(r3.reuse_stats.revoked_obligations, 0);
+
+    // Part B: Bounded-only run MUST NOT populate `currently_proved` even on a clean `BoundedPass`.
+    let bounded_cache = SessionProofCache::new();
+    let bounded_opts = ProveOptions {
+        level: VerificationLevel::Bounded,
+        solver: SmtSolver::Z3,
+        strict: false,
+        ..ProveOptions::default()
+    };
+    let src_bnd = r#"
+#spec target_a {
+    requires x >= 0 && x < 1000
+    ensures result > 0
+}
+#spec target_b {
+    requires y >= 0 && y < 1000
+    ensures result > 1
+}
+"#;
+    let ast_bnd = parse_zil(src_bnd);
+    let rb = prove_module_with_cache(
+        "audit3_bnd",
+        &verified,
+        &ast_bnd,
+        src_bnd,
+        &[],
+        &bounded_opts,
+        Some(&bounded_cache),
+    );
+    assert_eq!(
+        rb.verdict(),
+        ProveVerdict::BoundedPass,
+        "rb failures: {:?}, obs: {:?}",
+        rb.trust_ledger.failures,
+        rb.trust_ledger.obligations
+    );
+    assert!(
+        bounded_cache
+            .get_module_goals("audit3_bnd")
+            .unwrap_or_default()
+            .is_empty(),
+        "BoundedOnly goals MUST NOT enter currently_proved"
+    );
+
+    // Part C: Worst-status aggregation when two entries share the exact same `ProofGoalKey`
+    // (failing path followed by passing path): MUST treat the key as revoked and exclude it!
+    let shared_key = ProofGoalKey {
+        owner_def: "f".to_owned(),
+        program_point: "ret".to_owned(),
+        obligation_kind: "ensures_0".to_owned(),
+        path_id: "shared".to_owned(),
+        exit_phase: "body".to_owned(),
+    };
+    let mk_obs = |status: ObligationStatus| ObservedProofGoal {
+        owner_def: "f".to_owned(),
+        goal_key: shared_key.clone(),
+        contract_fp: Fingerprint::of(b"c"),
+        result_fp: goal_result_fp(status, status.satisfies_strict(), 1),
+        dependency_slice_fp: Fingerprint::of(b"d"),
+        deps: Vec::new(),
+        status,
+        origin: ProofOrigin::Fresh,
+    };
+    let prev = vec![mk_obs(ObligationStatus::ProvedAlethe)];
+    let cur_mixed = vec![
+        mk_obs(ObligationStatus::Failed),
+        mk_obs(ObligationStatus::ProvedAlethe),
+    ];
+    assert_eq!(
+        count_revoked_goals(&prev, &cur_mixed),
+        1,
+        "passing path MUST NOT mask failing path sharing a ProofGoalKey"
+    );
+    assert!(
+        aggregate_unbounded_proved_goals(&cur_mixed).is_empty(),
+        "mixed failed+passed key MUST NOT enter currently_proved"
+    );
+}
+
+#[test]
+fn audit4_five_dependency_slice_edges_and_effect_preserving_cutoff() {
+    use std::collections::BTreeMap;
+    use zil_ir::body::{ForeignAbi, ForeignDecl, ForeignId, TrapKind};
+    use zil_prove::spec_ir::{
+        AstControlStep, AstNeighborHint, FnDeferInfo, FnFormalStmtRecord, TraitContract,
+    };
+    use zil_prove::{compute_fn_dependency_slice, is_pure_inlinable_ir_fn, lower_spec_module};
+    use zil_syntax::formal::{FormalExpr, FormalStmtNode, ModelFnDecl};
+
+    let sp = dummy_span();
+    let empty_lemmas = BTreeMap::new();
+
+    // --- 4.1: Non-inlined callee framing/suspend summary vs effect-preserving body edit ---
+    let build_framing_ir = |extra_delta: i64, add_suspend: bool, write_field_b: bool| -> IrModule {
+        let mut tys = TyTable::new();
+        let ty_i64 = tys.intern(TyKind::Int(IntTy::I64));
+        let ty_unit = tys.intern(TyKind::Unit);
+        let empty_args = tys.intern_args(GenericArgs {
+            tys: Vec::new(),
+            regions: Vec::new(),
+        });
+        let pair_adt = tys.add_adt(AdtDef {
+            name: "Pair".to_owned(),
+            kind: AdtKind::Record,
+            type_params: 0,
+            region_params: 0,
+            variants: vec![VariantDef {
+                name: "Pair".to_owned(),
+                fields: vec![
+                    FieldDef {
+                        name: "a".to_owned(),
+                        ty: ty_i64,
+                    },
+                    FieldDef {
+                        name: "b".to_owned(),
+                        ty: ty_i64,
+                    },
+                ],
+            }],
+            user_drop: false,
+            scope_addr: None,
+            is_linear: false,
+            not_send: false,
+            not_share: false,
+        });
+        let ty_pair = tys.intern(TyKind::Adt {
+            adt: pair_adt,
+            args: empty_args,
+        });
+        let ty_pair_mut = tys.intern(TyKind::Ref {
+            region: Region::Param(0),
+            mutability: Mutability::Exclusive,
+            pointee: ty_pair,
+        });
+
+        let mut prov_insts = vec![Instruction {
+            kind: InstructionKind::Assign {
+                dest: Place {
+                    root: PlaceRoot::Local(Local(0)),
+                    projections: vec![
+                        Projection::Deref,
+                        Projection::Field(FieldRef {
+                            adt: pair_adt,
+                            variant: VariantIdx(0),
+                            field: FieldIdx(0),
+                            args: empty_args,
+                        }),
+                    ],
+                },
+                value: Rvalue::Use(Operand::Const(ConstValue::Int {
+                    ty: IntTy::I64,
+                    bits: extra_delta as u128,
+                })),
+            },
+            span: sp,
+        }];
+        if write_field_b {
+            prov_insts.push(Instruction {
+                kind: InstructionKind::Assign {
+                    dest: Place {
+                        root: PlaceRoot::Local(Local(0)),
+                        projections: vec![
+                            Projection::Deref,
+                            Projection::Field(FieldRef {
+                                adt: pair_adt,
+                                variant: VariantIdx(0),
+                                field: FieldIdx(1),
+                                args: empty_args,
+                            }),
+                        ],
+                    },
+                    value: Rvalue::Use(Operand::Const(ConstValue::Int {
+                        ty: IntTy::I64,
+                        bits: 9,
+                    })),
+                },
+                span: sp,
+            });
+        }
+        let prov_blocks = if add_suspend {
+            vec![
+                Block {
+                    instructions: prov_insts,
+                    terminator: Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::YieldNow),
+                        args: Vec::new(),
+                        dest: Place::local(Local(1)),
+                        target: BlockId(1),
+                        cancel: None,
+                    },
+                    terminator_span: sp,
+                },
+                Block {
+                    instructions: Vec::new(),
+                    terminator: Terminator::Return {
+                        value: Operand::Const(ConstValue::Unit),
+                    },
+                    terminator_span: sp,
+                },
+            ]
+        } else {
+            vec![Block {
+                instructions: prov_insts,
+                terminator: Terminator::Return {
+                    value: Operand::Const(ConstValue::Unit),
+                },
+                terminator_span: sp,
+            }]
+        };
+        let provider = Function {
+            name: "provider".to_owned(),
+            sig: FnSig {
+                params: vec![ty_pair_mut],
+                result: ty_unit,
+                type_params: 0,
+                region_params: 1,
+                role: FnRole::Normal,
+                resume_mode: ResumeMode::Local,
+                state_contracts: Vec::new(),
+            },
+            body: Body {
+                param_count: 1,
+                locals: vec![
+                    LocalDecl {
+                        ty: ty_pair_mut,
+                        name: Some("p".to_owned()),
+                    },
+                    LocalDecl {
+                        ty: ty_unit,
+                        name: None,
+                    },
+                ],
+                captures: Vec::new(),
+                closure: None,
+                result: ty_unit,
+                param_env: ParamEnv::default(),
+                drop_flags: Vec::new(),
+                blocks: prov_blocks,
+            },
+        };
+        let consumer = Function {
+            name: "consumer".to_owned(),
+            sig: FnSig {
+                params: vec![ty_pair_mut],
+                result: ty_unit,
+                type_params: 0,
+                region_params: 1,
+                role: FnRole::Normal,
+                resume_mode: ResumeMode::Local,
+                state_contracts: Vec::new(),
+            },
+            body: Body {
+                param_count: 1,
+                locals: vec![
+                    LocalDecl {
+                        ty: ty_pair_mut,
+                        name: Some("p".to_owned()),
+                    },
+                    LocalDecl {
+                        ty: ty_unit,
+                        name: None,
+                    },
+                ],
+                captures: Vec::new(),
+                closure: None,
+                result: ty_unit,
+                param_env: ParamEnv::default(),
+                drop_flags: Vec::new(),
+                blocks: vec![
+                    Block {
+                        instructions: Vec::new(),
+                        terminator: Terminator::Call {
+                            callee: Callee::Direct(FnId(0)),
+                            args: vec![Operand::Copy(Place::local(Local(0)))],
+                            dest: Place::local(Local(1)),
+                            target: BlockId(1),
+                            cancel: None,
+                        },
+                        terminator_span: sp,
+                    },
+                    Block {
+                        instructions: Vec::new(),
+                        terminator: Terminator::Return {
+                            value: Operand::Const(ConstValue::Unit),
+                        },
+                        terminator_span: sp,
+                    },
+                ],
+            },
+        };
+        IrModule {
+            tys,
+            functions: vec![provider, consumer],
+            foreigns: Vec::new(),
+            statics: Vec::new(),
+            dyn_impls: Vec::new(),
+        }
+    };
+    let empty_spec = zil_prove::SpecModule::default();
+    let ir_base = build_framing_ir(1, false, false);
+    let ir_same_effect = build_framing_ir(2, false, false);
+    let ir_now_suspends = build_framing_ir(1, true, false);
+    let ir_now_writes_b = build_framing_ir(1, false, true);
+
+    let s_base = compute_fn_dependency_slice(
+        &ir_base.functions[1],
+        &ir_base,
+        &empty_spec,
+        &[],
+        &empty_lemmas,
+        64,
+    );
+    let s_same = compute_fn_dependency_slice(
+        &ir_same_effect.functions[1],
+        &ir_same_effect,
+        &empty_spec,
+        &[],
+        &empty_lemmas,
+        64,
+    );
+    let s_susp = compute_fn_dependency_slice(
+        &ir_now_suspends.functions[1],
+        &ir_now_suspends,
+        &empty_spec,
+        &[],
+        &empty_lemmas,
+        64,
+    );
+    let s_write_b = compute_fn_dependency_slice(
+        &ir_now_writes_b.functions[1],
+        &ir_now_writes_b,
+        &empty_spec,
+        &[],
+        &empty_lemmas,
+        64,
+    );
+    assert_eq!(
+        s_base.dependency_slice_fp, s_same.dependency_slice_fp,
+        "effect-preserving private body edit in non-inlined callee must preserve cutoff"
+    );
+    assert_ne!(
+        s_base.dependency_slice_fp, s_susp.dependency_slice_fp,
+        "adding YieldNow in non-inlined callee MUST invalidate caller dependency slice"
+    );
+    assert_ne!(
+        s_base.dependency_slice_fp, s_write_b.dependency_slice_fp,
+        "changing written fields in non-inlined callee MUST invalidate caller dependency slice"
+    );
+
+    // --- 4.2: Pure-inlined IR method in `#spec` & pure IR helper referenced by `#model` ---
+    let build_pure_method_and_model_ir = |method_delta: i64, helper_delta: i64| -> IrModule {
+        let mut tys = TyTable::new();
+        let ty_i64 = tys.intern(TyKind::Int(IntTy::I64));
+        IrModule {
+            tys,
+            functions: vec![
+                mk_add_const_i64_fn("caller", "x", 1, ty_i64),
+                mk_add_const_i64_fn("Boxed::score", "self", method_delta, ty_i64),
+                mk_add_const_i64_fn("pick_val", "v", helper_delta, ty_i64),
+            ],
+            foreigns: Vec::new(),
+            statics: Vec::new(),
+            dyn_impls: Vec::new(),
+        }
+    };
+    let spec_42_src = r#"
+#model fn wanted(v: i64) -> i64 {
+    pick_val(v)
+}
+#spec caller {
+    ensures x.score() == wanted(x)
+}
+"#;
+    let spec_42 = lower_spec_module("s42", &parse_zil(spec_42_src), &[]).expect("lower s42");
+    let ir42_a = build_pure_method_and_model_ir(1, 10);
+    let ir42_b = build_pure_method_and_model_ir(2, 10);
+    let ir42_c = build_pure_method_and_model_ir(1, 20);
+    let sl42_a = compute_fn_dependency_slice(
+        &ir42_a.functions[0],
+        &ir42_a,
+        &spec_42,
+        &[],
+        &empty_lemmas,
+        64,
+    );
+    let sl42_b = compute_fn_dependency_slice(
+        &ir42_b.functions[0],
+        &ir42_b,
+        &spec_42,
+        &[],
+        &empty_lemmas,
+        64,
+    );
+    let sl42_c = compute_fn_dependency_slice(
+        &ir42_c.functions[0],
+        &ir42_c,
+        &spec_42,
+        &[],
+        &empty_lemmas,
+        64,
+    );
+    assert_ne!(
+        sl42_a.dependency_slice_fp, sl42_b.dependency_slice_fp,
+        "editing pure IR method referenced via MethodCall in #spec MUST change dependency_slice_fp"
+    );
+    assert_ne!(
+        sl42_a.dependency_slice_fp, sl42_c.dependency_slice_fp,
+        "editing pure IR helper referenced inside unfolded #model body MUST change dependency_slice_fp"
+    );
+
+    // --- 4.3: `is_pure_inlinable_ir_fn` aligns with `eval_pure_ir_block` (>16 blocks diamond + dead Trap) ---
+    let mut tys43 = TyTable::new();
+    let ty_i64_43 = tys43.intern(TyKind::Int(IntTy::I64));
+    // 18 blocks total: bb0 switches to bb1..bb16 (each returning a constant, depth = 1 <= 16),
+    // PLUS an unreachable bb17 containing `Terminator::Trap(TrapKind::Explicit)`.
+    let mut diamond_blocks = Vec::new();
+    let arms: Vec<(u128, BlockId)> = (1..=15u32).map(|i| (u128::from(i), BlockId(i))).collect();
+    diamond_blocks.push(Block {
+        instructions: Vec::new(),
+        terminator: Terminator::Switch {
+            discr: Operand::Copy(Place::local(Local(0))),
+            arms,
+            otherwise: BlockId(16),
+        },
+        terminator_span: sp,
+    });
+    for i in 1..=16u32 {
+        diamond_blocks.push(Block {
+            instructions: Vec::new(),
+            terminator: Terminator::Return {
+                value: Operand::Const(ConstValue::Int {
+                    ty: IntTy::I64,
+                    bits: u128::from(i),
+                }),
+            },
+            terminator_span: sp,
+        });
+    }
+    diamond_blocks.push(Block {
+        instructions: Vec::new(),
+        terminator: Terminator::Trap(TrapKind::Explicit),
+        terminator_span: sp,
+    });
+    assert!(diamond_blocks.len() > 16);
+    let diamond_fn = Function {
+        name: "diamond_pure".to_owned(),
+        sig: FnSig {
+            params: vec![ty_i64_43],
+            result: ty_i64_43,
+            type_params: 0,
+            region_params: 0,
+            role: FnRole::Normal,
+            resume_mode: ResumeMode::Local,
+            state_contracts: Vec::new(),
+        },
+        body: Body {
+            param_count: 1,
+            locals: vec![LocalDecl {
+                ty: ty_i64_43,
+                name: Some("k".to_owned()),
+            }],
+            captures: Vec::new(),
+            closure: None,
+            result: ty_i64_43,
+            param_env: ParamEnv::default(),
+            drop_flags: Vec::new(),
+            blocks: diamond_blocks,
+        },
+    };
+    assert!(
+        is_pure_inlinable_ir_fn(&diamond_fn),
+        ">16-block diamond with depth <= 16 and unreachable Trap MUST be pure-inlinable"
+    );
+    let mut cyclic_fn = diamond_fn.clone();
+    cyclic_fn.body.blocks[1].terminator = Terminator::Goto { target: BlockId(0) };
+    assert!(
+        !is_pure_inlinable_ir_fn(&cyclic_fn),
+        "cyclic CFG MUST NOT be pure-inlinable"
+    );
+
+    // --- 4.4: `fp_foreign_contract` hashes `spec.extern_fn_params` ---
+    let mut tys44 = TyTable::new();
+    let ty_i64_44 = tys44.intern(TyKind::Int(IntTy::I64));
+    let ffi_caller = Function {
+        name: "ffi_caller".to_owned(),
+        sig: FnSig {
+            params: vec![ty_i64_44, ty_i64_44],
+            result: ty_i64_44,
+            type_params: 0,
+            region_params: 0,
+            role: FnRole::Normal,
+            resume_mode: ResumeMode::Local,
+            state_contracts: Vec::new(),
+        },
+        body: Body {
+            param_count: 2,
+            locals: vec![
+                LocalDecl {
+                    ty: ty_i64_44,
+                    name: Some("x".to_owned()),
+                },
+                LocalDecl {
+                    ty: ty_i64_44,
+                    name: Some("y".to_owned()),
+                },
+                LocalDecl {
+                    ty: ty_i64_44,
+                    name: Some("r".to_owned()),
+                },
+            ],
+            captures: Vec::new(),
+            closure: None,
+            result: ty_i64_44,
+            param_env: ParamEnv::default(),
+            drop_flags: Vec::new(),
+            blocks: vec![
+                Block {
+                    instructions: Vec::new(),
+                    terminator: Terminator::Call {
+                        callee: Callee::Foreign(ForeignId(0)),
+                        args: vec![
+                            Operand::Copy(Place::local(Local(0))),
+                            Operand::Copy(Place::local(Local(1))),
+                        ],
+                        dest: Place::local(Local(2)),
+                        target: BlockId(1),
+                        cancel: None,
+                    },
+                    terminator_span: sp,
+                },
+                Block {
+                    instructions: Vec::new(),
+                    terminator: Terminator::Return {
+                        value: Operand::Copy(Place::local(Local(2))),
+                    },
+                    terminator_span: sp,
+                },
+            ],
+        },
+    };
+    let ir44 = IrModule {
+        tys: tys44,
+        functions: vec![ffi_caller],
+        foreigns: vec![ForeignDecl {
+            symbol: "c_sub".to_owned(),
+            abi: ForeignAbi::C,
+            params: vec![ty_i64_44, ty_i64_44],
+            result: ty_i64_44,
+            noescape_params: Vec::new(),
+            callback_role: None,
+            thread_async_driver_transfer: false,
+        }],
+        statics: Vec::new(),
+        dyn_impls: Vec::new(),
+    };
+    let mut spec44_a = zil_prove::SpecModule::default();
+    spec44_a
+        .extern_fn_params
+        .insert("c_sub".to_owned(), vec!["a".to_owned(), "b".to_owned()]);
+    let mut spec44_b = zil_prove::SpecModule::default();
+    spec44_b
+        .extern_fn_params
+        .insert("c_sub".to_owned(), vec!["b".to_owned(), "a".to_owned()]);
+    let sl44_a =
+        compute_fn_dependency_slice(&ir44.functions[0], &ir44, &spec44_a, &[], &empty_lemmas, 64);
+    let sl44_b =
+        compute_fn_dependency_slice(&ir44.functions[0], &ir44, &spec44_b, &[], &empty_lemmas, 64);
+    assert_ne!(
+        sl44_a.dependency_slice_fp, sl44_b.dependency_slice_fp,
+        "reordering extern_fn_params MUST invalidate caller dependency_slice_fp"
+    );
+
+    // --- 4.5: `fn_defer_info`, span-free inline anchor position, and `trait_contracts` ---
+    let mut spec45_base = zil_prove::SpecModule::default();
+    let rec_pos1 = FnFormalStmtRecord {
+        node: FormalStmtNode::Assert(FormalExpr::Bool(true)),
+        span: Span::new(FileId(1), 10, 20),
+        inside_loop: false,
+        enclosing_loop: None,
+        control_path: vec![AstControlStep::IfThen {
+            cond_span: Span::new(FileId(1), 5, 8),
+            if_span: Span::new(FileId(1), 1, 25),
+            if_ord: 0,
+        }],
+        prev_stmt: Some((
+            Span::new(FileId(1), 6, 9),
+            AstNeighborHint::AssignLocal("a".to_owned()),
+        )),
+        next_stmt: Some((Span::new(FileId(1), 21, 24), AstNeighborHint::Return)),
+    };
+    spec45_base
+        .fn_stmt_records
+        .insert("use_dyn".to_owned(), vec![rec_pos1.clone()]);
+    spec45_base.fn_defer_info.insert(
+        "use_dyn".to_owned(),
+        FnDeferInfo {
+            defer_spans: vec![Span::new(FileId(1), 30, 40)],
+            defer_only_callees: ["close_a".to_owned()].into_iter().collect(),
+            defer_callees: ["close_a".to_owned()].into_iter().collect(),
+        },
+    );
+    spec45_base.trait_contracts.push(TraitContract {
+        trait_name: "Handler".to_owned(),
+        models: vec![ModelFnDecl {
+            name: "rank".to_owned(),
+            generics: Vec::new(),
+            params: vec![("x".to_owned(), "i64".to_owned())],
+            return_ty: Some("i64".to_owned()),
+            body: Some(FormalExpr::Int(1)),
+            span: sp,
+        }],
+        method_specs: Vec::new(),
+        laws: Vec::new(),
+    });
+
+    let dyn_verified = mk_dyn_verified(false);
+    let dyn_ir = dyn_verified.module();
+    let base45 = compute_fn_dependency_slice(
+        &dyn_ir.functions[0],
+        dyn_ir,
+        &spec45_base,
+        &[],
+        &empty_lemmas,
+        64,
+    );
+
+    // Pure span shift MUST NOT invalidate!
+    let mut spec45_shifted = spec45_base.clone();
+    spec45_shifted.fn_stmt_records.get_mut("use_dyn").unwrap()[0].span =
+        Span::new(FileId(1), 110, 120);
+    spec45_shifted
+        .fn_defer_info
+        .get_mut("use_dyn")
+        .unwrap()
+        .defer_spans = vec![Span::new(FileId(1), 130, 140)];
+    let shifted45 = compute_fn_dependency_slice(
+        &dyn_ir.functions[0],
+        dyn_ir,
+        &spec45_shifted,
+        &[],
+        &empty_lemmas,
+        64,
+    );
+    assert_eq!(
+        base45.dependency_slice_fp, shifted45.dependency_slice_fp,
+        "pure byte-span shift in fn_stmt_records / fn_defer_info MUST NOT change dependency_slice_fp"
+    );
+
+    // Moving inline `#assert` to a different anchor (`prev_stmt` changed) MUST invalidate!
+    let mut spec45_moved = spec45_base.clone();
+    spec45_moved.fn_stmt_records.get_mut("use_dyn").unwrap()[0].prev_stmt = Some((
+        Span::new(FileId(1), 6, 9),
+        AstNeighborHint::AssignLocal("b".to_owned()),
+    ));
+    let moved45 = compute_fn_dependency_slice(
+        &dyn_ir.functions[0],
+        dyn_ir,
+        &spec45_moved,
+        &[],
+        &empty_lemmas,
+        64,
+    );
+    assert_ne!(
+        base45.dependency_slice_fp, moved45.dependency_slice_fp,
+        "moving inline statement anchor position MUST change dependency_slice_fp"
+    );
+
+    // Changing `fn_defer_info` callees MUST invalidate!
+    let mut spec45_defer = spec45_base.clone();
+    spec45_defer
+        .fn_defer_info
+        .get_mut("use_dyn")
+        .unwrap()
+        .defer_only_callees
+        .insert("close_b".to_owned());
+    let defer45 = compute_fn_dependency_slice(
+        &dyn_ir.functions[0],
+        dyn_ir,
+        &spec45_defer,
+        &[],
+        &empty_lemmas,
+        64,
+    );
+    assert_ne!(
+        base45.dependency_slice_fp, defer45.dependency_slice_fp,
+        "changing fn_defer_info MUST change dependency_slice_fp"
+    );
+
+    // Editing reachable `trait_contracts` MUST invalidate!
+    let mut spec45_tc = spec45_base.clone();
+    spec45_tc.trait_contracts[0].models[0].body = Some(FormalExpr::Int(2));
+    let tc45 = compute_fn_dependency_slice(
+        &dyn_ir.functions[0],
+        dyn_ir,
+        &spec45_tc,
+        &[],
+        &empty_lemmas,
+        64,
+    );
+    assert_ne!(
+        base45.dependency_slice_fp, tc45.dependency_slice_fp,
+        "editing reachable trait_contracts MUST change dependency_slice_fp"
+    );
+}
+
+#[test]
+fn audit5_and_6_corrupt_lean_wire_stats_missing_lean_guard_and_unknown_vacuity() {
+    use std::path::Path;
+    use zil_prove::run_lean_verifier_with_bin_and_cache;
+
+    assert!(resolve_lean_binary().is_some(), "real lean required");
+    let lean_dir = temp_dir("audit6");
+    let src = r#"
+#lemma add_comm_a6(a: i64, b: i64) {
+    ensures a + b == b + a
+    #proof { smt }
+}
+"#;
+    let spec = zil_prove::lower_spec_module("a6", &parse_zil(src), &[]).expect("lower a6");
+    let exported = export_lean_module(&spec, &lean_dir).expect("export");
+    let thm = &exported[0];
+
+    // 1. Corrupt Lean wire blob in CrossProcessReplayCache -> evicted + lean_replay_rejections >= 1
+    //    + falls back cleanly to real `lean` execution!
+    let xproc = CrossProcessReplayCache::new();
+    let live_ver = live_lean_version();
+    let key = lean_cache_key(thm, live_ver);
+    xproc.insert_raw_lean_blob(key, vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00]);
+    let mut stats = ProofReuseStats::default();
+    let (receipt, rec) = run_lean_verifier_with_cache(thm, Some(&xproc), Some(&mut stats))
+        .expect("corrupt lean blob should fall back to fresh real lean run");
+    assert!(receipt.executed_lean_binary);
+    assert_eq!(rec.origin, ProofOrigin::Fresh);
+    assert_eq!(
+        stats.lean_replay_rejections, 1,
+        "corrupt Lean wire blob MUST increment lean_replay_rejections"
+    );
+    assert_eq!(stats.lean_fresh_runs, 1);
+
+    // 2. Missing Lean binary override (`bin_override = Some("/nonexistent")`) MUST refuse replay
+    //    even if a receipt exists under the unavailable version key!
+    let session = SessionProofCache::new();
+    let unavail_key = lean_cache_key(thm, "lean-unavailable");
+    session.put_lean(unavail_key, receipt);
+    let mut miss_stats = ProofReuseStats::default();
+    let miss_res = run_lean_verifier_with_bin_and_cache(
+        thm,
+        Some(Path::new("/nonexistent/zil-missing-lean-bin")),
+        Some(&session),
+        Some(&mut miss_stats),
+    );
+    assert!(
+        matches!(miss_res, Err(ComparatorError::LeanBinaryNotFound { .. })),
+        "unavailable Lean binary MUST NOT replay cached receipt, got {miss_res:?}"
+    );
+    assert_eq!(miss_stats.lean_replayed_receipts, 0);
+
+    // 3. Finding 5: `SmtTrusted` with `VacuityStatus::Unknown` MUST NEVER replay, and a VC
+    //    whose premise check yields `VacuityStatus::Unknown` MUST NEVER be stored in cache!
+    {
+        use zil_base::Fingerprint;
+        use zil_prove::{
+            PROOF_ENCODER_VERSION, PROOF_KERNEL_VERSION, ProofCacheKey, ProofGoalKey,
+            ProofValueContext, SmtVc, VacuityStatus, canonical_premise_fp, canonical_vc_fp,
+            check_vc_with_cache,
+        };
+        let vc = SmtVc {
+            name: "audit5_known".to_owned(),
+            logic: "QF_LIA".to_owned(),
+            declarations: vec!["(declare-const x Int)".to_owned()],
+            hypotheses: vec!["(>= x 0)".to_owned()],
+            conclusion: "(>= (+ x 1) 1)".to_owned(),
+            allow_vacuous: false,
+        };
+        let goal = ProofGoalKey {
+            owner_def: "a5".to_owned(),
+            program_point: "pt".to_owned(),
+            obligation_kind: "ensures".to_owned(),
+            path_id: "0".to_owned(),
+            exit_phase: "body".to_owned(),
+        };
+        let dep_fp = Fingerprint::of(b"a5_dep");
+        let ctx = ProofValueContext {
+            canonical_vc_fp: canonical_vc_fp(&vc),
+            premise_fp: canonical_premise_fp(&vc),
+            pointer_width: 64,
+            solver: SmtSolver::Z3,
+            strict: false,
+            kernel_version: PROOF_KERNEL_VERSION,
+            encoder_version: PROOF_ENCODER_VERSION,
+            dependency_slice_fp: dep_fp,
+        };
+        let ckey = ProofCacheKey::from_goal_and_context(&goal, &ctx);
+        let s5 = SessionProofCache::new();
+        s5.replace_vc_artifact(
+            ckey,
+            CachedProofArtifact::SmtTrusted {
+                solver: SmtSolver::Z3,
+                solver_version: live_solver_version(SmtSolver::Z3).to_owned(),
+                vacuity: VacuityStatus::Unknown,
+            },
+        );
+        let mut st5 = ProofReuseStats::default();
+        let (r5, orig5) = check_vc_with_cache(
+            &vc,
+            &goal,
+            dep_fp,
+            64,
+            SmtSolver::Z3,
+            false,
+            Some(&s5),
+            Some(&mut st5),
+        );
+        assert!(r5.is_proved(false));
+        assert_eq!(
+            orig5,
+            ProofOrigin::Fresh,
+            "Unknown-vacuity SmtTrusted MUST NOT replay"
+        );
+        assert_eq!(st5.vc_replayed_smt_trusted, 0);
+        assert_eq!(st5.vc_fresh_solves, 1);
+
+        // Nonlinear quantifier premise that returns `unknown` for `SAT(H)` while `conclusion = true`:
+        // even if `UNSAT(H ∧ ¬true)` is `unsat`, `VacuityStatus::Unknown` MUST NOT be cached!
+        let unk_vc = SmtVc {
+            name: "audit5_unknown_premise".to_owned(),
+            logic: "ALL".to_owned(),
+            declarations: vec!["(declare-const x Int)".to_owned()],
+            hypotheses: vec![
+                "(forall ((a Int) (b Int) (c Int)) (=> (and (> a 0) (> b 0) (> c 0)) (not (= (+ (* a a a) (* b b b)) (* c c c x)))))".to_owned(),
+            ],
+            conclusion: "true".to_owned(),
+            allow_vacuous: false,
+        };
+        let s5_unk = SessionProofCache::new();
+        let mut st5_unk = ProofReuseStats::default();
+        let (r_unk, _) = check_vc_with_cache(
+            &unk_vc,
+            &goal,
+            dep_fp,
+            64,
+            SmtSolver::Z3,
+            false,
+            Some(&s5_unk),
+            Some(&mut st5_unk),
+        );
+        if r_unk.vacuity == VacuityStatus::Unknown {
+            assert_eq!(
+                s5_unk.vc_count(),
+                0,
+                "VC with VacuityStatus::Unknown MUST NEVER be cached"
+            );
+            assert_eq!(s5_unk.premise_count(), 0);
+        }
+    }
+
+    let _ = fs::remove_dir_all(&lean_dir);
 }

@@ -1020,6 +1020,7 @@ fn audit_extern_ffi_assumptions(
                 result_fp: goal_result_fp(ObligationStatus::Failed, false, 0),
                 dependency_slice_fp: ext_slice.dependency_slice_fp,
                 deps: ext_slice.deps,
+                status: ObligationStatus::Failed,
                 origin: ProofOrigin::Fresh,
             });
             continue;
@@ -1044,6 +1045,7 @@ fn audit_extern_ffi_assumptions(
             result_fp: goal_result_fp(ObligationStatus::TrustedAxiom, false, 1),
             dependency_slice_fp: ext_slice.dependency_slice_fp,
             deps: ext_slice.deps,
+            status: ObligationStatus::TrustedAxiom,
             origin,
         });
         let contract = ExternFfiContract { requires, ensures };
@@ -1246,6 +1248,7 @@ fn verify_ffi_and_raw_buf_obligations(
         mut env: crate::verify::SymEnv,
         mut hyps: Vec<String>,
         depth: usize,
+        path_sig: &str,
         pred_decls: &[String],
         extern_specs: &BTreeMap<String, ExternFfiContract>,
         spec: &SpecModule,
@@ -1313,7 +1316,10 @@ fn verify_ffi_and_raw_buf_obligations(
                     }
 
                     // Check EVERY callee precondition with ACTUAL call-site arguments!
-                    let empty_env = crate::verify::SymEnv::default();
+                    let empty_env = crate::verify::SymEnv {
+                        pointer_width: reuse.pointer_width,
+                        ..crate::verify::SymEnv::default()
+                    };
                     for (ri, creq) in ext.requires.iter().enumerate() {
                         let mut ctx = crate::expr::FormalEvalCtx {
                             cur: &empty_env,
@@ -1386,7 +1392,7 @@ fn verify_ffi_and_raw_buf_obligations(
                             owner_def: reuse.owner_slice.owner_def.clone(),
                             program_point: format!("bb{bi}::call_site_{site_id}"),
                             obligation_kind: format!("ffi_pre::{sym}::req_{ri}"),
-                            path_id: format!("depth_{depth}"),
+                            path_id: path_sig.to_owned(),
                             exit_phase: "body".to_owned(),
                         };
                         let (res, pre_origin) = check_vc_with_cache(
@@ -1406,8 +1412,15 @@ fn verify_ffi_and_raw_buf_obligations(
                             } else {
                                 ObligationStatus::ProvedSmtTrusted
                             }
+                        } else if res.conclusion == SatStatus::Unknown && res.error.is_none() {
+                            ObligationStatus::Unknown
                         } else {
                             ObligationStatus::Failed
+                        };
+                        let pre_steps = if pre_proved {
+                            res.alethe_report.as_ref().map_or(1, |r| r.steps)
+                        } else {
+                            0
                         };
                         reuse.observed_goals.push(ObservedProofGoal {
                             owner_def: reuse.owner_slice.owner_def.clone(),
@@ -1416,11 +1429,16 @@ fn verify_ffi_and_raw_buf_obligations(
                             result_fp: goal_result_fp(
                                 pre_status,
                                 res.alethe_report.is_some(),
-                                res.alethe_report.as_ref().map_or(1, |r| r.steps),
+                                pre_steps,
                             ),
                             dependency_slice_fp: reuse.owner_slice.dependency_slice_fp,
                             deps: reuse.owner_slice.deps.clone(),
-                            origin: pre_origin,
+                            status: pre_status,
+                            origin: if pre_status == ObligationStatus::Unknown {
+                                ProofOrigin::Uncovered
+                            } else {
+                                pre_origin
+                            },
                         });
                         if !pre_proved {
                             *all_ok = false;
@@ -1509,6 +1527,7 @@ fn verify_ffi_and_raw_buf_obligations(
                     }
                 }
 
+                let next_path = format!("{path_sig}/bb{}", target.index());
                 walk_ffi_cfg(
                     func,
                     ir,
@@ -1517,6 +1536,7 @@ fn verify_ffi_and_raw_buf_obligations(
                     env,
                     hyps,
                     depth + 1,
+                    &next_path,
                     pred_decls,
                     extern_specs,
                     spec,
@@ -1536,6 +1556,7 @@ fn verify_ffi_and_raw_buf_obligations(
                 if let Some(dloc) = dest.as_local() {
                     env.fresh_sym_for_local(dloc);
                 }
+                let next_path = format!("{path_sig}/bb{}", target.index());
                 walk_ffi_cfg(
                     func,
                     ir,
@@ -1544,6 +1565,7 @@ fn verify_ffi_and_raw_buf_obligations(
                     env,
                     hyps,
                     depth + 1,
+                    &next_path,
                     pred_decls,
                     extern_specs,
                     spec,
@@ -1560,6 +1582,7 @@ fn verify_ffi_and_raw_buf_obligations(
                 );
             }
             Terminator::Goto { target } | Terminator::Assert { target, .. } => {
+                let next_path = format!("{path_sig}/bb{}", target.index());
                 walk_ffi_cfg(
                     func,
                     ir,
@@ -1568,6 +1591,7 @@ fn verify_ffi_and_raw_buf_obligations(
                     env,
                     hyps,
                     depth + 1,
+                    &next_path,
                     pred_decls,
                     extern_specs,
                     spec,
@@ -1590,7 +1614,7 @@ fn verify_ffi_and_raw_buf_obligations(
             } => {
                 let d_smt = env.operand_smt(discr);
                 let is_bool = env.is_bool_operand(discr);
-                for (val, tgt) in arms {
+                for (arm_idx, (val, tgt)) in arms.iter().enumerate() {
                     let mut bh = hyps.clone();
                     if is_bool {
                         bh.push(if *val == 0 {
@@ -1601,6 +1625,7 @@ fn verify_ffi_and_raw_buf_obligations(
                     } else {
                         bh.push(format!("(= {d_smt} {val})"));
                     }
+                    let arm_path = format!("{path_sig}/sw{bi}_arm{arm_idx}_bb{}", tgt.index());
                     walk_ffi_cfg(
                         func,
                         ir,
@@ -1609,6 +1634,7 @@ fn verify_ffi_and_raw_buf_obligations(
                         env.clone(),
                         bh,
                         depth + 1,
+                        &arm_path,
                         pred_decls,
                         extern_specs,
                         spec,
@@ -1636,6 +1662,7 @@ fn verify_ffi_and_raw_buf_obligations(
                         eh.push(format!("(not (= {d_smt} {val}))"));
                     }
                 }
+                let else_path = format!("{path_sig}/sw{bi}_else_bb{}", otherwise.index());
                 walk_ffi_cfg(
                     func,
                     ir,
@@ -1644,6 +1671,7 @@ fn verify_ffi_and_raw_buf_obligations(
                     env,
                     eh,
                     depth + 1,
+                    &else_path,
                     pred_decls,
                     extern_specs,
                     spec,
@@ -1736,7 +1764,7 @@ fn verify_ffi_and_raw_buf_obligations(
                         owner_def: reuse.owner_slice.owner_def.clone(),
                         program_point: format!("bb{bi}::return"),
                         obligation_kind: format!("unsafe_ensures_{ei}"),
-                        path_id: format!("depth_{depth}"),
+                        path_id: path_sig.to_owned(),
                         exit_phase: "normal_return".to_owned(),
                     };
                     let (res, origin) = check_vc_with_cache(
@@ -1777,6 +1805,7 @@ fn verify_ffi_and_raw_buf_obligations(
                                 ),
                                 dependency_slice_fp: reuse.owner_slice.dependency_slice_fp,
                                 deps: reuse.owner_slice.deps.clone(),
+                                status: ObligationStatus::ProvedAlethe,
                                 origin,
                             });
                         } else {
@@ -1806,6 +1835,7 @@ fn verify_ffi_and_raw_buf_obligations(
                                 ),
                                 dependency_slice_fp: reuse.owner_slice.dependency_slice_fp,
                                 deps: reuse.owner_slice.deps.clone(),
+                                status: ObligationStatus::ProvedSmtTrusted,
                                 origin,
                             });
                         }
@@ -1850,6 +1880,7 @@ fn verify_ffi_and_raw_buf_obligations(
                             result_fp: goal_result_fp(status, false, 0),
                             dependency_slice_fp: reuse.owner_slice.dependency_slice_fp,
                             deps: reuse.owner_slice.deps.clone(),
+                            status,
                             origin: if status == ObligationStatus::Unknown {
                                 ProofOrigin::Uncovered
                             } else {
@@ -1871,6 +1902,7 @@ fn verify_ffi_and_raw_buf_obligations(
         base_env,
         base_hyps,
         0,
+        "bb0",
         &pred_decls,
         extern_specs,
         spec,

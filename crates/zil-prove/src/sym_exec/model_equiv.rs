@@ -249,11 +249,12 @@ pub(super) fn eval_elem_pred_expr(
                 })
                 .collect();
             if matching_fns.len() == 1
-                && let Some(inlined) = inline_pure_fn_with_args(
+                && let Some(inlined) = inline_pure_fn_with_args_for_width(
                     ir,
                     matching_fns[0],
                     &extra_smts,
                     Some("__elem"),
+                    entry_env.pointer_width,
                     decls,
                 )
             {

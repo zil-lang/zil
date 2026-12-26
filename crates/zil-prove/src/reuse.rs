@@ -28,16 +28,23 @@
 
 use crate::lean_comparator::{LeanProofReceipt, live_lean_version};
 use crate::ledger::ObligationStatus;
-use crate::protocol::{collect_host_written_scopes, extract_domain_read_footprint};
+use crate::protocol::{
+    collect_host_written_scopes, compute_may_suspend_fns, extract_domain_read_footprint,
+};
 use crate::smt::{SmtSolver, SmtVc, VacuityStatus};
-use crate::spec_ir::SpecModule;
+use crate::spec_ir::{
+    AstControlStep, AstNeighborHint, FnFormalStmtRecord, SpecModule, TraitContract,
+};
+use crate::sym_exec::{
+    callee_param_is_readonly_shared, callee_param_written_fields, find_closure_ir_fn,
+};
 use crate::verify::{resolve_ir_function, split_path_segments};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::RwLock;
 use zil_base::{Fingerprint, FingerprintBuilder};
 use zil_ir::body::{
     AdtDef, AdtId, AdtKind, AggregateKind, ArgsId, BinOp, Callee, ClosureCallMode, ClosureId,
-    ClosureKind, ConstValue, DynId, DynImpl, FloatTy, FnRole, FnSig, ForeignAbi,
+    ClosureKind, ConstValue, DynId, DynImpl, FloatTy, FnId, FnRole, FnSig, ForeignAbi,
     ForeignCallbackRole, ForeignDecl, Function, InstructionKind, IntTy, IntrinsicOp, MemoryOrder,
     Module as IrModule, Mutability, OpaqueTy, Operand, Place, PlaceRoot, Projection, Region,
     ResumeMode, Rvalue, ScopeAccessContract, ScopeAddr, ScopeExit, StateContractClause,
@@ -198,6 +205,7 @@ pub struct ObservedProofGoal {
     pub result_fp: Fingerprint,
     pub dependency_slice_fp: Fingerprint,
     pub deps: Vec<ObservedProofDep>,
+    pub status: ObligationStatus,
     pub origin: ProofOrigin,
 }
 
@@ -434,6 +442,14 @@ pub fn decode_replayable_artifact(bytes: &[u8]) -> Result<CachedProofArtifact, P
 /// Abstract proof reuse cache interface usable by both in-memory sessions and future
 /// disk-backed `zil-driver` integrations without depending on `zil-db`.
 pub trait ProofReuseCache: Sync {
+    /// Returns `true` ONLY for trusted same-process in-memory session caches (e.g.
+    /// [`SessionProofCache`]). Untrusted, cross-process, or disk-backed caches MUST return
+    /// `false` (the default) so neither `get_premise_sat` nor `SmtTrusted` can ever bypass
+    /// live verification on cache hits OR cache misses.
+    fn is_in_memory_trusted(&self) -> bool {
+        false
+    }
+
     /// Looks up a cached VC artifact. The second tuple element (`in_memory_trusted`) is `true`
     /// ONLY for same-process in-memory trusted sessions and MUST be `false` for cross-process
     /// / disk-deserialized entries.
@@ -442,13 +458,46 @@ pub trait ProofReuseCache: Sync {
     fn evict_vc(&self, key: ProofCacheKey);
 
     /// Looks up a previously confirmed `SAT(H)` premise check.
-    /// ONLY trusted in-memory caches may return `Some(_)`; cross-process caches MUST return `None`.
+    /// ONLY trusted in-memory caches (`is_in_memory_trusted() == true`) may be consulted;
+    /// cross-process caches MUST return `None`.
     fn get_premise_sat(&self, premise_key: Fingerprint) -> Option<VacuityStatus>;
     fn put_premise_sat(&self, premise_key: Fingerprint, status: VacuityStatus);
 
     fn get_lean(&self, key: Fingerprint) -> Option<LeanProofReceipt>;
     fn put_lean(&self, key: Fingerprint, receipt: LeanProofReceipt);
     fn evict_lean(&self, key: Fingerprint);
+
+    /// Looks up a cached Lean receipt bound to an explicit live `lean_version` string
+    /// (ensuring custom binary overrides check against the overridden binary's version).
+    fn get_lean_for_version(
+        &self,
+        key: Fingerprint,
+        _lean_version: &str,
+    ) -> Option<LeanProofReceipt> {
+        self.get_lean(key)
+    }
+
+    /// Stores a cached Lean receipt bound to an explicit live `lean_version` string.
+    fn put_lean_for_version(
+        &self,
+        key: Fingerprint,
+        receipt: LeanProofReceipt,
+        _lean_version: &str,
+    ) {
+        self.put_lean(key, receipt);
+    }
+
+    /// Drains and returns the number of corrupted VC wire blobs evicted during `get_vc`
+    /// since the last drain, so callers record them in `ProofReuseStats::vc_replay_rejections`.
+    fn take_corrupt_vc_rejections(&self) -> usize {
+        0
+    }
+
+    /// Drains and returns the number of corrupted Lean wire blobs evicted during `get_lean`
+    /// since the last drain, so callers record them in `ProofReuseStats::lean_replay_rejections`.
+    fn take_corrupt_lean_rejections(&self) -> usize {
+        0
+    }
 
     /// Optional previously proved goal snapshot for a module (used for honest `revoked_obligations`
     /// accounting across incremental edits within a session).
@@ -536,6 +585,10 @@ impl SessionProofCache {
 }
 
 impl ProofReuseCache for SessionProofCache {
+    fn is_in_memory_trusted(&self) -> bool {
+        true
+    }
+
     fn get_vc(&self, key: ProofCacheKey) -> Option<(CachedProofArtifact, bool)> {
         self.inner
             .read()
@@ -619,13 +672,17 @@ struct CrossProcessInner {
     vc_blobs: BTreeMap<ProofCacheKey, Vec<u8>>,
     lean_blobs: BTreeMap<Fingerprint, Vec<u8>>,
     rejected_non_replayable_puts: usize,
+    corrupt_vc_rejections: usize,
+    corrupt_lean_rejections: usize,
 }
 
-/// Cross-process wire-backed proof replay cache (`in_memory_trusted = false`).
+/// Cross-process wire-backed proof replay cache (`is_in_memory_trusted() == false`).
 ///
 /// Every stored entry passes through [`encode_replayable_artifact`] / [`decode_replayable_artifact`]:
 /// - `SmtTrusted` artifacts are refused on write and never returned on read.
 /// - `get_premise_sat` ALWAYS returns `None`, forcing live anti-vacuity `SAT(H)` checking!
+/// - Corrupted wire blobs are automatically evicted and reported via
+///   [`ProofReuseCache::take_corrupt_vc_rejections`] / [`ProofReuseCache::take_corrupt_lean_rejections`].
 #[derive(Default)]
 pub struct CrossProcessReplayCache {
     inner: RwLock<CrossProcessInner>,
@@ -656,13 +713,27 @@ impl CrossProcessReplayCache {
             g.vc_blobs.insert(key, bytes);
         }
     }
+
+    pub fn insert_raw_lean_blob(&self, key: Fingerprint, bytes: Vec<u8>) {
+        if let Ok(mut g) = self.inner.write() {
+            g.lean_blobs.insert(key, bytes);
+        }
+    }
 }
 
 impl ProofReuseCache for CrossProcessReplayCache {
     fn get_vc(&self, key: ProofCacheKey) -> Option<(CachedProofArtifact, bool)> {
         let bytes = self.inner.read().ok()?.vc_blobs.get(&key)?.clone();
-        let artifact = decode_replayable_artifact(&bytes).ok()?;
-        Some((artifact, false))
+        match decode_replayable_artifact(&bytes) {
+            Ok(artifact) => Some((artifact, false)),
+            Err(_) => {
+                if let Ok(mut g) = self.inner.write() {
+                    g.vc_blobs.remove(&key);
+                    g.corrupt_vc_rejections += 1;
+                }
+                None
+            }
+        }
     }
 
     fn put_vc(&self, key: ProofCacheKey, artifact: CachedProofArtifact) {
@@ -694,20 +765,52 @@ impl ProofReuseCache for CrossProcessReplayCache {
     fn put_premise_sat(&self, _premise_key: Fingerprint, _status: VacuityStatus) {}
 
     fn get_lean(&self, key: Fingerprint) -> Option<LeanProofReceipt> {
-        let bytes = self.inner.read().ok()?.lean_blobs.get(&key)?.clone();
-        match decode_replayable_artifact(&bytes).ok()? {
-            CachedProofArtifact::LeanExternal {
-                receipt,
-                lean_version,
-            } if lean_version == live_lean_version() => Some(receipt),
-            _ => None,
-        }
+        self.get_lean_for_version(key, live_lean_version())
     }
 
     fn put_lean(&self, key: Fingerprint, receipt: LeanProofReceipt) {
+        self.put_lean_for_version(key, receipt, live_lean_version());
+    }
+
+    fn get_lean_for_version(
+        &self,
+        key: Fingerprint,
+        lean_version: &str,
+    ) -> Option<LeanProofReceipt> {
+        let bytes = self.inner.read().ok()?.lean_blobs.get(&key)?.clone();
+        match decode_replayable_artifact(&bytes) {
+            Ok(CachedProofArtifact::LeanExternal {
+                receipt,
+                lean_version: cached_ver,
+            }) => {
+                if cached_ver == lean_version {
+                    Some(receipt)
+                } else {
+                    if let Ok(mut g) = self.inner.write() {
+                        g.lean_blobs.remove(&key);
+                    }
+                    None
+                }
+            }
+            Ok(_) | Err(_) => {
+                if let Ok(mut g) = self.inner.write() {
+                    g.lean_blobs.remove(&key);
+                    g.corrupt_lean_rejections += 1;
+                }
+                None
+            }
+        }
+    }
+
+    fn put_lean_for_version(
+        &self,
+        key: Fingerprint,
+        receipt: LeanProofReceipt,
+        lean_version: &str,
+    ) {
         let artifact = CachedProofArtifact::LeanExternal {
             receipt,
-            lean_version: live_lean_version().to_owned(),
+            lean_version: lean_version.to_owned(),
         };
         if let Ok(bytes) = encode_replayable_artifact(&artifact)
             && let Ok(mut g) = self.inner.write()
@@ -720,6 +823,20 @@ impl ProofReuseCache for CrossProcessReplayCache {
         if let Ok(mut g) = self.inner.write() {
             g.lean_blobs.remove(&key);
         }
+    }
+
+    fn take_corrupt_vc_rejections(&self) -> usize {
+        self.inner
+            .write()
+            .map(|mut g| std::mem::take(&mut g.corrupt_vc_rejections))
+            .unwrap_or(0)
+    }
+
+    fn take_corrupt_lean_rejections(&self) -> usize {
+        self.inner
+            .write()
+            .map(|mut g| std::mem::take(&mut g.corrupt_lean_rejections))
+            .unwrap_or(0)
     }
 }
 
@@ -817,24 +934,57 @@ pub fn goal_result_fp(status: ObligationStatus, proved_strict: bool, steps: usiz
     b.digest()
 }
 
-/// Counts how many previously proved obligations were revoked (removed or downgraded to
-/// failed/uncovered) in `current`.
+/// Returns `true` iff `status` represents a genuine unbounded proof (NEVER `BoundedOnly`,
+/// `TrustedAxiom`, `Failed`, `Unknown`, `Unsupported`, `Unproved`, or `Truncated`).
+pub const fn status_is_unbounded_proved(status: ObligationStatus) -> bool {
+    status.satisfies_unbounded(false)
+}
+
+/// Aggregates `goals` by [`ProofGoalKey`] using worst-status semantics and returns ONLY
+/// those goals where **every** observed entry sharing that `ProofGoalKey` is unbounded-proved
+/// (`status_is_unbounded_proved(g.status) && g.origin != ProofOrigin::Uncovered`).
+pub fn aggregate_unbounded_proved_goals(goals: &[ObservedProofGoal]) -> Vec<ObservedProofGoal> {
+    let mut all_ok_by_key: BTreeMap<&ProofGoalKey, bool> = BTreeMap::new();
+    let mut rep_by_key: BTreeMap<&ProofGoalKey, &ObservedProofGoal> = BTreeMap::new();
+    for g in goals {
+        let ok = status_is_unbounded_proved(g.status) && g.origin != ProofOrigin::Uncovered;
+        all_ok_by_key
+            .entry(&g.goal_key)
+            .and_modify(|cur| *cur = *cur && ok)
+            .or_insert(ok);
+        rep_by_key.entry(&g.goal_key).or_insert(g);
+    }
+    all_ok_by_key
+        .into_iter()
+        .filter(|&(_, all_ok)| all_ok)
+        .map(|(k, _)| rep_by_key[k].clone())
+        .collect()
+}
+
+/// Counts how many distinct previously unbounded-proved obligations were revoked (removed
+/// or downgraded to any non-unbounded-proved status on ANY entry sharing that `ProofGoalKey`)
+/// in `current`.
 pub fn count_revoked_goals(
     previous_proved: &[ObservedProofGoal],
     current: &[ObservedProofGoal],
 ) -> usize {
-    let current_by_key: BTreeMap<&ProofGoalKey, &ObservedProofGoal> =
-        current.iter().map(|g| (&g.goal_key, g)).collect();
-    let failed_fp = goal_result_fp(ObligationStatus::Failed, false, 0);
+    let mut current_ok_by_key: BTreeMap<&ProofGoalKey, bool> = BTreeMap::new();
+    for g in current {
+        let ok = status_is_unbounded_proved(g.status) && g.origin != ProofOrigin::Uncovered;
+        current_ok_by_key
+            .entry(&g.goal_key)
+            .and_modify(|cur| *cur = *cur && ok)
+            .or_insert(ok);
+    }
+    let prev_keys: BTreeSet<&ProofGoalKey> = previous_proved
+        .iter()
+        .filter(|g| status_is_unbounded_proved(g.status) && g.origin != ProofOrigin::Uncovered)
+        .map(|g| &g.goal_key)
+        .collect();
     let mut revoked = 0usize;
-    for prev in previous_proved {
-        match current_by_key.get(&prev.goal_key) {
-            None => revoked += 1,
-            Some(cur) => {
-                if cur.origin == ProofOrigin::Uncovered || cur.result_fp == failed_fp {
-                    revoked += 1;
-                }
-            }
+    for pk in prev_keys {
+        if current_ok_by_key.get(pk).copied() != Some(true) {
+            revoked += 1;
         }
     }
     revoked
@@ -1112,7 +1262,7 @@ pub fn compute_lemma_dependency_slice(
     }
 
     // 4. Transitive closure of unfolded `#model` bodies (implementation deps!).
-    add_transitive_model_deps(spec, &refs, &mut deps);
+    add_transitive_model_deps(spec, None, &refs, &mut deps);
 
     OwnerDependencySlice::finalize(owner, contract_fp, deps, pointer_width)
 }
@@ -1170,7 +1320,7 @@ pub fn compute_protocol_dependency_slice(
     for cl in &proto.clauses {
         collect_clause_names(cl, &mut BTreeSet::new(), &mut refs);
     }
-    add_transitive_model_deps(spec, &refs, &mut deps);
+    add_transitive_model_deps(spec, ir, &refs, &mut deps);
     if let Some(ir_mod) = ir {
         for (_, ty_str) in &proto.params {
             add_named_adt_dep_from_ty_str(ty_str, ir_mod, &mut deps);
@@ -1211,27 +1361,82 @@ pub fn compute_fn_dependency_slice(
         observed_fp: priv_proof_fp,
     });
 
-    // 3. Owner's own inline `#assert`/`#invariant`/`#proof`/`#ghost`/`#decreases` statements & defer info.
-    let mut own_stmt_records: Vec<(&str, &Vec<crate::spec_ir::FnFormalStmtRecord>)> = Vec::new();
+    // 3. Owner's own inline `#assert`/`#invariant`/`#proof`/`#ghost`/`#decreases` statements
+    //    (including closure-routed statements and span-free anchor positions) & `defer` info.
+    let func_idx = ir.functions.iter().position(|f| f.name == func.name);
+    let mut own_stmt_records: Vec<(&str, Vec<&FnFormalStmtRecord>)> = Vec::new();
     for (k, recs) in &spec.fn_stmt_records {
-        if fn_name_matches_key(func, ir, k) {
-            own_stmt_records.push((k.as_str(), recs));
+        let direct_owner = fn_name_matches_key(func, ir, k);
+        let mut matched: Vec<&FnFormalStmtRecord> = Vec::new();
+        for rec in recs {
+            let closure_step = rec.control_path.iter().rev().find_map(|step| match step {
+                AstControlStep::Closure {
+                    closure_span,
+                    closure_ord,
+                } => Some((*closure_span, *closure_ord)),
+                _ => None,
+            });
+            let belongs = if let Some((cspan, cord)) = closure_step {
+                if let Some(target_fi) = find_closure_ir_fn(ir, cspan, cord) {
+                    func_idx == Some(target_fi)
+                } else {
+                    direct_owner
+                }
+            } else {
+                direct_owner
+            };
+            if belongs {
+                matched.push(rec);
+            }
+        }
+        if !matched.is_empty() {
+            own_stmt_records.push((k.as_str(), matched));
         }
     }
     if !own_stmt_records.is_empty() {
         let mut b = FingerprintBuilder::new();
-        fp_write_str(&mut b, "zil.dep.fn_inline_stmts.v1");
+        fp_write_str(&mut b, "zil.dep.fn_inline_stmts.v2");
         fp_write_u64(&mut b, own_stmt_records.len() as u64);
         for (k, recs) in &own_stmt_records {
             fp_write_str(&mut b, k);
             fp_write_u64(&mut b, recs.len() as u64);
-            for rec in *recs {
+            for rec in recs {
                 encode_formal_stmt_node(&mut b, &rec.node);
                 fp_write_bool(&mut b, rec.inside_loop);
+                encode_stmt_anchor_span_free(&mut b, rec);
             }
         }
         deps.push(ObservedProofDep {
             producer_name: format!("fn_inline_stmts::{}", func.name),
+            is_contract_only: false,
+            observed_fp: b.digest(),
+        });
+    }
+
+    // 3b. Owner's own `defer` cleanup metadata (span-free: `defer_only_callees` + `defer_callees`).
+    let mut own_defer_entries: Vec<(&str, &crate::spec_ir::FnDeferInfo)> = Vec::new();
+    for (k, info) in &spec.fn_defer_info {
+        if fn_name_matches_key(func, ir, k) {
+            own_defer_entries.push((k.as_str(), info));
+        }
+    }
+    if !own_defer_entries.is_empty() {
+        let mut b = FingerprintBuilder::new();
+        fp_write_str(&mut b, "zil.dep.fn_defer_info.v1");
+        fp_write_u64(&mut b, own_defer_entries.len() as u64);
+        for (k, info) in &own_defer_entries {
+            fp_write_str(&mut b, k);
+            fp_write_u64(&mut b, info.defer_only_callees.len() as u64);
+            for c in &info.defer_only_callees {
+                fp_write_str(&mut b, c);
+            }
+            fp_write_u64(&mut b, info.defer_callees.len() as u64);
+            for c in &info.defer_callees {
+                fp_write_str(&mut b, c);
+            }
+        }
+        deps.push(ObservedProofDep {
+            producer_name: format!("fn_defer_info::{}", func.name),
             is_contract_only: false,
             observed_fp: b.digest(),
         });
@@ -1273,7 +1478,7 @@ pub fn compute_fn_dependency_slice(
         collect_proof_step_refs(&pf.steps, &mut step_lemmas, &mut expr_refs);
     }
     for (_, recs) in &own_stmt_records {
-        for rec in *recs {
+        for rec in recs {
             match &rec.node {
                 FormalStmtNode::Proof(steps) => {
                     collect_proof_step_refs(steps, &mut step_lemmas, &mut expr_refs);
@@ -1311,8 +1516,8 @@ pub fn compute_fn_dependency_slice(
         }
     }
 
-    // 7. Transitive closure of unfolded `#model` bodies (implementation deps!).
-    let used_models = add_transitive_model_deps(spec, &expr_refs, &mut deps);
+    // 7. Transitive closure of unfolded `#model` bodies + pure IR helpers referenced by them!
+    let used_models = add_transitive_model_deps(spec, Some(ir), &expr_refs, &mut deps);
 
     // 8. Referenced `#lemma`s & model-associated split lemmas (contract-only: EXCLUDES private `#proof`!).
     let mut consumed_lemmas = step_lemmas;
@@ -1390,7 +1595,7 @@ pub fn compute_fn_dependency_slice(
             }
         }
     }
-    // Also check pure functions named directly inside `#spec` / `#assert` expressions.
+    // Also check pure functions & methods named directly inside `#spec` / `#assert` expressions.
     for r in &expr_refs {
         let segs: Vec<String> = split_path_segments(r)
             .into_iter()
@@ -1399,7 +1604,20 @@ pub fn compute_fn_dependency_slice(
         if let Ok((cfi, _)) = resolve_ir_function(ir, &segs) {
             called_fns.insert(cfi);
         }
+        // Match unique or method-qualified pure IR helpers (`Type::method`, `mod.helper`).
+        for (cfi, f) in ir.functions.iter().enumerate() {
+            if is_pure_inlinable_ir_fn(f)
+                && (f.name == *r
+                    || f.name
+                        .split(['.', ':'])
+                        .next_back()
+                        .is_some_and(|tail| tail == r.as_str()))
+            {
+                called_fns.insert(cfi);
+            }
+        }
     }
+    let may_suspend_fns = compute_may_suspend_fns(ir);
     for cfi in called_fns {
         let Some(cf) = ir.functions.get(cfi) else {
             continue;
@@ -1416,11 +1634,19 @@ pub fn compute_fn_dependency_slice(
                 observed_fp: fp_ir_fn_body(cf, ir),
             });
         } else {
-            // Non-inlined callee: contract-only cutoff!
+            // Non-inlined callee: contract-only cutoff PLUS compact semantic framing/suspend
+            // summary `(may_suspend, param_written_fields, param_readonly_shared)` so
+            // effect-preserving body edits still replay while framing/suspend changes invalidate!
             deps.push(ObservedProofDep {
                 producer_name: format!("fn_contract::{}", cf.name),
                 is_contract_only: true,
-                observed_fp: fp_fn_contract(cf, ir, &callee_specs),
+                observed_fp: fp_fn_contract_with_framing(
+                    cf,
+                    cfi,
+                    ir,
+                    &callee_specs,
+                    &may_suspend_fns,
+                ),
             });
         }
     }
@@ -1597,36 +1823,66 @@ fn fn_name_matches_key(func: &Function, ir: &IrModule, key: &str) -> bool {
     resolve_ir_function(ir, &segs).is_ok_and(|(_, f)| f.name == func.name)
 }
 
-/// Checks whether `func` can be pure-inlined by `crate::expr::inline_pure_fn_with_args`
-/// (i.e., has no `Terminator::Call` and no field/indexed projection writes).
-fn is_pure_inlinable_ir_fn(func: &Function) -> bool {
-    if func.body.blocks.is_empty() || func.body.blocks.len() > 16 {
-        return false;
-    }
-    for blk in &func.body.blocks {
+/// Checks whether `func` can be pure-inlined by `crate::expr::eval_pure_ir_block`:
+/// explores ONLY reachable CFG paths from block 0 with path depth <= 16 and no cycles,
+/// rejecting reachable field/projection writes, `Call`, `Unreachable`, and `Trap` terminators
+/// while permitting diamond/branching pure functions with >16 total blocks and ignoring
+/// unreachable blocks.
+pub fn is_pure_inlinable_ir_fn(func: &Function) -> bool {
+    fn dfs(func: &Function, bi: usize, depth: usize, visiting: &mut BTreeSet<usize>) -> bool {
+        if depth > 16 || !visiting.insert(bi) {
+            return false;
+        }
+        let Some(blk) = func.body.blocks.get(bi) else {
+            visiting.remove(&bi);
+            return false;
+        };
         for inst in &blk.instructions {
             match &inst.kind {
                 InstructionKind::Assign { dest, .. } => {
-                    if dest.as_local().is_none() && !dest.projections.is_empty() {
+                    if dest.as_local().is_none()
+                        && matches!(dest.root, PlaceRoot::Local(_))
+                        && !dest.projections.is_empty()
+                    {
+                        visiting.remove(&bi);
                         return false;
                     }
                 }
-                InstructionKind::Replace { .. } | InstructionKind::Swap { .. } => return false,
+                InstructionKind::Replace { .. } | InstructionKind::Swap { .. } => {
+                    visiting.remove(&bi);
+                    return false;
+                }
                 _ => {}
             }
         }
-        if matches!(
-            blk.terminator,
-            Terminator::Call { .. } | Terminator::Unreachable | Terminator::Trap(_)
-        ) {
-            return false;
-        }
+        let ok = match &blk.terminator {
+            Terminator::Return { .. } => true,
+            Terminator::Goto { target } | Terminator::Assert { target, .. } => {
+                dfs(func, target.index(), depth + 1, visiting)
+            }
+            Terminator::Switch {
+                arms, otherwise, ..
+            } => {
+                dfs(func, otherwise.index(), depth + 1, visiting)
+                    && arms
+                        .iter()
+                        .all(|(_, tgt)| dfs(func, tgt.index(), depth + 1, visiting))
+            }
+            Terminator::Call { .. } | Terminator::Unreachable | Terminator::Trap(_) => false,
+        };
+        visiting.remove(&bi);
+        ok
     }
-    true
+
+    if func.body.blocks.is_empty() {
+        return false;
+    }
+    dfs(func, 0, 0, &mut BTreeSet::new())
 }
 
 fn add_transitive_model_deps(
     spec: &SpecModule,
+    ir: Option<&IrModule>,
     initial_refs: &BTreeSet<String>,
     deps: &mut Vec<ObservedProofDep>,
 ) -> BTreeSet<String> {
@@ -1641,6 +1897,7 @@ fn add_transitive_model_deps(
     }
 
     let mut visited = BTreeSet::new();
+    let mut attached_inline_fns = BTreeSet::new();
     let mut queue: Vec<String> = initial_refs
         .iter()
         .filter(|n| all_models.contains_key(n.as_str()))
@@ -1661,8 +1918,29 @@ fn add_transitive_model_deps(
                 let mut body_refs = BTreeSet::new();
                 collect_expr_names(body, &mut body_refs);
                 for br in body_refs {
-                    if all_models.contains_key(br.as_str()) && !visited.contains(&br) {
-                        queue.push(br);
+                    if all_models.contains_key(br.as_str()) {
+                        if !visited.contains(&br) {
+                            queue.push(br);
+                        }
+                    } else if let Some(ir_mod) = ir {
+                        // Also capture any pure-inlinable IR helper/method referenced inside
+                        // an unfolded `#model` body (e.g. `pick_row(r, tag)` in `model_equiv.rs`)!
+                        for f in &ir_mod.functions {
+                            if is_pure_inlinable_ir_fn(f)
+                                && (f.name == br
+                                    || f.name
+                                        .split(['.', ':'])
+                                        .next_back()
+                                        .is_some_and(|tail| tail == br.as_str()))
+                                && attached_inline_fns.insert(f.name.clone())
+                            {
+                                deps.push(ObservedProofDep {
+                                    producer_name: format!("fn_inline_body::{}", f.name),
+                                    is_contract_only: false,
+                                    observed_fp: fp_ir_fn_body(f, ir_mod),
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -1922,15 +2200,27 @@ fn add_reachable_dyn_impl_deps(
         });
     }
 
-    // Also include matching `SpecModule.impl_bindings` for reachable trait names.
-    for ib in &spec.impl_bindings {
-        if dyn_names.iter().any(|dn| {
-            dn == &ib.trait_name
+    // Also include matching `SpecModule.trait_contracts` and `impl_bindings` for reachable traits.
+    let matches_dyn_trait = |trait_name: &str| {
+        dyn_names.iter().any(|dn| {
+            dn == trait_name
                 || dn
                     .rsplit(['.', ':'])
                     .next()
-                    .is_some_and(|short| short == ib.trait_name)
-        }) {
+                    .is_some_and(|short| short == trait_name)
+        })
+    };
+    for tc in &spec.trait_contracts {
+        if matches_dyn_trait(&tc.trait_name) {
+            deps.push(ObservedProofDep {
+                producer_name: format!("trait_contract::{}", tc.trait_name),
+                is_contract_only: true,
+                observed_fp: fp_trait_contract(tc),
+            });
+        }
+    }
+    for ib in &spec.impl_bindings {
+        if matches_dyn_trait(&ib.trait_name) {
             let mut b = FingerprintBuilder::new();
             fp_write_str(&mut b, "zil.dep.spec_impl_binding.v1");
             fp_write_str(&mut b, &ib.trait_name);
@@ -2176,6 +2466,100 @@ fn collect_dyns_in_ty(
 // Deterministic Span-Free Structural Encoders (Formal AST + Body IR)
 // ============================================================================
 
+fn fp_trait_contract(tc: &TraitContract) -> Fingerprint {
+    let mut b = FingerprintBuilder::new();
+    fp_write_str(&mut b, "zil.dep.trait_contract.v1");
+    fp_write_str(&mut b, &tc.trait_name);
+    fp_write_u64(&mut b, tc.models.len() as u64);
+    for m in &tc.models {
+        fp_write_fp(&mut b, fp_model_full(m));
+    }
+    let mut spec_fps: Vec<Fingerprint> = tc.method_specs.iter().map(fp_spec_contract).collect();
+    spec_fps.sort();
+    fp_write_u64(&mut b, spec_fps.len() as u64);
+    for sfp in spec_fps {
+        fp_write_fp(&mut b, sfp);
+    }
+    let mut law_fps: Vec<Fingerprint> = tc.laws.iter().map(fp_law_contract).collect();
+    law_fps.sort();
+    fp_write_u64(&mut b, law_fps.len() as u64);
+    for lfp in law_fps {
+        fp_write_fp(&mut b, lfp);
+    }
+    b.digest()
+}
+
+fn encode_stmt_anchor_span_free(b: &mut FingerprintBuilder, rec: &FnFormalStmtRecord) {
+    fp_write_bool(b, rec.enclosing_loop.is_some());
+    if let Some((_, loop_ord)) = rec.enclosing_loop {
+        fp_write_u64(b, loop_ord as u64);
+    }
+    fp_write_u64(b, rec.control_path.len() as u64);
+    for step in &rec.control_path {
+        match step {
+            AstControlStep::IfThen { if_ord, .. } => {
+                fp_write_u32(b, 0);
+                fp_write_u64(b, *if_ord as u64);
+            }
+            AstControlStep::IfElse { if_ord, .. } => {
+                fp_write_u32(b, 1);
+                fp_write_u64(b, *if_ord as u64);
+            }
+            AstControlStep::MatchArm {
+                match_ord,
+                arm_idx,
+                lit_val,
+                ..
+            } => {
+                fp_write_u32(b, 2);
+                fp_write_u64(b, *match_ord as u64);
+                fp_write_u64(b, *arm_idx as u64);
+                fp_write_bool(b, lit_val.is_some());
+                if let Some(v) = lit_val {
+                    b.update(&v.to_le_bytes());
+                }
+            }
+            AstControlStep::WhileBody { loop_ord, .. } => {
+                fp_write_u32(b, 3);
+                fp_write_u64(b, *loop_ord as u64);
+            }
+            AstControlStep::Closure { closure_ord, .. } => {
+                fp_write_u32(b, 4);
+                fp_write_u64(b, *closure_ord as u64);
+            }
+        }
+    }
+    let encode_neighbor = |b: &mut FingerprintBuilder, n: Option<&AstNeighborHint>| {
+        fp_write_bool(b, n.is_some());
+        if let Some(h) = n {
+            match h {
+                AstNeighborHint::AssignLocal(name) => {
+                    fp_write_u32(b, 0);
+                    fp_write_str(b, name);
+                }
+                AstNeighborHint::AssignField { base, field } => {
+                    fp_write_u32(b, 1);
+                    fp_write_str(b, base);
+                    fp_write_str(b, field);
+                }
+                AstNeighborHint::CallIdent(name) => {
+                    fp_write_u32(b, 2);
+                    fp_write_str(b, name);
+                }
+                AstNeighborHint::WhileLoop { loop_ord, .. } => {
+                    fp_write_u32(b, 3);
+                    fp_write_u64(b, *loop_ord as u64);
+                }
+                AstNeighborHint::IfStmt { .. } => fp_write_u32(b, 4),
+                AstNeighborHint::Return => fp_write_u32(b, 5),
+                AstNeighborHint::Other => fp_write_u32(b, 6),
+            }
+        }
+    };
+    encode_neighbor(b, rec.prev_stmt.as_ref().map(|(_, h)| h));
+    encode_neighbor(b, rec.next_stmt.as_ref().map(|(_, h)| h));
+}
+
 fn fp_fn_contract(func: &Function, ir: &IrModule, specs: &[&SpecDecl]) -> Fingerprint {
     let mut b = FingerprintBuilder::new();
     fp_write_str(&mut b, "zil.dep.fn.contract.v1");
@@ -2189,10 +2573,52 @@ fn fp_fn_contract(func: &Function, ir: &IrModule, specs: &[&SpecDecl]) -> Finger
     b.digest()
 }
 
+fn fp_fn_contract_with_framing(
+    func: &Function,
+    fn_idx: usize,
+    ir: &IrModule,
+    specs: &[&SpecDecl],
+    may_suspend_fns: &BTreeSet<usize>,
+) -> Fingerprint {
+    let mut b = FingerprintBuilder::new();
+    fp_write_str(&mut b, "zil.dep.fn.contract_framing.v1");
+    fp_write_fp(&mut b, fp_fn_contract(func, ir, specs));
+    fp_write_bool(&mut b, may_suspend_fns.contains(&fn_idx));
+    let fid = FnId::from_index(fn_idx);
+    let pcount = func.body.param_count as usize;
+    fp_write_u64(&mut b, pcount as u64);
+    for pi in 0..pcount {
+        fp_write_bool(&mut b, callee_param_is_readonly_shared(ir, fid, pi, 0));
+        match callee_param_written_fields(ir, fid, pi, 0) {
+            None => fp_write_bool(&mut b, false),
+            Some(fields) => {
+                fp_write_bool(&mut b, true);
+                fp_write_u64(&mut b, fields.len() as u64);
+                for f in fields {
+                    fp_write_u32(&mut b, f.0);
+                }
+            }
+        }
+    }
+    b.digest()
+}
+
 fn fp_foreign_contract(fdecl: &ForeignDecl, ir: &IrModule, spec: &SpecModule) -> Fingerprint {
     let mut b = FingerprintBuilder::new();
-    fp_write_str(&mut b, "zil.dep.foreign.contract.v1");
+    fp_write_str(&mut b, "zil.dep.foreign.contract.v2");
     encode_foreign_decl(&mut b, fdecl, ir);
+    // Hash ordered `extern "C"` parameter names used to bind call-site arguments in `unsafe_drop.rs`!
+    let suffix = format!(".{}", fdecl.symbol);
+    let ext_params = spec.extern_fn_params.get(&fdecl.symbol).or_else(|| {
+        spec.extern_fn_params
+            .iter()
+            .find(|(k, _)| k.ends_with(&suffix))
+            .map(|(_, v)| v)
+    });
+    fp_write_bool(&mut b, ext_params.is_some());
+    if let Some(params) = ext_params {
+        fp_write_str_slice(&mut b, params);
+    }
     let mut spec_fps: Vec<Fingerprint> = spec
         .specs
         .iter()
@@ -3890,7 +4316,12 @@ fn collect_expr_names(e: &FormalExpr, out: &mut BTreeSet<String>) {
                 collect_expr_names(a, out);
             }
         }
-        FormalExpr::MethodCall { receiver, args, .. } => {
+        FormalExpr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => {
+            out.insert(method.clone());
             collect_expr_names(receiver, out);
             for a in args {
                 collect_expr_names(a, out);

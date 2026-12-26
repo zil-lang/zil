@@ -705,7 +705,7 @@ impl<'a> UnifiedExecutor<'a> {
             &vc,
             format!("bb{bi}::i{ii}"),
             format!("no_trap::{tag}"),
-            ob.clone(),
+            vc.name.clone(),
             st.phase,
         );
         if !res.is_proved(self.opts.strict) {

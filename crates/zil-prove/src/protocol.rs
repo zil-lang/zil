@@ -910,13 +910,17 @@ pub(crate) fn smt_sort_from_ty_or_init(ty: &str, init: Option<&FormalExpr>) -> S
 pub(crate) fn compile_protocol_machine(
     proto: &ProtocolDecl,
     ir: Option<&IrModule>,
+    pointer_width: u32,
 ) -> Result<ProtocolMachine, ExprError> {
     let mut ghost_vars = Vec::new();
     let mut after_handlers = Vec::new();
     let mut ensures = Vec::new();
     let mut ensures_cancel = Vec::new();
 
-    let empty_env = SymEnv::default();
+    let empty_env = SymEnv {
+        pointer_width: normalize_pointer_width(pointer_width),
+        ..SymEnv::default()
+    };
     let mut base_env = BTreeMap::new();
     let mut base_decls = BTreeMap::new();
 
@@ -1428,7 +1432,7 @@ pub(crate) fn audit_protocol_spec_clauses_with_cache(
         let proto_slice = compute_protocol_dependency_slice(proto, spec, ir, pw);
         let mut smt_checks = 0usize;
         let mut smt_replayed = 0usize;
-        let machine = match compile_protocol_machine(proto, ir) {
+        let machine = match compile_protocol_machine(proto, ir, pw) {
             Ok(m) => m,
             Err(err) => {
                 let (status, reason) = expr_err_to_status(err);
@@ -1730,6 +1734,7 @@ pub(crate) fn audit_protocol_spec_clauses_with_cache(
                 result_fp: goal_result_fp(status, false, 0),
                 dependency_slice_fp: proto_slice.dependency_slice_fp,
                 deps: proto_slice.deps,
+                status,
                 origin: if status == ObligationStatus::Failed {
                     ProofOrigin::Fresh
                 } else {
@@ -1773,6 +1778,7 @@ pub(crate) fn audit_protocol_spec_clauses_with_cache(
                 ),
                 dependency_slice_fp: proto_slice.dependency_slice_fp,
                 deps: proto_slice.deps,
+                status: ObligationStatus::ProvedKernel,
                 origin,
             });
         }

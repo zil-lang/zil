@@ -320,15 +320,25 @@ pub fn check_vc_with_context(
     expected_asserts.push(format!("(not {})", vc.conclusion));
     let live_expected_asserts_fp = expected_asserts_fp(&expected_asserts);
 
-    // Peek cache first so we know whether any candidate hit is trusted in-memory vs cross-process.
+    // Peek cache first and drain any corrupted wire-blob evictions into telemetry.
+    let cache_in_memory_trusted = cache.is_some_and(|c| c.is_in_memory_trusted());
     let cached_hit = cache.and_then(|c| c.get_vc(cache_key));
-    let allow_cached_premise_sat = cached_hit
-        .as_ref()
-        .is_none_or(|&(_, in_memory_trusted)| in_memory_trusted);
+    if let Some(c) = cache {
+        let corrupt = c.take_corrupt_vc_rejections();
+        if corrupt > 0
+            && let Some(st) = stats.as_deref_mut()
+        {
+            st.vc_replay_rejections += corrupt;
+        }
+    }
+    let allow_cached_premise_sat = cache_in_memory_trusted
+        && cached_hit
+            .as_ref()
+            .is_none_or(|&(_, in_memory_trusted)| in_memory_trusted);
 
     // Step 1: Graded anti-vacuity check `SAT(H)`.
-    // On cross-process replay (`in_memory_trusted == false`), NEVER trust a serialized `SAT(H)` flag —
-    // ALWAYS run the live premise `SAT(H)` check!
+    // On untrusted / cross-process caches (`!is_in_memory_trusted()`), NEVER trust `get_premise_sat` —
+    // even on a VC cache miss! ALWAYS run the live premise `SAT(H)` check!
     let vacuity = if vc.hypotheses.is_empty() || vc.allow_vacuous {
         VacuityStatus::Satisfiable
     } else if allow_cached_premise_sat
@@ -474,10 +484,11 @@ pub fn check_vc_with_context(
                     solver_version: cached_ver,
                     vacuity: cached_vac,
                 } => {
-                    if in_memory_trusted
+                    let entry_trusted = cache_in_memory_trusted && in_memory_trusted;
+                    if entry_trusted
                         && cached_solver == solver
                         && cached_ver == solver_ver
-                        && cached_vac != VacuityStatus::Vacuous
+                        && cached_vac == VacuityStatus::Satisfiable
                         && (vc.allow_vacuous || cached_vac == vacuity)
                     {
                         if let Some(st) = stats.as_deref_mut() {
@@ -495,7 +506,7 @@ pub fn check_vc_with_context(
                             ProofOrigin::Replayed,
                         );
                     }
-                    if !in_memory_trusted {
+                    if !entry_trusted {
                         if let Some(st) = stats.as_deref_mut() {
                             st.vc_replay_rejections += 1;
                         }
@@ -652,8 +663,9 @@ pub fn check_vc_with_context(
         }
     };
 
-    // Store ONLY verified passing proofs — NEVER store failed, unknown, vacuous, or error results!
+    // Store ONLY verified passing proofs with confirmed SAT(H) (never Unknown, Vacuous, failed, or error)!
     if let Some(c) = cache
+        && res.vacuity == VacuityStatus::Satisfiable
         && res.is_proved(strict)
         && res.error.is_none()
     {

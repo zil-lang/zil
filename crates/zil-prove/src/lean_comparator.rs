@@ -19,7 +19,8 @@
 
 use crate::ledger::ProofRecord;
 use crate::reuse::{
-    PROOF_CACHE_ABI_VERSION, PROOF_KERNEL_VERSION, ProofOrigin, ProofReuseCache, ProofReuseStats,
+    PROOF_CACHE_ABI_VERSION, PROOF_ENCODER_VERSION, PROOF_KERNEL_VERSION, ProofOrigin,
+    ProofReuseCache, ProofReuseStats,
 };
 use crate::spec_ir::SpecModule;
 use std::collections::BTreeSet;
@@ -658,7 +659,7 @@ pub fn live_lean_version() -> &'static str {
 
 /// Domain-separated cache key for an exported Lean 4 theorem bound to theorem identity,
 /// canonical statement, transitive definitions, exact `.lean` source SHA-256, live Lean version,
-/// and `PROOF_KERNEL_VERSION`.
+/// `PROOF_KERNEL_VERSION`, and `PROOF_ENCODER_VERSION`.
 pub fn lean_cache_key(exported: &ExportedLeanTheorem, lean_version: &str) -> Fingerprint {
     let mut b = FingerprintBuilder::new();
     let write_str = |b: &mut FingerprintBuilder, s: &str| {
@@ -668,6 +669,7 @@ pub fn lean_cache_key(exported: &ExportedLeanTheorem, lean_version: &str) -> Fin
     write_str(&mut b, "zil.prove.lean_receipt.v1");
     b.update(&PROOF_CACHE_ABI_VERSION.to_le_bytes());
     b.update(&PROOF_KERNEL_VERSION.to_le_bytes());
+    b.update(&PROOF_ENCODER_VERSION.to_le_bytes());
     write_str(&mut b, &exported.name);
     write_str(&mut b, &exported.canonical_statement);
     write_str(&mut b, &exported.statement_fp);
@@ -801,22 +803,32 @@ pub fn run_lean_verifier_with_bin_and_cache(
     };
     let key = lean_cache_key(exported, &lean_ver);
 
-    if let Some(c) = cache
-        && let Some(receipt) = c.get_lean(key)
+    // Fail-closed: if the live Lean binary is unavailable, NEVER replay a cached receipt!
+    if lean_ver != "lean-unavailable"
+        && let Some(c) = cache
     {
-        match verify_lean_receipt(exported, &receipt) {
-            Ok(mut rec) => {
-                rec.origin = ProofOrigin::Replayed;
-                if let Some(st) = stats.as_deref_mut() {
-                    st.lean_replayed_receipts += 1;
+        let cached = c.get_lean_for_version(key, &lean_ver);
+        let corrupt = c.take_corrupt_lean_rejections();
+        if corrupt > 0
+            && let Some(st) = stats.as_deref_mut()
+        {
+            st.lean_replay_rejections += corrupt;
+        }
+        if let Some(receipt) = cached {
+            match verify_lean_receipt(exported, &receipt) {
+                Ok(mut rec) => {
+                    rec.origin = ProofOrigin::Replayed;
+                    if let Some(st) = stats.as_deref_mut() {
+                        st.lean_replayed_receipts += 1;
+                    }
+                    return Ok((receipt, rec));
                 }
-                return Ok((receipt, rec));
-            }
-            Err(_) => {
-                if let Some(st) = stats.as_deref_mut() {
-                    st.lean_replay_rejections += 1;
+                Err(_) => {
+                    if let Some(st) = stats.as_deref_mut() {
+                        st.lean_replay_rejections += 1;
+                    }
+                    c.evict_lean(key);
                 }
-                c.evict_lean(key);
             }
         }
     }
@@ -826,8 +838,10 @@ pub fn run_lean_verifier_with_bin_and_cache(
     }
     let (receipt, mut rec) = run_lean_verifier_with_bin(exported, bin_override)?;
     rec.origin = ProofOrigin::Fresh;
-    if let Some(c) = cache {
-        c.put_lean(key, receipt.clone());
+    if lean_ver != "lean-unavailable"
+        && let Some(c) = cache
+    {
+        c.put_lean_for_version(key, receipt.clone(), &lean_ver);
     }
     Ok((receipt, rec))
 }
