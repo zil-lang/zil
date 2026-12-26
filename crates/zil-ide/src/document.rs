@@ -219,7 +219,13 @@ impl Workspace {
                 }
             }
         }
-        self.invalidate();
+        self.project.revision += 1;
+        self.publisher.cancel_checks(|_| false);
+        for (path, _) in changes {
+            if matches!(self.project.input(path), FileInput::Deleted) {
+                self.publisher.withdraw_target(path);
+            }
+        }
     }
 
     /// Also call for changes to external inputs, including unopened dependencies.

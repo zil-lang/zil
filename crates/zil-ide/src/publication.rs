@@ -98,6 +98,7 @@ pub(crate) struct Publisher {
     config: Arc<CompileOptions>,
     sequence: u64,
     pending: BTreeMap<Owner, (u64, CancellationToken)>,
+    ready: BTreeMap<Owner, (Coverage, Files)>,
     contributions: BTreeMap<Owner, Files>,
     dirty: BTreeSet<String>,
     sent: BTreeMap<String, (DocumentStamp, Items)>,
@@ -152,7 +153,7 @@ fn same_display(a: &Arc<EditorDiagnostic>, b: &Arc<EditorDiagnostic>) -> bool {
 }
 
 impl Publisher {
-    pub(crate) fn invalidate(&mut self, invalidate_parse: impl Fn(&str) -> bool) {
+    pub(crate) fn cancel_checks(&mut self, invalidate_parse: impl Fn(&str) -> bool) {
         // Parse stops before import discovery. Verify can depend on any workspace input.
         let affected = |(path, kind): &Owner| *kind == CheckKind::Verify || invalidate_parse(path);
         self.pending.retain(|owner, (_, token)| {
@@ -162,8 +163,21 @@ impl Publisher {
             }
             true
         });
-        self.contributions.retain(|owner, files| {
-            if affected(owner) {
+        self.ready.retain(|owner, _| !affected(owner));
+    }
+
+    pub(crate) fn withdraw_target(&mut self, path: &str) {
+        for files in self.contributions.values_mut() {
+            if files.remove(path).is_some() {
+                self.dirty.insert(path.to_owned());
+            }
+        }
+    }
+
+    pub(crate) fn invalidate(&mut self, invalidate_parse: impl Fn(&str) -> bool) {
+        self.cancel_checks(&invalidate_parse);
+        self.contributions.retain(|(path, kind), files| {
+            if *kind == CheckKind::Verify || invalidate_parse(path) {
                 self.dirty.extend(files.keys().cloned());
                 return false;
             }
@@ -279,7 +293,10 @@ impl Workspace {
         if report.diagnostics.is_empty() && report.warnings.is_empty() {
             files.insert(req.owner.0.clone(), Vec::new());
         }
-        self.publisher.replace(req.owner.clone(), coverage, files);
+        // A watcher may supersede a completed check before the next publish.
+        self.publisher
+            .ready
+            .insert(req.owner.clone(), (coverage, files));
         match (coverage, located) {
             (Coverage::Owner, true) => Outcome::Complete,
             _ => Outcome::Partial,
@@ -289,6 +306,9 @@ impl Workspace {
     /// Call on the serial event loop at send time. No queued snapshot can outlive an edit.
     pub fn publish(&mut self, mut send: impl FnMut(Publication)) {
         let revision = self.revision();
+        for (owner, (coverage, files)) in std::mem::take(&mut self.publisher.ready) {
+            self.publisher.replace(owner, coverage, files);
+        }
         for path in std::mem::take(&mut self.publisher.dirty) {
             let current = self.publisher.merged(&path);
             // Imported disk bytes may differ from the open buffer at this path.
