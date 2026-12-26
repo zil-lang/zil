@@ -446,10 +446,43 @@ impl Parser<'_> {
         }
     }
     #[inline]
-    fn record_member(&mut self, expr_span: Span, obj_span: Span, member_span: Span) {
+    fn record_member(
+        &mut self,
+        expr_span: Span,
+        obj_span: Span,
+        dot_span: Span,
+        member_span: Option<Span>,
+    ) {
         if let Some(ns) = self.name_spans.as_mut() {
-            ns.member_names.insert(expr_span, member_span);
+            if let Some(ms) = member_span {
+                ns.member_names.insert(expr_span, ms);
+            }
             ns.member_objects.insert(expr_span, obj_span);
+            ns.member_dots.insert(expr_span, dot_span);
+        }
+    }
+    #[inline]
+    fn record_incomplete_member(&mut self, expr_span: Span, obj_span: Span, dot_span: Span) {
+        if let Some(ns) = self.name_spans.as_mut() {
+            ns.member_objects.insert(expr_span, obj_span);
+            ns.member_dots.insert(expr_span, dot_span);
+            ns.incomplete_members.insert(expr_span);
+        }
+    }
+    pub(super) fn expr_ends_in_incomplete_member(&self, expr: &Expr) -> bool {
+        let Some(ns) = self.name_spans.as_ref() else {
+            return false;
+        };
+        if ns.incomplete_members.contains(&expr.span) {
+            return true;
+        }
+        match &expr.kind {
+            ExprKind::Return(Some(inner))
+            | ExprKind::Break {
+                value: Some(inner), ..
+            }
+            | ExprKind::Binary { right: inner, .. } => self.expr_ends_in_incomplete_member(inner),
+            _ => false,
         }
     }
     #[inline]
