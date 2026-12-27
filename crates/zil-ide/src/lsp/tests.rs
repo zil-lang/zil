@@ -539,10 +539,12 @@ fn interactive_queries_answer_immediately_while_verify_is_paused_before_layer1_c
     let (output, rx) = mpsc::channel();
     let snapshots = Arc::new(lookup::SharedSnapshots::default());
     let server_snapshots = Arc::clone(&snapshots);
+    let server_tx = tx.clone();
     let server = thread::spawn(move || {
         serve_with_snapshots(
             Some(completion::compiler_batch),
             events,
+            Some(server_tx),
             jobs,
             server_snapshots,
             false,
@@ -705,10 +707,12 @@ fn cancel_and_edit_while_verify_paused_never_leak_stale_snapshots_or_starve_veri
     let (output, rx) = mpsc::channel();
     let snapshots = Arc::new(lookup::SharedSnapshots::default());
     let server_snapshots = Arc::clone(&snapshots);
+    let server_tx = tx.clone();
     let server = thread::spawn(move || {
         serve_with_snapshots(
             Some(completion::compiler_batch),
             events,
+            Some(server_tx),
             jobs,
             server_snapshots,
             false,
@@ -880,10 +884,12 @@ fn multi_entry_shared_dependency_waits_for_both_roots_while_own_entry_answers_im
     let (output, rx) = mpsc::channel();
     let snapshots = Arc::new(lookup::SharedSnapshots::default());
     let server_snapshots = Arc::clone(&snapshots);
+    let server_tx = tx.clone();
     let server = thread::spawn(move || {
         serve_with_snapshots(
             Some(completion::compiler_batch),
             events,
+            Some(server_tx),
             jobs,
             server_snapshots,
             false,
@@ -996,7 +1002,8 @@ fn multi_entry_shared_dependency_waits_for_both_roots_while_own_entry_answers_im
     );
     req(14, "test/fence", Value::Null);
     let mut done_local = false;
-    loop {
+    let mut done_fence = false;
+    while !done_local || !done_fence {
         match rx.recv_timeout(WAIT).unwrap() {
             Message::Response(r) if r.id == 13.into() => {
                 assert!(
@@ -1007,13 +1014,13 @@ fn multi_entry_shared_dependency_waits_for_both_roots_while_own_entry_answers_im
                 );
                 done_local = true;
             }
-            Message::Response(r) if r.id == 14.into() => break,
+            Message::Response(r) if r.id == 14.into() => done_fence = true,
             Message::Notification(_) => continue,
             r => panic!("shared result was not ready: {r:?}"),
         }
     }
     assert!(
-        done_local,
+        done_local && done_fence,
         "ready own hover must not be head-of-line blocked by waiting shared query"
     );
 
@@ -1080,10 +1087,12 @@ fn did_save_reuses_inflight_and_verified_checks_and_rechecks_unwatched_disk_drif
     let (output, rx) = mpsc::channel();
     let snapshots = Arc::new(lookup::SharedSnapshots::default());
     let server_snapshots = Arc::clone(&snapshots);
+    let server_tx = tx.clone();
     let server = thread::spawn(move || {
         serve_with_snapshots(
             Some(completion::compiler_batch),
             events,
+            Some(server_tx),
             jobs,
             server_snapshots,
             false,

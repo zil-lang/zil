@@ -336,3 +336,78 @@ test('ready own-entry hover is not head-of-line blocked behind a waiting shared 
     assert(s.queries.every(q => q.verificationRequests === 0))
   }, [a, b])
 })
+
+test('dual-dependency drift is never masked by another dependency fault regardless of filename order, and same-length edits are detected', async () => {
+  const good = 'pub fn read() -> i32 { 1 }'
+  const sameLen = 'pub fn read() -> u32 { 1 }'
+  const bad = '// 行移😀\r\npub fn read() -> bool { true }'
+  const auxGood = 'pub fn aux() -> i32 { 0 }'
+  assert.equal(good.length, sameLen.length)
+  const canChmod = process.platform === 'linux' && process.getuid() !== 0
+  const faults = canChmod ? ['none', 'limit', 'io'] : ['none', 'limit']
+
+  for (const which of faults) {
+    for (const [dep, aux] of [['alpha', 'zeta'], ['zeta', 'alpha']]) {
+      const m = 'main.zil', depFile = `${dep}.zil`, auxFile = `${aux}.zil`
+      const mainSrc = `import alpha; import zeta; pub fn main() -> i32 { let v = ${dep}.read(); return ${aux}.aux(); }`
+      await withServer(exe, {[m]: mainSrc, [depFile]: good, [auxFile]: auxGood}, async s => {
+        s.open(m, mainSrc)
+        await verify(s, 1, m, 'Success')
+        const pos = {textDocument: {uri: s.uri(m)}, position: {line: 0, character: mainSrc.indexOf('read') + 1}}
+        const ask = async () => {
+          const h = await s.request('textDocument/hover', pos)
+          const d = await s.request('textDocument/definition', pos)
+          const c = await s.request('textDocument/completion', pos)
+          return [
+            h.error?.code ?? h.result?.contents.value,
+            d.error?.code ?? d.result?.range.start.line,
+            c.error?.code ?? c.result?.items.find(i => i.label === 'read')?.detail
+          ]
+        }
+        assert.deepEqual(await ask(), ['fn read() -> i32', 0, 'fn read() -> i32'])
+        const auxPath = s.path(auxFile)
+        const mode = canChmod ? statSync(auxPath).mode & 0o777 : null
+        try {
+          if (which === 'limit') writeFileSync(auxPath, auxGood + '\n//' + ' '.repeat(16 * 1024 * 1024))
+          if (which === 'io') chmodSync(auxPath, 0)
+          // Single fault with unchanged `dep` preserves held snapshot.
+          if (which !== 'none') {
+            assert.deepEqual(await ask(), ['fn read() -> i32', 0, 'fn read() -> i32'])
+          }
+          // Confirmed drift on `dep` must win over fault on `aux` in both filename orders.
+          writeFileSync(s.path(depFile), bad)
+          const observed = await ask()
+          const retry = await ask()
+          if (which === 'none') {
+            assert.deepEqual(observed, ['fn read() -> bool', 1, 'fn read() -> bool'])
+            assert.deepEqual(retry, ['fn read() -> bool', 1, 'fn read() -> bool'])
+          } else {
+            for (const row of [observed, retry]) {
+              assert.equal(typeof row[0], 'number', `stale hover leaked for ${which}/${dep}`)
+              assert.equal(typeof row[1], 'number', `stale def leaked for ${which}/${dep}`)
+              assert.equal(typeof row[2], 'number', `stale completion leaked for ${which}/${dep}`)
+            }
+          }
+          if (which === 'limit') writeFileSync(auxPath, auxGood)
+          if (which === 'io') chmodSync(auxPath, mode)
+          assert.deepEqual(await ask(), ['fn read() -> bool', 1, 'fn read() -> bool'])
+          // Same-length edit (both rapid and after >60ms non-racy stamp promotion).
+          writeFileSync(s.path(depFile), good)
+          assert.deepEqual(await ask(), ['fn read() -> i32', 0, 'fn read() -> i32'])
+          writeFileSync(s.path(depFile), sameLen)
+          assert.deepEqual(await ask(), ['fn read() -> u32', 0, 'fn read() -> u32'])
+          await new Promise(r => setTimeout(r, 65))
+          assert.deepEqual(await ask(), ['fn read() -> u32', 0, 'fn read() -> u32'])
+          writeFileSync(s.path(depFile), good)
+          assert.deepEqual(await ask(), ['fn read() -> i32', 0, 'fn read() -> i32'])
+          assert(s.queries.every(q => q.verificationRequests === 0))
+        } finally {
+          if (which === 'io' && mode !== null) chmodSync(auxPath, mode)
+          writeFileSync(auxPath, auxGood)
+          writeFileSync(s.path(depFile), good)
+        }
+      }, [m])
+    }
+  }
+})
+

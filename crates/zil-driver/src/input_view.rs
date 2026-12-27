@@ -173,6 +173,112 @@ pub fn normalize_input_path(path: &Path) -> PathBuf {
     base
 }
 
+/// Safe POSIX inode & kernel-timestamp identity used with a Racy-Git `ctime`
+/// margin guard to avoid re-reading unmodified disk files on repeated hot queries.
+///
+/// Never relies on `(len, mtime)` alone: requires matching `(dev, ino, mode, len,
+/// mtime_sec, mtime_nsec, ctime_sec, ctime_nsec)` AND `observed_at - ctime >= 50ms`
+/// (more than 12x the Linux `CONFIG_HZ=250` coarse clock tick) on both observation
+/// and re-check so same-length edits within the same filesystem timestamp tick,
+/// `chmod` changes, `utimensat` backdating, renames, and clock jumps always fall
+/// back to full content hashing.
+///
+/// On non-Unix platforms (where unforgeable POSIX `ctime` is not exposed by `std`),
+/// `from_path` always returns `None`, falling back to full content verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskFileStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mode: u32,
+    #[cfg(unix)]
+    len: u64,
+    #[cfg(unix)]
+    mtime_sec: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(unix)]
+    non_racy: bool,
+}
+
+impl DiskFileStamp {
+    #[cfg(unix)]
+    pub(crate) fn from_path(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        const RACY_STAT_GUARD: Duration = Duration::from_millis(50);
+
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let now = SystemTime::now();
+        let ctime_sec = meta.ctime();
+        let ctime_nsec = meta.ctime_nsec();
+        let non_racy = if ctime_sec >= 0 && (0..1_000_000_000).contains(&ctime_nsec) {
+            let ctime = UNIX_EPOCH + Duration::new(ctime_sec as u64, ctime_nsec as u32);
+            now.duration_since(ctime)
+                .is_ok_and(|age| age >= RACY_STAT_GUARD)
+        } else {
+            false
+        };
+        Some(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mode: meta.mode(),
+            len: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec,
+            ctime_nsec,
+            non_racy,
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn from_path(_path: &Path) -> Option<Self> {
+        None
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn same_inode_state(&self, other: &Self) -> bool {
+        self.dev == other.dev
+            && self.ino == other.ino
+            && self.mode == other.mode
+            && self.len == other.len
+            && self.mtime_sec == other.mtime_sec
+            && self.mtime_nsec == other.mtime_nsec
+            && self.ctime_sec == other.ctime_sec
+            && self.ctime_nsec == other.ctime_nsec
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn same_inode_state(&self, _other: &Self) -> bool {
+        false
+    }
+
+    #[cfg(unix)]
+    pub(crate) const fn is_non_racy(&self) -> bool {
+        self.non_racy
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) const fn is_non_racy(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn matches_non_racy(&self, current: &Self) -> bool {
+        self.is_non_racy() && current.is_non_racy() && self.same_inode_state(current)
+    }
+}
+
 /// Read-only immutable project input snapshot consumed by [`crate::CompilationSession::diagnose`].
 ///
 /// Every file existence probe, directory probe, module search, and file read during
@@ -196,6 +302,12 @@ pub trait InputView: Send + Sync {
 
     /// Reads the UTF-8 source text of `path`, enforcing `max_bytes`.
     fn read_file(&self, path: &Path, max_bytes: usize) -> Result<InputSource, InputError>;
+
+    /// Optional OS-backed disk file stamp for non-overlaid disk files. Custom or
+    /// non-Unix views return `None` to force full content verification.
+    fn disk_file_stamp(&self, _path: &Path) -> Option<DiskFileStamp> {
+        None
+    }
 }
 
 /// Zero-overhead filesystem-backed [`InputView`] used by ordinary CLI compilation.
@@ -246,6 +358,10 @@ impl InputView for FsInputView {
 
     fn read_file(&self, path: &Path, max_bytes: usize) -> Result<InputSource, InputError> {
         Self::read_disk_file(path, max_bytes)
+    }
+
+    fn disk_file_stamp(&self, path: &Path) -> Option<DiskFileStamp> {
+        DiskFileStamp::from_path(path)
     }
 }
 
@@ -384,6 +500,17 @@ impl InputView for OverlayInputView {
             }
         }
     }
+
+    fn disk_file_stamp(&self, path: &Path) -> Option<DiskFileStamp> {
+        if !self.disk_fallback {
+            return None;
+        }
+        let key = normalize_input_path(path);
+        if self.entries.contains_key(&key) {
+            return None;
+        }
+        DiskFileStamp::from_path(&key)
+    }
 }
 
 /// Result of verifying that every input observed during a single diagnosis
@@ -430,14 +557,15 @@ struct RecordedInputState {
     file_states: BTreeMap<PathBuf, InputFileState>,
     dir_states: BTreeMap<PathBuf, bool>,
     files: BTreeMap<PathBuf, (usize, Result<InputSource, InputError>)>,
+    disk_stamps: BTreeMap<PathBuf, Option<DiskFileStamp>>,
 }
 
 /// Request-scoped memoizing wrapper around `&dyn InputView`.
 ///
 /// Guarantees that:
-/// 1. Repeated `canonicalize`, `file_state`, `is_dir`, and `read_file` queries
-///    for the same path within a single diagnosis request observe identical
-///    results (even across parallel read workers).
+/// 1. Repeated `canonicalize`, `file_state`, `is_dir`, `disk_file_stamp`, and
+///    `read_file` queries for the same path within a single request observe
+///    identical results (even across parallel read workers or multi-root queries).
 /// 2. [`Self::verify_consistent`] re-validates ONLY the paths actually observed
 ///    during this request (`O(|observed|)`, zero full-repo scans) before any
 ///    diagnostics, semantic snapshots, observed-dependency graphs, or disk
@@ -445,6 +573,48 @@ struct RecordedInputState {
 pub(crate) struct RecordedInputView<'a> {
     inner: &'a dyn InputView,
     state: Mutex<RecordedInputState>,
+}
+
+/// Public request-scoped memoizing [`InputView`] adapter that deduplicates
+/// `canonicalize`, `file_state`, `is_dir`, `disk_file_stamp`, and `read_file`
+/// observations across shared dependencies in multi-root queries or coalesced
+/// in-flight freshness checks.
+pub struct MemoizedInputView<'a> {
+    recorded: RecordedInputView<'a>,
+}
+
+impl<'a> MemoizedInputView<'a> {
+    pub fn new(inner: &'a dyn InputView) -> Self {
+        Self {
+            recorded: RecordedInputView::new(inner),
+        }
+    }
+}
+
+impl InputView for MemoizedInputView<'_> {
+    fn revision(&self) -> u64 {
+        self.recorded.revision()
+    }
+
+    fn canonicalize(&self, path: &Path) -> PathBuf {
+        self.recorded.canonicalize(path)
+    }
+
+    fn file_state(&self, path: &Path) -> InputFileState {
+        self.recorded.file_state(path)
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        self.recorded.is_dir(path)
+    }
+
+    fn read_file(&self, path: &Path, max_bytes: usize) -> Result<InputSource, InputError> {
+        self.recorded.read_file(path, max_bytes)
+    }
+
+    fn disk_file_stamp(&self, path: &Path) -> Option<DiskFileStamp> {
+        self.recorded.disk_file_stamp(path)
+    }
 }
 
 impl<'a> RecordedInputView<'a> {
@@ -460,11 +630,17 @@ impl<'a> RecordedInputView<'a> {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let verified_stamps: BTreeMap<PathBuf, DiskFileStamp> = guard
+            .disk_stamps
+            .iter()
+            .filter_map(|(k, v)| (*v).map(|stamp| (k.clone(), stamp)))
+            .collect();
         RecordedObservations {
             canon: guard.canon.clone(),
             file_states: guard.file_states.clone(),
             dir_states: guard.dir_states.clone(),
             files: guard.files.clone(),
+            file_stamps: Mutex::new(verified_stamps),
         }
     }
 
@@ -486,13 +662,34 @@ impl<'a> RecordedInputView<'a> {
 
 /// Immutable snapshot of every `InputView` observation made during a request.
 /// Reused both for pre-commit drift checking (C3.1/C3.3) and O(|observed|)
-/// semantic-query cache hit validation (E7).
-#[derive(Clone, Debug, Default)]
+/// semantic-query cache hit validation (E7/E10).
+#[derive(Debug, Default)]
 pub(crate) struct RecordedObservations {
     canon: BTreeMap<PathBuf, PathBuf>,
     file_states: BTreeMap<PathBuf, InputFileState>,
     dir_states: BTreeMap<PathBuf, bool>,
     files: BTreeMap<PathBuf, (usize, Result<InputSource, InputError>)>,
+    /// Verified OS disk stamps for observed `SourceOrigin::Disk` files. May be
+    /// promoted from racy to non-racy once a subsequent full content read confirms
+    /// identical fingerprint after the Racy-Git `ctime` guard has elapsed.
+    file_stamps: Mutex<BTreeMap<PathBuf, DiskFileStamp>>,
+}
+
+impl Clone for RecordedObservations {
+    fn clone(&self) -> Self {
+        let stamps = self
+            .file_stamps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        Self {
+            canon: self.canon.clone(),
+            file_states: self.file_states.clone(),
+            dir_states: self.dir_states.clone(),
+            files: self.files.clone(),
+            file_stamps: Mutex::new(stamps),
+        }
+    }
 }
 
 impl RecordedObservations {
@@ -505,8 +702,9 @@ impl RecordedObservations {
     }
 
     /// Re-validates every previously observed path against `input` while checking
-    /// `cancel` before and after each read. Returns `Ok(false)` when cancelled,
-    /// `Ok(true)` when all observed inputs still match.
+    /// `cancel` before and after each read. Confirmed drift on any observed input
+    /// always takes precedence over transient `Io`/`ResourceLimit` failures on
+    /// other files. Returns `Ok(false)` when cancelled, `Ok(true)` when consistent.
     pub(crate) fn verify_against_with_cancel(
         &self,
         input: &dyn InputView,
@@ -558,6 +756,7 @@ impl RecordedObservations {
             }
         }
 
+        let mut first_unavailable: Option<InputConsistencyError> = None;
         for (path, (max_bytes, expected_res)) in &self.files {
             if is_cancelled() {
                 return Ok(false);
@@ -577,10 +776,16 @@ impl RecordedObservations {
                                 && fresh.fingerprint == src.fingerprint
                                 && fresh.version == src.version => {}
                         Err(InputError::Io(msg)) => {
-                            return Err(InputConsistencyError::Io(path.clone(), msg));
+                            if first_unavailable.is_none() {
+                                first_unavailable =
+                                    Some(InputConsistencyError::Io(path.clone(), msg));
+                            }
                         }
                         Err(InputError::ResourceLimit(msg)) => {
-                            return Err(InputConsistencyError::ResourceLimit(path.clone(), msg));
+                            if first_unavailable.is_none() {
+                                first_unavailable =
+                                    Some(InputConsistencyError::ResourceLimit(path.clone(), msg));
+                            }
                         }
                         _ => return Err(InputConsistencyError::Drift(path.clone())),
                     }
@@ -604,10 +809,16 @@ impl RecordedObservations {
                     }
                     match read_res {
                         Err(InputError::Io(msg)) => {
-                            return Err(InputConsistencyError::Io(path.clone(), msg));
+                            if first_unavailable.is_none() {
+                                first_unavailable =
+                                    Some(InputConsistencyError::Io(path.clone(), msg));
+                            }
                         }
                         Err(InputError::ResourceLimit(msg)) => {
-                            return Err(InputConsistencyError::ResourceLimit(path.clone(), msg));
+                            if first_unavailable.is_none() {
+                                first_unavailable =
+                                    Some(InputConsistencyError::ResourceLimit(path.clone(), msg));
+                            }
                         }
                         Err(fresh_err) if fresh_err == *expected_err => {}
                         _ => return Err(InputConsistencyError::Drift(path.clone())),
@@ -616,16 +827,26 @@ impl RecordedObservations {
             }
         }
 
-        Ok(!is_cancelled())
+        if is_cancelled() {
+            return Ok(false);
+        }
+        if let Some(err) = first_unavailable {
+            return Err(err);
+        }
+        Ok(true)
     }
 
-    /// Cache-reuse variant of [`Self::verify_against_with_cancel`] (E7.6):
+    /// Cache-reuse variant of [`Self::verify_against_with_cancel`] (E7.6/E10):
     /// verifies that every observed canonical path, file state, directory state,
-    /// source origin, and content fingerprint still matches `input`. When ALL
-    /// semantic inputs match and ONLY editor buffer version numbers changed,
-    /// returns `Ok(CacheReuseCheck::ContentMatchVersions(updated))` so the caller
-    /// can update snapshot metadata while reusing the immutable `SemanticIndex`
-    /// with zero re-parse or re-typecheck.
+    /// source origin, and content fingerprint still matches `input`.
+    ///
+    /// - Confirmed `Drift` on ANY observed input always takes precedence over
+    ///   transient `Io`/`ResourceLimit` errors on other inputs (never short-circuits
+    ///   on the first unreadable/oversized file).
+    /// - On Unix, non-overlaid disk files whose recorded 8-tuple [`DiskFileStamp`]
+    ///   passes the Racy-Git `ctime` guard (`>= 50ms`) and matches the live `stat`
+    ///   skip re-reading file bytes; any racy window, metadata change, permission
+    ///   change, or non-Unix/custom view performs full content verification.
     pub(crate) fn verify_for_cache_reuse_with_cancel(
         &self,
         input: &dyn InputView,
@@ -678,6 +899,9 @@ impl RecordedObservations {
         }
 
         let mut updated_versions: BTreeMap<PathBuf, Option<i32>> = BTreeMap::new();
+        let mut promoted_stamps: Vec<(PathBuf, DiskFileStamp)> = Vec::new();
+        let mut first_unavailable: Option<InputConsistencyError> = None;
+
         for (path, (max_bytes, expected_res)) in &self.files {
             if is_cancelled() {
                 return Ok(CacheReuseCheck::Cancelled);
@@ -687,6 +911,27 @@ impl RecordedObservations {
                     if src.origin == SourceOrigin::EmbeddedStd {
                         continue;
                     }
+                    let current_stamp = if src.origin == SourceOrigin::Disk {
+                        let stamp = input.disk_file_stamp(path);
+                        if is_cancelled() {
+                            return Ok(CacheReuseCheck::Cancelled);
+                        }
+                        if let Some(cur) = stamp {
+                            let recorded_stamp = self
+                                .file_stamps
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .get(path)
+                                .copied();
+                            if recorded_stamp.is_some_and(|rec| rec.matches_non_racy(&cur)) {
+                                continue;
+                            }
+                        }
+                        stamp
+                    } else {
+                        None
+                    };
+
                     let read_res = input.read_file(path, *max_bytes);
                     if is_cancelled() {
                         return Ok(CacheReuseCheck::Cancelled);
@@ -699,12 +944,26 @@ impl RecordedObservations {
                             if fresh.version != src.version {
                                 updated_versions.insert(path.clone(), fresh.version);
                             }
+                            if src.origin == SourceOrigin::Disk
+                                && let Some(before) = current_stamp
+                                && let Some(after) = input.disk_file_stamp(path)
+                                && before.same_inode_state(&after)
+                                && after.is_non_racy()
+                            {
+                                promoted_stamps.push((path.clone(), after));
+                            }
                         }
                         Err(InputError::Io(msg)) => {
-                            return Err(InputConsistencyError::Io(path.clone(), msg));
+                            if first_unavailable.is_none() {
+                                first_unavailable =
+                                    Some(InputConsistencyError::Io(path.clone(), msg));
+                            }
                         }
                         Err(InputError::ResourceLimit(msg)) => {
-                            return Err(InputConsistencyError::ResourceLimit(path.clone(), msg));
+                            if first_unavailable.is_none() {
+                                first_unavailable =
+                                    Some(InputConsistencyError::ResourceLimit(path.clone(), msg));
+                            }
                         }
                         _ => return Err(InputConsistencyError::Drift(path.clone())),
                     }
@@ -726,10 +985,16 @@ impl RecordedObservations {
                     }
                     match read_res {
                         Err(InputError::Io(msg)) => {
-                            return Err(InputConsistencyError::Io(path.clone(), msg));
+                            if first_unavailable.is_none() {
+                                first_unavailable =
+                                    Some(InputConsistencyError::Io(path.clone(), msg));
+                            }
                         }
                         Err(InputError::ResourceLimit(msg)) => {
-                            return Err(InputConsistencyError::ResourceLimit(path.clone(), msg));
+                            if first_unavailable.is_none() {
+                                first_unavailable =
+                                    Some(InputConsistencyError::ResourceLimit(path.clone(), msg));
+                            }
                         }
                         Err(fresh_err) if fresh_err == *expected_err => {}
                         _ => return Err(InputConsistencyError::Drift(path.clone())),
@@ -740,6 +1005,18 @@ impl RecordedObservations {
 
         if is_cancelled() {
             return Ok(CacheReuseCheck::Cancelled);
+        }
+        if !promoted_stamps.is_empty() {
+            let mut stamps = self
+                .file_stamps
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (path, stamp) in promoted_stamps {
+                stamps.insert(path, stamp);
+            }
+        }
+        if let Some(err) = first_unavailable {
+            return Err(err);
         }
         if updated_versions.is_empty() {
             Ok(CacheReuseCheck::Exact)
@@ -785,6 +1062,19 @@ impl RecordedObservations {
                 Ok(src) => {
                     if src.origin == SourceOrigin::EmbeddedStd {
                         continue;
+                    }
+                    if src.origin == SourceOrigin::Disk
+                        && let Some(cur) = input.disk_file_stamp(path)
+                    {
+                        let recorded_stamp = self
+                            .file_stamps
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .get(path)
+                            .copied();
+                        if recorded_stamp.is_some_and(|rec| rec.matches_non_racy(&cur)) {
+                            continue;
+                        }
                     }
                     match input.read_file(path, *max_bytes) {
                         Ok(fresh)
@@ -885,6 +1175,25 @@ impl InputView for RecordedInputView<'_> {
         *guard.dir_states.entry(key).or_insert(observed)
     }
 
+    fn disk_file_stamp(&self, path: &Path) -> Option<DiskFileStamp> {
+        let key = self.canonicalize(path);
+        {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = guard.disk_stamps.get(&key) {
+                return *cached;
+            }
+        }
+        let observed = self.inner.disk_file_stamp(&key);
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard.disk_stamps.entry(key).or_insert(observed)
+    }
+
     fn read_file(&self, path: &Path, max_bytes: usize) -> Result<InputSource, InputError> {
         let key = self.canonicalize(path);
         {
@@ -898,7 +1207,15 @@ impl InputView for RecordedInputView<'_> {
                 return cached_res.clone();
             }
         }
+        let stamp_before = self.inner.disk_file_stamp(&key);
         let observed = self.inner.read_file(&key, max_bytes);
+        let verified_stamp = match (&observed, stamp_before) {
+            (Ok(src), Some(before)) if src.origin == SourceOrigin::Disk => self
+                .inner
+                .disk_file_stamp(&key)
+                .filter(|after| before.same_inode_state(after)),
+            _ => None,
+        };
         let mut guard = self
             .state
             .lock()
@@ -909,6 +1226,9 @@ impl InputView for RecordedInputView<'_> {
                 guard
                     .files
                     .insert(key.clone(), (max_bytes, observed.clone()));
+                if let Some(stamp) = verified_stamp {
+                    guard.disk_stamps.insert(key.clone(), Some(stamp));
+                }
                 observed
             }
         };

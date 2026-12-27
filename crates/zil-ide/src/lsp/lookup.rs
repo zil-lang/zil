@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use zil_base::{FileId, Fingerprint};
 use zil_driver::{
     ActiveVerifyPhase, CompileOptions, DiagnosticOutcome, DiagnosticReport, GenericInstantiation,
-    InputView, OverlayInputView, SemanticQueryOptions, SemanticQueryOutcome, SemanticQuerySnapshot,
-    SnapshotFreshness, SourceIdentity,
+    InputView, MemoizedInputView, OverlayInputView, SemanticQueryOptions, SemanticQueryOutcome,
+    SemanticQuerySnapshot, SnapshotFreshness, SourceIdentity,
 };
 use zil_ide::{DiskChange, Document, EditorSession};
 
@@ -469,14 +469,39 @@ impl SharedSnapshots {
         drop(removed);
     }
 
-    /// Attempts to answer `q` immediately on the foreground thread using already-published
-    /// same-revision snapshots without holding any lock during evaluation.
-    /// Verifies compiler-observed input freshness and cross-entry consistency before
-    /// answering or adopting any snapshot. Returns `None` if any required entry root
-    /// is missing or stale.
-    pub fn try_resolve(
+    /// Fast lock-only check (zero syscalls / zero disk I/O) reporting whether every
+    /// required entry root for `q` is already published for `(q.revision, q.config)`.
+    pub fn has_ready_roots(&self, q: &Query) -> bool {
+        if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
+            return true;
+        }
+        let roots = q.entries.as_ref().filter(|roots| !roots.contains(&q.path));
+        let store = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if store.revision != q.input.revision()
+            || !store
+                .config
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(c, &q.config))
+        {
+            return false;
+        }
+        roots
+            .into_iter()
+            .flat_map(|r| r.iter())
+            .chain(roots.is_none().then_some(&q.path))
+            .all(|path| store.entries.contains_key(path))
+    }
+
+    /// Attempts to answer `q` using already-published same-revision snapshots without
+    /// holding any lock during evaluation. Verifies compiler-observed input freshness
+    /// through `view` (which callers wrap in [`MemoizedInputView`] to coalesce shared
+    /// dependencies across roots and queued same-revision queries) and checks
+    /// cross-entry consistency before answering or adopting any snapshot.
+    /// Returns `None` if any required entry root is missing or stale.
+    pub fn try_resolve_with_view(
         &self,
         q: &Query,
+        view: &dyn InputView,
         docs: &mut DocCache,
         trace: bool,
         activity: QueryActivity,
@@ -514,15 +539,15 @@ impl SharedSnapshots {
                 .collect()
         };
 
-        // Validate compiler-observed input freshness against the live InputView outside
-        // the lock so unobserved disk changes (content, line moves, missing->present,
-        // symlink redirects) can never be served from stale pre-published or cached snapshots.
-        // An already-adopted snapshot retains its held handle across transient disk I/O
-        // errors until a watcher or editor event advances the revision.
-        let view = q.input.view();
+        // Validate compiler-observed input freshness against the deduplicated InputView
+        // outside the lock so unobserved disk changes (content, line moves, missing->present,
+        // symlink redirects, or dual-dependency drift masked by a transient error) can never
+        // be served from stale pre-published or cached snapshots.
+        // An already-adopted snapshot retains its held handle across transient disk I/O or
+        // resource-limit errors ONLY when all other observed inputs are confirmed unchanged.
         let mut stale: Vec<(String, Arc<SemanticQuerySnapshot>)> = Vec::new();
         for (path, snap, adopted) in &snapshots {
-            match snap.check_freshness(&view, Some(&q.cancel)) {
+            match snap.check_freshness(view, Some(&q.cancel)) {
                 SnapshotFreshness::Fresh => {}
                 SnapshotFreshness::Cancelled => {
                     return Some(Err(ErrorCode::RequestCanceled));
@@ -667,6 +692,8 @@ impl Lookups {
             .flat_map(|r| r.iter())
             .chain(roots.is_none().then_some(&q.path));
         let mut answer = None;
+        let base_view = self.view.get_or_insert_with(|| q.input.view()).clone();
+        let memo_view = MemoizedInputView::new(&base_view);
         for path in paths {
             if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
                 return Err(ErrorCode::RequestCanceled);
@@ -688,26 +715,35 @@ impl Lookups {
                     .map(|entry| (Arc::clone(&entry.snapshot), entry.adopted))
             };
             let cached = match cached_entry {
-                Some((snap, adopted)) => {
-                    let input = self.view.get_or_insert_with(|| q.input.view());
-                    match snap.check_freshness(input, Some(&q.cancel)) {
-                        SnapshotFreshness::Fresh => {
-                            if !adopted {
-                                let mut store =
-                                    self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-                                if let Some(entry) = store.entries.get_mut(path)
-                                    && Arc::ptr_eq(&entry.snapshot, &snap)
-                                    && !entry.adopted
-                                {
-                                    entry.adopted = true;
-                                    stats.foreground_adoptions += 1;
-                                    stats.requests += 1;
-                                }
+                Some((snap, adopted)) => match snap.check_freshness(&memo_view, Some(&q.cancel)) {
+                    SnapshotFreshness::Fresh => {
+                        if !adopted {
+                            let mut store =
+                                self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(entry) = store.entries.get_mut(path)
+                                && Arc::ptr_eq(&entry.snapshot, &snap)
+                                && !entry.adopted
+                            {
+                                entry.adopted = true;
+                                stats.foreground_adoptions += 1;
+                                stats.requests += 1;
                             }
-                            Some(snap)
                         }
-                        SnapshotFreshness::Cancelled => return Err(ErrorCode::RequestCanceled),
-                        SnapshotFreshness::Drifted => {
+                        Some(snap)
+                    }
+                    SnapshotFreshness::Cancelled => return Err(ErrorCode::RequestCanceled),
+                    SnapshotFreshness::Drifted => {
+                        self.shared.evict_matching(
+                            self.revision,
+                            &q.config,
+                            &[(path.clone(), snap)],
+                        );
+                        None
+                    }
+                    SnapshotFreshness::IoError | SnapshotFreshness::ResourceLimit => {
+                        if adopted {
+                            Some(snap)
+                        } else {
                             self.shared.evict_matching(
                                 self.revision,
                                 &q.config,
@@ -715,31 +751,18 @@ impl Lookups {
                             );
                             None
                         }
-                        SnapshotFreshness::IoError | SnapshotFreshness::ResourceLimit => {
-                            if adopted {
-                                Some(snap)
-                            } else {
-                                self.shared.evict_matching(
-                                    self.revision,
-                                    &q.config,
-                                    &[(path.clone(), snap)],
-                                );
-                                None
-                            }
-                        }
                     }
-                }
+                },
                 None => None,
             };
             let snapshot = if let Some(snapshot) = cached {
                 snapshot
             } else {
-                let input = self.view.get_or_insert_with(|| q.input.view());
                 let options = SemanticQueryOptions::fast(q.options());
                 stats.requests += 1;
                 stats.driver_requests += 1;
                 stats.verify_requests += usize::from(options.verify);
-                let result = session.semantic_snapshot(Path::new(path), input, &options);
+                let result = session.semantic_snapshot(Path::new(path), &memo_view, &options);
                 if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
                     return Err(ErrorCode::RequestCanceled);
                 }

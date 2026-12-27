@@ -102,10 +102,6 @@ fn cursor(client: &Client, params: TextDocumentPositionParams) -> Result<(String
 }
 
 impl Pending {
-    pub fn front(&self) -> Option<&Arc<Query>> {
-        self.0.front()
-    }
-
     pub fn len(&self) -> usize {
         self.0.len()
     }
