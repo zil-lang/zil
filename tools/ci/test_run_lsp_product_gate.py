@@ -50,6 +50,15 @@ class LspProductGateValidationTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertTrue(any("failed" in e for e in errors))
 
+        cancelled_tap = (
+            "TAP version 13\n"
+            "# tests 6\n# suites 0\n# pass 5\n# fail 0\n"
+            "# cancelled 1\n# skipped 0\n# todo 0\n"
+        )
+        ok, _, errors = gate.validate_suite_output(spec, 0, cancelled_tap, "", True)
+        self.assertFalse(ok)
+        self.assertTrue(any("cancelled" in e for e in errors))
+
     def test_tap_enforces_zero_skips_on_linux_nonroot_but_allows_windows_posix_skips(self):
         spec = gate.SuiteSpec(
             name="navigation-project",
@@ -138,38 +147,42 @@ class LspProductGateValidationTests(unittest.TestCase):
             root = Path(tmp)
             fake_bin = root / "zil-lsp"
             fake_bin.write_bytes(b"fake-binary-bytes")
-            ok_script = root / "ok.py"
+            ok_script = root / "ok.mjs"
             ok_script.write_text(
-                "import sys\n"
-                "print('TAP version 13')\n"
-                "print('# tests 2')\n"
-                "print('# pass 2')\n"
-                "print('# fail 0')\n"
-                "print('# cancelled 0')\n"
-                "print('# skipped 0')\n"
-                "print('# todo 0')\n",
+                "import {test} from 'node:test'\n"
+                "import assert from 'node:assert/strict'\n"
+                "test('reporter', () => assert(process.execArgv.includes('--test-reporter=tap')))\n"
+                "test('binary', () => assert(process.argv[2].endsWith('zil-lsp')))\n",
                 encoding="utf-8",
             )
-            bad_script = root / "bad.py"
-            bad_script.write_text("import sys; sys.exit(2)\n", encoding="utf-8")
-
-            ok_spec = gate.SuiteSpec("ok", "ok.py", "tap", 2, 2, 2)
-            bad_spec = gate.SuiteSpec("bad", "bad.py", "tap", 2, 2, 2)
+            bad_script = root / "bad.mjs"
+            bad_script.write_text("process.exit(2)\n", encoding="utf-8")
+            json_script = root / "json.mjs"
+            json_script.write_text(
+                "if (process.execArgv.includes('--test-reporter=tap')) process.exit(3)\n"
+                "console.log(JSON.stringify({scope:'compiler queries', observations:[1]}))\n",
+                encoding="utf-8",
+            )
+            ok_spec = gate.SuiteSpec("ok", "ok.mjs", "tap", 2, 2, 2)
+            bad_spec = gate.SuiteSpec("bad", "bad.mjs", "tap", 2, 2, 2)
+            json_spec = gate.SuiteSpec("json", "json.mjs", "navigation_json", 1, 1, 1)
 
             receipt = gate.run_gate(
                 repo=root,
                 lsp_bin=fake_bin,
-                node_bin=sys.executable,
-                suites=(ok_spec, bad_spec),
+                node_bin="node",
+                suites=(ok_spec, bad_spec, json_spec),
                 timeout_sec=30,
                 linux_nonroot=True,
             )
             self.assertFalse(receipt["ok"])
-            self.assertEqual(receipt["suites_total"], 2)
-            self.assertEqual(receipt["suites_passed"], 1)
+            self.assertEqual(receipt["suites_total"], 3)
+            self.assertEqual(receipt["suites_passed"], 2)
             self.assertEqual(len(receipt["lsp_bin_sha256"]), 64)
             self.assertTrue(receipt["suites"][0]["ok"])
             self.assertFalse(receipt["suites"][1]["ok"])
+            self.assertEqual(receipt["suites"][1]["details"]["returncode"], 2)
+            self.assertTrue(receipt["suites"][2]["ok"])
 
 
 if __name__ == "__main__":

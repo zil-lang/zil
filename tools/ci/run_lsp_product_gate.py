@@ -326,8 +326,9 @@ def run_gate(
 
         started = time.monotonic()
         try:
+            reporter = ["--test-reporter=tap"] if spec.kind == "tap" else []
             proc = subprocess.run(
-                [node_bin, str(script_path), str(lsp_bin)],
+                [node_bin, *reporter, str(script_path), str(lsp_bin)],
                 cwd=repo,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
