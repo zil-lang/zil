@@ -24,6 +24,7 @@ enum Work {
 
 enum Event {
     Navigation(Arc<Query>, Answer),
+    SnapshotPublished,
     Input(Message),
     Done(Box<Reply>),
     End(io::Result<()>),
@@ -90,10 +91,29 @@ fn request(client: &mut Client, state: &mut State, req: Request) -> Response {
     }
 }
 
+#[cfg(test)]
 fn serve(
     completion: Option<completion::Provider>,
     events: Receiver<Event>,
     jobs: SyncSender<Work>,
+    send: &mut SendMessage,
+) -> io::Result<ExitCode> {
+    serve_with_snapshots(
+        completion,
+        events,
+        jobs,
+        Arc::new(lookup::SharedSnapshots::default()),
+        false,
+        send,
+    )
+}
+
+fn serve_with_snapshots(
+    completion: Option<completion::Provider>,
+    events: Receiver<Event>,
+    jobs: SyncSender<Work>,
+    snapshots: Arc<lookup::SharedSnapshots>,
+    trace: bool,
     send: &mut SendMessage,
 ) -> io::Result<ExitCode> {
     let mut client = Client {
@@ -102,7 +122,24 @@ fn serve(
     };
     let mut state = State::New;
     let mut pending = Pending::default();
+    let mut nav_active: Option<Arc<Query>> = None;
+    let mut fg_docs = lookup::DocCache::new();
     loop {
+        if state == State::Running {
+            while let Some(q) = pending.front().cloned() {
+                if nav_active.as_ref().is_some_and(|a| Arc::ptr_eq(a, &q)) {
+                    break;
+                }
+                let during_verify = client.scheduler.active.is_some();
+                let Some(answer) = snapshots.try_resolve(&q, &mut fg_docs, trace, during_verify)
+                else {
+                    break;
+                };
+                if let Some(r) = pending.finish(&client, &q, answer) {
+                    send(r.into())?;
+                }
+            }
+        }
         // Prefer input already received to work becoming eligible at the same instant.
         let wait = if state != State::Running || client.scheduler.active.is_some() {
             None
@@ -119,6 +156,7 @@ fn serve(
                         Work::Check(job)
                     } else if let Some(q) = pending.front() {
                         client.scheduler.active = Some(q.cancel.clone());
+                        nav_active = Some(q.clone());
                         Work::Navigate(q.clone())
                     } else {
                         continue;
@@ -137,6 +175,7 @@ fn serve(
                 .map_err(|_| io::Error::other("input stopped"))?
         };
         match event {
+            Event::SnapshotPublished => {}
             Event::Input(Message::Request(req))
                 if state == State::Running
                     && matches!(
@@ -153,8 +192,14 @@ fn serve(
             Event::Input(Message::Request(req)) => {
                 if req.method == "shutdown" {
                     pending.clear(ErrorCode::RequestCanceled, send)?;
+                    fg_docs.clear();
                 }
-                send(request(&mut client, &mut state, req).into())?
+                let resp = request(&mut client, &mut state, req);
+                snapshots.advance(
+                    client.scheduler.workspace.revision(),
+                    client.scheduler.workspace.configuration(),
+                );
+                send(resp.into())?;
             }
             Event::Input(Message::Notification(note)) => match note.method.as_str() {
                 "exit" => {
@@ -180,16 +225,22 @@ fn serve(
                     }
                 }
                 _ if state == State::Running => {
-                    let before = client.scheduler.workspace.revision();
+                    let before_rev = client.scheduler.workspace.revision();
+                    let before_cfg = client.scheduler.workspace.configuration();
                     client.notify(note, send)?;
-                    if before != client.scheduler.workspace.revision() {
+                    let after_rev = client.scheduler.workspace.revision();
+                    let after_cfg = client.scheduler.workspace.configuration();
+                    if before_rev != after_rev || !Arc::ptr_eq(&before_cfg, &after_cfg) {
                         pending.clear(ErrorCode::ContentModified, send)?;
+                        snapshots.advance(after_rev, after_cfg);
+                        fg_docs.clear();
                     }
                 }
                 _ => {}
             },
             Event::Navigation(query, answer) => {
                 client.scheduler.active = None;
+                nav_active = None;
                 if let Some(r) = pending.finish(&client, &query, answer) {
                     send(r.into())?;
                 }
@@ -208,6 +259,8 @@ fn serve(
 fn main() -> io::Result<ExitCode> {
     let (tx, events) = mpsc::sync_channel(32);
     let (jobs, work) = mpsc::sync_channel::<Work>(1);
+    let trace = std::env::var_os("ZIL_LSP_TRACE").is_some();
+    let snapshots = Arc::new(lookup::SharedSnapshots::default());
     let input = tx.clone();
     thread::spawn(move || {
         let mut stdin = io::stdin().lock();
@@ -226,18 +279,23 @@ fn main() -> io::Result<ExitCode> {
             return;
         }
     });
+    let worker_snapshots = Arc::clone(&snapshots);
     thread::Builder::new()
         .name("zil-compiler".into())
         .stack_size(8 << 20)
         .spawn(move || {
             let mut session = EditorSession::new();
-            let trace = std::env::var_os("ZIL_LSP_TRACE").is_some();
-            let mut lookups = lookup::Lookups::default();
+            let mut lookups = lookup::Lookups::with_shared(worker_snapshots);
             for job in work {
                 let event = match job {
-                    Work::Check(job) => {
-                        Event::Done(Box::new(job.run(&mut session, &mut lookups, trace)))
-                    }
+                    Work::Check(job) => Event::Done(Box::new(job.run_with_notify(
+                        &mut session,
+                        &mut lookups,
+                        trace,
+                        &mut || {
+                            let _ = tx.try_send(Event::SnapshotPublished);
+                        },
+                    ))),
                     Work::Navigate(q) => {
                         let result = lookups.run(&mut session, &q, trace);
                         Event::Navigation(q, result)
@@ -249,10 +307,12 @@ fn main() -> io::Result<ExitCode> {
             }
         })?;
     let mut stdout = io::stdout().lock();
-    serve(
+    serve_with_snapshots(
         Some(completion::compiler_batch),
         events,
         jobs,
+        snapshots,
+        trace,
         &mut |message| message.write(&mut stdout),
     )
 }

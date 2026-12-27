@@ -350,6 +350,34 @@ fn classify_non_committable(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_semantic_query_snapshot(
+    entry: PathBuf,
+    revision: u64,
+    snapshot_fingerprint: Fingerprint,
+    status: SemanticQueryStatus,
+    sources: BTreeMap<FileId, SourceIdentity>,
+    probed_missing_paths: BTreeSet<PathBuf>,
+    diagnostics: Vec<Diagnostic>,
+    index: Arc<SemanticIndex>,
+) -> Arc<SemanticQuerySnapshot> {
+    let mut path_to_file = BTreeMap::new();
+    for (&fid, src) in &sources {
+        path_to_file.insert(src.path.clone(), fid);
+    }
+    Arc::new(SemanticQuerySnapshot {
+        entry,
+        revision,
+        snapshot_fingerprint,
+        status,
+        sources,
+        probed_missing_paths,
+        diagnostics,
+        path_to_file,
+        index,
+    })
+}
+
 fn refresh_snapshot_metadata(
     snap: &SemanticQuerySnapshot,
     revision: u64,
@@ -1181,7 +1209,9 @@ impl CompilationSession {
     }
 
     /// Seeds `semantic_query_cache` directly from a committed `diagnose` run whose
-    /// fresh typecheck already produced a clean [`SemanticIndex`] (E7.4).
+    /// fresh typecheck already produced a clean or partial [`SemanticIndex`] (E7.4 / E10).
+    /// Returns the seeded fast/partial snapshot so callers with an early-publication
+    /// hook can forward it without rebuilding.
     /// Never called for cancelled, drifted, resource-limited, or failed-I/O runs.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn seed_semantic_query_from_diagnose(
@@ -1196,59 +1226,53 @@ impl CompilationSession {
         outcome: DiagnosticOutcome,
         verify_diagnostics: &[Diagnostic],
         index: Arc<SemanticIndex>,
-    ) {
+    ) -> Option<Arc<SemanticQuerySnapshot>> {
         if self.capacity == 0 {
-            return;
-        }
-        let mut path_to_file = BTreeMap::new();
-        for (&fid, src) in sources {
-            path_to_file.insert(src.path.clone(), fid);
+            return None;
         }
 
         if !index.is_type_clean {
             if outcome != DiagnosticOutcome::SemanticReject {
-                return;
+                return None;
             }
             let fast_fp = semantic_config_fingerprint(options, false);
-            let partial_snap = Arc::new(SemanticQuerySnapshot {
-                entry: canon_entry.to_path_buf(),
+            let partial_snap = build_semantic_query_snapshot(
+                canon_entry.to_path_buf(),
                 revision,
                 snapshot_fingerprint,
-                status: SemanticQueryStatus::PartialWithErrors,
-                sources: sources.clone(),
-                probed_missing_paths: probed_missing_paths.clone(),
-                diagnostics: index.diagnostics.clone(),
-                path_to_file,
+                SemanticQueryStatus::PartialWithErrors,
+                sources.clone(),
+                probed_missing_paths.clone(),
+                index.diagnostics.clone(),
                 index,
-            });
+            );
             self.store_semantic_query_cache(
                 canon_entry.to_path_buf(),
                 fast_fp,
                 observations,
-                partial_snap,
+                Arc::clone(&partial_snap),
             );
-            return;
+            return Some(partial_snap);
         }
 
         // Seed `verify = false` (`SemanticQueryOptions::fast`) entry: status is always
         // `TypedUnverified` with empty diagnostics, matching a cold `Opt::fast` query.
         let fast_fp = semantic_config_fingerprint(options, false);
-        let fast_snap = Arc::new(SemanticQuerySnapshot {
-            entry: canon_entry.to_path_buf(),
+        let fast_snap = build_semantic_query_snapshot(
+            canon_entry.to_path_buf(),
             revision,
             snapshot_fingerprint,
-            status: SemanticQueryStatus::TypedUnverified,
-            sources: sources.clone(),
-            probed_missing_paths: probed_missing_paths.clone(),
-            diagnostics: Vec::new(),
-            path_to_file: path_to_file.clone(),
-            index: Arc::clone(&index),
-        });
+            SemanticQueryStatus::TypedUnverified,
+            sources.clone(),
+            probed_missing_paths.clone(),
+            Vec::new(),
+            Arc::clone(&index),
+        );
         self.store_semantic_query_cache(
             canon_entry.to_path_buf(),
             fast_fp,
             observations.clone(),
-            fast_snap,
+            Arc::clone(&fast_snap),
         );
 
         // If `diagnose` also ran Layer-1 verification, seed `verify = true` entry
@@ -1265,21 +1289,20 @@ impl CompilationSession {
             } else {
                 SemanticQueryStatus::TypedUnverified
             };
-            let verified_snap = Arc::new(SemanticQuerySnapshot {
-                entry: canon_entry.to_path_buf(),
+            let verified_snap = build_semantic_query_snapshot(
+                canon_entry.to_path_buf(),
                 revision,
                 snapshot_fingerprint,
-                status: verified_status,
-                sources: sources.clone(),
-                probed_missing_paths: probed_missing_paths.clone(),
-                diagnostics: if outcome == DiagnosticOutcome::Success {
+                verified_status,
+                sources.clone(),
+                probed_missing_paths.clone(),
+                if outcome == DiagnosticOutcome::Success {
                     Vec::new()
                 } else {
                     verify_diagnostics.to_vec()
                 },
-                path_to_file,
                 index,
-            });
+            );
             self.store_semantic_query_cache(
                 canon_entry.to_path_buf(),
                 verified_fp,
@@ -1287,6 +1310,7 @@ impl CompilationSession {
                 verified_snap,
             );
         }
+        Some(fast_snap)
     }
 
     /// Evaluates semantic completion for `(target_file, byte_offset)` under project

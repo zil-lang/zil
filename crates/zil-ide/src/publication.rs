@@ -75,6 +75,10 @@ impl CheckRequest {
         self.token.clone()
     }
 
+    pub fn config(&self) -> Arc<CompileOptions> {
+        self.config.clone()
+    }
+
     /// Can be moved to the worker owning the compiler. Only the editor commits results.
     pub fn run(self, session: &mut EditorSession) -> CheckResponse {
         if self.config.cancellation.is_cancelled() {
@@ -93,6 +97,42 @@ impl CheckRequest {
                     output: None,
                     ..options
                 },
+            ),
+            CheckInput::Document(document) => {
+                session.check_document(&self.owner.0, document.clone(), self.owner.1, &options)
+            }
+        };
+        CheckResponse {
+            request: self,
+            report,
+        }
+    }
+
+    /// Variant of [`Self::run`] that publishes same-revision immutable semantic snapshots
+    /// as soon as type-checking completes (prior to Layer-1 verification) so interactive
+    /// LSP queries can answer without blocking on `Verify`.
+    pub fn run_with_snapshot_hook(
+        self,
+        session: &mut EditorSession,
+        on_snapshot: &mut dyn FnMut(Arc<zil_driver::SemanticQuerySnapshot>),
+    ) -> CheckResponse {
+        if self.config.cancellation.is_cancelled() {
+            self.token.cancel();
+        }
+        let options = CompileOptions {
+            cancellation: self.token.clone(),
+            ..(*self.config).clone()
+        };
+        let report = match &self.input {
+            CheckInput::Project(project) => session.check_project_with_snapshot_hook(
+                &self.owner.0,
+                project,
+                &CompileOptions {
+                    stop_after: Stage::Verify,
+                    output: None,
+                    ..options
+                },
+                on_snapshot,
             ),
             CheckInput::Document(document) => {
                 session.check_document(&self.owner.0, document.clone(), self.owner.1, &options)

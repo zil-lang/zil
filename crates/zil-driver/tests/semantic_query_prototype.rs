@@ -1867,3 +1867,98 @@ pub fn main() -> i32 {{
         hover.ty
     );
 }
+
+#[test]
+fn diagnose_with_snapshot_hook_publishes_typed_unverified_before_verify_and_isolates_ordinary_compile()
+ {
+    let dir = std::env::temp_dir().join(format!("zil-e10-hook-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.canonicalize().unwrap().join("main.zil");
+    let src = "pub fn helper(v: i64) -> i64 { return v + 1; }\npub fn main() -> i32 { let x = helper(41); return i32(x); }\n";
+    std::fs::write(&root, src).unwrap();
+
+    let opts = CompileOptions {
+        stop_after: zil_driver::Stage::Verify,
+        ..CompileOptions::default()
+    };
+
+    // 1. Ordinary CLI compile_path must never build any semantic index.
+    let mut cli_session = CompilationSession::new();
+    let cli_rep = cli_session.compile_path(&root, &opts);
+    assert_eq!(cli_rep.status, zil_base::ResultCategory::Success);
+    assert_eq!(cli_rep.verification_runs, 1);
+    assert_eq!(
+        cli_session.semantic_query_totals(),
+        zil_driver::SemanticQueryStats::default()
+    );
+    assert_eq!(cli_session.session_frontend_totals().index_builds, 0);
+
+    // 2. Cold and Fast-Path A `diagnose_with_snapshot_hook` must both fire
+    //    `TypedUnverified` BEFORE `Phase::Analyze` (Solve/Verify) completes.
+    let mut session = CompilationSession::new();
+    for rev in [1u64, 2u64] {
+        let v = OverlayInputView::memory_only(
+            rev,
+            [(root.clone(), OverlayEntry::text(src, Some(rev as i32)))],
+        );
+        let mut published = Vec::new();
+        let mut events_at_publish = Vec::new();
+        let seen_phases = std::cell::RefCell::new(Vec::new());
+        let rep = session.diagnose_with_snapshot_hook(
+            &root,
+            &v,
+            &opts,
+            &mut |ev| {
+                seen_phases.borrow_mut().push(ev.phase);
+            },
+            &mut |snap| {
+                events_at_publish.push(seen_phases.borrow().clone());
+                published.push(snap);
+            },
+        );
+        assert_eq!(rep.outcome, DiagnosticOutcome::Success);
+        assert_eq!(rep.report.verification_runs, 1);
+        assert_eq!(
+            published.len(),
+            1,
+            "rev {rev} clean diagnose should publish early snapshot exactly once"
+        );
+        assert_eq!(
+            published[0].status,
+            SemanticQueryStatus::TypedUnverified,
+            "early snapshot must be strictly TypedUnverified, never Verified"
+        );
+        assert_eq!(published[0].revision, rev);
+        assert!(
+            !events_at_publish[0].contains(&zil_base::Phase::Analyze),
+            "rev {rev} early snapshot must publish BEFORE Phase::Analyze completes; saw {:?}",
+            events_at_publish[0]
+        );
+    }
+
+    // 3. Cancelled and ResourceLimit runs must NOT publish any snapshot.
+    let v1 = OverlayInputView::memory_only(1, [(root.clone(), OverlayEntry::text(src, Some(1)))]);
+    let mut cancel_opts = opts.clone();
+    cancel_opts.cancellation = CancellationToken::new();
+    cancel_opts.cancellation.cancel();
+    let mut cancelled_publishes = 0usize;
+    let r_cancel =
+        session.diagnose_with_snapshot_hook(&root, &v1, &cancel_opts, &mut |_| {}, &mut |_| {
+            cancelled_publishes += 1
+        });
+    assert_eq!(r_cancel.outcome, DiagnosticOutcome::Cancelled);
+    assert_eq!(cancelled_publishes, 0);
+
+    let mut limit_opts = opts.clone();
+    limit_opts.limits.max_functions = 1;
+    let mut limit_publishes = 0usize;
+    let r_limit =
+        session.diagnose_with_snapshot_hook(&root, &v1, &limit_opts, &mut |_| {}, &mut |_| {
+            limit_publishes += 1
+        });
+    assert_eq!(r_limit.outcome, DiagnosticOutcome::ResourceLimit);
+    assert_eq!(limit_publishes, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

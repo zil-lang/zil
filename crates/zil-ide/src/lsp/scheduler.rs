@@ -45,11 +45,39 @@ pub struct Reply {
 }
 
 impl Job {
+    #[cfg(test)]
+    pub fn revision(&self) -> u64 {
+        self.request.revision()
+    }
+
+    #[cfg(test)]
     pub fn run(self, session: &mut EditorSession, lookups: &mut Lookups, trace: bool) -> Reply {
+        self.run_with_notify(session, lookups, trace, &mut || {})
+    }
+
+    pub fn run_with_notify(
+        self,
+        session: &mut EditorSession,
+        lookups: &mut Lookups,
+        trace: bool,
+        on_published: &mut dyn FnMut(),
+    ) -> Reply {
         let start = Instant::now();
         let token = self.request.cancellation();
         let revision = self.request.revision();
-        let response = self.request.run(session);
+        let config = self.request.config();
+        let path = self.path.clone();
+        let mut snapshot_published_us: Option<u128> = None;
+        let response = self
+            .request
+            .run_with_snapshot_hook(session, &mut |snapshot| {
+                if !token.is_cancelled() && lookups.publish(&path, revision, &config, snapshot) {
+                    if snapshot_published_us.is_none() {
+                        snapshot_published_us = Some(start.elapsed().as_micros());
+                    }
+                    on_published();
+                }
+            });
         if !token.is_cancelled()
             && let Some(report) = response.report().project()
         {
@@ -64,6 +92,7 @@ impl Job {
                 "version": self.version,
                 "queueUs": start.duration_since(self.ready).as_micros(),
                 "runUs": start.elapsed().as_micros(),
+                "snapshotPublishedUs": snapshot_published_us,
                 "status": report.status.as_str(),
                 "cancelled": token.is_cancelled(),
                 "verificationAttempts": report.verification_attempts,

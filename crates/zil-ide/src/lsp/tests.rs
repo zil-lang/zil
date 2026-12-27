@@ -517,3 +517,551 @@ fn completion_distinguishes_empty_unavailable_and_invalid_results() {
     assert_eq!(stale.unwrap_err().code, -32801);
     assert_eq!(ask(empty).unwrap()["items"], json!([]));
 }
+
+#[test]
+fn interactive_queries_answer_immediately_while_verify_is_paused_before_layer1_check() {
+    let dir = std::env::temp_dir().join(format!("zil-e10-pause-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let main_path = dir.join("main.zil");
+    let model_path = dir.join("model.zil");
+    let main_src =
+        "import model;\npub fn main() -> i32 { let res = model.compute(10); return i32(res); }\n";
+    let model_src = "pub fn compute(v: i64) -> i64 { let out: i64 = v + 1; return out; }\n";
+    std::fs::write(&main_path, main_src).unwrap();
+    std::fs::write(&model_path, model_src).unwrap();
+    let main_uri = protocol::disk_uri(main_path.to_str().unwrap()).unwrap();
+    let model_uri = protocol::disk_uri(model_path.to_str().unwrap()).unwrap();
+
+    let (tx, events) = mpsc::sync_channel(32);
+    let (jobs, work) = mpsc::sync_channel::<Work>(1);
+    let (output, rx) = mpsc::channel();
+    let snapshots = Arc::new(lookup::SharedSnapshots::default());
+    let server_snapshots = Arc::clone(&snapshots);
+    let server = thread::spawn(move || {
+        serve_with_snapshots(
+            Some(completion::compiler_batch),
+            events,
+            jobs,
+            server_snapshots,
+            false,
+            &mut |msg| {
+                output.send(msg).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap()
+    });
+
+    // Controlled worker: pauses Verify inside the early snapshot hook (after Types,
+    // BEFORE Solve/Verify) until `release_rx` fires!
+    let (paused_tx, paused_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (verify_done_tx, verify_done_rx) = mpsc::channel::<(String, usize, bool)>();
+    let worker_tx = tx.clone();
+    let worker_snapshots = Arc::clone(&snapshots);
+    let worker = thread::spawn(move || {
+        let mut session = EditorSession::new();
+        let mut lookups = lookup::Lookups::with_shared(worker_snapshots);
+        for item in work {
+            let ev = match item {
+                Work::Check(job) => {
+                    let is_verify = job.kind == Verify;
+                    let reply = job.run_with_notify(&mut session, &mut lookups, false, &mut || {
+                        let _ = worker_tx.try_send(Event::SnapshotPublished);
+                        if is_verify {
+                            let _ = paused_tx.send(());
+                            let _ = release_rx.recv_timeout(WAIT);
+                        }
+                    });
+                    if is_verify {
+                        let rep = reply.response.report().compiler();
+                        let _ = verify_done_tx.send((
+                            rep.status.as_str().to_owned(),
+                            rep.verification_runs,
+                            rep.status == zil_base::ResultCategory::Cancelled,
+                        ));
+                    }
+                    Event::Done(Box::new(reply))
+                }
+                Work::Navigate(q) => {
+                    let ans = lookups.run(&mut session, &q, false);
+                    Event::Navigation(q, ans)
+                }
+            };
+            if worker_tx.send(ev).is_err() {
+                break;
+            }
+        }
+    });
+
+    let send = |msg| tx.send(Event::Input(msg)).unwrap();
+    let req = |id: i32, method: &str, params: Value| {
+        send(Request::new(id.into(), method.into(), params).into());
+    };
+    let next_resp = |id: i32| loop {
+        match rx.recv_timeout(WAIT).unwrap() {
+            Message::Response(r) if r.id == id.into() => break r.response_result,
+            Message::Notification(_) => continue,
+            other => panic!("unexpected message while waiting for {id}: {other:?}"),
+        }
+    };
+
+    req(
+        1,
+        "initialize",
+        json!({
+            "capabilities": {},
+            "initializationOptions": {"zil": {"entries": [main_uri]}}
+        }),
+    );
+    next_resp(1).unwrap();
+    send(Notification::new("initialized".into(), json!({})).into());
+    send(open(model_uri.as_str(), 1, model_src).into());
+
+    // Wait until Verify has published its early TypedUnverified snapshot and is
+    // deterministically paused BEFORE Solve/Verify!
+    paused_rx.recv_timeout(WAIT).unwrap();
+    assert!(
+        verify_done_rx.try_recv().is_err(),
+        "Verify must still be paused before Layer-1 check"
+    );
+
+    let out_pos = model_src.rfind("out").unwrap() + 1;
+    let pos = json!({"line": 0, "character": out_pos});
+    req(
+        10,
+        "textDocument/completion",
+        json!({"textDocument": {"uri": model_uri}, "position": pos}),
+    );
+    let comp = next_resp(10).unwrap();
+    assert!(
+        comp["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["label"] == "out"),
+        "completion must succeed while Verify is paused: {comp}"
+    );
+
+    req(
+        11,
+        "textDocument/hover",
+        json!({"textDocument": {"uri": model_uri}, "position": pos}),
+    );
+    let hover = next_resp(11).unwrap();
+    assert!(
+        hover["contents"]["value"].as_str().unwrap().contains("i64"),
+        "hover must succeed while Verify is paused: {hover}"
+    );
+
+    req(
+        12,
+        "textDocument/definition",
+        json!({"textDocument": {"uri": model_uri}, "position": pos}),
+    );
+    let def = next_resp(12).unwrap();
+    assert_eq!(def["uri"], model_uri.as_str());
+    assert!(
+        verify_done_rx.try_recv().is_err(),
+        "all three interactive queries must have completed BEFORE Verify was unpaused"
+    );
+
+    // Release Verify and confirm it completes uncancelled with verification_runs == 1.
+    release_tx.send(()).unwrap();
+    let (status, runs, cancelled) = verify_done_rx.recv_timeout(WAIT).unwrap();
+    assert_eq!(status, "Success");
+    assert_eq!(runs, 1);
+    assert!(!cancelled);
+
+    req(99, "shutdown", Value::Null);
+    next_resp(99).unwrap();
+    send(Notification::new("exit".into(), Value::Null).into());
+    assert_eq!(server.join().unwrap(), ExitCode::SUCCESS);
+    drop(tx);
+    worker.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cancel_and_edit_while_verify_paused_never_leak_stale_snapshots_or_starve_verify() {
+    let dir = std::env::temp_dir().join(format!("zil-e10-cancel-edit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let main_path = dir.join("main.zil");
+    let model_path = dir.join("model.zil");
+    let main_src = "import model;\npub fn main() -> i32 { let x = model.val(); return 0; }\n";
+    let model_v1 = "pub fn val() -> i64 { return 1; }\n";
+    let model_v2 = "pub fn val() -> bool { return true; }\n";
+    std::fs::write(&main_path, main_src).unwrap();
+    std::fs::write(&model_path, model_v1).unwrap();
+    let main_uri = protocol::disk_uri(main_path.to_str().unwrap()).unwrap();
+    let model_uri = protocol::disk_uri(model_path.to_str().unwrap()).unwrap();
+
+    let (tx, events) = mpsc::sync_channel(32);
+    let (jobs, work) = mpsc::sync_channel::<Work>(1);
+    let (output, rx) = mpsc::channel();
+    let snapshots = Arc::new(lookup::SharedSnapshots::default());
+    let server_snapshots = Arc::clone(&snapshots);
+    let server = thread::spawn(move || {
+        serve_with_snapshots(
+            Some(completion::compiler_batch),
+            events,
+            jobs,
+            server_snapshots,
+            false,
+            &mut |msg| {
+                output.send(msg).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap()
+    });
+
+    let (rev1_paused_tx, rev1_paused_rx) = mpsc::channel::<()>();
+    let (rev1_release_tx, rev1_release_rx) = mpsc::channel::<()>();
+    let (verify_log_tx, verify_log_rx) = mpsc::channel::<(u64, String, usize)>();
+    let worker_tx = tx.clone();
+    let worker_snapshots = Arc::clone(&snapshots);
+    let worker = thread::spawn(move || {
+        let mut session = EditorSession::new();
+        let mut lookups = lookup::Lookups::with_shared(worker_snapshots);
+        for item in work {
+            let ev = match item {
+                Work::Check(job) => {
+                    let is_verify = job.kind == Verify;
+                    let rev = job.revision();
+                    let reply = job.run_with_notify(&mut session, &mut lookups, false, &mut || {
+                        let _ = worker_tx.try_send(Event::SnapshotPublished);
+                        if is_verify && rev == 2 {
+                            let _ = rev1_paused_tx.send(());
+                            let _ = rev1_release_rx.recv_timeout(WAIT);
+                        }
+                    });
+                    if is_verify {
+                        let rep = reply.response.report().compiler();
+                        let _ = verify_log_tx.send((
+                            rev,
+                            rep.status.as_str().to_owned(),
+                            rep.verification_runs,
+                        ));
+                    }
+                    Event::Done(Box::new(reply))
+                }
+                Work::Navigate(q) => {
+                    let ans = lookups.run(&mut session, &q, false);
+                    Event::Navigation(q, ans)
+                }
+            };
+            if worker_tx.send(ev).is_err() {
+                break;
+            }
+        }
+    });
+
+    let send = |msg| tx.send(Event::Input(msg)).unwrap();
+    let req = |id: i32, method: &str, params: Value| {
+        send(Request::new(id.into(), method.into(), params).into());
+    };
+    let next_resp = |id: i32| loop {
+        match rx.recv_timeout(WAIT).unwrap() {
+            Message::Response(r) if r.id == id.into() => break r.response_result,
+            Message::Notification(_) => continue,
+            other => panic!("unexpected message while waiting for {id}: {other:?}"),
+        }
+    };
+
+    req(
+        1,
+        "initialize",
+        json!({
+            "capabilities": {},
+            "initializationOptions": {"zil": {"entries": [main_uri]}}
+        }),
+    );
+    next_resp(1).unwrap();
+    send(Notification::new("initialized".into(), json!({})).into());
+    // Open main (rev 1) and model (rev 2) so Verify(rev 2) pauses after early publish.
+    send(open(main_uri.as_str(), 1, main_src).into());
+    send(open(model_uri.as_str(), 1, model_v1).into());
+    rev1_paused_rx.recv_timeout(WAIT).unwrap();
+
+    // Hover on `x` at rev 2 answers `i64` immediately while Verify(rev 2) is paused.
+    let x_pos =
+        json!({"line": 1, "character": main_src.lines().nth(1).unwrap().find("x =").unwrap()});
+    req(
+        10,
+        "textDocument/hover",
+        json!({"textDocument": {"uri": main_uri}, "position": x_pos}),
+    );
+    assert!(
+        next_resp(10).unwrap()["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("i64")
+    );
+
+    // Edit model to return `bool` (rev 3) while rev 2 Verify is paused:
+    // rev 2 must be cancelled (never leaking stale i64 into rev 3), and rev 3 must return `bool`.
+    send(
+        Notification::new(
+            "textDocument/didChange".into(),
+            json!({
+                "textDocument": {"uri": model_uri, "version": 2},
+                "contentChanges": [{"text": model_v2}]
+            }),
+        )
+        .into(),
+    );
+    rev1_release_tx.send(()).unwrap();
+
+    let (rev_old, status_old, runs_old) = verify_log_rx.recv_timeout(WAIT).unwrap();
+    assert_eq!(rev_old, 2);
+    assert_eq!(status_old, "Cancelled");
+    assert_eq!(runs_old, 0);
+
+    let (rev_new, status_new, runs_new) = verify_log_rx.recv_timeout(WAIT).unwrap();
+    assert_eq!(rev_new, 3);
+    assert_eq!(status_new, "Success");
+    assert_eq!(runs_new, 1);
+
+    req(
+        11,
+        "textDocument/hover",
+        json!({"textDocument": {"uri": main_uri}, "position": x_pos}),
+    );
+    let hover_v2 = next_resp(11).unwrap();
+    assert!(
+        hover_v2["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("bool"),
+        "rev 3 hover must see bool, never stale i64: {hover_v2}"
+    );
+
+    req(99, "shutdown", Value::Null);
+    next_resp(99).unwrap();
+    send(Notification::new("exit".into(), Value::Null).into());
+    assert_eq!(server.join().unwrap(), ExitCode::SUCCESS);
+    drop(tx);
+    worker.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multi_entry_shared_dependency_waits_for_both_roots_while_own_entry_answers_immediately() {
+    let dir = std::env::temp_dir().join(format!("zil-e10-multi-entry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let a_path = dir.join("a.zil");
+    let b_path = dir.join("b.zil");
+    let model_path = dir.join("model.zil");
+    let a_src =
+        "import model;\npub fn main() -> i32 { let a_val = model.read(); return i32(a_val); }\n";
+    let b_src =
+        "import model;\npub fn main() -> i32 { let b_val = model.read(); return i32(b_val); }\n";
+    let model_src = "pub fn read() -> i64 { return 7; }\n";
+    std::fs::write(&a_path, a_src).unwrap();
+    std::fs::write(&b_path, b_src).unwrap();
+    std::fs::write(&model_path, model_src).unwrap();
+    let a_uri = protocol::disk_uri(a_path.to_str().unwrap()).unwrap();
+    let b_uri = protocol::disk_uri(b_path.to_str().unwrap()).unwrap();
+    let model_uri = protocol::disk_uri(model_path.to_str().unwrap()).unwrap();
+
+    let (tx, events) = mpsc::sync_channel(32);
+    let (jobs, work) = mpsc::sync_channel::<Work>(1);
+    let (output, rx) = mpsc::channel();
+    let snapshots = Arc::new(lookup::SharedSnapshots::default());
+    let server_snapshots = Arc::clone(&snapshots);
+    let server = thread::spawn(move || {
+        serve_with_snapshots(
+            Some(completion::compiler_batch),
+            events,
+            jobs,
+            server_snapshots,
+            false,
+            &mut |msg| {
+                output.send(msg).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap()
+    });
+
+    let (paused_tx, paused_rx) = mpsc::channel::<String>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let worker_tx = tx.clone();
+    let worker_snapshots = Arc::clone(&snapshots);
+    let worker = thread::spawn(move || {
+        let mut session = EditorSession::new();
+        let mut lookups = lookup::Lookups::with_shared(worker_snapshots);
+        for item in work {
+            let ev = match item {
+                Work::Check(job) => {
+                    let is_verify = job.kind == Verify;
+                    let entry_name = std::path::Path::new(&job.path)
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned();
+                    let reply = job.run_with_notify(&mut session, &mut lookups, false, &mut || {
+                        let _ = worker_tx.try_send(Event::SnapshotPublished);
+                        if is_verify {
+                            let _ = paused_tx.send(entry_name.clone());
+                            let _ = release_rx.recv_timeout(WAIT);
+                        }
+                    });
+                    Event::Done(Box::new(reply))
+                }
+                Work::Navigate(q) => {
+                    let ans = lookups.run(&mut session, &q, false);
+                    Event::Navigation(q, ans)
+                }
+            };
+            if worker_tx.send(ev).is_err() {
+                break;
+            }
+        }
+    });
+
+    let send = |msg| tx.send(Event::Input(msg)).unwrap();
+    let req = |id: i32, method: &str, params: Value| {
+        send(Request::new(id.into(), method.into(), params).into());
+    };
+    let next_resp = |id: i32| loop {
+        match rx.recv_timeout(WAIT).unwrap() {
+            Message::Response(r) if r.id == id.into() => break r.response_result,
+            Message::Notification(_) => continue,
+            other => panic!("unexpected message while waiting for {id}: {other:?}"),
+        }
+    };
+
+    req(
+        1,
+        "initialize",
+        json!({
+            "capabilities": {},
+            "initializationOptions": {"zil": {"entries": [a_uri, b_uri]}}
+        }),
+    );
+    next_resp(1).unwrap();
+    send(Notification::new("initialized".into(), json!({})).into());
+    send(open(a_uri.as_str(), 1, a_src).into());
+    send(open(model_uri.as_str(), 1, model_src).into());
+
+    // Entry `a.zil` pauses after publishing its early snapshot.
+    assert_eq!(paused_rx.recv_timeout(WAIT).unwrap(), "a.zil");
+
+    // 1. Hover on `a.zil`'s own file answers IMMEDIATELY even though `b.zil` hasn't run!
+    let a_col = a_src.lines().nth(1).unwrap().find("a_val").unwrap() + 1;
+    req(
+        10,
+        "textDocument/hover",
+        json!({"textDocument": {"uri": a_uri}, "position": {"line": 1, "character": a_col}}),
+    );
+    assert!(
+        next_resp(10).unwrap()["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("i64")
+    );
+
+    // 2. Hover on shared `model.zil` MUST wait for `b.zil` agreement (must NOT answer yet).
+    let m_col = model_src.find("read").unwrap() + 1;
+    req(
+        11,
+        "textDocument/hover",
+        json!({"textDocument": {"uri": model_uri}, "position": {"line": 0, "character": m_col}}),
+    );
+    req(12, "test/fence", Value::Null);
+    assert_eq!(next_resp(12).unwrap_err().code, -32601);
+    assert!(
+        rx.try_recv().is_err(),
+        "shared dependency query must wait until all configured entries are published"
+    );
+
+    // 3. Unpause `a.zil` -> `b.zil` starts and publishes its early snapshot ->
+    //    the queued `model.zil` hover answers IMMEDIATELY while `b.zil` is still paused!
+    release_tx.send(()).unwrap();
+    assert_eq!(paused_rx.recv_timeout(WAIT).unwrap(), "b.zil");
+    assert!(
+        next_resp(11).unwrap()["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("i64")
+    );
+    release_tx.send(()).unwrap();
+
+    req(99, "shutdown", Value::Null);
+    next_resp(99).unwrap();
+    send(Notification::new("exit".into(), Value::Null).into());
+    assert_eq!(server.join().unwrap(), ExitCode::SUCCESS);
+    drop(tx);
+    worker.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn did_save_does_not_trigger_duplicate_verify() {
+    let (tx, events) = mpsc::channel();
+    let (jobs, work) = mpsc::sync_channel(1);
+    let (output, rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        serve(None, events, jobs, &mut |msg| {
+            output.send(msg).unwrap();
+            Ok(())
+        })
+        .unwrap()
+    });
+    let send = |msg| tx.send(Event::Input(msg)).unwrap();
+    let req = |id: i32, method: &str, params: Value| {
+        send(Request::new(id.into(), method.into(), params).into());
+    };
+    let next_resp = |id: i32| loop {
+        if let Message::Response(r) = rx.recv_timeout(WAIT).unwrap() {
+            assert_eq!(r.id, id.into());
+            break r.response_result;
+        }
+    };
+
+    req(1, "initialize", json!({"capabilities": {}}));
+    next_resp(1).unwrap();
+    send(Notification::new("initialized".into(), json!({})).into());
+    send(open(URI, 1, "pub fn main() -> i32 { return 0; }").into());
+
+    let mut session = EditorSession::new();
+    let mut lookups = lookup::Lookups::default();
+    for expected in [Parse, Verify] {
+        let Work::Check(job) = work.recv_timeout(WAIT).unwrap() else {
+            panic!("expected check job");
+        };
+        assert_eq!(job.kind, expected);
+        tx.send(Event::Done(Box::new(job.run(
+            &mut session,
+            &mut lookups,
+            false,
+        ))))
+        .unwrap();
+    }
+
+    // Send textDocument/didSave: must NOT schedule another Parse or Verify.
+    send(
+        Notification::new(
+            "textDocument/didSave".into(),
+            json!({"textDocument": {"uri": URI}}),
+        )
+        .into(),
+    );
+    assert!(
+        work.recv_timeout(Duration::from_millis(160)).is_err(),
+        "didSave must not trigger duplicate Parse or Verify"
+    );
+
+    req(2, "shutdown", Value::Null);
+    next_resp(2).unwrap();
+    send(Notification::new("exit".into(), Value::Null).into());
+    assert_eq!(server.join().unwrap(), ExitCode::SUCCESS);
+}

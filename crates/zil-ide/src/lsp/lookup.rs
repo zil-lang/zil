@@ -2,18 +2,34 @@ use super::protocol::navigation::{Answer, Hit, Kind, Query, completion, selectio
 use lsp_server::ErrorCode;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use zil_base::{FileId, Fingerprint};
 use zil_driver::{
-    CompileOptions, DiagnosticReport, GenericInstantiation, OverlayInputView, SemanticQueryOptions,
-    SemanticQueryOutcome, SemanticQuerySnapshot, SourceIdentity,
+    CompileOptions, DiagnosticOutcome, DiagnosticReport, GenericInstantiation, OverlayInputView,
+    SemanticQueryOptions, SemanticQueryOutcome, SemanticQuerySnapshot, SourceIdentity,
 };
 use zil_ide::{Document, EditorSession};
 
-// Only the compiler worker holds handles. File IDs and line indexes belong to one snapshot.
-struct Entry {
+pub type DocCache = BTreeMap<(Fingerprint, FileId), Arc<Document>>;
+
+struct PublishedEntry {
     snapshot: Arc<SemanticQuerySnapshot>,
-    documents: BTreeMap<FileId, Arc<Document>>,
+    adopted: bool,
+}
+
+#[derive(Default)]
+struct SnapshotStore {
+    revision: u64,
+    config: Option<Arc<CompileOptions>>,
+    entries: BTreeMap<String, PublishedEntry>,
+}
+
+/// Thread-safe cache of same-revision immutable [`SemanticQuerySnapshot`]s shared
+/// between the compiler worker (publisher / fallback builder) and the foreground
+/// LSP event loop (lock-free query evaluator).
+#[derive(Default)]
+pub struct SharedSnapshots {
+    inner: Mutex<SnapshotStore>,
 }
 
 // Equal labels can refer to different declarations under different entry roots.
@@ -25,73 +41,182 @@ struct Candidate {
     instance: Option<GenericInstantiation>,
 }
 
-impl Entry {
-    fn document(&mut self, q: &Query, file: FileId) -> Option<&Arc<Document>> {
-        use std::collections::btree_map::Entry::*;
-        let doc = match self.documents.entry(file) {
-            Occupied(item) => item.into_mut(),
-            Vacant(item) => item.insert(q.input.source_document(self.snapshot.source(file)?)?),
-        };
-        Some(doc)
-    }
+enum RootOutcome {
+    NotInRoot,
+    Empty,
+    Hit(Candidate),
+}
 
-    fn lookup(&mut self, q: &Query, file: FileId) -> Option<Candidate> {
-        let (hit, target, ty, instance) = match q.kind {
-            Kind::Completion(_) => return None,
-            Kind::Definition => {
-                let d = self.snapshot.definition_at(file, q.offset)?;
-                if d.origin_span.file != file {
-                    return None;
-                }
-                let span = d.target.selection_span;
-                let range = selection(self.document(q, span.file)?, span.start..span.end)?;
-                let path = self.snapshot.source(span.file)?.display_path.clone();
-                (
-                    Hit::Definition { path, range },
-                    Some(d.target),
-                    None,
-                    d.instantiation,
-                )
-            }
-            Kind::Hover => {
-                let h = self.snapshot.hover_at(file, q.offset)?;
-                if h.span.file != file {
-                    return None;
-                }
-                let range = selection(self.document(q, file)?, h.span.start..h.span.end)?;
-                (
-                    Hit::Hover {
-                        label: h.label,
-                        range,
-                    },
-                    h.definition,
-                    Some(h.ty),
-                    h.instantiation,
-                )
-            }
-        };
-        let declaration = if let Some(target) = target {
-            let span = target.selection_span;
-            if target.file != span.file {
+fn cached_document<'a>(
+    docs: &'a mut DocCache,
+    q: &Query,
+    snapshot: &SemanticQuerySnapshot,
+    file: FileId,
+) -> Option<&'a Arc<Document>> {
+    use std::collections::btree_map::Entry::*;
+    let doc = match docs.entry((snapshot.snapshot_fingerprint, file)) {
+        Occupied(item) => item.into_mut(),
+        Vacant(item) => item.insert(q.input.source_document(snapshot.source(file)?)?),
+    };
+    Some(doc)
+}
+
+fn lookup_in_snapshot(
+    snapshot: &SemanticQuerySnapshot,
+    docs: &mut DocCache,
+    q: &Query,
+    file: FileId,
+) -> Option<Candidate> {
+    let (hit, target, ty, instance) = match q.kind {
+        Kind::Completion(_) => return None,
+        Kind::Definition => {
+            let d = snapshot.definition_at(file, q.offset)?;
+            if d.origin_span.file != file {
                 return None;
             }
-            let source = self.snapshot.source(span.file)?;
-            Some((
-                source.display_path.clone(),
-                source.fingerprint,
-                span.start,
-                span.end,
-            ))
-        } else {
-            None
-        };
-        Some(Candidate {
-            hit,
-            declaration,
-            ty,
-            instance,
-        })
+            let span = d.target.selection_span;
+            let range = selection(
+                cached_document(docs, q, snapshot, span.file)?,
+                span.start..span.end,
+            )?;
+            let path = snapshot.source(span.file)?.display_path.clone();
+            (
+                Hit::Definition { path, range },
+                Some(d.target),
+                None,
+                d.instantiation,
+            )
+        }
+        Kind::Hover => {
+            let h = snapshot.hover_at(file, q.offset)?;
+            if h.span.file != file {
+                return None;
+            }
+            let range = selection(
+                cached_document(docs, q, snapshot, file)?,
+                h.span.start..h.span.end,
+            )?;
+            (
+                Hit::Hover {
+                    label: h.label,
+                    range,
+                },
+                h.definition,
+                Some(h.ty),
+                h.instantiation,
+            )
+        }
+    };
+    let declaration = if let Some(target) = target {
+        let span = target.selection_span;
+        if target.file != span.file {
+            return None;
+        }
+        let source = snapshot.source(span.file)?;
+        Some((
+            source.display_path.clone(),
+            source.fingerprint,
+            span.start,
+            span.end,
+        ))
+    } else {
+        None
+    };
+    Some(Candidate {
+        hit,
+        declaration,
+        ty,
+        instance,
+    })
+}
+
+fn evaluate_root(
+    snapshot: &SemanticQuerySnapshot,
+    docs: &mut DocCache,
+    q: &Query,
+) -> Result<RootOutcome, ErrorCode> {
+    let Some(file) = snapshot.file_id_for_path(Path::new(&q.path)) else {
+        return Ok(RootOutcome::NotInRoot);
+    };
+    // A partial snapshot can answer completion even if the cursor has no navigation hit.
+    if !snapshot
+        .source(file)
+        .is_some_and(|src| src.path == Path::new(&q.path) && src.display_path == q.path)
+    {
+        return Err(ErrorCode::ContentModified);
     }
+    let doc = cached_document(docs, q, snapshot, file)
+        .ok_or(ErrorCode::ContentModified)?
+        .clone();
+    let candidate = if let Kind::Completion(trigger) = q.kind {
+        let projected = completion::project(q, snapshot, file, &doc, trigger)?;
+        if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
+            return Err(ErrorCode::RequestCanceled);
+        }
+        projected.map(|result| Candidate {
+            hit: Hit::Completion(result),
+            declaration: None,
+            ty: None,
+            instance: None,
+        })
+    } else {
+        lookup_in_snapshot(snapshot, docs, q, file)
+    };
+    Ok(match candidate {
+        Some(hit) => RootOutcome::Hit(hit),
+        None => RootOutcome::Empty,
+    })
+}
+
+fn combine_candidate(answer: &mut Option<Candidate>, hit: Candidate) -> bool {
+    if answer.as_ref().is_some_and(|prior| {
+        prior != &hit || matches!(&hit.hit, Hit::Completion(p) if p.has_unresolved_origin())
+    }) {
+        return false;
+    }
+    *answer = Some(hit);
+    true
+}
+
+// Compare only paths observed by both entries. File IDs are local to one snapshot.
+fn reconcile_shared_entries(
+    entries: &mut BTreeMap<String, PublishedEntry>,
+    path: &str,
+    sources: &BTreeMap<FileId, SourceIdentity>,
+    missing: &BTreeSet<PathBuf>,
+) -> bool {
+    if entries.is_empty() {
+        return false;
+    }
+    let files: BTreeMap<_, _> = sources.values().map(|s| (&s.path, s.fingerprint)).collect();
+    let mut earlier_changed = false;
+    entries.retain(|root, entry| {
+        let cached = &entry.snapshot;
+        let changed = cached.sources.values().any(|s| {
+            missing.contains(&s.path) || files.get(&s.path).is_some_and(|fp| *fp != s.fingerprint)
+        }) || cached
+            .probed_missing_paths
+            .iter()
+            .any(|p| files.contains_key(p));
+        earlier_changed |= changed && root.as_str() < path;
+        !changed
+    });
+    earlier_changed
+}
+
+fn emit_query_trace(q: &Query, stats: &Stats, answered_during_verify: bool) {
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "query": format!("{:?}", q.kind),
+            "path": super::protocol::client_path(&q.path),
+            "revision": q.input.revision(),
+            "snapshotRequests": stats.requests,
+            "verificationRequests": stats.verify_requests,
+            "driverReuses": stats.reused,
+            "answeredDuringVerify": answered_during_verify,
+        })
+    );
 }
 
 #[derive(Default)]
@@ -101,70 +226,230 @@ struct Stats {
     verify_requests: usize,
 }
 
+impl SharedSnapshots {
+    pub fn advance(&self, revision: u64, config: Arc<CompileOptions>) {
+        let old = {
+            let mut store = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if store.revision == revision
+                && store
+                    .config
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, &config))
+            {
+                return;
+            }
+            store.revision = revision;
+            store.config = Some(config);
+            std::mem::take(&mut store.entries)
+        };
+        drop(old);
+    }
+
+    pub fn publish(
+        &self,
+        path: &str,
+        revision: u64,
+        config: &Arc<CompileOptions>,
+        snapshot: Arc<SemanticQuerySnapshot>,
+    ) -> bool {
+        if snapshot.revision != revision || snapshot.entry != Path::new(path) {
+            return false;
+        }
+        let (published, dropped) = {
+            let mut store = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if revision < store.revision {
+                return false;
+            }
+            if revision == store.revision
+                && store
+                    .config
+                    .as_ref()
+                    .is_some_and(|c| !Arc::ptr_eq(c, config))
+            {
+                return false;
+            }
+            let mut dropped = BTreeMap::new();
+            if revision > store.revision || store.config.is_none() {
+                dropped = std::mem::take(&mut store.entries);
+                store.revision = revision;
+                store.config = Some(config.clone());
+            }
+            if store.entries.get(path).is_some_and(|existing| {
+                existing.snapshot.snapshot_fingerprint == snapshot.snapshot_fingerprint
+            }) {
+                (false, dropped)
+            } else {
+                reconcile_shared_entries(
+                    &mut store.entries,
+                    path,
+                    &snapshot.sources,
+                    &snapshot.probed_missing_paths,
+                );
+                store.entries.insert(
+                    path.to_owned(),
+                    PublishedEntry {
+                        snapshot,
+                        adopted: false,
+                    },
+                );
+                (true, dropped)
+            }
+        };
+        drop(dropped);
+        published
+    }
+
+    // Verify can observe a disk change before the file watcher advances the revision.
+    pub fn reconcile(&self, path: &str, report: &DiagnosticReport) {
+        let removed = {
+            let mut store = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if store.revision != report.revision {
+                return;
+            }
+            if !report.is_committable() {
+                if report.outcome == DiagnosticOutcome::ResourceLimit
+                    && store.entries.get(path).is_some_and(|entry| {
+                        entry.snapshot.snapshot_fingerprint == report.snapshot_fingerprint
+                    })
+                {
+                    store.entries.remove(path)
+                } else {
+                    None
+                }
+            } else if report.report.full_fallback_rebuilds == 0
+                && store.entries.get(path).is_some_and(|entry| {
+                    entry
+                        .snapshot
+                        .is_valid_for(report.revision, report.snapshot_fingerprint)
+                })
+            {
+                return;
+            } else {
+                let old = store.entries.remove(path);
+                reconcile_shared_entries(
+                    &mut store.entries,
+                    path,
+                    &report.sources,
+                    &report.probed_missing_paths,
+                );
+                old
+            }
+        };
+        drop(removed);
+    }
+
+    /// Attempts to answer `q` immediately on the foreground thread using already-published
+    /// same-revision snapshots without holding any lock during evaluation.
+    /// Returns `None` if any required entry root has not been published yet.
+    pub fn try_resolve(
+        &self,
+        q: &Query,
+        docs: &mut DocCache,
+        trace: bool,
+        answered_during_verify: bool,
+    ) -> Option<Answer> {
+        if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
+            return Some(Err(ErrorCode::RequestCanceled));
+        }
+        let roots = q.entries.as_ref().filter(|roots| !roots.contains(&q.path));
+        let mut stats = Stats::default();
+        let snapshots: Vec<Arc<SemanticQuerySnapshot>> = {
+            let mut store = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if store.revision != q.input.revision()
+                || !store
+                    .config
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, &q.config))
+            {
+                return None;
+            }
+            let required_present = roots
+                .into_iter()
+                .flat_map(|r| r.iter())
+                .chain(roots.is_none().then_some(&q.path))
+                .all(|path| store.entries.contains_key(path));
+            if !required_present {
+                return None;
+            }
+            let mut snaps = Vec::new();
+            for path in roots
+                .into_iter()
+                .flat_map(|r| r.iter())
+                .chain(roots.is_none().then_some(&q.path))
+            {
+                let entry = store.entries.get_mut(path).expect("checked present");
+                if !entry.adopted {
+                    entry.adopted = true;
+                    stats.requests += 1;
+                    stats.reused += 1;
+                }
+                snaps.push(Arc::clone(&entry.snapshot));
+            }
+            snaps
+        };
+
+        let mut answer = None;
+        let result = (|| -> Answer {
+            for snapshot in &snapshots {
+                if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
+                    return Err(ErrorCode::RequestCanceled);
+                }
+                match evaluate_root(snapshot, docs, q)? {
+                    RootOutcome::NotInRoot => continue,
+                    RootOutcome::Empty => return Ok(None),
+                    RootOutcome::Hit(hit) => {
+                        if !combine_candidate(&mut answer, hit) {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+            Ok(answer.map(|a| a.hit))
+        })();
+        if trace {
+            emit_query_trace(q, &stats, answered_during_verify);
+        }
+        Some(result)
+    }
+}
+
 #[derive(Default)]
 pub struct Lookups {
+    shared: Arc<SharedSnapshots>,
     revision: u64,
     config: Option<Arc<CompileOptions>>,
-    entries: BTreeMap<String, Entry>,
     view: Option<OverlayInputView>,
+    documents: DocCache,
 }
 
 impl Lookups {
-    // Verify can observe a disk change before the file watcher advances the revision.
-    pub fn reconcile(&mut self, path: &str, report: &DiagnosticReport) {
-        if self.revision != report.revision || !report.is_committable() {
-            return;
+    pub fn with_shared(shared: Arc<SharedSnapshots>) -> Self {
+        Self {
+            shared,
+            ..Self::default()
         }
-        if self.entries.get(path).is_some_and(|entry| {
-            entry
-                .snapshot
-                .is_valid_for(report.revision, report.snapshot_fingerprint)
-        }) {
-            return;
-        }
-        self.entries.remove(path);
-        self.reconcile_shared(path, &report.sources, &report.probed_missing_paths);
     }
 
-    // Compare only paths observed by both entries. File IDs are local to one snapshot.
-    fn reconcile_shared(
-        &mut self,
+    pub fn publish(
+        &self,
         path: &str,
-        sources: &BTreeMap<FileId, SourceIdentity>,
-        missing: &BTreeSet<PathBuf>,
+        revision: u64,
+        config: &Arc<CompileOptions>,
+        snapshot: Arc<SemanticQuerySnapshot>,
     ) -> bool {
-        if self.entries.is_empty() {
-            return false;
-        }
-        let files: BTreeMap<_, _> = sources.values().map(|s| (&s.path, s.fingerprint)).collect();
-        let mut earlier_changed = false;
-        self.entries.retain(|root, entry| {
-            let cached = &entry.snapshot;
-            let changed = cached.sources.values().any(|s| {
-                missing.contains(&s.path)
-                    || files.get(&s.path).is_some_and(|fp| *fp != s.fingerprint)
-            }) || cached
-                .probed_missing_paths
-                .iter()
-                .any(|p| files.contains_key(p));
-            earlier_changed |= changed && root.as_str() < path;
-            !changed
-        });
-        earlier_changed
+        self.shared.publish(path, revision, config, snapshot)
+    }
+
+    // Verify can observe a disk change before the file watcher advances the revision.
+    pub fn reconcile(&mut self, path: &str, report: &DiagnosticReport) {
+        self.shared.reconcile(path, report);
     }
 
     pub fn run(&mut self, session: &mut EditorSession, q: &Query, trace: bool) -> Answer {
         let mut stats = Stats::default();
         let answer = self.resolve(session, q, &mut stats);
         if trace {
-            eprintln!(
-                "{}",
-                serde_json::json!({
-                "query":format!("{:?}",q.kind),"path":super::protocol::client_path(&q.path),"revision":q.input.revision(),
-                    "snapshotRequests":stats.requests,"verificationRequests":stats.verify_requests,
-                    "driverReuses":stats.reused,
-                })
-            );
+            emit_query_trace(q, &stats, false);
         }
         answer
     }
@@ -176,11 +461,12 @@ impl Lookups {
                 .as_ref()
                 .is_some_and(|c| Arc::ptr_eq(c, &q.config))
         {
-            self.entries.clear();
             self.view = None;
+            self.documents.clear();
             self.revision = q.input.revision();
             self.config = Some(q.config.clone());
         }
+        self.shared.advance(q.input.revision(), q.config.clone());
         // A configured entry owns its own file. Shared dependencies need agreement.
         let roots = q.entries.as_ref().filter(|roots| !roots.contains(&q.path));
         let paths = roots
@@ -192,7 +478,28 @@ impl Lookups {
             if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
                 return Err(ErrorCode::RequestCanceled);
             }
-            if !self.entries.contains_key(path) {
+            let cached = {
+                let mut store = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if store.revision != self.revision
+                    || !store
+                        .config
+                        .as_ref()
+                        .is_some_and(|c| Arc::ptr_eq(c, &q.config))
+                {
+                    return Err(ErrorCode::ContentModified);
+                }
+                store.entries.get_mut(path).map(|entry| {
+                    if !entry.adopted {
+                        entry.adopted = true;
+                        stats.requests += 1;
+                        stats.reused += 1;
+                    }
+                    Arc::clone(&entry.snapshot)
+                })
+            };
+            let snapshot = if let Some(snapshot) = cached {
+                snapshot
+            } else {
                 let input = self.view.get_or_insert_with(|| q.input.view());
                 let options = SemanticQueryOptions::fast(q.options());
                 stats.requests += 1;
@@ -219,57 +526,46 @@ impl Lookups {
                 if snapshot.revision != self.revision || snapshot.entry != Path::new(path) {
                     return Err(ErrorCode::ContentModified);
                 }
-                let earlier_changed =
-                    self.reconcile_shared(path, &snapshot.sources, &snapshot.probed_missing_paths);
-                self.entries.insert(
-                    path.clone(),
-                    Entry {
-                        snapshot,
-                        documents: BTreeMap::new(),
-                    },
-                );
+                let earlier_changed = {
+                    let mut store = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if store.revision != self.revision
+                        || !store
+                            .config
+                            .as_ref()
+                            .is_some_and(|c| Arc::ptr_eq(c, &q.config))
+                    {
+                        return Err(ErrorCode::ContentModified);
+                    }
+                    let earlier = reconcile_shared_entries(
+                        &mut store.entries,
+                        path,
+                        &snapshot.sources,
+                        &snapshot.probed_missing_paths,
+                    );
+                    store.entries.insert(
+                        path.clone(),
+                        PublishedEntry {
+                            snapshot: Arc::clone(&snapshot),
+                            adopted: true,
+                        },
+                    );
+                    earlier
+                };
                 // An earlier root in this ordered query may have contributed an obsolete hit.
                 if roots.is_some() && earlier_changed {
                     return Err(ErrorCode::ContentModified);
                 }
-            }
-            let entry = self.entries.get_mut(path).unwrap();
-            let Some(file) = entry.snapshot.file_id_for_path(Path::new(&q.path)) else {
-                continue;
+                snapshot
             };
-            // A partial snapshot can answer completion even if the cursor has no navigation hit.
-            if !entry
-                .snapshot
-                .source(file)
-                .is_some_and(|src| src.path == Path::new(&q.path) && src.display_path == q.path)
-            {
-                return Err(ErrorCode::ContentModified);
-            }
-            let doc = entry.document(q, file).ok_or(ErrorCode::ContentModified)?;
-            let candidate = if let Kind::Completion(trigger) = q.kind {
-                let doc = doc.clone();
-                let projected = completion::project(q, &entry.snapshot, file, &doc, trigger)?;
-                if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
-                    return Err(ErrorCode::RequestCanceled);
+            match evaluate_root(&snapshot, &mut self.documents, q)? {
+                RootOutcome::NotInRoot => continue,
+                RootOutcome::Empty => return Ok(None),
+                RootOutcome::Hit(hit) => {
+                    if !combine_candidate(&mut answer, hit) {
+                        return Ok(None);
+                    }
                 }
-                projected.map(|result| Candidate {
-                    hit: Hit::Completion(result),
-                    declaration: None,
-                    ty: None,
-                    instance: None,
-                })
-            } else {
-                entry.lookup(q, file)
-            };
-            let Some(hit) = candidate else {
-                return Ok(None);
-            };
-            if answer.as_ref().is_some_and(|prior| {
-                prior != &hit || matches!(&hit.hit, Hit::Completion(p) if p.has_unresolved_origin())
-            }) {
-                return Ok(None);
             }
-            answer = Some(hit);
         }
         Ok(answer.map(|a| a.hit))
     }

@@ -1250,6 +1250,33 @@ impl CompilationSession {
         options: &CompileOptions,
         observer: &mut dyn FnMut(&QueryEvent),
     ) -> DiagnosticReport {
+        self.diagnose_inner(entry, input, options, observer, None)
+    }
+
+    /// Variant of [`Self::diagnose`] that also forwards [`QueryEvent`] observations
+    /// and invokes `on_snapshot` as soon as a same-revision immutable
+    /// [`SemanticQuerySnapshot`] is ready (prior to Layer-1 safety solving and
+    /// verification), allowing interactive IDE queries to answer without blocking
+    /// on `Verify` or cloning the session.
+    pub fn diagnose_with_snapshot_hook(
+        &mut self,
+        entry: &Path,
+        input: &dyn InputView,
+        options: &CompileOptions,
+        observer: &mut dyn FnMut(&QueryEvent),
+        on_snapshot: &mut dyn FnMut(Arc<SemanticQuerySnapshot>),
+    ) -> DiagnosticReport {
+        self.diagnose_inner(entry, input, options, observer, Some(on_snapshot))
+    }
+
+    fn diagnose_inner<'f>(
+        &mut self,
+        entry: &Path,
+        input: &dyn InputView,
+        options: &CompileOptions,
+        observer: &mut dyn FnMut(&QueryEvent),
+        mut on_snapshot: Option<&mut (dyn FnMut(Arc<SemanticQuerySnapshot>) + 'f)>,
+    ) -> DiagnosticReport {
         const MAX_DRIFT_RETRIES: usize = 2;
 
         let telemetry = zil_base::telemetry::InvocationScope::begin();
@@ -1262,7 +1289,7 @@ impl CompilationSession {
         };
 
         let make_non_committable = |canon_entry: PathBuf,
-                                    meta: DiagnosisMeta,
+                                    meta: DiagnosisMeta<'_, '_>,
                                     diag: Diagnostic,
                                     counts: zil_base::telemetry::InvocationCounts|
          -> DiagnosticReport {
@@ -1321,7 +1348,12 @@ impl CompilationSession {
         for attempt in 0..=MAX_DRIFT_RETRIES {
             let recorded = RecordedInputView::new(input);
             let canon_entry = recorded.canonicalize(entry);
-            let mut meta = DiagnosisMeta::default();
+            let mut meta = DiagnosisMeta {
+                entry: canon_entry.clone(),
+                revision,
+                on_snapshot: on_snapshot.as_deref_mut(),
+                ..DiagnosisMeta::default()
+            };
 
             if diag_opts.cancellation.is_cancelled() {
                 let diag = Diagnostic::new(
@@ -1584,8 +1616,7 @@ impl CompilationSession {
             self.session_frontend_totals.add_assign(meta.frontend_stats);
             if coverage != DiagnosticCoverage::NonCommittable
                 && let Some(captured_index) = meta.captured_semantic_index.take()
-            {
-                self.seed_semantic_query_from_diagnose(
+                && let Some(seeded_snap) = self.seed_semantic_query_from_diagnose(
                     &canon_entry,
                     revision,
                     snapshot_fingerprint,
@@ -1596,7 +1627,11 @@ impl CompilationSession {
                     outcome,
                     &report.diagnostics,
                     captured_index,
-                );
+                )
+                && meta.early_published_fp != Some(snapshot_fingerprint)
+                && let Some(hook) = meta.on_snapshot.as_deref_mut()
+            {
+                hook(seeded_snap);
             }
             return DiagnosticReport {
                 entry: canon_entry,
@@ -1610,7 +1645,7 @@ impl CompilationSession {
             };
         }
 
-        unreachable!("diagnose_with_observer loop always returns on final attempt")
+        unreachable!("diagnose_inner loop always returns on final attempt")
     }
 
     /// Runs the shared Layer-1 compilation pipeline (`Syntax -> CT -> Typeck ->
@@ -1647,7 +1682,7 @@ impl CompilationSession {
         retain_sources: bool,
         observer: &mut dyn FnMut(&QueryEvent),
         input: &dyn InputView,
-        meta: Option<&mut DiagnosisMeta>,
+        meta: Option<&mut DiagnosisMeta<'_, '_>>,
         consistency_check: Option<&dyn Fn() -> Result<(), InputConsistencyError>>,
     ) -> FrontendResult {
         let telemetry = zil_base::telemetry::InvocationScope::begin();
@@ -1680,7 +1715,7 @@ impl CompilationSession {
         retain_sources: bool,
         observer: &mut dyn FnMut(&QueryEvent),
         input: &dyn InputView,
-        mut meta: Option<&mut DiagnosisMeta>,
+        mut meta: Option<&mut DiagnosisMeta<'_, '_>>,
         consistency_check: Option<&dyn Fn() -> Result<(), InputConsistencyError>>,
     ) -> FrontendResult {
         let start = Instant::now();
@@ -2395,23 +2430,51 @@ impl CompilationSession {
                         Arc::clone(&s.cert),
                         s.observed_baseline.clone(),
                         s.semantic_index.clone(),
+                        s.scope_key == inc_scope_key,
                     )
                 });
             let from_disk = mem_candidate.is_none();
             let candidate = mem_candidate.or_else(|| {
                 options.semantic_cache.as_deref().and_then(|dir| {
-                    semantic_cache::read_disk_semantic_candidate(dir, program_sem_key)
-                        .map(|(m, sm, c)| (Arc::new(m), Arc::new(sm), Arc::new(c), None, None))
+                    semantic_cache::read_disk_semantic_candidate(dir, program_sem_key).map(
+                        |(m, sm, c)| (Arc::new(m), Arc::new(sm), Arc::new(c), None, None, false),
+                    )
                 })
             });
             let analysis_steps = options.limits.max_analysis_steps as u64;
-            if let Some((cand_mod, cand_smap, cand_cert, cand_obs, cand_sem_idx)) = candidate {
+            if let Some((
+                cand_mod,
+                cand_smap,
+                cand_cert,
+                cand_obs,
+                cand_sem_idx,
+                cand_scope_matches,
+            )) = candidate
+            {
                 if options.cancellation.is_cancelled() {
                     return stop_cancelled(report, Phase::Verify, start);
                 }
                 let fidelity_ok =
                     check_fidelity_with_modules(&cand_mod, &cand_smap, &ast_pairs).is_ok();
                 if fidelity_ok {
+                    if let Some(m) = meta.as_deref_mut()
+                        && m.on_snapshot.is_some()
+                        && cand_scope_matches
+                        && let Some(ref idx) = cand_sem_idx
+                    {
+                        if options.cancellation.is_cancelled() {
+                            return stop_cancelled(report, Phase::Verify, start);
+                        }
+                        if let Some(check_consistent) = consistency_check
+                            && let Err(err) = check_consistent()
+                        {
+                            return stop_input_consistency(report, Phase::Verify, start, err);
+                        }
+                        if options.cancellation.is_cancelled() {
+                            return stop_cancelled(report, Phase::Verify, start);
+                        }
+                        m.publish_early_typed(Arc::clone(idx));
+                    }
                     if options.cancellation.is_cancelled() {
                         return stop_cancelled(report, Phase::Verify, start);
                     }
@@ -2665,7 +2728,7 @@ impl CompilationSession {
             let mut used_incremental = false;
             let mut captured_idx = None;
             let record_partial_capture =
-                |meta: &mut Option<&mut DiagnosisMeta>,
+                |meta: &mut Option<&mut DiagnosisMeta<'_, '_>>,
                  captured: &mut Option<zil_typeck::semantic_index::SemanticIndex>| {
                     if let Some(m) = meta.as_deref_mut()
                         && let Some(idx) = captured.take()
@@ -2997,6 +3060,24 @@ impl CompilationSession {
                     report.seconds = start.elapsed().as_secs_f64();
                     return FrontendResult::Stopped(report);
                 }
+            }
+
+            if let Some(m) = meta.as_deref_mut()
+                && m.on_snapshot.is_some()
+                && let Some(idx) = m.captured_semantic_index.clone()
+            {
+                if options.cancellation.is_cancelled() {
+                    return stop_cancelled(report, Phase::Types, start);
+                }
+                if let Some(check_consistent) = consistency_check
+                    && let Err(err) = check_consistent()
+                {
+                    return stop_input_consistency(report, Phase::Types, start, err);
+                }
+                if options.cancellation.is_cancelled() {
+                    return stop_cancelled(report, Phase::Types, start);
+                }
+                m.publish_early_typed(idx);
             }
 
             // Fast-Path C: reuse pre-remapped candidate certificates from `lowered.reused_certs`
@@ -4072,11 +4153,43 @@ pub(crate) fn resolve_import_target(
 }
 
 #[derive(Default)]
-struct DiagnosisMeta {
+struct DiagnosisMeta<'h, 'f> {
+    entry: PathBuf,
+    revision: u64,
     sources: BTreeMap<FileId, SourceIdentity>,
     probed_missing_paths: BTreeSet<PathBuf>,
     captured_semantic_index: Option<Arc<zil_typeck::semantic_index::SemanticIndex>>,
     frontend_stats: semantic_query::SessionFrontendStats,
+    early_published_fp: Option<Fingerprint>,
+    on_snapshot: Option<&'h mut (dyn FnMut(Arc<SemanticQuerySnapshot>) + 'f)>,
+}
+
+impl DiagnosisMeta<'_, '_> {
+    fn publish_early_typed(&mut self, index: Arc<zil_typeck::semantic_index::SemanticIndex>) {
+        if !index.is_type_clean || self.on_snapshot.is_none() {
+            return;
+        }
+        let snap_fp = compute_diagnosis_snapshot_fp(
+            &self.entry,
+            self.revision,
+            &self.sources,
+            &self.probed_missing_paths,
+        );
+        let snap = semantic_query::build_semantic_query_snapshot(
+            self.entry.clone(),
+            self.revision,
+            snap_fp,
+            SemanticQueryStatus::TypedUnverified,
+            self.sources.clone(),
+            self.probed_missing_paths.clone(),
+            Vec::new(),
+            index,
+        );
+        self.early_published_fp = Some(snap_fp);
+        if let Some(hook) = self.on_snapshot.as_deref_mut() {
+            hook(snap);
+        }
+    }
 }
 
 fn classify_diagnostic_coverage(

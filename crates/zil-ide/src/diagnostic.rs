@@ -181,6 +181,23 @@ impl EditorSession {
         DocumentReport::from_project(result, project)
     }
 
+    pub(crate) fn check_project_with_snapshot_hook(
+        &mut self,
+        entry: &str,
+        project: &ProjectSnapshot,
+        options: &CompileOptions,
+        on_snapshot: &mut dyn FnMut(Arc<zil_driver::SemanticQuerySnapshot>),
+    ) -> DocumentReport {
+        let result = self.compiler.diagnose_with_snapshot_hook(
+            std::path::Path::new(entry),
+            &project.view(),
+            options,
+            &mut |_| {},
+            on_snapshot,
+        );
+        DocumentReport::from_project(result, project)
+    }
+
     /// Single in-memory entry. Parsing stops before import discovery and verification.
     pub fn check_document(
         &mut self,
