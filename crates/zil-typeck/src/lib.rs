@@ -221,12 +221,16 @@ fn check_typeck_cancel(
 pub struct SemanticCaptureInput<'a> {
     pub modules: &'a [semantic_index::SemanticModuleInput<'a>],
     pub prev_index: Option<&'a semantic_index::SemanticIndex>,
-    pub out: &'a mut Option<semantic_index::SemanticIndex>,
+    pub out: &'a mut Option<Arc<semantic_index::SemanticIndex>>,
     /// Set to `true` when incremental observed lowering proves that returned
     /// type-inference diagnostics are exact (no comptime/opaque-return dependency
     /// on skipped functions, all dirty functions inferred), allowing `diagnose`
     /// to skip redundant full-program non-incremental re-lowering.
     pub exact_incremental_error: Option<&'a mut bool>,
+    /// Optional callback invoked immediately when a clean `SemanticIndex` is
+    /// captured (prior to IR lowering / monomorphization / verification) so
+    /// `diagnose_with_snapshot_hook` can publish an early immutable snapshot.
+    pub on_early_index: Option<&'a mut dyn FnMut(Arc<semantic_index::SemanticIndex>)>,
 }
 
 fn diags_are_recoverable_type_errors(diags: &[Diagnostic]) -> bool {
@@ -266,6 +270,7 @@ fn capture_semantic_index<'a>(
             name_spans: cm.name_spans,
         })
         .collect();
+    let validate_budget = capture.on_early_index.is_some();
     match semantic_index::build_semantic_index_from_parts(
         &cap_inputs,
         items,
@@ -275,9 +280,14 @@ fn capture_semantic_index<'a>(
         capture.prev_index,
         limits,
         cancel,
+        validate_budget,
     ) {
         Ok(Some((idx, extra_inferred))) => {
-            *capture.out = Some(idx);
+            let idx = Arc::new(idx);
+            *capture.out = Some(Arc::clone(&idx));
+            if let Some(hook) = capture.on_early_index {
+                hook(idx);
+            }
             Ok(extra_inferred)
         }
         Ok(None) => Ok(0),
@@ -324,7 +334,7 @@ fn capture_partial_semantic_index<'a>(
         cancel,
     ) {
         Ok(Some((idx, _))) => {
-            *capture.out = Some(idx);
+            *capture.out = Some(Arc::new(idx));
             Ok(())
         }
         Ok(None) => Ok(()),
@@ -526,6 +536,16 @@ fn lower_program_inner(
         return Err(diags);
     }
     check_typeck_cancel(cancel)?;
+    let mut semantic_capture = semantic_capture;
+    if semantic_capture
+        .as_ref()
+        .is_some_and(|cap| cap.on_early_index.is_some())
+        && let Some(capture) = semantic_capture.take()
+    {
+        inferred_fns += capture_semantic_index(
+            capture, modules, &items, &mut types, &thir, None, limits, cancel,
+        )?;
+    }
     let mut mono = build::Mono::new(&items, &mut types, &thir, &mut diags, limits, ct);
     mono.lower_foreigns();
     let mut roots = Vec::new();
@@ -724,7 +744,7 @@ fn lower_program_with_observed_baseline(
     obs_ctx: &ObservedContext<'_>,
     prev_obs: &ObservedBaseline,
     cancel: Option<&zil_base::CancellationToken>,
-    semantic_capture: Option<SemanticCaptureInput<'_>>,
+    mut semantic_capture: Option<SemanticCaptureInput<'_>>,
 ) -> Result<Lowered, Vec<Diagnostic>> {
     check_typeck_cancel(cancel)?;
     let mut diags = Vec::new();
@@ -742,6 +762,135 @@ fn lower_program_with_observed_baseline(
         prev_obs,
         &prev_fn_recs,
     );
+    let fn_count = items.fns.len();
+    let mut thir: Vec<Option<Rc<thir::ThirFn>>> = vec![None; fn_count];
+    let mut attempted_infer = vec![false; fn_count];
+
+    // Pre-Phase-A: run CT pass, dirty generic templates, and genuinely Dirty
+    // non-generic functions BEFORE expensive Phase-A LIR/cert remapping.
+    let mut empty_ct_thir: [Option<Rc<thir::ThirFn>>; 0] = [];
+    for i in 0..fn_count {
+        if is_ct_flags[i] {
+            check_typeck_cancel(cancel)?;
+            attempted_infer[i] = true;
+            thir[i] = infer::infer_fn(
+                &items,
+                &mut types,
+                &mut diags,
+                &mut empty_ct_thir,
+                None,
+                limits,
+                thir::FnRef(i as u32),
+            )
+            .map(Rc::new);
+        }
+    }
+    if !diags.is_empty() {
+        return Err(diags);
+    }
+
+    let any_comptime = curr_obs.modules.values().any(|m| m.has_comptime);
+    let any_opaque_return = items.fns.iter().any(|f| f.opaque_return_bounds.is_some());
+    let sigs_unchanged = semantic_capture.as_ref().is_some_and(|cap| {
+        cap.prev_index.is_some_and(|prev| {
+            let cap_inputs: Vec<semantic_index::SemanticModuleInput<'_>> = cap
+                .modules
+                .iter()
+                .zip(modules.iter())
+                .map(|(cm, m)| semantic_index::SemanticModuleInput {
+                    path: cm.path.clone(),
+                    file_id: cm.file_id,
+                    text: cm.text,
+                    ast: m.ast,
+                    name_spans: cm.name_spans,
+                })
+                .collect();
+            semantic_index::program_sigs_match(&cap_inputs, &items, &is_ct_flags, prev)
+        })
+    });
+
+    // Typecheck uninstantiated generic templates whose module closure changed or that
+    // may call modified `impl` methods so errors in uncalled generics are never skipped.
+    for &i in &plan.dirty_generic_fns {
+        if !is_ct_flags[i] && !attempted_infer[i] && thir[i].is_none() {
+            check_typeck_cancel(cancel)?;
+            attempted_infer[i] = true;
+            let ct_ref: Option<&mut dyn ConstEvaluator> = match &mut ct {
+                Some(c) => Some(&mut **c),
+                None => None,
+            };
+            thir[i] = infer::infer_fn(
+                &items,
+                &mut types,
+                &mut diags,
+                &mut thir,
+                ct_ref,
+                limits,
+                thir::FnRef(i as u32),
+            )
+            .map(Rc::new);
+        }
+    }
+    // Typecheck all genuinely Dirty non-generic functions immediately before Phase A.
+    for i in 0..fn_count {
+        if !is_ct_flags[i]
+            && items.fns[i].generics.is_empty()
+            && !attempted_infer[i]
+            && thir[i].is_none()
+            && matches!(plan.status[i], observed::FnReuseStatus::Dirty)
+        {
+            check_typeck_cancel(cancel)?;
+            attempted_infer[i] = true;
+            let ct_ref: Option<&mut dyn ConstEvaluator> = match &mut ct {
+                Some(c) => Some(&mut **c),
+                None => None,
+            };
+            thir[i] = infer::infer_fn(
+                &items,
+                &mut types,
+                &mut diags,
+                &mut thir,
+                ct_ref,
+                limits,
+                thir::FnRef(i as u32),
+            )
+            .map(Rc::new);
+        }
+    }
+    if !diags.is_empty() {
+        if !any_comptime
+            && !any_opaque_return
+            && sigs_unchanged
+            && diags_are_recoverable_type_errors(&diags)
+            && let Some(mut capture) = semantic_capture.take()
+            && let Some(exact_flag) = capture.exact_incremental_error.take()
+        {
+            check_typeck_cancel(cancel)?;
+            *exact_flag = true;
+            capture_partial_semantic_index(
+                capture, modules, &items, &mut types, &thir, None, &diags, limits, cancel,
+            )?;
+        }
+        return Err(diags);
+    }
+
+    // When all declaration signatures match the verified baseline and all genuinely
+    // dirty functions typecheck cleanly, capture and early-publish the incremental
+    // `SemanticIndex` BEFORE Phase A/C/D IR lowering, fidelity, Solve, and Verify.
+    let mut early_extra_inferred = 0usize;
+    if !any_comptime
+        && !any_opaque_return
+        && sigs_unchanged
+        && semantic_capture
+            .as_ref()
+            .is_some_and(|cap| cap.on_early_index.is_some())
+        && let Some(capture) = semantic_capture.take()
+    {
+        early_extra_inferred = capture_semantic_index(
+            capture, modules, &items, &mut types, &thir, None, limits, cancel,
+        )?;
+    }
+
     let owned_susp_summaries;
     let susp_summaries: &[suspend_summary::ModuleSuspendSummary] =
         if let Some(precomputed) = obs_ctx.suspend_summaries {
@@ -761,7 +910,6 @@ fn lower_program_with_observed_baseline(
     let mut pre = incremental::pre_register_non_generic_items(&mut pre_mono, &is_ct_flags);
     let mut dep_index: Option<observed::ResolvedFnDepIndex<'_>> = None;
 
-    let fn_count = items.fns.len();
     let mut reused = vec![false; fn_count];
     let mut lowered_dirty = vec![false; fn_count];
     let mut seeded_fn_susp = vec![false; fn_count];
@@ -862,105 +1010,8 @@ fn lower_program_with_observed_baseline(
         }
     }
 
-    // Phase B: CT pass, dirty generic typechecking, and strictly bottom-up SCC
-    // condensation DAG level scheduling with semantic early cutoff.
-    let mut thir: Vec<Option<Rc<thir::ThirFn>>> = vec![None; fn_count];
-    let mut empty_ct_thir: [Option<Rc<thir::ThirFn>>; 0] = [];
-    for i in 0..fn_count {
-        if is_ct_flags[i] {
-            check_typeck_cancel(cancel)?;
-            thir[i] = infer::infer_fn(
-                &items,
-                &mut types,
-                &mut diags,
-                &mut empty_ct_thir,
-                None,
-                limits,
-                thir::FnRef(i as u32),
-            )
-            .map(Rc::new);
-        }
-    }
-    if !diags.is_empty() {
-        return Err(diags);
-    }
-
-    let can_prove_exact_type_error = !curr_obs.modules.values().any(|m| m.has_comptime)
-        && items.fns.iter().all(|f| f.opaque_return_bounds.is_none())
-        && !non_clean_phase_a_demoted;
-    let mut attempted_infer = vec![false; fn_count];
-
-    // Typecheck uninstantiated generic templates whose module closure changed or that
-    // may call modified `impl` methods so errors in uncalled generics are never skipped.
-    for &i in &plan.dirty_generic_fns {
-        if !is_ct_flags[i] && thir[i].is_none() {
-            check_typeck_cancel(cancel)?;
-            attempted_infer[i] = true;
-            let ct_ref: Option<&mut dyn ConstEvaluator> = match &mut ct {
-                Some(c) => Some(&mut **c),
-                None => None,
-            };
-            thir[i] = infer::infer_fn(
-                &items,
-                &mut types,
-                &mut diags,
-                &mut thir,
-                ct_ref,
-                limits,
-                thir::FnRef(i as u32),
-            )
-            .map(Rc::new);
-        }
-    }
-    if !diags.is_empty() {
-        if can_prove_exact_type_error
-            && diags_are_recoverable_type_errors(&diags)
-            && let Some(mut capture) = semantic_capture
-            && let Some(exact_flag) = capture.exact_incremental_error.take()
-        {
-            for j in 0..fn_count {
-                if !is_ct_flags[j]
-                    && items.fns[j].generics.is_empty()
-                    && !attempted_infer[j]
-                    && thir[j].is_none()
-                    && matches!(plan.status[j], observed::FnReuseStatus::Dirty)
-                {
-                    check_typeck_cancel(cancel)?;
-                    attempted_infer[j] = true;
-                    let ct_ref: Option<&mut dyn ConstEvaluator> = match &mut ct {
-                        Some(c) => Some(&mut **c),
-                        None => None,
-                    };
-                    thir[j] = infer::infer_fn(
-                        &items,
-                        &mut types,
-                        &mut diags,
-                        &mut thir,
-                        ct_ref,
-                        limits,
-                        thir::FnRef(j as u32),
-                    )
-                    .map(Rc::new);
-                }
-            }
-            check_typeck_cancel(cancel)?;
-            if diags_are_recoverable_type_errors(&diags) {
-                *exact_flag = true;
-                capture_partial_semantic_index(
-                    capture,
-                    modules,
-                    &items,
-                    &mut types,
-                    &thir,
-                    Some(&reused),
-                    &diags,
-                    limits,
-                    cancel,
-                )?;
-            }
-        }
-        return Err(diags);
-    }
+    let can_prove_exact_type_error =
+        !any_comptime && !any_opaque_return && !non_clean_phase_a_demoted;
 
     let mut inferred_generic_mods: HashSet<usize> = HashSet::new();
     let mut scc_dirty = plan.scc_initially_dirty.clone();
@@ -1112,13 +1163,14 @@ fn lower_program_with_observed_baseline(
         if !diags.is_empty() {
             if can_prove_exact_type_error
                 && diags_are_recoverable_type_errors(&diags)
-                && let Some(mut capture) = semantic_capture
+                && let Some(mut capture) = semantic_capture.take()
                 && let Some(exact_flag) = capture.exact_incremental_error.take()
             {
                 for j in 0..fn_count {
                     if !is_ct_flags[j]
                         && items.fns[j].generics.is_empty()
                         && !attempted_infer[j]
+                        && !clean_closure_demoted[j]
                         && thir[j].is_none()
                         && matches!(plan.status[j], observed::FnReuseStatus::Dirty)
                     {
@@ -1767,9 +1819,9 @@ fn lower_program_with_observed_baseline(
         // the next compilation treats it as Dirty rather than caching incomplete summaries.
     }
 
-    let mut extra_inferred = 0usize;
+    let mut extra_inferred = early_extra_inferred;
     if let Some(capture) = semantic_capture {
-        extra_inferred = capture_semantic_index(
+        extra_inferred += capture_semantic_index(
             capture,
             modules,
             &items,

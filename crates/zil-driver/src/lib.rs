@@ -2726,18 +2726,37 @@ impl CompilationSession {
                     Vec::new()
                 };
             let mut used_incremental = false;
-            let mut captured_idx = None;
-            let record_partial_capture =
+            let mut captured_idx: Option<Arc<zil_typeck::semantic_index::SemanticIndex>> = None;
+            let record_partial_capture = |meta: &mut Option<&mut DiagnosisMeta<'_, '_>>,
+                                          captured: &mut Option<
+                Arc<zil_typeck::semantic_index::SemanticIndex>,
+            >| {
+                if let Some(m) = meta.as_deref_mut()
+                    && let Some(idx) = captured.take()
+                {
+                    m.frontend_stats.tolerant_fn_infer_runs += idx.tolerant_inferred_fns;
+                    m.frontend_stats.index_builds += 1;
+                    m.frontend_stats.index_reused_fns += idx.reused_fn_fragments;
+                    m.frontend_stats.index_rebuilt_fns += idx.rebuilt_fn_fragments;
+                    m.captured_semantic_index = Some(idx);
+                }
+            };
+            let try_early_publish =
                 |meta: &mut Option<&mut DiagnosisMeta<'_, '_>>,
-                 captured: &mut Option<zil_typeck::semantic_index::SemanticIndex>| {
-                    if let Some(m) = meta.as_deref_mut()
-                        && let Some(idx) = captured.take()
+                 idx: Arc<zil_typeck::semantic_index::SemanticIndex>| {
+                    if options.cancellation.is_cancelled() {
+                        return;
+                    }
+                    if let Some(check_consistent) = consistency_check
+                        && check_consistent().is_err()
                     {
-                        m.frontend_stats.tolerant_fn_infer_runs += idx.tolerant_inferred_fns;
-                        m.frontend_stats.index_builds += 1;
-                        m.frontend_stats.index_reused_fns += idx.reused_fn_fragments;
-                        m.frontend_stats.index_rebuilt_fns += idx.rebuilt_fn_fragments;
-                        m.captured_semantic_index = Some(Arc::new(idx));
+                        return;
+                    }
+                    if options.cancellation.is_cancelled() {
+                        return;
+                    }
+                    if let Some(m) = meta.as_deref_mut() {
+                        m.publish_early_typed(idx);
                     }
                 };
             let mut lowered = if let Some((
@@ -2761,27 +2780,37 @@ impl CompilationSession {
                     // E7.9: bind `prev_index` strictly to the exact verified compilation
                     // baseline selected above (never an unrelated fast/partial query index).
                     let mut exact_incremental_error = false;
-                    let capture =
-                        (!sem_inputs.is_empty()).then(|| zil_typeck::SemanticCaptureInput {
-                            modules: &sem_inputs,
-                            prev_index: base_sem_index.as_deref(),
-                            out: &mut captured_idx,
-                            exact_incremental_error: Some(&mut exact_incremental_error),
-                        });
-                    match zil_typeck::lower_program_with_semantic_capture(
-                        &mod_inputs,
-                        typeck_limits,
-                        Some(&mut ct),
-                        Some(zil_typeck::IncrementalBaseline {
-                            prev_module: base_mod,
-                            prev_source_map: base_smap,
-                            prev_cert: Some(base_cert.as_ref()),
-                            reusable_modules: &reusable,
-                        }),
-                        obs_ctx,
-                        Some(&options.cancellation),
-                        capture,
-                    ) {
+                    let has_hook = meta.as_deref().is_some_and(|m| m.on_snapshot.is_some());
+                    let inc_res = {
+                        let mut early_hook =
+                            |idx: Arc<zil_typeck::semantic_index::SemanticIndex>| {
+                                try_early_publish(&mut meta, idx);
+                            };
+                        let capture =
+                            (!sem_inputs.is_empty()).then(|| zil_typeck::SemanticCaptureInput {
+                                modules: &sem_inputs,
+                                prev_index: base_sem_index.as_deref(),
+                                out: &mut captured_idx,
+                                exact_incremental_error: Some(&mut exact_incremental_error),
+                                on_early_index: has_hook
+                                    .then_some(&mut early_hook as &mut dyn FnMut(_)),
+                            });
+                        zil_typeck::lower_program_with_semantic_capture(
+                            &mod_inputs,
+                            typeck_limits,
+                            Some(&mut ct),
+                            Some(zil_typeck::IncrementalBaseline {
+                                prev_module: base_mod,
+                                prev_source_map: base_smap,
+                                prev_cert: Some(base_cert.as_ref()),
+                                reusable_modules: &reusable,
+                            }),
+                            obs_ctx,
+                            Some(&options.cancellation),
+                            capture,
+                        )
+                    };
+                    match inc_res {
                         Ok(l) => {
                             used_incremental = l.reused_fns > 0;
                             l
@@ -2820,23 +2849,32 @@ impl CompilationSession {
                                 prev: None,
                                 suspend_summaries: curr_suspend_summaries.as_ref(),
                             });
-                            let fresh_capture = (!sem_inputs.is_empty()).then(|| {
-                                zil_typeck::SemanticCaptureInput {
-                                    modules: &sem_inputs,
-                                    prev_index: None,
-                                    out: &mut captured_idx,
-                                    exact_incremental_error: None,
-                                }
-                            });
-                            match zil_typeck::lower_program_with_semantic_capture(
-                                &mod_inputs,
-                                typeck_limits,
-                                Some(&mut ct),
-                                None,
-                                fresh_obs_ctx,
-                                Some(&options.cancellation),
-                                fresh_capture,
-                            ) {
+                            let fresh_res = {
+                                let mut early_hook =
+                                    |idx: Arc<zil_typeck::semantic_index::SemanticIndex>| {
+                                        try_early_publish(&mut meta, idx);
+                                    };
+                                let fresh_capture = (!sem_inputs.is_empty()).then(|| {
+                                    zil_typeck::SemanticCaptureInput {
+                                        modules: &sem_inputs,
+                                        prev_index: None,
+                                        out: &mut captured_idx,
+                                        exact_incremental_error: None,
+                                        on_early_index: has_hook
+                                            .then_some(&mut early_hook as &mut dyn FnMut(_)),
+                                    }
+                                });
+                                zil_typeck::lower_program_with_semantic_capture(
+                                    &mod_inputs,
+                                    typeck_limits,
+                                    Some(&mut ct),
+                                    None,
+                                    fresh_obs_ctx,
+                                    Some(&options.cancellation),
+                                    fresh_capture,
+                                )
+                            };
+                            match fresh_res {
                                 Ok(l) => {
                                     report.candidate_rejections += 1;
                                     report.full_fallback_rebuilds += 1;
@@ -2877,22 +2915,32 @@ impl CompilationSession {
                         prev: None,
                         suspend_summaries: curr_suspend_summaries.as_ref(),
                     });
-                    let capture =
-                        (!sem_inputs.is_empty()).then(|| zil_typeck::SemanticCaptureInput {
-                            modules: &sem_inputs,
-                            prev_index: None,
-                            out: &mut captured_idx,
-                            exact_incremental_error: None,
-                        });
-                    match zil_typeck::lower_program_with_semantic_capture(
-                        &mod_inputs,
-                        typeck_limits,
-                        Some(&mut ct),
-                        None,
-                        fresh_obs_ctx,
-                        Some(&options.cancellation),
-                        capture,
-                    ) {
+                    let has_hook = meta.as_deref().is_some_and(|m| m.on_snapshot.is_some());
+                    let fresh_res = {
+                        let mut early_hook =
+                            |idx: Arc<zil_typeck::semantic_index::SemanticIndex>| {
+                                try_early_publish(&mut meta, idx);
+                            };
+                        let capture =
+                            (!sem_inputs.is_empty()).then(|| zil_typeck::SemanticCaptureInput {
+                                modules: &sem_inputs,
+                                prev_index: None,
+                                out: &mut captured_idx,
+                                exact_incremental_error: None,
+                                on_early_index: has_hook
+                                    .then_some(&mut early_hook as &mut dyn FnMut(_)),
+                            });
+                        zil_typeck::lower_program_with_semantic_capture(
+                            &mod_inputs,
+                            typeck_limits,
+                            Some(&mut ct),
+                            None,
+                            fresh_obs_ctx,
+                            Some(&options.cancellation),
+                            capture,
+                        )
+                    };
+                    match fresh_res {
                         Ok(l) => l,
                         Err(diags) => {
                             let fcat = highest_category(&diags);
@@ -2920,21 +2968,31 @@ impl CompilationSession {
                     prev: None,
                     suspend_summaries: curr_suspend_summaries.as_ref(),
                 });
-                let capture = (!sem_inputs.is_empty()).then(|| zil_typeck::SemanticCaptureInput {
-                    modules: &sem_inputs,
-                    prev_index: None,
-                    out: &mut captured_idx,
-                    exact_incremental_error: None,
-                });
-                match zil_typeck::lower_program_with_semantic_capture(
-                    &mod_inputs,
-                    typeck_limits,
-                    Some(&mut ct),
-                    None,
-                    fresh_obs_ctx,
-                    Some(&options.cancellation),
-                    capture,
-                ) {
+                let has_hook = meta.as_deref().is_some_and(|m| m.on_snapshot.is_some());
+                let fresh_res = {
+                    let mut early_hook = |idx: Arc<zil_typeck::semantic_index::SemanticIndex>| {
+                        try_early_publish(&mut meta, idx);
+                    };
+                    let capture =
+                        (!sem_inputs.is_empty()).then(|| zil_typeck::SemanticCaptureInput {
+                            modules: &sem_inputs,
+                            prev_index: None,
+                            out: &mut captured_idx,
+                            exact_incremental_error: None,
+                            on_early_index: has_hook
+                                .then_some(&mut early_hook as &mut dyn FnMut(_)),
+                        });
+                    zil_typeck::lower_program_with_semantic_capture(
+                        &mod_inputs,
+                        typeck_limits,
+                        Some(&mut ct),
+                        None,
+                        fresh_obs_ctx,
+                        Some(&options.cancellation),
+                        capture,
+                    )
+                };
+                match fresh_res {
                     Ok(l) => l,
                     Err(diags) => {
                         let fcat = highest_category(&diags);
@@ -2960,7 +3018,7 @@ impl CompilationSession {
                     m.frontend_stats.index_builds += 1;
                     m.frontend_stats.index_reused_fns += idx.reused_fn_fragments;
                     m.frontend_stats.index_rebuilt_fns += idx.rebuilt_fn_fragments;
-                    m.captured_semantic_index = Some(Arc::new(idx));
+                    m.captured_semantic_index = Some(idx);
                 }
             }
 
@@ -3064,6 +3122,7 @@ impl CompilationSession {
 
             if let Some(m) = meta.as_deref_mut()
                 && m.on_snapshot.is_some()
+                && m.early_published_fp.is_none()
                 && let Some(idx) = m.captured_semantic_index.clone()
             {
                 if options.cancellation.is_cancelled() {

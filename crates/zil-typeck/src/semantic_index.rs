@@ -1091,6 +1091,7 @@ pub(crate) fn build_semantic_index_from_parts<'a>(
     prev_index: Option<&SemanticIndex>,
     limits: Limits,
     cancel: Option<&CancellationToken>,
+    validate_budget: bool,
 ) -> Result<Option<(SemanticIndex, usize)>, Vec<Diagnostic>> {
     build_semantic_index_from_parts_inner(
         modules,
@@ -1102,6 +1103,7 @@ pub(crate) fn build_semantic_index_from_parts<'a>(
         None,
         limits,
         cancel,
+        validate_budget,
     )
 }
 
@@ -1132,6 +1134,7 @@ pub(crate) fn build_partial_semantic_index_from_parts<'a>(
         Some(partial_diags),
         limits,
         cancel,
+        true,
     )
 }
 
@@ -1146,6 +1149,7 @@ fn build_semantic_index_from_parts_inner<'a>(
     partial_diags: Option<&[Diagnostic]>,
     limits: Limits,
     cancel: Option<&CancellationToken>,
+    validate_budget: bool,
 ) -> Result<Option<(SemanticIndex, usize)>, Vec<Diagnostic>> {
     check_cancel(cancel)?;
     let is_ct_flags: Vec<bool> = items
@@ -1200,12 +1204,11 @@ fn build_semantic_index_from_parts_inner<'a>(
     }
     let fn_ast_fps = compute_fn_ast_fps_lazy(items, &attrs_by_span, &reused_frags);
 
-    let mut owned_thir: Vec<Option<Rc<ThirFn>>> =
-        if repair_indices.is_empty() && partial_diags.is_none() {
-            Vec::new()
-        } else {
-            thir_fns.to_vec()
-        };
+    let mut owned_thir: Vec<Option<Rc<ThirFn>>> = if repair_indices.is_empty() && !validate_budget {
+        Vec::new()
+    } else {
+        thir_fns.to_vec()
+    };
     let mut fn_receivers: Vec<HashMap<Span, Ty>> = vec![HashMap::new(); items.fns.len()];
     let mut fn_had_error = vec![false; items.fns.len()];
     let mut extra_inferred = 0usize;
@@ -1250,10 +1253,9 @@ fn build_semantic_index_from_parts_inner<'a>(
             .collect()
     };
 
-    if partial_diags.is_some() {
-        // Validate reachable instance budgets on the partial index fail-closed:
-        // if instance budget is exceeded or cancelled, abort partial capture so
-        // `diagnose` never seeds a partial snapshot over a ResourceLimit/Cancel.
+    if validate_budget {
+        // Validate reachable instance budgets fail-closed before publishing any
+        // early pre-Mono or partial snapshot so ResourceLimit/Cancel never leaks.
         let mut budget_diags = Vec::new();
         if check_instance_budget(
             items,
@@ -2806,6 +2808,15 @@ fn compute_program_sigs_fp(
         }
     }
     h.digest()
+}
+
+pub(crate) fn program_sigs_match(
+    modules: &[SemanticModuleInput<'_>],
+    items: &Items<'_>,
+    is_ct_flags: &[bool],
+    prev: &SemanticIndex,
+) -> bool {
+    compute_program_sigs_fp(modules, items, is_ct_flags) == prev.program_sigs_fp
 }
 
 fn hash_attributes(h: &mut FingerprintBuilder, attrs: &[ast::Attribute]) {
