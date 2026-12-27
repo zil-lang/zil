@@ -222,6 +222,23 @@ pub struct SemanticCaptureInput<'a> {
     pub modules: &'a [semantic_index::SemanticModuleInput<'a>],
     pub prev_index: Option<&'a semantic_index::SemanticIndex>,
     pub out: &'a mut Option<semantic_index::SemanticIndex>,
+    /// Set to `true` when incremental observed lowering proves that returned
+    /// type-inference diagnostics are exact (no comptime/opaque-return dependency
+    /// on skipped functions, all dirty functions inferred), allowing `diagnose`
+    /// to skip redundant full-program non-incremental re-lowering.
+    pub exact_incremental_error: Option<&'a mut bool>,
+}
+
+fn diags_are_recoverable_type_errors(diags: &[Diagnostic]) -> bool {
+    !diags.is_empty()
+        && diags.iter().all(|d| {
+            !matches!(
+                d.category,
+                zil_base::ResultCategory::Cancelled
+                    | zil_base::ResultCategory::ResourceLimit
+                    | zil_base::ResultCategory::InfraError
+            )
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -267,6 +284,53 @@ fn capture_semantic_index<'a>(
         Err(_) => {
             check_typeck_cancel(cancel)?;
             Ok(0)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_partial_semantic_index<'a>(
+    capture: SemanticCaptureInput<'_>,
+    modules: &[ModuleInput<'_>],
+    items: &items::Items<'a>,
+    types: &mut ty::Types,
+    thir: &[Option<Rc<thir::ThirFn>>],
+    reused_roots: Option<&[bool]>,
+    partial_diags: &[Diagnostic],
+    limits: Limits,
+    cancel: Option<&zil_base::CancellationToken>,
+) -> Result<(), Vec<Diagnostic>> {
+    let cap_inputs: Vec<semantic_index::SemanticModuleInput<'_>> = capture
+        .modules
+        .iter()
+        .zip(modules.iter())
+        .map(|(cm, m)| semantic_index::SemanticModuleInput {
+            path: cm.path.clone(),
+            file_id: cm.file_id,
+            text: cm.text,
+            ast: m.ast,
+            name_spans: cm.name_spans,
+        })
+        .collect();
+    match semantic_index::build_partial_semantic_index_from_parts(
+        &cap_inputs,
+        items,
+        types,
+        thir,
+        reused_roots,
+        capture.prev_index,
+        partial_diags,
+        limits,
+        cancel,
+    ) {
+        Ok(Some((idx, _))) => {
+            *capture.out = Some(idx);
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+        Err(_) => {
+            check_typeck_cancel(cancel)?;
+            Ok(())
         }
     }
 }
@@ -443,6 +507,13 @@ fn lower_program_inner(
         }
     }
     if !diags.is_empty() {
+        if diags_are_recoverable_type_errors(&diags)
+            && let Some(capture) = semantic_capture
+        {
+            capture_partial_semantic_index(
+                capture, modules, &items, &mut types, &thir, None, &diags, limits, cancel,
+            )?;
+        }
         return Err(diags);
     }
     check_typeck_cancel(cancel)?;
@@ -663,8 +734,14 @@ fn lower_program_with_observed_baseline(
         .iter()
         .map(|f| prev_obs.fns.get(f.name.as_str()))
         .collect();
-    let mut plan =
-        observed::plan_observed_reuse(&items, &is_ct_flags, &curr_obs, prev_obs, &prev_fn_recs);
+    let mut plan = observed::plan_observed_reuse(
+        &items,
+        &types,
+        &is_ct_flags,
+        &curr_obs,
+        prev_obs,
+        &prev_fn_recs,
+    );
     let owned_susp_summaries;
     let susp_summaries: &[suspend_summary::ModuleSuspendSummary] =
         if let Some(precomputed) = obs_ctx.suspend_summaries {
@@ -808,11 +885,17 @@ fn lower_program_with_observed_baseline(
         return Err(diags);
     }
 
+    let can_prove_exact_type_error = !curr_obs.modules.values().any(|m| m.has_comptime)
+        && items.fns.iter().all(|f| f.opaque_return_bounds.is_none())
+        && !non_clean_phase_a_demoted;
+    let mut attempted_infer = vec![false; fn_count];
+
     // Typecheck uninstantiated generic templates whose module closure changed or that
     // may call modified `impl` methods so errors in uncalled generics are never skipped.
     for &i in &plan.dirty_generic_fns {
         if !is_ct_flags[i] && thir[i].is_none() {
             check_typeck_cancel(cancel)?;
+            attempted_infer[i] = true;
             let ct_ref: Option<&mut dyn ConstEvaluator> = match &mut ct {
                 Some(c) => Some(&mut **c),
                 None => None,
@@ -830,6 +913,52 @@ fn lower_program_with_observed_baseline(
         }
     }
     if !diags.is_empty() {
+        if can_prove_exact_type_error
+            && diags_are_recoverable_type_errors(&diags)
+            && let Some(mut capture) = semantic_capture
+            && let Some(exact_flag) = capture.exact_incremental_error.take()
+        {
+            for j in 0..fn_count {
+                if !is_ct_flags[j]
+                    && items.fns[j].generics.is_empty()
+                    && !attempted_infer[j]
+                    && thir[j].is_none()
+                    && matches!(plan.status[j], observed::FnReuseStatus::Dirty)
+                {
+                    check_typeck_cancel(cancel)?;
+                    attempted_infer[j] = true;
+                    let ct_ref: Option<&mut dyn ConstEvaluator> = match &mut ct {
+                        Some(c) => Some(&mut **c),
+                        None => None,
+                    };
+                    thir[j] = infer::infer_fn(
+                        &items,
+                        &mut types,
+                        &mut diags,
+                        &mut thir,
+                        ct_ref,
+                        limits,
+                        thir::FnRef(j as u32),
+                    )
+                    .map(Rc::new);
+                }
+            }
+            check_typeck_cancel(cancel)?;
+            if diags_are_recoverable_type_errors(&diags) {
+                *exact_flag = true;
+                capture_partial_semantic_index(
+                    capture,
+                    modules,
+                    &items,
+                    &mut types,
+                    &thir,
+                    Some(&reused),
+                    &diags,
+                    limits,
+                    cancel,
+                )?;
+            }
+        }
         return Err(diags);
     }
 
@@ -933,9 +1062,11 @@ fn lower_program_with_observed_baseline(
         for (i, f) in items.fns.iter().enumerate() {
             if !is_ct_flags[i]
                 && !f.generics.is_empty()
+                && !attempted_infer[i]
                 && thir[i].is_none()
                 && new_generic_mods.contains(&(f.module.0 as usize))
             {
+                attempted_infer[i] = true;
                 let ct_ref: Option<&mut dyn ConstEvaluator> = match &mut ct {
                     Some(c) => Some(&mut **c),
                     None => None,
@@ -955,13 +1086,14 @@ fn lower_program_with_observed_baseline(
         // Infer all non-generic dirty functions in this level.
         for &i in &wave_dirty {
             check_typeck_cancel(cancel)?;
-            if is_ct_flags[i] || thir[i].is_some() {
+            if is_ct_flags[i] || attempted_infer[i] || thir[i].is_some() {
                 continue;
             }
             let f = &items.fns[i];
             if !f.generics.is_empty() {
                 continue;
             }
+            attempted_infer[i] = true;
             let ct_ref: Option<&mut dyn ConstEvaluator> = match &mut ct {
                 Some(c) => Some(&mut **c),
                 None => None,
@@ -978,6 +1110,52 @@ fn lower_program_with_observed_baseline(
             .map(Rc::new);
         }
         if !diags.is_empty() {
+            if can_prove_exact_type_error
+                && diags_are_recoverable_type_errors(&diags)
+                && let Some(mut capture) = semantic_capture
+                && let Some(exact_flag) = capture.exact_incremental_error.take()
+            {
+                for j in 0..fn_count {
+                    if !is_ct_flags[j]
+                        && items.fns[j].generics.is_empty()
+                        && !attempted_infer[j]
+                        && thir[j].is_none()
+                        && matches!(plan.status[j], observed::FnReuseStatus::Dirty)
+                    {
+                        check_typeck_cancel(cancel)?;
+                        attempted_infer[j] = true;
+                        let ct_ref: Option<&mut dyn ConstEvaluator> = match &mut ct {
+                            Some(c) => Some(&mut **c),
+                            None => None,
+                        };
+                        thir[j] = infer::infer_fn(
+                            &items,
+                            &mut types,
+                            &mut diags,
+                            &mut thir,
+                            ct_ref,
+                            limits,
+                            thir::FnRef(j as u32),
+                        )
+                        .map(Rc::new);
+                    }
+                }
+                check_typeck_cancel(cancel)?;
+                if diags_are_recoverable_type_errors(&diags) {
+                    *exact_flag = true;
+                    capture_partial_semantic_index(
+                        capture,
+                        modules,
+                        &items,
+                        &mut types,
+                        &thir,
+                        Some(&reused),
+                        &diags,
+                        limits,
+                        cancel,
+                    )?;
+                }
+            }
             return Err(diags);
         }
 

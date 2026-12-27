@@ -2664,6 +2664,19 @@ impl CompilationSession {
                 };
             let mut used_incremental = false;
             let mut captured_idx = None;
+            let record_partial_capture =
+                |meta: &mut Option<&mut DiagnosisMeta>,
+                 captured: &mut Option<zil_typeck::semantic_index::SemanticIndex>| {
+                    if let Some(m) = meta.as_deref_mut()
+                        && let Some(idx) = captured.take()
+                    {
+                        m.frontend_stats.tolerant_fn_infer_runs += idx.tolerant_inferred_fns;
+                        m.frontend_stats.index_builds += 1;
+                        m.frontend_stats.index_reused_fns += idx.reused_fn_fragments;
+                        m.frontend_stats.index_rebuilt_fns += idx.rebuilt_fn_fragments;
+                        m.captured_semantic_index = Some(Arc::new(idx));
+                    }
+                };
             let mut lowered = if let Some((
                 ref base_recs,
                 ref base_mod,
@@ -2684,11 +2697,13 @@ impl CompilationSession {
                     });
                     // E7.9: bind `prev_index` strictly to the exact verified compilation
                     // baseline selected above (never an unrelated fast/partial query index).
+                    let mut exact_incremental_error = false;
                     let capture =
                         (!sem_inputs.is_empty()).then(|| zil_typeck::SemanticCaptureInput {
                             modules: &sem_inputs,
                             prev_index: base_sem_index.as_deref(),
                             out: &mut captured_idx,
+                            exact_incremental_error: Some(&mut exact_incremental_error),
                         });
                     match zil_typeck::lower_program_with_semantic_capture(
                         &mod_inputs,
@@ -2722,6 +2737,14 @@ impl CompilationSession {
                                 report.seconds = start.elapsed().as_secs_f64();
                                 return FrontendResult::Stopped(report);
                             }
+                            if exact_incremental_error {
+                                record_partial_capture(&mut meta, &mut captured_idx);
+                                report.phase = Phase::Types;
+                                report.status = cat;
+                                report.diagnostics = diags;
+                                report.seconds = start.elapsed().as_secs_f64();
+                                return FrontendResult::Stopped(report);
+                            }
                             // Fail-closed: run a fresh lowering for exact diagnostics.
                             // Only treat this as an incremental candidate rejection (and purge
                             // the baseline) when the fresh build succeeds; genuine user type
@@ -2739,6 +2762,7 @@ impl CompilationSession {
                                     modules: &sem_inputs,
                                     prev_index: None,
                                     out: &mut captured_idx,
+                                    exact_incremental_error: None,
                                 }
                             });
                             match zil_typeck::lower_program_with_semantic_capture(
@@ -2764,8 +2788,17 @@ impl CompilationSession {
                                     l
                                 }
                                 Err(diags) => {
+                                    let fcat = highest_category(&diags);
+                                    if !matches!(
+                                        fcat,
+                                        ResultCategory::Cancelled
+                                            | ResultCategory::ResourceLimit
+                                            | ResultCategory::InfraError
+                                    ) {
+                                        record_partial_capture(&mut meta, &mut captured_idx);
+                                    }
                                     report.phase = Phase::Types;
-                                    report.status = highest_category(&diags);
+                                    report.status = fcat;
                                     report.diagnostics = diags;
                                     report.seconds = start.elapsed().as_secs_f64();
                                     return FrontendResult::Stopped(report);
@@ -2786,6 +2819,7 @@ impl CompilationSession {
                             modules: &sem_inputs,
                             prev_index: None,
                             out: &mut captured_idx,
+                            exact_incremental_error: None,
                         });
                     match zil_typeck::lower_program_with_semantic_capture(
                         &mod_inputs,
@@ -2798,8 +2832,17 @@ impl CompilationSession {
                     ) {
                         Ok(l) => l,
                         Err(diags) => {
+                            let fcat = highest_category(&diags);
+                            if !matches!(
+                                fcat,
+                                ResultCategory::Cancelled
+                                    | ResultCategory::ResourceLimit
+                                    | ResultCategory::InfraError
+                            ) {
+                                record_partial_capture(&mut meta, &mut captured_idx);
+                            }
                             report.phase = Phase::Types;
-                            report.status = highest_category(&diags);
+                            report.status = fcat;
                             report.diagnostics = diags;
                             report.seconds = start.elapsed().as_secs_f64();
                             return FrontendResult::Stopped(report);
@@ -2818,6 +2861,7 @@ impl CompilationSession {
                     modules: &sem_inputs,
                     prev_index: None,
                     out: &mut captured_idx,
+                    exact_incremental_error: None,
                 });
                 match zil_typeck::lower_program_with_semantic_capture(
                     &mod_inputs,
@@ -2830,8 +2874,17 @@ impl CompilationSession {
                 ) {
                     Ok(l) => l,
                     Err(diags) => {
+                        let fcat = highest_category(&diags);
+                        if !matches!(
+                            fcat,
+                            ResultCategory::Cancelled
+                                | ResultCategory::ResourceLimit
+                                | ResultCategory::InfraError
+                        ) {
+                            record_partial_capture(&mut meta, &mut captured_idx);
+                        }
                         report.phase = Phase::Types;
-                        report.status = highest_category(&diags);
+                        report.status = fcat;
                         report.diagnostics = diags;
                         report.seconds = start.elapsed().as_secs_f64();
                         return FrontendResult::Stopped(report);

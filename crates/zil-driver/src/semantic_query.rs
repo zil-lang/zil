@@ -1197,12 +1197,37 @@ impl CompilationSession {
         verify_diagnostics: &[Diagnostic],
         index: Arc<SemanticIndex>,
     ) {
-        if self.capacity == 0 || !index.is_type_clean {
+        if self.capacity == 0 {
             return;
         }
         let mut path_to_file = BTreeMap::new();
         for (&fid, src) in sources {
             path_to_file.insert(src.path.clone(), fid);
+        }
+
+        if !index.is_type_clean {
+            if outcome != DiagnosticOutcome::SemanticReject {
+                return;
+            }
+            let fast_fp = semantic_config_fingerprint(options, false);
+            let partial_snap = Arc::new(SemanticQuerySnapshot {
+                entry: canon_entry.to_path_buf(),
+                revision,
+                snapshot_fingerprint,
+                status: SemanticQueryStatus::PartialWithErrors,
+                sources: sources.clone(),
+                probed_missing_paths: probed_missing_paths.clone(),
+                diagnostics: index.diagnostics.clone(),
+                path_to_file,
+                index,
+            });
+            self.store_semantic_query_cache(
+                canon_entry.to_path_buf(),
+                fast_fp,
+                observations,
+                partial_snap,
+            );
+            return;
         }
 
         // Seed `verify = false` (`SemanticQueryOptions::fast`) entry: status is always

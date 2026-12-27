@@ -918,8 +918,8 @@ pub fn build_semantic_index_with_prev_candidates(
     let program_sigs_fp = compute_program_sigs_fp(&sem_modules, &collected, &is_ct_flags);
     let item_table_fp = compute_item_table_fp(&collected);
     let fn_keys = compute_unique_fn_keys(&collected);
-    let fn_ast_fps = compute_fn_ast_fps(&sem_modules, &collected);
-    let fn_text_fps = compute_fn_text_fps(&sem_modules, &collected);
+    let attrs_by_span = collect_fn_attrs_by_span(&sem_modules, collected.fns.len());
+    let fn_text_fps = compute_fn_text_fps(&sem_modules, &collected, &attrs_by_span);
 
     // Only reuse cached fragments when item collection succeeded cleanly and the
     // candidate's full module/signature fingerprint matches the current program.
@@ -943,7 +943,6 @@ pub fn build_semantic_index_with_prev_candidates(
             if let Some(key) = &fn_keys[i]
                 && let Some(pf) = prev.fn_fragments.get(key)
                 && !pf.had_error
-                && pf.runtime_ast_fp == fn_ast_fps[i]
                 && pf.fn_text_fp == fn_text_fps[i]
             {
                 let span = fdecl.ast.span;
@@ -956,6 +955,7 @@ pub fn build_semantic_index_with_prev_candidates(
             }
         }
     }
+    let fn_ast_fps = compute_fn_ast_fps_lazy(&collected, &attrs_by_span, &reused_frags);
 
     let mut thir_fns: Vec<Option<Rc<ThirFn>>> = vec![None; collected.fns.len()];
     let mut fn_receivers: Vec<HashMap<Span, Ty>> = vec![HashMap::new(); collected.fns.len()];
@@ -1073,11 +1073,11 @@ pub fn build_semantic_index_with_prev_candidates(
 /// For any function whose `thir_fns[i]` is `None`:
 /// - Reuses its [`FnSemanticFragment`] from `prev_index` in O(1) when its semantic
 ///   validity is proven (`is_reused_root` against the bound baseline, OR `sigs_match`),
-///   `!pf.had_error`, `pf.runtime_ast_fp == fn_ast_fps[i]`, and `pf.fn_text_fp == fn_text_fps[i]`.
+///   `!pf.had_error`, and `pf.fn_text_fp == fn_text_fps[i]`.
 /// - If `prev_index` is present yet an isolated function lacks a provably valid
-///   fragment (for example, a comment edit inside a reused root or an uninstantiated
-///   generic across a signature change), on-demand infers only that function rather
-///   than discarding all other valid fragments.
+///   fragment (for example, a comment edit inside a reused root, an uninstantiated
+///   generic across a signature change, or a dirty function with a local type error),
+///   on-demand infers only that function rather than discarding all other valid fragments.
 /// - If `prev_index` is absent and `reused_roots` skipped root functions (e.g. a
 ///   baseline originally populated by ordinary CLI `check` without name spans),
 ///   returns `Ok(None)` fail-closed so `diagnose` pays zero extra inference cost.
@@ -1089,6 +1089,61 @@ pub(crate) fn build_semantic_index_from_parts<'a>(
     thir_fns: &[Option<Rc<ThirFn>>],
     reused_roots: Option<&[bool]>,
     prev_index: Option<&SemanticIndex>,
+    limits: Limits,
+    cancel: Option<&CancellationToken>,
+) -> Result<Option<(SemanticIndex, usize)>, Vec<Diagnostic>> {
+    build_semantic_index_from_parts_inner(
+        modules,
+        items,
+        types,
+        thir_fns,
+        reused_roots,
+        prev_index,
+        None,
+        limits,
+        cancel,
+    )
+}
+
+/// Partial-error variant of [`build_semantic_index_from_parts`] used when incremental
+/// `diagnose` hits a proven-exact dirty-function type error: reuses all unchanged
+/// fragments from `prev_index`, runs tolerant inference ONLY on the errored dirty
+/// function(s), validates reachable instance budgets, and returns a `PartialWithErrors`
+/// [`SemanticIndex`] so post-error IDE hover/definition/completion need zero rebuilds.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_partial_semantic_index_from_parts<'a>(
+    modules: &[SemanticModuleInput<'_>],
+    items: &Items<'a>,
+    types: &mut Types,
+    thir_fns: &[Option<Rc<ThirFn>>],
+    reused_roots: Option<&[bool]>,
+    prev_index: Option<&SemanticIndex>,
+    partial_diags: &[Diagnostic],
+    limits: Limits,
+    cancel: Option<&CancellationToken>,
+) -> Result<Option<(SemanticIndex, usize)>, Vec<Diagnostic>> {
+    build_semantic_index_from_parts_inner(
+        modules,
+        items,
+        types,
+        thir_fns,
+        reused_roots,
+        prev_index,
+        Some(partial_diags),
+        limits,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_semantic_index_from_parts_inner<'a>(
+    modules: &[SemanticModuleInput<'_>],
+    items: &Items<'a>,
+    types: &mut Types,
+    thir_fns: &[Option<Rc<ThirFn>>],
+    reused_roots: Option<&[bool]>,
+    prev_index: Option<&SemanticIndex>,
+    partial_diags: Option<&[Diagnostic]>,
     limits: Limits,
     cancel: Option<&CancellationToken>,
 ) -> Result<Option<(SemanticIndex, usize)>, Vec<Diagnostic>> {
@@ -1106,57 +1161,56 @@ pub(crate) fn build_semantic_index_from_parts<'a>(
     let program_sigs_fp = compute_program_sigs_fp(modules, items, &is_ct_flags);
     let item_table_fp = compute_item_table_fp(items);
     let fn_keys = compute_unique_fn_keys(items);
-    let fn_ast_fps = compute_fn_ast_fps(modules, items);
-    let fn_text_fps = compute_fn_text_fps(modules, items);
+    let attrs_by_span = collect_fn_attrs_by_span(modules, items.fns.len());
+    let fn_text_fps = compute_fn_text_fps(modules, items, &attrs_by_span);
     let sigs_match = prev_index.is_some_and(|p| p.program_sigs_fp == program_sigs_fp);
 
     let mut reused_frags: Vec<Option<Arc<FnSemanticFragment>>> = vec![None; items.fns.len()];
     let mut repair_indices: Vec<usize> = Vec::new();
     for (i, fdecl) in items.fns.iter().enumerate() {
-        if thir_fns.get(i).and_then(|o| o.as_ref()).is_some() {
-            continue;
-        }
+        let has_thir = thir_fns.get(i).and_then(|o| o.as_ref()).is_some();
         let is_reused_root = reused_roots
             .and_then(|r| r.get(i).copied())
             .unwrap_or(false);
-        let Some(prev) = prev_index else {
-            if is_reused_root {
-                return Ok(None);
+        if let Some(prev) = prev_index {
+            let can_reuse = (!has_thir && is_reused_root) || (!is_ct_flags[i] && sigs_match);
+            if can_reuse
+                && let Some(pf) = fn_keys[i]
+                    .as_deref()
+                    .and_then(|key| prev.fn_fragments.get(key))
+                    .filter(|pf| !pf.had_error && pf.fn_text_fp == fn_text_fps[i])
+            {
+                let span = fdecl.ast.span;
+                let frag = if pf.file_id == span.file && pf.fn_span.start == span.start {
+                    Arc::clone(pf)
+                } else {
+                    Arc::new(pf.shifted(span.file, span))
+                };
+                reused_frags[i] = Some(frag);
+                continue;
             }
-            repair_indices.push(i);
-            continue;
-        };
-        let valid_frag = fn_keys[i]
-            .as_deref()
-            .and_then(|key| prev.fn_fragments.get(key))
-            .filter(|pf| {
-                !pf.had_error
-                    && pf.runtime_ast_fp == fn_ast_fps[i]
-                    && pf.fn_text_fp == fn_text_fps[i]
-                    && (is_reused_root || sigs_match)
-            });
-        if let Some(pf) = valid_frag {
-            let span = fdecl.ast.span;
-            let frag = if pf.file_id == span.file && pf.fn_span.start == span.start {
-                Arc::clone(pf)
-            } else {
-                Arc::new(pf.shifted(span.file, span))
-            };
-            reused_frags[i] = Some(frag);
-        } else {
-            repair_indices.push(i);
         }
+        if has_thir {
+            continue;
+        }
+        if prev_index.is_none() && is_reused_root {
+            return Ok(None);
+        }
+        repair_indices.push(i);
     }
+    let fn_ast_fps = compute_fn_ast_fps_lazy(items, &attrs_by_span, &reused_frags);
 
-    let mut owned_thir: Vec<Option<Rc<ThirFn>>>;
+    let mut owned_thir: Vec<Option<Rc<ThirFn>>> =
+        if repair_indices.is_empty() && partial_diags.is_none() {
+            Vec::new()
+        } else {
+            thir_fns.to_vec()
+        };
     let mut fn_receivers: Vec<HashMap<Span, Ty>> = vec![HashMap::new(); items.fns.len()];
     let mut fn_had_error = vec![false; items.fns.len()];
     let mut extra_inferred = 0usize;
-    let effective_thir: &[Option<Rc<ThirFn>>] = if repair_indices.is_empty() {
-        thir_fns
-    } else {
-        owned_thir = thir_fns.to_vec();
-        let mut repair_diags = Vec::new();
+    let mut repair_diags = Vec::new();
+    if !repair_indices.is_empty() {
         for idx in repair_indices {
             check_cancel(cancel)?;
             let before = repair_diags.len();
@@ -1174,18 +1228,59 @@ pub(crate) fn build_semantic_index_from_parts<'a>(
             fn_receivers[idx] = receivers;
             fn_had_error[idx] = repair_diags.len() > before;
         }
-        &owned_thir
+    }
+
+    let mut fresh_budget_edges: Vec<Option<(Arc<[BudgetEdge]>, bool)>> = {
+        let slice = if owned_thir.is_empty() {
+            thir_fns
+        } else {
+            &owned_thir
+        };
+        slice
+            .iter()
+            .enumerate()
+            .map(|(i, thir_opt)| {
+                if reused_frags[i].is_some() {
+                    return None;
+                }
+                thir_opt.as_deref().map(|thir| {
+                    extract_budget_edges(items, types, thir, items.fns[i].ast.span, fn_had_error[i])
+                })
+            })
+            .collect()
     };
 
-    let fresh_budget_edges: Vec<Option<(Arc<[BudgetEdge]>, bool)>> = effective_thir
-        .iter()
-        .enumerate()
-        .map(|(i, thir_opt)| {
-            thir_opt.as_deref().map(|thir| {
-                extract_budget_edges(items, types, thir, items.fns[i].ast.span, fn_had_error[i])
-            })
-        })
-        .collect();
+    if partial_diags.is_some() {
+        // Validate reachable instance budgets on the partial index fail-closed:
+        // if instance budget is exceeded or cancelled, abort partial capture so
+        // `diagnose` never seeds a partial snapshot over a ResourceLimit/Cancel.
+        let mut budget_diags = Vec::new();
+        if check_instance_budget(
+            items,
+            types,
+            &mut budget_diags,
+            &mut owned_thir,
+            &mut fn_had_error,
+            &mut reused_frags,
+            &mut fresh_budget_edges,
+            &mut extra_inferred,
+            &is_ct_flags,
+            item_table_fp,
+            limits,
+            cancel,
+        )
+        .is_err()
+        {
+            check_cancel(cancel)?;
+            return Ok(None);
+        }
+    }
+
+    let effective_thir: &[Option<Rc<ThirFn>>] = if owned_thir.is_empty() {
+        thir_fns
+    } else {
+        &owned_thir
+    };
 
     let mut builder = IndexBuilder::new(
         modules,
@@ -1207,7 +1302,13 @@ pub(crate) fn build_semantic_index_from_parts<'a>(
     builder.populate_completion_catalog();
     builder.collect_fn_fragments(cancel)?;
     let mut index = builder.finish();
-    index.is_type_clean = true;
+    index.tolerant_inferred_fns = extra_inferred;
+    if let Some(pdiags) = partial_diags {
+        index.is_type_clean = false;
+        index.diagnostics = pdiags.to_vec();
+    } else {
+        index.is_type_clean = true;
+    }
     Ok(Some((index, extra_inferred)))
 }
 
@@ -2842,6 +2943,60 @@ fn hash_item_signature(h: &mut FingerprintBuilder, item: &ast::Item) {
     }
 }
 
+fn hash_contract(h: &mut FingerprintBuilder, contract: &ast::Contract) {
+    h.update(b"WC\0");
+    h.update(&(contract.items.len() as u32).to_le_bytes());
+    for item in &contract.items {
+        match item {
+            ast::ContractItem::Sync(_) => h.update(b"S\0"),
+            ast::ContractItem::Trust(_) => h.update(b"T\0"),
+            ast::ContractItem::Access(access) => {
+                h.update(b"A");
+                match &access.scope {
+                    ast::AccessTarget::SelfReceiver => h.update(b"self\0"),
+                    ast::AccessTarget::Scope(sr) => {
+                        h.update(b"@");
+                        h.update(&(sr.path.len() as u32).to_le_bytes());
+                        for seg in &sr.path {
+                            h.update(seg.as_bytes());
+                            h.update(b".");
+                        }
+                        h.update(b"\0");
+                    }
+                }
+                match &access.mode {
+                    ast::AccessMode::Read => h.update(b"^\0"),
+                    ast::AccessMode::Write => h.update(b"~\0"),
+                    ast::AccessMode::Fields(fields) => {
+                        h.update(b"{");
+                        h.update(&(fields.len() as u32).to_le_bytes());
+                        for f in fields {
+                            match f {
+                                ast::FieldAccess::Place(_) => h.update(b"@\0"),
+                                ast::FieldAccess::Field {
+                                    path,
+                                    wildcard,
+                                    unique,
+                                    ..
+                                } => {
+                                    h.update(&[u8::from(*wildcard), u8::from(*unique)]);
+                                    h.update(&(path.len() as u32).to_le_bytes());
+                                    for seg in path {
+                                        h.update(seg.as_bytes());
+                                        h.update(b".");
+                                    }
+                                    h.update(b"\0");
+                                }
+                            }
+                        }
+                        h.update(b"}\0");
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn hash_fn_signature(h: &mut FingerprintBuilder, f: &ast::Function) {
     h.update(f.name.as_bytes());
     h.update(b"\0");
@@ -2861,7 +3016,7 @@ fn hash_fn_signature(h: &mut FingerprintBuilder, f: &ast::Function) {
     h.update(b"\0");
     hash_where_clause(h, &f.where_clause);
     if let Some(contract) = &f.with_contract {
-        h.update(format!("{contract:?}\0").as_bytes());
+        hash_contract(h, contract);
     }
     h.update(b"\0");
 }
@@ -2878,9 +3033,12 @@ fn compute_unique_fn_keys(items: &Items<'_>) -> Vec<Option<String>> {
         .collect()
 }
 
-fn compute_fn_ast_fps(modules: &[SemanticModuleInput<'_>], items: &Items<'_>) -> Vec<Fingerprint> {
-    let mut attrs_by_span: HashMap<Span, (bool, &[ast::Attribute])> =
-        HashMap::with_capacity(items.fns.len());
+fn collect_fn_attrs_by_span<'a>(
+    modules: &[SemanticModuleInput<'a>],
+    fn_count: usize,
+) -> HashMap<Span, (bool, &'a [ast::Attribute])> {
+    let mut attrs_by_span: HashMap<Span, (bool, &'a [ast::Attribute])> =
+        HashMap::with_capacity(fn_count);
     for m in modules {
         for item in &m.ast.items {
             match &item.kind {
@@ -2917,10 +3075,22 @@ fn compute_fn_ast_fps(modules: &[SemanticModuleInput<'_>], items: &Items<'_>) ->
             }
         }
     }
+    attrs_by_span
+}
+
+fn compute_fn_ast_fps_lazy(
+    items: &Items<'_>,
+    attrs_by_span: &HashMap<Span, (bool, &[ast::Attribute])>,
+    reused_frags: &[Option<Arc<FnSemanticFragment>>],
+) -> Vec<Fingerprint> {
     items
         .fns
         .iter()
-        .map(|fdecl| {
+        .enumerate()
+        .map(|(i, fdecl)| {
+            if let Some(pf) = reused_frags[i].as_deref() {
+                return pf.runtime_ast_fp;
+            }
             let (public, attrs) = attrs_by_span
                 .get(&fdecl.ast.span)
                 .copied()
@@ -2930,15 +3100,22 @@ fn compute_fn_ast_fps(modules: &[SemanticModuleInput<'_>], items: &Items<'_>) ->
         .collect()
 }
 
-fn compute_fn_text_fps(modules: &[SemanticModuleInput<'_>], items: &Items<'_>) -> Vec<Fingerprint> {
+fn compute_fn_text_fps(
+    modules: &[SemanticModuleInput<'_>],
+    items: &Items<'_>,
+    attrs_by_span: &HashMap<Span, (bool, &[ast::Attribute])>,
+) -> Vec<Fingerprint> {
     let texts: HashMap<FileId, &str> = modules.iter().map(|m| (m.file_id, m.text)).collect();
     items
         .fns
         .iter()
         .map(|fdecl| {
             let sp = fdecl.ast.span;
+            let (public, attrs) = attrs_by_span.get(&sp).copied().unwrap_or((false, &[]));
             let mut h = FingerprintBuilder::new();
-            h.update(b"ZIL-FN-TEXT-V1\0");
+            h.update(b"ZIL-FN-TEXT-V2\0");
+            h.update(&[u8::from(public)]);
+            hash_attributes(&mut h, attrs);
             if let Some(txt) = texts.get(&sp.file)
                 && let Some(slice) = txt.get(sp.start..sp.end)
             {

@@ -1188,6 +1188,7 @@ fn identical_text_version_bump_partial_fragment_reuse_and_parse_sharing() {
             ],
         );
         let _ = p_session.diagnose(&root, &view, &opts);
+        let diag_fe = p_session.last_frontend_stats();
         let SemanticQueryOutcome::Ready { snapshot, reused } = p_session.semantic_query_snapshot(
             &root,
             &view,
@@ -1198,13 +1199,18 @@ fn identical_text_version_bump_partial_fragment_reuse_and_parse_sharing() {
         let fe = p_session.last_frontend_stats();
         if idx == 1 {
             assert_eq!(snapshot.status, SemanticQueryStatus::PartialWithErrors);
-            assert!(!reused);
-            assert_eq!(
-                fe.tolerant_fn_infer_runs, 1,
-                "partial error must only infer the 1 changed function"
+            assert!(
+                reused,
+                "partial error step must reuse diagnose-seeded PartialWithErrors snapshot"
             );
-            assert_eq!(fe.index_reused_fns, 3);
-            assert_eq!(fe.index_rebuilt_fns, 1);
+            assert_eq!(
+                diag_fe.tolerant_fn_infer_runs, 1,
+                "diagnose partial error must only tolerant-infer the 1 changed function"
+            );
+            assert_eq!(diag_fe.index_reused_fns, 3);
+            assert_eq!(diag_fe.index_rebuilt_fns, 1);
+            assert_eq!(fe.tolerant_fn_infer_runs, 0);
+            assert_eq!(fe.index_builds, 0);
         } else {
             assert_eq!(snapshot.status, SemanticQueryStatus::TypedUnverified);
             assert!(
@@ -1781,4 +1787,83 @@ pub fn main() -> i32 {
             ));
         }
     }
+}
+
+#[test]
+fn length_changing_edit_before_with_contract_preserves_fragment_reuse_and_partial_seeding() {
+    let root = PathBuf::from("/virtual/e10_with_contract/main.zil");
+    let make_src = |lit: &str| {
+        format!(
+            r#"
+pub fn helper_a() -> i32 {{ 10 }}
+pub fn edited() -> i64 {{
+    let badge_w: i64 = {lit};
+    return badge_w;
+}}
+pub fn trailing_sync() -> bool with sync {{ true }}
+pub fn main() -> i32 {{
+    let _ = edited();
+    if trailing_sync() {{ return helper_a(); }}
+    return 0;
+}}
+"#
+        )
+    };
+    let mut session = CompilationSession::new();
+    let opts = CompileOptions {
+        stop_after: zil_driver::Stage::Verify,
+        ..CompileOptions::default()
+    };
+
+    // 1. Warm clean build (3-byte literal `156`).
+    let v1 = OverlayInputView::memory_only(
+        1,
+        [(root.clone(), OverlayEntry::text(make_src("156"), Some(1)))],
+    );
+    let r1 = session.diagnose(&root, &v1, &opts);
+    assert_eq!(r1.outcome, DiagnosticOutcome::Success);
+
+    // 2. Length-changing type error (`true` = 4 bytes) BEFORE `with sync` function:
+    //    `compute_program_sigs_fp` must ignore `Contract` spans, diagnose must skip full
+    //    fallback and seed `PartialWithErrors` reusing 3/4 fragments, and subsequent
+    //    hover query must hit the seeded cache with zero rebuilds.
+    let err_src = make_src("true");
+    let v2 = OverlayInputView::memory_only(
+        2,
+        [(root.clone(), OverlayEntry::text(err_src.as_str(), Some(2)))],
+    );
+    let r2 = session.diagnose(&root, &v2, &opts);
+    assert_eq!(r2.outcome, DiagnosticOutcome::SemanticReject);
+    assert_eq!(r2.report.full_fallback_rebuilds, 0);
+    let diag_fe = session.last_frontend_stats();
+    assert_eq!(diag_fe.index_builds, 1);
+    assert_eq!(
+        diag_fe.index_reused_fns, 3,
+        "length-changing edit before `with sync` must still reuse all 3 unchanged fragments"
+    );
+    assert_eq!(diag_fe.index_rebuilt_fns, 1);
+    assert_eq!(diag_fe.tolerant_fn_infer_runs, 1);
+
+    let SemanticQueryOutcome::Ready { snapshot, reused } =
+        session.semantic_query_snapshot(&root, &v2, &SemanticQueryOptions::fast(opts.clone()))
+    else {
+        panic!("expected Ready partial snapshot");
+    };
+    assert_eq!(snapshot.status, SemanticQueryStatus::PartialWithErrors);
+    assert!(
+        reused,
+        "post-error query must reuse diagnose-seeded snapshot"
+    );
+    let query_fe = session.last_frontend_stats();
+    assert_eq!(query_fe.index_builds, 0);
+    assert_eq!(query_fe.tolerant_fn_infer_runs, 0);
+    let badge_pos = err_src.find("return badge_w;").unwrap() + "return ".len() + 2;
+    let hover = snapshot
+        .hover_at(zil_base::FileId(0), badge_pos)
+        .expect("hover on badge_w after local type error");
+    assert!(
+        hover.ty.contains("i64"),
+        "unexpected hover ty: {}",
+        hover.ty
+    );
 }

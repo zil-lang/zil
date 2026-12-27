@@ -1509,6 +1509,7 @@ fn compute_active_scc_graph(
 /// Plans per-function reuse status, dirty generic templates, and topological SCC levels.
 pub(crate) fn plan_observed_reuse(
     items: &Items<'_>,
+    types: &Types,
     is_ct_flags: &[bool],
     curr: &CurrentObservedProgram<'_>,
     prev: &ObservedBaseline,
@@ -1518,6 +1519,59 @@ pub(crate) fn plan_observed_reuse(
     let mut status = vec![FnReuseStatus::Dirty; n];
     let mut clean_closure = vec![false; n];
     let mut dirty_generic_fns: Vec<usize> = Vec::new();
+
+    // Precompute transitive module import visibility (`mod_can_see[a][b]` = true iff
+    // `a == b` or module `a` transitively imports module `b`).
+    let num_mods = curr.mod_by_idx.len();
+    let mut mod_idx_by_path: HashMap<&str, usize> = HashMap::with_capacity(num_mods);
+    for (idx, cm) in curr.mod_by_idx.iter().enumerate() {
+        mod_idx_by_path.insert(cm.logical_path.as_str(), idx);
+    }
+    let mut mod_can_see: Vec<Vec<bool>> = vec![vec![false; num_mods]; num_mods];
+    for (start, visible) in mod_can_see.iter_mut().enumerate() {
+        let mut stack = vec![start];
+        visible[start] = true;
+        while let Some(cur) = stack.pop() {
+            for tgt in curr.mod_by_idx[cur].import_targets.values() {
+                if let Some(&tidx) = mod_idx_by_path.get(tgt.as_str())
+                    && !visible[tidx]
+                {
+                    visible[tidx] = true;
+                    stack.push(tidx);
+                }
+            }
+        }
+    }
+
+    // Mark every trait-impl method (plus Drop/Abandon) so only strictly local
+    // inherent-ADT impl methods (`!is_trait_impl && adt.module == fn.module`) are
+    // scoped to modules that transitively import `fn.module`.
+    let mut is_trait_impl_fn = vec![false; n];
+    for timpl in &items.trait_impls {
+        for &(_, fref) in &timpl.methods {
+            if let Some(slot) = is_trait_impl_fn.get_mut(fref.0 as usize) {
+                *slot = true;
+            }
+        }
+    }
+    let local_inherent_mod: Vec<Option<usize>> = items
+        .fns
+        .iter()
+        .enumerate()
+        .map(|(i, fdecl)| {
+            if is_trait_impl_fn[i] || !matches!(fdecl.role, FnRoleSpec::Normal) {
+                return None;
+            }
+            let self_ty = fdecl.self_ty?;
+            if let TyData::Adt { adt: adt_ref, .. } = types.data(self_ty) {
+                let adt_mod = items.adts.get(adt_ref.0 as usize)?.module.0 as usize;
+                let fn_mod = fdecl.module.0 as usize;
+                (adt_mod == fn_mod && fn_mod < num_mods).then_some(fn_mod)
+            } else {
+                None
+            }
+        })
+        .collect();
 
     // Precompute per-module reuse prerequisites ONCE per module (O(|modules|)) instead
     // of repeating BTreeMap<String> lookups for every function in the program.
@@ -1570,15 +1624,20 @@ pub(crate) fn plan_observed_reuse(
     // Map `(module_path, bare_name) -> fidx` for all non-CT top-level functions
     // (including generics so generic-mediated edges `d -> g<X> -> t` preserve SCC
     // ordering; non-generic checks verify `items.fns[idx].generics.is_empty()`),
-    // and `bare_method_name -> Vec<fidx>` for all `impl` methods (including
-    // generic/CT ones so callers fail closed if a generic/inline method's module changed).
+    // canonical `items.fns[i].name -> fidx` (when unique) for exact `resolved_fn_deps`,
+    // and `bare_method_name -> Vec<fidx>` for all `impl`/trait methods.
     let mut all_top_fn_index: HashMap<(&str, &str), usize> = HashMap::with_capacity(n);
     let mut curr_impl_methods_by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut canon_fn_index: HashMap<&str, Option<usize>> = HashMap::with_capacity(n);
     for (i, fdecl) in items.fns.iter().enumerate() {
         let meta = &curr.fn_meta[i];
+        canon_fn_index
+            .entry(fdecl.name.as_str())
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(i));
         if meta.is_top_level && !is_ct_flags[i] {
             all_top_fn_index.insert((meta.module_path, meta.bare_name), i);
-        } else if fdecl.self_ty.is_some() {
+        } else if (!meta.is_top_level && !is_ct_flags[i]) || fdecl.self_ty.is_some() {
             curr_impl_methods_by_name
                 .entry(meta.bare_name)
                 .or_default()
@@ -1586,19 +1645,221 @@ pub(crate) fn plan_observed_reuse(
         }
     }
 
-    // Precompute bare names of any `impl` method whose owning module's transitive
-    // text changed, plus whether any `Drop`/`Abandon` impl body changed. This prevents
-    // untouched-closure callers that do not import an orphan/sibling `impl` module from
-    // bypassing method-level body-effect tracking via `ReuseImmediate(None)`.
-    let mut dirty_impl_method_names: HashSet<&str> = HashSet::new();
+    let caller_can_see_impl = |caller_mod: usize, midx: usize| -> bool {
+        match local_inherent_mod[midx] {
+            None => true,
+            Some(owner_mod) => caller_mod < num_mods && mod_can_see[caller_mod][owner_mod],
+        }
+    };
+
+    // Fail-closed function-level change seeds + backward reachability:
+    // A function `i` is seeded in `reaches_changed_fn` if its own module fails
+    // `non_fn_prereqs_ok` (which already hashes full bodies of all generic/trait/
+    // inline/drop/abandon impls, structs, enums, traits, consts, and imports), or
+    // its own AST/visibility/kind changed, or it uses unmodeled/CT features, or
+    // any touched import/visibility/shadowing prerequisite changed.
+    // Propagating backwards along all static call edges yields the exact conservative
+    // set of functions (including generic/inline/trait-impl methods) that can possibly
+    // observe any edit.
+    let mut reaches_changed_fn = vec![false; n];
+    for (i, fdecl) in items.fns.iter().enumerate() {
+        let meta = &curr.fn_meta[i];
+        let Some(minfo) = mod_info.get(fdecl.module.0 as usize) else {
+            reaches_changed_fn[i] = true;
+            continue;
+        };
+        if minfo.closure_unchanged {
+            continue;
+        }
+        if is_ct_flags[i] || meta.deps.uses_unmodeled_feature {
+            reaches_changed_fn[i] = true;
+            continue;
+        }
+        if !minfo.non_fn_prereqs_ok {
+            reaches_changed_fn[i] = true;
+            continue;
+        }
+        let Some(prev_mod) = minfo.prev_mod else {
+            reaches_changed_fn[i] = true;
+            continue;
+        };
+        let curr_mod = minfo.curr_mod;
+
+        // Check own AST / visibility / kind identity.
+        let own_changed = if fdecl.generics.is_empty() {
+            match prev_fn_recs.get(i).copied().flatten() {
+                Some(prev_fn) => {
+                    prev_fn.deps.uses_unmodeled_feature
+                        || meta.runtime_ast_fp != prev_fn.runtime_ast_fp
+                        || meta.public != prev_fn.public
+                        || meta.is_generic_or_ct_or_inline != prev_fn.is_generic_or_ct_or_inline
+                }
+                None => true,
+            }
+        } else if meta.is_top_level {
+            match (
+                curr_mod.top_fns.get(meta.bare_name),
+                prev_mod.top_fns.get(meta.bare_name),
+            ) {
+                (Some(cfn), Some(pfn)) => {
+                    cfn.runtime_ast_fp != pfn.runtime_ast_fp
+                        || cfn.public != pfn.public
+                        || cfn.is_generic_or_ct_or_inline != pfn.is_generic_or_ct_or_inline
+                }
+                _ => true,
+            }
+        } else {
+            // Generic / trait / inline impl method bodies are hashed in full inside
+            // `non_fn_items_fp`, which matched via `minfo.non_fn_prereqs_ok` above.
+            false
+        };
+        if own_changed {
+            reaches_changed_fn[i] = true;
+            continue;
+        }
+
+        // Shadowing check within own module.
+        if !minfo.sym_diff.is_empty()
+            && meta
+                .deps
+                .unqualified_idents
+                .iter()
+                .any(|id| minfo.sym_diff.contains(id.as_str()))
+        {
+            reaches_changed_fn[i] = true;
+            continue;
+        }
+
+        // Touched imported modules' non-fn exports & comptime status.
+        let mut import_prereq_changed = false;
+        for tgt_mod in &meta.deps.imported_mods_touched {
+            let (Some(cm), Some(pm)) = (curr.modules.get(tgt_mod), prev.modules.get(tgt_mod))
+            else {
+                import_prereq_changed = true;
+                break;
+            };
+            let tgt_closure_unchanged = cm.file_id == pm.file_id
+                && cm.coherence_fp == pm.coherence_fp
+                && curr.module_transitive_text_fps.get(tgt_mod)
+                    == prev.module_transitive_text_fps.get(tgt_mod);
+            if cm.has_duplicate_fn_names
+                || pm.has_duplicate_fn_names
+                || (!tgt_closure_unchanged && (cm.has_comptime || pm.has_comptime))
+                || cm.non_fn_items_fp != pm.non_fn_items_fp
+                || curr.module_transitive_non_fn_fps.get(tgt_mod)
+                    != prev.module_transitive_non_fn_fps.get(tgt_mod)
+            {
+                import_prereq_changed = true;
+                break;
+            }
+        }
+        if import_prereq_changed {
+            reaches_changed_fn[i] = true;
+            continue;
+        }
+
+        // Qualified symbol visibility flips or CT/unresolved targets.
+        let mut read_prereq_changed = false;
+        for (tgt_mod, sym) in &meta.deps.qualified_reads {
+            let (Some(cm), Some(pm)) = (curr.modules.get(tgt_mod), prev.modules.get(tgt_mod))
+            else {
+                read_prereq_changed = true;
+                break;
+            };
+            let prev_pub = pm.pub_fn_names.contains(sym);
+            let curr_pub = cm.pub_fn_names.contains(sym);
+            if prev_pub != curr_pub {
+                read_prereq_changed = true;
+                break;
+            }
+            if curr_pub && !all_top_fn_index.contains_key(&(tgt_mod.as_str(), sym.as_str())) {
+                read_prereq_changed = true;
+                break;
+            }
+        }
+        if !read_prereq_changed {
+            for ident in &meta.deps.unqualified_idents {
+                let curr_local = curr_mod.local_fn_names.contains(ident);
+                let prev_local = prev_mod.local_fn_names.contains(ident);
+                if curr_local != prev_local
+                    || (curr_local
+                        && !all_top_fn_index.contains_key(&(meta.module_path, ident.as_str())))
+                {
+                    read_prereq_changed = true;
+                    break;
+                }
+            }
+        }
+        if read_prereq_changed {
+            reaches_changed_fn[i] = true;
+        }
+    }
+
+    // Backward fixed-point propagation over static call graph.
+    if reaches_changed_fn.iter().any(|&c| c) {
+        loop {
+            let mut changed = false;
+            for (i, meta) in curr.fn_meta.iter().enumerate() {
+                if reaches_changed_fn[i] {
+                    continue;
+                }
+                let caller_mod = items.fns[i].module.0 as usize;
+                let use_exact_deps = prev_fn_recs
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .filter(|pf| pf.edges_complete && pf.runtime_ast_fp == meta.runtime_ast_fp);
+                let hits_changed_callee = if let Some(pf) = use_exact_deps {
+                    pf.resolved_fn_deps.iter().any(|dep| {
+                        canon_fn_index
+                            .get(dep.producer_name.as_str())
+                            .copied()
+                            .flatten()
+                            .is_none_or(|c| reaches_changed_fn[c])
+                    })
+                } else {
+                    meta.deps.qualified_reads.iter().any(|(tgt_mod, sym)| {
+                        all_top_fn_index
+                            .get(&(tgt_mod.as_str(), sym.as_str()))
+                            .is_some_and(|&c| reaches_changed_fn[c])
+                    }) || meta.deps.unqualified_idents.iter().any(|ident| {
+                        all_top_fn_index
+                            .get(&(meta.module_path, ident.as_str()))
+                            .is_some_and(|&c| reaches_changed_fn[c])
+                    }) || meta.deps.method_calls.iter().any(|mname| {
+                        curr_impl_methods_by_name
+                            .get(mname.as_str())
+                            .is_some_and(|cands| {
+                                cands.iter().any(|&c| {
+                                    reaches_changed_fn[c] && caller_can_see_impl(caller_mod, c)
+                                })
+                            })
+                    })
+                };
+                if hits_changed_callee {
+                    reaches_changed_fn[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    // Precompute globally visible dirty `impl` methods (trait impls, Drop/Abandon,
+    // or non-local inherent impls) that actually changed or can transitively reach
+    // a changed function. Strictly local inherent-ADT impl methods (e.g. `app::IntegratedApp::new`)
+    // cannot be called by untouched modules that do not transitively import `app`
+    // and therefore never poison `ReuseImmediate(None)` in untouched stdlib modules.
+    let mut dirty_global_impl_method_names: HashSet<&str> = HashSet::new();
     let mut any_drop_or_abandon_dirty = false;
     for (&mname, midxs) in &curr_impl_methods_by_name {
         for &midx in midxs {
-            let mmeta = &curr.fn_meta[midx];
-            if curr.module_transitive_text_fps.get(mmeta.module_path)
-                != prev.module_transitive_text_fps.get(mmeta.module_path)
-            {
-                dirty_impl_method_names.insert(mname);
+            if reaches_changed_fn[midx] {
+                if local_inherent_mod[midx].is_none() {
+                    dirty_global_impl_method_names.insert(mname);
+                }
                 if matches!(
                     items.fns[midx].role,
                     FnRoleSpec::Drop(_) | FnRoleSpec::Abandon(_)
@@ -1610,7 +1871,7 @@ pub(crate) fn plan_observed_reuse(
     }
 
     let mut fn_touches_dirty_impl = vec![any_drop_or_abandon_dirty; n];
-    if !any_drop_or_abandon_dirty && !dirty_impl_method_names.is_empty() {
+    if !any_drop_or_abandon_dirty && !dirty_global_impl_method_names.is_empty() {
         for (i, meta) in curr.fn_meta.iter().enumerate() {
             if !is_ct_flags[i]
                 && (meta.deps.uses_unmodeled_feature
@@ -1618,7 +1879,7 @@ pub(crate) fn plan_observed_reuse(
                         .deps
                         .method_calls
                         .iter()
-                        .any(|m| dirty_impl_method_names.contains(m.as_str())))
+                        .any(|m| dirty_global_impl_method_names.contains(m.as_str())))
             {
                 fn_touches_dirty_impl[i] = true;
             }
@@ -1633,6 +1894,7 @@ pub(crate) fn plan_observed_reuse(
                 if is_ct_flags[i] || fn_touches_dirty_impl[i] {
                     continue;
                 }
+                let caller_mod = items.fns[i].module.0 as usize;
                 let hits_dirty_callee = meta.deps.qualified_reads.iter().any(|(tgt_mod, sym)| {
                     all_top_fn_index
                         .get(&(tgt_mod.as_str(), sym.as_str()))
@@ -1644,7 +1906,11 @@ pub(crate) fn plan_observed_reuse(
                 }) || meta.deps.method_calls.iter().any(|mname| {
                     curr_impl_methods_by_name
                         .get(mname.as_str())
-                        .is_some_and(|cands| cands.iter().any(|&c| fn_touches_dirty_impl[c]))
+                        .is_some_and(|cands| {
+                            cands.iter().any(|&c| {
+                                fn_touches_dirty_impl[c] && caller_can_see_impl(caller_mod, c)
+                            })
+                        })
                 });
                 if hits_dirty_callee {
                     fn_touches_dirty_impl[i] = true;
@@ -1674,11 +1940,11 @@ pub(crate) fn plan_observed_reuse(
         };
 
         if !fdecl.generics.is_empty() {
-            // Uninstantiated generic functions in changed/affected modules (or calling
-            // modified `impl` methods) must still be typechecked so errors in uncalled
-            // generics are never silently skipped, while untouched modules' generics stay
-            // lazy for Phase C on-demand recovery.
-            if !minfo.closure_unchanged || blocked_by_dirty_impl {
+            // Uninstantiated generic functions whose own AST/non-fn context changed or
+            // that can transitively reach a changed function/impl method must still be
+            // typechecked so errors in uncalled generics are never silently skipped,
+            // while unaffected generics stay lazy for Phase C on-demand recovery.
+            if reaches_changed_fn[i] || blocked_by_dirty_impl {
                 dirty_generic_fns.push(i);
             }
             continue;
@@ -1797,15 +2063,12 @@ pub(crate) fn plan_observed_reuse(
             };
             if cfn.is_generic_or_ct_or_inline || pfn.is_generic_or_ct_or_inline {
                 // Generic, `#[inline]`, or CT callees expand into the caller and may
-                // transitively call private/imported helpers in `tgt_mod`'s closure.
-                let gen_touches_impl = all_top_fn_index
+                // transitively call private/imported helpers. Fail closed unless the
+                // callee is tracked and provably cannot reach any changed function.
+                let callee_affected = all_top_fn_index
                     .get(&(tgt_mod.as_str(), sym.as_str()))
-                    .is_some_and(|&g| fn_touches_dirty_impl[g]);
-                if cfn.runtime_ast_fp != pfn.runtime_ast_fp
-                    || gen_touches_impl
-                    || curr.module_transitive_text_fps.get(tgt_mod)
-                        != prev.module_transitive_text_fps.get(tgt_mod)
-                {
+                    .is_none_or(|&g| reaches_changed_fn[g] || fn_touches_dirty_impl[g]);
+                if cfn.runtime_ast_fp != pfn.runtime_ast_fp || callee_affected {
                     must_be_dirty = true;
                     break;
                 }
@@ -1842,14 +2105,10 @@ pub(crate) fn plan_observed_reuse(
                 break;
             };
             if cfn.is_generic_or_ct_or_inline || pfn.is_generic_or_ct_or_inline {
-                let gen_touches_impl = all_top_fn_index
+                let callee_affected = all_top_fn_index
                     .get(&(meta.module_path, ident.as_str()))
-                    .is_some_and(|&g| fn_touches_dirty_impl[g]);
-                if cfn.runtime_ast_fp != pfn.runtime_ast_fp
-                    || gen_touches_impl
-                    || curr.module_transitive_text_fps.get(meta.module_path)
-                        != prev.module_transitive_text_fps.get(meta.module_path)
-                {
+                    .is_none_or(|&g| reaches_changed_fn[g] || fn_touches_dirty_impl[g]);
+                if cfn.runtime_ast_fp != pfn.runtime_ast_fp || callee_affected {
                     must_be_dirty = true;
                     break;
                 }
@@ -1873,14 +2132,24 @@ pub(crate) fn plan_observed_reuse(
             continue;
         }
 
-        // 4) Method / member reads matching `impl` methods (tracks concrete inherent &
-        //    trait `impl` method bodies for early cutoff and fails closed on generic/inline methods).
-        for mname in &meta.deps.method_calls {
-            let Some(cands) = curr_impl_methods_by_name.get(mname.as_str()) else {
-                continue;
-            };
-            for &midx in cands {
-                if midx == i {
+        // 4) Method / member reads matching `impl` methods:
+        //    When `prev_fn.edges_complete` is true (verified exact Body IR call edges
+        //    with unchanged AST, imports, non-fn items, and coherence), watch ONLY
+        //    the exact resolved impl producers so unrelated same-name methods (e.g.
+        //    `Rect::new` vs `IntegratedApp::new`) never cross-contaminate. Otherwise
+        //    fall back to visibility-scoped bare-name matching.
+        let caller_mod = fdecl.module.0 as usize;
+        if prev_fn.edges_complete {
+            for dep in &prev_fn.resolved_fn_deps {
+                let Some(midx) = canon_fn_index
+                    .get(dep.producer_name.as_str())
+                    .copied()
+                    .flatten()
+                else {
+                    must_be_dirty = true;
+                    break;
+                };
+                if midx == i || curr.fn_meta[midx].is_top_level {
                     continue;
                 }
                 let mdecl = &items.fns[midx];
@@ -1889,10 +2158,7 @@ pub(crate) fn plan_observed_reuse(
                     || is_ct_flags[midx]
                     || mmeta.is_generic_or_ct_or_inline
                 {
-                    if fn_touches_dirty_impl[midx]
-                        || curr.module_transitive_text_fps.get(mmeta.module_path)
-                            != prev.module_transitive_text_fps.get(mmeta.module_path)
-                    {
+                    if reaches_changed_fn[midx] || fn_touches_dirty_impl[midx] {
                         must_be_dirty = true;
                         break;
                     }
@@ -1900,8 +2166,32 @@ pub(crate) fn plan_observed_reuse(
                     watched_producers.push(midx);
                 }
             }
-            if must_be_dirty {
-                break;
+        } else {
+            for mname in &meta.deps.method_calls {
+                let Some(cands) = curr_impl_methods_by_name.get(mname.as_str()) else {
+                    continue;
+                };
+                for &midx in cands {
+                    if midx == i || !caller_can_see_impl(caller_mod, midx) {
+                        continue;
+                    }
+                    let mdecl = &items.fns[midx];
+                    let mmeta = &curr.fn_meta[midx];
+                    if !mdecl.generics.is_empty()
+                        || is_ct_flags[midx]
+                        || mmeta.is_generic_or_ct_or_inline
+                    {
+                        if reaches_changed_fn[midx] || fn_touches_dirty_impl[midx] {
+                            must_be_dirty = true;
+                            break;
+                        }
+                    } else {
+                        watched_producers.push(midx);
+                    }
+                }
+                if must_be_dirty {
+                    break;
+                }
             }
         }
         if must_be_dirty {
