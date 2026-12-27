@@ -96,6 +96,7 @@ struct CachedModuleExportFp {
     export_fp: Fingerprint,
     decl_fp: Fingerprint,
     has_comptime: bool,
+    priv_callees: std::sync::Arc<ModulePrivateCallees>,
 }
 
 /// Session-scoped accelerator caching per-module `(export_fp, decl_fp, has_comptime)`
@@ -175,7 +176,7 @@ pub fn compute_module_dep_records_cached(
 ) {
     let n = modules.len();
     let suspend_summaries = compute_program_suspend_summaries(modules);
-    let mut priv_callees: Vec<Option<ModulePrivateCallees>> = Vec::with_capacity(n);
+    let mut priv_callees: Vec<Option<std::sync::Arc<ModulePrivateCallees>>> = Vec::with_capacity(n);
     let mut export_fps = Vec::with_capacity(n);
     let mut decl_export_fps = Vec::with_capacity(n);
     let mut has_comptimes = Vec::with_capacity(n);
@@ -194,27 +195,25 @@ pub fn compute_module_dep_records_cached(
                             .is_some_and(|a| std::sync::Arc::ptr_eq(&a, arc))
                         && e.susp == suspend_summaries[i]
                 })
-                .map(|e| (e.export_fp, e.decl_fp, e.has_comptime))
+                .map(|e| {
+                    (
+                        e.export_fp,
+                        e.decl_fp,
+                        e.has_comptime,
+                        std::sync::Arc::clone(&e.priv_callees),
+                    )
+                })
         } else {
             None
         };
 
-        if let Some((exp_fp, decl_fp, has_ct)) = cached_hit {
+        if let Some((exp_fp, decl_fp, has_ct, pcal)) = cached_hit {
             export_fps.push(exp_fp);
             decl_export_fps.push(decl_fp);
             has_comptimes.push(has_ct);
-            let mod_has_impl = m
-                .ast
-                .items
-                .iter()
-                .any(|item| matches!(item.kind, ast::ItemKind::Impl(_)));
-            if mod_has_impl {
-                priv_callees.push(Some(ModulePrivateCallees::build(m.ast, src)));
-            } else {
-                priv_callees.push(None);
-            }
+            priv_callees.push(Some(pcal));
         } else {
-            let pcal = ModulePrivateCallees::build(m.ast, src);
+            let pcal = std::sync::Arc::new(ModulePrivateCallees::build(m.ast, src));
             let (exp_fp, decl_fp) =
                 module_export_and_decl_fps(&m.path, m.ast, src, &suspend_summaries[i], &pcal);
             let has_ct = module_has_comptime(m.ast);
@@ -235,6 +234,7 @@ pub fn compute_module_dep_records_cached(
                         export_fp: exp_fp,
                         decl_fp,
                         has_comptime: has_ct,
+                        priv_callees: std::sync::Arc::clone(&pcal),
                     },
                 );
             }
