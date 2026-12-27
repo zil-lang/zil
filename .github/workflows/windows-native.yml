@@ -14,12 +14,15 @@ on:
       - 'crates/zil-backend-llvm/**'
       - 'crates/zil-driver/**'
       - 'crates/zil-cli/**'
+      - 'crates/zil-ide/**'
       - 'crates/zil-llvm-api/**'
       - 'lib/std/**'
       - 'examples/everyday-apps/**'
       - 'tools/llvm/**'
       - 'tools/release/**'
       - 'tools/ci/run_alpha_profile_suites.py'
+      - 'tools/ci/run_lsp_product_gate.py'
+      - 'tools/ci/test_run_lsp_product_gate.py'
       - '.github/workflows/windows-native.yml'
       - '.github/workflows/windows-alpha-release.yml'
   pull_request:
@@ -35,12 +38,15 @@ on:
       - 'crates/zil-backend-llvm/**'
       - 'crates/zil-driver/**'
       - 'crates/zil-cli/**'
+      - 'crates/zil-ide/**'
       - 'crates/zil-llvm-api/**'
       - 'lib/std/**'
       - 'examples/everyday-apps/**'
       - 'tools/llvm/**'
       - 'tools/release/**'
       - 'tools/ci/run_alpha_profile_suites.py'
+      - 'tools/ci/run_lsp_product_gate.py'
+      - 'tools/ci/test_run_lsp_product_gate.py'
       - '.github/workflows/windows-native.yml'
       - '.github/workflows/windows-alpha-release.yml'
 permissions:
@@ -107,7 +113,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           "CARGO_TARGET_DIR=$env:RUNNER_TEMP\target-win64" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          rustup toolchain install 1.100.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal --component clippy
           rustc -vV
           & $env:ZIL_CLANG --version
       - name: Build native zil.exe with default LLVM C-API backend
@@ -129,6 +135,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           python -m unittest discover -s tools/release -p 'test_*.py' -v
           python -m unittest tools/ci/test_alpha_acceptance_summary.py -v
+          python -m unittest tools/ci/test_run_lsp_product_gate.py -v
       - name: Run dual-backend (Clang + LLVM-C.dll) LLVM API, backend, driver, ABI, concurrency/async, stdlib, CLI, and 8 everyday apps
         shell: pwsh
         run: |
@@ -220,3 +227,13 @@ jobs:
           "@ | Set-Content -Path (Join-Path $proj "src\main.zil") -Encoding utf8
           & $zil lock $proj
           & $zil test $proj
+      - name: Verify Windows zil-lsp.exe (Clippy, LSP tests, and real-process stdio product gate)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo clippy --locked -p zil-ide --features lsp --all-targets -- -D warnings
+          cargo test --locked -p zil-ide --features lsp --no-fail-fast
+          cargo build --locked -p zil-ide --features lsp --bin zil-lsp
+          python tools/ci/run_lsp_product_gate.py --repo . --lsp-bin "$env:CARGO_TARGET_DIR\debug\zil-lsp.exe" --out "$env:RUNNER_TEMP\lsp-product-gate.json"
+

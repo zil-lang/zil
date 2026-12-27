@@ -127,6 +127,19 @@ jobs:
         run: |
           set -euo pipefail
           ZIL_TEST_REPORT_DIR="$RUNNER_TEMP/native-evidence/workspace" cargo test --locked --workspace --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/receipts/workspace.log"
+      - name: Explicit LSP clippy, tests, and real-process product gate
+        id: lsp
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --locked -p zil-ide --features lsp --all-targets -- -D warnings 2>&1 | tee "$RUNNER_TEMP/receipts/lsp-clippy.log"
+          cargo test --locked -p zil-ide --features lsp --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/receipts/lsp-tests.log"
+          cargo build --locked -p zil-ide --features lsp --bin zil-lsp
+          python3 tools/ci/run_lsp_product_gate.py \
+            --repo . \
+            --lsp-bin "$CARGO_TARGET_DIR/debug/zil-lsp" \
+            --out "$RUNNER_TEMP/receipts/lsp-product-gate.json" 2>&1 | tee "$RUNNER_TEMP/receipts/lsp-product-gate.log"
       - name: Language tour runnable examples
         id: doc_examples
         if: ${{ !cancelled() }}
@@ -152,6 +165,7 @@ jobs:
           python3 tools/ci/test_evidence_transport.py
           python3 tools/ci/test_compact_results.py
           python3 tools/ci/test_alpha_acceptance_summary.py
+          python3 tools/ci/test_run_lsp_product_gate.py
       - name: Summarize test results
         if: ${{ always() }}
         shell: bash
@@ -159,6 +173,7 @@ jobs:
           OUTCOME_FMT: ${{ steps.fmt.outcome }}
           OUTCOME_WORKSPACE: ${{ steps.workspace_tests.outcome }}
           OUTCOME_CLIPPY: ${{ steps.clippy.outcome }}
+          OUTCOME_LSP: ${{ steps.lsp.outcome }}
           OUTCOME_TEXT: ${{ steps.text.outcome }}
           OUTCOME_CI_TEST: ${{ steps.ci_test.outcome }}
         run: |
@@ -173,6 +188,7 @@ jobs:
           name: zil-main-${{ github.run_id }}-${{ github.run_attempt }}-workspace-summary
           path: |
             ${{ runner.temp }}/receipts/compact-results.json
+            ${{ runner.temp }}/receipts/lsp-product-gate.json
             ${{ runner.temp }}/receipts/commit.txt
             ${{ runner.temp }}/receipts/source-tree.txt
             ${{ runner.temp }}/receipts/toolchain.txt
