@@ -2545,38 +2545,18 @@ impl CompilationSession {
                     check_fidelity_with_modules(&cand_mod, &cand_smap, &ast_pairs).is_ok();
                 if fidelity_ok {
                     if let Some(m) = meta.as_deref_mut()
-                        && m.on_snapshot.is_some()
-                        && cand_scope_matches
-                        && let Some(ref idx) = cand_sem_idx
+                        && let Err(abort) = maybe_publish_fast_path_a_early_cold(
+                            m,
+                            cand_scope_matches,
+                            &cand_sem_idx,
+                            &options.cancellation,
+                            consistency_check,
+                        )
                     {
-                        if options.cancellation.is_cancelled() {
-                            return stop_cancelled(report, Phase::Verify, start);
-                        }
-                        let early_obs = if let Some(check_consistent) = consistency_check {
-                            match check_consistent() {
-                                Ok(obs) => obs,
-                                Err(err) => {
-                                    return stop_input_consistency(
-                                        report,
-                                        Phase::Verify,
-                                        start,
-                                        err,
-                                    );
-                                }
-                            }
-                        } else {
-                            Arc::new(RecordedObservations::default())
-                        };
-                        if options.cancellation.is_cancelled() {
-                            return stop_cancelled(report, Phase::Verify, start);
-                        }
-                        m.publish_early_typed(Arc::clone(idx), early_obs);
+                        return stop_early_publish_abort(report, Phase::Verify, start, abort);
                     }
                     if options.cancellation.is_cancelled() {
                         return stop_cancelled(report, Phase::Verify, start);
-                    }
-                    if let Some(m) = meta.as_deref_mut() {
-                        m.set_phase(ActiveVerifyPhase::Layer1Verify);
                     }
                     report.verification_attempts += 1;
                     match check_module_shared_with_cancel(
@@ -2827,41 +2807,6 @@ impl CompilationSession {
                 };
             let mut used_incremental = false;
             let mut captured_idx: Option<Arc<zil_typeck::semantic_index::SemanticIndex>> = None;
-            let record_partial_capture = |meta: &mut Option<&mut DiagnosisMeta<'_, '_>>,
-                                          captured: &mut Option<
-                Arc<zil_typeck::semantic_index::SemanticIndex>,
-            >| {
-                if let Some(m) = meta.as_deref_mut()
-                    && let Some(idx) = captured.take()
-                {
-                    m.frontend_stats.tolerant_fn_infer_runs += idx.tolerant_inferred_fns;
-                    m.frontend_stats.index_builds += 1;
-                    m.frontend_stats.index_reused_fns += idx.reused_fn_fragments;
-                    m.frontend_stats.index_rebuilt_fns += idx.rebuilt_fn_fragments;
-                    m.captured_semantic_index = Some(idx);
-                }
-            };
-            let try_early_publish =
-                |meta: &mut Option<&mut DiagnosisMeta<'_, '_>>,
-                 idx: Arc<zil_typeck::semantic_index::SemanticIndex>| {
-                    if options.cancellation.is_cancelled() {
-                        return;
-                    }
-                    let early_obs = if let Some(check_consistent) = consistency_check {
-                        match check_consistent() {
-                            Ok(obs) => obs,
-                            Err(_) => return,
-                        }
-                    } else {
-                        Arc::new(RecordedObservations::default())
-                    };
-                    if options.cancellation.is_cancelled() {
-                        return;
-                    }
-                    if let Some(m) = meta.as_deref_mut() {
-                        m.publish_early_typed(idx, early_obs);
-                    }
-                };
             let mut lowered = if let Some((
                 ref base_recs,
                 ref base_mod,
@@ -2883,36 +2828,25 @@ impl CompilationSession {
                     // E7.9: bind `prev_index` strictly to the exact verified compilation
                     // baseline selected above (never an unrelated fast/partial query index).
                     let mut exact_incremental_error = false;
-                    let has_hook = meta.as_deref().is_some_and(|m| m.on_snapshot.is_some());
-                    let inc_res = {
-                        let mut early_hook =
-                            |idx: Arc<zil_typeck::semantic_index::SemanticIndex>| {
-                                try_early_publish(&mut meta, idx);
-                            };
-                        let capture =
-                            (!sem_inputs.is_empty()).then(|| zil_typeck::SemanticCaptureInput {
-                                modules: &sem_inputs,
-                                prev_index: base_sem_index.as_deref(),
-                                out: &mut captured_idx,
-                                exact_incremental_error: Some(&mut exact_incremental_error),
-                                on_early_index: has_hook
-                                    .then_some(&mut early_hook as &mut dyn FnMut(_)),
-                            });
-                        zil_typeck::lower_program_with_semantic_capture(
-                            &mod_inputs,
-                            typeck_limits,
-                            Some(&mut ct),
-                            Some(zil_typeck::IncrementalBaseline {
-                                prev_module: base_mod,
-                                prev_source_map: base_smap,
-                                prev_cert: Some(base_cert.as_ref()),
-                                reusable_modules: &reusable,
-                            }),
-                            obs_ctx,
-                            Some(&options.cancellation),
-                            capture,
-                        )
-                    };
+                    let inc_res = lower_program_for_session(
+                        &mod_inputs,
+                        typeck_limits,
+                        Some(&mut ct),
+                        Some(zil_typeck::IncrementalBaseline {
+                            prev_module: base_mod,
+                            prev_source_map: base_smap,
+                            prev_cert: Some(base_cert.as_ref()),
+                            reusable_modules: &reusable,
+                        }),
+                        obs_ctx,
+                        &options.cancellation,
+                        &sem_inputs,
+                        base_sem_index.as_deref(),
+                        &mut captured_idx,
+                        Some(&mut exact_incremental_error),
+                        &mut meta,
+                        consistency_check,
+                    );
                     match inc_res {
                         Ok(l) => {
                             used_incremental = l.reused_fns > 0;
@@ -2926,19 +2860,26 @@ impl CompilationSession {
                                     | ResultCategory::ResourceLimit
                                     | ResultCategory::InfraError
                             ) {
-                                report.phase = Phase::Types;
-                                report.status = cat;
-                                report.diagnostics = diags;
-                                report.seconds = start.elapsed().as_secs_f64();
-                                return FrontendResult::Stopped(report);
+                                return stop_types_error_cold(
+                                    report,
+                                    cat,
+                                    diags,
+                                    start,
+                                    &mut meta,
+                                    &mut captured_idx,
+                                    false,
+                                );
                             }
                             if exact_incremental_error {
-                                record_partial_capture(&mut meta, &mut captured_idx);
-                                report.phase = Phase::Types;
-                                report.status = cat;
-                                report.diagnostics = diags;
-                                report.seconds = start.elapsed().as_secs_f64();
-                                return FrontendResult::Stopped(report);
+                                return stop_types_error_cold(
+                                    report,
+                                    cat,
+                                    diags,
+                                    start,
+                                    &mut meta,
+                                    &mut captured_idx,
+                                    true,
+                                );
                             }
                             // Fail-closed: run a fresh lowering for exact diagnostics.
                             // Only treat this as an incremental candidate rejection (and purge
@@ -2952,32 +2893,20 @@ impl CompilationSession {
                                 prev: None,
                                 suspend_summaries: curr_suspend_summaries.as_ref(),
                             });
-                            let fresh_res = {
-                                let mut early_hook =
-                                    |idx: Arc<zil_typeck::semantic_index::SemanticIndex>| {
-                                        try_early_publish(&mut meta, idx);
-                                    };
-                                let fresh_capture = (!sem_inputs.is_empty()).then(|| {
-                                    zil_typeck::SemanticCaptureInput {
-                                        modules: &sem_inputs,
-                                        prev_index: None,
-                                        out: &mut captured_idx,
-                                        exact_incremental_error: None,
-                                        on_early_index: has_hook
-                                            .then_some(&mut early_hook as &mut dyn FnMut(_)),
-                                    }
-                                });
-                                zil_typeck::lower_program_with_semantic_capture(
-                                    &mod_inputs,
-                                    typeck_limits,
-                                    Some(&mut ct),
-                                    None,
-                                    fresh_obs_ctx,
-                                    Some(&options.cancellation),
-                                    fresh_capture,
-                                )
-                            };
-                            match fresh_res {
+                            match lower_program_for_session(
+                                &mod_inputs,
+                                typeck_limits,
+                                Some(&mut ct),
+                                None,
+                                fresh_obs_ctx,
+                                &options.cancellation,
+                                &sem_inputs,
+                                None,
+                                &mut captured_idx,
+                                None,
+                                &mut meta,
+                                consistency_check,
+                            ) {
                                 Ok(l) => {
                                     report.candidate_rejections += 1;
                                     report.full_fallback_rebuilds += 1;
@@ -2993,19 +2922,15 @@ impl CompilationSession {
                                 }
                                 Err(diags) => {
                                     let fcat = highest_category(&diags);
-                                    if !matches!(
+                                    return stop_types_error_cold(
+                                        report,
                                         fcat,
-                                        ResultCategory::Cancelled
-                                            | ResultCategory::ResourceLimit
-                                            | ResultCategory::InfraError
-                                    ) {
-                                        record_partial_capture(&mut meta, &mut captured_idx);
-                                    }
-                                    report.phase = Phase::Types;
-                                    report.status = fcat;
-                                    report.diagnostics = diags;
-                                    report.seconds = start.elapsed().as_secs_f64();
-                                    return FrontendResult::Stopped(report);
+                                        diags,
+                                        start,
+                                        &mut meta,
+                                        &mut captured_idx,
+                                        true,
+                                    );
                                 }
                             }
                         }
@@ -3018,48 +2943,32 @@ impl CompilationSession {
                         prev: None,
                         suspend_summaries: curr_suspend_summaries.as_ref(),
                     });
-                    let has_hook = meta.as_deref().is_some_and(|m| m.on_snapshot.is_some());
-                    let fresh_res = {
-                        let mut early_hook =
-                            |idx: Arc<zil_typeck::semantic_index::SemanticIndex>| {
-                                try_early_publish(&mut meta, idx);
-                            };
-                        let capture =
-                            (!sem_inputs.is_empty()).then(|| zil_typeck::SemanticCaptureInput {
-                                modules: &sem_inputs,
-                                prev_index: None,
-                                out: &mut captured_idx,
-                                exact_incremental_error: None,
-                                on_early_index: has_hook
-                                    .then_some(&mut early_hook as &mut dyn FnMut(_)),
-                            });
-                        zil_typeck::lower_program_with_semantic_capture(
-                            &mod_inputs,
-                            typeck_limits,
-                            Some(&mut ct),
-                            None,
-                            fresh_obs_ctx,
-                            Some(&options.cancellation),
-                            capture,
-                        )
-                    };
-                    match fresh_res {
+                    match lower_program_for_session(
+                        &mod_inputs,
+                        typeck_limits,
+                        Some(&mut ct),
+                        None,
+                        fresh_obs_ctx,
+                        &options.cancellation,
+                        &sem_inputs,
+                        None,
+                        &mut captured_idx,
+                        None,
+                        &mut meta,
+                        consistency_check,
+                    ) {
                         Ok(l) => l,
                         Err(diags) => {
                             let fcat = highest_category(&diags);
-                            if !matches!(
+                            return stop_types_error_cold(
+                                report,
                                 fcat,
-                                ResultCategory::Cancelled
-                                    | ResultCategory::ResourceLimit
-                                    | ResultCategory::InfraError
-                            ) {
-                                record_partial_capture(&mut meta, &mut captured_idx);
-                            }
-                            report.phase = Phase::Types;
-                            report.status = fcat;
-                            report.diagnostics = diags;
-                            report.seconds = start.elapsed().as_secs_f64();
-                            return FrontendResult::Stopped(report);
+                                diags,
+                                start,
+                                &mut meta,
+                                &mut captured_idx,
+                                true,
+                            );
                         }
                     }
                 }
@@ -3071,47 +2980,32 @@ impl CompilationSession {
                     prev: None,
                     suspend_summaries: curr_suspend_summaries.as_ref(),
                 });
-                let has_hook = meta.as_deref().is_some_and(|m| m.on_snapshot.is_some());
-                let fresh_res = {
-                    let mut early_hook = |idx: Arc<zil_typeck::semantic_index::SemanticIndex>| {
-                        try_early_publish(&mut meta, idx);
-                    };
-                    let capture =
-                        (!sem_inputs.is_empty()).then(|| zil_typeck::SemanticCaptureInput {
-                            modules: &sem_inputs,
-                            prev_index: None,
-                            out: &mut captured_idx,
-                            exact_incremental_error: None,
-                            on_early_index: has_hook
-                                .then_some(&mut early_hook as &mut dyn FnMut(_)),
-                        });
-                    zil_typeck::lower_program_with_semantic_capture(
-                        &mod_inputs,
-                        typeck_limits,
-                        Some(&mut ct),
-                        None,
-                        fresh_obs_ctx,
-                        Some(&options.cancellation),
-                        capture,
-                    )
-                };
-                match fresh_res {
+                match lower_program_for_session(
+                    &mod_inputs,
+                    typeck_limits,
+                    Some(&mut ct),
+                    None,
+                    fresh_obs_ctx,
+                    &options.cancellation,
+                    &sem_inputs,
+                    None,
+                    &mut captured_idx,
+                    None,
+                    &mut meta,
+                    consistency_check,
+                ) {
                     Ok(l) => l,
                     Err(diags) => {
                         let fcat = highest_category(&diags);
-                        if !matches!(
+                        return stop_types_error_cold(
+                            report,
                             fcat,
-                            ResultCategory::Cancelled
-                                | ResultCategory::ResourceLimit
-                                | ResultCategory::InfraError
-                        ) {
-                            record_partial_capture(&mut meta, &mut captured_idx);
-                        }
-                        report.phase = Phase::Types;
-                        report.status = fcat;
-                        report.diagnostics = diags;
-                        report.seconds = start.elapsed().as_secs_f64();
-                        return FrontendResult::Stopped(report);
+                            diags,
+                            start,
+                            &mut meta,
+                            &mut captured_idx,
+                            true,
+                        );
                     }
                 }
             };
@@ -3224,27 +3118,13 @@ impl CompilationSession {
             }
 
             if let Some(m) = meta.as_deref_mut()
-                && m.on_snapshot.is_some()
-                && m.early_published_fp.is_none()
-                && let Some(idx) = m.captured_semantic_index.clone()
+                && let Err(abort) = maybe_publish_post_typeck_early_cold(
+                    m,
+                    &options.cancellation,
+                    consistency_check,
+                )
             {
-                if options.cancellation.is_cancelled() {
-                    return stop_cancelled(report, Phase::Types, start);
-                }
-                let early_obs = if let Some(check_consistent) = consistency_check {
-                    match check_consistent() {
-                        Ok(obs) => obs,
-                        Err(err) => {
-                            return stop_input_consistency(report, Phase::Types, start, err);
-                        }
-                    }
-                } else {
-                    Arc::new(RecordedObservations::default())
-                };
-                if options.cancellation.is_cancelled() {
-                    return stop_cancelled(report, Phase::Types, start);
-                }
-                m.publish_early_typed(idx, early_obs);
+                return stop_early_publish_abort(report, Phase::Types, start, abort);
             }
 
             // Fast-Path C: reuse pre-remapped candidate certificates from `lowered.reused_certs`
@@ -4211,6 +4091,8 @@ pub(crate) fn classify_check_error(error: &zil_check::CheckError) -> (ResultCate
     }
 }
 
+#[cold]
+#[inline(never)]
 fn stop_cancelled(mut report: CompileReport, phase: Phase, start: Instant) -> FrontendResult {
     report.phase = phase;
     report.status = ResultCategory::Cancelled;
@@ -4225,6 +4107,8 @@ fn stop_cancelled(mut report: CompileReport, phase: Phase, start: Instant) -> Fr
     FrontendResult::Stopped(report)
 }
 
+#[cold]
+#[inline(never)]
 fn stop_input_consistency(
     mut report: CompileReport,
     phase: Phase,
@@ -4339,12 +4223,16 @@ struct DiagnosisMeta<'h, 'f> {
 }
 
 impl DiagnosisMeta<'_, '_> {
+    #[cold]
+    #[inline(never)]
     fn set_phase(&self, phase: ActiveVerifyPhase) {
         if let Some(tracker) = &self.phase_tracker {
             tracker.set(phase);
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn publish_early_typed(
         &mut self,
         index: Arc<zil_typeck::semantic_index::SemanticIndex>,
@@ -4376,6 +4264,246 @@ impl DiagnosisMeta<'_, '_> {
             hook(snap);
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn record_partial_capture_cold(
+    meta: &mut DiagnosisMeta<'_, '_>,
+    captured: &mut Option<Arc<zil_typeck::semantic_index::SemanticIndex>>,
+) {
+    if let Some(idx) = captured.take() {
+        meta.frontend_stats.tolerant_fn_infer_runs += idx.tolerant_inferred_fns;
+        meta.frontend_stats.index_builds += 1;
+        meta.frontend_stats.index_reused_fns += idx.reused_fn_fragments;
+        meta.frontend_stats.index_rebuilt_fns += idx.rebuilt_fn_fragments;
+        meta.captured_semantic_index = Some(idx);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn try_early_publish_cold(
+    meta: &mut Option<&mut DiagnosisMeta<'_, '_>>,
+    idx: Arc<zil_typeck::semantic_index::SemanticIndex>,
+    cancel: &CancellationToken,
+    consistency_check: Option<
+        &dyn Fn() -> Result<Arc<RecordedObservations>, InputConsistencyError>,
+    >,
+) {
+    if cancel.is_cancelled() {
+        return;
+    }
+    let early_obs = if let Some(check_consistent) = consistency_check {
+        match check_consistent() {
+            Ok(obs) => obs,
+            Err(_) => return,
+        }
+    } else {
+        Arc::new(RecordedObservations::default())
+    };
+    if cancel.is_cancelled() {
+        return;
+    }
+    if let Some(m) = meta.as_deref_mut() {
+        m.publish_early_typed(idx, early_obs);
+    }
+}
+
+enum EarlyPublishAbort {
+    Cancelled,
+    InputConsistency(InputConsistencyError),
+}
+
+#[cold]
+#[inline(never)]
+fn maybe_publish_fast_path_a_early_cold(
+    meta: &mut DiagnosisMeta<'_, '_>,
+    cand_scope_matches: bool,
+    cand_sem_idx: &Option<Arc<zil_typeck::semantic_index::SemanticIndex>>,
+    cancel: &CancellationToken,
+    consistency_check: Option<
+        &dyn Fn() -> Result<Arc<RecordedObservations>, InputConsistencyError>,
+    >,
+) -> Result<(), EarlyPublishAbort> {
+    if meta.on_snapshot.is_some()
+        && cand_scope_matches
+        && let Some(idx) = cand_sem_idx.as_ref()
+    {
+        if cancel.is_cancelled() {
+            return Err(EarlyPublishAbort::Cancelled);
+        }
+        let early_obs = if let Some(check_consistent) = consistency_check {
+            check_consistent().map_err(EarlyPublishAbort::InputConsistency)?
+        } else {
+            Arc::new(RecordedObservations::default())
+        };
+        if cancel.is_cancelled() {
+            return Err(EarlyPublishAbort::Cancelled);
+        }
+        meta.publish_early_typed(Arc::clone(idx), early_obs);
+    }
+    meta.set_phase(ActiveVerifyPhase::Layer1Verify);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn maybe_publish_post_typeck_early_cold(
+    meta: &mut DiagnosisMeta<'_, '_>,
+    cancel: &CancellationToken,
+    consistency_check: Option<
+        &dyn Fn() -> Result<Arc<RecordedObservations>, InputConsistencyError>,
+    >,
+) -> Result<(), EarlyPublishAbort> {
+    if meta.on_snapshot.is_none() || meta.early_published_fp.is_some() {
+        return Ok(());
+    }
+    let Some(idx) = meta.captured_semantic_index.clone() else {
+        return Ok(());
+    };
+    if cancel.is_cancelled() {
+        return Err(EarlyPublishAbort::Cancelled);
+    }
+    let early_obs = if let Some(check_consistent) = consistency_check {
+        check_consistent().map_err(EarlyPublishAbort::InputConsistency)?
+    } else {
+        Arc::new(RecordedObservations::default())
+    };
+    if cancel.is_cancelled() {
+        return Err(EarlyPublishAbort::Cancelled);
+    }
+    meta.publish_early_typed(idx, early_obs);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn stop_early_publish_abort(
+    report: CompileReport,
+    phase: Phase,
+    start: Instant,
+    abort: EarlyPublishAbort,
+) -> FrontendResult {
+    match abort {
+        EarlyPublishAbort::Cancelled => stop_cancelled(report, phase, start),
+        EarlyPublishAbort::InputConsistency(err) => {
+            stop_input_consistency(report, phase, start, err)
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn stop_types_error_cold(
+    mut report: CompileReport,
+    cat: ResultCategory,
+    diags: Vec<Diagnostic>,
+    start: Instant,
+    meta: &mut Option<&mut DiagnosisMeta<'_, '_>>,
+    captured: &mut Option<Arc<zil_typeck::semantic_index::SemanticIndex>>,
+    record_partial: bool,
+) -> FrontendResult {
+    if record_partial
+        && !matches!(
+            cat,
+            ResultCategory::Cancelled | ResultCategory::ResourceLimit | ResultCategory::InfraError
+        )
+        && let Some(m) = meta.as_deref_mut()
+    {
+        record_partial_capture_cold(m, captured);
+    }
+    report.phase = Phase::Types;
+    report.status = cat;
+    report.diagnostics = diags;
+    report.seconds = start.elapsed().as_secs_f64();
+    FrontendResult::Stopped(report)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn lower_program_for_session<'a>(
+    mod_inputs: &[zil_typeck::ModuleInput<'a>],
+    typeck_limits: zil_typeck::Limits,
+    ct: Option<&mut dyn zil_typeck::ConstEvaluator>,
+    baseline: Option<zil_typeck::IncrementalBaseline<'_>>,
+    obs_ctx: Option<zil_typeck::ObservedContext<'_>>,
+    cancel: &CancellationToken,
+    sem_inputs: &[zil_typeck::semantic_index::SemanticModuleInput<'a>],
+    prev_index: Option<&zil_typeck::semantic_index::SemanticIndex>,
+    captured_idx: &mut Option<Arc<zil_typeck::semantic_index::SemanticIndex>>,
+    exact_incremental_error: Option<&mut bool>,
+    meta: &mut Option<&mut DiagnosisMeta<'_, '_>>,
+    consistency_check: Option<
+        &dyn Fn() -> Result<Arc<RecordedObservations>, InputConsistencyError>,
+    >,
+) -> Result<zil_typeck::Lowered, Vec<Diagnostic>> {
+    if sem_inputs.is_empty() {
+        return zil_typeck::lower_program_with_semantic_capture(
+            mod_inputs,
+            typeck_limits,
+            ct,
+            baseline,
+            obs_ctx,
+            Some(cancel),
+            None,
+        );
+    }
+    lower_program_with_ide_capture_cold(
+        mod_inputs,
+        typeck_limits,
+        ct,
+        baseline,
+        obs_ctx,
+        cancel,
+        sem_inputs,
+        prev_index,
+        captured_idx,
+        exact_incremental_error,
+        meta,
+        consistency_check,
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn lower_program_with_ide_capture_cold<'a>(
+    mod_inputs: &[zil_typeck::ModuleInput<'a>],
+    typeck_limits: zil_typeck::Limits,
+    ct: Option<&mut dyn zil_typeck::ConstEvaluator>,
+    baseline: Option<zil_typeck::IncrementalBaseline<'_>>,
+    obs_ctx: Option<zil_typeck::ObservedContext<'_>>,
+    cancel: &CancellationToken,
+    sem_inputs: &[zil_typeck::semantic_index::SemanticModuleInput<'a>],
+    prev_index: Option<&zil_typeck::semantic_index::SemanticIndex>,
+    captured_idx: &mut Option<Arc<zil_typeck::semantic_index::SemanticIndex>>,
+    exact_incremental_error: Option<&mut bool>,
+    meta: &mut Option<&mut DiagnosisMeta<'_, '_>>,
+    consistency_check: Option<
+        &dyn Fn() -> Result<Arc<RecordedObservations>, InputConsistencyError>,
+    >,
+) -> Result<zil_typeck::Lowered, Vec<Diagnostic>> {
+    let has_hook = meta.as_deref().is_some_and(|m| m.on_snapshot.is_some());
+    let mut early_hook = |idx: Arc<zil_typeck::semantic_index::SemanticIndex>| {
+        try_early_publish_cold(meta, idx, cancel, consistency_check);
+    };
+    let capture = Some(zil_typeck::SemanticCaptureInput {
+        modules: sem_inputs,
+        prev_index,
+        out: captured_idx,
+        exact_incremental_error,
+        on_early_index: has_hook.then_some(&mut early_hook as &mut dyn FnMut(_)),
+    });
+    zil_typeck::lower_program_with_semantic_capture(
+        mod_inputs,
+        typeck_limits,
+        ct,
+        baseline,
+        obs_ctx,
+        Some(cancel),
+        capture,
+    )
 }
 
 fn classify_diagnostic_coverage(
