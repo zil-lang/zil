@@ -32,7 +32,7 @@
 | 编号 | 事项 | 分支 / PR | 当前状态 | 退出条件 |
 | --- | --- | --- | --- | --- |
 | **G10.11** | 编译专项提速与一等形式化（基于 `v0.10.0` / `fd29a73`，冻结提速基线 `B` `0fa88bd`） | [zil-lang/zil#274](https://github.com/zil-lang/zil/pull/274) 至 [#282](https://github.com/zil-lang/zil/pull/282)、[#284](https://github.com/zil-lang/zil/pull/284)、[#285](https://github.com/zil-lang/zil/pull/285)、[#288](https://github.com/zil-lang/zil/pull/288) | 🔄 返工已合入 `main`（`076abb5` / `9853852`：观测图增量同步、真实调用计数与逐条款归属已闭环），待补 Windows 性能矩阵与外部 Lean 复验终签 | 补齐未测平台与外部 Lean 独立复验后完成终态签收 |
-| **G10.15** | Node 22/24 TAP 兼容与 E10 LSP 非阻塞响应及增量提速 | [zil-lang/zil#299](https://github.com/zil-lang/zil/pull/299)、[zil-lang/zil#300](https://github.com/zil-lang/zil/pull/300) | 🔄 已送验待 Boss 复核（TAP 兼容隔离修复；检查中早发布不可变语义快照、预 Phase-A 脏函数推断与导出调用缓存） | Boss 独立复验批准合入，保持普通编译零退化与独立核验不降级 |
+| **G10.15** | E10 LSP 非阻塞响应与增量提速返工 | [zil-lang/zil#300](https://github.com/zil-lang/zil/pull/300) | 🔄 已完成 P0 跨入口快照新鲜度、P1 非队首阻塞调度、取消屏障、`didSave` 真实语义、分离计量及 `observed` 规划器快路径返工（`8ef7649`），待 Boss 复验批准合入 | Boss 独立复验批准合入，保持普通编译零退化与独立核验不降级 |
 
 ---
 
@@ -52,6 +52,7 @@
 
 | 完成项 | 关联域 | PR | 提交 |
 | --- | --- | --- | --- |
+| Node 22/24 显式 TAP 报告格式兼容修复（`--test-reporter=tap`） | G10 | [#299](https://github.com/zil-lang/zil/pull/299) | `8b7f0b8` |
 | E9 显式 LSP 双平台 CI 与 fail-closed 真实进程 `zil-lsp` 产品门 | G10 | [#296](https://github.com/zil-lang/zil/pull/296) | `3db1ad4` |
 | Windows 文档路径与文件 URI 统一，恢复跨平台光标查询 | G10 | [#297](https://github.com/zil-lang/zil/pull/297) | `94fc82d` |
 | E8 语义补全、实现适用性对齐、EOF 隔离与跨请求快照一致性 | G10 | [#293](https://github.com/zil-lang/zil/pull/293)–[#295](https://github.com/zil-lang/zil/pull/295) | `44f2f39` |
@@ -61,7 +62,6 @@
 | 统一工程 `InputView` 快照、一致读复核与路径漂移重试（C3 / `G10.14`） | G10 | [#286](https://github.com/zil-lang/zil/pull/286) | `171c212` |
 | 形式化单记录失败归属、条款定位、真实计量与观测图增量同步返工（F1 / `G10.11`） | G6 / G10 | [#285](https://github.com/zil-lang/zil/pull/285)、[#288](https://github.com/zil-lang/zil/pull/288) | `9853852` |
 | 统一 `ResourceLimit` 分类与编译任务及时取消（C1、C2 / `G10.13`） | G10 | [#289](https://github.com/zil-lang/zil/pull/289) | `0670bb3` |
-| 单文件 stdio LSP 与增量诊断，支持未保存文本、UTF-16 同步与过期结果隔离（`G10.12`） | G10 | [#283](https://github.com/zil-lang/zil/pull/283) | `4a3cfde` |
 
 ---
 
