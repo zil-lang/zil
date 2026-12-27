@@ -96,7 +96,6 @@ struct CachedModuleExportFp {
     export_fp: Fingerprint,
     decl_fp: Fingerprint,
     has_comptime: bool,
-    priv_callees: Option<std::sync::Arc<ModulePrivateCallees>>,
 }
 
 /// Session-scoped accelerator caching per-module `(export_fp, decl_fp, has_comptime)`
@@ -176,7 +175,7 @@ pub fn compute_module_dep_records_cached(
 ) {
     let n = modules.len();
     let suspend_summaries = compute_program_suspend_summaries(modules);
-    let mut priv_callees: Vec<Option<std::sync::Arc<ModulePrivateCallees>>> = Vec::with_capacity(n);
+    let mut priv_callees: Vec<Option<ModulePrivateCallees>> = Vec::with_capacity(n);
     let mut export_fps = Vec::with_capacity(n);
     let mut decl_export_fps = Vec::with_capacity(n);
     let mut has_comptimes = Vec::with_capacity(n);
@@ -195,35 +194,30 @@ pub fn compute_module_dep_records_cached(
                             .is_some_and(|a| std::sync::Arc::ptr_eq(&a, arc))
                         && e.susp == suspend_summaries[i]
                 })
-                .map(|e| {
-                    (
-                        e.export_fp,
-                        e.decl_fp,
-                        e.has_comptime,
-                        e.priv_callees.as_ref().map(std::sync::Arc::clone),
-                    )
-                })
+                .map(|e| (e.export_fp, e.decl_fp, e.has_comptime))
         } else {
             None
         };
 
-        if let Some((exp_fp, decl_fp, has_ct, pcal)) = cached_hit {
+        if let Some((exp_fp, decl_fp, has_ct)) = cached_hit {
             export_fps.push(exp_fp);
             decl_export_fps.push(decl_fp);
             has_comptimes.push(has_ct);
-            priv_callees.push(pcal);
-        } else {
-            let lazy_pcal = LazyPrivateCallees::new(m.ast, src);
-            let (exp_fp, decl_fp) =
-                module_export_and_decl_fps(&m.path, m.ast, src, &suspend_summaries[i], &lazy_pcal);
-            let has_ct = module_has_comptime(m.ast);
             let mod_has_impl = m
                 .ast
                 .items
                 .iter()
                 .any(|item| matches!(item.kind, ast::ItemKind::Impl(_)));
-            let pcal_arc =
-                mod_has_impl.then(|| std::sync::Arc::new(lazy_pcal.into_inner_or_build()));
+            if mod_has_impl {
+                priv_callees.push(Some(ModulePrivateCallees::build(m.ast, src)));
+            } else {
+                priv_callees.push(None);
+            }
+        } else {
+            let pcal = ModulePrivateCallees::build(m.ast, src);
+            let (exp_fp, decl_fp) =
+                module_export_and_decl_fps(&m.path, m.ast, src, &suspend_summaries[i], &pcal);
+            let has_ct = module_has_comptime(m.ast);
             if let (Some(arc), Some(c)) = (ast_arc, cache.as_deref_mut()) {
                 if c.entries.len() >= 1024 {
                     c.entries.retain(|_, v| v.ast.strong_count() > 0);
@@ -241,14 +235,13 @@ pub fn compute_module_dep_records_cached(
                         export_fp: exp_fp,
                         decl_fp,
                         has_comptime: has_ct,
-                        priv_callees: pcal_arc.as_ref().map(std::sync::Arc::clone),
                     },
                 );
             }
             export_fps.push(exp_fp);
             decl_export_fps.push(decl_fp);
             has_comptimes.push(has_ct);
-            priv_callees.push(pcal_arc);
+            priv_callees.push(Some(pcal));
         }
     }
 
@@ -1129,198 +1122,40 @@ pub(crate) struct ModulePrivateCallees {
     scc_digest: Vec<Fingerprint>,
 }
 
-struct LazyPrivateCallees<'a> {
-    ast_mod: &'a ast::Module,
-    src: &'a str,
-    cell: std::cell::OnceCell<ModulePrivateCallees>,
-}
-
-impl<'a> LazyPrivateCallees<'a> {
-    fn new(ast_mod: &'a ast::Module, src: &'a str) -> Self {
-        Self {
-            ast_mod,
-            src,
-            cell: std::cell::OnceCell::new(),
-        }
-    }
-
-    fn get(&self) -> &ModulePrivateCallees {
-        self.cell
-            .get_or_init(|| ModulePrivateCallees::build(self.ast_mod, self.src))
-    }
-
-    fn into_inner_or_build(self) -> ModulePrivateCallees {
-        self.cell
-            .into_inner()
-            .unwrap_or_else(|| ModulePrivateCallees::build(self.ast_mod, self.src))
-    }
-}
-
-#[derive(Clone, Copy)]
-enum PrivateCalleesRef<'a> {
-    Ready(&'a ModulePrivateCallees),
-    Lazy(&'a LazyPrivateCallees<'a>),
-}
-
-impl<'a> PrivateCalleesRef<'a> {
-    #[inline]
-    fn get(self) -> &'a ModulePrivateCallees {
-        match self {
-            Self::Ready(p) => p,
-            Self::Lazy(l) => l.get(),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum CalleeRef<'a> {
-    TopName(&'a str),
-    AnyMethod(&'a str),
-    ImportedTypeMethod(&'a str),
-}
-
-fn push_pat_shadowed_imports<'a>(
-    pat: &'a ast::Pattern,
-    import_aliases: &HashSet<&'a str>,
-    shadowed: &mut Vec<&'a str>,
-) {
-    if import_aliases.is_empty() {
-        return;
-    }
-    match &pat.kind {
-        ast::PatternKind::Name(name) => {
-            if import_aliases.contains(name.as_str()) {
-                shadowed.push(name.as_str());
-            }
-        }
-        ast::PatternKind::BindRef { pattern, .. }
-        | ast::PatternKind::BindSome { pattern }
-        | ast::PatternKind::Deref { pattern, .. }
-        | ast::PatternKind::ErrorArm { pattern, .. } => {
-            push_pat_shadowed_imports(pattern, import_aliases, shadowed);
-        }
-        ast::PatternKind::Tuple(ps) | ast::PatternKind::Constructor { arguments: ps, .. } => {
-            for p in ps {
-                push_pat_shadowed_imports(p, import_aliases, shadowed);
-            }
-        }
-        ast::PatternKind::RecordConstructor { fields, .. } => {
-            for f in fields {
-                push_pat_shadowed_imports(&f.pattern, import_aliases, shadowed);
-            }
-        }
-        ast::PatternKind::Wildcard | ast::PatternKind::Literal(_) => {}
-    }
-}
-
-fn impl_targets_local_nominal_type(
-    imp: &ast::ImplBlock,
-    local_nominal_types: &HashSet<&str>,
-) -> bool {
-    if imp.trait_type.is_some() {
-        return false;
-    }
-    if let ast::TypeKind::Named { path, .. } = &imp.target.kind
-        && path.len() == 1
-    {
-        return local_nominal_types.contains(path[0].as_str());
-    }
-    false
-}
-
 impl ModulePrivateCallees {
     pub(crate) fn build<'a>(ast_mod: &'a ast::Module, src: &str) -> Self {
-        let has_methods = ast_mod.items.iter().any(|item| match &item.kind {
-            ast::ItemKind::Impl(_) | ast::ItemKind::Trait(_) => true,
-            ast::ItemKind::Aggregate(agg) => !agg.methods.is_empty(),
-            ast::ItemKind::Import(_)
-            | ast::ItemKind::Function(_)
-            | ast::ItemKind::Enum(_)
-            | ast::ItemKind::TypeAlias(_)
-            | ast::ItemKind::Const(_)
-            | ast::ItemKind::Extern { .. }
-            | ast::ItemKind::Meta(_) => false,
-        });
-        let mut import_aliases: HashSet<&'a str> = HashSet::new();
-        let mut local_nominal_types: HashSet<&'a str> = HashSet::new();
-        if has_methods {
-            for item in &ast_mod.items {
-                match &item.kind {
-                    ast::ItemKind::Import(imp) => {
-                        if let Some(alias) = imp
-                            .alias
-                            .as_deref()
-                            .or_else(|| imp.path.last().map(String::as_str))
-                        {
-                            import_aliases.insert(alias);
-                        }
-                    }
-                    ast::ItemKind::Aggregate(agg) => {
-                        local_nominal_types.insert(agg.name.as_str());
-                    }
-                    ast::ItemKind::Enum(en) => {
-                        local_nominal_types.insert(en.name.as_str());
-                    }
-                    ast::ItemKind::Function(_)
-                    | ast::ItemKind::Trait(_)
-                    | ast::ItemKind::Impl(_)
-                    | ast::ItemKind::TypeAlias(_)
-                    | ast::ItemKind::Const(_)
-                    | ast::ItemKind::Extern { .. }
-                    | ast::ItemKind::Meta(_) => {}
-                }
-            }
-        }
-
         let mut fns: Vec<&'a ast::Function> = Vec::new();
         let mut ptr_to_idx: HashMap<usize, usize> = HashMap::new();
-        let mut top_fn_idxs: HashMap<&'a str, Vec<usize>> = HashMap::new();
-        let mut local_inherent_method_idxs: HashMap<&'a str, Vec<usize>> = HashMap::new();
-        let mut other_method_idxs: HashMap<&'a str, Vec<usize>> = HashMap::new();
+        let mut name_to_idxs: HashMap<&'a str, Vec<usize>> = HashMap::new();
 
-        let mut push_fn = |f: &'a ast::Function, kind: u8| {
+        let mut push_fn = |f: &'a ast::Function| {
             let idx = fns.len();
             fns.push(f);
             ptr_to_idx.insert((f as *const ast::Function) as usize, idx);
-            match kind {
-                0 => top_fn_idxs.entry(f.name.as_str()).or_default().push(idx),
-                1 => local_inherent_method_idxs
-                    .entry(f.name.as_str())
-                    .or_default()
-                    .push(idx),
-                _ => other_method_idxs
-                    .entry(f.name.as_str())
-                    .or_default()
-                    .push(idx),
-            }
+            name_to_idxs.entry(f.name.as_str()).or_default().push(idx);
         };
 
         for item in &ast_mod.items {
             match &item.kind {
-                ast::ItemKind::Function(f) => push_fn(f, 0),
+                ast::ItemKind::Function(f) => push_fn(f),
                 ast::ItemKind::Aggregate(agg) => {
                     for m in &agg.methods {
                         if let ast::ItemKind::Function(f) = &m.kind {
-                            push_fn(f, 1);
+                            push_fn(f);
                         }
                     }
                 }
                 ast::ItemKind::Impl(imp) => {
-                    let kind = if impl_targets_local_nominal_type(imp, &local_nominal_types) {
-                        1
-                    } else {
-                        2
-                    };
                     for m in &imp.members {
                         if let ast::ItemKind::Function(f) = &m.kind {
-                            push_fn(f, kind);
+                            push_fn(f);
                         }
                     }
                 }
                 ast::ItemKind::Trait(tr) => {
                     for m in &tr.members {
                         if let ast::ItemKind::Function(f) = &m.kind {
-                            push_fn(f, 2);
+                            push_fn(f);
                         }
                     }
                 }
@@ -1336,45 +1171,19 @@ impl ModulePrivateCallees {
         let n = fns.len();
         let mut own_fn_digest = Vec::with_capacity(n);
         let mut direct_callees = Vec::with_capacity(n);
-        let mut refs_buf: Vec<CalleeRef<'a>> = Vec::new();
-        let mut shadowed: Vec<&'a str> = Vec::new();
+        let mut names_buf: Vec<&str> = Vec::new();
         for f in &fns {
             let mut hf = FingerprintBuilder::new();
             hf.update(b"zil-mod-fn-v1\0");
             hash_span_slice(&mut hf, src, f.span);
             own_fn_digest.push(hf.digest());
 
-            refs_buf.clear();
-            shadowed.clear();
-            if !import_aliases.is_empty() {
-                for p in &f.params {
-                    if import_aliases.contains(p.name.as_str()) {
-                        shadowed.push(p.name.as_str());
-                    }
-                }
-            }
-            collect_fn_referenced_names(&f.body, &import_aliases, &mut shadowed, &mut refs_buf);
+            names_buf.clear();
+            collect_fn_referenced_names(&f.body, &mut names_buf);
             let mut edges: Vec<usize> = Vec::new();
-            for cref in &refs_buf {
-                match *cref {
-                    CalleeRef::TopName(name) => {
-                        if let Some(targets) = top_fn_idxs.get(name) {
-                            edges.extend_from_slice(targets);
-                        }
-                    }
-                    CalleeRef::AnyMethod(name) => {
-                        if let Some(targets) = local_inherent_method_idxs.get(name) {
-                            edges.extend_from_slice(targets);
-                        }
-                        if let Some(targets) = other_method_idxs.get(name) {
-                            edges.extend_from_slice(targets);
-                        }
-                    }
-                    CalleeRef::ImportedTypeMethod(name) => {
-                        if let Some(targets) = other_method_idxs.get(name) {
-                            edges.extend_from_slice(targets);
-                        }
-                    }
+            for name in &names_buf {
+                if let Some(targets) = name_to_idxs.get(name) {
+                    edges.extend_from_slice(targets);
                 }
             }
             edges.sort_unstable();
@@ -1505,150 +1314,85 @@ impl ModulePrivateCallees {
     }
 }
 
-fn is_unshadowed_import_alias_expr(
-    e: &ast::Expr,
-    import_aliases: &HashSet<&str>,
-    shadowed: &[&str],
-) -> bool {
-    if import_aliases.is_empty() {
-        return false;
-    }
-    matches!(
-        &e.kind,
-        ast::ExprKind::Name(alias)
-            if import_aliases.contains(alias.as_str()) && !shadowed.contains(&alias.as_str())
-    )
-}
-
-fn is_unshadowed_imported_type_expr(
-    e: &ast::Expr,
-    import_aliases: &HashSet<&str>,
-    shadowed: &[&str],
-) -> bool {
-    if import_aliases.is_empty() {
-        return false;
-    }
-    if let ast::ExprKind::Member { object, .. } = &e.kind {
-        return is_unshadowed_import_alias_expr(object, import_aliases, shadowed);
-    }
-    if let ast::ExprKind::TypeApply { callee, .. } = &e.kind {
-        return is_unshadowed_imported_type_expr(callee, import_aliases, shadowed);
-    }
-    false
-}
-
-fn collect_fn_referenced_names<'a>(
-    body: &'a ast::FunctionBody,
-    import_aliases: &HashSet<&'a str>,
-    shadowed: &mut Vec<&'a str>,
-    out: &mut Vec<CalleeRef<'a>>,
-) {
+fn collect_fn_referenced_names<'a>(body: &'a ast::FunctionBody, out: &mut Vec<&'a str>) {
     match body {
-        ast::FunctionBody::Block(b) => {
-            collect_block_referenced_names(b, import_aliases, shadowed, out)
-        }
-        ast::FunctionBody::Expression(e) => {
-            collect_expr_referenced_names(e, import_aliases, shadowed, out)
-        }
+        ast::FunctionBody::Block(b) => collect_block_referenced_names(b, out),
+        ast::FunctionBody::Expression(e) => collect_expr_referenced_names(e, out),
         ast::FunctionBody::Declaration => {}
     }
 }
 
-fn collect_block_referenced_names<'a>(
-    block: &'a ast::Block,
-    import_aliases: &HashSet<&'a str>,
-    shadowed: &mut Vec<&'a str>,
-    out: &mut Vec<CalleeRef<'a>>,
-) {
-    let mark = shadowed.len();
+fn collect_block_referenced_names<'a>(block: &'a ast::Block, out: &mut Vec<&'a str>) {
     for stmt in &block.statements {
-        collect_stmt_referenced_names(stmt, import_aliases, shadowed, out);
+        collect_stmt_referenced_names(stmt, out);
     }
     if let Some(tail) = &block.tail {
-        collect_expr_referenced_names(tail, import_aliases, shadowed, out);
+        collect_expr_referenced_names(tail, out);
     }
-    shadowed.truncate(mark);
 }
 
-fn collect_stmt_referenced_names<'a>(
-    stmt: &'a ast::Stmt,
-    import_aliases: &HashSet<&'a str>,
-    shadowed: &mut Vec<&'a str>,
-    out: &mut Vec<CalleeRef<'a>>,
-) {
+fn collect_stmt_referenced_names<'a>(stmt: &'a ast::Stmt, out: &mut Vec<&'a str>) {
     match &stmt.kind {
-        ast::StmtKind::Binding { pattern, value, .. } => {
-            collect_expr_referenced_names(value, import_aliases, shadowed, out);
-            push_pat_shadowed_imports(pattern, import_aliases, shadowed);
+        ast::StmtKind::Binding { value, .. }
+        | ast::StmtKind::Discard(value)
+        | ast::StmtKind::Expression { expr: value, .. } => {
+            collect_expr_referenced_names(value, out)
         }
-        ast::StmtKind::Discard(value) | ast::StmtKind::Expression { expr: value, .. } => {
-            collect_expr_referenced_names(value, import_aliases, shadowed, out)
-        }
-        ast::StmtKind::Defer(b) => collect_block_referenced_names(b, import_aliases, shadowed, out),
+        ast::StmtKind::Defer(b) => collect_block_referenced_names(b, out),
         ast::StmtKind::Assign { target, value, .. }
         | ast::StmtKind::XorAssign { target, value }
         | ast::StmtKind::CoalesceAssign { target, value } => {
-            collect_expr_referenced_names(target, import_aliases, shadowed, out);
-            collect_expr_referenced_names(value, import_aliases, shadowed, out);
+            collect_expr_referenced_names(target, out);
+            collect_expr_referenced_names(value, out);
         }
         ast::StmtKind::Empty | ast::StmtKind::Meta(_) => {}
     }
 }
 
-fn collect_expr_referenced_names<'a>(
-    e: &'a ast::Expr,
-    import_aliases: &HashSet<&'a str>,
-    shadowed: &mut Vec<&'a str>,
-    out: &mut Vec<CalleeRef<'a>>,
-) {
+fn collect_cond_referenced_names<'a>(cond: &'a ast::Condition, out: &mut Vec<&'a str>) {
+    match cond {
+        ast::Condition::Expression(e) | ast::Condition::Let { value: e, .. } => {
+            collect_expr_referenced_names(e, out);
+        }
+    }
+}
+
+fn collect_expr_referenced_names<'a>(e: &'a ast::Expr, out: &mut Vec<&'a str>) {
     match &e.kind {
-        ast::ExprKind::Name(n) => out.push(CalleeRef::TopName(n.as_str())),
-        ast::ExprKind::ReceiverMember(n) => out.push(CalleeRef::AnyMethod(n.as_str())),
+        ast::ExprKind::Name(n) | ast::ExprKind::ReceiverMember(n) => out.push(n.as_str()),
         ast::ExprKind::Member { object, member } => {
-            if is_unshadowed_import_alias_expr(object, import_aliases, shadowed) {
-                return;
-            }
-            if is_unshadowed_imported_type_expr(object, import_aliases, shadowed) {
-                match member {
-                    ast::MemberName::Name(s) | ast::MemberName::Constrained { name: s, .. } => {
-                        out.push(CalleeRef::ImportedTypeMethod(s.as_str()));
-                    }
-                    ast::MemberName::TupleIndex(_) => {}
-                }
-                return;
-            }
             match member {
                 ast::MemberName::Name(s) | ast::MemberName::Constrained { name: s, .. } => {
-                    out.push(CalleeRef::AnyMethod(s.as_str()));
+                    out.push(s.as_str());
                 }
                 ast::MemberName::TupleIndex(_) => {}
             }
-            collect_expr_referenced_names(object, import_aliases, shadowed, out);
+            collect_expr_referenced_names(object, out);
         }
         ast::ExprKind::OptionalChain { expr, postfix } => {
-            collect_expr_referenced_names(expr, import_aliases, shadowed, out);
+            collect_expr_referenced_names(expr, out);
             for step in postfix {
                 match step {
                     ast::ChainStep::Member { member, .. } => match member {
                         ast::MemberName::Name(s) | ast::MemberName::Constrained { name: s, .. } => {
-                            out.push(CalleeRef::AnyMethod(s.as_str()));
+                            out.push(s.as_str());
                         }
                         ast::MemberName::TupleIndex(_) => {}
                     },
                     ast::ChainStep::Index { index, .. } => {
-                        collect_expr_referenced_names(index, import_aliases, shadowed, out);
+                        collect_expr_referenced_names(index, out);
                     }
                     ast::ChainStep::Slice { start, end, .. } => {
                         if let Some(s) = start {
-                            collect_expr_referenced_names(s, import_aliases, shadowed, out);
+                            collect_expr_referenced_names(s, out);
                         }
                         if let Some(en) = end {
-                            collect_expr_referenced_names(en, import_aliases, shadowed, out);
+                            collect_expr_referenced_names(en, out);
                         }
                     }
                     ast::ChainStep::Call { arguments, .. } => {
                         for a in arguments {
-                            collect_expr_referenced_names(&a.value, import_aliases, shadowed, out);
+                            collect_expr_referenced_names(&a.value, out);
                         }
                     }
                     ast::ChainStep::TypeApply { .. }
@@ -1671,9 +1415,7 @@ fn collect_expr_referenced_names<'a>(
         | ast::ExprKind::Propagate { expr: x }
         | ast::ExprKind::Ascribed { value: x, .. }
         | ast::ExprKind::TypeApply { callee: x, .. }
-        | ast::ExprKind::NumericCast { expr: x, .. } => {
-            collect_expr_referenced_names(x, import_aliases, shadowed, out)
-        }
+        | ast::ExprKind::NumericCast { expr: x, .. } => collect_expr_referenced_names(x, out),
         ast::ExprKind::Binary { left, right, .. }
         | ast::ExprKind::Xor { left, right }
         | ast::ExprKind::Coalesce {
@@ -1688,121 +1430,77 @@ fn collect_expr_referenced_names<'a>(
             object: left,
             index: right,
         } => {
-            collect_expr_referenced_names(left, import_aliases, shadowed, out);
-            collect_expr_referenced_names(right, import_aliases, shadowed, out);
+            collect_expr_referenced_names(left, out);
+            collect_expr_referenced_names(right, out);
         }
         ast::ExprKind::Slice {
             object, start, end, ..
         } => {
-            collect_expr_referenced_names(object, import_aliases, shadowed, out);
+            collect_expr_referenced_names(object, out);
             if let Some(s) = start {
-                collect_expr_referenced_names(s, import_aliases, shadowed, out);
+                collect_expr_referenced_names(s, out);
             }
             if let Some(en) = end {
-                collect_expr_referenced_names(en, import_aliases, shadowed, out);
+                collect_expr_referenced_names(en, out);
             }
         }
         ast::ExprKind::Call { callee, arguments } => {
-            collect_expr_referenced_names(callee, import_aliases, shadowed, out);
+            collect_expr_referenced_names(callee, out);
             for a in arguments {
-                collect_expr_referenced_names(&a.value, import_aliases, shadowed, out);
+                collect_expr_referenced_names(&a.value, out);
             }
         }
         ast::ExprKind::Tuple(es) | ast::ExprKind::Array(es) => {
             for x in es {
-                collect_expr_referenced_names(x, import_aliases, shadowed, out);
+                collect_expr_referenced_names(x, out);
             }
         }
         ast::ExprKind::ArrayRepeat { value, length } => {
-            collect_expr_referenced_names(value, import_aliases, shadowed, out);
-            collect_expr_referenced_names(length, import_aliases, shadowed, out);
+            collect_expr_referenced_names(value, out);
+            collect_expr_referenced_names(length, out);
         }
         ast::ExprKind::Record { ty, base, fields } => {
             if let Some(t) = ty {
-                collect_expr_referenced_names(t, import_aliases, shadowed, out);
+                collect_expr_referenced_names(t, out);
             }
             if let Some(b) = base {
-                collect_expr_referenced_names(b, import_aliases, shadowed, out);
+                collect_expr_referenced_names(b, out);
             }
             for f in fields {
                 if let Some(v) = &f.value {
-                    collect_expr_referenced_names(v, import_aliases, shadowed, out);
+                    collect_expr_referenced_names(v, out);
                 }
             }
         }
-        ast::ExprKind::Closure { params, body, .. } => {
-            let mark = shadowed.len();
-            if !import_aliases.is_empty() {
-                for p in params {
-                    if import_aliases.contains(p.name.as_str()) {
-                        shadowed.push(p.name.as_str());
-                    }
-                }
-            }
-            collect_expr_referenced_names(body, import_aliases, shadowed, out);
-            shadowed.truncate(mark);
-        }
+        ast::ExprKind::Closure { body, .. } => collect_expr_referenced_names(body, out),
         ast::ExprKind::If {
             condition,
             then_body,
             else_body,
         } => {
-            let mark = shadowed.len();
-            match &**condition {
-                ast::Condition::Expression(cond) => {
-                    collect_expr_referenced_names(cond, import_aliases, shadowed, out);
-                }
-                ast::Condition::Let { pattern, value } => {
-                    collect_expr_referenced_names(value, import_aliases, shadowed, out);
-                    push_pat_shadowed_imports(pattern, import_aliases, shadowed);
-                }
-            }
-            collect_block_referenced_names(then_body, import_aliases, shadowed, out);
-            shadowed.truncate(mark);
+            collect_cond_referenced_names(condition, out);
+            collect_block_referenced_names(then_body, out);
             if let Some(eb) = else_body {
-                collect_expr_referenced_names(eb, import_aliases, shadowed, out);
+                collect_expr_referenced_names(eb, out);
             }
         }
         ast::ExprKind::While {
             condition, body, ..
         } => {
-            let mark = shadowed.len();
-            match &**condition {
-                ast::Condition::Expression(cond) => {
-                    collect_expr_referenced_names(cond, import_aliases, shadowed, out);
-                }
-                ast::Condition::Let { pattern, value } => {
-                    collect_expr_referenced_names(value, import_aliases, shadowed, out);
-                    push_pat_shadowed_imports(pattern, import_aliases, shadowed);
-                }
-            }
-            collect_block_referenced_names(body, import_aliases, shadowed, out);
-            shadowed.truncate(mark);
+            collect_cond_referenced_names(condition, out);
+            collect_block_referenced_names(body, out);
         }
-        ast::ExprKind::For {
-            pattern,
-            iterable,
-            body,
-            ..
-        } => {
-            out.push(CalleeRef::AnyMethod("next"));
-            out.push(CalleeRef::AnyMethod("close"));
-            collect_expr_referenced_names(iterable, import_aliases, shadowed, out);
-            let mark = shadowed.len();
-            push_pat_shadowed_imports(pattern, import_aliases, shadowed);
-            collect_block_referenced_names(body, import_aliases, shadowed, out);
-            shadowed.truncate(mark);
+        ast::ExprKind::For { iterable, body, .. } => {
+            collect_expr_referenced_names(iterable, out);
+            collect_block_referenced_names(body, out);
         }
         ast::ExprKind::Match { value, arms } => {
-            collect_expr_referenced_names(value, import_aliases, shadowed, out);
+            collect_expr_referenced_names(value, out);
             for a in arms {
-                let mark = shadowed.len();
-                push_pat_shadowed_imports(&a.pattern, import_aliases, shadowed);
                 if let Some(g) = &a.guard {
-                    collect_expr_referenced_names(g, import_aliases, shadowed, out);
+                    collect_expr_referenced_names(g, out);
                 }
-                collect_expr_referenced_names(&a.body, import_aliases, shadowed, out);
-                shadowed.truncate(mark);
+                collect_expr_referenced_names(&a.body, out);
             }
         }
         ast::ExprKind::Merge { body, .. }
@@ -1811,29 +1509,20 @@ fn collect_expr_referenced_names<'a>(
         | ast::ExprKind::Block { block: body, .. }
         | ast::ExprKind::Loop { body, .. }
         | ast::ExprKind::Unsafe(body)
-        | ast::ExprKind::MetaBlock { block: body, .. } => {
-            collect_block_referenced_names(body, import_aliases, shadowed, out)
-        }
+        | ast::ExprKind::MetaBlock { block: body, .. } => collect_block_referenced_names(body, out),
         ast::ExprKind::Go { body, .. } => match body {
-            ast::GoBody::Expr(ex) => {
-                collect_expr_referenced_names(ex, import_aliases, shadowed, out)
-            }
-            ast::GoBody::Block(b) => {
-                collect_block_referenced_names(b, import_aliases, shadowed, out)
-            }
+            ast::GoBody::Expr(ex) => collect_expr_referenced_names(ex, out),
+            ast::GoBody::Block(b) => collect_block_referenced_names(b, out),
         },
         ast::ExprKind::Select { arms } => {
             for a in arms {
-                collect_expr_referenced_names(&a.candidate, import_aliases, shadowed, out);
-                let mark = shadowed.len();
-                push_pat_shadowed_imports(&a.pattern, import_aliases, shadowed);
-                collect_expr_referenced_names(&a.handler, import_aliases, shadowed, out);
-                shadowed.truncate(mark);
+                collect_expr_referenced_names(&a.candidate, out);
+                collect_expr_referenced_names(&a.handler, out);
             }
         }
         ast::ExprKind::Return(opt) | ast::ExprKind::Break { value: opt, .. } => {
             if let Some(x) = opt {
-                collect_expr_referenced_names(x, import_aliases, shadowed, out);
+                collect_expr_referenced_names(x, out);
             }
         }
         ast::ExprKind::Literal(_)
@@ -1856,7 +1545,7 @@ fn hash_fn_signature(
     enclosing_type_params: &[&str],
     encl_has_scope_generic: bool,
     susp: &ModuleSuspendSummary,
-    priv_callees: PrivateCalleesRef<'_>,
+    priv_callees: &ModulePrivateCallees,
 ) {
     h.update(b"FN");
     h.update(&[u8::from(public)]);
@@ -1969,7 +1658,7 @@ fn hash_fn_signature(
         }
     }
     if needs_body_for_effects {
-        priv_callees.get().hash_reachable_callees(f, h);
+        priv_callees.hash_reachable_callees(f, h);
     }
 }
 
@@ -2009,7 +1698,7 @@ fn hash_aggregate(
     attrs: &[ast::Attribute],
     src: &str,
     susp: &ModuleSuspendSummary,
-    priv_callees: PrivateCalleesRef<'_>,
+    priv_callees: &ModulePrivateCallees,
 ) {
     h.update(b"AGG");
     h.update(&[
@@ -2115,7 +1804,7 @@ fn hash_trait(
     attrs: &[ast::Attribute],
     src: &str,
     susp: &ModuleSuspendSummary,
-    priv_callees: PrivateCalleesRef<'_>,
+    priv_callees: &ModulePrivateCallees,
 ) {
     h.update(b"TR");
     h.update(&[u8::from(public)]);
@@ -2247,7 +1936,7 @@ pub(crate) fn hash_impl_entry(
                     &encl,
                     encl_scope,
                     susp,
-                    PrivateCalleesRef::Ready(priv_callees),
+                    priv_callees,
                 );
             }
             ast::ItemKind::TypeAlias(ta) => {
@@ -2287,7 +1976,7 @@ pub fn module_export_signature_fp(
     src: &str,
 ) -> Fingerprint {
     let susp = compute_module_suspend_summary(ast_mod, src);
-    let priv_callees = LazyPrivateCallees::new(ast_mod, src);
+    let priv_callees = ModulePrivateCallees::build(ast_mod, src);
     module_export_and_decl_fps(logical_path, ast_mod, src, &susp, &priv_callees).0
 }
 
@@ -2296,13 +1985,12 @@ fn module_export_and_decl_fps(
     ast_mod: &ast::Module,
     src: &str,
     susp: &ModuleSuspendSummary,
-    priv_callees: &LazyPrivateCallees<'_>,
+    priv_callees: &ModulePrivateCallees,
 ) -> (Fingerprint, Fingerprint) {
     let mut h = FingerprintBuilder::new();
     h.update(b"zil-mod-export-v6\0");
     hash_str(&mut h, logical_path);
 
-    let lazy_ref = PrivateCalleesRef::Lazy(priv_callees);
     let mut impl_items = Vec::new();
     for (item_idx, item) in ast_mod.items.iter().enumerate() {
         match &item.kind {
@@ -2338,7 +2026,7 @@ fn module_export_and_decl_fps(
                     &[],
                     false,
                     susp,
-                    lazy_ref,
+                    priv_callees,
                 );
             }
             ast::ItemKind::Aggregate(agg) => {
@@ -2350,7 +2038,7 @@ fn module_export_and_decl_fps(
                     &item.attributes,
                     src,
                     susp,
-                    lazy_ref,
+                    priv_callees,
                 );
             }
             ast::ItemKind::Enum(en) => {
@@ -2364,7 +2052,7 @@ fn module_export_and_decl_fps(
                     &item.attributes,
                     src,
                     susp,
-                    lazy_ref,
+                    priv_callees,
                 );
             }
             ast::ItemKind::Impl(imp) => {
@@ -2424,7 +2112,7 @@ fn module_export_and_decl_fps(
                     &[],
                     false,
                     susp,
-                    lazy_ref,
+                    priv_callees,
                 );
             }
             ast::ItemKind::Meta(ast::MetaItem::Proof { .. } | ast::MetaItem::Formal(_)) => {
@@ -2458,7 +2146,7 @@ fn module_export_and_decl_fps(
     h.update(&(impl_items.len() as u64).to_le_bytes());
     for (item_idx, item, imp) in impl_items {
         h.update(&(item_idx as u64).to_le_bytes());
-        hash_impl_entry(&mut h, imp, &item.attributes, src, susp, priv_callees.get());
+        hash_impl_entry(&mut h, imp, &item.attributes, src, susp, priv_callees);
     }
     (h.digest(), decl_fp)
 }

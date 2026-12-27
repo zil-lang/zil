@@ -1,6 +1,7 @@
 // node navigation-project.mjs /path/to/zil-lsp
 import assert from 'node:assert/strict'
-import {chmodSync, mkdirSync, rmSync, statSync, symlinkSync, writeFileSync} from 'node:fs'
+import {chmodSync, mkdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync} from 'node:fs'
+import {spawnSync} from 'node:child_process'
 import {test} from 'node:test'
 import {withServer} from './lsp-client.mjs'
 
@@ -409,5 +410,75 @@ test('dual-dependency drift is never masked by another dependency fault regardle
       }, [m])
     }
   }
+
+  // Verify same-size rewrite (with restored mtime), atomic rename, and Linux MAP_SHARED mmap
+  // + msync + close (which leaves all POSIX stat fields unchanged) are never masked by metadata,
+  // and that didSave triggers a real re-verify after the mutation.
+  const depV1 = '// a\npub fn read() -> i32 { 1 }\n// b\n'
+  const depV2 = '// a\n// b\npub fn read() -> u32 { 1 }\n'
+  assert.equal(depV1.length, depV2.length)
+  const mainSrc = 'import dep;\npub fn main() -> i32 { let v = dep.read(); return 0; }\n'
+  const modes = ['rewrite', 'atomic']
+  if (process.platform === 'linux') {
+    const pyCheck = spawnSync('python3', ['-c', 'import mmap, os, sys'], {stdio: 'ignore'})
+    if (pyCheck.status === 0) modes.push('mapping')
+  }
+  for (const mode of modes) {
+    await withServer(exe, {'main.zil': mainSrc, 'dep.zil': depV1}, async s => {
+      const depPath = s.path('dep.zil')
+      s.open('main.zil', mainSrc)
+      await verify(s, 1, 'main.zil', 'Success')
+      const pos = {textDocument: {uri: s.uri('main.zil')}, position: {line: 1, character: mainSrc.split('\n')[1].indexOf('read') + 1}}
+      const ask = async () => {
+        const h = await s.request('textDocument/hover', pos)
+        const d = await s.request('textDocument/definition', pos)
+        const c = await s.request('textDocument/completion', pos)
+        return [
+          h.result?.contents.value,
+          d.result?.range.start.line,
+          c.result?.items.find(i => i.label === 'read')?.detail
+        ]
+      }
+      assert.deepEqual(await ask(), ['fn read() -> i32', 1, 'fn read() -> i32'])
+      const before = statSync(depPath, {bigint: true})
+      try {
+        if (mode === 'rewrite') {
+          writeFileSync(depPath, depV2)
+          utimesSync(depPath, Number(before.atimeMs) / 1000, Number(before.mtimeMs) / 1000)
+        } else if (mode === 'atomic') {
+          const tmp = `${depPath}.tmp`
+          writeFileSync(tmp, depV2)
+          utimesSync(tmp, Number(before.atimeMs) / 1000, Number(before.mtimeMs) / 1000)
+          renameSync(tmp, depPath)
+        } else {
+          const pyScript = [
+            'import mmap, os, sys',
+            'p, data = sys.argv[1], sys.argv[2].encode("utf-8")',
+            'fd = os.open(p, os.O_RDWR)',
+            'try:',
+            '  mm = mmap.mmap(fd, len(data), mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)',
+            '  try:',
+            '    mm[:] = data',
+            '    mm.flush()',
+            '  finally:',
+            '    mm.close()',
+            'finally:',
+            '  os.close(fd)'
+          ].join('\n')
+          const res = spawnSync('python3', ['-c', pyScript, depPath, depV2], {encoding: 'utf8'})
+          assert.equal(res.status, 0, res.stderr || 'python3 mmap helper failed')
+        }
+        assert.deepEqual(await ask(), ['fn read() -> u32', 2, 'fn read() -> u32'], `stale result after ${mode}`)
+        assert.deepEqual(await ask(), ['fn read() -> u32', 2, 'fn read() -> u32'], `stale retry after ${mode}`)
+        const prevVerifies = s.jobs.filter(j => j.kind === 'verify').length
+        s.save('main.zil')
+        await s.wait(() => s.jobs.filter(j => j.kind === 'verify').length > prevVerifies, `didSave verify after ${mode}`)
+        assert(s.queries.every(q => q.verificationRequests === 0))
+      } finally {
+        writeFileSync(depPath, depV1)
+      }
+    }, ['main.zil'])
+  }
 })
+
 

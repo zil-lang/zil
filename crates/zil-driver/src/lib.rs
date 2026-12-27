@@ -20,9 +20,9 @@ mod verified_program;
 
 pub use body_pipeline::{BodyCompileError, build_body_source_native, verify_body_program};
 pub use input_view::{
-    DiagnosticCoverage, DiagnosticOutcome, DiagnosticReport, DiskFileStamp, FsInputView,
-    InputError, InputFileState, InputSource, InputView, MemoizedInputView, OverlayEntry,
-    OverlayInputView, SourceIdentity, SourceOrigin, normalize_input_path,
+    DiagnosticCoverage, DiagnosticOutcome, DiagnosticReport, FsInputView, InputError,
+    InputFileState, InputSource, InputView, MemoizedInputView, OverlayEntry, OverlayInputView,
+    SourceIdentity, SourceOrigin, normalize_input_path,
 };
 use input_view::{InputConsistencyError, RecordedInputView, RecordedObservations};
 pub use project_manifest::ProjectManifest;

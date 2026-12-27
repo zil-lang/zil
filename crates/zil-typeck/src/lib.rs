@@ -758,172 +758,168 @@ fn lower_program_with_observed_baseline(
         .iter()
         .map(|f| prev_obs.fns.get(f.name.as_str()))
         .collect();
-    let mut plan = observed::plan_observed_reuse(
-        &items,
-        &types,
-        &is_ct_flags,
-        &curr_obs,
-        prev_obs,
-        &prev_fn_recs,
-    );
+    let mut plan =
+        observed::plan_observed_reuse(&items, &is_ct_flags, &curr_obs, prev_obs, &prev_fn_recs);
     let fn_count = items.fns.len();
     let mut thir: Vec<Option<Rc<thir::ThirFn>>> = vec![None; fn_count];
     let mut attempted_infer = vec![false; fn_count];
+    let mut early_extra_inferred = 0usize;
+    let mut precomputed_sigs_fp: Option<zil_base::Fingerprint> = None;
+    let mut any_comptime = false;
+    let mut any_opaque_return = false;
 
-    // Pre-Phase-A: run CT pass, dirty generic templates, and genuinely Dirty
-    // non-generic functions BEFORE expensive Phase-A LIR/cert remapping.
-    let mut empty_ct_thir: [Option<Rc<thir::ThirFn>>; 0] = [];
-    for i in 0..fn_count {
-        if is_ct_flags[i] {
-            check_typeck_cancel(cancel)?;
-            attempted_infer[i] = true;
-            thir[i] = infer::infer_fn(
-                &items,
-                &mut types,
-                &mut diags,
-                &mut empty_ct_thir,
-                None,
-                limits,
-                thir::FnRef(i as u32),
-            )
-            .map(Rc::new);
+    let ran_pre_phase_a = semantic_capture.is_some();
+    if ran_pre_phase_a {
+        // Pre-Phase-A (IDE/semantic-query capture only): run CT pass, dirty generic
+        // templates, and genuinely Dirty non-generic functions BEFORE Phase-A LIR/cert
+        // remapping so type errors and clean early semantic snapshots publish immediately.
+        let mut empty_ct_thir: [Option<Rc<thir::ThirFn>>; 0] = [];
+        for i in 0..fn_count {
+            if is_ct_flags[i] {
+                check_typeck_cancel(cancel)?;
+                attempted_infer[i] = true;
+                thir[i] = infer::infer_fn(
+                    &items,
+                    &mut types,
+                    &mut diags,
+                    &mut empty_ct_thir,
+                    None,
+                    limits,
+                    thir::FnRef(i as u32),
+                )
+                .map(Rc::new);
+            }
         }
-    }
-    if !diags.is_empty() {
-        return Err(diags);
-    }
-
-    let any_comptime = curr_obs.modules.values().any(|m| m.has_comptime);
-    let any_opaque_return = items.fns.iter().any(|f| f.opaque_return_bounds.is_some());
-
-    // Typecheck uninstantiated generic templates whose module closure changed or that
-    // may call modified `impl` methods so errors in uncalled generics are never skipped.
-    for &i in &plan.dirty_generic_fns {
-        if !is_ct_flags[i] && !attempted_infer[i] && thir[i].is_none() {
-            check_typeck_cancel(cancel)?;
-            attempted_infer[i] = true;
-            let ct_ref: Option<&mut dyn ConstEvaluator> = match &mut ct {
-                Some(c) => Some(&mut **c),
-                None => None,
-            };
-            thir[i] = infer::infer_fn(
-                &items,
-                &mut types,
-                &mut diags,
-                &mut thir,
-                ct_ref,
-                limits,
-                thir::FnRef(i as u32),
-            )
-            .map(Rc::new);
+        if !diags.is_empty() {
+            return Err(diags);
         }
-    }
-    // Typecheck all genuinely Dirty non-generic functions immediately before Phase A.
-    for i in 0..fn_count {
-        if !is_ct_flags[i]
-            && items.fns[i].generics.is_empty()
-            && !attempted_infer[i]
-            && thir[i].is_none()
-            && matches!(plan.status[i], observed::FnReuseStatus::Dirty)
+
+        any_comptime = curr_obs.modules.values().any(|m| m.has_comptime);
+        any_opaque_return = items.fns.iter().any(|f| f.opaque_return_bounds.is_some());
+
+        for &i in &plan.dirty_generic_fns {
+            if !is_ct_flags[i] && !attempted_infer[i] && thir[i].is_none() {
+                check_typeck_cancel(cancel)?;
+                attempted_infer[i] = true;
+                let ct_ref: Option<&mut dyn ConstEvaluator> = match &mut ct {
+                    Some(c) => Some(&mut **c),
+                    None => None,
+                };
+                thir[i] = infer::infer_fn(
+                    &items,
+                    &mut types,
+                    &mut diags,
+                    &mut thir,
+                    ct_ref,
+                    limits,
+                    thir::FnRef(i as u32),
+                )
+                .map(Rc::new);
+            }
+        }
+        for i in 0..fn_count {
+            if !is_ct_flags[i]
+                && items.fns[i].generics.is_empty()
+                && !attempted_infer[i]
+                && thir[i].is_none()
+                && matches!(plan.status[i], observed::FnReuseStatus::Dirty)
+            {
+                check_typeck_cancel(cancel)?;
+                attempted_infer[i] = true;
+                let ct_ref: Option<&mut dyn ConstEvaluator> = match &mut ct {
+                    Some(c) => Some(&mut **c),
+                    None => None,
+                };
+                thir[i] = infer::infer_fn(
+                    &items,
+                    &mut types,
+                    &mut diags,
+                    &mut thir,
+                    ct_ref,
+                    limits,
+                    thir::FnRef(i as u32),
+                )
+                .map(Rc::new);
+            }
+        }
+
+        let need_sigs_check = !any_comptime
+            && !any_opaque_return
+            && ((!diags.is_empty() && diags_are_recoverable_type_errors(&diags))
+                || (diags.is_empty()
+                    && semantic_capture
+                        .as_ref()
+                        .is_some_and(|cap| cap.on_early_index.is_some())));
+        let sigs_unchanged = if need_sigs_check
+            && let Some(cap) = semantic_capture.as_ref()
+            && let Some(prev) = cap.prev_index
         {
-            check_typeck_cancel(cancel)?;
-            attempted_infer[i] = true;
-            let ct_ref: Option<&mut dyn ConstEvaluator> = match &mut ct {
-                Some(c) => Some(&mut **c),
-                None => None,
-            };
-            thir[i] = infer::infer_fn(
-                &items,
-                &mut types,
-                &mut diags,
-                &mut thir,
-                ct_ref,
-                limits,
-                thir::FnRef(i as u32),
-            )
-            .map(Rc::new);
+            let cap_inputs: Vec<semantic_index::SemanticModuleInput<'_>> = cap
+                .modules
+                .iter()
+                .zip(modules.iter())
+                .map(|(cm, m)| semantic_index::SemanticModuleInput {
+                    path: cm.path.clone(),
+                    file_id: cm.file_id,
+                    text: cm.text,
+                    ast: m.ast,
+                    name_spans: cm.name_spans,
+                })
+                .collect();
+            let (matched, fp) =
+                semantic_index::program_sigs_match(&cap_inputs, &items, &is_ct_flags, prev);
+            precomputed_sigs_fp = Some(fp);
+            matched
+        } else {
+            false
+        };
+
+        if !diags.is_empty() {
+            if !any_comptime
+                && !any_opaque_return
+                && sigs_unchanged
+                && diags_are_recoverable_type_errors(&diags)
+                && let Some(mut capture) = semantic_capture.take()
+                && let Some(exact_flag) = capture.exact_incremental_error.take()
+            {
+                check_typeck_cancel(cancel)?;
+                *exact_flag = true;
+                capture_partial_semantic_index(
+                    capture,
+                    modules,
+                    &items,
+                    &mut types,
+                    &thir,
+                    None,
+                    &diags,
+                    limits,
+                    cancel,
+                    precomputed_sigs_fp,
+                )?;
+            }
+            return Err(diags);
         }
-    }
 
-    let need_sigs_check = !any_comptime
-        && !any_opaque_return
-        && ((!diags.is_empty() && diags_are_recoverable_type_errors(&diags))
-            || (diags.is_empty()
-                && semantic_capture
-                    .as_ref()
-                    .is_some_and(|cap| cap.on_early_index.is_some())));
-    let (sigs_unchanged, precomputed_sigs_fp) = if need_sigs_check
-        && let Some(cap) = semantic_capture.as_ref()
-        && let Some(prev) = cap.prev_index
-    {
-        let cap_inputs: Vec<semantic_index::SemanticModuleInput<'_>> = cap
-            .modules
-            .iter()
-            .zip(modules.iter())
-            .map(|(cm, m)| semantic_index::SemanticModuleInput {
-                path: cm.path.clone(),
-                file_id: cm.file_id,
-                text: cm.text,
-                ast: m.ast,
-                name_spans: cm.name_spans,
-            })
-            .collect();
-        let (matched, fp) =
-            semantic_index::program_sigs_match(&cap_inputs, &items, &is_ct_flags, prev);
-        (matched, Some(fp))
-    } else {
-        (false, None)
-    };
-
-    if !diags.is_empty() {
         if !any_comptime
             && !any_opaque_return
             && sigs_unchanged
-            && diags_are_recoverable_type_errors(&diags)
-            && let Some(mut capture) = semantic_capture.take()
-            && let Some(exact_flag) = capture.exact_incremental_error.take()
+            && semantic_capture
+                .as_ref()
+                .is_some_and(|cap| cap.on_early_index.is_some())
+            && let Some(capture) = semantic_capture.take()
         {
-            check_typeck_cancel(cancel)?;
-            *exact_flag = true;
-            capture_partial_semantic_index(
+            early_extra_inferred = capture_semantic_index(
                 capture,
                 modules,
                 &items,
                 &mut types,
                 &thir,
                 None,
-                &diags,
                 limits,
                 cancel,
                 precomputed_sigs_fp,
             )?;
         }
-        return Err(diags);
-    }
-
-    // When all declaration signatures match the verified baseline and all genuinely
-    // dirty functions typecheck cleanly, capture and early-publish the incremental
-    // `SemanticIndex` BEFORE Phase A/C/D IR lowering, fidelity, Solve, and Verify.
-    let mut early_extra_inferred = 0usize;
-    if !any_comptime
-        && !any_opaque_return
-        && sigs_unchanged
-        && semantic_capture
-            .as_ref()
-            .is_some_and(|cap| cap.on_early_index.is_some())
-        && let Some(capture) = semantic_capture.take()
-    {
-        early_extra_inferred = capture_semantic_index(
-            capture,
-            modules,
-            &items,
-            &mut types,
-            &thir,
-            None,
-            limits,
-            cancel,
-            precomputed_sigs_fp,
-        )?;
     }
 
     let owned_susp_summaries;
@@ -1042,6 +1038,54 @@ fn lower_program_with_observed_baseline(
             {
                 *slot = Some(Arc::clone(&prev_rec.body_effects));
             }
+        }
+    }
+
+    // Standard Phase B CT pass & dirty generic templates when Pre-Phase-A did not run
+    // (ordinary CLI check/build without semantic capture).
+    if !ran_pre_phase_a {
+        let mut empty_ct_thir: [Option<Rc<thir::ThirFn>>; 0] = [];
+        for i in 0..fn_count {
+            if is_ct_flags[i] {
+                check_typeck_cancel(cancel)?;
+                attempted_infer[i] = true;
+                thir[i] = infer::infer_fn(
+                    &items,
+                    &mut types,
+                    &mut diags,
+                    &mut empty_ct_thir,
+                    None,
+                    limits,
+                    thir::FnRef(i as u32),
+                )
+                .map(Rc::new);
+            }
+        }
+        if !diags.is_empty() {
+            return Err(diags);
+        }
+        for &i in &plan.dirty_generic_fns {
+            if !is_ct_flags[i] && thir[i].is_none() {
+                check_typeck_cancel(cancel)?;
+                attempted_infer[i] = true;
+                let ct_ref: Option<&mut dyn ConstEvaluator> = match &mut ct {
+                    Some(c) => Some(&mut **c),
+                    None => None,
+                };
+                thir[i] = infer::infer_fn(
+                    &items,
+                    &mut types,
+                    &mut diags,
+                    &mut thir,
+                    ct_ref,
+                    limits,
+                    thir::FnRef(i as u32),
+                )
+                .map(Rc::new);
+            }
+        }
+        if !diags.is_empty() {
+            return Err(diags);
         }
     }
 

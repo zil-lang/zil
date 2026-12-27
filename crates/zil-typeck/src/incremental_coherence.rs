@@ -161,7 +161,7 @@ impl CoherenceIndex {
         modules: &[ModuleInput<'_>],
         source_texts: &[&str],
         suspend_summaries: &[ModuleSuspendSummary],
-        priv_callees: &[Option<std::sync::Arc<ModulePrivateCallees>>],
+        priv_callees: &[Option<ModulePrivateCallees>],
     ) -> Self {
         let has_any_impl = modules.iter().any(|m| {
             m.ast
@@ -278,7 +278,7 @@ impl CoherenceIndex {
             let susp = suspend_summaries.get(mi).unwrap_or(&empty_susp);
             let pcal = priv_callees
                 .get(mi)
-                .and_then(|o| o.as_deref())
+                .and_then(Option::as_ref)
                 .unwrap_or(&empty_priv);
             for item in &m.ast.items {
                 let ast::ItemKind::Impl(imp) = &item.kind else {

@@ -1962,3 +1962,162 @@ fn diagnose_with_snapshot_hook_publishes_typed_unverified_before_verify_and_isol
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn same_metadata_and_mmap_writes_never_serve_stale_semantic_snapshot() {
+    use zil_driver::{
+        FsInputView, MemoizedInputView, OverlayEntry, OverlayInputView, SemanticQueryOptions,
+        SemanticQueryOutcome, SnapshotFreshness,
+    };
+
+    let dir = std::env::temp_dir().join(format!("zil-e10-mmap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let dir = dir.canonicalize().expect("canonicalize temp dir");
+    let root = dir.join("main.zil");
+    let dep = dir.join("dep.zil");
+    let main_src = "import dep;\npub fn main() -> i32 { let _v = dep.read(); return 0; }\n";
+    let dep_v1 = "// a\npub fn read() -> i32 { 1 }\n// b\n";
+    let dep_v2 = "// a\n// b\npub fn read() -> u32 { 1 }\n";
+    assert_eq!(dep_v1.len(), dep_v2.len());
+    std::fs::write(&root, main_src).expect("write main.zil");
+    std::fs::write(&dep, dep_v1).expect("write dep.zil");
+
+    let mut session = CompilationSession::new();
+    let opts = CompileOptions {
+        stop_after: zil_driver::Stage::Verify,
+        ..CompileOptions::default()
+    };
+    let q_opts = SemanticQueryOptions::fast(opts.clone());
+    let base_view = OverlayInputView::with_disk_fallback(
+        1,
+        [(root.clone(), OverlayEntry::text(main_src, Some(1)))],
+    );
+    let rep = session.diagnose(&root, &base_view, &opts);
+    assert_eq!(rep.outcome, DiagnosticOutcome::Success);
+
+    let call_off = main_src.find("read").expect("read call") + 1;
+
+    // 1. Equal-length in-place rewrite must be detected as Drifted without any time window.
+    let SemanticQueryOutcome::Ready {
+        snapshot: snap1, ..
+    } = session.semantic_query_snapshot(&root, &base_view, &q_opts)
+    else {
+        panic!("expected initial Ready snapshot");
+    };
+    let root_id = snap1.file_id_for_path(&root).expect("root FileId");
+    let h1 = snap1.hover_at(root_id, call_off).expect("initial hover");
+    assert!(h1.ty.contains("i32"), "unexpected initial hover: {:?}", h1);
+
+    std::fs::write(&dep, dep_v2).expect("same-length rewrite dep.zil");
+    let memo_after_write = MemoizedInputView::new(&FsInputView);
+    assert_eq!(
+        snap1.check_freshness(&memo_after_write, None),
+        SnapshotFreshness::Drifted,
+        "equal-length disk rewrite must report SnapshotFreshness::Drifted"
+    );
+    assert!(
+        !snap1.drifted_disk_paths(&memo_after_write).is_empty(),
+        "drifted_disk_paths must include equal-length rewritten dependency"
+    );
+    let SemanticQueryOutcome::Ready {
+        snapshot: snap2,
+        reused: reused2,
+    } = session.semantic_query_snapshot(&root, &base_view, &q_opts)
+    else {
+        panic!("expected refreshed Ready snapshot after equal-length rewrite");
+    };
+    assert!(
+        !reused2,
+        "same-length disk edit must not reuse stale snapshot"
+    );
+    let root_id2 = snap2.file_id_for_path(&root).expect("root FileId");
+    let h2 = snap2.hover_at(root_id2, call_off).expect("rewritten hover");
+    assert!(
+        h2.ty.contains("u32"),
+        "unexpected rewritten hover: {:?}",
+        h2
+    );
+
+    // 2. On Unix with python3, mutate dep.zil via an already-open MAP_SHARED mmap + msync + close
+    //    (which on Linux leaves dev/ino/mode/size/mtime_ns/ctime_ns unchanged) and verify freshness
+    //    still detects Drift and updates hover + definition line.
+    #[cfg(unix)]
+    {
+        let py_ok = std::process::Command::new("python3")
+            .arg("-c")
+            .arg("import mmap, os, sys")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if py_ok {
+            std::fs::write(&dep, dep_v1).expect("reset dep.zil");
+            let SemanticQueryOutcome::Ready {
+                snapshot: snap_v1, ..
+            } = session.semantic_query_snapshot(&root, &base_view, &q_opts)
+            else {
+                panic!("expected v1 Ready snapshot");
+            };
+            let rid1 = snap_v1.file_id_for_path(&root).expect("root FileId");
+            let hv1 = snap_v1.hover_at(rid1, call_off).expect("v1 hover");
+            assert!(hv1.ty.contains("i32"), "unexpected v1 hover: {:?}", hv1);
+            let def_v1 = snap_v1
+                .definition_at(rid1, call_off)
+                .expect("v1 definition");
+
+            let script = r#"
+import mmap, os, sys
+path, payload = sys.argv[1], sys.argv[2].encode('utf-8')
+fd = os.open(path, os.O_RDWR)
+try:
+    mm = mmap.mmap(fd, len(payload), mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+    try:
+        mm[:] = payload
+        mm.flush()
+    finally:
+        mm.close()
+finally:
+    os.close(fd)
+"#;
+            let status = std::process::Command::new("python3")
+                .args(["-c", script, dep.to_str().unwrap(), dep_v2])
+                .status()
+                .expect("run python3 mmap helper");
+            assert!(status.success(), "python3 mmap helper must succeed");
+
+            let memo_after_mmap = MemoizedInputView::new(&FsInputView);
+            assert_eq!(
+                snap_v1.check_freshness(&memo_after_mmap, None),
+                SnapshotFreshness::Drifted,
+                "MAP_SHARED mmap write must report SnapshotFreshness::Drifted even with unchanged stat"
+            );
+            assert!(
+                !snap_v1.drifted_disk_paths(&memo_after_mmap).is_empty(),
+                "drifted_disk_paths must include MAP_SHARED mmap-modified dependency"
+            );
+            let SemanticQueryOutcome::Ready {
+                snapshot: snap_v2,
+                reused: reused_v2,
+            } = session.semantic_query_snapshot(&root, &base_view, &q_opts)
+            else {
+                panic!("expected refreshed Ready snapshot after mmap write");
+            };
+            assert!(
+                !reused_v2,
+                "MAP_SHARED mmap edit must not reuse stale snapshot"
+            );
+            let rid2 = snap_v2.file_id_for_path(&root).expect("root FileId");
+            let hv2 = snap_v2.hover_at(rid2, call_off).expect("v2 hover");
+            assert!(hv2.ty.contains("u32"), "unexpected v2 hover: {:?}", hv2);
+            let def_v2 = snap_v2
+                .definition_at(rid2, call_off)
+                .expect("v2 definition");
+            assert_ne!(
+                def_v1.target.selection_span.start, def_v2.target.selection_span.start,
+                "definition span must advance to new line after MAP_SHARED mmap write"
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
