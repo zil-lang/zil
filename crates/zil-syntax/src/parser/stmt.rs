@@ -34,11 +34,20 @@ impl Parser<'_> {
                         p.newlines();
                     }
                 }
-                p.expect(Symbol::RBrace)?;
+                let span = if p.expect(Symbol::RBrace).is_err() {
+                    if p.recover_incomplete_syntax && p.peek().kind == TokenKind::Eof {
+                        p.last = p.peek().span;
+                        p.span_from(start)
+                    } else {
+                        return Err(());
+                    }
+                } else {
+                    p.span_from(start)
+                };
                 Ok(Block {
                     statements,
                     tail,
-                    span: p.span_from(start),
+                    span,
                 })
             })
         })
@@ -350,7 +359,11 @@ impl Parser<'_> {
                 span: self.span_from(start),
             }));
         }
-        self.end()?;
+        if self.end().is_err()
+            && !(self.recover_incomplete_syntax && in_block && self.peek().kind == TokenKind::Eof)
+        {
+            return Err(());
+        }
         Ok(BlockItem::Stmt(Stmt {
             semantic: Default::default(),
             kind: StmtKind::Expression {

@@ -1469,7 +1469,7 @@ impl Parser<'_> {
                 self.newlines();
                 let member = match self.parse_member_name() {
                     Ok(member) => member,
-                    Err(()) if self.name_spans.is_some() => {
+                    Err(()) if self.recover_incomplete_syntax => {
                         // Opt-in local recovery for trailing-dot member expressions (`p.`,
                         // `make().`, `model.`). `parse_member_name` already emitted the exact
                         // syntax error diagnostic, so validity and safety admission are unchanged.
