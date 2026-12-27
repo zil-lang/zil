@@ -42,7 +42,17 @@ def cleanup(root, phase):
 def summary(root, commit):
     root = Path(root)
     entries = {}
-    for name in ('fmt', 'workspace', 'reference', 'clippy', 'text-reference', 'migration-runner'):
+    for name in (
+        'fmt',
+        'workspace',
+        'reference',
+        'clippy',
+        'lsp-clippy',
+        'lsp-tests',
+        'lsp-product-gate',
+        'text-reference',
+        'migration-runner',
+    ):
         path = root / 'receipts' / f'{name}.log'
         if not path.is_file():
             continue
@@ -63,7 +73,7 @@ def summary(root, commit):
             'totals': dict(zip(('passed', 'failed', 'ignored', 'measured', 'filtered'), totals)),
         }
     return {'commit': commit, 'steps': {name: os.environ.get(f'OUTCOME_{name.upper()}', '')
-            for name in ('fmt', 'workspace', 'reference', 'consumer', 'clippy', 'text', 'ci_test')},
+            for name in ('fmt', 'workspace', 'reference', 'consumer', 'clippy', 'lsp', 'text', 'ci_test')},
             'logs': entries}
 
 

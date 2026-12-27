@@ -77,6 +77,22 @@ class CompactResultsTests(unittest.TestCase):
             self.assertEqual(len(result['logs']['workspace']['sha256']), 64)
             self.assertNotIn('reference', result['logs'])
 
+    def test_summary_records_explicit_lsp_step_and_logs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'receipts').mkdir()
+            (root / 'receipts/lsp-tests.log').write_text(
+                'test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n'
+                'test result: ok. 41 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n')
+            (root / 'receipts/lsp-product-gate.log').write_text(
+                '[lsp-gate] summary: 8/8 suites passed\n')
+            with patch.dict(os.environ, {'OUTCOME_LSP': 'success'}, clear=True):
+                result = compact_results.summary(root, 'def456')
+            self.assertEqual(result['steps']['lsp'], 'success')
+            self.assertEqual(result['logs']['lsp-tests']['test_summaries'], 2)
+            self.assertEqual(result['logs']['lsp-tests']['totals']['passed'], 57)
+            self.assertIn('lsp-product-gate', result['logs'])
+
 
 if __name__ == '__main__':
     unittest.main()
