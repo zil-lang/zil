@@ -633,7 +633,16 @@ fn incomplete_dot_recovery_preserves_syntax_rejection_and_ordinary_cli_isolation
     let (with_spans, name_spans) =
         zil_syntax::parse_with_limits_and_name_spans(&unit, &zil_base::Limits::default());
     assert_eq!(plain.diagnostics, with_spans.diagnostics);
-    assert_eq!(name_spans.incomplete_members.len(), 1);
+    assert!(
+        name_spans.incomplete_members.is_empty(),
+        "formal name_spans parse must never perform incomplete-syntax recovery"
+    );
+
+    let (_recovered, recovered_spans) = zil_syntax::parse_with_limits_and_name_spans_for_recovery(
+        &unit,
+        &zil_base::Limits::default(),
+    );
+    assert_eq!(recovered_spans.incomplete_members.len(), 1);
 
     let view =
         OverlayInputView::memory_only(1, [(main_path.clone(), OverlayEntry::text(src, Some(1)))]);
@@ -879,4 +888,794 @@ fn main() -> i32 { first() + stable() }
             )
         );
     }
+}
+
+#[test]
+fn lexical_initializer_match_guard_and_closure_scope_bindings() {
+    let root = PathBuf::from("/virtual/e8_lexical_scopes");
+    let main_path = root.join("main.zil");
+
+    // 1. Initializer cannot see the binding being declared (`let local = lo|;`).
+    {
+        let (src, cursor) = split_cursor("fn main() -> i32 { let local = lo|; 0 }");
+        let view = OverlayInputView::memory_only(
+            1,
+            [(main_path.clone(), OverlayEntry::text(src, Some(1)))],
+        );
+        let mut session = CompilationSession::new();
+        let CompletionOutcome::Ready { result, .. } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            cursor,
+            &CompletionOptions::invoked(CompileOptions::default()),
+        ) else {
+            panic!("expected Ready");
+        };
+        assert!(
+            !result.items.iter().any(|c| c.name == "local"),
+            "binding must not be visible inside its own initializer: {:?}",
+            result.items
+        );
+    }
+
+    // 2. Shadowing initializer sees outer binding (`let local = 2; let local = lo|;`).
+    {
+        let (src, cursor) =
+            split_cursor("fn main() -> i32 { let local = 2; let local = lo|; local }");
+        let outer_start = src.find("local = 2").unwrap();
+        let view = OverlayInputView::memory_only(
+            1,
+            [(main_path.clone(), OverlayEntry::text(src, Some(1)))],
+        );
+        let mut session = CompilationSession::new();
+        let CompletionOutcome::Ready {
+            snapshot, result, ..
+        } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            cursor,
+            &CompletionOptions::invoked(CompileOptions::default()),
+        )
+        else {
+            panic!("expected Ready");
+        };
+        assert_declarations_valid(&snapshot, &result.items);
+        let item = result
+            .items
+            .iter()
+            .find(|c| c.name == "local")
+            .expect("outer local must remain visible inside shadowing initializer");
+        assert_eq!(item.kind, SymbolKind::Local);
+        assert_eq!(item.detail, "i32");
+        assert_eq!(
+            item.declaration.as_ref().map(|d| d.selection_span.start),
+            Some(outer_start)
+        );
+    }
+
+    // 3. Match arm bindings are visible in both the arm guard and arm body, never other arms.
+    {
+        let (src, guard_cursor) = split_cursor(
+            "pub enum Shape { V(i32), Empty, }\n\
+             fn main() -> i32 {\n\
+                 let x = Shape.V(3);\n\
+                 x match { Shape.V(someVal) if some|Val > 0 => someVal, _ => 0 }\n\
+             }\n",
+        );
+        let pat_start = src.find("someVal)").unwrap();
+        let other_arm_pos = src.find("_ => 0").unwrap() + 5;
+        let view = OverlayInputView::memory_only(
+            1,
+            [(main_path.clone(), OverlayEntry::text(src, Some(1)))],
+        );
+        let mut session = CompilationSession::new();
+        let CompletionOutcome::Ready {
+            snapshot, result, ..
+        } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            guard_cursor,
+            &CompletionOptions::invoked(CompileOptions::default()),
+        )
+        else {
+            panic!("expected Ready");
+        };
+        assert_declarations_valid(&snapshot, &result.items);
+        let item = result
+            .items
+            .iter()
+            .find(|c| c.name == "someVal")
+            .expect("pattern binding must be visible in match guard");
+        assert_eq!(item.kind, SymbolKind::Local);
+        assert_eq!(item.detail, "i32");
+        assert_eq!(
+            item.declaration.as_ref().map(|d| d.selection_span.start),
+            Some(pat_start)
+        );
+
+        let fid = snapshot.file_id_for_path(&main_path).unwrap();
+        let other_res = snapshot
+            .complete_at(fid, other_arm_pos, CompletionTrigger::Invoked, None)
+            .unwrap();
+        assert!(
+            !other_res.items.iter().any(|c| c.name == "someVal"),
+            "match arm binding must not leak into other arms"
+        );
+    }
+
+    // 4. Closure-local bindings are visible inside the closure body and never leak outside.
+    {
+        let (src, cursor) = split_cursor(
+            "fn main() -> i32 { let fn1 = (name: i32) => { let nested = 2; ne|sted }; fn1(2) }",
+        );
+        let nested_start = src.find("nested = 2").unwrap();
+        let outside_pos = src.find("fn1(2)").unwrap();
+        let view = OverlayInputView::memory_only(
+            1,
+            [(main_path.clone(), OverlayEntry::text(src, Some(1)))],
+        );
+        let mut session = CompilationSession::new();
+        let CompletionOutcome::Ready {
+            snapshot, result, ..
+        } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            cursor,
+            &CompletionOptions::invoked(CompileOptions::default()),
+        )
+        else {
+            panic!("expected Ready");
+        };
+        assert_declarations_valid(&snapshot, &result.items);
+        let item = result
+            .items
+            .iter()
+            .find(|c| c.name == "nested")
+            .expect("closure local must be visible inside closure body");
+        assert_eq!(item.kind, SymbolKind::Local);
+        assert_eq!(item.detail, "i32");
+        assert_eq!(
+            item.declaration.as_ref().map(|d| d.selection_span.start),
+            Some(nested_start)
+        );
+
+        let fid = snapshot.file_id_for_path(&main_path).unwrap();
+        let outside = snapshot
+            .complete_at(fid, outside_pos, CompletionTrigger::Invoked, None)
+            .unwrap();
+        assert!(
+            !outside.items.iter().any(|c| c.name == "nested"),
+            "closure local must not leak outside closure body"
+        );
+    }
+}
+
+#[test]
+fn member_applicability_call_disambiguation_and_enum_projection() {
+    let root = PathBuf::from("/virtual/e8_member_rules");
+    let main_path = root.join("main.zil");
+
+    // 1. Specialized inherent impl (`impl BoxCell<i32>`) applies only to `BoxCell<i32>`, not `BoxCell<bool>`.
+    {
+        let (neg_src, neg_cursor) = split_cursor(
+            "pub struct BoxCell<T> { pub value: T, }\n\
+             impl BoxCell<i32> { pub fn read(self^) -> i32 { self.value } }\n\
+             fn use_it(p: BoxCell<bool>) -> i32 { p.re|() }\n\
+             fn main() -> i32 { 0 }\n",
+        );
+        let view = OverlayInputView::memory_only(
+            1,
+            [(main_path.clone(), OverlayEntry::text(neg_src, Some(1)))],
+        );
+        let mut session = CompilationSession::new();
+        let CompletionOutcome::Ready { result, .. } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            neg_cursor,
+            &CompletionOptions::invoked(CompileOptions::default()),
+        ) else {
+            panic!("expected Ready");
+        };
+        assert!(
+            !result.items.iter().any(|c| c.name == "read"),
+            "impl BoxCell<i32> method must not appear on BoxCell<bool>: {:?}",
+            result.items
+        );
+
+        let (pos_src, pos_cursor) = split_cursor(
+            "pub struct BoxCell<T> { pub value: T, }\n\
+             impl BoxCell<i32> { pub fn read(self^) -> i32 { self.value } }\n\
+             fn use_it(p: BoxCell<i32>) -> i32 { p.re|() }\n\
+             fn main() -> i32 { 0 }\n",
+        );
+        let view = OverlayInputView::memory_only(
+            2,
+            [(main_path.clone(), OverlayEntry::text(pos_src, Some(2)))],
+        );
+        let CompletionOutcome::Ready {
+            snapshot, result, ..
+        } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            pos_cursor,
+            &CompletionOptions::invoked(CompileOptions::default()),
+        )
+        else {
+            panic!("expected Ready");
+        };
+        assert_declarations_valid(&snapshot, &result.items);
+        assert!(
+            result
+                .items
+                .iter()
+                .any(|c| c.name == "read" && c.kind == SymbolKind::Method),
+            "impl BoxCell<i32> method must appear on BoxCell<i32>"
+        );
+    }
+
+    // 2. Specialized trait impl (`impl Read for BoxCell<i32>`) applies only to `BoxCell<i32>`, not `BoxCell<bool>`.
+    {
+        let (neg_src, neg_cursor) = split_cursor(
+            "pub struct BoxCell<T> { pub value: T, }\n\
+             trait Read { fn read(self^) -> i32; }\n\
+             impl Read for BoxCell<i32> { fn read(self^) -> i32 { self.value } }\n\
+             fn use_it(p: BoxCell<bool>) -> i32 { p.re|() }\n\
+             fn main() -> i32 { 0 }\n",
+        );
+        let view = OverlayInputView::memory_only(
+            1,
+            [(main_path.clone(), OverlayEntry::text(neg_src, Some(1)))],
+        );
+        let mut session = CompilationSession::new();
+        let CompletionOutcome::Ready { result, .. } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            neg_cursor,
+            &CompletionOptions::invoked(CompileOptions::default()),
+        ) else {
+            panic!("expected Ready");
+        };
+        assert!(
+            !result.items.iter().any(|c| c.name == "read"),
+            "impl Read for BoxCell<i32> must not appear on BoxCell<bool>: {:?}",
+            result.items
+        );
+
+        let (pos_src, pos_cursor) = split_cursor(
+            "pub struct BoxCell<T> { pub value: T, }\n\
+             trait Read { fn read(self^) -> i32; }\n\
+             impl Read for BoxCell<i32> { fn read(self^) -> i32 { self.value } }\n\
+             fn use_it(p: BoxCell<i32>) -> i32 { p.re|() }\n\
+             fn main() -> i32 { 0 }\n",
+        );
+        let view = OverlayInputView::memory_only(
+            2,
+            [(main_path.clone(), OverlayEntry::text(pos_src, Some(2)))],
+        );
+        let CompletionOutcome::Ready {
+            snapshot, result, ..
+        } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            pos_cursor,
+            &CompletionOptions::invoked(CompileOptions::default()),
+        )
+        else {
+            panic!("expected Ready");
+        };
+        assert_declarations_valid(&snapshot, &result.items);
+        assert!(
+            result
+                .items
+                .iter()
+                .any(|c| c.name == "read" && c.kind == SymbolKind::Method),
+            "impl Read for BoxCell<i32> must appear on BoxCell<i32>"
+        );
+    }
+
+    // 3. Same-name field & method: call site `p.va|lue()` returns Method; field site `p.va|lue` returns Field.
+    {
+        let (call_src, call_cursor) = split_cursor(
+            "pub struct Part { pub value: i32, pub fn value(self^) -> i32 { self.value } }\n\
+             fn main() -> i32 { let p = Part { value: 3 }; p.va|lue() }\n",
+        );
+        let method_decl_start = call_src.find("fn value").unwrap() + 3;
+        let view = OverlayInputView::memory_only(
+            1,
+            [(main_path.clone(), OverlayEntry::text(call_src, Some(1)))],
+        );
+        let mut session = CompilationSession::new();
+        let CompletionOutcome::Ready {
+            snapshot, result, ..
+        } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            call_cursor,
+            &CompletionOptions::invoked(CompileOptions::default()),
+        )
+        else {
+            panic!("expected Ready");
+        };
+        assert_declarations_valid(&snapshot, &result.items);
+        let item = result
+            .items
+            .iter()
+            .find(|c| c.name == "value")
+            .expect("call position must suggest method `value`");
+        assert_eq!(item.kind, SymbolKind::Method);
+        assert_eq!(
+            item.declaration.as_ref().map(|d| d.selection_span.start),
+            Some(method_decl_start)
+        );
+
+        let (field_src, field_cursor) = split_cursor(
+            "pub struct Part { pub value: i32, pub fn value(self^) -> i32 { self.value } }\n\
+             fn main() -> i32 { let p = Part { value: 3 }; p.va|lue }\n",
+        );
+        let field_decl_start = field_src.find("value: i32").unwrap();
+        let view = OverlayInputView::memory_only(
+            2,
+            [(main_path.clone(), OverlayEntry::text(field_src, Some(2)))],
+        );
+        let CompletionOutcome::Ready {
+            snapshot, result, ..
+        } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            field_cursor,
+            &CompletionOptions::invoked(CompileOptions::default()),
+        )
+        else {
+            panic!("expected Ready");
+        };
+        assert_declarations_valid(&snapshot, &result.items);
+        let item = result
+            .items
+            .iter()
+            .find(|c| c.name == "value")
+            .expect("field position must suggest field `value`");
+        assert_eq!(item.kind, SymbolKind::Field);
+        assert_eq!(
+            item.declaration.as_ref().map(|d| d.selection_span.start),
+            Some(field_decl_start)
+        );
+    }
+
+    // 4. Enum postfix projection forbids record variants (`c.|` omits `Red { tint }`, keeps `Blue`),
+    //    while static construction (`Color.|`) keeps all variants including record variants.
+    {
+        let (val_src, val_cursor) = split_cursor(
+            "pub enum Color { Red { tint: i32 }, Blue, }\n\
+             fn main() -> i32 { let c = Color.Blue; let _x = c.|; 0 }\n",
+        );
+        let view = OverlayInputView::memory_only(
+            1,
+            [(main_path.clone(), OverlayEntry::text(val_src, Some(1)))],
+        );
+        let mut session = CompilationSession::new();
+        let CompletionOutcome::Ready {
+            snapshot, result, ..
+        } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            val_cursor,
+            &CompletionOptions::after_dot(CompileOptions::default()),
+        )
+        else {
+            panic!("expected Ready");
+        };
+        assert_declarations_valid(&snapshot, &result.items);
+        assert!(
+            !result.items.iter().any(|c| c.name == "Red"),
+            "record variant must not be suggested for enum value projection: {:?}",
+            result.items
+        );
+        assert!(
+            result
+                .items
+                .iter()
+                .any(|c| c.name == "Blue" && c.kind == SymbolKind::EnumVariant)
+        );
+
+        let (static_src, static_cursor) = split_cursor(
+            "pub enum Color { Red { tint: i32 }, Blue, }\n\
+             fn main() -> Color { Color.| }\n",
+        );
+        let view = OverlayInputView::memory_only(
+            2,
+            [(main_path.clone(), OverlayEntry::text(static_src, Some(2)))],
+        );
+        let CompletionOutcome::Ready {
+            snapshot, result, ..
+        } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            static_cursor,
+            &CompletionOptions::after_dot(CompileOptions::default()),
+        )
+        else {
+            panic!("expected Ready");
+        };
+        assert_declarations_valid(&snapshot, &result.items);
+        assert!(
+            result
+                .items
+                .iter()
+                .any(|c| c.name == "Red" && c.kind == SymbolKind::EnumVariant),
+            "static enum completion must retain record variant `Red`"
+        );
+        assert!(
+            result
+                .items
+                .iter()
+                .any(|c| c.name == "Blue" && c.kind == SymbolKind::EnumVariant)
+        );
+    }
+}
+
+#[test]
+fn unknown_member_across_line_comment_and_eof_trailing_dot_recovery() {
+    let root = PathBuf::from("/virtual/member_context_and_eof");
+    let main_path = root.join("main.zil");
+
+    // 1. Unknown receiver separated by a line comment must stay in member position and never leak locals.
+    for (rev, template) in [
+        (
+            1i32,
+            "fn main() -> i32 { let value = 3; missing. // comment\n va| }",
+        ),
+        (2i32, "fn main() -> i32 { let value = 3; missing.va| }"),
+    ] {
+        let (src, cursor) = split_cursor(template);
+        let view = OverlayInputView::memory_only(
+            rev as u64,
+            [(main_path.clone(), OverlayEntry::text(src, Some(rev)))],
+        );
+        let mut session = CompilationSession::new();
+        let CompletionOutcome::Ready { result, .. } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            cursor,
+            &CompletionOptions::invoked(CompileOptions::default()),
+        ) else {
+            panic!("expected Ready for unknown member template rev={rev}");
+        };
+        assert!(
+            !result.items.iter().any(|c| c.name == "value"),
+            "unknown member context must never suggest lexical local `value` (rev={rev}): {:?}",
+            result.items
+        );
+    }
+
+    // 2. Trailing dot at EOF without closing `}` recovers member completion while preserving exact syntax rejection.
+    {
+        let (src, cursor) = split_cursor(
+            "pub struct Part { pub value: i32, } fn main() -> i32 { let p = Part { value: 3 }; p.|",
+        );
+        let value_start = src.find("value: i32").unwrap();
+
+        let source_unit = SourceUnit {
+            file_id: FileId(1),
+            module_id: ModuleId(0),
+            path: main_path.to_string_lossy().into_owned(),
+            text: src.clone(),
+        };
+        let plain = zil_syntax::parse_with_limits(&source_unit, &Default::default());
+        let (with_spans, _) =
+            zil_syntax::parse_with_limits_and_name_spans(&source_unit, &Default::default());
+        assert_eq!(
+            plain.diagnostics.len(),
+            with_spans.diagnostics.len(),
+            "EOF recovery must emit the exact same syntax diagnostic count as ordinary parsing"
+        );
+        assert_eq!(
+            plain
+                .diagnostics
+                .iter()
+                .map(|d| (d.code.as_str(), d.span))
+                .collect::<Vec<_>>(),
+            with_spans
+                .diagnostics
+                .iter()
+                .map(|d| (d.code.as_str(), d.span))
+                .collect::<Vec<_>>(),
+            "EOF recovery must preserve exact syntax diagnostic codes and spans"
+        );
+        assert!(
+            !plain.diagnostics.is_empty(),
+            "EOF trailing dot without closing brace must remain a syntax error"
+        );
+
+        let view = OverlayInputView::memory_only(
+            3,
+            [(main_path.clone(), OverlayEntry::text(src, Some(3)))],
+        );
+        let mut session = CompilationSession::new();
+        let diag = session.diagnose(&main_path, &view, &CompileOptions::default());
+        assert_eq!(
+            diag.outcome,
+            DiagnosticOutcome::SemanticReject,
+            "ordinary diagnose must still reject unclosed EOF trailing-dot input"
+        );
+
+        let CompletionOutcome::Ready {
+            snapshot, result, ..
+        } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            cursor,
+            &CompletionOptions::after_dot(CompileOptions::default()),
+        )
+        else {
+            panic!("expected Ready for EOF trailing-dot completion");
+        };
+        assert_eq!(snapshot.status, SemanticQueryStatus::PartialWithErrors);
+        assert_declarations_valid(&snapshot, &result.items);
+        let item = result
+            .items
+            .iter()
+            .find(|c| c.name == "value")
+            .unwrap_or_else(|| panic!("expected `value` field at EOF `p.|`: {:?}", result.items));
+        assert_eq!(item.kind, SymbolKind::Field);
+        assert_eq!(
+            item.declaration.as_ref().map(|d| d.selection_span.start),
+            Some(value_start)
+        );
+    }
+}
+
+#[test]
+fn generic_static_method_completion_matches_explicit_and_bare_receivers() {
+    let root = PathBuf::from("/virtual/generic_static_methods");
+    let main_path = root.join("main.zil");
+
+    let cases: &[(&str, &str, bool)] = &[
+        (
+            "explicit_specialized_match",
+            "pub struct Cell<T> { pub value: T, }\n\
+             impl Cell<i32> { pub fn make() -> i32 { 7 } }\n\
+             fn main() -> i32 { Cell.<i32>.ma|ke() }\n",
+            true,
+        ),
+        (
+            "explicit_specialized_mismatch",
+            "pub struct Cell<T> { pub value: T, }\n\
+             impl Cell<i32> { pub fn make() -> i32 { 7 } }\n\
+             fn main() -> i32 { Cell.<bool>.ma|ke() }\n",
+            false,
+        ),
+        (
+            "explicit_generic_impl",
+            "pub struct Cell<T> { pub value: T, }\n\
+             impl<T> Cell<T> { pub fn make(x: T) -> T { x } }\n\
+             fn main() -> i32 { Cell.<i32>.ma|ke(2) }\n",
+            true,
+        ),
+        (
+            "bare_specialized_impl",
+            "pub struct Cell<T> { pub value: T, }\n\
+             impl Cell<i32> { pub fn make() -> i32 { 7 } }\n\
+             fn main() -> i32 { Cell.ma|ke() }\n",
+            true,
+        ),
+        (
+            "bare_generic_impl",
+            "pub struct Cell<T> { pub value: T, }\n\
+             impl<T> Cell<T> { pub fn make(x: T) -> T { x } }\n\
+             fn main() -> i32 { Cell.ma|ke(2) }\n",
+            true,
+        ),
+        (
+            "inline_generic_static",
+            "pub struct Cell<T> { pub value: T, pub fn make(x: T) -> T { x } }\n\
+             fn main() -> i32 { Cell.<i32>.ma|ke(2) }\n",
+            true,
+        ),
+        (
+            "type_alias_specialized_match",
+            "pub struct Cell<T> { pub value: T, }\n\
+             type IntCell = Cell<i32>;\n\
+             impl Cell<i32> { pub fn make() -> i32 { 7 } }\n\
+             fn main() -> i32 { IntCell.ma|ke() }\n",
+            true,
+        ),
+        (
+            "type_alias_specialized_mismatch",
+            "pub struct Cell<T> { pub value: T, }\n\
+             type BoolCell = Cell<bool>;\n\
+             impl Cell<i32> { pub fn make() -> i32 { 7 } }\n\
+             fn main() -> i32 { BoolCell.ma|ke() }\n",
+            false,
+        ),
+    ];
+
+    for (idx, &(label, template, expect_make)) in cases.iter().enumerate() {
+        let rev = (idx + 1) as i32;
+        let (src, cursor) = split_cursor(template);
+        let make_start = src.find("fn make").map(|i| i + 3).unwrap();
+        let view = OverlayInputView::memory_only(
+            rev as u64,
+            [(main_path.clone(), OverlayEntry::text(src, Some(rev)))],
+        );
+        let mut session = CompilationSession::new();
+        let CompletionOutcome::Ready {
+            snapshot, result, ..
+        } = session.complete_at(
+            &main_path,
+            &view,
+            &main_path,
+            cursor,
+            &CompletionOptions::invoked(CompileOptions::default()),
+        )
+        else {
+            panic!("{label}: expected Ready");
+        };
+        assert_eq!(session.last_semantic_query_stats().verify_runs, 0);
+        assert_declarations_valid(&snapshot, &result.items);
+        if expect_make {
+            let item = result
+                .items
+                .iter()
+                .find(|c| c.name == "make")
+                .unwrap_or_else(|| panic!("{label}: expected `make`, got {:?}", result.items));
+            assert_eq!(item.kind, SymbolKind::Method, "{label}");
+            assert_eq!(
+                item.declaration.as_ref().map(|d| d.selection_span.start),
+                Some(make_start),
+                "{label}"
+            );
+        } else {
+            assert!(
+                !result.items.iter().any(|c| c.name == "make"),
+                "{label}: unexpected `make` in {:?}",
+                result.items
+            );
+        }
+    }
+}
+
+#[test]
+fn eof_recovery_isolated_from_formal_diagnostics() {
+    let root = PathBuf::from("/virtual/eof_diag_isolation");
+    let main_path = root.join("main.zil");
+    let dep_path = root.join("dep.zil");
+    let opts = CompileOptions::default();
+
+    for (idx, src) in [
+        "fn main() -> i32 { 7",
+        "fn main() -> i32 { { 7",
+        "fn main() -> i32 { let x = 1; x.",
+        "fn main() -> i32 { let x = 1; if true { x.",
+        "fn main() -> i32 { let x = 1; if true { x",
+        "fn main() -> i32 { let x = 1; if true { x } else { x.",
+        "fn main() -> i32 { let f = (a: i32) => { a.",
+        "fn main() -> i32 { 1 }",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let rev = (idx + 1) as i32;
+        let unit = SourceUnit::new(
+            FileId(0),
+            ModuleId(0),
+            main_path.display().to_string(),
+            *src,
+        );
+        let plain = zil_syntax::parse_with_limits(&unit, &opts.limits);
+        let (with_spans, _) = zil_syntax::parse_with_limits_and_name_spans(&unit, &opts.limits);
+        let input = OverlayInputView::memory_only(
+            rev as u64,
+            [(
+                main_path.clone(),
+                OverlayEntry::text((*src).to_owned(), Some(rev)),
+            )],
+        );
+        let mut session = CompilationSession::new();
+        let diag = session.diagnose(&main_path, &input, &opts);
+        let project = |d: &zil_base::Diagnostic| (d.code.clone(), d.message.clone(), d.span);
+        let plain_diags: Vec<_> = plain.diagnostics.iter().map(project).collect();
+        let span_diags: Vec<_> = with_spans.diagnostics.iter().map(project).collect();
+        let cached_diags: Vec<_> = diag.report.diagnostics.iter().map(project).collect();
+        assert_eq!(
+            plain_diags, span_diags,
+            "parse_with_limits_and_name_spans diverged for {src:?}"
+        );
+        assert_eq!(
+            plain_diags, cached_diags,
+            "resident diagnose diverged for {src:?}"
+        );
+    }
+
+    // Dependency file edited to unclosed EOF trailing dot:
+    // 1. Resident `diagnose` matches plain `parse_with_limits` (no extra E-PARSE-TERMINATOR).
+    // 2. Partial semantic snapshot recovery still provides member completion in that dependency.
+    let main_src = "import dep;\nfn main() -> i32 { dep.read() }\n";
+    let (dep_eof_src, dep_cursor) = split_cursor(
+        "pub struct Part { pub value: i32, }\npub fn read() -> i32 { let p = Part { value: 3 }; p.|",
+    );
+    let dep_closure_eof = "pub fn read() -> i32 { let f = (a: i32) => { a.";
+    let dep_unit = SourceUnit::new(
+        FileId(1),
+        ModuleId(1),
+        dep_path.display().to_string(),
+        dep_closure_eof,
+    );
+    let plain_dep = zil_syntax::parse_with_limits(&dep_unit, &opts.limits);
+    let view_closure = OverlayInputView::memory_only(
+        10,
+        [
+            (
+                main_path.clone(),
+                OverlayEntry::text(main_src.to_owned(), Some(1)),
+            ),
+            (
+                dep_path.clone(),
+                OverlayEntry::text(dep_closure_eof.to_owned(), Some(2)),
+            ),
+        ],
+    );
+    let mut session = CompilationSession::new();
+    let diag_dep = session.diagnose(&main_path, &view_closure, &opts);
+    let plain_codes: Vec<_> = plain_dep
+        .diagnostics
+        .iter()
+        .map(|d| (d.code.as_str(), d.message.as_str()))
+        .collect();
+    let cached_codes: Vec<_> = diag_dep
+        .report
+        .diagnostics
+        .iter()
+        .map(|d| (d.code.as_str(), d.message.as_str()))
+        .collect();
+    assert_eq!(
+        plain_codes, cached_codes,
+        "resident dependency diagnose must match plain parse_with_limits"
+    );
+
+    let view_dep_dot = OverlayInputView::memory_only(
+        11,
+        [
+            (
+                main_path.clone(),
+                OverlayEntry::text(main_src.to_owned(), Some(1)),
+            ),
+            (dep_path.clone(), OverlayEntry::text(dep_eof_src, Some(3))),
+        ],
+    );
+    let CompletionOutcome::Ready {
+        snapshot, result, ..
+    } = session.complete_at(
+        &main_path,
+        &view_dep_dot,
+        &dep_path,
+        dep_cursor,
+        &CompletionOptions::after_dot(opts),
+    )
+    else {
+        panic!("expected Ready for dependency EOF trailing-dot completion");
+    };
+    assert_eq!(snapshot.status, SemanticQueryStatus::PartialWithErrors);
+    assert_declarations_valid(&snapshot, &result.items);
+    assert!(
+        result
+            .items
+            .iter()
+            .any(|c| c.name == "value" && c.kind == SymbolKind::Field),
+        "dependency EOF trailing-dot recovery must still suggest `value`: {:?}",
+        result.items
+    );
 }

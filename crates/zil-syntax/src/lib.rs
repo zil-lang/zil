@@ -288,14 +288,37 @@ pub fn parse_with_attribute_context(
 /// identifier token spans (`SyntaxNameSpans`) for semantic indexing (E7.3).
 /// Ordinary compilation paths (`parse`, `parse_with_limits`, `parse_with_attribute_context`)
 /// never allocate or populate `SyntaxNameSpans`.
+///
+/// This entry point produces identical AST and diagnostics to [`parse_with_limits`] and
+/// does NOT enable incomplete-syntax recovery.
 pub fn parse_with_limits_and_name_spans(
     source: &SourceUnit,
     limits: &Limits,
 ) -> (ParseResult, SyntaxNameSpans) {
+    parse_with_limits_and_name_spans_inner(source, limits, false)
+}
+
+/// Recovery-enabled variant strictly for `PartialWithErrors` semantic snapshot construction
+/// after formal parsing has already failed and captured canonical diagnostics.
+///
+/// Retains trailing-dot member receivers (`p.`, `model.`) and unclosed blocks at EOF
+/// without ever entering formal diagnostics, `parse_cache`, or `Verified` compilation.
+pub fn parse_with_limits_and_name_spans_for_recovery(
+    source: &SourceUnit,
+    limits: &Limits,
+) -> (ParseResult, SyntaxNameSpans) {
+    parse_with_limits_and_name_spans_inner(source, limits, true)
+}
+
+fn parse_with_limits_and_name_spans_inner(
+    source: &SourceUnit,
+    limits: &Limits,
+    recover_incomplete_syntax: bool,
+) -> (ParseResult, SyntaxNameSpans) {
     let context = attributes::AttributeContext::default();
     let lexed = lexer::lex_with_limits(source, limits);
     let (module, mut diagnostics, warnings, parser_nodes, type_meta_candidate, name_spans) =
-        parser::module_with_name_spans(source, &lexed.tokens, limits);
+        parser::module_with_name_spans(source, &lexed.tokens, limits, recover_incomplete_syntax);
     let mut all = lexed.diagnostics;
     all.append(&mut diagnostics);
     let (validation, attribute_work) = if all.is_empty() {
