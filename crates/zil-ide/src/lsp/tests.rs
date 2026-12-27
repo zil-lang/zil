@@ -32,7 +32,7 @@ fn delayed_verify_cannot_publish_after_a_burst_reopen_close_or_shutdown() {
     let (jobs, work) = mpsc::sync_channel(1);
     let (output, rx) = mpsc::channel();
     let server = thread::spawn(move || {
-        serve(events, jobs, &mut |msg| {
+        serve(None, events, jobs, &mut |msg| {
             output.send(msg).unwrap();
             Ok(())
         })
@@ -63,12 +63,13 @@ fn delayed_verify_cannot_publish_after_a_burst_reopen_close_or_shutdown() {
         }
     };
     let mut compiler = EditorSession::new();
+    let mut lookups = lookup::Lookups::default();
     let mut run = |kind| {
         let Work::Check(job) = work.recv_timeout(WAIT).unwrap() else {
             panic!("unexpected navigation")
         };
         assert_eq!(job.kind, kind);
-        let reply = job.run(&mut compiler, false);
+        let reply = job.run(&mut compiler, &mut lookups, false);
         let report = reply.response.report().compiler();
         assert_eq!(
             (report.prover_calls, report.external_solver_invocations),
@@ -144,6 +145,7 @@ fn delayed_verify_cannot_publish_after_a_burst_reopen_close_or_shutdown() {
 fn multiple_buffers_keep_local_parse_and_resume_verify_only_for_a_single_buffer() {
     let mut client = Client::default();
     let mut compiler = EditorSession::new();
+    let mut lookups = lookup::Lookups::default();
     let mut sent = vec![];
     let mut output = |msg| {
         if let Message::Notification(n) = msg
@@ -160,12 +162,12 @@ fn multiple_buffers_keep_local_parse_and_resume_verify_only_for_a_single_buffer(
         .notify(open(OTHER, 1, "fn b() -> i32 { let a = ; 0 }"), &mut output)
         .unwrap();
     client
-        .finish(job.run(&mut compiler, false), &mut output)
+        .finish(job.run(&mut compiler, &mut lookups, false), &mut output)
         .unwrap();
     let job = client.scheduler.dispatch().unwrap();
     assert_eq!(job.kind, Parse);
     client
-        .finish(job.run(&mut compiler, false), &mut output)
+        .finish(job.run(&mut compiler, &mut lookups, false), &mut output)
         .unwrap();
     assert_eq!(client.scheduler.wait(), None);
     client.notify(close(OTHER), &mut output).unwrap();
@@ -219,7 +221,9 @@ fn watcher_batch_is_atomic_and_invalidates_only_project_checks() {
     assert_eq!(client.scheduler.workspace.revision(), 2);
     assert_eq!(client.scheduler.workspace.finish(&late), Outcome::Stale);
     assert_eq!(
-        client.scheduler.finish(&parse.run(&mut session, false)),
+        client
+            .scheduler
+            .finish(&parse.run(&mut session, &mut lookup::Lookups::default(), false)),
         Outcome::Partial
     );
     assert!(client.scheduler.wait().is_some());
@@ -232,11 +236,64 @@ fn watcher_batch_is_atomic_and_invalidates_only_project_checks() {
 
 #[test]
 fn navigation_cancellation_and_reopen_fence_delayed_worker_replies() {
+    delayed_query(None);
+}
+
+fn fixture_candidate(
+    name: &str,
+    kind: zil_driver::SymbolKind,
+    detail: &str,
+    span: zil_base::Span,
+) -> zil_driver::CompletionCandidate {
+    zil_driver::CompletionCandidate {
+        name: name.into(),
+        kind,
+        detail: detail.into(),
+        ty: detail.into(),
+        signature: None,
+        visibility: zil_driver::CompletionVisibility::Public,
+        symbol: None,
+        container: None,
+        declaration: Some(zil_driver::SymbolLocation {
+            file: span.file,
+            full_span: span,
+            selection_span: span,
+        }),
+    }
+}
+
+#[test]
+fn completion_survives_a_parse_error_and_fences_late_replies() {
+    use zil_base::Span;
+    delayed_query(Some(|snapshot, file, offset, trigger| {
+        assert_eq!(
+            snapshot.status,
+            zil_driver::SemanticQueryStatus::PartialWithErrors
+        );
+        assert_eq!(trigger, lsp_types::CompletionTriggerKind::TRIGGER_CHARACTER);
+        assert_eq!(
+            snapshot.source(file).unwrap().text.get(offset..),
+            Some(" }")
+        );
+        Ok(zil_driver::CompletionResult {
+            replace_span: Span::new(file, offset, offset),
+            is_incomplete: true,
+            items: vec![fixture_candidate(
+                "value",
+                zil_driver::SymbolKind::Field,
+                "i32",
+                Span::new(file, 22, 27),
+            )],
+        })
+    }));
+}
+
+fn delayed_query(provider: Option<completion::Provider>) {
     let (tx, events) = mpsc::channel();
     let (jobs, work) = mpsc::sync_channel(1);
     let (output, rx) = mpsc::channel();
     let server = thread::spawn(move || {
-        serve(events, jobs, &mut |msg| {
+        serve(provider, events, jobs, &mut |msg| {
             output.send(msg).unwrap();
             Ok(())
         })
@@ -252,24 +309,43 @@ fn navigation_cancellation_and_reopen_fence_delayed_worker_replies() {
         }
     };
     request(1, "initialize", json!({"capabilities":{}}));
-    response(1).unwrap();
+    let caps = &response(1).unwrap()["capabilities"];
     send(Notification::new("initialized".into(), json!({})).into());
-    let text = "fn main() -> i32 { let value = 9; value }";
-    send(open(URI, 1, text).into());
-    let query = || {
-        request(
-            7,
+    let prefix = "fn main() -> i32 { let p = Part { value: 1 }; /*中😀*/ p.";
+    let position = json!({"line":1,"character":prefix.encode_utf16().count()});
+    let (text, method, params) = if provider.is_some() {
+        assert_eq!(
+            caps["completionProvider"]["triggerCharacters"],
+            json!(["."])
+        );
+        (
+            format!("pub struct Part {{ pub value: i32, }}\r\n{prefix} }}"),
+            "textDocument/completion",
+            json!({"textDocument":{"uri":URI},"position":position,
+             "context":{"triggerKind":2,"triggerCharacter":"."}}),
+        )
+    } else {
+        assert!(caps.get("completionProvider").is_none());
+        let text = "fn main() -> i32 { let value = 9; value }";
+        (
+            text.to_owned(),
             "textDocument/hover",
             json!({"textDocument":{"uri":URI},
-        "position":{"line":0,"character":text.rfind("value").unwrap()}}),
+            "position":{"line":0,"character":text.rfind("value").unwrap()}}),
         )
     };
+    send(open(URI, 1, &text).into());
+    let query = || request(7, method, params.clone());
     let mut session = EditorSession::new();
     let mut lookups = lookup::Lookups::default();
     let mut next_query = || loop {
         match work.recv_timeout(WAIT).unwrap() {
             Work::Check(job) => tx
-                .send(Event::Done(Box::new(job.run(&mut session, false))))
+                .send(Event::Done(Box::new(job.run(
+                    &mut session,
+                    &mut lookups,
+                    false,
+                ))))
                 .unwrap(),
             Work::Navigate(q) => {
                 let answer = lookups.run(&mut session, &q, false);
@@ -280,6 +356,9 @@ fn navigation_cancellation_and_reopen_fence_delayed_worker_replies() {
     };
     query();
     let (cancelled, late) = next_query();
+    request(9, method, params.clone());
+    send(Notification::new("$/cancelRequest".into(), json!({"id":9})).into());
+    assert_eq!(response(9).unwrap_err().code, -32800);
     send(Notification::new("$/cancelRequest".into(), json!({"id":7})).into());
     assert_eq!(response(7).unwrap_err().code, -32800);
     assert!(cancelled.cancel.is_cancelled());
@@ -287,21 +366,154 @@ fn navigation_cancellation_and_reopen_fence_delayed_worker_replies() {
     tx.send(Event::Navigation(cancelled, late)).unwrap();
     let (stale, late) = next_query();
     send(close(URI).into());
-    send(open(URI, 1, text).into());
+    send(open(URI, 1, &text).into());
     assert_eq!(response(7).unwrap_err().code, -32801);
     assert!(stale.cancel.is_cancelled());
     query();
     tx.send(Event::Navigation(stale, late)).unwrap();
     let (current, answer) = next_query();
     tx.send(Event::Navigation(current, answer)).unwrap();
-    assert!(
-        response(7).unwrap()["contents"]["value"]
-            .as_str()
-            .unwrap()
-            .contains("i32")
-    );
+    let result = response(7).unwrap();
+    if provider.is_some() {
+        assert_eq!(result["isIncomplete"], true);
+        assert_eq!(
+            result["items"][0]["textEdit"],
+            json!({
+                "newText":"value","range":{"start":position,"end":position}
+            })
+        );
+        assert_eq!(result["items"][0]["kind"], 5);
+    } else {
+        assert!(
+            result["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("i32")
+        );
+    }
     request(8, "shutdown", Value::Null);
     response(8).unwrap();
     send(Notification::new("exit".into(), Value::Null).into());
     assert_eq!(server.join().unwrap(), ExitCode::SUCCESS);
+}
+
+#[test]
+fn shared_completion_requires_identical_origins_and_document_revision() {
+    use protocol::navigation::Hit;
+    use zil_base::Span;
+    let mut client = Client {
+        completion: Some(|snapshot, file, offset, trigger| {
+            let origin = if trigger == lsp_types::CompletionTriggerKind::INVOKED {
+                Span::new(file, 7, 11)
+            } else {
+                Span::new(snapshot.file_id_for_path(&snapshot.entry).unwrap(), 17, 21)
+            };
+            Ok(zil_driver::CompletionResult {
+                replace_span: Span::new(file, offset, offset),
+                is_incomplete: false,
+                items: vec![fixture_candidate(
+                    "read",
+                    zil_driver::SymbolKind::Function,
+                    "fn read() -> i32",
+                    origin,
+                )],
+            })
+        }),
+        ..Default::default()
+    };
+    let model = "file:///C:/work/model.zil";
+    client
+        .configure(Some(&json!({"zil":{"entries":[URI,OTHER]}})))
+        .unwrap();
+    for entry in [URI, OTHER] {
+        client
+            .notify(
+                open(entry, 1, "import model; fn read() -> i32 { model.read() }"),
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+    }
+    client
+        .notify(
+            open(model, 1, "pub fn read() -> i32 { 2 }"),
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+    let mut session = EditorSession::new();
+    let mut lookups = lookup::Lookups::default();
+    let mut pending = Pending::default();
+    let req = |kind: i32| {
+        Request::new(
+            7.into(),
+            "textDocument/completion".into(),
+            json!({
+                "textDocument":{"uri":model},"position":{"line":0,"character":7},"context":{"triggerKind":kind}
+            }),
+        )
+    };
+    for kind in [1, 3] {
+        let q = pending.start(&client, req(kind)).unwrap();
+        let answer = lookups.run(&mut session, &q, false).unwrap();
+        assert_eq!(matches!(answer, Some(Hit::Completion(_))), kind == 1);
+        pending.finish(&client, &q, Ok(answer)).unwrap();
+    }
+    let q = pending.start(&client, req(1)).unwrap();
+    let answer = lookups.run(&mut session, &q, false);
+    client.notify(close(OTHER), &mut |_| Ok(())).unwrap();
+    let response = pending.finish(&client, &q, answer).unwrap();
+    assert_eq!(response.response_result.unwrap_err().code, -32801);
+}
+
+#[test]
+fn completion_distinguishes_empty_unavailable_and_invalid_results() {
+    use zil_driver::DiagnosticOutcome::{Cancelled, InternalError, ResourceLimit, Unsupported};
+    let mut client = Client::default();
+    client.notify(open(URI, 1, NAME), &mut |_| Ok(())).unwrap();
+    let mut pending = Pending::default();
+    let mut session = EditorSession::new();
+    let mut lookups = lookup::Lookups::default();
+    let mut ask = |provider: completion::Provider| {
+        client.completion = Some(provider);
+        let req = Request::new(
+            3.into(),
+            "textDocument/completion".into(),
+            json!({
+                "textDocument":{"uri":URI},"position":{"line":0,"character":0}
+            }),
+        );
+        let q = pending.start(&client, req).unwrap();
+        let answer = lookups.run(&mut session, &q, false);
+        pending.finish(&client, &q, answer).unwrap().response_result
+    };
+    fn empty(
+        _: &zil_driver::SemanticQuerySnapshot,
+        file: zil_base::FileId,
+        offset: usize,
+        _: lsp_types::CompletionTriggerKind,
+    ) -> Result<zil_driver::CompletionResult, zil_driver::DiagnosticOutcome> {
+        Ok(zil_driver::CompletionResult {
+            replace_span: zil_base::Span::new(file, offset, offset),
+            is_incomplete: false,
+            items: vec![],
+        })
+    }
+    assert_eq!(
+        ask(empty).unwrap(),
+        json!({"isIncomplete":false,"items":[]})
+    );
+    assert_eq!(ask(|_, _, _, _| Err(Unsupported)).unwrap(), Value::Null);
+    assert_eq!(ask(|_, _, _, _| Err(Cancelled)).unwrap_err().code, -32800);
+    assert_eq!(
+        ask(|_, _, _, _| Err(ResourceLimit)).unwrap_err().code,
+        -32803
+    );
+    assert_eq!(
+        ask(|_, _, _, _| Err(InternalError)).unwrap_err().code,
+        -32603
+    );
+    let stale = ask(|snapshot, _, offset, trigger| {
+        empty(snapshot, zil_base::FileId(u32::MAX), offset, trigger)
+    });
+    assert_eq!(stale.unwrap_err().code, -32801);
+    assert_eq!(ask(empty).unwrap()["items"], json!([]));
 }

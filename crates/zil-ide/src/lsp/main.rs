@@ -7,7 +7,7 @@ use lsp_server::{ErrorCode, Message, Request, Response};
 use lsp_types::InitializeParams;
 use protocol::{
     Client, SendMessage,
-    navigation::{Answer, Pending, Query},
+    navigation::{Answer, Pending, Query, completion},
 };
 use scheduler::{Job, Reply};
 use std::io;
@@ -66,17 +66,16 @@ fn request(client: &mut Client, state: &mut State, req: Request) -> Response {
                 .and_then(|c| c.publish_diagnostics)
                 .unwrap_or_default();
             *state = State::Initializing;
-            Response::new_ok(
-                req.id,
-                serde_json::json!({
-                    "capabilities": {
-                        "positionEncoding": "utf-16",
-                        "definitionProvider": true,
-                        "hoverProvider": true,
-                        "textDocumentSync": {"openClose": true, "change": 2}
-                    }
-                }),
-            )
+            let mut caps = serde_json::json!({
+                "positionEncoding": "utf-16",
+                "definitionProvider": true,
+                "hoverProvider": true,
+                "textDocumentSync": {"openClose": true, "change": 2}
+            });
+            if client.completion.is_some() {
+                caps["completionProvider"] = serde_json::json!({"triggerCharacters":["."]});
+            }
+            Response::new_ok(req.id, serde_json::json!({"capabilities":caps}))
         }
         (State::New, _) => fail(ErrorCode::ServerNotInitialized, "initialize required"),
         (State::Shutdown, _) | (_, "initialize") => {
@@ -92,11 +91,15 @@ fn request(client: &mut Client, state: &mut State, req: Request) -> Response {
 }
 
 fn serve(
+    completion: Option<completion::Provider>,
     events: Receiver<Event>,
     jobs: SyncSender<Work>,
     send: &mut SendMessage,
 ) -> io::Result<ExitCode> {
-    let mut client = Client::default();
+    let mut client = Client {
+        completion,
+        ..Default::default()
+    };
     let mut state = State::New;
     let mut pending = Pending::default();
     loop {
@@ -138,7 +141,9 @@ fn serve(
                 if state == State::Running
                     && matches!(
                         req.method.as_str(),
-                        "textDocument/definition" | "textDocument/hover"
+                        "textDocument/definition"
+                            | "textDocument/hover"
+                            | "textDocument/completion"
                     ) =>
             {
                 if let Err(response) = pending.start(&client, req) {
@@ -230,7 +235,9 @@ fn main() -> io::Result<ExitCode> {
             let mut lookups = lookup::Lookups::default();
             for job in work {
                 let event = match job {
-                    Work::Check(job) => Event::Done(Box::new(job.run(&mut session, trace))),
+                    Work::Check(job) => {
+                        Event::Done(Box::new(job.run(&mut session, &mut lookups, trace)))
+                    }
                     Work::Navigate(q) => {
                         let result = lookups.run(&mut session, &q, trace);
                         Event::Navigation(q, result)
@@ -242,7 +249,12 @@ fn main() -> io::Result<ExitCode> {
             }
         })?;
     let mut stdout = io::stdout().lock();
-    serve(events, jobs, &mut |message| message.write(&mut stdout))
+    serve(
+        Some(completion::compiler_batch),
+        events,
+        jobs,
+        &mut |message| message.write(&mut stdout),
+    )
 }
 
 #[cfg(test)]
