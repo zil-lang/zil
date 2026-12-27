@@ -24,7 +24,7 @@ pub use input_view::{
     InputFileState, InputSource, InputView, OverlayEntry, OverlayInputView, SourceIdentity,
     SourceOrigin, normalize_input_path,
 };
-use input_view::{InputConsistencyError, RecordedInputView};
+use input_view::{InputConsistencyError, RecordedInputView, RecordedObservations};
 pub use project_manifest::ProjectManifest;
 #[cfg(feature = "formal")]
 pub use prove::{
@@ -35,9 +35,55 @@ pub use semantic_query::{
     CompletionCandidate, CompletionOptions, CompletionOutcome, CompletionResult, CompletionTrigger,
     CompletionUnavailableReason, CompletionVisibility, DefinitionResult, GenericInstantiation,
     HoverResult, SemanticQueryOptions, SemanticQueryOutcome, SemanticQuerySnapshot,
-    SemanticQueryStats, SemanticQueryStatus, SessionFrontendStats, SymbolId, SymbolKind,
-    SymbolLocation, SymbolRecord, TypeQueryResult,
+    SemanticQueryStats, SemanticQueryStatus, SessionFrontendStats, SnapshotFreshness, SymbolId,
+    SymbolKind, SymbolLocation, SymbolRecord, TypeQueryResult,
 };
+
+/// Real-time execution phase of an active [`CompilationSession::diagnose`] run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ActiveVerifyPhase {
+    Idle = 0,
+    Frontend = 1,
+    PostTypeck = 2,
+    Layer1Verify = 3,
+}
+
+impl ActiveVerifyPhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "none",
+            Self::Frontend => "frontend",
+            Self::PostTypeck => "post_typeck",
+            Self::Layer1Verify => "layer1_verify",
+        }
+    }
+}
+
+/// Lock-free atomic phase tracker shared between a background `diagnose` worker
+/// and foreground LSP telemetry.
+#[derive(Clone, Debug, Default)]
+pub struct VerifyPhaseTracker(Arc<std::sync::atomic::AtomicU8>);
+
+impl VerifyPhaseTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&self, phase: ActiveVerifyPhase) {
+        self.0
+            .store(phase as u8, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn current(&self) -> ActiveVerifyPhase {
+        match self.0.load(std::sync::atomic::Ordering::Acquire) {
+            1 => ActiveVerifyPhase::Frontend,
+            2 => ActiveVerifyPhase::PostTypeck,
+            3 => ActiveVerifyPhase::Layer1Verify,
+            _ => ActiveVerifyPhase::Idle,
+        }
+    }
+}
 pub use verified_program::{
     ContextKey, DeploymentResult, FrontendResult, SourceModuleSnapshot, SourceSnapshot,
     VerifiedProgram,
@@ -1250,7 +1296,7 @@ impl CompilationSession {
         options: &CompileOptions,
         observer: &mut dyn FnMut(&QueryEvent),
     ) -> DiagnosticReport {
-        self.diagnose_inner(entry, input, options, observer, None)
+        self.diagnose_inner(entry, input, options, observer, None, None)
     }
 
     /// Variant of [`Self::diagnose`] that also forwards [`QueryEvent`] observations
@@ -1266,7 +1312,28 @@ impl CompilationSession {
         observer: &mut dyn FnMut(&QueryEvent),
         on_snapshot: &mut dyn FnMut(Arc<SemanticQuerySnapshot>),
     ) -> DiagnosticReport {
-        self.diagnose_inner(entry, input, options, observer, Some(on_snapshot))
+        self.diagnose_inner(entry, input, options, observer, Some(on_snapshot), None)
+    }
+
+    /// Variant of [`Self::diagnose_with_snapshot_hook`] that also reports real-time
+    /// execution phases into `phase` for accurate foreground telemetry.
+    pub fn diagnose_with_snapshot_and_phase_hook(
+        &mut self,
+        entry: &Path,
+        input: &dyn InputView,
+        options: &CompileOptions,
+        observer: &mut dyn FnMut(&QueryEvent),
+        on_snapshot: &mut dyn FnMut(Arc<SemanticQuerySnapshot>),
+        phase: VerifyPhaseTracker,
+    ) -> DiagnosticReport {
+        self.diagnose_inner(
+            entry,
+            input,
+            options,
+            observer,
+            Some(on_snapshot),
+            Some(phase),
+        )
     }
 
     fn diagnose_inner<'f>(
@@ -1276,6 +1343,7 @@ impl CompilationSession {
         options: &CompileOptions,
         observer: &mut dyn FnMut(&QueryEvent),
         mut on_snapshot: Option<&mut (dyn FnMut(Arc<SemanticQuerySnapshot>) + 'f)>,
+        phase_tracker: Option<VerifyPhaseTracker>,
     ) -> DiagnosticReport {
         const MAX_DRIFT_RETRIES: usize = 2;
 
@@ -1345,6 +1413,16 @@ impl CompilationSession {
             }
         };
 
+        struct PhaseResetGuard(Option<VerifyPhaseTracker>);
+        impl Drop for PhaseResetGuard {
+            fn drop(&mut self) {
+                if let Some(tracker) = &self.0 {
+                    tracker.set(ActiveVerifyPhase::Idle);
+                }
+            }
+        }
+        let _phase_guard = PhaseResetGuard(phase_tracker.clone());
+
         for attempt in 0..=MAX_DRIFT_RETRIES {
             let recorded = RecordedInputView::new(input);
             let canon_entry = recorded.canonicalize(entry);
@@ -1352,8 +1430,10 @@ impl CompilationSession {
                 entry: canon_entry.clone(),
                 revision,
                 on_snapshot: on_snapshot.as_deref_mut(),
+                phase_tracker: phase_tracker.clone(),
                 ..DiagnosisMeta::default()
             };
+            meta.set_phase(ActiveVerifyPhase::Frontend);
 
             if diag_opts.cancellation.is_cancelled() {
                 let diag = Diagnostic::new(
@@ -1481,7 +1561,10 @@ impl CompilationSession {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from("."));
 
-            let check_consistent = || recorded.verify_consistent();
+            let check_consistent = || {
+                recorded.verify_consistent()?;
+                Ok(Arc::new(recorded.observations()))
+            };
             let mut report = match self.prepare_verified_with_input(
                 &entry_unit,
                 Some(&entry_dir),
@@ -1683,7 +1766,9 @@ impl CompilationSession {
         observer: &mut dyn FnMut(&QueryEvent),
         input: &dyn InputView,
         meta: Option<&mut DiagnosisMeta<'_, '_>>,
-        consistency_check: Option<&dyn Fn() -> Result<(), InputConsistencyError>>,
+        consistency_check: Option<
+            &dyn Fn() -> Result<Arc<RecordedObservations>, InputConsistencyError>,
+        >,
     ) -> FrontendResult {
         let telemetry = zil_base::telemetry::InvocationScope::begin();
         let mut res = self.prepare_verified_inner(
@@ -1716,7 +1801,9 @@ impl CompilationSession {
         observer: &mut dyn FnMut(&QueryEvent),
         input: &dyn InputView,
         mut meta: Option<&mut DiagnosisMeta<'_, '_>>,
-        consistency_check: Option<&dyn Fn() -> Result<(), InputConsistencyError>>,
+        consistency_check: Option<
+            &dyn Fn() -> Result<Arc<RecordedObservations>, InputConsistencyError>,
+        >,
     ) -> FrontendResult {
         let start = Instant::now();
         let mut report = CompileReport::new(source);
@@ -2465,18 +2552,31 @@ impl CompilationSession {
                         if options.cancellation.is_cancelled() {
                             return stop_cancelled(report, Phase::Verify, start);
                         }
-                        if let Some(check_consistent) = consistency_check
-                            && let Err(err) = check_consistent()
-                        {
-                            return stop_input_consistency(report, Phase::Verify, start, err);
-                        }
+                        let early_obs = if let Some(check_consistent) = consistency_check {
+                            match check_consistent() {
+                                Ok(obs) => obs,
+                                Err(err) => {
+                                    return stop_input_consistency(
+                                        report,
+                                        Phase::Verify,
+                                        start,
+                                        err,
+                                    );
+                                }
+                            }
+                        } else {
+                            Arc::new(RecordedObservations::default())
+                        };
                         if options.cancellation.is_cancelled() {
                             return stop_cancelled(report, Phase::Verify, start);
                         }
-                        m.publish_early_typed(Arc::clone(idx));
+                        m.publish_early_typed(Arc::clone(idx), early_obs);
                     }
                     if options.cancellation.is_cancelled() {
                         return stop_cancelled(report, Phase::Verify, start);
+                    }
+                    if let Some(m) = meta.as_deref_mut() {
+                        m.set_phase(ActiveVerifyPhase::Layer1Verify);
                     }
                     report.verification_attempts += 1;
                     match check_module_shared_with_cancel(
@@ -2747,16 +2847,19 @@ impl CompilationSession {
                     if options.cancellation.is_cancelled() {
                         return;
                     }
-                    if let Some(check_consistent) = consistency_check
-                        && check_consistent().is_err()
-                    {
-                        return;
-                    }
+                    let early_obs = if let Some(check_consistent) = consistency_check {
+                        match check_consistent() {
+                            Ok(obs) => obs,
+                            Err(_) => return,
+                        }
+                    } else {
+                        Arc::new(RecordedObservations::default())
+                    };
                     if options.cancellation.is_cancelled() {
                         return;
                     }
                     if let Some(m) = meta.as_deref_mut() {
-                        m.publish_early_typed(idx);
+                        m.publish_early_typed(idx, early_obs);
                     }
                 };
             let mut lowered = if let Some((
@@ -3128,15 +3231,20 @@ impl CompilationSession {
                 if options.cancellation.is_cancelled() {
                     return stop_cancelled(report, Phase::Types, start);
                 }
-                if let Some(check_consistent) = consistency_check
-                    && let Err(err) = check_consistent()
-                {
-                    return stop_input_consistency(report, Phase::Types, start, err);
-                }
+                let early_obs = if let Some(check_consistent) = consistency_check {
+                    match check_consistent() {
+                        Ok(obs) => obs,
+                        Err(err) => {
+                            return stop_input_consistency(report, Phase::Types, start, err);
+                        }
+                    }
+                } else {
+                    Arc::new(RecordedObservations::default())
+                };
                 if options.cancellation.is_cancelled() {
                     return stop_cancelled(report, Phase::Types, start);
                 }
-                m.publish_early_typed(idx);
+                m.publish_early_typed(idx, early_obs);
             }
 
             // Fast-Path C: reuse pre-remapped candidate certificates from `lowered.reused_certs`
@@ -3346,6 +3454,9 @@ impl CompilationSession {
             if options.cancellation.is_cancelled() {
                 return stop_cancelled(report, Phase::Verify, start);
             }
+            if let Some(m) = meta.as_deref_mut() {
+                m.set_phase(ActiveVerifyPhase::Layer1Verify);
+            }
             report.verification_attempts += 1;
             let verified = match check_module_shared_with_cancel(
                 Arc::clone(&lowered_mod),
@@ -3484,6 +3595,9 @@ impl CompilationSession {
                                 cert = fresh_cert;
                                 if options.cancellation.is_cancelled() {
                                     return stop_cancelled(report, Phase::Verify, start);
+                                }
+                                if let Some(m) = meta.as_deref_mut() {
+                                    m.set_phase(ActiveVerifyPhase::Layer1Verify);
                                 }
                                 report.verification_attempts += 1;
                                 match check_module_shared_with_cancel(
@@ -4221,10 +4335,21 @@ struct DiagnosisMeta<'h, 'f> {
     frontend_stats: semantic_query::SessionFrontendStats,
     early_published_fp: Option<Fingerprint>,
     on_snapshot: Option<&'h mut (dyn FnMut(Arc<SemanticQuerySnapshot>) + 'f)>,
+    phase_tracker: Option<VerifyPhaseTracker>,
 }
 
 impl DiagnosisMeta<'_, '_> {
-    fn publish_early_typed(&mut self, index: Arc<zil_typeck::semantic_index::SemanticIndex>) {
+    fn set_phase(&self, phase: ActiveVerifyPhase) {
+        if let Some(tracker) = &self.phase_tracker {
+            tracker.set(phase);
+        }
+    }
+
+    fn publish_early_typed(
+        &mut self,
+        index: Arc<zil_typeck::semantic_index::SemanticIndex>,
+        observations: Arc<RecordedObservations>,
+    ) {
         if !index.is_type_clean || self.on_snapshot.is_none() {
             return;
         }
@@ -4242,9 +4367,11 @@ impl DiagnosisMeta<'_, '_> {
             self.sources.clone(),
             self.probed_missing_paths.clone(),
             Vec::new(),
+            observations,
             index,
         );
         self.early_published_fp = Some(snap_fp);
+        self.set_phase(ActiveVerifyPhase::PostTypeck);
         if let Some(hook) = self.on_snapshot.as_deref_mut() {
             hook(snap);
         }

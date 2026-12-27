@@ -255,6 +255,7 @@ fn capture_semantic_index<'a>(
     reused_roots: Option<&[bool]>,
     limits: Limits,
     cancel: Option<&zil_base::CancellationToken>,
+    precomputed_sigs_fp: Option<zil_base::Fingerprint>,
 ) -> Result<usize, Vec<Diagnostic>> {
     // When formal/ghost items were stripped, pass the exact stripped ASTs that
     // `items` borrows so `IndexBuilder` matches `Items` one-to-one.
@@ -281,6 +282,7 @@ fn capture_semantic_index<'a>(
         limits,
         cancel,
         validate_budget,
+        precomputed_sigs_fp,
     ) {
         Ok(Some((idx, extra_inferred))) => {
             let idx = Arc::new(idx);
@@ -309,6 +311,7 @@ fn capture_partial_semantic_index<'a>(
     partial_diags: &[Diagnostic],
     limits: Limits,
     cancel: Option<&zil_base::CancellationToken>,
+    precomputed_sigs_fp: Option<zil_base::Fingerprint>,
 ) -> Result<(), Vec<Diagnostic>> {
     let cap_inputs: Vec<semantic_index::SemanticModuleInput<'_>> = capture
         .modules
@@ -332,6 +335,7 @@ fn capture_partial_semantic_index<'a>(
         partial_diags,
         limits,
         cancel,
+        precomputed_sigs_fp,
     ) {
         Ok(Some((idx, _))) => {
             *capture.out = Some(Arc::new(idx));
@@ -521,7 +525,7 @@ fn lower_program_inner(
             && let Some(capture) = semantic_capture
         {
             capture_partial_semantic_index(
-                capture, modules, &items, &mut types, &thir, None, &diags, limits, cancel,
+                capture, modules, &items, &mut types, &thir, None, &diags, limits, cancel, None,
             )?;
         }
         return Err(diags);
@@ -543,7 +547,7 @@ fn lower_program_inner(
         && let Some(capture) = semantic_capture.take()
     {
         inferred_fns += capture_semantic_index(
-            capture, modules, &items, &mut types, &thir, None, limits, cancel,
+            capture, modules, &items, &mut types, &thir, None, limits, cancel, None,
         )?;
     }
     let mut mono = build::Mono::new(&items, &mut types, &thir, &mut diags, limits, ct);
@@ -582,7 +586,7 @@ fn lower_program_inner(
     check_typeck_cancel(cancel)?;
     if let Some(capture) = semantic_capture {
         inferred_fns += capture_semantic_index(
-            capture, modules, &items, &mut types, &thir, None, limits, cancel,
+            capture, modules, &items, &mut types, &thir, None, limits, cancel, None,
         )?;
     }
     let observed_baseline = observed.as_ref().map(|obs_ctx| {
@@ -791,23 +795,6 @@ fn lower_program_with_observed_baseline(
 
     let any_comptime = curr_obs.modules.values().any(|m| m.has_comptime);
     let any_opaque_return = items.fns.iter().any(|f| f.opaque_return_bounds.is_some());
-    let sigs_unchanged = semantic_capture.as_ref().is_some_and(|cap| {
-        cap.prev_index.is_some_and(|prev| {
-            let cap_inputs: Vec<semantic_index::SemanticModuleInput<'_>> = cap
-                .modules
-                .iter()
-                .zip(modules.iter())
-                .map(|(cm, m)| semantic_index::SemanticModuleInput {
-                    path: cm.path.clone(),
-                    file_id: cm.file_id,
-                    text: cm.text,
-                    ast: m.ast,
-                    name_spans: cm.name_spans,
-                })
-                .collect();
-            semantic_index::program_sigs_match(&cap_inputs, &items, &is_ct_flags, prev)
-        })
-    });
 
     // Typecheck uninstantiated generic templates whose module closure changed or that
     // may call modified `impl` methods so errors in uncalled generics are never skipped.
@@ -857,6 +844,37 @@ fn lower_program_with_observed_baseline(
             .map(Rc::new);
         }
     }
+
+    let need_sigs_check = !any_comptime
+        && !any_opaque_return
+        && ((!diags.is_empty() && diags_are_recoverable_type_errors(&diags))
+            || (diags.is_empty()
+                && semantic_capture
+                    .as_ref()
+                    .is_some_and(|cap| cap.on_early_index.is_some())));
+    let (sigs_unchanged, precomputed_sigs_fp) = if need_sigs_check
+        && let Some(cap) = semantic_capture.as_ref()
+        && let Some(prev) = cap.prev_index
+    {
+        let cap_inputs: Vec<semantic_index::SemanticModuleInput<'_>> = cap
+            .modules
+            .iter()
+            .zip(modules.iter())
+            .map(|(cm, m)| semantic_index::SemanticModuleInput {
+                path: cm.path.clone(),
+                file_id: cm.file_id,
+                text: cm.text,
+                ast: m.ast,
+                name_spans: cm.name_spans,
+            })
+            .collect();
+        let (matched, fp) =
+            semantic_index::program_sigs_match(&cap_inputs, &items, &is_ct_flags, prev);
+        (matched, Some(fp))
+    } else {
+        (false, None)
+    };
+
     if !diags.is_empty() {
         if !any_comptime
             && !any_opaque_return
@@ -868,7 +886,16 @@ fn lower_program_with_observed_baseline(
             check_typeck_cancel(cancel)?;
             *exact_flag = true;
             capture_partial_semantic_index(
-                capture, modules, &items, &mut types, &thir, None, &diags, limits, cancel,
+                capture,
+                modules,
+                &items,
+                &mut types,
+                &thir,
+                None,
+                &diags,
+                limits,
+                cancel,
+                precomputed_sigs_fp,
             )?;
         }
         return Err(diags);
@@ -887,7 +914,15 @@ fn lower_program_with_observed_baseline(
         && let Some(capture) = semantic_capture.take()
     {
         early_extra_inferred = capture_semantic_index(
-            capture, modules, &items, &mut types, &thir, None, limits, cancel,
+            capture,
+            modules,
+            &items,
+            &mut types,
+            &thir,
+            None,
+            limits,
+            cancel,
+            precomputed_sigs_fp,
         )?;
     }
 
@@ -1205,6 +1240,7 @@ fn lower_program_with_observed_baseline(
                         &diags,
                         limits,
                         cancel,
+                        precomputed_sigs_fp,
                     )?;
                 }
             }
@@ -1830,6 +1866,7 @@ fn lower_program_with_observed_baseline(
             Some(&reused),
             limits,
             cancel,
+            precomputed_sigs_fp,
         )?;
     }
     let inferred_fns = thir.iter().filter(|o| o.is_some()).count() + extra_inferred;
@@ -2119,6 +2156,7 @@ fn lower_program_with_baseline(
             Some(&reused),
             limits,
             cancel,
+            None,
         )?;
     }
     let inferred_fns = thir.iter().filter(|o| o.is_some()).count() + extra_inferred;

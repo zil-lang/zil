@@ -1092,6 +1092,7 @@ pub(crate) fn build_semantic_index_from_parts<'a>(
     limits: Limits,
     cancel: Option<&CancellationToken>,
     validate_budget: bool,
+    precomputed_sigs_fp: Option<Fingerprint>,
 ) -> Result<Option<(SemanticIndex, usize)>, Vec<Diagnostic>> {
     build_semantic_index_from_parts_inner(
         modules,
@@ -1104,6 +1105,7 @@ pub(crate) fn build_semantic_index_from_parts<'a>(
         limits,
         cancel,
         validate_budget,
+        precomputed_sigs_fp,
     )
 }
 
@@ -1123,6 +1125,7 @@ pub(crate) fn build_partial_semantic_index_from_parts<'a>(
     partial_diags: &[Diagnostic],
     limits: Limits,
     cancel: Option<&CancellationToken>,
+    precomputed_sigs_fp: Option<Fingerprint>,
 ) -> Result<Option<(SemanticIndex, usize)>, Vec<Diagnostic>> {
     build_semantic_index_from_parts_inner(
         modules,
@@ -1135,6 +1138,7 @@ pub(crate) fn build_partial_semantic_index_from_parts<'a>(
         limits,
         cancel,
         true,
+        precomputed_sigs_fp,
     )
 }
 
@@ -1150,6 +1154,7 @@ fn build_semantic_index_from_parts_inner<'a>(
     limits: Limits,
     cancel: Option<&CancellationToken>,
     validate_budget: bool,
+    precomputed_sigs_fp: Option<Fingerprint>,
 ) -> Result<Option<(SemanticIndex, usize)>, Vec<Diagnostic>> {
     check_cancel(cancel)?;
     let is_ct_flags: Vec<bool> = items
@@ -1162,7 +1167,8 @@ fn build_semantic_index_from_parts_inner<'a>(
                     .any(|p| matches!(types.data(p.ty), TyData::Type))
         })
         .collect();
-    let program_sigs_fp = compute_program_sigs_fp(modules, items, &is_ct_flags);
+    let program_sigs_fp = precomputed_sigs_fp
+        .unwrap_or_else(|| compute_program_sigs_fp(modules, items, &is_ct_flags));
     let item_table_fp = compute_item_table_fp(items);
     let fn_keys = compute_unique_fn_keys(items);
     let attrs_by_span = collect_fn_attrs_by_span(modules, items.fns.len());
@@ -2815,8 +2821,9 @@ pub(crate) fn program_sigs_match(
     items: &Items<'_>,
     is_ct_flags: &[bool],
     prev: &SemanticIndex,
-) -> bool {
-    compute_program_sigs_fp(modules, items, is_ct_flags) == prev.program_sigs_fp
+) -> (bool, Fingerprint) {
+    let fp = compute_program_sigs_fp(modules, items, is_ct_flags);
+    (fp == prev.program_sigs_fp, fp)
 }
 
 fn hash_attributes(h: &mut FingerprintBuilder, attrs: &[ast::Attribute]) {

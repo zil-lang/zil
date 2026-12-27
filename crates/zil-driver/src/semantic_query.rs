@@ -223,6 +223,23 @@ impl SessionFrontendStats {
     }
 }
 
+/// Freshness verdict for an immutable [`SemanticQuerySnapshot`] checked against
+/// a live [`InputView`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotFreshness {
+    /// Every observed canonical path, file/dir state, missing-candidate probe, and
+    /// file content fingerprint still matches `input`.
+    Fresh,
+    /// At least one observed input changed content, existence, or symlink target.
+    Drifted,
+    /// Reading an observed disk input failed with a transient I/O error.
+    IoError,
+    /// Reading an observed disk input exceeded a configured resource limit.
+    ResourceLimit,
+    /// Freshness verification was cancelled via [`CancellationToken`].
+    Cancelled,
+}
+
 /// Immutable, `Send + Sync`, read-only semantic snapshot for editor navigation
 /// and type inspection (E7).
 #[derive(Clone, Debug)]
@@ -235,6 +252,7 @@ pub struct SemanticQuerySnapshot {
     pub probed_missing_paths: BTreeSet<PathBuf>,
     pub diagnostics: Vec<Diagnostic>,
     path_to_file: BTreeMap<PathBuf, FileId>,
+    observations: Arc<RecordedObservations>,
     index: Arc<SemanticIndex>,
 }
 
@@ -300,6 +318,34 @@ impl SemanticQuerySnapshot {
         self.revision == revision && self.snapshot_fingerprint == snapshot_fingerprint
     }
 
+    /// Verifies that every input observed when building this snapshot (canonical path
+    /// aliases, file/directory existence, missing candidate probes, and content
+    /// fingerprints) still matches `input`.
+    pub fn check_freshness(
+        &self,
+        input: &dyn InputView,
+        cancel: Option<&zil_base::CancellationToken>,
+    ) -> SnapshotFreshness {
+        match self
+            .observations
+            .verify_for_cache_reuse_with_cancel(input, cancel)
+        {
+            Ok(CacheReuseCheck::Exact | CacheReuseCheck::ContentMatchVersions(_)) => {
+                SnapshotFreshness::Fresh
+            }
+            Ok(CacheReuseCheck::Cancelled) => SnapshotFreshness::Cancelled,
+            Err(InputConsistencyError::Drift(_)) => SnapshotFreshness::Drifted,
+            Err(InputConsistencyError::Io(_, _)) => SnapshotFreshness::IoError,
+            Err(InputConsistencyError::ResourceLimit(_, _)) => SnapshotFreshness::ResourceLimit,
+        }
+    }
+
+    /// Returns every observed filesystem path that drifted against `input`, paired
+    /// with whether that path currently exists (`true`) or is missing (`false`).
+    pub fn drifted_disk_paths(&self, input: &dyn InputView) -> Vec<(PathBuf, bool)> {
+        self.observations.drifted_disk_paths(input)
+    }
+
     /// Returns `true` iff this snapshot passed independent Layer-1 `zil-check` verification.
     pub const fn is_verified(&self) -> bool {
         matches!(self.status, SemanticQueryStatus::Verified)
@@ -310,7 +356,7 @@ impl SemanticQuerySnapshot {
 pub(crate) struct CachedSemanticQuery {
     pub(crate) entry: PathBuf,
     pub(crate) options_fp: Fingerprint,
-    pub(crate) observations: RecordedObservations,
+    pub(crate) observations: Arc<RecordedObservations>,
     pub(crate) snapshot: Arc<SemanticQuerySnapshot>,
 }
 
@@ -359,6 +405,7 @@ pub(crate) fn build_semantic_query_snapshot(
     sources: BTreeMap<FileId, SourceIdentity>,
     probed_missing_paths: BTreeSet<PathBuf>,
     diagnostics: Vec<Diagnostic>,
+    observations: Arc<RecordedObservations>,
     index: Arc<SemanticIndex>,
 ) -> Arc<SemanticQuerySnapshot> {
     let mut path_to_file = BTreeMap::new();
@@ -374,6 +421,7 @@ pub(crate) fn build_semantic_query_snapshot(
         probed_missing_paths,
         diagnostics,
         path_to_file,
+        observations,
         index,
     })
 }
@@ -382,6 +430,7 @@ fn refresh_snapshot_metadata(
     snap: &SemanticQuerySnapshot,
     revision: u64,
     updated_versions: Option<&BTreeMap<PathBuf, Option<i32>>>,
+    observations: Arc<RecordedObservations>,
 ) -> Arc<SemanticQuerySnapshot> {
     let mut sources = snap.sources.clone();
     if let Some(updated) = updated_versions {
@@ -402,6 +451,7 @@ fn refresh_snapshot_metadata(
         probed_missing_paths: snap.probed_missing_paths.clone(),
         diagnostics: snap.diagnostics.clone(),
         path_to_file: snap.path_to_file.clone(),
+        observations,
         index: Arc::clone(&snap.index),
     })
 }
@@ -538,7 +588,12 @@ impl CompilationSession {
                     let out = if hit.snapshot.revision == revision {
                         Arc::clone(&hit.snapshot)
                     } else {
-                        let updated = refresh_snapshot_metadata(&hit.snapshot, revision, None);
+                        let updated = refresh_snapshot_metadata(
+                            &hit.snapshot,
+                            revision,
+                            None,
+                            Arc::clone(&hit.observations),
+                        );
                         hit.snapshot = Arc::clone(&updated);
                         updated
                     };
@@ -553,9 +608,15 @@ impl CompilationSession {
             }
             Ok(CacheReuseCheck::ContentMatchVersions(updated_versions)) => {
                 if let Some(mut hit) = self.semantic_query_cache.remove(pos) {
-                    let updated =
-                        refresh_snapshot_metadata(&hit.snapshot, revision, Some(&updated_versions));
-                    hit.observations = hit.observations.with_updated_versions(&updated_versions);
+                    let next_obs =
+                        Arc::new(hit.observations.with_updated_versions(&updated_versions));
+                    let updated = refresh_snapshot_metadata(
+                        &hit.snapshot,
+                        revision,
+                        Some(&updated_versions),
+                        Arc::clone(&next_obs),
+                    );
+                    hit.observations = next_obs;
                     hit.snapshot = Arc::clone(&updated);
                     self.semantic_query_cache.push_back(hit);
                     stats.cache_hits += 1;
@@ -570,6 +631,14 @@ impl CompilationSession {
                 Some(SemanticQueryOutcome::NonCommittable {
                     outcome: DiagnosticOutcome::InternalError,
                     diagnostics: vec![InputConsistencyError::Io(path, msg).into_diagnostic()],
+                })
+            }
+            Err(InputConsistencyError::ResourceLimit(path, msg)) => {
+                Some(SemanticQueryOutcome::NonCommittable {
+                    outcome: DiagnosticOutcome::ResourceLimit,
+                    diagnostics: vec![
+                        InputConsistencyError::ResourceLimit(path, msg).into_diagnostic(),
+                    ],
                 })
             }
             Err(InputConsistencyError::Drift(_)) => None,
@@ -688,9 +757,10 @@ impl CompilationSession {
                             continue;
                         }
                         Err(ce) => {
+                            let diag = ce.into_diagnostic();
                             return SemanticQueryOutcome::NonCommittable {
-                                outcome: DiagnosticOutcome::InternalError,
-                                diagnostics: vec![ce.into_diagnostic()],
+                                outcome: DiagnosticOutcome::from_result_category(diag.category),
+                                diagnostics: vec![diag],
                             };
                         }
                     }
@@ -704,6 +774,7 @@ impl CompilationSession {
                         &sources,
                         &probed_missing_paths,
                     );
+                    let observations = Arc::new(recorded.observations());
                     let snapshot = Arc::new(SemanticQuerySnapshot {
                         entry: canon_entry.clone(),
                         revision,
@@ -713,12 +784,13 @@ impl CompilationSession {
                         probed_missing_paths,
                         diagnostics,
                         path_to_file,
+                        observations: Arc::clone(&observations),
                         index: Arc::new(SemanticIndex::default()),
                     });
                     self.store_semantic_query_cache(
                         canon_entry,
                         options_fp,
-                        recorded.observations(),
+                        observations,
                         Arc::clone(&snapshot),
                     );
                     return SemanticQueryOutcome::Ready {
@@ -1030,9 +1102,10 @@ impl CompilationSession {
                     continue;
                 }
                 Err(ce) => {
+                    let diag = ce.into_diagnostic();
                     return SemanticQueryOutcome::NonCommittable {
-                        outcome: DiagnosticOutcome::InternalError,
-                        diagnostics: vec![ce.into_diagnostic()],
+                        outcome: DiagnosticOutcome::from_result_category(diag.category),
+                        diagnostics: vec![diag],
                     };
                 }
             }
@@ -1102,7 +1175,10 @@ impl CompilationSession {
                     output: None,
                     ..options.compile.clone()
                 };
-                let check_consistent = || recorded.verify_consistent();
+                let check_consistent = || {
+                    recorded.verify_consistent()?;
+                    Ok(Arc::new(recorded.observations()))
+                };
                 match self.prepare_verified_with_input(
                     &entry_unit,
                     Some(&entry_dir),
@@ -1166,9 +1242,10 @@ impl CompilationSession {
                     continue;
                 }
                 Err(ce) => {
+                    let diag = ce.into_diagnostic();
                     return SemanticQueryOutcome::NonCommittable {
-                        outcome: DiagnosticOutcome::InternalError,
-                        diagnostics: vec![ce.into_diagnostic()],
+                        outcome: DiagnosticOutcome::from_result_category(diag.category),
+                        diagnostics: vec![diag],
                     };
                 }
             }
@@ -1182,6 +1259,7 @@ impl CompilationSession {
                 &sources,
                 &probed_missing_paths,
             );
+            let observations = Arc::new(recorded.observations());
             let snapshot = Arc::new(SemanticQuerySnapshot {
                 entry: canon_entry.clone(),
                 revision,
@@ -1191,12 +1269,13 @@ impl CompilationSession {
                 probed_missing_paths,
                 diagnostics,
                 path_to_file,
+                observations: Arc::clone(&observations),
                 index: Arc::new(index),
             });
             self.store_semantic_query_cache(
                 canon_entry,
                 options_fp,
-                recorded.observations(),
+                observations,
                 Arc::clone(&snapshot),
             );
             return SemanticQueryOutcome::Ready {
@@ -1230,6 +1309,7 @@ impl CompilationSession {
         if self.capacity == 0 {
             return None;
         }
+        let observations = Arc::new(observations);
 
         if !index.is_type_clean {
             if outcome != DiagnosticOutcome::SemanticReject {
@@ -1244,6 +1324,7 @@ impl CompilationSession {
                 sources.clone(),
                 probed_missing_paths.clone(),
                 index.diagnostics.clone(),
+                Arc::clone(&observations),
                 index,
             );
             self.store_semantic_query_cache(
@@ -1266,12 +1347,13 @@ impl CompilationSession {
             sources.clone(),
             probed_missing_paths.clone(),
             Vec::new(),
+            Arc::clone(&observations),
             Arc::clone(&index),
         );
         self.store_semantic_query_cache(
             canon_entry.to_path_buf(),
             fast_fp,
-            observations.clone(),
+            Arc::clone(&observations),
             Arc::clone(&fast_snap),
         );
 
@@ -1301,6 +1383,7 @@ impl CompilationSession {
                 } else {
                     verify_diagnostics.to_vec()
                 },
+                Arc::clone(&observations),
                 index,
             );
             self.store_semantic_query_cache(
@@ -1382,7 +1465,7 @@ impl CompilationSession {
         &mut self,
         entry: PathBuf,
         options_fp: Fingerprint,
-        observations: RecordedObservations,
+        observations: Arc<RecordedObservations>,
         snapshot: Arc<SemanticQuerySnapshot>,
     ) {
         if self.capacity == 0 {

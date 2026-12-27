@@ -395,6 +395,8 @@ pub(crate) enum InputConsistencyError {
     Drift(PathBuf),
     /// A transient I/O error occurred while re-validating an observed file.
     Io(PathBuf, String),
+    /// Re-validating an observed file exceeded a configured resource limit.
+    ResourceLimit(PathBuf, String),
 }
 
 impl InputConsistencyError {
@@ -417,6 +419,7 @@ impl InputConsistencyError {
                 format!("failed to read {}: {msg}", path.display()),
                 None,
             ),
+            Self::ResourceLimit(path, msg) => InputError::ResourceLimit(msg).into_diagnostic(&path),
         }
     }
 }
@@ -576,6 +579,9 @@ impl RecordedObservations {
                         Err(InputError::Io(msg)) => {
                             return Err(InputConsistencyError::Io(path.clone(), msg));
                         }
+                        Err(InputError::ResourceLimit(msg)) => {
+                            return Err(InputConsistencyError::ResourceLimit(path.clone(), msg));
+                        }
                         _ => return Err(InputConsistencyError::Drift(path.clone())),
                     }
                 }
@@ -599,6 +605,9 @@ impl RecordedObservations {
                     match read_res {
                         Err(InputError::Io(msg)) => {
                             return Err(InputConsistencyError::Io(path.clone(), msg));
+                        }
+                        Err(InputError::ResourceLimit(msg)) => {
+                            return Err(InputConsistencyError::ResourceLimit(path.clone(), msg));
                         }
                         Err(fresh_err) if fresh_err == *expected_err => {}
                         _ => return Err(InputConsistencyError::Drift(path.clone())),
@@ -694,6 +703,9 @@ impl RecordedObservations {
                         Err(InputError::Io(msg)) => {
                             return Err(InputConsistencyError::Io(path.clone(), msg));
                         }
+                        Err(InputError::ResourceLimit(msg)) => {
+                            return Err(InputConsistencyError::ResourceLimit(path.clone(), msg));
+                        }
                         _ => return Err(InputConsistencyError::Drift(path.clone())),
                     }
                 }
@@ -715,6 +727,9 @@ impl RecordedObservations {
                     match read_res {
                         Err(InputError::Io(msg)) => {
                             return Err(InputConsistencyError::Io(path.clone(), msg));
+                        }
+                        Err(InputError::ResourceLimit(msg)) => {
+                            return Err(InputConsistencyError::ResourceLimit(path.clone(), msg));
                         }
                         Err(fresh_err) if fresh_err == *expected_err => {}
                         _ => return Err(InputConsistencyError::Drift(path.clone())),
@@ -741,6 +756,61 @@ impl RecordedObservations {
             }
         }
         next
+    }
+
+    /// Returns every observed path whose canonical alias, existence, directory status,
+    /// or non-overlay file content drifted against `input`, paired with whether the path
+    /// currently exists (`true`) or is missing (`false`).
+    pub(crate) fn drifted_disk_paths(&self, input: &dyn InputView) -> Vec<(PathBuf, bool)> {
+        let mut drifted: BTreeMap<PathBuf, bool> = BTreeMap::new();
+        for (path, expected) in &self.canon {
+            let current = input.canonicalize(path);
+            if current != *expected {
+                drifted.insert(path.clone(), input.file_state(&current).exists());
+            }
+        }
+        for (path, expected_state) in &self.file_states {
+            let current = input.file_state(path);
+            if current != *expected_state {
+                drifted.insert(path.clone(), current.exists());
+            }
+        }
+        for (path, expected_is_dir) in &self.dir_states {
+            if input.is_dir(path) != *expected_is_dir {
+                drifted.insert(path.clone(), input.file_state(path).exists());
+            }
+        }
+        for (path, (max_bytes, expected_res)) in &self.files {
+            match expected_res {
+                Ok(src) => {
+                    if src.origin == SourceOrigin::EmbeddedStd {
+                        continue;
+                    }
+                    match input.read_file(path, *max_bytes) {
+                        Ok(fresh)
+                            if fresh.origin == src.origin
+                                && fresh.fingerprint == src.fingerprint => {}
+                        _ => {
+                            drifted.insert(path.clone(), input.file_state(path).exists());
+                        }
+                    }
+                }
+                Err(InputError::NotFound) => {
+                    let current = input.file_state(path);
+                    if current != InputFileState::Missing {
+                        drifted.insert(path.clone(), current.exists());
+                    }
+                }
+                Err(InputError::Io(_)) => {}
+                Err(expected_err) => match input.read_file(path, *max_bytes) {
+                    Err(fresh_err) if fresh_err == *expected_err => {}
+                    _ => {
+                        drifted.insert(path.clone(), input.file_state(path).exists());
+                    }
+                },
+            }
+        }
+        drifted.into_iter().collect()
     }
 }
 

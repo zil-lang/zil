@@ -1129,246 +1129,37 @@ enum CalleeRef<'a> {
     ImportedTypeMethod(&'a str),
 }
 
-fn collect_pat_bound_names<'a>(pat: &'a ast::Pattern, out: &mut HashSet<&'a str>) {
+fn push_pat_shadowed_imports<'a>(
+    pat: &'a ast::Pattern,
+    import_aliases: &HashSet<&'a str>,
+    shadowed: &mut Vec<&'a str>,
+) {
+    if import_aliases.is_empty() {
+        return;
+    }
     match &pat.kind {
         ast::PatternKind::Name(name) => {
-            out.insert(name.as_str());
+            if import_aliases.contains(name.as_str()) {
+                shadowed.push(name.as_str());
+            }
         }
         ast::PatternKind::BindRef { pattern, .. }
         | ast::PatternKind::BindSome { pattern }
         | ast::PatternKind::Deref { pattern, .. }
         | ast::PatternKind::ErrorArm { pattern, .. } => {
-            collect_pat_bound_names(pattern, out);
+            push_pat_shadowed_imports(pattern, import_aliases, shadowed);
         }
         ast::PatternKind::Tuple(ps) | ast::PatternKind::Constructor { arguments: ps, .. } => {
             for p in ps {
-                collect_pat_bound_names(p, out);
+                push_pat_shadowed_imports(p, import_aliases, shadowed);
             }
         }
         ast::PatternKind::RecordConstructor { fields, .. } => {
             for f in fields {
-                collect_pat_bound_names(&f.pattern, out);
+                push_pat_shadowed_imports(&f.pattern, import_aliases, shadowed);
             }
         }
         ast::PatternKind::Wildcard | ast::PatternKind::Literal(_) => {}
-    }
-}
-
-fn collect_expr_bound_names<'a>(e: &'a ast::Expr, out: &mut HashSet<&'a str>) {
-    match &e.kind {
-        ast::ExprKind::Closure { params, body, .. } => {
-            for p in params {
-                out.insert(p.name.as_str());
-            }
-            collect_expr_bound_names(body, out);
-        }
-        ast::ExprKind::If {
-            condition,
-            then_body,
-            else_body,
-        } => {
-            if let ast::Condition::Let { pattern, value } = &**condition {
-                collect_pat_bound_names(pattern, out);
-                collect_expr_bound_names(value, out);
-            }
-            collect_block_bound_names(then_body, out);
-            if let Some(eb) = else_body {
-                collect_expr_bound_names(eb, out);
-            }
-        }
-        ast::ExprKind::While {
-            condition, body, ..
-        } => {
-            if let ast::Condition::Let { pattern, value } = &**condition {
-                collect_pat_bound_names(pattern, out);
-                collect_expr_bound_names(value, out);
-            }
-            collect_block_bound_names(body, out);
-        }
-        ast::ExprKind::For {
-            pattern,
-            iterable,
-            body,
-            ..
-        } => {
-            collect_pat_bound_names(pattern, out);
-            collect_expr_bound_names(iterable, out);
-            collect_block_bound_names(body, out);
-        }
-        ast::ExprKind::Match { value, arms } => {
-            collect_expr_bound_names(value, out);
-            for a in arms {
-                collect_pat_bound_names(&a.pattern, out);
-                if let Some(g) = &a.guard {
-                    collect_expr_bound_names(g, out);
-                }
-                collect_expr_bound_names(&a.body, out);
-            }
-        }
-        ast::ExprKind::Select { arms } => {
-            for a in arms {
-                collect_pat_bound_names(&a.pattern, out);
-                collect_expr_bound_names(&a.candidate, out);
-                collect_expr_bound_names(&a.handler, out);
-            }
-        }
-        ast::ExprKind::Merge { body, .. }
-        | ast::ExprKind::SyncBlock { block: body }
-        | ast::ExprKind::SerialBlock { body, .. }
-        | ast::ExprKind::Block { block: body, .. }
-        | ast::ExprKind::Loop { body, .. }
-        | ast::ExprKind::Unsafe(body)
-        | ast::ExprKind::MetaBlock { block: body, .. } => collect_block_bound_names(body, out),
-        ast::ExprKind::Go { body, .. } => match body {
-            ast::GoBody::Expr(ex) => collect_expr_bound_names(ex, out),
-            ast::GoBody::Block(b) => collect_block_bound_names(b, out),
-        },
-        ast::ExprKind::Call { callee, arguments } => {
-            collect_expr_bound_names(callee, out);
-            for a in arguments {
-                collect_expr_bound_names(&a.value, out);
-            }
-        }
-        ast::ExprKind::Group(x)
-        | ast::ExprKind::Not { expr: x }
-        | ast::ExprKind::Neg { expr: x }
-        | ast::ExprKind::Borrow { expr: x, .. }
-        | ast::ExprKind::Deref { expr: x }
-        | ast::ExprKind::Place { expr: x, .. }
-        | ast::ExprKind::AddrOf { expr: x, .. }
-        | ast::ExprKind::Propagate { expr: x }
-        | ast::ExprKind::Ascribed { value: x, .. }
-        | ast::ExprKind::TypeApply { callee: x, .. }
-        | ast::ExprKind::NumericCast { expr: x, .. }
-        | ast::ExprKind::Member { object: x, .. } => collect_expr_bound_names(x, out),
-        ast::ExprKind::Binary { left, right, .. }
-        | ast::ExprKind::Xor { left, right }
-        | ast::ExprKind::Coalesce {
-            expr: left,
-            else_expr: right,
-        }
-        | ast::ExprKind::Pipeline {
-            input: left,
-            target: right,
-        }
-        | ast::ExprKind::Index {
-            object: left,
-            index: right,
-        }
-        | ast::ExprKind::ArrayRepeat {
-            value: left,
-            length: right,
-        } => {
-            collect_expr_bound_names(left, out);
-            collect_expr_bound_names(right, out);
-        }
-        ast::ExprKind::Tuple(es) | ast::ExprKind::Array(es) => {
-            for x in es {
-                collect_expr_bound_names(x, out);
-            }
-        }
-        ast::ExprKind::Return(opt) | ast::ExprKind::Break { value: opt, .. } => {
-            if let Some(x) = opt {
-                collect_expr_bound_names(x, out);
-            }
-        }
-        ast::ExprKind::OptionalChain { expr, postfix } => {
-            collect_expr_bound_names(expr, out);
-            for step in postfix {
-                match step {
-                    ast::ChainStep::Index { index, .. } => collect_expr_bound_names(index, out),
-                    ast::ChainStep::Slice { start, end, .. } => {
-                        if let Some(s) = start {
-                            collect_expr_bound_names(s, out);
-                        }
-                        if let Some(en) = end {
-                            collect_expr_bound_names(en, out);
-                        }
-                    }
-                    ast::ChainStep::Call { arguments, .. } => {
-                        for a in arguments {
-                            collect_expr_bound_names(&a.value, out);
-                        }
-                    }
-                    ast::ChainStep::Member { .. }
-                    | ast::ChainStep::TypeApply { .. }
-                    | ast::ChainStep::NumericCast { .. }
-                    | ast::ChainStep::Propagate { .. }
-                    | ast::ChainStep::Deref { .. }
-                    | ast::ChainStep::Borrow { .. }
-                    | ast::ChainStep::AddrOf { .. }
-                    | ast::ChainStep::Place { .. } => {}
-                }
-            }
-        }
-        ast::ExprKind::Slice {
-            object, start, end, ..
-        } => {
-            collect_expr_bound_names(object, out);
-            if let Some(s) = start {
-                collect_expr_bound_names(s, out);
-            }
-            if let Some(en) = end {
-                collect_expr_bound_names(en, out);
-            }
-        }
-        ast::ExprKind::Record { ty, base, fields } => {
-            if let Some(t) = ty {
-                collect_expr_bound_names(t, out);
-            }
-            if let Some(b) = base {
-                collect_expr_bound_names(b, out);
-            }
-            for f in fields {
-                if let Some(v) = &f.value {
-                    collect_expr_bound_names(v, out);
-                }
-            }
-        }
-        ast::ExprKind::Literal(_)
-        | ast::ExprKind::Name(_)
-        | ast::ExprKind::ReceiverMember(_)
-        | ast::ExprKind::Continue(_)
-        | ast::ExprKind::MetaEval(_)
-        | ast::ExprKind::MetaSplice(_)
-        | ast::ExprKind::Quote { .. }
-        | ast::ExprKind::SyntaxExt { .. } => {}
-    }
-}
-
-fn collect_block_bound_names<'a>(block: &'a ast::Block, out: &mut HashSet<&'a str>) {
-    for stmt in &block.statements {
-        match &stmt.kind {
-            ast::StmtKind::Binding { pattern, value, .. } => {
-                collect_pat_bound_names(pattern, out);
-                collect_expr_bound_names(value, out);
-            }
-            ast::StmtKind::Discard(value) | ast::StmtKind::Expression { expr: value, .. } => {
-                collect_expr_bound_names(value, out);
-            }
-            ast::StmtKind::Defer(b) => collect_block_bound_names(b, out),
-            ast::StmtKind::Assign { target, value, .. }
-            | ast::StmtKind::XorAssign { target, value }
-            | ast::StmtKind::CoalesceAssign { target, value } => {
-                collect_expr_bound_names(target, out);
-                collect_expr_bound_names(value, out);
-            }
-            ast::StmtKind::Empty | ast::StmtKind::Meta(_) => {}
-        }
-    }
-    if let Some(tail) = &block.tail {
-        collect_expr_bound_names(tail, out);
-    }
-}
-
-fn collect_fn_shadowed_names<'a>(f: &'a ast::Function, out: &mut HashSet<&'a str>) {
-    for p in &f.params {
-        out.insert(p.name.as_str());
-    }
-    match &f.body {
-        ast::FunctionBody::Block(b) => collect_block_bound_names(b, out),
-        ast::FunctionBody::Expression(e) => collect_expr_bound_names(e, out),
-        ast::FunctionBody::Declaration => {}
     }
 }
 
@@ -1483,7 +1274,7 @@ impl ModulePrivateCallees {
         let mut own_fn_digest = Vec::with_capacity(n);
         let mut direct_callees = Vec::with_capacity(n);
         let mut refs_buf: Vec<CalleeRef<'a>> = Vec::new();
-        let mut shadowed: HashSet<&'a str> = HashSet::new();
+        let mut shadowed: Vec<&'a str> = Vec::new();
         for f in &fns {
             let mut hf = FingerprintBuilder::new();
             hf.update(b"zil-mod-fn-v1\0");
@@ -1492,8 +1283,14 @@ impl ModulePrivateCallees {
 
             refs_buf.clear();
             shadowed.clear();
-            collect_fn_shadowed_names(f, &mut shadowed);
-            collect_fn_referenced_names(&f.body, &import_aliases, &shadowed, &mut refs_buf);
+            if !import_aliases.is_empty() {
+                for p in &f.params {
+                    if import_aliases.contains(p.name.as_str()) {
+                        shadowed.push(p.name.as_str());
+                    }
+                }
+            }
+            collect_fn_referenced_names(&f.body, &import_aliases, &mut shadowed, &mut refs_buf);
             let mut edges: Vec<usize> = Vec::new();
             for cref in &refs_buf {
                 match *cref {
@@ -1648,20 +1445,26 @@ impl ModulePrivateCallees {
 fn is_unshadowed_import_alias_expr(
     e: &ast::Expr,
     import_aliases: &HashSet<&str>,
-    shadowed: &HashSet<&str>,
+    shadowed: &[&str],
 ) -> bool {
+    if import_aliases.is_empty() {
+        return false;
+    }
     matches!(
         &e.kind,
         ast::ExprKind::Name(alias)
-            if import_aliases.contains(alias.as_str()) && !shadowed.contains(alias.as_str())
+            if import_aliases.contains(alias.as_str()) && !shadowed.contains(&alias.as_str())
     )
 }
 
 fn is_unshadowed_imported_type_expr(
     e: &ast::Expr,
     import_aliases: &HashSet<&str>,
-    shadowed: &HashSet<&str>,
+    shadowed: &[&str],
 ) -> bool {
+    if import_aliases.is_empty() {
+        return false;
+    }
     if let ast::ExprKind::Member { object, .. } = &e.kind {
         return is_unshadowed_import_alias_expr(object, import_aliases, shadowed);
     }
@@ -1674,7 +1477,7 @@ fn is_unshadowed_imported_type_expr(
 fn collect_fn_referenced_names<'a>(
     body: &'a ast::FunctionBody,
     import_aliases: &HashSet<&'a str>,
-    shadowed: &HashSet<&'a str>,
+    shadowed: &mut Vec<&'a str>,
     out: &mut Vec<CalleeRef<'a>>,
 ) {
     match body {
@@ -1691,27 +1494,31 @@ fn collect_fn_referenced_names<'a>(
 fn collect_block_referenced_names<'a>(
     block: &'a ast::Block,
     import_aliases: &HashSet<&'a str>,
-    shadowed: &HashSet<&'a str>,
+    shadowed: &mut Vec<&'a str>,
     out: &mut Vec<CalleeRef<'a>>,
 ) {
+    let mark = shadowed.len();
     for stmt in &block.statements {
         collect_stmt_referenced_names(stmt, import_aliases, shadowed, out);
     }
     if let Some(tail) = &block.tail {
         collect_expr_referenced_names(tail, import_aliases, shadowed, out);
     }
+    shadowed.truncate(mark);
 }
 
 fn collect_stmt_referenced_names<'a>(
     stmt: &'a ast::Stmt,
     import_aliases: &HashSet<&'a str>,
-    shadowed: &HashSet<&'a str>,
+    shadowed: &mut Vec<&'a str>,
     out: &mut Vec<CalleeRef<'a>>,
 ) {
     match &stmt.kind {
-        ast::StmtKind::Binding { value, .. }
-        | ast::StmtKind::Discard(value)
-        | ast::StmtKind::Expression { expr: value, .. } => {
+        ast::StmtKind::Binding { pattern, value, .. } => {
+            collect_expr_referenced_names(value, import_aliases, shadowed, out);
+            push_pat_shadowed_imports(pattern, import_aliases, shadowed);
+        }
+        ast::StmtKind::Discard(value) | ast::StmtKind::Expression { expr: value, .. } => {
             collect_expr_referenced_names(value, import_aliases, shadowed, out)
         }
         ast::StmtKind::Defer(b) => collect_block_referenced_names(b, import_aliases, shadowed, out),
@@ -1725,23 +1532,10 @@ fn collect_stmt_referenced_names<'a>(
     }
 }
 
-fn collect_cond_referenced_names<'a>(
-    cond: &'a ast::Condition,
-    import_aliases: &HashSet<&'a str>,
-    shadowed: &HashSet<&'a str>,
-    out: &mut Vec<CalleeRef<'a>>,
-) {
-    match cond {
-        ast::Condition::Expression(e) | ast::Condition::Let { value: e, .. } => {
-            collect_expr_referenced_names(e, import_aliases, shadowed, out);
-        }
-    }
-}
-
 fn collect_expr_referenced_names<'a>(
     e: &'a ast::Expr,
     import_aliases: &HashSet<&'a str>,
-    shadowed: &HashSet<&'a str>,
+    shadowed: &mut Vec<&'a str>,
     out: &mut Vec<CalleeRef<'a>>,
 ) {
     match &e.kind {
@@ -1873,16 +1667,35 @@ fn collect_expr_referenced_names<'a>(
                 }
             }
         }
-        ast::ExprKind::Closure { body, .. } => {
-            collect_expr_referenced_names(body, import_aliases, shadowed, out)
+        ast::ExprKind::Closure { params, body, .. } => {
+            let mark = shadowed.len();
+            if !import_aliases.is_empty() {
+                for p in params {
+                    if import_aliases.contains(p.name.as_str()) {
+                        shadowed.push(p.name.as_str());
+                    }
+                }
+            }
+            collect_expr_referenced_names(body, import_aliases, shadowed, out);
+            shadowed.truncate(mark);
         }
         ast::ExprKind::If {
             condition,
             then_body,
             else_body,
         } => {
-            collect_cond_referenced_names(condition, import_aliases, shadowed, out);
+            let mark = shadowed.len();
+            match &**condition {
+                ast::Condition::Expression(cond) => {
+                    collect_expr_referenced_names(cond, import_aliases, shadowed, out);
+                }
+                ast::Condition::Let { pattern, value } => {
+                    collect_expr_referenced_names(value, import_aliases, shadowed, out);
+                    push_pat_shadowed_imports(pattern, import_aliases, shadowed);
+                }
+            }
             collect_block_referenced_names(then_body, import_aliases, shadowed, out);
+            shadowed.truncate(mark);
             if let Some(eb) = else_body {
                 collect_expr_referenced_names(eb, import_aliases, shadowed, out);
             }
@@ -1890,22 +1703,43 @@ fn collect_expr_referenced_names<'a>(
         ast::ExprKind::While {
             condition, body, ..
         } => {
-            collect_cond_referenced_names(condition, import_aliases, shadowed, out);
+            let mark = shadowed.len();
+            match &**condition {
+                ast::Condition::Expression(cond) => {
+                    collect_expr_referenced_names(cond, import_aliases, shadowed, out);
+                }
+                ast::Condition::Let { pattern, value } => {
+                    collect_expr_referenced_names(value, import_aliases, shadowed, out);
+                    push_pat_shadowed_imports(pattern, import_aliases, shadowed);
+                }
+            }
             collect_block_referenced_names(body, import_aliases, shadowed, out);
+            shadowed.truncate(mark);
         }
-        ast::ExprKind::For { iterable, body, .. } => {
+        ast::ExprKind::For {
+            pattern,
+            iterable,
+            body,
+            ..
+        } => {
             out.push(CalleeRef::AnyMethod("next"));
             out.push(CalleeRef::AnyMethod("close"));
             collect_expr_referenced_names(iterable, import_aliases, shadowed, out);
+            let mark = shadowed.len();
+            push_pat_shadowed_imports(pattern, import_aliases, shadowed);
             collect_block_referenced_names(body, import_aliases, shadowed, out);
+            shadowed.truncate(mark);
         }
         ast::ExprKind::Match { value, arms } => {
             collect_expr_referenced_names(value, import_aliases, shadowed, out);
             for a in arms {
+                let mark = shadowed.len();
+                push_pat_shadowed_imports(&a.pattern, import_aliases, shadowed);
                 if let Some(g) = &a.guard {
                     collect_expr_referenced_names(g, import_aliases, shadowed, out);
                 }
                 collect_expr_referenced_names(&a.body, import_aliases, shadowed, out);
+                shadowed.truncate(mark);
             }
         }
         ast::ExprKind::Merge { body, .. }
@@ -1928,7 +1762,10 @@ fn collect_expr_referenced_names<'a>(
         ast::ExprKind::Select { arms } => {
             for a in arms {
                 collect_expr_referenced_names(&a.candidate, import_aliases, shadowed, out);
+                let mark = shadowed.len();
+                push_pat_shadowed_imports(&a.pattern, import_aliases, shadowed);
                 collect_expr_referenced_names(&a.handler, import_aliases, shadowed, out);
+                shadowed.truncate(mark);
             }
         }
         ast::ExprKind::Return(opt) | ast::ExprKind::Break { value: opt, .. } => {
