@@ -1180,32 +1180,45 @@ fn impl_targets_local_nominal_type(
 
 impl ModulePrivateCallees {
     pub(crate) fn build<'a>(ast_mod: &'a ast::Module, src: &str) -> Self {
+        let has_methods = ast_mod.items.iter().any(|item| match &item.kind {
+            ast::ItemKind::Impl(_) | ast::ItemKind::Trait(_) => true,
+            ast::ItemKind::Aggregate(agg) => !agg.methods.is_empty(),
+            ast::ItemKind::Import(_)
+            | ast::ItemKind::Function(_)
+            | ast::ItemKind::Enum(_)
+            | ast::ItemKind::TypeAlias(_)
+            | ast::ItemKind::Const(_)
+            | ast::ItemKind::Extern { .. }
+            | ast::ItemKind::Meta(_) => false,
+        });
         let mut import_aliases: HashSet<&'a str> = HashSet::new();
         let mut local_nominal_types: HashSet<&'a str> = HashSet::new();
-        for item in &ast_mod.items {
-            match &item.kind {
-                ast::ItemKind::Import(imp) => {
-                    if let Some(alias) = imp
-                        .alias
-                        .as_deref()
-                        .or_else(|| imp.path.last().map(String::as_str))
-                    {
-                        import_aliases.insert(alias);
+        if has_methods {
+            for item in &ast_mod.items {
+                match &item.kind {
+                    ast::ItemKind::Import(imp) => {
+                        if let Some(alias) = imp
+                            .alias
+                            .as_deref()
+                            .or_else(|| imp.path.last().map(String::as_str))
+                        {
+                            import_aliases.insert(alias);
+                        }
                     }
+                    ast::ItemKind::Aggregate(agg) => {
+                        local_nominal_types.insert(agg.name.as_str());
+                    }
+                    ast::ItemKind::Enum(en) => {
+                        local_nominal_types.insert(en.name.as_str());
+                    }
+                    ast::ItemKind::Function(_)
+                    | ast::ItemKind::Trait(_)
+                    | ast::ItemKind::Impl(_)
+                    | ast::ItemKind::TypeAlias(_)
+                    | ast::ItemKind::Const(_)
+                    | ast::ItemKind::Extern { .. }
+                    | ast::ItemKind::Meta(_) => {}
                 }
-                ast::ItemKind::Aggregate(agg) => {
-                    local_nominal_types.insert(agg.name.as_str());
-                }
-                ast::ItemKind::Enum(en) => {
-                    local_nominal_types.insert(en.name.as_str());
-                }
-                ast::ItemKind::Function(_)
-                | ast::ItemKind::Trait(_)
-                | ast::ItemKind::Impl(_)
-                | ast::ItemKind::TypeAlias(_)
-                | ast::ItemKind::Const(_)
-                | ast::ItemKind::Extern { .. }
-                | ast::ItemKind::Meta(_) => {}
             }
         }
 
