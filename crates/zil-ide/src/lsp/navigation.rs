@@ -50,20 +50,53 @@ pub struct Pending(VecDeque<Arc<Query>>);
 #[path = "completion.rs"]
 pub mod completion;
 
+fn open_document(
+    client: &Client,
+    uri: &lsp_types::Uri,
+    path: String,
+) -> Option<(String, Arc<Document>)> {
+    let ws = &client.scheduler.workspace;
+    if let Ok(doc) = ws.snapshot(&path) {
+        return Some((path, doc));
+    }
+    #[cfg(windows)]
+    {
+        let key = match path.strip_prefix(r"\\") {
+            Some(share) => format!(r"\\?\UNC\{share}"),
+            None => format!(r"\\?\{path}"),
+        };
+        if let Ok(doc) = ws.snapshot(&key) {
+            return Some((key, doc));
+        }
+    }
+    // Keep cursor motion off the filesystem, including URI aliases bound at didOpen.
+    let mut matched = None;
+    let mut ambiguous = false;
+    for (key, buffer) in &client.scheduler.buffers {
+        if &buffer.uri == uri {
+            return Some((key.clone(), ws.snapshot(key).ok()?));
+        }
+        let Ok(alias) = super::decoded_path(&buffer.uri) else {
+            continue;
+        };
+        if alias == path {
+            return Some((key.clone(), ws.snapshot(key).ok()?));
+        }
+        if cfg!(windows) && alias.eq_ignore_ascii_case(&path) {
+            // Case-sensitive Windows directories can contain multiple distinct spellings.
+            ambiguous |= matched.replace(key).is_some();
+        }
+    }
+    let key = matched.filter(|_| !ambiguous)?;
+    Some((key.clone(), ws.snapshot(key).ok()?))
+}
+
 fn cursor(client: &Client, params: TextDocumentPositionParams) -> Result<(String, usize), String> {
     let uri = params.text_document.uri;
-    // Keep cursor motion off the filesystem, including URI aliases bound at didOpen.
-    let ws = &client.scheduler.workspace;
-    let mut path = super::decoded_path(&uri)?;
-    if !client.scheduler.buffers.contains_key(&path)
-        && let Some((bound, _)) = client.scheduler.buffers.iter().find(|(_, b)| b.uri == uri)
-    {
-        path = bound.clone();
-    }
-    let offset = ws
-        .snapshot(&path)
-        .ok()
-        .and_then(|d| d.offset_lsp(point(params.position)))
+    let (path, doc) =
+        open_document(client, &uri, super::decoded_path(&uri)?).ok_or("invalid cursor")?;
+    let offset = doc
+        .offset_lsp(point(params.position))
         .ok_or("invalid cursor")?;
     Ok((path, offset))
 }
@@ -208,6 +241,72 @@ mod tests {
                 "textDocument":{"uri":uri}, "position":{ "line":line,"character":character }
             }),
         )
+    }
+
+    #[test]
+    fn cursor_keeps_the_open_binding_across_uri_spellings() {
+        let mut client = Client::default();
+        let scheduler = &mut client.scheduler;
+        let original = "file:///C:/work/alias%20one.zil".parse().unwrap();
+        let alias = "file://localhost/C:/work/%61lias%20one.zil"
+            .parse()
+            .unwrap();
+        let bound =
+            super::super::file_path(&"file:///C:/work/target.zil".parse().unwrap()).unwrap();
+        scheduler.workspace.open(&bound, 1, "中😀x").unwrap();
+        scheduler.edited(bound.clone(), original);
+        let query = |uri| Pending::default().start(&client, request(1, "hover", uri, 0, 3));
+        let q = query(&alias).unwrap();
+        assert_eq!(q.path, bound);
+        assert_eq!(q.offset, "中😀".len());
+        assert!(query(&"file:///C:/other/alias%20one.zil".parse().unwrap()).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cursor_round_trips_local_and_network_keys_without_disk() {
+        let mut client = Client::default();
+        for (key, plain, uri) in [
+            (
+                r"\\?\C:\work\雪 #.zil",
+                r"C:\work\雪 #.zil",
+                "file:///C:/work/%E9%9B%AA%20%23.zil",
+            ),
+            (
+                r"\\?\UNC\host\share\雪 #.zil",
+                r"\\host\share\雪 #.zil",
+                "file://host/share/%E9%9B%AA%20%23.zil",
+            ),
+        ] {
+            client.scheduler.workspace.open(key, 1, "😀").unwrap();
+            let uri: lsp_types::Uri = uri.parse().unwrap();
+            assert_eq!(super::super::client_path(key), plain);
+            assert_eq!(disk_uri(key), Some(uri.clone()));
+            let q = Pending::default()
+                .start(&client, request(1, "definition", &uri, 0, 2))
+                .unwrap();
+            assert_eq!((q.path.as_str(), q.offset), (key, 4));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cursor_rejects_ambiguous_case_aliases() {
+        let mut client = Client::default();
+        let upper = r"\\?\C:\work\Main.zil";
+        let lower = r"\\?\C:\work\main.zil";
+        let alias = "file:///c%3A/work/MAIN.zil".parse().unwrap();
+        let ask =
+            |client: &Client, uri| Pending::default().start(client, request(1, "hover", uri, 0, 0));
+        for key in [upper, lower] {
+            client.scheduler.workspace.open(key, 1, "a").unwrap();
+            client.scheduler.edited(key.into(), disk_uri(key).unwrap());
+            if key == upper {
+                assert_eq!(ask(&client, &alias).unwrap().path, upper);
+            }
+        }
+        assert!(ask(&client, &alias).is_err());
+        assert_eq!(ask(&client, &disk_uri(lower).unwrap()).unwrap().path, lower);
     }
 
     #[test]
