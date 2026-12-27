@@ -1,6 +1,6 @@
 # ZIL 实时任务看板与功能全景（Goal）
 
-> 当前版本：**`0.10.0`**（规范 `ZIL-0.10`） · 更新：2026-12-26
+> 当前版本：**`0.10.0`**（规范 `ZIL-0.10`） · 更新：2026-12-27
 >
 > - **规范与源码（`main`）**：[`_zil_design.md`](https://github.com/zil-lang/zil/blob/main/_zil_design.md) · [`spec/README.md`](https://github.com/zil-lang/zil/blob/main/spec/README.md) · [`docs/guide/supported-language.md`](https://github.com/zil-lang/zil/blob/main/docs/guide/supported-language.md) · [`validation/product-gates.json`](https://github.com/zil-lang/zil/blob/main/validation/product-gates.json)
 > - **工作流与协调**：[`workflow.md`](workflow.md) · [`coordination/README.md`](coordination/README.md) · [`AGENTS.md`](AGENTS.md)
@@ -23,7 +23,7 @@
 | **G7** | 外部接口、C ABI 与裸指针 | ✅ 已就绪 | `T^&`/`T~&`/`c_void`（含空指针 niche）、`trust {}`/`with trust`/`trust extern` 不可擦除调用合同、Linux SysV & Win64 MSVC C ABI、`c_with_callback`、`AsyncRegistration`（**G1.7 已合入**） | 保持零退化 | 跨线程借入捕获回调、非 x86_64 目标 ABI |
 | **G8** | 无色无栈异步与并发 | ✅ 已就绪 | 自动挂起推导（含分支作用域、直接表达式回调与 THIR 动态回调）、双 ABI 稳定帧、无锁 Vyukov M:N 调度与统一 Dekker / Waker `in_flight` 回收（**G8.8 已合入**）、`Chan`、`go`/`select`/`sync`/`for` `close`、词法串行执行器 `serial @w {}`（**G8.7 已合入**）、零堆/裸机/RAM 上界、仿射 `Mutex`/原子 | ZUI 真实事件循环集成验证 | 更复杂跨模块无栈组合与泛型并发派生细节 |
 | **G9** | 标准库与 ZUI | 🔄 0.10 深化 | `Vec`/`Pool`/`Cell`/UTF-8 & `Str<@a>`/`iter`（`Map<I, F>`/`Filter<I, F>`）/`cmp`（`Eq`/`Hash`/`Ord`）/`HashMap`/`HashSet`/`graph`/`buffered_io`/`fs`/`path`/`env`/`time`/异步 `net` TCP+UDP；软件 UI 核（**G9.7**）、`serial @w {}` ZUI 虚拟列表与真实窗口集成（**G9.8-A/B/C/E**）、`ui_font`/`ui_scene`（**G9.9**）与保留式 `WidgetHost` / `paint_dirty`（**G9.10 已合入**） | 保持稳定，推进 **G9.11** ZUI 上层组件与应用深化 | `G9.4–G9.6` ZUI（OS 窗口/GPU/字体/IME/应用层）、TLS/Unicode 排版 |
-| **G10** | 工具链、性能与产品交付 | 🔄 0.10 深化 | Linux x86_64 & Win64 双后端（LLVM 23 + Clang）、8 类日常应用、双平台 `v0.10.0` 发布（**G10.8**）、统一 `VerifiedProgram` 前端、分页 COW 域数据流、按需 THIR/Mono 增量恢复、单次编码语义缓存、函数级观测依赖与增量证明重放及导出指纹快路径（**G10.11** `076abb5`）、单文件 stdio LSP 与增量诊断（**G10.12** `4a3cfde`） | 完成 **G10.11** 终态验收签收，推进 **G10.13**/**G10.14** 协作接口与 **G1.8** 查缺补漏 | 多文件联合诊断、语义导航、格式化器、包生态、macOS/ARM64、`G10.6` 终态产品门（`1.0.0`） |
+| **G10** | 工具链、性能与产品交付 | 🔄 0.10 深化 | Linux x86_64 & Win64 双后端（LLVM 23 + Clang）、8 类日常应用、双平台 `v0.10.0` 发布（**G10.8**）、统一 `VerifiedProgram`/COW 域流/增量恢复/观测依赖与一等形式化（**G10.11**）、统一 `ResourceLimit`/及时取消与工程 `InputView`（**G10.13 / G10.14**）、结构化借用/移动诊断（C4）、多文件联合诊断（E4–E6.1）、跨文件跳转/悬停/补全（E7–E8）、Windows 定位（`94fc82d`）及双平台显式 LSP CI 与产品门（E9 `3db1ad4`） | 推进 Node 22/24 TAP 兼容、**E10** LSP 非阻塞响应与增量提速、**E11** 引用/重命名/快速修复、**G10.11** 终签及 **G1.8** 查缺补漏 | 格式化器、包生态、macOS/ARM64、`G10.6` 终态产品门（`1.0.0`） |
 
 ---
 
@@ -31,7 +31,8 @@
 
 | 编号 | 事项 | 分支 / PR | 当前状态 | 退出条件 |
 | --- | --- | --- | --- | --- |
-| **G10.11** | 编译专项提速与一等形式化（基于 `v0.10.0` / `fd29a73`，冻结提速基线 `B` `0fa88bd`） | [zil-lang/zil#274](https://github.com/zil-lang/zil/pull/274) 至 [zil-lang/zil#282](https://github.com/zil-lang/zil/pull/282)、[#284](https://github.com/zil-lang/zil/pull/284)、[#285](https://github.com/zil-lang/zil/pull/285) | 🔄 三项定向返工（P0-1 去集中回放、P0-2 `FailureKind` 与稳定合同条款身份匹配、P1 真实调用计数与分离证明行/步数）已合入 `main`（`5e2616a`..`076abb5`），已提交 Boss 复验签收 | Boss 复验通过（保留 `O(|V|)` 轻量 `verified_at` 扫描优化、`small.check.noop` 未决与 Windows 性能矩阵未测边界） |
+| **G10.11** | 编译专项提速与一等形式化（基于 `v0.10.0` / `fd29a73`，冻结提速基线 `B` `0fa88bd`） | [zil-lang/zil#274](https://github.com/zil-lang/zil/pull/274) 至 [#282](https://github.com/zil-lang/zil/pull/282)、[#284](https://github.com/zil-lang/zil/pull/284)、[#285](https://github.com/zil-lang/zil/pull/285)、[#288](https://github.com/zil-lang/zil/pull/288) | 🔄 返工已合入 `main`（`076abb5` / `9853852`：观测图增量同步、真实调用计数与逐条款归属已闭环），待补 Windows 性能矩阵与外部 Lean 复验终签 | 补齐未测平台与外部 Lean 独立复验后完成终态签收 |
+| **G10.15** | Node 22/24 TAP 兼容与 E10 LSP 非阻塞响应及增量提速 | [zil-lang/zil#299](https://github.com/zil-lang/zil/pull/299)、[zil-lang/zil#300](https://github.com/zil-lang/zil/pull/300) | 🔄 已送验待 Boss 复核（TAP 兼容隔离修复；检查中早发布不可变语义快照、预 Phase-A 脏函数推断与导出调用缓存） | Boss 独立复验批准合入，保持普通编译零退化与独立核验不降级 |
 
 ---
 
@@ -43,8 +44,7 @@
 | --- | --- | --- | --- |
 | **G1.8** | `0.10.x` 查缺补漏与文档补齐 | `fix/010-conformance-and-docs` | 历史 Conformance 13 项一致性清理、复合返回值 `PoolKey` 来源专项核验、学习资料与一页纸语法速查 |
 | **G9.11** | ZUI 正式组件库与应用深化 | `feat/011-zui-components` | 在 `ui_scene` + 保留式 `WidgetHost` + `serial @w {}` 之上扩充真实控件、IME/字体与端到端交互延迟优化 |
-| **G10.13** | 编译器诊断与取消（C1、C2） | `fix/compiler-diagnostic-outcomes` | 统一资源耗尽分类，及时停止已取消任务，保留有效请求的独立核验 |
-| **G10.14** | 工程输入快照（C3） | `feat/compiler-input-view` | 统一内存覆盖、缺失候选与失败源码索引，冻结接口后由编辑器接入多文件诊断（E4） |
+| **G10.16** | E11 引用、安全重命名、快速修复与后续诊断/证明接入 | `feat/e11-references-rename-codeaction` | `textDocument/references`、`prepareRename`/`rename`、`textDocument/codeAction`，接续诊断质量补齐、显式证明接入与真实编辑器联验 |
 
 ---
 
@@ -52,16 +52,16 @@
 
 | 完成项 | 关联域 | PR | 提交 |
 | --- | --- | --- | --- |
-| G10.11 定向返工：消除观测图 64 次集中回放、`FailureKind` + 稳定合同条款精确匹配与真实调用点计量（`G6` / `G10.11`） | G6 / G10 | [#285](https://github.com/zil-lang/zil/pull/285) | `076abb5` |
-| 增量观测依赖与模块导出指纹快路径优化：惰性 `OnceLock` 观测图、单遍导出哈希缓存与零拷贝索引（`G10.11` 收口） | G10 | [#284](https://github.com/zil-lang/zil/pull/284) | `c59bae4` |
+| E9 显式 LSP 双平台 CI 与 fail-closed 真实进程 `zil-lsp` 产品门 | G10 | [#296](https://github.com/zil-lang/zil/pull/296) | `3db1ad4` |
+| Windows 文档路径与文件 URI 统一，恢复跨平台光标查询 | G10 | [#297](https://github.com/zil-lang/zil/pull/297) | `94fc82d` |
+| E8 语义补全、实现适用性对齐、EOF 隔离与跨请求快照一致性 | G10 | [#293](https://github.com/zil-lang/zil/pull/293)–[#295](https://github.com/zil-lang/zil/pull/295) | `44f2f39` |
+| E7 语义查询快照、定义跳转与类型悬停（函数级索引复用与一等域实例预算共享） | G10 | [#291](https://github.com/zil-lang/zil/pull/291)–[#292](https://github.com/zil-lang/zil/pull/292) | `ee38489` |
+| 结构化借用/移动诊断与多错误独立输出（C4） | G10 | [#290](https://github.com/zil-lang/zil/pull/290) | `fd5f803` |
+| 多文件未保存联合诊断、文件监听与多入口生命周期（E4–E6.1） | G10 | [#287](https://github.com/zil-lang/zil/pull/287) | `46be14e` |
+| 统一工程 `InputView` 快照、一致读复核与路径漂移重试（C3 / `G10.14`） | G10 | [#286](https://github.com/zil-lang/zil/pull/286) | `171c212` |
+| 形式化单记录失败归属、条款定位、真实计量与观测图增量同步返工（F1 / `G10.11`） | G6 / G10 | [#285](https://github.com/zil-lang/zil/pull/285)、[#288](https://github.com/zil-lang/zil/pull/288) | `9853852` |
+| 统一 `ResourceLimit` 分类与编译任务及时取消（C1、C2 / `G10.13`） | G10 | [#289](https://github.com/zil-lang/zil/pull/289) | `0670bb3` |
 | 单文件 stdio LSP 与增量诊断，支持未保存文本、UTF-16 同步与过期结果隔离（`G10.12`） | G10 | [#283](https://github.com/zil-lang/zil/pull/283) | `4a3cfde` |
-| 增量形式化证明复用：证明身份、依赖失效、跨进程 Alethe/Lean 实时重放缓存与观测图同步（`G6` / `G10.11`） | G6 / G10 | [#282](https://github.com/zil-lang/zil/pull/282) | `5dbcf2b` |
-| 函数级观测依赖图与早截断：公共依赖事实生产、快照绑定、跨模块解析依赖与版本化发布（`G10.11`） | G10 | [#281](https://github.com/zil-lang/zil/pull/281) | `ea9c617` |
-| 一等形式化完整闭环：外部 Lean 4 核验、严格 Alethe 语义检查、信任账本与 ZIL 0.10 B1–B8 基准（`G6` / `G10.11`） | G6 / G10 | [#280](https://github.com/zil-lang/zil/pull/280) | `1507cb4` |
-| 一等形式化核心语法、局部形式化/幽灵擦除与统一 Layer-2 证明器接入（`G6` / `G10.11`） | G6 / G10 | [#279](https://github.com/zil-lang/zil/pull/279) | `761d225` |
-| 按需 checked 整数分离算术证书 `ArithCert` 与独立 TCB 核验（`G6` / `G10.11`） | G6 / G10 | [#278](https://github.com/zil-lang/zil/pull/278) | `94515d7` |
-| 提速基线 `B` 冻结：统一 `VerifiedProgram`、分页 COW 域数据流、按需 THIR/Mono 增量恢复与单次编码语义缓存（`G10.11`） | G10 / G3 | [#274](https://github.com/zil-lang/zil/pull/274)–[#277](https://github.com/zil-lang/zil/pull/277) | `0fa88bd` |
-| `v0.10.0`（`ZIL-0.10`）双平台正式发版：洁净环境 `E-SAFETY-SOLVE` 核验加固与双平台归档发布（`G10.8`） | G10 | [#273](https://github.com/zil-lang/zil/pull/273) / [`v0.10.0`](https://github.com/zil-lang/zil/releases/tag/v0.10.0) | `fd29a73` |
 
 ---
 
