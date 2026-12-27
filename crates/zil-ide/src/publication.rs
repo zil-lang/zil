@@ -116,6 +116,17 @@ impl CheckRequest {
         session: &mut EditorSession,
         on_snapshot: &mut dyn FnMut(Arc<zil_driver::SemanticQuerySnapshot>),
     ) -> CheckResponse {
+        self.run_with_snapshot_and_phase_hook(session, on_snapshot, None)
+    }
+
+    /// Variant of [`Self::run_with_snapshot_hook`] that also tracks real-time
+    /// execution phases in `phase`.
+    pub fn run_with_snapshot_and_phase_hook(
+        self,
+        session: &mut EditorSession,
+        on_snapshot: &mut dyn FnMut(Arc<zil_driver::SemanticQuerySnapshot>),
+        phase: Option<zil_driver::VerifyPhaseTracker>,
+    ) -> CheckResponse {
         if self.config.cancellation.is_cancelled() {
             self.token.cancel();
         }
@@ -124,16 +135,29 @@ impl CheckRequest {
             ..(*self.config).clone()
         };
         let report = match &self.input {
-            CheckInput::Project(project) => session.check_project_with_snapshot_hook(
-                &self.owner.0,
-                project,
-                &CompileOptions {
+            CheckInput::Project(project) => {
+                let verify_opts = CompileOptions {
                     stop_after: Stage::Verify,
                     output: None,
                     ..options
-                },
-                on_snapshot,
-            ),
+                };
+                if let Some(tracker) = phase {
+                    session.check_project_with_snapshot_and_phase_hook(
+                        &self.owner.0,
+                        project,
+                        &verify_opts,
+                        on_snapshot,
+                        tracker,
+                    )
+                } else {
+                    session.check_project_with_snapshot_hook(
+                        &self.owner.0,
+                        project,
+                        &verify_opts,
+                        on_snapshot,
+                    )
+                }
+            }
             CheckInput::Document(document) => {
                 session.check_document(&self.owner.0, document.clone(), self.owner.1, &options)
             }
@@ -508,6 +532,56 @@ impl Workspace {
                 diagnostics,
             });
         }
+    }
+
+    /// Checks observed non-overlay filesystem inputs from committed project checks
+    /// against the live filesystem, returning any drifted paths as `(path, DiskChange)`.
+    pub fn detect_disk_drift(&self) -> Vec<(String, crate::DiskChange)> {
+        use zil_driver::{InputFileState, InputView};
+        let snapshot = self.project_snapshot();
+        let view = snapshot.view();
+        let max_bytes = self.publisher.config.limits.max_source_bytes;
+        let mut drifted: BTreeMap<String, crate::DiskChange> = BTreeMap::new();
+        let stamps = self
+            .publisher
+            .contributions
+            .values()
+            .filter_map(|c| c.snapshot.as_ref())
+            .chain(
+                self.publisher
+                    .ready
+                    .values()
+                    .filter_map(|(_, _, s)| s.as_ref()),
+            );
+        for stamp in stamps {
+            for (path, expected_fp) in &stamp.inputs {
+                let Some(key) = path.to_str() else {
+                    continue;
+                };
+                if self.snapshot(key).is_ok() {
+                    continue;
+                }
+                match expected_fp {
+                    Some(fp) => match view.read_file(path, max_bytes) {
+                        Ok(src) if src.fingerprint == *fp => {}
+                        _ => {
+                            let change = if view.file_state(path).exists() {
+                                crate::DiskChange::Present
+                            } else {
+                                crate::DiskChange::Deleted
+                            };
+                            drifted.insert(key.to_owned(), change);
+                        }
+                    },
+                    None => {
+                        if view.file_state(path) != InputFileState::Missing {
+                            drifted.insert(key.to_owned(), crate::DiskChange::Present);
+                        }
+                    }
+                }
+            }
+        }
+        drifted.into_iter().collect()
     }
 }
 

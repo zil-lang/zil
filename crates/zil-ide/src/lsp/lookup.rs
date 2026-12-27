@@ -1,16 +1,33 @@
 use super::protocol::navigation::{Answer, Hit, Kind, Query, completion, selection};
+use super::scheduler::ActiveJobKind;
 use lsp_server::ErrorCode;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use zil_base::{FileId, Fingerprint};
 use zil_driver::{
-    CompileOptions, DiagnosticOutcome, DiagnosticReport, GenericInstantiation, OverlayInputView,
-    SemanticQueryOptions, SemanticQueryOutcome, SemanticQuerySnapshot, SourceIdentity,
+    ActiveVerifyPhase, CompileOptions, DiagnosticOutcome, DiagnosticReport, GenericInstantiation,
+    InputView, OverlayInputView, SemanticQueryOptions, SemanticQueryOutcome, SemanticQuerySnapshot,
+    SnapshotFreshness, SourceIdentity,
 };
-use zil_ide::{Document, EditorSession};
+use zil_ide::{DiskChange, Document, EditorSession};
 
 pub type DocCache = BTreeMap<(Fingerprint, FileId), Arc<Document>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueryActivity {
+    pub job_kind: Option<ActiveJobKind>,
+    pub verify_phase: ActiveVerifyPhase,
+}
+
+impl Default for QueryActivity {
+    fn default() -> Self {
+        Self {
+            job_kind: None,
+            verify_phase: ActiveVerifyPhase::Idle,
+        }
+    }
+}
 
 struct PublishedEntry {
     snapshot: Arc<SemanticQuerySnapshot>,
@@ -204,7 +221,36 @@ fn reconcile_shared_entries(
     earlier_changed
 }
 
-fn emit_query_trace(q: &Query, stats: &Stats, answered_during_verify: bool) {
+fn snapshots_mutually_consistent(snapshots: &[(String, Arc<SemanticQuerySnapshot>)]) -> bool {
+    if snapshots.len() <= 1 {
+        return true;
+    }
+    let mut seen_files: BTreeMap<&Path, Fingerprint> = BTreeMap::new();
+    let mut seen_missing: BTreeSet<&Path> = BTreeSet::new();
+    for (_, snap) in snapshots {
+        for src in snap.sources.values() {
+            if seen_missing.contains(src.path.as_path()) {
+                return false;
+            }
+            if let Some(prev) = seen_files.insert(src.path.as_path(), src.fingerprint)
+                && prev != src.fingerprint
+            {
+                return false;
+            }
+        }
+        for missing in &snap.probed_missing_paths {
+            if seen_files.contains_key(missing.as_path()) {
+                return false;
+            }
+            seen_missing.insert(missing.as_path());
+        }
+    }
+    true
+}
+
+fn emit_query_trace(q: &Query, stats: &Stats, activity: QueryActivity) {
+    let during_verify = activity.job_kind == Some(ActiveJobKind::Verify);
+    let during_layer1 = during_verify && activity.verify_phase == ActiveVerifyPhase::Layer1Verify;
     eprintln!(
         "{}",
         serde_json::json!({
@@ -212,9 +258,15 @@ fn emit_query_trace(q: &Query, stats: &Stats, answered_during_verify: bool) {
             "path": super::protocol::client_path(&q.path),
             "revision": q.input.revision(),
             "snapshotRequests": stats.requests,
+            "foregroundAdoptions": stats.foreground_adoptions,
+            "driverSnapshotRequests": stats.driver_requests,
             "verificationRequests": stats.verify_requests,
-            "driverReuses": stats.reused,
-            "answeredDuringVerify": answered_during_verify,
+            "driverReuses": stats.driver_reuses,
+            "publishedSnapshots": stats.published_snapshots,
+            "activeJobKind": activity.job_kind.map_or("none", ActiveJobKind::as_str),
+            "activeVerifyPhase": activity.verify_phase.as_str(),
+            "answeredDuringVerify": during_verify,
+            "answeredDuringLayer1Verify": during_layer1,
         })
     );
 }
@@ -222,7 +274,10 @@ fn emit_query_trace(q: &Query, stats: &Stats, answered_during_verify: bool) {
 #[derive(Default)]
 struct Stats {
     requests: usize,
-    reused: usize,
+    foreground_adoptions: usize,
+    driver_requests: usize,
+    driver_reuses: usize,
+    published_snapshots: usize,
     verify_requests: usize,
 }
 
@@ -338,23 +393,100 @@ impl SharedSnapshots {
         drop(removed);
     }
 
+    /// Checks all published snapshots for `(revision, config)` against `input` and
+    /// returns any drifted filesystem paths for `textDocument/didSave`.
+    pub fn drifted_disk_paths(
+        &self,
+        revision: u64,
+        config: &Arc<CompileOptions>,
+        input: &dyn InputView,
+    ) -> Vec<(String, DiskChange)> {
+        let snaps: Vec<Arc<SemanticQuerySnapshot>> = {
+            let store = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if store.revision != revision
+                || !store
+                    .config
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, config))
+            {
+                return Vec::new();
+            }
+            store
+                .entries
+                .values()
+                .map(|entry| Arc::clone(&entry.snapshot))
+                .collect()
+        };
+        let mut drifted: BTreeMap<String, DiskChange> = BTreeMap::new();
+        for snap in snaps {
+            for (path, exists) in snap.drifted_disk_paths(input) {
+                if let Some(key) = path.to_str() {
+                    drifted.insert(
+                        key.to_owned(),
+                        if exists {
+                            DiskChange::Present
+                        } else {
+                            DiskChange::Deleted
+                        },
+                    );
+                }
+            }
+        }
+        drifted.into_iter().collect()
+    }
+
+    fn evict_matching(
+        &self,
+        revision: u64,
+        config: &Arc<CompileOptions>,
+        evict: &[(String, Arc<SemanticQuerySnapshot>)],
+    ) {
+        if evict.is_empty() {
+            return;
+        }
+        let mut removed = Vec::with_capacity(evict.len());
+        {
+            let mut store = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if store.revision != revision
+                || !store
+                    .config
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, config))
+            {
+                return;
+            }
+            for (path, snap) in evict {
+                if store
+                    .entries
+                    .get(path)
+                    .is_some_and(|entry| Arc::ptr_eq(&entry.snapshot, snap))
+                    && let Some(old) = store.entries.remove(path)
+                {
+                    removed.push(old);
+                }
+            }
+        }
+        drop(removed);
+    }
+
     /// Attempts to answer `q` immediately on the foreground thread using already-published
     /// same-revision snapshots without holding any lock during evaluation.
-    /// Returns `None` if any required entry root has not been published yet.
+    /// Verifies compiler-observed input freshness and cross-entry consistency before
+    /// answering or adopting any snapshot. Returns `None` if any required entry root
+    /// is missing or stale.
     pub fn try_resolve(
         &self,
         q: &Query,
         docs: &mut DocCache,
         trace: bool,
-        answered_during_verify: bool,
+        activity: QueryActivity,
     ) -> Option<Answer> {
         if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
             return Some(Err(ErrorCode::RequestCanceled));
         }
         let roots = q.entries.as_ref().filter(|roots| !roots.contains(&q.path));
-        let mut stats = Stats::default();
-        let snapshots: Vec<Arc<SemanticQuerySnapshot>> = {
-            let mut store = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshots: Vec<(String, Arc<SemanticQuerySnapshot>, bool)> = {
+            let store = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if store.revision != q.input.revision()
                 || !store
                     .config
@@ -371,26 +503,80 @@ impl SharedSnapshots {
             if !required_present {
                 return None;
             }
-            let mut snaps = Vec::new();
-            for path in roots
+            roots
                 .into_iter()
                 .flat_map(|r| r.iter())
                 .chain(roots.is_none().then_some(&q.path))
-            {
-                let entry = store.entries.get_mut(path).expect("checked present");
-                if !entry.adopted {
-                    entry.adopted = true;
-                    stats.requests += 1;
-                    stats.reused += 1;
-                }
-                snaps.push(Arc::clone(&entry.snapshot));
-            }
-            snaps
+                .map(|path| {
+                    let entry = store.entries.get(path).expect("checked present");
+                    (path.clone(), Arc::clone(&entry.snapshot), entry.adopted)
+                })
+                .collect()
         };
+
+        // Validate compiler-observed input freshness against the live InputView outside
+        // the lock so unobserved disk changes (content, line moves, missing->present,
+        // symlink redirects) can never be served from stale pre-published or cached snapshots.
+        // An already-adopted snapshot retains its held handle across transient disk I/O
+        // errors until a watcher or editor event advances the revision.
+        let view = q.input.view();
+        let mut stale: Vec<(String, Arc<SemanticQuerySnapshot>)> = Vec::new();
+        for (path, snap, adopted) in &snapshots {
+            match snap.check_freshness(&view, Some(&q.cancel)) {
+                SnapshotFreshness::Fresh => {}
+                SnapshotFreshness::Cancelled => {
+                    return Some(Err(ErrorCode::RequestCanceled));
+                }
+                SnapshotFreshness::Drifted => {
+                    stale.push((path.clone(), Arc::clone(snap)));
+                }
+                SnapshotFreshness::IoError | SnapshotFreshness::ResourceLimit => {
+                    if !adopted {
+                        stale.push((path.clone(), Arc::clone(snap)));
+                    }
+                }
+            }
+        }
+        if !stale.is_empty() {
+            self.evict_matching(q.input.revision(), &q.config, &stale);
+            return None;
+        }
+        let snap_pairs: Vec<(String, Arc<SemanticQuerySnapshot>)> = snapshots
+            .into_iter()
+            .map(|(path, snap, _)| (path, snap))
+            .collect();
+        if !snapshots_mutually_consistent(&snap_pairs) {
+            self.evict_matching(q.input.revision(), &q.config, &snap_pairs);
+            return None;
+        }
+
+        let mut stats = Stats::default();
+        {
+            let mut store = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if store.revision != q.input.revision()
+                || !store
+                    .config
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, &q.config))
+            {
+                return None;
+            }
+            stats.published_snapshots = store.entries.len();
+            for (path, snap) in &snap_pairs {
+                if let Some(entry) = store.entries.get_mut(path)
+                    && Arc::ptr_eq(&entry.snapshot, snap)
+                    && !entry.adopted
+                {
+                    entry.adopted = true;
+                    stats.foreground_adoptions += 1;
+                    stats.requests += 1;
+                }
+            }
+        }
 
         let mut answer = None;
         let result = (|| -> Answer {
-            for snapshot in &snapshots {
+            for (_, snapshot) in &snap_pairs {
                 if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
                     return Err(ErrorCode::RequestCanceled);
                 }
@@ -407,7 +593,7 @@ impl SharedSnapshots {
             Ok(answer.map(|a| a.hit))
         })();
         if trace {
-            emit_query_trace(q, &stats, answered_during_verify);
+            emit_query_trace(q, &stats, activity);
         }
         Some(result)
     }
@@ -449,7 +635,14 @@ impl Lookups {
         let mut stats = Stats::default();
         let answer = self.resolve(session, q, &mut stats);
         if trace {
-            emit_query_trace(q, &stats, false);
+            emit_query_trace(
+                q,
+                &stats,
+                QueryActivity {
+                    job_kind: Some(ActiveJobKind::Navigate),
+                    verify_phase: ActiveVerifyPhase::Idle,
+                },
+            );
         }
         answer
     }
@@ -478,8 +671,8 @@ impl Lookups {
             if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
                 return Err(ErrorCode::RequestCanceled);
             }
-            let cached = {
-                let mut store = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let cached_entry = {
+                let store = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if store.revision != self.revision
                     || !store
                         .config
@@ -488,14 +681,55 @@ impl Lookups {
                 {
                     return Err(ErrorCode::ContentModified);
                 }
-                store.entries.get_mut(path).map(|entry| {
-                    if !entry.adopted {
-                        entry.adopted = true;
-                        stats.requests += 1;
-                        stats.reused += 1;
+                stats.published_snapshots = store.entries.len();
+                store
+                    .entries
+                    .get(path)
+                    .map(|entry| (Arc::clone(&entry.snapshot), entry.adopted))
+            };
+            let cached = match cached_entry {
+                Some((snap, adopted)) => {
+                    let input = self.view.get_or_insert_with(|| q.input.view());
+                    match snap.check_freshness(input, Some(&q.cancel)) {
+                        SnapshotFreshness::Fresh => {
+                            if !adopted {
+                                let mut store =
+                                    self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(entry) = store.entries.get_mut(path)
+                                    && Arc::ptr_eq(&entry.snapshot, &snap)
+                                    && !entry.adopted
+                                {
+                                    entry.adopted = true;
+                                    stats.foreground_adoptions += 1;
+                                    stats.requests += 1;
+                                }
+                            }
+                            Some(snap)
+                        }
+                        SnapshotFreshness::Cancelled => return Err(ErrorCode::RequestCanceled),
+                        SnapshotFreshness::Drifted => {
+                            self.shared.evict_matching(
+                                self.revision,
+                                &q.config,
+                                &[(path.clone(), snap)],
+                            );
+                            None
+                        }
+                        SnapshotFreshness::IoError | SnapshotFreshness::ResourceLimit => {
+                            if adopted {
+                                Some(snap)
+                            } else {
+                                self.shared.evict_matching(
+                                    self.revision,
+                                    &q.config,
+                                    &[(path.clone(), snap)],
+                                );
+                                None
+                            }
+                        }
                     }
-                    Arc::clone(&entry.snapshot)
-                })
+                }
+                None => None,
             };
             let snapshot = if let Some(snapshot) = cached {
                 snapshot
@@ -503,6 +737,7 @@ impl Lookups {
                 let input = self.view.get_or_insert_with(|| q.input.view());
                 let options = SemanticQueryOptions::fast(q.options());
                 stats.requests += 1;
+                stats.driver_requests += 1;
                 stats.verify_requests += usize::from(options.verify);
                 let result = session.semantic_snapshot(Path::new(path), input, &options);
                 if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
@@ -510,7 +745,7 @@ impl Lookups {
                 }
                 let snapshot = match result {
                     SemanticQueryOutcome::Ready { snapshot, reused } => {
-                        stats.reused += usize::from(reused);
+                        stats.driver_reuses += usize::from(reused);
                         snapshot
                     }
                     SemanticQueryOutcome::Cancelled => return Err(ErrorCode::RequestCanceled),
@@ -549,6 +784,7 @@ impl Lookups {
                             adopted: true,
                         },
                     );
+                    stats.published_snapshots = store.entries.len();
                     earlier
                 };
                 // An earlier root in this ordered query may have contributed an obsolete hit.

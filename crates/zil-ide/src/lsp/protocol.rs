@@ -59,6 +59,12 @@ fn file_path(uri: &Uri) -> Result<String, String> {
         .map_err(|_| "non-UTF8 file path".into())
 }
 
+pub(super) fn saved_path(note: &Notification) -> Result<String, String> {
+    let p: lsp_types::DidSaveTextDocumentParams =
+        serde_json::from_value(note.params.clone()).map_err(|e| e.to_string())?;
+    file_path(&p.text_document.uri)
+}
+
 // Keep verbatim prefixes in compiler identities, but not in file URIs or protocol traces.
 pub(super) fn client_path(path: &str) -> std::borrow::Cow<'_, str> {
     #[cfg(windows)]
@@ -251,7 +257,7 @@ impl Client {
         Ok(())
     }
 
-    fn publish(&mut self, send: &mut SendMessage) -> io::Result<()> {
+    pub(super) fn publish(&mut self, send: &mut SendMessage) -> io::Result<()> {
         let state = &mut self.scheduler;
         let mut result = Ok(());
         state.workspace.publish(|p| {

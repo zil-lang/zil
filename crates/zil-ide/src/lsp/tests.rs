@@ -815,6 +815,10 @@ fn cancel_and_edit_while_verify_paused_never_leak_stale_snapshots_or_starve_veri
         )
         .into(),
     );
+    // Synchronize on the server event loop so didChange is processed and the old
+    // worker token is cancelled deterministically before releasing the pause.
+    req(77, "test/fence", Value::Null);
+    assert_eq!(next_resp(77).unwrap_err().code, -32601);
     rev1_release_tx.send(()).unwrap();
 
     let (rev_old, status_old, runs_old) = verify_log_rx.recv_timeout(WAIT).unwrap();
@@ -983,17 +987,260 @@ fn multi_entry_shared_dependency_waits_for_both_roots_while_own_entry_answers_im
         "shared dependency query must wait until all configured entries are published"
     );
 
-    // 3. Unpause `a.zil` -> `b.zil` starts and publishes its early snapshot ->
-    //    the queued `model.zil` hover answers IMMEDIATELY while `b.zil` is still paused!
-    release_tx.send(()).unwrap();
-    assert_eq!(paused_rx.recv_timeout(WAIT).unwrap(), "b.zil");
+    // 3. Reverse-order HOL check: a ready hover on `a.zil` queued BEHIND waiting shared
+    //    query #11 MUST answer immediately without waiting for `b.zil`!
+    req(
+        13,
+        "textDocument/hover",
+        json!({"textDocument": {"uri": a_uri}, "position": {"line": 1, "character": a_col}}),
+    );
+    req(14, "test/fence", Value::Null);
+    let mut done_local = false;
+    loop {
+        match rx.recv_timeout(WAIT).unwrap() {
+            Message::Response(r) if r.id == 13.into() => {
+                assert!(
+                    r.response_result.unwrap()["contents"]["value"]
+                        .as_str()
+                        .unwrap()
+                        .contains("i64")
+                );
+                done_local = true;
+            }
+            Message::Response(r) if r.id == 14.into() => break,
+            Message::Notification(_) => continue,
+            r => panic!("shared result was not ready: {r:?}"),
+        }
+    }
+    assert!(
+        done_local,
+        "ready own hover must not be head-of-line blocked by waiting shared query"
+    );
+
+    // 4. Queue a second waiting shared query #15, cancel #11 independently, and confirm
+    //    #15 remains intact and answers once `b.zil` publishes (and ID 11 can be reused).
+    req(
+        15,
+        "textDocument/hover",
+        json!({"textDocument": {"uri": model_uri}, "position": {"line": 0, "character": m_col}}),
+    );
+    send(Notification::new("$/cancelRequest".into(), json!({"id": 11})).into());
+    assert_eq!(next_resp(11).unwrap_err().code, -32800);
+    // Reuse cancelled ID 11 for a ready own-entry hover while #15 is still waiting.
+    req(
+        11,
+        "textDocument/hover",
+        json!({"textDocument": {"uri": a_uri}, "position": {"line": 1, "character": a_col}}),
+    );
     assert!(
         next_resp(11).unwrap()["contents"]["value"]
             .as_str()
             .unwrap()
             .contains("i64")
     );
+
+    // 5. Unpause `a.zil` -> `b.zil` starts and publishes its early snapshot ->
+    //    the queued `model.zil` hover #15 answers IMMEDIATELY while `b.zil` is still paused!
     release_tx.send(()).unwrap();
+    assert_eq!(paused_rx.recv_timeout(WAIT).unwrap(), "b.zil");
+    assert!(
+        next_resp(15).unwrap()["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("i64")
+    );
+    release_tx.send(()).unwrap();
+
+    req(99, "shutdown", Value::Null);
+    next_resp(99).unwrap();
+    send(Notification::new("exit".into(), Value::Null).into());
+    assert_eq!(server.join().unwrap(), ExitCode::SUCCESS);
+    drop(tx);
+    worker.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn did_save_reuses_inflight_and_verified_checks_and_rechecks_unwatched_disk_drift() {
+    let dir = std::env::temp_dir().join(format!("zil-e10-didsave-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let main_path = dir.join("main.zil");
+    let model_path = dir.join("model.zil");
+    let main_src = "import model;\npub fn main() -> i32 { let x = model.read(); return 0; }\n";
+    let model_v1 = "pub fn read() -> i64 { return 42; }\n";
+    let model_v2 = "pub fn read() -> bool { return true; }\n";
+    std::fs::write(&main_path, main_src).unwrap();
+    std::fs::write(&model_path, model_v1).unwrap();
+    let main_uri = protocol::disk_uri(main_path.to_str().unwrap()).unwrap();
+
+    let (tx, events) = mpsc::sync_channel(32);
+    let (jobs, work) = mpsc::sync_channel::<Work>(1);
+    let (output, rx) = mpsc::channel();
+    let snapshots = Arc::new(lookup::SharedSnapshots::default());
+    let server_snapshots = Arc::clone(&snapshots);
+    let server = thread::spawn(move || {
+        serve_with_snapshots(
+            Some(completion::compiler_batch),
+            events,
+            jobs,
+            server_snapshots,
+            false,
+            &mut |msg| {
+                output.send(msg).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap()
+    });
+
+    let (paused_tx, paused_rx) = mpsc::channel::<u64>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (verify_log_tx, verify_log_rx) = mpsc::channel::<(u64, String, usize)>();
+    let worker_tx = tx.clone();
+    let worker_snapshots = Arc::clone(&snapshots);
+    let worker = thread::spawn(move || {
+        let mut session = EditorSession::new();
+        let mut lookups = lookup::Lookups::with_shared(worker_snapshots);
+        for item in work {
+            let ev = match item {
+                Work::Check(job) => {
+                    let is_verify = job.kind == Verify;
+                    let rev = job.revision();
+                    let reply = job.run_with_notify(&mut session, &mut lookups, false, &mut || {
+                        let _ = worker_tx.try_send(Event::SnapshotPublished);
+                        if is_verify && rev == 1 {
+                            let _ = paused_tx.send(rev);
+                            let _ = release_rx.recv_timeout(WAIT);
+                        }
+                    });
+                    if is_verify {
+                        let c = reply.response.report().compiler();
+                        let _ = verify_log_tx.send((
+                            rev,
+                            c.status.as_str().to_owned(),
+                            c.verification_runs,
+                        ));
+                    }
+                    Event::Done(Box::new(reply))
+                }
+                Work::Navigate(q) => {
+                    let ans = lookups.run(&mut session, &q, false);
+                    Event::Navigation(q, ans)
+                }
+            };
+            if worker_tx.send(ev).is_err() {
+                break;
+            }
+        }
+    });
+
+    let send = |msg| tx.send(Event::Input(msg)).unwrap();
+    let req = |id: i32, method: &str, params: Value| {
+        send(Request::new(id.into(), method.into(), params).into());
+    };
+    let next_resp = |id: i32| loop {
+        match rx.recv_timeout(WAIT).unwrap() {
+            Message::Response(r) if r.id == id.into() => break r.response_result,
+            Message::Notification(_) => continue,
+            other => panic!("unexpected message while waiting for {id}: {other:?}"),
+        }
+    };
+
+    req(
+        1,
+        "initialize",
+        json!({
+            "capabilities": {},
+            "initializationOptions": {"zil": {"entries": [main_uri]}}
+        }),
+    );
+    let init = next_resp(1).unwrap();
+    assert_eq!(
+        init["capabilities"]["textDocumentSync"]["save"]["includeText"],
+        json!(false),
+        "initialize must advertise save capability: {init}"
+    );
+    send(Notification::new("initialized".into(), json!({})).into());
+    send(open(main_uri.as_str(), 1, main_src).into());
+
+    // 1. Pause rev 1 Verify in-flight; send didSave with unchanged disk -> must reuse
+    //    the in-flight Verify without cancelling or duplicating it.
+    assert_eq!(paused_rx.recv_timeout(WAIT).unwrap(), 1);
+    send(
+        Notification::new(
+            "textDocument/didSave".into(),
+            json!({"textDocument": {"uri": main_uri}}),
+        )
+        .into(),
+    );
+    req(2, "test/fence", Value::Null);
+    assert_eq!(next_resp(2).unwrap_err().code, -32601);
+    release_tx.send(()).unwrap();
+    assert_eq!(
+        verify_log_rx.recv_timeout(WAIT).unwrap(),
+        (1, "Success".to_owned(), 1)
+    );
+
+    // 2. Send didSave after rev 1 already verified cleanly with unchanged disk -> 0 extra verifies.
+    send(
+        Notification::new(
+            "textDocument/didSave".into(),
+            json!({"textDocument": {"uri": main_uri}}),
+        )
+        .into(),
+    );
+    req(3, "test/fence", Value::Null);
+    assert_eq!(next_resp(3).unwrap_err().code, -32601);
+    assert!(
+        verify_log_rx
+            .recv_timeout(Duration::from_millis(160))
+            .is_err(),
+        "didSave with unchanged disk must not duplicate completed Verify"
+    );
+
+    let x_pos =
+        json!({"line": 1, "character": main_src.lines().nth(1).unwrap().find("x =").unwrap()});
+    req(
+        4,
+        "textDocument/hover",
+        json!({"textDocument": {"uri": main_uri}, "position": x_pos}),
+    );
+    assert!(
+        next_resp(4).unwrap()["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("i64")
+    );
+
+    // 3. Mutate disk dependency without any watcher event, then send didSave ->
+    //    must detect disk drift, run immediate Verify, and return fresh `bool`.
+    std::fs::write(&model_path, model_v2).unwrap();
+    send(
+        Notification::new(
+            "textDocument/didSave".into(),
+            json!({"textDocument": {"uri": main_uri}}),
+        )
+        .into(),
+    );
+    assert_eq!(
+        verify_log_rx.recv_timeout(WAIT).unwrap(),
+        (2, "Success".to_owned(), 1)
+    );
+    req(
+        5,
+        "textDocument/hover",
+        json!({"textDocument": {"uri": main_uri}, "position": x_pos}),
+    );
+    let hover_after = next_resp(5).unwrap();
+    assert!(
+        hover_after["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("bool"),
+        "didSave after unobserved disk change must expose fresh bool: {hover_after}"
+    );
 
     req(99, "shutdown", Value::Null);
     next_resp(99).unwrap();

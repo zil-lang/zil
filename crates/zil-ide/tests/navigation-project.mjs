@@ -183,3 +183,156 @@ test('local navigation tracks shifted positions across partial type errors and r
     assert.deepEqual(s.published.at(-1).diagnostics, [])
   })
 })
+
+test('shared dependency detects unobserved disk type change, line move, missing candidate, and overlay precedence across all prewarm states', async () => {
+  const a = 'a.zil', b = 'b.zil', dep = 'shared.zil', mod = 'model.zil'
+  const entry = 'import model; import shared; pub fn main() -> i32 { let v = model.read(); return 0; }'
+  const shared = 'import model; pub fn use_it() -> i32 { let v = model.read(); return 1; }'
+  const origModel = 'pub fn read() -> i32 { 3 }'
+  for (const change of ['type', 'move']) {
+    for (const pre of [[], [a], [b], [a, b]]) {
+      await withServer(exe, {[mod]: origModel, [a]: entry, [b]: entry, [dep]: shared}, async s => {
+        s.open(a, entry)
+        s.open(b, entry)
+        s.open(dep, shared)
+        const check = rev => s.wait(() => {
+          const js = s.jobs.filter(j => j.kind === 'verify' && j.revision === rev)
+          return js.length === 2 ? js : null
+        }, 'both entries rev ' + rev)
+        const at = (f, method) => s.request('textDocument/' + method, {
+          textDocument: {uri: s.uri(f)},
+          position: {line: 0, character: (f === dep ? shared : entry).indexOf('read') + 1}
+        })
+        const ask = async f => {
+          const c = await at(f, 'completion')
+          const h = await at(f, 'hover')
+          const d = await at(f, 'definition')
+          return [
+            c.error?.code ?? c.result?.items.find(i => i.label === 'read')?.detail,
+            h.result?.contents.value,
+            d.result?.range.start.line
+          ]
+        }
+        assert((await check(3)).every(j => j.status === 'Success'))
+        for (const f of pre) {
+          assert.match((await at(f, 'hover')).result.contents.value, /\bi32\b/)
+        }
+        try {
+          const updated = '// 行移😀\r\n' + (change === 'type' ? 'pub fn read() -> bool { true }' : origModel)
+          writeFileSync(s.path(mod), updated)
+          const first = await ask(dep)
+          const retry = await ask(dep)
+          const expectedTy = change === 'type' ? /\bbool\b/ : /\bi32\b/
+          assert.match(retry[0], expectedTy)
+          assert.match(retry[1], expectedTy)
+          assert.equal(retry[2], 1)
+          if (first[0] !== -32801) {
+            assert.deepEqual(first, retry)
+          }
+          // Prewarmed entry root must also observe the updated disk dependency.
+          for (const f of pre) {
+            const h = await at(f, 'hover')
+            const d = await at(f, 'definition')
+            assert.match(h.result.contents.value, expectedTy)
+            assert.equal(d.result.range.start.line, 1)
+          }
+          // Unsaved overlay takes precedence over disk change.
+          s.open(mod, 'pub fn read() -> i64 { 9 }')
+          assert((await check(4)).every(j => j.status === 'Success'))
+          assert.match((await at(dep, 'hover')).result.contents.value, /\bi64\b/)
+          assert.equal((await at(dep, 'definition')).result.range.start.line, 0)
+          assert(s.queries.every(q => q.verificationRequests === 0))
+        } finally {
+          writeFileSync(s.path(mod), origModel)
+        }
+      }, [a, b])
+    }
+  }
+  // Missing-candidate-to-present transition without a watcher notification.
+  await withServer(exe, {[a]: entry, [b]: entry, [dep]: shared}, async s => {
+    s.open(a, entry)
+    s.open(b, entry)
+    s.open(dep, shared)
+    await s.wait(() => s.jobs.filter(j => j.kind === 'verify' && j.revision === 3).length === 2, 'missing rev 3')
+    const atDep = method => s.request('textDocument/' + method, {
+      textDocument: {uri: s.uri(dep)},
+      position: {line: 0, character: shared.indexOf('read') + 1}
+    })
+    assert.equal((await atDep('definition')).result, null)
+    try {
+      writeFileSync(s.path(mod), origModel)
+      const def = await atDep('definition')
+      assert.equal(def.result.uri, s.uri(mod))
+      assert.equal(def.result.range.start.line, 0)
+      assert(s.queries.every(q => q.verificationRequests === 0))
+    } finally {
+      rmSync(s.path(mod), {force: true})
+    }
+  }, [a, b])
+})
+
+test('didSave advertises save capability, reuses verified state, and rechecks unobserved disk drift', async () => {
+  const m = 'main.zil', d = 'model.zil'
+  const mainSrc = 'import model; pub fn main() -> i32 { let x = model.read(); return 0; }'
+  const good = 'pub fn read() -> i64 { return 42; }'
+  const changed = 'pub fn read() -> bool { return true; }'
+  await withServer(exe, {[m]: mainSrc, [d]: good}, async s => {
+    assert.deepEqual(s.capabilities.textDocumentSync.save, {includeText: false})
+    const hover = async () => {
+      const q = await s.request('textDocument/hover', {
+        textDocument: {uri: s.uri(m)},
+        position: {line: 0, character: mainSrc.indexOf('x =')}
+      })
+      return q.result?.contents.value
+    }
+    const save = () => s.save(m)
+    const verifyJobs = () => s.jobs.filter(j => j.kind === 'verify')
+    s.open(m, mainSrc)
+    await s.wait(() => verifyJobs().length === 1, 'initial verify')
+    assert.match(await hover(), /\bi64\b/)
+    // Unchanged disk save must reuse verified state without scheduling a duplicate Verify.
+    save()
+    await s.barrier()
+    await new Promise(r => setTimeout(r, 180))
+    assert.equal(verifyJobs().length, 1)
+    try {
+      writeFileSync(s.path(d), changed)
+      save()
+      await s.wait(() => verifyJobs().length === 2, 'didSave disk drift verify')
+      assert.equal(verifyJobs()[1].status, 'Success')
+      assert.equal(verifyJobs()[1].verificationRuns, 1)
+      assert.match(await hover(), /\bbool\b/)
+      assert(s.queries.every(q => q.verificationRequests === 0))
+    } finally {
+      writeFileSync(s.path(d), good)
+    }
+  }, [m])
+})
+
+test('ready own-entry hover is not head-of-line blocked behind a waiting shared query', async () => {
+  const a = 'a.zil', b = 'b.zil', dep = 'shared.zil'
+  const aSrc = 'import shared; pub fn main() -> i32 { let own_v: i64 = 7; return shared.peek(); }'
+  const bSrc = 'import shared; pub fn main() -> i32 { return shared.peek(); }'
+  const depSrc = 'pub fn peek() -> i32 { return 1; }'
+  await withServer(exe, {[a]: aSrc, [b]: bSrc, [dep]: depSrc}, async s => {
+    s.open(a, aSrc)
+    s.open(dep, depSrc)
+    const waitBoth = rev => s.wait(() => {
+      const js = s.jobs.filter(j => j.kind === 'verify' && j.revision === rev)
+      return js.length === 2 ? js : null
+    }, 'both rev ' + rev)
+    assert((await waitBoth(2)).every(j => j.status === 'Success'))
+    const ownArgs = {textDocument: {uri: s.uri(a)}, position: {line: 0, character: aSrc.indexOf('own_v:') + 1}}
+    const sharedArgs = {textDocument: {uri: s.uri(dep)}, position: {line: 0, character: depSrc.indexOf('peek') + 1}}
+    // Edit dep, wait for verify, then verify both orders and independent cancel of shared query.
+    s.change(dep, 2, 'pub fn peek() -> i32 { return 2; }')
+    assert((await waitBoth(3)).every(j => j.status === 'Success'))
+    const [rShared, rOwn] = await Promise.all([
+      s.request('textDocument/hover', sharedArgs),
+      s.request('textDocument/hover', ownArgs)
+    ])
+    assert.match(rShared.result.contents.value, /peek/)
+    assert.match(rOwn.result.contents.value, /\bi64\b/)
+    assert(s.queries.every(q => q.verificationRequests === 0))
+  }, [a, b])
+})

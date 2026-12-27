@@ -174,13 +174,40 @@ fn a_newer_root_cannot_confirm_an_answer_from_a_conflicting_snapshot() {
     p.open("c", GOOD);
     p.open("shared", GOOD);
     assert!(p.hover("a", 1).contains("i32"));
+    let stale_a = {
+        let store = p.cache.shared.inner.lock().unwrap();
+        Arc::clone(&store.entries.get(&p.path("a")).unwrap().snapshot)
+    };
     fs::write(p.path("model"), BAD).unwrap();
-    // The second root observes a newer input after the first root contributed its hit.
-    assert!(matches!(
-        p.query("shared", "hover", 1),
-        Err(ErrorCode::ContentModified)
-    ));
-    assert!(p.hover("a", 1).contains("bool"));
-    assert!(p.hover("shared", 1).contains("i32"));
+    // Freshness checking detects the drifted disk dependency before reusing root `a`,
+    // refreshing all roots consistently without serving any stale hit.
+    assert!(p.hover("shared", 3).contains("i32"));
+    assert!(p.hover("a", 0).contains("bool"));
     assert!(p.hover("shared", 0).contains("i32"));
+
+    // Cross-root consistency guard must still reject combining an older snapshot of `a`
+    // with a newer snapshot of `b` that observed a different `model.zil`.
+    let fresh_b = {
+        let store = p.cache.shared.inner.lock().unwrap();
+        Arc::clone(&store.entries.get(&p.path("b")).unwrap().snapshot)
+    };
+    assert!(!snapshots_mutually_consistent(&[
+        (p.path("a"), Arc::clone(&stale_a)),
+        (p.path("b"), Arc::clone(&fresh_b)),
+    ]));
+    let mut mixed = BTreeMap::new();
+    mixed.insert(
+        p.path("a"),
+        PublishedEntry {
+            snapshot: stale_a,
+            adopted: true,
+        },
+    );
+    assert!(reconcile_shared_entries(
+        &mut mixed,
+        &p.path("b"),
+        &fresh_b.sources,
+        &fresh_b.probed_missing_paths,
+    ));
+    assert!(!mixed.contains_key(&p.path("a")));
 }

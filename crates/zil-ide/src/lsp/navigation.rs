@@ -106,6 +106,14 @@ impl Pending {
         self.0.front()
     }
 
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn get(&self, index: usize) -> Option<&Arc<Query>> {
+        self.0.get(index)
+    }
+
     pub fn start(&mut self, client: &Client, req: Request) -> Result<Arc<Query>, Response> {
         let error =
             |code: ErrorCode, msg: &str| Response::new_err(req.id.clone(), code as i32, msg.into());
@@ -178,11 +186,10 @@ impl Pending {
     }
 
     pub fn finish(&mut self, client: &Client, q: &Arc<Query>, answer: Answer) -> Option<Response> {
-        // A cancelled request can return after the client has reused its ID.
-        if !Arc::ptr_eq(self.front()?, q) {
-            return None;
-        }
-        self.0.pop_front();
+        // Match by exact request instance so a cancelled request can never alias a reused ID,
+        // while allowing ready requests behind an unready shared query to finish immediately.
+        let idx = self.0.iter().position(|entry| Arc::ptr_eq(entry, q))?;
+        self.0.remove(idx);
         let id = q.id.clone();
         let ws = &client.scheduler.workspace;
         if q.input.revision() != ws.revision() || !Arc::ptr_eq(&q.config, &ws.configuration()) {

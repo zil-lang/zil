@@ -71,7 +71,7 @@ fn request(client: &mut Client, state: &mut State, req: Request) -> Response {
                 "positionEncoding": "utf-16",
                 "definitionProvider": true,
                 "hoverProvider": true,
-                "textDocumentSync": {"openClose": true, "change": 2}
+                "textDocumentSync": {"openClose": true, "change": 2, "save": {"includeText": false}}
             });
             if client.completion.is_some() {
                 caps["completionProvider"] = serde_json::json!({"triggerCharacters":["."]});
@@ -126,17 +126,25 @@ fn serve_with_snapshots(
     let mut fg_docs = lookup::DocCache::new();
     loop {
         if state == State::Running {
-            while let Some(q) = pending.front().cloned() {
-                if nav_active.as_ref().is_some_and(|a| Arc::ptr_eq(a, &q)) {
-                    break;
-                }
-                let during_verify = client.scheduler.active.is_some();
-                let Some(answer) = snapshots.try_resolve(&q, &mut fg_docs, trace, during_verify)
-                else {
+            let mut idx = 0;
+            while idx < pending.len() {
+                let Some(q) = pending.get(idx).cloned() else {
                     break;
                 };
-                if let Some(r) = pending.finish(&client, &q, answer) {
-                    send(r.into())?;
+                if nav_active.as_ref().is_some_and(|a| Arc::ptr_eq(a, &q)) {
+                    idx += 1;
+                    continue;
+                }
+                let activity = lookup::QueryActivity {
+                    job_kind: client.scheduler.active_kind(),
+                    verify_phase: client.scheduler.active_verify_phase(),
+                };
+                if let Some(answer) = snapshots.try_resolve(&q, &mut fg_docs, trace, activity) {
+                    if let Some(r) = pending.finish(&client, &q, answer) {
+                        send(r.into())?;
+                    }
+                } else {
+                    idx += 1;
                 }
             }
         }
@@ -155,7 +163,9 @@ fn serve_with_snapshots(
                     let work = if let Some(job) = client.scheduler.dispatch() {
                         Work::Check(job)
                     } else if let Some(q) = pending.front() {
-                        client.scheduler.active = Some(q.cancel.clone());
+                        client
+                            .scheduler
+                            .start_navigate(q.cancel.clone(), q.input.revision());
                         nav_active = Some(q.clone());
                         Work::Navigate(q.clone())
                     } else {
@@ -224,6 +234,61 @@ fn serve_with_snapshots(
                         send(r.into())?;
                     }
                 }
+                "textDocument/didSave" if state == State::Running => {
+                    let saved = match protocol::saved_path(&note) {
+                        Ok(p) => p,
+                        Err(message) => {
+                            protocol::log(send, &format!("ZIL ignored save: {message}"))?;
+                            continue;
+                        }
+                    };
+                    let rev = client.scheduler.workspace.revision();
+                    let cfg = client.scheduler.workspace.configuration();
+                    let view = client.scheduler.workspace.project_snapshot().view();
+                    let mut drifted: std::collections::BTreeMap<String, zil_ide::DiskChange> =
+                        snapshots
+                            .drifted_disk_paths(rev, &cfg, &view)
+                            .into_iter()
+                            .collect();
+                    for (path, change) in client.scheduler.workspace.detect_disk_drift() {
+                        drifted.entry(path).or_insert(change);
+                    }
+                    let drifted_list: Vec<_> = drifted.into_iter().collect();
+                    let action = if !drifted_list.is_empty() {
+                        client.scheduler.watched_immediate(&drifted_list);
+                        client.publish(send)?;
+                        let after_rev = client.scheduler.workspace.revision();
+                        let after_cfg = client.scheduler.workspace.configuration();
+                        pending.clear(ErrorCode::ContentModified, send)?;
+                        snapshots.advance(after_rev, after_cfg);
+                        fg_docs.clear();
+                        "reverify_disk_drift"
+                    } else if client.scheduler.active_verify_revision() == Some(rev) {
+                        client.scheduler.expedite_verify();
+                        "reused_inflight"
+                    } else if client.scheduler.has_pending_verify() {
+                        client.scheduler.expedite_verify();
+                        "expedited_verify"
+                    } else if client.scheduler.is_revision_verified(rev) {
+                        "reused_verified"
+                    } else {
+                        client.scheduler.reverify_now();
+                        "reverify_unverified"
+                    };
+                    if trace {
+                        eprintln!(
+                            "{}",
+                            serde_json::json!({
+                                "event": "didSave",
+                                "path": protocol::client_path(&saved),
+                                "revision": rev,
+                                "afterRevision": client.scheduler.workspace.revision(),
+                                "action": action,
+                                "driftedPaths": drifted_list.len(),
+                            })
+                        );
+                    }
+                }
                 _ if state == State::Running => {
                     let before_rev = client.scheduler.workspace.revision();
                     let before_cfg = client.scheduler.workspace.configuration();
@@ -239,7 +304,7 @@ fn serve_with_snapshots(
                 _ => {}
             },
             Event::Navigation(query, answer) => {
-                client.scheduler.active = None;
+                client.scheduler.finish_navigate();
                 nav_active = None;
                 if let Some(r) = pending.finish(&client, &query, answer) {
                     send(r.into())?;

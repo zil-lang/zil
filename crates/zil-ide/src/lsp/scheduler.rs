@@ -5,13 +5,37 @@ use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zil_base::ResultCategory;
-use zil_driver::CancellationToken;
+use zil_driver::{ActiveVerifyPhase, CancellationToken, VerifyPhaseTracker};
 use zil_ide::{
     CheckKind::{self, Parse, Verify},
     CheckRequest, CheckResponse, DiskChange, EditorSession, Outcome, Workspace,
 };
 
 const QUIET: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveJobKind {
+    Parse,
+    Verify,
+    Navigate,
+}
+
+impl ActiveJobKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Parse => "parse",
+            Self::Verify => "verify",
+            Self::Navigate => "navigate",
+        }
+    }
+}
+
+pub struct ActiveJob {
+    pub token: CancellationToken,
+    pub kind: ActiveJobKind,
+    pub revision: u64,
+    pub phase: Option<VerifyPhaseTracker>,
+}
 
 pub struct Buffer {
     pub uri: Uri,
@@ -26,7 +50,9 @@ pub struct Scheduler {
     pub entries: Option<Arc<BTreeSet<String>>>,
     verify_at: Option<Instant>,
     last_entry: Option<String>,
-    pub(super) active: Option<CancellationToken>,
+    verified_revision: Option<u64>,
+    verify_had_failure: bool,
+    pub(super) active: Option<ActiveJob>,
 }
 
 pub struct Job {
@@ -35,6 +61,7 @@ pub struct Job {
     ready: Instant,
     version: Option<i32>,
     request: CheckRequest,
+    phase: Option<VerifyPhaseTracker>,
 }
 
 pub struct Reply {
@@ -68,16 +95,18 @@ impl Job {
         let config = self.request.config();
         let path = self.path.clone();
         let mut snapshot_published_us: Option<u128> = None;
-        let response = self
-            .request
-            .run_with_snapshot_hook(session, &mut |snapshot| {
+        let response = self.request.run_with_snapshot_and_phase_hook(
+            session,
+            &mut |snapshot| {
                 if !token.is_cancelled() && lookups.publish(&path, revision, &config, snapshot) {
                     if snapshot_published_us.is_none() {
                         snapshot_published_us = Some(start.elapsed().as_micros());
                     }
                     on_published();
                 }
-            });
+            },
+            self.phase,
+        );
         if !token.is_cancelled()
             && let Some(report) = response.report().project()
         {
@@ -131,6 +160,8 @@ impl Scheduler {
 
     fn arm(&mut self) {
         self.last_entry = None;
+        self.verified_revision = None;
+        self.verify_had_failure = false;
         self.verify_at = Some(Instant::now() + QUIET);
     }
 
@@ -139,6 +170,69 @@ impl Scheduler {
             self.workspace.files_changed(changes);
             self.arm();
         }
+    }
+
+    pub fn watched_immediate(&mut self, changes: &[(String, DiskChange)]) {
+        if !changes.is_empty() {
+            self.workspace.files_changed(changes);
+            self.last_entry = None;
+            self.verified_revision = None;
+            self.verify_had_failure = false;
+            self.verify_at = Some(Instant::now());
+        }
+    }
+
+    pub fn expedite_verify(&mut self) {
+        if self.verify_at.is_some() {
+            self.verify_at = Some(Instant::now());
+        }
+    }
+
+    pub fn reverify_now(&mut self) {
+        self.last_entry = None;
+        self.verified_revision = None;
+        self.verify_had_failure = false;
+        self.verify_at = Some(Instant::now());
+    }
+
+    pub fn active_kind(&self) -> Option<ActiveJobKind> {
+        self.active.as_ref().map(|a| a.kind)
+    }
+
+    pub fn active_verify_phase(&self) -> ActiveVerifyPhase {
+        self.active
+            .as_ref()
+            .filter(|a| a.kind == ActiveJobKind::Verify)
+            .and_then(|a| a.phase.as_ref())
+            .map_or(ActiveVerifyPhase::Idle, VerifyPhaseTracker::current)
+    }
+
+    pub fn active_verify_revision(&self) -> Option<u64> {
+        self.active
+            .as_ref()
+            .filter(|a| a.kind == ActiveJobKind::Verify)
+            .map(|a| a.revision)
+    }
+
+    pub fn is_revision_verified(&self, revision: u64) -> bool {
+        self.verified_revision == Some(revision) && !self.verify_had_failure
+    }
+
+    pub fn has_pending_verify(&self) -> bool {
+        self.pending_verify().is_some()
+    }
+
+    pub fn start_navigate(&mut self, token: CancellationToken, revision: u64) {
+        self.active = Some(ActiveJob {
+            token,
+            kind: ActiveJobKind::Navigate,
+            revision,
+            phase: None,
+        });
+    }
+
+    pub fn finish_navigate(&mut self) {
+        self.active = None;
     }
 
     fn pending_verify(&self) -> Option<(&str, CheckKind, Instant)> {
@@ -192,29 +286,57 @@ impl Scheduler {
             Parse => self.buffers.get_mut(&path).unwrap().parse = None,
             Verify => self.last_entry = Some(path.clone()),
         }
-        self.active = Some(request.cancellation());
+        let phase = (kind == Verify).then(VerifyPhaseTracker::new);
+        self.active = Some(ActiveJob {
+            token: request.cancellation(),
+            kind: match kind {
+                Parse => ActiveJobKind::Parse,
+                Verify => ActiveJobKind::Verify,
+            },
+            revision: request.revision(),
+            phase: phase.clone(),
+        });
         Some(Job {
             path,
             kind,
             ready,
             request,
             version,
+            phase,
         })
     }
 
     pub fn finish(&mut self, reply: &Reply) -> Outcome {
+        let finished_rev = self.active.as_ref().map(|a| a.revision);
         self.active = None;
         let outcome = self.workspace.finish(&reply.response);
         if reply.kind == Parse && matches!(outcome, Outcome::Complete | Outcome::Partial) {
             self.buffers.get_mut(&reply.path).unwrap().parsed =
                 reply.response.report().compiler().status == ResultCategory::Success;
         }
+        if reply.kind == Verify {
+            let cur_rev = self.workspace.revision();
+            if finished_rev == Some(cur_rev) {
+                match outcome {
+                    Outcome::Complete | Outcome::Partial => {
+                        if self.pending_verify().is_none() && !self.verify_had_failure {
+                            self.verified_revision = Some(cur_rev);
+                        }
+                    }
+                    Outcome::Failed(_) | Outcome::Cancelled => {
+                        self.verify_had_failure = true;
+                        self.verified_revision = None;
+                    }
+                    Outcome::Stale => {}
+                }
+            }
+        }
         outcome
     }
 
     pub fn cancel(&self) {
-        if let Some(token) = &self.active {
-            token.cancel();
+        if let Some(active) = &self.active {
+            active.token.cancel();
         }
     }
 }
