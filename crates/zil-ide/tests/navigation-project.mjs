@@ -1,7 +1,8 @@
 // node navigation-project.mjs /path/to/zil-lsp
 import assert from 'node:assert/strict'
-import {chmodSync, mkdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync} from 'node:fs'
-import {spawnSync} from 'node:child_process'
+import {chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync} from 'node:fs'
+import {spawn, spawnSync} from 'node:child_process'
+import {once} from 'node:events'
 import {test} from 'node:test'
 import {withServer} from './lsp-client.mjs'
 
@@ -411,74 +412,98 @@ test('dual-dependency drift is never masked by another dependency fault regardle
     }
   }
 
-  // Verify same-size rewrite (with restored mtime), atomic rename, and Linux MAP_SHARED mmap
-  // + msync + close (which leaves all POSIX stat fields unchanged) are never masked by metadata,
-  // and that didSave triggers a real re-verify after the mutation.
+  // Verify same-size rewrite (with restored mtime), atomic rename, and Linux held MAP_SHARED
+  // mmap + msync + close (opened BEFORE snapshot warm-up and waiting past any racy-mtime window,
+  // leaving all POSIX stat fields unchanged) are never masked by metadata, and that didSave
+  // triggers a real re-verify after the mutation.
   const depV1 = '// a\npub fn read() -> i32 { 1 }\n// b\n'
   const depV2 = '// a\n// b\npub fn read() -> u32 { 1 }\n'
   assert.equal(depV1.length, depV2.length)
   const mainSrc = 'import dep;\npub fn main() -> i32 { let v = dep.read(); return 0; }\n'
+  const statStamp = p => {
+    const st = statSync(p, {bigint: true})
+    return JSON.stringify(['dev', 'ino', 'mode', 'size', 'mtimeNs', 'ctimeNs'].map(k => String(st[k])))
+  }
   const modes = ['rewrite', 'atomic']
   if (process.platform === 'linux') {
-    const pyCheck = spawnSync('python3', ['-c', 'import mmap, os, sys'], {stdio: 'ignore'})
+    const pyCheck = spawnSync('python3', ['-c', 'import mmap, sys'], {stdio: 'ignore'})
     if (pyCheck.status === 0) modes.push('mapping')
   }
   for (const mode of modes) {
     await withServer(exe, {'main.zil': mainSrc, 'dep.zil': depV1}, async s => {
       const depPath = s.path('dep.zil')
-      s.open('main.zil', mainSrc)
-      await verify(s, 1, 'main.zil', 'Success')
-      const pos = {textDocument: {uri: s.uri('main.zil')}, position: {line: 1, character: mainSrc.split('\n')[1].indexOf('read') + 1}}
-      const ask = async () => {
-        const h = await s.request('textDocument/hover', pos)
-        const d = await s.request('textDocument/definition', pos)
-        const c = await s.request('textDocument/completion', pos)
-        return [
-          h.result?.contents.value,
-          d.result?.range.start.line,
-          c.result?.items.find(i => i.label === 'read')?.detail
-        ]
-      }
-      assert.deepEqual(await ask(), ['fn read() -> i32', 1, 'fn read() -> i32'])
-      const before = statSync(depPath, {bigint: true})
+      let child = null
       try {
+        if (mode !== 'mapping') utimesSync(depPath, 1700000000, 1700000000)
+        if (mode === 'mapping') {
+          const pyScript = [
+            'import mmap, sys',
+            'p, v1, v2 = sys.argv[1], sys.argv[2].encode("utf-8"), sys.argv[3].encode("utf-8")',
+            'with open(p, "r+b") as f:',
+            '  with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_WRITE) as mm:',
+            '    mm[:] = v1',
+            '    print("ready", flush=True)',
+            '    if sys.stdin.readline().strip() == "save":',
+            '      mm[:] = v2',
+            '      mm.flush()'
+          ].join('\n')
+          child = spawn('python3', ['-u', '-c', pyScript, depPath, depV1, depV2], {
+            stdio: ['pipe', 'pipe', 'inherit']
+          })
+          await once(child.stdout, 'data', {signal: AbortSignal.timeout(5000)})
+        }
+        await new Promise(r => setTimeout(r, 110))
+        const startStamp = statStamp(depPath)
+        s.open('main.zil', mainSrc)
+        await verify(s, 1, 'main.zil', 'Success')
+        const pos = {
+          textDocument: {uri: s.uri('main.zil')},
+          position: {line: 1, character: mainSrc.split('\n')[1].indexOf('read') + 1}
+        }
+        const ask = async () => {
+          const h = await s.request('textDocument/hover', pos)
+          const d = await s.request('textDocument/definition', pos)
+          const c = await s.request('textDocument/completion', pos)
+          return [
+            h.result?.contents.value,
+            d.result?.range.start.line,
+            c.result?.items.find(i => i.label === 'read')?.detail
+          ]
+        }
+        assert.deepEqual(await ask(), ['fn read() -> i32', 1, 'fn read() -> i32'])
         if (mode === 'rewrite') {
           writeFileSync(depPath, depV2)
-          utimesSync(depPath, Number(before.atimeMs) / 1000, Number(before.mtimeMs) / 1000)
+          utimesSync(depPath, 1700000000, 1700000000)
         } else if (mode === 'atomic') {
           const tmp = `${depPath}.tmp`
           writeFileSync(tmp, depV2)
-          utimesSync(tmp, Number(before.atimeMs) / 1000, Number(before.mtimeMs) / 1000)
           renameSync(tmp, depPath)
+          utimesSync(depPath, 1700000000, 1700000000)
         } else {
-          const pyScript = [
-            'import mmap, os, sys',
-            'p, data = sys.argv[1], sys.argv[2].encode("utf-8")',
-            'fd = os.open(p, os.O_RDWR)',
-            'try:',
-            '  mm = mmap.mmap(fd, len(data), mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)',
-            '  try:',
-            '    mm[:] = data',
-            '    mm.flush()',
-            '  finally:',
-            '    mm.close()',
-            'finally:',
-            '  os.close(fd)'
-          ].join('\n')
-          const res = spawnSync('python3', ['-c', pyScript, depPath, depV2], {encoding: 'utf8'})
-          assert.equal(res.status, 0, res.stderr || 'python3 mmap helper failed')
+          const closed = once(child, 'exit')
+          child.stdin.end('save\n')
+          assert.equal((await closed)[0], 0, 'python3 held-mmap helper exited non-zero')
+          child = null
+        }
+        assert.equal(readFileSync(depPath, 'utf8'), depV2)
+        if (mode === 'mapping') {
+          assert.equal(
+            statStamp(depPath),
+            startStamp,
+            'expected Linux held MAP_SHARED mmap write to leave all POSIX stat fields unchanged'
+          )
         }
         assert.deepEqual(await ask(), ['fn read() -> u32', 2, 'fn read() -> u32'], `stale result after ${mode}`)
+        await new Promise(r => setTimeout(r, 120))
         assert.deepEqual(await ask(), ['fn read() -> u32', 2, 'fn read() -> u32'], `stale retry after ${mode}`)
         const prevVerifies = s.jobs.filter(j => j.kind === 'verify').length
         s.save('main.zil')
         await s.wait(() => s.jobs.filter(j => j.kind === 'verify').length > prevVerifies, `didSave verify after ${mode}`)
         assert(s.queries.every(q => q.verificationRequests === 0))
       } finally {
+        if (child && child.exitCode === null) child.kill()
         writeFileSync(depPath, depV1)
       }
     }, ['main.zil'])
   }
 })
-
-
