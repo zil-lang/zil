@@ -160,7 +160,7 @@ impl Lookups {
             eprintln!(
                 "{}",
                 serde_json::json!({
-                    "query":format!("{:?}",q.kind),"path":q.path,"revision":q.input.revision(),
+                "query":format!("{:?}",q.kind),"path":super::protocol::client_path(&q.path),"revision":q.input.revision(),
                     "snapshotRequests":stats.requests,"verificationRequests":stats.verify_requests,
                     "driverReuses":stats.reused,
                 })

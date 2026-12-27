@@ -58,7 +58,7 @@ impl Job {
         let trace = trace.then(|| {
             let report = response.report().compiler();
             serde_json::json!({
-                "path": self.path,
+                "path": super::protocol::client_path(&self.path),
                 "revision": revision,
                 "kind": match self.kind { Parse => "parse", Verify => "verify" },
                 "version": self.version,
