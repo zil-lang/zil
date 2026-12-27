@@ -59,19 +59,30 @@ fn file_path(uri: &Uri) -> Result<String, String> {
         .map_err(|_| "non-UTF8 file path".into())
 }
 
+// Keep verbatim prefixes in compiler identities, but not in file URIs or protocol traces.
+pub(super) fn client_path(path: &str) -> std::borrow::Cow<'_, str> {
+    #[cfg(windows)]
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        if let Some(share) = rest.strip_prefix(r"UNC\") {
+            return format!(r"\\{share}").into();
+        }
+        return rest.into();
+    }
+    path.into()
+}
+
 pub(super) fn disk_uri(path: &str) -> Option<Uri> {
     if !Path::new(path).is_absolute() {
         return None;
     }
-    #[cfg(windows)]
-    let path = path
-        .strip_prefix(r"\\?\")
-        .unwrap_or(path)
-        .replace('\\', "/");
     let mut uri = String::from("file://");
-    if !path.starts_with('/') {
+    #[cfg(windows)]
+    let path = client_path(path).replace('\\', "/");
+    #[cfg(windows)]
+    let path = path.strip_prefix("//").unwrap_or_else(|| {
         uri.push('/');
-    }
+        &path
+    });
     for b in path.bytes() {
         if b.is_ascii_alphanumeric() || b"/-._~:".contains(&b) {
             uri.push(b as char);
