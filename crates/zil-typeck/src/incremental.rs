@@ -96,7 +96,7 @@ struct CachedModuleExportFp {
     export_fp: Fingerprint,
     decl_fp: Fingerprint,
     has_comptime: bool,
-    priv_callees: std::sync::Arc<ModulePrivateCallees>,
+    priv_callees: Option<std::sync::Arc<ModulePrivateCallees>>,
 }
 
 /// Session-scoped accelerator caching per-module `(export_fp, decl_fp, has_comptime)`
@@ -200,7 +200,7 @@ pub fn compute_module_dep_records_cached(
                         e.export_fp,
                         e.decl_fp,
                         e.has_comptime,
-                        std::sync::Arc::clone(&e.priv_callees),
+                        e.priv_callees.as_ref().map(std::sync::Arc::clone),
                     )
                 })
         } else {
@@ -211,12 +211,19 @@ pub fn compute_module_dep_records_cached(
             export_fps.push(exp_fp);
             decl_export_fps.push(decl_fp);
             has_comptimes.push(has_ct);
-            priv_callees.push(Some(pcal));
+            priv_callees.push(pcal);
         } else {
-            let pcal = std::sync::Arc::new(ModulePrivateCallees::build(m.ast, src));
+            let lazy_pcal = LazyPrivateCallees::new(m.ast, src);
             let (exp_fp, decl_fp) =
-                module_export_and_decl_fps(&m.path, m.ast, src, &suspend_summaries[i], &pcal);
+                module_export_and_decl_fps(&m.path, m.ast, src, &suspend_summaries[i], &lazy_pcal);
             let has_ct = module_has_comptime(m.ast);
+            let mod_has_impl = m
+                .ast
+                .items
+                .iter()
+                .any(|item| matches!(item.kind, ast::ItemKind::Impl(_)));
+            let pcal_arc =
+                mod_has_impl.then(|| std::sync::Arc::new(lazy_pcal.into_inner_or_build()));
             if let (Some(arc), Some(c)) = (ast_arc, cache.as_deref_mut()) {
                 if c.entries.len() >= 1024 {
                     c.entries.retain(|_, v| v.ast.strong_count() > 0);
@@ -234,14 +241,14 @@ pub fn compute_module_dep_records_cached(
                         export_fp: exp_fp,
                         decl_fp,
                         has_comptime: has_ct,
-                        priv_callees: std::sync::Arc::clone(&pcal),
+                        priv_callees: pcal_arc.as_ref().map(std::sync::Arc::clone),
                     },
                 );
             }
             export_fps.push(exp_fp);
             decl_export_fps.push(decl_fp);
             has_comptimes.push(has_ct);
-            priv_callees.push(Some(pcal));
+            priv_callees.push(pcal_arc);
         }
     }
 
@@ -1122,6 +1129,49 @@ pub(crate) struct ModulePrivateCallees {
     scc_digest: Vec<Fingerprint>,
 }
 
+struct LazyPrivateCallees<'a> {
+    ast_mod: &'a ast::Module,
+    src: &'a str,
+    cell: std::cell::OnceCell<ModulePrivateCallees>,
+}
+
+impl<'a> LazyPrivateCallees<'a> {
+    fn new(ast_mod: &'a ast::Module, src: &'a str) -> Self {
+        Self {
+            ast_mod,
+            src,
+            cell: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn get(&self) -> &ModulePrivateCallees {
+        self.cell
+            .get_or_init(|| ModulePrivateCallees::build(self.ast_mod, self.src))
+    }
+
+    fn into_inner_or_build(self) -> ModulePrivateCallees {
+        self.cell
+            .into_inner()
+            .unwrap_or_else(|| ModulePrivateCallees::build(self.ast_mod, self.src))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PrivateCalleesRef<'a> {
+    Ready(&'a ModulePrivateCallees),
+    Lazy(&'a LazyPrivateCallees<'a>),
+}
+
+impl<'a> PrivateCalleesRef<'a> {
+    #[inline]
+    fn get(self) -> &'a ModulePrivateCallees {
+        match self {
+            Self::Ready(p) => p,
+            Self::Lazy(l) => l.get(),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum CalleeRef<'a> {
     TopName(&'a str),
@@ -1806,7 +1856,7 @@ fn hash_fn_signature(
     enclosing_type_params: &[&str],
     encl_has_scope_generic: bool,
     susp: &ModuleSuspendSummary,
-    priv_callees: &ModulePrivateCallees,
+    priv_callees: PrivateCalleesRef<'_>,
 ) {
     h.update(b"FN");
     h.update(&[u8::from(public)]);
@@ -1919,7 +1969,7 @@ fn hash_fn_signature(
         }
     }
     if needs_body_for_effects {
-        priv_callees.hash_reachable_callees(f, h);
+        priv_callees.get().hash_reachable_callees(f, h);
     }
 }
 
@@ -1959,7 +2009,7 @@ fn hash_aggregate(
     attrs: &[ast::Attribute],
     src: &str,
     susp: &ModuleSuspendSummary,
-    priv_callees: &ModulePrivateCallees,
+    priv_callees: PrivateCalleesRef<'_>,
 ) {
     h.update(b"AGG");
     h.update(&[
@@ -2065,7 +2115,7 @@ fn hash_trait(
     attrs: &[ast::Attribute],
     src: &str,
     susp: &ModuleSuspendSummary,
-    priv_callees: &ModulePrivateCallees,
+    priv_callees: PrivateCalleesRef<'_>,
 ) {
     h.update(b"TR");
     h.update(&[u8::from(public)]);
@@ -2197,7 +2247,7 @@ pub(crate) fn hash_impl_entry(
                     &encl,
                     encl_scope,
                     susp,
-                    priv_callees,
+                    PrivateCalleesRef::Ready(priv_callees),
                 );
             }
             ast::ItemKind::TypeAlias(ta) => {
@@ -2237,7 +2287,7 @@ pub fn module_export_signature_fp(
     src: &str,
 ) -> Fingerprint {
     let susp = compute_module_suspend_summary(ast_mod, src);
-    let priv_callees = ModulePrivateCallees::build(ast_mod, src);
+    let priv_callees = LazyPrivateCallees::new(ast_mod, src);
     module_export_and_decl_fps(logical_path, ast_mod, src, &susp, &priv_callees).0
 }
 
@@ -2246,12 +2296,13 @@ fn module_export_and_decl_fps(
     ast_mod: &ast::Module,
     src: &str,
     susp: &ModuleSuspendSummary,
-    priv_callees: &ModulePrivateCallees,
+    priv_callees: &LazyPrivateCallees<'_>,
 ) -> (Fingerprint, Fingerprint) {
     let mut h = FingerprintBuilder::new();
     h.update(b"zil-mod-export-v6\0");
     hash_str(&mut h, logical_path);
 
+    let lazy_ref = PrivateCalleesRef::Lazy(priv_callees);
     let mut impl_items = Vec::new();
     for (item_idx, item) in ast_mod.items.iter().enumerate() {
         match &item.kind {
@@ -2287,7 +2338,7 @@ fn module_export_and_decl_fps(
                     &[],
                     false,
                     susp,
-                    priv_callees,
+                    lazy_ref,
                 );
             }
             ast::ItemKind::Aggregate(agg) => {
@@ -2299,7 +2350,7 @@ fn module_export_and_decl_fps(
                     &item.attributes,
                     src,
                     susp,
-                    priv_callees,
+                    lazy_ref,
                 );
             }
             ast::ItemKind::Enum(en) => {
@@ -2313,7 +2364,7 @@ fn module_export_and_decl_fps(
                     &item.attributes,
                     src,
                     susp,
-                    priv_callees,
+                    lazy_ref,
                 );
             }
             ast::ItemKind::Impl(imp) => {
@@ -2373,7 +2424,7 @@ fn module_export_and_decl_fps(
                     &[],
                     false,
                     susp,
-                    priv_callees,
+                    lazy_ref,
                 );
             }
             ast::ItemKind::Meta(ast::MetaItem::Proof { .. } | ast::MetaItem::Formal(_)) => {
@@ -2407,7 +2458,7 @@ fn module_export_and_decl_fps(
     h.update(&(impl_items.len() as u64).to_le_bytes());
     for (item_idx, item, imp) in impl_items {
         h.update(&(item_idx as u64).to_le_bytes());
-        hash_impl_entry(&mut h, imp, &item.attributes, src, susp, priv_callees);
+        hash_impl_entry(&mut h, imp, &item.attributes, src, susp, priv_callees.get());
     }
     (h.digest(), decl_fp)
 }

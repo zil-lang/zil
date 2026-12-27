@@ -2199,7 +2199,7 @@ pub(crate) fn plan_observed_reuse(
         //    `Rect::new` vs `IntegratedApp::new`) never cross-contaminate. Otherwise
         //    fall back to visibility-scoped bare-name matching.
         let caller_mod = fdecl.module.0 as usize;
-        if has_impl_methods || !meta.deps.method_calls.is_empty() {
+        if has_impl_methods {
             if prev_fn.edges_complete {
                 if canon_fn_index.is_empty() {
                     canon_fn_index.reserve(n);
