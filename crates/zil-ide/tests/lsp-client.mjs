@@ -8,7 +8,8 @@ import {setTimeout as delay} from 'node:timers/promises'
 import {fileURLToPath, pathToFileURL} from 'node:url'
 
 export async function withServer(exe, initialFiles, run, entries = []) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'zil 中文😀 # %-')))
+  // Expand Windows short names in TEMP just as the compiler does for source paths.
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'zil 中文😀 # %-')))
   const path = file => join(root, file)
   const uri = file => pathToFileURL(path(file)).href
   const checkDisk = (files = initialFiles) => {
