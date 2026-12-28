@@ -1,18 +1,22 @@
 #![forbid(unsafe_code)]
+mod diag_render;
 mod qc;
 mod resident;
 mod work_profile;
+use diag_render::{ColorChoice, DiagnosticFormat, RenderOptions};
+use std::collections::BTreeMap;
 use std::env;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use work_profile::WorkProfile;
-use zil_base::{Diagnostic, Phase, ResultCategory, TargetProfile, json_string};
+use zil_base::{Diagnostic, Fingerprint, Phase, ResultCategory, TargetProfile, json_string};
 use zil_driver::{
-    CancellationToken, CompileOptions, CompileReport, ExecutionProfile, FunctionMerging,
-    NativeBackend, Optimization, ProjectManifest, Stage, SyntaxLock, WindowsLinkOptions,
-    compile_path, discover_tests, fix_path,
+    CancellationToken, CompactJsonOptions, CompileOptions, CompileReport, DiskCacheStatus,
+    ExecutionProfile, FunctionMerging, NativeBackend, Optimization, ProjectManifest, Stage,
+    SyntaxLock, WindowsLinkOptions, compile_path, discover_tests, fix_path, render_compact_json,
 };
 #[cfg(feature = "formal")]
 use zil_driver::{
@@ -29,8 +33,146 @@ const DEFAULT_BACKEND: NativeBackend = if cfg!(feature = "llvm-api") {
 const HELP: &str = concat!(
     "ZIL ",
     env!("CARGO_PKG_VERSION"),
-    " — ZIL 0.10 compiler\n\nUsage:\n  zil check FILE [--stop-after parse|core|types|analyze|verify] [--json]\n  zil build FILE [-o OUTPUT] [--entry NAME] [--emit-dir DIR] [--json]\n  zil run FILE [--entry NAME] [--emit-dir DIR] [--json]\n  zil prove FILE [--mode runtime|bounded|smt|lean] [--strict] [--solver z3|cvc5] [--bounded N] [--export-lean DIR] [--proof-cache DIR] [--json]\n  zil test [PROJECT] [--test-timeout-ms N] [--json]\n  zil fix PATH [--write] [--check] [--json]\n  zil lock [PROJECT]\n  zil qc [--tool PATH] COMMAND [OPTIONS]\n  zil version\n\nOptions:\n  --resident               Explicit JSON stdio session for check/build; compile/clear/stats/quit\n  --resident-capacity N    Raw query entries, 8..16384 (default: 32; not a byte bound)\n  --resident-reset-after N Drop all retained state every N requests, 1..4096 (default: 64)\n  --cache-dir DIR           Store unverified source candidates\n  --semantic-cache DIR      Trusted-local semantic build cache (opt-in; fresh Verify always runs)\n  --proof-cache DIR         Cross-process replayable proof cache for zil prove (Alethe/Lean only)\n  --syntax-lock PATH        Read a locked syntax-provider registry\n  --object-cache DIR        Trusted local LLVM API object cache (opt-in)\n  --object-cache-max-mb N   Best-effort soft LRU budget in MiB (default: 32; 0=unlimited; active build objects kept)\n  --backend clang|llvm-api  Object generation strategy (standard build: llvm-api)\n  --clang PATH              LLVM clang executable (default: ZIL_CLANG or clang)\n  --emit-dir DIR            Write actual phase artifacts\n  --target native|win64     Select the checked target ABI\n  --windows-lib PATH        Explicit Win64 import archive (repeatable)\n  --linker PATH             Win64 lld-link executable\n  --closed-executable      Linux build: generated ZIL symbols have no export contract\n  --incremental-o2         O2 build: bounded complete imports or ordinary multi-unit fallback\n  --function-merging MODE   O2 build: off|after|before-and-after (default: off)\n  --opt O0|O2               Native LLVM optimization level\n  --codegen-units N         Maximum native units, 1..64 (default: 1)\n  --codegen-jobs N          Concurrent native compiles, 1..64 (default: 1)\n  --compile-timeout-ms N    Cooperative deadline checked between compiler phases\n  --test-timeout-ms N       Per-test native execution deadline (default: 5000)\n  --profile native|managed  Managed is explicitly Unsupported\n  --work-profile standard|alpha  Bounded compiler work quota (default: alpha)\n  --bare-metal              Bare-metal async target: reject blocking(...) unless --with-blocking-pool\n  --with-blocking-pool      Declare that a bare-metal target supplies a blocking thread pool\n  --no-heap                 Reject reachable general-purpose heap allocation and unbounded go\n  --fallible-capacity       Require static capacity proof for every infallible go\n  --default-task-capacity N Static slot bound for the default task group\n  --ram-budget BYTES        Enforce static async RAM upper bound in bytes\n  --async-capacity-report   Emit static frame/group/RAM upper-bound report\n\nNative run requires an explicit main; it adds no implicit module execution or GC.\nUnsupported language features return Unsupported; they are never silently accepted.\n"
+    " — ZIL 0.10 compiler\n\nUsage:\n  zil check FILE [--stop-after parse|core|types|analyze|verify] [--diagnostic-format human|short|json|compact-json] [--json]\n  zil build FILE [-o OUTPUT] [--entry NAME] [--emit-dir DIR] [--diagnostic-format human|short|json|compact-json] [--json]\n  zil run FILE [--entry NAME] [--emit-dir DIR] [--diagnostic-format human|short|json|compact-json] [--json]\n  zil prove FILE [--mode runtime|bounded|smt|lean] [--strict] [--solver z3|cvc5] [--bounded N] [--export-lean DIR] [--proof-cache DIR] [--json]\n  zil test [PROJECT] [--test-timeout-ms N] [--diagnostic-format human|short|json|compact-json] [--json]\n  zil fix PATH [--write] [--check] [--json]\n  zil lock [PROJECT]\n  zil qc [--tool PATH] COMMAND [OPTIONS]\n  zil version\n\nOptions:\n  --diagnostic-format FMT  Diagnostic output: human|short|json|compact-json (default: human)\n  --color MODE             Color policy: auto|always|never (default: auto)\n  --max-diagnostics N      Maximum diagnostics to display before truncating\n  --context-lines N        Source lines of context around each diagnostic span (default: 1)\n  --resident               Explicit JSON stdio session for check/build; compile/clear/stats/quit\n  --resident-capacity N    Raw query entries, 8..16384 (default: 32; not a byte bound)\n  --resident-reset-after N Drop all retained state every N requests, 1..4096 (default: 64)\n  --cache-dir DIR           Store unverified source candidates\n  --semantic-cache DIR      Trusted-local semantic build cache (opt-in; fresh Verify always runs)\n  --proof-cache DIR         Cross-process replayable proof cache for zil prove (Alethe/Lean only)\n  --syntax-lock PATH        Read a locked syntax-provider registry\n  --object-cache DIR        Trusted local LLVM API object cache (opt-in)\n  --object-cache-max-mb N   Best-effort soft LRU budget in MiB (default: 32; 0=unlimited; active build objects kept)\n  --backend clang|llvm-api  Object generation strategy (standard build: llvm-api)\n  --clang PATH              LLVM clang executable (default: ZIL_CLANG or clang)\n  --emit-dir DIR            Write actual phase artifacts\n  --target native|win64     Select the checked target ABI\n  --windows-lib PATH        Explicit Win64 import archive (repeatable)\n  --linker PATH             Win64 lld-link executable\n  --closed-executable      Linux build: generated ZIL symbols have no export contract\n  --incremental-o2         O2 build: bounded complete imports or ordinary multi-unit fallback\n  --function-merging MODE   O2 build: off|after|before-and-after (default: off)\n  --opt O0|O2               Native LLVM optimization level\n  --codegen-units N         Maximum native units, 1..64 (default: 1)\n  --codegen-jobs N          Concurrent native compiles, 1..64 (default: 1)\n  --compile-timeout-ms N    Cooperative deadline checked between compiler phases\n  --test-timeout-ms N       Per-test native execution deadline (default: 5000)\n  --profile native|managed  Managed is explicitly Unsupported\n  --work-profile standard|alpha  Bounded compiler work quota (default: alpha)\n  --bare-metal              Bare-metal async target: reject blocking(...) unless --with-blocking-pool\n  --with-blocking-pool      Declare that a bare-metal target supplies a blocking thread pool\n  --no-heap                 Reject reachable general-purpose heap allocation and unbounded go\n  --fallible-capacity       Require static capacity proof for every infallible go\n  --default-task-capacity N Static slot bound for the default task group\n  --ram-budget BYTES        Enforce static async RAM upper bound in bytes\n  --async-capacity-report   Emit static frame/group/RAM upper-bound report\n\nNative run requires an explicit main; it adds no implicit module execution or GC.\nUnsupported language features return Unsupported; they are never silently accepted.\n"
 );
+
+struct DiagCliFlags {
+    legacy_json: bool,
+    explicit_format: Option<DiagnosticFormat>,
+    color: ColorChoice,
+    max_diagnostics: Option<usize>,
+    context_lines: usize,
+}
+
+impl Default for DiagCliFlags {
+    fn default() -> Self {
+        Self {
+            legacy_json: false,
+            explicit_format: None,
+            color: ColorChoice::Auto,
+            max_diagnostics: None,
+            context_lines: 1,
+        }
+    }
+}
+
+impl DiagCliFlags {
+    fn parse_one(&mut self, args: &[String], index: &mut usize) -> Result<bool, &'static str> {
+        let arg = args[*index].as_str();
+        if arg == "--json" {
+            self.legacy_json = true;
+            return Ok(true);
+        }
+        if let Some(value) = arg.strip_prefix("--diagnostic-format=") {
+            self.explicit_format = Some(DiagnosticFormat::parse(value).ok_or(
+                "unknown diagnostic format; expected human, short, json, or compact-json",
+            )?);
+            return Ok(true);
+        }
+        if arg == "--diagnostic-format" {
+            *index += 1;
+            let value = args
+                .get(*index)
+                .ok_or("--diagnostic-format requires human, short, json, or compact-json")?;
+            self.explicit_format = Some(DiagnosticFormat::parse(value).ok_or(
+                "unknown diagnostic format; expected human, short, json, or compact-json",
+            )?);
+            return Ok(true);
+        }
+        if let Some(value) = arg.strip_prefix("--color=") {
+            self.color = ColorChoice::parse(value)
+                .ok_or("unknown color option; expected auto, always, or never")?;
+            return Ok(true);
+        }
+        if arg == "--color" {
+            *index += 1;
+            let value = args
+                .get(*index)
+                .ok_or("--color requires auto, always, or never")?;
+            self.color = ColorChoice::parse(value)
+                .ok_or("unknown color option; expected auto, always, or never")?;
+            return Ok(true);
+        }
+        if let Some(value) = arg.strip_prefix("--max-diagnostics=") {
+            self.max_diagnostics = Some(
+                value
+                    .parse::<usize>()
+                    .map_err(|_| "--max-diagnostics must be a non-negative integer")?,
+            );
+            return Ok(true);
+        }
+        if arg == "--max-diagnostics" {
+            *index += 1;
+            let value = args
+                .get(*index)
+                .ok_or("--max-diagnostics requires a non-negative integer")?;
+            self.max_diagnostics = Some(
+                value
+                    .parse::<usize>()
+                    .map_err(|_| "--max-diagnostics must be a non-negative integer")?,
+            );
+            return Ok(true);
+        }
+        if let Some(value) = arg.strip_prefix("--context-lines=") {
+            self.context_lines = value
+                .parse::<usize>()
+                .map_err(|_| "--context-lines must be a non-negative integer")?;
+            return Ok(true);
+        }
+        if arg == "--context-lines" {
+            *index += 1;
+            let value = args
+                .get(*index)
+                .ok_or("--context-lines requires a non-negative integer")?;
+            self.context_lines = value
+                .parse::<usize>()
+                .map_err(|_| "--context-lines must be a non-negative integer")?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn into_render_options(self) -> RenderOptions {
+        let format = self.explicit_format.unwrap_or(if self.legacy_json {
+            DiagnosticFormat::Json
+        } else {
+            DiagnosticFormat::Human
+        });
+        RenderOptions {
+            format,
+            color: self.color.resolve(),
+            max_diagnostics: self.max_diagnostics,
+            context_lines: self.context_lines,
+        }
+    }
+}
+
+fn raw_wants_json(raw: &[OsString]) -> bool {
+    let mut legacy_json = false;
+    let mut explicit_json: Option<bool> = None;
+    let mut i = 0;
+    while i < raw.len() {
+        if let Some(arg) = raw[i].to_str() {
+            if arg == "--json" {
+                legacy_json = true;
+            } else if let Some(fmt) = arg.strip_prefix("--diagnostic-format=") {
+                if let Some(parsed) = DiagnosticFormat::parse(fmt) {
+                    explicit_json = Some(parsed.is_json());
+                }
+            } else if arg == "--diagnostic-format"
+                && let Some(next) = raw.get(i + 1).and_then(|s| s.to_str())
+            {
+                if let Some(parsed) = DiagnosticFormat::parse(next) {
+                    explicit_json = Some(parsed.is_json());
+                }
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    explicit_json.unwrap_or(legacy_json)
+}
+
 fn usage(message: &str, json: bool) -> ExitCode {
     let diagnostic = Diagnostic::error(Phase::Driver, "E-CLI-ARGUMENT", None, message);
     if json {
@@ -45,7 +187,7 @@ fn usage(message: &str, json: bool) -> ExitCode {
 }
 fn main() -> ExitCode {
     let raw = env::args_os().skip(1).collect::<Vec<_>>();
-    let json = raw.iter().any(|argument| argument == "--json");
+    let json = raw_wants_json(&raw);
     let args = match raw
         .into_iter()
         .map(|argument| argument.into_string())
@@ -85,12 +227,21 @@ fn main() -> ExitCode {
         let mut write = false;
         let mut check = false;
         let mut from_09 = false;
-        for arg in &args[1..] {
-            match arg.as_str() {
+        let mut diag_flags = DiagCliFlags::default();
+        let mut i = 1;
+        while i < args.len() {
+            match diag_flags.parse_one(&args, &mut i) {
+                Ok(true) => {
+                    i += 1;
+                    continue;
+                }
+                Err(msg) => return usage(msg, json),
+                Ok(false) => {}
+            }
+            match args[i].as_str() {
                 "--write" => write = true,
                 "--check" => check = true,
                 "--from-09" => from_09 = true,
-                "--json" => {}
                 other if other.starts_with('-') => {
                     return usage(&format!("unknown option for zil fix: {other}"), json);
                 }
@@ -101,12 +252,15 @@ fn main() -> ExitCode {
                     target = Some(PathBuf::from(path_arg));
                 }
             }
+            i += 1;
         }
+        let render_options = diag_flags.into_render_options();
+        let fix_json = render_options.format.is_json();
         let Some(target) = target else {
-            return usage("zil fix requires a file or directory path", json);
+            return usage("zil fix requires a file or directory path", fix_json);
         };
         if write && check {
-            return usage("zil fix cannot combine --write and --check", json);
+            return usage("zil fix cannot combine --write and --check", fix_json);
         }
         let mut limits = CompileOptions::default().limits;
         WorkProfile::default().apply(&mut limits);
@@ -118,7 +272,7 @@ fn main() -> ExitCode {
         return match fix_result {
             Ok(outcomes) => {
                 let changed_count = outcomes.iter().filter(|o| o.changed).count();
-                if json {
+                if fix_json {
                     let changed_paths: Vec<String> = outcomes
                         .iter()
                         .filter(|o| o.changed)
@@ -148,7 +302,9 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
             }
-            Err(errors) => project_errors(&errors, json, WorkProfile::default(), &limits),
+            Err(errors) => {
+                project_errors(&errors, &render_options, WorkProfile::default(), &limits)
+            }
         };
     }
     if action == "lock" {
@@ -158,6 +314,16 @@ fn main() -> ExitCode {
         let path = args
             .get(1)
             .map_or_else(|| PathBuf::from("."), PathBuf::from);
+        let render_options = RenderOptions {
+            format: if json {
+                DiagnosticFormat::Json
+            } else {
+                DiagnosticFormat::Human
+            },
+            color: ColorChoice::Auto.resolve(),
+            max_diagnostics: None,
+            context_lines: 1,
+        };
         return match ProjectManifest::open(&path, &CompileOptions::default().limits)
             .and_then(|manifest| manifest.write_lock())
         {
@@ -167,7 +333,7 @@ fn main() -> ExitCode {
             }
             Err(errors) => project_errors(
                 &errors,
-                json,
+                &render_options,
                 WorkProfile::Standard,
                 &CompileOptions::default().limits,
             ),
@@ -189,12 +355,20 @@ fn main() -> ExitCode {
     let mut resident_mode = false;
     let mut resident_config = resident::Config::default();
     let mut resident_tuned = false;
+    let mut diag_flags = DiagCliFlags::default();
     let mut input = None;
     let mut test_timeout = Duration::from_secs(5);
     let mut index = 1;
     while index < args.len() {
+        match diag_flags.parse_one(&args, &mut index) {
+            Ok(true) => {
+                index += 1;
+                continue;
+            }
+            Err(msg) => return usage(msg, json),
+            Ok(false) => {}
+        }
         match args[index].as_str() {
-            "--json" => {}
             "--bare-metal" => {
                 options.async_policy.bare_metal = true;
                 options.async_policy.has_blocking_pool = bare_metal_blocking_pool;
@@ -435,38 +609,46 @@ fn main() -> ExitCode {
         }
         index += 1;
     }
-    if resident_mode && (!matches!(action.as_str(), "check" | "build") || !json) {
-        return usage("--resident requires check/build and --json", json);
+    let render_options = diag_flags.into_render_options();
+    let json_output = render_options.format.is_json();
+    if resident_mode
+        && (!matches!(action.as_str(), "check" | "build")
+            || render_options.format != DiagnosticFormat::Json)
+    {
+        return usage("--resident requires check/build and --json", json_output);
     }
     if resident_tuned && !resident_mode {
-        return usage("resident capacity/reset options require --resident", json);
+        return usage(
+            "resident capacity/reset options require --resident",
+            json_output,
+        );
     }
     if options.incremental_o2 && (action != "build" || options.optimization != Optimization::O2) {
-        return usage("--incremental-o2 requires an O2 build", json);
+        return usage("--incremental-o2 requires an O2 build", json_output);
     }
     if options.function_merging != FunctionMerging::Disabled
         && (action != "build" || options.optimization != Optimization::O2)
     {
-        return usage("--function-merging requires an O2 build", json);
+        return usage("--function-merging requires an O2 build", json_output);
     }
     if options.closed_executable
         && (action != "build" || options.target.triple != "x86_64-unknown-linux-gnu")
     {
         return usage(
             "--closed-executable requires a complete Linux x86_64 build",
-            json,
+            json_output,
         );
     }
     if action == "run" && options.target.triple != TargetProfile::host_llvm().triple {
         return usage(
             "cross-target output must use build and an explicit external runner",
-            json,
+            json_output,
         );
     }
     let input = match input {
         Some(input) => input,
         None if action == "test" => PathBuf::from("."),
-        None => return usage("input file is required", json),
+        None => return usage("input file is required", json_output),
     };
     if resident_mode {
         resident_config.work_profile = work_profile;
@@ -478,10 +660,12 @@ fn main() -> ExitCode {
     {
         let manifest = match ProjectManifest::open(&input, &options.limits) {
             Ok(manifest) => manifest,
-            Err(errors) => return project_errors(&errors, json, work_profile, &options.limits),
+            Err(errors) => {
+                return project_errors(&errors, &render_options, work_profile, &options.limits);
+            }
         };
         if let Err(errors) = manifest.check_lock() {
-            return project_errors(&errors, json, work_profile, &options.limits);
+            return project_errors(&errors, &render_options, work_profile, &options.limits);
         }
         options.build_inputs = manifest.fingerprint;
         let entry = manifest.entry.clone();
@@ -494,13 +678,19 @@ fn main() -> ExitCode {
         if options.entry.is_some() {
             return usage(
                 "zil test selects #[test] functions; --entry is invalid",
-                json,
+                json_output,
             );
         }
         if options.target.triple != TargetProfile::host_llvm().triple {
-            return usage("zil test requires native target", json);
+            return usage("zil test requires native target", json_output);
         }
-        return run_tests(&input, &options, work_profile, test_timeout, json);
+        return run_tests(
+            &input,
+            &options,
+            work_profile,
+            test_timeout,
+            &render_options,
+        );
     }
     let _temporary = if action == "run" && options.output.is_none() {
         let nonce = SystemTime::now()
@@ -509,7 +699,12 @@ fn main() -> ExitCode {
             .as_nanos();
         let directory = env::temp_dir().join(format!("zil-run-{}-{nonce}", std::process::id()));
         if let Err(error) = std::fs::create_dir(&directory) {
-            return runtime_infrastructure("E-RUN-DIRECTORY", &error.to_string(), json, None);
+            return runtime_infrastructure(
+                "E-RUN-DIRECTORY",
+                &error.to_string(),
+                &render_options,
+                None,
+            );
         }
         options.output = Some(directory.join(if cfg!(windows) {
             "program.exe"
@@ -521,12 +716,24 @@ fn main() -> ExitCode {
         None
     };
     let report = compile_path(&input, &options);
+    let compact_opts = CompactJsonOptions {
+        max_diagnostics: render_options.max_diagnostics,
+        context_lines: render_options.context_lines,
+        is_partial: action == "check" && options.stop_after < Stage::Verify,
+    };
     if report.status != ResultCategory::Success {
-        if json {
-            println!("{}", work_profile.report_json(&report, &options.limits));
-        } else {
-            for diagnostic in &report.diagnostics {
-                print_diagnostic(&report, diagnostic);
+        match render_options.format {
+            DiagnosticFormat::Json => {
+                println!("{}", work_profile.report_json(&report, &options.limits));
+            }
+            DiagnosticFormat::CompactJson => {
+                println!("{}", render_compact_json(&report, &compact_opts, None));
+            }
+            DiagnosticFormat::Human | DiagnosticFormat::Short => {
+                let rendered = diag_render::render_report(&report, &render_options);
+                if !rendered.is_empty() {
+                    eprint!("{rendered}");
+                }
             }
         }
         return ExitCode::from(match report.status {
@@ -537,91 +744,65 @@ fn main() -> ExitCode {
             _ => 1,
         });
     }
-    if !json {
-        for warning in &report.warnings {
-            print_diagnostic(&report, warning);
+    if !json_output && !report.warnings.is_empty() {
+        let rendered = diag_render::render_report(&report, &render_options);
+        if !rendered.is_empty() {
+            eprint!("{rendered}");
         }
     }
     if action == "run" {
-        return run_native(&report, json, work_profile, &options.limits);
+        return run_native(
+            &report,
+            &render_options,
+            &compact_opts,
+            work_profile,
+            &options.limits,
+        );
     }
-    if json {
-        println!("{}", work_profile.report_json(&report, &options.limits));
-    } else {
-        if let Some(cap) = &report.async_capacity_report {
-            eprintln!(
-                "async capacity report: total_ram_upper_bound={} bytes (groups={} bytes, sync_stack={} bytes, entries={})",
-                cap.total_ram_upper_bound,
-                cap.static_groups_bytes,
-                cap.sync_stack_reserve_bytes,
-                cap.entries.len()
-            );
+    match render_options.format {
+        DiagnosticFormat::Json => {
+            println!("{}", work_profile.report_json(&report, &options.limits));
         }
-        if let Some(path) = report.artifacts.get("executable") {
-            println!("{}", path.display());
-        } else {
-            println!("{}: {}", input.display(), report.phase);
+        DiagnosticFormat::CompactJson => {
+            println!("{}", render_compact_json(&report, &compact_opts, None));
+        }
+        DiagnosticFormat::Human | DiagnosticFormat::Short => {
+            if let Some(cap) = &report.async_capacity_report {
+                eprintln!(
+                    "async capacity report: total_ram_upper_bound={} bytes (groups={} bytes, sync_stack={} bytes, entries={})",
+                    cap.total_ram_upper_bound,
+                    cap.static_groups_bytes,
+                    cap.sync_stack_reserve_bytes,
+                    cap.entries.len()
+                );
+            }
+            if let Some(path) = report.artifacts.get("executable") {
+                println!("{}", path.display());
+            } else {
+                println!("{}: {}", input.display(), report.phase);
+            }
         }
     }
     ExitCode::SUCCESS
 }
-fn print_diagnostic(report: &CompileReport, diagnostic: &Diagnostic) {
-    if let Some(span) = diagnostic.span {
-        eprintln!("{}: {diagnostic}", diagnostic_span(report, span));
-    } else {
-        eprintln!("{diagnostic}");
-    }
-    for location in &diagnostic.related {
-        let mut at = Vec::new();
-        if let Some(span) = location.span {
-            at.push(diagnostic_span(report, span));
-        }
-        if let Some(ir) = location.ir {
-            let mut point = format!("function {}", ir.function);
-            if let Some(block) = ir.block {
-                point.push_str(&format!(", block {block}"));
-            }
-            if let Some(op) = ir.instruction {
-                point.push_str(&format!(", instruction {op}"));
-            }
-            at.push(point);
-        }
-        eprintln!(
-            "  {} [{}]: {}",
-            location.role.as_str(),
-            at.join("; "),
-            location.message
-        );
-    }
-    for note in &diagnostic.notes {
-        eprintln!("  note: {note}");
-    }
-}
-
-fn diagnostic_span(report: &CompileReport, span: zil_base::Span) -> String {
-    let path = report
-        .source_files
-        .get(&span.file)
-        .cloned()
-        .unwrap_or_else(|| format!("file {}", span.file.0));
-    format!("{path}[{}..{}]", span.start, span.end)
-}
 fn run_native(
     report: &CompileReport,
-    json: bool,
+    render_options: &RenderOptions,
+    compact_opts: &CompactJsonOptions,
     work_profile: WorkProfile,
     limits: &zil_base::Limits,
 ) -> ExitCode {
-    let compile_json = if json {
-        work_profile.report_json(report, limits)
-    } else {
-        String::new()
+    let compile_json = match render_options.format {
+        DiagnosticFormat::Json => work_profile.report_json(report, limits),
+        DiagnosticFormat::CompactJson => render_compact_json(report, compact_opts, None),
+        DiagnosticFormat::Human | DiagnosticFormat::Short => String::new(),
     };
+    let json = render_options.format.is_json();
     let Some(path) = report.artifacts.get("executable") else {
         return runtime_infrastructure(
             "E-RUN-ARTIFACT",
             "successful build omitted executable",
-            json,
+            render_options,
             Some(&compile_json),
         );
     };
@@ -632,7 +813,7 @@ fn run_native(
                 return runtime_infrastructure(
                     "E-RUN-EXEC",
                     &error.to_string(),
-                    true,
+                    render_options,
                     Some(&compile_json),
                 );
             }
@@ -657,7 +838,7 @@ fn run_native(
                 return runtime_infrastructure(
                     "E-RUN-EXEC",
                     &error.to_string(),
-                    false,
+                    render_options,
                     Some(&compile_json),
                 );
             }
@@ -683,11 +864,11 @@ fn signal(status: &std::process::ExitStatus) -> Option<i32> {
 fn runtime_infrastructure(
     code: &str,
     message: &str,
-    json: bool,
+    render_options: &RenderOptions,
     compile: Option<&str>,
 ) -> ExitCode {
     let diagnostic = Diagnostic::new(Phase::Run, ResultCategory::InfraError, code, message, None);
-    if json {
+    if render_options.format.is_json() {
         let result = format!(
             "{{\"status\":\"InfraError\",\"phase\":\"run\",\"diagnostics\":[{}],\"exit_code\":null}}",
             diagnostic.to_json()
@@ -698,7 +879,11 @@ fn runtime_infrastructure(
             println!("{result}");
         }
     } else {
-        eprintln!("{diagnostic}");
+        let rendered =
+            diag_render::render_diagnostics(&[diagnostic], &BTreeMap::new(), render_options);
+        if !rendered.is_empty() {
+            eprint!("{rendered}");
+        }
     }
     ExitCode::from(2)
 }
@@ -711,32 +896,74 @@ impl Drop for RunDirectory {
 
 fn project_errors(
     errors: &[Diagnostic],
-    json: bool,
+    render_options: &RenderOptions,
     work_profile: WorkProfile,
     limits: &zil_base::Limits,
 ) -> ExitCode {
     let status = errors
         .first()
         .map_or(ResultCategory::SafeReject, |error| error.category);
-    if json {
-        println!(
-            "{}",
-            work_profile.annotate_json(
-                &format!(
-                    "{{\"status\":{},\"phase\":\"driver\",\"diagnostics\":[{}]}}",
-                    json_string(status.as_str()),
-                    errors
-                        .iter()
-                        .map(Diagnostic::to_json)
-                        .collect::<Vec<_>>()
-                        .join(",")
-                ),
-                limits
-            )
-        );
-    } else {
-        for error in errors {
-            eprintln!("{error}");
+    match render_options.format {
+        DiagnosticFormat::Json => {
+            println!(
+                "{}",
+                work_profile.annotate_json(
+                    &format!(
+                        "{{\"status\":{},\"phase\":\"driver\",\"diagnostics\":[{}]}}",
+                        json_string(status.as_str()),
+                        errors
+                            .iter()
+                            .map(Diagnostic::to_json)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ),
+                    limits
+                )
+            );
+        }
+        DiagnosticFormat::CompactJson => {
+            let phase = errors.first().map_or(Phase::Driver, |error| error.phase);
+            let report = CompileReport {
+                status,
+                phase,
+                diagnostics: errors.to_vec(),
+                warnings: Vec::new(),
+                artifacts: BTreeMap::new(),
+                input_fingerprint: Fingerprint::ZERO,
+                seconds: 0.0,
+                cache_hit: false,
+                commands: Vec::new(),
+                native_codegen: None,
+                disk_cache: DiskCacheStatus::Disabled,
+                query_events: Vec::new(),
+                verification_runs: 0,
+                verification_attempts: 0,
+                candidate_rejections: 0,
+                deployment_checks: 0,
+                full_fallback_rebuilds: 0,
+                prover_calls: 0,
+                external_solver_invocations: 0,
+                reused_typeck_fns: 0,
+                total_typeck_fns: 0,
+                reused_cert_fns: 0,
+                incremental_reuse: Default::default(),
+                fallback_reason: None,
+                source_files: BTreeMap::new(),
+                async_capacity_report: None,
+            };
+            let compact_opts = CompactJsonOptions {
+                max_diagnostics: render_options.max_diagnostics,
+                context_lines: render_options.context_lines,
+                is_partial: false,
+            };
+            println!("{}", render_compact_json(&report, &compact_opts, None));
+        }
+        DiagnosticFormat::Human | DiagnosticFormat::Short => {
+            let rendered =
+                diag_render::render_diagnostics(errors, &BTreeMap::new(), render_options);
+            if !rendered.is_empty() {
+                eprint!("{rendered}");
+            }
         }
     }
     ExitCode::from(match status {
@@ -753,8 +980,9 @@ fn run_tests(
     options: &CompileOptions,
     work_profile: WorkProfile,
     timeout: Duration,
-    json: bool,
+    render_options: &RenderOptions,
 ) -> ExitCode {
+    let json = render_options.format.is_json();
     let Some(manifest) = &options.project else {
         return usage("zil test requires Zil.toml", json);
     };
@@ -764,7 +992,9 @@ fn run_tests(
     for source in &sources {
         match discover_tests(source, options) {
             Ok(names) => cases.extend(names.into_iter().map(|name| (source.clone(), name))),
-            Err(errors) => return project_errors(&errors, json, work_profile, &options.limits),
+            Err(errors) => {
+                return project_errors(&errors, render_options, work_profile, &options.limits);
+            }
         }
     }
     if cases.is_empty() {
@@ -775,7 +1005,7 @@ fn run_tests(
                 None,
                 "no #[test] functions selected",
             )],
-            json,
+            render_options,
             work_profile,
             &options.limits,
         );
@@ -786,9 +1016,19 @@ fn run_tests(
         .as_nanos();
     let directory = env::temp_dir().join(format!("zil-test-{}-{nonce}", std::process::id()));
     if let Err(error) = std::fs::create_dir(&directory) {
-        return runtime_infrastructure("E-TEST-DIRECTORY", &error.to_string(), json, None);
+        return runtime_infrastructure(
+            "E-TEST-DIRECTORY",
+            &error.to_string(),
+            render_options,
+            None,
+        );
     }
     let _temporary = RunDirectory(directory.clone());
+    let compact_opts = CompactJsonOptions {
+        max_diagnostics: render_options.max_diagnostics,
+        context_lines: render_options.context_lines,
+        is_partial: false,
+    };
     let mut passed = 0usize;
     let mut results = Vec::new();
     for (index, (source, name)) in cases.iter().enumerate() {
@@ -805,13 +1045,22 @@ fn run_tests(
         let report = compile_path(source, &selected);
         let outcome = if report.status != ResultCategory::Success {
             if !json {
-                for diagnostic in &report.diagnostics {
-                    eprint!("{}::{name}: ", source.display());
-                    print_diagnostic(&report, diagnostic);
+                if render_options.format == DiagnosticFormat::Human {
+                    eprintln!("{}::{name}:", source.display());
+                }
+                let rendered = diag_render::render_report(&report, render_options);
+                if !rendered.is_empty() {
+                    eprint!("{rendered}");
                 }
             }
             "compile-failed".to_owned()
         } else if let Some(path) = report.artifacts.get("executable") {
+            if !json && !report.warnings.is_empty() {
+                let rendered = diag_render::render_report(&report, render_options);
+                if !rendered.is_empty() {
+                    eprint!("{rendered}");
+                }
+            }
             let mut command = Command::new(path);
             command.stdin(Stdio::null());
             if json {
@@ -869,35 +1118,63 @@ fn run_tests(
                 source.display()
             );
         }
-        results.push(work_profile.annotate_json(&format!(
-            "{{\"source\":{},\"name\":{},\"outcome\":{},\"compile_status\":{},\"verification_runs\":{},\"diagnostics\":[{}]}}",
-            json_string(&source.to_string_lossy()),
-            json_string(name),
-            json_string(&outcome),
-            json_string(report.status.as_str()),
-            report.verification_runs,
-            report.diagnostics.iter().map(Diagnostic::to_json).collect::<Vec<_>>().join(",")
-        ), &selected.limits));
+        match render_options.format {
+            DiagnosticFormat::CompactJson => {
+                results.push(format!(
+                    "{{\"source\":{},\"name\":{},\"outcome\":{},\"compile\":{}}}",
+                    json_string(&source.to_string_lossy()),
+                    json_string(name),
+                    json_string(&outcome),
+                    render_compact_json(&report, &compact_opts, None),
+                ));
+            }
+            _ => {
+                results.push(work_profile.annotate_json(&format!(
+                    "{{\"source\":{},\"name\":{},\"outcome\":{},\"compile_status\":{},\"verification_runs\":{},\"diagnostics\":[{}]}}",
+                    json_string(&source.to_string_lossy()),
+                    json_string(name),
+                    json_string(&outcome),
+                    json_string(report.status.as_str()),
+                    report.verification_runs,
+                    report.diagnostics.iter().map(Diagnostic::to_json).collect::<Vec<_>>().join(",")
+                ), &selected.limits));
+            }
+        }
     }
-    if json {
-        println!(
-            "{}",
-            work_profile.annotate_json(
-                &format!(
-                    "{{\"status\":{},\"passed\":{passed},\"total\":{},\"tests\":[{}]}}",
-                    json_string(if passed == cases.len() {
-                        "Pass"
-                    } else {
-                        "Fail"
-                    }),
-                    cases.len(),
-                    results.join(",")
-                ),
-                &options.limits
-            )
-        );
-    } else {
-        eprintln!("{passed}/{} tests passed", cases.len());
+    match render_options.format {
+        DiagnosticFormat::Json => {
+            println!(
+                "{}",
+                work_profile.annotate_json(
+                    &format!(
+                        "{{\"status\":{},\"passed\":{passed},\"total\":{},\"tests\":[{}]}}",
+                        json_string(if passed == cases.len() {
+                            "Pass"
+                        } else {
+                            "Fail"
+                        }),
+                        cases.len(),
+                        results.join(",")
+                    ),
+                    &options.limits
+                )
+            );
+        }
+        DiagnosticFormat::CompactJson => {
+            println!(
+                "{{\"status\":{},\"passed\":{passed},\"total\":{},\"tests\":[{}]}}",
+                json_string(if passed == cases.len() {
+                    "Pass"
+                } else {
+                    "Fail"
+                }),
+                cases.len(),
+                results.join(",")
+            );
+        }
+        DiagnosticFormat::Human | DiagnosticFormat::Short => {
+            eprintln!("{passed}/{} tests passed", cases.len());
+        }
     }
     if passed == cases.len() {
         ExitCode::SUCCESS
