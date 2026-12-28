@@ -994,3 +994,112 @@ fn compact_json_long_line_windows_around_error_column_with_mapping() {
         "line_length must report full original line length"
     );
 }
+
+#[test]
+fn compact_json_old_report_with_newer_overlay_override_preserves_old_snapshot_and_rejects_stale_patch()
+ {
+    let dir = ScratchDir::new("cross_version_overlay_override");
+    let main_path = dir.0.join("main.zil");
+    let v1_src = "fn read(x: i32^) -> i32 { return x.*; }\npub fn main() -> i32 {\n    let a = 1;\n    let b = a^;\n    return read(a);\n}\n";
+    let v2_src = "fn read(x: i32^) -> i32 { return x.*; }\npub fn main() -> i32 {\n    let a = 1;\n    let b = a^;\n    return read(b);\n}\n";
+    assert_eq!(v1_src.len(), v2_src.len(), "equal-length overlay edit");
+    fs::write(&main_path, v1_src).unwrap();
+
+    let opts = CompileOptions {
+        stop_after: Stage::Verify,
+        ..CompileOptions::default()
+    };
+    let mut session = CompilationSession::new();
+
+    // Version 1 overlay: `read(a)` fails with missing shared borrow suggestion.
+    let view_v1 = OverlayInputView::with_disk_fallback(
+        1,
+        [(main_path.clone(), OverlayEntry::text(v1_src, Some(1)))],
+    );
+    let rep_v1 = session.diagnose(&main_path, &view_v1, &opts);
+    assert_eq!(rep_v1.report.status, ResultCategory::SafeReject);
+
+    // Version 2 overlay on the same CompilationSession: `read(b)` succeeds cleanly.
+    let view_v2 = OverlayInputView::with_disk_fallback(
+        2,
+        [(main_path.clone(), OverlayEntry::text(v2_src, Some(2)))],
+    );
+    let rep_v2 = session.diagnose(&main_path, &view_v2, &opts);
+    assert_eq!(rep_v2.report.status, ResultCategory::Success);
+
+    let sha_v1 = Fingerprint::of(v1_src.as_bytes()).to_hex();
+    let sha_v2 = Fingerprint::of(v2_src.as_bytes()).to_hex();
+    assert_ne!(sha_v1, sha_v2);
+
+    // 1. Render v1 report while caller passes v2 as external source_overrides.
+    // Must NEVER adopt v2's hash or context; old snapshot must win so v2 rejects the stale edit.
+    let mut overrides_v2 = BTreeMap::new();
+    overrides_v2.insert(main_path.clone(), v2_src.to_owned());
+    let json_with_v2 = render_compact_json(
+        &rep_v1.report,
+        &CompactJsonOptions::default(),
+        Some(&overrides_v2),
+    );
+    let parsed = JsonParser::parse_all(&json_with_v2);
+    let files = parsed.field("files").as_arr();
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        files[0].field("sha256").as_str(),
+        sha_v1,
+        "external v2 override must never overwrite compile-time v1 snapshot hash"
+    );
+    assert_ne!(files[0].field("sha256").as_str(), sha_v2);
+
+    let d0 = &parsed.field("diagnostics").as_arr()[0];
+    let ctx = d0.field("primary").field("context").as_arr();
+    assert!(
+        ctx.iter()
+            .any(|c| c.field("text").as_str().contains("return read(a);")),
+        "context must stay on compile-time v1 snapshot: {ctx:?}"
+    );
+    assert!(
+        !ctx.iter()
+            .any(|c| c.field("text").as_str().contains("return read(b);")),
+        "v2 override must never leak into v1 diagnostic context: {ctx:?}"
+    );
+    let sug = &d0.field("suggestions").as_arr()[0];
+    let edits = sug.field("edits").as_arr();
+    assert_eq!(edits.len(), 1);
+    assert_eq!(
+        edits[0].field("file_sha256").as_str(),
+        sha_v1,
+        "edit hash must bind to v1 snapshot so applying against v2 is rejected"
+    );
+    assert_ne!(edits[0].field("file_sha256").as_str(), sha_v2);
+
+    // 2. Clear trusted compile-time snapshots and pass external v2 overrides:
+    // display context may use external override, but edits MUST be revoked!
+    let mut cleared = rep_v1.report.clone();
+    cleared.source_snapshots.clear();
+    let cleared_json = render_compact_json(
+        &cleared,
+        &CompactJsonOptions::default(),
+        Some(&overrides_v2),
+    );
+    let cleared_parsed = JsonParser::parse_all(&cleared_json);
+    let cleared_d0 = &cleared_parsed.field("diagnostics").as_arr()[0];
+    let cleared_sug = &cleared_d0.field("suggestions").as_arr()[0];
+    assert_eq!(
+        cleared_sug.field("applicability").as_str(),
+        "explain_only",
+        "missing trusted snapshot must downgrade suggestion even when external overrides exist"
+    );
+    assert!(
+        cleared_sug.field("edits").as_arr().is_empty(),
+        "missing trusted snapshot must revoke edits even when external overrides exist"
+    );
+    // Display fallback via external override still works for non-edit context.
+    assert!(
+        !cleared_d0
+            .field("primary")
+            .field("context")
+            .as_arr()
+            .is_empty(),
+        "external override should still supply display context when snapshot is absent"
+    );
+}

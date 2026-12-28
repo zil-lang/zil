@@ -522,6 +522,7 @@ struct LoadedFile {
     sha256: Option<String>,
     text: Option<String>,
     line_index: Option<LineIndex>,
+    from_trusted_snapshot: bool,
 }
 
 struct FileTable<'a> {
@@ -552,13 +553,12 @@ impl<'a> FileTable<'a> {
             return compact_id;
         }
         let compact_id = self.entries.len();
-        let (path, text) = match self.report.source_files.get(&raw_id) {
-            Some(path_str) => (path_str.clone(), self.resolve_source_text(raw_id, path_str)),
-            None => (
-                format!("<file-{}>", raw_id.0),
-                self.report.diagnostic_source(raw_id).map(str::to_owned),
-            ),
+        let path_entry = self.report.source_files.get(&raw_id).map(String::as_str);
+        let path = match path_entry {
+            Some(path_str) => path_str.to_owned(),
+            None => format!("<file-{}>", raw_id.0),
         };
+        let (text, from_trusted_snapshot) = self.resolve_source_text(raw_id, path_entry);
         let (sha256, line_index) = match text.as_deref() {
             Some(content) => (
                 Some(Fingerprint::of(content.as_bytes()).to_hex()),
@@ -572,6 +572,7 @@ impl<'a> FileTable<'a> {
             sha256,
             text,
             line_index,
+            from_trusted_snapshot,
         });
         self.by_raw_id.insert(raw_id, compact_id);
         compact_id
@@ -581,22 +582,33 @@ impl<'a> FileTable<'a> {
         self.by_raw_id.get(&raw_id).map(|&idx| &self.entries[idx])
     }
 
-    /// Resolves source text strictly from caller-provided overrides or the immutable
-    /// compile-time diagnostic snapshot. Never re-reads current disk contents.
-    fn resolve_source_text(&self, raw_id: FileId, path_str: &str) -> Option<String> {
-        let path = Path::new(path_str);
-        if let Some(overrides) = self.source_overrides
-            && let Some(text) = overrides.get(path)
-        {
-            return Some(text.clone());
+    /// Resolves source text strictly from the immutable compile-time diagnostic
+    /// snapshot first; caller-provided `source_overrides` are consulted only as a
+    /// display fallback when the report carries no trusted snapshot for `raw_id`.
+    /// Never re-reads current disk contents.
+    fn resolve_source_text(
+        &self,
+        raw_id: FileId,
+        path_str: Option<&str>,
+    ) -> (Option<String>, bool) {
+        if let Some(snapshot) = self.report.diagnostic_source(raw_id) {
+            return (Some(snapshot.to_owned()), true);
         }
-        if let Some(normalized) = self.normalized_overrides {
-            let norm_key = normalize_input_path(path);
-            if let Some(&text) = normalized.get(&norm_key) {
-                return Some(text.to_owned());
+        if let Some(path_str) = path_str {
+            let path = Path::new(path_str);
+            if let Some(overrides) = self.source_overrides
+                && let Some(text) = overrides.get(path)
+            {
+                return (Some(text.clone()), false);
+            }
+            if let Some(normalized) = self.normalized_overrides {
+                let norm_key = normalize_input_path(path);
+                if let Some(&text) = normalized.get(&norm_key) {
+                    return (Some(text.to_owned()), false);
+                }
             }
         }
-        self.report.diagnostic_source(raw_id).map(str::to_owned)
+        (None, false)
     }
 }
 
@@ -793,14 +805,21 @@ fn validate_edit_against_snapshot<'a>(
     file_table: &'a FileTable<'_>,
 ) -> Option<(usize, &'a str, &'a str)> {
     let file = file_table.get(edit.span.file)?;
-    let sha256 = file.sha256.as_deref()?;
-    let text = file.text.as_deref()?;
-    let s = edit.span.start;
-    let e = edit.span.end;
-    if s > e || e > text.len() || !text.is_char_boundary(s) || !text.is_char_boundary(e) {
+    if !file.from_trusted_snapshot {
         return None;
     }
-    let slice = &text[s..e];
+    let snapshot_text = file_table.report.diagnostic_source(edit.span.file)?;
+    let sha256 = file.sha256.as_deref()?;
+    let s = edit.span.start;
+    let e = edit.span.end;
+    if s > e
+        || e > snapshot_text.len()
+        || !snapshot_text.is_char_boundary(s)
+        || !snapshot_text.is_char_boundary(e)
+    {
+        return None;
+    }
+    let slice = &snapshot_text[s..e];
     if let Some(explicit) = edit.expected_text.as_deref()
         && explicit != slice
     {
@@ -1371,6 +1390,7 @@ mod tests {
         );
         report.diagnostics.push(d_utf8);
         report.diagnostics.push(d_oob);
+        report.attach_diagnostic_snapshots([(FileId(0), text.as_str())]);
 
         let json = render_compact_json(&report, &CompactJsonOptions::default(), Some(&overrides));
         let parsed = JsonParser::parse_all(&json);
@@ -1693,6 +1713,10 @@ mod tests {
             .source_files
             .insert(FileId(2), "/virtual/c.zil".into());
         report.diagnostics.push(diag);
+        report.attach_diagnostic_snapshots([
+            (FileId(0), text_a.as_str()),
+            (FileId(1), text_b.as_str()),
+        ]);
 
         let json = render_compact_json(&report, &CompactJsonOptions::default(), Some(&overrides));
         let parsed = JsonParser::parse_all(&json);
