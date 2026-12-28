@@ -2406,3 +2406,70 @@ pub fn parse_zilp_source(
     }
     Ok(out)
 }
+
+/// Named token categories exposed to downstream refactoring queries over formal
+/// declarations without leaking raw lexer `TokenKind` / `Symbol` internals outside `zil-syntax`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormalAtomKind {
+    Ident,
+    Hash,
+    Dot,
+    LParen,
+    RParen,
+    LBrace,
+    Colon,
+    Arrow,
+    FatArrow,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormalAtom<'a> {
+    pub kind: FormalAtomKind,
+    pub span: Span,
+    pub text: &'a str,
+}
+
+/// Lexes a formal declaration slice into non-trivia named [`FormalAtom`]s with
+/// exact absolute UTF-8 byte spans in `file_id` (never returning comments or trivia).
+pub fn scan_formal_atoms<'a>(
+    file_id: zil_base::FileId,
+    base_offset: usize,
+    slice: &'a str,
+) -> Vec<FormalAtom<'a>> {
+    use crate::token::{Symbol, TokenKind};
+    let unit =
+        zil_base::SourceUnit::new(file_id, zil_base::ModuleId(0), "<formal>", slice.to_owned());
+    let lexed = crate::lexer::lex(&unit);
+    let mut out = Vec::with_capacity(lexed.tokens.len());
+    for t in lexed.tokens {
+        if t.is_trivia() || matches!(t.kind, TokenKind::Newline | TokenKind::Eof) {
+            continue;
+        }
+        let Some(text) = slice.get(t.span.start..t.span.end) else {
+            continue;
+        };
+        let kind = match t.kind {
+            TokenKind::Identifier => FormalAtomKind::Ident,
+            TokenKind::Symbol(Symbol::Hash) => FormalAtomKind::Hash,
+            TokenKind::Symbol(Symbol::Dot) => FormalAtomKind::Dot,
+            TokenKind::Symbol(Symbol::LParen) => FormalAtomKind::LParen,
+            TokenKind::Symbol(Symbol::RParen) => FormalAtomKind::RParen,
+            TokenKind::Symbol(Symbol::LBrace) => FormalAtomKind::LBrace,
+            TokenKind::Symbol(Symbol::Colon) => FormalAtomKind::Colon,
+            TokenKind::Symbol(Symbol::Arrow) => FormalAtomKind::Arrow,
+            TokenKind::Symbol(Symbol::FatArrow) => FormalAtomKind::FatArrow,
+            _ => FormalAtomKind::Other,
+        };
+        out.push(FormalAtom {
+            kind,
+            span: Span::new(
+                file_id,
+                base_offset + t.span.start,
+                base_offset + t.span.end,
+            ),
+            text,
+        });
+    }
+    out
+}

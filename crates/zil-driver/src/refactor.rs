@@ -466,7 +466,11 @@ impl SemanticQuerySnapshot {
             false,
         ) {
             for occ in formal_occs {
-                if seen.insert((normalize_input_path(&occ.path), occ.span.start, occ.span.end)) {
+                if seen.insert((
+                    normalize_input_path(&occ.path),
+                    occ.span.start,
+                    occ.span.end,
+                )) {
                     references.push(FileReference {
                         path: occ.path,
                         file: occ.file,
@@ -1089,26 +1093,7 @@ fn map_span_through_edits(
 }
 
 fn semicolon_insertion_offset(text: &str, file: FileId, diag_start: usize) -> usize {
-    let prefix_end = diag_start.min(text.len());
-    let Some(prefix) = text.get(..prefix_end) else {
-        return prefix_end;
-    };
-    let unit = SourceUnit::new(file, zil_base::ModuleId(0), "<semi>", prefix.to_owned());
-    let lexed = zil_syntax::lexer::lex(&unit);
-    for tok in lexed.tokens.iter().rev() {
-        if matches!(
-            tok.kind,
-            zil_syntax::token::TokenKind::Whitespace
-                | zil_syntax::token::TokenKind::Newline
-                | zil_syntax::token::TokenKind::LineComment
-                | zil_syntax::token::TokenKind::BlockComment
-                | zil_syntax::token::TokenKind::Eof
-        ) {
-            continue;
-        }
-        return tok.span.end;
-    }
-    prefix_end
+    zil_syntax::fix::semicolon_insertion_offset(text, file, diag_start)
 }
 
 #[allow(clippy::too_many_arguments)]

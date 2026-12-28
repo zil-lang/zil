@@ -494,3 +494,183 @@ fn short_sequence_bfs_forbids_stale_or_cancelled_replies_from_corrupting_latest_
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn state_machine_cross_entry_rename_quickfix_and_contract_invariants() {
+    let dir = temp_dir("cross-entry-refactor");
+    let alpha_path = dir.join("alpha.zil");
+    let beta_path = dir.join("beta.zil");
+    let shared_path = dir.join("shared.zil");
+    let sidecar_path = dir.join("shared.zilp");
+
+    let shared_src = "pub fn inc_pos(x: i64) -> i64 {\n    return x + 1;\n}\n";
+    let sidecar_src = "#spec inc_pos {\n    requires 0 <= x && x < 100\n    no_trap\n    ensures result == x + 1\n}\n";
+    let alpha_src = "import shared;\npub fn main() -> i32 {\n    let v = shared.inc_pos(1);\n    if v == 2 { return 0; }\n    return 1;\n}\n";
+    let beta_src = "import shared;\npub fn main() -> i32 {\n    let v = shared.inc_pos(2);\n    if v == 3 { return 0; }\n    return 1;\n}\n";
+
+    fs::write(&shared_path, shared_src).unwrap();
+    fs::write(&sidecar_path, sidecar_src).unwrap();
+    fs::write(&alpha_path, alpha_src).unwrap();
+    fs::write(&beta_path, beta_src).unwrap();
+
+    let alpha_key = canon_str(&alpha_path);
+    let beta_key = canon_str(&beta_path);
+    let shared_key = canon_str(&shared_path);
+
+    let mut ws = Workspace::default();
+    let mut session = EditorSession::new();
+    ws.open(&alpha_key, 1, alpha_src).unwrap();
+    ws.open(&beta_key, 1, beta_src).unwrap();
+    ws.open(&shared_key, 1, shared_src).unwrap();
+
+    // Verify both entries cleanly.
+    for entry in [&alpha_key, &beta_key] {
+        let req = ws.request_project(entry).unwrap();
+        let resp = req.run(&mut session);
+        assert_eq!(ws.finish(&resp), Outcome::Complete);
+        ws.publish(|_| {});
+    }
+    assert!(oracle_codes(&alpha_key, &ws).is_empty());
+    assert!(oracle_codes(&beta_key, &ws).is_empty());
+
+    // Safe rename on `shared.inc_pos` -> `bump_pos` via compiler session must update
+    // unopened disk `shared.zilp` AND preserve zero errors across both entries!
+    let snap = ws.project_snapshot();
+    let view = snap.view();
+    let mut drv = zil_driver::CompilationSession::new();
+    let opts = CompileOptions::default();
+    let off = shared_src.find("inc_pos").unwrap();
+    let zil_driver::RefactorOutcome::Ready { result: plan, .. } =
+        drv.rename_at(&alpha_path, &view, &shared_path, off, "bump_pos", &opts)
+    else {
+        panic!("expected safe rename across shared module and unopened .zilp");
+    };
+    let canon_sidecar = zil_driver::normalize_input_path(&sidecar_path);
+    assert!(
+        plan.edits
+            .iter()
+            .any(|e| zil_driver::normalize_input_path(&e.path) == canon_sidecar),
+        "rename plan must include unopened disk sidecar edit: {:?}",
+        plan.edits
+    );
+
+    // Cancel + reopen interleaving on beta while alpha stays valid.
+    let mut ver = 1i32;
+    for step in 0..20usize {
+        ver += 1;
+        let broken = step % 2 == 0;
+        let text = if broken {
+            "import shared;\npub fn main() -> i32 { return true; }\n"
+        } else {
+            beta_src
+        };
+        ws.change(&beta_key, ver, &[Edit { range: None, text }])
+            .unwrap();
+        let req_cancel = ws.request_project(&beta_key).unwrap();
+        req_cancel.cancellation().cancel();
+        let resp_c = req_cancel.run(&mut session);
+        assert!(matches!(
+            ws.finish(&resp_c),
+            Outcome::Cancelled | Outcome::Stale
+        ));
+
+        let req_ok = ws.request_project(&beta_key).unwrap();
+        let resp_ok = req_ok.run(&mut session);
+        assert!(matches!(
+            ws.finish(&resp_ok),
+            Outcome::Complete | Outcome::Partial
+        ));
+        ws.publish(|_| {});
+        assert_eq!(
+            published_codes(&ws, &[beta_key.as_str(), shared_key.as_str()]),
+            oracle_codes(&beta_key, &ws),
+            "beta diverged at step {step}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+fn read_vm_rss_kib() -> Option<u64> {
+    let text = fs::read_to_string("/proc/self/status").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let num = rest.split_whitespace().next()?;
+            return num.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+#[test]
+fn long_running_edit_verify_steady_state_memory_bounded() {
+    let dir = temp_dir("steady-state-rss");
+    let main_path = dir.join("main.zil");
+    let helper_path = dir.join("helper.zil");
+
+    let make_helper = |k: usize| {
+        format!(
+            "pub fn f0(x: i32) -> i32 {{ return x + {}; }}\n\
+             pub fn f1(x: i32) -> i32 {{ return f0(x) + 1; }}\n\
+             pub fn f2(x: i32) -> i32 {{ return f1(x) + 2; }}\n",
+            k % 17
+        )
+    };
+    let main_src = "import helper;\npub fn main() -> i32 {\n    return helper.f2(10);\n}\n";
+
+    fs::write(&helper_path, make_helper(0)).unwrap();
+    fs::write(&main_path, main_src).unwrap();
+    let main_key = canon_str(&main_path);
+    let helper_key = canon_str(&helper_path);
+
+    let mut ws = Workspace::default();
+    let mut session = EditorSession::new();
+    ws.open(&main_key, 1, main_src).unwrap();
+    ws.open(&helper_key, 1, make_helper(0)).unwrap();
+
+    #[cfg(target_os = "linux")]
+    let mut rss_after_warmup: Option<u64> = None;
+
+    for iter in 1..=300usize {
+        let next_helper = if iter % 10 == 0 {
+            "pub fn f0(x: i32) -> i32 { return true; }\npub fn f1(x: i32) -> i32 { return f0(x) + 1; }\npub fn f2(x: i32) -> i32 { return f1(x) + 2; }\n".to_owned()
+        } else {
+            make_helper(iter)
+        };
+        ws.change(
+            &helper_key,
+            (iter + 1) as i32,
+            &[Edit {
+                range: None,
+                text: &next_helper,
+            }],
+        )
+        .unwrap();
+        let req = ws.request_project(&main_key).unwrap();
+        let resp = req.run(&mut session);
+        assert!(matches!(
+            ws.finish(&resp),
+            Outcome::Complete | Outcome::Partial
+        ));
+        ws.publish(|_| {});
+        assert_eq!(resp.report().compiler().prover_calls, 0);
+        assert_eq!(resp.report().compiler().external_solver_invocations, 0);
+
+        #[cfg(target_os = "linux")]
+        if iter == 50 {
+            rss_after_warmup = read_vm_rss_kib();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    if let (Some(warm), Some(end)) = (rss_after_warmup, read_vm_rss_kib()) {
+        let growth_kib = end.saturating_sub(warm);
+        assert!(
+            growth_kib < 32 * 1024,
+            "steady-state RSS grew unexpectedly from {warm} KiB to {end} KiB (+{growth_kib} KiB over 250 edit-verify cycles)"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

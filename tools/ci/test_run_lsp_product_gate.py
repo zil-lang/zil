@@ -192,8 +192,8 @@ class LspProductGateValidationTests(unittest.TestCase):
         self.assertTrue(names["formal-prove"].allow_skip_on_non_linux)
         win_formal_tap = (
             "TAP version 13\n"
-            "# tests 3\n# suites 0\n# pass 2\n# fail 0\n"
-            "# cancelled 0\n# skipped 1\n# todo 0\n"
+            "# tests 5\n# suites 0\n# pass 3\n# fail 0\n"
+            "# cancelled 0\n# skipped 2\n# todo 0\n"
         )
         ok_win, _, err_win = gate.validate_suite_output(
             names["formal-prove"], 0, win_formal_tap, "", False

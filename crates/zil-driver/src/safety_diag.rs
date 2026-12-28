@@ -509,32 +509,30 @@ fn find_ast_function<'a>(
         .next()
         .unwrap_or(fn_name);
     // Strip monomorphization suffixes like `foo$inst0` or `foo<i32>`.
-    let base_name = short_name
-        .split(['<', '$'])
-        .next()
-        .unwrap_or(short_name);
+    let base_name = short_name.split(['<', '$']).next().unwrap_or(short_name);
 
     let mut fallback: Option<&'a zil_syntax::ast::Function> = None;
-    let mut inspect_fn = |f: &'a zil_syntax::ast::Function| -> Option<&'a zil_syntax::ast::Function> {
-        if let Some(fh) = file_hint
-            && f.span.file != fh
-        {
-            return None;
-        }
-        if let Some(ps) = primary_span
-            && f.span.file == ps.file
-            && f.span.start <= ps.start
-            && ps.end <= f.span.end
-        {
-            return Some(f);
-        }
-        if f.name == fn_name || f.name == short_name || f.name == base_name {
-            if fallback.is_none() {
+    let mut inspect_fn =
+        |f: &'a zil_syntax::ast::Function| -> Option<&'a zil_syntax::ast::Function> {
+            if let Some(fh) = file_hint
+                && f.span.file != fh
+            {
+                return None;
+            }
+            if let Some(ps) = primary_span
+                && f.span.file == ps.file
+                && f.span.start <= ps.start
+                && ps.end <= f.span.end
+            {
+                return Some(f);
+            }
+            if (f.name == fn_name || f.name == short_name || f.name == base_name)
+                && fallback.is_none()
+            {
                 fallback = Some(f);
             }
-        }
-        None
-    };
+            None
+        };
 
     for (_, ast_mod) in ast_modules {
         for item in &ast_mod.items {

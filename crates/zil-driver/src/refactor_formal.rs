@@ -9,13 +9,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use zil_base::{FileId, ModuleId, SourceUnit, Span};
+use zil_base::{FileId, SourceUnit, Span};
 use zil_syntax::ast::{
     self, Block, Expr, ExprKind, FormalItem, FormalStmt, Function, FunctionBody, Item, ItemKind,
     MetaItem, MetaStatement, Module, Stmt, StmtKind, TypeKind, TypeRef,
 };
-use zil_syntax::formal::{FormalDecl, meta_item_to_formal_item, parse_formal_item, parse_zilp_source};
-use zil_syntax::token::{Symbol, TokenKind};
+use zil_syntax::formal::{
+    FormalAtom as Tok, FormalAtomKind, FormalDecl, meta_item_to_formal_item, parse_formal_item,
+    parse_zilp_source, scan_formal_atoms as lex_non_trivia,
+};
 use zil_typeck::semantic_index::{ResolvedSymbolTarget, SymbolKind};
 
 use crate::input_view::{InputView, SourceOrigin, normalize_input_path};
@@ -28,40 +30,6 @@ pub(crate) struct FormalOccurrence {
     pub file: FileId,
     pub span: Span,
     pub is_sidecar: bool,
-}
-
-#[derive(Clone, Debug)]
-struct Tok<'a> {
-    kind: TokenKind,
-    span: Span,
-    text: &'a str,
-}
-
-fn lex_non_trivia<'a>(file_id: FileId, base_offset: usize, slice: &'a str) -> Vec<Tok<'a>> {
-    let unit = SourceUnit::new(file_id, ModuleId(0), "<formal>", slice.to_owned());
-    let lexed = zil_syntax::lexer::lex(&unit);
-    let mut out = Vec::with_capacity(lexed.tokens.len());
-    for t in lexed.tokens {
-        if matches!(
-            t.kind,
-            TokenKind::Whitespace
-                | TokenKind::Newline
-                | TokenKind::LineComment
-                | TokenKind::BlockComment
-                | TokenKind::Eof
-        ) {
-            continue;
-        }
-        let Some(text) = slice.get(t.span.start..t.span.end) else {
-            continue;
-        };
-        out.push(Tok {
-            kind: t.kind,
-            span: Span::new(file_id, base_offset + t.span.start, base_offset + t.span.end),
-            text,
-        });
-    }
-    out
 }
 
 fn is_external_linkage_attr(attr: &ast::Attribute) -> bool {
@@ -89,9 +57,7 @@ fn item_has_external_linkage_at(items: &[Item], name: &str, sel: Span) -> Option
             }
             ItemKind::Aggregate(a) => {
                 if a.name == name && item.attributes.iter().any(is_external_linkage_attr) {
-                    return Some(
-                        "symbol has an external-linkage attribute and cannot be renamed",
-                    );
+                    return Some("symbol has an external-linkage attribute and cannot be renamed");
                 }
                 if let Some(why) = item_has_external_linkage_at(&a.methods, name, sel) {
                     return Some(why);
@@ -99,16 +65,12 @@ fn item_has_external_linkage_at(items: &[Item], name: &str, sel: Span) -> Option
             }
             ItemKind::Enum(e) if e.name == name => {
                 if item.attributes.iter().any(is_external_linkage_attr) {
-                    return Some(
-                        "symbol has an external-linkage attribute and cannot be renamed",
-                    );
+                    return Some("symbol has an external-linkage attribute and cannot be renamed");
                 }
             }
             ItemKind::Trait(t) => {
                 if t.name == name && item.attributes.iter().any(is_external_linkage_attr) {
-                    return Some(
-                        "symbol has an external-linkage attribute and cannot be renamed",
-                    );
+                    return Some("symbol has an external-linkage attribute and cannot be renamed");
                 }
                 if let Some(why) = item_has_external_linkage_at(&t.members, name, sel) {
                     return Some(why);
@@ -121,17 +83,13 @@ fn item_has_external_linkage_at(items: &[Item], name: &str, sel: Span) -> Option
             }
             ItemKind::Const(c) if c.name == name => {
                 if item.attributes.iter().any(is_external_linkage_attr) {
-                    return Some(
-                        "symbol has an external-linkage attribute and cannot be renamed",
-                    );
+                    return Some("symbol has an external-linkage attribute and cannot be renamed");
                 }
             }
-            ItemKind::TypeAlias(ta) if ta.name == name => {
-                if item.attributes.iter().any(is_external_linkage_attr) {
-                    return Some(
-                        "symbol has an external-linkage attribute and cannot be renamed",
-                    );
-                }
+            ItemKind::TypeAlias(ta)
+                if ta.name == name && item.attributes.iter().any(is_external_linkage_attr) =>
+            {
+                return Some("symbol has an external-linkage attribute and cannot be renamed");
             }
             _ => {}
         }
@@ -330,9 +288,9 @@ impl<'a> ModuleContext<'a> {
             return false;
         };
         let norm_target = target_logical_path.replace('.', "/");
-        cands.iter().any(|c| {
-            c == target_logical_path || c.replace('.', "/") == norm_target
-        })
+        cands
+            .iter()
+            .any(|c| c == target_logical_path || c.replace('.', "/") == norm_target)
     }
 }
 
@@ -380,8 +338,7 @@ impl TargetInfo {
     fn matches_container(&self, logical_path: &str, container: &str) -> bool {
         let norm = logical_path.replace('.', "/");
         self.group_containers.iter().any(|(mp, c)| {
-            (mp == logical_path || mp.replace('.', "/") == norm)
-                && c.as_deref() == Some(container)
+            (mp == logical_path || mp.replace('.', "/") == norm) && c.as_deref() == Some(container)
         })
     }
 }
@@ -452,28 +409,28 @@ fn collect_formal_binders(toks: &[Tok<'_>]) -> BTreeSet<String> {
     let mut binders = BTreeSet::new();
     let mut i = 0usize;
     while i < toks.len() {
-        if toks[i].kind == TokenKind::Identifier {
+        if toks[i].kind == FormalAtomKind::Ident {
             match toks[i].text {
                 "forall" | "exists" => {
                     if let Some(next) = toks.get(i + 1)
-                        && next.kind == TokenKind::Identifier
+                        && next.kind == FormalAtomKind::Ident
                     {
                         binders.insert(next.text.to_owned());
                     }
                 }
                 "ghost" => {
                     if let Some(kw) = toks.get(i + 1)
-                        && kw.kind == TokenKind::Identifier
+                        && kw.kind == FormalAtomKind::Ident
                         && matches!(kw.text, "let" | "var")
                         && let Some(name) = toks.get(i + 2)
-                        && name.kind == TokenKind::Identifier
+                        && name.kind == FormalAtomKind::Ident
                     {
                         binders.insert(name.text.to_owned());
                     }
                 }
                 "have" => {
                     if let Some(name) = toks.get(i + 1)
-                        && name.kind == TokenKind::Identifier
+                        && name.kind == FormalAtomKind::Ident
                     {
                         binders.insert(name.text.to_owned());
                     }
@@ -482,28 +439,28 @@ fn collect_formal_binders(toks: &[Tok<'_>]) -> BTreeSet<String> {
                     // Collect header parameter names `(p1: T1, p2: T2)`.
                     let mut j = i + 1;
                     while j < toks.len()
-                        && toks[j].kind != TokenKind::Symbol(Symbol::LParen)
-                        && toks[j].kind != TokenKind::Symbol(Symbol::LBrace)
+                        && toks[j].kind != FormalAtomKind::LParen
+                        && toks[j].kind != FormalAtomKind::LBrace
                     {
                         j += 1;
                     }
-                    if j < toks.len() && toks[j].kind == TokenKind::Symbol(Symbol::LParen) {
+                    if j < toks.len() && toks[j].kind == FormalAtomKind::LParen {
                         let mut depth = 0usize;
                         j += 1;
                         while j < toks.len() {
                             match toks[j].kind {
-                                TokenKind::Symbol(Symbol::LParen) => depth += 1,
-                                TokenKind::Symbol(Symbol::RParen) => {
+                                FormalAtomKind::LParen => depth += 1,
+                                FormalAtomKind::RParen => {
                                     if depth == 0 {
                                         break;
                                     }
                                     depth -= 1;
                                 }
-                                TokenKind::Identifier
+                                FormalAtomKind::Ident
                                     if depth == 0
                                         && toks
                                             .get(j + 1)
-                                            .is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::Colon)) =>
+                                            .is_some_and(|t| t.kind == FormalAtomKind::Colon) =>
                                 {
                                     binders.insert(toks[j].text.to_owned());
                                 }
@@ -517,13 +474,13 @@ fn collect_formal_binders(toks: &[Tok<'_>]) -> BTreeSet<String> {
             }
         }
         // Lambda parameter list `(x, y) => ...` or `|x, y| ...`
-        if toks[i].kind == TokenKind::Symbol(Symbol::FatArrow) && i > 0 {
-            if toks[i - 1].kind == TokenKind::Identifier {
+        if toks[i].kind == FormalAtomKind::FatArrow && i > 0 {
+            if toks[i - 1].kind == FormalAtomKind::Ident {
                 binders.insert(toks[i - 1].text.to_owned());
-            } else if toks[i - 1].kind == TokenKind::Symbol(Symbol::RParen) {
+            } else if toks[i - 1].kind == FormalAtomKind::RParen {
                 let mut j = i - 1;
-                while j > 0 && toks[j].kind != TokenKind::Symbol(Symbol::LParen) {
-                    if toks[j].kind == TokenKind::Identifier {
+                while j > 0 && toks[j].kind != FormalAtomKind::LParen {
+                    if toks[j].kind == FormalAtomKind::Ident {
                         binders.insert(toks[j].text.to_owned());
                     }
                     j -= 1;
@@ -591,7 +548,10 @@ fn match_dotted_path(
                 if same_mod
                     && matches!(
                         target.kind,
-                        SymbolKind::Struct | SymbolKind::Enum | SymbolKind::Trait | SymbolKind::TypeAlias
+                        SymbolKind::Struct
+                            | SymbolKind::Enum
+                            | SymbolKind::Trait
+                            | SymbolKind::TypeAlias
                     )
                     && s0.text == target.old_name
                 {
@@ -626,27 +586,25 @@ fn match_dotted_path(
                 }
             }
         }
-        [s0, s1, s2] => {
-            if mod_ctx.alias_targets_module(s0.text, &target.decl_module_path) {
-                if target.kind == SymbolKind::Import
-                    && target.matches_module(mod_ctx.logical_path)
-                    && s0.text == target.old_name
-                {
-                    out.push(s0.span);
-                }
-                if matches!(
-                    target.kind,
-                    SymbolKind::Struct | SymbolKind::Enum | SymbolKind::Trait | SymbolKind::TypeAlias
-                ) && s1.text == target.old_name
-                {
-                    out.push(s1.span);
-                }
-                if target.kind == SymbolKind::Method
-                    && s2.text == target.old_name
-                    && target.matches_container(&target.decl_module_path, s1.text)
-                {
-                    out.push(s2.span);
-                }
+        [s0, s1, s2] if mod_ctx.alias_targets_module(s0.text, &target.decl_module_path) => {
+            if target.kind == SymbolKind::Import
+                && target.matches_module(mod_ctx.logical_path)
+                && s0.text == target.old_name
+            {
+                out.push(s0.span);
+            }
+            if matches!(
+                target.kind,
+                SymbolKind::Struct | SymbolKind::Enum | SymbolKind::Trait | SymbolKind::TypeAlias
+            ) && s1.text == target.old_name
+            {
+                out.push(s1.span);
+            }
+            if target.kind == SymbolKind::Method
+                && s2.text == target.old_name
+                && target.matches_container(&target.decl_module_path, s1.text)
+            {
+                out.push(s2.span);
             }
         }
         _ => {}
@@ -702,21 +660,27 @@ fn scan_formal_item(
     );
     if is_targeted_decl {
         let mut idx = 0usize;
-        if toks.get(idx).is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::Hash)) {
+        if toks
+            .get(idx)
+            .is_some_and(|t| t.kind == FormalAtomKind::Hash)
+        {
             idx += 1;
         }
-        if toks.get(idx).is_some_and(|t| t.kind == TokenKind::Identifier) {
+        if toks
+            .get(idx)
+            .is_some_and(|t| t.kind == FormalAtomKind::Ident)
+        {
             idx += 1; // directive keyword: spec / inv / proof
         }
         if toks
             .get(idx)
-            .is_some_and(|t| t.kind == TokenKind::Identifier && t.text == "assume")
+            .is_some_and(|t| t.kind == FormalAtomKind::Ident && t.text == "assume")
         {
             idx += 1;
         }
         let mut target_segs: Vec<&Tok<'_>> = Vec::new();
-        while idx < toks.len() && toks[idx].kind != TokenKind::Symbol(Symbol::LBrace) {
-            if toks[idx].kind == TokenKind::Identifier {
+        while idx < toks.len() && toks[idx].kind != FormalAtomKind::LBrace {
+            if toks[idx].kind == FormalAtomKind::Ident {
                 target_segs.push(&toks[idx]);
             }
             idx += 1;
@@ -736,7 +700,8 @@ fn scan_formal_item(
                 FormalDecl::Spec(_) | FormalDecl::Proof(_) => match target_segs.as_slice() {
                     [s0] => {
                         if let Some(enc) = enclosing_type {
-                            if let Some(f) = mod_ctx.methods.get(&(enc.to_owned(), s0.text.to_owned()))
+                            if let Some(f) =
+                                mod_ctx.methods.get(&(enc.to_owned(), s0.text.to_owned()))
                             {
                                 spec_fn = Some((f, Some(enc)));
                             }
@@ -744,13 +709,16 @@ fn scan_formal_item(
                             spec_fn = Some((f, None));
                         } else if let Some(cs) = mod_ctx.method_containers.get(s0.text)
                             && cs.len() == 1
-                            && let Some(f) = mod_ctx.methods.get(&(cs[0].clone(), s0.text.to_owned()))
+                            && let Some(f) =
+                                mod_ctx.methods.get(&(cs[0].clone(), s0.text.to_owned()))
                         {
                             spec_fn = Some((f, Some(cs[0].as_str())));
                         }
                     }
                     [s0, s1] => {
-                        if let Some(f) = mod_ctx.methods.get(&(s0.text.to_owned(), s1.text.to_owned()))
+                        if let Some(f) = mod_ctx
+                            .methods
+                            .get(&(s0.text.to_owned(), s1.text.to_owned()))
                         {
                             spec_fn = Some((f, Some(s0.text)));
                         }
@@ -796,7 +764,9 @@ fn scan_formal_item(
     if let Some(ref ty_name) = inv_type {
         var_types.insert("self".to_owned(), ty_name.clone());
     } else if let Some(enc) = enclosing_type {
-        var_types.entry("self".to_owned()).or_insert_with(|| enc.to_owned());
+        var_types
+            .entry("self".to_owned())
+            .or_insert_with(|| enc.to_owned());
     }
 
     // Collect formal binders to prevent renaming shadowed variables.
@@ -809,20 +779,19 @@ fn scan_formal_item(
         let tok = &toks[i];
 
         // `after [body|cleanup|all] <dotted_path> (`
-        if tok.kind == TokenKind::Identifier && tok.text == "after" {
+        if tok.kind == FormalAtomKind::Ident && tok.text == "after" {
             let mut j = i + 1;
-            if toks
-                .get(j)
-                .is_some_and(|t| t.kind == TokenKind::Identifier && matches!(t.text, "body" | "cleanup" | "all"))
-            {
+            if toks.get(j).is_some_and(|t| {
+                t.kind == FormalAtomKind::Ident && matches!(t.text, "body" | "cleanup" | "all")
+            }) {
                 j += 1;
             }
             let mut segs: Vec<&Tok<'_>> = Vec::new();
             while j < toks.len() {
-                if toks[j].kind == TokenKind::Identifier {
+                if toks[j].kind == FormalAtomKind::Ident {
                     segs.push(&toks[j]);
                     j += 1;
-                    if toks.get(j).is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::Dot)) {
+                    if toks.get(j).is_some_and(|t| t.kind == FormalAtomKind::Dot) {
                         j += 1;
                         continue;
                     }
@@ -844,14 +813,14 @@ fn scan_formal_item(
         }
 
         // `satisfies <dotted_path> :`
-        if tok.kind == TokenKind::Identifier && tok.text == "satisfies" {
+        if tok.kind == FormalAtomKind::Ident && tok.text == "satisfies" {
             let mut j = i + 1;
             let mut segs: Vec<&Tok<'_>> = Vec::new();
             while j < toks.len() {
-                if toks[j].kind == TokenKind::Identifier {
+                if toks[j].kind == FormalAtomKind::Ident {
                     segs.push(&toks[j]);
                     j += 1;
-                    if toks.get(j).is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::Dot)) {
+                    if toks.get(j).is_some_and(|t| t.kind == FormalAtomKind::Dot) {
                         j += 1;
                         continue;
                     }
@@ -872,29 +841,25 @@ fn scan_formal_item(
             }
         }
 
-        if tok.kind != TokenKind::Identifier || tok.text != target.old_name {
+        if tok.kind != FormalAtomKind::Ident || tok.text != target.old_name {
             i += 1;
             continue;
         }
 
         let prev = i.checked_sub(1).and_then(|k| toks.get(k));
         let next = toks.get(i + 1);
-        let prev_is_dot = prev.is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::Dot));
-        let next_is_lparen = next.is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::LParen));
-        let next_is_colon = next.is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::Colon));
-        let prev_is_type_intro = prev.is_some_and(|t| {
-            matches!(
-                t.kind,
-                TokenKind::Symbol(Symbol::Colon | Symbol::Arrow)
-            )
-        });
+        let prev_is_dot = prev.is_some_and(|t| t.kind == FormalAtomKind::Dot);
+        let next_is_lparen = next.is_some_and(|t| t.kind == FormalAtomKind::LParen);
+        let next_is_colon = next.is_some_and(|t| t.kind == FormalAtomKind::Colon);
+        let prev_is_type_intro =
+            prev.is_some_and(|t| matches!(t.kind, FormalAtomKind::Colon | FormalAtomKind::Arrow));
 
         match target.kind {
             SymbolKind::Function => {
                 if next_is_lparen && !is_formal_clause_or_builtin(tok.text) {
                     if prev_is_dot {
                         if let Some(qual) = i.checked_sub(2).and_then(|k| toks.get(k))
-                            && qual.kind == TokenKind::Identifier
+                            && qual.kind == FormalAtomKind::Ident
                             && mod_ctx.alias_targets_module(qual.text, &target.decl_module_path)
                         {
                             matched_spans.push(tok.span);
@@ -911,7 +876,7 @@ fn scan_formal_item(
                 if next_is_lparen && !is_formal_clause_or_builtin(tok.text) {
                     if prev_is_dot {
                         if let Some(recv) = i.checked_sub(2).and_then(|k| toks.get(k))
-                            && recv.kind == TokenKind::Identifier
+                            && recv.kind == FormalAtomKind::Ident
                         {
                             if mod_ctx.declared_types.contains(recv.text) {
                                 if target.matches_container(mod_ctx.logical_path, recv.text) {
@@ -948,7 +913,7 @@ fn scan_formal_item(
                 if !next_is_lparen {
                     if prev_is_dot {
                         if let Some(base) = i.checked_sub(2).and_then(|k| toks.get(k))
-                            && base.kind == TokenKind::Identifier
+                            && base.kind == FormalAtomKind::Ident
                         {
                             if let Some(base_ty) = var_types.get(base.text) {
                                 if target.matches_container(mod_ctx.logical_path, base_ty) {
@@ -993,19 +958,18 @@ fn scan_formal_item(
                     matched_spans.push(tok.span);
                 } else if prev_is_dot
                     && let Some(qual) = i.checked_sub(2).and_then(|k| toks.get(k))
-                    && qual.kind == TokenKind::Identifier
+                    && qual.kind == FormalAtomKind::Ident
                     && mod_ctx.alias_targets_module(qual.text, &target.decl_module_path)
                 {
                     matched_spans.push(tok.span);
                 }
             }
-            SymbolKind::Import => {
+            SymbolKind::Import
                 if target.matches_module(mod_ctx.logical_path)
                     && !prev_is_dot
-                    && next.is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::Dot))
-                {
-                    matched_spans.push(tok.span);
-                }
+                    && next.is_some_and(|t| t.kind == FormalAtomKind::Dot) =>
+            {
+                matched_spans.push(tok.span);
             }
             _ => {}
         }
@@ -1137,16 +1101,16 @@ fn scan_fn_body_formal_stmts(
         let toks = lex_non_trivia(file_id, fs.span.start, slice);
         let binders = collect_formal_binders(&toks);
         for (i, tok) in toks.iter().enumerate() {
-            if tok.kind != TokenKind::Identifier || tok.text != target.old_name {
+            if tok.kind != FormalAtomKind::Ident || tok.text != target.old_name {
                 continue;
             }
             let prev_is_dot = i
                 .checked_sub(1)
                 .and_then(|k| toks.get(k))
-                .is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::Dot));
+                .is_some_and(|t| t.kind == FormalAtomKind::Dot);
             let next_is_lparen = toks
                 .get(i + 1)
-                .is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::LParen));
+                .is_some_and(|t| t.kind == FormalAtomKind::LParen);
             if fn_owns_target && !prev_is_dot && !binders.contains(tok.text) {
                 out.push(FormalOccurrence {
                     path: file_path.to_path_buf(),
@@ -1157,7 +1121,7 @@ fn scan_fn_body_formal_stmts(
             } else if target.kind == SymbolKind::Function && next_is_lparen {
                 if prev_is_dot {
                     if let Some(qual) = i.checked_sub(2).and_then(|k| toks.get(k))
-                        && qual.kind == TokenKind::Identifier
+                        && qual.kind == FormalAtomKind::Ident
                         && mod_ctx.alias_targets_module(qual.text, &target.decl_module_path)
                     {
                         out.push(FormalOccurrence {
@@ -1167,8 +1131,7 @@ fn scan_fn_body_formal_stmts(
                             is_sidecar: false,
                         });
                     }
-                } else if target.matches_module(mod_ctx.logical_path)
-                    && !binders.contains(tok.text)
+                } else if target.matches_module(mod_ctx.logical_path) && !binders.contains(tok.text)
                 {
                     out.push(FormalOccurrence {
                         path: file_path.to_path_buf(),
@@ -1665,23 +1628,24 @@ pub(crate) fn verify_patched_formal_contracts(
         }
 
         // Verify companion `.zilp` sidecar if present.
-        let mut sidecar_items: Vec<FormalItem> = Vec::new();
-        if has_sidecar {
-            let sidecar_src = overlay
-                .read_file(&sidecar_path, max_source_bytes)
-                .map_err(|err| {
-                    RenameRejectReason::PostEditVerificationFailed(format!(
-                        "cannot read patched `{}`: {err:?}",
-                        sidecar_path.display()
-                    ))
-                })?;
+        #[allow(unused_variables)]
+        let sidecar_items: Vec<FormalItem> = if has_sidecar {
+            let sidecar_src =
+                overlay
+                    .read_file(&sidecar_path, max_source_bytes)
+                    .map_err(|err| {
+                        RenameRejectReason::PostEditVerificationFailed(format!(
+                            "cannot read patched `{}`: {err:?}",
+                            sidecar_path.display()
+                        ))
+                    })?;
             let sidecar_unit = SourceUnit::new(
                 FileId(0),
                 src.module_id,
                 sidecar_path.display().to_string(),
                 sidecar_src.text.as_ref().to_owned(),
             );
-            sidecar_items = parse_zilp_source(&sidecar_unit).map_err(|diags| {
+            let parsed_sidecar = parse_zilp_source(&sidecar_unit).map_err(|diags| {
                 let msg = diags
                     .first()
                     .map(|d| d.message.clone())
@@ -1691,7 +1655,7 @@ pub(crate) fn verify_patched_formal_contracts(
                     sidecar_path.display()
                 ))
             })?;
-            for fi in &sidecar_items {
+            for fi in &parsed_sidecar {
                 match parse_formal_item(fi) {
                     Ok(FormalDecl::Spec(sp)) => {
                         verify_target_declared(&mod_ctx, &all_declared, &sp.target, &sidecar_path)?;
@@ -1712,7 +1676,10 @@ pub(crate) fn verify_patched_formal_contracts(
                     }
                 }
             }
-        }
+            parsed_sidecar
+        } else {
+            Vec::new()
+        };
 
         #[cfg(feature = "formal")]
         {
@@ -1721,9 +1688,12 @@ pub(crate) fn verify_patched_formal_contracts(
             } else {
                 src.logical_path.as_str()
             };
-            if let Err(errs) =
-                zil_prove::lower_spec_module_with_source(mod_label, ast_mod, &src.text, &sidecar_items)
-            {
+            if let Err(errs) = zil_prove::lower_spec_module_with_source(
+                mod_label,
+                ast_mod,
+                &src.text,
+                &sidecar_items,
+            ) {
                 let msg = errs
                     .first()
                     .map(|e| e.message.clone())
