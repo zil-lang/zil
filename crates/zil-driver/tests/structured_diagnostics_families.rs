@@ -341,3 +341,156 @@ pub fn main() -> i32 {
         .expect("refs in healthy fn");
     assert_eq!(refs.references.len(), 2);
 }
+
+#[test]
+fn domain_contract_points_to_real_with_clause_and_suspension_checks_cfg_reachability() {
+    let opts = CompileOptions::default();
+
+    // 1. Domain contract violation in a function declaring `with @D^`:
+    //    Contract related span MUST point at the actual `with @D^` contract, NEVER at `let n: i32 = 9;`.
+    let domain_src = concat!(
+        "struct Cell { v: i32 }\n",
+        "fn bad_write<@D>(c: Cell@D) -> i32 with @D^ {\n",
+        "    let n: i32 = 9;\n",
+        "    c.*.v = n;\n",
+        "    return c.*.v;\n",
+        "}\n",
+        "pub fn main() -> i32 {\n",
+        "    var out: i32 = 0;\n",
+        "    d: {\n",
+        "        let c = Cell { v: 1 }@d;\n",
+        "        out = bad_write(c);\n",
+        "    }\n",
+        "    return out;\n",
+        "}\n",
+    );
+    let unit_dom = SourceUnit::new(FileId(0), ModuleId(0), "domain_contract.zil", domain_src.to_owned());
+    let rep_dom = compile_source(&unit_dom, &opts);
+    assert_eq!(rep_dom.status, ResultCategory::SafeReject);
+    let dom_diag = rep_dom
+        .diagnostics
+        .iter()
+        .find(|d| d.notes.iter().any(|n| n == "rule: domain-contract"))
+        .unwrap_or_else(|| panic!("expected domain-contract diagnostic: {:?}", rep_dom.diagnostics));
+    let contract_rel = dom_diag
+        .related
+        .iter()
+        .find(|r| r.role == DiagnosticRole::Contract)
+        .unwrap_or_else(|| panic!("expected Contract related location: {:?}", dom_diag.related));
+    let contract_span = contract_rel.span.expect("Contract related location must carry AST span");
+    let contract_slice = &domain_src[contract_span.start..contract_span.end];
+    assert!(
+        contract_slice.contains("@D^"),
+        "Contract related span must point to `with @D^`, got `{contract_slice}`"
+    );
+    assert!(
+        !contract_slice.contains("let n"),
+        "Contract related span must NEVER point to first body statement `let n`: `{contract_slice}`"
+    );
+
+    // 2. Domain contract violation on an `impl` method declaring `with @D^`:
+    //    Contract related span MUST point to the method's `with @D^`, not the method body!
+    let method_contract_src = concat!(
+        "struct Cell { v: i32 }\n",
+        "impl Cell {\n",
+        "    fn bad_method<@D>(c: Cell@D) -> i32 with @D^ {\n",
+        "        let n: i32 = 1;\n",
+        "        c.*.v = n;\n",
+        "        return c.*.v;\n",
+        "    }\n",
+        "}\n",
+        "pub fn main() -> i32 {\n",
+        "    var out: i32 = 0;\n",
+        "    d: {\n",
+        "        let c = Cell { v: 1 }@d;\n",
+        "        out = Cell.bad_method(c);\n",
+        "    }\n",
+        "    return out;\n",
+        "}\n",
+    );
+    let unit_mc = SourceUnit::new(FileId(0), ModuleId(0), "method_contract.zil", method_contract_src.to_owned());
+    let rep_mc = compile_source(&unit_mc, &opts);
+    assert_eq!(rep_mc.status, ResultCategory::SafeReject);
+    let mc_diag = rep_mc
+        .diagnostics
+        .iter()
+        .find(|d| d.notes.iter().any(|n| n == "rule: domain-contract"))
+        .unwrap_or_else(|| panic!("expected domain-contract diagnostic on method: {:?}", rep_mc.diagnostics));
+    let mc_rel = mc_diag
+        .related
+        .iter()
+        .find(|r| r.role == DiagnosticRole::Contract)
+        .unwrap_or_else(|| panic!("expected Contract related location: {:?}", mc_diag.related));
+    let mc_span = mc_rel.span.expect("expected method Contract span");
+    let mc_slice = &method_contract_src[mc_span.start..mc_span.end];
+    assert!(
+        mc_slice.contains("@D^") && !mc_slice.contains("let n"),
+        "method Contract related span must point to `with @D^`, got `{mc_slice}`"
+    );
+
+    // 3. Borrow conflict with `yield_now()` ONLY inside an early-return branch:
+    //    `yield_now()` CANNOT reach `x = 2;` -> MUST emit ZERO `SuspensionPoint`!
+    let early_yield_src = concat!(
+        "pub fn check_early(flag: bool) -> i32 {\n",
+        "    var x: i32 = 1;\n",
+        "    let r = x^;\n",
+        "    if flag {\n",
+        "        yield_now();\n",
+        "        return 0;\n",
+        "    }\n",
+        "    x = 2;\n",
+        "    return r.*;\n",
+        "}\n",
+        "pub fn main() -> i32 { return check_early(false); }\n",
+    );
+    let unit_ey = SourceUnit::new(FileId(0), ModuleId(0), "early_yield.zil", early_yield_src.to_owned());
+    let rep_ey = compile_source(&unit_ey, &opts);
+    assert_eq!(rep_ey.status, ResultCategory::SafeReject);
+    let ey_diag = rep_ey
+        .diagnostics
+        .iter()
+        .find(|d| d.notes.iter().any(|n| n == "rule: borrow-conflict"))
+        .unwrap_or_else(|| panic!("expected borrow-conflict diagnostic: {:?}", rep_ey.diagnostics));
+    assert!(
+        ey_diag
+            .related
+            .iter()
+            .all(|r| r.role != DiagnosticRole::SuspensionPoint),
+        "early-return branch yield_now() cannot reach conflict and must NOT emit SuspensionPoint: {:?}",
+        ey_diag.related
+    );
+
+    // 4. Positive control: borrow conflict with `yield_now()` ACTUALLY on the path from borrow -> conflict:
+    //    MUST emit `SuspensionPoint` pointing at `yield_now()`!
+    let real_yield_src = concat!(
+        "pub fn check_real() -> i32 {\n",
+        "    var x: i32 = 1;\n",
+        "    let r = x^;\n",
+        "    yield_now();\n",
+        "    x = 2;\n",
+        "    return r.*;\n",
+        "}\n",
+        "pub fn main() -> i32 { return check_real(); }\n",
+    );
+    let unit_ry = SourceUnit::new(FileId(0), ModuleId(0), "real_yield.zil", real_yield_src.to_owned());
+    let rep_ry = compile_source(&unit_ry, &opts);
+    assert_eq!(rep_ry.status, ResultCategory::SafeReject);
+    let ry_diag = rep_ry
+        .diagnostics
+        .iter()
+        .find(|d| d.notes.iter().any(|n| n == "rule: borrow-conflict"))
+        .unwrap_or_else(|| panic!("expected borrow-conflict diagnostic: {:?}", rep_ry.diagnostics));
+    let susp = ry_diag
+        .related
+        .iter()
+        .find(|r| r.role == DiagnosticRole::SuspensionPoint)
+        .unwrap_or_else(|| panic!("expected SuspensionPoint on real borrow->yield->conflict path: {:?}", ry_diag.related));
+    let susp_sp = susp.span.expect("expected span on real SuspensionPoint");
+    let susp_slice = &real_yield_src[susp_sp.start..susp_sp.end];
+    assert!(
+        susp_slice.contains("yield_now"),
+        "SuspensionPoint span must point at yield_now, got `{susp_slice}`"
+    );
+}
+
+

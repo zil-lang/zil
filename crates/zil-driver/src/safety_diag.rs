@@ -26,6 +26,7 @@ pub(crate) fn format_solve_errors(
     errors: &[SolveError],
     module: &Module,
     source_map: &SourceMap,
+    ast_modules: &[(&str, &zil_syntax::ast::Module)],
 ) -> (ResultCategory, Vec<Diagnostic>) {
     if errors.iter().any(|e| matches!(e, SolveError::Cancelled)) {
         let (category, diag) = crate::classify_solve_errors(errors);
@@ -48,7 +49,7 @@ pub(crate) fn format_solve_errors(
             SolveError::Violation {
                 function,
                 violation,
-            } => format_violation(*function, violation, module, source_map),
+            } => format_violation(*function, violation, module, source_map, ast_modules),
             SolveError::ResourceLimit { function } => {
                 format_resource_limit(*function, module, source_map)
             }
@@ -89,6 +90,7 @@ pub(crate) fn format_violation(
     violation: &Violation,
     module: &Module,
     source_map: &SourceMap,
+    ast_modules: &[(&str, &zil_syntax::ast::Module)],
 ) -> Diagnostic {
     let func = module.functions.get(function.index());
     let fn_name = func
@@ -97,7 +99,7 @@ pub(crate) fn format_violation(
     let fmap = source_map.functions.iter().find(|m| m.function == function);
     let primary_span = fmap.and_then(|m| lookup_span(m, violation.at));
     let primary_ir = ir_location(function, violation.at);
-    let fn_entry_span = fmap.and_then(|m| m.spans.first().map(|(_, s)| *s));
+    let ast_fn = find_ast_function(fn_name, primary_span, fmap, ast_modules);
 
     let mut extra_notes: Vec<String> = Vec::new();
     let (rule, message, mut related, origin_note) = match &violation.kind {
@@ -280,7 +282,7 @@ pub(crate) fn format_violation(
         }
         ViolationKind::RegionEscape { region } => {
             let mut rels = Vec::new();
-            if let Some(sp) = fn_entry_span {
+            if let Some(sp) = ast_fn.and_then(|f| f.return_type.as_ref().map(|t| t.span)) {
                 rels.push(DiagnosticRelatedLocation {
                     role: DiagnosticRole::Contract,
                     span: Some(sp),
@@ -307,7 +309,7 @@ pub(crate) fn format_violation(
             let place_str = format_place(place, func.map(|f| &f.body), &module.tys);
             let mut rels = Vec::new();
             if let Some(f) = func
-                && let Some(init_loc) = find_first_init(&f.body, place)
+                && let Some(init_loc) = find_reaching_init(&f.body, violation.at, place)
             {
                 rels.push(DiagnosticRelatedLocation {
                     role: DiagnosticRole::DefinedHere,
@@ -333,7 +335,7 @@ pub(crate) fn format_violation(
             let place_str = format_place(place, func.map(|f| &f.body), &module.tys);
             let mut rels = Vec::new();
             if let Some(f) = func
-                && let Some(init_loc) = find_first_init(&f.body, place)
+                && let Some(init_loc) = find_reaching_init(&f.body, violation.at, place)
             {
                 rels.push(DiagnosticRelatedLocation {
                     role: DiagnosticRole::DefinedHere,
@@ -402,8 +404,9 @@ pub(crate) fn format_violation(
         }
         ViolationKind::Constraint(ConstraintError::Operator { reason }) => {
             let mut rels = Vec::new();
+            let contract_span = ast_fn.and_then(|f| f.with_contract.as_ref().map(|c| c.span));
             let rule = if reason.contains("with @") || reason.contains("scope contract") {
-                if let Some(sp) = fn_entry_span {
+                if let Some(sp) = contract_span {
                     rels.push(DiagnosticRelatedLocation {
                         role: DiagnosticRole::Contract,
                         span: Some(sp),
@@ -417,7 +420,7 @@ pub(crate) fn format_violation(
                 );
                 "domain-contract"
             } else if reason.contains("with self") {
-                if let Some(sp) = fn_entry_span {
+                if let Some(sp) = contract_span {
                     rels.push(DiagnosticRelatedLocation {
                         role: DiagnosticRole::Contract,
                         span: Some(sp),
@@ -432,13 +435,14 @@ pub(crate) fn format_violation(
                 || reason.contains("sync")
             {
                 if let Some(f) = func
-                    && let Some(susp_loc) = find_first_suspension(&f.body)
+                    && let Some(susp_loc) = find_reaching_suspension(&f.body, violation.at)
+                    && let Some(susp_span) = fmap.and_then(|m| lookup_span(m, susp_loc))
                 {
                     rels.push(DiagnosticRelatedLocation {
                         role: DiagnosticRole::SuspensionPoint,
-                        span: fmap.and_then(|m| lookup_span(m, susp_loc)),
+                        span: Some(susp_span),
                         ir: Some(ir_location(function, susp_loc)),
-                        message: "async suspension point in function body".to_string(),
+                        message: "async suspension point on path to violation".to_string(),
                     });
                 }
                 extra_notes.push(
@@ -486,6 +490,94 @@ pub(crate) fn format_violation(
     diag
 }
 
+fn find_ast_function<'a>(
+    fn_name: &str,
+    primary_span: Option<Span>,
+    fmap: Option<&FunctionSourceMap>,
+    ast_modules: &[(&str, &'a zil_syntax::ast::Module)],
+) -> Option<&'a zil_syntax::ast::Function> {
+    use zil_syntax::ast::ItemKind;
+
+    let file_hint = primary_span
+        .map(|s| s.file)
+        .or_else(|| fmap.and_then(|m| m.spans.first().map(|(_, s)| s.file)));
+    let short_name = fn_name
+        .rsplit("::")
+        .next()
+        .unwrap_or(fn_name)
+        .rsplit('.')
+        .next()
+        .unwrap_or(fn_name);
+    // Strip monomorphization suffixes like `foo$inst0` or `foo<i32>`.
+    let base_name = short_name
+        .split(['<', '$'])
+        .next()
+        .unwrap_or(short_name);
+
+    let mut fallback: Option<&'a zil_syntax::ast::Function> = None;
+    let mut inspect_fn = |f: &'a zil_syntax::ast::Function| -> Option<&'a zil_syntax::ast::Function> {
+        if let Some(fh) = file_hint
+            && f.span.file != fh
+        {
+            return None;
+        }
+        if let Some(ps) = primary_span
+            && f.span.file == ps.file
+            && f.span.start <= ps.start
+            && ps.end <= f.span.end
+        {
+            return Some(f);
+        }
+        if f.name == fn_name || f.name == short_name || f.name == base_name {
+            if fallback.is_none() {
+                fallback = Some(f);
+            }
+        }
+        None
+    };
+
+    for (_, ast_mod) in ast_modules {
+        for item in &ast_mod.items {
+            match &item.kind {
+                ItemKind::Function(f) => {
+                    if let Some(hit) = inspect_fn(f) {
+                        return Some(hit);
+                    }
+                }
+                ItemKind::Aggregate(a) => {
+                    for m in &a.methods {
+                        if let ItemKind::Function(f) = &m.kind
+                            && let Some(hit) = inspect_fn(f)
+                        {
+                            return Some(hit);
+                        }
+                    }
+                }
+                ItemKind::Impl(imp) => {
+                    for m in &imp.members {
+                        if let ItemKind::Function(f) = &m.kind
+                            && let Some(hit) = inspect_fn(f)
+                        {
+                            return Some(hit);
+                        }
+                    }
+                }
+                ItemKind::Trait(t) => {
+                    for m in &t.members {
+                        if let ItemKind::Function(f) = &m.kind
+                            && let Some(hit) = inspect_fn(f)
+                        {
+                            return Some(hit);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    fallback
+}
+
 fn ir_location(function: FnId, at: OpLocation) -> DiagnosticIrLocation {
     DiagnosticIrLocation {
         function: function.0,
@@ -498,66 +590,119 @@ fn lookup_span(fmap: &FunctionSourceMap, at: OpLocation) -> Option<Span> {
     if let Some((_, span)) = fmap.spans.iter().find(|(loc, _)| *loc == at) {
         return Some(*span);
     }
-    // If terminator span is missing, fall back to last instruction in the same block.
+    // If terminator span is missing, fall back ONLY to the last instruction in the
+    // exact same basic block — never to an unrelated span in another block.
     if at.instruction.is_none() {
         return fmap
             .spans
             .iter()
             .rev()
             .find(|(loc, _)| loc.block == at.block)
-            .map(|(_, span)| *span)
-            .or_else(|| fmap.spans.first().map(|(_, span)| *span));
+            .map(|(_, span)| *span);
     }
     None
 }
 
-fn find_first_suspension(body: &Body) -> Option<OpLocation> {
+fn compute_reverse_reachable(body: &Body, target: BlockId) -> BTreeSet<BlockId> {
+    let mut preds: BTreeMap<BlockId, Vec<BlockId>> = BTreeMap::new();
     for (bi, blk) in body.blocks.iter().enumerate() {
-        if matches!(
+        let src = BlockId(bi as u32);
+        for (_, succ) in blk.terminator.edges() {
+            preds.entry(succ).or_default().push(src);
+        }
+    }
+    let mut can_reach = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    can_reach.insert(target);
+    queue.push_back(target);
+    while let Some(b) = queue.pop_front() {
+        if let Some(ps) = preds.get(&b) {
+            for &p in ps {
+                if can_reach.insert(p) {
+                    queue.push_back(p);
+                }
+            }
+        }
+    }
+    can_reach
+}
+
+fn find_reaching_suspension(body: &Body, to: OpLocation) -> Option<OpLocation> {
+    if to.instruction.is_none()
+        && let Some(blk) = body.blocks.get(to.block.index())
+        && matches!(
             blk.terminator,
             zil_ir::body::Terminator::Call {
                 cancel: Some(_),
                 ..
             }
-        ) {
-            return Some(OpLocation {
-                block: BlockId(bi as u32),
-                instruction: None,
-            });
-        }
+        )
+    {
+        return Some(to);
     }
-    None
+    find_suspension_between(
+        body,
+        OpLocation {
+            block: BlockId(0),
+            instruction: Some(0),
+        },
+        to,
+    )
 }
 
+/// Finds a suspension point (`Terminator::Call { cancel: Some(_) }`) that lies on an
+/// actual CFG execution path from `from` to `to` (both forward-reachable from `from`
+/// AND whose continuation can reach `to`). Returns `None` if suspension points only
+/// exist on unrelated/early-return branches.
 fn find_suspension_between(body: &Body, from: OpLocation, to: OpLocation) -> Option<OpLocation> {
-    if from.block == to.block {
-        return None;
-    }
+    let can_reach_to = compute_reverse_reachable(body, to.block);
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
-    visited.insert(from.block);
-    queue.push_back(from.block);
+
+    if from.instruction.is_some() {
+        visited.insert(from.block);
+        queue.push_back(from.block);
+    } else if let Some(start_blk) = body.blocks.get(from.block.index()) {
+        // `from` is already the terminator of `from.block`; only successors execute after it.
+        for (_, succ) in start_blk.terminator.edges() {
+            if visited.insert(succ) {
+                queue.push_back(succ);
+            }
+        }
+    }
+
     while let Some(b) = queue.pop_front() {
         let Some(blk) = body.blocks.get(b.index()) else {
             continue;
         };
-        if matches!(
-            blk.terminator,
-            zil_ir::body::Terminator::Call {
-                cancel: Some(_),
-                ..
+        if let zil_ir::body::Terminator::Call {
+            target,
+            cancel: Some(cancel_bb),
+            ..
+        } = blk.terminator
+        {
+            // A call terminator in `b` executes strictly before `to` iff resuming from it
+            // (`target` or `cancel_bb`) can still reach `to.block`.
+            let continuation_reaches_to =
+                can_reach_to.contains(&target) || can_reach_to.contains(&cancel_bb);
+            if continuation_reaches_to {
+                return Some(OpLocation {
+                    block: b,
+                    instruction: None,
+                });
             }
-        ) {
-            return Some(OpLocation {
-                block: b,
-                instruction: None,
-            });
         }
+        // Do not walk past `to.block` unless a successor can loop back to `to.block`.
         if b == to.block {
+            for (_, succ) in blk.terminator.edges() {
+                if can_reach_to.contains(&succ) && visited.insert(succ) {
+                    queue.push_back(succ);
+                }
+            }
             continue;
         }
         for (_, succ) in blk.terminator.edges() {
-            if visited.insert(succ) {
+            if can_reach_to.contains(&succ) && visited.insert(succ) {
                 queue.push_back(succ);
             }
         }
@@ -565,15 +710,38 @@ fn find_suspension_between(body: &Body, from: OpLocation, to: OpLocation) -> Opt
     None
 }
 
-fn find_first_init(body: &Body, target: &Place) -> Option<OpLocation> {
+fn find_reaching_init(body: &Body, before: OpLocation, target: &Place) -> Option<OpLocation> {
+    let can_reach = compute_reverse_reachable(body, before.block);
+    // Prefer an earlier initialization in the same basic block first.
+    if let Some(blk) = body.blocks.get(before.block.index()) {
+        let limit = before
+            .instruction
+            .map(|i| i as usize)
+            .unwrap_or(blk.instructions.len());
+        for (ii, inst) in blk.instructions.iter().enumerate().take(limit).rev() {
+            if inst.kind.accesses().iter().any(|acc| {
+                matches!(acc.access, PlaceAccess::Init)
+                    && acc.place.relation(target) != PlaceRelation::Disjoint
+            }) {
+                return Some(OpLocation {
+                    block: before.block,
+                    instruction: Some(ii as u32),
+                });
+            }
+        }
+    }
     for (bi, blk) in body.blocks.iter().enumerate() {
+        let bid = BlockId(bi as u32);
+        if bid == before.block || !can_reach.contains(&bid) {
+            continue;
+        }
         for (ii, inst) in blk.instructions.iter().enumerate() {
             if inst.kind.accesses().iter().any(|acc| {
                 matches!(acc.access, PlaceAccess::Init)
                     && acc.place.relation(target) != PlaceRelation::Disjoint
             }) {
                 return Some(OpLocation {
-                    block: BlockId(bi as u32),
+                    block: bid,
                     instruction: Some(ii as u32),
                 });
             }
@@ -583,7 +751,7 @@ fn find_first_init(body: &Body, target: &Place) -> Option<OpLocation> {
                 && acc.place.relation(target) != PlaceRelation::Disjoint
         }) {
             return Some(OpLocation {
-                block: BlockId(bi as u32),
+                block: bid,
                 instruction: None,
             });
         }
@@ -991,6 +1159,7 @@ mod tests {
             }],
             &empty_module,
             &empty_smap,
+            &[],
         );
         assert_eq!(cat, ResultCategory::SafeReject);
         assert_eq!(diags.len(), 1);
@@ -1038,6 +1207,7 @@ mod tests {
             }],
             &empty_module,
             &empty_smap,
+            &[],
         );
         assert_eq!(cat, ResultCategory::SafeReject);
         assert_eq!(diags.len(), 1);

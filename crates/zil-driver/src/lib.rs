@@ -3557,6 +3557,7 @@ impl CompilationSession {
                                     &se,
                                     &lowered.module,
                                     &lowered.source_map,
+                                    &ast_pairs,
                                 );
                                 report.phase = Phase::Analyze;
                                 report.status = cat;
@@ -3570,6 +3571,7 @@ impl CompilationSession {
                             &e,
                             &lowered.module,
                             &lowered.source_map,
+                            &ast_pairs,
                         );
                         report.phase = Phase::Analyze;
                         report.status = cat;
@@ -3830,8 +3832,12 @@ impl CompilationSession {
                                     .as_ref()
                                     .map(|(sm, _, _, _)| sm)
                                     .unwrap_or(&lowered.source_map);
-                                let (cat, diags) =
-                                    safety_diag::format_solve_errors(&se, &fresh_mod, smap_ref);
+                                let (cat, diags) = safety_diag::format_solve_errors(
+                                    &se,
+                                    &fresh_mod,
+                                    smap_ref,
+                                    &ast_pairs,
+                                );
                                 report.phase = Phase::Analyze;
                                 report.status = cat;
                                 report.diagnostics.extend(diags);
