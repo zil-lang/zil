@@ -122,6 +122,7 @@ pub struct TraitMethodDecl<'a> {
     pub scope_contracts: Vec<zil_ir::body::DynScopeContract>,
     pub must_use: Option<Option<String>>,
     pub default_ast: Option<&'a ast::Function>,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug)]
@@ -248,6 +249,7 @@ pub struct FieldDecl {
     pub ty: Ty,
     pub default: Option<ast::Expr>,
     pub public: bool,
+    pub span: Option<Span>,
 }
 
 #[derive(Clone, Debug)]
@@ -335,6 +337,7 @@ pub struct ModuleScope {
     pub publics: HashSet<String>,
     pub imports: HashMap<String, ModIdx>,
     pub type_aliases: Vec<(usize, Ty)>,
+    pub type_alias_spans: Vec<Span>,
     pub const_u32: HashMap<String, u32>,
 }
 
@@ -343,6 +346,7 @@ pub struct ConstDeclInfo<'a> {
     pub name: String,
     pub ty: Option<Ty>,
     pub value: Option<&'a ast::Expr>,
+    pub span: Span,
 }
 
 pub struct Items<'a> {
@@ -434,6 +438,46 @@ impl<'a> Items<'a> {
 
     pub fn lookup_item(&self, from: ModIdx, path: &[String]) -> Option<ItemRef> {
         lookup_item_in(&self.modules, &self.mod_by_path, from, path)
+    }
+
+    /// Cold-path helper: checks whether `path` resolves to an existing cross-module
+    /// item that is inaccessible only because it is not marked `pub`.
+    #[cold]
+    #[inline(never)]
+    pub fn lookup_private_item(&self, from: ModIdx, path: &[String]) -> Option<ItemRef> {
+        lookup_private_item_in(&self.modules, &self.mod_by_path, from, path)
+    }
+
+    /// Returns the source declaration span of an item, when available.
+    pub fn item_decl_span(&self, item: ItemRef) -> Option<Span> {
+        match item {
+            ItemRef::Fn(f) => Some(self.func(f).ast.span),
+            ItemRef::Adt(a) => {
+                let sp = self.adt(a).span;
+                (sp != Span::default()).then_some(sp)
+            }
+            ItemRef::Foreign(f) => Some(self.foreign(f).span),
+            ItemRef::Trait(t) => Some(self.trait_decl(t).span),
+            ItemRef::TypeAlias(m, idx) => self.modules[m.0 as usize]
+                .type_alias_spans
+                .get(idx as usize)
+                .copied(),
+            ItemRef::Const(c) => Some(self.const_decl(c).span),
+        }
+    }
+
+    pub fn item_kind_label(&self, item: ItemRef) -> &'static str {
+        match item {
+            ItemRef::Fn(_) => "function",
+            ItemRef::Adt(a) => match self.adt(a).kind {
+                AdtKind::Enum => "enum",
+                AdtKind::Record => "struct",
+            },
+            ItemRef::Foreign(_) => "extern function",
+            ItemRef::Trait(_) => "trait",
+            ItemRef::TypeAlias(_, _) => "type alias",
+            ItemRef::Const(_) => "constant",
+        }
     }
 
     /// Resolves a path to an ADT, following type aliases whose target is an ADT.
@@ -2770,6 +2814,39 @@ fn lookup_item_in(
     }
 }
 
+fn lookup_private_item_in(
+    modules: &[ModuleScope],
+    mod_by_path: &HashMap<String, ModIdx>,
+    from: ModIdx,
+    path: &[String],
+) -> Option<ItemRef> {
+    match path {
+        [alias, name] => {
+            let target = modules[from.0 as usize]
+                .imports
+                .get(alias)
+                .copied()
+                .or_else(|| mod_by_path.get(alias).copied())?;
+            let scope = &modules[target.0 as usize];
+            if target != from && !scope.publics.contains(name) {
+                return scope.names.get(name).copied();
+            }
+            None
+        }
+        parts if parts.len() >= 3 => {
+            let mod_path = parts[..parts.len() - 1].join(".");
+            let name = parts.last()?;
+            let target = *mod_by_path.get(&mod_path)?;
+            let scope = &modules[target.0 as usize];
+            if target != from && !scope.publics.contains(name) {
+                return scope.names.get(name).copied();
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 pub fn scalar_type(name: &str) -> Option<TyData> {
     Some(match name {
         "i8" => TyData::Int(IntTy::I8),
@@ -2833,6 +2910,7 @@ pub fn collect_program<'a>(
             publics: HashSet::new(),
             imports: HashMap::new(),
             type_aliases: Vec::new(),
+            type_alias_spans: Vec::new(),
             const_u32: HashMap::new(),
         });
         if !inp.path.is_empty() {
@@ -2879,6 +2957,7 @@ pub fn collect_program<'a>(
                     ty: option_t,
                     default: None,
                     public: true,
+                    span: None,
                 }],
             },
         ],
@@ -3020,6 +3099,7 @@ pub fn collect_program<'a>(
                 ty: option_t,
                 default: None,
                 public: true,
+                span: None,
             }],
         }],
         module: ModIdx(0),
@@ -3177,6 +3257,7 @@ pub fn collect_program<'a>(
                         .count();
                     let ta_idx = items.modules[m_i].type_aliases.len() as u32;
                     items.modules[m_i].type_aliases.push((arity, types.error()));
+                    items.modules[m_i].type_alias_spans.push(item.span);
                     alias_asts.push((mid, ta_idx, ta, item.span));
                     (&ta.name, ItemRef::TypeAlias(mid, ta_idx))
                 }
@@ -3187,6 +3268,7 @@ pub fn collect_program<'a>(
                         name: c.name.clone(),
                         ty: None,
                         value: c.value.as_ref(),
+                        span: item.span,
                     });
                     const_asts.push((mid, cid, c, item.span));
                     (&c.name, ItemRef::Const(cid))

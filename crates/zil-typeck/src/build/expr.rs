@@ -2705,7 +2705,14 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             })
             .collect();
         let mut arm_bindings: Vec<Vec<Local>> = vec![Vec::new(); arms.len()];
-        self.decide(rows, arms, &arm_blocks, &mut arm_bindings, span);
+        self.decide(
+            rows,
+            scrutinee.ty,
+            arms,
+            &arm_blocks,
+            &mut arm_bindings,
+            span,
+        );
         self.frames.pop();
         for (i, arm) in arms.iter().enumerate() {
             self.cur = arm_blocks[i];
@@ -2803,9 +2810,231 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn report_nonexhaustive_match(&mut self, scrutinee_ty: Ty, match_arms: &[Arm], span: Span) {
+        fn is_irrefutable_pat(pat: &Pat, items: &Items<'_>) -> bool {
+            match &pat.kind {
+                PatKind::Wild | PatKind::Binding(_) | PatKind::RefBinding { .. } => true,
+                PatKind::Deref(inner) => is_irrefutable_pat(inner, items),
+                PatKind::Tuple(ps) => ps.iter().all(|p| is_irrefutable_pat(p, items)),
+                PatKind::Adt { adt, fields, .. } if items.adt(*adt).kind != AdtKind::Enum => {
+                    fields.iter().all(|p| is_irrefutable_pat(p, items))
+                }
+                PatKind::Lit(_)
+                | PatKind::Adt { .. }
+                | PatKind::ErrorArm { .. }
+                | PatKind::UnionArm { .. } => false,
+            }
+        }
+
+        let closed_ty = self.closed(scrutinee_ty);
+        let td = self.mono.types.data(closed_ty).clone();
+        let has_guards = match_arms.iter().any(|a| a.guard.is_some());
+        let mut missing_items: Vec<String> = Vec::new();
+        let mut enum_decl_rel: Option<(Span, String)> = None;
+
+        if let TyData::Adt { adt, .. } = td
+            && self.mono.items.adt(adt).kind == AdtKind::Enum
+        {
+            let decl = self.mono.items.adt(adt);
+            let short_name = decl
+                .name
+                .rsplit('.')
+                .next()
+                .unwrap_or(decl.name.as_str())
+                .to_string();
+            if decl.span != Span::default() {
+                enum_decl_rel = Some((decl.span, decl.name.clone()));
+            }
+            let mut covered = vec![false; decl.variants.len()];
+            for arm in match_arms {
+                if arm.guard.is_some() {
+                    continue;
+                }
+                let mut p = &arm.pattern;
+                while let PatKind::Deref(inner) = &p.kind {
+                    p = inner.as_ref();
+                }
+                if is_irrefutable_pat(p, self.mono.items) {
+                    covered.fill(true);
+                    break;
+                }
+                if let PatKind::Adt {
+                    adt: pat_adt,
+                    variant,
+                    fields,
+                    ..
+                } = &p.kind
+                    && *pat_adt == adt
+                    && (*variant as usize) < covered.len()
+                    && fields
+                        .iter()
+                        .all(|fp| is_irrefutable_pat(fp, self.mono.items))
+                {
+                    covered[*variant as usize] = true;
+                }
+            }
+            for (idx, v) in decl.variants.iter().enumerate() {
+                if !covered[idx] {
+                    let label = if adt == AdtRef(0) {
+                        if v.name == "Some" {
+                            "Some(_)".to_string()
+                        } else {
+                            "None".to_string()
+                        }
+                    } else {
+                        match v.shape {
+                            crate::items::VariantShape::Unit => {
+                                format!("{short_name}.{}", v.name)
+                            }
+                            crate::items::VariantShape::Tuple => {
+                                let wilds = vec!["_"; v.fields.len()].join(", ");
+                                format!("{short_name}.{}({wilds})", v.name)
+                            }
+                            crate::items::VariantShape::Record => {
+                                format!("{short_name}.{} {{ .. }}", v.name)
+                            }
+                        }
+                    };
+                    missing_items.push(label);
+                }
+            }
+        } else if matches!(td, TyData::Bool) {
+            let mut has_true = false;
+            let mut has_false = false;
+            for arm in match_arms {
+                if arm.guard.is_some() {
+                    continue;
+                }
+                let mut p = &arm.pattern;
+                while let PatKind::Deref(inner) = &p.kind {
+                    p = inner.as_ref();
+                }
+                if is_irrefutable_pat(p, self.mono.items) {
+                    has_true = true;
+                    has_false = true;
+                    break;
+                }
+                if let PatKind::Lit(Lit::Bool(b)) = p.kind {
+                    if b {
+                        has_true = true;
+                    } else {
+                        has_false = true;
+                    }
+                }
+            }
+            if !has_true {
+                missing_items.push("true".to_string());
+            }
+            if !has_false {
+                missing_items.push("false".to_string());
+            }
+        } else if matches!(td, TyData::ErrorUnion { .. }) {
+            let mut has_ok = false;
+            let mut has_err = false;
+            for arm in match_arms {
+                if arm.guard.is_some() {
+                    continue;
+                }
+                let mut p = &arm.pattern;
+                while let PatKind::Deref(inner) = &p.kind {
+                    p = inner.as_ref();
+                }
+                if is_irrefutable_pat(p, self.mono.items) {
+                    has_ok = true;
+                    has_err = true;
+                    break;
+                }
+                if let PatKind::ErrorArm { ok, inner } = &p.kind
+                    && is_irrefutable_pat(inner, self.mono.items)
+                {
+                    if *ok {
+                        has_ok = true;
+                    } else {
+                        has_err = true;
+                    }
+                }
+            }
+            if !has_ok {
+                missing_items.push(".ok(_)".to_string());
+            }
+            if !has_err {
+                missing_items.push(".err(_)".to_string());
+            }
+        } else if let TyData::Union { members, .. } = td {
+            let mut covered = vec![false; members.len()];
+            for arm in match_arms {
+                if arm.guard.is_some() {
+                    continue;
+                }
+                let mut p = &arm.pattern;
+                while let PatKind::Deref(inner) = &p.kind {
+                    p = inner.as_ref();
+                }
+                if is_irrefutable_pat(p, self.mono.items) {
+                    covered.fill(true);
+                    break;
+                }
+                if let PatKind::UnionArm { member_ty, inner } = &p.kind
+                    && is_irrefutable_pat(inner, self.mono.items)
+                {
+                    let m_closed = self.closed(*member_ty);
+                    for (i, m) in members.iter().enumerate() {
+                        if self.closed(*m) == m_closed {
+                            covered[i] = true;
+                        }
+                    }
+                }
+            }
+            for (i, m) in members.iter().enumerate() {
+                if !covered[i] {
+                    let m_closed = self.closed(*m);
+                    let label =
+                        crate::ty_fmt::format_ty(self.mono.items, self.mono.types, m_closed, &[]);
+                    missing_items.push(label);
+                }
+            }
+        } else {
+            missing_items.push("_".to_string());
+        }
+
+        let msg = if missing_items.is_empty() {
+            "the patterns do not cover every value".to_string()
+        } else if missing_items.len() == 1 && missing_items[0] == "_" {
+            "non-exhaustive `match`: the patterns do not cover every value (missing `_`)"
+                .to_string()
+        } else {
+            let formatted = missing_items
+                .iter()
+                .map(|m| format!("`{m}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("non-exhaustive `match`: missing patterns {formatted}")
+        };
+
+        let mut d = diag::error(diag::MATCH_NONEXHAUSTIVE, span, msg)
+            .with_reason("missing_match_arms")
+            .with_origin(zil_base::DiagnosticOrigin::RootCause)
+            .with_missing_items(missing_items);
+        if let Some((decl_span, decl_name)) = enum_decl_rel {
+            d.relate(
+                zil_base::DiagnosticRole::DefinedHere,
+                Some(decl_span),
+                None,
+                format!("enum `{decl_name}` declared here"),
+            );
+        }
+        if has_guards {
+            d = d.with_note("match arms with `if` guards do not guarantee exhaustiveness");
+        }
+        self.mono.diags.push(d);
+    }
+
     pub(super) fn decide<'t>(
         &mut self,
         mut rows: Vec<Row<'t>>,
+        scrutinee_ty: Ty,
         match_arms: &[Arm],
         arm_blocks: &[BlockId],
         arm_bindings: &mut [Vec<Local>],
@@ -2815,11 +3044,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         let Some(first) = rows.first().cloned() else {
             if !self.reported_exhaustive {
                 self.reported_exhaustive = true;
-                self.mono.diags.push(diag::error(
-                    diag::MATCH_NONEXHAUSTIVE,
-                    span,
-                    "the patterns do not cover every value",
-                ));
+                self.report_nonexhaustive_match(scrutinee_ty, match_arms, span);
             }
             self.failed = true;
             self.terminate(Terminator::Unreachable, span);
@@ -2942,6 +3167,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 }
                 self.decide(
                     rows[1..].to_vec(),
+                    scrutinee_ty,
                     match_arms,
                     arm_blocks,
                     arm_bindings,
@@ -3048,7 +3274,14 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 );
                 for (bb, sub_rows) in specialized {
                     self.cur = bb;
-                    self.decide(sub_rows, match_arms, arm_blocks, arm_bindings, span);
+                    self.decide(
+                        sub_rows,
+                        scrutinee_ty,
+                        match_arms,
+                        arm_blocks,
+                        arm_bindings,
+                        span,
+                    );
                 }
                 if use_otherwise {
                     let default_rows: Vec<Row<'t>> = rows
@@ -3057,7 +3290,14 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         .cloned()
                         .collect();
                     self.cur = otherwise;
-                    self.decide(default_rows, match_arms, arm_blocks, arm_bindings, span);
+                    self.decide(
+                        default_rows,
+                        scrutinee_ty,
+                        match_arms,
+                        arm_blocks,
+                        arm_bindings,
+                        span,
+                    );
                 }
             }
             PatKind::Lit(_) => {
@@ -3128,7 +3368,14 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 );
                 for (bb, sub_rows) in pending {
                     self.cur = bb;
-                    self.decide(sub_rows, match_arms, arm_blocks, arm_bindings, span);
+                    self.decide(
+                        sub_rows,
+                        scrutinee_ty,
+                        match_arms,
+                        arm_blocks,
+                        arm_bindings,
+                        span,
+                    );
                 }
             }
             PatKind::ErrorArm { .. } => {
@@ -3175,7 +3422,14 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 );
                 for (bb, sub_rows) in specialized {
                     self.cur = bb;
-                    self.decide(sub_rows, match_arms, arm_blocks, arm_bindings, span);
+                    self.decide(
+                        sub_rows,
+                        scrutinee_ty,
+                        match_arms,
+                        arm_blocks,
+                        arm_bindings,
+                        span,
+                    );
                 }
             }
             PatKind::UnionArm { .. } => {
@@ -3209,7 +3463,14 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                                 }
                             }
                         }
-                        self.decide(sub_rows, match_arms, arm_blocks, arm_bindings, span);
+                        self.decide(
+                            sub_rows,
+                            scrutinee_ty,
+                            match_arms,
+                            arm_blocks,
+                            arm_bindings,
+                            span,
+                        );
                         return;
                     }
                     UnionLowered::Adt(adt, member_ids) => (adt, member_ids),
@@ -3349,7 +3610,14 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                             span,
                         );
                     }
-                    self.decide(sub_rows, match_arms, arm_blocks, arm_bindings, span);
+                    self.decide(
+                        sub_rows,
+                        scrutinee_ty,
+                        match_arms,
+                        arm_blocks,
+                        arm_bindings,
+                        span,
+                    );
                 }
             }
             PatKind::Wild

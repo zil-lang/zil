@@ -1253,11 +1253,36 @@ pub(super) fn collect_trait_impl<'a>(
     let Some(ItemRef::Trait(trait_ref)) =
         lookup_item_in(&items.modules, &items.mod_by_path, mid, path)
     else {
-        diags.push(diag::error(
-            diag::NAME_UNRESOLVED,
-            trait_ty.span,
-            format!("unknown trait `{}`", path.join(".")),
-        ));
+        if let Some(ItemRef::Trait(private_tr)) =
+            lookup_private_item_in(&items.modules, &items.mod_by_path, mid, path)
+        {
+            let tr_span = items.traits[private_tr.0 as usize].span;
+            let mut d = diag::error(
+                "E-VISIBILITY",
+                trait_ty.span,
+                format!("trait `{}` is private", path.join(".")),
+            )
+            .with_reason("private_item")
+            .with_origin(zil_base::DiagnosticOrigin::RootCause)
+            .with_note("mark the trait `pub trait` in its defining module to implement it here");
+            d.relate(
+                zil_base::DiagnosticRole::DefinedHere,
+                Some(tr_span),
+                None,
+                format!("private trait `{}` declared here", path.join(".")),
+            );
+            diags.push(d);
+            return;
+        }
+        diags.push(
+            diag::error(
+                diag::NAME_UNRESOLVED,
+                trait_ty.span,
+                format!("unknown trait `{}`", path.join(".")),
+            )
+            .with_reason("unknown_trait")
+            .with_origin(zil_base::DiagnosticOrigin::RootCause),
+        );
         return;
     };
     let (mut impl_generics, impl_lifetimes) = type_generics(
@@ -1633,6 +1658,8 @@ pub(super) fn collect_trait_impl<'a>(
         }
     }
     let trait_module = items.traits[trait_ref.0 as usize].module;
+    let trait_span = items.traits[trait_ref.0 as usize].span;
+    let mut missing_methods: Vec<(String, Span)> = Vec::new();
     let trait_defaults: Vec<(TraitMethodDecl<'a>, &'a ast::Function)> = items.traits
         [trait_ref.0 as usize]
         .methods
@@ -1642,19 +1669,15 @@ pub(super) fn collect_trait_impl<'a>(
                 return None;
             }
             let Some(default_f) = tm.default_ast else {
-                diags.push(diag::error(
-                    diag::TYPE_MISMATCH,
-                    span,
-                    format!(
-                        "missing required method `{}` in `impl {trait_name}`",
-                        tm.name
-                    ),
-                ));
+                missing_methods.push((tm.name.clone(), tm.span));
                 return None;
             };
             Some((tm.clone(), default_f))
         })
         .collect();
+    if !missing_methods.is_empty() {
+        report_missing_trait_methods(&trait_name, trait_span, span, missing_methods, diags);
+    }
     for (tm, default_f) in trait_defaults {
         let mname = tm.name;
         let tm_generics = tm.generics;
@@ -1753,4 +1776,48 @@ pub(super) fn collect_trait_impl<'a>(
         methods,
         span,
     });
+}
+
+#[cold]
+#[inline(never)]
+fn report_missing_trait_methods(
+    trait_name: &str,
+    trait_span: Span,
+    span: Span,
+    missing_methods: Vec<(String, Span)>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let names: Vec<String> = missing_methods.iter().map(|(n, _)| n.clone()).collect();
+    let msg = if names.len() == 1 {
+        format!(
+            "missing required method `{}` in `impl {trait_name}`",
+            names[0]
+        )
+    } else {
+        let formatted = names
+            .iter()
+            .map(|n| format!("`{n}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("missing required methods {formatted} in `impl {trait_name}`")
+    };
+    let mut d = diag::error(diag::TYPE_MISMATCH, span, msg)
+        .with_reason("missing_trait_methods")
+        .with_origin(zil_base::DiagnosticOrigin::RootCause)
+        .with_missing_items(names);
+    d.relate(
+        zil_base::DiagnosticRole::DefinedHere,
+        Some(trait_span),
+        None,
+        format!("trait `{trait_name}` declared here"),
+    );
+    for (mname, mspan) in missing_methods {
+        d.relate(
+            zil_base::DiagnosticRole::RequiredBy,
+            Some(mspan),
+            None,
+            format!("required method `{mname}` declared here"),
+        );
+    }
+    diags.push(d);
 }

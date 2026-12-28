@@ -181,18 +181,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             let meta_ty = self.types.meta_type();
                             return mk(ExprKind::Lit(Lit::Int(val_ty.0 as i128)), meta_ty);
                         }
-                        let msg = if self
-                            .break_targets
-                            .iter()
-                            .any(|t| t.label.as_deref() == Some(n.as_str()))
-                        {
-                            format!(
-                                "unknown name `{n}`; label `{n}` is in scope — label references require a leading colon (e.g. `break :{n};`, or migrate ZIL 0.9 syntax with `zil fix --from-09`)"
-                            )
-                        } else {
-                            format!("unknown name `{n}`")
-                        };
-                        self.error(diag::NAME_UNRESOLVED, span, msg);
+                        self.report_unknown_name(n, span);
                         self.err_expr(span)
                     }
                 }
@@ -211,11 +200,20 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             }
             ast::ExprKind::Array(items) => {
                 let element = self.types.fresh(VarKind::General);
+                let first_span = items.first().map(|i| i.span);
                 let items: Vec<Expr> = items
                     .iter()
-                    .map(|i| {
+                    .enumerate()
+                    .map(|(idx, i)| {
                         let x = self.infer(i);
-                        self.coerce(&x, element, i.span);
+                        self.coerce_with(
+                            &x,
+                            element,
+                            i.span,
+                            ExpectedOrigin::ArrayElement {
+                                first_span: (idx > 0).then_some(first_span).flatten(),
+                            },
+                        );
                         x
                     })
                     .collect();
@@ -653,18 +651,41 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             false
                         };
                         if !matched {
-                            self.error(
+                            let mut d = diag::error(
                                 diag::TRY_ERROR_TYPE,
                                 span,
                                 "propagation error type does not match or belong to the enclosing function's error type",
-                            );
+                            )
+                            .with_reason("try_error_type_mismatch")
+                            .with_origin(zil_base::DiagnosticOrigin::RootCause);
+                            if let Some(ret_ast) = &self.decl.ast.return_type {
+                                d.relate(
+                                    zil_base::DiagnosticRole::Expected,
+                                    Some(ret_ast.span),
+                                    None,
+                                    "enclosing function error union declared here",
+                                );
+                            }
+                            self.diags.push(d);
                         }
                     } else if !matches!(self.types.data(ret_t), TyData::Error) {
-                        self.error(
+                        let mut d = diag::error(
                             diag::TRY_RETURN_TYPE,
                             span,
                             "error propagation requires the enclosing function to return an error union",
-                        );
+                        )
+                        .with_reason("try_requires_error_union")
+                        .with_origin(zil_base::DiagnosticOrigin::RootCause)
+                        .with_note("handle `.ok(v)` and `.err(e)` with `match` or change the return type to `T ! E`");
+                        if let Some(ret_ast) = &self.decl.ast.return_type {
+                            d.relate(
+                                zil_base::DiagnosticRole::Expected,
+                                Some(ret_ast.span),
+                                None,
+                                "enclosing function return type declared here",
+                            );
+                        }
+                        self.diags.push(d);
                     }
                     mk(ExprKind::Try(Box::new(x)), ok_ty)
                 } else if let TyData::Adt {
@@ -684,27 +705,54 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             self.types.data(ret_ok_s),
                             TyData::Adt { adt: AdtRef(0), .. } | TyData::Error
                         ) {
-                            self.error(
+                            let mut d = diag::error(
                                 diag::TRY_RETURN_TYPE,
                                 span,
                                 "optional propagation requires an optional return type; convert to an error with `x.ok_or(e)!`",
-                            );
+                            )
+                            .with_reason("try_requires_option")
+                            .with_origin(zil_base::DiagnosticOrigin::RootCause);
+                            if let Some(ret_ast) = &self.decl.ast.return_type {
+                                d.relate(
+                                    zil_base::DiagnosticRole::Expected,
+                                    Some(ret_ast.span),
+                                    None,
+                                    "enclosing function return type declared here",
+                                );
+                            }
+                            self.diags.push(d);
                         }
                     } else {
-                        self.error(
+                        let mut d = diag::error(
                             diag::TRY_RETURN_TYPE,
                             span,
                             "optional propagation requires the enclosing function to return an optional value",
-                        );
+                        )
+                        .with_reason("try_requires_option")
+                        .with_origin(zil_base::DiagnosticOrigin::RootCause)
+                        .with_note("provide a fallback with `?? <default>` or handle `Some(v)` and `None` with `match`");
+                        if let Some(ret_ast) = &self.decl.ast.return_type {
+                            d.relate(
+                                zil_base::DiagnosticRole::Expected,
+                                Some(ret_ast.span),
+                                None,
+                                "enclosing function return type declared here",
+                            );
+                        }
+                        self.diags.push(d);
                     }
                     mk(ExprKind::Try(Box::new(x)), ok_ty)
                 } else if matches!(xt_data, TyData::Error) {
                     self.err_expr(span)
                 } else {
-                    self.error(
-                        diag::TRY_NOT_ERROR,
-                        span,
-                        "propagation requires an error union or optional operand",
+                    self.diags.push(
+                        diag::error(
+                            diag::TRY_NOT_ERROR,
+                            span,
+                            "propagation requires an error union or optional operand",
+                        )
+                        .with_reason("try_operand_not_fallible")
+                        .with_origin(zil_base::DiagnosticOrigin::RootCause),
                     );
                     self.err_expr(span)
                 }
@@ -790,6 +838,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     return self.err_expr(span);
                 }
                 let ret_ty = self.ret_ty;
+                let ret_origin = if self.capture_stack.is_empty() {
+                    ExpectedOrigin::FunctionReturn {
+                        ret_span: self.decl.ast.return_type.as_ref().map(|r| r.span),
+                    }
+                } else {
+                    ExpectedOrigin::ClosureReturn { ret_span: None }
+                };
                 let saved_ov = self.override_target_scope;
                 if let Some(r_idx) = self.decl.result_scope_param {
                     self.override_target_scope = Some(ResolvedScope {
@@ -801,7 +856,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 let value = match val_opt {
                     Some(v) => {
                         let e = self.infer_expected(v, ret_ty);
-                        Some(Box::new(self.coerce_value(e, ret_ty, v.span)))
+                        Some(Box::new(
+                            self.coerce_value_with(e, ret_ty, v.span, ret_origin),
+                        ))
                     }
                     None => {
                         let unit = self.types.unit();
@@ -810,7 +867,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             ty: unit,
                             span,
                         };
-                        let coerced = self.coerce_value(u, ret_ty, span);
+                        let coerced = self.coerce_value_with(u, ret_ty, span, ret_origin);
                         if matches!(coerced.kind, ExprKind::Lit(Lit::Unit)) {
                             None
                         } else {
@@ -1799,7 +1856,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             if self.types.is_never(val.ty) {
                 val
             } else {
-                let val = self.coerce_value(val, result_ty, body.span);
+                let val = self.coerce_value_with(
+                    val,
+                    result_ty,
+                    body.span,
+                    ExpectedOrigin::ClosureReturn {
+                        ret_span: return_type.as_ref().map(|r| r.span),
+                    },
+                );
                 let ty = self.types.never();
                 Expr {
                     kind: ExprKind::Return(Some(Box::new(val))),
@@ -2219,6 +2283,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             None => (false, false),
         };
         let mut result_ty: Option<Ty> = if is_own_opaque { None } else { expected };
+        let mut first_arm_span: Option<Span> = None;
         for arm in arms {
             self.scopes.push(Vec::new());
             let pattern = self.pattern(&arm.pattern, scrutinee.ty, false);
@@ -2260,13 +2325,24 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 let bool_ty = self.types.bool();
                 let ge = self.infer_expected(g, bool_ty);
                 let ge = self.scalar_read(ge);
-                let ge = self.coerce_value(ge, bool_ty, g.span);
+                let ge = self.coerce_value_with(
+                    ge,
+                    bool_ty,
+                    g.span,
+                    ExpectedOrigin::Condition {
+                        kind: "match guard",
+                    },
+                );
                 self.scopes.pop();
                 Box::new(ge)
             });
-            let mut body = if let Some(exp) = result_ty {
+            let arm_origin = match first_arm_span {
+                Some(fs) => ExpectedOrigin::MatchArm { first_arm_span: fs },
+                None => ExpectedOrigin::Unknown,
+            };
+            let body = if let Some(exp) = result_ty {
                 let v = self.infer_expected(&arm.body, exp);
-                self.coerce_value(v, exp, arm.body.span)
+                self.coerce_value_with(v, exp, arm.body.span, arm_origin)
             } else if is_own_impl_callable && let Some(hint) = expected {
                 self.infer_expected(&arm.body, hint)
             } else {
@@ -2275,11 +2351,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             self.scopes.pop();
             if !self.types.is_never(body.ty) {
                 all_never = false;
-                if let Some(rt) = result_ty {
-                    body = self.coerce_value(body, rt, arm.span);
-                    self.unify(body.ty, rt, arm.span);
-                } else {
+                if result_ty.is_none() {
                     result_ty = Some(body.ty);
+                    first_arm_span = Some(arm.body.span);
+                } else if first_arm_span.is_none() {
+                    first_arm_span = Some(arm.body.span);
                 }
             }
             out.push(Arm {
@@ -2636,6 +2712,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     | ItemRef::Trait(_)
                     | ItemRef::TypeAlias(_, _) => {}
                 }
+            } else if let Some(private_item) =
+                self.items.lookup_private_item(self.current_module, &path)
+            {
+                self.report_private_item_error(&path, private_item, span);
+                return self.err_expr(span);
             }
             let prefix = &path[..path.len() - 1];
             let prefix_is_enum = (prefix == ["Self"]
@@ -2776,20 +2857,56 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     return self.err_expr(span);
                 }
                 let user_field_count = decl.user_field_count(0);
+                let adt_name = decl.name.clone();
+                let adt_span = decl.span;
                 let Some(field) = decl.variants[0].fields[..user_field_count]
                     .iter()
                     .position(|f| f.name == *name)
                 else {
-                    self.error(diag::UNKNOWN_FIELD, span, format!("no field `{name}`"));
+                    let candidates: Vec<&str> = decl.variants[0].fields[..user_field_count]
+                        .iter()
+                        .map(|f| f.name.as_str())
+                        .collect();
+                    let suggestion = Self::best_did_you_mean(name, candidates);
+                    let mut d = diag::error(
+                        diag::UNKNOWN_FIELD,
+                        span,
+                        format!("no field `{name}` on `{adt_name}`"),
+                    )
+                    .with_reason("unknown_field")
+                    .with_origin(zil_base::DiagnosticOrigin::RootCause);
+                    if adt_span != Span::default() {
+                        d.relate(
+                            zil_base::DiagnosticRole::DefinedHere,
+                            Some(adt_span),
+                            None,
+                            format!("struct `{adt_name}` declared here"),
+                        );
+                    }
+                    if let Some(s) = suggestion {
+                        d = d.with_note(format!("did you mean field `{s}`?"));
+                    }
+                    self.diags.push(d);
                     return self.err_expr(span);
                 };
                 if decl.module != self.decl.module && !decl.variants[0].fields[field].public {
-                    let adt_name = decl.name.clone();
-                    self.error(
+                    let fspan = decl.variants[0].fields[field].span;
+                    let mut d = diag::error(
                         "E-VISIBILITY",
                         span,
                         format!("field `{name}` on `{adt_name}` is private"),
-                    );
+                    )
+                    .with_reason("private_member")
+                    .with_origin(zil_base::DiagnosticOrigin::RootCause);
+                    if let Some(sp) = fspan {
+                        d.relate(
+                            zil_base::DiagnosticRole::DefinedHere,
+                            Some(sp),
+                            None,
+                            format!("private field `{name}` declared here"),
+                        );
+                    }
+                    self.diags.push(d);
                     return self.err_expr(span);
                 }
                 let ty = self.field_ty_full(adt, 0, field as u32, &args, &regions, &scope_addrs);
@@ -2840,14 +2957,31 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     ) -> Expr {
         let decl = self.items.adt(adt);
         let adt_name = decl.name.clone();
+        let adt_span = decl.span;
         let variant_count = decl.variants.len();
         let has_inline_method = decl.method_named(name).is_some();
         let Some(v_idx) = decl.variant_named(name) else {
-            self.error(
+            let suggestion =
+                Self::best_did_you_mean(name, decl.variants.iter().map(|v| v.name.as_str()));
+            let mut d = diag::error(
                 diag::UNKNOWN_FIELD,
                 span,
                 format!("enum `{adt_name}` has no variant `{name}`"),
-            );
+            )
+            .with_reason("unknown_variant")
+            .with_origin(zil_base::DiagnosticOrigin::RootCause);
+            if adt_span != Span::default() {
+                d.relate(
+                    zil_base::DiagnosticRole::DefinedHere,
+                    Some(adt_span),
+                    None,
+                    format!("enum `{adt_name}` declared here"),
+                );
+            }
+            if let Some(s) = suggestion {
+                d = d.with_note(format!("did you mean variant `{s}`?"));
+            }
+            self.diags.push(d);
             return self.err_expr(span);
         };
         let has_impl_method = self.items.inherent_impls.iter().any(|imp| {
@@ -3088,10 +3222,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let scope_struct_addr = decl.scope_addr;
         let user_field_count = decl.user_field_count(variant);
         let adt_name = decl.name.clone();
-        let decl_fields: Vec<(String, bool)> = decl.variants[variant as usize]
+        let adt_span = decl.span;
+        let decl_fields: Vec<(String, bool, Option<Span>)> = decl.variants[variant as usize]
             .fields
             .iter()
-            .map(|f| (f.name.clone(), f.public))
+            .map(|f| (f.name.clone(), f.public, f.span))
             .collect();
         if decl.variants[variant as usize].shape != VariantShape::Record {
             self.error(
@@ -3178,25 +3313,56 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             (base_local, base_expr, b.span)
         });
         let mut slots: Vec<Option<Expr>> = vec![None; decl_fields.len()];
+        let mut first_seen: Vec<Option<Span>> = vec![None; decl_fields.len()];
         let mut eval_order: Vec<u32> = Vec::with_capacity(decl_fields.len());
         for f in fields {
             let Some(i) = decl_fields[..user_field_count]
                 .iter()
-                .position(|(n, _)| *n == f.name)
+                .position(|(n, _, _)| *n == f.name)
             else {
-                self.error(
+                let mut d = diag::error(
                     diag::RECORD_UNKNOWN_FIELD,
                     f.span,
-                    format!("no field `{}`", f.name),
-                );
+                    format!("no field `{}` on `{adt_name}`", f.name),
+                )
+                .with_reason("unknown_struct_field")
+                .with_origin(zil_base::DiagnosticOrigin::RootCause);
+                if adt_span != Span::default() {
+                    d.relate(
+                        zil_base::DiagnosticRole::DefinedHere,
+                        Some(adt_span),
+                        None,
+                        format!("struct `{adt_name}` declared here"),
+                    );
+                }
+                if let Some(suggestion) = Self::best_did_you_mean(
+                    &f.name,
+                    decl_fields[..user_field_count]
+                        .iter()
+                        .map(|(n, _, _)| n.as_str()),
+                ) {
+                    d = d.with_note(format!("did you mean field `{suggestion}`?"));
+                }
+                self.diags.push(d);
                 continue;
             };
             if is_cross_mod && !decl_fields[i].1 {
-                self.error(
+                let mut d = diag::error(
                     "E-VISIBILITY",
                     f.span,
                     format!("field `{}` on `{adt_name}` is private", f.name),
-                );
+                )
+                .with_reason("private_member")
+                .with_origin(zil_base::DiagnosticOrigin::RootCause);
+                if let Some(fspan) = decl_fields[i].2 {
+                    d.relate(
+                        zil_base::DiagnosticRole::DefinedHere,
+                        Some(fspan),
+                        None,
+                        format!("private field `{}` declared here", f.name),
+                    );
+                }
+                self.diags.push(d);
                 if slots[i].is_none() {
                     slots[i] = Some(self.err_expr(f.span));
                     eval_order.push(i as u32);
@@ -3204,13 +3370,25 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 continue;
             }
             if slots[i].is_some() {
-                self.error(
+                let mut d = diag::error(
                     diag::RECORD_DUPLICATE_FIELD,
                     f.span,
                     format!("field `{}` appears more than once", f.name),
-                );
+                )
+                .with_reason("duplicate_struct_field")
+                .with_origin(zil_base::DiagnosticOrigin::RootCause);
+                if let Some(prev) = first_seen[i] {
+                    d.relate(
+                        zil_base::DiagnosticRole::DefinedHere,
+                        Some(prev),
+                        None,
+                        format!("field `{}` first provided here", f.name),
+                    );
+                }
+                self.diags.push(d);
                 continue;
             }
+            first_seen[i] = Some(f.span);
             let ft = self.field_ty_scoped(adt, variant, i as u32, &args, &scope_addrs);
             let value = match &f.value {
                 Some(v) => self.infer_expected(v, ft),
@@ -3220,11 +3398,22 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     semantic: ast::SemanticContextMarker::default(),
                 }),
             };
-            let value = self.coerce_value(value, ft, f.span);
+            let val_span = f.value.as_ref().map_or(f.span, |v| v.span);
+            let value = self.coerce_value_with(
+                value,
+                ft,
+                val_span,
+                ExpectedOrigin::StructField {
+                    adt,
+                    variant,
+                    field_idx: i as u32,
+                },
+            );
             slots[i] = Some(value);
             eval_order.push(i as u32);
         }
         let mut out = Vec::new();
+        let mut missing_fields: Vec<String> = Vec::new();
         for (i, s) in slots.into_iter().enumerate() {
             match s {
                 Some(v) => out.push(v),
@@ -3241,11 +3430,22 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         continue;
                     }
                     if is_cross_mod && !decl_fields[i].1 {
-                        self.error(
+                        let mut d = diag::error(
                             "E-VISIBILITY",
                             span,
                             format!("field `{}` on `{adt_name}` is private", decl_fields[i].0),
-                        );
+                        )
+                        .with_reason("private_member")
+                        .with_origin(zil_base::DiagnosticOrigin::RootCause);
+                        if let Some(fspan) = decl_fields[i].2 {
+                            d.relate(
+                                zil_base::DiagnosticRole::DefinedHere,
+                                Some(fspan),
+                                None,
+                                format!("private field `{}` declared here", decl_fields[i].0),
+                            );
+                        }
+                        self.diags.push(d);
                         out.push(self.err_expr(span));
                         continue;
                     }
@@ -3274,18 +3474,26 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             let v = self.infer(&def_expr);
                             let ft =
                                 self.field_ty_scoped(adt, variant, i as u32, &args, &scope_addrs);
-                            out.push(self.coerce_value(v, ft, span));
-                        } else {
-                            self.error(
-                                diag::RECORD_MISSING_FIELD,
+                            out.push(self.coerce_value_with(
+                                v,
+                                ft,
                                 span,
-                                format!("field `{}` is missing", decl_fields[i].0),
-                            );
+                                ExpectedOrigin::StructField {
+                                    adt,
+                                    variant,
+                                    field_idx: i as u32,
+                                },
+                            ));
+                        } else {
+                            missing_fields.push(decl_fields[i].0.clone());
                             out.push(self.err_expr(span));
                         }
                     }
                 }
             }
+        }
+        if !missing_fields.is_empty() {
+            self.report_missing_record_fields(&adt_name, adt_span, span, missing_fields, false);
         }
         if eval_order
             .iter()

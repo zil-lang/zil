@@ -59,7 +59,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             } else if is_unit_fallthrough_cf && !ret_accepts_unit {
                 stmts.push(Stmt::Expr(val));
             } else {
-                let coerced = self.coerce_value(val, ret_ty, tail.span);
+                let ret_span = self.decl.ast.return_type.as_ref().map(|r| r.span);
+                let coerced = self.coerce_value_with(
+                    val,
+                    ret_ty,
+                    tail.span,
+                    ExpectedOrigin::FunctionReturn { ret_span },
+                );
                 stmts.push(Stmt::Expr(Expr {
                     kind: ExprKind::Return(Some(Box::new(coerced))),
                     ty: never,
@@ -106,7 +112,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let expr = self.block_value(b, None);
         if !self.types.is_never(expr.ty) && !self.types.is_error(expr.ty) {
             let span = b.tail.as_ref().map_or(b.span, |t| t.span);
-            self.coerce(&expr, unit, span);
+            self.coerce_with(&expr, unit, span, ExpectedOrigin::UnitContext);
         }
         expr
     }
@@ -131,10 +137,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
         let tail_ty = if let Some(tail) = &b.tail {
             let expr = match expected {
-                Some(exp) => {
-                    let e = self.infer_expected(tail, exp);
-                    self.coerce_value(e, exp, tail.span)
-                }
+                Some(exp) => self.infer_expected(tail, exp),
                 None => self.infer(tail),
             };
             if self.types.is_never(expr.ty) {
@@ -184,7 +187,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         }
                         let mut init = self.infer_expected(value, t);
                         self.override_target_scope = saved_ov;
-                        init = self.coerce_value(init, t, value.span);
+                        init = self.coerce_value_with(
+                            init,
+                            t,
+                            value.span,
+                            ExpectedOrigin::LocalAnnotation {
+                                type_span: t_ast.span,
+                            },
+                        );
                         (init, t)
                     }
                     None => {
@@ -247,13 +257,19 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     place
                 };
                 self.check_assignable(&place);
+                let place_ty_norm = self.normalize(place.ty);
+                let target_is_borrow = matches!(self.types.data(place_ty_norm), TyData::Ref { .. });
+                let assign_origin = ExpectedOrigin::AssignTarget {
+                    target_span: target.span,
+                    target_is_borrow,
+                };
                 let rhs = if bin.is_none() {
                     let v = self.infer_expected(value, place.ty);
-                    self.coerce_value(v, place.ty, value.span)
+                    self.coerce_value_with(v, place.ty, value.span, assign_origin)
                 } else {
                     let v = self.infer_expected(value, place.ty);
                     let v = self.scalar_read(v);
-                    self.coerce(&v, place.ty, value.span);
+                    self.coerce_with(&v, place.ty, value.span, assign_origin);
                     v
                 };
                 self.update_assign_place_scope(&place, &rhs);
@@ -280,9 +296,19 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 let place = self.infer(target);
                 let place = self.scalar_compound_target(place);
                 self.check_assignable(&place);
+                let place_ty_norm = self.normalize(place.ty);
+                let target_is_borrow = matches!(self.types.data(place_ty_norm), TyData::Ref { .. });
                 let v = self.infer_expected(value, place.ty);
                 let v = self.scalar_read(v);
-                self.coerce(&v, place.ty, value.span);
+                self.coerce_with(
+                    &v,
+                    place.ty,
+                    value.span,
+                    ExpectedOrigin::AssignTarget {
+                        target_span: target.span,
+                        target_is_borrow,
+                    },
+                );
                 e(
                     ExprKind::Assign {
                         place: Box::new(place),
@@ -922,7 +948,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 let cond = self.infer(c);
                 let cond = self.scalar_read(cond);
                 let b = self.types.bool();
-                self.coerce(&cond, b, c.span);
+                self.coerce_with(
+                    &cond,
+                    b,
+                    c.span,
+                    ExpectedOrigin::Condition { kind: "while" },
+                );
                 self.push_iter_scope();
                 let body = self.block(body);
                 let (body, arena_init) = self.finish_iter_body(body);
@@ -1301,7 +1332,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 let cond = self.infer(c);
                 let cond = self.scalar_read(cond);
                 let b = self.types.bool();
-                self.coerce(&cond, b, c.span);
+                self.coerce_with(&cond, b, c.span, ExpectedOrigin::Condition { kind: "if" });
                 match else_body {
                     Some(else_expr_ast) => {
                         let mut then = self.block_value(then_body, branch_expected);
@@ -1316,15 +1347,29 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             Some(hint) => self.infer_expected(else_expr_ast, hint),
                             None => self.infer(else_expr_ast),
                         };
+                        let diags_before_else = self.diags.len();
+                        let mut coerced_against_then = false;
                         if coerce_branch && let Some(exp) = expected {
                             otherwise = self.coerce_value(otherwise, exp, else_expr_ast.span);
                         } else if !self.types.is_never(then.ty)
                             && !self.types.is_never(otherwise.ty)
                             && !is_own_opaque
                         {
-                            otherwise = self.coerce_value(otherwise, then.ty, else_expr_ast.span);
+                            otherwise = self.coerce_value_with(
+                                otherwise,
+                                then.ty,
+                                else_expr_ast.span,
+                                ExpectedOrigin::IfElseBranch {
+                                    then_span: then_body.span,
+                                },
+                            );
+                            coerced_against_then = true;
                         }
-                        let ty = self.join(then.ty, otherwise.ty, span);
+                        let ty = if coerced_against_then && self.diags.len() > diags_before_else {
+                            self.types.error()
+                        } else {
+                            self.join(then.ty, otherwise.ty, span)
+                        };
                         Expr {
                             kind: ExprKind::If {
                                 cond: Box::new(cond),
@@ -1372,15 +1417,29 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             Some(hint) => self.infer_expected(else_expr_ast, hint),
                             None => self.infer(else_expr_ast),
                         };
+                        let diags_before_else = self.diags.len();
+                        let mut coerced_against_then = false;
                         if coerce_branch && let Some(exp) = expected {
                             otherwise = self.coerce_value(otherwise, exp, else_expr_ast.span);
                         } else if !self.types.is_never(then.ty)
                             && !self.types.is_never(otherwise.ty)
                             && !is_own_opaque
                         {
-                            otherwise = self.coerce_value(otherwise, then.ty, else_expr_ast.span);
+                            otherwise = self.coerce_value_with(
+                                otherwise,
+                                then.ty,
+                                else_expr_ast.span,
+                                ExpectedOrigin::IfElseBranch {
+                                    then_span: then_body.span,
+                                },
+                            );
+                            coerced_against_then = true;
                         }
-                        let ty = self.join(then.ty, otherwise.ty, span);
+                        let ty = if coerced_against_then && self.diags.len() > diags_before_else {
+                            self.types.error()
+                        } else {
+                            self.join(then.ty, otherwise.ty, span)
+                        };
                         (then, otherwise, ty)
                     }
                     None => {
@@ -1780,46 +1839,92 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 let is_cross_mod = decl.kind != AdtKind::Enum && decl.module != self.decl.module;
                 let adt_name = decl.name.clone();
                 let user_field_count = decl.user_field_count(variant);
-                let decl_fields: Vec<(String, bool)> = decl.variants[variant as usize]
+                let adt_span = decl.span;
+                let decl_fields: Vec<(String, bool, Option<Span>)> = decl.variants
+                    [variant as usize]
                     .fields
                     .iter()
-                    .map(|f| (f.name.clone(), f.public))
+                    .map(|f| (f.name.clone(), f.public, f.span))
                     .collect();
                 let mut slots: Vec<Option<Pat>> = vec![None; decl_fields.len()];
+                let mut first_seen: Vec<Option<Span>> = vec![None; decl_fields.len()];
                 for f in fields {
                     let Some(i) = decl_fields[..user_field_count]
                         .iter()
-                        .position(|(n, _)| *n == f.name)
+                        .position(|(n, _, _)| *n == f.name)
                     else {
-                        self.error(
+                        let mut d = diag::error(
                             diag::RECORD_UNKNOWN_FIELD,
                             f.span,
-                            format!("no field `{}`", f.name),
-                        );
+                            format!("no field `{}` on `{adt_name}`", f.name),
+                        )
+                        .with_reason("unknown_struct_field")
+                        .with_origin(zil_base::DiagnosticOrigin::RootCause);
+                        if adt_span != Span::default() {
+                            d.relate(
+                                zil_base::DiagnosticRole::DefinedHere,
+                                Some(adt_span),
+                                None,
+                                format!("struct `{adt_name}` declared here"),
+                            );
+                        }
+                        if let Some(suggestion) = Self::best_did_you_mean(
+                            &f.name,
+                            decl_fields[..user_field_count]
+                                .iter()
+                                .map(|(n, _, _)| n.as_str()),
+                        ) {
+                            d = d.with_note(format!("did you mean field `{suggestion}`?"));
+                        }
+                        self.diags.push(d);
                         continue;
                     };
                     if is_cross_mod && !decl_fields[i].1 {
-                        self.error(
+                        let mut d = diag::error(
                             "E-VISIBILITY",
                             f.span,
                             format!("field `{}` on `{adt_name}` is private", f.name),
-                        );
+                        )
+                        .with_reason("private_member")
+                        .with_origin(zil_base::DiagnosticOrigin::RootCause);
+                        if let Some(fspan) = decl_fields[i].2 {
+                            d.relate(
+                                zil_base::DiagnosticRole::DefinedHere,
+                                Some(fspan),
+                                None,
+                                format!("private field `{}` declared here", f.name),
+                            );
+                        }
+                        self.diags.push(d);
                         let ft = self.field_ty_scoped(adt, variant, i as u32, &args, &scope_addrs);
                         slots[i] = Some(self.wild(ft, f.span));
                         continue;
                     }
                     if slots[i].is_some() {
-                        self.error(
+                        let mut d = diag::error(
                             diag::RECORD_DUPLICATE_FIELD,
                             f.span,
                             format!("field `{}` appears more than once", f.name),
-                        );
+                        )
+                        .with_reason("duplicate_struct_field")
+                        .with_origin(zil_base::DiagnosticOrigin::RootCause);
+                        if let Some(prev) = first_seen[i] {
+                            d.relate(
+                                zil_base::DiagnosticRole::DefinedHere,
+                                Some(prev),
+                                None,
+                                format!("field `{}` first bound here", f.name),
+                            );
+                        }
+                        self.diags.push(d);
                         continue;
                     }
+                    first_seen[i] = Some(f.span);
                     let ft = self.field_ty_scoped(adt, variant, i as u32, &args, &scope_addrs);
                     slots[i] = Some(self.pattern_with_ref(&f.pattern, ft, mutable, ref_mode));
                 }
                 let mut out = Vec::new();
+                let mut missing_fields: Vec<String> = Vec::new();
                 for (i, s) in slots.into_iter().enumerate() {
                     match s {
                         Some(p) => out.push(p),
@@ -1837,23 +1942,30 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             }
                             if !*rest {
                                 if is_cross_mod && !decl_fields[i].1 {
-                                    self.error(
+                                    let mut d = diag::error(
                                         "E-VISIBILITY",
                                         span,
                                         format!(
                                             "field `{}` on `{adt_name}` is private",
                                             decl_fields[i].0
                                         ),
-                                    );
+                                    )
+                                    .with_reason("private_member")
+                                    .with_origin(zil_base::DiagnosticOrigin::RootCause);
+                                    if let Some(fspan) = decl_fields[i].2 {
+                                        d.relate(
+                                            zil_base::DiagnosticRole::DefinedHere,
+                                            Some(fspan),
+                                            None,
+                                            format!(
+                                                "private field `{}` declared here",
+                                                decl_fields[i].0
+                                            ),
+                                        );
+                                    }
+                                    self.diags.push(d);
                                 } else {
-                                    self.error(
-                                        diag::RECORD_MISSING_FIELD,
-                                        span,
-                                        format!(
-                                            "field `{}` is missing from the pattern",
-                                            decl_fields[i].0
-                                        ),
-                                    );
+                                    missing_fields.push(decl_fields[i].0.clone());
                                 }
                             }
                             let ft =
@@ -1861,6 +1973,15 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             out.push(self.wild(ft, span));
                         }
                     }
+                }
+                if !missing_fields.is_empty() {
+                    self.report_missing_record_fields(
+                        &adt_name,
+                        adt_span,
+                        span,
+                        missing_fields,
+                        true,
+                    );
                 }
                 PatKind::Adt {
                     adt,

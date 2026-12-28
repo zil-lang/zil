@@ -184,6 +184,7 @@ pub(super) fn collect_adt(
                     ty,
                     default: f.default.clone(),
                     public: owner_kind == AdtKind::Enum || f.public,
+                    span: Some(f.span),
                 });
             }
             out
@@ -200,6 +201,7 @@ pub(super) fn collect_adt(
                     ty: arena_ty,
                     default: None,
                     public: false,
+                    span: None,
                 });
             }
             vec![VariantDecl {
@@ -229,6 +231,7 @@ pub(super) fn collect_adt(
                                 ty,
                                 default: None,
                                 public: true,
+                                span: Some(f.span),
                             });
                         }
                         (VariantShape::Tuple, fs)
