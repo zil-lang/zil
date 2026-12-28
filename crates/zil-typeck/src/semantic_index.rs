@@ -6106,7 +6106,33 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 TyData::Ref { pointee, .. } | TyData::ScopePtr { pointee, .. } => {
                     ty = *pointee;
                 }
-                _ => return None,
+                TyData::Unit
+                | TyData::Bool
+                | TyData::Never
+                | TyData::Int(_)
+                | TyData::Float(_)
+                | TyData::Adt { .. }
+                | TyData::Tuple(_)
+                | TyData::Union { .. }
+                | TyData::Array { .. }
+                | TyData::Slice(_)
+                | TyData::RawPtr { .. }
+                | TyData::Opaque(_)
+                | TyData::ErrorUnion { .. }
+                | TyData::FnPtr { .. }
+                | TyData::Closure { .. }
+                | TyData::ImplCallable { .. }
+                | TyData::OpaqueReturn { .. }
+                | TyData::DynCallable { .. }
+                | TyData::Param(_)
+                | TyData::SelfParam
+                | TyData::Assoc { .. }
+                | TyData::ArrayConst { .. }
+                | TyData::ConstParam(_)
+                | TyData::ConstU32(_)
+                | TyData::Type
+                | TyData::Var(_)
+                | TyData::Error => return None,
             }
         }
         None
@@ -6603,7 +6629,14 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                                 );
                             }
                         }
-                        _ => {}
+                        ast::ChainStep::Member { .. }
+                        | ast::ChainStep::TypeApply { .. }
+                        | ast::ChainStep::NumericCast { .. }
+                        | ast::ChainStep::Propagate { .. }
+                        | ast::ChainStep::Deref { .. }
+                        | ast::ChainStep::Borrow { .. }
+                        | ast::ChainStep::AddrOf { .. }
+                        | ast::ChainStep::Place { .. } => {}
                     }
                 }
             }

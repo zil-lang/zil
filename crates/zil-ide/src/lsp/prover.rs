@@ -251,10 +251,12 @@ pub fn prepare_prove_job(client: &Client, req: Request) -> Result<ProveJob, Resp
 
     let cancel = CancellationToken::new();
     let config = client.scheduler.workspace.configuration();
-    let mut options = ProveCliOptions::default();
-    options.compile = CompileOptions {
-        cancellation: cancel.clone(),
-        ..(*config).clone()
+    let mut options = ProveCliOptions {
+        compile: CompileOptions {
+            cancellation: cancel.clone(),
+            ..(*config).clone()
+        },
+        ..ProveCliOptions::default()
     };
     options.prove.level = level;
     options.prove.solver = solver;
@@ -575,7 +577,7 @@ fn build_prove_output(
             .resolve_uri(&path_str)
             .or_else(|| disk_uri(&path_str))?;
         let table = line_tables.get(&sp.file)?;
-        let range = table.span_to_range(sp.start as usize, sp.end as usize)?;
+        let range = table.span_to_range(sp.start, sp.end)?;
         Some((path_str, uri, range))
     };
 

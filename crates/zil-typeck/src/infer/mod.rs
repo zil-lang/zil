@@ -2071,7 +2071,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 crate::semantic_index::format_ty(self.items, self.types, got, &self.decl.generics);
             let exp_str =
                 crate::semantic_index::format_ty(self.items, self.types, exp, &self.decl.generics);
-            let is_placeholder = |s: &str| s.as_bytes() == [b'?'];
+            let is_placeholder = |s: &str| s.len() == 1 && s.starts_with('?');
             let msg = if got_str != exp_str
                 && !is_placeholder(&got_str)
                 && !is_placeholder(&exp_str)
@@ -2990,7 +2990,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 crate::semantic_index::format_ty(self.items, self.types, a, &self.decl.generics);
             let tb =
                 crate::semantic_index::format_ty(self.items, self.types, b, &self.decl.generics);
-            let is_placeholder = |s: &str| s.as_bytes() == [b'?'];
+            let is_placeholder = |s: &str| s.len() == 1 && s.starts_with('?');
             let msg = if ta != tb && !is_placeholder(&ta) && !is_placeholder(&tb) {
                 format!("mismatched types: found `{ta}`, expected `{tb}`")
             } else {

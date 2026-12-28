@@ -312,8 +312,8 @@ fn evaluate_refactor_roots(
             include_declaration,
         } => {
             let mut decl_key: Option<(PathBuf, Fingerprint, usize, usize)> = None;
-            let mut occ_map: BTreeMap<(String, u32, u32, u32, u32), (String, lsp_types::Range)> =
-                BTreeMap::new();
+            type OccKey = (String, u32, u32, u32, u32);
+            let mut occ_map: BTreeMap<OccKey, (String, lsp_types::Range)> = BTreeMap::new();
             let mut participating_indices = BTreeSet::new();
 
             for (idx, (_, snap)) in snap_pairs.iter().enumerate() {
@@ -525,10 +525,9 @@ fn evaluate_refactor_roots(
             }
 
             // Merge & conflict-check edits across all affected roots.
-            let mut merged_edits: BTreeMap<
-                (PathBuf, usize, usize),
-                (String, String, FileId, Arc<SemanticQuerySnapshot>),
-            > = BTreeMap::new();
+            type EditKey = (PathBuf, usize, usize);
+            type EditVal = (String, String, FileId, Arc<SemanticQuerySnapshot>);
+            let mut merged_edits: BTreeMap<EditKey, EditVal> = BTreeMap::new();
             for (_, snap, plan) in &root_plans {
                 for edit in &plan.edits {
                     let key = (

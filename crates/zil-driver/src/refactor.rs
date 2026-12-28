@@ -876,6 +876,7 @@ fn spans_overlap(a: Span, b: Span) -> bool {
     a.file == b.file && a.start <= b.end && b.start <= a.end
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_quick_fix_with_input(
     snapshot: &SemanticQuerySnapshot,
     entry: &Path,
