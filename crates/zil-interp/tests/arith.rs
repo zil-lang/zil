@@ -294,3 +294,38 @@ fn f32_arithmetic_and_negation() {
         })
     );
 }
+
+#[test]
+fn full_i8_signed_div_rem_domain_matches_independent_oracle() {
+    let (m_div, f_div) = binary_fn(TyKind::Int(IntTy::I8), BinOp::Div);
+    let (m_rem, f_rem) = binary_fn(TyKind::Int(IntTy::I8), BinOp::Rem);
+    for a in -128_i128..=127 {
+        for b in -128_i128..=127 {
+            let d = eval(&m_div, f_div, vec![iv(IntTy::I8, a), iv(IntTy::I8, b)]);
+            let r = eval(&m_rem, f_rem, vec![iv(IntTy::I8, a), iv(IntTy::I8, b)]);
+            if b == 0 {
+                assert!(is_trap(&d, TrapKind::DivideByZero), "div {a} / 0");
+                assert!(is_trap(&r, TrapKind::DivideByZero), "rem {a} % 0");
+            } else {
+                let q_mag = a.unsigned_abs() / b.unsigned_abs();
+                let r_mag = a.unsigned_abs() % b.unsigned_abs();
+                let q = if (a < 0) ^ (b < 0) {
+                    -(q_mag as i128)
+                } else {
+                    q_mag as i128
+                };
+                let rem = if a < 0 {
+                    -(r_mag as i128)
+                } else {
+                    r_mag as i128
+                };
+                if !(-128..=127).contains(&q) {
+                    assert!(is_trap(&d, TrapKind::Overflow), "div {a} / {b}");
+                } else {
+                    assert_eq!(d, Ok(iv(IntTy::I8, q)), "div {a} / {b}");
+                }
+                assert_eq!(r, Ok(iv(IntTy::I8, rem)), "rem {a} % {b}");
+            }
+        }
+    }
+}

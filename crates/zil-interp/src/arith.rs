@@ -16,12 +16,15 @@
 //! - conversions: see [`convert`].
 
 use std::cmp::Ordering;
-use zil_base::numeric::{FloatFormat, FloatOp, FloatValue, IntegerValue};
+use zil_base::numeric::{
+    CmpOp, DEFAULT_TARGET_POINTER_BITS, FloatFormat, FloatOp, FloatValue, IntBinOp, IntTrap,
+    IntUnOp, IntegerValue, eval_compare, eval_int_binary, eval_int_convert, eval_int_unary,
+};
 use zil_ir::body::{BinOp, ConstValue, FloatTy, IntTy, TrapKind, UnOp};
 
 /// Pointer width of the CT target. `_zil_design.md` §2.4: “当前已支持原生x64目标的
 /// usize和isize为64位，CT、Wire、布局和缓存按目标配置，不取宿主usize/isize”.
-pub const TARGET_POINTER_BITS: u32 = 64;
+pub const TARGET_POINTER_BITS: u32 = DEFAULT_TARGET_POINTER_BITS;
 
 /// Failure of a scalar operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,65 +47,34 @@ pub(crate) fn width(ty: IntTy) -> u32 {
 }
 
 pub(crate) fn mask(ty: IntTy) -> u128 {
-    (1u128 << width(ty)) - 1
-}
-
-fn min(ty: IntTy) -> i128 {
-    if ty.signed() {
-        -(1i128 << (width(ty) - 1))
-    } else {
-        0
-    }
-}
-
-fn max(ty: IntTy) -> i128 {
-    if ty.signed() {
-        (1i128 << (width(ty) - 1)) - 1
-    } else {
-        (1i128 << width(ty)) - 1
-    }
+    ty.spec(TARGET_POINTER_BITS).mask()
 }
 
 /// Mathematical value of a two's complement bit pattern.
 pub(crate) fn math(ty: IntTy, bits: u128) -> i128 {
-    let w = width(ty);
-    let b = bits & mask(ty);
-    if ty.signed() && (b >> (w - 1)) & 1 == 1 {
-        b as i128 - (1i128 << w)
-    } else {
-        b as i128
-    }
+    ty.spec(TARGET_POINTER_BITS).decode_twos_complement(bits)
 }
 
 /// Bit pattern of `value` if it lies in the range of `ty`.
 pub(crate) fn from_math(ty: IntTy, value: i128) -> Option<u128> {
-    (min(ty)..=max(ty))
-        .contains(&value)
-        .then_some(value as u128 & mask(ty))
+    ty.spec(TARGET_POINTER_BITS).encode_checked(value)
 }
 
-fn wrap(ty: IntTy, value: i128) -> ConstValue {
-    ConstValue::Int {
-        ty,
-        bits: value as u128 & mask(ty),
+fn map_int_trap(trap: IntTrap) -> ArithError {
+    match trap {
+        IntTrap::Overflow => ArithError::Trap(TrapKind::Overflow),
+        IntTrap::DivideByZero => ArithError::Trap(TrapKind::DivideByZero),
     }
 }
 
-fn checked(ty: IntTy, value: Option<i128>) -> Result<ConstValue, ArithError> {
-    value
-        .and_then(|v| from_math(ty, v))
-        .map(|bits| ConstValue::Int { ty, bits })
-        .ok_or(ArithError::Trap(TrapKind::Overflow))
-}
-
-fn compare(op: BinOp, ordering: Option<Ordering>) -> Result<ConstValue, ArithError> {
-    let result = match op {
-        BinOp::Eq => ordering == Some(Ordering::Equal),
-        BinOp::Ne => ordering != Some(Ordering::Equal),
-        BinOp::Lt => ordering == Some(Ordering::Less),
-        BinOp::Le => matches!(ordering, Some(Ordering::Less | Ordering::Equal)),
-        BinOp::Gt => ordering == Some(Ordering::Greater),
-        BinOp::Ge => matches!(ordering, Some(Ordering::Greater | Ordering::Equal)),
+fn cmp_op(op: BinOp) -> Result<CmpOp, ArithError> {
+    match op {
+        BinOp::Eq => Ok(CmpOp::Eq),
+        BinOp::Ne => Ok(CmpOp::Ne),
+        BinOp::Lt => Ok(CmpOp::Lt),
+        BinOp::Le => Ok(CmpOp::Le),
+        BinOp::Gt => Ok(CmpOp::Gt),
+        BinOp::Ge => Ok(CmpOp::Ge),
         BinOp::Add
         | BinOp::Sub
         | BinOp::Mul
@@ -115,65 +87,41 @@ fn compare(op: BinOp, ordering: Option<Ordering>) -> Result<ConstValue, ArithErr
         | BinOp::BitOr
         | BinOp::BitXor
         | BinOp::Shl
-        | BinOp::Shr => return Err(ArithError::IllTyped("non-comparison in compare")),
-    };
-    Ok(ConstValue::Bool(result))
+        | BinOp::Shr => Err(ArithError::IllTyped("non-comparison in compare")),
+    }
 }
 
-fn shift_amount(ty: IntTy, amount: i128) -> Result<u32, ArithError> {
-    if (0..i128::from(width(ty))).contains(&amount) {
-        Ok(amount as u32)
-    } else {
-        Err(ArithError::Trap(TrapKind::Overflow))
-    }
+fn compare(op: BinOp, ordering: Option<Ordering>) -> Result<ConstValue, ArithError> {
+    Ok(ConstValue::Bool(eval_compare(cmp_op(op)?, ordering)))
 }
 
 fn int_binary(op: BinOp, ty: IntTy, x: u128, y: u128) -> Result<ConstValue, ArithError> {
-    let (a, b) = (math(ty, x), math(ty, y));
-    let (x, y) = (x & mask(ty), y & mask(ty));
-    let bits = |bits: u128| ConstValue::Int {
-        ty,
-        bits: bits & mask(ty),
-    };
-    match op {
-        BinOp::Add => checked(ty, a.checked_add(b)),
-        BinOp::Sub => checked(ty, a.checked_sub(b)),
-        BinOp::Mul => checked(ty, a.checked_mul(b)),
-        BinOp::Div => {
-            if b == 0 {
-                return Err(ArithError::Trap(TrapKind::DivideByZero));
-            }
-            // Truncating division; `MIN / -1` leaves the range and traps.
-            checked(ty, a.checked_div(b))
-        }
-        BinOp::Rem => {
-            if b == 0 {
-                return Err(ArithError::Trap(TrapKind::DivideByZero));
-            }
-            // Remainder of the truncated quotient. Its mathematical value
-            // (`MIN % -1 == 0`) is always in range; only a zero divisor
-            // fails (§2.4 “除零失败”).
-            checked(ty, a.checked_rem(b))
-        }
-        BinOp::WrappingAdd => Ok(wrap(ty, a.wrapping_add(b))),
-        BinOp::WrappingSub => Ok(wrap(ty, a.wrapping_sub(b))),
-        BinOp::WrappingMul => Ok(wrap(ty, a.wrapping_mul(b))),
-        BinOp::BitAnd => Ok(bits(x & y)),
-        BinOp::BitOr => Ok(bits(x | y)),
-        BinOp::BitXor => Ok(bits(x ^ y)),
-        BinOp::Shl => Ok(bits(x << shift_amount(ty, b)?)),
-        BinOp::Shr => {
-            let n = shift_amount(ty, b)?;
-            if ty.signed() {
-                Ok(wrap(ty, a >> n))
-            } else {
-                Ok(bits(x >> n))
-            }
-        }
+    let spec = ty.spec(TARGET_POINTER_BITS);
+    let int_op = match op {
+        BinOp::Add => IntBinOp::Add,
+        BinOp::Sub => IntBinOp::Sub,
+        BinOp::Mul => IntBinOp::Mul,
+        BinOp::Div => IntBinOp::Div,
+        BinOp::Rem => IntBinOp::Rem,
+        BinOp::WrappingAdd => IntBinOp::WrappingAdd,
+        BinOp::WrappingSub => IntBinOp::WrappingSub,
+        BinOp::WrappingMul => IntBinOp::WrappingMul,
+        BinOp::BitAnd => IntBinOp::BitAnd,
+        BinOp::BitOr => IntBinOp::BitOr,
+        BinOp::BitXor => IntBinOp::BitXor,
+        BinOp::Shl => IntBinOp::Shl,
+        BinOp::Shr => IntBinOp::Shr,
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-            compare(op, Some(a.cmp(&b)))
+            let (a, b) = (
+                spec.decode_twos_complement(x),
+                spec.decode_twos_complement(y),
+            );
+            return compare(op, Some(a.cmp(&b)));
         }
-    }
+    };
+    eval_int_binary(spec, int_op, x, y)
+        .map(|bits| ConstValue::Int { ty, bits })
+        .map_err(map_int_trap)
 }
 
 pub(crate) fn float_value(ty: FloatTy, bits: u64) -> FloatValue {
@@ -197,10 +145,7 @@ fn float_const(value: FloatValue) -> ConstValue {
 }
 
 fn format(ty: FloatTy) -> FloatFormat {
-    match ty {
-        FloatTy::F32 => FloatFormat::F32,
-        FloatTy::F64 => FloatFormat::F64,
-    }
+    ty.format()
 }
 
 /// `fmod` of the truncated quotient. The exact remainder is always
@@ -337,29 +282,29 @@ pub(crate) fn binary(
 pub(crate) fn unary(op: UnOp, operand: ConstValue) -> Result<ConstValue, ArithError> {
     match (op, operand) {
         (UnOp::Not, ConstValue::Bool(b)) => Ok(ConstValue::Bool(!b)),
-        (UnOp::Not, ConstValue::Int { ty, bits }) => Ok(ConstValue::Int {
-            ty,
-            bits: !bits & mask(ty),
-        }),
-        (UnOp::Neg, ConstValue::Int { ty, bits }) => checked(ty, math(ty, bits).checked_neg()),
+        (UnOp::Not, ConstValue::Int { ty, bits }) => {
+            eval_int_unary(ty.spec(TARGET_POINTER_BITS), IntUnOp::Not, bits)
+                .map(|bits| ConstValue::Int { ty, bits })
+                .map_err(map_int_trap)
+        }
+        (UnOp::Neg, ConstValue::Int { ty, bits }) => {
+            eval_int_unary(ty.spec(TARGET_POINTER_BITS), IntUnOp::Neg, bits)
+                .map(|bits| ConstValue::Int { ty, bits })
+                .map_err(map_int_trap)
+        }
         (UnOp::Neg, ConstValue::Float { ty, bits }) => {
             Ok(float_const(float_value(ty, bits).negate()))
         }
         (UnOp::WrappingNeg, ConstValue::Int { ty, bits }) => {
-            Ok(wrap(ty, math(ty, bits).wrapping_neg()))
+            eval_int_unary(ty.spec(TARGET_POINTER_BITS), IntUnOp::WrappingNeg, bits)
+                .map(|bits| ConstValue::Int { ty, bits })
+                .map_err(map_int_trap)
         }
         (UnOp::Not, ConstValue::Unit | ConstValue::Float { .. })
         | (UnOp::Neg, ConstValue::Unit | ConstValue::Bool(_))
         | (UnOp::WrappingNeg, ConstValue::Unit | ConstValue::Bool(_) | ConstValue::Float { .. }) => {
             Err(ArithError::IllTyped("unary operand type"))
         }
-    }
-}
-
-fn is_infinite(value: FloatValue) -> bool {
-    match value {
-        FloatValue::F32(bits) => bits & 0x7fff_ffff == 0x7f80_0000,
-        FloatValue::F64(bits) => bits & 0x7fff_ffff_ffff_ffff == 0x7ff0_0000_0000_0000,
     }
 }
 
@@ -382,7 +327,11 @@ pub(crate) fn convert(value: ConstValue, to: ConvTarget) -> Result<ConstValue, A
     let fail = Err(ArithError::Trap(TrapKind::Conversion));
     match (value, to) {
         (ConstValue::Int { ty, bits }, ConvTarget::Int(target)) => {
-            match from_math(target, math(ty, bits)) {
+            match eval_int_convert(
+                ty.spec(TARGET_POINTER_BITS),
+                bits,
+                target.spec(TARGET_POINTER_BITS),
+            ) {
                 Some(bits) => Ok(ConstValue::Int { ty: target, bits }),
                 None => fail,
             }
@@ -395,7 +344,7 @@ pub(crate) fn convert(value: ConstValue, to: ConvTarget) -> Result<ConstValue, A
                 IntegerValue::Unsigned(v as u128)
             };
             let result = integer.to_float(format(target));
-            if is_infinite(result) {
+            if result.is_infinite() {
                 return fail;
             }
             Ok(float_const(result))

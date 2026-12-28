@@ -687,17 +687,25 @@ impl Finalizer<'_, '_> {
                     ));
                 }
             }
-            (Lit::Float(v), TyData::Float(zil_ir::body::FloatTy::F32)) => {
-                if v.is_finite() && !(v as f32).is_finite() {
+            (Lit::Float(fl), TyData::Float(zil_ir::body::FloatTy::F32)) => {
+                if fl.f32_bits.is_none() {
                     self.diags.push(diag::error(
                         diag::LITERAL_RANGE,
                         span,
-                        format!("literal {v} does not fit f32"),
+                        "float literal does not fit f32",
                     ));
                 }
             }
-            (Lit::Float(_), TyData::Float(zil_ir::body::FloatTy::F64))
-            | (Lit::Bool(_), TyData::Bool)
+            (Lit::Float(fl), TyData::Float(zil_ir::body::FloatTy::F64)) => {
+                if fl.f64_bits.is_none() {
+                    self.diags.push(diag::error(
+                        diag::LITERAL_RANGE,
+                        span,
+                        "float literal does not fit f64",
+                    ));
+                }
+            }
+            (Lit::Bool(_), TyData::Bool)
             | (Lit::Unit, TyData::Unit)
             | (Lit::Int(_), TyData::Type)
             | (_, TyData::Error) => {}

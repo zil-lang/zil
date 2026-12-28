@@ -1174,13 +1174,13 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 ty: t,
                 bits: literal::int_bits(v, t, POINTER_BITS),
             },
-            (Lit::Float(v), TyKind::Float(FloatTy::F64)) => ConstValue::Float {
+            (Lit::Float(fl), TyKind::Float(FloatTy::F64)) => ConstValue::Float {
                 ty: FloatTy::F64,
-                bits: v.to_bits(),
+                bits: fl.f64_bits.unwrap_or(0),
             },
-            (Lit::Float(v), TyKind::Float(FloatTy::F32)) => ConstValue::Float {
+            (Lit::Float(fl), TyKind::Float(FloatTy::F32)) => ConstValue::Float {
                 ty: FloatTy::F32,
-                bits: u64::from((v as f32).to_bits()),
+                bits: u64::from(fl.f32_bits.unwrap_or(0)),
             },
             (Lit::Int(_) | Lit::Float(_), _) => {
                 self.mono.diags.push(diag::error(

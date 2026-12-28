@@ -6,6 +6,333 @@ use rustc_apfloat::{
 };
 use std::cmp::Ordering;
 
+/// Default target pointer width for ZIL's currently supported 64-bit native targets.
+pub const DEFAULT_TARGET_POINTER_BITS: u32 = 64;
+
+/// Fixed and pointer-sized integer formats of the ZIL program language.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IntFormat {
+    I8,
+    I16,
+    I32,
+    I64,
+    Isize,
+    U8,
+    U16,
+    U32,
+    U64,
+    Usize,
+}
+
+impl IntFormat {
+    pub const ALL: [Self; 10] = [
+        Self::I8,
+        Self::I16,
+        Self::I32,
+        Self::I64,
+        Self::Isize,
+        Self::U8,
+        Self::U16,
+        Self::U32,
+        Self::U64,
+        Self::Usize,
+    ];
+
+    pub const fn signed(self) -> bool {
+        match self {
+            Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::Isize => true,
+            Self::U8 | Self::U16 | Self::U32 | Self::U64 | Self::Usize => false,
+        }
+    }
+
+    pub const fn bits(self, pointer_bits: u32) -> u32 {
+        match self {
+            Self::I8 | Self::U8 => 8,
+            Self::I16 | Self::U16 => 16,
+            Self::I32 | Self::U32 => 32,
+            Self::I64 | Self::U64 => 64,
+            Self::Isize | Self::Usize => pointer_bits,
+        }
+    }
+
+    pub const fn spec(self, pointer_bits: u32) -> IntSpec {
+        IntSpec {
+            signed: self.signed(),
+            bits: self.bits(pointer_bits),
+        }
+    }
+}
+
+/// Resolved integer type specification (`signed`, bit-width `1..=64`).
+///
+/// Single authoritative source for integer ranges, two's-complement bit coding,
+/// checked/wrapping arithmetic, shift bounds `0 <= k < N`, and float-to-int
+/// half-open range endpoints (`[float_lower_inclusive, float_upper_exclusive)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IntSpec {
+    pub signed: bool,
+    pub bits: u32,
+}
+
+impl IntSpec {
+    pub const fn new(signed: bool, bits: u32) -> Option<Self> {
+        if bits >= 1 && bits <= 64 {
+            Some(Self { signed, bits })
+        } else {
+            None
+        }
+    }
+
+    pub const fn mask(self) -> u128 {
+        (1u128 << self.bits) - 1
+    }
+
+    pub const fn min(self) -> i128 {
+        if self.signed {
+            -(1i128 << (self.bits - 1))
+        } else {
+            0
+        }
+    }
+
+    pub const fn max(self) -> i128 {
+        if self.signed {
+            (1i128 << (self.bits - 1)) - 1
+        } else {
+            (1i128 << self.bits) - 1
+        }
+    }
+
+    pub const fn contains(self, value: i128) -> bool {
+        value >= self.min() && value <= self.max()
+    }
+
+    /// Mathematical value of a two's-complement bit pattern of width `self.bits`.
+    pub const fn decode_twos_complement(self, bits: u128) -> i128 {
+        let b = bits & self.mask();
+        if self.signed && ((b >> (self.bits - 1)) & 1) == 1 {
+            b as i128 - (1i128 << self.bits)
+        } else {
+            b as i128
+        }
+    }
+
+    /// Encodes `value` into low `self.bits` two's-complement bits if in range.
+    pub const fn encode_checked(self, value: i128) -> Option<u128> {
+        if self.contains(value) {
+            Some((value as u128) & self.mask())
+        } else {
+            None
+        }
+    }
+
+    /// Encodes `value` modulo `2^self.bits`.
+    pub const fn encode_wrapping(self, value: i128) -> u128 {
+        (value as u128) & self.mask()
+    }
+
+    /// Wraps `value` modulo `2^self.bits` back into `[self.min(), self.max()]`.
+    pub const fn wrap_math(self, value: i128) -> i128 {
+        self.decode_twos_complement(self.encode_wrapping(value))
+    }
+
+    /// Whether every value of `self` is mathematically representable in `target`.
+    pub const fn can_widen_infallibly_to(self, target: Self) -> bool {
+        (self.signed == target.signed && self.bits <= target.bits)
+            || (!self.signed && target.signed && self.bits < target.bits)
+    }
+
+    /// Exact IEEE binary64 inclusive lower bound for float-to-integer conversion.
+    pub fn float_lower_inclusive(self) -> f64 {
+        if self.signed {
+            -(2.0_f64.powi((self.bits - 1) as i32))
+        } else {
+            0.0
+        }
+    }
+
+    /// Exact IEEE binary64 exclusive upper bound for float-to-integer conversion.
+    ///
+    /// Every representable float `v` with exact integer value satisfies
+    /// `self.min() <= v <= self.max()` iff
+    /// `self.float_lower_inclusive() <= v < self.float_upper_exclusive()`.
+    pub fn float_upper_exclusive(self) -> f64 {
+        if self.signed {
+            2.0_f64.powi((self.bits - 1) as i32)
+        } else {
+            2.0_f64.powi(self.bits as i32)
+        }
+    }
+}
+
+/// Trap category for integer operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IntTrap {
+    Overflow,
+    DivideByZero,
+}
+
+/// Integer unary operators in the ZIL program language.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IntUnOp {
+    Not,
+    Neg,
+    WrappingNeg,
+}
+
+impl IntUnOp {
+    pub const fn may_trap(self) -> bool {
+        matches!(self, Self::Neg)
+    }
+}
+
+/// Integer binary arithmetic, wrapping, bitwise, and shift operators.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IntBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    WrappingAdd,
+    WrappingSub,
+    WrappingMul,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+}
+
+impl IntBinOp {
+    pub const fn may_trap(self) -> bool {
+        matches!(
+            self,
+            Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Rem | Self::Shl | Self::Shr
+        )
+    }
+
+    pub const fn is_wrapping(self) -> bool {
+        matches!(
+            self,
+            Self::WrappingAdd | Self::WrappingSub | Self::WrappingMul
+        )
+    }
+}
+
+/// Scalar comparison operators (integers, floats, bools).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// Evaluates a scalar comparison from an optional IEEE/total ordering.
+///
+/// For `None` (IEEE unordered / NaN): `!=` is `true`, and `==`, `<`, `<=`, `>`, `>=` are `false`.
+pub const fn eval_compare(op: CmpOp, ordering: Option<Ordering>) -> bool {
+    match op {
+        CmpOp::Eq => matches!(ordering, Some(Ordering::Equal)),
+        CmpOp::Ne => !matches!(ordering, Some(Ordering::Equal)),
+        CmpOp::Lt => matches!(ordering, Some(Ordering::Less)),
+        CmpOp::Le => matches!(ordering, Some(Ordering::Less | Ordering::Equal)),
+        CmpOp::Gt => matches!(ordering, Some(Ordering::Greater)),
+        CmpOp::Ge => matches!(ordering, Some(Ordering::Greater | Ordering::Equal)),
+    }
+}
+
+/// Evaluates an integer unary operation on two's-complement bit patterns of `spec`.
+pub fn eval_int_unary(spec: IntSpec, op: IntUnOp, bits: u128) -> Result<u128, IntTrap> {
+    let mask = spec.mask();
+    match op {
+        IntUnOp::Not => Ok(!bits & mask),
+        IntUnOp::Neg => {
+            let v = spec.decode_twos_complement(bits);
+            v.checked_neg()
+                .and_then(|neg| spec.encode_checked(neg))
+                .ok_or(IntTrap::Overflow)
+        }
+        IntUnOp::WrappingNeg => {
+            let v = spec.decode_twos_complement(bits);
+            Ok(spec.encode_wrapping(v.wrapping_neg()))
+        }
+    }
+}
+
+/// Evaluates an integer binary operation on two's-complement bit patterns of `spec`.
+///
+/// Rules (`_zil_design.md` §2.4):
+/// - `Add`, `Sub`, `Mul`: checked against `[spec.min(), spec.max()]`;
+/// - `Div`: divisor `0` -> `DivideByZero`, signed `MIN / -1` -> `Overflow`, truncating toward zero;
+/// - `Rem`: divisor `0` -> `DivideByZero`, signed `MIN % -1 == 0`, remainder has dividend's sign;
+/// - `WrappingAdd`, `WrappingSub`, `WrappingMul`: modulo `2^N`;
+/// - `Shl`, `Shr`: requires `0 <= rhs < N` (else `Overflow`); `Shl` keeps low `N` bits;
+///   `Shr` is arithmetic for signed types and logical for unsigned types.
+pub fn eval_int_binary(
+    spec: IntSpec,
+    op: IntBinOp,
+    lhs_bits: u128,
+    rhs_bits: u128,
+) -> Result<u128, IntTrap> {
+    let mask = spec.mask();
+    let x = lhs_bits & mask;
+    let y = rhs_bits & mask;
+    let a = spec.decode_twos_complement(x);
+    let b = spec.decode_twos_complement(y);
+    let checked = |val: Option<i128>| {
+        val.and_then(|v| spec.encode_checked(v))
+            .ok_or(IntTrap::Overflow)
+    };
+    let shift_amount = || -> Result<u32, IntTrap> {
+        if b >= 0 && b < i128::from(spec.bits) {
+            Ok(b as u32)
+        } else {
+            Err(IntTrap::Overflow)
+        }
+    };
+    match op {
+        IntBinOp::Add => checked(a.checked_add(b)),
+        IntBinOp::Sub => checked(a.checked_sub(b)),
+        IntBinOp::Mul => checked(a.checked_mul(b)),
+        IntBinOp::Div => {
+            if b == 0 {
+                return Err(IntTrap::DivideByZero);
+            }
+            checked(a.checked_div(b))
+        }
+        IntBinOp::Rem => {
+            if b == 0 {
+                return Err(IntTrap::DivideByZero);
+            }
+            checked(a.checked_rem(b))
+        }
+        IntBinOp::WrappingAdd => Ok(spec.encode_wrapping(a.wrapping_add(b))),
+        IntBinOp::WrappingSub => Ok(spec.encode_wrapping(a.wrapping_sub(b))),
+        IntBinOp::WrappingMul => Ok(spec.encode_wrapping(a.wrapping_mul(b))),
+        IntBinOp::BitAnd => Ok((x & y) & mask),
+        IntBinOp::BitOr => Ok((x | y) & mask),
+        IntBinOp::BitXor => Ok((x ^ y) & mask),
+        IntBinOp::Shl => Ok((x << shift_amount()?) & mask),
+        IntBinOp::Shr => {
+            let n = shift_amount()?;
+            if spec.signed {
+                Ok(spec.encode_wrapping(a >> n))
+            } else {
+                Ok((x >> n) & mask)
+            }
+        }
+    }
+}
+
+/// Checked integer-to-integer conversion preserving mathematical value.
+pub const fn eval_int_convert(from: IntSpec, bits: u128, to: IntSpec) -> Option<u128> {
+    to.encode_checked(from.decode_twos_complement(bits))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FloatFormat {
     F32,
@@ -145,6 +472,12 @@ impl FloatValue {
             Self::F64(_) => FloatFormat::F64,
         }
     }
+    pub const fn is_infinite(self) -> bool {
+        match self {
+            Self::F32(bits) => bits & 0x7fff_ffff == 0x7f80_0000,
+            Self::F64(bits) => bits & 0x7fff_ffff_ffff_ffff == 0x7ff0_0000_0000_0000,
+        }
+    }
     pub fn negate(self) -> Self {
         match self {
             Self::F32(bits) => {
@@ -179,6 +512,10 @@ impl FloatValue {
             }
             _ => Err(NumericError::Type),
         }
+    }
+    /// IEEE comparison (`!=` returns `true` for unordered/NaN; others return `false`).
+    pub fn compare(self, right: Self, op: CmpOp) -> Result<bool, NumericError> {
+        Ok(eval_compare(op, self.partial_compare(right)?))
     }
     pub fn convert(self, format: FloatFormat) -> Result<Self, NumericError> {
         match (self, format) {
@@ -322,5 +659,149 @@ mod tests {
             Err(NumericError::Range)
         );
         assert_eq!(FloatValue::F32(0x7fc00000).partial_compare(zero), Ok(None));
+        assert_eq!(
+            FloatValue::F32(0x7fc00000).compare(FloatValue::F32(0x7fc00000), CmpOp::Ne),
+            Ok(true)
+        );
+        assert_eq!(
+            FloatValue::F32(0x7fc00000).compare(zero, CmpOp::Ne),
+            Ok(true)
+        );
+        assert_eq!(
+            FloatValue::F32(0x7fc00000).compare(zero, CmpOp::Eq),
+            Ok(false)
+        );
+        assert_eq!(
+            FloatValue::F64(0x8000000000000000).compare(FloatValue::F64(0), CmpOp::Eq),
+            Ok(true)
+        );
+        assert_eq!(
+            FloatValue::F64(0x8000000000000000).compare(FloatValue::F64(0), CmpOp::Ne),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn shared_int_spec_all_ten_widths_and_full_i8_div_rem_oracle() {
+        for fmt in IntFormat::ALL {
+            let spec = fmt.spec(DEFAULT_TARGET_POINTER_BITS);
+            let min = spec.min();
+            let max = spec.max();
+            let min_bits = spec.encode_checked(min).unwrap();
+            let max_bits = spec.encode_checked(max).unwrap();
+            let one_bits = spec.encode_checked(1).unwrap();
+            let zero_bits = spec.encode_checked(0).unwrap();
+
+            assert_eq!(spec.decode_twos_complement(min_bits), min);
+            assert_eq!(spec.decode_twos_complement(max_bits), max);
+            assert_eq!(spec.encode_checked(max + 1), None);
+            assert_eq!(spec.encode_checked(min - 1), None);
+
+            // Checked overflow / underflow vs wrapping.
+            assert_eq!(
+                eval_int_binary(spec, IntBinOp::Add, max_bits, one_bits),
+                Err(IntTrap::Overflow)
+            );
+            assert_eq!(
+                eval_int_binary(spec, IntBinOp::WrappingAdd, max_bits, one_bits),
+                Ok(min_bits)
+            );
+            assert_eq!(
+                eval_int_binary(spec, IntBinOp::Sub, min_bits, one_bits),
+                Err(IntTrap::Overflow)
+            );
+            assert_eq!(
+                eval_int_binary(spec, IntBinOp::WrappingSub, min_bits, one_bits),
+                Ok(max_bits)
+            );
+
+            // Shifts: 0..N succeed, N and -1 fail.
+            let n_minus_1 = spec.encode_checked(i128::from(spec.bits - 1)).unwrap();
+            assert!(eval_int_binary(spec, IntBinOp::Shl, one_bits, n_minus_1).is_ok());
+            assert!(eval_int_binary(spec, IntBinOp::Shr, max_bits, n_minus_1).is_ok());
+            if let Some(n_bits) = spec.encode_checked(i128::from(spec.bits)) {
+                assert_eq!(
+                    eval_int_binary(spec, IntBinOp::Shl, one_bits, n_bits),
+                    Err(IntTrap::Overflow)
+                );
+                assert_eq!(
+                    eval_int_binary(spec, IntBinOp::Shr, one_bits, n_bits),
+                    Err(IntTrap::Overflow)
+                );
+            }
+            if spec.signed {
+                let neg1_bits = spec.encode_checked(-1).unwrap();
+                assert_eq!(
+                    eval_int_unary(spec, IntUnOp::Neg, min_bits),
+                    Err(IntTrap::Overflow)
+                );
+                assert_eq!(
+                    eval_int_unary(spec, IntUnOp::WrappingNeg, min_bits),
+                    Ok(min_bits)
+                );
+                assert_eq!(
+                    eval_int_binary(spec, IntBinOp::Div, min_bits, neg1_bits),
+                    Err(IntTrap::Overflow)
+                );
+                assert_eq!(
+                    eval_int_binary(spec, IntBinOp::Rem, min_bits, neg1_bits),
+                    Ok(zero_bits)
+                );
+                assert_eq!(
+                    eval_int_binary(spec, IntBinOp::Shl, one_bits, neg1_bits),
+                    Err(IntTrap::Overflow)
+                );
+                assert_eq!(
+                    eval_int_binary(spec, IntBinOp::Shr, one_bits, neg1_bits),
+                    Err(IntTrap::Overflow)
+                );
+            }
+            assert_eq!(
+                eval_int_binary(spec, IntBinOp::Div, one_bits, zero_bits),
+                Err(IntTrap::DivideByZero)
+            );
+            assert_eq!(
+                eval_int_binary(spec, IntBinOp::Rem, one_bits, zero_bits),
+                Err(IntTrap::DivideByZero)
+            );
+        }
+
+        // Full i8 signed div/rem domain (-128..=127 x -128..=127) vs independent math oracle.
+        let i8_spec = IntFormat::I8.spec(DEFAULT_TARGET_POINTER_BITS);
+        for a in -128_i128..=127 {
+            for b in -128_i128..=127 {
+                let ab = (a as u8) as u128;
+                let bb = (b as u8) as u128;
+                let got_div = eval_int_binary(i8_spec, IntBinOp::Div, ab, bb);
+                let got_rem = eval_int_binary(i8_spec, IntBinOp::Rem, ab, bb);
+                if b == 0 {
+                    assert_eq!(got_div, Err(IntTrap::DivideByZero));
+                    assert_eq!(got_rem, Err(IntTrap::DivideByZero));
+                } else {
+                    // Independent truncating-toward-zero mathematical oracle.
+                    let q_mag = a.unsigned_abs() / b.unsigned_abs();
+                    let r_mag = a.unsigned_abs() % b.unsigned_abs();
+                    let q_math = if (a < 0) ^ (b < 0) {
+                        -(q_mag as i128)
+                    } else {
+                        q_mag as i128
+                    };
+                    let r_math = if a < 0 {
+                        -(r_mag as i128)
+                    } else {
+                        r_mag as i128
+                    };
+                    assert_eq!(q_math * b + r_math, a);
+                    if !(-128..=127).contains(&q_math) {
+                        assert_eq!(got_div, Err(IntTrap::Overflow));
+                    } else {
+                        let bits = got_div.expect("in-range quotient");
+                        assert_eq!(i8_spec.decode_twos_complement(bits), q_math);
+                    }
+                    let rem_bits = got_rem.expect("remainder never overflows for b != 0");
+                    assert_eq!(i8_spec.decode_twos_complement(rem_bits), r_math);
+                }
+            }
+        }
     }
 }

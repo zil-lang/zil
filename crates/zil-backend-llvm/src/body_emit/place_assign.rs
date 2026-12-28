@@ -1504,16 +1504,26 @@ impl<'a> FnEmitter<'a> {
                 Ok(())
             }
             Rvalue::Unary { op, operand } => {
-                let (v, lt, _) = self.emit_operand(operand)?;
+                let (v, lt, op_ty) = self.emit_operand(operand)?;
                 let res = self.fresh();
                 match op {
                     UnOp::Not => {
                         let _ = writeln!(self.out, "  {res} = xor {lt} {v}, -1");
                     }
-                    UnOp::Neg | UnOp::WrappingNeg => {
+                    UnOp::WrappingNeg => {
+                        let _ = writeln!(self.out, "  {res} = sub {lt} 0, {v}");
+                    }
+                    UnOp::Neg => {
                         if lt == "float" || lt == "double" {
                             let _ = writeln!(self.out, "  {res} = fneg {lt} {v}");
                         } else {
+                            let signed = operand_is_signed_int(self.tys(), operand, op_ty);
+                            if signed && let Some(min_val) = llvm_int_signed_min(&lt) {
+                                let is_min = self.fresh();
+                                let _ =
+                                    writeln!(self.out, "  {is_min} = icmp eq {lt} {v}, {min_val}");
+                                self.emit_trap_if("neg", &is_min);
+                            }
                             let _ = writeln!(self.out, "  {res} = sub {lt} 0, {v}");
                         }
                     }
@@ -1547,68 +1557,184 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(self.out, "  store {d_llvm} {res}, ptr {d_ptr}");
                     return Ok(());
                 }
-                let signed = match lhs {
-                    Operand::Const(ConstValue::Int { ty, .. }) => ty.signed(),
-                    Operand::Copy(_)
-                    | Operand::Move(_)
-                    | Operand::Const(_)
-                    | Operand::Pooled(_) => l_ty
-                        .and_then(|t| self.tys().get(t))
-                        .is_some_and(|k| matches!(k, TyKind::Int(i) if i.signed())),
-                };
+                let signed = operand_is_signed_int(self.tys(), lhs, l_ty);
                 let is_float = lt == "float" || lt == "double";
+                match op {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul if !is_float => {
+                        let (intr, decl) =
+                            overflow_intrinsic(*op, signed, &lt).ok_or_else(|| {
+                                BodyEmitError::new(format!(
+                                    "unsupported checked integer arithmetic type {lt}"
+                                ))
+                            })?;
+                        self.refs.llvm_intrinsics.insert(decl);
+                        let pair = self.fresh();
+                        let res = self.fresh();
+                        let ov = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {pair} = call {{ {lt}, i1 }} @{intr}({lt} {lv}, {lt} {rv})"
+                        );
+                        let _ =
+                            writeln!(self.out, "  {res} = extractvalue {{ {lt}, i1 }} {pair}, 0");
+                        let _ =
+                            writeln!(self.out, "  {ov} = extractvalue {{ {lt}, i1 }} {pair}, 1");
+                        self.emit_trap_if("arith", &ov);
+                        let _ = writeln!(self.out, "  store {d_llvm} {res}, ptr {d_ptr}");
+                        return Ok(());
+                    }
+                    BinOp::Div if !is_float => {
+                        let is_zero = self.fresh();
+                        let _ = writeln!(self.out, "  {is_zero} = icmp eq {lt} {rv}, 0");
+                        if signed {
+                            let min_val = llvm_int_signed_min(&lt).ok_or_else(|| {
+                                BodyEmitError::new(format!(
+                                    "unsupported signed division integer type {lt}"
+                                ))
+                            })?;
+                            let is_min = self.fresh();
+                            let _ = writeln!(self.out, "  {is_min} = icmp eq {lt} {lv}, {min_val}");
+                            let is_neg1 = self.fresh();
+                            let _ = writeln!(self.out, "  {is_neg1} = icmp eq {lt} {rv}, -1");
+                            let is_ov = self.fresh();
+                            let _ = writeln!(self.out, "  {is_ov} = and i1 {is_min}, {is_neg1}");
+                            let bad = self.fresh();
+                            let _ = writeln!(self.out, "  {bad} = or i1 {is_zero}, {is_ov}");
+                            self.emit_trap_if("div", &bad);
+                            let res = self.fresh();
+                            let _ = writeln!(self.out, "  {res} = sdiv {lt} {lv}, {rv}");
+                            let _ = writeln!(self.out, "  store {d_llvm} {res}, ptr {d_ptr}");
+                        } else {
+                            self.emit_trap_if("div", &is_zero);
+                            let res = self.fresh();
+                            let _ = writeln!(self.out, "  {res} = udiv {lt} {lv}, {rv}");
+                            let _ = writeln!(self.out, "  store {d_llvm} {res}, ptr {d_ptr}");
+                        }
+                        return Ok(());
+                    }
+                    BinOp::Rem if !is_float => {
+                        let is_zero = self.fresh();
+                        let _ = writeln!(self.out, "  {is_zero} = icmp eq {lt} {rv}, 0");
+                        if signed {
+                            let min_val = llvm_int_signed_min(&lt).ok_or_else(|| {
+                                BodyEmitError::new(format!(
+                                    "unsupported signed remainder integer type {lt}"
+                                ))
+                            })?;
+                            let tid = self.tmp;
+                            self.tmp += 1;
+                            let l_fail = format!("rem_fail_{tid}");
+                            let l_nz = format!("rem_nz_{tid}");
+                            let l_do = format!("rem_do_{tid}");
+                            let l_merge = format!("rem_merge_{tid}");
+                            let _ = writeln!(
+                                self.out,
+                                "  br i1 {is_zero}, label %{l_fail}, label %{l_nz}"
+                            );
+                            let _ = writeln!(self.out, "{l_fail}:");
+                            let _ = writeln!(self.out, "  call void @abort()");
+                            let _ = writeln!(self.out, "  unreachable");
+                            let _ = writeln!(self.out, "{l_nz}:");
+                            let is_min = self.fresh();
+                            let _ = writeln!(self.out, "  {is_min} = icmp eq {lt} {lv}, {min_val}");
+                            let is_neg1 = self.fresh();
+                            let _ = writeln!(self.out, "  {is_neg1} = icmp eq {lt} {rv}, -1");
+                            let is_ov = self.fresh();
+                            let _ = writeln!(self.out, "  {is_ov} = and i1 {is_min}, {is_neg1}");
+                            let _ = writeln!(
+                                self.out,
+                                "  br i1 {is_ov}, label %{l_merge}, label %{l_do}"
+                            );
+                            let _ = writeln!(self.out, "{l_do}:");
+                            let rem_val = self.fresh();
+                            let _ = writeln!(self.out, "  {rem_val} = srem {lt} {lv}, {rv}");
+                            let _ = writeln!(self.out, "  br label %{l_merge}");
+                            let _ = writeln!(self.out, "{l_merge}:");
+                            let res = self.fresh();
+                            let _ = writeln!(
+                                self.out,
+                                "  {res} = phi {lt} [ 0, %{l_nz} ], [ {rem_val}, %{l_do} ]"
+                            );
+                            let _ = writeln!(self.out, "  store {d_llvm} {res}, ptr {d_ptr}");
+                        } else {
+                            self.emit_trap_if("rem", &is_zero);
+                            let res = self.fresh();
+                            let _ = writeln!(self.out, "  {res} = urem {lt} {lv}, {rv}");
+                            let _ = writeln!(self.out, "  store {d_llvm} {res}, ptr {d_ptr}");
+                        }
+                        return Ok(());
+                    }
+                    BinOp::Shl | BinOp::Shr => {
+                        let bits = llvm_int_bits(&lt).ok_or_else(|| {
+                            BodyEmitError::new(format!("unsupported shift integer type {lt}"))
+                        })?;
+                        let in_bounds = self.fresh();
+                        let _ = writeln!(self.out, "  {in_bounds} = icmp ult {lt} {rv}, {bits}");
+                        self.emit_trap_unless("shift", &in_bounds);
+                        let res = self.fresh();
+                        let shift_op = match op {
+                            BinOp::Shl => "shl",
+                            BinOp::Shr => {
+                                if signed {
+                                    "ashr"
+                                } else {
+                                    "lshr"
+                                }
+                            }
+                            BinOp::Add
+                            | BinOp::Sub
+                            | BinOp::Mul
+                            | BinOp::Div
+                            | BinOp::Rem
+                            | BinOp::WrappingAdd
+                            | BinOp::WrappingSub
+                            | BinOp::WrappingMul
+                            | BinOp::BitAnd
+                            | BinOp::BitOr
+                            | BinOp::BitXor
+                            | BinOp::Eq
+                            | BinOp::Ne
+                            | BinOp::Lt
+                            | BinOp::Le
+                            | BinOp::Gt
+                            | BinOp::Ge => unreachable!(),
+                        };
+                        let _ = writeln!(self.out, "  {res} = {shift_op} {lt} {lv}, {rv}");
+                        let _ = writeln!(self.out, "  store {d_llvm} {res}, ptr {d_ptr}");
+                        return Ok(());
+                    }
+                    BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::Div
+                    | BinOp::Rem
+                    | BinOp::WrappingAdd
+                    | BinOp::WrappingSub
+                    | BinOp::WrappingMul
+                    | BinOp::BitAnd
+                    | BinOp::BitOr
+                    | BinOp::BitXor
+                    | BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge => {}
+                }
                 let res = self.fresh();
                 let instr = match op {
-                    BinOp::Add | BinOp::WrappingAdd => {
-                        if is_float {
-                            "fadd"
-                        } else {
-                            "add"
-                        }
-                    }
-                    BinOp::Sub | BinOp::WrappingSub => {
-                        if is_float {
-                            "fsub"
-                        } else {
-                            "sub"
-                        }
-                    }
-                    BinOp::Mul | BinOp::WrappingMul => {
-                        if is_float {
-                            "fmul"
-                        } else {
-                            "mul"
-                        }
-                    }
-                    BinOp::Div => {
-                        if is_float {
-                            "fdiv"
-                        } else if signed {
-                            "sdiv"
-                        } else {
-                            "udiv"
-                        }
-                    }
-                    BinOp::Rem => {
-                        if is_float {
-                            "frem"
-                        } else if signed {
-                            "srem"
-                        } else {
-                            "urem"
-                        }
-                    }
+                    BinOp::Add => "fadd",
+                    BinOp::Sub => "fsub",
+                    BinOp::Mul => "fmul",
+                    BinOp::Div => "fdiv",
+                    BinOp::Rem => "frem",
+                    BinOp::WrappingAdd => "add",
+                    BinOp::WrappingSub => "sub",
+                    BinOp::WrappingMul => "mul",
                     BinOp::BitAnd => "and",
                     BinOp::BitOr => "or",
                     BinOp::BitXor => "xor",
-                    BinOp::Shl => "shl",
-                    BinOp::Shr => {
-                        if signed {
-                            "ashr"
-                        } else {
-                            "lshr"
-                        }
-                    }
+                    BinOp::Shl | BinOp::Shr => unreachable!(),
                     BinOp::Eq => {
                         if is_float {
                             "fcmp oeq"
@@ -1618,7 +1744,7 @@ impl<'a> FnEmitter<'a> {
                     }
                     BinOp::Ne => {
                         if is_float {
-                            "fcmp one"
+                            "fcmp une"
                         } else {
                             "icmp ne"
                         }
@@ -1671,7 +1797,9 @@ impl<'a> FnEmitter<'a> {
                     Operand::Const(ConstValue::Int { ty, .. }) => Some(*ty),
                     Operand::Copy(_)
                     | Operand::Move(_)
-                    | Operand::Const(_)
+                    | Operand::Const(
+                        ConstValue::Unit | ConstValue::Bool(_) | ConstValue::Float { .. },
+                    )
                     | Operand::Pooled(_) => from_ty.and_then(|t| match self.tys().get(t) {
                         Some(TyKind::Int(i)) => Some(*i),
                         _ => None,
@@ -1681,7 +1809,9 @@ impl<'a> FnEmitter<'a> {
                     Operand::Const(ConstValue::Float { ty, .. }) => Some(*ty),
                     Operand::Copy(_)
                     | Operand::Move(_)
-                    | Operand::Const(_)
+                    | Operand::Const(
+                        ConstValue::Unit | ConstValue::Bool(_) | ConstValue::Int { .. },
+                    )
                     | Operand::Pooled(_) => from_ty.and_then(|t| {
                         if let Some(TyKind::Float(f)) = self.tys().get(t) {
                             Some(*f)
@@ -1690,42 +1820,18 @@ impl<'a> FnEmitter<'a> {
                         }
                     }),
                 };
-                let emit_trap_unless = |this: &mut Self, cond: &str| {
-                    let tid = this.tmp;
-                    this.tmp += 1;
-                    let l_ok = format!("conv_ok_{tid}");
-                    let l_fail = format!("conv_fail_{tid}");
-                    let _ = writeln!(this.out, "  br i1 {cond}, label %{l_ok}, label %{l_fail}");
-                    let _ = writeln!(this.out, "{l_fail}:");
-                    let _ = writeln!(this.out, "  call void @abort()");
-                    let _ = writeln!(this.out, "  unreachable");
-                    let _ = writeln!(this.out, "{l_ok}:");
-                };
                 let to_kind = self.tys().get(*to);
                 match (from_int, from_float, to_kind) {
                     (Some(a), _, Some(TyKind::Int(b))) => {
-                        let ab = a.bits(64);
-                        let bb = b.bits(64);
+                        let a_spec = a.spec(zil_base::numeric::DEFAULT_TARGET_POINTER_BITS);
+                        let b_spec = b.spec(zil_base::numeric::DEFAULT_TARGET_POINTER_BITS);
+                        let ab = a_spec.bits;
+                        let bb = b_spec.bits;
                         if let Operand::Const(ConstValue::Int { ty: cty, bits }) = operand {
-                            let val: i128 = match cty {
-                                IntTy::I8 => (*bits as i8) as i128,
-                                IntTy::I16 => (*bits as i16) as i128,
-                                IntTy::I32 => (*bits as i32) as i128,
-                                IntTy::I64 | IntTy::Isize => (*bits as i64) as i128,
-                                IntTy::U8 => (*bits as u8) as i128,
-                                IntTy::U16 => (*bits as u16) as i128,
-                                IntTy::U32 => (*bits as u32) as i128,
-                                IntTy::U64 | IntTy::Usize => (*bits as u64) as i128,
-                            };
-                            let in_range = if b.signed() {
-                                let min = -(1i128 << (bb - 1));
-                                let max = (1i128 << (bb - 1)) - 1;
-                                val >= min && val <= max
-                            } else {
-                                let max = ((1u128 << bb) - 1) as i128;
-                                val >= 0 && val <= max
-                            };
-                            if in_range {
+                            let val = cty
+                                .spec(zil_base::numeric::DEFAULT_TARGET_POINTER_BITS)
+                                .decode_twos_complement(*bits);
+                            if b_spec.contains(val) {
                                 let _ = writeln!(self.out, "  store {to_lt} {val}, ptr {d_ptr}");
                                 return Ok(());
                             }
@@ -1738,7 +1844,7 @@ impl<'a> FnEmitter<'a> {
                             let ok_lo = self.fresh();
                             let _ = writeln!(self.out, "  {ok_lo} = icmp sge {from_lt} {v}, 0");
                             let ok = if ab > bb {
-                                let b_max = (1u128 << bb) - 1;
+                                let b_max = b_spec.max();
                                 let ok_hi = self.fresh();
                                 let _ = writeln!(
                                     self.out,
@@ -1750,19 +1856,19 @@ impl<'a> FnEmitter<'a> {
                             } else {
                                 ok_lo
                             };
-                            emit_trap_unless(self, &ok);
+                            self.emit_trap_unless("conv", &ok);
                         } else if !a.signed() && b.signed() {
                             if ab >= bb {
-                                let b_smax = (1u128 << (bb - 1)) - 1;
+                                let b_smax = b_spec.max();
                                 let ok = self.fresh();
                                 let _ =
                                     writeln!(self.out, "  {ok} = icmp ule {from_lt} {v}, {b_smax}");
-                                emit_trap_unless(self, &ok);
+                                self.emit_trap_unless("conv", &ok);
                             }
                         } else if a.signed() && b.signed() {
                             if ab > bb {
-                                let b_smin = -(1i128 << (bb - 1));
-                                let b_smax = (1i128 << (bb - 1)) - 1;
+                                let b_smin = b_spec.min();
+                                let b_smax = b_spec.max();
                                 let ok_lo = self.fresh();
                                 let _ = writeln!(
                                     self.out,
@@ -1775,13 +1881,13 @@ impl<'a> FnEmitter<'a> {
                                 );
                                 let ok = self.fresh();
                                 let _ = writeln!(self.out, "  {ok} = and i1 {ok_lo}, {ok_hi}");
-                                emit_trap_unless(self, &ok);
+                                self.emit_trap_unless("conv", &ok);
                             }
                         } else if ab > bb {
-                            let b_umax = (1u128 << bb) - 1;
+                            let b_umax = b_spec.max();
                             let ok = self.fresh();
                             let _ = writeln!(self.out, "  {ok} = icmp ule {from_lt} {v}, {b_umax}");
-                            emit_trap_unless(self, &ok);
+                            self.emit_trap_unless("conv", &ok);
                         }
                         if ab == bb {
                             let _ = writeln!(self.out, "  store {to_lt} {v}, ptr {d_ptr}");
@@ -1827,25 +1933,33 @@ impl<'a> FnEmitter<'a> {
                             let _ = writeln!(self.out, "  {src_nonfin} = xor i1 {src_fin}, true");
                             let ok = self.fresh();
                             let _ = writeln!(self.out, "  {ok} = or i1 {src_nonfin}, {res_fin}");
-                            emit_trap_unless(self, &ok);
+                            self.emit_trap_unless("conv", &ok);
                             let _ = writeln!(self.out, "  store float {res}, ptr {d_ptr}");
                         }
                     }
                     (_, Some(_), Some(TyKind::Int(b))) => {
-                        // Float -> Int: must be finite, exact mathematical integer, and in range (`-0.0 -> 0`).
-                        let bb = b.bits(64);
-                        let min_f: f64 = if b.signed() {
-                            -(2.0_f64.powi((bb - 1) as i32))
-                        } else {
-                            0.0
-                        };
-                        let upper_excl_f: f64 = if b.signed() {
-                            2.0_f64.powi((bb - 1) as i32)
-                        } else {
-                            2.0_f64.powi(bb as i32)
-                        };
+                        // Float -> Int: check finite, in half-open range [min, upper_excl), AND
+                        // exact integer (v == trunc(v)) BEFORE executing fptosi/fptoui (`-0.0 -> 0`).
+                        let b_spec = b.spec(zil_base::numeric::DEFAULT_TARGET_POINTER_BITS);
+                        let min_f = b_spec.float_lower_inclusive();
+                        let upper_excl_f = b_spec.float_upper_exclusive();
                         let min_hex = format!("0x{:016X}", min_f.to_bits());
                         let upper_hex = format!("0x{:016X}", upper_excl_f.to_bits());
+                        let (trunc_intr, trunc_decl) =
+                            trunc_intrinsic(&from_lt).ok_or_else(|| {
+                                BodyEmitError::new(format!(
+                                    "unsupported float-to-int source type {from_lt}"
+                                ))
+                            })?;
+                        self.refs.llvm_intrinsics.insert(trunc_decl);
+                        let trunc_v = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {trunc_v} = call {from_lt} @{trunc_intr}({from_lt} {v})"
+                        );
+                        let is_int = self.fresh();
+                        let _ =
+                            writeln!(self.out, "  {is_int} = fcmp oeq {from_lt} {trunc_v}, {v}");
                         let ok_lo = self.fresh();
                         let _ = writeln!(self.out, "  {ok_lo} = fcmp oge {from_lt} {v}, {min_hex}");
                         let ok_hi = self.fresh();
@@ -1853,23 +1967,13 @@ impl<'a> FnEmitter<'a> {
                             writeln!(self.out, "  {ok_hi} = fcmp olt {from_lt} {v}, {upper_hex}");
                         let in_range = self.fresh();
                         let _ = writeln!(self.out, "  {in_range} = and i1 {ok_lo}, {ok_hi}");
-                        emit_trap_unless(self, &in_range);
-                        let (to_int_op, back_fp_op) = if b.signed() {
-                            ("fptosi", "sitofp")
-                        } else {
-                            ("fptoui", "uitofp")
-                        };
+                        let ok = self.fresh();
+                        let _ = writeln!(self.out, "  {ok} = and i1 {in_range}, {is_int}");
+                        self.emit_trap_unless("conv", &ok);
+                        let to_int_op = if b.signed() { "fptosi" } else { "fptoui" };
                         let res = self.fresh();
                         let _ =
                             writeln!(self.out, "  {res} = {to_int_op} {from_lt} {v} to {to_lt}");
-                        let back = self.fresh();
-                        let _ = writeln!(
-                            self.out,
-                            "  {back} = {back_fp_op} {to_lt} {res} to {from_lt}"
-                        );
-                        let exact = self.fresh();
-                        let _ = writeln!(self.out, "  {exact} = fcmp oeq {from_lt} {back}, {v}");
-                        emit_trap_unless(self, &exact);
                         let _ = writeln!(self.out, "  store {to_lt} {res}, ptr {d_ptr}");
                     }
                     _ => {
@@ -2245,5 +2349,192 @@ impl<'a> FnEmitter<'a> {
                 Ok(())
             }
         }
+    }
+
+    fn emit_trap_unless(&mut self, prefix: &str, cond: &str) {
+        let tid = self.tmp;
+        self.tmp += 1;
+        let l_ok = format!("{prefix}_ok_{tid}");
+        let l_fail = format!("{prefix}_fail_{tid}");
+        let _ = writeln!(self.out, "  br i1 {cond}, label %{l_ok}, label %{l_fail}");
+        let _ = writeln!(self.out, "{l_fail}:");
+        let _ = writeln!(self.out, "  call void @abort()");
+        let _ = writeln!(self.out, "  unreachable");
+        let _ = writeln!(self.out, "{l_ok}:");
+    }
+
+    fn emit_trap_if(&mut self, prefix: &str, trap_cond: &str) {
+        let tid = self.tmp;
+        self.tmp += 1;
+        let l_ok = format!("{prefix}_ok_{tid}");
+        let l_fail = format!("{prefix}_fail_{tid}");
+        let _ = writeln!(
+            self.out,
+            "  br i1 {trap_cond}, label %{l_fail}, label %{l_ok}"
+        );
+        let _ = writeln!(self.out, "{l_fail}:");
+        let _ = writeln!(self.out, "  call void @abort()");
+        let _ = writeln!(self.out, "  unreachable");
+        let _ = writeln!(self.out, "{l_ok}:");
+    }
+}
+
+fn operand_is_signed_int(tys: &TyTable, operand: &Operand, ty: Option<TyId>) -> bool {
+    match operand {
+        Operand::Const(ConstValue::Int { ty, .. }) => ty.signed(),
+        Operand::Copy(_)
+        | Operand::Move(_)
+        | Operand::Const(ConstValue::Unit | ConstValue::Bool(_) | ConstValue::Float { .. })
+        | Operand::Pooled(_) => ty
+            .and_then(|t| tys.get(t))
+            .is_some_and(|k| matches!(k, TyKind::Int(i) if i.signed())),
+    }
+}
+
+fn llvm_int_bits(lt: &str) -> Option<u32> {
+    match lt {
+        "i8" => Some(8),
+        "i16" => Some(16),
+        "i32" => Some(32),
+        "i64" => Some(64),
+        _ => None,
+    }
+}
+
+fn llvm_int_signed_min(lt: &str) -> Option<i128> {
+    llvm_int_bits(lt)
+        .and_then(|bits| zil_base::numeric::IntSpec::new(true, bits))
+        .map(zil_base::numeric::IntSpec::min)
+}
+
+fn overflow_intrinsic(op: BinOp, signed: bool, lt: &str) -> Option<(&'static str, &'static str)> {
+    match (op, signed, lt) {
+        (BinOp::Add, true, "i8") => Some((
+            "llvm.sadd.with.overflow.i8",
+            "declare { i8, i1 } @llvm.sadd.with.overflow.i8(i8, i8)",
+        )),
+        (BinOp::Add, true, "i16") => Some((
+            "llvm.sadd.with.overflow.i16",
+            "declare { i16, i1 } @llvm.sadd.with.overflow.i16(i16, i16)",
+        )),
+        (BinOp::Add, true, "i32") => Some((
+            "llvm.sadd.with.overflow.i32",
+            "declare { i32, i1 } @llvm.sadd.with.overflow.i32(i32, i32)",
+        )),
+        (BinOp::Add, true, "i64") => Some((
+            "llvm.sadd.with.overflow.i64",
+            "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)",
+        )),
+        (BinOp::Add, false, "i8") => Some((
+            "llvm.uadd.with.overflow.i8",
+            "declare { i8, i1 } @llvm.uadd.with.overflow.i8(i8, i8)",
+        )),
+        (BinOp::Add, false, "i16") => Some((
+            "llvm.uadd.with.overflow.i16",
+            "declare { i16, i1 } @llvm.uadd.with.overflow.i16(i16, i16)",
+        )),
+        (BinOp::Add, false, "i32") => Some((
+            "llvm.uadd.with.overflow.i32",
+            "declare { i32, i1 } @llvm.uadd.with.overflow.i32(i32, i32)",
+        )),
+        (BinOp::Add, false, "i64") => Some((
+            "llvm.uadd.with.overflow.i64",
+            "declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64, i64)",
+        )),
+        (BinOp::Sub, true, "i8") => Some((
+            "llvm.ssub.with.overflow.i8",
+            "declare { i8, i1 } @llvm.ssub.with.overflow.i8(i8, i8)",
+        )),
+        (BinOp::Sub, true, "i16") => Some((
+            "llvm.ssub.with.overflow.i16",
+            "declare { i16, i1 } @llvm.ssub.with.overflow.i16(i16, i16)",
+        )),
+        (BinOp::Sub, true, "i32") => Some((
+            "llvm.ssub.with.overflow.i32",
+            "declare { i32, i1 } @llvm.ssub.with.overflow.i32(i32, i32)",
+        )),
+        (BinOp::Sub, true, "i64") => Some((
+            "llvm.ssub.with.overflow.i64",
+            "declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)",
+        )),
+        (BinOp::Sub, false, "i8") => Some((
+            "llvm.usub.with.overflow.i8",
+            "declare { i8, i1 } @llvm.usub.with.overflow.i8(i8, i8)",
+        )),
+        (BinOp::Sub, false, "i16") => Some((
+            "llvm.usub.with.overflow.i16",
+            "declare { i16, i1 } @llvm.usub.with.overflow.i16(i16, i16)",
+        )),
+        (BinOp::Sub, false, "i32") => Some((
+            "llvm.usub.with.overflow.i32",
+            "declare { i32, i1 } @llvm.usub.with.overflow.i32(i32, i32)",
+        )),
+        (BinOp::Sub, false, "i64") => Some((
+            "llvm.usub.with.overflow.i64",
+            "declare { i64, i1 } @llvm.usub.with.overflow.i64(i64, i64)",
+        )),
+        (BinOp::Mul, true, "i8") => Some((
+            "llvm.smul.with.overflow.i8",
+            "declare { i8, i1 } @llvm.smul.with.overflow.i8(i8, i8)",
+        )),
+        (BinOp::Mul, true, "i16") => Some((
+            "llvm.smul.with.overflow.i16",
+            "declare { i16, i1 } @llvm.smul.with.overflow.i16(i16, i16)",
+        )),
+        (BinOp::Mul, true, "i32") => Some((
+            "llvm.smul.with.overflow.i32",
+            "declare { i32, i1 } @llvm.smul.with.overflow.i32(i32, i32)",
+        )),
+        (BinOp::Mul, true, "i64") => Some((
+            "llvm.smul.with.overflow.i64",
+            "declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)",
+        )),
+        (BinOp::Mul, false, "i8") => Some((
+            "llvm.umul.with.overflow.i8",
+            "declare { i8, i1 } @llvm.umul.with.overflow.i8(i8, i8)",
+        )),
+        (BinOp::Mul, false, "i16") => Some((
+            "llvm.umul.with.overflow.i16",
+            "declare { i16, i1 } @llvm.umul.with.overflow.i16(i16, i16)",
+        )),
+        (BinOp::Mul, false, "i32") => Some((
+            "llvm.umul.with.overflow.i32",
+            "declare { i32, i1 } @llvm.umul.with.overflow.i32(i32, i32)",
+        )),
+        (BinOp::Mul, false, "i64") => Some((
+            "llvm.umul.with.overflow.i64",
+            "declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)",
+        )),
+        (
+            BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Rem
+            | BinOp::WrappingAdd
+            | BinOp::WrappingSub
+            | BinOp::WrappingMul
+            | BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge,
+            _,
+            _,
+        ) => None,
+    }
+}
+
+fn trunc_intrinsic(from_lt: &str) -> Option<(&'static str, &'static str)> {
+    match from_lt {
+        "float" => Some(("llvm.trunc.f32", "declare float @llvm.trunc.f32(float)")),
+        "double" => Some(("llvm.trunc.f64", "declare double @llvm.trunc.f64(double)")),
+        _ => None,
     }
 }

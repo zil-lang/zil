@@ -79,7 +79,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 span,
             }),
             TyData::Float(_) => Some(Expr {
-                kind: ExprKind::Lit(Lit::Float(0.0)),
+                kind: ExprKind::Lit(Lit::Float(crate::thir::FloatLit::ZERO)),
                 ty,
                 span,
             }),

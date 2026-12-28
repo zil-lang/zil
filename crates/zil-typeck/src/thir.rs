@@ -88,14 +88,42 @@ pub struct ThirFn {
     pub opaque_return_ty: Option<Ty>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Single-rounded IEEE binary32/binary64 representations of a float literal,
+/// parsed directly from the decimal source spelling via `zil_base::numeric`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FloatLit {
+    pub f64_bits: Option<u64>,
+    pub f32_bits: Option<u32>,
+}
+
+impl FloatLit {
+    pub const ZERO: Self = Self {
+        f64_bits: Some(0),
+        f32_bits: Some(0),
+    };
+
+    pub const fn negate(self) -> Self {
+        Self {
+            f64_bits: match self.f64_bits {
+                Some(bits) => Some(bits ^ 0x8000_0000_0000_0000),
+                None => None,
+            },
+            f32_bits: match self.f32_bits {
+                Some(bits) => Some(bits ^ 0x8000_0000),
+                None => None,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lit {
     Unit,
     Bool(bool),
     /// Mathematical value; range-checked against the zonked type.
     Int(i128),
-    /// IEEE bits of the value parsed as `f64`; narrowed when the type is f32.
-    Float(f64),
+    /// Directly single-rounded IEEE bits for `f64` and `f32`.
+    Float(FloatLit),
 }
 
 #[derive(Clone, Debug)]

@@ -922,6 +922,9 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {elem_sz} = ptrtoint ptr {sz_ptr} to i64");
                 let is_zero = self.fresh();
                 let _ = writeln!(self.out, "  {is_zero} = icmp eq i64 {cap}, 0");
+                self.refs
+                    .llvm_intrinsics
+                    .insert("declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)");
                 let dbl_pair = self.fresh();
                 let _ = writeln!(
                     self.out,

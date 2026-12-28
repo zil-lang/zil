@@ -311,7 +311,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// sidecars. Bump whenever `body_emit`, `body_structured`, `zil-llvm-api` builder
 /// lowering, or machine object emission changes in a way that can alter output bytes.
 #[cfg_attr(not(feature = "llvm-api"), allow(dead_code))]
-pub const OBJECT_CACHE_CODEGEN_ABI: u32 = 30;
+pub const OBJECT_CACHE_CODEGEN_ABI: u32 = 31;
 
 #[cfg(feature = "llvm-api")]
 fn body_unit_cache_key(
@@ -1164,6 +1164,9 @@ pub fn build_verified_body(
                             argv.push("-lws2_32".into());
                             argv.push("-luser32".into());
                             argv.push("-lgdi32".into());
+                        } else if !triple.contains("apple") {
+                            cmd.arg("-lm");
+                            argv.push("-lm".into());
                         }
                         run_checked_command(cmd, "linker", &clang)?;
                         commands.push(argv);
@@ -1308,6 +1311,11 @@ pub fn build_verified_body(
                     argv.push("-lws2_32".into());
                     argv.push("-luser32".into());
                     argv.push("-lgdi32".into());
+                } else if !triple.contains("apple") {
+                    cmd.arg("-x").arg("none").arg("-lm");
+                    argv.push("-x".into());
+                    argv.push("none".into());
+                    argv.push("-lm".into());
                 }
                 run_checked_command(cmd, "clang", &clang)?;
                 commands.push(argv);

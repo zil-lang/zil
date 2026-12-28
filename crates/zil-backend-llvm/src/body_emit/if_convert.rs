@@ -319,32 +319,23 @@ fn operand_is_pure_plain(op: &Operand) -> bool {
     }
 }
 
-fn decode_const_int(ty: zil_ir::body::IntTy, bits: u128) -> i128 {
-    match ty {
-        zil_ir::body::IntTy::I8 => (bits as i8) as i128,
-        zil_ir::body::IntTy::I16 => (bits as i16) as i128,
-        zil_ir::body::IntTy::I32 => (bits as i32) as i128,
-        zil_ir::body::IntTy::I64 | zil_ir::body::IntTy::Isize => (bits as i64) as i128,
-        zil_ir::body::IntTy::U8 => (bits as u8) as i128,
-        zil_ir::body::IntTy::U16 => (bits as u16) as i128,
-        zil_ir::body::IntTy::U32 => (bits as u32) as i128,
-        zil_ir::body::IntTy::U64 | zil_ir::body::IntTy::Usize => (bits as u64) as i128,
-    }
-}
-
-fn int_const_fits_target(value: i128, target: zil_ir::body::IntTy) -> bool {
-    let bits = target.bits(64);
-    if target.signed() {
-        let min = -(1i128 << (bits - 1));
-        let max = (1i128 << (bits - 1)) - 1;
-        value >= min && value <= max
-    } else {
-        let max = if bits == 128 {
-            i128::MAX
-        } else {
-            ((1u128 << bits) - 1) as i128
-        };
-        value >= 0 && value <= max
+fn operand_is_float(op: &Operand, body: &Body, tys: &TyTable) -> bool {
+    match op {
+        Operand::Const(ConstValue::Float { .. }) => true,
+        Operand::Copy(p) | Operand::Move(p) => {
+            p.projections.is_empty()
+                && matches!(
+                    p.root,
+                    PlaceRoot::Local(loc)
+                        if body
+                            .locals
+                            .get(loc.0 as usize)
+                            .and_then(|decl| tys.get(decl.ty))
+                            .is_some_and(|k| matches!(k, TyKind::Float(_)))
+                )
+        }
+        Operand::Const(ConstValue::Unit | ConstValue::Bool(_) | ConstValue::Int { .. })
+        | Operand::Pooled(_) => false,
     }
 }
 
@@ -360,9 +351,13 @@ fn convert_is_statically_infallible(
     let Some(TyKind::Int(b)) = tys.get(to) else {
         return false;
     };
+    let b_spec = b.spec(zil_base::numeric::DEFAULT_TARGET_POINTER_BITS);
     match operand {
         Operand::Const(ConstValue::Int { ty, bits }) => {
-            int_const_fits_target(decode_const_int(*ty, *bits), *b)
+            let v = ty
+                .spec(zil_base::numeric::DEFAULT_TARGET_POINTER_BITS)
+                .decode_twos_complement(*bits);
+            b_spec.contains(v)
         }
         Operand::Copy(p) | Operand::Move(p) => {
             if let PlaceRoot::Local(loc) = p.root
@@ -370,14 +365,14 @@ fn convert_is_statically_infallible(
                 && let Some(decl) = body.locals.get(loc.0 as usize)
                 && let Some(TyKind::Int(a)) = tys.get(decl.ty)
             {
-                let ab = a.bits(64);
-                let bb = b.bits(64);
-                (a.signed() == b.signed() && ab <= bb) || (!a.signed() && b.signed() && ab < bb)
+                a.spec(zil_base::numeric::DEFAULT_TARGET_POINTER_BITS)
+                    .can_widen_infallibly_to(b_spec)
             } else {
                 false
             }
         }
-        Operand::Const(_) | Operand::Pooled(_) => false,
+        Operand::Const(ConstValue::Unit | ConstValue::Bool(_) | ConstValue::Float { .. })
+        | Operand::Pooled(_) => false,
     }
 }
 
@@ -386,13 +381,15 @@ fn rvalue_is_pure_non_trapping(rv: &Rvalue, body: &Body, tys: &TyTable) -> bool 
         Rvalue::Use(op) => operand_is_pure_plain(op),
         Rvalue::Unary { op, operand } => match op {
             UnOp::Not | UnOp::WrappingNeg => operand_is_pure_plain(operand),
-            UnOp::Neg => false,
+            UnOp::Neg => operand_is_pure_plain(operand) && operand_is_float(operand, body, tys),
         },
         Rvalue::Binary { op, lhs, rhs } => match op {
-            BinOp::Add
-            | BinOp::Sub
-            | BinOp::Mul
-            | BinOp::WrappingAdd
+            BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                operand_is_pure_plain(lhs)
+                    && operand_is_pure_plain(rhs)
+                    && operand_is_float(lhs, body, tys)
+            }
+            BinOp::WrappingAdd
             | BinOp::WrappingSub
             | BinOp::WrappingMul
             | BinOp::BitAnd

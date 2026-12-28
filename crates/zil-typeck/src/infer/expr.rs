@@ -2009,7 +2009,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         {
             return match self.literal(l, span) {
                 Some((Lit::Int(v), ty)) => mk(ExprKind::Lit(Lit::Int(-v)), ty),
-                Some((Lit::Float(v), ty)) => mk(ExprKind::Lit(Lit::Float(-v)), ty),
+                Some((Lit::Float(v), ty)) => mk(ExprKind::Lit(Lit::Float(v.negate())), ty),
                 Some((Lit::Unit | Lit::Bool(_), _)) | None => self.err_expr(span),
             };
         }
