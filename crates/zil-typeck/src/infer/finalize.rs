@@ -473,9 +473,9 @@ impl Finalizer<'_, '_> {
         span: Span,
     ) {
         for (g, a) in generics.iter().zip(type_args.iter()) {
-            let arg_str =
-                crate::semantic_index::format_ty(self.items, self.types, *a, self.generics);
             if g.copy && !self.is_copy(*a) {
+                let arg_str =
+                    crate::semantic_index::format_ty(self.items, self.types, *a, self.generics);
                 self.diags.push(
                     diag::error(
                         diag::GENERIC_BOUND,
@@ -486,6 +486,8 @@ impl Finalizer<'_, '_> {
                 );
             }
             if !g.maybe_linear && self.items.is_linear(*a, self.generics, self.types) {
+                let arg_str =
+                    crate::semantic_index::format_ty(self.items, self.types, *a, self.generics);
                 self.diags.push(
                     diag::error(
                         diag::GENERIC_BOUND,
@@ -502,6 +504,8 @@ impl Finalizer<'_, '_> {
                 );
             }
             if g.send && !self.items.is_send(*a, self.generics, self.types) {
+                let arg_str =
+                    crate::semantic_index::format_ty(self.items, self.types, *a, self.generics);
                 self.diags.push(
                     diag::error(
                         diag::GENERIC_BOUND,
@@ -515,6 +519,8 @@ impl Finalizer<'_, '_> {
                 );
             }
             if g.share && !self.items.is_share(*a, self.generics, self.types) {
+                let arg_str =
+                    crate::semantic_index::format_ty(self.items, self.types, *a, self.generics);
                 self.diags.push(
                     diag::error(
                         diag::GENERIC_BOUND,
@@ -538,6 +544,8 @@ impl Finalizer<'_, '_> {
                     self.types,
                 )
             {
+                let arg_str =
+                    crate::semantic_index::format_ty(self.items, self.types, *a, self.generics);
                 let label = match want_k {
                     ClosureKind::Fn => "Fn^",
                     ClosureKind::FnMut => "Fn~",
@@ -582,6 +590,8 @@ impl Finalizer<'_, '_> {
                     .items
                     .satisfies_trait_bound(*a, &inst_bound, self.generics, self.types)
                 {
+                    let arg_str =
+                        crate::semantic_index::format_ty(self.items, self.types, *a, self.generics);
                     let tr_decl = self.items.trait_decl(bound.trait_ref);
                     let tname = tr_decl.name.clone();
                     let tr_span = tr_decl.span;
