@@ -220,37 +220,44 @@ pub fn check_module_shared_with_cancel(
 
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-    struct CheckSlot {
-        result: Result<(), CheckError>,
+    #[repr(align(64))]
+    struct CachePadded<T>(T);
+
+    struct CheckErrSlot {
+        pos: usize,
+        err: CheckError,
         used: u64,
         budget_at_start: u64,
     }
 
     const CHUNK: usize = 16;
+    const UNCOMPUTED: u64 = u64::MAX;
     let n = ordered_ids.len();
-    let shared_budget = AtomicU64::new(budget.steps);
-    let any_failed = AtomicBool::new(false);
-    let next_idx = AtomicUsize::new(0);
-    let mut slots: Vec<Option<CheckSlot>> = (0..n).map(|_| None).collect();
+    let shared_budget = CachePadded(AtomicU64::new(budget.steps));
+    let any_failed = CachePadded(AtomicBool::new(false));
+    let next_idx = CachePadded(AtomicUsize::new(0));
+    let mut ok_used: Vec<u64> = vec![UNCOMPUTED; n];
+    let mut first_err: Option<CheckErrSlot> = None;
 
-    let run_worker = || -> Vec<(usize, CheckSlot)> {
-        let mut local_out: Vec<(usize, CheckSlot)> = Vec::with_capacity((n / workers) + CHUNK);
+    let run_worker = || -> (Vec<(usize, u64)>, Option<CheckErrSlot>) {
+        let mut local_ok: Vec<(usize, u64)> = Vec::with_capacity((n / workers) + CHUNK);
+        let mut local_err: Option<CheckErrSlot> = None;
         loop {
-            if any_failed.load(Ordering::Relaxed) || is_cancelled() {
+            if any_failed.0.load(Ordering::Relaxed) || is_cancelled() {
                 break;
             }
-            let start = next_idx.fetch_add(CHUNK, Ordering::Relaxed);
+            let start = next_idx.0.fetch_add(CHUNK, Ordering::Relaxed);
             if start >= n {
                 break;
             }
             let end = (start + CHUNK).min(n);
-            let mut avail = shared_budget.load(Ordering::Relaxed);
+            let mut avail = shared_budget.0.load(Ordering::Relaxed);
             if avail == 0 {
                 break;
             }
             let mut chunk_used = 0u64;
             for (offset, &id) in ordered_ids[start..end].iter().enumerate() {
-                if any_failed.load(Ordering::Relaxed) || is_cancelled() {
+                if any_failed.0.load(Ordering::Relaxed) || is_cancelled() {
                     break;
                 }
                 if avail == 0 {
@@ -269,37 +276,32 @@ pub fn check_module_shared_with_cancel(
                     &mut local_budget,
                     cancel,
                 );
-                if matches!(
-                    result,
-                    Err(CheckError {
-                        kind: CheckErrorKind::Cancelled,
-                        ..
-                    })
-                ) {
-                    any_failed.store(true, Ordering::Relaxed);
-                    break;
-                }
                 let used = avail.saturating_sub(local_budget.steps);
                 chunk_used = chunk_used.saturating_add(used);
                 let budget_at_start = avail;
                 avail = local_budget.steps;
-                let failed = result.is_err();
-                local_out.push((
-                    pos,
-                    CheckSlot {
-                        result,
-                        used,
-                        budget_at_start,
-                    },
-                ));
-                if failed {
-                    any_failed.store(true, Ordering::Relaxed);
-                    break;
+                match result {
+                    Ok(()) if used != UNCOMPUTED => {
+                        local_ok.push((pos, used));
+                    }
+                    Ok(()) => {}
+                    Err(err) => {
+                        any_failed.0.store(true, Ordering::Relaxed);
+                        if !matches!(err.kind, CheckErrorKind::Cancelled) {
+                            local_err = Some(CheckErrSlot {
+                                pos,
+                                err,
+                                used,
+                                budget_at_start,
+                            });
+                        }
+                        break;
+                    }
                 }
             }
             if chunk_used > 0 {
-                let mut cur = shared_budget.load(Ordering::Relaxed);
-                while let Err(next) = shared_budget.compare_exchange_weak(
+                let mut cur = shared_budget.0.load(Ordering::Relaxed);
+                while let Err(next) = shared_budget.0.compare_exchange_weak(
                     cur,
                     cur.saturating_sub(chunk_used),
                     Ordering::Relaxed,
@@ -309,22 +311,33 @@ pub fn check_module_shared_with_cancel(
                 }
             }
         }
-        local_out
+        (local_ok, local_err)
     };
+
+    let merge_worker =
+        |ok_used: &mut [u64],
+         first_err: &mut Option<CheckErrSlot>,
+         (local_ok, local_err): (Vec<(usize, u64)>, Option<CheckErrSlot>)| {
+            for (pos, used) in local_ok {
+                ok_used[pos] = used;
+            }
+            if let Some(cand) = local_err {
+                let take = first_err.as_ref().is_none_or(|cur| cand.pos < cur.pos);
+                if take {
+                    *first_err = Some(cand);
+                }
+            }
+        };
 
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers - 1);
         for _ in 1..workers {
             handles.push(scope.spawn(run_worker));
         }
-        for (pos, slot) in run_worker() {
-            slots[pos] = Some(slot);
-        }
+        merge_worker(&mut ok_used, &mut first_err, run_worker());
         for handle in handles {
-            if let Ok(local_out) = handle.join() {
-                for (pos, slot) in local_out {
-                    slots[pos] = Some(slot);
-                }
+            if let Ok(out) = handle.join() {
+                merge_worker(&mut ok_used, &mut first_err, out);
             }
         }
     });
@@ -335,61 +348,38 @@ pub fn check_module_shared_with_cancel(
 
     // Deterministic replay in exact SCC order so the first failing function and
     // budget exhaustion match sequential execution bit-for-bit.
-    for (pos, slot) in slots.into_iter().enumerate() {
+    for (pos, &id) in ordered_ids.iter().enumerate() {
         if is_cancelled() {
             return Err(cancelled_err());
         }
-        let id = ordered_ids[pos];
-        match slot {
-            Some(CheckSlot {
-                result: Ok(()),
-                used,
-                ..
-            }) if used <= remaining.steps => {
-                remaining.steps -= used;
+        let used = ok_used[pos];
+        if used != UNCOMPUTED && used <= remaining.steps {
+            remaining.steps -= used;
+            continue;
+        }
+        if let Some(ref e) = first_err
+            && e.pos == pos
+        {
+            if !matches!(e.err.kind, CheckErrorKind::ResourceLimit) && e.used <= remaining.steps {
+                return Err(first_err.take().unwrap().err);
             }
-            Some(CheckSlot {
-                result:
-                    Err(
-                        e @ CheckError {
-                            kind: CheckErrorKind::Cancelled,
-                            ..
-                        },
-                    ),
-                ..
-            }) => {
-                return Err(e);
-            }
-            Some(CheckSlot {
-                result: Err(e),
-                used,
-                ..
-            }) if !matches!(e.kind, CheckErrorKind::ResourceLimit) && used <= remaining.steps => {
-                return Err(e);
-            }
-            Some(CheckSlot {
-                result: Err(e),
-                budget_at_start,
-                ..
-            }) if matches!(e.kind, CheckErrorKind::ResourceLimit)
-                && budget_at_start >= remaining.steps =>
+            if matches!(e.err.kind, CheckErrorKind::ResourceLimit)
+                && e.budget_at_start >= remaining.steps
             {
-                return Err(e);
-            }
-            _ => {
-                let function = &module.functions[id.index()];
-                let cert = &certificate.functions[id.index()];
-                check_function_with_cancel(
-                    &function.body,
-                    &module.tys,
-                    sigs,
-                    id,
-                    cert,
-                    &mut remaining,
-                    cancel,
-                )?;
+                return Err(first_err.take().unwrap().err);
             }
         }
+        let function = &module.functions[id.index()];
+        let cert = &certificate.functions[id.index()];
+        check_function_with_cancel(
+            &function.body,
+            &module.tys,
+            sigs,
+            id,
+            cert,
+            &mut remaining,
+            cancel,
+        )?;
     }
     if is_cancelled() {
         return Err(cancelled_err());
