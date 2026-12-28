@@ -545,3 +545,138 @@ test('rename rejects formal result/quantifier capture, allows count/len/sum para
     assert(next.includes('#assert outer_x == 1;'), next)
   }, ['main.zil'])
 })
+
+test('formal rename distinguishes call target from same-name parameter across inline, disk, and unsaved .zilp', async () => {
+  const baseCode = [
+    'fn flip(b: bool) -> bool { return !b; }',
+    'fn flag(b: bool) -> bool { return b; }',
+    'pub fn probe(flip: bool) -> bool { return !flip; }',
+    'pub fn main() -> i32 {',
+    '    if probe(true) { return 1; }',
+    '    return 0;',
+    '}',
+    '',
+  ].join('\n')
+  const specBlock = '#spec probe {\n    ensures result == flip(flip)\n}\n'
+  const inlineSrc = baseCode + specBlock
+
+  // 1. Inline `#spec`: references + param flip->flag + fn flip->invert + fn flip->flag rejected.
+  await withServer(exe, {'main.zil': inlineSrc}, async s => {
+    s.open('main.zil', inlineSrc, 1)
+    await verify(s, 1, 'main.zil', 'Success')
+    const fnPos = posOf(inlineSrc, 'fn flip(')
+    const fnIdPos = {line: fnPos.line, character: fnPos.character + 3}
+    const paramPos = posOf(inlineSrc, 'probe(flip: bool)')
+    const paramIdPos = {line: paramPos.line, character: paramPos.character + 6}
+    const callPos = posOf(inlineSrc, 'flip(flip)')
+    const argPos = {line: callPos.line, character: callPos.character + 5}
+
+    const paramRefs = await s.request('textDocument/references', {
+      textDocument: {uri: s.uri('main.zil')},
+      position: paramIdPos,
+      context: {includeDeclaration: true},
+    })
+    assert(paramRefs.result.some(r => r.range.start.line === argPos.line && r.range.start.character === argPos.character), JSON.stringify(paramRefs.result))
+    assert(!paramRefs.result.some(r => r.range.start.line === callPos.line && r.range.start.character === callPos.character), JSON.stringify(paramRefs.result))
+
+    const fnRefs = await s.request('textDocument/references', {
+      textDocument: {uri: s.uri('main.zil')},
+      position: fnIdPos,
+      context: {includeDeclaration: true},
+    })
+    assert(fnRefs.result.some(r => r.range.start.line === callPos.line && r.range.start.character === callPos.character), JSON.stringify(fnRefs.result))
+    assert(!fnRefs.result.some(r => r.range.start.line === argPos.line && r.range.start.character === argPos.character), JSON.stringify(fnRefs.result))
+
+    const rnParam = await s.request('textDocument/rename', {
+      textDocument: {uri: s.uri('main.zil')},
+      position: paramIdPos,
+      newName: 'flag',
+    })
+    assert(!rnParam.error, JSON.stringify(rnParam))
+    const patchedParam = applyTextEdits(inlineSrc, rnParam.result.documentChanges[0].edits)
+    assert(patchedParam.includes('pub fn probe(flag: bool) -> bool { return !flag; }'), patchedParam)
+    assert(patchedParam.includes('ensures result == flip(flag)'), patchedParam)
+    assert(!patchedParam.includes('flag(flag)'), patchedParam)
+
+    const rnFn = await s.request('textDocument/rename', {
+      textDocument: {uri: s.uri('main.zil')},
+      position: fnIdPos,
+      newName: 'invert',
+    })
+    assert(!rnFn.error, JSON.stringify(rnFn))
+    const patchedFn = applyTextEdits(inlineSrc, rnFn.result.documentChanges[0].edits)
+    assert(patchedFn.includes('fn invert(b: bool) -> bool { return !b; }'), patchedFn)
+    assert(patchedFn.includes('pub fn probe(flip: bool) -> bool { return !flip; }'), patchedFn)
+    assert(patchedFn.includes('ensures result == invert(flip)'), patchedFn)
+
+    const rnCollide = await s.request('textDocument/rename', {
+      textDocument: {uri: s.uri('main.zil')},
+      position: fnIdPos,
+      newName: 'flag',
+    })
+    assert(rnCollide.error, `expected fn flip -> flag collision to fail, got ${JSON.stringify(rnCollide)}`)
+  }, ['main.zil'])
+
+  // 2. Unopened on-disk `.zilp` sidecar.
+  await withServer(exe, {'main.zil': baseCode, 'main.zilp': specBlock}, async s => {
+    s.open('main.zil', baseCode, 1)
+    await verify(s, 1, 'main.zil', 'Success')
+    const fnPos = posOf(baseCode, 'fn flip(')
+    const fnIdPos = {line: fnPos.line, character: fnPos.character + 3}
+    const paramPos = posOf(baseCode, 'probe(flip: bool)')
+    const paramIdPos = {line: paramPos.line, character: paramPos.character + 6}
+
+    const rnParam = await s.request('textDocument/rename', {
+      textDocument: {uri: s.uri('main.zil')},
+      position: paramIdPos,
+      newName: 'flag',
+    })
+    assert(!rnParam.error, JSON.stringify(rnParam))
+    const byUriP = new Map(rnParam.result.documentChanges.map(dc => [dc.textDocument.uri, dc]))
+    const diskZilpParam = applyTextEdits(specBlock, byUriP.get(s.uri('main.zilp')).edits)
+    assert(diskZilpParam.includes('ensures result == flip(flag)') && !diskZilpParam.includes('flag(flag)'), diskZilpParam)
+
+    const rnFn = await s.request('textDocument/rename', {
+      textDocument: {uri: s.uri('main.zil')},
+      position: fnIdPos,
+      newName: 'invert',
+    })
+    assert(!rnFn.error, JSON.stringify(rnFn))
+    const byUriF = new Map(rnFn.result.documentChanges.map(dc => [dc.textDocument.uri, dc]))
+    const diskZilpFn = applyTextEdits(specBlock, byUriF.get(s.uri('main.zilp')).edits)
+    assert(diskZilpFn.includes('ensures result == invert(flip)'), diskZilpFn)
+  }, ['main.zil'])
+
+  // 3. Unsaved open `.zilp` sidecar (overlay differs from disk).
+  const diskPlaceholder = '#spec probe {\n    ensures result == !flip\n}\n'
+  const unsavedZilp = '#spec probe {\n    requires flip || !flip\n    ensures result == flip(flip)\n}\n'
+  await withServer(exe, {'main.zil': baseCode, 'main.zilp': diskPlaceholder}, async s => {
+    s.open('main.zil', baseCode, 1)
+    s.open('main.zilp', unsavedZilp, 1)
+    await verify(s, 2, 'main.zil', 'Success')
+    const fnPos = posOf(baseCode, 'fn flip(')
+    const fnIdPos = {line: fnPos.line, character: fnPos.character + 3}
+    const paramPos = posOf(baseCode, 'probe(flip: bool)')
+    const paramIdPos = {line: paramPos.line, character: paramPos.character + 6}
+
+    const rnParam = await s.request('textDocument/rename', {
+      textDocument: {uri: s.uri('main.zil')},
+      position: paramIdPos,
+      newName: 'flag',
+    })
+    assert(!rnParam.error, JSON.stringify(rnParam))
+    const byUriP = new Map(rnParam.result.documentChanges.map(dc => [dc.textDocument.uri, dc]))
+    const nextZilpP = applyTextEdits(unsavedZilp, byUriP.get(s.uri('main.zilp')).edits)
+    assert(nextZilpP.includes('requires flag || !flag') && nextZilpP.includes('ensures result == flip(flag)') && !nextZilpP.includes('flag(flag)'), nextZilpP)
+
+    const rnFn = await s.request('textDocument/rename', {
+      textDocument: {uri: s.uri('main.zil')},
+      position: fnIdPos,
+      newName: 'invert',
+    })
+    assert(!rnFn.error, JSON.stringify(rnFn))
+    const byUriF = new Map(rnFn.result.documentChanges.map(dc => [dc.textDocument.uri, dc]))
+    const nextZilpF = applyTextEdits(unsavedZilp, byUriF.get(s.uri('main.zilp')).edits)
+    assert(nextZilpF.includes('requires flip || !flip') && nextZilpF.includes('ensures result == invert(flip)'), nextZilpF)
+  }, ['main.zil'])
+})

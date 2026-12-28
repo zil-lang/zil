@@ -490,6 +490,9 @@ enum FormalBinding {
     },
     /// Built-in formal operation or primitive intercepted by `zil-prove`.
     Builtin(&'static str),
+    /// Ambiguous semantic target (e.g. multiple bare callable candidates,
+    /// arity mismatch, or cross-namespace conflict) — never guessed on rename.
+    Ambiguous { name: String, reason: String },
     /// Unresolved identifier or member access — never silently ignored on rename.
     Unresolved(String),
 }
@@ -503,6 +506,9 @@ struct ValueTypeInfo {
     module_path: Option<String>,
     ghost_struct: Option<(String, String)>,
     is_seq_namespace: bool,
+    /// True when the expression denotes a type namespace (`MyEnum`, `MyStruct`)
+    /// rather than a runtime value of that type (`e: MyEnum`, `s: MyStruct`).
+    is_type_namespace: bool,
 }
 
 impl ValueTypeInfo {
@@ -513,6 +519,18 @@ impl ValueTypeInfo {
             module_path: None,
             ghost_struct: None,
             is_seq_namespace: false,
+            is_type_namespace: false,
+        }
+    }
+
+    fn type_namespace(adt_key: Option<String>) -> Self {
+        Self {
+            adt_key,
+            elem_adt_key: None,
+            module_path: None,
+            ghost_struct: None,
+            is_seq_namespace: false,
+            is_type_namespace: true,
         }
     }
 
@@ -523,6 +541,7 @@ impl ValueTypeInfo {
             module_path: Some(mod_path),
             ghost_struct: None,
             is_seq_namespace: false,
+            is_type_namespace: false,
         }
     }
 
@@ -533,6 +552,7 @@ impl ValueTypeInfo {
             module_path: None,
             ghost_struct: Some((mod_path, name)),
             is_seq_namespace: false,
+            is_type_namespace: false,
         }
     }
 
@@ -543,8 +563,54 @@ impl ValueTypeInfo {
             module_path: None,
             ghost_struct: None,
             is_seq_namespace: true,
+            is_type_namespace: false,
         }
     }
+}
+
+/// Counts top-level parameter types in a formatted function type string
+/// (`"fn(T1, T2) -> Ret"`), handling nested parentheses/brackets/angles.
+fn fn_param_count_from_ty_str(ty: &str) -> Option<usize> {
+    let trimmed = ty.trim();
+    let rest = trimmed.strip_prefix("fn(")?;
+    let mut depth = 0usize;
+    let mut close_idx = None;
+    for (idx, ch) in rest.char_indices() {
+        match ch {
+            '(' | '[' | '<' | '{' => depth += 1,
+            ')' if depth == 0 => {
+                close_idx = Some(idx);
+                break;
+            }
+            ')' | ']' | '>' | '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    let inner = rest[..close_idx?].trim();
+    if inner.is_empty() {
+        return Some(0);
+    }
+    let mut count = 1usize;
+    let mut nested = 0usize;
+    for ch in inner.chars() {
+        match ch {
+            '(' | '[' | '<' | '{' => nested += 1,
+            ')' | ']' | '>' | '}' => nested = nested.saturating_sub(1),
+            ',' if nested == 0 => count += 1,
+            _ => {}
+        }
+    }
+    Some(count)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeclTargetKind {
+    /// `#spec target`: must resolve to a callable function or method.
+    Callable,
+    /// `#inv target`: must resolve to a struct or enum type ADT.
+    TypeAdt,
+    /// `#proof target`: callable function/method or formal declaration.
+    CallableOrFormal,
 }
 
 /// One resolved identifier occurrence in a formal file/construct.
@@ -586,6 +652,7 @@ struct EnclosingContainer {
 
 struct FormalBinder<'a> {
     index: &'a SemanticIndex,
+    user_files: &'a BTreeSet<FileId>,
     current_module: String,
     module_file: FileId,
     source_text: &'a str,
@@ -593,8 +660,14 @@ struct FormalBinder<'a> {
     decl_key: String,
     owner_label: String,
     next_local_idx: usize,
-    bound_vars: Vec<(String, FormalBinding, ValueTypeInfo)>,
+    /// Innermost lexical formal value binders (`forall`, `exists`, `lambda`).
+    value_binders: Vec<(String, FormalBinding, ValueTypeInfo)>,
+    /// Innermost lexical formal generic type binders (`#model<T>`, `#lemma<T>`).
+    type_binders: Vec<(String, FormalBinding)>,
+    /// Clause/item extra value bindings (`result`, `after` args/ret, `ghost let`/`var`,
+    /// header params, `have` facts, protocol flags).
     extra_vars: Vec<(String, FormalBinding, ValueTypeInfo)>,
+    /// Program value scope (function params, THIR visible locals, `#inv` fields & `self`).
     program_vars: BTreeMap<String, (FormalBinding, ValueTypeInfo)>,
     in_old: bool,
     sites: &'a mut Vec<BoundFormalSite>,
@@ -635,6 +708,21 @@ impl<'a> FormalBinder<'a> {
         }
     }
 
+    fn is_type_symbol_kind(kind: SymbolKind) -> bool {
+        matches!(
+            kind,
+            SymbolKind::Struct | SymbolKind::Enum | SymbolKind::Trait | SymbolKind::TypeAlias
+        )
+    }
+
+    fn is_free_callable_kind(kind: SymbolKind) -> bool {
+        matches!(kind, SymbolKind::Function | SymbolKind::ForeignFunction)
+    }
+
+    fn is_formal_callable_kind(kind: &str) -> bool {
+        matches!(kind, "model" | "lemma" | "law" | "axiom")
+    }
+
     fn resolve_type_text(&mut self, ty: &SpannedTypeText) -> ValueTypeInfo {
         let mut i = 0usize;
         while i < ty.idents.len() {
@@ -654,12 +742,8 @@ impl<'a> FormalBinder<'a> {
                 i += 1;
                 continue;
             }
-            if let Some((_, b, _)) = self
-                .bound_vars
-                .iter()
-                .rev()
-                .find(|(n, _, _)| n == &seg.name)
-            {
+            // Only generic type parameters belong in type position (never value binders).
+            if let Some((_, b)) = self.type_binders.iter().rev().find(|(n, _)| n == &seg.name) {
                 let b_cloned = b.clone();
                 self.record(seg, b_cloned);
                 i += 1;
@@ -677,7 +761,20 @@ impl<'a> FormalBinder<'a> {
                 self.record(seg, imp_binding);
                 if let Some((sym, _, _)) = self.index.module_item_info(&target_mod, &next_seg.name)
                 {
-                    self.record(next_seg, FormalBinding::ProgramSymbol(self.canon_sym(&sym)));
+                    if Self::is_type_symbol_kind(sym.kind) {
+                        self.record(next_seg, FormalBinding::ProgramSymbol(self.canon_sym(&sym)));
+                    } else {
+                        self.record(
+                            next_seg,
+                            FormalBinding::Ambiguous {
+                                name: next_seg.name.clone(),
+                                reason: format!(
+                                    "non-type item `{}` referenced in formal type position",
+                                    next_seg.name
+                                ),
+                            },
+                        );
+                    }
                 } else {
                     self.record(next_seg, FormalBinding::Unresolved(next_seg.name.clone()));
                 }
@@ -686,8 +783,34 @@ impl<'a> FormalBinder<'a> {
             }
             if let Some((sym, _, _)) = self.index.module_item_info(&self.current_module, &seg.name)
             {
-                self.record(seg, FormalBinding::ProgramSymbol(self.canon_sym(&sym)));
-            } else if let Some((kind, _)) = self.formal_catalog.items.get(&seg.name) {
+                if Self::is_type_symbol_kind(sym.kind) {
+                    self.record(seg, FormalBinding::ProgramSymbol(self.canon_sym(&sym)));
+                } else if let Some((kind, _)) = self.formal_catalog.items.get(&seg.name)
+                    && matches!(*kind, "ghost_struct" | "protocol")
+                {
+                    self.record(
+                        seg,
+                        FormalBinding::FormalItem {
+                            module_path: self.current_module.clone(),
+                            kind,
+                            name: seg.name.clone(),
+                        },
+                    );
+                } else {
+                    self.record(
+                        seg,
+                        FormalBinding::Ambiguous {
+                            name: seg.name.clone(),
+                            reason: format!(
+                                "non-type item `{}` referenced in formal type position",
+                                seg.name
+                            ),
+                        },
+                    );
+                }
+            } else if let Some((kind, _)) = self.formal_catalog.items.get(&seg.name)
+                && matches!(*kind, "ghost_struct" | "protocol")
+            {
                 self.record(
                     seg,
                     FormalBinding::FormalItem {
@@ -741,10 +864,15 @@ impl<'a> FormalBinder<'a> {
         None
     }
 
-    /// Resolves a bare identifier following `zil-prove/src/expr.rs:829-894` precedence.
-    fn resolve_ident(&self, name: &str) -> (FormalBinding, ValueTypeInfo) {
-        // 1. Innermost lexical formal binder (quantifier / lambda / generic param).
-        if let Some((_, b, ty)) = self.bound_vars.iter().rev().find(|(n, _, _)| n == name) {
+    /// Resolves a bare identifier in VALUE / NAMESPACE-ANCHOR position following
+    /// `zil-prove/src/expr.rs:829-894` precedence.
+    ///
+    /// Strictly distinguishes value/lexical bindings from call targets and type
+    /// parameters: never binds a free function symbol in non-call value position,
+    /// and never binds a generic type parameter as a value.
+    fn resolve_value_ident(&self, name: &str) -> (FormalBinding, ValueTypeInfo) {
+        // 1. Innermost lexical formal value binder (`forall` / `exists` / `lambda`).
+        if let Some((_, b, ty)) = self.value_binders.iter().rev().find(|(n, _, _)| n == name) {
             return (b.clone(), ty.clone());
         }
         // 2. Clause/item extra bindings outside `old(...)`.
@@ -753,7 +881,7 @@ impl<'a> FormalBinder<'a> {
         {
             return (b.clone(), ty.clone());
         }
-        // 3. Program scope (params / THIR lexical locals / #inv fields & self).
+        // 3. Program value scope (params / THIR lexical locals / `#inv` fields & `self`).
         if let Some((b, ty)) = self.program_vars.get(name) {
             return (b.clone(), ty.clone());
         }
@@ -761,14 +889,41 @@ impl<'a> FormalBinder<'a> {
         if let Some((_, b, ty)) = self.extra_vars.iter().rev().find(|(n, _, _)| n == name) {
             return (b.clone(), ty.clone());
         }
-        // 5. Module-level program items, imports, formal items, and built-in Seq namespace.
+        // 5. Module-level constants, type/module namespace anchors, formal items, and `Seq`.
         if let Some((sym, adt_key, elem_adt_key)) =
             self.index.module_item_info(&self.current_module, name)
         {
-            return (
-                FormalBinding::ProgramSymbol(self.canon_sym(&sym)),
-                ValueTypeInfo::from_adt(adt_key, elem_adt_key),
-            );
+            if sym.kind == SymbolKind::Const {
+                return (
+                    FormalBinding::ProgramSymbol(self.canon_sym(&sym)),
+                    ValueTypeInfo::from_adt(adt_key, elem_adt_key),
+                );
+            }
+            if Self::is_type_symbol_kind(sym.kind) {
+                let resolved_adt = match sym.kind {
+                    SymbolKind::Struct | SymbolKind::Enum => {
+                        Some(format!("{}::{name}", sym.module_path))
+                    }
+                    _ => adt_key,
+                };
+                return (
+                    FormalBinding::ProgramSymbol(self.canon_sym(&sym)),
+                    ValueTypeInfo::type_namespace(resolved_adt),
+                );
+            }
+            if Self::is_free_callable_kind(sym.kind) {
+                // `zil-prove/src/expr.rs:829-894` never resolves a bare non-call
+                // `FormalExpr::Ident` to a free function. Fail closed instead of guessing.
+                return (
+                    FormalBinding::Ambiguous {
+                        name: name.to_owned(),
+                        reason: format!(
+                            "function `{name}` appears in non-call value position in formal expression"
+                        ),
+                    },
+                    ValueTypeInfo::default(),
+                );
+            }
         }
         if let Some((imp_binding, target_mod)) = self.lookup_import_alias(name) {
             return (imp_binding, ValueTypeInfo::module(target_mod));
@@ -801,6 +956,188 @@ impl<'a> FormalBinder<'a> {
         )
     }
 
+    /// Resolves the callee of a bare formal call `callee(arg0, ...)` matching
+    /// `zil-prove/src/expr.rs:1203-1252` & `try_inline_pure_free_fn` (`1416-1458`).
+    ///
+    /// Call targets resolve strictly in the callable namespace (built-in `empty()`,
+    /// formal callables `#model`/`#lemma`/`#law`/`#axiom`, and unique user-program
+    /// free functions with matching arity). Lexical parameters, locals, quantifier
+    /// variables, and `#inv` fields NEVER shadow or satisfy a call target.
+    fn resolve_call_callee(&self, name: &str, arity: usize) -> (FormalBinding, ValueTypeInfo) {
+        // 1. Exact `zil-prove/src/expr.rs:1204-1206` built-in 0-arg interception.
+        if name == "empty" && arity == 0 {
+            return (
+                FormalBinding::Builtin("call:empty"),
+                ValueTypeInfo::default(),
+            );
+        }
+
+        // 2. Formal callables declared in this module (`#model`/`#lemma`/`#law`/`#axiom`).
+        let formal_callable = self
+            .formal_catalog
+            .items
+            .get(name)
+            .filter(|(kind, _)| Self::is_formal_callable_kind(kind))
+            .map(|(kind, _)| *kind);
+
+        // 3. All user-file program callables whose bare/trailing name equals `name`,
+        //    mirroring `zil-prove/src/expr.rs:1423-1436` (`try_inline_pure_free_fn`
+        //    matches `f.name == callee || last_segment(f.name) == callee` across the
+        //    compiled module and rejects when `candidates.len() != 1`).
+        let mut program_callables: Vec<(SymbolId, SymbolKind, Option<usize>)> = Vec::new();
+        for (id, rec) in self.index.all_top_symbols() {
+            if !self.user_files.contains(&rec.location.file) {
+                continue;
+            }
+            if !matches!(
+                id.kind,
+                SymbolKind::Function | SymbolKind::ForeignFunction | SymbolKind::Method
+            ) {
+                continue;
+            }
+            if rec.name != name {
+                continue;
+            }
+            let canon = self.canon_sym(id);
+            if !program_callables.iter().any(|(c, _, _)| c == &canon) {
+                let param_count = fn_param_count_from_ty_str(&rec.ty);
+                program_callables.push((canon, id.kind, param_count));
+            }
+        }
+
+        if formal_callable.is_some() && !program_callables.is_empty() {
+            return (
+                FormalBinding::Ambiguous {
+                    name: name.to_owned(),
+                    reason: format!(
+                        "formal call `{name}` matches both a formal declaration and a program callable"
+                    ),
+                },
+                ValueTypeInfo::default(),
+            );
+        }
+
+        if let Some(kind) = formal_callable {
+            return (
+                FormalBinding::FormalItem {
+                    module_path: self.current_module.clone(),
+                    kind,
+                    name: name.to_owned(),
+                },
+                ValueTypeInfo::default(),
+            );
+        }
+
+        if program_callables.len() > 1 {
+            return (
+                FormalBinding::Ambiguous {
+                    name: name.to_owned(),
+                    reason: format!(
+                        "bare formal call `{name}` matches {} distinct functions/methods across the project",
+                        program_callables.len()
+                    ),
+                },
+                ValueTypeInfo::default(),
+            );
+        }
+
+        if let Some((sym, kind, param_count)) = program_callables.into_iter().next() {
+            if !Self::is_free_callable_kind(kind) {
+                return (
+                    FormalBinding::Ambiguous {
+                        name: name.to_owned(),
+                        reason: format!(
+                            "bare formal call `{name}` resolved only to a method without receiver"
+                        ),
+                    },
+                    ValueTypeInfo::default(),
+                );
+            }
+            if let Some(expected) = param_count
+                && expected != arity
+            {
+                return (
+                    FormalBinding::Ambiguous {
+                        name: name.to_owned(),
+                        reason: format!(
+                            "formal call `{name}` passes {arity} argument(s), but `{name}` takes {expected}"
+                        ),
+                    },
+                    ValueTypeInfo::default(),
+                );
+            }
+            let (ret_adt, ret_elem) = self.index.fn_result_adt_keys(&sym);
+            return (
+                FormalBinding::ProgramSymbol(sym),
+                ValueTypeInfo::from_adt(ret_adt, ret_elem),
+            );
+        }
+
+        // 4. Exact `zil-prove/src/expr.rs:1216-1220`: 0-arg `extra` fallback ONLY.
+        if arity == 0
+            && let Some((_, b, ty)) = self.extra_vars.iter().rev().find(|(n, _, _)| n == name)
+        {
+            return (b.clone(), ty.clone());
+        }
+
+        // 5. Never bind a call callee to a lexical/program value variable; if one
+        //    shares the name, mark explicitly ambiguous so rename fails closed.
+        if self.value_binders.iter().any(|(n, _, _)| n == name)
+            || self.program_vars.contains_key(name)
+            || self.extra_vars.iter().any(|(n, _, _)| n == name)
+        {
+            return (
+                FormalBinding::Ambiguous {
+                    name: name.to_owned(),
+                    reason: format!(
+                        "formal call target `{name}` names a non-callable variable/binding rather than a free function"
+                    ),
+                },
+                ValueTypeInfo::default(),
+            );
+        }
+
+        (
+            FormalBinding::Unresolved(name.to_owned()),
+            ValueTypeInfo::default(),
+        )
+    }
+
+    /// Resolves a lemma/law/axiom identifier in `#proof` `rw`/`apply` steps.
+    fn resolve_lemma_ident(&self, name: &str) -> FormalBinding {
+        if let Some((kind, _)) = self.formal_catalog.items.get(name)
+            && Self::is_formal_callable_kind(kind)
+        {
+            return FormalBinding::FormalItem {
+                module_path: self.current_module.clone(),
+                kind,
+                name: name.to_owned(),
+            };
+        }
+        FormalBinding::Unresolved(name.to_owned())
+    }
+
+    /// Resolves a protocol name in `satisfies target: Protocol(...)`.
+    fn resolve_protocol_ident(&self, name: &str) -> FormalBinding {
+        if let Some((kind, _)) = self.formal_catalog.items.get(name)
+            && *kind == "protocol"
+        {
+            return FormalBinding::FormalItem {
+                module_path: self.current_module.clone(),
+                kind,
+                name: name.to_owned(),
+            };
+        }
+        if let Some(adt_key) =
+            self.index
+                .resolve_adt_key(&self.current_module, self.module_file, name)
+            && let Some(adt_sym) = self.index.adt_symbol(&adt_key)
+        {
+            return FormalBinding::ProgramSymbol(self.canon_sym(&adt_sym));
+        }
+        FormalBinding::Unresolved(name.to_owned())
+    }
+
     fn walk_expr(&mut self, expr: &SpannedFormalExpr) -> ValueTypeInfo {
         match expr {
             SpannedFormalExpr::Bool(_, _)
@@ -808,7 +1145,7 @@ impl<'a> FormalBinder<'a> {
             | SpannedFormalExpr::Str(_, _)
             | SpannedFormalExpr::EmptySeq(_) => ValueTypeInfo::default(),
             SpannedFormalExpr::Ident(id) => {
-                let (binding, ty) = self.resolve_ident(&id.name);
+                let (binding, ty) = self.resolve_value_ident(&id.name);
                 self.record(id, binding);
                 ty
             }
@@ -871,16 +1208,8 @@ impl<'a> FormalBinder<'a> {
                 ValueTypeInfo::from_adt(None, base_ty.elem_adt_key)
             }
             SpannedFormalExpr::Call { callee, args } => {
-                // Exact `zil-prove/src/expr.rs:1203-1215` built-in call interception:
-                // `empty()` (0-arg) resolves to `EmptySeq` before pure free functions.
-                let ret_ty = if callee.name == "empty" && args.is_empty() {
-                    self.record(callee, FormalBinding::Builtin("call:empty"));
-                    ValueTypeInfo::default()
-                } else {
-                    let (binding, ty) = self.resolve_ident(&callee.name);
-                    self.record(callee, binding);
-                    ty
-                };
+                let (binding, ret_ty) = self.resolve_call_callee(&callee.name, args.len());
+                self.record(callee, binding);
                 for a in args {
                     self.walk_expr(a);
                 }
@@ -891,16 +1220,23 @@ impl<'a> FormalBinder<'a> {
                 method,
                 args,
             } => {
+                // Exact `zil-prove/src/expr.rs:1164-1169`: `Seq.empty()` intercepts
+                // BEFORE evaluating `Seq` against locals/params.
+                if method.name == "empty"
+                    && args.is_empty()
+                    && let SpannedFormalExpr::Ident(recv_id) = receiver.as_ref()
+                    && recv_id.name == "Seq"
+                {
+                    self.record(recv_id, FormalBinding::Builtin("Seq"));
+                    self.record(method, FormalBinding::Builtin("Seq.empty"));
+                    return ValueTypeInfo::default();
+                }
                 let recv_ty = self.walk_expr(receiver);
                 for a in args {
                     self.walk_expr(a);
                 }
-                // Exact `zil-prove/src/expr.rs:1164-1188` built-in method interception:
+                // Exact `zil-prove/src/expr.rs:1170-1188` built-in method interception:
                 // fires BEFORE `try_inline_pure_method`.
-                if recv_ty.is_seq_namespace && method.name == "empty" && args.is_empty() {
-                    self.record(method, FormalBinding::Builtin("Seq.empty"));
-                    return ValueTypeInfo::default();
-                }
                 if args.is_empty() && matches!(method.name.as_str(), "seq" | "view" | "len") {
                     let tag = match method.name.as_str() {
                         "seq" => "method:seq",
@@ -918,8 +1254,42 @@ impl<'a> FormalBinder<'a> {
                     if let Some((sym, adt_key, elem_adt_key)) =
                         self.index.module_item_info(target_mod, &method.name)
                     {
-                        self.record(method, FormalBinding::ProgramSymbol(self.canon_sym(&sym)));
-                        return ValueTypeInfo::from_adt(adt_key, elem_adt_key);
+                        if Self::is_free_callable_kind(sym.kind) {
+                            let expected = self
+                                .index
+                                .symbol_info(&sym)
+                                .and_then(|r| fn_param_count_from_ty_str(&r.ty));
+                            if let Some(exp) = expected
+                                && exp != args.len()
+                            {
+                                self.record(
+                                    method,
+                                    FormalBinding::Ambiguous {
+                                        name: method.name.clone(),
+                                        reason: format!(
+                                            "module call `{}.{}` expects {exp} arg(s), got {}",
+                                            target_mod,
+                                            method.name,
+                                            args.len()
+                                        ),
+                                    },
+                                );
+                                return ValueTypeInfo::default();
+                            }
+                            self.record(method, FormalBinding::ProgramSymbol(self.canon_sym(&sym)));
+                            return ValueTypeInfo::from_adt(adt_key, elem_adt_key);
+                        }
+                        self.record(
+                            method,
+                            FormalBinding::Ambiguous {
+                                name: method.name.clone(),
+                                reason: format!(
+                                    "non-callable item `{}.{}` invoked as function in formal expression",
+                                    target_mod, method.name
+                                ),
+                            },
+                        );
+                        return ValueTypeInfo::default();
                     }
                     self.record(method, FormalBinding::Unresolved(method.name.clone()));
                     return ValueTypeInfo::default();
@@ -930,24 +1300,57 @@ impl<'a> FormalBinder<'a> {
                         methods.iter().filter(|m| m.name == method.name).collect();
                     if let Some(first) = matching.first() {
                         let first_canon = self.canon_sym(&first.symbol);
-                        if matching
+                        if !matching
                             .iter()
                             .all(|m| self.canon_sym(&m.symbol) == first_canon)
                         {
-                            self.record(method, FormalBinding::ProgramSymbol(first_canon));
-                            return ValueTypeInfo::from_adt(
-                                first.adt_key.clone(),
-                                first.elem_adt_key.clone(),
+                            self.record(
+                                method,
+                                FormalBinding::Ambiguous {
+                                    name: method.name.clone(),
+                                    reason: format!(
+                                        "ambiguous method `{}` on `{adt_key}` in formal expression",
+                                        method.name
+                                    ),
+                                },
                             );
+                            return ValueTypeInfo::default();
                         }
-                    }
-                    let variants = self.index.adt_variants(adt_key);
-                    if let Some(v) = variants.iter().find(|v| v.name == method.name) {
-                        self.record(
-                            method,
-                            FormalBinding::ProgramSymbol(self.canon_sym(&v.symbol)),
+                        let expected_params = if recv_ty.is_type_namespace {
+                            args.len()
+                        } else {
+                            args.len() + 1
+                        };
+                        if let Some(actual_params) = fn_param_count_from_ty_str(&first.ty)
+                            && actual_params != expected_params
+                        {
+                            self.record(
+                                method,
+                                FormalBinding::Ambiguous {
+                                    name: method.name.clone(),
+                                    reason: format!(
+                                        "method `{}` on `{adt_key}` arity mismatch (expected {actual_params} total params, got {expected_params})",
+                                        method.name
+                                    ),
+                                },
+                            );
+                            return ValueTypeInfo::default();
+                        }
+                        self.record(method, FormalBinding::ProgramSymbol(first_canon));
+                        return ValueTypeInfo::from_adt(
+                            first.adt_key.clone(),
+                            first.elem_adt_key.clone(),
                         );
-                        return ValueTypeInfo::from_adt(Some(adt_key.clone()), None);
+                    }
+                    if recv_ty.is_type_namespace {
+                        let variants = self.index.adt_variants(adt_key);
+                        if let Some(v) = variants.iter().find(|v| v.name == method.name) {
+                            self.record(
+                                method,
+                                FormalBinding::ProgramSymbol(self.canon_sym(&v.symbol)),
+                            );
+                            return ValueTypeInfo::from_adt(Some(adt_key.clone()), None);
+                        }
                     }
                 }
                 self.record(method, FormalBinding::Unresolved(method.name.clone()));
@@ -959,14 +1362,50 @@ impl<'a> FormalBinder<'a> {
                     if let Some((sym, adt_key, elem_adt_key)) =
                         self.index.module_item_info(target_mod, &field.name)
                     {
-                        self.record(field, FormalBinding::ProgramSymbol(self.canon_sym(&sym)));
-                        return ValueTypeInfo::from_adt(adt_key, elem_adt_key);
+                        if sym.kind == SymbolKind::Const {
+                            self.record(field, FormalBinding::ProgramSymbol(self.canon_sym(&sym)));
+                            return ValueTypeInfo::from_adt(adt_key, elem_adt_key);
+                        }
+                        if Self::is_type_symbol_kind(sym.kind) {
+                            let resolved_adt = match sym.kind {
+                                SymbolKind::Struct | SymbolKind::Enum => {
+                                    Some(format!("{}::{}", sym.module_path, field.name))
+                                }
+                                _ => adt_key,
+                            };
+                            self.record(field, FormalBinding::ProgramSymbol(self.canon_sym(&sym)));
+                            return ValueTypeInfo::type_namespace(resolved_adt);
+                        }
+                        self.record(
+                            field,
+                            FormalBinding::Ambiguous {
+                                name: field.name.clone(),
+                                reason: format!(
+                                    "non-value item `{}.{}` accessed without call in formal expression",
+                                    target_mod, field.name
+                                ),
+                            },
+                        );
+                        return ValueTypeInfo::default();
                     }
                     self.record(field, FormalBinding::Unresolved(field.name.clone()));
                     return ValueTypeInfo::default();
                 }
                 if let Some(adt_key) = &base_ty.adt_key {
-                    if let Some(f) = self
+                    if base_ty.is_type_namespace {
+                        if let Some(v) = self
+                            .index
+                            .adt_variants(adt_key)
+                            .into_iter()
+                            .find(|v| v.name == field.name)
+                        {
+                            self.record(
+                                field,
+                                FormalBinding::ProgramSymbol(self.canon_sym(&v.symbol)),
+                            );
+                            return ValueTypeInfo::from_adt(Some(adt_key.clone()), None);
+                        }
+                    } else if let Some(f) = self
                         .index
                         .adt_fields(adt_key)
                         .into_iter()
@@ -977,18 +1416,6 @@ impl<'a> FormalBinder<'a> {
                             FormalBinding::ProgramSymbol(self.canon_sym(&f.symbol)),
                         );
                         return ValueTypeInfo::from_adt(f.adt_key, f.elem_adt_key);
-                    }
-                    if let Some(v) = self
-                        .index
-                        .adt_variants(adt_key)
-                        .into_iter()
-                        .find(|v| v.name == field.name)
-                    {
-                        self.record(
-                            field,
-                            FormalBinding::ProgramSymbol(self.canon_sym(&v.symbol)),
-                        );
-                        return ValueTypeInfo::from_adt(Some(adt_key.clone()), None);
                     }
                 }
                 if let Some((gs_mod, gs_name)) = &base_ty.ghost_struct
@@ -1013,21 +1440,21 @@ impl<'a> FormalBinder<'a> {
                 let vty = self.resolve_type_text(ty);
                 let b = self.fresh_local("quant");
                 self.record(var, b.clone());
-                self.bound_vars.push((var.name.clone(), b, vty));
+                self.value_binders.push((var.name.clone(), b, vty));
                 self.walk_expr(body);
-                self.bound_vars.pop();
+                self.value_binders.pop();
                 ValueTypeInfo::default()
             }
             SpannedFormalExpr::Lambda { params, body } => {
-                let saved = self.bound_vars.len();
+                let saved = self.value_binders.len();
                 for p in params {
                     let b = self.fresh_local("lambda");
                     self.record(p, b.clone());
-                    self.bound_vars
+                    self.value_binders
                         .push((p.name.clone(), b, ValueTypeInfo::default()));
                 }
                 let ty = self.walk_expr(body);
-                self.bound_vars.truncate(saved);
+                self.value_binders.truncate(saved);
                 ty
             }
         }
@@ -1038,7 +1465,7 @@ impl<'a> FormalBinder<'a> {
             SpannedGhostStmt::Assign { target, value }
             | SpannedGhostStmt::OrAssign { target, value }
             | SpannedGhostStmt::AddAssign { target, value } => {
-                let (b, _) = self.resolve_ident(&target.name);
+                let (b, _) = self.resolve_value_ident(&target.name);
                 self.record(target, b);
                 self.walk_expr(value);
             }
@@ -1066,7 +1493,7 @@ impl<'a> FormalBinder<'a> {
             match step {
                 SpannedProofStep::Refl | SpannedProofStep::Smt => {}
                 SpannedProofStep::Induct { var, base, step } => {
-                    let (b, _) = self.resolve_ident(&var.name);
+                    let (b, _) = self.resolve_value_ident(&var.name);
                     self.record(var, b);
                     self.walk_proof_steps(base);
                     self.walk_proof_steps(step);
@@ -1078,11 +1505,11 @@ impl<'a> FormalBinder<'a> {
                     }
                 }
                 SpannedProofStep::Rw { lemma, .. } => {
-                    let (b, _) = self.resolve_ident(&lemma.name);
+                    let b = self.resolve_lemma_ident(&lemma.name);
                     self.record(lemma, b);
                 }
                 SpannedProofStep::Apply { lemma, args } => {
-                    let (b, _) = self.resolve_ident(&lemma.name);
+                    let b = self.resolve_lemma_ident(&lemma.name);
                     self.record(lemma, b);
                     for a in args {
                         self.walk_expr(a);
@@ -1127,12 +1554,19 @@ impl<'a> FormalBinder<'a> {
                 } else {
                     self.record(
                         &after.callee,
-                        FormalBinding::Unresolved(after.callee.name.clone()),
+                        FormalBinding::Ambiguous {
+                            name: after.callee.name.clone(),
+                            reason: format!(
+                                "ambiguous `after` method `{}` on `{adt_key}`",
+                                after.callee.name
+                            ),
+                        },
                     );
                 }
             } else if let Some((sym, _, _)) = self
                 .index
                 .module_item_info(&self.current_module, &after.callee.name)
+                && Self::is_free_callable_kind(sym.kind)
             {
                 self.record(
                     &after.callee,
@@ -1147,6 +1581,7 @@ impl<'a> FormalBinder<'a> {
         } else if let Some((sym, _, _)) = self
             .index
             .module_item_info(&self.current_module, &after.callee.name)
+            && Self::is_free_callable_kind(sym.kind)
         {
             self.record(
                 &after.callee,
@@ -1172,6 +1607,18 @@ impl<'a> FormalBinder<'a> {
                 self.record(
                     &after.callee,
                     FormalBinding::ProgramSymbol(method_matches[0].clone()),
+                );
+            } else if method_matches.len() > 1 {
+                self.record(
+                    &after.callee,
+                    FormalBinding::Ambiguous {
+                        name: after.callee.name.clone(),
+                        reason: format!(
+                            "standalone `after` clause `{}` matches {} distinct methods",
+                            after.callee.name,
+                            method_matches.len()
+                        ),
+                    },
                 );
             } else {
                 self.record(
@@ -1272,9 +1719,9 @@ impl<'a> FormalBinder<'a> {
                     },
                     fn_ret_ty.clone(),
                 ));
-                let (tb, _) = self.resolve_ident(&target.name);
+                let (tb, _) = self.resolve_value_ident(&target.name);
                 self.record(target, tb);
-                let (pb, _) = self.resolve_ident(&protocol.name);
+                let pb = self.resolve_protocol_ident(&protocol.name);
                 self.record(protocol, pb);
                 for (arg_name, _, expr) in args {
                     if let Some(an) = arg_name {
@@ -1360,6 +1807,26 @@ fn type_ref_text(ty: &TypeRef) -> String {
     }
 }
 
+fn symbol_matches_decl_target(sym_kind: SymbolKind, target_kind: DeclTargetKind) -> bool {
+    match target_kind {
+        DeclTargetKind::Callable => {
+            matches!(
+                sym_kind,
+                SymbolKind::Function | SymbolKind::Method | SymbolKind::ForeignFunction
+            )
+        }
+        DeclTargetKind::TypeAdt => matches!(sym_kind, SymbolKind::Struct | SymbolKind::Enum),
+        DeclTargetKind::CallableOrFormal => matches!(
+            sym_kind,
+            SymbolKind::Function
+                | SymbolKind::Method
+                | SymbolKind::ForeignFunction
+                | SymbolKind::Struct
+                | SymbolKind::Enum
+        ),
+    }
+}
+
 /// Resolves the target path of `#spec target`, `#inv target`, or `#proof target`,
 /// recording every path segment and returning the resolved target symbol (if it
 /// points to a ZIL program item) and optional owning ADT key.
@@ -1367,7 +1834,7 @@ fn resolve_decl_target(
     binder: &mut FormalBinder<'_>,
     target: &[SpannedIdent],
     enclosing: Option<&EnclosingContainer>,
-    allow_formal_item: bool,
+    target_kind: DeclTargetKind,
 ) -> (Option<SymbolId>, Option<String>) {
     if target.is_empty() {
         return (None, None);
@@ -1375,6 +1842,7 @@ fn resolve_decl_target(
 
     // Single-segment target inside an enclosing `struct`/`trait`/`impl`.
     if target.len() == 1
+        && target_kind != DeclTargetKind::TypeAdt
         && let Some(enc) = enclosing
     {
         let seg = &target[0];
@@ -1421,17 +1889,32 @@ fn resolve_decl_target(
             .index
             .module_item_info(&binder.current_module, &seg.name)
         {
-            let canon = binder.canon_sym(&sym);
-            binder.record(seg, FormalBinding::ProgramSymbol(canon));
-            let resolved_adt = match sym.kind {
-                SymbolKind::Struct | SymbolKind::Enum => {
-                    Some(format!("{}::{}", sym.module_path, seg.name))
-                }
-                _ => adt_key,
-            };
-            return (Some(sym), resolved_adt);
+            if symbol_matches_decl_target(sym.kind, target_kind) {
+                let canon = binder.canon_sym(&sym);
+                binder.record(seg, FormalBinding::ProgramSymbol(canon));
+                let resolved_adt = match sym.kind {
+                    SymbolKind::Struct | SymbolKind::Enum => {
+                        Some(format!("{}::{}", sym.module_path, seg.name))
+                    }
+                    _ => adt_key,
+                };
+                return (Some(sym), resolved_adt);
+            }
+            binder.record(
+                seg,
+                FormalBinding::Ambiguous {
+                    name: seg.name.clone(),
+                    reason: format!(
+                        "formal declaration target `{}` has incompatible symbol kind {:?}",
+                        seg.name, sym.kind
+                    ),
+                },
+            );
+            return (None, None);
         }
-        if allow_formal_item && let Some((kind, _)) = binder.formal_catalog.items.get(&seg.name) {
+        if target_kind == DeclTargetKind::CallableOrFormal
+            && let Some((kind, _)) = binder.formal_catalog.items.get(&seg.name)
+        {
             binder.record(
                 seg,
                 FormalBinding::FormalItem {
@@ -1451,7 +1934,9 @@ fn resolve_decl_target(
         let a = &target[0];
         let b = &target[1];
         let local_adt_key = format!("{}::{}", binder.current_module, a.name);
-        if let Some(adt_sym) = binder.index.adt_symbol(&local_adt_key) {
+        if target_kind != DeclTargetKind::TypeAdt
+            && let Some(adt_sym) = binder.index.adt_symbol(&local_adt_key)
+        {
             binder.record(a, FormalBinding::ProgramSymbol(binder.canon_sym(&adt_sym)));
             let methods = binder.index.adt_methods(&local_adt_key);
             let matching: Vec<_> = methods.iter().filter(|m| m.name == b.name).collect();
@@ -1464,13 +1949,22 @@ fn resolve_decl_target(
                     binder.record(b, FormalBinding::ProgramSymbol(canon));
                     return (Some(first.symbol.clone()), Some(local_adt_key));
                 }
+                binder.record(
+                    b,
+                    FormalBinding::Ambiguous {
+                        name: b.name.clone(),
+                        reason: format!("ambiguous target method `{}.{}`", a.name, b.name),
+                    },
+                );
+                return (None, Some(local_adt_key));
             }
             binder.record(b, FormalBinding::Unresolved(b.name.clone()));
             return (None, Some(local_adt_key));
         }
-        if let Some((trait_sym, _, _)) = binder
-            .index
-            .module_item_info(&binder.current_module, &a.name)
+        if target_kind != DeclTargetKind::TypeAdt
+            && let Some((trait_sym, _, _)) = binder
+                .index
+                .module_item_info(&binder.current_module, &a.name)
             && trait_sym.kind == SymbolKind::Trait
         {
             binder.record(
@@ -1492,14 +1986,27 @@ fn resolve_decl_target(
         if let Some((imp_binding, target_mod)) = binder.lookup_import_alias(&a.name) {
             binder.record(a, imp_binding);
             if let Some((sym, adt_key, _)) = binder.index.module_item_info(&target_mod, &b.name) {
-                binder.record(b, FormalBinding::ProgramSymbol(binder.canon_sym(&sym)));
-                let resolved_adt = match sym.kind {
-                    SymbolKind::Struct | SymbolKind::Enum => {
-                        Some(format!("{}::{}", sym.module_path, b.name))
-                    }
-                    _ => adt_key,
-                };
-                return (Some(sym), resolved_adt);
+                if symbol_matches_decl_target(sym.kind, target_kind) {
+                    binder.record(b, FormalBinding::ProgramSymbol(binder.canon_sym(&sym)));
+                    let resolved_adt = match sym.kind {
+                        SymbolKind::Struct | SymbolKind::Enum => {
+                            Some(format!("{}::{}", sym.module_path, b.name))
+                        }
+                        _ => adt_key,
+                    };
+                    return (Some(sym), resolved_adt);
+                }
+                binder.record(
+                    b,
+                    FormalBinding::Ambiguous {
+                        name: b.name.clone(),
+                        reason: format!(
+                            "formal declaration target `{}.{}` has incompatible symbol kind {:?}",
+                            a.name, b.name, sym.kind
+                        ),
+                    },
+                );
+                return (None, None);
             }
             binder.record(b, FormalBinding::Unresolved(b.name.clone()));
             return (None, None);
@@ -1514,7 +2021,7 @@ fn resolve_decl_target(
     if let Some((imp_binding, mut mod_path)) = binder.lookup_import_alias(&first.name) {
         binder.record(first, imp_binding);
         let rest = &target[1..];
-        if rest.len() == 2 {
+        if rest.len() == 2 && target_kind != DeclTargetKind::TypeAdt {
             let adt_seg = &rest[0];
             let meth_seg = &rest[1];
             let adt_key = format!("{mod_path}::{}", adt_seg.name);
@@ -1534,6 +2041,17 @@ fn resolve_decl_target(
                         binder.record(meth_seg, FormalBinding::ProgramSymbol(canon));
                         return (Some(first_m.symbol.clone()), Some(adt_key));
                     }
+                    binder.record(
+                        meth_seg,
+                        FormalBinding::Ambiguous {
+                            name: meth_seg.name.clone(),
+                            reason: format!(
+                                "ambiguous target method `{}.{}`",
+                                adt_seg.name, meth_seg.name
+                            ),
+                        },
+                    );
+                    return (None, Some(adt_key));
                 }
                 binder.record(meth_seg, FormalBinding::Unresolved(meth_seg.name.clone()));
                 return (None, Some(adt_key));
@@ -1555,8 +2073,21 @@ fn resolve_decl_target(
         }
         let last = &rest[rest.len() - 1];
         if let Some((sym, adt_key, _)) = binder.index.module_item_info(&mod_path, &last.name) {
-            binder.record(last, FormalBinding::ProgramSymbol(binder.canon_sym(&sym)));
-            return (Some(sym), adt_key);
+            if symbol_matches_decl_target(sym.kind, target_kind) {
+                binder.record(last, FormalBinding::ProgramSymbol(binder.canon_sym(&sym)));
+                return (Some(sym), adt_key);
+            }
+            binder.record(
+                last,
+                FormalBinding::Ambiguous {
+                    name: last.name.clone(),
+                    reason: format!(
+                        "formal declaration target `{}` has incompatible symbol kind {:?}",
+                        last.name, sym.kind
+                    ),
+                },
+            );
+            return (None, None);
         }
         binder.record(last, FormalBinding::Unresolved(last.name.clone()));
         return (None, None);
@@ -1667,6 +2198,7 @@ fn register_formal_decl_in_catalog(decl: &SpannedFormalDecl, catalog: &mut Modul
 #[allow(clippy::too_many_arguments)]
 fn bind_formal_decl(
     index: &SemanticIndex,
+    user_files: &BTreeSet<FileId>,
     current_module: &str,
     module_file: FileId,
     source_text: &str,
@@ -1679,6 +2211,7 @@ fn bind_formal_decl(
     let owner_label = decl_key.clone();
     let mut binder = FormalBinder {
         index,
+        user_files,
         current_module: current_module.to_owned(),
         module_file,
         source_text,
@@ -1686,7 +2219,8 @@ fn bind_formal_decl(
         decl_key,
         owner_label: owner_label.clone(),
         next_local_idx: 0,
-        bound_vars: Vec::new(),
+        value_binders: Vec::new(),
+        type_binders: Vec::new(),
         extra_vars: Vec::new(),
         program_vars: BTreeMap::new(),
         in_old: false,
@@ -1696,7 +2230,7 @@ fn bind_formal_decl(
     match decl {
         SpannedFormalDecl::Spec(sp) => {
             let (fn_sym, owner_adt) =
-                resolve_decl_target(&mut binder, &sp.target, enclosing, false);
+                resolve_decl_target(&mut binder, &sp.target, enclosing, DeclTargetKind::Callable);
             let mut fn_ret_ty = ValueTypeInfo::default();
             if let Some(ref sym) = fn_sym {
                 let params = index.fn_param_bindings(sym);
@@ -1722,7 +2256,8 @@ fn bind_formal_decl(
             }
         }
         SpannedFormalDecl::Inv(iv) => {
-            let (_, owner_adt) = resolve_decl_target(&mut binder, &iv.target, enclosing, false);
+            let (_, owner_adt) =
+                resolve_decl_target(&mut binder, &iv.target, enclosing, DeclTargetKind::TypeAdt);
             if let Some(ref adt_key) = owner_adt {
                 binder.program_vars.insert(
                     "self".to_owned(),
@@ -1759,9 +2294,7 @@ fn bind_formal_decl(
             for g in &m.generics {
                 let b = binder.fresh_local("generic_param");
                 binder.record(g, b.clone());
-                binder
-                    .bound_vars
-                    .push((g.name.clone(), b, ValueTypeInfo::default()));
+                binder.type_binders.push((g.name.clone(), b));
             }
             for (pname, pty) in &m.params {
                 let vty = binder.resolve_type_text(pty);
@@ -1788,9 +2321,7 @@ fn bind_formal_decl(
             for g in &l.generics {
                 let b = binder.fresh_local("generic_param");
                 binder.record(g, b.clone());
-                binder
-                    .bound_vars
-                    .push((g.name.clone(), b, ValueTypeInfo::default()));
+                binder.type_binders.push((g.name.clone(), b));
             }
             for (pname, pty) in &l.params {
                 let vty = binder.resolve_type_text(pty);
@@ -1881,7 +2412,12 @@ fn bind_formal_decl(
             }
         }
         SpannedFormalDecl::Proof(pf) => {
-            let (fn_sym, owner_adt) = resolve_decl_target(&mut binder, &pf.target, enclosing, true);
+            let (fn_sym, owner_adt) = resolve_decl_target(
+                &mut binder,
+                &pf.target,
+                enclosing,
+                DeclTargetKind::CallableOrFormal,
+            );
             let mut fn_ret_ty = ValueTypeInfo::default();
             if let Some(ref sym) = fn_sym {
                 let params = index.fn_param_bindings(sym);
@@ -1951,6 +2487,7 @@ fn bind_formal_decl(
 #[allow(clippy::too_many_arguments)]
 fn bind_formal_stmt(
     index: &SemanticIndex,
+    user_files: &BTreeSet<FileId>,
     current_module: &str,
     module_file: FileId,
     source_text: &str,
@@ -1962,6 +2499,7 @@ fn bind_formal_stmt(
 ) {
     let mut binder = FormalBinder {
         index,
+        user_files,
         current_module: current_module.to_owned(),
         module_file,
         source_text,
@@ -1969,7 +2507,8 @@ fn bind_formal_stmt(
         decl_key: stmt_key.clone(),
         owner_label: stmt_key,
         next_local_idx: 0,
-        bound_vars: Vec::new(),
+        value_binders: Vec::new(),
+        type_binders: Vec::new(),
         extra_vars: Vec::new(),
         program_vars: BTreeMap::new(),
         in_old: false,
@@ -1995,8 +2534,10 @@ fn bind_formal_stmt(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_module_formal_bindings(
     snapshot: &SemanticQuerySnapshot,
+    user_files: &BTreeSet<FileId>,
     src: &SourceIdentity,
     input: &dyn InputView,
     max_source_bytes: usize,
@@ -2176,6 +2717,7 @@ fn collect_module_formal_bindings(
             entry.containers.push(decl_container_tag(decl, false));
             bind_formal_decl(
                 index,
+                user_files,
                 &current_module,
                 src.file_id,
                 &src.text,
@@ -2190,6 +2732,7 @@ fn collect_module_formal_bindings(
             entry.containers.push(stmt_container_tag(node));
             bind_formal_stmt(
                 index,
+                user_files,
                 &current_module,
                 src.file_id,
                 &src.text,
@@ -2215,6 +2758,7 @@ fn collect_module_formal_bindings(
             entry.containers.push(decl_container_tag(decl, true));
             bind_formal_decl(
                 index,
+                user_files,
                 &current_module,
                 src.file_id,
                 text,
@@ -2237,6 +2781,12 @@ fn collect_snapshot_formal_bindings(
     max_source_bytes: usize,
     strict_parse: bool,
 ) -> Result<SnapshotFormalBindings, RenameRejectReason> {
+    let user_files: BTreeSet<FileId> = snapshot
+        .sources
+        .values()
+        .filter(|src| src.origin != SourceOrigin::EmbeddedStd)
+        .map(|src| src.file_id)
+        .collect();
     let mut out = SnapshotFormalBindings::default();
     for src in snapshot.sources.values() {
         if src.origin == SourceOrigin::EmbeddedStd {
@@ -2244,6 +2794,7 @@ fn collect_snapshot_formal_bindings(
         }
         collect_module_formal_bindings(
             snapshot,
+            &user_files,
             src,
             input,
             max_source_bytes,
@@ -2263,7 +2814,7 @@ fn collect_snapshot_formal_bindings(
 /// companion `.zilp` sidecars) bound to `target`.
 ///
 /// When `strict_for_rename` is `true`, fails closed on any parse error or any
-/// unresolved formal identifier matching `target.record.name`.
+/// ambiguous/unresolved formal identifier matching `target.record.name`.
 pub(crate) fn collect_formal_occurrences(
     snapshot: &SemanticQuerySnapshot,
     input: &dyn InputView,
@@ -2295,6 +2846,16 @@ pub(crate) fn collect_formal_occurrences(
                             is_sidecar: file_bindings.is_sidecar,
                         });
                     }
+                }
+                FormalBinding::Ambiguous { name, reason }
+                    if strict_for_rename && name == target_name =>
+                {
+                    return Err(RenameRejectReason::CrossFileAmbiguity(format!(
+                        "ambiguous formal reference `{name}` in `{}` at byte {}..{} ({reason}) cannot be safely renamed",
+                        file_bindings.path.display(),
+                        site.span.start,
+                        site.span.end
+                    )));
                 }
                 FormalBinding::Unresolved(name) if strict_for_rename && name == target_name => {
                     return Err(RenameRejectReason::CrossFileAmbiguity(format!(
@@ -2578,6 +3139,16 @@ pub(crate) fn verify_formal_rename_equivalence(
                             name: n2,
                         },
                     ) => (m1, k1, n1) == (m2, k2, n2),
+                    (
+                        FormalBinding::Ambiguous { name: a1, .. },
+                        FormalBinding::Ambiguous { name: a2, .. },
+                    ) => {
+                        if a1 == old_name || a1 == new_name || a2 == old_name || a2 == new_name {
+                            false
+                        } else {
+                            a1 == a2
+                        }
+                    }
                     (FormalBinding::Unresolved(u1), FormalBinding::Unresolved(u2)) => {
                         if u1 == old_name || u1 == new_name || u2 == old_name || u2 == new_name {
                             false

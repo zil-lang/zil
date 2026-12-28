@@ -1068,3 +1068,287 @@ fn rename_allows_count_len_sum_params_updates_field_asserts_and_scopes_shadowed_
         ),
     }
 }
+
+#[test]
+fn formal_binding_distinguishes_call_target_from_same_name_param_across_inline_disk_and_unsaved_zilp()
+ {
+    let opts = CompileOptions::default();
+    let telemetry = zil_base::telemetry::InvocationScope::begin();
+
+    let base_code = concat!(
+        "fn flip(b: bool) -> bool { return !b; }\n",
+        "fn flag(b: bool) -> bool { return b; }\n",
+        "pub fn probe(flip: bool) -> bool {\n",
+        "    #assert flip(flip) == !flip;\n",
+        "    return !flip;\n",
+        "}\n",
+        "pub fn main() -> i32 {\n",
+        "    if probe(true) { return 1; }\n",
+        "    return 0;\n",
+        "}\n",
+    );
+    let inline_spec = "#spec probe {\n    ensures result == flip(flip)\n}\n";
+    let inline_src = format!("{base_code}{inline_spec}");
+
+    // 1. Inline `#spec` + inline `#assert`:
+    //    - Find references separates callee `flip` from parameter `flip`.
+    //    - Param `flip` -> `flag` (when `fn flag` already exists!) produces `flip(flag)` (NOT `flag(flag)`).
+    //    - Function `flip` -> `invert` produces `invert(flip)` (updates callee, preserves param).
+    //    - Function `flip` -> `flag` (already exists) is rejected.
+    {
+        let (root, view) = make_overlay(&[("main.zil", &inline_src)]);
+        let entry = root.join("main.zil");
+        let mut session = CompilationSession::new();
+        let fn_off = find_offset(&inline_src, "fn flip(") + 3;
+        let param_off = find_offset(&inline_src, "probe(flip: bool)") + 6;
+        let spec_call_off = find_offset(&inline_src, "flip(flip)");
+        let spec_arg_off = spec_call_off + 5;
+        let assert_call_off = find_offset(&inline_src, "#assert flip(flip)") + 8;
+        let assert_arg_off = assert_call_off + 5;
+
+        let RefactorOutcome::Ready {
+            result: param_refs, ..
+        } = session.references_at(&entry, &view, &entry, param_off, true, &opts)
+        else {
+            panic!("expected references for param flip");
+        };
+        let param_starts: Vec<usize> = param_refs.references.iter().map(|r| r.span.start).collect();
+        assert!(
+            param_starts.contains(&spec_arg_off) && param_starts.contains(&assert_arg_off),
+            "param refs must include arg `flip` in #spec and #assert: {param_starts:?}"
+        );
+        assert!(
+            !param_starts.contains(&spec_call_off) && !param_starts.contains(&assert_call_off),
+            "param refs MUST NOT include callee `flip` in #spec or #assert: {param_starts:?}"
+        );
+
+        let RefactorOutcome::Ready {
+            result: fn_refs, ..
+        } = session.references_at(&entry, &view, &entry, fn_off, true, &opts)
+        else {
+            panic!("expected references for fn flip");
+        };
+        let fn_starts: Vec<usize> = fn_refs.references.iter().map(|r| r.span.start).collect();
+        assert!(
+            fn_starts.contains(&spec_call_off) && fn_starts.contains(&assert_call_off),
+            "fn refs must include callee `flip` in #spec and #assert: {fn_starts:?}"
+        );
+        assert!(
+            !fn_starts.contains(&spec_arg_off) && !fn_starts.contains(&assert_arg_off),
+            "fn refs MUST NOT include param `flip` in #spec or #assert: {fn_starts:?}"
+        );
+
+        // Param flip -> flag
+        let RefactorOutcome::Ready {
+            result: plan_param, ..
+        } = session.rename_at(&entry, &view, &entry, param_off, "flag", &opts)
+        else {
+            panic!("expected param rename flip -> flag to succeed");
+        };
+        let patched_param =
+            apply_plan_to_map(&[("main.zil", &inline_src)], &root, &plan_param.edits);
+        assert!(
+            patched_param["main.zil"].contains("pub fn probe(flag: bool) -> bool")
+                && patched_param["main.zil"].contains("#assert flip(flag) == !flag;")
+                && patched_param["main.zil"].contains("ensures result == flip(flag)")
+                && !patched_param["main.zil"].contains("flag(flag)"),
+            "param rename corrupted contract:\n{}",
+            patched_param["main.zil"]
+        );
+
+        // Function flip -> invert
+        let RefactorOutcome::Ready {
+            result: plan_fn, ..
+        } = session.rename_at(&entry, &view, &entry, fn_off, "invert", &opts)
+        else {
+            panic!("expected fn rename flip -> invert to succeed");
+        };
+        let patched_fn = apply_plan_to_map(&[("main.zil", &inline_src)], &root, &plan_fn.edits);
+        assert!(
+            patched_fn["main.zil"].contains("fn invert(b: bool) -> bool")
+                && patched_fn["main.zil"].contains("pub fn probe(flip: bool) -> bool")
+                && patched_fn["main.zil"].contains("#assert invert(flip) == !flip;")
+                && patched_fn["main.zil"].contains("ensures result == invert(flip)"),
+            "fn rename missed contract callee or altered param:\n{}",
+            patched_fn["main.zil"]
+        );
+
+        // Function flip -> flag (already existing top-level fn) MUST be rejected.
+        match session.rename_at(&entry, &view, &entry, fn_off, "flag", &opts) {
+            RefactorOutcome::Rejected { .. } => {}
+            other => panic!("expected fn flip -> flag collision to be rejected, got {other:?}"),
+        }
+    }
+
+    // 2. Unopened on-disk `.zilp` sidecar: both rename directions + collision rejection.
+    {
+        let root = std::env::temp_dir().join(format!(
+            "zil_formal_flip_disk_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let entry = root.join("main.zil");
+        let sidecar = root.join("main.zilp");
+        std::fs::write(&entry, base_code).unwrap();
+        std::fs::write(&sidecar, inline_spec).unwrap();
+
+        let view = zil_driver::FsInputView;
+        let mut session = CompilationSession::new();
+        let fn_off = find_offset(base_code, "fn flip(") + 3;
+        let param_off = find_offset(base_code, "probe(flip: bool)") + 6;
+
+        let RefactorOutcome::Ready {
+            result: plan_param, ..
+        } = session.rename_at(&entry, &view, &entry, param_off, "flag", &opts)
+        else {
+            panic!("expected disk .zilp param rename flip -> flag to succeed");
+        };
+        let patched_p = apply_plan_to_map(
+            &[("main.zil", base_code), ("main.zilp", inline_spec)],
+            &root,
+            &plan_param.edits,
+        );
+        assert!(
+            patched_p["main.zilp"].contains("ensures result == flip(flag)")
+                && !patched_p["main.zilp"].contains("flag(flag)"),
+            "disk .zilp param rename wrong:\n{}",
+            patched_p["main.zilp"]
+        );
+
+        let RefactorOutcome::Ready {
+            result: plan_fn, ..
+        } = session.rename_at(&entry, &view, &entry, fn_off, "invert", &opts)
+        else {
+            panic!("expected disk .zilp fn rename flip -> invert to succeed");
+        };
+        let patched_f = apply_plan_to_map(
+            &[("main.zil", base_code), ("main.zilp", inline_spec)],
+            &root,
+            &plan_fn.edits,
+        );
+        assert!(
+            patched_f["main.zilp"].contains("ensures result == invert(flip)"),
+            "disk .zilp fn rename wrong:\n{}",
+            patched_f["main.zilp"]
+        );
+
+        match session.rename_at(&entry, &view, &entry, fn_off, "flag", &opts) {
+            RefactorOutcome::Rejected { .. } => {}
+            other => panic!("expected disk .zilp fn flip -> flag to be rejected, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // 3. Unsaved overlay `.zilp` sidecar (different from disk): both rename directions + collision.
+    {
+        let unsaved_zilp =
+            "#spec probe {\n    requires flip || !flip\n    ensures result == flip(flip)\n}\n";
+        let (root, view) = make_overlay(&[("main.zil", base_code), ("main.zilp", unsaved_zilp)]);
+        let entry = root.join("main.zil");
+        let mut session = CompilationSession::new();
+        let fn_off = find_offset(base_code, "fn flip(") + 3;
+        let param_off = find_offset(base_code, "probe(flip: bool)") + 6;
+
+        let RefactorOutcome::Ready {
+            result: plan_param, ..
+        } = session.rename_at(&entry, &view, &entry, param_off, "flag", &opts)
+        else {
+            panic!("expected unsaved .zilp param rename flip -> flag to succeed");
+        };
+        let patched_p = apply_plan_to_map(
+            &[("main.zil", base_code), ("main.zilp", unsaved_zilp)],
+            &root,
+            &plan_param.edits,
+        );
+        assert!(
+            patched_p["main.zilp"].contains("requires flag || !flag")
+                && patched_p["main.zilp"].contains("ensures result == flip(flag)")
+                && !patched_p["main.zilp"].contains("flag(flag)"),
+            "unsaved .zilp param rename wrong:\n{}",
+            patched_p["main.zilp"]
+        );
+
+        let RefactorOutcome::Ready {
+            result: plan_fn, ..
+        } = session.rename_at(&entry, &view, &entry, fn_off, "invert", &opts)
+        else {
+            panic!("expected unsaved .zilp fn rename flip -> invert to succeed");
+        };
+        let patched_f = apply_plan_to_map(
+            &[("main.zil", base_code), ("main.zilp", unsaved_zilp)],
+            &root,
+            &plan_fn.edits,
+        );
+        assert!(
+            patched_f["main.zilp"].contains("requires flip || !flip")
+                && patched_f["main.zilp"].contains("ensures result == invert(flip)"),
+            "unsaved .zilp fn rename wrong:\n{}",
+            patched_f["main.zilp"]
+        );
+
+        match session.rename_at(&entry, &view, &entry, fn_off, "flag", &opts) {
+            RefactorOutcome::Rejected { .. } => {}
+            other => panic!("expected unsaved .zilp fn flip -> flag to be rejected, got {other:?}"),
+        }
+    }
+
+    // 4. Cross-module bare-call collision MUST fail closed (no guessing):
+    //    `other.zil` already defines `taken`, so renaming `fn flip` -> `taken`
+    //    would make bare `taken(flip)` ambiguous for `zil-prove`'s short-name lookup.
+    {
+        let main_mod = concat!(
+            "import other;\n",
+            "fn flip(b: bool) -> bool { return !b; }\n",
+            "pub fn probe(flip: bool) -> bool { return !flip; }\n",
+            "#spec probe { ensures result == flip(flip) }\n",
+            "pub fn main() -> i32 { if other.taken(probe(true)) { return 1; } return 0; }\n",
+        );
+        let other_mod = "pub fn taken(b: bool) -> bool { return b; }\n";
+        let (root, view) = make_overlay(&[("main.zil", main_mod), ("other.zil", other_mod)]);
+        let entry = root.join("main.zil");
+        let mut session = CompilationSession::new();
+        let fn_off = find_offset(main_mod, "fn flip(") + 3;
+        match session.rename_at(&entry, &view, &entry, fn_off, "taken", &opts) {
+            RefactorOutcome::Rejected {
+                reason: RenameRejectReason::PostEditVerificationFailed(_),
+                ..
+            } => {}
+            other => panic!(
+                "expected cross-module bare formal call collision flip -> taken to be rejected, got {other:?}"
+            ),
+        }
+    }
+
+    // 5. Unresolvable/ambiguous non-callable variable used in call position MUST fail closed:
+    {
+        let ambig_src = concat!(
+            "pub fn bad(f: i64) -> i64 { return f; }\n",
+            "#spec bad { ensures f(1) == 1 }\n",
+            "pub fn main() -> i32 { return bad(1):>i32; }\n",
+        );
+        let (root, view) = make_overlay(&[("main.zil", ambig_src)]);
+        let entry = root.join("main.zil");
+        let mut session = CompilationSession::new();
+        let f_off = find_offset(ambig_src, "f: i64");
+        match session.rename_at(&entry, &view, &entry, f_off, "g", &opts) {
+            RefactorOutcome::Rejected {
+                reason: RenameRejectReason::CrossFileAmbiguity(_),
+                ..
+            } => {}
+            other => panic!(
+                "expected ambiguous non-callable formal call target `f(1)` to fail closed on rename, got {other:?}"
+            ),
+        }
+    }
+
+    let counts = telemetry.elapsed();
+    assert_eq!(counts.prover_calls, 0, "rename must not invoke zil-prove");
+    assert_eq!(
+        counts.external_solver_invocations, 0,
+        "rename must not spawn external SMT/Lean solvers"
+    );
+}
