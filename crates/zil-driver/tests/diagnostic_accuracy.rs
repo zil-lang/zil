@@ -875,3 +875,337 @@ fn main() -> i32 {
         d_typo.notes
     );
 }
+
+// =========================================================================
+// 9. Match exhaustiveness: cross-module qualification, nested payloads, guards
+// =========================================================================
+
+#[test]
+fn cross_module_enum_match_qualifies_missing_variants_with_import_or_alias() {
+    let proj = TempProject::new("cross-mod-match");
+    let model_src = "\
+pub enum Color {
+    Red,
+    Green,
+    Blue,
+}
+";
+    proj.write("model.zil", model_src);
+
+    // Direct import: `import model;` -> `model.Color.Green`, `model.Color.Blue`
+    let main_direct = "\
+import model;
+fn f(c: model.Color) -> i32 {
+    return c match {
+        model.Color.Red => 1,
+    };
+}
+fn main() -> i32 { return f(model.Color.Red); }
+";
+    let r_direct = compile_path(
+        &proj.write("main_direct.zil", main_direct),
+        &CompileOptions::default(),
+    );
+    assert_eq!(r_direct.status, ResultCategory::SafeReject);
+    let d_direct = find_diag(&r_direct.diagnostics, "E-MATCH-NONEXHAUSTIVE");
+    let det_direct = d_direct.details.as_deref().expect("details");
+    assert_eq!(
+        det_direct.missing_items,
+        vec![
+            "model.Color.Green".to_string(),
+            "model.Color.Blue".to_string(),
+        ],
+        "cross-module enum missing_items must include `model.` qualifier: {:?}",
+        det_direct.missing_items
+    );
+
+    // Aliased import: `import model as m;` -> `m.Color.Green`, `m.Color.Blue`
+    let main_alias = "\
+import model as m;
+fn f(c: m.Color) -> i32 {
+    return c match {
+        m.Color.Red => 1,
+    };
+}
+fn main() -> i32 { return f(m.Color.Red); }
+";
+    let r_alias = compile_path(
+        &proj.write("main_alias.zil", main_alias),
+        &CompileOptions::default(),
+    );
+    assert_eq!(r_alias.status, ResultCategory::SafeReject);
+    let d_alias = find_diag(&r_alias.diagnostics, "E-MATCH-NONEXHAUSTIVE");
+    let det_alias = d_alias.details.as_deref().expect("details");
+    assert_eq!(
+        det_alias.missing_items,
+        vec!["m.Color.Green".to_string(), "m.Color.Blue".to_string()],
+        "aliased cross-module enum missing_items must use import alias `m.`: {:?}",
+        det_alias.missing_items
+    );
+}
+
+#[test]
+fn nested_bool_payload_enum_match_reports_exact_witnesses_without_false_missing() {
+    // Boss counterexample 1: Blue(true) + Blue(false) completely cover Blue(bool).
+    // Only E.Red and E.Green are missing — MUST NOT report E.Blue(_)!
+    let src_full_blue = "\
+enum E {
+    Red,
+    Blue(bool),
+    Green,
+}
+fn f(e: E) -> i32 {
+    return e match {
+        E.Blue(true) => 1,
+        E.Blue(false) => 2,
+    };
+}
+fn main() -> i32 { return f(E.Red); }
+";
+    let r1 = check_single(src_full_blue);
+    assert_eq!(r1.status, ResultCategory::SafeReject);
+    let d1 = find_diag(&r1.diagnostics, "E-MATCH-NONEXHAUSTIVE");
+    let det1 = d1.details.as_deref().expect("details");
+    assert_eq!(
+        det1.missing_items,
+        vec!["E.Red".to_string(), "E.Green".to_string()],
+        "Blue(true) + Blue(false) fully cover Blue(bool); must not report E.Blue(_): {:?}",
+        det1.missing_items
+    );
+
+    // Partial nested payload: Red, Green, Blue(true) covered -> missing ONLY E.Blue(false) (NOT E.Blue(_)).
+    let src_partial_blue = "\
+enum E {
+    Red,
+    Blue(bool),
+    Green,
+}
+fn f(e: E) -> i32 {
+    return e match {
+        E.Red => 0,
+        E.Blue(true) => 1,
+        E.Green => 2,
+    };
+}
+fn main() -> i32 { return f(E.Red); }
+";
+    let r2 = check_single(src_partial_blue);
+    assert_eq!(r2.status, ResultCategory::SafeReject);
+    let d2 = find_diag(&r2.diagnostics, "E-MATCH-NONEXHAUSTIVE");
+    let det2 = d2.details.as_deref().expect("details");
+    assert_eq!(
+        det2.missing_items,
+        vec!["E.Blue(false)".to_string()],
+        "partial nested bool payload must report concrete witness `E.Blue(false)`: {:?}",
+        det2.missing_items
+    );
+}
+
+#[test]
+fn guarded_match_arm_does_not_count_as_covering_variant() {
+    let src = "\
+enum Color {
+    Red,
+    Green,
+    Blue,
+}
+fn f(c: Color, flag: bool) -> i32 {
+    return c match {
+        Color.Red if flag => 1,
+        Color.Green => 2,
+        Color.Blue => 3,
+    };
+}
+fn main() -> i32 { return f(Color.Red, true); }
+";
+    let r = check_single(src);
+    assert_eq!(r.status, ResultCategory::SafeReject);
+    let d = find_diag(&r.diagnostics, "E-MATCH-NONEXHAUSTIVE");
+    let det = d.details.as_deref().expect("details");
+    assert_eq!(
+        det.missing_items,
+        vec!["Color.Red".to_string()],
+        "guarded arm must never count as covering Color.Red: {:?}",
+        det.missing_items
+    );
+    assert!(
+        d.notes.iter().any(|n| n.contains("guard")),
+        "guarded non-exhaustive match should mention guards: {:?}",
+        d.notes
+    );
+}
+
+#[test]
+fn tuple_and_struct_nested_payload_match_witnesses_are_concrete() {
+    // Tuple `(bool, bool)` missing `(true, false)`
+    let tuple_src = "\
+fn f(p: (bool, bool)) -> i32 {
+    return p match {
+        (true, true) => 1,
+        (false, true) => 2,
+        (false, false) => 3,
+    };
+}
+fn main() -> i32 { return f((true, true)); }
+";
+    let rt = check_single(tuple_src);
+    assert_eq!(rt.status, ResultCategory::SafeReject);
+    let dt = find_diag(&rt.diagnostics, "E-MATCH-NONEXHAUSTIVE");
+    let det_t = dt.details.as_deref().expect("details");
+    assert_eq!(
+        det_t.missing_items,
+        vec!["(true, false)".to_string()],
+        "tuple match should reconstruct exact missing witness `(true, false)`: {:?}",
+        det_t.missing_items
+    );
+
+    // Struct `Flags { a: bool, b: bool }` missing `Flags { a: true, b: false }`
+    let struct_src = "\
+struct Flags {
+    a: bool,
+    b: bool,
+}
+fn f(fl: Flags) -> i32 {
+    return fl match {
+        Flags { a: true, b: true } => 1,
+        Flags { a: false, b: true } => 2,
+        Flags { a: false, b: false } => 3,
+    };
+}
+fn main() -> i32 { return f(Flags { a: true, b: true }); }
+";
+    let rs = check_single(struct_src);
+    assert_eq!(rs.status, ResultCategory::SafeReject);
+    let ds = find_diag(&rs.diagnostics, "E-MATCH-NONEXHAUSTIVE");
+    let det_s = ds.details.as_deref().expect("details");
+    assert_eq!(
+        det_s.missing_items,
+        vec!["Flags { a: true, b: false }".to_string()],
+        "struct match should reconstruct exact missing witness: {:?}",
+        det_s.missing_items
+    );
+}
+
+// =========================================================================
+// 10. DiagnosticOrigin::Derived vs DiagnosticOrigin::RootCause provenance
+// =========================================================================
+
+#[test]
+fn diagnostic_origin_distinguishes_derived_cascades_from_independent_root_causes() {
+    // Case A: Poisoned type variable from an earlier unresolved name causes a Derived
+    // `E-TYPE-INFERENCE` on member selection.
+    let poisoned_var_src = "\
+fn pick<T>(a: Option<T>, b: T) -> T {
+    return a match {
+        Some(v) => v,
+        None => b,
+    };
+}
+fn main() -> i32 {
+    let x = pick(None, unknown_val);
+    return x.field;
+}
+";
+    let r_var = check_single(poisoned_var_src);
+    assert_eq!(r_var.status, ResultCategory::SafeReject);
+    let d_root = find_diag(&r_var.diagnostics, "E-NAME-UNRESOLVED");
+    assert_eq!(
+        d_root.details.as_deref().and_then(|d| d.origin),
+        Some(DiagnosticOrigin::RootCause)
+    );
+    let d_inf = find_diag(&r_var.diagnostics, "E-TYPE-INFERENCE");
+    let det_inf = d_inf
+        .details
+        .as_deref()
+        .expect("details on E-TYPE-INFERENCE");
+    assert_eq!(
+        det_inf.origin,
+        Some(DiagnosticOrigin::Derived),
+        "E-TYPE-INFERENCE caused by error-poisoned type var must be Derived: {d_inf:#?}"
+    );
+    assert_eq!(
+        det_inf.reason.as_deref(),
+        Some("type_inference_after_error")
+    );
+    assert!(
+        d_inf
+            .related
+            .iter()
+            .any(|r| r.role == DiagnosticRole::Input),
+        "derived type-inference diagnostic should relate back to root-cause span: {:?}",
+        d_inf.related
+    );
+
+    // Case B: Assignment to a failed target expression (`s.missing = 2`) produces a RootCause
+    // `E-UNKNOWN-FIELD` and a Derived `E-ASSIGN-TARGET`.
+    let assign_err_src = "\
+struct Boxed {
+    val: i32,
+}
+fn main() -> i32 {
+    var s = Boxed { val: 1 };
+    s.missing = 2;
+    return s.val;
+}
+";
+    let r_asg = check_single(assign_err_src);
+    assert_eq!(r_asg.status, ResultCategory::SafeReject);
+    let d_fld = find_diag(&r_asg.diagnostics, "E-UNKNOWN-FIELD");
+    assert_eq!(
+        d_fld.details.as_deref().and_then(|d| d.origin),
+        Some(DiagnosticOrigin::RootCause)
+    );
+    let d_tgt = find_diag(&r_asg.diagnostics, "E-ASSIGN-TARGET");
+    let det_tgt = d_tgt
+        .details
+        .as_deref()
+        .expect("details on E-ASSIGN-TARGET");
+    assert_eq!(
+        det_tgt.origin,
+        Some(DiagnosticOrigin::Derived),
+        "E-ASSIGN-TARGET on an error expression must be Derived: {d_tgt:#?}"
+    );
+    assert_eq!(det_tgt.reason.as_deref(), Some("assign_target_after_error"));
+
+    // Case C: Two independent bugs in the same function MUST both remain RootCause.
+    let two_bugs_src = "\
+fn main() -> i32 {
+    let a: i32 = true;
+    let b: bool = 42;
+    return a;
+}
+";
+    let r_two = check_single(two_bugs_src);
+    let mismatches: Vec<&Diagnostic> = r_two
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "E-TYPE-MISMATCH")
+        .collect();
+    assert_eq!(mismatches.len(), 2, "got: {mismatches:#?}");
+    for m in mismatches {
+        let det = m.details.as_deref().expect("details");
+        assert_eq!(
+            det.origin,
+            Some(DiagnosticOrigin::RootCause),
+            "independent errors must remain RootCause: {m:#?}"
+        );
+        assert!(
+            det.reason.is_some(),
+            "type mismatch must carry structured reason: {m:#?}"
+        );
+    }
+
+    // Case D: Direct assignment to a well-typed rvalue (`make() = 2`) MUST be RootCause.
+    let rvalue_assign_src = "\
+fn make() -> i32 { return 1; }
+fn main() -> i32 {
+    make() = 2;
+    return 0;
+}
+";
+    let r_rv = check_single(rvalue_assign_src);
+    let d_rv = find_diag(&r_rv.diagnostics, "E-ASSIGN-TARGET");
+    let det_rv = d_rv.details.as_deref().expect("details");
+    assert_eq!(det_rv.origin, Some(DiagnosticOrigin::RootCause));
+    assert_eq!(det_rv.reason.as_deref(), Some("not_a_place"));
+}

@@ -2184,9 +2184,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 mk(ExprKind::Deref(Box::new(x)), pointee)
             }
             TyData::Error => self.err_expr(span),
-            TyData::Var(_) => {
-                self.error(
-                    diag::TYPE_INFERENCE,
+            TyData::Var(v) => {
+                self.report_type_inference_error(
+                    v,
                     span,
                     "the type must be known before dereferencing",
                 );
@@ -2923,9 +2923,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
             }
             (_, TyData::Error) => self.err_expr(span),
-            (_, TyData::Var(_)) => {
-                self.error(
-                    diag::TYPE_INFERENCE,
+            (_, TyData::Var(v)) => {
+                self.report_type_inference_error(
+                    v,
                     span,
                     "the type must be known before selecting a member",
                 );

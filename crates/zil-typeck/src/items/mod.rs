@@ -448,6 +448,31 @@ impl<'a> Items<'a> {
         lookup_private_item_in(&self.modules, &self.mod_by_path, from, path)
     }
 
+    /// Cold-path helper: formats the valid in-scope name of `adt` as seen from
+    /// module `from` (bare name when directly in scope or prelude, `{alias}.{Name}`
+    /// when `from` imports `adt`'s defining module, or canonical `decl.name` fallback).
+    #[cold]
+    #[inline(never)]
+    pub fn format_adt_in_module(&self, from: ModIdx, adt: AdtRef) -> String {
+        let decl = self.adt(adt);
+        let short_name = decl.name.rsplit('.').next().unwrap_or(decl.name.as_str());
+        if let Some(scope) = self.modules.get(from.0 as usize) {
+            if scope.names.get(short_name) == Some(&ItemRef::Adt(adt)) {
+                return short_name.to_string();
+            }
+            let mut aliases: Vec<&str> = scope
+                .imports
+                .iter()
+                .filter_map(|(alias, &target)| (target == decl.module).then_some(alias.as_str()))
+                .collect();
+            if !aliases.is_empty() {
+                aliases.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+                return format!("{}.{short_name}", aliases[0]);
+            }
+        }
+        decl.name.clone()
+    }
+
     /// Returns the source declaration span of an item, when available.
     pub fn item_decl_span(&self, item: ItemRef) -> Option<Span> {
         match item {

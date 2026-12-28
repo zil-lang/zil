@@ -1143,6 +1143,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                         span,
                                         "raw pointer arithmetic `.add()` requires a `trust { ... }` block",
                                     )
+                                    .with_reason("trust_required")
+                                    .with_origin(zil_base::DiagnosticOrigin::RootCause)
                                     .with_note("manual review required: verify pointer bounds before wrapping in `trust { ... }`"),
                                 );
                             }
@@ -1206,6 +1208,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                         span,
                                         "casting a read-only raw pointer to writable requires a `trust { ... }` block",
                                     )
+                                    .with_reason("trust_required")
+                                    .with_origin(zil_base::DiagnosticOrigin::RootCause)
                                     .with_note("manual review required: verify exclusive write provenance before wrapping in `trust { ... }`"),
                                 );
                             }
@@ -1260,6 +1264,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                         span,
                                         "raw pointer `.cast.<U>()` requires a `trust { ... }` block",
                                     )
+                                    .with_reason("trust_required")
+                                    .with_origin(zil_base::DiagnosticOrigin::RootCause)
                                     .with_note("manual review required: verify layout & alignment compatibility before wrapping in `trust { ... }`"),
                                 );
                             }

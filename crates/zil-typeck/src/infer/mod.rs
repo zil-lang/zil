@@ -170,6 +170,10 @@ pub struct FnCx<'c, 'a, 'e> {
     /// so incomplete or unknown member accesses (`p.`, `p.va`, `p.re()`, `make().`) still
     /// retain the compiler-inferred receiver `Ty`. Always `None` during ordinary compilation.
     tolerant_member_receivers: Option<HashMap<Span, Ty>>,
+    /// Type inference variables that unified/coerced against `TyData::Error` due to an
+    /// earlier error in this function; maps each poisoned variable to the root-cause span
+    /// so downstream `E-TYPE-INFERENCE` diagnostics are classified as `DiagnosticOrigin::Derived`.
+    poisoned_vars: HashMap<crate::ty::VarId, Span>,
 }
 
 /// Explicit, zero-allocation provenance for an expected type at a coercion site.
@@ -436,6 +440,7 @@ fn infer_fn_inner<'a>(
         go_parent_frames: Vec::new(),
         array_repeat_copy_checks: Vec::new(),
         tolerant_member_receivers: capture_receivers.then(HashMap::new),
+        poisoned_vars: HashMap::new(),
     };
     let mut params = Vec::new();
     for p in &decl.params {
@@ -530,24 +535,32 @@ fn infer_fn_inner<'a>(
     }
     let unit = cx.types.unit();
     if !cx.types.is_never(body.ty) && decl.result != unit {
-        cx.diags.push(diag::error(
-            diag::MISSING_RETURN,
-            decl.ast.span,
-            format!("`{}` can finish without returning a value", decl.name),
-        ));
+        cx.diags.push(
+            diag::error(
+                diag::MISSING_RETURN,
+                decl.ast.span,
+                format!("`{}` can finish without returning a value", decl.name),
+            )
+            .with_reason("missing_return")
+            .with_origin(zil_base::DiagnosticOrigin::RootCause),
+        );
     }
     if matches!(cx.types.data(decl.result), TyData::OpaqueReturn { .. })
         && cx.opaque_return_ty.is_none()
         && cx.diags.len() == errors_before
     {
-        cx.diags.push(diag::error(
-            diag::TYPE_INFERENCE,
-            decl.ast.span,
-            format!(
-                "opaque return type `#Trait` on `{}` requires at least one concrete return value",
-                decl.name
-            ),
-        ));
+        cx.diags.push(
+            diag::error(
+                diag::TYPE_INFERENCE,
+                decl.ast.span,
+                format!(
+                    "opaque return type `#Trait` on `{}` requires at least one concrete return value",
+                    decl.name
+                ),
+            )
+            .with_reason("opaque_return_unconstrained")
+            .with_origin(zil_base::DiagnosticOrigin::RootCause),
+        );
     }
     let explicit_scope_overrides = cx.explicit_scope_overrides;
     let array_repeat_copy_checks = std::mem::take(&mut cx.array_repeat_copy_checks);
@@ -599,11 +612,15 @@ fn infer_fn_inner<'a>(
         if !matches!(types.data(resolved), TyData::Error | TyData::Var(_))
             && !items.is_copy_in_env(resolved, &decl.generics, types)
         {
-            diags.push(diag::error(
-                diag::TYPE_MISMATCH,
-                sp,
-                "array repeat literal `[v; N]` requires a `Copy` element type",
-            ));
+            diags.push(
+                diag::error(
+                    diag::TYPE_MISMATCH,
+                    sp,
+                    "array repeat literal `[v; N]` requires a `Copy` element type",
+                )
+                .with_reason("array_repeat_requires_copy")
+                .with_origin(zil_base::DiagnosticOrigin::RootCause),
+            );
         }
     }
     if diags.len() == errors_before {
@@ -665,8 +682,247 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             .find_map(|s| s.iter().rev().find(|(n, _)| n == name).map(|(_, l)| *l))
     }
 
+    #[cold]
+    #[inline(never)]
+    fn default_reason_for_code(code: &str) -> Option<&'static str> {
+        match code {
+            diag::NAME_UNRESOLVED => Some("unknown_name"),
+            diag::NAME_DUPLICATE => Some("duplicate_name"),
+            diag::TYPE_MISMATCH => Some("type_mismatch"),
+            diag::TYPE_INFERENCE => Some("unresolved_type_var"),
+            diag::TYPE_ARGUMENT => Some("type_argument_arity"),
+            diag::GENERIC_BOUND => Some("unsatisfied_bound"),
+            diag::CALL_ARITY => Some("call_arity"),
+            diag::PIPE_NOT_UNARY => Some("pipe_not_unary"),
+            diag::LITERAL_RANGE => Some("literal_out_of_range"),
+            diag::FLOAT_LITERAL => Some("invalid_float_literal"),
+            diag::NUMERIC_CONVERSION => Some("invalid_numeric_conversion"),
+            diag::OPERATOR_TYPE => Some("operator_type"),
+            diag::UNKNOWN_FIELD => Some("unknown_member"),
+            diag::RECORD_MISSING_FIELD => Some("missing_struct_fields"),
+            diag::RECORD_DUPLICATE_FIELD => Some("duplicate_struct_field"),
+            diag::RECORD_UNKNOWN_FIELD => Some("unknown_struct_field"),
+            diag::ENUM_VARIANT => Some("unknown_variant"),
+            diag::ENUM_ARITY => Some("enum_variant_arity"),
+            diag::MATCH_ARITY => Some("match_pattern_arity"),
+            diag::MATCH_NONEXHAUSTIVE => Some("missing_match_arms"),
+            diag::PATTERN_REFUTABLE => Some("refutable_pattern"),
+            diag::ASSIGN_IMMUTABLE => Some("assign_immutable"),
+            diag::ASSIGN_TARGET => Some("not_a_place"),
+            diag::MISSING_RETURN => Some("missing_return"),
+            diag::LOOP_CONTROL => Some("invalid_loop_control"),
+            diag::ARRAY_LENGTH => Some("invalid_array_length"),
+            diag::FFI_DECLARATION => Some("invalid_ffi_declaration"),
+            diag::FFI_UNSAFE => Some("ffi_requires_trust"),
+            diag::TRUST_REQUIRED => Some("trust_required"),
+            diag::DROP_BINDING => Some("invalid_drop_binding"),
+            diag::DROP_DUPLICATE => Some("duplicate_drop"),
+            diag::DROP_SIGNATURE => Some("invalid_drop_signature"),
+            diag::RESOURCE_TYPE => Some("invalid_resource_type"),
+            diag::ERROR_INJECTION => Some("error_injection"),
+            diag::TRY_NOT_ERROR => Some("try_operand_not_fallible"),
+            diag::TRY_RETURN_TYPE => Some("try_return_type"),
+            diag::TRY_ERROR_TYPE => Some("try_error_type_mismatch"),
+            diag::UNUSED_ERROR_UNION => Some("unused_error_union"),
+            diag::MUST_USE => Some("must_use_ignored"),
+            _ => None,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
     fn error(&mut self, code: &str, span: Span, message: impl Into<String>) {
-        self.diags.push(diag::error(code, span, message));
+        let mut d =
+            diag::error(code, span, message).with_origin(zil_base::DiagnosticOrigin::RootCause);
+        if let Some(reason) = Self::default_reason_for_code(code) {
+            d = d.with_reason(reason);
+        }
+        self.diags.push(d);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn poison_vars_in(&mut self, ty: Ty, cause_span: Span, depth: u32) {
+        if depth > 32 {
+            return;
+        }
+        let t = self.types.shallow(ty);
+        match self.types.data(t).clone() {
+            TyData::Var(v) => {
+                self.poisoned_vars.entry(v).or_insert(cause_span);
+            }
+            TyData::Adt { args, .. } => {
+                for a in args {
+                    self.poison_vars_in(a, cause_span, depth + 1);
+                }
+            }
+            TyData::Tuple(elems) | TyData::Union { members: elems, .. } => {
+                for e in elems {
+                    self.poison_vars_in(e, cause_span, depth + 1);
+                }
+            }
+            TyData::Array { element, .. }
+            | TyData::Slice(element)
+            | TyData::Ref {
+                pointee: element, ..
+            }
+            | TyData::ScopePtr {
+                pointee: element, ..
+            }
+            | TyData::RawPtr {
+                pointee: element, ..
+            } => {
+                self.poison_vars_in(element, cause_span, depth + 1);
+            }
+            TyData::ArrayConst { element, length } => {
+                self.poison_vars_in(element, cause_span, depth + 1);
+                self.poison_vars_in(length, cause_span, depth + 1);
+            }
+            TyData::ErrorUnion { ok, err } => {
+                self.poison_vars_in(ok, cause_span, depth + 1);
+                self.poison_vars_in(err, cause_span, depth + 1);
+            }
+            TyData::FnPtr { params, result, .. }
+            | TyData::Closure { params, result, .. }
+            | TyData::ImplCallable { params, result, .. }
+            | TyData::DynCallable { params, result, .. } => {
+                for p in params {
+                    self.poison_vars_in(p, cause_span, depth + 1);
+                }
+                self.poison_vars_in(result, cause_span, depth + 1);
+            }
+            TyData::Opaque(kind) => match kind {
+                OpaqueKind::Mutex(inner)
+                | OpaqueKind::MutexGuard(inner)
+                | OpaqueKind::Pool(inner)
+                | OpaqueKind::Cell(inner)
+                | OpaqueKind::Vec(inner)
+                | OpaqueKind::VecIntoIter(inner)
+                | OpaqueKind::AsyncTask { result: inner, .. } => {
+                    self.poison_vars_in(inner, cause_span, depth + 1);
+                }
+                OpaqueKind::ForeignCallback { params, result } => {
+                    for p in params {
+                        self.poison_vars_in(p, cause_span, depth + 1);
+                    }
+                    self.poison_vars_in(result, cause_span, depth + 1);
+                }
+                OpaqueKind::AsyncTaskReservation {
+                    type_args,
+                    params,
+                    result,
+                    ..
+                } => {
+                    for a in type_args {
+                        self.poison_vars_in(a, cause_span, depth + 1);
+                    }
+                    for p in params {
+                        self.poison_vars_in(p, cause_span, depth + 1);
+                    }
+                    self.poison_vars_in(result, cause_span, depth + 1);
+                }
+                OpaqueKind::ForeignHandle
+                | OpaqueKind::CVoid
+                | OpaqueKind::SyncCell(_)
+                | OpaqueKind::ScopeArena(_)
+                | OpaqueKind::PoolKey(_)
+                | OpaqueKind::AsyncTaskScope(_)
+                | OpaqueKind::AsyncTaskGroup => {}
+            },
+            TyData::OpaqueReturn { owner_args, .. } => {
+                for a in owner_args {
+                    self.poison_vars_in(a, cause_span, depth + 1);
+                }
+            }
+            TyData::Dyn {
+                trait_args,
+                assoc_bindings,
+                ..
+            }
+            | TyData::BoxDyn {
+                trait_args,
+                assoc_bindings,
+                ..
+            } => {
+                for a in trait_args {
+                    self.poison_vars_in(a, cause_span, depth + 1);
+                }
+                for (_, at) in assoc_bindings {
+                    self.poison_vars_in(at, cause_span, depth + 1);
+                }
+            }
+            TyData::Assoc { base, .. } => {
+                self.poison_vars_in(base, cause_span, depth + 1);
+            }
+            TyData::Unit
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Param(_)
+            | TyData::SelfParam
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Type
+            | TyData::Error => {}
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn find_earlier_error_span(&self, span: Span) -> Option<Span> {
+        self.diags.iter().rev().find_map(|d| {
+            let ds = d.span?;
+            (ds.file == span.file && ds.start <= span.end && span.start <= ds.end).then_some(ds)
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn report_type_inference_error(
+        &mut self,
+        var: crate::ty::VarId,
+        span: Span,
+        msg: &'static str,
+    ) {
+        if let Some(cause_span) = self.poisoned_vars.get(&var).copied() {
+            let mut d = diag::error(diag::TYPE_INFERENCE, span, msg)
+                .with_reason("type_inference_after_error")
+                .with_origin(zil_base::DiagnosticOrigin::Derived);
+            d.relate(
+                zil_base::DiagnosticRole::Input,
+                Some(cause_span),
+                None,
+                "earlier error prevented inferring this type",
+            );
+            self.diags.push(d);
+        } else {
+            self.diags.push(
+                diag::error(diag::TYPE_INFERENCE, span, msg)
+                    .with_reason("unresolved_type_var")
+                    .with_origin(zil_base::DiagnosticOrigin::RootCause),
+            );
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn report_assign_target_after_error(&mut self, span: Span, err_expr_span: Span) {
+        let mut d = diag::error(diag::ASSIGN_TARGET, span, "only a place can be assigned")
+            .with_reason("assign_target_after_error")
+            .with_origin(zil_base::DiagnosticOrigin::Derived);
+        let cause = self
+            .find_earlier_error_span(err_expr_span)
+            .unwrap_or(err_expr_span);
+        if cause != Span::default() {
+            d.relate(
+                zil_base::DiagnosticRole::Input,
+                Some(cause),
+                None,
+                "target expression failed to type-check here",
+            );
+        }
+        self.diags.push(d);
     }
 
     fn unsupported(&mut self, feature: &str, span: Span) {
@@ -2743,6 +2999,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 ));
         }
 
+        if d.details
+            .as_deref()
+            .and_then(|det| det.reason.as_deref())
+            .is_none()
+        {
+            d = d.with_reason("type_mismatch");
+        }
+
         self.diags.push(d);
     }
 
@@ -2753,6 +3017,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     fn coerce_with(&mut self, value: &Expr, expected: Ty, span: Span, origin: ExpectedOrigin) {
         let got = self.normalize(value.ty);
         let exp = self.normalize(expected);
+        let got_err = self.types.is_error(got);
+        let exp_err = self.types.is_error(exp);
+        if got_err && !exp_err {
+            self.poison_vars_in(exp, span, 0);
+        } else if exp_err && !got_err {
+            self.poison_vars_in(got, span, 0);
+        }
         if self.types.coerce(got, exp).is_err() {
             self.report_coerce_error(got, exp, span, &value.kind, origin);
         }
@@ -2914,6 +3185,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             span,
             "closure does not satisfy the declared `#Fn` callable return type",
         )
+        .with_reason("opaque_fn_mismatch")
+        .with_origin(zil_base::DiagnosticOrigin::RootCause)
         .with_note("callable hierarchy is `Fn^` (shared) <: `Fn~` (mut) <: `Fn` (once)");
         if let Some(ret_ast) = &self.decl.ast.return_type {
             d.relate(
@@ -2933,7 +3206,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             diag::TYPE_MISMATCH,
             span,
             "opaque return type `#Fn` requires a single concrete closure across all return paths",
-        );
+        )
+        .with_reason("opaque_fn_multiple_closures")
+        .with_origin(zil_base::DiagnosticOrigin::RootCause);
         if let Some(ret_ast) = &self.decl.ast.return_type {
             d.relate(
                 zil_base::DiagnosticRole::Expected,
@@ -2952,7 +3227,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             diag::GENERIC_BOUND,
             span,
             format!("returned value does not satisfy `{bound_name}` bound on `#Trait` return type"),
-        );
+        )
+        .with_reason("opaque_return_bound")
+        .with_origin(zil_base::DiagnosticOrigin::RootCause);
         if let Some(ret_ast) = &self.decl.ast.return_type {
             d.relate(
                 zil_base::DiagnosticRole::RequiredBy,
@@ -2974,7 +3251,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             diag::GENERIC_BOUND,
             span,
             format!("returned value does not satisfy `{tname}` bound on `#Trait` return type"),
-        );
+        )
+        .with_reason("opaque_return_trait_bound")
+        .with_origin(zil_base::DiagnosticOrigin::RootCause);
         d.relate(
             zil_base::DiagnosticRole::DefinedHere,
             Some(tr_span),
@@ -2995,8 +3274,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     #[cold]
     #[inline(never)]
     fn report_fn_ptr_contract_error(&mut self, span: Span, msg: &'static str, note: &'static str) {
-        self.diags
-            .push(diag::error(diag::TYPE_MISMATCH, span, msg).with_note(note));
+        self.diags.push(
+            diag::error(diag::TYPE_MISMATCH, span, msg)
+                .with_reason("fn_ptr_contract_mismatch")
+                .with_origin(zil_base::DiagnosticOrigin::RootCause)
+                .with_note(note),
+        );
     }
 
     #[cold]
@@ -3007,6 +3290,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             span,
             "closure that may suspend cannot coerce to `with sync` function pointer",
         )
+        .with_reason("sync_closure_may_suspend")
+        .with_origin(zil_base::DiagnosticOrigin::RootCause)
         .with_note("remove suspending calls inside the closure or drop `with sync` on the target function pointer");
         d.relate(
             zil_base::DiagnosticRole::SuspensionPoint,
@@ -3026,7 +3311,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         msg: String,
     ) {
         let tr_span = self.items.trait_decl(tr).span;
-        let mut d = diag::error(diag::GENERIC_BOUND, err_span, msg);
+        let mut d = diag::error(diag::GENERIC_BOUND, err_span, msg)
+            .with_reason("dyn_not_object_safe")
+            .with_origin(zil_base::DiagnosticOrigin::RootCause);
         d.relate(
             zil_base::DiagnosticRole::DefinedHere,
             Some(tr_span),
@@ -3055,7 +3342,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             format!(
                 "value of type `{concrete_str}` does not satisfy trait `{trait_name}` required by `dyn {trait_name}`"
             ),
-        );
+        )
+        .with_reason("dyn_trait_bound")
+        .with_origin(zil_base::DiagnosticOrigin::RootCause);
         d.relate(
             zil_base::DiagnosticRole::DefinedHere,
             Some(tr_span),
@@ -3079,6 +3368,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 err_span,
                 format!("callable does not satisfy `dyn {label}` protocol"),
             )
+            .with_reason("dyn_callable_bound")
+            .with_origin(zil_base::DiagnosticOrigin::RootCause)
             .with_note("check closure capture mode (`Fn^` shared, `Fn~` mutable, `Fn` consuming) and parameter/return types"),
         );
     }
@@ -3827,12 +4118,28 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         } else {
             "mismatched types".to_string()
         };
-        self.error(diag::TYPE_MISMATCH, span, msg);
+        let mut d = diag::error(diag::TYPE_MISMATCH, span, msg)
+            .with_reason("type_mismatch")
+            .with_origin(zil_base::DiagnosticOrigin::RootCause);
+        if !is_placeholder(&tb) || !is_placeholder(&ta) {
+            d = d.with_expected_found(
+                (!is_placeholder(&tb)).then_some(tb),
+                (!is_placeholder(&ta)).then_some(ta),
+            );
+        }
+        self.diags.push(d);
     }
 
     fn unify(&mut self, a: Ty, b: Ty, span: Span) {
         let a = self.normalize(a);
         let b = self.normalize(b);
+        let a_err = self.types.is_error(a);
+        let b_err = self.types.is_error(b);
+        if a_err && !b_err {
+            self.poison_vars_in(b, span, 0);
+        } else if b_err && !a_err {
+            self.poison_vars_in(a, span, 0);
+        }
         if self.types.unify(a, b).is_err() {
             self.report_unify_error(a, b, span);
         }
@@ -4435,14 +4742,18 @@ pub(crate) fn check_opaque_return_cycles(
                         reported[u] = true;
                         let decl = items.func(FnRef(u as u32));
                         let target_name = &items.func(dep).name;
-                        diags.push(diag::error(
-                            diag::TYPE_INFERENCE,
-                            decl.ast.span,
-                            format!(
-                                "cyclic opaque return type `#Trait` between `{}` and `{}` cannot determine a concrete type",
-                                decl.name, target_name
-                            ),
-                        ));
+                        diags.push(
+                            diag::error(
+                                diag::TYPE_INFERENCE,
+                                decl.ast.span,
+                                format!(
+                                    "cyclic opaque return type `#Trait` between `{}` and `{}` cannot determine a concrete type",
+                                    decl.name, target_name
+                                ),
+                            )
+                            .with_reason("cyclic_opaque_return")
+                            .with_origin(zil_base::DiagnosticOrigin::RootCause),
+                        );
                     }
                 } else if state[v] == 0 {
                     dfs(v, items, types, thir, state, reported, diags);

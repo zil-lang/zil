@@ -1504,7 +1504,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             diag::ASSIGN_IMMUTABLE,
                             place.span,
                             format!("`{name}` is not declared with `var` and cannot be {what}"),
-                        );
+                        )
+                        .with_reason("assign_immutable")
+                        .with_origin(zil_base::DiagnosticOrigin::RootCause);
                         let pty = self.normalize(place.ty);
                         if what == "assigned"
                             && matches!(self.types.data(pty), TyData::Ref { mutable: true, .. })
@@ -1634,11 +1636,15 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 | ExprKind::Assign { .. }
                 | ExprKind::Swap { .. }
                 | ExprKind::Replace { .. } => {
-                    self.error(
-                        diag::ASSIGN_TARGET,
-                        place.span,
-                        "only a place can be assigned",
-                    );
+                    if self.types.is_error(cur.ty) {
+                        self.report_assign_target_after_error(place.span, cur.span);
+                    } else {
+                        self.error(
+                            diag::ASSIGN_TARGET,
+                            place.span,
+                            "only a place can be assigned",
+                        );
+                    }
                     return;
                 }
             }
