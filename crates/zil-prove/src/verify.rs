@@ -13,8 +13,9 @@ use crate::ledger::VerificationLevel;
 use crate::smt::{SmtSolver, smt_trunc_div, smt_trunc_rem, smt_wrap_int_for_width};
 use std::collections::{BTreeMap, BTreeSet};
 use zil_ir::body::{
-    BinOp, ConstValue, FieldIdx, Function, IntTy, Local, Module as IrModule, Operand, Place,
-    PlaceRoot, Projection, Rvalue, TyId, TyKind, TyTable, UnOp,
+    AdtId, BinOp, ConstValue, FieldIdx, FloatTy, Function, IntTy, IntrinsicOp, Local,
+    Module as IrModule, OpaqueTy, Operand, Place, PlaceRoot, Projection, Rvalue, SyncCellKind,
+    TyId, TyKind, TyTable, UnOp,
 };
 
 // ---- Creusot Borrow-Identity Prophecy Model ---------------------------------
@@ -361,14 +362,108 @@ fn is_vec_ty(tys: &TyTable, mut ty: TyId) -> bool {
     false
 }
 
-fn smt_sort_for_ir_ty(tys: &TyTable, ty: TyId) -> &'static str {
+pub(crate) fn float_smt_sort(fty: FloatTy) -> &'static str {
+    match fty {
+        FloatTy::F32 => "(_ FloatingPoint 8 24)",
+        FloatTy::F64 => "(_ FloatingPoint 11 53)",
+    }
+}
+
+pub(crate) fn format_ieee_float_const(ty: FloatTy, bits: u128) -> String {
+    match ty {
+        FloatTy::F32 => {
+            let b = bits as u32;
+            let sign = (b >> 31) & 1;
+            let exp = (b >> 23) & 0xff;
+            let sig = b & 0x7f_ffff;
+            format!("(fp #b{sign} #b{exp:08b} #b{sig:023b})")
+        }
+        FloatTy::F64 => {
+            let b = bits as u64;
+            let sign = (b >> 63) & 1;
+            let exp = (b >> 52) & 0x7ff;
+            let sig = b & 0xf_ffff_ffff_ffff;
+            format!("(fp #b{sign} #b{exp:011b} #b{sig:052b})")
+        }
+    }
+}
+
+pub(crate) fn smt_sort_for_ir_ty(tys: &TyTable, ty: TyId) -> &'static str {
     if is_vec_ty(tys, ty) {
         "(Seq Int)"
-    } else if matches!(tys.get(ty), Some(TyKind::Bool)) {
-        "Bool"
     } else {
-        "Int"
+        match tys.get(ty) {
+            Some(TyKind::Bool) => "Bool",
+            Some(TyKind::Float(fty)) => float_smt_sort(*fty),
+            _ => "Int",
+        }
     }
+}
+
+/// Extracts `(inner_sort, inner_int_ty, inner_float_ty)` if `ty` (peeling refs/scope/raw ptrs)
+/// is a `Cell<T>` or `SyncCell(kind)`.
+pub(crate) fn cell_inner_ty_info(
+    tys: &TyTable,
+    mut ty: TyId,
+) -> Option<(&'static str, Option<IntTy>, Option<FloatTy>)> {
+    for _ in 0..4 {
+        match tys.get(ty) {
+            Some(
+                TyKind::Ref { pointee, .. }
+                | TyKind::ScopePtr { pointee, .. }
+                | TyKind::RawPtr { pointee, .. },
+            ) => ty = *pointee,
+            Some(TyKind::Opaque(OpaqueTy::Cell { inner })) => {
+                let sort = smt_sort_for_ir_ty(tys, *inner);
+                let ity = match tys.get(*inner) {
+                    Some(TyKind::Int(i)) => Some(*i),
+                    _ => None,
+                };
+                let fty = match tys.get(*inner) {
+                    Some(TyKind::Float(f)) => Some(*f),
+                    _ => None,
+                };
+                return Some((sort, ity, fty));
+            }
+            Some(TyKind::Opaque(OpaqueTy::SyncCell(kind))) => {
+                let ity = match kind {
+                    SyncCellKind::I32 => IntTy::I32,
+                    SyncCellKind::I64 => IntTy::I64,
+                    SyncCellKind::Usize => IntTy::Usize,
+                };
+                return Some(("Int", Some(ity), None));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Matches `crate::expr::FormalEvalCtx::injective_field_proj_sym` bit-for-bit so nested
+/// field updates `s.inner.x = 99` synchronize cleanly with `FormalExpr` lowering!
+pub(crate) fn injective_field_proj_sym(base_smt: &str, field_name: &str) -> String {
+    fn hex_encode(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() * 2);
+        for b in s.as_bytes() {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+    format!("fp_{}__{}", hex_encode(base_smt), hex_encode(field_name))
+}
+
+/// Returns all `Projection::Field` entries appearing before any `Index`/`ConstIndex` projection.
+pub(crate) fn field_projs_before_index(p: &Place) -> Vec<(AdtId, FieldIdx)> {
+    let mut out = Vec::new();
+    for proj in &p.projections {
+        match proj {
+            Projection::Field(fr) => out.push((fr.adt, fr.field)),
+            Projection::Index(_) | Projection::ConstIndex(_) => break,
+            _ => {}
+        }
+    }
+    out
 }
 
 fn first_field_proj(p: &Place) -> Option<FieldIdx> {
@@ -426,14 +521,38 @@ pub(crate) struct SymEnv {
     pub(crate) local_is_scope_ptr: BTreeSet<Local>,
     pub(crate) local_scope_region: BTreeMap<Local, zil_ir::body::Region>,
     pub(crate) local_int_ty: BTreeMap<Local, IntTy>,
+    pub(crate) local_float_ty: BTreeMap<Local, FloatTy>,
+    pub(crate) pointee_int_ty: BTreeMap<Local, IntTy>,
+    pub(crate) pointee_float_ty: BTreeMap<Local, FloatTy>,
+    pub(crate) pointee_is_bool: BTreeSet<Local>,
     pub(crate) local_adt: BTreeMap<Local, zil_ir::body::AdtId>,
     pub(crate) local_bounds: BTreeMap<Local, (String, String)>,
     pub(crate) sym_bounds: BTreeMap<String, (String, String)>,
     pub(crate) field_expr: BTreeMap<(Local, FieldIdx), String>,
     pub(crate) field_sort: BTreeMap<(Local, FieldIdx), String>,
+    pub(crate) field_int_ty: BTreeMap<(Local, FieldIdx), IntTy>,
+    pub(crate) field_float_ty: BTreeMap<(Local, FieldIdx), FloatTy>,
+    pub(crate) field_adt: BTreeMap<(Local, FieldIdx), AdtId>,
+    pub(crate) local_array_len: BTreeMap<Local, u32>,
+    pub(crate) field_array_len: BTreeMap<(Local, FieldIdx), u32>,
     pub(crate) field_bounds: BTreeMap<(Local, FieldIdx), (String, String)>,
     pub(crate) field_version: BTreeMap<(Local, FieldIdx), HeapVersion>,
     pub(crate) adt_field_names: BTreeMap<(Local, String), FieldIdx>,
+    /// Cached `(AdtId, FieldIdx) -> field_name` for nested field projection reads/writes.
+    pub(crate) adt_field_name_by_id: BTreeMap<(AdtId, FieldIdx), String>,
+    /// Interior-mutability `Cell<T>` / `SyncCell` current value per `(root_local, opt_field)`.
+    pub(crate) cell_val: BTreeMap<(Local, Option<FieldIdx>), String>,
+    pub(crate) cell_inner_sort: BTreeMap<(Local, Option<FieldIdx>), String>,
+    pub(crate) cell_inner_int_ty: BTreeMap<(Local, Option<FieldIdx>), IntTy>,
+    pub(crate) cell_inner_float_ty: BTreeMap<(Local, Option<FieldIdx>), FloatTy>,
+    /// Local `CellNew` / `SyncInit` slots known to be freshly created and not aliased with params.
+    pub(crate) cell_is_private_fresh: BTreeSet<Local>,
+    /// Fresh local allocation IDs for disjointness (parameters have NO entry -> may alias!).
+    pub(crate) fresh_alloc_id: BTreeMap<Local, u32>,
+    pub(crate) next_alloc_id: u32,
+    /// Pending SMT equality facts emitted by nested field updates (`s.inner.x = 99`),
+    /// drained into the caller's path/edge facts after `step_assign_with_ir`.
+    pub(crate) pending_facts: Vec<String>,
     pub(crate) name_to_local: BTreeMap<String, Local>,
     pub(crate) ref_alias: BTreeMap<Local, (Local, Option<FieldIdx>)>,
     /// Tracks references created from an indexed container place (e.g. `arr[i]~` or `s.arr[i]~`),
@@ -460,14 +579,32 @@ impl Default for SymEnv {
             local_is_scope_ptr: BTreeSet::new(),
             local_scope_region: BTreeMap::new(),
             local_int_ty: BTreeMap::new(),
+            local_float_ty: BTreeMap::new(),
+            pointee_int_ty: BTreeMap::new(),
+            pointee_float_ty: BTreeMap::new(),
+            pointee_is_bool: BTreeSet::new(),
             local_adt: BTreeMap::new(),
             local_bounds: BTreeMap::new(),
             sym_bounds: BTreeMap::new(),
             field_expr: BTreeMap::new(),
             field_sort: BTreeMap::new(),
+            field_int_ty: BTreeMap::new(),
+            field_float_ty: BTreeMap::new(),
+            field_adt: BTreeMap::new(),
+            local_array_len: BTreeMap::new(),
+            field_array_len: BTreeMap::new(),
             field_bounds: BTreeMap::new(),
             field_version: BTreeMap::new(),
             adt_field_names: BTreeMap::new(),
+            adt_field_name_by_id: BTreeMap::new(),
+            cell_val: BTreeMap::new(),
+            cell_inner_sort: BTreeMap::new(),
+            cell_inner_int_ty: BTreeMap::new(),
+            cell_inner_float_ty: BTreeMap::new(),
+            cell_is_private_fresh: BTreeSet::new(),
+            fresh_alloc_id: BTreeMap::new(),
+            next_alloc_id: 1,
+            pending_facts: Vec::new(),
             name_to_local: BTreeMap::new(),
             ref_alias: BTreeMap::new(),
             indexed_ref_alias: BTreeMap::new(),
@@ -512,11 +649,44 @@ impl SymEnv {
             pointer_width: pw,
             ..Self::default()
         };
+        // Cache every ADT's field names once so nested field projection reads/writes work anywhere.
+        for adt_idx in 0..tys.adt_count() {
+            let adt_id = AdtId(adt_idx as u32);
+            let adt = tys.adt(adt_id);
+            if let Some(v) = adt.variants.first() {
+                for (fi, f) in v.fields.iter().enumerate() {
+                    env.adt_field_name_by_id
+                        .insert((adt_id, FieldIdx(fi as u32)), f.name.clone());
+                }
+            }
+        }
         for (i, decl) in func.body.locals.iter().enumerate() {
             let loc = Local::from_index(i);
             let label = decl.name.clone().unwrap_or_else(|| format!("local_{i}"));
             if let Some(name) = &decl.name {
                 env.name_to_local.entry(name.clone()).or_insert(loc);
+            }
+            if let Some(
+                TyKind::Ref { pointee, .. }
+                | TyKind::ScopePtr { pointee, .. }
+                | TyKind::RawPtr { pointee, .. },
+            ) = tys.get(decl.ty)
+            {
+                match tys.get(*pointee) {
+                    Some(TyKind::Int(ity)) => {
+                        env.pointee_int_ty.insert(loc, *ity);
+                    }
+                    Some(TyKind::Float(fty)) => {
+                        env.pointee_float_ty.insert(loc, *fty);
+                    }
+                    Some(TyKind::Bool) => {
+                        env.pointee_is_bool.insert(loc);
+                    }
+                    Some(TyKind::Array { length, .. }) => {
+                        env.local_array_len.insert(loc, *length);
+                    }
+                    _ => {}
+                }
             }
             if matches!(tys.get(decl.ty), Some(TyKind::Ref { .. })) {
                 env.local_is_ref.insert(loc);
@@ -524,6 +694,22 @@ impl SymEnv {
             if let Some(TyKind::ScopePtr { region, .. }) = tys.get(decl.ty) {
                 env.local_is_scope_ptr.insert(loc);
                 env.local_scope_region.insert(loc, *region);
+            }
+            if let Some(TyKind::Array { length, .. }) = tys.get(decl.ty) {
+                env.local_array_len.insert(loc, *length);
+            }
+            if let Some((csort, city, cfty)) = cell_inner_ty_info(tys, decl.ty) {
+                let csym = env.alloc_sym(csort, format!("cell_{label}@h0"));
+                if let Some(ity) = city {
+                    let b = int_ty_bounds(ity, pw);
+                    env.sym_bounds.insert(csym.clone(), b);
+                    env.cell_inner_int_ty.insert((loc, None), ity);
+                }
+                if let Some(fty) = cfty {
+                    env.cell_inner_float_ty.insert((loc, None), fty);
+                }
+                env.cell_inner_sort.insert((loc, None), csort.to_owned());
+                env.cell_val.insert((loc, None), csym);
             }
             if is_vec_ty(tys, decl.ty) {
                 env.local_is_seq.insert(loc);
@@ -543,6 +729,11 @@ impl SymEnv {
                         env.local_bounds.insert(loc, bounds.clone());
                         let sym = env.alloc_sym("Int", label);
                         env.sym_bounds.insert(sym.clone(), bounds);
+                        env.local_expr.insert(loc, sym);
+                    }
+                    Some(TyKind::Float(fty)) => {
+                        env.local_float_ty.insert(loc, *fty);
+                        let sym = env.alloc_sym(float_smt_sort(*fty), label);
                         env.local_expr.insert(loc, sym);
                     }
                     _ => {
@@ -574,10 +765,36 @@ impl SymEnv {
                 self.field_sort.insert((loc, fidx), sort);
                 self.field_expr.insert((loc, fidx), fsym.clone());
                 self.field_version.insert((loc, fidx), self.heap_version);
+                if let Some(sub_adt) = peel_adt_id(tys, f.ty) {
+                    self.field_adt.insert((loc, fidx), sub_adt);
+                }
+                if let Some(TyKind::Array { length, .. }) = tys.get(f.ty) {
+                    self.field_array_len.insert((loc, fidx), *length);
+                }
                 if let Some(TyKind::Int(ity)) = tys.get(f.ty) {
                     let b = int_ty_bounds(*ity, self.pointer_width);
+                    self.field_int_ty.insert((loc, fidx), *ity);
                     self.field_bounds.insert((loc, fidx), b.clone());
-                    self.sym_bounds.insert(fsym, b);
+                    self.sym_bounds.insert(fsym.clone(), b);
+                } else if let Some(TyKind::Float(fty)) = tys.get(f.ty) {
+                    self.field_float_ty.insert((loc, fidx), *fty);
+                }
+                if let Some((csort, city, cfty)) = cell_inner_ty_info(tys, f.ty) {
+                    let csym = self.alloc_sym(
+                        csort,
+                        format!("cell_{base_label}.{}@h{}", f.name, self.heap_version.0),
+                    );
+                    if let Some(ity) = city {
+                        let b = int_ty_bounds(ity, self.pointer_width);
+                        self.sym_bounds.insert(csym.clone(), b);
+                        self.cell_inner_int_ty.insert((loc, Some(fidx)), ity);
+                    }
+                    if let Some(fty) = cfty {
+                        self.cell_inner_float_ty.insert((loc, Some(fidx)), fty);
+                    }
+                    self.cell_inner_sort
+                        .insert((loc, Some(fidx)), csort.to_owned());
+                    self.cell_val.insert((loc, Some(fidx)), csym);
                 }
             }
         }
@@ -588,6 +805,8 @@ impl SymEnv {
             "(Seq Int)"
         } else if self.local_is_bool.contains(&l) {
             "Bool"
+        } else if let Some(&fty) = self.local_float_ty.get(&l) {
+            float_smt_sort(fty)
         } else {
             "Int"
         };
@@ -733,7 +952,8 @@ impl SymEnv {
     }
 
     /// Advances `heap_version` at a suspension point and havocs every environment-accessible
-    /// (`ScopePtr`) field and non-ADT `ScopePtr` local NOT explicitly covered by `explicit_stables`.
+    /// (`ScopePtr`) field, non-ADT `ScopePtr` local, and non-private `Cell`/`SyncCell` slot
+    /// NOT explicitly covered by `explicit_stables`.
     /// Returns `(havoced_fields, havoced_locals)`.
     pub(crate) fn advance_heap_version_at_suspend(
         &mut self,
@@ -749,6 +969,40 @@ impl SymEnv {
         let locals = self.non_stable_domain_locals(func, ir, explicit_stables);
         for &loc in &locals {
             self.fresh_sym_for_local(loc);
+        }
+        // Havoc all non-private `Cell`/`SyncCell` slots across suspension unless explicitly stable.
+        let cell_slots: Vec<(Local, Option<FieldIdx>)> = self.cell_val.keys().copied().collect();
+        for slot in cell_slots {
+            let (base, opt_fi) = slot;
+            if self.cell_is_private_fresh.contains(&base) {
+                continue;
+            }
+            let root = self.ref_alias.get(&base).map(|(r, _)| *r).unwrap_or(base);
+            let named = func
+                .body
+                .locals
+                .get(root.index())
+                .and_then(|d| d.name.as_deref());
+            let is_stable = named.is_some_and(|pn| {
+                let scope = match opt_fi {
+                    Some(fi) => {
+                        let fname = self
+                            .local_adt
+                            .get(&root)
+                            .and_then(|&id| self.adt_field_name_by_id.get(&(id, fi)))
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        format!("{pn}.{fname}")
+                    }
+                    None => pn.to_owned(),
+                };
+                explicit_stables
+                    .iter()
+                    .any(|cl| crate::protocol::stable_clause_covers_scope(cl, &scope))
+            });
+            if !is_stable {
+                self.havoc_cell_slot(slot);
+            }
         }
         (fields, locals)
     }
@@ -816,19 +1070,160 @@ impl SymEnv {
         out
     }
 
+    #[allow(dead_code)]
     pub(crate) fn is_int_place(&self, p: &Place) -> bool {
-        p.as_local().is_some_and(|l| self.local_is_int.contains(&l))
+        self.int_ty_for_place(p).is_some()
     }
 
     pub(crate) fn int_ty_for_place(&self, p: &Place) -> Option<IntTy> {
-        p.as_local()
-            .and_then(|l| self.local_int_ty.get(&l).copied())
+        if let Some(l) = p.as_local() {
+            return self.local_int_ty.get(&l).copied();
+        }
+        if place_has_index(p) {
+            return None;
+        }
+        let PlaceRoot::Local(base) = p.root else {
+            return None;
+        };
+        let fields = field_projs_before_index(p);
+        if fields.len() == 1 {
+            let root = self.ref_alias.get(&base).map(|(b, _)| *b).unwrap_or(base);
+            return self.field_int_ty.get(&(root, fields[0].1)).copied();
+        }
+        if p.projections
+            .iter()
+            .any(|pr| matches!(pr, Projection::Deref))
+        {
+            if let Some(&(root, Some(fi))) = self.ref_alias.get(&base) {
+                return self.field_int_ty.get(&(root, fi)).copied();
+            }
+            if let Some(&(root, None)) = self.ref_alias.get(&base)
+                && let Some(&ity) = self.local_int_ty.get(&root)
+            {
+                return Some(ity);
+            }
+            return self.pointee_int_ty.get(&base).copied();
+        }
+        None
+    }
+
+    pub(crate) fn int_ty_for_place_in_ir(
+        &self,
+        p: &Place,
+        func: &Function,
+        ir: &IrModule,
+    ) -> Option<IntTy> {
+        if let Some(ity) = self.int_ty_for_place(p) {
+            return Some(ity);
+        }
+        let ty = resolve_ir_place_ty(func, p, &ir.tys)?;
+        match ir.tys.get(ty) {
+            Some(TyKind::Int(ity)) => Some(*ity),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn float_ty_for_place(&self, p: &Place) -> Option<FloatTy> {
+        if let Some(l) = p.as_local() {
+            return self.local_float_ty.get(&l).copied();
+        }
+        if place_has_index(p) {
+            return None;
+        }
+        let PlaceRoot::Local(base) = p.root else {
+            return None;
+        };
+        let fields = field_projs_before_index(p);
+        if fields.len() == 1 {
+            let root = self.ref_alias.get(&base).map(|(b, _)| *b).unwrap_or(base);
+            return self.field_float_ty.get(&(root, fields[0].1)).copied();
+        }
+        if p.projections
+            .iter()
+            .any(|pr| matches!(pr, Projection::Deref))
+        {
+            if let Some(&(root, Some(fi))) = self.ref_alias.get(&base) {
+                return self.field_float_ty.get(&(root, fi)).copied();
+            }
+            if let Some(&(root, None)) = self.ref_alias.get(&base)
+                && let Some(&fty) = self.local_float_ty.get(&root)
+            {
+                return Some(fty);
+            }
+            return self.pointee_float_ty.get(&base).copied();
+        }
+        None
+    }
+
+    pub(crate) fn float_ty_for_place_in_ir(
+        &self,
+        p: &Place,
+        func: &Function,
+        ir: &IrModule,
+    ) -> Option<FloatTy> {
+        if let Some(fty) = self.float_ty_for_place(p) {
+            return Some(fty);
+        }
+        let ty = resolve_ir_place_ty(func, p, &ir.tys)?;
+        match ir.tys.get(ty) {
+            Some(TyKind::Float(fty)) => Some(*fty),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn sort_for_place(&self, p: &Place) -> String {
+        if let Some(l) = p.as_local() {
+            if self.local_is_seq.contains(&l) {
+                return "(Seq Int)".to_owned();
+            }
+            if self.local_is_bool.contains(&l) {
+                return "Bool".to_owned();
+            }
+            if let Some(&fty) = self.local_float_ty.get(&l) {
+                return float_smt_sort(fty).to_owned();
+            }
+            return "Int".to_owned();
+        }
+        if let PlaceRoot::Local(base) = p.root {
+            let fields = field_projs_before_index(p);
+            if fields.len() == 1 {
+                let root = self.ref_alias.get(&base).map(|(b, _)| *b).unwrap_or(base);
+                if let Some(s) = self.field_sort.get(&(root, fields[0].1)) {
+                    return s.clone();
+                }
+            }
+            if p.projections
+                .iter()
+                .any(|pr| matches!(pr, Projection::Deref))
+            {
+                if let Some(&(root, Some(fi))) = self.ref_alias.get(&base)
+                    && let Some(s) = self.field_sort.get(&(root, fi))
+                {
+                    return s.clone();
+                }
+                if let Some(&fty) = self.pointee_float_ty.get(&base) {
+                    return float_smt_sort(fty).to_owned();
+                }
+                if self.pointee_is_bool.contains(&base) {
+                    return "Bool".to_owned();
+                }
+            }
+        }
+        "Int".to_owned()
     }
 
     pub(crate) fn int_ty_for_operand(&self, op: &Operand) -> Option<IntTy> {
         match op {
             Operand::Const(ConstValue::Int { ty, .. }) => Some(*ty),
             Operand::Copy(p) | Operand::Move(p) => self.int_ty_for_place(p),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn float_ty_for_operand(&self, op: &Operand) -> Option<FloatTy> {
+        match op {
+            Operand::Const(ConstValue::Float { ty, .. }) => Some(*ty),
+            Operand::Copy(p) | Operand::Move(p) => self.float_ty_for_place(p),
             _ => None,
         }
     }
@@ -843,11 +1238,26 @@ impl SymEnv {
                 if place_has_field_after_index(p) {
                     return false;
                 }
-                if let PlaceRoot::Local(base) = p.root
-                    && let Some(fi) = first_field_proj_before_index(p)
-                {
-                    let root = self.ref_alias.get(&base).map(|(b, _)| *b).unwrap_or(base);
-                    return self.field_sort.get(&(root, fi)).map(String::as_str) == Some("Bool");
+                if let PlaceRoot::Local(base) = p.root {
+                    let fields = field_projs_before_index(p);
+                    if fields.len() == 1 {
+                        let root = self.ref_alias.get(&base).map(|(b, _)| *b).unwrap_or(base);
+                        return self
+                            .field_sort
+                            .get(&(root, fields[0].1))
+                            .map(String::as_str)
+                            == Some("Bool");
+                    }
+                    if p.projections
+                        .iter()
+                        .any(|pr| matches!(pr, Projection::Deref))
+                    {
+                        if let Some(&(root, Some(fi))) = self.ref_alias.get(&base) {
+                            return self.field_sort.get(&(root, fi)).map(String::as_str)
+                                == Some("Bool");
+                        }
+                        return self.pointee_is_bool.contains(&base);
+                    }
                 }
                 false
             }
@@ -855,10 +1265,364 @@ impl SymEnv {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn int_bounds_for_place(&self, p: &Place) -> (String, String) {
+        if let Some(ity) = self.int_ty_for_place(p) {
+            return int_ty_bounds(ity, self.pointer_width);
+        }
         p.as_local()
             .and_then(|l| self.local_bounds.get(&l).cloned())
             .unwrap_or_else(|| int_ty_bounds(IntTy::Isize, self.pointer_width))
+    }
+
+    /// Collects SMT bounds-check guards `(and (<= 0 idx) (< idx len))` for every `Projection::Index`
+    /// and `Projection::ConstIndex` appearing in `place` on fixed-size arrays, slices, or `Vec`s.
+    fn place_index_guards(&self, place: &Place, func: &Function, ir: &IrModule) -> Vec<String> {
+        let mut guards = Vec::new();
+        let PlaceRoot::Local(base) = place.root else {
+            return guards;
+        };
+        let Some(mut ty) = func.body.locals.get(base.index()).map(|l| l.ty) else {
+            return guards;
+        };
+        let root = self.ref_alias.get(&base).map(|(b, _)| *b).unwrap_or(base);
+        let mut cur_field: Option<FieldIdx> = None;
+        let mut seen_index = false;
+        for proj in &place.projections {
+            match proj {
+                Projection::Deref => {
+                    if let Some(
+                        TyKind::Ref { pointee, .. }
+                        | TyKind::ScopePtr { pointee, .. }
+                        | TyKind::RawPtr { pointee, .. },
+                    ) = ir.tys.get(ty)
+                    {
+                        ty = *pointee;
+                    } else {
+                        break;
+                    }
+                }
+                Projection::Field(fr) => {
+                    while let Some(
+                        TyKind::Ref { pointee, .. }
+                        | TyKind::ScopePtr { pointee, .. }
+                        | TyKind::RawPtr { pointee, .. },
+                    ) = ir.tys.get(ty)
+                    {
+                        ty = *pointee;
+                    }
+                    if !seen_index && cur_field.is_none() {
+                        cur_field = Some(fr.field);
+                    } else {
+                        cur_field = None;
+                    }
+                    let adt = ir.tys.adt(fr.adt);
+                    if let Some(fty) = adt
+                        .variants
+                        .get(fr.variant.0 as usize)
+                        .and_then(|v| v.fields.get(fr.field.0 as usize))
+                        .map(|f| f.ty)
+                    {
+                        ty = fty;
+                    } else {
+                        break;
+                    }
+                }
+                Projection::Index(idx_loc) => {
+                    while let Some(
+                        TyKind::Ref { pointee, .. }
+                        | TyKind::ScopePtr { pointee, .. }
+                        | TyKind::RawPtr { pointee, .. },
+                    ) = ir.tys.get(ty)
+                    {
+                        ty = *pointee;
+                    }
+                    let idx_smt = self
+                        .local_expr
+                        .get(idx_loc)
+                        .cloned()
+                        .unwrap_or_else(|| format!("l_{}", idx_loc.0));
+                    match ir.tys.get(ty) {
+                        Some(TyKind::Array { element, length }) => {
+                            guards.push(format!("(and (<= 0 {idx_smt}) (< {idx_smt} {length}))"));
+                            ty = *element;
+                        }
+                        Some(
+                            TyKind::Slice(element) | TyKind::Opaque(OpaqueTy::Vec { element }),
+                        ) => {
+                            let len_opt = if !seen_index {
+                                if let Some(fi) = cur_field {
+                                    self.field_expr
+                                        .get(&(root, fi))
+                                        .filter(|_| {
+                                            self.field_sort
+                                                .get(&(root, fi))
+                                                .is_some_and(|s| s == "(Seq Int)")
+                                        })
+                                        .map(|s| format!("(seq.len {s})"))
+                                } else if let Some(l) = self.len_cache.get(&root) {
+                                    Some(l.clone())
+                                } else if self.local_is_seq.contains(&root) {
+                                    self.local_expr.get(&root).map(|s| format!("(seq.len {s})"))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(len_smt) = len_opt {
+                                guards.push(format!(
+                                    "(and (<= 0 {idx_smt}) (< {idx_smt} {len_smt}))"
+                                ));
+                            }
+                            ty = *element;
+                        }
+                        _ => break,
+                    }
+                    seen_index = true;
+                }
+                Projection::ConstIndex(c) => {
+                    while let Some(
+                        TyKind::Ref { pointee, .. }
+                        | TyKind::ScopePtr { pointee, .. }
+                        | TyKind::RawPtr { pointee, .. },
+                    ) = ir.tys.get(ty)
+                    {
+                        ty = *pointee;
+                    }
+                    match ir.tys.get(ty) {
+                        Some(TyKind::Array { element, length }) => {
+                            guards.push(format!("(and (<= 0 {c}) (< {c} {length}))"));
+                            ty = *element;
+                        }
+                        Some(
+                            TyKind::Slice(element) | TyKind::Opaque(OpaqueTy::Vec { element }),
+                        ) => {
+                            let len_opt = if !seen_index {
+                                if let Some(fi) = cur_field {
+                                    self.field_expr
+                                        .get(&(root, fi))
+                                        .filter(|_| {
+                                            self.field_sort
+                                                .get(&(root, fi))
+                                                .is_some_and(|s| s == "(Seq Int)")
+                                        })
+                                        .map(|s| format!("(seq.len {s})"))
+                                } else if let Some(l) = self.len_cache.get(&root) {
+                                    Some(l.clone())
+                                } else if self.local_is_seq.contains(&root) {
+                                    self.local_expr.get(&root).map(|s| format!("(seq.len {s})"))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(len_smt) = len_opt {
+                                guards.push(format!("(and (<= 0 {c}) (< {c} {len_smt}))"));
+                            }
+                            ty = *element;
+                        }
+                        _ => break,
+                    }
+                    seen_index = true;
+                }
+                _ => break,
+            }
+        }
+        guards
+    }
+
+    fn operand_index_guards(&self, op: &Operand, func: &Function, ir: &IrModule) -> Vec<String> {
+        match op {
+            Operand::Copy(p) | Operand::Move(p) => self.place_index_guards(p, func, ir),
+            Operand::Const(_) | Operand::Pooled(_) => Vec::new(),
+        }
+    }
+
+    /// Computes the normal-execution guard `(tag, guard_smt)` for any checked/risky rvalue
+    /// (`+`, `-`, `*`, `/`, `%`, `<<`, `>>`, signed unary `-`, checked `Convert`, and
+    /// array/slice/Vec `Projection::Index` bounds) on BOTH local AND non-local (`Field`/`Deref`)
+    /// destinations.
+    ///
+    /// On the normal edge we require `R ∧ G`; on the failure edge `R ∧ ¬G` (checked under `no_trap`).
+    pub(crate) fn rvalue_normal_guard(
+        &self,
+        dest: &Place,
+        rvalue: &Rvalue,
+        func: &Function,
+        ir: &IrModule,
+    ) -> Option<(String, String)> {
+        let mut guards = self.place_index_guards(dest, func, ir);
+        match rvalue {
+            Rvalue::Use(op)
+            | Rvalue::PtrCast { operand: op, .. }
+            | Rvalue::UnsizeDyn { operand: op, .. }
+            | Rvalue::ErrorUnion { value: op, .. }
+            | Rvalue::Unary { operand: op, .. }
+            | Rvalue::Convert { operand: op, .. } => {
+                guards.extend(self.operand_index_guards(op, func, ir));
+            }
+            Rvalue::Binary { lhs, rhs, .. } => {
+                guards.extend(self.operand_index_guards(lhs, func, ir));
+                guards.extend(self.operand_index_guards(rhs, func, ir));
+            }
+            Rvalue::PtrAdd { ptr, count } => {
+                guards.extend(self.operand_index_guards(ptr, func, ir));
+                guards.extend(self.operand_index_guards(count, func, ir));
+            }
+            Rvalue::Aggregate { operands, .. } => {
+                for op in operands {
+                    guards.extend(self.operand_index_guards(op, func, ir));
+                }
+            }
+            Rvalue::Ref { place, .. }
+            | Rvalue::Reserve { place, .. }
+            | Rvalue::AddrOf { place, .. }
+            | Rvalue::Discriminant(place)
+            | Rvalue::ErrorArm(place)
+            | Rvalue::Len(place) => {
+                guards.extend(self.place_index_guards(place, func, ir));
+            }
+            Rvalue::SliceRef {
+                place, start, end, ..
+            } => {
+                guards.extend(self.place_index_guards(place, func, ir));
+                if let Some(s) = start {
+                    guards.extend(self.operand_index_guards(s, func, ir));
+                }
+                if let Some(e) = end {
+                    guards.extend(self.operand_index_guards(e, func, ir));
+                }
+            }
+            Rvalue::FnRef(_) | Rvalue::ForeignFnRef(_) | Rvalue::StaticUtf(_) => {}
+        }
+
+        let dest_int_ty = self.int_ty_for_place_in_ir(dest, func, ir);
+        let pw = crate::reuse::normalize_pointer_width(self.pointer_width);
+        let op_guard: Option<(String, String)> = match rvalue {
+            Rvalue::Binary { op, lhs, rhs }
+                if matches!(
+                    op,
+                    BinOp::Add
+                        | BinOp::Sub
+                        | BinOp::Mul
+                        | BinOp::Div
+                        | BinOp::Rem
+                        | BinOp::Shl
+                        | BinOp::Shr
+                ) =>
+            {
+                // Float arithmetic does not trap in IEEE-754.
+                if self.float_ty_for_operand(lhs).is_some()
+                    || self.float_ty_for_operand(rhs).is_some()
+                    || self.float_ty_for_place_in_ir(dest, func, ir).is_some()
+                {
+                    None
+                } else if let Some(int_ty) = dest_int_ty
+                    .or_else(|| self.int_ty_for_operand(lhs))
+                    .or_else(|| self.int_ty_for_operand(rhs))
+                {
+                    let (min_b, max_b) = int_ty_bounds(int_ty, pw);
+                    let l_smt = self.operand_smt(lhs);
+                    let r_smt = self.operand_smt(rhs);
+                    let is_signed = int_ty.signed();
+                    let width = int_ty.bits(pw);
+                    let expr = match op {
+                        BinOp::Add => format!(
+                            "(and (<= {min_b} (+ {l_smt} {r_smt})) (<= (+ {l_smt} {r_smt}) {max_b}))"
+                        ),
+                        BinOp::Sub => format!(
+                            "(and (<= {min_b} (- {l_smt} {r_smt})) (<= (- {l_smt} {r_smt}) {max_b}))"
+                        ),
+                        BinOp::Mul => format!(
+                            "(and (<= {min_b} (* {l_smt} {r_smt})) (<= (* {l_smt} {r_smt}) {max_b}))"
+                        ),
+                        BinOp::Div | BinOp::Rem => {
+                            if is_signed {
+                                format!(
+                                    "(and (not (= {r_smt} 0)) (not (and (= {l_smt} {min_b}) (= {r_smt} (- 1)))))"
+                                )
+                            } else {
+                                format!("(not (= {r_smt} 0))")
+                            }
+                        }
+                        BinOp::Shl | BinOp::Shr => {
+                            format!("(and (<= 0 {r_smt}) (< {r_smt} {width}))")
+                        }
+                        _ => unreachable!(),
+                    };
+                    Some((format!("{op:?}"), expr))
+                } else {
+                    None
+                }
+            }
+            Rvalue::Unary {
+                op: UnOp::Neg,
+                operand,
+            } => {
+                if self.float_ty_for_operand(operand).is_some()
+                    || self.float_ty_for_place_in_ir(dest, func, ir).is_some()
+                {
+                    None
+                } else if let Some(int_ty) =
+                    dest_int_ty.or_else(|| self.int_ty_for_operand(operand))
+                    && int_ty.signed()
+                {
+                    let (min_b, _) = int_ty_bounds(int_ty, pw);
+                    let x_smt = self.operand_smt(operand);
+                    Some(("Neg".to_owned(), format!("(not (= {x_smt} {min_b}))")))
+                } else {
+                    None
+                }
+            }
+            Rvalue::Convert { operand, to } => {
+                let target_int = match ir.tys.get(*to) {
+                    Some(TyKind::Int(ity)) => Some(*ity),
+                    _ => dest_int_ty,
+                };
+                if let Some(dst_ity) = target_int {
+                    let (min_b, max_b) = int_ty_bounds(dst_ity, pw);
+                    if self.float_ty_for_operand(operand).is_some() {
+                        let x_smt = self.operand_smt(operand);
+                        let guard = format!(
+                            "(and (not (fp.isNaN {x_smt})) (not (fp.isInfinite {x_smt})) (<= {min_b} (to_int (fp.to_real {x_smt}))) (<= (to_int (fp.to_real {x_smt})) {max_b}))"
+                        );
+                        Some(("Convert".to_owned(), guard))
+                    } else {
+                        let src_ity = self.int_ty_for_operand(operand);
+                        if src_ity != Some(dst_ity) {
+                            let x_smt = self.operand_smt(operand);
+                            Some((
+                                "Convert".to_owned(),
+                                format!("(and (<= {min_b} {x_smt}) (<= {x_smt} {max_b}))"),
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        let mut tag: Option<String> = None;
+        if let Some((otag, oexpr)) = op_guard {
+            tag = Some(otag);
+            guards.push(oexpr);
+        }
+        if guards.is_empty() {
+            return None;
+        }
+        let final_tag = tag.unwrap_or_else(|| "IndexBounds".to_owned());
+        let combined = if guards.len() == 1 {
+            guards.pop().unwrap()
+        } else {
+            format!("(and {})", guards.join(" "))
+        };
+        Some((final_tag, combined))
     }
 
     pub(crate) fn operand_smt(&self, op: &Operand) -> String {
@@ -872,24 +1636,62 @@ impl SymEnv {
                     signed.to_string()
                 }
             }
+            Operand::Const(ConstValue::Float { ty, bits }) => {
+                format_ieee_float_const(*ty, u128::from(*bits))
+            }
             Operand::Copy(p) | Operand::Move(p) => {
                 if let PlaceRoot::Local(base) = p.root {
-                    let base_expr = if let Some(fi) = first_field_proj_before_index(p) {
+                    let field_chain = field_projs_before_index(p);
+                    let mut expr = if !field_chain.is_empty() {
                         let root = self.ref_alias.get(&base).map(|(b, _)| *b).unwrap_or(base);
-                        self.field_expr.get(&(root, fi)).cloned()
+                        let (first_adt, first_fi) = field_chain[0];
+                        let mut cur = self
+                            .field_expr
+                            .get(&(root, first_fi))
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                let base_s = self
+                                    .local_expr
+                                    .get(&root)
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("l_{}", root.0));
+                                let fname = self
+                                    .adt_field_name_by_id
+                                    .get(&(first_adt, first_fi))
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("f{}", first_fi.0));
+                                injective_field_proj_sym(&base_s, &fname)
+                            });
+                        for &(adt_id, fi) in &field_chain[1..] {
+                            let fname = self
+                                .adt_field_name_by_id
+                                .get(&(adt_id, fi))
+                                .cloned()
+                                .unwrap_or_else(|| format!("f{}", fi.0));
+                            cur = injective_field_proj_sym(&cur, &fname);
+                        }
+                        cur
                     } else if let Some(&(root, Some(fi))) = self.ref_alias.get(&base) {
-                        self.field_expr.get(&(root, fi)).cloned()
+                        self.field_expr
+                            .get(&(root, fi))
+                            .cloned()
+                            .unwrap_or_else(|| format!("l_{}", base.0))
                     } else if p
                         .projections
                         .iter()
                         .any(|pr| matches!(pr, Projection::Deref))
                         && let Some(&(root, None)) = self.ref_alias.get(&base)
                     {
-                        self.local_expr.get(&root).cloned()
+                        self.local_expr
+                            .get(&root)
+                            .cloned()
+                            .unwrap_or_else(|| format!("l_{}", root.0))
                     } else {
-                        self.local_expr.get(&base).cloned()
+                        self.local_expr
+                            .get(&base)
+                            .cloned()
+                            .unwrap_or_else(|| format!("l_{}", base.0))
                     };
-                    let mut expr = base_expr.unwrap_or_else(|| format!("l_{}", base.0));
                     for proj in &p.projections {
                         match proj {
                             Projection::Index(idx_loc) => {
@@ -914,23 +1716,46 @@ impl SymEnv {
         }
     }
 
-    /// Havocs other `ScopePtr` locals in the same region that may alias `root` on a direct write.
-    fn havoc_aliased_scope_ptrs(&mut self, root: Local, written_field: Option<FieldIdx>) {
-        let Some(&reg) = self.local_scope_region.get(&root) else {
+    /// Returns `true` iff two `ScopePtr` locals `a` and `b` are proved disjoint (either
+    /// distinct fresh local allocations or incompatible nominal ADT types).
+    /// Distinct scope region parameters (`@a` vs `@b`) are NOT disjoint because callers may
+    /// instantiate both to the same scope and object!
+    pub(crate) fn scope_ptrs_may_alias(&self, a: Local, b: Local) -> bool {
+        if a == b {
+            return true;
+        }
+        if let (Some(&id_a), Some(&id_b)) =
+            (self.fresh_alloc_id.get(&a), self.fresh_alloc_id.get(&b))
+            && id_a != id_b
+        {
+            return false;
+        }
+        if let (Some(&adt_a), Some(&adt_b)) = (self.local_adt.get(&a), self.local_adt.get(&b))
+            && adt_a != adt_b
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Havocs ALL other `ScopePtr` locals that may alias `root` on a direct write — INCLUDING
+    /// `ScopePtr` parameters with DIFFERENT scope region params (`fn f<@a, @b>(x: S@a, y: S@b)`).
+    pub(crate) fn havoc_aliased_scope_ptrs(
+        &mut self,
+        root: Local,
+        written_field: Option<FieldIdx>,
+    ) {
+        if !self.local_is_scope_ptr.contains(&root) {
             return;
-        };
-        let root_adt = self.local_adt.get(&root).copied();
+        }
         let others: Vec<Local> = self
             .local_is_scope_ptr
             .iter()
             .copied()
             .filter(|&sl| {
                 sl != root
-                    && self.local_scope_region.get(&sl) == Some(&reg)
                     && self.ref_alias.get(&sl).map(|(b, _)| *b) != Some(root)
-                    && (root_adt.is_none()
-                        || !self.local_adt.contains_key(&sl)
-                        || self.local_adt.get(&sl).copied() == root_adt)
+                    && self.scope_ptrs_may_alias(root, sl)
             })
             .collect();
         for other in others {
@@ -943,6 +1768,195 @@ impl SymEnv {
             } else {
                 self.fresh_sym_for_local(other);
             }
+        }
+    }
+
+    /// Resolves an operand referencing a `Cell<T>` or `SyncCell` (e.g. `&c`, `c`, `&s.c`, `s.c`)
+    /// to its owning `(root_local, Option<FieldIdx>)` cell slot.
+    pub(crate) fn resolve_cell_slot(&self, op: &Operand) -> Option<(Local, Option<FieldIdx>)> {
+        let (Operand::Copy(p) | Operand::Move(p)) = op else {
+            return None;
+        };
+        let PlaceRoot::Local(base) = p.root else {
+            return None;
+        };
+        if let Some(fi) = first_field_proj(p) {
+            let root = self.ref_alias.get(&base).map(|(b, _)| *b).unwrap_or(base);
+            if self.cell_val.contains_key(&(root, Some(fi))) {
+                return Some((root, Some(fi)));
+            }
+        }
+        if let Some(&aliased) = self.ref_alias.get(&base)
+            && self.cell_val.contains_key(&aliased)
+        {
+            return Some(aliased);
+        }
+        if self.cell_val.contains_key(&(base, None)) {
+            return Some((base, None));
+        }
+        None
+    }
+
+    pub(crate) fn havoc_cell_slot(&mut self, slot: (Local, Option<FieldIdx>)) -> String {
+        let sort = self
+            .cell_inner_sort
+            .get(&slot)
+            .cloned()
+            .unwrap_or_else(|| "Int".to_owned());
+        let label = match slot {
+            (l, Some(fi)) => format!("cell_l{}.f{}@h{}", l.0, fi.0, self.heap_version.0),
+            (l, None) => format!("cell_l{}@h{}", l.0, self.heap_version.0),
+        };
+        let sym = self.alloc_sym(&sort, label);
+        if let Some(&ity) = self.cell_inner_int_ty.get(&slot) {
+            let b = int_ty_bounds(ity, self.pointer_width);
+            self.sym_bounds.insert(sym.clone(), b);
+        }
+        self.cell_val.insert(slot, sym.clone());
+        sym
+    }
+
+    /// Havocs all OTHER potentially-aliasing `Cell`/`SyncCell` slots when `written_slot` is
+    /// mutated through interior mutability. Private freshly-allocated local cells (`CellNew` /
+    /// `SyncInit` that have not escaped to a shared parameter) do not alias parameter cells.
+    pub(crate) fn havoc_aliased_cells(&mut self, written_slot: (Local, Option<FieldIdx>)) {
+        if self.cell_is_private_fresh.contains(&written_slot.0) && written_slot.1.is_none() {
+            return;
+        }
+        let written_sort = self.cell_inner_sort.get(&written_slot).cloned();
+        let others: Vec<(Local, Option<FieldIdx>)> = self
+            .cell_val
+            .keys()
+            .copied()
+            .filter(|&other| {
+                other != written_slot
+                    && !(self.cell_is_private_fresh.contains(&other.0) && other.1.is_none())
+                    && (written_sort.is_none()
+                        || self.cell_inner_sort.get(&other) == written_sort.as_ref())
+            })
+            .collect();
+        for other in others {
+            self.havoc_cell_slot(other);
+        }
+    }
+
+    /// Steps `Cell` / `SyncCell` interior-mutability intrinsics. Returns `true` if `op` was handled.
+    pub(crate) fn step_cell_intrinsic(
+        &mut self,
+        op: IntrinsicOp,
+        args: &[Operand],
+        dest: &Place,
+    ) -> bool {
+        match op {
+            IntrinsicOp::CellNew | IntrinsicOp::SyncInit => {
+                if let (Some(a0), Some(dl)) = (args.first(), dest.as_local()) {
+                    let init_v = self.operand_smt(a0);
+                    let slot = (dl, None);
+                    self.cell_val.insert(slot, init_v);
+                    self.cell_is_private_fresh.insert(dl);
+                    let aid = self.next_alloc_id;
+                    self.next_alloc_id += 1;
+                    self.fresh_alloc_id.insert(dl, aid);
+                }
+                true
+            }
+            IntrinsicOp::CellGet | IntrinsicOp::SyncLoad | IntrinsicOp::SyncLoadOrdered(_) => {
+                if let (Some(a0), Some(dl)) = (args.first(), dest.as_local()) {
+                    if let Some(slot) = self.resolve_cell_slot(a0)
+                        && let Some(val) = self.cell_val.get(&slot).cloned()
+                    {
+                        self.local_expr.insert(dl, val);
+                    } else {
+                        self.fresh_sym_for_local(dl);
+                    }
+                }
+                true
+            }
+            IntrinsicOp::CellSet | IntrinsicOp::SyncStore | IntrinsicOp::SyncStoreOrdered(_) => {
+                if let (Some(a0), Some(a1)) = (args.first(), args.get(1)) {
+                    let new_v = self.operand_smt(a1);
+                    if let Some(slot) = self.resolve_cell_slot(a0) {
+                        self.cell_val.insert(slot, new_v);
+                        self.havoc_aliased_cells(slot);
+                    } else {
+                        // Unknown cell handle: conservatively havoc all non-private cells.
+                        let slots: Vec<(Local, Option<FieldIdx>)> = self
+                            .cell_val
+                            .keys()
+                            .copied()
+                            .filter(|s| {
+                                !(self.cell_is_private_fresh.contains(&s.0) && s.1.is_none())
+                            })
+                            .collect();
+                        for s in slots {
+                            self.havoc_cell_slot(s);
+                        }
+                    }
+                }
+                true
+            }
+            IntrinsicOp::CellReplace | IntrinsicOp::SyncExchangeOrdered(_) => {
+                if let (Some(a0), Some(a1)) = (args.first(), args.get(1)) {
+                    let new_v = self.operand_smt(a1);
+                    if let Some(slot) = self.resolve_cell_slot(a0) {
+                        let old_v = self
+                            .cell_val
+                            .get(&slot)
+                            .cloned()
+                            .unwrap_or_else(|| self.havoc_cell_slot(slot));
+                        if let Some(dl) = dest.as_local() {
+                            self.local_expr.insert(dl, old_v);
+                        }
+                        self.cell_val.insert(slot, new_v);
+                        self.havoc_aliased_cells(slot);
+                    } else if let Some(dl) = dest.as_local() {
+                        self.fresh_sym_for_local(dl);
+                    }
+                }
+                true
+            }
+            IntrinsicOp::SyncFetchAdd | IntrinsicOp::SyncFetchAddOrdered(_) => {
+                if let (Some(a0), Some(a1)) = (args.first(), args.get(1)) {
+                    let delta = self.operand_smt(a1);
+                    if let Some(slot) = self.resolve_cell_slot(a0) {
+                        let old_v = self
+                            .cell_val
+                            .get(&slot)
+                            .cloned()
+                            .unwrap_or_else(|| self.havoc_cell_slot(slot));
+                        if let Some(dl) = dest.as_local() {
+                            self.local_expr.insert(dl, old_v.clone());
+                        }
+                        let new_v = if let Some(&ity) = self.cell_inner_int_ty.get(&slot) {
+                            smt_wrap_int_for_width(
+                                &format!("(+ {old_v} {delta})"),
+                                ity,
+                                self.pointer_width,
+                            )
+                        } else {
+                            format!("(+ {old_v} {delta})")
+                        };
+                        self.cell_val.insert(slot, new_v);
+                        self.havoc_aliased_cells(slot);
+                    } else if let Some(dl) = dest.as_local() {
+                        self.fresh_sym_for_local(dl);
+                    }
+                }
+                true
+            }
+            IntrinsicOp::SyncCompareExchange | IntrinsicOp::SyncCompareExchangeOrdered { .. } => {
+                if let Some(a0) = args.first()
+                    && let Some(slot) = self.resolve_cell_slot(a0)
+                {
+                    self.havoc_cell_slot(slot);
+                    self.havoc_aliased_cells(slot);
+                }
+                if let Some(dl) = dest.as_local() {
+                    self.fresh_sym_for_local(dl);
+                }
+                true
+            }
+            _ => false,
         }
     }
 
@@ -984,6 +1998,15 @@ impl SymEnv {
     }
 
     pub(crate) fn step_assign(&mut self, dest: &Place, rvalue: &Rvalue) {
+        self.step_assign_with_ir(dest, rvalue, None);
+    }
+
+    pub(crate) fn step_assign_with_ir(
+        &mut self,
+        dest: &Place,
+        rvalue: &Rvalue,
+        ir: Option<&IrModule>,
+    ) {
         if dest.as_local().is_none()
             && let PlaceRoot::Local(base) = dest.root
         {
@@ -993,9 +2016,130 @@ impl SymEnv {
                 self.havoc_place_container(dest);
                 return;
             }
+            let field_chain = field_projs_before_index(dest);
+            if field_chain.len() >= 2 {
+                let root = self.ref_alias.get(&base).map(|(b, _)| *b).unwrap_or(base);
+                let (top_adt, top_fi) = field_chain[0];
+                let (leaf_adt, leaf_fi) = *field_chain.last().unwrap();
+                let (leaf_int_ty, leaf_float_ty, leaf_sort) = ir
+                    .and_then(|im| {
+                        let adt = im.tys.adt(leaf_adt);
+                        let fty = adt.variants.first()?.fields.get(leaf_fi.0 as usize)?.ty;
+                        let ity = match im.tys.get(fty) {
+                            Some(TyKind::Int(i)) => Some(*i),
+                            _ => None,
+                        };
+                        let flty = match im.tys.get(fty) {
+                            Some(TyKind::Float(f)) => Some(*f),
+                            _ => None,
+                        };
+                        Some((ity, flty, smt_sort_for_ir_ty(&im.tys, fty).to_owned()))
+                    })
+                    .unwrap_or((None, None, "Int".to_owned()));
+                let new_leaf_val =
+                    self.eval_rvalue_smt(rvalue, None, leaf_int_ty, leaf_float_ty, &leaf_sort, ir);
+
+                // Collect old parent expressions at each level `0..field_chain.len() - 1`.
+                let mut old_parents = Vec::with_capacity(field_chain.len() - 1);
+                let first_old = self
+                    .field_expr
+                    .get(&(root, top_fi))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let fname = self
+                            .adt_field_name_by_id
+                            .get(&(top_adt, top_fi))
+                            .cloned()
+                            .unwrap_or_else(|| format!("f{}", top_fi.0));
+                        let base_s = self
+                            .local_expr
+                            .get(&root)
+                            .cloned()
+                            .unwrap_or_else(|| format!("l_{}", root.0));
+                        injective_field_proj_sym(&base_s, &fname)
+                    });
+                old_parents.push(first_old.clone());
+                let mut walk_parent = first_old;
+                for &(adt_id, fi) in &field_chain[1..field_chain.len() - 1] {
+                    let fname = self
+                        .adt_field_name_by_id
+                        .get(&(adt_id, fi))
+                        .cloned()
+                        .unwrap_or_else(|| format!("f{}", fi.0));
+                    walk_parent = injective_field_proj_sym(&walk_parent, &fname);
+                    old_parents.push(walk_parent.clone());
+                }
+
+                // Bottom-up functional struct update preserving all sibling fields and `old(...)`!
+                let mut cur_child_val = new_leaf_val;
+                for level in (1..field_chain.len()).rev() {
+                    let (parent_adt, written_fi) = field_chain[level];
+                    let old_parent = &old_parents[level - 1];
+                    let new_parent = self.alloc_sym(
+                        "Int",
+                        format!("nested_upd_{}_{}", parent_adt.0, written_fi.0),
+                    );
+                    if let Some(im) = ir {
+                        let adt = im.tys.adt(parent_adt);
+                        if let Some(v) = adt.variants.first() {
+                            for (fi_idx, f) in v.fields.iter().enumerate() {
+                                let fidx = FieldIdx(fi_idx as u32);
+                                let fsort = smt_sort_for_ir_ty(&im.tys, f.ty).to_owned();
+                                let new_proj = injective_field_proj_sym(&new_parent, &f.name);
+                                self.declared
+                                    .entry(new_proj.clone())
+                                    .or_insert_with(|| fsort.clone());
+                                if let Some(TyKind::Int(ity)) = im.tys.get(f.ty) {
+                                    let b = int_ty_bounds(*ity, self.pointer_width);
+                                    self.sym_bounds.entry(new_proj.clone()).or_insert(b);
+                                }
+                                if fidx == written_fi {
+                                    self.pending_facts
+                                        .push(format!("(= {new_proj} {cur_child_val})"));
+                                } else {
+                                    let old_proj = injective_field_proj_sym(old_parent, &f.name);
+                                    self.declared
+                                        .entry(old_proj.clone())
+                                        .or_insert_with(|| fsort.clone());
+                                    if let Some(TyKind::Int(ity)) = im.tys.get(f.ty) {
+                                        let b = int_ty_bounds(*ity, self.pointer_width);
+                                        self.sym_bounds.entry(old_proj.clone()).or_insert(b);
+                                    }
+                                    self.pending_facts
+                                        .push(format!("(= {new_proj} {old_proj})"));
+                                }
+                            }
+                        }
+                    } else {
+                        let fname = self
+                            .adt_field_name_by_id
+                            .get(&(parent_adt, written_fi))
+                            .cloned()
+                            .unwrap_or_else(|| format!("f{}", written_fi.0));
+                        let new_proj = injective_field_proj_sym(&new_parent, &fname);
+                        self.declared
+                            .entry(new_proj.clone())
+                            .or_insert_with(|| "Int".to_owned());
+                        self.pending_facts
+                            .push(format!("(= {new_proj} {cur_child_val})"));
+                    }
+                    cur_child_val = new_parent;
+                }
+
+                self.field_expr.insert((root, top_fi), cur_child_val);
+                self.havoc_aliased_scope_ptrs(root, Some(top_fi));
+                return;
+            }
             if let Some(fi) = first_field_proj_before_index(dest) {
                 let root = self.ref_alias.get(&base).map(|(b, _)| *b).unwrap_or(base);
-                let val = self.eval_rvalue_smt(rvalue, None);
+                let dst_ity = self.field_int_ty.get(&(root, fi)).copied();
+                let dst_fty = self.field_float_ty.get(&(root, fi)).copied();
+                let dst_sort = self
+                    .field_sort
+                    .get(&(root, fi))
+                    .cloned()
+                    .unwrap_or_else(|| "Int".to_owned());
+                let val = self.eval_rvalue_smt(rvalue, None, dst_ity, dst_fty, &dst_sort, ir);
                 self.field_expr.insert((root, fi), val);
                 self.havoc_aliased_scope_ptrs(root, Some(fi));
                 return;
@@ -1019,7 +2163,10 @@ impl SymEnv {
                     return;
                 }
                 let (root, opt_fi) = self.ref_alias.get(&base).copied().unwrap_or((base, None));
-                let val = self.eval_rvalue_smt(rvalue, None);
+                let dst_ity = self.int_ty_for_place(dest);
+                let dst_fty = self.float_ty_for_place(dest);
+                let dst_sort = self.sort_for_place(dest);
+                let val = self.eval_rvalue_smt(rvalue, None, dst_ity, dst_fty, &dst_sort, ir);
                 match opt_fi {
                     Some(fi) => {
                         self.field_expr.insert((root, fi), val);
@@ -1158,7 +2305,10 @@ impl SymEnv {
         }
         self.ref_alias.remove(&d);
         self.indexed_ref_alias.remove(&d);
-        let expr = self.eval_rvalue_smt(rvalue, Some(d));
+        let dst_ity = self.local_int_ty.get(&d).copied();
+        let dst_fty = self.local_float_ty.get(&d).copied();
+        let dst_sort = self.sort_for_place(dest);
+        let expr = self.eval_rvalue_smt(rvalue, Some(d), dst_ity, dst_fty, &dst_sort, ir);
         self.local_expr.insert(d, expr);
     }
 
@@ -1231,6 +2381,24 @@ impl SymEnv {
         write_expr(self, right, left_val);
     }
 
+    fn alloc_fresh_dest_sym(
+        &mut self,
+        dest_local: Option<Local>,
+        dest_int_ty: Option<IntTy>,
+        dest_sort: &str,
+        label: &str,
+    ) -> String {
+        if let Some(dl) = dest_local {
+            return self.fresh_sym_for_local(dl);
+        }
+        let sym = self.alloc_sym(dest_sort, label);
+        if let Some(ity) = dest_int_ty {
+            let b = int_ty_bounds(ity, self.pointer_width);
+            self.sym_bounds.insert(sym.clone(), b);
+        }
+        sym
+    }
+
     fn eval_operand_with_sort(&mut self, op: &Operand, fallback_sort: &str) -> String {
         if let Operand::Copy(p) | Operand::Move(p) = op
             && place_has_field_after_index(p)
@@ -1240,9 +2408,17 @@ impl SymEnv {
         self.operand_smt(op)
     }
 
-    fn eval_rvalue_smt(&mut self, rvalue: &Rvalue, dest_local: Option<Local>) -> String {
+    fn eval_rvalue_smt(
+        &mut self,
+        rvalue: &Rvalue,
+        dest_local: Option<Local>,
+        dest_int_ty: Option<IntTy>,
+        dest_float_ty: Option<FloatTy>,
+        dest_sort: &str,
+        ir: Option<&IrModule>,
+    ) -> String {
         match rvalue {
-            Rvalue::Use(op) | Rvalue::Convert { operand: op, .. } => {
+            Rvalue::Use(op) => {
                 if let (Operand::Copy(p) | Operand::Move(p), Some(dl)) = (op, dest_local) {
                     if place_has_field_after_index(p) {
                         return self.fresh_sym_for_local(dl);
@@ -1262,29 +2438,79 @@ impl SymEnv {
                             self.ref_alias.insert(dl, (sl, None));
                             self.local_is_ref.insert(dl);
                         }
+                        if self.cell_val.contains_key(&(sl, None)) {
+                            self.ref_alias.entry(dl).or_insert((sl, None));
+                        }
                     }
                 }
-                self.eval_operand_with_sort(op, "Int")
+                self.eval_operand_with_sort(op, dest_sort)
+            }
+            Rvalue::Convert { operand: op, to } => {
+                let src_flt = self.float_ty_for_operand(op);
+                let src_int = self.int_ty_for_operand(op);
+                let dst_flt = dest_float_ty.or_else(|| {
+                    ir.and_then(|im| match im.tys.get(*to) {
+                        Some(TyKind::Float(f)) => Some(*f),
+                        _ => None,
+                    })
+                });
+                let dst_int = dest_int_ty.or_else(|| {
+                    ir.and_then(|im| match im.tys.get(*to) {
+                        Some(TyKind::Int(i)) => Some(*i),
+                        _ => None,
+                    })
+                });
+                let inner = self.eval_operand_with_sort(op, dest_sort);
+                match (src_flt, src_int, dst_flt, dst_int) {
+                    (Some(_), _, Some(FloatTy::F32), _) => {
+                        format!("((_ to_fp 8 24) RNE {inner})")
+                    }
+                    (Some(_), _, Some(FloatTy::F64), _) => {
+                        format!("((_ to_fp 11 53) RNE {inner})")
+                    }
+                    (None, Some(_), Some(FloatTy::F32), _) => {
+                        format!("((_ to_fp 8 24) RNE (to_real {inner}))")
+                    }
+                    (None, Some(_), Some(FloatTy::F64), _) => {
+                        format!("((_ to_fp 11 53) RNE (to_real {inner}))")
+                    }
+                    (Some(_), _, None, Some(_)) => {
+                        format!("(to_int (fp.to_real {inner}))")
+                    }
+                    (None, Some(_), None, Some(_)) => {
+                        // Checked integer conversion: `rvalue_normal_guard` enforces range on the
+                        // normal edge, so value is preserved on normal continuation!
+                        inner
+                    }
+                    _ => self.alloc_fresh_dest_sym(dest_local, dst_int, dest_sort, "convert"),
+                }
             }
             Rvalue::Unary { op, operand } => {
+                let is_flt =
+                    dest_float_ty.is_some() || self.float_ty_for_operand(operand).is_some();
                 let sort = if matches!(op, UnOp::Not) {
                     "Bool"
+                } else if is_flt {
+                    dest_sort
                 } else {
                     "Int"
                 };
                 let inner = self.eval_operand_with_sort(operand, sort);
                 match op {
                     UnOp::Not => format!("(not {inner})"),
-                    UnOp::Neg => format!("(- {inner})"),
-                    UnOp::WrappingNeg => {
-                        if let Some(ity) =
-                            dest_local.and_then(|l| self.local_int_ty.get(&l).copied())
-                        {
-                            smt_wrap_int_for_width(&format!("(- {inner})"), ity, self.pointer_width)
-                        } else if let Some(dl) = dest_local {
-                            self.fresh_sym_for_local(dl)
+                    UnOp::Neg => {
+                        if is_flt {
+                            format!("(fp.neg {inner})")
                         } else {
                             format!("(- {inner})")
+                        }
+                    }
+                    UnOp::WrappingNeg => {
+                        let ity = dest_int_ty.or_else(|| self.int_ty_for_operand(operand));
+                        if let Some(ity) = ity {
+                            smt_wrap_int_for_width(&format!("(- {inner})"), ity, self.pointer_width)
+                        } else {
+                            self.alloc_fresh_dest_sym(dest_local, None, dest_sort, "wneg")
                         }
                     }
                 }
@@ -1301,9 +2527,39 @@ impl SymEnv {
                 if matches!(op, BinOp::Eq | BinOp::Ne) && (lhs_post_idx || rhs_post_idx) {
                     return self.alloc_sym("Bool", "elem_cmp");
                 }
-                let l = self.eval_operand_with_sort(lhs, "Int");
-                let r = self.eval_operand_with_sort(rhs, "Int");
-                let dst_int_ty = dest_local.and_then(|l| self.local_int_ty.get(&l).copied());
+                let is_flt = dest_float_ty.is_some()
+                    || self.float_ty_for_operand(lhs).is_some()
+                    || self.float_ty_for_operand(rhs).is_some();
+                let op_sort = if is_flt {
+                    self.float_ty_for_operand(lhs)
+                        .or_else(|| self.float_ty_for_operand(rhs))
+                        .or(dest_float_ty)
+                        .map(float_smt_sort)
+                        .unwrap_or(dest_sort)
+                } else {
+                    "Int"
+                };
+                let l = self.eval_operand_with_sort(lhs, op_sort);
+                let r = self.eval_operand_with_sort(rhs, op_sort);
+                if is_flt {
+                    return match op {
+                        BinOp::Add => format!("(fp.add RNE {l} {r})"),
+                        BinOp::Sub => format!("(fp.sub RNE {l} {r})"),
+                        BinOp::Mul => format!("(fp.mul RNE {l} {r})"),
+                        BinOp::Div => format!("(fp.div RNE {l} {r})"),
+                        BinOp::Rem => format!("(fp.rem {l} {r})"),
+                        BinOp::Eq => format!("(fp.eq {l} {r})"),
+                        BinOp::Ne => format!("(not (fp.eq {l} {r}))"),
+                        BinOp::Lt => format!("(fp.lt {l} {r})"),
+                        BinOp::Le => format!("(fp.leq {l} {r})"),
+                        BinOp::Gt => format!("(fp.gt {l} {r})"),
+                        BinOp::Ge => format!("(fp.geq {l} {r})"),
+                        _ => self.alloc_fresh_dest_sym(dest_local, None, dest_sort, "fp_op"),
+                    };
+                }
+                let dst_int_ty = dest_int_ty
+                    .or_else(|| self.int_ty_for_operand(lhs))
+                    .or_else(|| self.int_ty_for_operand(rhs));
                 let pw = self.pointer_width;
                 match op {
                     BinOp::Add => format!("(+ {l} {r})"),
@@ -1313,53 +2569,127 @@ impl SymEnv {
                     BinOp::Rem => smt_trunc_rem(&l, &r),
                     BinOp::WrappingAdd => dst_int_ty
                         .map(|ity| smt_wrap_int_for_width(&format!("(+ {l} {r})"), ity, pw))
-                        .unwrap_or_else(|| format!("(+ {l} {r})")),
+                        .unwrap_or_else(|| {
+                            self.alloc_fresh_dest_sym(dest_local, None, dest_sort, "wadd")
+                        }),
                     BinOp::WrappingSub => dst_int_ty
                         .map(|ity| smt_wrap_int_for_width(&format!("(- {l} {r})"), ity, pw))
-                        .unwrap_or_else(|| format!("(- {l} {r})")),
+                        .unwrap_or_else(|| {
+                            self.alloc_fresh_dest_sym(dest_local, None, dest_sort, "wsub")
+                        }),
                     BinOp::WrappingMul => dst_int_ty
                         .map(|ity| smt_wrap_int_for_width(&format!("(* {l} {r})"), ity, pw))
-                        .unwrap_or_else(|| format!("(* {l} {r})")),
+                        .unwrap_or_else(|| {
+                            self.alloc_fresh_dest_sym(dest_local, None, dest_sort, "wmul")
+                        }),
                     BinOp::Eq => format!("(= {l} {r})"),
                     BinOp::Ne => format!("(not (= {l} {r}))"),
                     BinOp::Lt => format!("(< {l} {r})"),
                     BinOp::Le => format!("(<= {l} {r})"),
                     BinOp::Gt => format!("(> {l} {r})"),
                     BinOp::Ge => format!("(>= {l} {r})"),
-                    _ => dest_local
-                        .map(|dl| self.fresh_sym_for_local(dl))
-                        .unwrap_or_else(|| "0".to_owned()),
+                    // Bitwise ops (`BitAnd`/`BitOr`/`BitXor`/`Shl`/`Shr`) on BOTH local and
+                    // non-local destinations MUST havoc to a fresh bounded symbol (NEVER `"0"`!).
+                    _ => self.alloc_fresh_dest_sym(dest_local, dst_int_ty, dest_sort, "bitop"),
                 }
             }
             Rvalue::Len(place) => {
+                // Exact constant length for fixed-size arrays (`[T; N]`).
+                if let PlaceRoot::Local(src_loc) = place.root {
+                    if let Some(fi) = first_field_proj_before_index(place) {
+                        let root = self
+                            .ref_alias
+                            .get(&src_loc)
+                            .map(|(b, _)| *b)
+                            .unwrap_or(src_loc);
+                        if let Some(&arr_len) = self.field_array_len.get(&(root, fi)) {
+                            return arr_len.to_string();
+                        }
+                    } else {
+                        let root = self
+                            .ref_alias
+                            .get(&src_loc)
+                            .map(|(b, _)| *b)
+                            .unwrap_or(src_loc);
+                        if let Some(&arr_len) = self
+                            .local_array_len
+                            .get(&src_loc)
+                            .or_else(|| self.local_array_len.get(&root))
+                        {
+                            return arr_len.to_string();
+                        }
+                    }
+                }
                 let pw = crate::reuse::normalize_pointer_width(self.pointer_width);
                 let max_len = ((1u128 << (pw - 1)) - 1).to_string();
                 if let PlaceRoot::Local(src_loc) = place.root {
                     if let Some(existing) = self.len_cache.get(&src_loc).cloned() {
                         existing
-                    } else if let Some(dl) = dest_local {
-                        let sym = self.fresh_sym_for_local(dl);
+                    } else {
+                        let sym = self.alloc_fresh_dest_sym(dest_local, dest_int_ty, "Int", "len");
                         self.sym_bounds
                             .insert(sym.clone(), ("0".to_owned(), max_len));
                         self.len_cache.insert(src_loc, sym.clone());
                         sym
-                    } else {
-                        "0".to_owned()
                     }
-                } else if let Some(dl) = dest_local {
-                    let sym = self.fresh_sym_for_local(dl);
+                } else {
+                    let sym = self.alloc_fresh_dest_sym(dest_local, dest_int_ty, "Int", "len");
                     self.sym_bounds
                         .insert(sym.clone(), ("0".to_owned(), max_len));
                     sym
-                } else {
-                    "0".to_owned()
                 }
             }
-            _ => dest_local
-                .map(|dl| self.fresh_sym_for_local(dl))
-                .unwrap_or_else(|| "0".to_owned()),
+            _ => self.alloc_fresh_dest_sym(dest_local, dest_int_ty, dest_sort, "rvalue"),
         }
     }
+}
+
+pub(crate) fn resolve_ir_place_ty(func: &Function, place: &Place, tys: &TyTable) -> Option<TyId> {
+    let PlaceRoot::Local(loc) = place.root else {
+        return None;
+    };
+    let mut ty = func.body.locals.get(loc.index())?.ty;
+    for proj in &place.projections {
+        match proj {
+            Projection::Deref => match tys.get(ty)? {
+                TyKind::Ref { pointee, .. }
+                | TyKind::ScopePtr { pointee, .. }
+                | TyKind::RawPtr { pointee, .. } => ty = *pointee,
+                _ => return None,
+            },
+            Projection::Field(fr) => {
+                while let Some(
+                    TyKind::Ref { pointee, .. }
+                    | TyKind::ScopePtr { pointee, .. }
+                    | TyKind::RawPtr { pointee, .. },
+                ) = tys.get(ty)
+                {
+                    ty = *pointee;
+                }
+                let adt = tys.adt(fr.adt);
+                let variant = adt.variants.get(fr.variant.0 as usize)?;
+                ty = variant.fields.get(fr.field.0 as usize)?.ty;
+            }
+            Projection::Index(_) | Projection::ConstIndex(_) => {
+                while let Some(
+                    TyKind::Ref { pointee, .. }
+                    | TyKind::ScopePtr { pointee, .. }
+                    | TyKind::RawPtr { pointee, .. },
+                ) = tys.get(ty)
+                {
+                    ty = *pointee;
+                }
+                match tys.get(ty)? {
+                    TyKind::Array { element, .. }
+                    | TyKind::Slice(element)
+                    | TyKind::Opaque(OpaqueTy::Vec { element }) => ty = *element,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(ty)
 }
 
 pub(crate) fn int_ty_bounds(ty: IntTy, pointer_width: u32) -> (String, String) {

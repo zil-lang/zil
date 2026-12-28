@@ -623,3 +623,13 @@ pub(super) fn formal_expr_path_string(e: &FormalExpr) -> Option<String> {
         _ => None,
     }
 }
+
+/// Extracts the underlying scope/field path for any `stable O` expression, including
+/// `xs[0]` -> `xs`, `catalog.items[0]` -> `catalog.items`, `xs.len()` -> `xs`.
+pub(super) fn formal_expr_base_path(e: &FormalExpr) -> Option<String> {
+    match e {
+        FormalExpr::Index { base, .. } => formal_expr_base_path(base),
+        FormalExpr::MethodCall { receiver, .. } => formal_expr_base_path(receiver),
+        other => formal_expr_path_string(other),
+    }
+}

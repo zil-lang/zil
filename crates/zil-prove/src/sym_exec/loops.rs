@@ -147,9 +147,18 @@ impl<'a> UnifiedExecutor<'a> {
                 match &inst.kind {
                     InstructionKind::Assign { dest, value } => {
                         if check_effects {
-                            self.check_arith_no_trap_inst(bi, ii, dest, value, st);
+                            if let Some(guard) =
+                                self.check_arith_no_trap_inst(bi, ii, dest, value, st)
+                            {
+                                st.facts.push(guard);
+                            }
+                        } else if let Some((_, guard)) =
+                            st.env.rvalue_normal_guard(dest, value, self.func, self.ir)
+                        {
+                            st.facts.push(guard);
                         }
-                        st.env.step_assign(dest, value);
+                        st.env.step_assign_with_ir(dest, value, Some(self.ir));
+                        st.facts.extend(std::mem::take(&mut st.env.pending_facts));
                         if matches!(value, Rvalue::Len(_))
                             && let Some(l) = dest.as_local()
                             && let Some(sym) = st.env.local_expr.get(&l)
@@ -159,20 +168,29 @@ impl<'a> UnifiedExecutor<'a> {
                     }
                     InstructionKind::Replace { place, value, old } => {
                         st.env.step_replace(place, value, *old);
+                        st.facts.extend(std::mem::take(&mut st.env.pending_facts));
                     }
                     InstructionKind::Swap { left, right } => {
                         st.env.step_swap(left, right);
+                        st.facts.extend(std::mem::take(&mut st.env.pending_facts));
                     }
                     _ => {}
                 }
                 if inst.kind.effects().contains(Effect::Suspend) {
                     if check_effects {
+                        self.check_stable_yield_pre(&format!("hdr_bb{bi}_i{ii}"), st);
                         self.check_cancel_edge(st, None);
                     }
                     self.apply_suspend_havoc(st);
                 }
             }
             match &blk.terminator {
+                Terminator::Call {
+                    callee: Callee::Intrinsic(op),
+                    args,
+                    dest,
+                    ..
+                } if st.env.step_cell_intrinsic(*op, args, dest) => {}
                 Terminator::Call {
                     callee: Callee::Intrinsic(IntrinsicOp::VecLen),
                     args,
@@ -203,8 +221,14 @@ impl<'a> UnifiedExecutor<'a> {
                 } => {
                     let is_susp = blk.terminator.effects().contains(Effect::Suspend)
                         || self.is_suspend_call(callee);
-                    if check_effects && (is_susp || cancel.is_some()) {
-                        self.check_cancel_edge(st, cancel.map(|c| c.index()));
+                    if check_effects {
+                        if is_susp {
+                            self.check_stable_yield_pre(&format!("hdr_bb{bi}_call"), st);
+                        }
+                        if is_susp || cancel.is_some() {
+                            self.check_cancel_edge(st, cancel.map(|c| c.index()));
+                        }
+                        self.check_call_no_trap(bi, callee, self.spec, st);
                     }
                     self.havoc_mutable_call_args(callee, args, st);
                     self.havoc_call_dest(dest, st);
@@ -218,6 +242,9 @@ impl<'a> UnifiedExecutor<'a> {
                     }
                 }
                 Terminator::Assert { cond, expected, .. } => {
+                    if check_effects {
+                        self.check_assert_no_trap(bi, cond, *expected, st);
+                    }
                     let c = st.env.operand_smt(cond);
                     st.facts
                         .push(if *expected { c } else { format!("(not {c})") });
@@ -244,7 +271,13 @@ impl<'a> UnifiedExecutor<'a> {
                     return Some(d_smt);
                 }
                 Terminator::Goto { .. } => {}
-                Terminator::Return { .. } | Terminator::Unreachable | Terminator::Trap(_) => {
+                Terminator::Trap(_) => {
+                    if check_effects {
+                        self.check_trap_no_trap(bi, st);
+                    }
+                    return None;
+                }
+                Terminator::Return { .. } | Terminator::Unreachable => {
                     return None;
                 }
             }
@@ -606,20 +639,6 @@ impl<'a> UnifiedExecutor<'a> {
         }
         if !touched_regions.is_empty() || has_raw_ptr {
             for &sl in &alias_env.local_is_scope_ptr {
-                let matches_region = has_raw_ptr
-                    || self
-                        .func
-                        .body
-                        .locals
-                        .get(sl.index())
-                        .and_then(|d| self.ir.tys.get(d.ty))
-                        .is_some_and(|k| match k {
-                            TyKind::ScopePtr { region, .. } => touched_regions.contains(region),
-                            _ => false,
-                        });
-                if !matches_region {
-                    continue;
-                }
                 if alias_env.local_adt.contains_key(&sl) {
                     for &(b, fi) in alias_env.field_expr.keys() {
                         if b == sl {
@@ -1410,7 +1429,7 @@ impl<'a> UnifiedExecutor<'a> {
     pub(super) fn execute_unified_loop(
         &mut self,
         hdr: usize,
-        st: SymbolicState,
+        st: Box<SymbolicState>,
         depth: usize,
         outer_loop: Option<&ActiveLoopFrame>,
         mut outer_collector: Option<&mut LoopRunCollector>,
@@ -2202,7 +2221,7 @@ impl<'a> UnifiedExecutor<'a> {
             for exit_st in collector.exit_states {
                 self.walk_cfg(
                     exit_bb,
-                    exit_st,
+                    Box::new(exit_st),
                     depth + 1,
                     outer_loop,
                     outer_collector.as_deref_mut(),
