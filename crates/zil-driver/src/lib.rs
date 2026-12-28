@@ -8,6 +8,7 @@
 //! obtains a fresh `VerifiedModule` from `zil-check`.
 
 pub mod body_pipeline;
+pub mod compact_json;
 pub mod input_view;
 #[allow(dead_code)]
 mod project_manifest;
@@ -24,6 +25,7 @@ pub mod semantic_query;
 mod verified_program;
 
 pub use body_pipeline::{BodyCompileError, build_body_source_native, verify_body_program};
+pub use compact_json::{CompactJsonOptions, render_compact_json};
 pub use input_view::{
     DiagnosticCoverage, DiagnosticOutcome, DiagnosticReport, FsInputView, InputError,
     InputFileState, InputSource, InputView, MemoizedInputView, OverlayEntry, OverlayInputView,
