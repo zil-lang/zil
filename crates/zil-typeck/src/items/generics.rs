@@ -2880,6 +2880,7 @@ pub(super) fn collect_trait<'a>(
                     } else {
                         Some(f)
                     },
+                    span: m.span,
                 });
             }
             ast::ItemKind::Import(_)

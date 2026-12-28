@@ -1,5 +1,56 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+enum WitnessPat<'t> {
+    Wild,
+    Pat(&'t Pat),
+}
+
+impl WitnessPat<'_> {
+    fn is_wild(self) -> bool {
+        match self {
+            Self::Wild => true,
+            Self::Pat(pat) => match &pat.kind {
+                PatKind::Wild | PatKind::Binding(_) | PatKind::RefBinding { .. } => true,
+                PatKind::Deref(_)
+                | PatKind::Lit(_)
+                | PatKind::Tuple(_)
+                | PatKind::Adt { .. }
+                | PatKind::ErrorArm { .. }
+                | PatKind::UnionArm { .. } => false,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum MatchWitness {
+    Wild,
+    Bool(bool),
+    Tuple(Vec<MatchWitness>),
+    Deref {
+        mutable: bool,
+        inner: Box<MatchWitness>,
+    },
+    ErrorArm {
+        ok: bool,
+        inner: Box<MatchWitness>,
+    },
+    UnionArm {
+        member_ty: Ty,
+        inner: Box<MatchWitness>,
+    },
+    EnumVariant {
+        adt: AdtRef,
+        variant: u32,
+        fields: Vec<MatchWitness>,
+    },
+    Record {
+        adt: AdtRef,
+        fields: Vec<MatchWitness>,
+    },
+}
+
 impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
     pub(super) fn assign(&mut self, dest: Place, value: Rvalue, span: Span) {
         self.push(InstructionKind::Assign { dest, value }, span);
@@ -2705,7 +2756,16 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             })
             .collect();
         let mut arm_bindings: Vec<Vec<Local>> = vec![Vec::new(); arms.len()];
-        self.decide(rows, arms, &arm_blocks, &mut arm_bindings, span);
+        let prev_reported_exhaustive = std::mem::replace(&mut self.reported_exhaustive, false);
+        self.decide(
+            rows,
+            scrutinee.ty,
+            arms,
+            &arm_blocks,
+            &mut arm_bindings,
+            span,
+        );
+        self.reported_exhaustive = prev_reported_exhaustive;
         self.frames.pop();
         for (i, arm) in arms.iter().enumerate() {
             self.cur = arm_blocks[i];
@@ -2803,9 +2863,854 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn is_uninhabited_witness_ty(&mut self, ty: Ty) -> bool {
+        let closed = self.closed(ty);
+        match self.mono.types.data(closed) {
+            TyData::Never => true,
+            TyData::Adt { adt, .. } => {
+                let decl = self.mono.items.adt(*adt);
+                decl.kind == AdtKind::Enum && decl.variants.is_empty()
+            }
+            TyData::Unit
+            | TyData::Bool
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Tuple(_)
+            | TyData::Union { .. }
+            | TyData::Array { .. }
+            | TyData::ArrayConst { .. }
+            | TyData::Slice(_)
+            | TyData::Ref { .. }
+            | TyData::ScopePtr { .. }
+            | TyData::RawPtr { .. }
+            | TyData::Opaque(_)
+            | TyData::ErrorUnion { .. }
+            | TyData::FnPtr { .. }
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
+            | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
+            | TyData::BoxDyn { .. }
+            | TyData::Param(_)
+            | TyData::SelfParam
+            | TyData::Assoc { .. }
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Type
+            | TyData::Var(_)
+            | TyData::Error => false,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn uncovered_witnesses<'t>(
+        &mut self,
+        col_tys: &[Ty],
+        rows: &[Vec<WitnessPat<'t>>],
+        limit: usize,
+        depth: u32,
+    ) -> Vec<Vec<MatchWitness>> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        if col_tys.is_empty() {
+            return if rows.is_empty() {
+                vec![Vec::new()]
+            } else {
+                Vec::new()
+            };
+        }
+        if depth >= 32 {
+            return if rows.is_empty() {
+                vec![vec![MatchWitness::Wild; col_tys.len()]]
+            } else {
+                Vec::new()
+            };
+        }
+
+        let ty0 = self.closed(col_tys[0]);
+        if self.is_uninhabited_witness_ty(ty0) {
+            return Vec::new();
+        }
+
+        if rows.is_empty() && depth > 0 {
+            for &ct in &col_tys[1..] {
+                if self.is_uninhabited_witness_ty(ct) {
+                    return Vec::new();
+                }
+            }
+            return vec![vec![MatchWitness::Wild; col_tys.len()]];
+        }
+
+        if !rows.is_empty() && rows.iter().all(|r| r[0].is_wild()) {
+            let rest_rows: Vec<Vec<WitnessPat<'t>>> =
+                rows.iter().map(|r| r[1..].to_vec()).collect();
+            let sub = self.uncovered_witnesses(&col_tys[1..], &rest_rows, limit, depth + 1);
+            return sub
+                .into_iter()
+                .map(|mut w| {
+                    w.insert(0, MatchWitness::Wild);
+                    w
+                })
+                .collect();
+        }
+
+        let rest_tys = &col_tys[1..];
+        let td = self.mono.types.data(ty0).clone();
+        match td {
+            TyData::Adt { adt, args, .. } => {
+                let kind = self.mono.items.adt(adt).kind;
+                match kind {
+                    AdtKind::Enum => {
+                        let variant_field_templates: Vec<Vec<Ty>> = self
+                            .mono
+                            .items
+                            .adt(adt)
+                            .variants
+                            .iter()
+                            .map(|v| v.fields.iter().map(|f| f.ty).collect())
+                            .collect();
+                        let mut out = Vec::new();
+                        for (v_idx, field_templates) in
+                            variant_field_templates.into_iter().enumerate()
+                        {
+                            if out.len() >= limit {
+                                break;
+                            }
+                            let field_tys: Vec<Ty> = field_templates
+                                .into_iter()
+                                .map(|ft| {
+                                    let sub = self.mono.types.subst(ft, &args);
+                                    self.closed(sub)
+                                })
+                                .collect();
+                            let arity = field_tys.len();
+                            let mut sub_tys = Vec::with_capacity(arity + rest_tys.len());
+                            sub_tys.extend_from_slice(&field_tys);
+                            sub_tys.extend_from_slice(rest_tys);
+
+                            let mut sub_rows = Vec::new();
+                            for row in rows {
+                                match row[0] {
+                                    p if p.is_wild() => {
+                                        let mut nr = Vec::with_capacity(arity + rest_tys.len());
+                                        nr.resize(arity, WitnessPat::Wild);
+                                        nr.extend_from_slice(&row[1..]);
+                                        sub_rows.push(nr);
+                                    }
+                                    WitnessPat::Pat(pat) => {
+                                        if let PatKind::Adt {
+                                            variant, fields, ..
+                                        } = &pat.kind
+                                            && *variant as usize == v_idx
+                                        {
+                                            let mut nr = Vec::with_capacity(arity + rest_tys.len());
+                                            for i in 0..arity {
+                                                nr.push(
+                                                    fields
+                                                        .get(i)
+                                                        .map_or(WitnessPat::Wild, WitnessPat::Pat),
+                                                );
+                                            }
+                                            nr.extend_from_slice(&row[1..]);
+                                            sub_rows.push(nr);
+                                        }
+                                    }
+                                    WitnessPat::Wild => {}
+                                }
+                            }
+
+                            let sub_w = self.uncovered_witnesses(
+                                &sub_tys,
+                                &sub_rows,
+                                limit - out.len(),
+                                depth + 1,
+                            );
+                            for mut w in sub_w {
+                                let rest_w = w.split_off(arity);
+                                let mut full = Vec::with_capacity(1 + rest_w.len());
+                                full.push(MatchWitness::EnumVariant {
+                                    adt,
+                                    variant: v_idx as u32,
+                                    fields: w,
+                                });
+                                full.extend(rest_w);
+                                out.push(full);
+                                if out.len() >= limit {
+                                    break;
+                                }
+                            }
+                        }
+                        out
+                    }
+                    AdtKind::Record => {
+                        if rows.is_empty() {
+                            return vec![vec![MatchWitness::Wild; col_tys.len()]];
+                        }
+                        let user_fields = self.mono.items.adt(adt).user_field_count(0);
+                        let field_templates: Vec<Ty> = self
+                            .mono
+                            .items
+                            .adt(adt)
+                            .variants
+                            .first()
+                            .map(|v| v.fields.iter().take(user_fields).map(|f| f.ty).collect())
+                            .unwrap_or_default();
+                        let field_tys: Vec<Ty> = field_templates
+                            .into_iter()
+                            .map(|ft| {
+                                let sub = self.mono.types.subst(ft, &args);
+                                self.closed(sub)
+                            })
+                            .collect();
+                        let arity = field_tys.len();
+                        let mut sub_tys = Vec::with_capacity(arity + rest_tys.len());
+                        sub_tys.extend_from_slice(&field_tys);
+                        sub_tys.extend_from_slice(rest_tys);
+
+                        let mut sub_rows = Vec::new();
+                        for row in rows {
+                            match row[0] {
+                                p if p.is_wild() => {
+                                    let mut nr = Vec::with_capacity(arity + rest_tys.len());
+                                    nr.resize(arity, WitnessPat::Wild);
+                                    nr.extend_from_slice(&row[1..]);
+                                    sub_rows.push(nr);
+                                }
+                                WitnessPat::Pat(pat) => {
+                                    if let PatKind::Adt { fields, .. } = &pat.kind {
+                                        let mut nr = Vec::with_capacity(arity + rest_tys.len());
+                                        for i in 0..arity {
+                                            nr.push(
+                                                fields
+                                                    .get(i)
+                                                    .map_or(WitnessPat::Wild, WitnessPat::Pat),
+                                            );
+                                        }
+                                        nr.extend_from_slice(&row[1..]);
+                                        sub_rows.push(nr);
+                                    }
+                                }
+                                WitnessPat::Wild => {}
+                            }
+                        }
+
+                        let sub_w = self.uncovered_witnesses(&sub_tys, &sub_rows, limit, depth + 1);
+                        sub_w
+                            .into_iter()
+                            .map(|mut w| {
+                                let rest_w = w.split_off(arity);
+                                let head = if w.iter().all(|fw| matches!(fw, MatchWitness::Wild)) {
+                                    MatchWitness::Wild
+                                } else {
+                                    MatchWitness::Record { adt, fields: w }
+                                };
+                                let mut full = Vec::with_capacity(1 + rest_w.len());
+                                full.push(head);
+                                full.extend(rest_w);
+                                full
+                            })
+                            .collect()
+                    }
+                }
+            }
+            TyData::Tuple(elems) => {
+                if rows.is_empty() {
+                    return vec![vec![MatchWitness::Wild; col_tys.len()]];
+                }
+                let elem_tys: Vec<Ty> = elems.into_iter().map(|e| self.closed(e)).collect();
+                let arity = elem_tys.len();
+                let mut sub_tys = Vec::with_capacity(arity + rest_tys.len());
+                sub_tys.extend_from_slice(&elem_tys);
+                sub_tys.extend_from_slice(rest_tys);
+
+                let mut sub_rows = Vec::new();
+                for row in rows {
+                    match row[0] {
+                        p if p.is_wild() => {
+                            let mut nr = Vec::with_capacity(arity + rest_tys.len());
+                            nr.resize(arity, WitnessPat::Wild);
+                            nr.extend_from_slice(&row[1..]);
+                            sub_rows.push(nr);
+                        }
+                        WitnessPat::Pat(pat) => {
+                            if let PatKind::Tuple(ps) = &pat.kind {
+                                let mut nr = Vec::with_capacity(arity + rest_tys.len());
+                                for i in 0..arity {
+                                    nr.push(ps.get(i).map_or(WitnessPat::Wild, WitnessPat::Pat));
+                                }
+                                nr.extend_from_slice(&row[1..]);
+                                sub_rows.push(nr);
+                            }
+                        }
+                        WitnessPat::Wild => {}
+                    }
+                }
+
+                let sub_w = self.uncovered_witnesses(&sub_tys, &sub_rows, limit, depth + 1);
+                sub_w
+                    .into_iter()
+                    .map(|mut w| {
+                        let rest_w = w.split_off(arity);
+                        let head = if !w.is_empty()
+                            && w.iter().all(|ew| matches!(ew, MatchWitness::Wild))
+                        {
+                            MatchWitness::Wild
+                        } else {
+                            MatchWitness::Tuple(w)
+                        };
+                        let mut full = Vec::with_capacity(1 + rest_w.len());
+                        full.push(head);
+                        full.extend(rest_w);
+                        full
+                    })
+                    .collect()
+            }
+            TyData::Ref {
+                mutable, pointee, ..
+            } => {
+                let inner_ty = self.closed(pointee);
+                let mut sub_tys = Vec::with_capacity(1 + rest_tys.len());
+                sub_tys.push(inner_ty);
+                sub_tys.extend_from_slice(rest_tys);
+
+                let mut sub_rows = Vec::new();
+                for row in rows {
+                    match row[0] {
+                        p if p.is_wild() => {
+                            let mut nr = Vec::with_capacity(1 + rest_tys.len());
+                            nr.push(WitnessPat::Wild);
+                            nr.extend_from_slice(&row[1..]);
+                            sub_rows.push(nr);
+                        }
+                        WitnessPat::Pat(pat) => {
+                            if let PatKind::Deref(inner) = &pat.kind {
+                                let mut nr = Vec::with_capacity(1 + rest_tys.len());
+                                nr.push(WitnessPat::Pat(inner.as_ref()));
+                                nr.extend_from_slice(&row[1..]);
+                                sub_rows.push(nr);
+                            }
+                        }
+                        WitnessPat::Wild => {}
+                    }
+                }
+
+                let sub_w = self.uncovered_witnesses(&sub_tys, &sub_rows, limit, depth + 1);
+                sub_w
+                    .into_iter()
+                    .map(|mut w| {
+                        let rest_w = w.split_off(1);
+                        let inner = w.pop().unwrap_or(MatchWitness::Wild);
+                        let head = if matches!(inner, MatchWitness::Wild) {
+                            MatchWitness::Wild
+                        } else {
+                            MatchWitness::Deref {
+                                mutable,
+                                inner: Box::new(inner),
+                            }
+                        };
+                        let mut full = Vec::with_capacity(1 + rest_w.len());
+                        full.push(head);
+                        full.extend(rest_w);
+                        full
+                    })
+                    .collect()
+            }
+            TyData::Bool => {
+                let mut out = Vec::new();
+                for b in [true, false] {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    let mut sub_rows = Vec::new();
+                    for row in rows {
+                        match row[0] {
+                            p if p.is_wild() => sub_rows.push(row[1..].to_vec()),
+                            WitnessPat::Pat(pat) => {
+                                if let PatKind::Lit(Lit::Bool(lb)) = pat.kind
+                                    && lb == b
+                                {
+                                    sub_rows.push(row[1..].to_vec());
+                                }
+                            }
+                            WitnessPat::Wild => {}
+                        }
+                    }
+                    let sub_w =
+                        self.uncovered_witnesses(rest_tys, &sub_rows, limit - out.len(), depth + 1);
+                    for mut w in sub_w {
+                        w.insert(0, MatchWitness::Bool(b));
+                        out.push(w);
+                        if out.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+                out
+            }
+            TyData::ErrorUnion { ok, err } => {
+                let mut out = Vec::new();
+                for (arm_ok, payload_ty) in [(true, ok), (false, err)] {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    let closed_payload = self.closed(payload_ty);
+                    let mut sub_tys = Vec::with_capacity(1 + rest_tys.len());
+                    sub_tys.push(closed_payload);
+                    sub_tys.extend_from_slice(rest_tys);
+
+                    let mut sub_rows = Vec::new();
+                    for row in rows {
+                        match row[0] {
+                            p if p.is_wild() => {
+                                let mut nr = Vec::with_capacity(1 + rest_tys.len());
+                                nr.push(WitnessPat::Wild);
+                                nr.extend_from_slice(&row[1..]);
+                                sub_rows.push(nr);
+                            }
+                            WitnessPat::Pat(pat) => {
+                                if let PatKind::ErrorArm { ok: p_ok, inner } = &pat.kind
+                                    && *p_ok == arm_ok
+                                {
+                                    let mut nr = Vec::with_capacity(1 + rest_tys.len());
+                                    nr.push(WitnessPat::Pat(inner.as_ref()));
+                                    nr.extend_from_slice(&row[1..]);
+                                    sub_rows.push(nr);
+                                }
+                            }
+                            WitnessPat::Wild => {}
+                        }
+                    }
+
+                    let sub_w =
+                        self.uncovered_witnesses(&sub_tys, &sub_rows, limit - out.len(), depth + 1);
+                    for mut w in sub_w {
+                        let rest_w = w.split_off(1);
+                        let inner = w.pop().unwrap_or(MatchWitness::Wild);
+                        let mut full = Vec::with_capacity(1 + rest_w.len());
+                        full.push(MatchWitness::ErrorArm {
+                            ok: arm_ok,
+                            inner: Box::new(inner),
+                        });
+                        full.extend(rest_w);
+                        out.push(full);
+                        if out.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+                out
+            }
+            TyData::Union { members, .. } => {
+                let mut out = Vec::new();
+                for m in members {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    let m_closed = self.closed(m);
+                    let mut sub_tys = Vec::with_capacity(1 + rest_tys.len());
+                    sub_tys.push(m_closed);
+                    sub_tys.extend_from_slice(rest_tys);
+
+                    let mut sub_rows = Vec::new();
+                    for row in rows {
+                        match row[0] {
+                            p if p.is_wild() => {
+                                let mut nr = Vec::with_capacity(1 + rest_tys.len());
+                                nr.push(WitnessPat::Wild);
+                                nr.extend_from_slice(&row[1..]);
+                                sub_rows.push(nr);
+                            }
+                            WitnessPat::Pat(pat) => {
+                                if let PatKind::UnionArm { member_ty, inner } = &pat.kind {
+                                    let mt_closed = self.closed(*member_ty);
+                                    if mt_closed == m_closed {
+                                        let mut nr = Vec::with_capacity(1 + rest_tys.len());
+                                        nr.push(WitnessPat::Pat(inner.as_ref()));
+                                        nr.extend_from_slice(&row[1..]);
+                                        sub_rows.push(nr);
+                                    } else if let TyData::Union {
+                                        members: sub_members,
+                                        ..
+                                    } = self.mono.types.data(mt_closed).clone()
+                                    {
+                                        let contains_member = sub_members
+                                            .iter()
+                                            .any(|&sm| self.closed(sm) == m_closed);
+                                        if contains_member {
+                                            if WitnessPat::Pat(inner.as_ref()).is_wild() {
+                                                let mut nr = Vec::with_capacity(1 + rest_tys.len());
+                                                nr.push(WitnessPat::Wild);
+                                                nr.extend_from_slice(&row[1..]);
+                                                sub_rows.push(nr);
+                                            } else if let PatKind::UnionArm {
+                                                member_ty: inner_mt,
+                                                inner: inner2,
+                                            } = &inner.kind
+                                                && self.closed(*inner_mt) == m_closed
+                                            {
+                                                let mut nr = Vec::with_capacity(1 + rest_tys.len());
+                                                nr.push(WitnessPat::Pat(inner2.as_ref()));
+                                                nr.extend_from_slice(&row[1..]);
+                                                sub_rows.push(nr);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            WitnessPat::Wild => {}
+                        }
+                    }
+
+                    let sub_w =
+                        self.uncovered_witnesses(&sub_tys, &sub_rows, limit - out.len(), depth + 1);
+                    for mut w in sub_w {
+                        let rest_w = w.split_off(1);
+                        let inner = w.pop().unwrap_or(MatchWitness::Wild);
+                        let mut full = Vec::with_capacity(1 + rest_w.len());
+                        full.push(MatchWitness::UnionArm {
+                            member_ty: m_closed,
+                            inner: Box::new(inner),
+                        });
+                        full.extend(rest_w);
+                        out.push(full);
+                        if out.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+                out
+            }
+            TyData::Unit => {
+                let mut sub_rows = Vec::new();
+                for row in rows {
+                    let matches_unit = match row[0] {
+                        p if p.is_wild() => true,
+                        WitnessPat::Pat(pat) => match &pat.kind {
+                            PatKind::Lit(Lit::Unit) => true,
+                            PatKind::Tuple(ps) if ps.is_empty() => true,
+                            PatKind::Wild
+                            | PatKind::Binding(_)
+                            | PatKind::RefBinding { .. }
+                            | PatKind::Deref(_)
+                            | PatKind::Lit(_)
+                            | PatKind::Tuple(_)
+                            | PatKind::Adt { .. }
+                            | PatKind::ErrorArm { .. }
+                            | PatKind::UnionArm { .. } => false,
+                        },
+                        WitnessPat::Wild => true,
+                    };
+                    if matches_unit {
+                        sub_rows.push(row[1..].to_vec());
+                    }
+                }
+                let sub_w = self.uncovered_witnesses(rest_tys, &sub_rows, limit, depth + 1);
+                sub_w
+                    .into_iter()
+                    .map(|mut w| {
+                        w.insert(0, MatchWitness::Tuple(Vec::new()));
+                        w
+                    })
+                    .collect()
+            }
+            TyData::Never => Vec::new(),
+            TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Array { .. }
+            | TyData::ArrayConst { .. }
+            | TyData::Slice(_)
+            | TyData::ScopePtr { .. }
+            | TyData::RawPtr { .. }
+            | TyData::Opaque(_)
+            | TyData::FnPtr { .. }
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
+            | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
+            | TyData::BoxDyn { .. }
+            | TyData::Param(_)
+            | TyData::SelfParam
+            | TyData::Assoc { .. }
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Type
+            | TyData::Var(_)
+            | TyData::Error => {
+                // Open/infinite domain: only wildcard rows cover unseen values.
+                let default_rows: Vec<Vec<WitnessPat<'t>>> = rows
+                    .iter()
+                    .filter(|r| r[0].is_wild())
+                    .map(|r| r[1..].to_vec())
+                    .collect();
+                let sub_w = self.uncovered_witnesses(rest_tys, &default_rows, limit, depth + 1);
+                sub_w
+                    .into_iter()
+                    .map(|mut w| {
+                        w.insert(0, MatchWitness::Wild);
+                        w
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn format_match_witness(
+        &self,
+        witness: &MatchWitness,
+        cur_mod: crate::items::ModIdx,
+    ) -> String {
+        match witness {
+            MatchWitness::Wild => "_".to_string(),
+            MatchWitness::Bool(true) => "true".to_string(),
+            MatchWitness::Bool(false) => "false".to_string(),
+            MatchWitness::Tuple(elems) => {
+                if elems.is_empty() {
+                    "()".to_string()
+                } else if elems.len() == 1 {
+                    format!("({},)", self.format_match_witness(&elems[0], cur_mod))
+                } else {
+                    let parts: Vec<String> = elems
+                        .iter()
+                        .map(|e| self.format_match_witness(e, cur_mod))
+                        .collect();
+                    format!("({})", parts.join(", "))
+                }
+            }
+            MatchWitness::Deref { mutable, inner } => {
+                let inner_s = self.format_match_witness(inner, cur_mod);
+                let suffix = if *mutable { "~" } else { "^" };
+                format!("{inner_s}{suffix}")
+            }
+            MatchWitness::ErrorArm { ok, inner } => {
+                let inner_s = self.format_match_witness(inner, cur_mod);
+                if *ok {
+                    format!(".ok({inner_s})")
+                } else {
+                    format!(".err({inner_s})")
+                }
+            }
+            MatchWitness::UnionArm { member_ty, inner } => {
+                let ty_name = match self.mono.types.data(*member_ty) {
+                    TyData::Adt { adt, .. } => self.mono.items.format_adt_in_module(cur_mod, *adt),
+                    TyData::Unit
+                    | TyData::Bool
+                    | TyData::Never
+                    | TyData::Int(_)
+                    | TyData::Float(_)
+                    | TyData::Tuple(_)
+                    | TyData::Union { .. }
+                    | TyData::Array { .. }
+                    | TyData::ArrayConst { .. }
+                    | TyData::Slice(_)
+                    | TyData::Ref { .. }
+                    | TyData::ScopePtr { .. }
+                    | TyData::RawPtr { .. }
+                    | TyData::Opaque(_)
+                    | TyData::ErrorUnion { .. }
+                    | TyData::FnPtr { .. }
+                    | TyData::Closure { .. }
+                    | TyData::ImplCallable { .. }
+                    | TyData::OpaqueReturn { .. }
+                    | TyData::Dyn { .. }
+                    | TyData::DynCallable { .. }
+                    | TyData::BoxDyn { .. }
+                    | TyData::Param(_)
+                    | TyData::SelfParam
+                    | TyData::Assoc { .. }
+                    | TyData::ConstParam(_)
+                    | TyData::ConstU32(_)
+                    | TyData::Type
+                    | TyData::Var(_)
+                    | TyData::Error => {
+                        crate::ty_fmt::format_ty(self.mono.items, self.mono.types, *member_ty, &[])
+                    }
+                };
+                let inner_s = self.format_match_witness(inner, cur_mod);
+                format!("{ty_name}({inner_s})")
+            }
+            MatchWitness::EnumVariant {
+                adt,
+                variant,
+                fields,
+            } => {
+                let decl = self.mono.items.adt(*adt);
+                let v = &decl.variants[*variant as usize];
+                if *adt == AdtRef(0) {
+                    if v.name == "Some" {
+                        let inner_s = fields.first().map_or_else(
+                            || "_".to_string(),
+                            |f| self.format_match_witness(f, cur_mod),
+                        );
+                        return format!("Some({inner_s})");
+                    }
+                    return v.name.clone();
+                }
+                let adt_name = self.mono.items.format_adt_in_module(cur_mod, *adt);
+                match v.shape {
+                    crate::items::VariantShape::Unit => format!("{adt_name}.{}", v.name),
+                    crate::items::VariantShape::Tuple => {
+                        let args: Vec<String> = fields
+                            .iter()
+                            .map(|f| self.format_match_witness(f, cur_mod))
+                            .collect();
+                        format!("{adt_name}.{}({})", v.name, args.join(", "))
+                    }
+                    crate::items::VariantShape::Record => {
+                        if fields.iter().all(|f| matches!(f, MatchWitness::Wild)) {
+                            format!("{adt_name}.{} {{ .. }}", v.name)
+                        } else {
+                            let mut parts = Vec::new();
+                            let mut has_wild = false;
+                            for (fdecl, fw) in v.fields.iter().zip(fields.iter()) {
+                                if matches!(fw, MatchWitness::Wild) {
+                                    has_wild = true;
+                                } else {
+                                    parts.push(format!(
+                                        "{}: {}",
+                                        fdecl.name,
+                                        self.format_match_witness(fw, cur_mod)
+                                    ));
+                                }
+                            }
+                            if has_wild {
+                                parts.push("..".to_string());
+                            }
+                            format!("{adt_name}.{} {{ {} }}", v.name, parts.join(", "))
+                        }
+                    }
+                }
+            }
+            MatchWitness::Record { adt, fields } => {
+                let decl = self.mono.items.adt(*adt);
+                let v = &decl.variants[0];
+                let adt_name = self.mono.items.format_adt_in_module(cur_mod, *adt);
+                match v.shape {
+                    crate::items::VariantShape::Unit => adt_name,
+                    crate::items::VariantShape::Tuple => {
+                        let args: Vec<String> = fields
+                            .iter()
+                            .map(|f| self.format_match_witness(f, cur_mod))
+                            .collect();
+                        format!("{adt_name}({})", args.join(", "))
+                    }
+                    crate::items::VariantShape::Record => {
+                        if fields.iter().all(|f| matches!(f, MatchWitness::Wild)) {
+                            format!("{adt_name} {{ .. }}")
+                        } else {
+                            let mut parts = Vec::new();
+                            let mut has_wild = false;
+                            for (fdecl, fw) in v.fields.iter().zip(fields.iter()) {
+                                if matches!(fw, MatchWitness::Wild) {
+                                    has_wild = true;
+                                } else {
+                                    parts.push(format!(
+                                        "{}: {}",
+                                        fdecl.name,
+                                        self.format_match_witness(fw, cur_mod)
+                                    ));
+                                }
+                            }
+                            if has_wild {
+                                parts.push("..".to_string());
+                            }
+                            format!("{adt_name} {{ {} }}", parts.join(", "))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn report_nonexhaustive_match(&mut self, scrutinee_ty: Ty, match_arms: &[Arm], span: Span) {
+        const MAX_WITNESSES: usize = 16;
+
+        let closed_ty = self.closed(scrutinee_ty);
+        let cur_mod = self.mono.items.func(self.owner_fn).module;
+        let has_guards = match_arms.iter().any(|a| a.guard.is_some());
+
+        // Locate enum declaration for `DefinedHere` relation (unwrap ref scrutinees too).
+        let enum_decl_rel: Option<(Span, String)> = {
+            let mut inner_ty = closed_ty;
+            while let TyData::Ref { pointee, .. } = *self.mono.types.data(inner_ty) {
+                inner_ty = self.closed(pointee);
+            }
+            if let TyData::Adt { adt, .. } = *self.mono.types.data(inner_ty)
+                && self.mono.items.adt(adt).kind == AdtKind::Enum
+            {
+                let decl = self.mono.items.adt(adt);
+                (decl.span != Span::default()).then(|| (decl.span, decl.name.clone()))
+            } else {
+                None
+            }
+        };
+
+        // Guarded arms can fail at runtime and never guarantee exhaustiveness coverage.
+        let unguarded_rows: Vec<Vec<WitnessPat<'_>>> = match_arms
+            .iter()
+            .filter(|a| a.guard.is_none())
+            .map(|a| vec![WitnessPat::Pat(&a.pattern)])
+            .collect();
+
+        let witnesses =
+            self.uncovered_witnesses(&[closed_ty], &unguarded_rows, MAX_WITNESSES + 1, 0);
+        let truncated = witnesses.len() > MAX_WITNESSES;
+        let mut missing_items: Vec<String> = witnesses
+            .into_iter()
+            .take(MAX_WITNESSES)
+            .filter_map(|row| row.into_iter().next())
+            .map(|w| self.format_match_witness(&w, cur_mod))
+            .collect();
+        if missing_items.is_empty() {
+            missing_items.push("_".to_string());
+        }
+
+        let msg = if missing_items.len() == 1 && missing_items[0] == "_" {
+            "non-exhaustive `match`: the patterns do not cover every value (missing `_`)"
+                .to_string()
+        } else {
+            let formatted = missing_items
+                .iter()
+                .map(|m| format!("`{m}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("non-exhaustive `match`: missing patterns {formatted}")
+        };
+
+        let mut d = diag::error(diag::MATCH_NONEXHAUSTIVE, span, msg)
+            .with_reason("missing_match_arms")
+            .with_origin(zil_base::DiagnosticOrigin::RootCause)
+            .with_missing_items(missing_items);
+        if let Some((decl_span, decl_name)) = enum_decl_rel {
+            d.relate(
+                zil_base::DiagnosticRole::DefinedHere,
+                Some(decl_span),
+                None,
+                format!("enum `{decl_name}` declared here"),
+            );
+        }
+        if has_guards {
+            d = d.with_note("match arms with `if` guards do not guarantee exhaustiveness");
+        }
+        if truncated {
+            d = d.with_note("additional uncovered patterns were omitted");
+        }
+        self.mono.diags.push(d);
+    }
+
     pub(super) fn decide<'t>(
         &mut self,
         mut rows: Vec<Row<'t>>,
+        scrutinee_ty: Ty,
         match_arms: &[Arm],
         arm_blocks: &[BlockId],
         arm_bindings: &mut [Vec<Local>],
@@ -2815,11 +3720,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         let Some(first) = rows.first().cloned() else {
             if !self.reported_exhaustive {
                 self.reported_exhaustive = true;
-                self.mono.diags.push(diag::error(
-                    diag::MATCH_NONEXHAUSTIVE,
-                    span,
-                    "the patterns do not cover every value",
-                ));
+                self.report_nonexhaustive_match(scrutinee_ty, match_arms, span);
             }
             self.failed = true;
             self.terminate(Terminator::Unreachable, span);
@@ -2942,6 +3843,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 }
                 self.decide(
                     rows[1..].to_vec(),
+                    scrutinee_ty,
                     match_arms,
                     arm_blocks,
                     arm_bindings,
@@ -3048,7 +3950,14 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 );
                 for (bb, sub_rows) in specialized {
                     self.cur = bb;
-                    self.decide(sub_rows, match_arms, arm_blocks, arm_bindings, span);
+                    self.decide(
+                        sub_rows,
+                        scrutinee_ty,
+                        match_arms,
+                        arm_blocks,
+                        arm_bindings,
+                        span,
+                    );
                 }
                 if use_otherwise {
                     let default_rows: Vec<Row<'t>> = rows
@@ -3057,7 +3966,14 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         .cloned()
                         .collect();
                     self.cur = otherwise;
-                    self.decide(default_rows, match_arms, arm_blocks, arm_bindings, span);
+                    self.decide(
+                        default_rows,
+                        scrutinee_ty,
+                        match_arms,
+                        arm_blocks,
+                        arm_bindings,
+                        span,
+                    );
                 }
             }
             PatKind::Lit(_) => {
@@ -3128,7 +4044,14 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 );
                 for (bb, sub_rows) in pending {
                     self.cur = bb;
-                    self.decide(sub_rows, match_arms, arm_blocks, arm_bindings, span);
+                    self.decide(
+                        sub_rows,
+                        scrutinee_ty,
+                        match_arms,
+                        arm_blocks,
+                        arm_bindings,
+                        span,
+                    );
                 }
             }
             PatKind::ErrorArm { .. } => {
@@ -3175,7 +4098,14 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 );
                 for (bb, sub_rows) in specialized {
                     self.cur = bb;
-                    self.decide(sub_rows, match_arms, arm_blocks, arm_bindings, span);
+                    self.decide(
+                        sub_rows,
+                        scrutinee_ty,
+                        match_arms,
+                        arm_blocks,
+                        arm_bindings,
+                        span,
+                    );
                 }
             }
             PatKind::UnionArm { .. } => {
@@ -3209,7 +4139,14 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                                 }
                             }
                         }
-                        self.decide(sub_rows, match_arms, arm_blocks, arm_bindings, span);
+                        self.decide(
+                            sub_rows,
+                            scrutinee_ty,
+                            match_arms,
+                            arm_blocks,
+                            arm_bindings,
+                            span,
+                        );
                         return;
                     }
                     UnionLowered::Adt(adt, member_ids) => (adt, member_ids),
@@ -3349,7 +4286,14 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                             span,
                         );
                     }
-                    self.decide(sub_rows, match_arms, arm_blocks, arm_bindings, span);
+                    self.decide(
+                        sub_rows,
+                        scrutinee_ty,
+                        match_arms,
+                        arm_blocks,
+                        arm_bindings,
+                        span,
+                    );
                 }
             }
             PatKind::Wild

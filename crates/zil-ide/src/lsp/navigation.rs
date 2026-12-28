@@ -1,14 +1,19 @@
 use super::{Client, disk_uri, point, range};
 use lsp_server::{ErrorCode, Request, RequestId, Response};
 use lsp_types::{
-    CodeActionParams, Location, OptionalVersionedTextDocumentIdentifier, Range, ReferenceParams,
-    RenameParams, TextDocumentEdit, TextDocumentPositionParams, TextEdit,
+    CodeActionParams, DocumentSymbolParams, InlayHintParams, Location,
+    OptionalVersionedTextDocumentIdentifier, Position, Range, ReferenceParams, RenameParams,
+    SemanticTokensParams, SemanticTokensRangeParams, SignatureHelpParams,
+    SymbolKind as LspSymbolKind, TextDocumentEdit, TextDocumentPositionParams, TextEdit,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use zil_base::Diagnostic;
-use zil_driver::{CancellationToken, CompileOptions};
+use zil_driver::semantic_query::{
+    DocumentSymbolKind, InlayHintKind, InlayHintOptions, SymbolKind as SemanticSymbolKind,
+};
+use zil_driver::{CancellationToken, CompileOptions, QuickFixApplicability};
 use zil_ide::{Document, ProjectSnapshot};
 
 #[derive(PartialEq, Debug)]
@@ -27,6 +32,18 @@ pub enum Kind {
         end_offset: usize,
         diagnostics: Arc<Vec<Diagnostic>>,
         only: Option<Vec<String>>,
+    },
+    SignatureHelp,
+    InlayHint {
+        end_offset: usize,
+        options: InlayHintOptions,
+    },
+    DocumentSymbol,
+    WorkspaceSymbol {
+        query: String,
+    },
+    SemanticTokens {
+        range: Option<(usize, usize)>,
     },
 }
 
@@ -77,7 +94,57 @@ pub struct ProjectedCodeAction {
     pub title: String,
     pub kind: &'static str,
     pub is_preferred: bool,
+    pub applicability: QuickFixApplicability,
+    pub diagnostic_code: String,
     pub edits: Vec<ProjectedTextEdit>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ProjectedSignatureParam {
+    pub label: String,
+    pub utf16_start: u32,
+    pub utf16_end: u32,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ProjectedSignatureInfo {
+    pub label: String,
+    pub parameters: Vec<ProjectedSignatureParam>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ProjectedSignatureHelp {
+    pub signatures: Vec<ProjectedSignatureInfo>,
+    pub active_signature: u32,
+    pub active_parameter: u32,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ProjectedInlayHint {
+    pub position: Position,
+    pub label: String,
+    pub kind: InlayHintKind,
+    pub padding_left: bool,
+    pub padding_right: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ProjectedDocumentSymbol {
+    pub name: String,
+    pub detail: Option<String>,
+    pub kind: DocumentSymbolKind,
+    pub range: Range,
+    pub selection_range: Range,
+    pub children: Vec<ProjectedDocumentSymbol>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ProjectedWorkspaceSymbol {
+    pub name: String,
+    pub kind: SemanticSymbolKind,
+    pub path: String,
+    pub range: Range,
+    pub container: Option<String>,
 }
 
 #[derive(PartialEq, Debug)]
@@ -89,6 +156,11 @@ pub enum Hit {
     PrepareRename { range: Range, placeholder: String },
     Rename(Vec<ProjectedTextEdit>),
     CodeActions(Vec<ProjectedCodeAction>),
+    SignatureHelp(ProjectedSignatureHelp),
+    InlayHints(Vec<ProjectedInlayHint>),
+    DocumentSymbols(Vec<ProjectedDocumentSymbol>),
+    WorkspaceSymbols(Vec<ProjectedWorkspaceSymbol>),
+    SemanticTokens(Vec<u32>),
 }
 
 #[derive(Clone, Debug)]
@@ -188,6 +260,107 @@ fn cursor_range(
     Ok((path, start.min(end), start.max(end)))
 }
 
+fn clamped_cursor_range(
+    client: &Client,
+    uri: &lsp_types::Uri,
+    r: Range,
+) -> Result<(String, usize, usize), String> {
+    let (path, doc) =
+        open_document(client, uri, super::decoded_path(uri)?).ok_or("invalid document range")?;
+    let clamp_pos = |p: Position| -> Result<usize, String> {
+        if let Some(off) = doc.offset_lsp(point(p)) {
+            return Ok(off);
+        }
+        // Editors routinely pass viewport end lines past EOF (e.g. line: 999999).
+        if doc.offset_lsp(point(Position::new(p.line, 0))).is_none() {
+            return Ok(doc.text().len());
+        }
+        Err("invalid UTF-16 position".into())
+    };
+    let start = clamp_pos(r.start)?;
+    let end = clamp_pos(r.end)?;
+    Ok((path, start.min(end), start.max(end)))
+}
+
+fn doc_symbol_lsp_kind(kind: DocumentSymbolKind) -> LspSymbolKind {
+    match kind {
+        DocumentSymbolKind::Function => LspSymbolKind::FUNCTION,
+        DocumentSymbolKind::Method => LspSymbolKind::METHOD,
+        DocumentSymbolKind::Struct => LspSymbolKind::STRUCT,
+        DocumentSymbolKind::Field => LspSymbolKind::FIELD,
+        DocumentSymbolKind::Enum => LspSymbolKind::ENUM,
+        DocumentSymbolKind::EnumVariant => LspSymbolKind::ENUM_MEMBER,
+        DocumentSymbolKind::Interface => LspSymbolKind::INTERFACE,
+        DocumentSymbolKind::Impl => LspSymbolKind::OBJECT,
+        DocumentSymbolKind::Const => LspSymbolKind::CONSTANT,
+        DocumentSymbolKind::TypeAlias => LspSymbolKind::TYPE_PARAMETER,
+        DocumentSymbolKind::Module => LspSymbolKind::MODULE,
+    }
+}
+
+fn semantic_symbol_lsp_kind(kind: SemanticSymbolKind) -> LspSymbolKind {
+    match kind {
+        SemanticSymbolKind::Module | SemanticSymbolKind::Import => LspSymbolKind::MODULE,
+        SemanticSymbolKind::Function | SemanticSymbolKind::ForeignFunction => {
+            LspSymbolKind::FUNCTION
+        }
+        SemanticSymbolKind::Method => LspSymbolKind::METHOD,
+        SemanticSymbolKind::Struct => LspSymbolKind::STRUCT,
+        SemanticSymbolKind::Enum => LspSymbolKind::ENUM,
+        SemanticSymbolKind::EnumVariant => LspSymbolKind::ENUM_MEMBER,
+        SemanticSymbolKind::Field => LspSymbolKind::FIELD,
+        SemanticSymbolKind::Trait => LspSymbolKind::INTERFACE,
+        SemanticSymbolKind::TypeAlias | SemanticSymbolKind::GenericParam => {
+            LspSymbolKind::TYPE_PARAMETER
+        }
+        SemanticSymbolKind::Const => LspSymbolKind::CONSTANT,
+        SemanticSymbolKind::Param | SemanticSymbolKind::Local => LspSymbolKind::VARIABLE,
+    }
+}
+
+fn serialize_document_symbol(sym: &ProjectedDocumentSymbol) -> serde_json::Value {
+    let mut obj = json!({
+        "name": sym.name,
+        "kind": doc_symbol_lsp_kind(sym.kind),
+        "range": sym.range,
+        "selectionRange": sym.selection_range,
+    });
+    if let Some(detail) = &sym.detail {
+        obj["detail"] = json!(detail);
+    }
+    if !sym.children.is_empty() {
+        obj["children"] = json!(
+            sym.children
+                .iter()
+                .map(serialize_document_symbol)
+                .collect::<Vec<_>>()
+        );
+    }
+    obj
+}
+
+fn flatten_document_symbols(
+    uri: &lsp_types::Uri,
+    syms: &[ProjectedDocumentSymbol],
+    container: Option<&str>,
+    out: &mut Vec<serde_json::Value>,
+) {
+    for sym in syms {
+        let mut obj = json!({
+            "name": sym.name,
+            "kind": doc_symbol_lsp_kind(sym.kind),
+            "location": Location::new(uri.clone(), sym.range),
+        });
+        if let Some(parent) = container {
+            obj["containerName"] = json!(parent);
+        }
+        out.push(obj);
+        if !sym.children.is_empty() {
+            flatten_document_symbols(uri, &sym.children, Some(&sym.name), out);
+        }
+    }
+}
+
 fn open_buffer_for_path<'a>(
     client: &'a Client,
     path: &'a str,
@@ -273,6 +446,7 @@ impl Pending {
     pub fn start(&mut self, client: &Client, req: Request) -> Result<Arc<Query>, Response> {
         let error =
             |code: ErrorCode, msg: &str| Response::new_err(req.id.clone(), code as i32, msg.into());
+        let mut entries = client.scheduler.entries.clone();
         let (kind, path, offset) = match req.method.as_str() {
             "textDocument/completion" if client.completion.is_some() => {
                 let (trigger, params) = completion::params(req.params)
@@ -292,6 +466,106 @@ impl Pending {
                 let (path, offset) =
                     cursor(client, params).map_err(|e| error(ErrorCode::InvalidParams, &e))?;
                 (kind, path, offset)
+            }
+            "textDocument/signatureHelp" => {
+                let params: SignatureHelpParams =
+                    serde_json::from_value(req.params).map_err(|_| {
+                        error(ErrorCode::InvalidParams, "invalid signatureHelp request")
+                    })?;
+                let (path, offset) = cursor(client, params.text_document_position_params)
+                    .map_err(|e| error(ErrorCode::InvalidParams, &e))?;
+                (Kind::SignatureHelp, path, offset)
+            }
+            "textDocument/inlayHint" => {
+                let params: InlayHintParams = serde_json::from_value(req.params)
+                    .map_err(|_| error(ErrorCode::InvalidParams, "invalid inlayHint request"))?;
+                let (path, start, end) =
+                    clamped_cursor_range(client, &params.text_document.uri, params.range)
+                        .map_err(|e| error(ErrorCode::InvalidParams, &e))?;
+                (
+                    Kind::InlayHint {
+                        end_offset: end,
+                        options: client.inlay_hints,
+                    },
+                    path,
+                    start,
+                )
+            }
+            "textDocument/documentSymbol" => {
+                let params: DocumentSymbolParams =
+                    serde_json::from_value(req.params).map_err(|_| {
+                        error(ErrorCode::InvalidParams, "invalid documentSymbol request")
+                    })?;
+                let decoded = super::decoded_path(&params.text_document.uri)
+                    .map_err(|e| error(ErrorCode::InvalidParams, &e))?;
+                let (path, _) = open_document(client, &params.text_document.uri, decoded)
+                    .ok_or_else(|| error(ErrorCode::InvalidParams, "document not open"))?;
+                (Kind::DocumentSymbol, path, 0)
+            }
+            "workspace/symbol" => {
+                let query = match &req.params {
+                    serde_json::Value::Null => String::new(),
+                    serde_json::Value::Object(map) => match map.get("query") {
+                        None | Some(serde_json::Value::Null) => String::new(),
+                        Some(serde_json::Value::String(s)) => s.clone(),
+                        Some(_) => {
+                            return Err(error(
+                                ErrorCode::InvalidParams,
+                                "invalid workspace/symbol query",
+                            ));
+                        }
+                    },
+                    _ => {
+                        return Err(error(
+                            ErrorCode::InvalidParams,
+                            "invalid workspace/symbol request",
+                        ));
+                    }
+                };
+                if entries.is_none() {
+                    let open_keys: BTreeSet<String> = client
+                        .scheduler
+                        .buffers
+                        .keys()
+                        .filter(|k| !super::is_proof_sidecar(k))
+                        .cloned()
+                        .collect();
+                    entries = Some(Arc::new(open_keys));
+                }
+                (Kind::WorkspaceSymbol { query }, String::new(), 0)
+            }
+            "textDocument/semanticTokens/full" => {
+                let params: SemanticTokensParams =
+                    serde_json::from_value(req.params).map_err(|_| {
+                        error(
+                            ErrorCode::InvalidParams,
+                            "invalid semanticTokens/full request",
+                        )
+                    })?;
+                let decoded = super::decoded_path(&params.text_document.uri)
+                    .map_err(|e| error(ErrorCode::InvalidParams, &e))?;
+                let (path, _) = open_document(client, &params.text_document.uri, decoded)
+                    .ok_or_else(|| error(ErrorCode::InvalidParams, "document not open"))?;
+                (Kind::SemanticTokens { range: None }, path, 0)
+            }
+            "textDocument/semanticTokens/range" => {
+                let params: SemanticTokensRangeParams = serde_json::from_value(req.params)
+                    .map_err(|_| {
+                        error(
+                            ErrorCode::InvalidParams,
+                            "invalid semanticTokens/range request",
+                        )
+                    })?;
+                let (path, start, end) =
+                    clamped_cursor_range(client, &params.text_document.uri, params.range)
+                        .map_err(|e| error(ErrorCode::InvalidParams, &e))?;
+                (
+                    Kind::SemanticTokens {
+                        range: Some((start, end)),
+                    },
+                    path,
+                    start,
+                )
             }
             "textDocument/references" => {
                 let params: ReferenceParams = serde_json::from_value(req.params)
@@ -356,7 +630,7 @@ impl Pending {
             offset,
             input: ws.project_snapshot(),
             config: ws.configuration(),
-            entries: client.scheduler.entries.clone(),
+            entries,
             cancel: CancellationToken::new(),
             completion: client.completion,
         });
@@ -454,16 +728,107 @@ impl Pending {
                     .into_iter()
                     .filter_map(|action| {
                         let edit = build_workspace_edit(client, action.edits)?;
+                        let mut data = json!({
+                            "applicability": action.applicability.as_str(),
+                        });
+                        if !action.diagnostic_code.is_empty() {
+                            data["diagnosticCode"] = json!(action.diagnostic_code);
+                        }
                         Some(json!({
                             "title": action.title,
                             "kind": action.kind,
-                            "isPreferred": action.is_preferred,
+                            "isPreferred": action.is_preferred
+                                && action.applicability == QuickFixApplicability::MachineApplicable,
                             "edit": edit,
+                            "data": data,
                         }))
                     })
                     .collect();
                 Response::new_ok(id, items)
             }
+            Ok(Some(Hit::SignatureHelp(sh))) => {
+                let signatures: Vec<serde_json::Value> = sh
+                    .signatures
+                    .into_iter()
+                    .map(|sig| {
+                        let params: Vec<serde_json::Value> = sig
+                            .parameters
+                            .into_iter()
+                            .map(|p| {
+                                let label = if client.signature_label_offsets {
+                                    json!([p.utf16_start, p.utf16_end])
+                                } else {
+                                    json!(p.label)
+                                };
+                                json!({ "label": label })
+                            })
+                            .collect();
+                        json!({
+                            "label": sig.label,
+                            "parameters": params,
+                        })
+                    })
+                    .collect();
+                Response::new_ok(
+                    id,
+                    json!({
+                        "signatures": signatures,
+                        "activeSignature": sh.active_signature,
+                        "activeParameter": sh.active_parameter,
+                    }),
+                )
+            }
+            Ok(Some(Hit::InlayHints(hints))) => {
+                let items: Vec<serde_json::Value> = hints
+                    .into_iter()
+                    .map(|h| {
+                        let kind = match h.kind {
+                            InlayHintKind::Type => 1u32,
+                            InlayHintKind::Parameter => 2u32,
+                        };
+                        json!({
+                            "position": h.position,
+                            "label": h.label,
+                            "kind": kind,
+                            "paddingLeft": h.padding_left,
+                            "paddingRight": h.padding_right,
+                        })
+                    })
+                    .collect();
+                Response::new_ok(id, items)
+            }
+            Ok(Some(Hit::DocumentSymbols(syms))) => {
+                if client.flat_document_symbols {
+                    let mut flat = Vec::new();
+                    if let Some(uri) = resolve_uri(client, &q.path) {
+                        flatten_document_symbols(&uri, &syms, None, &mut flat);
+                    }
+                    Response::new_ok(id, flat)
+                } else {
+                    let items: Vec<serde_json::Value> =
+                        syms.iter().map(serialize_document_symbol).collect();
+                    Response::new_ok(id, items)
+                }
+            }
+            Ok(Some(Hit::WorkspaceSymbols(syms))) => {
+                let items: Vec<serde_json::Value> = syms
+                    .into_iter()
+                    .filter_map(|sym| {
+                        let uri = resolve_uri(client, &sym.path)?;
+                        let mut obj = json!({
+                            "name": sym.name,
+                            "kind": semantic_symbol_lsp_kind(sym.kind),
+                            "location": Location::new(uri, sym.range),
+                        });
+                        if let Some(container) = sym.container {
+                            obj["containerName"] = json!(container);
+                        }
+                        Some(obj)
+                    })
+                    .collect();
+                Response::new_ok(id, items)
+            }
+            Ok(Some(Hit::SemanticTokens(data))) => Response::new_ok(id, json!({ "data": data })),
         })
     }
 }
