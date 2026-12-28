@@ -814,6 +814,9 @@ pub struct SemanticIndex {
     fn_fragments_by_file: BTreeMap<FileId, Vec<Arc<FnSemanticFragment>>>,
     /// Maps each `impl Trait for T` method `SymbolId` to its canonical `trait Trait` method `SymbolId`.
     trait_method_links: BTreeMap<SymbolId, SymbolId>,
+    /// Precomputed instantiated signatures for missing required methods in `impl Trait for T`
+    /// blocks, keyed by the `impl` block span (`impl_span -> (method_name -> Option<signature>)`).
+    trait_impl_missing_methods: BTreeMap<Span, BTreeMap<String, Option<String>>>,
     /// Maps each explicit `import a.b as m` `SymbolKind::Import` alias to its target `SymbolKind::Module`.
     import_alias_targets: BTreeMap<SymbolId, SymbolId>,
     completion_catalog: CompletionCatalog,
@@ -905,6 +908,28 @@ impl SemanticIndex {
     /// If `id` is an explicit `import ... as alias` symbol, returns the imported module `SymbolId`.
     pub fn import_alias_target(&self, id: &SymbolId) -> Option<&SymbolId> {
         self.import_alias_targets.get(id)
+    }
+
+    /// Returns the instantiated method headers (e.g. `fn encode(self^, value: i32) -> i32`)
+    /// for all `missing_names` on the `impl Trait for Target` block at `impl_span`.
+    ///
+    /// Returns `None` if the impl block or ANY requested missing method's real instantiated
+    /// semantic signature cannot be resolved cleanly (never falls back to guessing).
+    pub fn instantiated_missing_trait_methods(
+        &self,
+        impl_span: Span,
+        missing_names: &[String],
+    ) -> Option<Vec<String>> {
+        if missing_names.is_empty() {
+            return None;
+        }
+        let methods = self.trait_impl_missing_methods.get(&impl_span)?;
+        let mut out = Vec::with_capacity(missing_names.len());
+        for name in missing_names {
+            let sig = methods.get(name)?.as_ref()?;
+            out.push(sig.clone());
+        }
+        Some(out)
     }
 
     pub fn symbol_count(&self) -> usize {
@@ -3219,6 +3244,7 @@ pub fn build_semantic_index_with_prev_candidates(
     builder.collect_all_declarations(cancel)?;
     builder.collect_top_references(cancel)?;
     builder.populate_completion_catalog();
+    builder.populate_trait_impl_missing_methods();
     builder.collect_fn_fragments(cancel)?;
 
     let mut index = builder.finish();
@@ -3472,6 +3498,7 @@ fn build_semantic_index_from_parts_inner<'a>(
     builder.collect_all_declarations(cancel)?;
     builder.collect_top_references(cancel)?;
     builder.populate_completion_catalog();
+    builder.populate_trait_impl_missing_methods();
     builder.collect_fn_fragments(cancel)?;
     let mut index = builder.finish();
     index.tolerant_inferred_fns = extra_inferred;
@@ -5422,8 +5449,19 @@ struct IndexBuilder<'a, 'm> {
     trait_method_ast_spans: HashMap<(TraitRef, String), Span>,
     /// Map from `(TraitRef, method_name)` -> parameter `(name, mutable)` list from AST.
     trait_method_param_names: HashMap<(TraitRef, String), Vec<(String, bool)>>,
+    /// Map from `(TraitRef, method_name)` -> full method AST metadata for instantiated skeleton generation.
+    trait_method_ast_meta: HashMap<(TraitRef, String), TraitMethodAstMeta<'m>>,
+    /// Map from `impl` block span -> declared scope/region parameter names from AST.
+    impl_block_region_names: HashMap<Span, Vec<String>>,
     /// Map from extern function span -> parameter `(name, mutable)` list from AST.
     foreign_param_names: HashMap<Span, Vec<(String, bool)>>,
+}
+
+struct TraitMethodAstMeta<'m> {
+    params: Vec<(String, bool, bool)>,
+    has_explicit_return: bool,
+    explicit_non_scope_generics: usize,
+    with_contract: Option<&'m ast::Contract>,
 }
 
 impl<'a, 'm> IndexBuilder<'a, 'm> {
@@ -5499,6 +5537,8 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             variant_ast_spans: HashMap::new(),
             trait_method_ast_spans: HashMap::new(),
             trait_method_param_names: HashMap::new(),
+            trait_method_ast_meta: HashMap::new(),
+            impl_block_region_names: HashMap::new(),
             foreign_param_names: HashMap::new(),
         }
     }
@@ -5756,8 +5796,41 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                                         .collect();
                                     self.trait_method_param_names
                                         .insert((tr_ref, mf.name.clone()), pnames);
+                                    let full_params = mf
+                                        .params
+                                        .iter()
+                                        .map(|p| (p.name.clone(), p.mutable, p.ghost))
+                                        .collect();
+                                    let explicit_non_scope_generics = mf
+                                        .generics
+                                        .iter()
+                                        .filter(|g| !matches!(g.kind, ast::GenericParamKind::Scope))
+                                        .count();
+                                    self.trait_method_ast_meta.insert(
+                                        (tr_ref, mf.name.clone()),
+                                        TraitMethodAstMeta {
+                                            params: full_params,
+                                            has_explicit_return: mf.return_type.is_some(),
+                                            explicit_non_scope_generics,
+                                            with_contract: mf.with_contract.as_ref(),
+                                        },
+                                    );
                                 }
                             }
+                        }
+                    }
+                    ast::ItemKind::Impl(imp) => {
+                        let regions: Vec<String> = imp
+                            .generics
+                            .iter()
+                            .filter_map(|g| match g.kind {
+                                ast::GenericParamKind::Scope => Some(g.name.clone()),
+                                ast::GenericParamKind::Type(_)
+                                | ast::GenericParamKind::Const(_) => None,
+                            })
+                            .collect();
+                        if !regions.is_empty() {
+                            self.impl_block_region_names.insert(item.span, regions);
                         }
                     }
                     ast::ItemKind::Extern { function, .. } => {
@@ -5770,7 +5843,6 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     }
                     ast::ItemKind::Import(_)
                     | ast::ItemKind::Function(_)
-                    | ast::ItemKind::Impl(_)
                     | ast::ItemKind::TypeAlias(_)
                     | ast::ItemKind::Const(_)
                     | ast::ItemKind::Meta(_) => {}
@@ -11233,6 +11305,64 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
         }
     }
 
+    fn populate_trait_impl_missing_methods(&mut self) {
+        let empty_imports: &[ImportCompletionEntry] = &[];
+        let empty_regions: &[String] = &[];
+        for imp in &self.items.trait_impls {
+            let tr = self.items.trait_decl(imp.trait_ref);
+            let mut missing_entries: BTreeMap<String, Option<String>> = BTreeMap::new();
+            let impl_mod_path = self
+                .index
+                .completion_catalog
+                .file_module_path
+                .get(&imp.span.file)
+                .map(String::as_str)
+                .unwrap_or("");
+            let file_imports = self
+                .index
+                .completion_catalog
+                .file_imports
+                .get(&imp.span.file)
+                .map(Vec::as_slice)
+                .unwrap_or(empty_imports);
+            let impl_region_names = self
+                .impl_block_region_names
+                .get(&imp.span)
+                .map(Vec::as_slice)
+                .unwrap_or(empty_regions);
+
+            for tm in &tr.methods {
+                if tm.default_ast.is_some() || imp.methods.iter().any(|(name, _)| name == &tm.name)
+                {
+                    continue;
+                }
+                let sig = self
+                    .trait_method_ast_meta
+                    .get(&(imp.trait_ref, tm.name.clone()))
+                    .and_then(|meta| {
+                        let ctx = InstantiatedTraitMethodCtx {
+                            items: self.items,
+                            types: self.types,
+                            impl_mod_path,
+                            file_imports,
+                            impl_region_names,
+                            imp,
+                            tr,
+                            tm,
+                            meta,
+                        };
+                        ctx.format_signature()
+                    });
+                missing_entries.insert(tm.name.clone(), sig);
+            }
+            if !missing_entries.is_empty() {
+                self.index
+                    .trait_impl_missing_methods
+                    .insert(imp.span, missing_entries);
+            }
+        }
+    }
+
     fn finish(mut self) -> SemanticIndex {
         for v in self.index.top_decls_by_file.values_mut() {
             v.sort_by_key(|(sp, _)| (sp.start, sp.end));
@@ -11254,6 +11384,595 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             v.sort_by_key(|f| (f.fn_span.start, f.fn_span.end));
         }
         self.index
+    }
+}
+
+struct InstantiatedTraitMethodCtx<'a> {
+    items: &'a Items<'a>,
+    types: &'a Types,
+    impl_mod_path: &'a str,
+    file_imports: &'a [ImportCompletionEntry],
+    impl_region_names: &'a [String],
+    imp: &'a crate::items::TraitImplDecl,
+    tr: &'a crate::items::TraitDecl<'a>,
+    tm: &'a crate::items::TraitMethodDecl<'a>,
+    meta: &'a TraitMethodAstMeta<'a>,
+}
+
+impl<'a> InstantiatedTraitMethodCtx<'a> {
+    fn format_signature(&self) -> Option<String> {
+        if self.imp.trait_args.len() != self.tr.generics.len()
+            || self.imp.trait_region_args.len() != self.tr.region_params.len()
+            || self.meta.params.len() != self.tm.params.len()
+            || self.tm.generics.len() != self.meta.explicit_non_scope_generics
+        {
+            return None;
+        }
+        let generics_str = self.format_method_generics()?;
+        let mut params_out = Vec::with_capacity(self.tm.params.len());
+        for (idx, (&pty, (pname, pmut, pghost))) in self
+            .tm
+            .params
+            .iter()
+            .zip(self.meta.params.iter())
+            .enumerate()
+        {
+            if pname.is_empty() {
+                return None;
+            }
+            if idx == 0 && pname == "self" && !*pghost {
+                let resolved = self.types.shallow(pty);
+                let recv = if matches!(self.types.data(resolved), TyData::SelfParam) {
+                    Some("self".to_owned())
+                } else if let TyData::Ref {
+                    mutable, pointee, ..
+                } = self.types.data(resolved)
+                    && matches!(
+                        self.types.data(self.types.shallow(*pointee)),
+                        TyData::SelfParam
+                    )
+                {
+                    Some(if *mutable { "self~" } else { "self^" }.to_owned())
+                } else {
+                    None
+                };
+                if let Some(r) = recv {
+                    params_out.push(r);
+                    continue;
+                }
+            }
+            let ty_str = self.format_ty(pty, false, 0)?;
+            let mut param_s = String::new();
+            if *pghost {
+                param_s.push_str("ghost ");
+            }
+            if *pmut {
+                param_s.push_str("var ");
+            }
+            param_s.push_str(pname);
+            param_s.push_str(": ");
+            param_s.push_str(&ty_str);
+            params_out.push(param_s);
+        }
+
+        let res_resolved = self.types.shallow(self.tm.result);
+        let ret_str = if matches!(self.types.data(res_resolved), TyData::Unit)
+            && !self.meta.has_explicit_return
+        {
+            String::new()
+        } else {
+            format!(" -> {}", self.format_ty(res_resolved, false, 0)?)
+        };
+
+        let with_str = self.format_with_contract()?;
+        Some(format!(
+            "fn {}{generics_str}({}){ret_str}{with_str}",
+            self.tm.name,
+            params_out.join(", ")
+        ))
+    }
+
+    fn format_method_generics(&self) -> Option<String> {
+        if self.tm.region_params.is_empty() && self.tm.generics.is_empty() {
+            return Some(String::new());
+        }
+        let mut items = Vec::with_capacity(self.tm.region_params.len() + self.tm.generics.len());
+        for r in &self.tm.region_params {
+            items.push(format!("@{r}"));
+        }
+        for g in &self.tm.generics {
+            if let Some(cty) = g.const_ty {
+                let cty_s = self.format_ty(cty, false, 0)?;
+                items.push(format!("const {}: {cty_s}", g.name));
+                continue;
+            }
+            let mut bounds = Vec::new();
+            if g.copy {
+                bounds.push("Copy".to_owned());
+            }
+            if g.maybe_linear {
+                bounds.push("?Linear".to_owned());
+            }
+            if g.send {
+                bounds.push("Send".to_owned());
+            }
+            if g.share {
+                bounds.push("Share".to_owned());
+            }
+            for tb in &g.traits {
+                bounds.push(self.format_trait_bound(tb, false, 0)?);
+            }
+            if let Some((kind, ref cparams, cres)) = g.callable {
+                let sigil = crate::ty_fmt::closure_kind_sigil(kind);
+                let mut ps = Vec::with_capacity(cparams.len());
+                for &cp in cparams {
+                    ps.push(self.format_ty(cp, false, 0)?);
+                }
+                let res_s = self.format_ty(cres, false, 0)?;
+                bounds.push(format!("Fn{sigil}({}) -> {res_s}", ps.join(", ")));
+            }
+            if bounds.is_empty() {
+                items.push(g.name.clone());
+            } else {
+                items.push(format!("{}: {}", g.name, bounds.join(" + ")));
+            }
+        }
+        Some(format!("<{}>", items.join(", ")))
+    }
+
+    fn format_trait_bound(
+        &self,
+        tb: &crate::items::TraitBound,
+        in_impl_scope: bool,
+        depth: usize,
+    ) -> Option<String> {
+        let name = self.resolve_trait_name(tb.trait_ref)?;
+        if tb.trait_args.is_empty() && tb.assoc_bindings.is_empty() {
+            return Some(name);
+        }
+        let mut args = Vec::with_capacity(tb.trait_args.len() + tb.assoc_bindings.len());
+        for &a in &tb.trait_args {
+            args.push(self.format_ty(a, in_impl_scope, depth + 1)?);
+        }
+        for (aname, aty) in &tb.assoc_bindings {
+            args.push(format!(
+                "{aname} = {}",
+                self.format_ty(*aty, in_impl_scope, depth + 1)?
+            ));
+        }
+        Some(format!("{name}<{}>", args.join(", ")))
+    }
+
+    fn resolve_module_item_name(&self, item_mod: ModIdx, full_name: &str) -> Option<String> {
+        let bare = bare_name(full_name);
+        let item_mod_path = self
+            .items
+            .modules
+            .get(item_mod.0 as usize)
+            .map(|m| m.path.as_str())
+            .unwrap_or("");
+        if item_mod_path == self.impl_mod_path {
+            return Some(bare.to_owned());
+        }
+        if let Some(entry) = self
+            .file_imports
+            .iter()
+            .find(|e| e.target_module_path == item_mod_path)
+        {
+            return Some(format!("{}.{bare}", entry.alias));
+        }
+        None
+    }
+
+    fn resolve_adt_name(&self, adt_ref: AdtRef) -> Option<String> {
+        if adt_ref == AdtRef(0) {
+            return Some("Option".to_owned());
+        }
+        let adt = self.items.adts.get(adt_ref.0 as usize)?;
+        self.resolve_module_item_name(adt.module, &adt.name)
+    }
+
+    fn resolve_trait_name(&self, trait_ref: TraitRef) -> Option<String> {
+        let tr = self.items.traits.get(trait_ref.0 as usize)?;
+        self.resolve_module_item_name(tr.module, &tr.name)
+    }
+
+    fn resolve_region_name(&self, r: u32, in_impl_scope: bool) -> Option<&str> {
+        if in_impl_scope {
+            return self.impl_region_names.get(r as usize).map(String::as_str);
+        }
+        let tr_regions = self.tr.region_params.len();
+        if (r as usize) < tr_regions {
+            let mapped = (*self.imp.trait_region_args.get(r as usize)?)?;
+            self.impl_region_names
+                .get(mapped as usize)
+                .map(String::as_str)
+        } else {
+            self.tm
+                .region_params
+                .get(r as usize - tr_regions)
+                .map(String::as_str)
+        }
+    }
+
+    fn format_with_contract(&self) -> Option<String> {
+        if let Some(contract) = self.meta.with_contract {
+            if contract.items.is_empty() {
+                return Some(String::new());
+            }
+            let mut parts = Vec::with_capacity(contract.items.len());
+            for item in &contract.items {
+                match item {
+                    ast::ContractItem::Sync(_) => parts.push("sync".to_owned()),
+                    ast::ContractItem::Trust(_) => parts.push("trust".to_owned()),
+                    ast::ContractItem::Access(access) => {
+                        parts.push(self.format_access_clause(access)?);
+                    }
+                }
+            }
+            return Some(format!(" with {}", parts.join(", ")));
+        }
+        let mut parts = Vec::new();
+        if self.tm.sync_only {
+            parts.push("sync".to_owned());
+        }
+        if self.tm.requires_trust {
+            parts.push("trust".to_owned());
+        }
+        if parts.is_empty() {
+            Some(String::new())
+        } else {
+            Some(format!(" with {}", parts.join(", ")))
+        }
+    }
+
+    fn format_access_clause(&self, access: &ast::Access) -> Option<String> {
+        let target = match &access.scope {
+            ast::AccessTarget::SelfReceiver => "self".to_owned(),
+            ast::AccessTarget::Scope(sr) => {
+                if sr.path.is_empty() {
+                    return None;
+                }
+                if let Some(single) = sr.as_single_name()
+                    && let Some(tr_idx) = self.tr.region_params.iter().position(|r| r == single)
+                {
+                    let mapped = self.resolve_region_name(tr_idx as u32, false)?;
+                    format!("@{mapped}")
+                } else {
+                    format!("@{}", sr.path.join("."))
+                }
+            }
+        };
+        let suffix = match &access.mode {
+            ast::AccessMode::Read => "^".to_owned(),
+            ast::AccessMode::Write => "~".to_owned(),
+            ast::AccessMode::Fields(fields) => {
+                let mut rendered = Vec::with_capacity(fields.len());
+                for f in fields {
+                    match f {
+                        ast::FieldAccess::Place(_) => rendered.push("@".to_owned()),
+                        ast::FieldAccess::Field {
+                            path,
+                            wildcard,
+                            unique,
+                            ..
+                        } => {
+                            let sigil = if *unique { "~" } else { "^" };
+                            if *wildcard {
+                                rendered.push(format!("_{sigil}"));
+                            } else {
+                                rendered.push(format!("{}{sigil}", path.join(".")));
+                            }
+                        }
+                    }
+                }
+                format!("{{{}}}", rendered.join(", "))
+            }
+        };
+        Some(format!("{target}{suffix}"))
+    }
+
+    fn needs_postfix_parens(&self, ty: Ty) -> bool {
+        let r = self.types.shallow(ty);
+        matches!(
+            self.types.data(r),
+            TyData::Union { .. } | TyData::ErrorUnion { .. } | TyData::FnPtr { .. }
+        )
+    }
+
+    fn format_ty(&self, ty: Ty, in_impl_scope: bool, depth: usize) -> Option<String> {
+        if depth > 24 {
+            return None;
+        }
+        let resolved = self.types.shallow(ty);
+        let d = depth + 1;
+        match self.types.data(resolved) {
+            TyData::Unit => Some("()".to_owned()),
+            TyData::Bool => Some("bool".to_owned()),
+            TyData::Never => Some("!".to_owned()),
+            TyData::Int(i) => Some(
+                match i {
+                    IntTy::I8 => "i8",
+                    IntTy::I16 => "i16",
+                    IntTy::I32 => "i32",
+                    IntTy::I64 => "i64",
+                    IntTy::Isize => "isize",
+                    IntTy::U8 => "u8",
+                    IntTy::U16 => "u16",
+                    IntTy::U32 => "u32",
+                    IntTy::U64 => "u64",
+                    IntTy::Usize => "usize",
+                }
+                .to_owned(),
+            ),
+            TyData::Float(f) => Some(
+                match f {
+                    FloatTy::F32 => "f32",
+                    FloatTy::F64 => "f64",
+                }
+                .to_owned(),
+            ),
+            TyData::Adt {
+                adt, args, regions, ..
+            } => {
+                let name = self.resolve_adt_name(*adt)?;
+                let mut rendered = Vec::with_capacity(regions.len() + args.len());
+                for r in regions.iter().flatten() {
+                    rendered.push(format!("@{}", self.resolve_region_name(*r, in_impl_scope)?));
+                }
+                for &a in args {
+                    rendered.push(self.format_ty(a, in_impl_scope, d)?);
+                }
+                if rendered.is_empty() {
+                    Some(name)
+                } else {
+                    Some(format!("{name}<{}>", rendered.join(", ")))
+                }
+            }
+            TyData::Tuple(elems) => {
+                let mut rendered = Vec::with_capacity(elems.len());
+                for &e in elems {
+                    rendered.push(self.format_ty(e, in_impl_scope, d)?);
+                }
+                if rendered.len() == 1 {
+                    Some(format!("({},)", rendered[0]))
+                } else {
+                    Some(format!("({})", rendered.join(", ")))
+                }
+            }
+            TyData::Union { members, .. } => {
+                let mut rendered = Vec::with_capacity(members.len());
+                for &m in members {
+                    rendered.push(self.format_ty(m, in_impl_scope, d)?);
+                }
+                Some(rendered.join(" | "))
+            }
+            TyData::Array { element, length } => {
+                let elem = self.format_ty(*element, in_impl_scope, d)?;
+                Some(format!("[{elem}; {length}]"))
+            }
+            TyData::ArrayConst { element, length } => {
+                let elem = self.format_ty(*element, in_impl_scope, d)?;
+                let len = self.format_ty(*length, in_impl_scope, d)?;
+                Some(format!("[{elem}; {len}]"))
+            }
+            TyData::Slice(elem) => {
+                let e = self.format_ty(*elem, in_impl_scope, d)?;
+                Some(format!("[{e}]"))
+            }
+            TyData::Ref {
+                mutable, pointee, ..
+            } => {
+                let sigil = if *mutable { "~" } else { "^" };
+                let inner = self.format_ty(*pointee, in_impl_scope, d)?;
+                if self.needs_postfix_parens(*pointee) {
+                    Some(format!("({inner}){sigil}"))
+                } else {
+                    Some(format!("{inner}{sigil}"))
+                }
+            }
+            TyData::ScopePtr {
+                scope,
+                addr,
+                pointee,
+            } => {
+                let inner = self.format_ty(*pointee, in_impl_scope, d)?;
+                let base = if self.needs_postfix_parens(*pointee) {
+                    format!("({inner})")
+                } else {
+                    inner
+                };
+                let scope_name = match scope {
+                    Some(r) => self.resolve_region_name(*r, in_impl_scope)?,
+                    None => "",
+                };
+                let addr_suffix = match addr {
+                    ScopeAddrSpec::Concrete(ScopeAddr::Native)
+                    | ScopeAddrSpec::Param(_)
+                    | ScopeAddrSpec::Var(_) => "",
+                    ScopeAddrSpec::Concrete(ScopeAddr::U32) => ":u32",
+                    ScopeAddrSpec::Concrete(ScopeAddr::U16) => ":u16",
+                };
+                Some(format!("{base}@{scope_name}{addr_suffix}"))
+            }
+            TyData::RawPtr { write, pointee } => {
+                let sigil = if *write { "~&" } else { "^&" };
+                let inner = self.format_ty(*pointee, in_impl_scope, d)?;
+                if self.needs_postfix_parens(*pointee) {
+                    Some(format!("({inner}){sigil}"))
+                } else {
+                    Some(format!("{inner}{sigil}"))
+                }
+            }
+            TyData::ErrorUnion { ok, err } => {
+                let ok_s = self.format_ty(*ok, in_impl_scope, d)?;
+                let err_s = self.format_ty(*err, in_impl_scope, d)?;
+                Some(format!("{ok_s}!{err_s}"))
+            }
+            TyData::FnPtr {
+                params,
+                result,
+                requires_trust,
+                sync_only,
+            } => {
+                let mut ps = Vec::with_capacity(params.len());
+                for &p in params {
+                    ps.push(self.format_ty(p, in_impl_scope, d)?);
+                }
+                let res = self.format_ty(*result, in_impl_scope, d)?;
+                let tail = match (*sync_only, *requires_trust) {
+                    (true, true) => " with sync, trust",
+                    (true, false) => " with sync",
+                    (false, true) => " with trust",
+                    (false, false) => "",
+                };
+                Some(format!("fn({}) -> {res}{tail}", ps.join(", ")))
+            }
+            TyData::Dyn {
+                trait_ref,
+                trait_args,
+                assoc_bindings,
+                ..
+            } => {
+                let name = self.resolve_trait_name(*trait_ref)?;
+                if trait_args.is_empty() && assoc_bindings.is_empty() {
+                    Some(format!("dyn {name}"))
+                } else {
+                    let mut args = Vec::with_capacity(trait_args.len() + assoc_bindings.len());
+                    for &a in trait_args {
+                        args.push(self.format_ty(a, in_impl_scope, d)?);
+                    }
+                    for (an, at) in assoc_bindings {
+                        args.push(format!("{an} = {}", self.format_ty(*at, in_impl_scope, d)?));
+                    }
+                    Some(format!("dyn {name}<{}>", args.join(", ")))
+                }
+            }
+            TyData::DynCallable {
+                kind,
+                params,
+                result,
+            } => {
+                let sigil = crate::ty_fmt::closure_kind_sigil(*kind);
+                let mut ps = Vec::with_capacity(params.len());
+                for &p in params {
+                    ps.push(self.format_ty(p, in_impl_scope, d)?);
+                }
+                let res = self.format_ty(*result, in_impl_scope, d)?;
+                Some(format!("dyn Fn{sigil}({}) -> {res}", ps.join(", ")))
+            }
+            TyData::BoxDyn {
+                trait_ref,
+                trait_args,
+                assoc_bindings,
+                ..
+            } => {
+                let name = self.resolve_trait_name(*trait_ref)?;
+                if trait_args.is_empty() && assoc_bindings.is_empty() {
+                    Some(format!("Box<dyn {name}>"))
+                } else {
+                    let mut args = Vec::with_capacity(trait_args.len() + assoc_bindings.len());
+                    for &a in trait_args {
+                        args.push(self.format_ty(a, in_impl_scope, d)?);
+                    }
+                    for (an, at) in assoc_bindings {
+                        args.push(format!("{an} = {}", self.format_ty(*at, in_impl_scope, d)?));
+                    }
+                    Some(format!("Box<dyn {name}<{}>>", args.join(", ")))
+                }
+            }
+            TyData::Opaque(ok) => match ok {
+                OpaqueKind::Mutex(t) => {
+                    Some(format!("Mutex<{}>", self.format_ty(*t, in_impl_scope, d)?))
+                }
+                OpaqueKind::MutexGuard(t) => Some(format!(
+                    "MutexGuard<{}>",
+                    self.format_ty(*t, in_impl_scope, d)?
+                )),
+                OpaqueKind::ForeignHandle => Some("ForeignHandle".to_owned()),
+                OpaqueKind::CVoid => Some("c_void".to_owned()),
+                OpaqueKind::ForeignCallback { params, result } => {
+                    let mut ps = Vec::with_capacity(params.len());
+                    for &p in params {
+                        ps.push(self.format_ty(p, in_impl_scope, d)?);
+                    }
+                    let res = self.format_ty(*result, in_impl_scope, d)?;
+                    Some(format!("extern fn({}) -> {res}", ps.join(", ")))
+                }
+                OpaqueKind::SyncCell(k) => Some(format!("{k:?}")),
+                OpaqueKind::ScopeArena(_) => Some("ScopeArena".to_owned()),
+                OpaqueKind::Pool(t) => {
+                    Some(format!("Pool<{}>", self.format_ty(*t, in_impl_scope, d)?))
+                }
+                OpaqueKind::PoolKey(_) => Some("Key".to_owned()),
+                OpaqueKind::Cell(t) => {
+                    Some(format!("Cell<{}>", self.format_ty(*t, in_impl_scope, d)?))
+                }
+                OpaqueKind::Vec(t) => {
+                    Some(format!("Vec<{}>", self.format_ty(*t, in_impl_scope, d)?))
+                }
+                OpaqueKind::VecIntoIter(t) => Some(format!(
+                    "VecIntoIter<{}>",
+                    self.format_ty(*t, in_impl_scope, d)?
+                )),
+                OpaqueKind::AsyncTaskScope(_) => Some("TaskScope".to_owned()),
+                OpaqueKind::AsyncTask { result, .. } => Some(format!(
+                    "Task<{}>",
+                    self.format_ty(*result, in_impl_scope, d)?
+                )),
+                OpaqueKind::AsyncTaskGroup => Some("TaskGroup".to_owned()),
+                OpaqueKind::AsyncTaskReservation { result, .. } => Some(format!(
+                    "TaskReservation<{}>",
+                    self.format_ty(*result, in_impl_scope, d)?
+                )),
+            },
+            TyData::Param(idx) | TyData::ConstParam(idx) => {
+                if in_impl_scope {
+                    Some(self.imp.generics.get(*idx as usize)?.name.clone())
+                } else if (*idx as usize) < self.tr.generics.len() {
+                    let arg = *self.imp.trait_args.get(*idx as usize)?;
+                    self.format_ty(arg, true, d)
+                } else {
+                    Some(
+                        self.tm
+                            .generics
+                            .get(*idx as usize - self.tr.generics.len())?
+                            .name
+                            .clone(),
+                    )
+                }
+            }
+            TyData::SelfParam => Some("Self".to_owned()),
+            TyData::Assoc {
+                base,
+                trait_ref,
+                name,
+            } => {
+                if !in_impl_scope
+                    && matches!(
+                        self.types.data(self.types.shallow(*base)),
+                        TyData::SelfParam
+                    )
+                    && trait_ref.is_none_or(|tr| tr == self.imp.trait_ref)
+                {
+                    if let Some((_, concrete)) =
+                        self.imp.assoc_types.iter().find(|(n, _)| n == name)
+                    {
+                        return self.format_ty(*concrete, true, d);
+                    }
+                    return Some(format!("Self.{name}"));
+                }
+                let base_s = self.format_ty(*base, in_impl_scope, d)?;
+                Some(format!("{base_s}.{name}"))
+            }
+            TyData::ConstU32(n) => Some(n.to_string()),
+            TyData::Type => Some("Type".to_owned()),
+            TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
+            | TyData::Var(_)
+            | TyData::Error => None,
+        }
     }
 }
 

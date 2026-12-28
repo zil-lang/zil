@@ -366,6 +366,17 @@ impl SemanticQuerySnapshot {
         self.index.symbol_info(id)
     }
 
+    /// Returns instantiated missing trait method headers for the `impl Trait for Target`
+    /// block at `impl_span`, or `None` if any requested method cannot be resolved cleanly.
+    pub fn instantiated_missing_trait_methods(
+        &self,
+        impl_span: zil_base::Span,
+        missing_names: &[String],
+    ) -> Option<Vec<String>> {
+        self.index
+            .instantiated_missing_trait_methods(impl_span, missing_names)
+    }
+
     /// Total number of declared symbols indexed in this snapshot.
     pub fn symbol_count(&self) -> usize {
         self.index.symbol_count()

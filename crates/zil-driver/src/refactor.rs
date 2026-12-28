@@ -1238,8 +1238,10 @@ fn verify_quick_fix_with_input(
     }
 
     // Soundness invariants:
-    // 1. Target diagnostic must disappear completely (no error of any kind overlapping its
-    //    shifted span, nor identical target code/message remaining in target file).
+    // 1. Target diagnostic must disappear completely (no error with target code/message
+    //    overlapping its shifted span; unlocated target errors must drop count via 1-to-1
+    //    matching against `pre_errors`). Independent identical-text errors elsewhere in the
+    //    same file are preserved via exact 1-to-1 `(path, shifted_span, code)` matching.
     // 2. Every remaining error across the entire project must correspond 1-to-1 to a
     //    pre-existing non-target error at its edit-shifted span with the same `(path, code)`.
     //    Any brand-new diagnostic (e.g. a type mismatch revealed/introduced by an import)
@@ -1259,10 +1261,7 @@ fn verify_quick_fix_with_input(
                 (target_shifted_span, d_span),
                 (Some((ts, te)), Some((ds, de))) if ds <= te && ts <= de
             );
-        if d_path.as_ref() == Some(&target_norm_path)
-            && d.code == target_diag.code
-            && d.message == target_diag.message
-        {
+        if overlaps_target && (d.code == target_diag.code || d.message == target_diag.message) {
             return false;
         }
 
@@ -1287,22 +1286,29 @@ fn verify_quick_fix_with_input(
     true
 }
 
-fn find_unique_close_name<'a>(
+/// Returns `(best_candidate, is_unambiguous_single_choice)` when a unique closest
+/// identifier exists within the edit-distance threshold.
+///
+/// `is_unambiguous_single_choice` is `true` ONLY when edit distance is 1 AND no other
+/// candidate falls within `max_dist` (meaning there is no plausible alternative choice).
+fn find_close_name_candidate<'a>(
     needle: &str,
     candidates: impl IntoIterator<Item = &'a str>,
-) -> Option<String> {
+) -> Option<(String, bool)> {
     if needle.is_empty() {
         return None;
     }
     let max_dist = if needle.len() <= 3 { 1 } else { 2 };
     let mut best: Option<(usize, String)> = None;
     let mut ambiguous = false;
+    let mut close_count = 0usize;
     let mut seen = BTreeSet::new();
     for cand in candidates {
         if cand == needle || cand.is_empty() || !seen.insert(cand) {
             continue;
         }
         if let Some(d) = levenshtein_bounded(needle, cand, max_dist) {
+            close_count += 1;
             match &best {
                 None => {
                     best = Some((d, cand.to_owned()));
@@ -1322,7 +1328,7 @@ fn find_unique_close_name<'a>(
     if ambiguous {
         None
     } else {
-        best.map(|(_, name)| name)
+        best.map(|(d, name)| (name, d == 1 && close_count == 1))
     }
 }
 
@@ -1503,7 +1509,20 @@ pub fn code_actions_for_snapshot(
         return Vec::new();
     };
     let mut actions = Vec::new();
-    let mut seen_titles: BTreeSet<String> = BTreeSet::new();
+    type ActionDedupKey = (String, Vec<(PathBuf, usize, usize, String)>);
+    let mut seen_actions: BTreeSet<ActionDedupKey> = BTreeSet::new();
+    let mut push_unique = |plan: CodeActionPlan| {
+        let key: ActionDedupKey = (
+            plan.title.clone(),
+            plan.edits
+                .iter()
+                .map(|e| (e.path.clone(), e.span.start, e.span.end, e.new_text.clone()))
+                .collect(),
+        );
+        if seen_actions.insert(key) {
+            actions.push(plan);
+        }
+    };
 
     let baseline_file_diags: Vec<Diagnostic> = if active_diagnostics.is_empty() {
         snapshot
@@ -1547,17 +1566,14 @@ pub fn code_actions_for_snapshot(
             std::slice::from_ref(&edit),
         )
     {
-        let title = "Migrate legacy ZIL surface syntax".to_owned();
-        if seen_titles.insert(title.clone()) {
-            actions.push(CodeActionPlan {
-                title,
-                kind: "quickfix",
-                diagnostic_code: target_diag.code.clone(),
-                is_preferred: true,
-                applicability: QuickFixApplicability::MachineApplicable,
-                edits: vec![edit],
-            });
-        }
+        push_unique(CodeActionPlan {
+            title: "Migrate legacy ZIL surface syntax".to_owned(),
+            kind: "quickfix",
+            diagnostic_code: target_diag.code.clone(),
+            is_preferred: true,
+            applicability: QuickFixApplicability::MachineApplicable,
+            edits: vec![edit],
+        });
     }
 
     for diag in &baseline_file_diags {
@@ -1591,23 +1607,20 @@ pub fn code_actions_for_snapshot(
                 diag,
                 std::slice::from_ref(&edit),
             ) {
-                let title = "Insert missing `;`".to_owned();
-                if seen_titles.insert(title.clone()) {
-                    actions.push(CodeActionPlan {
-                        title,
-                        kind: "quickfix",
-                        diagnostic_code: diag.code.clone(),
-                        is_preferred: true,
-                        applicability: QuickFixApplicability::MachineApplicable,
-                        edits: vec![edit],
-                    });
-                }
+                push_unique(CodeActionPlan {
+                    title: "Insert missing `;`".to_owned(),
+                    kind: "quickfix",
+                    diagnostic_code: diag.code.clone(),
+                    is_preferred: true,
+                    applicability: QuickFixApplicability::MachineApplicable,
+                    edits: vec![edit],
+                });
             }
         }
 
         // 3. Unresolved identifier / type / field / method / variant:
         //    (a) Cross-file missing `import <mod>;`
-        //    (b) Unique close-name typo fix (in-scope or imported module member)
+        //    (b) Close-name typo fix (in-scope or imported module member)
         if matches!(
             diag.code.as_str(),
             "E-NAME-UNRESOLVED"
@@ -1644,22 +1657,20 @@ pub fn code_actions_for_snapshot(
                     diag,
                     std::slice::from_ref(&edit),
                 ) {
-                    let title = format!("Add `import {leading};`");
-                    if seen_titles.insert(title.clone()) {
-                        actions.push(CodeActionPlan {
-                            title,
-                            kind: "quickfix",
-                            diagnostic_code: diag.code.clone(),
-                            is_preferred: true,
-                            applicability: QuickFixApplicability::MachineApplicable,
-                            edits: vec![edit],
-                        });
-                    }
+                    push_unique(CodeActionPlan {
+                        title: format!("Add `import {leading};`"),
+                        kind: "quickfix",
+                        diagnostic_code: diag.code.clone(),
+                        is_preferred: true,
+                        applicability: QuickFixApplicability::MachineApplicable,
+                        edits: vec![edit],
+                    });
                 }
             }
 
             if let Some((tok_span, tok)) = extract_ident_at(&src.text, dspan) {
-                // (b) Unique close-name typo fix.
+                // (b) Close-name typo fix: stays `NeedsConfirmation` whenever multiple
+                //     plausible candidates, edit distance > 1, or cross-type member choice exists.
                 let is_member = matches!(
                     diag.code.as_str(),
                     "E-UNKNOWN-FIELD"
@@ -1674,8 +1685,8 @@ pub fn code_actions_for_snapshot(
                 } else {
                     collect_in_scope_candidate_names(snapshot, file, tok_span.start)
                 };
-                if let Some(best) =
-                    find_unique_close_name(tok, cand_names.iter().map(String::as_str))
+                if let Some((best, unambiguous_single_choice)) =
+                    find_close_name_candidate(tok, cand_names.iter().map(String::as_str))
                 {
                     let edit = VerifiedTextEdit {
                         path: src.path.clone(),
@@ -1694,29 +1705,38 @@ pub fn code_actions_for_snapshot(
                         diag,
                         std::slice::from_ref(&edit),
                     ) {
-                        let title = format!("Replace `{tok}` with `{best}`");
-                        if seen_titles.insert(title.clone()) {
-                            actions.push(CodeActionPlan {
-                                title,
-                                kind: "quickfix",
-                                diagnostic_code: diag.code.clone(),
-                                is_preferred: true,
-                                applicability: QuickFixApplicability::MachineApplicable,
-                                edits: vec![edit],
-                            });
-                        }
+                        let applicability = if !is_member && unambiguous_single_choice {
+                            QuickFixApplicability::MachineApplicable
+                        } else {
+                            QuickFixApplicability::NeedsConfirmation
+                        };
+                        push_unique(CodeActionPlan {
+                            title: format!("Replace `{tok}` with `{best}`"),
+                            kind: "quickfix",
+                            diagnostic_code: diag.code.clone(),
+                            is_preferred: applicability == QuickFixApplicability::MachineApplicable,
+                            applicability,
+                            edits: vec![edit],
+                        });
                     }
                 }
             }
         }
 
         // 4. Verified compiler-supplied structured suggestions (`^`, `~`, `.*`, `!`).
+        //    Strictly respects compiler `SuggestionApplicability` and NEVER promotes
+        //    `NeedsConfirmation` to `MachineApplicable` just because compilation succeeds.
         if let Some(details) = diag.details.as_deref() {
             for sug in &details.suggestions {
                 if options.cancellation.is_cancelled() {
                     break;
                 }
-                if sug.edits.is_empty() {
+                if sug.edits.is_empty()
+                    || matches!(
+                        sug.applicability,
+                        zil_base::SuggestionApplicability::ExplainOnly
+                    )
+                {
                     continue;
                 }
                 let mut verified_edits = Vec::with_capacity(sug.edits.len());
@@ -1761,23 +1781,41 @@ pub fn code_actions_for_snapshot(
                 {
                     continue;
                 }
-                let is_mut_borrow = sug.id == "insert-mut-borrow";
-                let applicability = if is_mut_borrow {
-                    QuickFixApplicability::NeedsConfirmation
-                } else {
-                    QuickFixApplicability::MachineApplicable
+                let mut applicability = match sug.applicability {
+                    zil_base::SuggestionApplicability::MachineApplicable => {
+                        QuickFixApplicability::MachineApplicable
+                    }
+                    zil_base::SuggestionApplicability::NeedsConfirmation => {
+                        QuickFixApplicability::NeedsConfirmation
+                    }
+                    zil_base::SuggestionApplicability::AssistSkeleton => {
+                        QuickFixApplicability::AssistSkeleton
+                    }
+                    zil_base::SuggestionApplicability::ExplainOnly => continue,
                 };
-                let title = sug.message.clone();
-                if seen_titles.insert(title.clone()) {
-                    actions.push(CodeActionPlan {
-                        title,
-                        kind: "quickfix",
-                        diagnostic_code: diag.code.clone(),
-                        is_preferred: applicability == QuickFixApplicability::MachineApplicable,
-                        applicability,
-                        edits: verified_edits,
-                    });
+                if matches!(
+                    sug.id.as_str(),
+                    "insert-mut-borrow"
+                        | "insert-try-propagate"
+                        | "propagate-error-union"
+                        | "propagate-option"
+                ) && applicability == QuickFixApplicability::MachineApplicable
+                {
+                    applicability = QuickFixApplicability::NeedsConfirmation;
                 }
+                let kind = if applicability == QuickFixApplicability::AssistSkeleton {
+                    "quickfix.assist"
+                } else {
+                    "quickfix"
+                };
+                push_unique(CodeActionPlan {
+                    title: sug.message.clone(),
+                    kind,
+                    diagnostic_code: diag.code.clone(),
+                    is_preferred: applicability == QuickFixApplicability::MachineApplicable,
+                    applicability,
+                    edits: verified_edits,
+                });
             }
 
             // 5. Missing struct literal fields (`AssistSkeleton` — never fabricates values).
@@ -1793,58 +1831,24 @@ pub fn code_actions_for_snapshot(
                 )
                 && edits_respect_safety_policy(&src.text, std::slice::from_ref(&edit))
             {
-                let title = format!(
-                    "Fill missing struct fields: {}",
-                    details.missing_items.join(", ")
-                );
-                if seen_titles.insert(title.clone()) {
-                    actions.push(CodeActionPlan {
-                        title,
-                        kind: "quickfix",
-                        diagnostic_code: diag.code.clone(),
-                        is_preferred: false,
-                        applicability: QuickFixApplicability::AssistSkeleton,
-                        edits: vec![edit],
-                    });
-                }
+                push_unique(CodeActionPlan {
+                    title: format!(
+                        "Fill missing struct fields: {}",
+                        details.missing_items.join(", ")
+                    ),
+                    kind: "quickfix.assist",
+                    diagnostic_code: diag.code.clone(),
+                    is_preferred: false,
+                    applicability: QuickFixApplicability::AssistSkeleton,
+                    edits: vec![edit],
+                });
             }
 
             // 6. Missing `match` arms (`AssistSkeleton` — explicit concrete patterns, never `_ =>`).
             if diag.code == "E-MATCH-NONEXHAUSTIVE"
                 && !details.missing_items.is_empty()
                 && !details.missing_items.iter().all(|m| m == "_")
-                && let Some(edit) = build_missing_match_arms_skeleton(
-                    &src.path,
-                    file,
-                    &src.text,
-                    dspan,
-                    &details.missing_items,
-                )
-                && edits_respect_safety_policy(&src.text, std::slice::from_ref(&edit))
-            {
-                let concrete: Vec<&str> = details
-                    .missing_items
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|m| *m != "_")
-                    .collect();
-                let title = format!("Add missing match arms: {}", concrete.join(", "));
-                if seen_titles.insert(title.clone()) {
-                    actions.push(CodeActionPlan {
-                        title,
-                        kind: "quickfix",
-                        diagnostic_code: diag.code.clone(),
-                        is_preferred: false,
-                        applicability: QuickFixApplicability::AssistSkeleton,
-                        edits: vec![edit],
-                    });
-                }
-            }
-
-            // 7. Missing `impl Trait` methods (`AssistSkeleton` using trait method signatures).
-            if details.reason.as_deref() == Some("missing_trait_methods")
-                && !details.missing_items.is_empty()
-                && let Some(edit) = build_missing_trait_methods_skeleton(
+                && let Some((concrete, edit)) = build_missing_match_arms_skeleton(
                     snapshot,
                     &src.path,
                     file,
@@ -1855,20 +1859,40 @@ pub fn code_actions_for_snapshot(
                 )
                 && edits_respect_safety_policy(&src.text, std::slice::from_ref(&edit))
             {
-                let title = format!(
-                    "Implement missing trait methods: {}",
-                    details.missing_items.join(", ")
-                );
-                if seen_titles.insert(title.clone()) {
-                    actions.push(CodeActionPlan {
-                        title,
-                        kind: "quickfix",
-                        diagnostic_code: diag.code.clone(),
-                        is_preferred: false,
-                        applicability: QuickFixApplicability::AssistSkeleton,
-                        edits: vec![edit],
-                    });
-                }
+                push_unique(CodeActionPlan {
+                    title: format!("Add missing match arms: {}", concrete.join(", ")),
+                    kind: "quickfix.assist",
+                    diagnostic_code: diag.code.clone(),
+                    is_preferred: false,
+                    applicability: QuickFixApplicability::AssistSkeleton,
+                    edits: vec![edit],
+                });
+            }
+
+            // 7. Missing `impl Trait` methods (`AssistSkeleton` using instantiated trait signatures).
+            if details.reason.as_deref() == Some("missing_trait_methods")
+                && !details.missing_items.is_empty()
+                && let Some(edit) = build_missing_trait_methods_skeleton(
+                    snapshot,
+                    &src.path,
+                    file,
+                    &src.text,
+                    dspan,
+                    &details.missing_items,
+                )
+                && edits_respect_safety_policy(&src.text, std::slice::from_ref(&edit))
+            {
+                push_unique(CodeActionPlan {
+                    title: format!(
+                        "Implement missing trait methods: {}",
+                        details.missing_items.join(", ")
+                    ),
+                    kind: "quickfix.assist",
+                    diagnostic_code: diag.code.clone(),
+                    is_preferred: false,
+                    applicability: QuickFixApplicability::AssistSkeleton,
+                    edits: vec![edit],
+                });
             }
 
             // 8. `Option<T>` / `T!E` handling skeleton when `!` propagation is not applicable.
@@ -1901,16 +1925,14 @@ pub fn code_actions_for_snapshot(
                         } else {
                             "Handle error union explicitly with `match`".to_owned()
                         };
-                        if seen_titles.insert(title.clone()) {
-                            actions.push(CodeActionPlan {
-                                title,
-                                kind: "quickfix",
-                                diagnostic_code: diag.code.clone(),
-                                is_preferred: false,
-                                applicability: QuickFixApplicability::AssistSkeleton,
-                                edits: vec![edit],
-                            });
-                        }
+                        push_unique(CodeActionPlan {
+                            title,
+                            kind: "quickfix.assist",
+                            diagnostic_code: diag.code.clone(),
+                            is_preferred: false,
+                            applicability: QuickFixApplicability::AssistSkeleton,
+                            edits: vec![edit],
+                        });
                     }
                 }
             }
@@ -1923,7 +1945,6 @@ pub fn code_actions_for_snapshot(
         && let Some((title, edit)) =
             build_inferred_local_type_annotation_assist(snapshot, &src.path, file, &src.text, range)
         && edits_respect_safety_policy(&src.text, std::slice::from_ref(&edit))
-        && seen_titles.insert(title.clone())
     {
         // Verify that adding the explicit type annotation preserves compilation status.
         if let Ok(patched_text) =
@@ -1957,7 +1978,7 @@ pub fn code_actions_for_snapshot(
                 DiagnosticOutcome::Success | DiagnosticOutcome::SemanticReject
             ) && new_err_count <= baseline_err_count
             {
-                actions.push(CodeActionPlan {
+                push_unique(CodeActionPlan {
                     title,
                     kind: "refactor.rewrite",
                     diagnostic_code: String::new(),
@@ -2150,17 +2171,66 @@ fn build_missing_struct_fields_skeleton(
     })
 }
 
+fn qualify_match_arm_pattern(
+    snapshot: &SemanticQuerySnapshot,
+    file: FileId,
+    diag: &Diagnostic,
+    pat: &str,
+) -> String {
+    if pat.starts_with('.')
+        || matches!(pat, "true" | "false" | "None")
+        || pat.starts_with("Some(")
+        || !pat.contains('.')
+    {
+        return pat.to_owned();
+    }
+    let imports = snapshot.index().file_imports(file);
+    // If `pat` begins with a canonical module path (`model.Color.Green`) that is imported
+    // under a local alias (`import model as m;`), rewrite to the in-scope alias (`m.Color.Green`).
+    for imp in &imports {
+        if !imp.target_module_path.is_empty()
+            && imp.alias != imp.target_module_path
+            && !imports.iter().any(|o| o.alias == imp.target_module_path)
+            && let Some(rest) = pat.strip_prefix(&format!("{}.", imp.target_module_path))
+        {
+            return format!("{}.{rest}", imp.alias);
+        }
+    }
+    // If `pat` is an unqualified `Enum.Variant...` whose enum is declared in another module,
+    // qualify it using the local import alias in `file`.
+    let head = pat.split(['(', '{', ' ']).next().unwrap_or(pat);
+    if head.matches('.').count() == 1 {
+        let cur_mod = snapshot.index().file_module_path(file).unwrap_or("");
+        let def_mod = diag.related.iter().find_map(|rel| {
+            if rel.role != zil_base::DiagnosticRole::DefinedHere {
+                return None;
+            }
+            let sp = rel.span?;
+            let m = snapshot.index().file_module_path(sp.file)?;
+            (!m.is_empty() && m != cur_mod).then_some(m)
+        });
+        if let Some(dm) = def_mod
+            && let Some(imp) = imports.iter().find(|i| i.target_module_path == dm)
+        {
+            return format!("{}.{pat}", imp.alias);
+        }
+    }
+    pat.to_owned()
+}
+
 fn build_missing_match_arms_skeleton(
+    snapshot: &SemanticQuerySnapshot,
     path: &Path,
     file: FileId,
     text: &str,
     dspan: Span,
+    diag: &Diagnostic,
     missing: &[String],
-) -> Option<VerifiedTextEdit> {
-    let concrete: Vec<&str> = missing
+) -> Option<(Vec<String>, VerifiedTextEdit)> {
+    let concrete: Vec<String> = missing
         .iter()
-        .map(String::as_str)
-        .filter(|m| *m != "_")
+        .filter(|m| m.as_str() != "_")
+        .map(|m| qualify_match_arm_pattern(snapshot, file, diag, m))
         .collect();
     if concrete.is_empty() {
         return None;
@@ -2178,17 +2248,20 @@ fn build_missing_match_arms_skeleton(
         new_text.push(',');
     }
     new_text.push('\n');
-    for pat in concrete {
+    for pat in &concrete {
         new_text.push_str(&format!("{arm_indent}{pat} => /* TODO */,\n"));
     }
     new_text.push_str(base_indent);
-    Some(VerifiedTextEdit {
-        path: path.to_path_buf(),
-        file,
-        span: Span::new(file, insert_at, close_brace),
-        expected_text: expected,
-        new_text,
-    })
+    Some((
+        concrete,
+        VerifiedTextEdit {
+            path: path.to_path_buf(),
+            file,
+            span: Span::new(file, insert_at, close_brace),
+            expected_text: expected,
+            new_text,
+        },
+    ))
 }
 
 fn build_missing_trait_methods_skeleton(
@@ -2197,40 +2270,18 @@ fn build_missing_trait_methods_skeleton(
     file: FileId,
     text: &str,
     dspan: Span,
-    diag: &Diagnostic,
     missing: &[String],
 ) -> Option<VerifiedTextEdit> {
+    let headers = snapshot.instantiated_missing_trait_methods(dspan, missing)?;
+    if headers.is_empty() {
+        return None;
+    }
     let (open_brace, close_brace) = find_matching_closing_brace(text, dspan.start, dspan.end)?;
     let inside = &text[open_brace + 1..close_brace];
     let trimmed = inside.trim_end();
     let base_indent = line_indent_at(text, close_brace);
     let method_indent = format!("{base_indent}    ");
     let body_indent = format!("{method_indent}    ");
-
-    // Extract exact method signatures from `RequiredBy` related spans when available.
-    let mut headers: Vec<String> = Vec::new();
-    for rel in &diag.related {
-        if rel.role != zil_base::DiagnosticRole::RequiredBy {
-            continue;
-        }
-        if let Some(sp) = rel.span
-            && let Some(rsrc) = snapshot.source(sp.file)
-            && let Some(raw) = slice_span_text(&rsrc.text, sp)
-        {
-            let sig = raw.split([';', '{']).next().unwrap_or(raw).trim();
-            if sig.starts_with("fn ") || sig.starts_with("pub fn ") {
-                let normalized = sig.strip_prefix("pub ").unwrap_or(sig);
-                if !normalized.contains("with trust") {
-                    headers.push(normalized.to_owned());
-                }
-            }
-        }
-    }
-    if headers.is_empty() {
-        for name in missing {
-            headers.push(format!("fn {name}(self^)"));
-        }
-    }
 
     let insert_at = open_brace + 1 + trimmed.len();
     let expected = text.get(insert_at..close_brace)?.to_owned();

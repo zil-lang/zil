@@ -13,7 +13,7 @@ use zil_base::Diagnostic;
 use zil_driver::semantic_query::{
     DocumentSymbolKind, InlayHintKind, InlayHintOptions, SymbolKind as SemanticSymbolKind,
 };
-use zil_driver::{CancellationToken, CompileOptions};
+use zil_driver::{CancellationToken, CompileOptions, QuickFixApplicability};
 use zil_ide::{Document, ProjectSnapshot};
 
 #[derive(PartialEq, Debug)]
@@ -94,6 +94,8 @@ pub struct ProjectedCodeAction {
     pub title: String,
     pub kind: &'static str,
     pub is_preferred: bool,
+    pub applicability: QuickFixApplicability,
+    pub diagnostic_code: String,
     pub edits: Vec<ProjectedTextEdit>,
 }
 
@@ -726,11 +728,19 @@ impl Pending {
                     .into_iter()
                     .filter_map(|action| {
                         let edit = build_workspace_edit(client, action.edits)?;
+                        let mut data = json!({
+                            "applicability": action.applicability.as_str(),
+                        });
+                        if !action.diagnostic_code.is_empty() {
+                            data["diagnosticCode"] = json!(action.diagnostic_code);
+                        }
                         Some(json!({
                             "title": action.title,
                             "kind": action.kind,
-                            "isPreferred": action.is_preferred,
+                            "isPreferred": action.is_preferred
+                                && action.applicability == QuickFixApplicability::MachineApplicable,
                             "edit": edit,
+                            "data": data,
                         }))
                     })
                     .collect();

@@ -893,25 +893,43 @@ test('multi-error unsaved workflow combines verified quick fixes, assist skeleto
       'initial multi-error diagnostics'
     )
 
-    // 1. Deterministic verified fix for missing shared borrow `helper.read(v)` -> `v^`
+    // 1. Verified shared borrow fix `helper.read(v)` -> `v^` stays NeedsConfirmation (never promoted)
+    //    AND published diagnostic.data.details carries structured reason/types/suggestions!
+    const diagsRev1 = latestDiags(s, 'main.zil')
+    const borrowDiag = diagsRev1.find(d => d.code === 'E-TYPE-MISMATCH')
+    assert(borrowDiag?.data?.details, `expected structured details in diagnostic.data: ${JSON.stringify(borrowDiag)}`)
+    assert.equal(borrowDiag.data.details.reason, 'missing_shared_borrow')
+    assert.equal(borrowDiag.data.details.expected_type, 'i32^')
+    assert.equal(borrowDiag.data.details.found_type, 'i32')
+    assert(
+      borrowDiag.data.details.suggestions.some(sg => sg.id === 'insert-shared-borrow' && sg.applicability === 'needs_confirmation'),
+      `expected structured suggestion in diagnostic.data.details: ${JSON.stringify(borrowDiag.data.details)}`
+    )
+    const missingFieldDiag = diagsRev1.find(d => d.code === 'E-RECORD-MISSING-FIELD')
+    assert.deepEqual(missingFieldDiag?.data?.details?.missing_items, ['y', 'z'])
+
     const borrowPos = posOf(mainBroken, 'helper.read(v)', 0, 'helper.read('.length)
     const borrowActions = (await s.request('textDocument/codeAction', {
       textDocument: {uri: s.uri('main.zil')},
       range: {start: borrowPos, end: {line: borrowPos.line, character: borrowPos.character + 1}},
-      context: {diagnostics: latestDiags(s, 'main.zil')},
+      context: {diagnostics: diagsRev1},
     })).result
-    const borrowFix = borrowActions.find(a => a.isPreferred && a.title.includes('v^'))
-    assert(borrowFix, `expected preferred v^ quick fix, got ${JSON.stringify(borrowActions)}`)
+    const borrowFix = borrowActions.find(a => !a.isPreferred && a.title.includes('v^'))
+    assert(borrowFix, `expected NeedsConfirmation v^ quick fix, got ${JSON.stringify(borrowActions)}`)
+    assert.equal(borrowFix.kind, 'quickfix')
+    assert.equal(borrowFix.data?.applicability, 'needs_confirmation')
 
-    // 2. AssistSkeleton for missing struct fields `y, z` (not preferred, no fabricated defaults)
+    // 2. AssistSkeleton for missing struct fields `y, z` (not preferred, kind quickfix.assist)
     const pointPos = posOf(mainBroken, 'Point { x: helper.read(v) }')
     const pointActions = (await s.request('textDocument/codeAction', {
       textDocument: {uri: s.uri('main.zil')},
       range: {start: pointPos, end: {line: pointPos.line, character: pointPos.character + 5}},
-      context: {diagnostics: latestDiags(s, 'main.zil')},
+      context: {diagnostics: diagsRev1},
     })).result
     const pointSkel = pointActions.find(a => !a.isPreferred && a.title.includes('Fill missing struct fields'))
     assert(pointSkel, `expected struct skeleton action, got ${JSON.stringify(pointActions)}`)
+    assert.equal(pointSkel.kind, 'quickfix.assist')
+    assert.equal(pointSkel.data?.applicability, 'assist_skeleton')
 
     // Apply borrow fix to the unsaved buffer
     const uri = s.uri('main.zil')
@@ -950,6 +968,9 @@ test('multi-error unsaved workflow combines verified quick fixes, assist skeleto
       ),
       'non-exhaustive match diagnostic'
     )
+    const matchDiag3 = latestDiags(s, 'main.zil').find(d => d.code === 'E-MATCH-NONEXHAUSTIVE')
+    assert.deepEqual(matchDiag3?.data?.details?.missing_items, ['Color.Green', 'Color.Blue'])
+    assert.equal(matchDiag3?.data?.details?.origin, 'root_cause')
 
     const matchActions3 = (await s.request('textDocument/codeAction', {
       textDocument: {uri},
@@ -958,6 +979,8 @@ test('multi-error unsaved workflow combines verified quick fixes, assist skeleto
     })).result
     const matchSkel3 = matchActions3.find(a => !a.isPreferred && a.title.includes('Add missing match arms'))
     assert(matchSkel3, `expected refreshed match skeleton, got ${JSON.stringify(matchActions3)}`)
+    assert.equal(matchSkel3.kind, 'quickfix.assist')
+    assert.equal(matchSkel3.data?.applicability, 'assist_skeleton')
     const skelApplied = applyTextEdits(cur, editsFor(matchSkel3, uri))
     assert(!skelApplied.includes('_ =>'), 'skeleton must never emit `_ =>` catch-all')
     cur = skelApplied.replaceAll('/* TODO */', '2')
@@ -981,5 +1004,149 @@ test('multi-error unsaved workflow combines verified quick fixes, assist skeleto
     assert(hints.some(h => h.label === 'c:' && h.kind === 2), `expected parameter hint c:, got ${JSON.stringify(hints)}`)
     assert(!hints.some(h => h.label === ': Point'), 'redundant type hint on obvious Point literal should be suppressed')
     assert.equal(s.jobs.length, jobsBefore, 'rich queries must trigger zero extra Verify runs')
+  }, ['main.zil'])
+})
+
+test('LSP diagnostic.data.details, codeAction applicability tiers, generic trait skeleton, and independent identical errors', async () => {
+  const helper = 'pub fn ok() -> i32 { return 1; }\n'
+  const traitBroken = [
+    'trait Codec<T> {',
+    '    fn encode(self^, value: T) -> i32;',
+    '    fn decode(self^, raw: i32) -> T;',
+    '}',
+    'struct Num {}',
+    'impl Codec<i32> for Num {}',
+    'pub fn main() -> i32 { return 0; }',
+    '',
+  ].join('\n')
+
+  const bodyErrors = [
+    'fn read(x: i32^) -> i32 { return x.*; }',
+    'enum Fail { Bad }',
+    'fn fallible() -> i32 ! Fail { return 1; }',
+    'fn run_try() -> i32 ! Fail {',
+    '    let v: i32 = fallible();',
+    '    return v;',
+    '}',
+    'pub fn main() -> i32 {',
+    '    let a: i32 = 1;',
+    '    let b: i32 = 2;',
+    '    let x = read(a);',
+    '    let y = read(b);',
+    '    return x + y;',
+    '}',
+    '',
+  ].join('\n')
+
+  const missingImportSrc = [
+    'pub fn main() -> i32 {',
+    '    return helper.ok();',
+    '}',
+    '',
+  ].join('\n')
+
+  const latestDiags = (s, file) => s.published.filter(p => p.file === file).at(-1)?.diagnostics || []
+  const editsFor = (action, targetUri) => {
+    const docEdit = (action.edit?.documentChanges || []).find(dc => dc.textDocument?.uri === targetUri)
+    assert(docEdit, `expected edits for ${targetUri} in ${JSON.stringify(action.edit)}`)
+    return docEdit.edits
+  }
+
+  await withServer(exe, {'helper.zil': helper, 'main.zil': traitBroken}, async s => {
+    const uri = s.uri('main.zil')
+    s.open('main.zil', traitBroken, 1)
+    await verify(s, 1, 'main.zil', 'SafeReject')
+    await s.wait(() => latestDiags(s, 'main.zil').length >= 1, 'trait diagnostic')
+
+    const diags1 = latestDiags(s, 'main.zil')
+    const traitDiag = diags1.find(d => d.data?.details?.reason === 'missing_trait_methods')
+    assert(traitDiag, `expected missing_trait_methods in diagnostic.data.details: ${JSON.stringify(diags1)}`)
+    assert.deepEqual(traitDiag.data.details.missing_items, ['encode', 'decode'])
+    assert.equal(traitDiag.data.details.origin, 'root_cause')
+
+    // 1. Instantiated generic trait skeleton (`assist_skeleton`, `quickfix.assist`, NO unbound `T`)
+    const implPos = posOf(traitBroken, 'impl Codec<i32>')
+    const implActions = (await s.request('textDocument/codeAction', {
+      textDocument: {uri},
+      range: {start: implPos, end: {line: implPos.line, character: implPos.character + 15}},
+      context: {diagnostics: diags1},
+    })).result
+    const implSkel = implActions.find(a => a.title.includes('Implement missing trait methods'))
+    assert(implSkel, `expected generic trait skeleton, got ${JSON.stringify(implActions)}`)
+    assert.equal(implSkel.kind, 'quickfix.assist')
+    assert.equal(implSkel.isPreferred, false)
+    assert.equal(implSkel.data?.applicability, 'assist_skeleton')
+    const traitEdits = editsFor(implSkel, uri)
+    const patchedTrait = applyTextEdits(traitBroken, traitEdits)
+    assert(patchedTrait.includes('fn encode(self^, value: i32) -> i32'), patchedTrait)
+    assert(patchedTrait.includes('fn decode(self^, raw: i32) -> i32'), patchedTrait)
+    assert(
+      traitEdits.every(e => !e.newText.includes('value: T') && !e.newText.includes('-> T')),
+      JSON.stringify(traitEdits)
+    )
+    const filledTrait = patchedTrait
+      .replace('/* TODO */', 'return value;')
+      .replace('/* TODO */', 'return raw;')
+    s.change('main.zil', 2, filledTrait)
+    await verify(s, 2, 'main.zil', 'Success')
+
+    // 2. Body-level `!` propagation & two identical `read(a)` / `read(b)` errors
+    s.change('main.zil', 3, bodyErrors)
+    await verify(s, 3, 'main.zil', 'SafeReject')
+    await s.wait(
+      () => s.published.some(p => p.file === 'main.zil' && p.version === 3 && p.diagnostics.length >= 3),
+      'rev 3 body diagnostics'
+    )
+    const diags3 = latestDiags(s, 'main.zil')
+
+    // `!` propagation stays `needs_confirmation` (NEVER promoted to `machine_applicable`)
+    const tryPos = posOf(bodyErrors, 'fallible();')
+    const tryActions = (await s.request('textDocument/codeAction', {
+      textDocument: {uri},
+      range: {start: tryPos, end: {line: tryPos.line, character: tryPos.character + 10}},
+      context: {diagnostics: diags3},
+    })).result
+    const tryFix = tryActions.find(a => a.title.includes('!'))
+    assert(tryFix, `expected ! propagation action, got ${JSON.stringify(tryActions)}`)
+    assert.equal(tryFix.kind, 'quickfix')
+    assert.equal(tryFix.isPreferred, false)
+    assert.equal(tryFix.data?.applicability, 'needs_confirmation')
+
+    // Two identical `read(a)` and `read(b)` errors BOTH independently return fixes
+    const posA = posOf(bodyErrors, 'read(a)', 0, 5)
+    const actsA = (await s.request('textDocument/codeAction', {
+      textDocument: {uri},
+      range: {start: posA, end: {line: posA.line, character: posA.character + 1}},
+      context: {diagnostics: diags3},
+    })).result
+    assert(
+      actsA.some(a => a.title.includes('a^') && a.data?.applicability === 'needs_confirmation' && !a.isPreferred),
+      `expected independent a^ fix, got ${JSON.stringify(actsA)}`
+    )
+    const posB = posOf(bodyErrors, 'read(b)', 0, 5)
+    const actsB = (await s.request('textDocument/codeAction', {
+      textDocument: {uri},
+      range: {start: posB, end: {line: posB.line, character: posB.character + 1}},
+      context: {diagnostics: diags3},
+    })).result
+    assert(
+      actsB.some(a => a.title.includes('b^') && a.data?.applicability === 'needs_confirmation' && !a.isPreferred),
+      `expected independent b^ fix, got ${JSON.stringify(actsB)}`
+    )
+
+    // 3. Deterministic `machine_applicable` fix (`import helper;`) delivers `isPreferred: true`
+    s.change('main.zil', 4, missingImportSrc)
+    await verify(s, 4, 'main.zil', 'SafeReject')
+    const impPos = posOf(missingImportSrc, 'helper')
+    const impActions = (await s.request('textDocument/codeAction', {
+      textDocument: {uri},
+      range: {start: impPos, end: {line: impPos.line, character: impPos.character + 6}},
+      context: {diagnostics: latestDiags(s, 'main.zil')},
+    })).result
+    const impFix = impActions.find(a => a.title.includes('import helper;'))
+    assert(impFix, `expected import quick fix, got ${JSON.stringify(impActions)}`)
+    assert.equal(impFix.kind, 'quickfix')
+    assert.equal(impFix.isPreferred, true)
+    assert.equal(impFix.data?.applicability, 'machine_applicable')
   }, ['main.zil'])
 })

@@ -877,7 +877,16 @@ fn evaluate_refactor_roots(
             diagnostics,
             only,
         } => {
-            if !crate::protocol::navigation::code_action_kind_allowed("quickfix", only.as_deref()) {
+            if !crate::protocol::navigation::code_action_kind_allowed("quickfix", only.as_deref())
+                && !crate::protocol::navigation::code_action_kind_allowed(
+                    "quickfix.assist",
+                    only.as_deref(),
+                )
+                && !crate::protocol::navigation::code_action_kind_allowed(
+                    "refactor.rewrite",
+                    only.as_deref(),
+                )
+            {
                 return Ok(Some(Hit::CodeActions(Vec::new())));
             }
             let opts = q.options();
@@ -935,6 +944,8 @@ fn evaluate_refactor_roots(
                         kind: plan.kind,
                         is_preferred: plan.is_preferred
                             && plan.applicability == QuickFixApplicability::MachineApplicable,
+                        applicability: plan.applicability,
+                        diagnostic_code: plan.diagnostic_code,
                         edits,
                     });
                 }
