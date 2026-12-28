@@ -2,15 +2,10 @@
 
 use super::*;
 
-pub(super) fn compute_rpo(func: &Function) -> Vec<usize> {
+pub(crate) fn compute_rpo(func: &Function) -> Vec<usize> {
     let mut visited = BTreeSet::new();
     let mut post = Vec::new();
-    pub(super) fn dfs(
-        func: &Function,
-        bi: usize,
-        visited: &mut BTreeSet<usize>,
-        post: &mut Vec<usize>,
-    ) {
+    fn dfs(func: &Function, bi: usize, visited: &mut BTreeSet<usize>, post: &mut Vec<usize>) {
         if bi >= func.body.blocks.len() || !visited.insert(bi) {
             return;
         }
@@ -26,7 +21,7 @@ pub(super) fn compute_rpo(func: &Function) -> Vec<usize> {
     post
 }
 
-pub(super) fn compute_natural_loops(func: &Function) -> BTreeMap<usize, BTreeSet<usize>> {
+pub(crate) fn compute_natural_loops(func: &Function) -> BTreeMap<usize, BTreeSet<usize>> {
     let n = func.body.blocks.len();
     if n == 0 {
         return BTreeMap::new();
@@ -135,11 +130,11 @@ pub(super) fn compute_cancel_unwind_blocks(func: &Function) -> BTreeSet<usize> {
     out
 }
 
-pub(super) fn span_nonempty(s: Span) -> bool {
+pub(crate) fn span_nonempty(s: Span) -> bool {
     s.end > s.start
 }
 
-pub(super) fn span_contains(outer: Span, inner: Span) -> bool {
+pub(crate) fn span_contains(outer: Span, inner: Span) -> bool {
     span_nonempty(outer)
         && span_nonempty(inner)
         && outer.file == inner.file
@@ -151,7 +146,7 @@ pub(super) fn span_overlaps(a: Span, b: Span) -> bool {
     span_nonempty(a) && span_nonempty(b) && a.file == b.file && a.start < b.end && b.start < a.end
 }
 
-pub(super) fn func_has_real_spans(func: &Function) -> bool {
+pub(crate) fn func_has_real_spans(func: &Function) -> bool {
     func.body.blocks.iter().any(|b| {
         span_nonempty(b.terminator_span) || b.instructions.iter().any(|i| span_nonempty(i.span))
     })
@@ -284,7 +279,7 @@ pub(super) fn switch_true_false_targets(
 
 /// Anchors an inline `#assert` / `#proof { assert }` / `#ghost assert` statement directly
 /// onto an exact `(block, before_inst)` Body-IR program point (R3).
-pub(super) fn bind_inline_point(
+pub(crate) fn bind_inline_point(
     func: &Function,
     ir: &IrModule,
     rpo: &[usize],

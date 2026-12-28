@@ -53,14 +53,16 @@ use crate::spec_ir::{
 };
 use crate::verify::{SymEnv, VerifyOptions, peel_adt_id, resolve_ir_function, split_path_segments};
 pub(crate) use cfg_points::{
-    callee_param_is_readonly_shared, callee_param_written_fields, find_closure_ir_fn,
+    bind_inline_point, callee_param_is_readonly_shared, callee_param_written_fields,
+    compute_natural_loops, compute_rpo, find_closure_ir_fn, func_has_real_spans, span_contains,
+    span_nonempty,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use zil_base::Span;
 use zil_check::VerifiedModule;
 use zil_ir::body::{
-    BinOp, Callee, EdgeKind, Effect, FieldIdx, Function, InstructionKind, IntTy, IntrinsicOp,
-    Local, Module as IrModule, Operand, PlaceRoot, Rvalue, Terminator, TyId, TyKind, UnOp,
+    BinOp, Callee, EdgeKind, Effect, FieldIdx, Function, InstructionKind, IntrinsicOp, Local,
+    Module as IrModule, Operand, PlaceRoot, Rvalue, Terminator, TyId, TyKind, UnOp,
 };
 use zil_syntax::ast;
 use zil_syntax::formal::{
@@ -249,6 +251,7 @@ pub(super) struct ImmediateVcResult {
 struct UnifiedExecutor<'a> {
     func: &'a Function,
     ir: &'a IrModule,
+    spec: &'a SpecModule,
     work: &'a FnWorkItem,
     opts: &'a VerifyOptions,
     owner_slice: &'a OwnerDependencySlice,
@@ -309,7 +312,7 @@ impl<'a> UnifiedExecutor<'a> {
     fn walk_cfg(
         &mut self,
         bi: usize,
-        mut st: SymbolicState,
+        mut st: Box<SymbolicState>,
         depth: usize,
         active_loop: Option<&ActiveLoopFrame>,
         mut loop_collector: Option<&mut LoopRunCollector>,
@@ -669,7 +672,7 @@ impl<'a> UnifiedExecutor<'a> {
                     }
                 }
                 if let Some(col) = loop_collector {
-                    col.exit_states.push(exit_st);
+                    col.exit_states.push(*exit_st);
                 }
             }
             return;
@@ -686,7 +689,9 @@ impl<'a> UnifiedExecutor<'a> {
             self.check_anchored_inline_stmts(bi, ii, &mut st);
             match &inst.kind {
                 InstructionKind::Assign { dest, value } => {
-                    self.check_arith_no_trap_inst(bi, ii, dest, value, &st);
+                    if let Some(guard) = self.check_arith_no_trap_inst(bi, ii, dest, value, &st) {
+                        st.facts.push(guard);
+                    }
                     if let Some(dl) = dest.as_local() {
                         if let Rvalue::Unary {
                             op: UnOp::Not,
@@ -718,7 +723,8 @@ impl<'a> UnifiedExecutor<'a> {
                             }
                         }
                     }
-                    st.env.step_assign(dest, value);
+                    st.env.step_assign_with_ir(dest, value, Some(self.ir));
+                    st.facts.extend(std::mem::take(&mut st.env.pending_facts));
                     if matches!(value, Rvalue::Len(_))
                         && let Some(l) = dest.as_local()
                         && let Some(sym) = st.env.local_expr.get(&l)
@@ -728,13 +734,16 @@ impl<'a> UnifiedExecutor<'a> {
                 }
                 InstructionKind::Replace { place, value, old } => {
                     st.env.step_replace(place, value, *old);
+                    st.facts.extend(std::mem::take(&mut st.env.pending_facts));
                 }
                 InstructionKind::Swap { left, right } => {
                     st.env.step_swap(left, right);
+                    st.facts.extend(std::mem::take(&mut st.env.pending_facts));
                 }
                 _ => {}
             }
             if inst.kind.effects().contains(Effect::Suspend) {
+                self.check_stable_yield_pre(&format!("bb{bi}_i{ii}"), &mut st);
                 self.apply_suspend_havoc(&mut st);
             }
         }
@@ -756,6 +765,7 @@ impl<'a> UnifiedExecutor<'a> {
                 target,
                 ..
             } => {
+                self.check_assert_no_trap(bi, cond, *expected, &st);
                 let c = st.env.operand_smt(cond);
                 st.facts
                     .push(if *expected { c } else { format!("(not {c})") });
@@ -872,6 +882,9 @@ impl<'a> UnifiedExecutor<'a> {
                 // 1. Suspension / cancel-edge check!
                 let is_susp = blk.terminator.effects().contains(Effect::Suspend)
                     || self.is_suspend_call(callee);
+                if is_susp {
+                    self.check_stable_yield_pre(&format!("bb{bi}_call"), &mut st);
+                }
                 if is_susp || cancel.is_some() {
                     self.check_cancel_edge(&st, cancel.map(|c| c.index()));
                 }
@@ -1108,18 +1121,84 @@ impl<'a> UnifiedExecutor<'a> {
                                 slot,
                                 format!("(seq.++ {cur_s} (seq.unit {val_s}))"),
                             );
+                            Self::invalidate_slot_caches(&mut st, slot);
+                        }
+                    }
+                    Callee::Intrinsic(IntrinsicOp::VecTruncate) => {
+                        if let (Some(a0), Some(a1)) = (args.first(), args.get(1))
+                            && let Some(slot) = st.env.resolve_vec_slot(a0)
+                            && let Some(cur_s) = st.env.read_vec_slot(slot)
+                        {
+                            let new_len = st.env.operand_smt(a1);
+                            let trunc_s = format!(
+                                "(ite (<= {new_len} 0) (as seq.empty (Seq Int)) (ite (< {new_len} (seq.len {cur_s})) (seq.extract {cur_s} 0 {new_len}) {cur_s}))"
+                            );
+                            st.env.write_vec_slot(slot, trunc_s);
+                            Self::invalidate_slot_caches(&mut st, slot);
+                        }
+                        if let Some(dl) = dest.as_local() {
+                            st.env.fresh_sym_for_local(dl);
+                        }
+                    }
+                    Callee::Intrinsic(IntrinsicOp::VecPop) => {
+                        if let Some(a0) = args.first()
+                            && let Some(slot) = st.env.resolve_vec_slot(a0)
+                        {
+                            match slot {
+                                (r, Some(fi)) => {
+                                    st.env.havoc_field(r, fi);
+                                }
+                                (r, None) => {
+                                    st.env.fresh_sym_for_local(r);
+                                }
+                            }
+                            Self::invalidate_slot_caches(&mut st, slot);
+                        }
+                        if let Some(dl) = dest.as_local() {
+                            st.env.fresh_sym_for_local(dl);
                         }
                     }
                     Callee::Intrinsic(IntrinsicOp::VecBorrow { .. }) => {
-                        if let (Some(a0), Some(a1), Some(dl)) =
-                            (args.first(), args.get(1), dest.as_local())
+                        if let (Some(a0), Some(a1)) = (args.first(), args.get(1))
                             && let Some(ss) = st.env.resolve_vec_slot(a0)
                             && let Some(seq_s) = st.env.read_vec_slot(ss)
                         {
                             let idx_s = st.env.operand_smt(a1);
-                            st.env
-                                .local_expr
-                                .insert(dl, format!("(seq.nth {seq_s} {idx_s})"));
+                            let guard =
+                                format!("(and (<= 0 {idx_s}) (< {idx_s} (seq.len {seq_s})))");
+                            let site_idx = blk.instructions.len();
+                            if self.work.check_no_trap
+                                && !self.failed_trap_sites.contains(&(bi, site_idx))
+                            {
+                                let ob = format!("no_trap::{}::bb{bi}_vec_bounds", self.func.name);
+                                let vc = self.make_vc(ob.clone(), &st, &[], guard.clone(), true);
+                                let (res, origin, goal_key) = self.check_vc_cached(
+                                    &vc,
+                                    format!("bb{bi}::vec_bounds"),
+                                    "no_trap::VecBounds",
+                                    vc.name.clone(),
+                                    st.phase,
+                                );
+                                if !res.is_proved(self.opts.strict) {
+                                    self.failed_trap_sites.insert((bi, site_idx));
+                                }
+                                self.checked_trap_sites.insert((bi, site_idx));
+                                self.immediate_results.push(ImmediateVcResult {
+                                    obligation_key: ob.clone(),
+                                    clause_id: ob,
+                                    phase: "no-trap-arith",
+                                    vc,
+                                    res,
+                                    origin,
+                                    goal_key,
+                                });
+                            }
+                            st.facts.push(guard);
+                            if let Some(dl) = dest.as_local() {
+                                st.env
+                                    .local_expr
+                                    .insert(dl, format!("(seq.nth {seq_s} {idx_s})"));
+                            }
                         }
                     }
                     Callee::Intrinsic(IntrinsicOp::AsyncIsCancelled) => {
@@ -1128,6 +1207,7 @@ impl<'a> UnifiedExecutor<'a> {
                             st.cancel_check_locals.insert(dl);
                         }
                     }
+                    Callee::Intrinsic(op) if st.env.step_cell_intrinsic(*op, args, dest) => {}
                     Callee::Direct(fid) => {
                         // Inline pure helper method/function calls (e.g. `self.is_gen_active(gen)`)!
                         let mut handled = false;
@@ -1154,22 +1234,79 @@ impl<'a> UnifiedExecutor<'a> {
                                     handled = true;
                                 }
                             } else {
-                                let all_args: Vec<String> =
-                                    args.iter().map(|a| st.env.operand_smt(a)).collect();
-                                if let Some(inlined) = inline_pure_fn_with_args_for_width(
-                                    self.ir,
-                                    cf,
-                                    &all_args,
-                                    None,
-                                    self.opts.pointer_width,
-                                    &mut st.env.declared,
-                                ) {
-                                    st.env.local_expr.insert(dl, inlined);
+                                let cur_snap = st.env.clone();
+                                if let Some(inlined) =
+                                    crate::passive_ssa::inline_pure_callee_recursive(
+                                        self.ir,
+                                        cf,
+                                        &cur_snap,
+                                        args,
+                                        self.opts.pointer_width,
+                                        0,
+                                        &mut st.env.declared,
+                                    )
+                                {
+                                    for (gi, (gtag, gsmt)) in inlined.trap_guards.iter().enumerate()
+                                    {
+                                        let site_idx = blk.instructions.len() + 1 + gi;
+                                        if self.work.check_no_trap
+                                            && !self.failed_trap_sites.contains(&(bi, site_idx))
+                                        {
+                                            let ob = format!(
+                                                "no_trap::{}::bb{bi}_callee_{}_{gtag}",
+                                                self.func.name, cf.name
+                                            );
+                                            let vc = self.make_vc(
+                                                ob.clone(),
+                                                &st,
+                                                &[],
+                                                gsmt.clone(),
+                                                true,
+                                            );
+                                            let (res, origin, goal_key) = self.check_vc_cached(
+                                                &vc,
+                                                format!("bb{bi}::callee_{gtag}"),
+                                                format!("no_trap::callee_{gtag}"),
+                                                vc.name.clone(),
+                                                st.phase,
+                                            );
+                                            if !res.is_proved(self.opts.strict) {
+                                                self.failed_trap_sites.insert((bi, site_idx));
+                                            }
+                                            self.checked_trap_sites.insert((bi, site_idx));
+                                            self.immediate_results.push(ImmediateVcResult {
+                                                obligation_key: ob.clone(),
+                                                clause_id: ob,
+                                                phase: "no-trap-arith",
+                                                vc,
+                                                res,
+                                                origin,
+                                                goal_key,
+                                            });
+                                        }
+                                        st.facts.push(gsmt.clone());
+                                    }
+                                    st.env.local_expr.insert(dl, inlined.ret_smt);
                                     handled = true;
+                                } else {
+                                    let all_args: Vec<String> =
+                                        args.iter().map(|a| st.env.operand_smt(a)).collect();
+                                    if let Some(inlined) = inline_pure_fn_with_args_for_width(
+                                        self.ir,
+                                        cf,
+                                        &all_args,
+                                        None,
+                                        self.opts.pointer_width,
+                                        &mut st.env.declared,
+                                    ) {
+                                        st.env.local_expr.insert(dl, inlined);
+                                        handled = true;
+                                    }
                                 }
                             }
                         }
                         if !handled {
+                            self.check_call_no_trap(bi, callee, self.spec, &st);
                             self.havoc_mutable_call_args(callee, args, &mut st);
                             self.havoc_call_dest(dest, &mut st);
                         }
@@ -1177,6 +1314,7 @@ impl<'a> UnifiedExecutor<'a> {
                     _ if (0..self.work.protocols.len())
                         .any(|pi| self.is_guard_cb_call(pi, callee, &st.env)) =>
                     {
+                        self.check_call_no_trap(bi, callee, self.spec, &st);
                         self.havoc_mutable_call_args(callee, args, &mut st);
                         self.havoc_call_dest(dest, &mut st);
                         if let Some(dl) = dest.as_local()
@@ -1187,6 +1325,7 @@ impl<'a> UnifiedExecutor<'a> {
                         }
                     }
                     _ => {
+                        self.check_call_no_trap(bi, callee, self.spec, &st);
                         self.havoc_mutable_call_args(callee, args, &mut st);
                         self.havoc_call_dest(dest, &mut st);
                     }
@@ -1196,7 +1335,10 @@ impl<'a> UnifiedExecutor<'a> {
                 }
                 self.walk_cfg(target.index(), st, depth + 1, active_loop, loop_collector);
             }
-            Terminator::Unreachable | Terminator::Trap(_) => {}
+            Terminator::Trap(_) => {
+                self.check_trap_no_trap(bi, &st);
+            }
+            Terminator::Unreachable => {}
         }
     }
 }
@@ -1272,6 +1414,23 @@ fn record_vc_outcome(
             None,
         );
         ObligationStatus::Unknown
+    } else if crate::passive_ssa::vc_uses_floating_point(vc)
+        && res.conclusion == SatStatus::Unsat
+        && res.error.is_some()
+    {
+        let reason = format!(
+            "symbolic IEEE floating-point proof object for `{}` is not yet supported by strict Alethe checker ({})",
+            vc.name,
+            res.error.as_deref().unwrap_or("unsupported FP proof rule")
+        );
+        ledger.record_obligation(
+            ob.to_owned(),
+            phase,
+            ObligationStatus::Unsupported,
+            reason,
+            None,
+        );
+        ObligationStatus::Unsupported
     } else {
         let reason = res
             .error
@@ -1491,6 +1650,7 @@ pub fn verify_module_unified_spec_with_cache(
         let mut has_no_oom = false;
         let mut has_no_trap = false;
         let mut explicit_stables = Vec::new();
+        let mut domain_footprint_stables = Vec::new();
         let mut ensures_idx = 0usize;
         let mut cancel_idx = 0usize;
 
@@ -1517,7 +1677,14 @@ pub fn verify_module_unified_spec_with_cache(
                 FormalClause::Stable(e) => {
                     work.stable_exprs.push(e.clone());
                     if let Some(p) = formal_expr_path_string(e) {
-                        explicit_stables.push(p);
+                        explicit_stables.push(p.clone());
+                        if !domain_footprint_stables.contains(&p) {
+                            domain_footprint_stables.push(p);
+                        }
+                    } else if let Some(bp) = formal_expr_base_path(e)
+                        && !domain_footprint_stables.contains(&bp)
+                    {
+                        domain_footprint_stables.push(bp);
                     }
                 }
                 FormalClause::GhostLet { name, value } => {
@@ -1548,6 +1715,8 @@ pub fn verify_module_unified_spec_with_cache(
             if !work.explicit_stables.contains(scope) {
                 work.explicit_stables.push(scope.clone());
             }
+        }
+        for scope in &domain_footprint_stables {
             let assumption = StabilityAssumption {
                 function: func.name.clone(),
                 scope: scope.clone(),
@@ -1663,7 +1832,7 @@ pub fn verify_module_unified_spec_with_cache(
         // Runs on EVERY `#spec`-annotated function (returns Ok immediately when `!fp.has_suspend_point`),
         // so suspending ordinary `#spec` functions ALSO require `stable` for host-written cross-suspend reads!
         {
-            let fp = extract_domain_read_footprint(func, ir, explicit_stables);
+            let fp = extract_domain_read_footprint(func, ir, domain_footprint_stables);
             if let Err(err) = check_domain_stability_with_type_aliases(
                 func,
                 ir,
@@ -2014,14 +2183,8 @@ pub fn verify_module_unified_spec_with_cache(
                         continue;
                     }
                     if steps.iter().all(|s| matches!(s, ProofStep::Consume(_))) {
-                        ledger.resolve_preregistered(
-                            &ob,
-                            "unsafe-drop",
-                            ObligationStatus::ProvedKernel,
-                            format!(
-                                "linear ghost `consume` proof step in `{fn_name}` checked by drop-settlement"
-                            ),
-                        );
+                        // Leave `consume`-only `#proof` steps for Body-IR linear-drop settlement in
+                        // `unsafe_drop.rs` — NEVER award unconditional `ProvedKernel` here!
                         continue;
                     }
                     let mut asserts = Vec::new();
@@ -2035,22 +2198,22 @@ pub fn verify_module_unified_spec_with_cache(
                         }
                     }
                     if asserts.is_empty() {
-                        if has_unsupported {
-                            ledger.record_obligation(
-                                ob,
-                                "inline-stmt",
-                                ObligationStatus::Unsupported,
-                                format!("inline `#proof` block in `{fn_name}` contains unsupported tactic steps"),
-                                None,
-                            );
+                        let reason = if has_unsupported {
+                            format!(
+                                "inline `#proof` block in `{fn_name}` contains unsupported tactic steps"
+                            )
                         } else {
-                            ledger.resolve_preregistered(
-                                &ob,
-                                "inline-stmt",
-                                ObligationStatus::ProvedKernel,
-                                format!("trivial inline `#proof` step in `{fn_name}`"),
-                            );
-                        }
+                            format!(
+                                "inline `#proof` block in `{fn_name}` contains no verifiable `assert`/`have` goal (bare `refl`/`smt` cannot award `ProvedKernel`)"
+                            )
+                        };
+                        ledger.record_obligation(
+                            ob,
+                            "inline-stmt",
+                            ObligationStatus::Unsupported,
+                            reason,
+                            None,
+                        );
                         continue;
                     }
                     (ob, "inline-stmt", true)
@@ -2152,6 +2315,7 @@ pub fn verify_module_unified_spec_with_cache(
     }
 
     // 4. Execute THE ONE unified `UnifiedExecutor` independently PER ISOLATED WORK ITEM!
+    let mut closed_host_stable_inputs: Vec<crate::protocol::ClosedHostStableInput> = Vec::new();
     for (fi, work) in &work_items {
         if opts
             .cancellation
@@ -2456,21 +2620,8 @@ pub fn verify_module_unified_spec_with_cache(
                             let mut hyps = init_st.env.type_domain_hyps();
                             hyps.extend(init_st.facts.iter().cloned());
                             let decls = init_st.env.declarations();
-                            let uses_quant = dom_smt.contains("(forall ")
-                                || dom_smt.contains("(exists ")
-                                || hyps
-                                    .iter()
-                                    .any(|h| h.contains("(forall ") || h.contains("(exists "));
-                            let uses_seq = dom_smt.contains("seq.")
-                                || hyps.iter().any(|h| h.contains("seq."))
-                                || decls.iter().any(|d| d.contains("(Seq Int)"));
-                            let dom_logic = if uses_quant {
-                                "ALL"
-                            } else if uses_seq {
-                                "QF_SLIA"
-                            } else {
-                                "QF_LIA"
-                            };
+                            let dom_logic =
+                                crate::passive_ssa::select_smt_logic(&decls, &hyps, &dom_smt);
                             let dom_vc = SmtVc {
                                 name: format!(
                                     "{}::requires_{req_idx}_domain",
@@ -2553,11 +2704,14 @@ pub fn verify_module_unified_spec_with_cache(
             continue;
         }
 
-        // Bind & type-check EVERY full `stable O` expression at entry state and verify `D(O)`!
+        // Bind & type-check EVERY full `stable O` expression at entry state!
         // Accepts valid ADT type-level scopes `TypeName.field` where `TypeName` is a declared
         // ADT in `ir.tys` with field `field`; rejects unresolved or ill-typed `stable missing[0]`
         // or `stable other.items` fail-closed!
+        // For suspending functions, `D(O, s)` is checked at EVERY reachable suspension point `s`
+        // (Step 1 in `passive_ssa` / `walk_cfg`) rather than prematurely at entry before initialization.
         if !work.stable_exprs.is_empty() && !work.uses_unsafe_or_ffi {
+            let fn_may_suspend = may_suspend_fns.contains(fi);
             let mut stable_err: Option<String> = None;
             for (sidx, sexpr) in work.stable_exprs.iter().enumerate() {
                 if let FormalExpr::Field { base, name: fname } = sexpr
@@ -2592,61 +2746,53 @@ pub fn verify_module_unified_spec_with_cache(
                 };
                 match ctx.lower_to_logic(sexpr) {
                     Ok(logic_stable) => {
-                        let dom = crate::domain::domain_of_definition(
-                            &logic_stable,
-                            &crate::domain::DomainEnv::default(),
-                        );
-                        if !crate::domain::is_trivially_true(&dom) {
-                            let dom_smt = dom.emit_smt_for_width(pw);
-                            let mut hyps = init_st.env.type_domain_hyps();
-                            hyps.extend(init_st.facts.iter().cloned());
-                            let decls = init_st.env.declarations();
-                            let uses_quant = dom_smt.contains("(forall ")
-                                || dom_smt.contains("(exists ")
-                                || hyps
-                                    .iter()
-                                    .any(|h| h.contains("(forall ") || h.contains("(exists "));
-                            let uses_seq = dom_smt.contains("seq.")
-                                || hyps.iter().any(|h| h.contains("seq."))
-                                || decls.iter().any(|d| d.contains("(Seq Int)"));
-                            let dom_logic = if uses_quant {
-                                "ALL"
-                            } else if uses_seq {
-                                "QF_SLIA"
-                            } else {
-                                "QF_LIA"
-                            };
-                            let dom_vc = SmtVc {
-                                name: format!("{}::stable_{sidx}_domain", owner_slice.owner_def),
-                                logic: dom_logic.to_owned(),
-                                declarations: decls,
-                                hypotheses: hyps,
-                                conclusion: dom_smt,
-                                allow_vacuous: false,
-                            };
-                            let dom_goal = ProofGoalKey {
-                                owner_def: owner_slice.owner_def.clone(),
-                                program_point: format!("stable_{sidx}"),
-                                obligation_kind: "stable_domain".to_owned(),
-                                path_id: "entry".to_owned(),
-                                exit_phase: "entry".to_owned(),
-                            };
-                            let (dom_res, _) = check_vc_with_cache(
-                                &dom_vc,
-                                &dom_goal,
-                                owner_slice.dependency_slice_fp,
-                                pw,
-                                opts.solver,
-                                opts.strict,
-                                cache,
-                                Some(reuse_stats),
+                        if !fn_may_suspend {
+                            let dom = crate::domain::domain_of_definition(
+                                &logic_stable,
+                                &crate::domain::DomainEnv::default(),
                             );
-                            if !dom_res.is_proved(opts.strict) {
-                                stable_err = Some(format!(
-                                    "domain of definition `D(stable)` not proved for `stable` #{sidx} in `{}`",
-                                    func.name
-                                ));
-                                break;
+                            if !crate::domain::is_trivially_true(&dom) {
+                                let dom_smt = dom.emit_smt_for_width(pw);
+                                let mut hyps = init_st.env.type_domain_hyps();
+                                hyps.extend(init_st.facts.iter().cloned());
+                                let decls = init_st.env.declarations();
+                                let dom_logic =
+                                    crate::passive_ssa::select_smt_logic(&decls, &hyps, &dom_smt);
+                                let dom_vc = SmtVc {
+                                    name: format!(
+                                        "{}::stable_{sidx}_domain",
+                                        owner_slice.owner_def
+                                    ),
+                                    logic: dom_logic.to_owned(),
+                                    declarations: decls,
+                                    hypotheses: hyps,
+                                    conclusion: dom_smt,
+                                    allow_vacuous: false,
+                                };
+                                let dom_goal = ProofGoalKey {
+                                    owner_def: owner_slice.owner_def.clone(),
+                                    program_point: format!("stable_{sidx}"),
+                                    obligation_kind: "stable_domain".to_owned(),
+                                    path_id: "entry".to_owned(),
+                                    exit_phase: "entry".to_owned(),
+                                };
+                                let (dom_res, _) = check_vc_with_cache(
+                                    &dom_vc,
+                                    &dom_goal,
+                                    owner_slice.dependency_slice_fp,
+                                    pw,
+                                    opts.solver,
+                                    opts.strict,
+                                    cache,
+                                    Some(reuse_stats),
+                                );
+                                if !dom_res.is_proved(opts.strict) {
+                                    stable_err = Some(format!(
+                                        "domain of definition `D(stable)` not proved for `stable` #{sidx} in `{}`",
+                                        func.name
+                                    ));
+                                    break;
+                                }
                             }
                         }
                     }
@@ -2679,18 +2825,7 @@ pub fn verify_module_unified_spec_with_cache(
             let mut req_hyps = init_st.env.type_domain_hyps();
             req_hyps.extend(init_st.facts.iter().cloned());
             let req_decls = init_st.env.declarations();
-            let uses_quant = req_hyps
-                .iter()
-                .any(|h| h.contains("(forall ") || h.contains("(exists "));
-            let uses_seq = req_hyps.iter().any(|h| h.contains("seq."))
-                || req_decls.iter().any(|d| d.contains("(Seq Int)"));
-            let req_logic = if uses_quant {
-                "ALL"
-            } else if uses_seq {
-                "QF_SLIA"
-            } else {
-                "QF_LIA"
-            };
+            let req_logic = crate::passive_ssa::select_smt_logic(&req_decls, &req_hyps, "true");
             let req_vc = SmtVc {
                 name: format!("{}::requires_sat", owner_slice.owner_def),
                 logic: req_logic.to_owned(),
@@ -2733,51 +2868,161 @@ pub fn verify_module_unified_spec_with_cache(
             }
         }
 
-        let max_depth = if opts.level == VerificationLevel::Bounded {
-            opts.bounded_steps.clamp(12, 48)
+        let use_passive_ssa = natural_loops.is_empty()
+            && work.protocols.is_empty()
+            && work.ensures_cancel.is_empty()
+            && !work.uses_unsafe_or_ffi
+            && work.model_bindings.is_empty()
+            && loop_invariants.is_empty();
+
+        let (
+            emitted_vcs,
+            immediate_results,
+            exec_failed_expr_obs,
+            exec_unsupported_obs,
+            exec_truncated,
+            exec_visited_inline_obs,
+            exec_checked_trap_sites,
+            exec_failed_trap_sites,
+        ) = if use_passive_ssa {
+            let passive_points: BTreeMap<
+                (usize, usize),
+                Vec<crate::passive_ssa::PassiveInlineCheck>,
+            > = point_checks
+                .iter()
+                .map(|(&pt, list)| {
+                    (
+                        pt,
+                        list.iter()
+                            .map(|c| crate::passive_ssa::PassiveInlineCheck {
+                                obligation: c.obligation.clone(),
+                                expr: c.expr.clone(),
+                                phase_tag: c.phase_tag,
+                            })
+                            .collect(),
+                    )
+                })
+                .collect();
+            let p_input = crate::passive_ssa::PassiveSsaInput {
+                func,
+                ir,
+                spec,
+                entry_env: &entry_env,
+                entry_facts: &init_st.facts,
+                ensures: &work.ensures,
+                stable_exprs: &work.stable_exprs,
+                explicit_stables: &work.explicit_stables,
+                point_checks: &passive_points,
+                check_no_trap: work.check_no_trap,
+                may_suspend_fns: &may_suspend_fns,
+                pointer_width: pw,
+                level_phase: opts.level.as_str(),
+            };
+            let p_out = crate::passive_ssa::execute_passive_ssa(&p_input);
+            let mut p_emitted = Vec::new();
+            let mut p_immediate = Vec::new();
+            let mut p_failed_traps = BTreeSet::new();
+            for (vi, pvc) in p_out.vcs.into_iter().enumerate() {
+                let goal_key = ProofGoalKey {
+                    owner_def: owner_slice.owner_def.clone(),
+                    program_point: pvc.program_point,
+                    obligation_kind: pvc.clause_id.clone(),
+                    path_id: format!("pssa_{vi}"),
+                    exit_phase: "body".to_owned(),
+                };
+                if pvc.is_no_trap {
+                    let (res, origin) = check_vc_with_cache(
+                        &pvc.vc,
+                        &goal_key,
+                        owner_slice.dependency_slice_fp,
+                        pw,
+                        opts.solver,
+                        opts.strict,
+                        cache,
+                        Some(reuse_stats),
+                    );
+                    if !res.is_proved(opts.strict) {
+                        p_failed_traps.insert(pvc.trap_site.unwrap_or((usize::MAX, vi)));
+                    }
+                    p_immediate.push(ImmediateVcResult {
+                        obligation_key: pvc.obligation_key,
+                        clause_id: pvc.clause_id,
+                        phase: pvc.phase,
+                        vc: pvc.vc,
+                        res,
+                        origin,
+                        goal_key,
+                    });
+                } else {
+                    p_emitted.push(EmittedVc {
+                        obligation_key: pvc.obligation_key,
+                        clause_id: pvc.clause_id,
+                        phase: pvc.phase,
+                        vc: pvc.vc,
+                        goal_key,
+                        sub_clauses: Vec::new(),
+                    });
+                }
+            }
+            (
+                p_emitted,
+                p_immediate,
+                p_out.failed_expr_obs,
+                p_out.unsupported_obs,
+                false,
+                p_out.visited_inline_obs,
+                p_out.checked_trap_sites,
+                p_failed_traps,
+            )
         } else {
-            func.body.blocks.len().saturating_mul(4).max(128)
-        };
-        let mut exec = UnifiedExecutor {
-            func,
-            ir,
-            work,
-            opts,
-            owner_slice: &owner_slice,
-            cache,
-            reuse_stats,
-            entry_env,
-            param_names,
-            may_suspend_fns: may_suspend_fns.clone(),
-            natural_loops,
-            cancel_unwind_blocks,
-            has_real_spans,
-            point_checks,
-            loop_invariants,
-            visited_inline_obs: BTreeSet::new(),
-            emitted_vcs: Vec::new(),
-            immediate_results: Vec::new(),
-            checked_trap_sites: BTreeSet::new(),
-            failed_trap_sites: BTreeSet::new(),
-            unsupported_obs: BTreeMap::new(),
-            failed_expr_obs: BTreeMap::new(),
-            vc_counter: 0,
-            truncated: false,
-            max_depth,
-            max_vcs: 768,
-        };
+            let max_depth = if opts.level == VerificationLevel::Bounded {
+                opts.bounded_steps.clamp(12, 48)
+            } else {
+                func.body.blocks.len().saturating_mul(4).max(128)
+            };
+            let mut exec = UnifiedExecutor {
+                func,
+                ir,
+                spec,
+                work,
+                opts,
+                owner_slice: &owner_slice,
+                cache,
+                reuse_stats,
+                entry_env,
+                param_names,
+                may_suspend_fns: may_suspend_fns.clone(),
+                natural_loops,
+                cancel_unwind_blocks,
+                has_real_spans,
+                point_checks,
+                loop_invariants,
+                visited_inline_obs: BTreeSet::new(),
+                emitted_vcs: Vec::new(),
+                immediate_results: Vec::new(),
+                checked_trap_sites: BTreeSet::new(),
+                failed_trap_sites: BTreeSet::new(),
+                unsupported_obs: BTreeMap::new(),
+                failed_expr_obs: BTreeMap::new(),
+                vc_counter: 0,
+                truncated: false,
+                max_depth,
+                max_vcs: 768,
+            };
 
-        exec.walk_cfg(0, init_st, 0, None, None);
+            exec.walk_cfg(0, Box::new(init_st), 0, None, None);
 
-        let emitted_vcs = std::mem::take(&mut exec.emitted_vcs);
-        let immediate_results = std::mem::take(&mut exec.immediate_results);
-        let exec_failed_expr_obs = std::mem::take(&mut exec.failed_expr_obs);
-        let exec_unsupported_obs = std::mem::take(&mut exec.unsupported_obs);
-        let exec_truncated = exec.truncated;
-        let exec_visited_inline_obs = std::mem::take(&mut exec.visited_inline_obs);
-        let exec_checked_trap_sites = std::mem::take(&mut exec.checked_trap_sites);
-        let exec_failed_trap_sites = std::mem::take(&mut exec.failed_trap_sites);
-        drop(exec);
+            (
+                std::mem::take(&mut exec.emitted_vcs),
+                std::mem::take(&mut exec.immediate_results),
+                std::mem::take(&mut exec.failed_expr_obs),
+                std::mem::take(&mut exec.unsupported_obs),
+                exec.truncated,
+                std::mem::take(&mut exec.visited_inline_obs),
+                std::mem::take(&mut exec.checked_trap_sites),
+                std::mem::take(&mut exec.failed_trap_sites),
+            )
+        };
 
         // 5. Discharge all emitted & immediate VCs and update `TrustLedger` per obligation!
         let mut ob_vc_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -3229,6 +3474,100 @@ pub fn verify_module_unified_spec_with_cache(
                 }
                 for pb in &work.protocols {
                     ledger.mark_obligation_assumption(&pb.sat_obligation, tag.clone());
+                }
+            }
+        }
+
+        // Collect `stable O` obligations for closed-host Step 2 & mutual-induction SCC checks.
+        for (sidx, sexpr) in work.stable_exprs.iter().enumerate() {
+            let yp_prefix = format!("stable_yield_pre::{}::s{sidx}_", func.name);
+            let yield_pre_failed = ob_worst_status
+                .iter()
+                .any(|(k, &st)| k.starts_with(&yp_prefix) && st == ObligationStatus::Failed);
+            let scope_label = formal_expr_path_string(sexpr)
+                .or_else(|| formal_expr_base_path(sexpr))
+                .unwrap_or_else(|| format!("stable_{sidx}"));
+            closed_host_stable_inputs.push(crate::protocol::ClosedHostStableInput {
+                fn_idx: *fi,
+                block_id: work.block_id.unwrap_or(0),
+                stable_idx: sidx,
+                expr: sexpr.clone(),
+                scope_label,
+                requires: work.requires.clone(),
+                yield_pre_failed,
+            });
+        }
+    }
+
+    // 6. Closed-Host `stable O` Yield-Boundary Preservation & Tarjan Mutual-Induction SCC!
+    if !closed_host_stable_inputs.is_empty() && !ledger.cancelled {
+        let ch_report = crate::protocol::verify_closed_host_stables(
+            ir,
+            &closed_host_stable_inputs,
+            &may_suspend_fns,
+            opts.solver,
+            opts.strict,
+            pw,
+        );
+        for (fn_idx, block_id, sidx, scope_label, reason) in &ch_report.failed_stables {
+            let fn_name = &ir.functions[*fn_idx].name;
+            let ob = format!("stable_closed::{fn_name}::b{block_id}_s{sidx}");
+            ledger.record_obligation_with_block(
+                ob.clone(),
+                "domain-stability",
+                ObligationStatus::Failed,
+                reason.clone(),
+                None,
+                Some(*block_id),
+            );
+            ledger.failures.push(FailureRecord {
+                obligation: ob.clone(),
+                owner: Some(fn_name.clone()),
+                clause: Some(format!("stable::{fn_name}::{scope_label}")),
+                path_id: Some("closed_host_scc".to_owned()),
+                phase: "domain-stability".to_owned(),
+                kind: FailureKind::ContractViolation,
+                reason: reason.clone(),
+                counterexample: None,
+            });
+        }
+        // Only strip `StabilityAssumption` for `(fn_idx, scope)` if EVERY closed-host instance
+        // of that `(fn_idx, scope)` proved cleanly (never strip if any failed!).
+        let failed_keys: BTreeSet<(usize, usize, usize)> = ch_report
+            .failed_stables
+            .iter()
+            .map(|(f, b, s, _, _)| (*f, *b, *s))
+            .collect();
+        for inp in &closed_host_stable_inputs {
+            let key = (inp.fn_idx, inp.block_id, inp.stable_idx);
+            if ch_report.proved_stables.contains(&key) && !failed_keys.contains(&key) {
+                let fn_name = &ir.functions[inp.fn_idx].name;
+                let ob = format!(
+                    "stable_closed::{fn_name}::b{}_s{}",
+                    inp.block_id, inp.stable_idx
+                );
+                let st = if opts.strict {
+                    ObligationStatus::ProvedAlethe
+                } else {
+                    ObligationStatus::ProvedSmtTrusted
+                };
+                ledger.record_obligation_with_block(
+                    ob,
+                    "domain-stability",
+                    st,
+                    format!(
+                        "closed-host yield-boundary preservation verified for `stable {}` in `{fn_name}`",
+                        inp.scope_label
+                    ),
+                    None,
+                    Some(inp.block_id),
+                );
+                ledger
+                    .stability_assumptions
+                    .retain(|a| !(a.function == *fn_name && a.scope == inp.scope_label));
+                let tag = format!("stability_assumption::{fn_name}::{}", inp.scope_label);
+                for o in &mut ledger.obligations {
+                    o.used_assumptions.remove(&tag);
                 }
             }
         }

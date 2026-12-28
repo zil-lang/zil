@@ -88,16 +88,19 @@ pub fn classify_function(func: &Function, tys: &TyTable) -> FnSemanticProfile {
                         uses_unsafe_or_ffi = true;
                     }
                     if let Rvalue::Binary { op, .. } = rvalue {
-                        let is_int = func
-                            .body
-                            .locals
-                            .get(dest.root_local_index().unwrap_or(usize::MAX))
-                            .and_then(|l| tys.get(l.ty))
+                        let is_int = resolve_place_ty(func, dest, tys)
+                            .and_then(|ty| tys.get(ty))
                             .is_some_and(|tk| matches!(tk, TyKind::Int(_)));
                         if is_int
                             && matches!(
                                 op,
-                                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+                                BinOp::Add
+                                    | BinOp::Sub
+                                    | BinOp::Mul
+                                    | BinOp::Div
+                                    | BinOp::Rem
+                                    | BinOp::Shl
+                                    | BinOp::Shr
                             )
                         {
                             arith_trap_sites.push(ArithTrapSite {
@@ -135,6 +138,17 @@ pub fn classify_function(func: &Function, tys: &TyTable) -> FnSemanticProfile {
                         has_alloc = true;
                         has_oom_trap = true;
                         has_heap_op = true;
+                    }
+                    IntrinsicOp::CellSet
+                    | IntrinsicOp::CellReplace
+                    | IntrinsicOp::SyncStore
+                    | IntrinsicOp::SyncStoreOrdered(_)
+                    | IntrinsicOp::SyncFetchAdd
+                    | IntrinsicOp::SyncFetchAddOrdered(_)
+                    | IntrinsicOp::SyncExchangeOrdered(_)
+                    | IntrinsicOp::SyncCompareExchange
+                    | IntrinsicOp::SyncCompareExchangeOrdered { .. } => {
+                        has_external_write = true;
                     }
                     IntrinsicOp::YieldNow
                     | IntrinsicOp::GoSpawn
@@ -182,6 +196,56 @@ pub fn classify_function(func: &Function, tys: &TyTable) -> FnSemanticProfile {
         uses_unsafe_or_ffi,
         is_async_suspending,
     }
+}
+
+fn resolve_place_ty(
+    func: &Function,
+    place: &zil_ir::body::Place,
+    tys: &TyTable,
+) -> Option<zil_ir::body::TyId> {
+    let mut ty = func.body.locals.get(place.root_local_index()?)?.ty;
+    for proj in &place.projections {
+        match proj {
+            zil_ir::body::Projection::Deref => match tys.get(ty)? {
+                TyKind::Ref { pointee, .. }
+                | TyKind::ScopePtr { pointee, .. }
+                | TyKind::RawPtr { pointee, .. } => ty = *pointee,
+                _ => return None,
+            },
+            zil_ir::body::Projection::Field(fr) => {
+                // Peel implicit pointer/ref if present before field projection.
+                while let Some(
+                    TyKind::Ref { pointee, .. }
+                    | TyKind::ScopePtr { pointee, .. }
+                    | TyKind::RawPtr { pointee, .. },
+                ) = tys.get(ty)
+                {
+                    ty = *pointee;
+                }
+                let adt = tys.adt(fr.adt);
+                let variant = adt.variants.get(fr.variant.0 as usize)?;
+                ty = variant.fields.get(fr.field.0 as usize)?.ty;
+            }
+            zil_ir::body::Projection::Index(_) | zil_ir::body::Projection::ConstIndex(_) => {
+                while let Some(
+                    TyKind::Ref { pointee, .. }
+                    | TyKind::ScopePtr { pointee, .. }
+                    | TyKind::RawPtr { pointee, .. },
+                ) = tys.get(ty)
+                {
+                    ty = *pointee;
+                }
+                match tys.get(ty)? {
+                    TyKind::Array { element, .. }
+                    | TyKind::Slice(element)
+                    | TyKind::Opaque(zil_ir::body::OpaqueTy::Vec { element }) => ty = *element,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(ty)
 }
 
 trait PlaceLocalExt {

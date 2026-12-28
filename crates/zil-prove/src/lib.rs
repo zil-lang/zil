@@ -19,6 +19,7 @@ pub mod expr;
 pub mod kernel;
 pub mod lean_comparator;
 pub mod ledger;
+pub mod passive_ssa;
 pub mod protocol;
 pub mod release;
 pub mod reuse;
