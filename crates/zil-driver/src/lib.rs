@@ -4050,7 +4050,8 @@ pub(crate) fn classify_solve_errors(
                 Phase::Analyze,
                 format!("safety solver exhausted analysis step budget in {function:?}"),
                 None,
-            ),
+            )
+            .with_note("increase the analysis budget via `--work-profile` or split the function into smaller helpers"),
         );
     }
     (
@@ -4085,7 +4086,8 @@ pub(crate) fn classify_check_error(error: &zil_check::CheckError) -> (ResultCate
                     error.function
                 ),
                 None,
-            ),
+            )
+            .with_note("increase the verification budget via `--work-profile` or simplify the function control flow"),
         ),
         _ => (
             ResultCategory::SafeReject,

@@ -8317,7 +8317,7 @@ fn ty_contains_error(types: &Types, ty: Ty) -> bool {
     matches!(types.data(r), TyData::Error)
 }
 
-fn format_ty(
+pub(crate) fn format_ty(
     items: &Items<'_>,
     types: &Types,
     ty: Ty,

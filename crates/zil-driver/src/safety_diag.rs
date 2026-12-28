@@ -37,11 +37,7 @@ pub(crate) fn format_solve_errors(
     {
         return (
             ResultCategory::ResourceLimit,
-            vec![Diagnostic::limit(
-                Phase::Analyze,
-                format!("safety solver exhausted analysis step budget in {function:?}"),
-                None,
-            )],
+            vec![format_resource_limit(*function, module, source_map)],
         );
     }
 
@@ -53,11 +49,9 @@ pub(crate) fn format_solve_errors(
                 function,
                 violation,
             } => format_violation(*function, violation, module, source_map),
-            SolveError::ResourceLimit { function } => Diagnostic::limit(
-                Phase::Analyze,
-                format!("safety solver exhausted analysis step budget in {function:?}"),
-                None,
-            ),
+            SolveError::ResourceLimit { function } => {
+                format_resource_limit(*function, module, source_map)
+            }
         };
         if !out.contains(&diag) {
             out.push(diag);
@@ -74,6 +68,22 @@ pub(crate) fn format_solve_errors(
     (ResultCategory::SafeReject, out)
 }
 
+fn format_resource_limit(function: FnId, module: &Module, source_map: &SourceMap) -> Diagnostic {
+    let fn_name = module
+        .functions
+        .get(function.index())
+        .map(|f| f.name.as_str())
+        .unwrap_or("<unknown-function>");
+    let fmap = source_map.functions.iter().find(|m| m.function == function);
+    let span = fmap.and_then(|m| m.spans.first().map(|(_, s)| *s));
+    Diagnostic::limit(
+        Phase::Analyze,
+        format!("safety solver exhausted analysis step budget in `{fn_name}` ({function:?})"),
+        span,
+    )
+    .with_note("increase the analysis budget via `--work-profile` or split the function into smaller helpers")
+}
+
 pub(crate) fn format_violation(
     function: FnId,
     violation: &Violation,
@@ -87,7 +97,9 @@ pub(crate) fn format_violation(
     let fmap = source_map.functions.iter().find(|m| m.function == function);
     let primary_span = fmap.and_then(|m| lookup_span(m, violation.at));
     let primary_ir = ir_location(function, violation.at);
+    let fn_entry_span = fmap.and_then(|m| m.spans.first().map(|(_, s)| *s));
 
+    let mut extra_notes: Vec<String> = Vec::new();
     let (rule, message, mut related, origin_note) = match &violation.kind {
         ViolationKind::LoanConflict { place, loan } => {
             let place_str = format_place(place, func.map(|f| &f.body), &module.tys);
@@ -102,18 +114,28 @@ pub(crate) fn format_violation(
                 ir: Some(ir_location(function, *loan)),
                 message: loan_desc,
             });
-            if let Some(f) = func
-                && let Some(holder) = borrow_holder_local(&f.body, *loan)
-                && let Some(later_loc) = find_later_use_of_local(&f.body, violation.at, holder)
-            {
-                let later_span = fmap.and_then(|m| lookup_span(m, later_loc));
-                let holder_name = format_local(holder, &f.body);
-                rels.push(DiagnosticRelatedLocation {
-                    role: DiagnosticRole::LaterUse,
-                    span: later_span,
-                    ir: Some(ir_location(function, later_loc)),
-                    message: format!("borrow `{holder_name}` later used here"),
-                });
+            if let Some(f) = func {
+                if let Some(susp_loc) = find_suspension_between(&f.body, *loan, violation.at) {
+                    let susp_span = fmap.and_then(|m| lookup_span(m, susp_loc));
+                    rels.push(DiagnosticRelatedLocation {
+                        role: DiagnosticRole::SuspensionPoint,
+                        span: susp_span,
+                        ir: Some(ir_location(function, susp_loc)),
+                        message: "borrow crosses async suspension point here".to_string(),
+                    });
+                }
+                if let Some(holder) = borrow_holder_local(&f.body, *loan)
+                    && let Some(later_loc) = find_later_use_of_local(&f.body, violation.at, holder)
+                {
+                    let later_span = fmap.and_then(|m| lookup_span(m, later_loc));
+                    let holder_name = format_local(holder, &f.body);
+                    rels.push(DiagnosticRelatedLocation {
+                        role: DiagnosticRole::LaterUse,
+                        span: later_span,
+                        ir: Some(ir_location(function, later_loc)),
+                        message: format!("borrow `{holder_name}` later used here"),
+                    });
+                }
             }
             (
                 "borrow-conflict",
@@ -256,44 +278,114 @@ pub(crate) fn format_violation(
                 Some(format!("origin: loan=bb{}", loan.block.0)),
             )
         }
-        ViolationKind::RegionEscape { region } => (
-            "region-escape",
-            format!(
-                "region escape (RegionEscape) in `{fn_name}`: borrow from region #{region} flows into a disallowed return type"
-            ),
-            Vec::new(),
-            Some(format!("origin: region=#{region}")),
-        ),
+        ViolationKind::RegionEscape { region } => {
+            let mut rels = Vec::new();
+            if let Some(sp) = fn_entry_span {
+                rels.push(DiagnosticRelatedLocation {
+                    role: DiagnosticRole::Contract,
+                    span: Some(sp),
+                    ir: None,
+                    message: format!(
+                        "return region contract of `{fn_name}` rejects region #{region}"
+                    ),
+                });
+            }
+            extra_notes.push(
+                "return an owned value or tie the borrowed region explicitly in the function signature"
+                    .to_string(),
+            );
+            (
+                "region-escape",
+                format!(
+                    "region escape (RegionEscape) in `{fn_name}`: borrow from region #{region} flows into a disallowed return type"
+                ),
+                rels,
+                Some(format!("origin: region=#{region}")),
+            )
+        }
         ViolationKind::LeakedObligation { place } => {
             let place_str = format_place(place, func.map(|f| &f.body), &module.tys);
+            let mut rels = Vec::new();
+            if let Some(f) = func
+                && let Some(init_loc) = find_first_init(&f.body, place)
+            {
+                rels.push(DiagnosticRelatedLocation {
+                    role: DiagnosticRole::DefinedHere,
+                    span: fmap.and_then(|m| lookup_span(m, init_loc)),
+                    ir: Some(ir_location(function, init_loc)),
+                    message: format!("resource obligation for `{place_str}` acquired here"),
+                });
+            }
+            extra_notes.push(
+                "linear or owning resources must be consumed, returned, or explicitly disposed before exit"
+                    .to_string(),
+            );
             (
                 "leaked-obligation",
                 format!(
                     "leaked resource obligation (LeakedObligation) in `{fn_name}`: `{place_str}` must be consumed or dropped before exit"
                 ),
-                Vec::new(),
+                rels,
                 Some(format!("origin: place=`{place_str}`")),
             )
         }
         ViolationKind::OverwriteLive { place } => {
             let place_str = format_place(place, func.map(|f| &f.body), &module.tys);
+            let mut rels = Vec::new();
+            if let Some(f) = func
+                && let Some(init_loc) = find_first_init(&f.body, place)
+            {
+                rels.push(DiagnosticRelatedLocation {
+                    role: DiagnosticRole::DefinedHere,
+                    span: fmap.and_then(|m| lookup_span(m, init_loc)),
+                    ir: Some(ir_location(function, init_loc)),
+                    message: format!("live value in `{place_str}` initialized here"),
+                });
+            }
+            extra_notes.push(
+                "consume or drop the existing value before overwriting its storage".to_string(),
+            );
             (
                 "overwrite-live-obligation",
                 format!(
                     "overwrite of live value (OverwriteLive) in `{fn_name}`: `{place_str}` still holds an active cleanup obligation"
                 ),
-                Vec::new(),
+                rels,
                 Some(format!("origin: place=`{place_str}`")),
             )
         }
         ViolationKind::WriteIntoUninitParent { place } => {
             let place_str = format_place(place, func.map(|f| &f.body), &module.tys);
+            let mut rels = Vec::new();
+            if let Some(f) = func
+                && let PlaceRoot::Local(root_local) = place.root
+            {
+                let root_place = Place::local(root_local);
+                for (deinit_loc, was_drop) in
+                    find_reaching_deinits(&f.body, violation.at, &root_place)
+                        .into_iter()
+                        .take(2)
+                {
+                    rels.push(DiagnosticRelatedLocation {
+                        role: DiagnosticRole::ConflictingAccess,
+                        span: fmap.and_then(|m| lookup_span(m, deinit_loc)),
+                        ir: Some(ir_location(function, deinit_loc)),
+                        message: if was_drop {
+                            "parent aggregate dropped here".to_string()
+                        } else {
+                            "parent aggregate moved here".to_string()
+                        },
+                    });
+                }
+            }
+            extra_notes
+                .push("re-initialize the parent aggregate before writing its fields".to_string());
             (
                 "write-into-uninit-parent",
                 format!(
                     "write into uninitialized aggregate (WriteIntoUninitParent) in `{fn_name}`: `{place_str}`"
                 ),
-                Vec::new(),
+                rels,
                 Some(format!("origin: place=`{place_str}`")),
             )
         }
@@ -308,12 +400,62 @@ pub(crate) fn format_violation(
                 Some(format!("origin: place=`{place_str}` variant=#{expected}")),
             )
         }
-        ViolationKind::Constraint(ConstraintError::Operator { reason }) => (
-            "constraint-violation",
-            format!("safety contract violation in `{fn_name}`: {reason}"),
-            Vec::new(),
-            None,
-        ),
+        ViolationKind::Constraint(ConstraintError::Operator { reason }) => {
+            let mut rels = Vec::new();
+            let rule = if reason.contains("with @") || reason.contains("scope contract") {
+                if let Some(sp) = fn_entry_span {
+                    rels.push(DiagnosticRelatedLocation {
+                        role: DiagnosticRole::Contract,
+                        span: Some(sp),
+                        ir: None,
+                        message: format!("declared domain access contract on `{fn_name}`"),
+                    });
+                }
+                extra_notes.push(
+                    "declare the required domain capability (`with @D^` or `with @D~`) on the function or remove the unauthorized domain access"
+                        .to_string(),
+                );
+                "domain-contract"
+            } else if reason.contains("with self") {
+                if let Some(sp) = fn_entry_span {
+                    rels.push(DiagnosticRelatedLocation {
+                        role: DiagnosticRole::Contract,
+                        span: Some(sp),
+                        ir: None,
+                        message: format!("declared receiver field contract on `{fn_name}`"),
+                    });
+                }
+                "receiver-field-contract"
+            } else if reason.contains("suspend")
+                || reason.contains("async")
+                || reason.contains("cancel")
+                || reason.contains("sync")
+            {
+                if let Some(f) = func
+                    && let Some(susp_loc) = find_first_suspension(&f.body)
+                {
+                    rels.push(DiagnosticRelatedLocation {
+                        role: DiagnosticRole::SuspensionPoint,
+                        span: fmap.and_then(|m| lookup_span(m, susp_loc)),
+                        ir: Some(ir_location(function, susp_loc)),
+                        message: "async suspension point in function body".to_string(),
+                    });
+                }
+                extra_notes.push(
+                    "ensure borrows, `sync` blocks, and cleanup paths respect async suspension boundaries"
+                        .to_string(),
+                );
+                "async-contract"
+            } else {
+                "constraint-violation"
+            };
+            (
+                rule,
+                format!("safety contract violation in `{fn_name}`: {reason}"),
+                rels,
+                None,
+            )
+        }
         other => (
             "safety-violation",
             format!("safety violation in `{fn_name}`: {other:?}"),
@@ -327,6 +469,7 @@ pub(crate) fn format_violation(
     if let Some(origin) = origin_note {
         diag.notes.push(origin);
     }
+    diag.notes.append(&mut extra_notes);
     let any_unlocated = primary_span.is_none() || related.iter().any(|r| r.span.is_none());
     if any_unlocated {
         diag.notes.push(format!(
@@ -362,7 +505,88 @@ fn lookup_span(fmap: &FunctionSourceMap, at: OpLocation) -> Option<Span> {
             .iter()
             .rev()
             .find(|(loc, _)| loc.block == at.block)
-            .map(|(_, span)| *span);
+            .map(|(_, span)| *span)
+            .or_else(|| fmap.spans.first().map(|(_, span)| *span));
+    }
+    None
+}
+
+fn find_first_suspension(body: &Body) -> Option<OpLocation> {
+    for (bi, blk) in body.blocks.iter().enumerate() {
+        if matches!(
+            blk.terminator,
+            zil_ir::body::Terminator::Call {
+                cancel: Some(_),
+                ..
+            }
+        ) {
+            return Some(OpLocation {
+                block: BlockId(bi as u32),
+                instruction: None,
+            });
+        }
+    }
+    None
+}
+
+fn find_suspension_between(body: &Body, from: OpLocation, to: OpLocation) -> Option<OpLocation> {
+    if from.block == to.block {
+        return None;
+    }
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(from.block);
+    queue.push_back(from.block);
+    while let Some(b) = queue.pop_front() {
+        let Some(blk) = body.blocks.get(b.index()) else {
+            continue;
+        };
+        if matches!(
+            blk.terminator,
+            zil_ir::body::Terminator::Call {
+                cancel: Some(_),
+                ..
+            }
+        ) {
+            return Some(OpLocation {
+                block: b,
+                instruction: None,
+            });
+        }
+        if b == to.block {
+            continue;
+        }
+        for (_, succ) in blk.terminator.edges() {
+            if visited.insert(succ) {
+                queue.push_back(succ);
+            }
+        }
+    }
+    None
+}
+
+fn find_first_init(body: &Body, target: &Place) -> Option<OpLocation> {
+    for (bi, blk) in body.blocks.iter().enumerate() {
+        for (ii, inst) in blk.instructions.iter().enumerate() {
+            if inst.kind.accesses().iter().any(|acc| {
+                matches!(acc.access, PlaceAccess::Init)
+                    && acc.place.relation(target) != PlaceRelation::Disjoint
+            }) {
+                return Some(OpLocation {
+                    block: BlockId(bi as u32),
+                    instruction: Some(ii as u32),
+                });
+            }
+        }
+        if blk.terminator.accesses().iter().any(|acc| {
+            matches!(acc.access, PlaceAccess::Init)
+                && acc.place.relation(target) != PlaceRelation::Disjoint
+        }) {
+            return Some(OpLocation {
+                block: BlockId(bi as u32),
+                instruction: None,
+            });
+        }
     }
     None
 }

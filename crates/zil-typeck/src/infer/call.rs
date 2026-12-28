@@ -1076,10 +1076,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 return self.err_expr(span);
                             }
                             if self.in_unsafe == 0 {
-                                self.error(
-                                    "E-UNSAFE-REQUIRED",
-                                    span,
-                                    "raw pointer arithmetic `.add()` requires an `unsafe` block",
+                                self.diags.push(
+                                    diag::error(
+                                        diag::TRUST_REQUIRED,
+                                        span,
+                                        "raw pointer arithmetic `.add()` requires a `trust { ... }` block",
+                                    )
+                                    .with_note("manual review required: verify pointer bounds before wrapping in `trust { ... }`"),
                                 );
                             }
                             if matches!(
@@ -1136,10 +1139,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 return self.err_expr(span);
                             }
                             if !write && self.in_unsafe == 0 {
-                                self.error(
-                                    "E-UNSAFE-REQUIRED",
-                                    span,
-                                    "casting a read-only raw pointer to writable requires an `unsafe` block",
+                                self.diags.push(
+                                    diag::error(
+                                        diag::TRUST_REQUIRED,
+                                        span,
+                                        "casting a read-only raw pointer to writable requires a `trust { ... }` block",
+                                    )
+                                    .with_note("manual review required: verify exclusive write provenance before wrapping in `trust { ... }`"),
                                 );
                             }
                             let dst = self.types.intern(TyData::RawPtr {
@@ -1187,10 +1193,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             let same_pt =
                                 self.types.shallow(target_pt) == self.types.shallow(pointee);
                             if !target_void && !same_pt && self.in_unsafe == 0 {
-                                self.error(
-                                    "E-UNSAFE-REQUIRED",
-                                    span,
-                                    "raw pointer `.cast.<U>()` requires an `unsafe` block",
+                                self.diags.push(
+                                    diag::error(
+                                        diag::TRUST_REQUIRED,
+                                        span,
+                                        "raw pointer `.cast.<U>()` requires a `trust { ... }` block",
+                                    )
+                                    .with_note("manual review required: verify layout & alignment compatibility before wrapping in `trust { ... }`"),
                                 );
                             }
                             let dst = self.types.intern(TyData::RawPtr {

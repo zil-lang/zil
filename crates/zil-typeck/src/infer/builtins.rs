@@ -1892,6 +1892,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     ) -> Expr {
         let decl = self.items.func(f);
         let decl_name = decl.name.clone();
+        let decl_span = decl.ast.span;
         let decl_requires_trust = decl.requires_trust;
         let param_tys: Vec<Ty> = decl.params.iter().map(|p| p.ty).collect();
         let result = decl.result;
@@ -1899,13 +1900,21 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let result_scope_param = decl.result_scope_param;
         let placing_scope_params = decl.placing_scope_params.clone();
         if decl_requires_trust && self.in_unsafe == 0 {
-            self.error(
+            let mut d = diag::error(
                 diag::TRUST_REQUIRED,
                 span,
                 format!(
                     "calling `with trust` function `{decl_name}` requires a `trust {{ ... }}` block"
                 ),
+            )
+            .with_note("manual review required: wrap call in `trust { ... }` only after verifying the callee's safety contract");
+            d.relate(
+                zil_base::DiagnosticRole::Contract,
+                Some(decl_span),
+                None,
+                format!("`with trust` contract declared on `{decl_name}` here"),
             );
+            self.diags.push(d);
         }
         let rec_n = usize::from(receiver.is_some());
         if param_tys.len() != arguments.len() + rec_n {
