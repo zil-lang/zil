@@ -31,7 +31,9 @@
 
 | 编号 | 事项 | 分支 / PR | 当前状态 | 退出条件 |
 | --- | --- | --- | --- | --- |
-| **G10.11** | 编译专项提速与一等形式化（基于 `v0.10.0` / `fd29a73`，冻结提速基线 `B` `0fa88bd`） | [zil-lang/zil#274](https://github.com/zil-lang/zil/pull/274) 至 [#282](https://github.com/zil-lang/zil/pull/282)、[#284](https://github.com/zil-lang/zil/pull/284)、[#285](https://github.com/zil-lang/zil/pull/285)、[#288](https://github.com/zil-lang/zil/pull/288) | 🔄 返工已合入 `main`（`076abb5` / `9853852`：观测图增量同步、真实调用计数与逐条款归属已闭环），待补 Windows 性能矩阵与外部 Lean 复验终签；后续二层形式化架构重构与编辑器证明接入单列推进 | 补齐未测平台与外部 Lean 独立复验后完成终态签收 |
+| **G10.11** | 编译专项提速与一等形式化（基于 `v0.10.0` / `fd29a73`，冻结提速基线 `B` `0fa88bd`） | [zil-lang/zil#274](https://github.com/zil-lang/zil/pull/274) 至 [#282](https://github.com/zil-lang/zil/pull/282)、[#284](https://github.com/zil-lang/zil/pull/284)、[#285](https://github.com/zil-lang/zil/pull/285)、[#288](https://github.com/zil-lang/zil/pull/288) | 🔄 返工已合入 `main`（`076abb5` / `9853852`），待补 Windows 性能矩阵；外部 Lean 4 实测已可在 #305 共享复核 | 补齐 Windows 性能矩阵并完成终态签收 |
+| **G2 / N** | 编译器数值正确性（受检算术/除余/移位、`fcmp une`、`if_convert` 非投机、`f32` 单舍入、双后端差分） | `fix/numeric-correctness` / [#304](https://github.com/zil-lang/zil/pull/304) | 🟢 送审中（`35af566`，Linux/Win64 双平台全门绿灯，待 Boss 验收合入） | Boss 独立验收并合入 `main` |
+| **G6 / F** | 一等形式化 v3 架构（精确整数、`D(e)`、块隔离、被动 SSA、别名/`stable` SCC、任务域离域、递归合法性、严格 Alethe/Lean 4、发布 `B⊆C`、`#302` 隔离按需形式化 LSP） | `feat/formal-v3` / [#305](https://github.com/zil-lang/zil/pull/305) | 🔄 送审中（`1499cdb`，已同步 `8b673f6` 并与 #304 完成联合提交 `2db2bb6` 复核，等待 CI 与 Boss 终验） | 双平台 CI 绿灯及 Boss 独立验收合入 |
 
 ---
 
