@@ -23,7 +23,7 @@
 | **G7** | 外部接口、C ABI 与裸指针 | ✅ 已就绪 | `T^&`/`T~&`/`c_void`（含空指针 niche）、`trust {}`/`with trust`/`trust extern` 不可擦除调用合同、Linux SysV & Win64 MSVC C ABI、`c_with_callback`、`AsyncRegistration`（**G1.7 已合入**） | 保持零退化 | 跨线程借入捕获回调、非 x86_64 目标 ABI |
 | **G8** | 无色无栈异步与并发 | ✅ 已就绪 | 自动挂起推导（含分支作用域、直接表达式回调与 THIR 动态回调）、双 ABI 稳定帧、无锁 Vyukov M:N 调度与统一 Dekker / Waker `in_flight` 回收（**G8.8 已合入**）、`Chan`、`go`/`select`/`sync`/`for` `close`、词法串行执行器 `serial @w {}`（**G8.7 已合入**）、零堆/裸机/RAM 上界、仿射 `Mutex`/原子 | ZUI 真实事件循环集成验证 | 更复杂跨模块无栈组合与泛型并发派生细节 |
 | **G9** | 标准库与 ZUI | 🔄 0.10 深化 | `Vec`/`Pool`/`Cell`/UTF-8 & `Str<@a>`/`iter`（`Map<I, F>`/`Filter<I, F>`）/`cmp`（`Eq`/`Hash`/`Ord`）/`HashMap`/`HashSet`/`graph`/`buffered_io`/`fs`/`path`/`env`/`time`/异步 `net` TCP+UDP；软件 UI 核（**G9.7**）、`serial @w {}` ZUI 虚拟列表与真实窗口集成（**G9.8-A/B/C/E**）、`ui_font`/`ui_scene`（**G9.9**）与保留式 `WidgetHost` / `paint_dirty`（**G9.10 已合入**） | 保持稳定，推进 **G9.11** ZUI 上层组件与应用深化 | `G9.4–G9.6` ZUI（OS 窗口/GPU/字体/IME/应用层）、TLS/Unicode 排版 |
-| **G10** | 工具链、性能与产品交付 | 🔄 0.10 深化 | Linux x86_64 & Win64 双后端（LLVM 23 + Clang）、8 类日常应用、双平台 `v0.10.0` 发布（**G10.8**）、统一 `VerifiedProgram`/COW 域流/增量恢复/观测依赖与一等形式化（**G10.11**）、统一 `ResourceLimit`/及时取消与工程 `InputView`（**G10.13 / G10.14**）、结构化借用/移动诊断（C4）、多文件联合诊断（E4–E6.1）、跨文件跳转/悬停/补全（E7–E8）、Windows 定位（`94fc82d`）、双平台显式 LSP CI 与产品门（E9 `3db1ad4`）、Node 22/24 TAP 兼容（`8b7f0b8`）、E10 非阻塞交互提速（`daa032c`）与 **G10.16** 普通 LSP/错误诊断独立收口（`ca04952`，跨文件引用/安全重命名/快速修复/全家族结构化诊断/IDE 特性隔离与 `zil-check` 并行核验提速，零 `zil-prove` 耦合） | 推进 **G10.11** 终签、**G1.8** 查缺补漏及后续独立排期的一等形式化架构重构（参考 [#301](https://github.com/zil-lang/zil/pull/301)） | 格式化器、包生态、macOS/ARM64、`G10.6` 终态产品门（`1.0.0`） |
+| **G10** | 工具链、性能与产品交付 | 🔄 0.10 深化 | Linux x86_64 & Win64 双后端（LLVM 23 + Clang）、8 类日常应用、双平台 `v0.10.0` 发布（**G10.8**）、统一 `VerifiedProgram`/COW 域流/增量恢复/观测依赖与一等形式化（**G10.11**）、统一 `ResourceLimit`/及时取消与工程 `InputView`（**G10.13 / G10.14**）、结构化借用/移动诊断（C4）、多文件联合诊断（E4–E6.1）、跨文件跳转/悬停/补全（E7–E8）、Windows 定位（`94fc82d`）、双平台显式 LSP CI 与产品门（E9 `3db1ad4`）、Node 22/24 TAP 兼容（`8b7f0b8`）、E10 非阻塞交互提速（`daa032c`）与 **G10.16** 普通 LSP/错误诊断独立收口（`ca04952`，跨文件引用/安全重命名/快速修复/全家族结构化诊断/IDE 特性隔离与 `zil-check` 并行核验提速，零 `zil-prove` 耦合） | 推进 **G10.17** 开发体验与智能编程支持终验（[#303](https://github.com/zil-lang/zil/pull/303)）、**G10.11** 终签、**G1.8** 查缺补漏及后续一等形式化架构重构（参考 [#301](https://github.com/zil-lang/zil/pull/301)） | 格式化器、包生态、macOS/ARM64、`G10.6` 终态产品门（`1.0.0`） |
 
 ---
 
@@ -32,6 +32,7 @@
 | 编号 | 事项 | 分支 / PR | 当前状态 | 退出条件 |
 | --- | --- | --- | --- | --- |
 | **G10.11** | 编译专项提速与一等形式化（基于 `v0.10.0` / `fd29a73`，冻结提速基线 `B` `0fa88bd`） | [zil-lang/zil#274](https://github.com/zil-lang/zil/pull/274) 至 [#282](https://github.com/zil-lang/zil/pull/282)、[#284](https://github.com/zil-lang/zil/pull/284)、[#285](https://github.com/zil-lang/zil/pull/285)、[#288](https://github.com/zil-lang/zil/pull/288) | 🔄 返工已合入 `main`（`076abb5` / `9853852`：观测图增量同步、真实调用计数与逐条款归属已闭环），待补 Windows 性能矩阵与外部 Lean 复验终签；后续二层形式化架构重构与编辑器证明接入单列推进 | 补齐未测平台与外部 Lean 独立复验后完成终态签收 |
+| **G10.17** | 开发体验与智能编程支持（E12–E16：诊断准确性重构、终端渲染器、LLM `compact-json`、分层快速修复/辅助骨架与 5 项高频 LSP 能力） | `feat/developer-experience` / [#303](https://github.com/zil-lang/zil/pull/303) | 🔄 已提交正式 PR（`76de221`，5 个逻辑提交），等待 Boss 独立验收批准后合入 | Boss 独立复验诊断准确性、渲染/JSON 契约、LSP 能力、隔离与性能门禁并批准合入 |
 
 ---
 
