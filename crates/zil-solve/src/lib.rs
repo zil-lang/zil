@@ -138,16 +138,16 @@ pub fn solve_module_with_prebuilt_cache_and_cancel(
             },
         }]);
     }
-    if let Err((function, _region, _write, _place)) =
+    if let Err((function, _region, _write, _place, at)) =
         zil_semantics::verify_scope_access_contracts(module)
     {
         return Err(vec![SolveError::Violation {
             function,
             violation: Violation {
-                at: OpLocation {
-                    block: BlockId(0),
+                at: at.unwrap_or(OpLocation {
+                    block: BlockId(u32::MAX),
                     instruction: None,
-                },
+                }),
                 kind: zil_semantics::ViolationKind::Constraint(
                     zil_ir::body::ConstraintError::Operator {
                         reason: "function or Drop cleanup violates declared `with @...` scope contract",

@@ -37,6 +37,13 @@ pub struct SyntaxNameSpans {
     pub record_types: HashMap<Span, Span>,
     /// `PatternKind::Constructor` or `PatternKind::RecordConstructor` span -> per-segment token spans.
     pub pattern_path_spans: HashMap<Span, Vec<Span>>,
+    /// Parser-emitted scope/domain reference paths (`@D`, `T@p`, `T^a`, `with @D`,
+    /// `serial @w`, `x@p`, `merge @D`, `go@s`, `GenericArg::Scope`) -> `(segments, token_spans)`.
+    pub scope_refs: Vec<(Vec<String>, Vec<Span>)>,
+    /// Exact identifier token spans of shorthand record-literal fields (`Point { x }`)
+    /// and shorthand record-pattern fields (`Point { x }`) where a single token names
+    /// both the struct/variant field and the local variable binding.
+    pub shorthand_puns: HashSet<Span>,
 }
 
 impl SyntaxNameSpans {

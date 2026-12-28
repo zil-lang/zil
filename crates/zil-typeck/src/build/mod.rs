@@ -215,6 +215,7 @@ pub(crate) fn canonicalize_mono_closure_key(
 /// Substitutes type arguments, scope addressing modes, and closure owner scope
 /// context into `ty` and normalizes associated projections (mirrors `Builder::closed`
 /// without requiring opaque-return MIR lowering).
+#[cfg(feature = "ide")]
 pub(crate) fn close_ty_in_scope_ctx(
     items: &Items<'_>,
     types: &mut Types,

@@ -132,7 +132,11 @@ pub fn check_function_with_cancel(
     };
 
     // Decode invariants into kernel states; unknown places are rejected.
-    let mut invariant: Vec<Option<State>> = vec![None; n];
+    let mut invariant: Vec<Option<State>> = if cert.invariants.is_empty() {
+        Vec::new()
+    } else {
+        vec![None; n]
+    };
     for inv in &cert.invariants {
         if inv.block.index() >= n {
             return Err(err(CheckErrorKind::UnknownBlock(inv.block)));
@@ -292,20 +296,24 @@ pub fn check_function_with_cancel(
 
     // Which blocks may inherit a state: exactly one predecessor, not the
     // entry re-entered by an edge.
-    let preds = body.predecessors();
-    let needs_invariant: Vec<bool> = preds
-        .iter()
-        .enumerate()
-        .map(|(b, p)| p.len() > 1 || (b == 0 && !p.is_empty()))
-        .collect();
-    if !preds.is_empty() && needs_invariant[0] && invariant[0].is_none() {
+    let mut pred_count = vec![0u8; n];
+    for block in &body.blocks {
+        for (_, target) in block.terminator.edges() {
+            if let Some(slot) = pred_count.get_mut(target.index()) {
+                *slot = slot.saturating_add(1);
+            }
+        }
+    }
+    let needs_invariant = |b: usize| pred_count[b] > 1 || (b == 0 && pred_count[0] > 0);
+    let invariant_at = |b: usize| invariant.get(b).and_then(Option::as_ref);
+    if n > 0 && needs_invariant(0) && invariant_at(0).is_none() {
         return Err(err(CheckErrorKind::MissingInvariant(BlockId(0))));
     }
 
     // Starts: the entry (from the initial state) and every certified block.
     let initial = kernel.entry_state();
-    let mut work: Vec<(BlockId, State)> = Vec::new();
-    match &invariant[0] {
+    let mut work: Vec<(BlockId, State)> = Vec::with_capacity(1 + cert.invariants.len());
+    match invariant_at(0) {
         Some(inv) => {
             if !initial.leq(inv) {
                 return Err(err(CheckErrorKind::EntryNotCovered));
@@ -382,7 +390,7 @@ pub fn check_function_with_cancel(
             .map_err(|v| err(CheckErrorKind::Violation(v)))?;
         for (_, target, s) in successors {
             let Some(s) = s else { continue };
-            match &invariant[target.index()] {
+            match invariant_at(target.index()) {
                 Some(inv) => {
                     charge(1)?;
                     if !s.leq(inv) {
@@ -393,7 +401,7 @@ pub fn check_function_with_cancel(
                     }
                 }
                 None => {
-                    if needs_invariant[target.index()] {
+                    if needs_invariant(target.index()) {
                         return Err(err(CheckErrorKind::MissingInvariant(target)));
                     }
                     work.push((target, s));

@@ -10,7 +10,7 @@ workspace = true
 
 [dependencies]
 zil-base.workspace = true
-zil-driver = { workspace = true, default-features = false }
+zil-driver = { workspace = true, default-features = false, features = ["ide"] }
 lsp-server = { version = "0.10", optional = true }
 lsp-types = { version = "0.97", optional = true }
 serde_json = { version = "1", optional = true }

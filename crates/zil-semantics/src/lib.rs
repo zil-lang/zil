@@ -1834,13 +1834,17 @@ pub fn verify_receiver_contracts(
 /// beyond its declared contract (`zil_scope.md §7.3, §12 L530`).
 pub fn verify_scope_access_contracts(
     module: &zil_ir::body::Module,
-) -> Result<(), (zil_ir::body::FnId, u32, bool, bool)> {
-    use std::collections::{BTreeMap, BTreeSet};
-    use zil_ir::body::{
-        Callee, FnId, FnRole, InstructionKind, IntrinsicOp, Mutability, Operand, PlaceAccess,
-        PlaceRoot, PlaceTypes, Projection, Region, StateContractClause, Terminator, TyId, TyKind,
-        TyTable,
-    };
+) -> Result<
+    (),
+    (
+        zil_ir::body::FnId,
+        u32,
+        bool,
+        bool,
+        Option<zil_ir::body::OpLocation>,
+    ),
+> {
+    use zil_ir::body::StateContractClause;
 
     let has_any_scope_contract = module.functions.iter().any(|f| {
         f.sig
@@ -1860,6 +1864,28 @@ pub fn verify_scope_access_contracts(
     if !has_any_scope_contract {
         return Ok(());
     }
+    verify_scope_access_contracts_impl(module)
+}
+
+#[inline(never)]
+fn verify_scope_access_contracts_impl(
+    module: &zil_ir::body::Module,
+) -> Result<
+    (),
+    (
+        zil_ir::body::FnId,
+        u32,
+        bool,
+        bool,
+        Option<zil_ir::body::OpLocation>,
+    ),
+> {
+    use std::collections::{BTreeMap, BTreeSet};
+    use zil_ir::body::{
+        BlockId, Callee, FnId, FnRole, InstructionKind, IntrinsicOp, Mutability, OpLocation,
+        Operand, PlaceAccess, PlaceRoot, PlaceTypes, Projection, Region, StateContractClause,
+        Terminator, TyId, TyKind, TyTable,
+    };
 
     let access_writes = |acc: PlaceAccess| -> bool {
         match acc {
@@ -1894,6 +1920,27 @@ pub fn verify_scope_access_contracts(
             adt_name: String,
             fields: Vec<String>,
         },
+    }
+
+    fn op_loc_sort_key(loc: Option<OpLocation>) -> (u8, u32, u32) {
+        match loc {
+            Some(l) => (0, l.block.0, l.instruction.unwrap_or(u32::MAX)),
+            None => (1, u32::MAX, u32::MAX),
+        }
+    }
+
+    fn merge_op_loc(slot: &mut Option<OpLocation>, candidate: Option<OpLocation>) -> bool {
+        match (*slot, candidate) {
+            (None, Some(c)) => {
+                *slot = Some(c);
+                true
+            }
+            (Some(cur), Some(c)) if op_loc_sort_key(Some(c)) < op_loc_sort_key(Some(cur)) => {
+                *slot = Some(c);
+                true
+            }
+            _ => false,
+        }
     }
 
     fn access_target_allowed(target: &ScopeAccessTarget, allowed_fields: &[Vec<String>]) -> bool {
@@ -2147,11 +2194,16 @@ pub fn verify_scope_access_contracts(
         }
     }
 
-    type ScopeCallEdge = (usize, BTreeMap<ScopeEffectKey, BTreeSet<ScopeEffectKey>>);
+    type ScopeCallEdge = (
+        usize,
+        BTreeMap<ScopeEffectKey, BTreeSet<ScopeEffectKey>>,
+        Option<OpLocation>,
+    );
 
     fn collect_drop_edges_for_ty(
         module: &zil_ir::body::Module,
         ty: TyId,
+        edge_loc: Option<OpLocation>,
         edges: &mut Vec<ScopeCallEdge>,
         seen: &mut Vec<TyId>,
     ) {
@@ -2172,28 +2224,28 @@ pub fn verify_scope_access_contracts(
                     }
                 }
                 if let Some(df) = module.drop_fn(*adt) {
-                    edges.push((df.index(), rmap.clone()));
+                    edges.push((df.index(), rmap.clone(), edge_loc));
                 }
                 if let Some(def) = module.tys.get_adt(*adt) {
                     for v in &def.variants {
                         for f in &v.fields {
                             let fty = module.tys.subst_lookup(f.ty, *args).unwrap_or(f.ty);
-                            collect_drop_edges_for_ty(module, fty, edges, seen);
+                            collect_drop_edges_for_ty(module, fty, edge_loc, edges, seen);
                         }
                     }
                 }
             }
             Some(TyKind::Tuple(elems)) => {
                 for &e in elems {
-                    collect_drop_edges_for_ty(module, e, edges, seen);
+                    collect_drop_edges_for_ty(module, e, edge_loc, edges, seen);
                 }
             }
             Some(TyKind::Array { element, .. }) => {
-                collect_drop_edges_for_ty(module, *element, edges, seen);
+                collect_drop_edges_for_ty(module, *element, edge_loc, edges, seen);
             }
             Some(TyKind::ErrorUnion { ok, err }) => {
-                collect_drop_edges_for_ty(module, *ok, edges, seen);
-                collect_drop_edges_for_ty(module, *err, edges, seen);
+                collect_drop_edges_for_ty(module, *ok, edge_loc, edges, seen);
+                collect_drop_edges_for_ty(module, *err, edge_loc, edges, seen);
             }
             _ => {}
         }
@@ -2206,11 +2258,10 @@ pub fn verify_scope_access_contracts(
             closure_fn_by_def.insert(cid, fi);
         }
     }
-    let mut read_targets: Vec<BTreeMap<ScopeEffectKey, BTreeSet<ScopeAccessTarget>>> =
-        vec![BTreeMap::new(); n];
-    let mut write_targets: Vec<BTreeMap<ScopeEffectKey, BTreeSet<ScopeAccessTarget>>> =
-        vec![BTreeMap::new(); n];
-    let mut places: Vec<BTreeSet<ScopeEffectKey>> = vec![BTreeSet::new(); n];
+    type TargetLocMap = BTreeMap<ScopeAccessTarget, Option<OpLocation>>;
+    let mut read_targets: Vec<BTreeMap<ScopeEffectKey, TargetLocMap>> = vec![BTreeMap::new(); n];
+    let mut write_targets: Vec<BTreeMap<ScopeEffectKey, TargetLocMap>> = vec![BTreeMap::new(); n];
+    let mut places: Vec<BTreeMap<ScopeEffectKey, Option<OpLocation>>> = vec![BTreeMap::new(); n];
     let mut call_edges: Vec<Vec<ScopeCallEdge>> = vec![Vec::new(); n];
 
     for (fi, func) in module.functions.iter().enumerate() {
@@ -2374,80 +2425,92 @@ pub fn verify_scope_access_contracts(
             }
         }
         // For `Drop(adt)`, full cleanup includes dropping every field of `adt` (`§7.3, §12 L530`).
+        // Implicit field drops have no direct body op (`edge_loc = None`).
         if let FnRole::Drop(adt) = func.sig.role
             && let Some(def) = module.tys.get_adt(adt)
         {
             for v in &def.variants {
                 for f in &v.fields {
-                    collect_drop_edges_for_ty(module, f.ty, &mut call_edges[fi], &mut Vec::new());
+                    collect_drop_edges_for_ty(
+                        module,
+                        f.ty,
+                        None,
+                        &mut call_edges[fi],
+                        &mut Vec::new(),
+                    );
                 }
             }
         }
-        let record_access =
-            |reads_map: &mut BTreeMap<ScopeEffectKey, BTreeSet<ScopeAccessTarget>>,
-             writes_map: &mut BTreeMap<ScopeEffectKey, BTreeSet<ScopeAccessTarget>>,
-             place: &zil_ir::body::Place,
-             acc: PlaceAccess| {
-                if place.first_deref().is_none() {
-                    return;
-                }
-                let is_write = access_writes(acc);
-                let erased_keys =
-                    place_erased_keys(place, &local_from_capture_erased, &local_from_param_erased);
-                let mut cur_ty = match place.root {
-                    PlaceRoot::Local(l) => cx.local_ty(l),
-                    PlaceRoot::Capture(i) => cx.capture_ty(i),
-                };
-                for (idx, step) in place.projections.iter().enumerate() {
-                    let Some(ct) = cur_ty else { break };
-                    if matches!(step, Projection::Deref | Projection::CompactDeref(_))
-                        && let Some(TyKind::ScopePtr { region, .. }) = module.tys.get(ct)
-                    {
-                        let keys: Vec<ScopeEffectKey> = match *region {
-                            Region::Param(r) => vec![ScopeEffectKey::Param(r)],
-                            Region::Static | Region::Var(_) => erased_keys.clone(),
-                        };
-                        if !keys.is_empty() {
-                            let target = if let Some(Projection::Field(first_f)) =
-                                place.projections.get(idx + 1)
-                                && let Some(adt_def) = module.tys.get_adt(first_f.adt)
-                                && let Some(var_def) = adt_def.variants.get(first_f.variant.index())
-                                && let Some(field_def) = var_def.fields.get(first_f.field.index())
-                            {
-                                let mut fields = vec![field_def.name.clone()];
-                                for next_step in &place.projections[idx + 2..] {
-                                    if let Projection::Field(nf) = next_step
-                                        && let Some(nd) = module.tys.get_adt(nf.adt)
-                                        && let Some(nv) = nd.variants.get(nf.variant.index())
-                                        && let Some(nf_def) = nv.fields.get(nf.field.index())
-                                    {
-                                        fields.push(nf_def.name.clone());
-                                    } else {
-                                        break;
-                                    }
+        let record_access = |reads_map: &mut BTreeMap<ScopeEffectKey, TargetLocMap>,
+                             writes_map: &mut BTreeMap<ScopeEffectKey, TargetLocMap>,
+                             place: &zil_ir::body::Place,
+                             acc: PlaceAccess,
+                             loc: OpLocation| {
+            if place.first_deref().is_none() {
+                return;
+            }
+            let is_write = access_writes(acc);
+            let erased_keys =
+                place_erased_keys(place, &local_from_capture_erased, &local_from_param_erased);
+            let mut cur_ty = match place.root {
+                PlaceRoot::Local(l) => cx.local_ty(l),
+                PlaceRoot::Capture(i) => cx.capture_ty(i),
+            };
+            for (idx, step) in place.projections.iter().enumerate() {
+                let Some(ct) = cur_ty else { break };
+                if matches!(step, Projection::Deref | Projection::CompactDeref(_))
+                    && let Some(TyKind::ScopePtr { region, .. }) = module.tys.get(ct)
+                {
+                    let keys: Vec<ScopeEffectKey> = match *region {
+                        Region::Param(r) => vec![ScopeEffectKey::Param(r)],
+                        Region::Static | Region::Var(_) => erased_keys.clone(),
+                    };
+                    if !keys.is_empty() {
+                        let target = if let Some(Projection::Field(first_f)) =
+                            place.projections.get(idx + 1)
+                            && let Some(adt_def) = module.tys.get_adt(first_f.adt)
+                            && let Some(var_def) = adt_def.variants.get(first_f.variant.index())
+                            && let Some(field_def) = var_def.fields.get(first_f.field.index())
+                        {
+                            let mut fields = vec![field_def.name.clone()];
+                            for next_step in &place.projections[idx + 2..] {
+                                if let Projection::Field(nf) = next_step
+                                    && let Some(nd) = module.tys.get_adt(nf.adt)
+                                    && let Some(nv) = nd.variants.get(nf.variant.index())
+                                    && let Some(nf_def) = nv.fields.get(nf.field.index())
+                                {
+                                    fields.push(nf_def.name.clone());
+                                } else {
+                                    break;
                                 }
-                                ScopeAccessTarget::Field {
-                                    adt_name: adt_def.name.clone(),
-                                    fields,
-                                }
-                            } else {
-                                ScopeAccessTarget::Whole
-                            };
-                            let map = if is_write {
-                                &mut *writes_map
-                            } else {
-                                &mut *reads_map
-                            };
-                            for key in keys {
-                                map.entry(key).or_default().insert(target.clone());
                             }
+                            ScopeAccessTarget::Field {
+                                adt_name: adt_def.name.clone(),
+                                fields,
+                            }
+                        } else {
+                            ScopeAccessTarget::Whole
+                        };
+                        let map = if is_write {
+                            &mut *writes_map
+                        } else {
+                            &mut *reads_map
+                        };
+                        for key in keys {
+                            let slot = map
+                                .entry(key)
+                                .or_default()
+                                .entry(target.clone())
+                                .or_insert(None);
+                            let _ = merge_op_loc(slot, Some(loc));
                         }
                     }
-                    cur_ty = zil_ir::body::type_place(&place.prefix(idx + 1), &cx)
-                        .ok()
-                        .map(|p| p.ty());
                 }
-            };
+                cur_ty = zil_ir::body::type_place(&place.prefix(idx + 1), &cx)
+                    .ok()
+                    .map(|p| p.ty());
+            }
+        };
 
         let map_arg_to_callee_param =
             |rmap: &mut BTreeMap<ScopeEffectKey, BTreeSet<ScopeEffectKey>>,
@@ -2480,8 +2543,8 @@ pub fn verify_scope_access_contracts(
             };
 
         let mut receiver_uses = None;
-        for block in &func.body.blocks {
-            for inst in &block.instructions {
+        for (bi, block) in func.body.blocks.iter().enumerate() {
+            for (ii, inst) in block.instructions.iter().enumerate() {
                 if let InstructionKind::Assign {
                     dest,
                     value: zil_ir::body::Rvalue::Reserve { .. },
@@ -2494,12 +2557,17 @@ pub fn verify_scope_access_contracts(
                 {
                     continue;
                 }
+                let inst_loc = OpLocation {
+                    block: BlockId(bi as u32),
+                    instruction: Some(ii as u32),
+                };
                 for acc in inst.kind.accesses() {
                     record_access(
                         &mut read_targets[fi],
                         &mut write_targets[fi],
                         acc.place.as_ref(),
                         acc.access,
+                        inst_loc,
                     );
                 }
                 if let InstructionKind::Drop { place } | InstructionKind::Abandon { place } =
@@ -2509,17 +2577,23 @@ pub fn verify_scope_access_contracts(
                     collect_drop_edges_for_ty(
                         module,
                         pt.ty(),
+                        Some(inst_loc),
                         &mut call_edges[fi],
                         &mut Vec::new(),
                     );
                 }
             }
+            let term_loc = OpLocation {
+                block: BlockId(bi as u32),
+                instruction: None,
+            };
             for acc in block.terminator.accesses() {
                 record_access(
                     &mut read_targets[fi],
                     &mut write_targets[fi],
                     acc.place.as_ref(),
                     acc.access,
+                    term_loc,
                 );
             }
             if let Terminator::Call {
@@ -2546,7 +2620,9 @@ pub fn verify_scope_access_contracts(
                                 _ => None,
                             };
                             if let Some(r) = scope_r {
-                                places[fi].insert(ScopeEffectKey::Param(r));
+                                let slot =
+                                    places[fi].entry(ScopeEffectKey::Param(r)).or_insert(None);
+                                let _ = merge_op_loc(slot, Some(term_loc));
                             }
                         }
                     }
@@ -2568,7 +2644,7 @@ pub fn verify_scope_access_contracts(
                                     0,
                                 );
                             }
-                            call_edges[fi].push((callee_fid.index(), rmap));
+                            call_edges[fi].push((callee_fid.index(), rmap, Some(term_loc)));
                         }
                     }
                     Callee::Closure { closure, .. } => {
@@ -2633,7 +2709,7 @@ pub fn verify_scope_access_contracts(
                                         0,
                                     );
                                 }
-                                call_edges[fi].push((callee_idx, rmap));
+                                call_edges[fi].push((callee_idx, rmap, Some(term_loc)));
                             }
                         }
                     }
@@ -2761,7 +2837,7 @@ pub fn verify_scope_access_contracts(
                                             0,
                                         );
                                     }
-                                    call_edges[fi].push((impl_fid.index(), rmap));
+                                    call_edges[fi].push((impl_fid.index(), rmap, Some(term_loc)));
                                 }
                             }
                         }
@@ -2777,16 +2853,27 @@ pub fn verify_scope_access_contracts(
     while changed {
         changed = false;
         for fi in 0..n {
-            let mut add_rt: Vec<(ScopeEffectKey, ScopeAccessTarget)> = Vec::new();
-            let mut add_wt: Vec<(ScopeEffectKey, ScopeAccessTarget)> = Vec::new();
-            let mut add_p: Vec<ScopeEffectKey> = Vec::new();
-            for (callee_idx, rmap) in &call_edges[fi] {
+            let mut add_rt: Vec<(ScopeEffectKey, ScopeAccessTarget, Option<OpLocation>)> =
+                Vec::new();
+            let mut add_wt: Vec<(ScopeEffectKey, ScopeAccessTarget, Option<OpLocation>)> =
+                Vec::new();
+            let mut add_p: Vec<(ScopeEffectKey, Option<OpLocation>)> = Vec::new();
+            for (callee_idx, rmap, edge_loc) in &call_edges[fi] {
                 for (ck, ctargets) in &read_targets[*callee_idx] {
                     if let Some(mapped_keys) = rmap.get(ck) {
                         for &tk in mapped_keys {
-                            for tgt in ctargets {
-                                if !read_targets[fi].get(&tk).is_some_and(|s| s.contains(tgt)) {
-                                    add_rt.push((tk, tgt.clone()));
+                            for tgt in ctargets.keys() {
+                                let needs_update =
+                                    match read_targets[fi].get(&tk).and_then(|m| m.get(tgt)) {
+                                        None => true,
+                                        Some(cur) => {
+                                            edge_loc.is_some()
+                                                && op_loc_sort_key(*edge_loc)
+                                                    < op_loc_sort_key(*cur)
+                                        }
+                                    };
+                                if needs_update {
+                                    add_rt.push((tk, tgt.clone(), *edge_loc));
                                 }
                             }
                         }
@@ -2795,37 +2882,77 @@ pub fn verify_scope_access_contracts(
                 for (ck, ctargets) in &write_targets[*callee_idx] {
                     if let Some(mapped_keys) = rmap.get(ck) {
                         for &tk in mapped_keys {
-                            for tgt in ctargets {
-                                if !write_targets[fi].get(&tk).is_some_and(|s| s.contains(tgt)) {
-                                    add_wt.push((tk, tgt.clone()));
+                            for tgt in ctargets.keys() {
+                                let needs_update =
+                                    match write_targets[fi].get(&tk).and_then(|m| m.get(tgt)) {
+                                        None => true,
+                                        Some(cur) => {
+                                            edge_loc.is_some()
+                                                && op_loc_sort_key(*edge_loc)
+                                                    < op_loc_sort_key(*cur)
+                                        }
+                                    };
+                                if needs_update {
+                                    add_wt.push((tk, tgt.clone(), *edge_loc));
                                 }
                             }
                         }
                     }
                 }
-                for &ck in &places[*callee_idx] {
+                for &ck in places[*callee_idx].keys() {
                     if let Some(mapped_keys) = rmap.get(&ck) {
                         for &tk in mapped_keys {
-                            if !places[fi].contains(&tk) {
-                                add_p.push(tk);
+                            let needs_update = match places[fi].get(&tk) {
+                                None => true,
+                                Some(cur) => {
+                                    edge_loc.is_some()
+                                        && op_loc_sort_key(*edge_loc) < op_loc_sort_key(*cur)
+                                }
+                            };
+                            if needs_update {
+                                add_p.push((tk, *edge_loc));
                             }
                         }
                     }
                 }
             }
-            for (tk, tgt) in add_rt {
-                if read_targets[fi].entry(tk).or_default().insert(tgt) {
-                    changed = true;
+            for (tk, tgt, loc) in add_rt {
+                match read_targets[fi].entry(tk).or_default().entry(tgt) {
+                    std::collections::btree_map::Entry::Vacant(v) => {
+                        v.insert(loc);
+                        changed = true;
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut o) => {
+                        if merge_op_loc(o.get_mut(), loc) {
+                            changed = true;
+                        }
+                    }
                 }
             }
-            for (tk, tgt) in add_wt {
-                if write_targets[fi].entry(tk).or_default().insert(tgt) {
-                    changed = true;
+            for (tk, tgt, loc) in add_wt {
+                match write_targets[fi].entry(tk).or_default().entry(tgt) {
+                    std::collections::btree_map::Entry::Vacant(v) => {
+                        v.insert(loc);
+                        changed = true;
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut o) => {
+                        if merge_op_loc(o.get_mut(), loc) {
+                            changed = true;
+                        }
+                    }
                 }
             }
-            for tk in add_p {
-                if places[fi].insert(tk) {
-                    changed = true;
+            for (tk, loc) in add_p {
+                match places[fi].entry(tk) {
+                    std::collections::btree_map::Entry::Vacant(v) => {
+                        v.insert(loc);
+                        changed = true;
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut o) => {
+                        if merge_op_loc(o.get_mut(), loc) {
+                            changed = true;
+                        }
+                    }
                 }
             }
         }
@@ -2837,34 +2964,58 @@ pub fn verify_scope_access_contracts(
                                 fi: usize,
                                 region_idx: u32,
                                 sc: &zil_ir::body::ScopeAccessContract|
-     -> Result<(), (FnId, u32, bool, bool)> {
+     -> Result<(), (FnId, u32, bool, bool, Option<OpLocation>)> {
         let key = ScopeEffectKey::Param(region_idx);
-        let did_place = places[fi].contains(&key);
-        let did_unauthorized_write = if sc.write_all {
-            false
+        let place_loc = places[fi].get(&key).copied();
+        let did_place = place_loc.is_some();
+        let unauthorized_write_loc = if sc.write_all {
+            None
         } else {
-            write_targets[fi].get(&key).is_some_and(|targets| {
+            write_targets[fi].get(&key).and_then(|targets| {
                 targets
                     .iter()
-                    .any(|t| !access_target_allowed(t, &sc.write_fields))
+                    .filter(|(t, _)| !access_target_allowed(t, &sc.write_fields))
+                    .map(|(_, loc)| *loc)
+                    .min_by_key(|loc| op_loc_sort_key(*loc))
             })
         };
-        let did_unauthorized_read = if sc.read_all {
-            false
+        let unauthorized_read_loc = if sc.read_all {
+            None
         } else {
-            read_targets[fi].get(&key).is_some_and(|targets| {
-                targets.iter().any(|t| {
-                    !access_target_allowed(t, &sc.read_fields)
-                        && !access_target_allowed(t, &sc.write_fields)
-                })
+            read_targets[fi].get(&key).and_then(|targets| {
+                targets
+                    .iter()
+                    .filter(|(t, _)| {
+                        !access_target_allowed(t, &sc.read_fields)
+                            && !access_target_allowed(t, &sc.write_fields)
+                    })
+                    .map(|(_, loc)| *loc)
+                    .min_by_key(|loc| op_loc_sort_key(*loc))
             })
         };
-        if did_unauthorized_write || did_unauthorized_read || (did_place && !sc.place) {
+        let unauthorized_place_loc = if did_place && !sc.place {
+            place_loc
+        } else {
+            None
+        };
+        let did_unauthorized_write = unauthorized_write_loc.is_some();
+        let did_unauthorized_read = unauthorized_read_loc.is_some();
+        if did_unauthorized_write || did_unauthorized_read || unauthorized_place_loc.is_some() {
+            let offending_loc = [
+                unauthorized_write_loc,
+                unauthorized_read_loc,
+                unauthorized_place_loc,
+            ]
+            .into_iter()
+            .flatten()
+            .min_by_key(|loc| op_loc_sort_key(*loc))
+            .flatten();
             return Err((
                 fn_id,
                 region_idx,
                 did_unauthorized_write || did_unauthorized_read,
                 did_place,
+                offending_loc,
             ));
         }
         Ok(())

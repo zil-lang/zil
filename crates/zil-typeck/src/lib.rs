@@ -19,11 +19,14 @@ mod infer;
 mod items;
 mod literal;
 pub mod observed;
+#[cfg(feature = "ide")]
 pub mod semantic_completion;
+#[cfg(feature = "ide")]
 pub mod semantic_index;
 mod suspend_summary;
 mod thir;
 mod ty;
+mod ty_fmt;
 
 pub use build::Limits;
 pub mod formal_interface;
@@ -218,6 +221,7 @@ fn check_typeck_cancel(
 /// to share already-computed item collection and incremental type inference with
 /// same-version semantic queries. Ordinary compilation paths (`check`/`build`/`prove`)
 /// never pass this.
+#[cfg(feature = "ide")]
 pub struct SemanticCaptureInput<'a> {
     pub modules: &'a [semantic_index::SemanticModuleInput<'a>],
     pub prev_index: Option<&'a semantic_index::SemanticIndex>,
@@ -233,6 +237,7 @@ pub struct SemanticCaptureInput<'a> {
     pub on_early_index: Option<&'a mut dyn FnMut(Arc<semantic_index::SemanticIndex>)>,
 }
 
+#[cfg(feature = "ide")]
 fn diags_are_recoverable_type_errors(diags: &[Diagnostic]) -> bool {
     !diags.is_empty()
         && diags.iter().all(|d| {
@@ -245,6 +250,7 @@ fn diags_are_recoverable_type_errors(diags: &[Diagnostic]) -> bool {
         })
 }
 
+#[cfg(feature = "ide")]
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -302,6 +308,7 @@ fn capture_semantic_index<'a>(
     }
 }
 
+#[cfg(feature = "ide")]
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -353,6 +360,7 @@ fn capture_partial_semantic_index<'a>(
     }
 }
 
+#[cfg(feature = "ide")]
 struct PrePhaseAOutcome {
     early_extra_inferred: usize,
     precomputed_sigs_fp: Option<zil_base::Fingerprint>,
@@ -360,6 +368,7 @@ struct PrePhaseAOutcome {
     any_opaque_return: bool,
 }
 
+#[cfg(feature = "ide")]
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -537,6 +546,7 @@ fn run_pre_phase_a_for_semantic_capture_cold<'a>(
     })
 }
 
+#[cfg(feature = "ide")]
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -615,13 +625,23 @@ pub fn lower_program_with_observed_and_cancel(
     observed: Option<ObservedContext<'_>>,
     cancel: Option<&zil_base::CancellationToken>,
 ) -> Result<Lowered, Vec<Diagnostic>> {
-    lower_program_inner(modules, limits, ct, baseline, observed, cancel, None)
+    lower_program_inner(
+        modules,
+        limits,
+        ct,
+        baseline,
+        observed,
+        cancel,
+        #[cfg(feature = "ide")]
+        None,
+    )
 }
 
 /// Variant of [`lower_program_with_observed_and_cancel`] that optionally builds or
 /// incrementally updates a [`semantic_index::SemanticIndex`] directly from the
 /// inferred `(Items, Types, ThirFn)` without repeating item collection or type
 /// inference (E7.4 / E7.6).
+#[cfg(feature = "ide")]
 pub fn lower_program_with_semantic_capture(
     modules: &[ModuleInput<'_>],
     limits: Limits,
@@ -649,7 +669,7 @@ fn lower_program_inner(
     baseline: Option<IncrementalBaseline<'_>>,
     mut observed: Option<ObservedContext<'_>>,
     cancel: Option<&zil_base::CancellationToken>,
-    semantic_capture: Option<SemanticCaptureInput<'_>>,
+    #[cfg(feature = "ide")] semantic_capture: Option<SemanticCaptureInput<'_>>,
 ) -> Result<Lowered, Vec<Diagnostic>> {
     check_typeck_cancel(cancel)?;
     let any_formal = modules.iter().any(|m| m.ast.has_formal_or_ghost);
@@ -714,6 +734,7 @@ fn lower_program_inner(
                 obs_ctx,
                 prev_obs,
                 cancel,
+                #[cfg(feature = "ide")]
                 semantic_capture,
             );
         }
@@ -729,6 +750,7 @@ fn lower_program_inner(
                 base,
                 observed.as_ref(),
                 cancel,
+                #[cfg(feature = "ide")]
                 semantic_capture,
             );
         }
@@ -778,6 +800,7 @@ fn lower_program_inner(
         }
     }
     if !diags.is_empty() {
+        #[cfg(feature = "ide")]
         if diags_are_recoverable_type_errors(&diags)
             && let Some(capture) = semantic_capture
         {
@@ -797,7 +820,9 @@ fn lower_program_inner(
         return Err(diags);
     }
     check_typeck_cancel(cancel)?;
+    #[cfg(feature = "ide")]
     let mut semantic_capture = semantic_capture;
+    #[cfg(feature = "ide")]
     if semantic_capture
         .as_ref()
         .is_some_and(|cap| cap.on_early_index.is_some())
@@ -841,6 +866,7 @@ fn lower_program_inner(
         return Err(diags);
     }
     check_typeck_cancel(cancel)?;
+    #[cfg(feature = "ide")]
     if let Some(capture) = semantic_capture {
         inferred_fns += capture_semantic_index(
             capture, modules, &items, &mut types, &thir, None, limits, cancel, None,
@@ -1005,7 +1031,7 @@ fn lower_program_with_observed_baseline(
     obs_ctx: &ObservedContext<'_>,
     prev_obs: &ObservedBaseline,
     cancel: Option<&zil_base::CancellationToken>,
-    mut semantic_capture: Option<SemanticCaptureInput<'_>>,
+    #[cfg(feature = "ide")] mut semantic_capture: Option<SemanticCaptureInput<'_>>,
 ) -> Result<Lowered, Vec<Diagnostic>> {
     check_typeck_cancel(cancel)?;
     let mut diags = Vec::new();
@@ -1020,12 +1046,20 @@ fn lower_program_with_observed_baseline(
     let fn_count = items.fns.len();
     let mut thir: Vec<Option<Rc<thir::ThirFn>>> = vec![None; fn_count];
     let mut attempted_infer = vec![false; fn_count];
+    #[cfg(feature = "ide")]
     let mut early_extra_inferred = 0usize;
+    #[cfg(feature = "ide")]
     let mut precomputed_sigs_fp: Option<zil_base::Fingerprint> = None;
+    #[cfg(feature = "ide")]
     let mut any_comptime = false;
+    #[cfg(feature = "ide")]
     let mut any_opaque_return = false;
 
+    #[cfg(feature = "ide")]
     let ran_pre_phase_a = semantic_capture.is_some();
+    #[cfg(not(feature = "ide"))]
+    let ran_pre_phase_a = false;
+    #[cfg(feature = "ide")]
     if ran_pre_phase_a {
         let pre_out = run_pre_phase_a_for_semantic_capture_cold(
             modules,
@@ -1215,6 +1249,7 @@ fn lower_program_with_observed_baseline(
         }
     }
 
+    #[cfg(feature = "ide")]
     let can_prove_exact_type_error =
         !any_comptime && !any_opaque_return && !non_clean_phase_a_demoted;
 
@@ -1366,6 +1401,7 @@ fn lower_program_with_observed_baseline(
             .map(Rc::new);
         }
         if !diags.is_empty() {
+            #[cfg(feature = "ide")]
             if can_prove_exact_type_error
                 && diags_are_recoverable_type_errors(&diags)
                 && let Some(capture) = semantic_capture.take()
@@ -1999,7 +2035,9 @@ fn lower_program_with_observed_baseline(
         // the next compilation treats it as Dirty rather than caching incomplete summaries.
     }
 
+    #[cfg(feature = "ide")]
     let mut extra_inferred = early_extra_inferred;
+    #[cfg(feature = "ide")]
     if let Some(capture) = semantic_capture {
         extra_inferred += capture_semantic_index(
             capture,
@@ -2013,6 +2051,8 @@ fn lower_program_with_observed_baseline(
             precomputed_sigs_fp,
         )?;
     }
+    #[cfg(not(feature = "ide"))]
+    let extra_inferred = 0usize;
     let inferred_fns = thir.iter().filter(|o| o.is_some()).count() + extra_inferred;
 
     let next_observed = ObservedBaseline {
@@ -2056,7 +2096,7 @@ fn lower_program_with_baseline(
     base: IncrementalBaseline<'_>,
     observed: Option<&ObservedContext<'_>>,
     cancel: Option<&zil_base::CancellationToken>,
-    semantic_capture: Option<SemanticCaptureInput<'_>>,
+    #[cfg(feature = "ide")] semantic_capture: Option<SemanticCaptureInput<'_>>,
 ) -> Result<Lowered, Vec<Diagnostic>> {
     check_typeck_cancel(cancel)?;
     let mut diags = Vec::new();
@@ -2289,9 +2329,9 @@ fn lower_program_with_baseline(
             *slot = None;
         }
     }
-    let mut extra_inferred = 0usize;
-    if let Some(capture) = semantic_capture {
-        extra_inferred = capture_semantic_index(
+    #[cfg(feature = "ide")]
+    let extra_inferred = if let Some(capture) = semantic_capture {
+        capture_semantic_index(
             capture,
             modules,
             &items,
@@ -2301,8 +2341,12 @@ fn lower_program_with_baseline(
             limits,
             cancel,
             None,
-        )?;
-    }
+        )?
+    } else {
+        0
+    };
+    #[cfg(not(feature = "ide"))]
+    let extra_inferred = 0usize;
     let inferred_fns = thir.iter().filter(|o| o.is_some()).count() + extra_inferred;
     let observed_baseline = observed.map(|obs_ctx| {
         build_fresh_observed_baseline(

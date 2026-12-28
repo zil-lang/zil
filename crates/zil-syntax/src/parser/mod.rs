@@ -52,7 +52,7 @@ pub(crate) fn module_with_name_spans(
 ) {
     let mut parser = make_parser(source, raw, limits, false, true, recover_incomplete_syntax);
     let items = parser.item_list(false);
-    let name_spans = parser.name_spans.take().unwrap_or_default();
+    let name_spans = parser.name_spans.take().map(|b| *b).unwrap_or_default();
     (
         Module {
             id: source.module_id,
@@ -152,7 +152,7 @@ fn make_parser<'a>(
         legacy_09_compat,
         has_formal_or_ghost: false,
         name_spans: if collect_name_spans {
-            Some(crate::SyntaxNameSpans::default())
+            Some(Box::default())
         } else {
             None
         },
@@ -195,8 +195,8 @@ struct Parser<'a> {
     /// Set iff parsing observed any formal directive or contextual `ghost` modifier.
     has_formal_or_ghost: bool,
     /// Opt-in exact identifier token span table for semantic indexing (E7.3).
-    /// Always `None` during ordinary compilation.
-    name_spans: Option<crate::SyntaxNameSpans>,
+    /// Boxed so ordinary compilation pays 8 bytes (`None`) instead of inline map storage.
+    name_spans: Option<Box<crate::SyntaxNameSpans>>,
     /// True strictly during `PartialWithErrors` semantic snapshot recovery after formal
     /// parsing has already failed; always `false` for ordinary compilation and formal `diagnose`.
     recover_incomplete_syntax: bool,
@@ -519,6 +519,33 @@ impl Parser<'_> {
     fn record_pattern_path(&mut self, pat_span: Span, seg_spans: Vec<Span>) {
         if let Some(ns) = self.name_spans.as_mut() {
             ns.pattern_path_spans.insert(pat_span, seg_spans);
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    pub(super) fn record_scope_ref(&mut self, path: Vec<String>, spans: Vec<Span>) {
+        if let Some(ns) = self.name_spans.as_mut() {
+            ns.scope_refs.push((path, spans));
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    pub(super) fn record_single_scope_ref_cold(&mut self, name: &str, span: Span) {
+        if let Some(ns) = self.name_spans.as_mut() {
+            ns.scope_refs.push((vec![name.to_owned()], vec![span]));
+        }
+    }
+    #[inline]
+    pub(super) fn record_shorthand_pun(&mut self, name_span: Span) {
+        if self.name_spans.is_some() {
+            self.record_shorthand_pun_cold(name_span);
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn record_shorthand_pun_cold(&mut self, name_span: Span) {
+        if let Some(ns) = self.name_spans.as_mut() {
+            ns.shorthand_puns.insert(name_span);
         }
     }
     fn recover(&mut self, before: usize, in_block: bool) {

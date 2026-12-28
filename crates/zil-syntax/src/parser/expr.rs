@@ -1675,6 +1675,7 @@ impl Parser<'_> {
                 let value = if p.eat(Symbol::Colon) {
                     Some(p.expr(true)?)
                 } else {
+                    p.record_shorthand_pun(name_span);
                     None
                 };
                 let field_span = p.span_from(start);

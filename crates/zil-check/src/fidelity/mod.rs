@@ -47,12 +47,38 @@ pub fn check_fidelity_with_modules(
     let ast_trait_defaults = collect_ast_trait_default_methods(sources);
     let ast_adt_index = collect_ast_adt_index(sources);
     let ast_trait_slot_contracts = collect_ast_trait_slot_contracts(sources, &ast_adt_index);
-    let ast_fn_scope_contracts =
+    let mut ast_fn_scope_contracts =
         collect_ast_fn_scope_contracts(sources, &ast_adt_index, &ast_trait_slot_contracts);
+    ast_fn_scope_contracts.sort_unstable_by_key(|af| af.start);
+    let matching_ast_fn_contracts = |decl_start: u32| -> &[AstFnScopeContract] {
+        let lo = ast_fn_scope_contracts.partition_point(|af| af.start < decl_start);
+        let mut hi = lo;
+        while hi < ast_fn_scope_contracts.len() && ast_fn_scope_contracts[hi].start == decl_start {
+            hi += 1;
+        }
+        &ast_fn_scope_contracts[lo..hi]
+    };
     let has_module_paths = sources.iter().any(|(p, _)| !p.is_empty());
-    let mut seen_fns = HashSet::with_capacity(source_map.functions.len());
+    let mut seen_fns = vec![false; module.functions.len()];
+    let mut seen_oob: Vec<FnId> = Vec::new();
+    let mut seen_count = 0usize;
     for fn_map in &source_map.functions {
-        if !seen_fns.insert(fn_map.function) {
+        let idx = fn_map.function.index();
+        let is_dup = if let Some(slot) = seen_fns.get_mut(idx) {
+            let prev = *slot;
+            if !prev {
+                *slot = true;
+                seen_count += 1;
+            }
+            prev
+        } else if seen_oob.contains(&fn_map.function) {
+            true
+        } else {
+            seen_oob.push(fn_map.function);
+            seen_count += 1;
+            false
+        };
+        if is_dup {
             return Err(FidelityError {
                 function: fn_map.function,
                 reason: "duplicate function entry in source map",
@@ -315,48 +341,61 @@ pub fn check_fidelity_with_modules(
             // so forged Raw/Wire modules cannot strip or weaken field-level contracts.
             let decl_start = fn_map.declaration.0;
             let fn_file = fn_map.spans.first().map(|(_, sp)| sp.file);
-            let matching_ast_fns: Vec<&AstFnScopeContract> = ast_fn_scope_contracts
+            let mut matching_iter = matching_ast_fn_contracts(decl_start)
                 .iter()
-                .filter(|af| af.start == decl_start && fn_file.is_none_or(|f| f == af.file))
-                .collect();
-            if let Some(af) = matching_ast_fns.first()
-                && matching_ast_fns
-                    .iter()
-                    .all(|other| other.scope_contracts == af.scope_contracts)
+                .filter(|af| fn_file.is_none_or(|f| f == af.file));
+            if let Some(af) = matching_iter.next()
+                && matching_iter.all(|other| other.scope_contracts == af.scope_contracts)
             {
-                let ir_scope_contracts: Vec<zil_ir::body::ScopeAccessContract> = func
+                let has_ir_scope_contract = func
                     .sig
                     .state_contracts
                     .iter()
-                    .filter_map(|c| {
-                        if let zil_ir::body::StateContractClause::ScopeAccess(sc) = c {
-                            Some((**sc).clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                if !scope_contracts_match(
-                    &ir_scope_contracts,
-                    &af.scope_contracts,
-                    has_module_paths,
-                ) {
-                    return Err(fail(
-                        "function `StateContractClause::ScopeAccess` disagrees with AST `with @...` contract",
-                    ));
+                    .any(|c| matches!(c, zil_ir::body::StateContractClause::ScopeAccess(_)));
+                if has_ir_scope_contract || !af.scope_contracts.is_empty() {
+                    let ir_scope_contracts: Vec<zil_ir::body::ScopeAccessContract> = func
+                        .sig
+                        .state_contracts
+                        .iter()
+                        .filter_map(|c| {
+                            if let zil_ir::body::StateContractClause::ScopeAccess(sc) = c {
+                                Some((**sc).clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if !scope_contracts_match(
+                        &ir_scope_contracts,
+                        &af.scope_contracts,
+                        has_module_paths,
+                    ) {
+                        return Err(fail(
+                            "function `StateContractClause::ScopeAccess` disagrees with AST `with @...` contract",
+                        ));
+                    }
                 }
             }
         }
         let body = &func.body;
 
-        let mut span_by_loc: HashMap<OpLocation, zil_base::Span> =
-            HashMap::with_capacity(fn_map.spans.len());
-        for (at, sp) in &fn_map.spans {
+        for (at, _) in &fn_map.spans {
             if !valid_op_location(body, *at) {
                 return Err(fail("source map span references invalid op location"));
             }
-            span_by_loc.insert(*at, *sp);
         }
+        let span_by_loc_cell: std::cell::OnceCell<HashMap<OpLocation, zil_base::Span>> =
+            std::cell::OnceCell::new();
+        let span_for_loc = |at: &OpLocation| -> Option<zil_base::Span> {
+            let map = span_by_loc_cell.get_or_init(|| {
+                let mut m = HashMap::with_capacity(fn_map.spans.len());
+                for (loc, sp) in &fn_map.spans {
+                    m.insert(*loc, *sp);
+                }
+                m
+            });
+            map.get(at).copied()
+        };
 
         let mut eval_order: HashMap<(u32, u32), (u32, u32)> = HashMap::new();
         let mut claimed_resource_ops: HashSet<OpLocation> = HashSet::new();
@@ -406,7 +445,7 @@ pub fn check_fidelity_with_modules(
                     if adt.kind != zil_ir::body::AdtKind::Enum
                         && !is_drop
                         && fdef.name != "__scope_arena"
-                        && let Some(sp) = span_by_loc.get(at)
+                        && let Some(sp) = span_for_loc(at)
                         && let Some(file_selects) = ast_selects.get(&sp.file)
                     {
                         let mut found_any = false;
@@ -467,7 +506,7 @@ pub fn check_fidelity_with_modules(
         // AST `serial @scope { ... }` expression span AND that `SerialEnter.scope`
         // matches the exact target domain declared by that AST `serial @scope`.
         let enclosing_ast_serial = |loc: OpLocation| -> Option<(zil_base::FileId, u32, u32, &str)> {
-            let sp = span_by_loc.get(&loc)?;
+            let sp = span_for_loc(&loc)?;
             let ranges = ast_serial_blocks.get(&sp.file)?;
             let (Ok(s), Ok(e)) = (u32::try_from(sp.start), u32::try_from(sp.end)) else {
                 return None;
@@ -478,16 +517,14 @@ pub fn check_fidelity_with_modules(
                 .min_by_key(|(sb_start, sb_end, _)| sb_end - sb_start)
                 .map(|(sb_start, sb_end, name)| (sp.file, *sb_start, *sb_end, name.as_str()))
         };
-        let fn_ast_lifetimes: Option<&[String]> = {
+        let lookup_fn_ast_lifetimes = || -> Option<&[String]> {
             let decl_start = fn_map.declaration.0;
             let fn_file = fn_map.spans.first().map(|(_, sp)| sp.file);
-            let matched: Vec<&AstFnScopeContract> = ast_fn_scope_contracts
+            let mut matched = matching_ast_fn_contracts(decl_start)
                 .iter()
-                .filter(|af| af.start == decl_start && fn_file.is_none_or(|f| f == af.file))
-                .collect();
-            matched.first().and_then(|first| {
+                .filter(|af| fn_file.is_none_or(|f| f == af.file));
+            matched.next().and_then(|first| {
                 matched
-                    .iter()
                     .all(|other| other.lifetimes == first.lifetimes)
                     .then_some(first.lifetimes.as_slice())
             })
@@ -595,7 +632,7 @@ pub fn check_fidelity_with_modules(
                     {
                         return scope_ptr_alias_matches(expected_scope, scope_local);
                     }
-                    let Some(arena_sp) = span_by_loc.get(&arena_new_locs[0]) else {
+                    let Some(arena_sp) = span_for_loc(&arena_new_locs[0]) else {
                         return false;
                     };
                     let (Ok(as_start), Ok(as_end)) =
@@ -636,7 +673,7 @@ pub fn check_fidelity_with_modules(
                     {
                         return false;
                     }
-                    if let Some(lifetimes) = fn_ast_lifetimes {
+                    if let Some(lifetimes) = lookup_fn_ast_lifetimes() {
                         if lifetimes.get(*r_idx as usize).map(String::as_str)
                             == Some(expected_scope)
                         {
@@ -775,7 +812,19 @@ pub fn check_fidelity_with_modules(
                 }
             }
         }
-        if !sources.is_empty() && !ast_jump_targets.is_empty() && !body.blocks.is_empty() {
+        if !sources.is_empty()
+            && !ast_jump_targets.is_empty()
+            && !body.blocks.is_empty()
+            && body.blocks.iter().any(|blk| {
+                matches!(blk.terminator, Terminator::Goto { .. })
+                    && u32::try_from(blk.terminator_span.start)
+                        .ok()
+                        .zip(u32::try_from(blk.terminator_span.end).ok())
+                        .is_some_and(|(s, e)| {
+                            ast_jump_targets.contains_key(&(blk.terminator_span.file, s, e))
+                        })
+            })
+        {
             let nblocks = body.blocks.len();
             let mut reachable = vec![false; nblocks];
             let mut work = vec![BlockId::from_index(0)];
@@ -1016,56 +1065,126 @@ pub fn check_fidelity_with_modules(
         .unwrap_or(1)
         .clamp(1, 16)
         .min(n.max(1));
-    if workers <= 1 || n < 16 {
-        for fn_map in &source_map.functions {
-            check_one(fn_map)?;
-        }
-    } else {
-        use std::sync::Mutex;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-        let next_idx = AtomicUsize::new(0);
-        let any_failed = AtomicBool::new(false);
-        let errors: Vec<Mutex<Option<FidelityError>>> = (0..n).map(|_| Mutex::new(None)).collect();
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| {
-                    loop {
-                        if any_failed.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if i >= n {
-                            break;
-                        }
-                        if let Err(err) = check_one(&source_map.functions[i]) {
-                            any_failed.store(true, Ordering::Relaxed);
-                            if let Ok(mut guard) = errors[i].lock() {
-                                *guard = Some(err);
-                            }
-                        }
-                    }
-                });
-            }
-        });
-        if any_failed.load(Ordering::Relaxed) {
-            for (i, slot) in errors.into_iter().enumerate() {
-                if let Some(err) = slot.into_inner().ok().flatten() {
-                    return Err(err);
-                }
-                check_one(&source_map.functions[i])?;
-            }
-        }
-    }
+    run_parallel_fidelity(n, workers, |i| check_one(&source_map.functions[i]))?;
 
     // Completeness: every function in the module must have a SourceMap entry.
-    if seen_fns.len() != module.functions.len() {
+    if seen_count != module.functions.len() {
         return Err(FidelityError {
             function: FnId(0),
             reason: "source map does not cover all functions in module",
         });
     }
 
+    Ok(())
+}
+
+fn run_parallel_fidelity<F>(n: usize, workers: usize, check_idx: F) -> Result<(), FidelityError>
+where
+    F: Fn(usize) -> Result<(), FidelityError> + Sync,
+{
+    if workers <= 1 || n < 16 {
+        for i in 0..n {
+            check_idx(i)?;
+        }
+        return Ok(());
+    }
+
+    use std::any::Any;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct AbortOnUnwind<'a> {
+        flag: &'a AtomicBool,
+        armed: bool,
+    }
+
+    impl Drop for AbortOnUnwind<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.flag.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    const CHUNK: usize = 16;
+    let next_idx = AtomicUsize::new(0);
+    let any_failed = AtomicBool::new(false);
+    let run_worker = || -> (usize, Option<(usize, FidelityError)>) {
+        let mut guard = AbortOnUnwind {
+            flag: &any_failed,
+            armed: true,
+        };
+        let mut local_checked = 0usize;
+        let mut first_err: Option<(usize, FidelityError)> = None;
+        loop {
+            if any_failed.load(Ordering::Relaxed) {
+                break;
+            }
+            let start = next_idx.fetch_add(CHUNK, Ordering::Relaxed);
+            if start >= n {
+                break;
+            }
+            let end = (start + CHUNK).min(n);
+            for i in start..end {
+                if any_failed.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Err(err) = check_idx(i) {
+                    any_failed.store(true, Ordering::Relaxed);
+                    first_err = Some((i, err));
+                    break;
+                }
+                local_checked += 1;
+            }
+        }
+        guard.armed = false;
+        (local_checked, first_err)
+    };
+    let mut checked_count = 0usize;
+    let mut first_err: Option<(usize, FidelityError)> = None;
+    let mut worker_panic: Option<Box<dyn Any + Send>> = None;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers - 1);
+        for _ in 1..workers {
+            handles.push(scope.spawn(run_worker));
+        }
+        let (main_checked, main_err) = run_worker();
+        checked_count += main_checked;
+        first_err = main_err;
+        for handle in handles {
+            match handle.join() {
+                Ok((w_checked, w_err)) => {
+                    checked_count += w_checked;
+                    if let Some(cand) = w_err {
+                        let take = first_err.as_ref().is_none_or(|cur| cand.0 < cur.0);
+                        if take {
+                            first_err = Some(cand);
+                        }
+                    }
+                }
+                Err(payload) => {
+                    any_failed.store(true, Ordering::Relaxed);
+                    if worker_panic.is_none() {
+                        worker_panic = Some(payload);
+                    }
+                }
+            }
+        }
+    });
+    if let Some(payload) = worker_panic {
+        std::panic::resume_unwind(payload);
+    }
+    if let Some((err_idx, err)) = first_err {
+        for i in 0..err_idx {
+            check_idx(i)?;
+        }
+        return Err(err);
+    }
+    if checked_count != n {
+        return Err(FidelityError {
+            function: FnId(0),
+            reason: "parallel fidelity verification incomplete",
+        });
+    }
     Ok(())
 }
 
@@ -3182,5 +3301,98 @@ mod tests {
         let err = check_fidelity(&module, &smap, &[])
             .expect_err("omitted ResourceOp for Drop must be rejected");
         assert!(err.reason.contains("missing ResourceOp"));
+    }
+
+    #[test]
+    fn parallel_fidelity_worker_panic_mid_chunk_never_accepts_unverified_remainder() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        const N: usize = 68;
+        for workers in [2usize, 6usize] {
+            for round in 0..4 {
+                let main_tid = std::thread::current().id();
+                let worker_panicked = AtomicBool::new(false);
+                let panicked_chunk_start = AtomicUsize::new(usize::MAX);
+                let bad_item_checked = AtomicBool::new(false);
+
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_parallel_fidelity(N, workers, |idx| {
+                        let is_main = std::thread::current().id() == main_tid;
+                        if is_main && idx == 0 {
+                            let deadline = Instant::now() + Duration::from_secs(2);
+                            while !worker_panicked.load(Ordering::Acquire)
+                                && Instant::now() < deadline
+                            {
+                                std::thread::yield_now();
+                            }
+                        }
+                        if !is_main
+                            && idx % 16 == 0
+                            && !worker_panicked.swap(true, Ordering::AcqRel)
+                        {
+                            panicked_chunk_start.store(idx, Ordering::Release);
+                            panic!("injected fidelity worker panic at idx {idx}");
+                        }
+                        let pstart = panicked_chunk_start.load(Ordering::Acquire);
+                        if pstart != usize::MAX && idx == pstart + 5 {
+                            bad_item_checked.store(true, Ordering::Release);
+                            return Err(FidelityError {
+                                function: FnId::from_index(idx),
+                                reason: "corrupt source map in panicking chunk remainder",
+                            });
+                        }
+                        Ok(())
+                    })
+                }));
+
+                assert!(
+                    worker_panicked.load(Ordering::Acquire),
+                    "workers={workers} round={round}: spawned worker must execute and inject panic"
+                );
+                assert!(
+                    !bad_item_checked.load(Ordering::Acquire),
+                    "workers={workers} round={round}: error item in panicking worker's chunk tail must remain unverified"
+                );
+                assert!(
+                    outcome.is_err(),
+                    "workers={workers} round={round}: worker panic leaving unverified functions must never return Ok(())"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_fidelity_preserves_deterministic_lowest_index_error() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        const N: usize = 68;
+        for workers in [2usize, 6usize] {
+            let later_failed = AtomicBool::new(false);
+            let err = run_parallel_fidelity(N, workers, |idx| {
+                if idx == 52 {
+                    later_failed.store(true, Ordering::Release);
+                    return Err(FidelityError {
+                        function: FnId::from_index(idx),
+                        reason: "later fidelity error",
+                    });
+                }
+                if idx == 21 {
+                    let deadline = Instant::now() + Duration::from_millis(50);
+                    while !later_failed.load(Ordering::Acquire) && Instant::now() < deadline {
+                        std::thread::yield_now();
+                    }
+                    return Err(FidelityError {
+                        function: FnId::from_index(idx),
+                        reason: "earlier fidelity error",
+                    });
+                }
+                Ok(())
+            })
+            .expect_err("parallel fidelity must reject invalid functions");
+            assert_eq!(err.function, FnId(21));
+            assert_eq!(err.reason, "earlier fidelity error");
+        }
     }
 }

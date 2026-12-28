@@ -109,6 +109,11 @@ pub(crate) struct CompletionItemRecord {
     pub(crate) has_self: bool,
     pub(crate) is_trait_method: bool,
     pub(crate) is_record_variant: bool,
+    /// Canonical ADT key (`"{mod_path}::{adt_name}"`) of this item's type (or
+    /// return type for functions/methods) after peeling borrow/pointer wrappers.
+    pub(crate) adt_key: Option<String>,
+    /// Canonical ADT key of the element type when this item is an array, slice, or Vec.
+    pub(crate) elem_adt_key: Option<String>,
 }
 
 impl CompletionItemRecord {
@@ -163,6 +168,10 @@ pub(crate) struct AdtCompletionCatalog {
     pub(crate) fields: Vec<CompletionItemRecord>,
     pub(crate) variants: Vec<CompletionItemRecord>,
     pub(crate) methods: Vec<CompletionItemRecord>,
+    /// Inherent and trait impl methods on generic ADTs (kept separate from `methods`
+    /// so generic completion continues to enforce instantiation-exact filtering while
+    /// formal semantic resolution can look up all declared methods on the ADT).
+    pub(crate) generic_impl_methods: Vec<CompletionItemRecord>,
 }
 
 /// Program-wide completion catalog stored on [`crate::semantic_index::SemanticIndex`].

@@ -381,7 +381,9 @@ impl<'a, 'l, 'm> Checker<'a, 'l, 'm> {
         }
         Ok(checker)
     }
-    fn work(&mut self, n: usize, span: Span) -> R<()> {
+    #[cold]
+    #[inline(never)]
+    fn work_limit_error(&mut self, n: usize, span: Span) -> Diagnostic {
         if self
             .meter
             .spent()
@@ -389,21 +391,45 @@ impl<'a, 'l, 'm> Checker<'a, 'l, 'm> {
             .saturating_add(n as u64)
             > self.limits.max_analysis_steps as u64
         {
-            return Err(Diagnostic::limit(
+            return Diagnostic::limit(
+                Phase::Ct,
+                format!(
+                    "CT original verification work exhausted (max_analysis_steps={})",
+                    self.limits.max_analysis_steps
+                ),
+                Some(span),
+            )
+            .with_note("increase analysis budget via `--work-profile`");
+        }
+        match self.meter.charge(n, Some(span)) {
+            Ok(()) => Diagnostic::limit(
                 Phase::Ct,
                 "CT original verification work exhausted",
                 Some(span),
-            ));
-        }
-        self.meter.charge(n, Some(span)).map_err(|errors| {
-            errors.into_iter().next().unwrap_or_else(|| {
+            ),
+            Err(errors) => errors.into_iter().next().unwrap_or_else(|| {
                 Diagnostic::limit(
                     Phase::Ct,
                     "CT original verification meter rejected without a diagnostic",
                     Some(span),
                 )
-            })
-        })
+            }),
+        }
+    }
+    #[inline]
+    fn work(&mut self, n: usize, span: Span) -> R<()> {
+        let Ok(work) = u64::try_from(n) else {
+            return Err(self.work_limit_error(n, span));
+        };
+        let used_here = self.meter.spent.saturating_sub(self.spent_at_start);
+        if used_here.saturating_add(work) > self.limits.max_analysis_steps as u64
+            || work > self.meter.remaining
+        {
+            return Err(self.work_limit_error(n, span));
+        }
+        self.meter.remaining -= work;
+        self.meter.spent += work;
+        Ok(())
     }
     fn alloc(&mut self, n: usize, span: Span) -> R<()> {
         self.work(n.saturating_add(1), span)?;

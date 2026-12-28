@@ -184,6 +184,26 @@ class LspProductGateValidationTests(unittest.TestCase):
             self.assertEqual(receipt["suites"][1]["details"]["returncode"], 2)
             self.assertTrue(receipt["suites"][2]["ok"])
 
+    def test_refactor_suite_registered_without_prover_coupling(self):
+        names = {s.name: s for s in gate.PRODUCT_SUITES}
+        self.assertEqual(len(gate.PRODUCT_SUITES), 9)
+        self.assertIn("refactor", names)
+        self.assertNotIn("formal-prove", names)
+        self.assertFalse(names["refactor"].allow_skip_on_non_linux)
+        tap_5 = (
+            "TAP version 13\n"
+            "# tests 5\n# suites 0\n# pass 5\n# fail 0\n"
+            "# cancelled 0\n# skipped 0\n# todo 0\n"
+        )
+        ok_win, _, err_win = gate.validate_suite_output(
+            names["refactor"], 0, tap_5, "", False
+        )
+        self.assertTrue(ok_win, err_win)
+        ok_linux, _, err_linux = gate.validate_suite_output(
+            names["refactor"], 0, tap_5, "", True
+        )
+        self.assertTrue(ok_linux, err_linux)
+
 
 if __name__ == "__main__":
     unittest.main()

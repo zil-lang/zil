@@ -134,6 +134,7 @@ fn hash_limits(h: &mut FingerprintBuilder, limits: &Limits) {
 /// ALL budget limits via [`hash_limits`], expansion budget, test harness, entry,
 /// project manifest, scoped imports, build inputs, syntax lock, async deployment
 /// policy, and whether Layer-1 verification is requested.
+#[cfg(feature = "ide")]
 pub(crate) fn semantic_config_fingerprint(
     options: &crate::CompileOptions,
     verify: bool,

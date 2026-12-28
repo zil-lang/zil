@@ -455,6 +455,7 @@ impl Parser<'_> {
                             let pattern = if p.eat(Symbol::Colon) {
                                 p.pattern()?
                             } else {
+                                p.record_shorthand_pun(name_span);
                                 Pattern {
                                     kind: PatternKind::Name(name.clone()),
                                     span: p.span_from(start),

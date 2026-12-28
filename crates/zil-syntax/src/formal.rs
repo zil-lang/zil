@@ -929,7 +929,652 @@ fn strip_expr(e: &Expr) -> Expr {
     }
 }
 
-// ---- Lazy On-Demand Formal Parser (called ONLY by `zil-prove`) --------------
+// ---- Spanned Formal AST (single parser source of truth for prover & IDE) ----
+
+/// A parsed formal identifier carrying its exact UTF-8 source byte [`Span`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpannedIdent {
+    pub name: String,
+    pub span: Span,
+}
+
+/// A parsed formal type text together with every identifier token span inside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpannedTypeText {
+    pub text: String,
+    pub idents: Vec<SpannedIdent>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpannedFormalExpr {
+    Bool(bool, Span),
+    Int(i64, Span),
+    Str(String, Span),
+    Ident(SpannedIdent),
+    EmptySeq(Span),
+    ListLit(Vec<SpannedFormalExpr>),
+    Unary {
+        op: FormalUnOp,
+        expr: Box<SpannedFormalExpr>,
+    },
+    Binary {
+        op: FormalBinOp,
+        lhs: Box<SpannedFormalExpr>,
+        rhs: Box<SpannedFormalExpr>,
+    },
+    If {
+        cond: Box<SpannedFormalExpr>,
+        then_br: Box<SpannedFormalExpr>,
+        else_br: Box<SpannedFormalExpr>,
+    },
+    Field {
+        base: Box<SpannedFormalExpr>,
+        name: SpannedIdent,
+    },
+    Deref(Box<SpannedFormalExpr>),
+    Index {
+        base: Box<SpannedFormalExpr>,
+        index: Box<SpannedFormalExpr>,
+    },
+    Slice {
+        base: Box<SpannedFormalExpr>,
+        start: Option<Box<SpannedFormalExpr>>,
+        end: Option<Box<SpannedFormalExpr>>,
+    },
+    Call {
+        callee: SpannedIdent,
+        args: Vec<SpannedFormalExpr>,
+    },
+    MethodCall {
+        receiver: Box<SpannedFormalExpr>,
+        method: SpannedIdent,
+        args: Vec<SpannedFormalExpr>,
+    },
+    Lambda {
+        params: Vec<SpannedIdent>,
+        body: Box<SpannedFormalExpr>,
+    },
+    Old(Box<SpannedFormalExpr>),
+    Final(Box<SpannedFormalExpr>),
+    Contribution(Box<SpannedFormalExpr>),
+    Quant {
+        kind: FormalQuant,
+        var: SpannedIdent,
+        ty: SpannedTypeText,
+        body: Box<SpannedFormalExpr>,
+    },
+}
+
+impl SpannedFormalExpr {
+    pub fn into_unspanned(self) -> FormalExpr {
+        match self {
+            Self::Bool(b, _) => FormalExpr::Bool(b),
+            Self::Int(v, _) => FormalExpr::Int(v),
+            Self::Str(s, _) => FormalExpr::Str(s),
+            Self::Ident(id) => FormalExpr::Ident(id.name),
+            Self::EmptySeq(_) => FormalExpr::EmptySeq,
+            Self::ListLit(xs) => {
+                FormalExpr::ListLit(xs.into_iter().map(Self::into_unspanned).collect())
+            }
+            Self::Unary { op, expr } => FormalExpr::Unary {
+                op,
+                expr: Box::new(expr.into_unspanned()),
+            },
+            Self::Binary { op, lhs, rhs } => FormalExpr::Binary {
+                op,
+                lhs: Box::new(lhs.into_unspanned()),
+                rhs: Box::new(rhs.into_unspanned()),
+            },
+            Self::If {
+                cond,
+                then_br,
+                else_br,
+            } => FormalExpr::If {
+                cond: Box::new(cond.into_unspanned()),
+                then_br: Box::new(then_br.into_unspanned()),
+                else_br: Box::new(else_br.into_unspanned()),
+            },
+            Self::Field { base, name } => FormalExpr::Field {
+                base: Box::new(base.into_unspanned()),
+                name: name.name,
+            },
+            Self::Deref(inner) => FormalExpr::Deref(Box::new(inner.into_unspanned())),
+            Self::Index { base, index } => FormalExpr::Index {
+                base: Box::new(base.into_unspanned()),
+                index: Box::new(index.into_unspanned()),
+            },
+            Self::Slice { base, start, end } => FormalExpr::Slice {
+                base: Box::new(base.into_unspanned()),
+                start: start.map(|x| Box::new(x.into_unspanned())),
+                end: end.map(|x| Box::new(x.into_unspanned())),
+            },
+            Self::Call { callee, args } => FormalExpr::Call {
+                callee: callee.name,
+                args: args.into_iter().map(Self::into_unspanned).collect(),
+            },
+            Self::MethodCall {
+                receiver,
+                method,
+                args,
+            } => FormalExpr::MethodCall {
+                receiver: Box::new(receiver.into_unspanned()),
+                method: method.name,
+                args: args.into_iter().map(Self::into_unspanned).collect(),
+            },
+            Self::Lambda { params, body } => FormalExpr::Lambda {
+                params: params.into_iter().map(|p| p.name).collect(),
+                body: Box::new(body.into_unspanned()),
+            },
+            Self::Old(inner) => FormalExpr::Old(Box::new(inner.into_unspanned())),
+            Self::Final(inner) => FormalExpr::Final(Box::new(inner.into_unspanned())),
+            Self::Contribution(inner) => FormalExpr::Contribution(Box::new(inner.into_unspanned())),
+            Self::Quant {
+                kind,
+                var,
+                ty,
+                body,
+            } => FormalExpr::Quant {
+                kind,
+                var: var.name,
+                ty: ty.text,
+                body: Box::new(body.into_unspanned()),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpannedGhostStmt {
+    Assign {
+        target: SpannedIdent,
+        value: SpannedFormalExpr,
+    },
+    OrAssign {
+        target: SpannedIdent,
+        value: SpannedFormalExpr,
+    },
+    AddAssign {
+        target: SpannedIdent,
+        value: SpannedFormalExpr,
+    },
+    Assert(SpannedFormalExpr),
+    Consume(SpannedFormalExpr),
+    If {
+        cond: SpannedFormalExpr,
+        then_stmts: Vec<SpannedGhostStmt>,
+        else_stmts: Vec<SpannedGhostStmt>,
+    },
+}
+
+impl SpannedGhostStmt {
+    pub fn into_unspanned(self) -> GhostStmt {
+        match self {
+            Self::Assign { target, value } => GhostStmt::Assign {
+                target: target.name,
+                value: value.into_unspanned(),
+            },
+            Self::OrAssign { target, value } => GhostStmt::OrAssign {
+                target: target.name,
+                value: value.into_unspanned(),
+            },
+            Self::AddAssign { target, value } => GhostStmt::AddAssign {
+                target: target.name,
+                value: value.into_unspanned(),
+            },
+            Self::Assert(e) => GhostStmt::Assert(e.into_unspanned()),
+            Self::Consume(e) => GhostStmt::Consume(e.into_unspanned()),
+            Self::If {
+                cond,
+                then_stmts,
+                else_stmts,
+            } => GhostStmt::If {
+                cond: cond.into_unspanned(),
+                then_stmts: then_stmts.into_iter().map(Self::into_unspanned).collect(),
+                else_stmts: else_stmts.into_iter().map(Self::into_unspanned).collect(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpannedAfterClause {
+    pub phase: AfterPhase,
+    pub callee: SpannedIdent,
+    pub args: Vec<SpannedIdent>,
+    pub ret: Option<SpannedIdent>,
+    pub stmts: Vec<SpannedGhostStmt>,
+}
+
+impl SpannedAfterClause {
+    pub fn into_unspanned(self) -> AfterClause {
+        AfterClause {
+            phase: self.phase,
+            callee: self.callee.name,
+            args: self.args.into_iter().map(|a| a.name).collect(),
+            ret: self.ret.map(|r| r.name),
+            stmts: self
+                .stmts
+                .into_iter()
+                .map(SpannedGhostStmt::into_unspanned)
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpannedProofStep {
+    Refl,
+    Smt,
+    Induct {
+        var: SpannedIdent,
+        base: Vec<SpannedProofStep>,
+        step: Vec<SpannedProofStep>,
+    },
+    Cases {
+        expr: SpannedFormalExpr,
+        branches: Vec<(String, Vec<SpannedProofStep>)>,
+    },
+    Rw {
+        lemma: SpannedIdent,
+        reverse: bool,
+    },
+    Apply {
+        lemma: SpannedIdent,
+        args: Vec<SpannedFormalExpr>,
+    },
+    UseIh {
+        args: Vec<SpannedFormalExpr>,
+    },
+    Have {
+        name: SpannedIdent,
+        prop: SpannedFormalExpr,
+        by: Vec<SpannedProofStep>,
+    },
+    Calc(Vec<SpannedFormalExpr>),
+    Consume(SpannedFormalExpr),
+    Assert(SpannedFormalExpr),
+}
+
+impl SpannedProofStep {
+    pub fn into_unspanned(self) -> ProofStep {
+        match self {
+            Self::Refl => ProofStep::Refl,
+            Self::Smt => ProofStep::Smt,
+            Self::Induct { var, base, step } => ProofStep::Induct {
+                var: var.name,
+                base: base.into_iter().map(Self::into_unspanned).collect(),
+                step: step.into_iter().map(Self::into_unspanned).collect(),
+            },
+            Self::Cases { expr, branches } => ProofStep::Cases {
+                expr: expr.into_unspanned(),
+                branches: branches
+                    .into_iter()
+                    .map(|(l, bs)| (l, bs.into_iter().map(Self::into_unspanned).collect()))
+                    .collect(),
+            },
+            Self::Rw { lemma, reverse } => ProofStep::Rw {
+                lemma: lemma.name,
+                reverse,
+            },
+            Self::Apply { lemma, args } => ProofStep::Apply {
+                lemma: lemma.name,
+                args: args
+                    .into_iter()
+                    .map(SpannedFormalExpr::into_unspanned)
+                    .collect(),
+            },
+            Self::UseIh { args } => ProofStep::UseIh {
+                args: args
+                    .into_iter()
+                    .map(SpannedFormalExpr::into_unspanned)
+                    .collect(),
+            },
+            Self::Have { name, prop, by } => ProofStep::Have {
+                name: name.name,
+                prop: prop.into_unspanned(),
+                by: by.into_iter().map(Self::into_unspanned).collect(),
+            },
+            Self::Calc(xs) => ProofStep::Calc(
+                xs.into_iter()
+                    .map(SpannedFormalExpr::into_unspanned)
+                    .collect(),
+            ),
+            Self::Consume(e) => ProofStep::Consume(e.into_unspanned()),
+            Self::Assert(e) => ProofStep::Assert(e.into_unspanned()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpannedFormalClause {
+    Requires(SpannedFormalExpr),
+    Ensures(SpannedFormalExpr),
+    EnsuresCancel(SpannedFormalExpr),
+    Invariant(SpannedFormalExpr),
+    Decreases(SpannedFormalExpr),
+    NoTrap,
+    NoAlloc,
+    NoOom,
+    Stable(SpannedFormalExpr),
+    Reason(String),
+    GhostLet {
+        name: SpannedIdent,
+        value: SpannedFormalExpr,
+    },
+    GhostVar {
+        name: SpannedIdent,
+        value: SpannedFormalExpr,
+    },
+    After(SpannedAfterClause),
+    Satisfies {
+        target: SpannedIdent,
+        protocol: SpannedIdent,
+        args: Vec<(Option<SpannedIdent>, String, SpannedFormalExpr)>,
+    },
+    ProofBlock(Vec<SpannedProofStep>),
+}
+
+impl SpannedFormalClause {
+    pub fn into_unspanned(self) -> FormalClause {
+        match self {
+            Self::Requires(e) => FormalClause::Requires(e.into_unspanned()),
+            Self::Ensures(e) => FormalClause::Ensures(e.into_unspanned()),
+            Self::EnsuresCancel(e) => FormalClause::EnsuresCancel(e.into_unspanned()),
+            Self::Invariant(e) => FormalClause::Invariant(e.into_unspanned()),
+            Self::Decreases(e) => FormalClause::Decreases(e.into_unspanned()),
+            Self::NoTrap => FormalClause::NoTrap,
+            Self::NoAlloc => FormalClause::NoAlloc,
+            Self::NoOom => FormalClause::NoOom,
+            Self::Stable(e) => FormalClause::Stable(e.into_unspanned()),
+            Self::Reason(s) => FormalClause::Reason(s),
+            Self::GhostLet { name, value } => FormalClause::GhostLet {
+                name: name.name,
+                value: value.into_unspanned(),
+            },
+            Self::GhostVar { name, value } => FormalClause::GhostVar {
+                name: name.name,
+                value: value.into_unspanned(),
+            },
+            Self::After(a) => FormalClause::After(a.into_unspanned()),
+            Self::Satisfies {
+                target,
+                protocol,
+                args,
+            } => FormalClause::Satisfies {
+                target: target.name,
+                protocol: protocol.name,
+                args: args
+                    .into_iter()
+                    .map(|(_, k, v)| (k, v.into_unspanned()))
+                    .collect(),
+            },
+            Self::ProofBlock(steps) => FormalClause::ProofBlock(
+                steps
+                    .into_iter()
+                    .map(SpannedProofStep::into_unspanned)
+                    .collect(),
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpannedSpecDecl {
+    pub target: Vec<SpannedIdent>,
+    pub assume: bool,
+    pub clauses: Vec<SpannedFormalClause>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpannedInvDecl {
+    pub target: Vec<SpannedIdent>,
+    pub clauses: Vec<SpannedFormalClause>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpannedModelFnDecl {
+    pub name: SpannedIdent,
+    pub generics: Vec<SpannedIdent>,
+    pub params: Vec<(SpannedIdent, SpannedTypeText)>,
+    pub return_ty: Option<SpannedTypeText>,
+    pub body: Option<SpannedFormalExpr>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpannedLemmaDecl {
+    pub name: SpannedIdent,
+    pub generics: Vec<SpannedIdent>,
+    pub params: Vec<(SpannedIdent, SpannedTypeText)>,
+    pub return_ty: Option<SpannedTypeText>,
+    pub decreases: Option<SpannedFormalExpr>,
+    pub requires: Vec<SpannedFormalExpr>,
+    pub ensures: Vec<SpannedFormalExpr>,
+    pub proof: Vec<SpannedProofStep>,
+    pub body_expr: Option<SpannedFormalExpr>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpannedLawDecl {
+    pub name: SpannedIdent,
+    pub params: Vec<(SpannedIdent, SpannedTypeText)>,
+    pub prop: SpannedFormalExpr,
+    pub proof: Vec<SpannedProofStep>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpannedProtocolDecl {
+    pub name: SpannedIdent,
+    pub params: Vec<(SpannedIdent, SpannedTypeText)>,
+    pub clauses: Vec<SpannedFormalClause>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpannedProofDecl {
+    pub target: Vec<SpannedIdent>,
+    pub clauses: Vec<SpannedFormalClause>,
+    pub steps: Vec<SpannedProofStep>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpannedAxiomDecl {
+    pub reason: String,
+    pub name: SpannedIdent,
+    pub params: Vec<(SpannedIdent, SpannedTypeText)>,
+    pub prop: SpannedFormalExpr,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpannedGhostStructDecl {
+    pub linear: bool,
+    pub name: SpannedIdent,
+    pub fields: Vec<(SpannedIdent, SpannedTypeText)>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpannedFormalDecl {
+    Spec(SpannedSpecDecl),
+    Inv(SpannedInvDecl),
+    Model(SpannedModelFnDecl),
+    Lemma(SpannedLemmaDecl),
+    Law(SpannedLawDecl),
+    Protocol(SpannedProtocolDecl),
+    Proof(SpannedProofDecl),
+    Axiom(SpannedAxiomDecl),
+    GhostStruct(SpannedGhostStructDecl),
+}
+
+impl SpannedFormalDecl {
+    pub fn into_unspanned(self) -> FormalDecl {
+        match self {
+            Self::Spec(s) => FormalDecl::Spec(SpecDecl {
+                target: s.target.into_iter().map(|t| t.name).collect(),
+                clauses: s
+                    .clauses
+                    .into_iter()
+                    .map(SpannedFormalClause::into_unspanned)
+                    .collect(),
+                span: s.span,
+            }),
+            Self::Inv(iv) => FormalDecl::Inv(InvDecl {
+                target: iv.target.into_iter().map(|t| t.name).collect(),
+                clauses: iv
+                    .clauses
+                    .into_iter()
+                    .map(SpannedFormalClause::into_unspanned)
+                    .collect(),
+                span: iv.span,
+            }),
+            Self::Model(m) => FormalDecl::Model(ModelFnDecl {
+                name: m.name.name,
+                generics: m.generics.into_iter().map(|g| g.name).collect(),
+                params: m
+                    .params
+                    .into_iter()
+                    .map(|(n, ty)| (n.name, ty.text))
+                    .collect(),
+                return_ty: m.return_ty.map(|t| t.text),
+                body: m.body.map(SpannedFormalExpr::into_unspanned),
+                span: m.span,
+            }),
+            Self::Lemma(l) => FormalDecl::Lemma(LemmaDecl {
+                name: l.name.name,
+                generics: l.generics.into_iter().map(|g| g.name).collect(),
+                params: l
+                    .params
+                    .into_iter()
+                    .map(|(n, ty)| (n.name, ty.text))
+                    .collect(),
+                return_ty: l.return_ty.map(|t| t.text),
+                decreases: l.decreases.map(SpannedFormalExpr::into_unspanned),
+                requires: l
+                    .requires
+                    .into_iter()
+                    .map(SpannedFormalExpr::into_unspanned)
+                    .collect(),
+                ensures: l
+                    .ensures
+                    .into_iter()
+                    .map(SpannedFormalExpr::into_unspanned)
+                    .collect(),
+                proof: l
+                    .proof
+                    .into_iter()
+                    .map(SpannedProofStep::into_unspanned)
+                    .collect(),
+                body_expr: l.body_expr.map(SpannedFormalExpr::into_unspanned),
+                span: l.span,
+            }),
+            Self::Law(l) => FormalDecl::Law(LawDecl {
+                name: l.name.name,
+                params: l
+                    .params
+                    .into_iter()
+                    .map(|(n, ty)| (n.name, ty.text))
+                    .collect(),
+                prop: l.prop.into_unspanned(),
+                proof: l
+                    .proof
+                    .into_iter()
+                    .map(SpannedProofStep::into_unspanned)
+                    .collect(),
+                span: l.span,
+            }),
+            Self::Protocol(p) => FormalDecl::Protocol(ProtocolDecl {
+                name: p.name.name,
+                params: p
+                    .params
+                    .into_iter()
+                    .map(|(n, ty)| (n.name, ty.text))
+                    .collect(),
+                clauses: p
+                    .clauses
+                    .into_iter()
+                    .map(SpannedFormalClause::into_unspanned)
+                    .collect(),
+                span: p.span,
+            }),
+            Self::Proof(p) => FormalDecl::Proof(ProofDecl {
+                target: p.target.into_iter().map(|t| t.name).collect(),
+                clauses: p
+                    .clauses
+                    .into_iter()
+                    .map(SpannedFormalClause::into_unspanned)
+                    .collect(),
+                steps: p
+                    .steps
+                    .into_iter()
+                    .map(SpannedProofStep::into_unspanned)
+                    .collect(),
+                span: p.span,
+            }),
+            Self::Axiom(a) => FormalDecl::Axiom(AxiomDecl {
+                reason: a.reason,
+                name: a.name.name,
+                params: a
+                    .params
+                    .into_iter()
+                    .map(|(n, ty)| (n.name, ty.text))
+                    .collect(),
+                prop: a.prop.into_unspanned(),
+                span: a.span,
+            }),
+            Self::GhostStruct(g) => FormalDecl::GhostStruct(GhostStructDecl {
+                linear: g.linear,
+                name: g.name.name,
+                fields: g
+                    .fields
+                    .into_iter()
+                    .map(|(n, ty)| (n.name, ty.text))
+                    .collect(),
+                span: g.span,
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpannedFormalStmtNode {
+    Proof(Vec<SpannedProofStep>),
+    Invariant(SpannedFormalExpr),
+    Assert(SpannedFormalExpr),
+    Reason(String),
+    Decreases(SpannedFormalExpr),
+    Ghost(Vec<SpannedGhostStmt>),
+}
+
+impl SpannedFormalStmtNode {
+    pub fn into_unspanned(self) -> FormalStmtNode {
+        match self {
+            Self::Proof(steps) => FormalStmtNode::Proof(
+                steps
+                    .into_iter()
+                    .map(SpannedProofStep::into_unspanned)
+                    .collect(),
+            ),
+            Self::Invariant(e) => FormalStmtNode::Invariant(e.into_unspanned()),
+            Self::Assert(e) => FormalStmtNode::Assert(e.into_unspanned()),
+            Self::Reason(s) => FormalStmtNode::Reason(s),
+            Self::Decreases(e) => FormalStmtNode::Decreases(e.into_unspanned()),
+            Self::Ghost(stmts) => FormalStmtNode::Ghost(
+                stmts
+                    .into_iter()
+                    .map(SpannedGhostStmt::into_unspanned)
+                    .collect(),
+            ),
+        }
+    }
+}
+
+// ---- Lazy On-Demand Formal Parser (called ONLY by `zil-prove` & refactor) ---
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Tok {
@@ -977,11 +1622,18 @@ enum Tok {
     Eof,
 }
 
-fn lex_formal(src: &str) -> Vec<Tok> {
+#[derive(Clone, Debug)]
+struct SpannedTok {
+    tok: Tok,
+    span: Span,
+}
+
+fn lex_formal_spanned(src: &str, file_id: zil_base::FileId, base_offset: usize) -> Vec<SpannedTok> {
     let bytes = src.as_bytes();
     let n = bytes.len();
     let mut i = 0usize;
     let mut out = Vec::new();
+    let mk_span = |s: usize, e: usize| Span::new(file_id, base_offset + s, base_offset + e);
     while i < n {
         let b = bytes[i];
         if b.is_ascii_whitespace() {
@@ -1007,6 +1659,7 @@ fn lex_formal(src: &str) -> Vec<Tok> {
         }
         // String literal
         if b == b'"' {
+            let start = i;
             i += 1;
             let mut s = String::new();
             while i < n && bytes[i] != b'"' {
@@ -1020,15 +1673,20 @@ fn lex_formal(src: &str) -> Vec<Tok> {
                         other => s.push(other as char),
                     }
                     i += 1;
+                } else if let Some(ch) = src[i..].chars().next() {
+                    s.push(ch);
+                    i += ch.len_utf8();
                 } else {
-                    s.push(bytes[i] as char);
-                    i += 1;
+                    break;
                 }
             }
             if i < n {
                 i += 1;
             }
-            out.push(Tok::Str(s));
+            out.push(SpannedTok {
+                tok: Tok::Str(s),
+                span: mk_span(start, i),
+            });
             continue;
         }
         // Integer literal
@@ -1039,7 +1697,10 @@ fn lex_formal(src: &str) -> Vec<Tok> {
             }
             let raw = src[start..i].replace('_', "");
             let v = raw.parse::<i64>().unwrap_or(0);
-            out.push(Tok::Int(v));
+            out.push(SpannedTok {
+                tok: Tok::Int(v),
+                span: mk_span(start, i),
+            });
             continue;
         }
         // Identifier
@@ -1048,20 +1709,30 @@ fn lex_formal(src: &str) -> Vec<Tok> {
             while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            out.push(Tok::Ident(src[start..i].to_owned()));
+            out.push(SpannedTok {
+                tok: Tok::Ident(src[start..i].to_owned()),
+                span: mk_span(start, i),
+            });
             continue;
         }
         // Three-char operators
         if i + 2 < n {
+            let start = i;
             match &src[i..i + 3] {
                 "==>" => {
-                    out.push(Tok::DoubleArrow);
                     i += 3;
+                    out.push(SpannedTok {
+                        tok: Tok::DoubleArrow,
+                        span: mk_span(start, i),
+                    });
                     continue;
                 }
                 "<=>" => {
-                    out.push(Tok::Iff);
                     i += 3;
+                    out.push(SpannedTok {
+                        tok: Tok::Iff,
+                        span: mk_span(start, i),
+                    });
                     continue;
                 }
                 _ => {}
@@ -1069,70 +1740,32 @@ fn lex_formal(src: &str) -> Vec<Tok> {
         }
         // Two-char operators
         if i + 1 < n {
-            match &src[i..i + 2] {
-                "->" => {
-                    out.push(Tok::Arrow);
-                    i += 2;
-                    continue;
-                }
-                "=>" => {
-                    out.push(Tok::FatArrow);
-                    i += 2;
-                    continue;
-                }
-                "++" => {
-                    out.push(Tok::PlusPlus);
-                    i += 2;
-                    continue;
-                }
-                "+=" => {
-                    out.push(Tok::PlusEq);
-                    i += 2;
-                    continue;
-                }
-                "|=" => {
-                    out.push(Tok::PipeEq);
-                    i += 2;
-                    continue;
-                }
-                "==" => {
-                    out.push(Tok::EqEq);
-                    i += 2;
-                    continue;
-                }
-                "!=" => {
-                    out.push(Tok::BangEq);
-                    i += 2;
-                    continue;
-                }
-                "<=" => {
-                    out.push(Tok::LtEq);
-                    i += 2;
-                    continue;
-                }
-                ">=" => {
-                    out.push(Tok::GtEq);
-                    i += 2;
-                    continue;
-                }
-                "&&" => {
-                    out.push(Tok::AndAnd);
-                    i += 2;
-                    continue;
-                }
-                "||" => {
-                    out.push(Tok::OrOr);
-                    i += 2;
-                    continue;
-                }
-                ".." => {
-                    out.push(Tok::DotDot);
-                    i += 2;
-                    continue;
-                }
-                _ => {}
+            let start = i;
+            let two = match &src[i..i + 2] {
+                "->" => Some(Tok::Arrow),
+                "=>" => Some(Tok::FatArrow),
+                "++" => Some(Tok::PlusPlus),
+                "+=" => Some(Tok::PlusEq),
+                "|=" => Some(Tok::PipeEq),
+                "==" => Some(Tok::EqEq),
+                "!=" => Some(Tok::BangEq),
+                "<=" => Some(Tok::LtEq),
+                ">=" => Some(Tok::GtEq),
+                "&&" => Some(Tok::AndAnd),
+                "||" => Some(Tok::OrOr),
+                ".." => Some(Tok::DotDot),
+                _ => None,
+            };
+            if let Some(tok) = two {
+                i += 2;
+                out.push(SpannedTok {
+                    tok,
+                    span: mk_span(start, i),
+                });
+                continue;
             }
         }
+        let start = i;
         let tok = match b {
             b'(' => Tok::LParen,
             b')' => Tok::RParen,
@@ -1163,39 +1796,64 @@ fn lex_formal(src: &str) -> Vec<Tok> {
                 continue;
             }
         };
-        out.push(tok);
         i += 1;
+        out.push(SpannedTok {
+            tok,
+            span: mk_span(start, i),
+        });
     }
-    out.push(Tok::Eof);
+    out.push(SpannedTok {
+        tok: Tok::Eof,
+        span: mk_span(n, n),
+    });
     out
 }
 
 struct FParser {
-    toks: Vec<Tok>,
+    toks: Vec<SpannedTok>,
     pos: usize,
     span: Span,
+    eof: SpannedTok,
 }
 
 impl FParser {
     fn new(src: &str, span: Span) -> Self {
+        Self::new_spanned(src, span.file, span.start, span)
+    }
+    fn new_spanned(src: &str, file_id: zil_base::FileId, base_offset: usize, span: Span) -> Self {
+        let toks = lex_formal_spanned(src, file_id, base_offset);
+        let eof_span = toks.last().map(|t| t.span).unwrap_or(span);
         Self {
-            toks: lex_formal(src),
+            toks,
             pos: 0,
             span,
+            eof: SpannedTok {
+                tok: Tok::Eof,
+                span: eof_span,
+            },
         }
     }
+    fn peek_spanned(&self) -> &SpannedTok {
+        self.toks.get(self.pos).unwrap_or(&self.eof)
+    }
     fn peek(&self) -> &Tok {
-        self.toks.get(self.pos).unwrap_or(&Tok::Eof)
+        &self.peek_spanned().tok
     }
     fn peek_at(&self, off: usize) -> &Tok {
-        self.toks.get(self.pos + off).unwrap_or(&Tok::Eof)
+        self.toks
+            .get(self.pos + off)
+            .map(|t| &t.tok)
+            .unwrap_or(&Tok::Eof)
     }
-    fn bump(&mut self) -> Tok {
-        let t = self.peek().clone();
+    fn bump_spanned(&mut self) -> SpannedTok {
+        let t = self.peek_spanned().clone();
         if self.pos + 1 < self.toks.len() {
             self.pos += 1;
         }
         t
+    }
+    fn bump(&mut self) -> Tok {
+        self.bump_spanned().tok
     }
     fn eat(&mut self, t: &Tok) -> bool {
         if self.peek() == t {
@@ -1226,37 +1884,46 @@ impl FParser {
             Err(self.err(format!("expected {t:?}, found {:?}", self.peek())))
         }
     }
-    fn expect_ident(&mut self) -> Result<String, FormalParseError> {
-        match self.bump() {
-            Tok::Ident(s) => Ok(s),
+    fn expect_ident(&mut self) -> Result<SpannedIdent, FormalParseError> {
+        let st = self.bump_spanned();
+        match st.tok {
+            Tok::Ident(name) => Ok(SpannedIdent {
+                name,
+                span: st.span,
+            }),
             other => Err(self.err(format!("expected identifier, found {other:?}"))),
         }
     }
-    fn parse_path(&mut self) -> Result<Vec<String>, FormalParseError> {
+    fn parse_path(&mut self) -> Result<Vec<SpannedIdent>, FormalParseError> {
         let mut p = vec![self.expect_ident()?];
         while self.eat(&Tok::Dot) {
             p.push(self.expect_ident()?);
         }
         Ok(p)
     }
-    fn parse_generics(&mut self) -> Vec<String> {
+    fn parse_generics(&mut self) -> Vec<SpannedIdent> {
         if !self.eat(&Tok::Lt) {
             return Vec::new();
         }
         let mut out = Vec::new();
         let mut depth = 1usize;
         while depth > 0 && !matches!(self.peek(), Tok::Eof) {
-            match self.bump() {
+            let st = self.bump_spanned();
+            match st.tok {
                 Tok::Lt => depth += 1,
                 Tok::Gt => depth -= 1,
-                Tok::Ident(s) if depth == 1 => out.push(s),
+                Tok::Ident(name) if depth == 1 => out.push(SpannedIdent {
+                    name,
+                    span: st.span,
+                }),
                 _ => {}
             }
         }
         out
     }
-    fn parse_type_text(&mut self) -> String {
+    fn parse_type_text(&mut self) -> SpannedTypeText {
         let mut s = String::new();
+        let mut idents = Vec::new();
         let mut angle = 0usize;
         let mut paren = 0usize;
         let mut bracket = 0usize;
@@ -1271,8 +1938,15 @@ impl FParser {
             {
                 break;
             }
-            match self.bump() {
-                Tok::Ident(id) => s.push_str(&id),
+            let st = self.bump_spanned();
+            match st.tok {
+                Tok::Ident(id) => {
+                    s.push_str(&id);
+                    idents.push(SpannedIdent {
+                        name: id,
+                        span: st.span,
+                    });
+                }
                 Tok::Int(v) => s.push_str(&v.to_string()),
                 Tok::Lt => {
                     angle += 1;
@@ -1325,9 +1999,12 @@ impl FParser {
                 _ => {}
             }
         }
-        s.trim().to_owned()
+        SpannedTypeText {
+            text: s.trim().to_owned(),
+            idents,
+        }
     }
-    fn parse_params(&mut self) -> Result<Vec<(String, String)>, FormalParseError> {
+    fn parse_params(&mut self) -> Result<Vec<(SpannedIdent, SpannedTypeText)>, FormalParseError> {
         let mut out = Vec::new();
         if !self.eat(&Tok::LParen) {
             return Ok(out);
@@ -1344,7 +2021,10 @@ impl FParser {
                 } else if self.eat(&Tok::Tilde) {
                     suffix.push('~');
                 }
-                suffix
+                SpannedTypeText {
+                    text: suffix,
+                    idents: Vec::new(),
+                }
             };
             out.push((name, ty));
             if !self.eat(&Tok::Comma) {
@@ -1356,13 +2036,15 @@ impl FParser {
     }
 
     // ---- Expressions (standard precedence) ----------------------------------
-    fn parse_expr(&mut self) -> Result<FormalExpr, FormalParseError> {
+    fn parse_expr(&mut self) -> Result<SpannedFormalExpr, FormalParseError> {
         self.parse_quant_or_if()
     }
-    fn parse_quant_or_if(&mut self) -> Result<FormalExpr, FormalParseError> {
+    fn parse_quant_or_if(&mut self) -> Result<SpannedFormalExpr, FormalParseError> {
         if self.eat_kw("forall") || self.eat_kw("exists") {
-            let kind = if matches!(self.toks.get(self.pos.saturating_sub(1)), Some(Tok::Ident(s)) if s == "forall")
-            {
+            let kind = if matches!(
+                self.toks.get(self.pos.saturating_sub(1)).map(|t| &t.tok),
+                Some(Tok::Ident(s)) if s == "forall"
+            ) {
                 FormalQuant::Forall
             } else {
                 FormalQuant::Exists
@@ -1371,11 +2053,14 @@ impl FParser {
             let ty = if self.eat(&Tok::Colon) {
                 self.parse_type_text()
             } else {
-                "Any".to_owned()
+                SpannedTypeText {
+                    text: "Any".to_owned(),
+                    idents: Vec::new(),
+                }
             };
             let _ = self.eat(&Tok::FatArrow) || self.eat(&Tok::Dot) || self.eat(&Tok::Comma);
             let body = self.parse_expr()?;
-            return Ok(FormalExpr::Quant {
+            return Ok(SpannedFormalExpr::Quant {
                 kind,
                 var,
                 ty,
@@ -1391,31 +2076,31 @@ impl FParser {
             self.expect(&Tok::LBrace)?;
             let else_br = self.parse_expr()?;
             self.expect(&Tok::RBrace)?;
-            return Ok(FormalExpr::If {
+            return Ok(SpannedFormalExpr::If {
                 cond: Box::new(cond),
                 then_br: Box::new(then_br),
                 else_br: Box::new(else_br),
             });
         }
         // Single-param lambda `x => expr`
-        if let Tok::Ident(p) = self.peek().clone()
+        if let Tok::Ident(_) = self.peek()
             && *self.peek_at(1) == Tok::FatArrow
         {
-            self.bump();
+            let p = self.expect_ident()?;
             self.bump();
             let body = self.parse_expr()?;
-            return Ok(FormalExpr::Lambda {
+            return Ok(SpannedFormalExpr::Lambda {
                 params: vec![p],
                 body: Box::new(body),
             });
         }
         self.parse_iff()
     }
-    fn parse_iff(&mut self) -> Result<FormalExpr, FormalParseError> {
+    fn parse_iff(&mut self) -> Result<SpannedFormalExpr, FormalParseError> {
         let mut lhs = self.parse_implies()?;
         while self.eat(&Tok::Iff) {
             let rhs = self.parse_implies()?;
-            lhs = FormalExpr::Binary {
+            lhs = SpannedFormalExpr::Binary {
                 op: FormalBinOp::Iff,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
@@ -1423,11 +2108,11 @@ impl FParser {
         }
         Ok(lhs)
     }
-    fn parse_implies(&mut self) -> Result<FormalExpr, FormalParseError> {
+    fn parse_implies(&mut self) -> Result<SpannedFormalExpr, FormalParseError> {
         let lhs = self.parse_or()?;
         if self.eat(&Tok::DoubleArrow) || self.eat(&Tok::FatArrow) {
             let rhs = self.parse_implies()?;
-            return Ok(FormalExpr::Binary {
+            return Ok(SpannedFormalExpr::Binary {
                 op: FormalBinOp::Implies,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
@@ -1435,11 +2120,11 @@ impl FParser {
         }
         Ok(lhs)
     }
-    fn parse_or(&mut self) -> Result<FormalExpr, FormalParseError> {
+    fn parse_or(&mut self) -> Result<SpannedFormalExpr, FormalParseError> {
         let mut lhs = self.parse_and()?;
         while self.eat(&Tok::OrOr) {
             let rhs = self.parse_and()?;
-            lhs = FormalExpr::Binary {
+            lhs = SpannedFormalExpr::Binary {
                 op: FormalBinOp::Or,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
@@ -1447,11 +2132,11 @@ impl FParser {
         }
         Ok(lhs)
     }
-    fn parse_and(&mut self) -> Result<FormalExpr, FormalParseError> {
+    fn parse_and(&mut self) -> Result<SpannedFormalExpr, FormalParseError> {
         let mut lhs = self.parse_cmp()?;
         while self.eat(&Tok::AndAnd) {
             let rhs = self.parse_cmp()?;
-            lhs = FormalExpr::Binary {
+            lhs = SpannedFormalExpr::Binary {
                 op: FormalBinOp::And,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
@@ -1459,7 +2144,7 @@ impl FParser {
         }
         Ok(lhs)
     }
-    fn parse_cmp(&mut self) -> Result<FormalExpr, FormalParseError> {
+    fn parse_cmp(&mut self) -> Result<SpannedFormalExpr, FormalParseError> {
         let mut lhs = self.parse_concat()?;
         loop {
             let op = match self.peek() {
@@ -1473,7 +2158,7 @@ impl FParser {
             };
             self.bump();
             let rhs = self.parse_concat()?;
-            lhs = FormalExpr::Binary {
+            lhs = SpannedFormalExpr::Binary {
                 op,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
@@ -1481,11 +2166,11 @@ impl FParser {
         }
         Ok(lhs)
     }
-    fn parse_concat(&mut self) -> Result<FormalExpr, FormalParseError> {
+    fn parse_concat(&mut self) -> Result<SpannedFormalExpr, FormalParseError> {
         let mut lhs = self.parse_add()?;
         while self.eat(&Tok::PlusPlus) {
             let rhs = self.parse_add()?;
-            lhs = FormalExpr::Binary {
+            lhs = SpannedFormalExpr::Binary {
                 op: FormalBinOp::Concat,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
@@ -1493,7 +2178,7 @@ impl FParser {
         }
         Ok(lhs)
     }
-    fn parse_add(&mut self) -> Result<FormalExpr, FormalParseError> {
+    fn parse_add(&mut self) -> Result<SpannedFormalExpr, FormalParseError> {
         let mut lhs = self.parse_mul()?;
         loop {
             let op = match self.peek() {
@@ -1503,7 +2188,7 @@ impl FParser {
             };
             self.bump();
             let rhs = self.parse_mul()?;
-            lhs = FormalExpr::Binary {
+            lhs = SpannedFormalExpr::Binary {
                 op,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
@@ -1511,7 +2196,7 @@ impl FParser {
         }
         Ok(lhs)
     }
-    fn parse_mul(&mut self) -> Result<FormalExpr, FormalParseError> {
+    fn parse_mul(&mut self) -> Result<SpannedFormalExpr, FormalParseError> {
         let mut lhs = self.parse_unary()?;
         loop {
             let op = match self.peek() {
@@ -1522,7 +2207,7 @@ impl FParser {
             };
             self.bump();
             let rhs = self.parse_unary()?;
-            lhs = FormalExpr::Binary {
+            lhs = SpannedFormalExpr::Binary {
                 op,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
@@ -1530,46 +2215,53 @@ impl FParser {
         }
         Ok(lhs)
     }
-    fn parse_unary(&mut self) -> Result<FormalExpr, FormalParseError> {
+    fn parse_unary(&mut self) -> Result<SpannedFormalExpr, FormalParseError> {
         if self.eat(&Tok::Bang) {
             let e = self.parse_unary()?;
-            return Ok(FormalExpr::Unary {
+            return Ok(SpannedFormalExpr::Unary {
                 op: FormalUnOp::Not,
                 expr: Box::new(e),
             });
         }
         if self.eat(&Tok::Minus) {
             let e = self.parse_unary()?;
-            return Ok(FormalExpr::Unary {
+            return Ok(SpannedFormalExpr::Unary {
                 op: FormalUnOp::Neg,
                 expr: Box::new(e),
             });
         }
         self.parse_postfix()
     }
-    fn parse_postfix(&mut self) -> Result<FormalExpr, FormalParseError> {
+    fn parse_postfix(&mut self) -> Result<SpannedFormalExpr, FormalParseError> {
         let mut base = self.parse_primary()?;
         loop {
             if self.eat(&Tok::Dot) {
                 if self.eat(&Tok::Star) {
                     // `p.*` deref projection in logic view
-                    base = FormalExpr::Deref(Box::new(base));
+                    base = SpannedFormalExpr::Deref(Box::new(base));
                     continue;
                 }
-                let member = match self.bump() {
-                    Tok::Ident(s) => s,
-                    Tok::Int(idx) => idx.to_string(),
+                let st = self.bump_spanned();
+                let member = match st.tok {
+                    Tok::Ident(name) => SpannedIdent {
+                        name,
+                        span: st.span,
+                    },
+                    Tok::Int(idx) => SpannedIdent {
+                        name: idx.to_string(),
+                        span: st.span,
+                    },
                     other => return Err(self.err(format!("expected member, found {other:?}"))),
                 };
                 if self.eat(&Tok::LParen) {
                     let args = self.parse_expr_list(&Tok::RParen)?;
-                    base = FormalExpr::MethodCall {
+                    base = SpannedFormalExpr::MethodCall {
                         receiver: Box::new(base),
                         method: member,
                         args,
                     };
                 } else {
-                    base = FormalExpr::Field {
+                    base = SpannedFormalExpr::Field {
                         base: Box::new(base),
                         name: member,
                     };
@@ -1583,7 +2275,7 @@ impl FParser {
                         self.expect(&Tok::RBracket)?;
                         Some(Box::new(e))
                     };
-                    base = FormalExpr::Slice {
+                    base = SpannedFormalExpr::Slice {
                         base: Box::new(base),
                         start: None,
                         end,
@@ -1598,14 +2290,14 @@ impl FParser {
                             self.expect(&Tok::RBracket)?;
                             Some(Box::new(e))
                         };
-                        base = FormalExpr::Slice {
+                        base = SpannedFormalExpr::Slice {
                             base: Box::new(base),
                             start: Some(Box::new(first)),
                             end,
                         };
                     } else {
                         self.expect(&Tok::RBracket)?;
-                        base = FormalExpr::Index {
+                        base = SpannedFormalExpr::Index {
                             base: Box::new(base),
                             index: Box::new(first),
                         };
@@ -1620,15 +2312,16 @@ impl FParser {
         }
         Ok(base)
     }
-    fn parse_primary(&mut self) -> Result<FormalExpr, FormalParseError> {
-        match self.peek().clone() {
+    fn parse_primary(&mut self) -> Result<SpannedFormalExpr, FormalParseError> {
+        let peek = self.peek_spanned().clone();
+        match peek.tok {
             Tok::Int(v) => {
                 self.bump();
-                Ok(FormalExpr::Int(v))
+                Ok(SpannedFormalExpr::Int(v, peek.span))
             }
             Tok::Str(s) => {
                 self.bump();
-                Ok(FormalExpr::Str(s))
+                Ok(SpannedFormalExpr::Str(s, peek.span))
             }
             Tok::LParen => {
                 self.bump();
@@ -1639,41 +2332,49 @@ impl FParser {
             Tok::LBracket => {
                 self.bump();
                 if self.eat(&Tok::RBracket) {
-                    return Ok(FormalExpr::EmptySeq);
+                    return Ok(SpannedFormalExpr::EmptySeq(peek.span));
                 }
                 let elems = self.parse_expr_list(&Tok::RBracket)?;
-                Ok(FormalExpr::ListLit(elems))
+                Ok(SpannedFormalExpr::ListLit(elems))
             }
             Tok::Ident(name) => {
                 self.bump();
+                let id_span = peek.span;
                 match name.as_str() {
-                    "true" => Ok(FormalExpr::Bool(true)),
-                    "false" => Ok(FormalExpr::Bool(false)),
+                    "true" => Ok(SpannedFormalExpr::Bool(true, id_span)),
+                    "false" => Ok(SpannedFormalExpr::Bool(false, id_span)),
                     "old" if self.eat(&Tok::LParen) => {
                         let inner = self.parse_expr()?;
                         self.expect(&Tok::RParen)?;
-                        Ok(FormalExpr::Old(Box::new(inner)))
+                        Ok(SpannedFormalExpr::Old(Box::new(inner)))
                     }
                     "final" if self.eat(&Tok::LParen) => {
                         let inner = self.parse_expr()?;
                         self.expect(&Tok::RParen)?;
-                        Ok(FormalExpr::Final(Box::new(inner)))
+                        Ok(SpannedFormalExpr::Final(Box::new(inner)))
                     }
                     "contribution" if self.eat(&Tok::LParen) => {
                         let inner = self.parse_expr()?;
                         self.expect(&Tok::RParen)?;
-                        Ok(FormalExpr::Contribution(Box::new(inner)))
+                        Ok(SpannedFormalExpr::Contribution(Box::new(inner)))
                     }
                     "empty" if self.eat(&Tok::LParen) => {
                         self.expect(&Tok::RParen)?;
-                        Ok(FormalExpr::EmptySeq)
+                        Ok(SpannedFormalExpr::EmptySeq(id_span))
                     }
                     _ => {
+                        let ident = SpannedIdent {
+                            name,
+                            span: id_span,
+                        };
                         if self.eat(&Tok::LParen) {
                             let args = self.parse_expr_list(&Tok::RParen)?;
-                            Ok(FormalExpr::Call { callee: name, args })
+                            Ok(SpannedFormalExpr::Call {
+                                callee: ident,
+                                args,
+                            })
                         } else {
-                            Ok(FormalExpr::Ident(name))
+                            Ok(SpannedFormalExpr::Ident(ident))
                         }
                     }
                 }
@@ -1681,7 +2382,7 @@ impl FParser {
             other => Err(self.err(format!("unexpected token in formal expression: {other:?}"))),
         }
     }
-    fn parse_expr_list(&mut self, close: &Tok) -> Result<Vec<FormalExpr>, FormalParseError> {
+    fn parse_expr_list(&mut self, close: &Tok) -> Result<Vec<SpannedFormalExpr>, FormalParseError> {
         let mut out = Vec::new();
         while self.peek() != close && !matches!(self.peek(), Tok::Eof) {
             out.push(self.parse_expr()?);
@@ -1694,7 +2395,7 @@ impl FParser {
     }
 
     // ---- Clauses & Ghost Statements -----------------------------------------
-    fn parse_clauses_in_braces(&mut self) -> Result<Vec<FormalClause>, FormalParseError> {
+    fn parse_clauses_in_braces(&mut self) -> Result<Vec<SpannedFormalClause>, FormalParseError> {
         self.expect(&Tok::LBrace)?;
         let mut out = Vec::new();
         while !matches!(self.peek(), Tok::RBrace | Tok::Eof) {
@@ -1707,7 +2408,7 @@ impl FParser {
         self.expect(&Tok::RBrace)?;
         Ok(out)
     }
-    fn parse_clause(&mut self) -> Result<FormalClause, FormalParseError> {
+    fn parse_clause(&mut self) -> Result<SpannedFormalClause, FormalParseError> {
         if self.eat(&Tok::Hash) {
             if self.eat_kw("reason") {
                 let text = match self.bump() {
@@ -1715,41 +2416,41 @@ impl FParser {
                     Tok::Ident(s) => s,
                     other => format!("{other:?}"),
                 };
-                return Ok(FormalClause::Reason(text));
+                return Ok(SpannedFormalClause::Reason(text));
             }
             if self.eat_kw("proof") {
                 let steps = self.parse_proof_block()?;
-                return Ok(FormalClause::ProofBlock(steps));
+                return Ok(SpannedFormalClause::ProofBlock(steps));
             }
             return Err(self.err("expected `#reason` or `#proof` inside formal block"));
         }
         if self.eat_kw("requires") {
-            return Ok(FormalClause::Requires(self.parse_expr()?));
+            return Ok(SpannedFormalClause::Requires(self.parse_expr()?));
         }
         if self.eat_kw("ensures_cancel") {
-            return Ok(FormalClause::EnsuresCancel(self.parse_expr()?));
+            return Ok(SpannedFormalClause::EnsuresCancel(self.parse_expr()?));
         }
         if self.eat_kw("ensures") {
             // Check `ensures <target> satisfies <Proto>(k: v, ...)`
-            if let Tok::Ident(target) = self.peek().clone()
+            if matches!(self.peek(), Tok::Ident(_))
                 && matches!(self.peek_at(1), Tok::Ident(s) if s == "satisfies")
             {
-                self.bump();
+                let target = self.expect_ident()?;
                 self.bump();
                 let protocol = self.expect_ident()?;
                 let mut args = Vec::new();
                 if self.eat(&Tok::LParen) {
                     while !matches!(self.peek(), Tok::RParen | Tok::Eof) {
-                        if let Tok::Ident(k) = self.peek().clone()
-                            && *self.peek_at(1) == Tok::Colon
-                        {
-                            self.bump();
+                        if matches!(self.peek(), Tok::Ident(_)) && *self.peek_at(1) == Tok::Colon {
+                            let k = self.expect_ident()?;
                             self.bump();
                             let v = self.parse_expr()?;
-                            args.push((k, v));
+                            let kname = k.name.clone();
+                            args.push((Some(k), kname, v));
                         } else {
                             let v = self.parse_expr()?;
-                            args.push((format!("arg{}", args.len()), v));
+                            let kname = format!("arg{}", args.len());
+                            args.push((None, kname, v));
                         }
                         if !self.eat(&Tok::Comma) {
                             break;
@@ -1757,56 +2458,56 @@ impl FParser {
                     }
                     self.expect(&Tok::RParen)?;
                 }
-                return Ok(FormalClause::Satisfies {
+                return Ok(SpannedFormalClause::Satisfies {
                     target,
                     protocol,
                     args,
                 });
             }
-            return Ok(FormalClause::Ensures(self.parse_expr()?));
+            return Ok(SpannedFormalClause::Ensures(self.parse_expr()?));
         }
         if self.eat_kw("invariant") {
-            return Ok(FormalClause::Invariant(self.parse_expr()?));
+            return Ok(SpannedFormalClause::Invariant(self.parse_expr()?));
         }
         if self.eat_kw("decreases") {
-            return Ok(FormalClause::Decreases(self.parse_expr()?));
+            return Ok(SpannedFormalClause::Decreases(self.parse_expr()?));
         }
         if self.eat_kw("no_trap") {
-            return Ok(FormalClause::NoTrap);
+            return Ok(SpannedFormalClause::NoTrap);
         }
         if self.eat_kw("no_alloc") {
-            return Ok(FormalClause::NoAlloc);
+            return Ok(SpannedFormalClause::NoAlloc);
         }
         if self.eat_kw("no_oom") {
-            return Ok(FormalClause::NoOom);
+            return Ok(SpannedFormalClause::NoOom);
         }
         if self.eat_kw("stable") {
-            return Ok(FormalClause::Stable(self.parse_expr()?));
+            return Ok(SpannedFormalClause::Stable(self.parse_expr()?));
         }
         if self.eat_kw("let") {
             let name = self.expect_ident()?;
             self.expect(&Tok::Eq)?;
             let value = self.parse_expr()?;
-            return Ok(FormalClause::GhostLet { name, value });
+            return Ok(SpannedFormalClause::GhostLet { name, value });
         }
         if self.eat_kw("var") {
             let name = self.expect_ident()?;
             self.expect(&Tok::Eq)?;
             let value = self.parse_expr()?;
-            return Ok(FormalClause::GhostVar { name, value });
+            return Ok(SpannedFormalClause::GhostVar { name, value });
         }
         if self.eat_kw("after") || self.eat_kw("after_body") || self.eat_kw("after_cleanup") {
-            let prev = self.toks.get(self.pos.saturating_sub(1)).cloned();
+            let prev = self.toks.get(self.pos.saturating_sub(1)).map(|t| &t.tok);
             let mut phase = match prev {
-                Some(Tok::Ident(ref s)) if s == "after_body" => AfterPhase::Body,
-                Some(Tok::Ident(ref s)) if s == "after_cleanup" => AfterPhase::Cleanup,
+                Some(Tok::Ident(s)) if s == "after_body" => AfterPhase::Body,
+                Some(Tok::Ident(s)) if s == "after_cleanup" => AfterPhase::Cleanup,
                 _ => AfterPhase::All,
             };
             if self.eat(&Tok::LBracket) {
                 let _ = self.eat_kw("phase");
                 let _ = self.eat(&Tok::Eq);
                 let p = self.expect_ident()?;
-                phase = match p.as_str() {
+                phase = match p.name.as_str() {
                     "body" => AfterPhase::Body,
                     "cleanup" => AfterPhase::Cleanup,
                     _ => AfterPhase::All,
@@ -1830,7 +2531,7 @@ impl FParser {
                 None
             };
             let stmts = self.parse_ghost_block()?;
-            return Ok(FormalClause::After(AfterClause {
+            return Ok(SpannedFormalClause::After(SpannedAfterClause {
                 phase,
                 callee,
                 args,
@@ -1839,10 +2540,10 @@ impl FParser {
             }));
         }
         // Fallback: bare proposition expression treated as `Ensures` (e.g. inside `#inv`)
-        Ok(FormalClause::Ensures(self.parse_expr()?))
+        Ok(SpannedFormalClause::Ensures(self.parse_expr()?))
     }
 
-    fn parse_ghost_block(&mut self) -> Result<Vec<GhostStmt>, FormalParseError> {
+    fn parse_ghost_block(&mut self) -> Result<Vec<SpannedGhostStmt>, FormalParseError> {
         self.expect(&Tok::LBrace)?;
         let mut out = Vec::new();
         while !matches!(self.peek(), Tok::RBrace | Tok::Eof) {
@@ -1856,12 +2557,12 @@ impl FParser {
         Ok(out)
     }
 
-    fn parse_ghost_stmt(&mut self) -> Result<GhostStmt, FormalParseError> {
+    fn parse_ghost_stmt(&mut self) -> Result<SpannedGhostStmt, FormalParseError> {
         if self.eat_kw("assert") {
-            return Ok(GhostStmt::Assert(self.parse_expr()?));
+            return Ok(SpannedGhostStmt::Assert(self.parse_expr()?));
         }
         if self.eat_kw("consume") {
-            return Ok(GhostStmt::Consume(self.parse_expr()?));
+            return Ok(SpannedGhostStmt::Consume(self.parse_expr()?));
         }
         if self.eat_kw("if") {
             let cond = self.parse_expr()?;
@@ -1871,7 +2572,7 @@ impl FParser {
             } else {
                 Vec::new()
             };
-            return Ok(GhostStmt::If {
+            return Ok(SpannedGhostStmt::If {
                 cond,
                 then_stmts,
                 else_stmts,
@@ -1879,29 +2580,30 @@ impl FParser {
         }
         let target = self.expect_ident()?;
         if self.eat(&Tok::Eq) {
-            Ok(GhostStmt::Assign {
+            Ok(SpannedGhostStmt::Assign {
                 target,
                 value: self.parse_expr()?,
             })
         } else if self.eat(&Tok::PipeEq) {
-            Ok(GhostStmt::OrAssign {
+            Ok(SpannedGhostStmt::OrAssign {
                 target,
                 value: self.parse_expr()?,
             })
         } else if self.eat(&Tok::PlusEq) {
-            Ok(GhostStmt::AddAssign {
+            Ok(SpannedGhostStmt::AddAssign {
                 target,
                 value: self.parse_expr()?,
             })
         } else {
             Err(self.err(format!(
-                "expected assignment after `{target}` in ghost block"
+                "expected assignment after `{}` in ghost block",
+                target.name
             )))
         }
     }
 
     // ---- Proof Tactics ------------------------------------------------------
-    fn parse_proof_block(&mut self) -> Result<Vec<ProofStep>, FormalParseError> {
+    fn parse_proof_block(&mut self) -> Result<Vec<SpannedProofStep>, FormalParseError> {
         self.expect(&Tok::LBrace)?;
         let mut steps = Vec::new();
         while !matches!(self.peek(), Tok::RBrace | Tok::Eof) {
@@ -1915,12 +2617,12 @@ impl FParser {
         Ok(steps)
     }
 
-    fn parse_proof_step(&mut self) -> Result<ProofStep, FormalParseError> {
+    fn parse_proof_step(&mut self) -> Result<SpannedProofStep, FormalParseError> {
         if self.eat_kw("refl") {
-            return Ok(ProofStep::Refl);
+            return Ok(SpannedProofStep::Refl);
         }
         if self.eat_kw("smt") {
-            return Ok(ProofStep::Smt);
+            return Ok(SpannedProofStep::Smt);
         }
         if self.eat_kw("induct") {
             let var = self.expect_ident()?;
@@ -1948,7 +2650,7 @@ impl FParser {
                 let _ = self.eat(&Tok::Semi) || self.eat(&Tok::Comma);
             }
             self.expect(&Tok::RBrace)?;
-            return Ok(ProofStep::Induct { var, base, step });
+            return Ok(SpannedProofStep::Induct { var, base, step });
         }
         if self.eat_kw("cases") {
             let expr = self.parse_expr()?;
@@ -1970,12 +2672,12 @@ impl FParser {
                 let _ = self.eat(&Tok::Semi) || self.eat(&Tok::Comma);
             }
             self.expect(&Tok::RBrace)?;
-            return Ok(ProofStep::Cases { expr, branches });
+            return Ok(SpannedProofStep::Cases { expr, branches });
         }
         if self.eat_kw("rw") {
             let reverse = self.eat(&Tok::Arrow) || self.eat(&Tok::Minus);
             let lemma = self.expect_ident()?;
-            return Ok(ProofStep::Rw { lemma, reverse });
+            return Ok(SpannedProofStep::Rw { lemma, reverse });
         }
         if self.eat_kw("apply") {
             let lemma = self.expect_ident()?;
@@ -1984,7 +2686,7 @@ impl FParser {
             } else {
                 Vec::new()
             };
-            return Ok(ProofStep::Apply { lemma, args });
+            return Ok(SpannedProofStep::Apply { lemma, args });
         }
         if self.eat_kw("ih") {
             let args = if self.eat(&Tok::LParen) {
@@ -1992,7 +2694,7 @@ impl FParser {
             } else {
                 Vec::new()
             };
-            return Ok(ProofStep::UseIh { args });
+            return Ok(SpannedProofStep::UseIh { args });
         }
         if self.eat_kw("have") {
             let name = self.expect_ident()?;
@@ -2005,9 +2707,9 @@ impl FParser {
                     vec![self.parse_proof_step()?]
                 }
             } else {
-                vec![ProofStep::Smt]
+                vec![SpannedProofStep::Smt]
             };
-            return Ok(ProofStep::Have { name, prop, by });
+            return Ok(SpannedProofStep::Have { name, prop, by });
         }
         if self.eat_kw("calc") {
             self.expect(&Tok::LBrace)?;
@@ -2017,291 +2719,416 @@ impl FParser {
                 let _ = self.eat(&Tok::Semi);
             }
             self.expect(&Tok::RBrace)?;
-            return Ok(ProofStep::Calc(chain));
+            return Ok(SpannedProofStep::Calc(chain));
         }
         if self.eat_kw("consume") {
-            return Ok(ProofStep::Consume(self.parse_expr()?));
+            return Ok(SpannedProofStep::Consume(self.parse_expr()?));
         }
         if self.eat_kw("assert") {
-            return Ok(ProofStep::Assert(self.parse_expr()?));
+            return Ok(SpannedProofStep::Assert(self.parse_expr()?));
         }
         // Allow `lemma_name(args)` call as `Apply`
-        if let Tok::Ident(lemma) = self.peek().clone() {
-            self.bump();
+        if matches!(self.peek(), Tok::Ident(_)) {
+            let lemma = self.expect_ident()?;
             let args = if self.eat(&Tok::LParen) {
                 self.parse_expr_list(&Tok::RParen)?
             } else {
                 Vec::new()
             };
-            return Ok(ProofStep::Apply { lemma, args });
+            return Ok(SpannedProofStep::Apply { lemma, args });
         }
         Err(self.err(format!("unexpected proof step token: {:?}", self.peek())))
     }
+
+    fn parse_item_kind(
+        &mut self,
+        kind: ast::FormalItemKind,
+        assume: bool,
+        span: Span,
+    ) -> Result<SpannedFormalDecl, FormalParseError> {
+        match kind {
+            ast::FormalItemKind::Spec => {
+                let target = if *self.peek() == Tok::LBrace {
+                    Vec::new()
+                } else {
+                    self.parse_path()?
+                };
+                let clauses = self.parse_clauses_in_braces()?;
+                Ok(SpannedFormalDecl::Spec(SpannedSpecDecl {
+                    target,
+                    assume,
+                    clauses,
+                    span,
+                }))
+            }
+            ast::FormalItemKind::Inv => {
+                let target = self.parse_path()?;
+                let clauses = self.parse_clauses_in_braces()?;
+                Ok(SpannedFormalDecl::Inv(SpannedInvDecl {
+                    target,
+                    clauses,
+                    span,
+                }))
+            }
+            ast::FormalItemKind::Model => {
+                let _ = self.eat_kw("fn");
+                let name = self.expect_ident()?;
+                let generics = self.parse_generics();
+                let params = self.parse_params()?;
+                let return_ty = if self.eat(&Tok::Arrow) {
+                    Some(self.parse_type_text())
+                } else {
+                    None
+                };
+                let body = if self.eat(&Tok::LBrace) {
+                    let expr = self.parse_expr()?;
+                    self.expect(&Tok::RBrace)?;
+                    Some(expr)
+                } else if self.eat(&Tok::FatArrow) {
+                    Some(self.parse_expr()?)
+                } else {
+                    let _ = self.eat(&Tok::Semi);
+                    None
+                };
+                Ok(SpannedFormalDecl::Model(SpannedModelFnDecl {
+                    name,
+                    generics,
+                    params,
+                    return_ty,
+                    body,
+                    span,
+                }))
+            }
+            ast::FormalItemKind::Lemma => {
+                let _ = self.eat_kw("fn");
+                let name = self.expect_ident()?;
+                let generics = self.parse_generics();
+                let params = self.parse_params()?;
+                let return_ty = if self.eat(&Tok::Arrow) {
+                    Some(self.parse_type_text())
+                } else {
+                    None
+                };
+                let mut decreases = None;
+                let mut requires = Vec::new();
+                let mut ensures = Vec::new();
+                let mut proof = Vec::new();
+                let mut body_expr = None;
+                if *self.peek() == Tok::LBrace {
+                    let looks_structured = matches!(
+                        self.peek_at(1),
+                        Tok::Ident(s) if matches!(
+                            s.as_str(),
+                            "requires" | "ensures" | "decreases" | "invariant" | "let" | "var"
+                        )
+                    ) || *self.peek_at(1) == Tok::Hash;
+                    if looks_structured {
+                        let clauses = self.parse_clauses_in_braces()?;
+                        for c in clauses {
+                            match c {
+                                SpannedFormalClause::Decreases(e) => decreases = Some(e),
+                                SpannedFormalClause::Requires(e) => requires.push(e),
+                                SpannedFormalClause::Ensures(e) => ensures.push(e),
+                                SpannedFormalClause::ProofBlock(steps) => proof.extend(steps),
+                                _ => {}
+                            }
+                        }
+                    } else {
+                        self.expect(&Tok::LBrace)?;
+                        if !matches!(self.peek(), Tok::RBrace | Tok::Eof) {
+                            body_expr = Some(self.parse_expr()?);
+                        }
+                        self.expect(&Tok::RBrace)?;
+                    }
+                }
+                Ok(SpannedFormalDecl::Lemma(SpannedLemmaDecl {
+                    name,
+                    generics,
+                    params,
+                    return_ty,
+                    decreases,
+                    requires,
+                    ensures,
+                    proof,
+                    body_expr,
+                    span,
+                }))
+            }
+            ast::FormalItemKind::Law => {
+                let name = self.expect_ident()?;
+                let params = self.parse_params()?;
+                let mut proof = Vec::new();
+                let prop = if self.eat(&Tok::Colon) {
+                    self.parse_expr()?
+                } else if *self.peek() == Tok::LBrace {
+                    self.expect(&Tok::LBrace)?;
+                    let _ = self.eat_kw("ensures");
+                    let e = self.parse_expr()?;
+                    if self.eat(&Tok::Hash) && self.eat_kw("proof") {
+                        proof = self.parse_proof_block()?;
+                    }
+                    self.expect(&Tok::RBrace)?;
+                    e
+                } else {
+                    self.parse_expr()?
+                };
+                Ok(SpannedFormalDecl::Law(SpannedLawDecl {
+                    name,
+                    params,
+                    prop,
+                    proof,
+                    span,
+                }))
+            }
+            ast::FormalItemKind::Protocol => {
+                let name = self.expect_ident()?;
+                let _generics = self.parse_generics();
+                let params = self.parse_params()?;
+                let clauses = self.parse_clauses_in_braces()?;
+                Ok(SpannedFormalDecl::Protocol(SpannedProtocolDecl {
+                    name,
+                    params,
+                    clauses,
+                    span,
+                }))
+            }
+            ast::FormalItemKind::Proof => {
+                let target = if *self.peek() == Tok::LBrace {
+                    Vec::new()
+                } else {
+                    self.parse_path()?
+                };
+                let clauses = self.parse_clauses_in_braces()?;
+                let mut steps = Vec::new();
+                let mut kept = Vec::new();
+                for c in clauses {
+                    if let SpannedFormalClause::ProofBlock(s) = c {
+                        steps.extend(s);
+                    } else {
+                        kept.push(c);
+                    }
+                }
+                Ok(SpannedFormalDecl::Proof(SpannedProofDecl {
+                    target,
+                    clauses: kept,
+                    steps,
+                    span,
+                }))
+            }
+            ast::FormalItemKind::Axiom => {
+                let reason = if let Tok::Str(s) = self.peek().clone() {
+                    self.bump();
+                    s
+                } else if self.eat(&Tok::LParen) {
+                    let s = match self.bump() {
+                        Tok::Str(s) => s,
+                        Tok::Ident(s) => s,
+                        _ => "unspecified".to_owned(),
+                    };
+                    let _ = self.eat(&Tok::RParen);
+                    s
+                } else {
+                    "external axiom".to_owned()
+                };
+                let _ = self.eat_kw("fn");
+                let name = self.expect_ident()?;
+                let params = self.parse_params()?;
+                let prop = if self.eat(&Tok::Colon) || self.eat(&Tok::Arrow) {
+                    self.parse_expr()?
+                } else if *self.peek() == Tok::LBrace {
+                    self.expect(&Tok::LBrace)?;
+                    let _ = self.eat_kw("ensures");
+                    let e = self.parse_expr()?;
+                    self.expect(&Tok::RBrace)?;
+                    e
+                } else {
+                    SpannedFormalExpr::Bool(true, span)
+                };
+                Ok(SpannedFormalDecl::Axiom(SpannedAxiomDecl {
+                    reason,
+                    name,
+                    params,
+                    prop,
+                    span,
+                }))
+            }
+            ast::FormalItemKind::GhostStruct => {
+                let linear = self.eat_kw("linear");
+                let _ = self.eat_kw("struct");
+                let name = self.expect_ident()?;
+                let mut fields = Vec::new();
+                if self.eat(&Tok::LBrace) {
+                    while !matches!(self.peek(), Tok::RBrace | Tok::Eof) {
+                        if self.eat(&Tok::Semi) {
+                            continue;
+                        }
+                        let fname = self.expect_ident()?;
+                        self.expect(&Tok::Colon)?;
+                        let fty = self.parse_type_text();
+                        fields.push((fname, fty));
+                        let _ = self.eat(&Tok::Semi) || self.eat(&Tok::Comma);
+                    }
+                    self.expect(&Tok::RBrace)?;
+                }
+                Ok(SpannedFormalDecl::GhostStruct(SpannedGhostStructDecl {
+                    linear,
+                    name,
+                    fields,
+                    span,
+                }))
+            }
+        }
+    }
+
+    fn parse_stmt_kind(
+        &mut self,
+        kind: ast::FormalStmtKind,
+        raw_fallback: &str,
+    ) -> Result<SpannedFormalStmtNode, FormalParseError> {
+        match kind {
+            ast::FormalStmtKind::Proof => {
+                let steps = if *self.peek() == Tok::LBrace {
+                    self.parse_proof_block()?
+                } else {
+                    vec![self.parse_proof_step()?]
+                };
+                Ok(SpannedFormalStmtNode::Proof(steps))
+            }
+            ast::FormalStmtKind::Invariant => {
+                Ok(SpannedFormalStmtNode::Invariant(self.parse_expr()?))
+            }
+            ast::FormalStmtKind::Assert => Ok(SpannedFormalStmtNode::Assert(self.parse_expr()?)),
+            ast::FormalStmtKind::Reason => {
+                let text = match self.bump() {
+                    Tok::Str(s) => s,
+                    Tok::Ident(s) => s,
+                    _ => raw_fallback.trim().to_owned(),
+                };
+                Ok(SpannedFormalStmtNode::Reason(text))
+            }
+            ast::FormalStmtKind::Decreases => {
+                Ok(SpannedFormalStmtNode::Decreases(self.parse_expr()?))
+            }
+            ast::FormalStmtKind::Ghost => {
+                let stmts = if *self.peek() == Tok::LBrace {
+                    self.parse_ghost_block()?
+                } else {
+                    vec![self.parse_ghost_stmt()?]
+                };
+                Ok(SpannedFormalStmtNode::Ghost(stmts))
+            }
+        }
+    }
+}
+
+/// Skips leading `#` + formal directive keyword (and optional `assume`) inside
+/// `source_text[span.start..span.end]`, returning `(payload_start, payload_slice)`
+/// whose byte offsets align 1-to-1 with `source_text`.
+fn formal_payload_slice(source_text: &str, span: Span, skip_assume: bool) -> Option<(usize, &str)> {
+    let slice = source_text.get(span.start..span.end)?;
+    let bytes = slice.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let skip_ws_comments = |idx: &mut usize| {
+        while *idx < n {
+            if bytes[*idx].is_ascii_whitespace() {
+                *idx += 1;
+            } else if bytes[*idx] == b'/' && *idx + 1 < n && bytes[*idx + 1] == b'/' {
+                *idx += 2;
+                while *idx < n && bytes[*idx] != b'\n' {
+                    *idx += 1;
+                }
+            } else if bytes[*idx] == b'/' && *idx + 1 < n && bytes[*idx + 1] == b'*' {
+                *idx += 2;
+                while *idx + 1 < n && !(bytes[*idx] == b'*' && bytes[*idx + 1] == b'/') {
+                    *idx += 1;
+                }
+                *idx = (*idx + 2).min(n);
+            } else {
+                break;
+            }
+        }
+    };
+    skip_ws_comments(&mut i);
+    if i < n && bytes[i] == b'#' {
+        i += 1;
+        skip_ws_comments(&mut i);
+    }
+    // Skip directive keyword (`spec`, `inv`, `lemma`, `assert`, `invariant`, etc.)
+    if i < n && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+        while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+    }
+    if skip_assume {
+        skip_ws_comments(&mut i);
+        let kw_start = i;
+        while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        if &slice[kw_start..i] != "assume" {
+            i = kw_start;
+        }
+    }
+    let payload_start = span.start + i;
+    let payload = source_text.get(payload_start..span.end)?;
+    Some((payload_start, payload))
 }
 
 /// Lazily parses one `ast::FormalItem` into its named semantic `FormalDecl`.
 /// Called ONLY by `zil-prove`; never invoked during normal `zil check`/`zil build`.
 pub fn parse_formal_item(item: &ast::FormalItem) -> Result<FormalDecl, FormalParseError> {
     let mut p = FParser::new(&item.raw, item.span);
-    match item.kind {
-        ast::FormalItemKind::Spec => {
-            let target = p.parse_path()?;
-            let clauses = p.parse_clauses_in_braces()?;
-            Ok(FormalDecl::Spec(SpecDecl {
-                target,
-                clauses,
-                span: item.span,
-            }))
-        }
-        ast::FormalItemKind::Inv => {
-            let target = p.parse_path()?;
-            let clauses = p.parse_clauses_in_braces()?;
-            Ok(FormalDecl::Inv(InvDecl {
-                target,
-                clauses,
-                span: item.span,
-            }))
-        }
-        ast::FormalItemKind::Model => {
-            let _ = p.eat_kw("fn");
-            let name = p.expect_ident()?;
-            let generics = p.parse_generics();
-            let params = p.parse_params()?;
-            let return_ty = if p.eat(&Tok::Arrow) {
-                Some(p.parse_type_text())
-            } else {
-                None
-            };
-            let body = if p.eat(&Tok::LBrace) {
-                let expr = p.parse_expr()?;
-                p.expect(&Tok::RBrace)?;
-                Some(expr)
-            } else if p.eat(&Tok::FatArrow) {
-                Some(p.parse_expr()?)
-            } else {
-                let _ = p.eat(&Tok::Semi);
-                None
-            };
-            Ok(FormalDecl::Model(ModelFnDecl {
-                name,
-                generics,
-                params,
-                return_ty,
-                body,
-                span: item.span,
-            }))
-        }
-        ast::FormalItemKind::Lemma => {
-            let _ = p.eat_kw("fn");
-            let name = p.expect_ident()?;
-            let generics = p.parse_generics();
-            let params = p.parse_params()?;
-            let return_ty = if p.eat(&Tok::Arrow) {
-                Some(p.parse_type_text())
-            } else {
-                None
-            };
-            let mut decreases = None;
-            let mut requires = Vec::new();
-            let mut ensures = Vec::new();
-            let mut proof = Vec::new();
-            let mut body_expr = None;
-            if *p.peek() == Tok::LBrace {
-                // Distinguish structured clause block (`ensures`/`requires`/`decreases`/`#proof`)
-                // from a direct proof-term expression (e.g. recursive `#lemma bad() -> Proof<False> { bad() }`).
-                let looks_structured = matches!(
-                    p.peek_at(1),
-                    Tok::Ident(s) if matches!(
-                        s.as_str(),
-                        "requires" | "ensures" | "decreases" | "invariant" | "let" | "var"
-                    )
-                ) || *p.peek_at(1) == Tok::Hash;
-                if looks_structured {
-                    let clauses = p.parse_clauses_in_braces()?;
-                    for c in clauses {
-                        match c {
-                            FormalClause::Decreases(e) => decreases = Some(e),
-                            FormalClause::Requires(e) => requires.push(e),
-                            FormalClause::Ensures(e) => ensures.push(e),
-                            FormalClause::ProofBlock(steps) => proof.extend(steps),
-                            _ => {}
-                        }
-                    }
-                } else {
-                    p.expect(&Tok::LBrace)?;
-                    if !matches!(p.peek(), Tok::RBrace | Tok::Eof) {
-                        body_expr = Some(p.parse_expr()?);
-                    }
-                    p.expect(&Tok::RBrace)?;
-                }
-            }
-            Ok(FormalDecl::Lemma(LemmaDecl {
-                name,
-                generics,
-                params,
-                return_ty,
-                decreases,
-                requires,
-                ensures,
-                proof,
-                body_expr,
-                span: item.span,
-            }))
-        }
-        ast::FormalItemKind::Law => {
-            let name = p.expect_ident()?;
-            let params = p.parse_params()?;
-            let mut proof = Vec::new();
-            let prop = if p.eat(&Tok::Colon) {
-                p.parse_expr()?
-            } else if *p.peek() == Tok::LBrace {
-                p.expect(&Tok::LBrace)?;
-                let _ = p.eat_kw("ensures");
-                let e = p.parse_expr()?;
-                if p.eat(&Tok::Hash) && p.eat_kw("proof") {
-                    proof = p.parse_proof_block()?;
-                }
-                p.expect(&Tok::RBrace)?;
-                e
-            } else {
-                p.parse_expr()?
-            };
-            Ok(FormalDecl::Law(LawDecl {
-                name,
-                params,
-                prop,
-                proof,
-                span: item.span,
-            }))
-        }
-        ast::FormalItemKind::Protocol => {
-            let name = p.expect_ident()?;
-            let _generics = p.parse_generics();
-            let params = p.parse_params()?;
-            let clauses = p.parse_clauses_in_braces()?;
-            Ok(FormalDecl::Protocol(ProtocolDecl {
-                name,
-                params,
-                clauses,
-                span: item.span,
-            }))
-        }
-        ast::FormalItemKind::Proof => {
-            let target = p.parse_path()?;
-            let clauses = p.parse_clauses_in_braces()?;
-            let mut steps = Vec::new();
-            let mut kept = Vec::new();
-            for c in clauses {
-                if let FormalClause::ProofBlock(s) = c {
-                    steps.extend(s);
-                } else {
-                    kept.push(c);
-                }
-            }
-            Ok(FormalDecl::Proof(ProofDecl {
-                target,
-                clauses: kept,
-                steps,
-                span: item.span,
-            }))
-        }
-        ast::FormalItemKind::Axiom => {
-            let reason = if let Tok::Str(s) = p.peek().clone() {
-                p.bump();
-                s
-            } else if p.eat(&Tok::LParen) {
-                let s = match p.bump() {
-                    Tok::Str(s) => s,
-                    Tok::Ident(s) => s,
-                    _ => "unspecified".to_owned(),
-                };
-                let _ = p.eat(&Tok::RParen);
-                s
-            } else {
-                "external axiom".to_owned()
-            };
-            let _ = p.eat_kw("fn");
-            let name = p.expect_ident()?;
-            let params = p.parse_params()?;
-            let prop = if p.eat(&Tok::Colon) || p.eat(&Tok::Arrow) {
-                p.parse_expr()?
-            } else if *p.peek() == Tok::LBrace {
-                p.expect(&Tok::LBrace)?;
-                let _ = p.eat_kw("ensures");
-                let e = p.parse_expr()?;
-                p.expect(&Tok::RBrace)?;
-                e
-            } else {
-                FormalExpr::Bool(true)
-            };
-            Ok(FormalDecl::Axiom(AxiomDecl {
-                reason,
-                name,
-                params,
-                prop,
-                span: item.span,
-            }))
-        }
-        ast::FormalItemKind::GhostStruct => {
-            let linear = p.eat_kw("linear");
-            let _ = p.eat_kw("struct");
-            let name = p.expect_ident()?;
-            let mut fields = Vec::new();
-            if p.eat(&Tok::LBrace) {
-                while !matches!(p.peek(), Tok::RBrace | Tok::Eof) {
-                    if p.eat(&Tok::Semi) {
-                        continue;
-                    }
-                    let fname = p.expect_ident()?;
-                    p.expect(&Tok::Colon)?;
-                    let fty = p.parse_type_text();
-                    fields.push((fname, fty));
-                    let _ = p.eat(&Tok::Semi) || p.eat(&Tok::Comma);
-                }
-                p.expect(&Tok::RBrace)?;
-            }
-            Ok(FormalDecl::GhostStruct(GhostStructDecl {
-                linear,
-                name,
-                fields,
-                span: item.span,
-            }))
-        }
-    }
+    p.parse_item_kind(item.kind, false, item.span)
+        .map(SpannedFormalDecl::into_unspanned)
 }
 
 /// Lazily parses one `ast::FormalStmt` inside a function body into its named AST.
 pub fn parse_formal_stmt(stmt: &ast::FormalStmt) -> Result<FormalStmtNode, FormalParseError> {
     let mut p = FParser::new(&stmt.raw, stmt.span);
-    match stmt.kind {
-        ast::FormalStmtKind::Proof => {
-            let steps = if *p.peek() == Tok::LBrace {
-                p.parse_proof_block()?
-            } else {
-                vec![p.parse_proof_step()?]
-            };
-            Ok(FormalStmtNode::Proof(steps))
-        }
-        ast::FormalStmtKind::Invariant => Ok(FormalStmtNode::Invariant(p.parse_expr()?)),
-        ast::FormalStmtKind::Assert => Ok(FormalStmtNode::Assert(p.parse_expr()?)),
-        ast::FormalStmtKind::Reason => {
-            let text = match p.bump() {
-                Tok::Str(s) => s,
-                Tok::Ident(s) => s,
-                _ => stmt.raw.trim().to_owned(),
-            };
-            Ok(FormalStmtNode::Reason(text))
-        }
-        ast::FormalStmtKind::Decreases => Ok(FormalStmtNode::Decreases(p.parse_expr()?)),
-        ast::FormalStmtKind::Ghost => {
-            let stmts = if *p.peek() == Tok::LBrace {
-                p.parse_ghost_block()?
-            } else {
-                vec![p.parse_ghost_stmt()?]
-            };
-            Ok(FormalStmtNode::Ghost(stmts))
-        }
-    }
+    p.parse_stmt_kind(stmt.kind, &stmt.raw)
+        .map(SpannedFormalStmtNode::into_unspanned)
+}
+
+/// Parses one `MetaItem` (`#spec`, `#inv`, `#model`, `#lemma`, `#law`, `#protocol`,
+/// `#proof`, `#axiom`, `#ghost`) directly from `source_text` using the exact same
+/// formal parser as `zil-prove`, preserving verbatim UTF-8 byte spans in `file_id`.
+pub fn parse_formal_meta_item_spanned(
+    file_id: zil_base::FileId,
+    source_text: &str,
+    meta: &MetaItem,
+) -> Option<Result<SpannedFormalDecl, FormalParseError>> {
+    let (kind, assume, span) = match meta {
+        MetaItem::Formal(f) => (f.kind, false, f.span),
+        MetaItem::Spec { assume, span, .. } => (ast::FormalItemKind::Spec, *assume, *span),
+        MetaItem::Proof { span, .. } => (ast::FormalItemKind::Proof, false, *span),
+        MetaItem::If { .. } | MetaItem::For { .. } | MetaItem::Emit(_) => return None,
+    };
+    let Some((payload_start, payload)) = formal_payload_slice(source_text, span, assume) else {
+        return Some(Err(FormalParseError {
+            message: "formal declaration span out of source bounds".into(),
+            span,
+        }));
+    };
+    let mut p = FParser::new_spanned(payload, file_id, payload_start, span);
+    Some(p.parse_item_kind(kind, assume, span))
+}
+
+/// Parses one inline function-body `ast::FormalStmt` (`#assert`, `#invariant`,
+/// `#decreases`, `#proof`, `#ghost`, `#reason`) directly from `source_text` using
+/// the exact same formal parser as `zil-prove`, preserving verbatim UTF-8 byte spans.
+pub fn parse_formal_stmt_spanned(
+    file_id: zil_base::FileId,
+    source_text: &str,
+    stmt: &ast::FormalStmt,
+) -> Result<SpannedFormalStmtNode, FormalParseError> {
+    let (payload_start, payload) =
+        formal_payload_slice(source_text, stmt.span, false).ok_or_else(|| FormalParseError {
+            message: "formal statement span out of source bounds".into(),
+            span: stmt.span,
+        })?;
+    let mut p = FParser::new_spanned(payload, file_id, payload_start, stmt.span);
+    p.parse_stmt_kind(stmt.kind, &stmt.raw)
 }
 
 /// Converts a parsed `MetaItem` (either rich `MetaItem::Formal` or 0.10 anchor
@@ -2396,6 +3223,45 @@ pub fn parse_zilp_source(
         {
             out.push(f);
             continue;
+        }
+        return Err(vec![zil_base::Diagnostic::error(
+            zil_base::Phase::Parse,
+            "E-PROVE-SIDECAR-ITEM",
+            Some(item.span),
+            "`.zilp` sidecar files may only contain `#proof`, `#lemma`, `#spec`, or `#model` formal declarations",
+        )]);
+    }
+    Ok(out)
+}
+
+/// Parses a `.zilp` proof sidecar file directly into spanned formal declarations
+/// with exact UTF-8 byte spans in `source.file_id`.
+pub fn parse_zilp_source_spanned(
+    source: &zil_base::SourceUnit,
+) -> Result<Vec<SpannedFormalDecl>, Vec<zil_base::Diagnostic>> {
+    let parsed = crate::parse(source);
+    if !parsed.is_ok() {
+        return Err(parsed.diagnostics);
+    }
+    let mut out = Vec::new();
+    for item in parsed.module.items {
+        if let ItemKind::Meta(meta) = &item.kind
+            && let Some(res) = parse_formal_meta_item_spanned(source.file_id, &source.text, meta)
+        {
+            match res {
+                Ok(decl) => {
+                    out.push(decl);
+                    continue;
+                }
+                Err(e) => {
+                    return Err(vec![zil_base::Diagnostic::error(
+                        zil_base::Phase::Parse,
+                        "E-PROVE-SIDECAR-PARSE",
+                        Some(e.span),
+                        e.message,
+                    )]);
+                }
+            }
         }
         return Err(vec![zil_base::Diagnostic::error(
             zil_base::Phase::Parse,

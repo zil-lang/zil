@@ -78,6 +78,9 @@ fn request(client: &mut Client, state: &mut State, req: Request) -> Response {
                 "positionEncoding": "utf-16",
                 "definitionProvider": true,
                 "hoverProvider": true,
+                "referencesProvider": true,
+                "renameProvider": {"prepareProvider": true},
+                "codeActionProvider": {"codeActionKinds": ["quickfix"]},
                 "textDocumentSync": {"openClose": true, "change": 2, "save": {"includeText": false}}
             });
             if client.completion.is_some() {
@@ -317,6 +320,10 @@ fn serve_event_loop(
                         "textDocument/definition"
                             | "textDocument/hover"
                             | "textDocument/completion"
+                            | "textDocument/references"
+                            | "textDocument/prepareRename"
+                            | "textDocument/rename"
+                            | "textDocument/codeAction"
                     ) =>
             {
                 if let Err(response) = pending.start(&client, req) {

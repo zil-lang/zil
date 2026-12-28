@@ -13,7 +13,7 @@ zil-base.workspace = true
 zil-syntax.workspace = true
 zil-ir.workspace = true
 zil-interp.workspace = true
-zil-typeck.workspace = true
+zil-typeck = { workspace = true, default-features = false }
 zil-solve.workspace = true
 zil-check.workspace = true
 zil-db.workspace = true
@@ -21,6 +21,19 @@ zil-backend-llvm.workspace = true
 zil-prove = { workspace = true, optional = true }
 
 [features]
-default = ["formal"]
+default = ["formal", "ide"]
 formal = ["dep:zil-prove"]
+ide = ["zil-typeck/ide"]
 llvm-api = ["zil-backend-llvm/llvm-api"]
+
+[[test]]
+name = "semantic_query_prototype"
+required-features = ["ide"]
+
+[[test]]
+name = "semantic_completion"
+required-features = ["ide"]
+
+[[test]]
+name = "refactor_and_quick_fixes"
+required-features = ["ide"]
