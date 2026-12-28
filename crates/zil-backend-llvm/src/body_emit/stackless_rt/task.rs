@@ -1695,6 +1695,39 @@ step:\n\
 done:\n\
   ret void\n\
 }}\n\
+define {linkage}i1 @__zil_async_scope_has_unfinished(ptr %scope) {{\n\
+entry:\n\
+  %is_null = icmp eq ptr %scope, null\n\
+  br i1 %is_null, label %ret_false, label %start\n\
+start:\n\
+  %hd_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 0\n\
+  %hd = load ptr, ptr %hd_p\n\
+  br label %loop\n\
+loop:\n\
+  %cur = phi ptr [ %hd, %start ], [ %next, %next_iter ]\n\
+  %end = icmp eq ptr %cur, null\n\
+  br i1 %end, label %ret_false, label %check\n\
+check:\n\
+  %st_p = getelementptr inbounds %__zil_async_task, ptr %cur, i32 0, i32 0\n\
+  %st_raw = load atomic i32, ptr %st_p acquire, align 4\n\
+  %st = and i32 %st_raw, 3\n\
+  %is_run = icmp eq i32 %st, 0\n\
+  br i1 %is_run, label %ret_true, label %check_q\n\
+check_q:\n\
+  %q_p = getelementptr inbounds %__zil_async_task, ptr %cur, i32 0, i32 3\n\
+  %qv_raw = load atomic i32, ptr %q_p acquire, align 4\n\
+  %qv = and i32 %qv_raw, 1\n\
+  %is_q = icmp ne i32 %qv, 0\n\
+  br i1 %is_q, label %next_iter, label %ret_true\n\
+next_iter:\n\
+  %nx_p = getelementptr inbounds %__zil_async_task, ptr %cur, i32 0, i32 13\n\
+  %next = load ptr, ptr %nx_p\n\
+  br label %loop\n\
+ret_true:\n\
+  ret i1 true\n\
+ret_false:\n\
+  ret i1 false\n\
+}}\n\
 define {linkage}i1 @__zil_async_scope_poll_drain(ptr %scope, ptr %node) {{\n\
 entry:\n\
   call void @__zil_async_node_disarm(ptr %node)\n\

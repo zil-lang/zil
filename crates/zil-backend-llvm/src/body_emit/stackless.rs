@@ -1573,6 +1573,27 @@ impl<'a> FnEmitter<'a> {
                 self.out,
                 "  call void @__zil_async_scope_cancel_all(ptr {sc})"
             );
+        } else if cancel.is_some() {
+            // `spec/async.md §5.1`: Do not fabricate a cancellation point when there
+            // are no unfinished child tasks to wait on; synchronously drain slabs and
+            // continue to `target`.
+            let has_unfin = self.fresh();
+            let _ = writeln!(
+                self.out,
+                "  {has_unfin} = call i1 @__zil_async_scope_has_unfinished(ptr {sc})"
+            );
+            let _ = writeln!(
+                self.out,
+                "  br i1 {has_unfin}, label %__zil_sw_en_{state_id}, label %__zil_sw_em_{state_id}"
+            );
+            let _ = writeln!(self.out, "__zil_sw_em_{state_id}:");
+            let empty_dn = self.fresh();
+            let _ = writeln!(
+                self.out,
+                "  {empty_dn} = call i1 @__zil_async_scope_poll_drain(ptr {sc}, ptr %__wn_ptr)"
+            );
+            let _ = writeln!(self.out, "  br label %bb{}", target.0);
+            let _ = writeln!(self.out, "__zil_sw_en_{state_id}:");
         }
         let _ = writeln!(self.out, "  store ptr {sc}, ptr %__ch_ptr");
         let _ = writeln!(self.out, "  store i32 {state_id}, ptr %__st_ptr");

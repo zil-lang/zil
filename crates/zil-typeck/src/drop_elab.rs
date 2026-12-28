@@ -1811,6 +1811,12 @@ fn rewrite_failure_linear_abandons(body: &mut Body, tys: &TyTable) {
         tys.get(body.result),
         Some(TyKind::Adt { adt, .. }) if tys.is_option_adt(*adt)
     );
+    let result_ok_option_ty = match tys.get(body.result) {
+        Some(TyKind::ErrorUnion { ok, .. }) if matches!(tys.get(*ok), Some(TyKind::Adt { adt, .. }) if tys.is_option_adt(*adt)) => {
+            Some(*ok)
+        }
+        _ => None,
+    };
 
     let mut fail_in: Vec<Option<HashSet<Local>>> = vec![None; n];
     let mut fail_out: Vec<Option<HashSet<Local>>> = vec![None; n];
@@ -1827,10 +1833,23 @@ fn rewrite_failure_linear_abandons(body: &mut Body, tys: &TyTable) {
                     match &inst.kind {
                         InstructionKind::Assign { dest, value } => {
                             if let Some(l) = dest.as_local() {
+                                let l_ty = body.locals[l.index()].ty;
                                 let is_fail = match value {
                                     Rvalue::ErrorUnion { ok: false, .. }
-                                        if result_is_error_union
-                                            && body.locals[l.index()].ty == body.result =>
+                                        if result_is_error_union && l_ty == body.result =>
+                                    {
+                                        true
+                                    }
+                                    Rvalue::ErrorUnion {
+                                        ok: true,
+                                        value: Operand::Move(src) | Operand::Copy(src),
+                                        ..
+                                    } if result_ok_option_ty.is_some()
+                                        && l_ty == body.result
+                                        && src.as_local().is_some_and(|s| {
+                                            Some(body.locals[s.index()].ty) == result_ok_option_ty
+                                                && cur.contains(&s)
+                                        }) =>
                                     {
                                         true
                                     }
@@ -1842,9 +1861,9 @@ fn rewrite_failure_linear_abandons(body: &mut Body, tys: &TyTable) {
                                                 ..
                                             },
                                         ..
-                                    } if result_is_option
-                                        && tys.is_option_adt(*adt)
-                                        && body.locals[l.index()].ty == body.result =>
+                                    } if tys.is_option_adt(*adt)
+                                        && ((result_is_option && l_ty == body.result)
+                                            || Some(l_ty) == result_ok_option_ty) =>
                                     {
                                         true
                                     }
@@ -1950,7 +1969,9 @@ fn rewrite_failure_linear_abandons(body: &mut Body, tys: &TyTable) {
             return false;
         };
         match value {
-            Operand::Move(p) | Operand::Copy(p) => p.as_local().is_some_and(|l| out.contains(&l)),
+            Operand::Move(p) | Operand::Copy(p) => p
+                .as_local()
+                .is_some_and(|l| body.locals[l.index()].ty == body.result && out.contains(&l)),
             Operand::Const(_) | Operand::Pooled(_) => false,
         }
     };
