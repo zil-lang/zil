@@ -1054,6 +1054,63 @@ fn spans_overlap(a: Span, b: Span) -> bool {
     a.file == b.file && a.start <= b.end && b.start <= a.end
 }
 
+fn map_offset_through_edits(offset: usize, edits: &[&VerifiedTextEdit]) -> usize {
+    let mut delta: isize = 0;
+    for edit in edits {
+        let s = edit.span.start;
+        let e = edit.span.end;
+        let new_len = edit.new_text.len() as isize;
+        let old_len = (e - s) as isize;
+        if s == e {
+            if s <= offset {
+                delta += new_len;
+            }
+        } else if e <= offset {
+            delta += new_len - old_len;
+        } else if s < offset {
+            let clamped = (s as isize + delta + new_len).max(0) as usize;
+            return clamped;
+        }
+    }
+    (offset as isize + delta).max(0) as usize
+}
+
+fn map_span_through_edits(
+    norm_path: &Path,
+    span: Span,
+    edits_by_path: &BTreeMap<PathBuf, Vec<&VerifiedTextEdit>>,
+) -> (usize, usize) {
+    let Some(file_edits) = edits_by_path.get(norm_path) else {
+        return (span.start, span.end);
+    };
+    let ns = map_offset_through_edits(span.start, file_edits);
+    let ne = map_offset_through_edits(span.end, file_edits).max(ns);
+    (ns, ne)
+}
+
+fn semicolon_insertion_offset(text: &str, file: FileId, diag_start: usize) -> usize {
+    let prefix_end = diag_start.min(text.len());
+    let Some(prefix) = text.get(..prefix_end) else {
+        return prefix_end;
+    };
+    let unit = SourceUnit::new(file, zil_base::ModuleId(0), "<semi>", prefix.to_owned());
+    let lexed = zil_syntax::lexer::lex(&unit);
+    for tok in lexed.tokens.iter().rev() {
+        if matches!(
+            tok.kind,
+            zil_syntax::token::TokenKind::Whitespace
+                | zil_syntax::token::TokenKind::Newline
+                | zil_syntax::token::TokenKind::LineComment
+                | zil_syntax::token::TokenKind::BlockComment
+                | zil_syntax::token::TokenKind::Eof
+        ) {
+            continue;
+        }
+        return tok.span.end;
+    }
+    prefix_end
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_quick_fix_with_input(
     snapshot: &SemanticQuerySnapshot,
@@ -1071,12 +1128,10 @@ fn verify_quick_fix_with_input(
     let Some(target_path) = snapshot.source(target_file).map(|s| s.path.as_path()) else {
         return false;
     };
-    let Ok((overlay, _)) = build_overlay_with_edits(
-        snapshot,
-        input,
-        edits,
-        options.limits.max_source_bytes,
-    ) else {
+    let target_norm_path = normalize_input_path(target_path);
+    let Ok((overlay, _)) =
+        build_overlay_with_edits(snapshot, input, edits, options.limits.max_source_bytes)
+    else {
         return false;
     };
     let mut temp_session = CompilationSession::new();
@@ -1089,44 +1144,128 @@ fn verify_quick_fix_with_input(
     ) {
         return false;
     }
-    let is_target_file = |d: &Diagnostic| {
-        d.span
-            .and_then(|s| report.sources.get(&s.file))
-            .is_some_and(|src| src.path == target_path)
-    };
-    let new_file_errors = report
-        .diagnostics()
-        .iter()
-        .filter(|d| d.category != ResultCategory::Success && is_target_file(d))
-        .count();
-    let old_file_errors = baseline_file_diags
-        .iter()
-        .filter(|d| d.category != ResultCategory::Success)
-        .count();
-    let old_other_errors = snapshot
-        .diagnostics
-        .iter()
-        .filter(|d| {
-            d.category != ResultCategory::Success
-                && d.span
-                    .and_then(|s| snapshot.source(s.file))
-                    .is_some_and(|src| src.path != target_path)
-        })
-        .count();
-    let new_other_errors = report
-        .diagnostics()
-        .iter()
-        .filter(|d| d.category != ResultCategory::Success && !is_target_file(d))
-        .count();
-    let target_still_present = report.diagnostics().iter().any(|d| {
-        is_target_file(d)
+
+    // Group sorted edits per normalized path so every pre-edit diagnostic span can be
+    // mapped to its exact post-edit byte span.
+    let mut edits_by_path: BTreeMap<PathBuf, Vec<&VerifiedTextEdit>> = BTreeMap::new();
+    for edit in edits {
+        edits_by_path
+            .entry(normalize_input_path(&edit.path))
+            .or_default()
+            .push(edit);
+    }
+    for file_edits in edits_by_path.values_mut() {
+        file_edits.sort_by_key(|e| (e.span.start, e.span.end));
+    }
+
+    let target_shifted_span = target_diag
+        .span
+        .map(|s| map_span_through_edits(&target_norm_path, s, &edits_by_path));
+
+    // Collect pre-edit non-target baseline errors across all files with their edit-shifted spans.
+    struct PreError<'a> {
+        path: Option<PathBuf>,
+        code: &'a str,
+        message: &'a str,
+        shifted_span: Option<(usize, usize)>,
+        matched: bool,
+    }
+    let mut pre_errors: Vec<PreError<'_>> = Vec::new();
+    let mut skipped_target = false;
+    for d in baseline_file_diags {
+        if d.category == ResultCategory::Success {
+            continue;
+        }
+        let is_target = !skipped_target
             && d.code == target_diag.code
             && d.message == target_diag.message
-            && d.span.map(|s| s.start) == target_diag.span.map(|s| s.start)
-    });
-    !target_still_present
-        && new_file_errors < old_file_errors
-        && new_other_errors <= old_other_errors
+            && d.span == target_diag.span;
+        if is_target {
+            skipped_target = true;
+            continue;
+        }
+        let shifted = d
+            .span
+            .map(|s| map_span_through_edits(&target_norm_path, s, &edits_by_path));
+        pre_errors.push(PreError {
+            path: Some(target_norm_path.clone()),
+            code: d.code.as_str(),
+            message: d.message.as_str(),
+            shifted_span: shifted,
+            matched: false,
+        });
+    }
+    for d in &snapshot.diagnostics {
+        if d.category == ResultCategory::Success {
+            continue;
+        }
+        let norm_p = d
+            .span
+            .and_then(|s| snapshot.source(s.file))
+            .map(|src| normalize_input_path(&src.path));
+        if norm_p.as_ref() == Some(&target_norm_path) {
+            continue;
+        }
+        let shifted = match (d.span, norm_p.as_deref()) {
+            (Some(s), Some(p)) => Some(map_span_through_edits(p, s, &edits_by_path)),
+            (Some(s), None) => Some((s.start, s.end)),
+            (None, _) => None,
+        };
+        pre_errors.push(PreError {
+            path: norm_p,
+            code: d.code.as_str(),
+            message: d.message.as_str(),
+            shifted_span: shifted,
+            matched: false,
+        });
+    }
+
+    // Soundness invariants:
+    // 1. Target diagnostic must disappear completely (no error of any kind overlapping its
+    //    shifted span, nor identical target code/message remaining in target file).
+    // 2. Every remaining error across the entire project must correspond 1-to-1 to a
+    //    pre-existing non-target error at its edit-shifted span with the same `(path, code)`.
+    //    Any brand-new diagnostic (e.g. a type mismatch revealed/introduced by an import)
+    //    causes the quick fix to be rejected!
+    for d in report.diagnostics() {
+        if d.category == ResultCategory::Success {
+            continue;
+        }
+        let d_path = d
+            .span
+            .and_then(|s| report.sources.get(&s.file))
+            .map(|src| normalize_input_path(&src.path));
+        let d_span = d.span.map(|s| (s.start, s.end));
+
+        if d_path.as_ref() == Some(&target_norm_path) {
+            if let (Some((ts, te)), Some((ds, de))) = (target_shifted_span, d_span)
+                && ds <= te
+                && ts <= de
+            {
+                return false;
+            }
+            if d.code == target_diag.code && d.message == target_diag.message {
+                return false;
+            }
+        }
+
+        let found_pre = pre_errors.iter_mut().find(|pre| {
+            !pre.matched
+                && pre.path == d_path
+                && pre.code == d.code.as_str()
+                && match (pre.shifted_span, d_span) {
+                    (Some(ps), Some(ds)) => ps == ds,
+                    (None, None) => pre.message == d.message.as_str(),
+                    _ => false,
+                }
+        });
+        let Some(pre) = found_pre else {
+            return false;
+        };
+        pre.matched = true;
+    }
+
+    true
 }
 
 fn find_unique_close_name<'a>(
@@ -1415,7 +1554,7 @@ pub fn code_actions_for_snapshot(
 
         // 2. Missing semicolon terminator (`E-PARSE-TERMINATOR`).
         if diag.code == "E-PARSE-TERMINATOR" && dspan.start <= src.text.len() {
-            let insert_at = dspan.start;
+            let insert_at = semicolon_insertion_offset(&src.text, file, dspan.start);
             let edit = VerifiedTextEdit {
                 path: src.path.clone(),
                 file,

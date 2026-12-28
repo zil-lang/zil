@@ -26,7 +26,23 @@ pub enum Kind {
     CodeAction {
         end_offset: usize,
         diagnostics: Arc<Vec<Diagnostic>>,
+        only: Option<Vec<String>>,
     },
+}
+
+pub fn code_action_kind_allowed(kind: &str, only: Option<&[String]>) -> bool {
+    let Some(list) = only else {
+        return true;
+    };
+    if list.is_empty() {
+        return true;
+    }
+    list.iter().any(|req| {
+        req.is_empty()
+            || kind == req
+            || (kind.starts_with(req.as_str())
+                && kind.as_bytes().get(req.len()) == Some(&b'.'))
+    })
 }
 
 pub struct Query {
@@ -311,10 +327,15 @@ impl Pending {
                     cursor_range(client, &params.text_document.uri, params.range)
                         .map_err(|e| error(ErrorCode::InvalidParams, &e))?;
                 let diagnostics = Arc::new(client.scheduler.workspace.active_diagnostics(&path));
+                let only = params
+                    .context
+                    .only
+                    .map(|kinds| kinds.into_iter().map(|k| k.as_str().to_owned()).collect());
                 (
                     Kind::CodeAction {
                         end_offset: end,
                         diagnostics,
+                        only,
                     },
                     path,
                     start,

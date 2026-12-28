@@ -678,7 +678,11 @@ fn evaluate_refactor_roots(
         Kind::CodeAction {
             end_offset,
             diagnostics,
+            only,
         } => {
+            if !crate::protocol::navigation::code_action_kind_allowed("quickfix", only.as_deref()) {
+                return Ok(Some(Hit::CodeActions(Vec::new())));
+            }
             let opts = q.options();
             let mut common_actions: Option<Vec<ProjectedCodeAction>> = None;
             for (root, snap) in snap_pairs {
@@ -719,7 +723,9 @@ fn evaluate_refactor_roots(
                 }
                 let mut projected_plans = Vec::new();
                 for plan in plans {
-                    if plan.applicability != QuickFixApplicability::MachineApplicable {
+                    if plan.applicability != QuickFixApplicability::MachineApplicable
+                        || !crate::protocol::navigation::code_action_kind_allowed(plan.kind, only.as_deref())
+                    {
                         continue;
                     }
                     let edits = project_verified_edits(snap, docs, q, &plan.edits)?;

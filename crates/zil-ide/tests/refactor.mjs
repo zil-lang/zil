@@ -339,3 +339,72 @@ test('safe rename updates open .zilp, unopened disk .zilp, and inline #spec cont
   }, ['main.zil'])
 })
 
+test('quick fixes reject new/shifted errors, place semicolons at statement end, and respect context.only filtering', async () => {
+  const helper = 'pub fn ok() -> i32 { return 1; }\npub fn flag() -> bool { return true; }\n'
+  const newTypeErr = 'pub fn main() -> i32 {\n    let a = helper.ok();\n    let b = helper.ok();\n    let bad: i32 = helper.flag();\n    return a + b + bad;\n}\n'
+  const missingMember = 'pub fn main() -> i32 {\n    let a = helper.ok();\n    let b = helper.missing();\n    return a + b;\n}\n'
+  const cleanImportErr = 'pub fn main() -> i32 {\n    return helper.ok();\n}\n'
+  const missingSemi = 'pub fn main() -> i32 {\n    let n: i32 = 1\n    return n;\n}\n'
+
+  await withServer(exe, {'helper.zil': helper, 'main.zil': newTypeErr}, async s => {
+    // 1. 3 errors -> 1 new type mismatch MUST be rejected.
+    s.open('main.zil', newTypeErr, 1)
+    await verify(s, 1, 'main.zil', 'SafeReject')
+    const p1 = posOf(newTypeErr, 'helper.ok()')
+    const a1 = await s.request('textDocument/codeAction', {
+      textDocument: {uri: s.uri('main.zil')},
+      range: {start: p1, end: {line: p1.line, character: p1.character + 6}},
+      context: {diagnostics: []}
+    })
+    assert.deepEqual(a1.result, [], JSON.stringify(a1.result))
+
+    // 2. Requesting fix on helper.missing() MUST be rejected even when helper.ok() exists.
+    s.change('main.zil', 2, missingMember)
+    await verify(s, 2, 'main.zil', 'SafeReject')
+    const p2 = posOf(missingMember, 'helper.missing()')
+    const a2 = await s.request('textDocument/codeAction', {
+      textDocument: {uri: s.uri('main.zil')},
+      range: {start: p2, end: {line: p2.line, character: p2.character + 14}},
+      context: {diagnostics: []}
+    })
+    assert.deepEqual(a2.result, [], JSON.stringify(a2.result))
+
+    // 3. context.only: ["refactor"] MUST NOT return quickfix; ["quickfix"] MUST return it.
+    s.change('main.zil', 3, cleanImportErr)
+    await verify(s, 3, 'main.zil', 'SafeReject')
+    const p3 = posOf(cleanImportErr, 'helper')
+    const onlyRefactor = await s.request('textDocument/codeAction', {
+      textDocument: {uri: s.uri('main.zil')},
+      range: {start: p3, end: {line: p3.line, character: p3.character + 6}},
+      context: {diagnostics: [], only: ['refactor']}
+    })
+    assert.deepEqual(onlyRefactor.result, [], JSON.stringify(onlyRefactor.result))
+    const onlyQuickfix = await s.request('textDocument/codeAction', {
+      textDocument: {uri: s.uri('main.zil')},
+      range: {start: p3, end: {line: p3.line, character: p3.character + 6}},
+      context: {diagnostics: [], only: ['quickfix']}
+    })
+    assert(onlyQuickfix.result.some(a => a.title.includes('import helper;')), JSON.stringify(onlyQuickfix.result))
+
+    // 4. Semicolon quick fix places `;` at end of `let n: i32 = 1`, NOT `;return n;`.
+    s.change('main.zil', 4, missingSemi)
+    await s.wait(() => s.jobs.find(j => j.kind === 'parse'
+      && j.path === s.path('main.zil') && j.revision === 4), 'parse revision 4')
+    await s.barrier()
+    const p4 = posOf(missingSemi, 'return n;')
+    const a4 = await s.request('textDocument/codeAction', {
+      textDocument: {uri: s.uri('main.zil')},
+      range: {start: p4, end: {line: p4.line, character: p4.character + 6}},
+      context: {diagnostics: []}
+    })
+    const semiFix = a4.result.find(a => a.title.includes('`;`'))
+    assert(semiFix, JSON.stringify(a4.result))
+    const fixedSemi = applyTextEdits(missingSemi, semiFix.edit.documentChanges[0].edits)
+    assert(fixedSemi.includes('let n: i32 = 1;\n    return n;'), fixedSemi)
+    assert(!fixedSemi.includes(';return'), fixedSemi)
+    s.change('main.zil', 5, fixedSemi)
+    await verify(s, 5, 'main.zil', 'Success')
+  }, ['main.zil'])
+})
+
+

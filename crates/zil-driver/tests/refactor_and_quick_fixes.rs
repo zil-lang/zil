@@ -564,3 +564,96 @@ fn rename_rejects_default_main_entrypoint_and_external_linkage_attributes() {
     }
 }
 
+#[test]
+fn quick_fix_differential_verifier_rejects_new_errors_and_shifted_unresolved_and_places_semicolon_cleanly() {
+    let helper = "pub fn ok() -> i32 { return 1; }\npub fn flag() -> bool { return true; }\n";
+    let opts = CompileOptions::default();
+
+    // 1. Three missing-import errors -> adding `import helper;` drops count 3 -> 1,
+    //    but introduces a brand-new type mismatch on `let bad: i32 = helper.flag();` -> MUST REJECT!
+    let main_new_type_err = concat!(
+        "pub fn main() -> i32 {\n",
+        "    let a = helper.ok();\n",
+        "    let b = helper.ok();\n",
+        "    let bad: i32 = helper.flag();\n",
+        "    return a + b + bad;\n",
+        "}\n",
+    );
+    let (root1, view1) = make_overlay(&[("helper.zil", helper), ("main.zil", main_new_type_err)]);
+    let entry1 = root1.join("main.zil");
+    let mut s1 = CompilationSession::new();
+    let d1 = s1.diagnose(&entry1, &view1, &opts);
+    let off1 = find_offset(main_new_type_err, "helper.ok()");
+    let RefactorOutcome::Ready { result: acts1, .. } =
+        s1.code_actions_at(&entry1, &view1, &entry1, off1, off1 + 6, d1.diagnostics(), &opts)
+    else {
+        panic!("expected code action outcome");
+    };
+    assert!(
+        acts1.is_empty(),
+        "quick fix must be rejected when adding import introduces a new type error: {acts1:?}"
+    );
+
+    // 2. Requesting quick fix specifically on `helper.missing()`: adding `import helper;`
+    //    only shifts the error offset and turns it into an unknown-member error -> MUST REJECT!
+    let main_missing_fn = concat!(
+        "pub fn main() -> i32 {\n",
+        "    let a = helper.ok();\n",
+        "    let b = helper.missing();\n",
+        "    return a + b;\n",
+        "}\n",
+    );
+    let (root2, view2) = make_overlay(&[("helper.zil", helper), ("main.zil", main_missing_fn)]);
+    let entry2 = root2.join("main.zil");
+    let mut s2 = CompilationSession::new();
+    let d2 = s2.diagnose(&entry2, &view2, &opts);
+    let off2 = find_offset(main_missing_fn, "helper.missing()");
+    let RefactorOutcome::Ready { result: acts2, .. } =
+        s2.code_actions_at(&entry2, &view2, &entry2, off2, off2 + 14, d2.diagnostics(), &opts)
+    else {
+        panic!("expected code action outcome");
+    };
+    assert!(
+        acts2.is_empty(),
+        "quick fix on helper.missing() must be rejected when target error persists/mutates at shifted offset: {acts2:?}"
+    );
+
+    // 3. Missing semicolon placement: inserts `;` right after `let n = 1` (before comment/newline),
+    //    NOT `;return n;` or `;}`.
+    let main_semi = concat!(
+        "pub fn main() -> i32 {\n",
+        "    let n: i32 = 1 // keep comment\n",
+        "    return n;\n",
+        "}\n",
+    );
+    let (root3, view3) = make_overlay(&[("main.zil", main_semi)]);
+    let entry3 = root3.join("main.zil");
+    let mut s3 = CompilationSession::new();
+    let d3 = s3.diagnose(&entry3, &view3, &opts);
+    let term_diag = d3
+        .diagnostics()
+        .iter()
+        .find(|d| d.code == "E-PARSE-TERMINATOR")
+        .expect("expected E-PARSE-TERMINATOR");
+    let sp = term_diag.span.expect("span");
+    let RefactorOutcome::Ready { result: acts3, .. } =
+        s3.code_actions_at(&entry3, &view3, &entry3, sp.start, sp.end, d3.diagnostics(), &opts)
+    else {
+        panic!("expected semicolon code action");
+    };
+    let semi_act = acts3
+        .iter()
+        .find(|a| a.title.contains("`;`"))
+        .unwrap_or_else(|| panic!("expected semicolon quick fix, got {acts3:?}"));
+    let patched = apply_verified_edits_to_text(main_semi, &semi_act.edits).unwrap();
+    assert!(
+        patched.contains("let n: i32 = 1; // keep comment"),
+        "semicolon must attach to end of statement, got:\n{patched}"
+    );
+    assert!(
+        !patched.contains(";return"),
+        "semicolon must NOT be placed before next statement:\n{patched}"
+    );
+}
+
+
